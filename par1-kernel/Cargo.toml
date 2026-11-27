@@ -1,0 +1,23 @@
+[package]
+name = "par1-kernel"
+version = { workspace = true }
+license = { workspace = true }
+description = "Low-level Apache Parquet encoding, compaction, dictionary, and statistics kernels for par1"
+authors = { workspace = true }
+repository = { workspace = true }
+documentation = "https://docs.rs/par1-kernel"
+categories = { workspace = true }
+keywords = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+
+[dependencies]
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+par1-format = { workspace = true }
+
+[dev-dependencies]
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
+
+[lints]
+workspace = true

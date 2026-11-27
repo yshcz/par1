@@ -1,0 +1,27 @@
+[package]
+name = "par1-arrow"
+version = { workspace = true }
+license = { workspace = true }
+description = "Shared Arrow <-> Parquet schema mapping, nested level computation, and leaf normalization for par1"
+authors = { workspace = true }
+repository = { workspace = true }
+documentation = "https://docs.rs/par1-arrow"
+categories = { workspace = true }
+keywords = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+
+[dependencies]
+par1-kernel = { workspace = true }
+par1-format = { workspace = true }
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-data = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true }
+
+[dev-dependencies]
+parquet = { workspace = true, features = ["arrow"] }
+
+[lints]
+workspace = true

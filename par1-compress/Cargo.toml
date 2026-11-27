@@ -1,0 +1,58 @@
+[package]
+name = "par1-compress"
+version = { workspace = true }
+license = { workspace = true }
+description = "Page compression codecs and reusable segment buffers for par1"
+authors = { workspace = true }
+repository = { workspace = true }
+documentation = "https://docs.rs/par1-compress"
+categories = { workspace = true }
+keywords = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+par1-format = { workspace = true }
+# Optional page compression codecs.
+brotli = { version = "9.0", default-features = false, features = ["std"], optional = true }
+# To use `flate2` you must enable either the `flate2-zlib-rs` or `flate2-rust_backend` backend
+flate2 = { version = "1.1", default-features = false, optional = true }
+lz4_flex = { version = "0.14", default-features = false, features = ["std"], optional = true }
+snap = { version = "1.0", default-features = false, optional = true }
+zstd = { version = "0.14", default-features = false, optional = true }
+
+[dev-dependencies]
+arrow = { workspace = true, features = ["test_utils"] }
+bytes = { version = "1.1", default-features = false, features = ["std"] }
+parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
+# Path-only (no version) so that `cargo package` strips it: `par1-compat`
+# depends on this crate, and a versioned dev-dependency would leave no
+# publish order.
+par1-compat = { path = "../par1-compat", default-features = false }
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
+
+[features]
+default = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
+# Enable LZ4 and LZ4_RAW
+lz4 = ["dep:lz4_flex"]
+# Enable ZSTD
+zstd = ["dep:zstd"]
+# Enable GZIP with flate2's default Rust backend
+flate2-rust_backend = ["flate2/rust_backend"]
+# Enable GZIP with flate2's zlib-rs backend
+flate2-zlib-rs = ["flate2/zlib-rs"]
+# Internal test hooks for downstream workspace crates.
+test-utils = []
+
+[lib]
+bench = false
+
+[[test]]
+name = "compress"
+required-features = ["snap", "brotli", "flate2", "lz4", "zstd"]
+
+[lints]
+workspace = true

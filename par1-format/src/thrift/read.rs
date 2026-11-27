@@ -1,0 +1,368 @@
+//! Decoding from a byte slice.
+
+use super::{ElementType, FieldType, ThriftError, ThriftResult};
+
+/// How deeply [`Reader::skip`] follows nested structs, lists, sets and maps.
+pub const MAX_SKIP_DEPTH: u8 = 64;
+
+/// The header of a struct field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldHeader {
+    /// The field type.
+    pub ty: FieldType,
+    /// The field id.
+    pub id: i16,
+}
+
+impl FieldHeader {
+    const STOP: Self = Self {
+        ty: FieldType::Stop,
+        id: 0,
+    };
+
+    /// Whether this is the end of the struct.
+    #[inline]
+    pub(super) fn is_stop(self) -> bool {
+        self.ty == FieldType::Stop
+    }
+
+    /// The value of a `bool` field, which is in its type.
+    #[inline]
+    pub fn bool(self) -> ThriftResult<bool> {
+        match self.ty {
+            FieldType::BooleanTrue => Ok(true),
+            FieldType::BooleanFalse => Ok(false),
+            found => Err(ThriftError::UnexpectedFieldType { id: self.id, found }),
+        }
+    }
+}
+
+/// The header of a list or set. Its length is at most what the remaining
+/// input can hold, so it is safe to reserve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListHeader {
+    /// The element type. An empty list written as a single `0x00` byte, as
+    /// fastparquet writes it, reports [`ElementType::Byte`].
+    pub elem: ElementType,
+    /// The number of elements.
+    pub len: usize,
+}
+
+impl ListHeader {
+    /// The length, or an error if the list is not empty and its elements are
+    /// not of type `elem`.
+    #[inline]
+    pub fn expect(self, elem: ElementType) -> ThriftResult<usize> {
+        if self.elem == elem || self.len == 0 {
+            Ok(self.len)
+        } else {
+            Err(ThriftError::UnexpectedElementType(self.elem))
+        }
+    }
+}
+
+/// A cursor that decodes Thrift values from a byte slice. Binaries and
+/// strings borrow from the slice. After an error the position is
+/// unspecified.
+#[derive(Debug, Clone)]
+pub struct Reader<'a> {
+    buf: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    /// Starts reading at the beginning of `buf`.
+    #[inline]
+    pub const fn new(buf: &'a [u8]) -> Self {
+        Self { buf }
+    }
+
+    /// The number of bytes not read yet.
+    #[inline]
+    pub const fn remaining(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// The bytes not read yet.
+    #[inline]
+    pub const fn as_slice(&self) -> &'a [u8] {
+        self.buf
+    }
+
+    #[inline]
+    fn byte(&mut self) -> ThriftResult<u8> {
+        let (&b, rest) = self.buf.split_first().ok_or(ThriftError::Eof)?;
+        self.buf = rest;
+        Ok(b)
+    }
+
+    #[inline]
+    fn take(&mut self, n: usize) -> ThriftResult<&'a [u8]> {
+        let (head, rest) = self.buf.split_at_checked(n).ok_or(ThriftError::Eof)?;
+        self.buf = rest;
+        Ok(head)
+    }
+
+    /// Reads the header of the next struct field; `last_id` is the id of the
+    /// previous field of the same struct, 0 for the first.
+    #[inline]
+    pub(super) fn field_header(&mut self, last_id: i16) -> ThriftResult<FieldHeader> {
+        let b = self.byte()?;
+        let ty = b & 0x0f;
+        if ty == 0 {
+            return Ok(FieldHeader::STOP);
+        }
+        let ty = FieldType::from_nibble(ty).ok_or(ThriftError::InvalidFieldType(ty))?;
+        let delta = b >> 4;
+        let id = if delta != 0 {
+            last_id
+                .checked_add(i16::from(delta))
+                .ok_or(ThriftError::FieldIdOverflow)?
+        } else {
+            self.long_field_id()?
+        };
+
+        Ok(FieldHeader { ty, id })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn long_field_id(&mut self) -> ThriftResult<i16> {
+        self.i16()
+    }
+
+    /// Reads the header of the next struct field and tracks the field id in
+    /// `last_id`. `None` at the end of the struct.
+    #[inline]
+    pub fn next_field(&mut self, last_id: &mut i16) -> ThriftResult<Option<FieldHeader>> {
+        let field = self.field_header(*last_id)?;
+        if field.is_stop() {
+            return Ok(None);
+        }
+        *last_id = field.id;
+        Ok(Some(field))
+    }
+
+    /// Reads an unsigned varint of at most 10 bytes.
+    #[inline]
+    pub fn varint(&mut self) -> ThriftResult<u64> {
+        let b = self.byte()?;
+        if b < 0x80 {
+            Ok(u64::from(b))
+        } else {
+            self.long_varint(b)
+        }
+    }
+
+    fn long_varint(&mut self, first: u8) -> ThriftResult<u64> {
+        let mut v = u64::from(first & 0x7f);
+        let mut shift = 7;
+        loop {
+            let b = self.byte()?;
+            // The tenth byte holds the 64th bit and nothing else.
+            if shift == 63 && b > 1 {
+                return Err(ThriftError::VarintOverflow);
+            }
+            v |= u64::from(b & 0x7f) << shift;
+            if b < 0x80 {
+                return Ok(v);
+            }
+            shift += 7;
+        }
+    }
+
+    #[inline]
+    fn zigzag(v: u64) -> i64 {
+        (v >> 1) as i64 ^ -((v & 1) as i64)
+    }
+
+    /// Reads a `byte`.
+    #[inline]
+    pub fn i8(&mut self) -> ThriftResult<i8> {
+        Ok(self.byte()? as i8)
+    }
+
+    /// Reads an `i16`; fails if the value is out of range.
+    #[inline]
+    pub fn i16(&mut self) -> ThriftResult<i16> {
+        let v = self.varint()?;
+        if v > u64::from(u16::MAX) {
+            return Err(ThriftError::IntOverflow);
+        }
+        Ok(Self::zigzag(v) as i16)
+    }
+
+    /// Reads an `i32`; fails if the value is out of range.
+    #[inline]
+    pub fn i32(&mut self) -> ThriftResult<i32> {
+        let v = self.varint()?;
+        if v > u64::from(u32::MAX) {
+            return Err(ThriftError::IntOverflow);
+        }
+        Ok(Self::zigzag(v) as i32)
+    }
+
+    /// Reads an `i64`.
+    #[inline]
+    pub fn i64(&mut self) -> ThriftResult<i64> {
+        Ok(Self::zigzag(self.varint()?))
+    }
+
+    /// Reads a `double`.
+    #[inline]
+    pub fn double(&mut self) -> ThriftResult<f64> {
+        let (bytes, rest) = self.buf.split_first_chunk::<8>().ok_or(ThriftError::Eof)?;
+        self.buf = rest;
+        Ok(f64::from_le_bytes(*bytes))
+    }
+
+    /// Reads a `binary`.
+    #[inline]
+    pub fn binary(&mut self) -> ThriftResult<&'a [u8]> {
+        let len = self.varint()?;
+        if len > self.buf.len() as u64 {
+            return Err(ThriftError::Eof);
+        }
+        self.take(len as usize)
+    }
+
+    /// Reads a `string`.
+    #[inline]
+    pub fn string(&mut self) -> ThriftResult<&'a str> {
+        std::str::from_utf8(self.binary()?).map_err(|_| ThriftError::InvalidUtf8)
+    }
+
+    /// Reads a `bool` list element. Struct fields carry their value in the
+    /// header instead: see [`FieldHeader::bool`].
+    #[inline]
+    pub fn bool(&mut self) -> ThriftResult<bool> {
+        match self.byte()? {
+            1 => Ok(true),
+            // 0 is what the specification once said, and some writers follow.
+            0 | 2 => Ok(false),
+            b => Err(ThriftError::InvalidBool(b)),
+        }
+    }
+
+    /// Reads the header of a list or set.
+    #[inline]
+    pub fn list_header(&mut self) -> ThriftResult<ListHeader> {
+        let b = self.byte()?;
+        if b == 0 {
+            return Ok(ListHeader {
+                elem: ElementType::Byte,
+                len: 0,
+            });
+        }
+        let elem = b & 0x0f;
+        let elem = ElementType::from_nibble(elem).ok_or(ThriftError::InvalidElementType(elem))?;
+        let short = b >> 4;
+        let len = if short != 15 {
+            u64::from(short)
+        } else {
+            self.varint()?
+        };
+        if len > (self.buf.len() / elem.min_len()) as u64 {
+            return Err(ThriftError::TooManyElements);
+        }
+
+        Ok(ListHeader {
+            elem,
+            len: len as usize,
+        })
+    }
+
+    /// Reads the header of a map: key type, value type and length.
+    fn map_header(&mut self) -> ThriftResult<(ElementType, ElementType, usize)> {
+        let len = self.varint()?;
+        if len == 0 {
+            return Ok((ElementType::Byte, ElementType::Byte, 0));
+        }
+        let types = self.byte()?;
+        let key = ElementType::from_nibble(types >> 4)
+            .ok_or(ThriftError::InvalidElementType(types >> 4))?;
+        let value = ElementType::from_nibble(types & 0x0f)
+            .ok_or(ThriftError::InvalidElementType(types & 0x0f))?;
+        if len > (self.buf.len() / (key.min_len() + value.min_len())) as u64 {
+            return Err(ThriftError::TooManyElements);
+        }
+
+        Ok((key, value, len as usize))
+    }
+
+    /// Skips a value of type `ty`, such as an unknown field, following at
+    /// most [`MAX_SKIP_DEPTH`] nested containers.
+    pub fn skip(&mut self, ty: FieldType) -> ThriftResult<()> {
+        self.skip_value(ty, MAX_SKIP_DEPTH)
+    }
+
+    fn skip_value(&mut self, ty: FieldType, depth: u8) -> ThriftResult<()> {
+        match ty {
+            FieldType::BooleanTrue | FieldType::BooleanFalse => Ok(()),
+            FieldType::Byte => self.take(1).map(drop),
+            FieldType::I16 | FieldType::I32 | FieldType::I64 => self.varint().map(drop),
+            FieldType::Double => self.take(8).map(drop),
+            FieldType::Uuid => self.take(16).map(drop),
+            FieldType::Binary => self.binary().map(drop),
+            FieldType::Struct => {
+                let depth = depth.checked_sub(1).ok_or(ThriftError::DepthLimit)?;
+                loop {
+                    // Ids do not matter here, but the long form must be read.
+                    let field = self.field_header(0)?;
+                    if field.is_stop() {
+                        return Ok(());
+                    }
+                    self.skip_value(field.ty, depth)?;
+                }
+            }
+            FieldType::List | FieldType::Set => {
+                let depth = depth.checked_sub(1).ok_or(ThriftError::DepthLimit)?;
+                let list = self.list_header()?;
+                self.skip_elements(list.elem, list.len, depth)
+            }
+            FieldType::Map => {
+                let depth = depth.checked_sub(1).ok_or(ThriftError::DepthLimit)?;
+                let (key, value, len) = self.map_header()?;
+                for _ in 0..len {
+                    self.skip_elements(key, 1, depth)?;
+                    self.skip_elements(value, 1, depth)?;
+                }
+                Ok(())
+            }
+            FieldType::Stop => Err(ThriftError::InvalidFieldType(0)),
+        }
+    }
+
+    fn skip_elements(&mut self, elem: ElementType, len: usize, depth: u8) -> ThriftResult<()> {
+        let fixed = match elem {
+            ElementType::Bool | ElementType::Byte => 1,
+            ElementType::Double => 8,
+            ElementType::Uuid => 16,
+            ElementType::I16 | ElementType::I32 | ElementType::I64 => {
+                for _ in 0..len {
+                    self.varint()?;
+                }
+                return Ok(());
+            }
+            ElementType::Binary => {
+                for _ in 0..len {
+                    self.binary()?;
+                }
+                return Ok(());
+            }
+            ElementType::List | ElementType::Set | ElementType::Map | ElementType::Struct => {
+                let ty = match elem {
+                    ElementType::List => FieldType::List,
+                    ElementType::Set => FieldType::Set,
+                    ElementType::Map => FieldType::Map,
+                    _ => FieldType::Struct,
+                };
+                for _ in 0..len {
+                    self.skip_value(ty, depth)?;
+                }
+                return Ok(());
+            }
+        };
+        let n = len.checked_mul(fixed).ok_or(ThriftError::Eof)?;
+        self.take(n).map(drop)
+    }
+}

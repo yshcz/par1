@@ -1,0 +1,68 @@
+[package]
+name = "par1-writer"
+version = { workspace = true }
+license = { workspace = true }
+description = "High-performance Apache Parquet writer for Apache Arrow arrays"
+authors = { workspace = true }
+repository = { workspace = true }
+documentation = "https://docs.rs/par1-writer"
+categories = { workspace = true }
+keywords = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+exclude = ["tests/*"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+par1-arrow = { workspace = true }
+par1-compress = { workspace = true }
+par1-kernel = { workspace = true }
+par1-format = { workspace = true }
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-schema = { workspace = true }
+# xxHash64 for Parquet bloom filters.
+twox-hash = { version = "2.0", default-features = false, features = ["xxhash64"] }
+# CRC-32 of the page checksums; `std` detects the CRC instructions at run time.
+crc32fast = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+arrow = { workspace = true, features = ["test_utils"] }
+arrow-data = { workspace = true }
+bytes = { version = "1.1", default-features = false, features = ["std"] }
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
+par1-compress = { workspace = true, features = ["test-utils"] }
+# `parquet`'s signatures for the writers, so that tests can drive them and
+# `parquet`'s writer with the same properties. Path-only (no version) so that
+# `cargo package` strips it: `par1-compat` depends on this crate, and a
+# versioned dev-dependency would leave no publish order.
+par1-compat = { path = "../par1-compat", default-features = false }
+# `parquet`'s reader decodes compressed pages in tests only.
+parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd", "crc"] }
+
+[features]
+# All codecs enabled by default.
+default = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
+# Enable Snappy
+snap = ["par1-compress/snap"]
+# Enable Brotli
+brotli = ["par1-compress/brotli"]
+# Enable LZ4 and LZ4_RAW
+lz4 = ["par1-compress/lz4"]
+# Enable ZSTD
+zstd = ["par1-compress/zstd"]
+# Internal marker enabled by either GZIP backend
+flate2 = []
+# Enable GZIP with flate2's default Rust backend
+flate2-rust_backend = ["flate2", "par1-compress/flate2-rust_backend"]
+# Enable GZIP with flate2's zlib-rs backend
+flate2-zlib-rs = ["flate2", "par1-compress/flate2-zlib-rs"]
+
+[lib]
+name = "par1_writer"
+bench = false
+
+[lints]
+workspace = true

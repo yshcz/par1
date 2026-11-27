@@ -1,0 +1,16 @@
+target/
+Cargo.lock
+
+# Editor / IDE
+.idea/
+.vscode/
+.claude/
+*.bak
+*.bak2
+*~
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*

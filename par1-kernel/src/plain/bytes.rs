@@ -1,0 +1,814 @@
+//! PLAIN encoding of byte arrays: each value as a little-endian `u32` length
+//! followed by its bytes.
+
+use arrow_array::OffsetSizeTrait;
+use arrow_buffer::{Buffer, NullBuffer};
+use par1_format::errors::{ParquetError, Result};
+
+use crate::stats::{Extremes, MinMax, prefix_key, prefix_of_head};
+
+/// Validates an offsets window over `data`, returning the byte range it spans.
+pub fn check_offsets<O: OffsetSizeTrait>(offsets: &[O], data: &[u8]) -> Result<(usize, usize)> {
+    let range = check_offset_range(offsets, data)?;
+    check_value_lengths(offsets, range, |_| true)?;
+    Ok(range)
+}
+
+/// [`check_offsets`] for the offsets of an array with validity `nulls`: null
+/// slots may be of any length, as only valid values are encoded.
+pub fn check_array_offsets<O: OffsetSizeTrait>(
+    offsets: &[O],
+    data: &[u8],
+    nulls: Option<&NullBuffer>,
+) -> Result<()> {
+    let range = check_offset_range(offsets, data)?;
+    check_value_lengths(offsets, range, |i| nulls.is_none_or(|n| n.is_valid(i)))
+}
+
+/// Checks that `offsets` ascend within `data`, returning the byte range they
+/// span.
+fn check_offset_range<O: OffsetSizeTrait>(offsets: &[O], data: &[u8]) -> Result<(usize, usize)> {
+    let (Some(first), Some(last)) = (offsets.first(), offsets.last()) else {
+        return Ok((0, 0));
+    };
+
+    let (first, last) = (first.as_usize(), last.as_usize());
+    let sorted = offsets
+        .windows(2)
+        .fold(true, |ok, w| ok & (w[0].as_usize() <= w[1].as_usize()));
+
+    if !sorted || first > last || last > data.len() {
+        return Err(ParquetError::General(
+            "invalid byte array offsets".to_string(),
+        ));
+    }
+
+    Ok((first, last))
+}
+
+/// Checks that every value `i` of `offsets`, which span `first..last`, for
+/// which `is_valid(i)` fits the `u32` length of its PLAIN encoding.
+#[inline(always)]
+fn check_value_lengths<O: OffsetSizeTrait>(
+    offsets: &[O],
+    (first, last): (usize, usize),
+    is_valid: impl Fn(usize) -> bool,
+) -> Result<()> {
+    if O::IS_LARGE && last - first > u32::MAX as usize {
+        let too_long = offsets
+            .windows(2)
+            .enumerate()
+            .any(|(i, w)| w[1].as_usize() - w[0].as_usize() > u32::MAX as usize && is_valid(i));
+
+        if too_long {
+            return Err(ParquetError::General(
+                "byte array value longer than u32::MAX bytes".to_string(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates value ranges `start..end` over `data`.
+pub fn check_pairs(pairs: &[[u32; 2]], data: &[u8]) -> Result<()> {
+    let len = data.len();
+    let valid = pairs
+        .iter()
+        .fold(true, |ok, &[s, e]| ok & (s <= e) & (e as usize <= len));
+
+    if !valid {
+        return Err(ParquetError::General(
+            "invalid byte array value ranges".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// The byte ranges `start..end` of some values in a data buffer, validated against it.
+pub trait Spans: Copy {
+    /// Number of values.
+    fn count(&self) -> usize;
+
+    /// The range of value `i`.
+    fn span(&self, i: usize) -> (usize, usize);
+
+    /// The values `start..end`.
+    fn sub(&self, start: usize, end: usize) -> Self;
+
+    fn iter(&self) -> impl Iterator<Item = (usize, usize)>;
+
+    /// Sum of the value lengths.
+    fn data_len(&self) -> usize;
+
+    /// The smallest and largest value length, or `(usize::MAX, 0)` without values.
+    fn len_range(&self) -> (usize, usize) {
+        self.iter().fold((usize::MAX, 0), |(lo, hi), (s, e)| {
+            (lo.min(e - s), hi.max(e - s))
+        })
+    }
+
+    /// At least the start of every value.
+    fn start_bound(&self) -> usize;
+}
+
+/// Consecutive values, as an offsets window.
+#[derive(Debug, Clone, Copy)]
+pub struct Window<'a, O>(pub &'a [O]);
+
+impl<O: OffsetSizeTrait> Spans for Window<'_, O> {
+    #[inline(always)]
+    fn count(&self) -> usize {
+        self.0.len().saturating_sub(1)
+    }
+
+    #[inline(always)]
+    fn span(&self, i: usize) -> (usize, usize) {
+        (self.0[i].as_usize(), self.0[i + 1].as_usize())
+    }
+
+    #[inline(always)]
+    fn sub(&self, start: usize, end: usize) -> Self {
+        Self(&self.0[start..=end])
+    }
+
+    #[inline(always)]
+    fn iter(&self) -> impl Iterator<Item = (usize, usize)> {
+        self.0
+            .windows(2)
+            .map(|w| (w[0].as_usize(), w[1].as_usize()))
+    }
+
+    #[inline(always)]
+    fn data_len(&self) -> usize {
+        match (self.0.first(), self.0.last()) {
+            (Some(f), Some(l)) => l.as_usize() - f.as_usize(),
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    fn start_bound(&self) -> usize {
+        // Offsets are sorted
+        self.0.last().map_or(0, |l| l.as_usize())
+    }
+}
+
+/// Values given by their ranges, such as the valid values of a nullable array.
+#[derive(Debug, Clone, Copy)]
+pub struct Pairs<'a>(pub &'a [[u32; 2]]);
+
+impl Spans for Pairs<'_> {
+    #[inline(always)]
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline(always)]
+    fn span(&self, i: usize) -> (usize, usize) {
+        let [s, e] = self.0[i];
+        (s as usize, e as usize)
+    }
+
+    #[inline(always)]
+    fn sub(&self, start: usize, end: usize) -> Self {
+        Self(&self.0[start..end])
+    }
+
+    #[inline(always)]
+    fn iter(&self) -> impl Iterator<Item = (usize, usize)> {
+        self.0.iter().map(|&[s, e]| (s as usize, e as usize))
+    }
+
+    #[inline(always)]
+    fn data_len(&self) -> usize {
+        self.0.iter().map(|&[s, e]| (e - s) as usize).sum()
+    }
+
+    #[inline(always)]
+    fn start_bound(&self) -> usize {
+        self.0.iter().fold(0, |m, &[s, _]| m.max(s)) as usize
+    }
+}
+
+/// Bytes past the PLAIN encoding that [`encode`] and [`encode_pairs`] may
+/// reserve.
+pub const PLAIN_SLACK: usize = 16;
+
+/// Appends the PLAIN encoding of the values `data[offsets[i]..offsets[i + 1]]` to `out`.
+pub fn encode<O: OffsetSizeTrait>(offsets: &[O], data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    check_offsets(offsets, data)?;
+    encode_spans::<_, false>(Window(offsets), data, out);
+    Ok(())
+}
+
+/// Appends the PLAIN encoding of the values `data[s..e]` of `pairs` to `out`.
+pub fn encode_pairs(pairs: &[[u32; 2]], data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    check_pairs(pairs, data)?;
+    encode_spans::<_, false>(Pairs(pairs), data, out);
+    Ok(())
+}
+
+/// [`encode`] that also returns the ranges in `data` of the smallest and largest
+/// value, if any.
+pub fn encode_min_max<O: OffsetSizeTrait>(
+    offsets: &[O],
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<MinMax>> {
+    check_offsets(offsets, data)?;
+    Ok(encode_spans::<_, true>(Window(offsets), data, out))
+}
+
+/// [`encode_pairs`] that also returns the ranges in `data` of the smallest and
+/// largest value, if any.
+pub fn encode_pairs_min_max(
+    pairs: &[[u32; 2]],
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<MinMax>> {
+    check_pairs(pairs, data)?;
+    Ok(encode_spans::<_, true>(Pairs(pairs), data, out))
+}
+
+/// Copies the `N` bytes at `src` to `dst`.
+///
+/// # Safety
+///
+/// `src` is readable and `dst` writable for `N` bytes.
+#[inline(always)]
+unsafe fn copy_n<const N: usize>(src: *const u8, dst: *mut u8) {
+    // SAFETY: as the caller guarantees; `[u8; N]` has alignment 1
+    unsafe {
+        dst.cast::<[u8; N]>()
+            .write_unaligned(src.cast::<[u8; N]>().read_unaligned())
+    }
+}
+
+/// Copies 64 bytes in one load and one store of four vector registers, which LLVM does
+/// not turn a loop of into a call to `memcpy`, unlike plain loads and stores.
+///
+/// # Safety
+///
+/// `src` is readable and `dst` writable for 64 bytes.
+#[inline(always)]
+unsafe fn copy_64(src: *const u8, dst: *mut u8) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is part of the aarch64 baseline; the caller guarantees the bytes
+    unsafe {
+        use std::arch::aarch64::{vld1q_u8_x4, vst1q_u8_x4};
+        vst1q_u8_x4(dst, vld1q_u8_x4(src));
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    // SAFETY: as the caller guarantees
+    unsafe {
+        copy_n::<64>(src, dst)
+    }
+}
+
+/// Copies `len` bytes, at least 16, from `src` to `dst` in words, the last of which
+/// may overlap the one before, so that nothing outside the `len` bytes is touched.
+///
+/// # Safety
+///
+/// `src` is readable and `dst` writable for `len` bytes.
+#[inline(always)]
+unsafe fn copy_words(src: *const u8, dst: *mut u8, len: usize) {
+    debug_assert!(len >= 16);
+
+    // SAFETY: every word lies within the first `len` bytes
+    unsafe {
+        if len <= 32 {
+            copy_n::<16>(src, dst);
+            copy_n::<16>(src.add(len - 16), dst.add(len - 16));
+        } else if len <= 64 {
+            copy_n::<32>(src, dst);
+            copy_n::<32>(src.add(len - 32), dst.add(len - 32));
+        } else {
+            let mut at = 0;
+            while at + 64 < len {
+                copy_64(src.add(at), dst.add(at));
+                at += 64;
+            }
+
+            copy_64(src.add(len - 64), dst.add(len - 64));
+        }
+    }
+}
+
+/// Values longer than this are copied with `memcpy`.
+const MEMCPY_LEN: usize = 256;
+
+/// Appends the PLAIN encoding of `spans` to `out` and, with `STATS`, returns the ranges
+/// of their smallest and largest value, in one pass over the source bytes.
+#[inline(never)]
+fn encode_spans<S: Spans, const STATS: bool>(
+    spans: S,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> Option<MinMax> {
+    let n = spans.count();
+    let total = spans.data_len() + 4 * n;
+    out.reserve(total + PLAIN_SLACK);
+    let start = out.len();
+    let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    let src = data.as_ptr();
+    let dlen = data.len();
+    let mut acc = match spans.iter().next() {
+        Some((s, e)) if STATS => Extremes::new(&data[s..e]),
+        _ => Extremes::new(&[]),
+    };
+
+    // In registers, as `acc` is in memory for the calls that update it
+    let (mut lo, mut hi) = acc.heads();
+    let mut o = 0;
+    for (s, e) in spans.iter() {
+        let len = e - s;
+        debug_assert!(s <= e && e <= dlen);
+        debug_assert!(o + 4 + len <= total);
+
+        // SAFETY: `o + 4 + len <= total`, as `total` sums the lengths and prefixes, so
+        // every write ends within the `total + PLAIN_SLACK` reserved bytes, and the one
+        // word written past a value of up to 16 bytes ends within the slack. The checks
+        // of the spans put `s..e` in `data`; reads past `e` are checked against `dlen`.
+        let head = unsafe {
+            let d = dst.add(o);
+            d.cast::<u32>().write_unaligned((len as u32).to_le());
+            let d = d.add(4);
+
+            if len <= 16 && s + 16 <= dlen {
+                let w = src.add(s).cast::<[u8; 16]>().read_unaligned();
+                d.cast::<[u8; 16]>().write_unaligned(w);
+                u64::from_le_bytes(w[..8].try_into().unwrap())
+            } else if (16..=MEMCPY_LEN).contains(&len) {
+                copy_words(src.add(s), d, len);
+                u64::from_le(src.add(s).cast::<u64>().read_unaligned())
+            } else {
+                std::ptr::copy_nonoverlapping(src.add(s), d, len);
+                let mut head = [0u8; 8];
+                let n = len.min(8);
+                std::ptr::copy_nonoverlapping(src.add(s), head.as_mut_ptr(), n);
+                u64::from_le_bytes(head)
+            }
+        };
+
+        let head = prefix_of_head(head, len);
+
+        if STATS && !(head > lo && head < hi) {
+            acc.push_edge(&data[s..e], head, move |d| match d {
+                0 => head,
+                // SAFETY: `d <= len`, and the 8 bytes at `s + d` are in `data`
+                _ if s + d + 8 <= dlen => unsafe {
+                    debug_assert!(d <= len);
+                    let w = u64::from_le(src.add(s + d).cast::<u64>().read_unaligned());
+                    prefix_of_head(w, len - d)
+                },
+                _ => prefix_key(&data[s + d..e]),
+            });
+
+            (lo, hi) = acc.heads();
+        }
+
+        o += 4 + len;
+    }
+
+    // Not `assert_eq!`, whose reference to `o` kept it in memory, a store per value
+    assert!(o == total, "PLAIN length mismatch");
+
+    // SAFETY: the loop initialized the `total` bytes after `start`
+    unsafe { out.set_len(start + total) };
+
+    // The extremes are slices of `data`
+    let at = |v: &[u8]| {
+        let s = v.as_ptr() as usize - src as usize;
+        (s, s + v.len())
+    };
+
+    (STATS && n > 0).then(|| MinMax {
+        min: at(acc.min),
+        max: at(acc.max),
+    })
+}
+
+/// Appends the PLAIN encoding of validated Arrow byte `views` to `out`, optionally
+/// updating running `acc` min/max statistics in the same pass.
+///
+/// `view_bytes` must be the raw little-endian bytes of `views` (`view_bytes.len() == views.len() * 16`),
+/// so inline values (`len <= 12`) can be borrowed for `'a` when updating `acc`.
+pub fn encode_views<'a>(
+    views: &[u128],
+    view_bytes: &'a [u8],
+    buffers: &'a [Buffer],
+    out: &mut Vec<u8>,
+    acc: Option<&mut Option<Extremes<'a>>>,
+) {
+    if views.is_empty() {
+        return;
+    }
+
+    assert_eq!(view_bytes.len(), views.len() * 16);
+
+    match acc {
+        Some(acc) => encode_views_impl::<true>(views, view_bytes, buffers, out, Some(acc)),
+        None => encode_views_impl::<false>(views, view_bytes, buffers, out, None),
+    }
+}
+
+#[inline(never)]
+fn encode_views_impl<'a, const STATS: bool>(
+    views: &[u128],
+    view_bytes: &'a [u8],
+    buffers: &'a [Buffer],
+    out: &mut Vec<u8>,
+    mut acc: Option<&mut Option<Extremes<'a>>>,
+) {
+    let total: usize = views.iter().map(|&v| (v as u32 as usize) + 4).sum();
+    out.reserve(total + PLAIN_SLACK);
+    let start = out.len();
+    let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+
+    let view_slice = |i: usize, view: u128, len: usize| -> &'a [u8] {
+        if len <= 12 {
+            &view_bytes[16 * i + 4..16 * i + 4 + len]
+        } else {
+            let buf_idx = (view >> 64) as u32 as usize;
+            let off = (view >> 96) as u32 as usize;
+            &buffers[buf_idx][off..off + len]
+        }
+    };
+
+    let mut ext = if STATS {
+        let first = views[0];
+        let first_slice = view_slice(0, first, first as u32 as usize);
+        *acc.as_deref_mut()
+            .expect("STATS implies acc")
+            .get_or_insert_with(|| Extremes::new(first_slice))
+    } else {
+        Extremes::new(&[])
+    };
+
+    let (mut lo, mut hi) = ext.heads();
+    let mut o = 0;
+
+    for (i, &view) in views.iter().enumerate() {
+        let len = view as u32 as usize;
+        debug_assert!(o + 4 + len <= total);
+
+        if len <= 12 {
+            // SAFETY: `o <= total`, so `o + 16 <= total + PLAIN_SLACK` is within
+            // `out`'s reserved spare capacity. Bytes `0..4 + len` of `view.to_le_bytes()`
+            // are the exact 4-byte LE length prefix followed by the inline payload.
+            unsafe {
+                dst.add(o)
+                    .cast::<[u8; 16]>()
+                    .write_unaligned(view.to_le_bytes());
+            }
+
+            if STATS {
+                let head = prefix_of_head((view >> 32) as u64, len);
+                if !(head > lo && head < hi) {
+                    ext.push_with_head(&view_bytes[16 * i + 4..16 * i + 4 + len], head);
+                    (lo, hi) = ext.heads();
+                }
+            }
+        } else {
+            let buf_idx = (view >> 64) as u32 as usize;
+            let off = (view >> 96) as u32 as usize;
+            let slice = &buffers[buf_idx][off..off + len];
+
+            // SAFETY: `o + 4 + len <= total`, so writing the 4-byte length and `len`
+            // payload bytes stays strictly within `out`'s reserved spare capacity.
+            unsafe {
+                let d = dst.add(o);
+                d.cast::<u32>().write_unaligned((len as u32).to_le());
+                let d = d.add(4);
+
+                if !(16..=MEMCPY_LEN).contains(&len) {
+                    std::ptr::copy_nonoverlapping(slice.as_ptr(), d, len);
+                } else {
+                    copy_words(slice.as_ptr(), d, len);
+                }
+            }
+
+            if STATS {
+                let head = u64::from_be_bytes(slice[..8].try_into().unwrap());
+                if !(head > lo && head < hi) {
+                    ext.push_with_head(slice, head);
+                    (lo, hi) = ext.heads();
+                }
+            }
+        }
+
+        o += 4 + len;
+    }
+
+    debug_assert_eq!(o, total);
+
+    // SAFETY: `o == total` bytes starting at `start` have been initialized above.
+    unsafe {
+        out.set_len(start + o);
+    }
+
+    if STATS && let Some(slot) = acc {
+        *slot = Some(ext);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::prelude::*;
+
+    /// Exact size of the PLAIN encoding of the values of an offsets window.
+    fn plain_len<O: OffsetSizeTrait>(offsets: &[O]) -> usize {
+        match (offsets.first(), offsets.last()) {
+            (Some(first), Some(last)) => {
+                last.as_usize().saturating_sub(first.as_usize()) + 4 * (offsets.len() - 1)
+            }
+            _ => 0,
+        }
+    }
+
+    fn decode(mut page: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while !page.is_empty() {
+            let len = u32::from_le_bytes(page[..4].try_into().unwrap()) as usize;
+            out.push(page[4..4 + len].to_vec());
+            page = &page[4 + len..];
+        }
+
+        out
+    }
+
+    fn min_max(values: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<u8>)> {
+        let min = values.iter().min()?.clone();
+        let max = values.iter().max()?.clone();
+        Some((min, max))
+    }
+
+    /// Encodes `values` from a buffer of exactly their bytes after `skip` bytes, through
+    /// offsets and through pairs, with and without statistics.
+    fn check<O: OffsetSizeTrait>(values: &[Vec<u8>], skip: usize) {
+        let mut bytes = vec![7u8; skip];
+        let mut offsets = vec![O::usize_as(skip)];
+        for v in values {
+            bytes.extend_from_slice(v);
+            offsets.push(O::usize_as(bytes.len()));
+        }
+
+        // Exactly as long as the values, so that reads past the end would be caught
+        // by the allocator under a checking malloc
+        let data: Box<[u8]> = bytes.into_boxed_slice();
+        let pairs: Vec<[u32; 2]> = offsets
+            .windows(2)
+            .map(|w| [w[0].as_usize() as u32, w[1].as_usize() as u32])
+            .collect();
+
+        let expected = min_max(values);
+        let as_values = |m: Option<MinMax>| {
+            m.map(|m| {
+                (
+                    data[m.min.0..m.min.1].to_vec(),
+                    data[m.max.0..m.max.1].to_vec(),
+                )
+            })
+        };
+
+        for mode in 0..4 {
+            let mut out = vec![1, 2, 3];
+            let stats = match mode {
+                0 => encode(&offsets, &data, &mut out).map(|()| None),
+                1 => encode_pairs(&pairs, &data, &mut out).map(|()| None),
+                2 => encode_min_max(&offsets, &data, &mut out),
+                _ => encode_pairs_min_max(&pairs, &data, &mut out),
+            }
+            .unwrap();
+
+            assert_eq!(out.len(), 3 + plain_len(&offsets));
+            assert_eq!(&out[..3], &[1, 2, 3]);
+            assert_eq!(decode(&out[3..]), values);
+
+            if mode >= 2 {
+                assert_eq!(as_values(stats), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn round_trip() {
+        let mut rng = StdRng::seed_from_u64(1);
+        for n in [0, 1, 2, 3, 10, 100, 1000] {
+            for max_len in [0, 1, 8, 15, 16, 17, 31, 32, 33, 40, 64, 300] {
+                let values: Vec<Vec<u8>> = (0..n)
+                    .map(|_| {
+                        let len = rng.random_range(0..=max_len);
+                        (0..len).map(|_| rng.random_range(0..3u8)).collect()
+                    })
+                    .collect();
+
+                check::<i32>(&values, 0);
+                check::<i64>(&values, 5);
+            }
+        }
+    }
+
+    #[test]
+    fn every_length_at_the_end_of_the_buffer() {
+        for len in 0..=300usize {
+            for tail in [0, 1, 7, 16] {
+                let mut values: Vec<Vec<u8>> = (0..3).map(|k| vec![b'a' + k as u8; len]).collect();
+                values.push(vec![b'q'; tail]);
+                values.push(vec![b'b'; len]);
+                check::<i32>(&values, 0);
+                check::<i64>(&values[2..], 3);
+            }
+        }
+    }
+
+    #[test]
+    fn ties_on_prefixes() {
+        let values: Vec<Vec<u8>> = [
+            &b"prefix00b"[..],
+            b"prefix00",
+            b"prefix00a",
+            b"prefix00\0",
+            b"prefix0",
+            b"prefix00zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            b"prefix00",
+        ]
+        .iter()
+        .map(|v| v.to_vec())
+        .collect();
+
+        check::<i32>(&values, 0);
+        let rev: Vec<_> = values.iter().rev().cloned().collect();
+        check::<i32>(&rev, 2);
+    }
+
+    /// Checks [`Extremes`] and the encoder's min / max against the naive ones, for
+    /// `values` and their reverse, sorted and reverse sorted orders.
+    fn check_extremes(values: &[Vec<u8>]) {
+        let mut sorted = values.to_vec();
+        sorted.sort();
+        let orders = [
+            values.to_vec(),
+            values.iter().rev().cloned().collect(),
+            sorted.clone(),
+            sorted.iter().rev().cloned().collect(),
+        ];
+
+        for order in &orders {
+            let mut it = order.iter();
+
+            if let Some(first) = it.next() {
+                let mut e = Extremes::new(first);
+                for v in it {
+                    e.push(v);
+                }
+
+                let (min, max) = min_max(order).unwrap();
+                assert_eq!((e.min, e.max), (&min[..], &max[..]), "{order:?}");
+            }
+
+            check::<i32>(order, 0);
+            check::<i32>(order, 3);
+        }
+    }
+
+    #[test]
+    fn extremes_on_adversarial_values() {
+        let v = |s: &[u8]| s.to_vec();
+        let p40 = vec![b'p'; 40];
+        let with = |p: &[u8], t: &[u8]| [p, t].concat();
+        let cases: Vec<Vec<Vec<u8>>> = vec![
+            vec![v(b"")],
+            vec![v(b"single value of some length")],
+            vec![v(b""), v(b""), v(b"")],
+            vec![p40.clone(); 50],
+            (0..=48).map(|n| vec![b'a'; n]).collect(),
+            (0..=48).map(|n| vec![0u8; n]).collect(),
+            (0..=48).map(|n| vec![0xFF; n]).collect(),
+            vec![
+                v(b"ab"),
+                v(b"a"),
+                v(b""),
+                v(b"abc"),
+                v(b"ab\0"),
+                v(b"ab\0\0"),
+            ],
+            // A common prefix longer than the shorter value
+            vec![
+                with(&p40, b"x"),
+                with(&p40, b"y"),
+                v(&p40[..12]),
+                with(&p40, b""),
+            ],
+            vec![
+                with(&p40, b"x"),
+                with(&p40, b"y"),
+                v(&p40[..39]),
+                with(&p40, b"\0"),
+            ],
+            // A new extreme in the last position, after values sharing a prefix
+            (0..100u32)
+                .map(|i| with(&p40, format!("{i:05}").as_bytes()))
+                .chain([v(b"o")])
+                .collect(),
+            (0..100u32)
+                .map(|i| with(&p40, format!("{i:05}").as_bytes()))
+                .chain([v(b"q")])
+                .collect(),
+            (0..100u32)
+                .map(|i| with(&p40, format!("{i:05}").as_bytes()))
+                .chain([with(&p40[..17], b"\xff")])
+                .collect(),
+            vec![
+                v(b"\0\0\0\0\0\0\0\0\0"),
+                v(b"\0\0\0\0\0\0\0\0"),
+                v(b"\xff\xff\xff\xff\xff\xff\xff\xff\0"),
+            ],
+        ];
+
+        for values in &cases {
+            check_extremes(values);
+        }
+
+        let mut rng = StdRng::seed_from_u64(7);
+        for _ in 0..3000 {
+            let prefix: Vec<u8> = (0..rng.random_range(0..40))
+                .map(|_| [0u8, 1, b'a', 0xFF][rng.random_range(0..4)])
+                .collect();
+
+            let n = rng.random_range(1..40);
+            let values: Vec<Vec<u8>> = (0..n)
+                .map(|_| {
+                    let keep = rng.random_range(0..=prefix.len());
+                    let tail = rng.random_range(0..20);
+                    let mut v = prefix
+                        [..keep.max(prefix.len() * usize::from(rng.random_bool(0.8)))]
+                        .to_vec();
+
+                    v.extend((0..tail).map(|_| [0u8, 1, 0xFF][rng.random_range(0..3)]));
+                    v
+                })
+                .collect();
+
+            check_extremes(&values);
+        }
+    }
+
+    #[test]
+    fn invalid_offsets() {
+        let data = [0u8; 10];
+        let mut out = Vec::new();
+        assert!(encode(&[0i32, 5, 3], &data, &mut out).is_err());
+        assert!(encode(&[0i32, 11], &data, &mut out).is_err());
+        assert!(encode(&[-1i32, 3], &data, &mut out).is_err());
+        assert!(encode_pairs(&[[5, 3]], &data, &mut out).is_err());
+        assert!(encode_pairs(&[[0, 3], [9, 11]], &data, &mut out).is_err());
+        assert!(encode_pairs_min_max(&[[12, 12]], &data, &mut out).is_err());
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn encode_views_roundtrip_and_min_max() {
+        use arrow_array::BinaryViewArray;
+        use arrow_buffer::ToByteSlice;
+
+        let mut rng = StdRng::seed_from_u64(17);
+        for max_len in [0, 4, 8, 12, 16, 32, 300] {
+            let values: Vec<Vec<u8>> = (0..400)
+                .map(|_| {
+                    let len = rng.random_range(0..=max_len);
+                    (0..len).map(|_| rng.random_range(0..4u8)).collect()
+                })
+                .collect();
+
+            let arr = BinaryViewArray::from_iter_values(values.iter());
+            let mut out = vec![9, 8, 7];
+            let mut acc = None;
+            encode_views(
+                arr.views(),
+                arr.views().to_byte_slice(),
+                arr.data_buffers(),
+                &mut out,
+                Some(&mut acc),
+            );
+            assert_eq!(&out[..3], &[9, 8, 7]);
+            assert_eq!(decode(&out[3..]), values);
+            let ext = acc.unwrap();
+            assert_eq!(Some((ext.min.to_vec(), ext.max.to_vec())), min_max(&values));
+            let mut out_no_stats = Vec::new();
+            encode_views(
+                arr.views(),
+                arr.views().to_byte_slice(),
+                arr.data_buffers(),
+                &mut out_no_stats,
+                None,
+            );
+            assert_eq!(out_no_stats, &out[3..]);
+        }
+    }
+}

@@ -1,0 +1,56 @@
+[package]
+name = "par1-bench"
+version = { workspace = true }
+license = { workspace = true }
+description = "Benchmarks and cross-implementation performance suites for par1"
+authors = { workspace = true }
+keywords = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+publish = false
+
+[dev-dependencies]
+par1-compress = { workspace = true, features = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
+par1-kernel = { workspace = true }
+par1-format = { workspace = true }
+par1-writer = { workspace = true, features = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
+ahash = { version = "0.8", default-features = false, features = ["runtime-rng"] }
+arrow = { workspace = true, features = ["test_utils"] }
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-schema = { workspace = true }
+brotli = { version = "9.0", default-features = false, features = ["std"] }
+criterion = { workspace = true, default-features = false }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
+lz4_flex = { version = "0.14", default-features = false, features = ["std"] }
+parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
+snap = { version = "1.0", default-features = false }
+zstd = { version = "0.14", default-features = false }
+
+[lib]
+bench = false
+
+[[bench]]
+name = "writer"
+harness = false
+
+[[bench]]
+name = "compress"
+harness = false
+
+[[bench]]
+name = "encodings"
+harness = false
+
+[[bench]]
+name = "kernels"
+harness = false
+
+[[bench]]
+name = "fixed_dict"
+harness = false
+
+[lints]
+workspace = true

@@ -1,0 +1,770 @@
+//! Footers as other writers write them, and edited ones.
+
+use std::sync::Arc;
+
+use super::malformed::allocation_bound;
+use super::parquet_files::parquet_files;
+use super::thrift_tree::*;
+use super::*;
+use crate::metadata::tests::fixtures::{Rng, footer_of, native_bytes, random_file};
+use crate::metadata::*;
+use crate::schema::{GroupType, PrimitiveType};
+use crate::statistics::{MinMaxEncoding, StatValue};
+use crate::thrift::ElementType;
+use crate::types::{
+    BoundaryOrder, ConvertedType, LogicalType, Repetition, SortOrder, Type as PhysicalType,
+};
+
+#[test]
+fn quirks_of_other_writers_read_the_same() {
+    let all = [
+        Quirks {
+            unknown_fields: true,
+            ..Quirks::default()
+        },
+        Quirks {
+            reverse: true,
+            ..Quirks::default()
+        },
+        Quirks {
+            zero_empty_lists: true,
+            long_headers: true,
+            zero_false: true,
+            ..Quirks::default()
+        },
+        Quirks {
+            reverse: true,
+            zero_empty_lists: true,
+            long_headers: true,
+            zero_false: true,
+            ..Quirks::default()
+        },
+        Quirks {
+            unknown_fields: true,
+            zero_empty_lists: true,
+            long_headers: true,
+            zero_false: true,
+            ..Quirks::default()
+        },
+    ];
+    let mut rng = Rng(0x00c0_ffee);
+    let mut files: Vec<_> = (0..150)
+        .map(|_| {
+            let file = random_file(&mut rng);
+            (native_bytes(&file).0, file.page_index)
+        })
+        .collect();
+    files.extend(parquet_files().into_iter().map(|f| (f, true)));
+    for (case, (bytes, page_index)) in files.iter().enumerate() {
+        let metadata = footer_of(bytes);
+        let original = read_file_metadata(metadata, &MetadataOptions::new()).unwrap();
+        let tree = parse(metadata);
+        for q in all {
+            let quirky = emit(&tree, q);
+            let decoded = read_file_metadata(&quirky, &MetadataOptions::new())
+                .unwrap_or_else(|e| panic!("case {case}, {q:?}: {e}"));
+            assert_same_metadata(&decoded, &original, &format!("case {case}, {q:?}"));
+            assert_eq!(
+                read_file_summary(&quirky).unwrap(),
+                read_file_summary(metadata).unwrap()
+            );
+        }
+
+        if !page_index {
+            continue;
+        }
+        let leaves = original.file_metadata.schema_descr.columns();
+        for rg in original.row_groups.iter() {
+            for (chunk, leaf) in rg.columns.iter().zip(leaves) {
+                let Ok(Some(range)) = column_index_range(chunk) else {
+                    continue;
+                };
+                let Some(bytes) = bytes.get(range.start as usize..range.end as usize) else {
+                    continue;
+                };
+                let t = leaf.physical_type();
+                let Ok(index) = read_column_index(bytes, t) else {
+                    continue;
+                };
+                let tree = parse(bytes);
+                for q in all {
+                    assert_eq!(
+                        read_column_index(&emit(&tree, q), t).unwrap(),
+                        index,
+                        "{q:?}"
+                    );
+                }
+            }
+            for chunk in &rg.columns {
+                let Ok(Some(range)) = offset_index_range(chunk) else {
+                    continue;
+                };
+                let Some(bytes) = bytes.get(range.start as usize..range.end as usize) else {
+                    continue;
+                };
+                let Ok(index) = read_offset_index(bytes) else {
+                    continue;
+                };
+                let tree = parse(bytes);
+                for q in all {
+                    assert_eq!(read_offset_index(&emit(&tree, q)).unwrap(), index, "{q:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unknown_enum_and_union_values_are_kept_open() {
+    let (original, mut tree) = small_tree();
+    {
+        let schema = items_of(get(&mut tree, 2));
+        // a: an unknown logical type next to a known converted type.
+        let a = fields_of(&mut schema[1]);
+        fields_of(get(a, 10))[0].0 = 25;
+        // b: a timestamp of an unknown unit, without a converted type.
+        let b = fields_of(&mut schema[2]);
+        b.retain(|(id, _)| *id != 6);
+        let timestamp = fields_of(&mut fields_of(get(b, 10))[0].1);
+        fields_of(get(timestamp, 2))[0].0 = 9;
+        // c: an unknown logical type and an unknown converted type.
+        let c = fields_of(&mut schema[3]);
+        fields_of(get(c, 10))[0].0 = 30;
+        *get(c, 6) = V::I32(99);
+    }
+    // An unknown column order.
+    fields_of(&mut items_of(get(&mut tree, 7))[0])[0].0 = 7;
+    // An unknown encoding, an unknown page type in the encoding stats.
+    items_of(get(column_meta_data(&mut tree, 0, 0), 2)).push(V::I32(42));
+    let stats = &mut items_of(get(column_meta_data(&mut tree, 0, 1), 13))[0];
+    *get(fields_of(stats), 1) = V::I32(17);
+
+    let md = decode_tree(&tree).unwrap();
+    let leaves = md.file_metadata.schema_descr.columns();
+    assert_eq!(leaves[0].logical_type(), None);
+    assert_eq!(leaves[0].converted_type(), Some(ConvertedType::UTF8));
+    assert_eq!(
+        leaves[1].logical_type(),
+        Some(&LogicalType::_Unknown { field_id: 8 })
+    );
+    assert_eq!(leaves[1].converted_type(), None);
+    assert_eq!(
+        leaves[2].logical_type(),
+        Some(&LogicalType::_Unknown { field_id: 30 })
+    );
+    assert_eq!(leaves[2].converted_type(), None);
+    let orders = md.file_metadata.column_orders.as_ref().unwrap();
+    assert_eq!(orders[0], ColumnOrder::_Unknown);
+    assert_eq!(
+        orders[1],
+        ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNDEFINED)
+    );
+
+    let (got, want) = (&md.row_groups[0].columns, &original.row_groups[0].columns);
+    assert_eq!(got[0], want[0], "the unknown encoding is left out");
+    assert_eq!(got[1].encoding_stats, None);
+    assert_eq!(got[2], want[2]);
+
+    // An empty LogicalType union is no logical type; a known logical type
+    // drops an unknown converted type.
+    let (_, mut tree) = small_tree();
+    let schema = items_of(get(&mut tree, 2));
+    fields_of(get(fields_of(&mut schema[1]), 10)).clear();
+    *get(fields_of(&mut schema[3]), 6) = V::I32(99);
+    let md = decode_tree(&tree).unwrap();
+    let leaves = md.file_metadata.schema_descr.columns();
+    assert_eq!(leaves[0].logical_type(), None);
+    assert_eq!(leaves[0].converted_type(), Some(ConvertedType::UTF8));
+    assert_eq!(
+        leaves[2].logical_type(),
+        Some(&LogicalType::integer(8, true))
+    );
+    assert_eq!(leaves[2].converted_type(), Some(ConvertedType::INT_8));
+}
+
+#[test]
+fn statistics_as_other_writers_write_them() {
+    let edit = |stats: Vec<(i16, V)>| {
+        let (_, mut tree) = small_tree();
+        let meta = column_meta_data(&mut tree, 0, 2);
+        *get(meta, 12) = V::Struct(stats);
+        let md = decode_tree(&tree).unwrap();
+        md.row_groups[0].columns[2].statistics.clone().unwrap()
+    };
+    let bytes = |b: &[u8]| V::Binary(b.to_vec());
+
+    // Too short for an INT32: min and max are dropped, the counts kept.
+    let s = edit(vec![
+        (3, V::I64(4)),
+        (5, bytes(&[1, 2, 3, 4])),
+        (6, bytes(&[1, 2])),
+    ]);
+    assert_eq!((s.min(), s.max(), s.null_count()), (None, None, Some(4)));
+    // Too long: cut to the width.
+    let s = edit(vec![(5, bytes(&[1, 0, 0, 0, 9, 9])), (6, bytes(&[0; 4]))]);
+    assert_eq!(s.max_bytes(), Some(&[1, 0, 0, 0][..]));
+    assert!(
+        s.max_is_exact() && s.min_is_exact(),
+        "numbers are exact by default"
+    );
+    // Negative counts are unknown.
+    let s = edit(vec![(3, V::I64(-1)), (4, V::I64(-2)), (9, V::I64(-3))]);
+    let counts = (s.null_count(), s.distinct_count(), s.nan_count());
+    assert_eq!(counts, (None, None, None));
+    // Only the deprecated fields, as old writers write them.
+    let s = edit(vec![
+        (1, bytes(&9i32.to_le_bytes())),
+        (2, bytes(&[0xff; 4])),
+    ]);
+    assert_eq!(s.min_max_encoding(), MinMaxEncoding::DeprecatedOnly);
+    assert_eq!(s.min_bytes(), Some(&(-1i32).to_le_bytes()[..]));
+    assert_eq!(s.max_bytes(), Some(&9i32.to_le_bytes()[..]));
+    // The new fields win over the deprecated ones.
+    let s = edit(vec![
+        (1, bytes(&[0; 4])),
+        (5, bytes(&[5, 0, 0, 0])),
+        (7, V::Bool(false)),
+    ]);
+    assert_eq!(s.min_max_encoding(), MinMaxEncoding::CurrentAndDeprecated);
+    assert_eq!(
+        (s.max_bytes(), s.max_is_exact()),
+        (Some(&[5, 0, 0, 0][..]), false)
+    );
+
+    // Byte arrays are bounds unless flagged exact.
+    let (_, mut tree) = small_tree();
+    *get(column_meta_data(&mut tree, 0, 0), 12) = V::Struct(vec![
+        (5, bytes(b"zz")),
+        (6, bytes(b"aa")),
+        (8, V::Bool(true)),
+    ]);
+    let md = decode_tree(&tree).unwrap();
+    let s = md.row_groups[0].columns[0].statistics.as_ref().unwrap();
+    assert!(s.min_is_exact() && !s.max_is_exact());
+}
+
+#[test]
+fn malformed_structure_is_an_error() {
+    let message = |tree: &[(i16, V)]| decode_tree(tree).unwrap_err().to_string();
+
+    let (_, mut tree) = small_tree();
+    let row_group = fields_of(&mut items_of(get(&mut tree, 4))[0]);
+    items_of(get(row_group, 1)).pop();
+    assert!(
+        message(&tree)
+            .contains("Column count mismatch. Schema has 3 columns while Row Group has 2"),
+        "{}",
+        message(&tree)
+    );
+
+    let (_, mut tree) = small_tree();
+    tree.retain(|(id, _)| *id != 3);
+    assert!(message(&tree).contains("FileMetaData.num_rows"));
+
+    let (_, mut tree) = small_tree();
+    *get(column_meta_data(&mut tree, 0, 1), 1) = V::I32(1);
+    assert!(
+        message(&tree).contains("row group 0, column 1"),
+        "{}",
+        message(&tree)
+    );
+
+    let (_, mut tree) = small_tree();
+    column_meta_data(&mut tree, 0, 2).retain(|(id, _)| *id != 4);
+    assert!(message(&tree).contains("ColumnMetaData.codec"));
+
+    let (_, mut tree) = small_tree();
+    let row_group = fields_of(&mut items_of(get(&mut tree, 4))[0]);
+    let chunk = fields_of(&mut items_of(get(row_group, 1))[0]);
+    chunk.push((8, V::Struct(Vec::new())));
+    assert!(matches!(decode_tree(&tree), Err(ParquetError::NYI(_))));
+
+    // A root that claims more children than there are elements.
+    let (_, mut tree) = small_tree();
+    *get(fields_of(&mut items_of(get(&mut tree, 2))[0]), 5) = V::I32(99);
+    assert!(message(&tree).contains("children"), "{}", message(&tree));
+
+    // Column orders that do not match the leaves.
+    let (_, mut tree) = small_tree();
+    items_of(get(&mut tree, 7)).pop();
+    assert!(message(&tree).contains("Column order length mismatch"));
+
+    // A missing file offset is 0; a missing `meta_data` is an error.
+    let (original, mut tree) = small_tree();
+    let row_group = fields_of(&mut items_of(get(&mut tree, 4))[0]);
+    let chunk = fields_of(&mut items_of(get(row_group, 1))[0]);
+    chunk.retain(|(id, _)| *id != 2);
+    assert_eq!(decode_tree(&tree).unwrap().row_groups, original.row_groups);
+    let row_group = fields_of(&mut items_of(get(&mut tree, 4))[0]);
+    fields_of(&mut items_of(get(row_group, 1))[0]).retain(|(id, _)| *id != 3);
+    assert!(message(&tree).contains("ColumnChunk.meta_data"));
+}
+
+#[test]
+fn page_index_quirks_and_errors() {
+    // An unknown boundary order is UNORDERED; values are cut to the width.
+    let mut builder = ColumnIndexBuilder::new(PhysicalType::INT32);
+    builder.append(
+        false,
+        &1i32.to_le_bytes(),
+        &5i32.to_le_bytes(),
+        Some(0),
+        None,
+    );
+    builder.append(true, &[], &[], Some(3), None);
+    builder.set_boundary_order(BoundaryOrder::ASCENDING);
+    let index = builder.build().unwrap();
+    let mut bytes = Vec::new();
+    write_column_index(&mut bytes, &index).unwrap();
+    let mut tree = parse(&bytes);
+    *get(&mut tree, 4) = V::I32(7);
+    items_of(get(&mut tree, 2))[0] = V::Binary(vec![1, 0, 0, 0, 0xee]);
+    items_of(get(&mut tree, 3))[1] = V::Binary(b"garbage of a null page".to_vec());
+    let decoded = read_column_index(&emit(&tree, Quirks::default()), PhysicalType::INT32).unwrap();
+    assert_eq!(decoded.boundary_order(), BoundaryOrder::UNORDERED);
+    assert_eq!(decoded.min_value(0), index.min_value(0));
+    assert_eq!(decoded.max_value(1), None);
+    let mut expected = index.clone();
+    expected.boundary_order = BoundaryOrder::UNORDERED;
+    assert_eq!(decoded, expected);
+
+    // A short value, lists of different lengths, histograms that do not
+    // divide into the pages.
+    items_of(get(&mut tree, 2))[0] = V::Binary(vec![1, 0]);
+    assert!(read_column_index(&emit(&tree, Quirks::default()), PhysicalType::INT32).is_err());
+    let mut tree = parse(&bytes);
+    items_of(get(&mut tree, 3)).pop();
+    assert!(read_column_index(&emit(&tree, Quirks::default()), PhysicalType::INT32).is_err());
+    let mut tree = parse(&bytes);
+    tree.push((6, V::List(ElementType::I64, vec![V::I64(1); 3])));
+    assert!(read_column_index(&emit(&tree, Quirks::default()), PhysicalType::INT32).is_err());
+
+    // Locations that are negative or outside the buffer.
+    let (metadata, mut row_groups) = small_file();
+    let mut md = ParquetMetaData::new(metadata.clone(), row_groups.clone().into());
+    read_page_indexes(&mut md, &[], 0).unwrap();
+    assert!(md.column_index.is_none() && md.offset_index.is_none());
+    row_groups[0].columns[2].column_index_offset = Some(-1);
+    row_groups[0].columns[2].column_index_length = Some(4);
+    let mut md = ParquetMetaData::new(metadata.clone(), row_groups.clone().into());
+    assert!(read_page_indexes(&mut md, &bytes, 0).is_err());
+    row_groups[0].columns[2].column_index_offset = Some(100);
+    let mut md = ParquetMetaData::new(metadata.clone(), row_groups.clone().into());
+    let err = read_page_indexes(&mut md, &bytes, 101).unwrap_err();
+    assert!(matches!(err, ParquetError::EOF(_)), "{err}");
+    row_groups[0].columns[2].column_index_length = Some(bytes.len() as i32);
+    let mut md = ParquetMetaData::new(metadata, row_groups.into());
+    let mut file = vec![0; 100];
+    file.extend_from_slice(&bytes);
+    read_page_indexes(&mut md, &file, 0).unwrap();
+    assert_eq!(md.column_index(0, 2), Some(&index));
+    assert!(md.column_index(0, 0).is_none() && md.offset_index.is_none());
+}
+
+#[test]
+fn footer_location_checks() {
+    let mut file = b"PAR1".to_vec();
+    file.extend_from_slice(&[0xaa; 20]);
+    file.extend_from_slice(&20u32.to_le_bytes());
+    file.extend_from_slice(b"PAR1");
+    let len = file.len() as u64;
+
+    let location = locate_footer(&file, len).unwrap();
+    assert_eq!(location.metadata_range(), 4..24);
+    assert_eq!(location.footer_len(), 28);
+    assert_eq!(location.metadata_in(&file[4..]), Some(&[0xaa; 20][..]));
+    assert_eq!(location.metadata_in(&file[5..]), None);
+    let location = locate_footer(&file[file.len() - 8..], len).unwrap();
+    assert_eq!(location.metadata_offset(), 4);
+
+    assert!(matches!(
+        locate_footer(&file[..7], len),
+        Err(ParquetError::EOF(_))
+    ));
+    assert!(
+        locate_footer(&file, len - 1).is_err(),
+        "tail longer than the file"
+    );
+    let mut bad = file.clone();
+    bad[len as usize - 1] = b'X';
+    assert!(locate_footer(&bad, len).is_err());
+    bad[len as usize - 1] = b'E';
+    assert!(matches!(
+        locate_footer(&bad, len),
+        Err(ParquetError::NYI(_))
+    ));
+    let mut long = file.clone();
+    long[24..28].copy_from_slice(&21u32.to_le_bytes());
+    assert!(
+        locate_footer(&long, len).is_err(),
+        "no room for the leading magic"
+    );
+    long[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(locate_footer(&long, len).is_err());
+    assert!(matches!(
+        read_footer(&long, &MetadataOptions::new()),
+        Err(ParquetError::EOF(_))
+    ));
+}
+
+/// The largest footer length in a file past 4 GiB: its length and tail do
+/// not fit a 32-bit `usize`, which `locate_footer` reports rather than
+/// `footer_len` overflowing.
+#[test]
+fn a_footer_of_u32_max_bytes_is_located_without_overflow() {
+    let tail = [u32::MAX.to_le_bytes().as_slice(), PARQUET_MAGIC].concat();
+    let file_len = 5u64 << 30;
+    let location = locate_footer(&tail, file_len);
+    if cfg!(target_pointer_width = "32") {
+        assert!(location.is_err());
+        return;
+    }
+    let location = location.unwrap();
+    assert_eq!(
+        location.footer_len() as u64,
+        u64::from(u32::MAX) + FOOTER_TAIL_LEN as u64
+    );
+    assert_eq!(
+        location.metadata_range(),
+        file_len - 8 - u64::from(u32::MAX)..file_len - 8
+    );
+    assert_eq!(location.metadata_in(&tail), None);
+}
+
+/// A column index of `pages` null pages, each without a min or max.
+fn null_pages_column_index(pages: usize) -> Vec<u8> {
+    let mut b = vec![0x19, 0xf1];
+    varint(&mut b, pages as u64);
+    b.extend(std::iter::repeat_n(1u8, pages));
+    for _ in 0..2 {
+        b.extend([0x19, 0xf8]);
+        varint(&mut b, pages as u64);
+        b.extend(std::iter::repeat_n(0u8, pages));
+    }
+    b.extend([0x15, 0x00, 0x00]);
+    b
+}
+
+/// The schema of `n` required leaves `c0`, `c1`, ... of type `t`.
+fn flat_schema(t: PhysicalType, n: usize) -> Arc<SchemaDescriptor> {
+    let fields = (0..n)
+        .map(|i| {
+            PrimitiveType::builder(&format!("c{i}"), t)
+                .with_repetition(Repetition::REQUIRED)
+                .build()
+                .unwrap()
+                .into()
+        })
+        .collect();
+    let root = GroupType::builder("schema")
+        .with_fields(fields)
+        .build()
+        .unwrap();
+    Arc::new(SchemaDescriptor::new(root))
+}
+
+/// 400 row groups whose one chunk all name the same column index of 100 000
+/// null pages: before the ranges were checked, each chunk decoded it again,
+/// 645 MB at the peak for 314 kB of input.
+#[test]
+fn overlapping_page_index_ranges_are_rejected() {
+    let index = null_pages_column_index(100_000);
+    let chunk = ColumnChunkMetaData {
+        column_index_offset: Some(0),
+        column_index_length: Some(index.len() as i32),
+        ..Default::default()
+    };
+    let row_groups: Vec<_> = (0..400)
+        .map(|_| RowGroupMetaData {
+            columns: vec![chunk.clone()],
+            ..Default::default()
+        })
+        .collect();
+    let schema = flat_schema(PhysicalType::INT32, 1);
+    let metadata = FileMetaData::new(1, 0, None, None, schema, None);
+    let mut footer = Vec::new();
+    write_file_metadata(&mut footer, &metadata, &row_groups, false).unwrap();
+    let mut md = read_file_metadata(&footer, &MetadataOptions::new()).unwrap();
+    let input = footer.len() + index.len();
+    let start = std::time::Instant::now();
+    let (result, peak) = peak_allocation(|| read_page_indexes(&mut md, &index, 0));
+    eprintln!(
+        "shared column index: {input} bytes in, peak {peak} bytes, {:?}",
+        start.elapsed()
+    );
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("overlap"), "{err}");
+    assert!(peak <= allocation_bound(input), "{peak} bytes for {input}");
+
+    // Small indexes of the three columns of a row group, laid out in the
+    // order of the chunks or not.
+    let (metadata, row_groups) = small_file();
+    let mut builder = ColumnIndexBuilder::new(PhysicalType::INT32);
+    builder.append(true, &[], &[], Some(3), None);
+    let column_index = builder.build().unwrap();
+    let mut column_bytes = Vec::new();
+    write_column_index(&mut column_bytes, &column_index).unwrap();
+    let mut builder = OffsetIndexBuilder::new();
+    builder.append(4, 10, 10, None);
+    let offset_index = builder.build();
+    let mut offset_bytes = Vec::new();
+    write_offset_index(&mut offset_bytes, &offset_index).unwrap();
+    let (c, o) = (column_bytes.len() as u64, offset_bytes.len() as u64);
+    let file = [column_bytes, offset_bytes.repeat(3)].concat();
+    // The offset index of each column, and the column index of column 2.
+    let decode = |offsets: [u64; 3], column_index: u64| {
+        let mut row_groups = row_groups.clone();
+        for (chunk, offset) in row_groups[0].columns.iter_mut().zip(offsets) {
+            chunk.offset_index_offset = Some(offset as i64);
+            chunk.offset_index_length = Some(o as i32);
+        }
+        row_groups[0].columns[2].column_index_offset = Some(column_index as i64);
+        row_groups[0].columns[2].column_index_length = Some(c as i32);
+        let mut md = ParquetMetaData::new(metadata.clone(), row_groups.into());
+        read_page_indexes(&mut md, &file, 0).map(|()| md)
+    };
+    let check = |md: ParquetMetaData| {
+        let offsets = md.offset_index.as_ref().unwrap();
+        assert!(
+            offsets
+                .row_group(0)
+                .iter()
+                .all(|i| i.as_ref() == Some(&offset_index))
+        );
+        assert_eq!(md.column_index(0, 2), Some(&column_index));
+    };
+    check(decode([c, c + o, c + 2 * o], 0).unwrap());
+    check(decode([c + 2 * o, c, c + o], 0).unwrap());
+    for (offsets, column_index) in [
+        // Two chunks share an offset index.
+        ([c, c + o, c], 0),
+        ([c + o, c, c + o], 0),
+        // An offset index overlaps another, or the column index.
+        ([c, c + o, c + o + 1], 0),
+        ([c, c + o, c + 2 * o], c + o - 1),
+        ([c - 1, c + o, c + 2 * o], 0),
+    ] {
+        let err = decode(offsets, column_index).unwrap_err().to_string();
+        assert!(
+            err.contains("overlap"),
+            "{offsets:?}, {column_index}: {err}"
+        );
+    }
+}
+
+/// A schema that comes again after the row groups were decoded against the
+/// first one: an INT64 leaf with 4-byte statistics, or a row group of one
+/// chunk under a schema of three leaves.
+#[test]
+fn a_field_that_occurs_twice_is_an_error() {
+    let chunk = ColumnChunkMetaData {
+        num_values: 10,
+        statistics: Some(
+            Statistics::new(Some(StatValue::from(1i32)), Some(StatValue::from(5i32)))
+                .with_null_count(Some(0)),
+        ),
+        ..Default::default()
+    };
+    let row_group = RowGroupMetaData {
+        columns: vec![chunk],
+        num_rows: 10,
+        ..Default::default()
+    };
+    let tree_of = |schema: Arc<SchemaDescriptor>, row_groups: &[RowGroupMetaData]| {
+        let mut bytes = Vec::new();
+        let metadata = FileMetaData::new(1, 10, None, None, schema, None);
+        write_file_metadata(&mut bytes, &metadata, row_groups, false).unwrap();
+        parse(&bytes)
+    };
+    let tree = tree_of(flat_schema(PhysicalType::INT32, 1), &[row_group]);
+    assert!(decode_tree(&tree).is_ok());
+    for leaves in [1, 3] {
+        let mut lying = tree.clone();
+        let mut other = tree_of(flat_schema(PhysicalType::INT64, leaves), &[]);
+        lying.push((2, get(&mut other, 2).clone()));
+        let err = decode_tree(&lying).unwrap_err().to_string();
+        assert!(err.contains("twice"), "{leaves} leaves: {err}");
+    }
+
+    // A `ColumnMetaData` again in a chunk, which used to merge into the
+    // first, and a field again in each struct.
+    let (original, tree) = small_tree();
+    type Edit = fn(&mut Vec<(i16, V)>);
+    let edits: [(&str, Edit); 8] = [
+        ("FileMetaData.num_rows", |t| t.push((3, V::I64(5)))),
+        ("FileMetaData.created_by", |t| {
+            t.push((6, V::Binary(b"a".to_vec())));
+            t.push((6, V::Binary(b"b".to_vec())));
+        }),
+        ("SchemaElement.name", |t| {
+            fields_of(&mut items_of(get(t, 2))[1]).push((4, V::Binary(b"z".to_vec())));
+        }),
+        ("RowGroup.num_rows", |t| {
+            fields_of(&mut items_of(get(t, 4))[0]).push((3, V::I64(1)));
+        }),
+        ("ColumnChunk.meta_data", |t| {
+            let row_group = fields_of(&mut items_of(get(t, 4))[0]);
+            let chunk = fields_of(&mut items_of(get(row_group, 1))[1]);
+            let mut meta = get(chunk, 3).clone();
+            *get(fields_of(&mut meta), 5) = V::I64(99);
+            chunk.push((3, meta));
+        }),
+        ("ColumnMetaData.codec", |t| {
+            column_meta_data(t, 0, 1).push((4, V::I32(1)));
+        }),
+        ("Statistics.null_count", |t| {
+            fields_of(get(column_meta_data(t, 0, 1), 12)).push((3, V::I64(2)));
+        }),
+        ("a LogicalType member", |t| {
+            let timestamp = get(fields_of(&mut items_of(get(t, 2))[2]), 10);
+            let member = fields_of(timestamp)[0].clone();
+            fields_of(timestamp).push(member);
+        }),
+    ];
+    for (what, edit) in edits {
+        let mut lying = tree.clone();
+        edit(&mut lying);
+        let err = decode_tree(&lying).unwrap_err().to_string();
+        assert!(err.contains("twice"), "{what}: {err}");
+        if what.starts_with("FileMetaData") {
+            let summary = read_file_summary(&emit(&lying, Quirks::default()));
+            assert!(summary.is_err(), "{what}");
+        }
+    }
+
+    // In the page index.
+    let mut builder = ColumnIndexBuilder::new(PhysicalType::INT32);
+    builder.append(true, &[], &[], Some(3), None);
+    let mut bytes = Vec::new();
+    write_column_index(&mut bytes, &builder.build().unwrap()).unwrap();
+    let mut tree = parse(&bytes);
+    tree.push((4, V::I32(1)));
+    let err = read_column_index(&emit(&tree, Quirks::default()), PhysicalType::INT32);
+    assert!(err.unwrap_err().to_string().contains("twice"));
+    let mut builder = OffsetIndexBuilder::new();
+    builder.append(4, 10, 10, None);
+    let mut bytes = Vec::new();
+    write_offset_index(&mut bytes, &builder.build()).unwrap();
+    let mut tree = parse(&bytes);
+    let mut location = items_of(get(&mut tree, 1))[0].clone();
+    fields_of(&mut location).push((1, V::I64(8)));
+    items_of(get(&mut tree, 1))[0] = location;
+    let err = read_offset_index(&emit(&tree, Quirks::default()));
+    assert!(err.unwrap_err().to_string().contains("twice"));
+
+    // Fields this crate does not read may repeat: they are skipped.
+    let (_, mut tree) = small_tree();
+    tree.extend([
+        (1000, V::I32(1)),
+        (1000, V::I32(2)),
+        (-3, V::I32(3)),
+        (-3, V::I32(4)),
+    ]);
+    assert_same_metadata(&decode_tree(&tree).unwrap(), &original, "unknown fields");
+}
+
+/// Level histograms whose length is not that of the levels of their leaf
+/// are dropped, in the column chunk and in the column index; the rest is
+/// kept.
+#[test]
+fn level_histograms_of_another_length_than_the_leaf_are_dropped() {
+    let list = |values: &[i64]| {
+        V::List(
+            ElementType::I64,
+            values.iter().map(|&v| V::I64(v)).collect(),
+        )
+    };
+    let (original, mut tree) = small_tree();
+    // The leaves are optional fields of the root: levels 0 and 1 of
+    // definition, level 0 of repetition.
+    let mut set = |col: usize, rep: &[i64], def: &[i64]| {
+        let meta = column_meta_data(&mut tree, 0, col);
+        meta.retain(|(id, _)| *id != 16);
+        meta.push((
+            16,
+            V::Struct(vec![(1, V::I64(7)), (2, list(rep)), (3, list(def))]),
+        ));
+    };
+    set(0, &[4], &[1, 3]);
+    set(1, &[4, 0], &[1, 3, 0]);
+    set(2, &[], &[4]);
+    let md = decode_tree(&tree).unwrap();
+    let histograms = |c: &ColumnChunkMetaData| {
+        (
+            c.repetition_level_histogram
+                .as_ref()
+                .map(|h| h.values().to_vec()),
+            c.definition_level_histogram
+                .as_ref()
+                .map(|h| h.values().to_vec()),
+        )
+    };
+    let columns = &md.row_groups[0].columns;
+    assert_eq!(histograms(&columns[0]), (Some(vec![4]), Some(vec![1, 3])));
+    for (got, want) in columns[1..]
+        .iter()
+        .zip(&original.row_groups[0].columns[1..])
+    {
+        assert_eq!(histograms(got), (None, None));
+        let mut want = want.clone();
+        want.unencoded_byte_array_data_bytes = Some(7);
+        assert_eq!(*got, want);
+    }
+
+    // A column index of two pages of the INT32 leaf `c`, with histograms
+    // of `rep` and `def` levels per page.
+    let (metadata, mut row_groups) = small_file();
+    let index_of = |rep: usize, def: usize| {
+        let mut builder = ColumnIndexBuilder::new(PhysicalType::INT32);
+        for page in 0..2 {
+            builder.append(false, &[0; 4], &[1, 0, 0, 0], Some(page), None);
+            builder.append_histograms(Some(vec![5; rep].as_slice()), Some(vec![6; def].as_slice()));
+        }
+        builder.build().unwrap()
+    };
+    for (rep, def, fits) in [
+        (1, 2, (true, true)),
+        (2, 3, (false, false)),
+        (1, 1, (true, false)),
+    ] {
+        let index = index_of(rep, def);
+        let mut bytes = Vec::new();
+        write_column_index(&mut bytes, &index).unwrap();
+        row_groups[0].columns[2].column_index_offset = Some(0);
+        row_groups[0].columns[2].column_index_length = Some(bytes.len() as i32);
+        let mut md = ParquetMetaData::new(metadata.clone(), row_groups.clone().into());
+        read_page_indexes(&mut md, &bytes, 0).unwrap();
+        let got = md.column_index(0, 2).cloned().unwrap();
+        let mut want = index.clone();
+        if !fits.0 {
+            want.repetition_level_histograms = None;
+        }
+        if !fits.1 {
+            want.definition_level_histograms = None;
+        }
+        assert_eq!(got, want, "{rep} and {def} levels a page");
+        assert_eq!(
+            read_column_index(&bytes, PhysicalType::INT32).unwrap(),
+            index
+        );
+    }
+}
+
+/// More row groups than an `i16` holds, so that no ordinals are written.
+#[test]
+fn many_row_groups() {
+    let (metadata, row_groups) = small_file();
+    let row_group = RowGroupMetaData {
+        ordinal: None,
+        ..row_groups[0].clone()
+    };
+    let row_groups = vec![row_group; 33_000];
+    let mut bytes = Vec::new();
+    write_footer(&mut bytes, &metadata, &row_groups, false).unwrap();
+    let md = read_footer(&bytes, &MetadataOptions::new()).unwrap();
+    assert_eq!(&*md.row_groups, &row_groups[..]);
+    assert_eq!(
+        read_file_summary(footer_of(&bytes)).unwrap().num_row_groups,
+        33_000
+    );
+}

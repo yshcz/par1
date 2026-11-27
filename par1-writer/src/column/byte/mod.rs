@@ -1,0 +1,773 @@
+//! Byte array columns: dictionary encoding, falling back to PLAIN,
+//! `DELTA_LENGTH_BYTE_ARRAY` or `DELTA_BYTE_ARRAY` (see [`Fallback`]) when
+//! the dictionary grows past its page limit or does not pay off, as
+//! [`Dictionary`] decides.
+
+mod delta;
+pub(crate) mod input;
+pub(crate) mod stats;
+
+use arrow_array::types::UInt32Type;
+use arrow_array::{Array, DictionaryArray};
+use par1_format::errors::Result;
+use par1_format::schema::ColumnDescriptor;
+use par1_format::statistics::Statistics;
+use par1_format::types::{ConvertedType, Encoding, LogicalType};
+
+use super::Segment;
+use super::bloom::{ChunkHashes, ChunkSummary};
+use super::dictionary::{AbandonPolicy, Dictionary};
+use super::values::{Decision, PageStats, Step, ValueEncoder, ValuesPage};
+use crate::properties::{EnabledStatistics, WriterProperties};
+use crate::stats::{IndexOrder, bytes_greater};
+use delta::{DeltaSource, Fallback};
+use input::{ByteSource, Gather, LEN_PREFIX, Limits, plan, with_source};
+use par1_arrow::dict_input::Cached;
+use par1_kernel::dict::ByteDictionary;
+use par1_kernel::plain::bytes::PLAIN_SLACK;
+use par1_kernel::stats::{Extremes, prefix_key};
+use stats::{ByteMinMax, Order, Truncation, truncate_max, truncate_min, truncated_statistics};
+
+/// Probe length that signals colliding input, abandoning the dictionary.
+const MAX_PROBE_LEN: usize = 16;
+
+/// Length of untruncated page statistics values that page header space is
+/// reserved for; longer ones take a slower path.
+const UNTRUNCATED_STATISTICS_GUESS: usize = 64;
+
+/// The most page header space reserved for a statistics value, however long
+/// the truncation length.
+const MAX_RESERVED_STATISTICS_LEN: usize = 1 << 16;
+
+#[derive(Debug, Clone, Copy)]
+struct Config {
+    page_bytes: usize,
+    statistics: EnabledStatistics,
+    header_statistics: bool,
+    truncation: Truncation,
+}
+
+/// Encoder of the values of a `BYTE_ARRAY` column.
+#[derive(Debug)]
+pub(crate) struct ByteArrayEncoder {
+    config: Config,
+    dict: Dictionary<ByteDictionary>,
+    fallback: Fallback,
+    page_values: usize,
+    /// PLAIN-encoded bytes of the page's values.
+    page_bytes: usize,
+    /// [`prefix_key`] of each dictionary value, with page statistics.
+    prefixes: Vec<u64>,
+    chunk_min_max: ByteMinMax,
+    gather: Gather,
+    /// The Arrow dictionary whose entries [`ValueEncoder::check_array`] checked last.
+    checked_entries: Cached,
+    /// Whether each key is in the page, and the keys that are, for page statistics.
+    seen: Vec<bool>,
+    page_keys: Vec<u32>,
+    hashes: Option<Box<ChunkHashes>>,
+}
+
+impl ByteArrayEncoder {
+    pub(crate) fn try_new(descr: &ColumnDescriptor, props: &WriterProperties) -> Result<Self> {
+        let path = descr.path();
+        let statistics = props.statistics_enabled(path);
+        let utf8 = descr.logical_type() == Some(&LogicalType::String)
+            || descr.converted_type() == Some(ConvertedType::UTF8);
+        let config = Config {
+            page_bytes: props.column_data_page_size_limit(path),
+            statistics,
+            header_statistics: statistics == EnabledStatistics::Page
+                && props.write_page_header_statistics(path),
+            truncation: Truncation {
+                utf8,
+                statistics: props.statistics_truncate_length(),
+                column_index: props.column_index_truncate_length(),
+            },
+        };
+
+        let policy = AbandonPolicy::of(descr, props);
+
+        Ok(Self {
+            config,
+            dict: Dictionary::new(ByteDictionary::new(), props, path, MAX_PROBE_LEN, policy),
+            fallback: Fallback::try_new(descr, props)?,
+            page_values: 0,
+            page_bytes: 0,
+            prefixes: Vec::new(),
+            chunk_min_max: ByteMinMax::default(),
+            gather: Gather::default(),
+            checked_entries: Cached::default(),
+            seen: Vec::new(),
+            page_keys: Vec::new(),
+            hashes: None,
+        })
+    }
+
+    fn step_with<'a, S: DeltaSource<'a>>(
+        &mut self,
+        src: &S,
+        nulls: Option<&arrow_buffer::NullBuffer>,
+        offset: usize,
+        rows: usize,
+        force: bool,
+    ) -> Result<Step> {
+        if self.dict.is_fallback() {
+            if let Fallback::Delta { .. } = self.fallback {
+                return self.delta_step(src, nulls, offset, rows, force);
+            }
+
+            let limits = match force {
+                true => Limits::none(rows),
+                false => Limits {
+                    rows,
+                    values: usize::MAX,
+                    bytes: self.config.page_bytes.saturating_sub(self.page_bytes),
+                    force_first: self.page_values == 0,
+                },
+            };
+
+            let p = plan(src, nulls, offset, limits);
+
+            if p.rows == 0 {
+                return Ok(Step::FlushPage);
+            }
+
+            self.page_values += p.values;
+            self.page_bytes += p.bytes;
+
+            return Ok(Step::Took(p.rows));
+        }
+
+        let limits = self.dict.limits(rows, force);
+        let p = src.plan_intern(
+            &mut self.dict.values,
+            nulls,
+            offset,
+            limits,
+            &mut self.dict.keys,
+            &mut self.gather,
+        )?;
+
+        if p.rows == 0 {
+            return Ok(self.dict.blocked());
+        }
+
+        self.page_values += p.values;
+        self.page_bytes += p.bytes;
+        self.dict.took(p.rows, p.values, p.bytes);
+        debug_assert_eq!(self.dict.keys.len(), self.page_values);
+
+        Ok(Step::Took(p.rows))
+    }
+
+    /// A step of a `DELTA_BYTE_ARRAY` page: encodes the valid values of the
+    /// longest prefix of the rows that fits the next cut.
+    fn delta_step<'a, S: DeltaSource<'a>>(
+        &mut self,
+        src: &S,
+        nulls: Option<&arrow_buffer::NullBuffer>,
+        offset: usize,
+        rows: usize,
+        force: bool,
+    ) -> Result<Step> {
+        let Fallback::Delta {
+            encoder,
+            staged,
+            cut,
+            page,
+        } = &mut self.fallback
+        else {
+            unreachable!("not DELTA_BYTE_ARRAY");
+        };
+
+        let limits = Limits {
+            rows,
+            values: if force { usize::MAX } else { cut.step_values() },
+            bytes: usize::MAX,
+            force_first: true,
+        };
+
+        let p = plan(src, nulls, offset, limits);
+
+        if p.rows == 0 {
+            return Ok(Step::FlushPage);
+        }
+
+        let nulls = nulls.filter(|_| p.values < p.rows);
+        src.put_delta(encoder, staged, nulls, offset, p.rows, &mut self.gather)?;
+
+        if let Some(hashes) = &mut self.hashes {
+            src.insert_valid(nulls, offset, p.rows, hashes)?;
+        }
+
+        if self.config.statistics != EnabledStatistics::None {
+            let mut acc = None;
+            src.extremes(nulls, offset, p.rows, &mut acc);
+            if let Some(e) = acc {
+                page.merge(e.min, e.max, Order::Unsigned);
+            }
+        }
+
+        self.page_values += p.values;
+        self.page_bytes += p.bytes;
+        cut.took(p.values, encoder.estimated_len());
+
+        Ok(Step::Took(p.rows))
+    }
+
+    /// Encodes the open page's values in the fallback encoding to `out`,
+    /// and returns its statistics.
+    fn encode_fallback(
+        &mut self,
+        segments: &[Segment],
+        null_count: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<PageStats>> {
+        let want_stats = self.config.statistics != EnabledStatistics::None && self.page_values > 0;
+        let mut acc: Option<Extremes<'_>> = None;
+
+        match &mut self.fallback {
+            Fallback::Plain => {
+                out.reserve(self.page_bytes + PLAIN_SLACK);
+
+                for seg in segments {
+                    let nulls = seg.array.nulls().filter(|_| seg.nulls > 0);
+                    with_source!(seg.array.as_ref(), src => {
+                        let acc = want_stats.then_some(&mut acc);
+                        src.encode_valid(nulls, seg.offset, seg.len, out, acc, &mut self.gather)?;
+                        if let Some(hashes) = &mut self.hashes {
+                            src.insert_valid(nulls, seg.offset, seg.len, hashes)?;
+                        }
+                    });
+                }
+            }
+            Fallback::Length(encoder) => {
+                encoder.begin(self.page_values);
+
+                for bytes in [false, true] {
+                    for seg in segments {
+                        let nulls = seg.array.nulls().filter(|_| seg.nulls > 0);
+
+                        with_source!(seg.array.as_ref(), src => {
+                            let (o, l) = (seg.offset, seg.len);
+                            src.put_length(encoder, out, bytes, nulls, o, l, &mut self.gather)?;
+
+                            if bytes && want_stats {
+                                src.extremes(nulls, o, l, &mut acc);
+                            }
+
+                            if let Some(hashes) = self.hashes.as_mut().filter(|_| bytes) {
+                                src.insert_valid(nulls, o, l, hashes)?;
+                            }
+                        });
+                    }
+                }
+
+                encoder.finish(out)?;
+            }
+            Fallback::Delta {
+                encoder,
+                staged,
+                cut,
+                page,
+            } => {
+                encoder.finish_open(staged, out);
+                encoder.begin_open();
+                cut.reset();
+                let stats = page_stats(
+                    &mut self.chunk_min_max,
+                    &self.config,
+                    page.get(),
+                    null_count,
+                );
+
+                page.clear();
+
+                return Ok(stats);
+            }
+        }
+
+        Ok(page_stats(
+            &mut self.chunk_min_max,
+            &self.config,
+            acc.map(|e| (e.min, e.max)),
+            null_count,
+        ))
+    }
+}
+
+impl ValueEncoder for ByteArrayEncoder {
+    /// The entries of a dictionary are checked once while the input shares it.
+    fn check_array(&mut self, array: &dyn Array) -> Result<()> {
+        let Some(keyed) = array.as_any().downcast_ref::<DictionaryArray<UInt32Type>>() else {
+            return with_source!(array, src => src.validate(array.len(), array.nulls()));
+        };
+
+        let entries = keyed.values().as_ref();
+
+        if self.checked_entries.is_of(entries) {
+            return Ok(());
+        }
+
+        let result = with_source!(entries, src => src.validate(entries.len(), entries.nulls()));
+
+        if result.is_err() {
+            self.checked_entries.clear();
+        }
+
+        result
+    }
+
+    fn page_rows(&self) -> usize {
+        self.dict.page_rows()
+    }
+
+    fn step(&mut self, array: &dyn Array, offset: usize, rows: usize, force: bool) -> Result<Step> {
+        let nulls = array.nulls();
+        with_source!(array, src => self.step_with(&src, nulls, offset, rows, force))
+    }
+
+    fn check_due(&self) -> bool {
+        self.dict.check_due()
+    }
+
+    fn check(&mut self) -> Decision {
+        self.dict.check()
+    }
+
+    fn switch_to_fallback(&mut self) {
+        debug_assert_eq!(self.page_values, 0);
+        self.dict.switch_to_fallback();
+    }
+
+    fn discard_dictionary(&mut self) {
+        self.dict.discard();
+        self.gather.remap.clear();
+        self.prefixes.clear();
+        self.page_values = 0;
+        self.page_bytes = 0;
+    }
+
+    fn estimated_page_bytes(&self, values: usize) -> usize {
+        if !self.dict.is_fallback() {
+            return self.dict.keys_bound();
+        }
+
+        match &self.fallback {
+            Fallback::Plain => self.page_bytes,
+            Fallback::Length(encoder) => {
+                encoder.max_encoded_len(values, self.page_bytes - LEN_PREFIX * values)
+            }
+            Fallback::Delta { encoder, .. } => encoder.estimated_len(),
+        }
+    }
+
+    /// Short values are copied in 16-byte words, which may write up to
+    /// [`PLAIN_SLACK`] bytes past the last one.
+    fn encoded_page_bound(&self, values: usize) -> usize {
+        match &self.fallback {
+            Fallback::Plain | Fallback::Length(_) if self.dict.is_fallback() => {
+                self.estimated_page_bytes(values) + PLAIN_SLACK
+            }
+            _ => self.estimated_page_bytes(values),
+        }
+    }
+
+    /// Untruncated statistics are assumed to fit
+    /// [`UNTRUNCATED_STATISTICS_GUESS`] bytes.
+    fn header_value_len(&self) -> Option<usize> {
+        self.config.header_statistics.then(|| {
+            // Truncated maxima may grow by a few bytes when incremented.
+            let t = self.config.truncation.statistics;
+            t.map_or(UNTRUNCATED_STATISTICS_GUESS, |l| {
+                l.saturating_add(4).min(MAX_RESERVED_STATISTICS_LEN)
+            })
+        })
+    }
+
+    fn estimated_dictionary_bytes(&self) -> usize {
+        self.dict.page_len()
+    }
+
+    fn encode_page(
+        &mut self,
+        segments: &[Segment],
+        null_count: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<ValuesPage> {
+        let values = self.page_values;
+        let unencoded_bytes = (self.page_bytes - LEN_PREFIX * values) as i64;
+        let want_stats = self.config.statistics != EnabledStatistics::None && values > 0;
+
+        let encoding;
+        let stats;
+
+        if self.dict.is_fallback() {
+            encoding = self.fallback.encoding();
+            self.dict.fallback_page_written();
+            stats = self.encode_fallback(segments, null_count, out)?;
+        } else {
+            encoding = Encoding::RLE_DICTIONARY;
+            debug_assert_eq!(self.dict.keys.len(), values);
+
+            // Chunk-only statistics come from the dictionary in `take_chunk_statistics`
+            let min_max = if want_stats && self.config.statistics == EnabledStatistics::Page {
+                key_min_max(
+                    &self.dict.values,
+                    &self.dict.keys,
+                    &mut self.prefixes,
+                    &mut self.seen,
+                    &mut self.page_keys,
+                )
+            } else {
+                None
+            };
+
+            stats = page_stats(&mut self.chunk_min_max, &self.config, min_max, null_count);
+            self.dict.encode_keys(out)?;
+        }
+
+        self.page_values = 0;
+        self.page_bytes = 0;
+
+        Ok(ValuesPage {
+            encoding,
+            stats,
+            unencoded_bytes: Some(unencoded_bytes),
+        })
+    }
+
+    fn dictionary_page(&self) -> Option<(&[u8], usize)> {
+        self.dict.dictionary_page()
+    }
+
+    fn index_order(&self) -> IndexOrder {
+        bytes_greater
+    }
+
+    /// Byte arrays of the supported types are never signed.
+    fn take_chunk_statistics(
+        &mut self,
+        null_count: u64,
+        _signed: bool,
+        distinct: Option<u64>,
+    ) -> Statistics {
+        if self.dict.has_dictionary_pages() && self.config.statistics == EnabledStatistics::Chunk {
+            let mut acc: Option<Extremes<'_>> = None;
+            let mut page = self.dict.values.page_bytes();
+            while let Some((len, rest)) = page.split_first_chunk::<4>() {
+                let (v, rest) = rest.split_at(u32::from_le_bytes(*len) as usize);
+                match &mut acc {
+                    None => acc = Some(Extremes::new(v)),
+                    Some(a) => a.push(v),
+                }
+                page = rest;
+            }
+            if let Some(e) = acc {
+                self.chunk_min_max.merge(e.min, e.max, Order::Unsigned);
+            }
+        }
+
+        let t = self.config.truncation;
+        bytes_statistics(self.chunk_min_max.get(), null_count, t, distinct)
+    }
+
+    fn set_hashes(&mut self, hashes: Box<ChunkHashes>) {
+        self.hashes = Some(hashes);
+    }
+
+    fn hashes(&self) -> Option<&ChunkHashes> {
+        self.hashes.as_deref()
+    }
+
+    fn take_summary(&mut self, bloom: bool) -> Result<ChunkSummary> {
+        let Some(hashes) = &mut self.hashes else {
+            return Ok(ChunkSummary::default());
+        };
+
+        let values = &self.dict.values;
+        let dictionary = self.dict.has_dictionary_pages().then(|| values.len());
+        hashes.finish(bloom, dictionary, |h| {
+            h.insert_bytes((0..values.len() as u32).map(|k| values.value(k)))
+        })
+    }
+
+    fn reset(&mut self) {
+        if let Some(hashes) = &mut self.hashes {
+            hashes.clear();
+        }
+
+        self.dict.reset();
+        self.gather.remap.clear();
+        self.fallback.clear();
+        self.page_values = 0;
+        self.page_bytes = 0;
+        self.prefixes.clear();
+        self.chunk_min_max.clear();
+    }
+}
+
+/// The smallest and largest of the values of `keys` in `dict`, marking them in
+/// `seen` and collecting them in `page_keys` when that is cheaper than comparing
+/// every key. `prefixes` caches the [`prefix_key`] of every value, which decides most
+/// comparisons without reading the value.
+fn key_min_max<'d>(
+    dict: &'d ByteDictionary,
+    keys: &[u32],
+    prefixes: &mut Vec<u64>,
+    seen: &mut Vec<bool>,
+    page_keys: &mut Vec<u32>,
+) -> Option<(&'d [u8], &'d [u8])> {
+    let distinct = dict.len();
+
+    for k in prefixes.len()..distinct {
+        prefixes.push(prefix_key(dict.value(k as u32)));
+    }
+
+    let candidates = if 2 * distinct < keys.len() {
+        // Marking the page's keys takes one store per value, after which each
+        // distinct key is compared once
+        seen.clear();
+        seen.resize(distinct, false);
+
+        for &k in keys {
+            seen[k as usize] = true;
+        }
+
+        page_keys.clear();
+        page_keys.extend((0..distinct as u32).filter(|&k| seen[k as usize]));
+        page_keys.as_slice()
+    } else {
+        keys
+    };
+
+    let (&first, rest) = candidates.split_first()?;
+    let mut acc = Extremes::new(dict.value(first));
+    let (mut lo, mut hi) = acc.heads();
+    let mut prev = first;
+    for &k in rest {
+        // Runs of a key, as in sorted columns, are compared once
+        if k == prev {
+            continue;
+        }
+
+        prev = k;
+        let p = prefixes[k as usize];
+
+        if p <= lo || p >= hi {
+            acc.push_with_head(dict.value(k), p);
+            (lo, hi) = acc.heads();
+        }
+    }
+
+    Some((acc.min, acc.max))
+}
+
+/// Merges a page's min and max into the chunk's, and returns the page
+/// statistics if the column has page statistics.
+fn page_stats(
+    chunk: &mut ByteMinMax,
+    config: &Config,
+    min_max: Option<(&[u8], &[u8])>,
+    null_count: usize,
+) -> Option<PageStats> {
+    let (min, max) = min_max?;
+    chunk.merge(min, max, Order::Unsigned);
+
+    if config.statistics != EnabledStatistics::Page {
+        return None;
+    }
+
+    let t = config.truncation;
+    let index_min = truncate_min(min, t.column_index, t.utf8).0;
+    let index_max = truncate_max(max, t.column_index, t.utf8).0;
+    let header = config
+        .header_statistics
+        .then(|| bytes_statistics(Some((min, max)), null_count as u64, t, None));
+
+    Some(PageStats {
+        min: index_min,
+        max: index_max,
+        nan_count: None,
+        header,
+    })
+}
+
+/// The statistics of a chunk or page header.
+fn bytes_statistics(
+    min_max: Option<(&[u8], &[u8])>,
+    null_count: u64,
+    t: Truncation,
+    distinct: Option<u64>,
+) -> Statistics {
+    truncated_statistics(min_max, null_count, t.statistics, t.utf8, distinct)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, RecordBatch, StringArray};
+    use arrow_schema::{Field, Schema};
+    use bytes::Bytes;
+    use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+    use parquet::basic::BoundaryOrder;
+    use parquet::file::metadata::PageIndexPolicy;
+    use parquet::file::page_index::column_index::ColumnIndexMetaData;
+    use rand::prelude::*;
+
+    use crate::properties::WriterProperties;
+
+    /// The boundary order of pages with these min and max values.
+    fn order_of(pages: &[(Vec<u8>, Vec<u8>)]) -> BoundaryOrder {
+        let ascending = pages
+            .windows(2)
+            .all(|w| w[0].0 <= w[1].0 && w[0].1 <= w[1].1);
+
+        let descending = pages
+            .windows(2)
+            .all(|w| w[0].0 >= w[1].0 && w[0].1 >= w[1].1);
+
+        match (ascending, descending) {
+            (true, _) => BoundaryOrder::ASCENDING,
+            (false, true) => BoundaryOrder::DESCENDING,
+            (false, false) => BoundaryOrder::UNORDERED,
+        }
+    }
+
+    #[test]
+    fn boundary_order_matches_stored_column_index_values() {
+        const CHARS: &[char] = &['a', 'b', '\u{7f}', '\u{80}', 'é', '\u{ffff}', '\u{10ffff}'];
+        let mut rng = StdRng::seed_from_u64(31);
+        let mut checked = 0;
+        for _ in 0..300 {
+            let n = rng.random_range(2..40);
+            let mut values: Vec<String> = (0..n)
+                .map(|_| {
+                    let len = rng.random_range(0..6);
+                    (0..len)
+                        .map(|_| CHARS[rng.random_range(0..CHARS.len())])
+                        .collect()
+                })
+                .collect();
+
+            match rng.random_range(0..3) {
+                0 => values.sort(),
+                1 => values.sort_by(|a, b| b.cmp(a)),
+                _ => {}
+            }
+
+            let nulls = rng.random_bool(0.3);
+            let array: StringArray = values
+                .iter()
+                .map(|v| (!nulls || rng.random_bool(0.8)).then_some(v.as_str()))
+                .collect();
+
+            let field = Field::new("s", arrow_schema::DataType::Utf8, true);
+            let schema = Arc::new(Schema::new(vec![field]));
+            let column: ArrayRef = Arc::new(array);
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column]).unwrap();
+            let props = WriterProperties::builder()
+                .set_data_page_row_count_limit(rng.random_range(1..4))
+                .set_column_index_truncate_length(Some(rng.random_range(1..8)))
+                .set_dictionary_enabled(rng.random_bool(0.5))
+                .build();
+
+            let mut file = Vec::new();
+            let mut writer = crate::ArrowWriter::try_new(&mut file, schema, Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+
+            let options =
+                ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+            let builder =
+                ParquetRecordBatchReaderBuilder::try_new_with_options(Bytes::from(file), options)
+                    .unwrap();
+
+            let metadata = builder.metadata();
+
+            for rg in 0..metadata.num_row_groups() {
+                let page_index = metadata.page_index_for_row_group(rg);
+                let Some(column_index) = page_index.column_index(0) else {
+                    continue;
+                };
+
+                let ColumnIndexMetaData::BYTE_ARRAY(index) = column_index else {
+                    continue;
+                };
+
+                let pages: Vec<(Vec<u8>, Vec<u8>)> = (0..index.num_pages() as usize)
+                    .filter_map(|p| {
+                        let min = index.min_value(p)?;
+                        let max = index.max_value(p)?;
+                        Some((min.to_vec(), max.to_vec()))
+                    })
+                    .collect();
+
+                let order = column_index.get_boundary_order();
+                assert_eq!(order, Some(order_of(&pages)), "{values:?}");
+                checked += 1;
+            }
+        }
+
+        assert!(checked > 100);
+    }
+
+    /// The bound reserved for a page holds every write of its encoding,
+    /// including the words short values are copied in.
+    #[test]
+    fn pages_fit_their_bound() {
+        use super::super::Segment;
+        use super::super::values::{Step, ValueEncoder};
+        use par1_format::schema::{ColumnDescriptor, ColumnPath, PrimitiveType};
+        use par1_format::types::{Encoding, Type as PhysicalType};
+
+        let leaf = PrimitiveType::builder("s", PhysicalType::BYTE_ARRAY)
+            .build()
+            .unwrap();
+
+        let descr = ColumnDescriptor::new(Arc::new(leaf), 1, 0, ColumnPath::from("s"));
+        let values: Vec<Option<String>> = (0..40)
+            .map(|i| (i % 3 != 0).then(|| format!("v{i:02}-{}", "x".repeat(i % 13))))
+            .collect();
+
+        let array: ArrayRef = Arc::new(StringArray::from(values));
+
+        for encoding in [
+            Encoding::PLAIN,
+            Encoding::DELTA_LENGTH_BYTE_ARRAY,
+            Encoding::DELTA_BYTE_ARRAY,
+        ] {
+            let props = WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .set_encoding(encoding)
+                .build();
+
+            for (offset, len) in [(0, 2), (1, 3), (5, 30), (0, 39)] {
+                let mut e = super::ByteArrayEncoder::try_new(&descr, &props).unwrap();
+                let Step::Took(n) = e.step(array.as_ref(), offset, len, false).unwrap() else {
+                    panic!("{encoding}: no rows taken");
+                };
+
+                assert_eq!(n, len);
+                let nulls = len
+                    - (offset..offset + len)
+                        .filter(|&i| array.is_valid(i))
+                        .count();
+
+                let segment = Segment {
+                    array: Arc::clone(&array),
+                    offset,
+                    len,
+                    nulls,
+                };
+
+                let mut out = Vec::with_capacity(e.encoded_page_bound(len - nulls));
+                let capacity = out.capacity();
+                e.encode_page(&[segment], nulls, &mut out).unwrap();
+                assert_eq!(out.capacity(), capacity, "{encoding} {offset} {len}");
+            }
+        }
+    }
+}

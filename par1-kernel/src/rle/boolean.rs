@@ -1,0 +1,265 @@
+//! `RLE` encoding of `BOOLEAN` values: a 4-byte little-endian length, then
+//! the values RLE / bit-packing hybrid encoded with bit width 1, as in data
+//! pages of both versions.
+//!
+//! Groups of 8 values start at the start of the
+//! page and after each RLE run. A group of 8 equal values starts an RLE run,
+//! which extends over every following copy of the value; other groups are
+//! bit-packed, at most 63 per run. At the end, fewer than 8 values join the
+//! open bit-packed run, padded, or else become an RLE run if they are equal.
+
+use arrow_buffer::bit_chunk_iterator::BitChunks;
+
+use par1_format::thrift::{varint_len, write_varint};
+
+use crate::bitpack::low_bits;
+
+/// Maximum number of 8-value groups in a single bit-packed run.
+const MAX_GROUPS: usize = 63;
+
+/// Encoder of pages of `RLE` booleans, fed with bits LSB-first as in Arrow
+/// bitmaps.
+///
+/// For each page: [`Self::begin`], any number of [`Self::push_bitmap`],
+/// [`Self::push_bits`] and [`Self::push_constant`], [`Self::finish`]. Runs
+/// are written to `out` as soon as they close; at most 7 values and the
+/// length of the open RLE run are kept in the encoder.
+#[derive(Debug, Clone, Default)]
+pub struct RleBoolEncoder {
+    /// Position of the length prefix in `out`.
+    start: usize,
+    /// Pending values: fewer than 8, and none during an RLE run.
+    acc: u64,
+    acc_len: u32,
+    /// The open RLE run, if `rle_len > 0`.
+    rle_len: usize,
+    rle_value: bool,
+    /// The open bit-packed run, if `groups > 0`: its header's position in
+    /// `out`, and its number of groups.
+    packed_at: usize,
+    groups: usize,
+    values: usize,
+}
+
+impl RleBoolEncoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Upper bound of the bytes of a page of `num_values` values: every run
+    /// but the last costs at most 2 bytes per 8 values it covers.
+    pub fn max_encoded_len(num_values: usize) -> usize {
+        num_values.div_ceil(8).saturating_mul(2).saturating_add(6)
+    }
+
+    /// Starts a page at the end of `out`, dropping any unfinished page.
+    pub fn begin(&mut self, out: &mut Vec<u8>) {
+        *self = Self {
+            start: out.len(),
+            ..Self::default()
+        };
+        out.extend_from_slice(&[0; 4]);
+    }
+
+    /// Number of values pushed to the page so far.
+    pub fn len(&self) -> usize {
+        self.values
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values == 0
+    }
+
+    /// Upper bound of the bytes [`Self::finish`] would leave in the page if
+    /// no more values came, given the length of `out`. It exceeds the
+    /// actual size by at most 1 byte.
+    pub fn estimated_len(&self, out_len: usize) -> usize {
+        let rle = if self.rle_len > 0 {
+            varint_len((self.rle_len as u64) << 1) + 1
+        } else {
+            0
+        };
+
+        // A pending partial group costs a byte in the open bit-packed run,
+        // or 2 bytes as a run of its own
+        let partial = if self.acc_len > 0 { 2 } else { 0 };
+        out_len - self.start + rle + partial
+    }
+
+    /// Appends the `len` bits of `bitmap` from bit `offset`.
+    pub fn push_bitmap(&mut self, out: &mut Vec<u8>, bitmap: &[u8], offset: usize, len: usize) {
+        let chunks = BitChunks::new(bitmap, offset, len);
+
+        for word in &chunks {
+            self.push_bits(out, word, 64);
+        }
+
+        let rest = chunks.remainder_len() as u32;
+
+        if rest > 0 {
+            self.push_bits(out, chunks.remainder_bits(), rest);
+        }
+    }
+
+    /// Appends `len` copies of `value`.
+    pub fn push_constant(&mut self, out: &mut Vec<u8>, value: bool, mut len: usize) {
+        let word = if value { u64::MAX } else { 0 };
+
+        while len > 0 {
+            if self.rle_len > 0 && self.rle_value == value {
+                self.rle_len += len;
+                self.values += len;
+                return;
+            }
+
+            let n = len.min(64);
+            self.push_bits(out, word & low_bits(n as u32), n as u32);
+            len -= n;
+        }
+    }
+
+    /// Appends the low `n` (at most 64) bits of `bits`.
+    #[inline]
+    pub fn push_bits(&mut self, out: &mut Vec<u8>, bits: u64, n: u32) {
+        debug_assert!(n <= 64);
+        let n = n.min(64);
+        self.values += n as usize;
+        let mut bits = u128::from(self.acc) | (u128::from(bits & low_bits(n)) << self.acc_len);
+        let mut len = self.acc_len + n;
+        loop {
+            if self.rle_len > 0 {
+                let same = if self.rle_value {
+                    (!bits).trailing_zeros()
+                } else {
+                    bits.trailing_zeros()
+                }
+                .min(len);
+
+                self.rle_len += same as usize;
+                bits >>= same;
+                len -= same;
+
+                if len == 0 {
+                    break;
+                }
+
+                self.close_rle(out);
+            }
+
+            if len >= 64 && self.groups + 8 <= MAX_GROUPS && !has_uniform_byte(bits as u64) {
+                // Eight bit-packed groups at once
+                self.open_packed(out);
+                out.extend_from_slice(&(bits as u64).to_le_bytes());
+                self.groups += 8;
+
+                if self.groups == MAX_GROUPS {
+                    self.close_packed(out);
+                }
+
+                bits >>= 64;
+                len -= 64;
+                continue;
+            }
+
+            if len < 8 {
+                break;
+            }
+
+            let group = bits as u8;
+            bits >>= 8;
+            len -= 8;
+
+            if group == 0 || group == u8::MAX {
+                self.close_packed(out);
+                self.rle_value = group != 0;
+                self.rle_len = 8;
+            } else {
+                self.open_packed(out);
+                out.push(group);
+                self.groups += 1;
+
+                if self.groups == MAX_GROUPS {
+                    self.close_packed(out);
+                }
+            }
+        }
+
+        self.acc = bits as u64;
+        self.acc_len = len;
+    }
+
+    /// Writes the rest of the page and its length prefix.
+    pub fn finish(&mut self, out: &mut Vec<u8>) {
+        if self.rle_len > 0 {
+            debug_assert_eq!(self.acc_len, 0);
+            self.close_rle(out);
+        } else if self.acc_len > 0 {
+            let (bits, len) = (self.acc, self.acc_len);
+
+            if self.groups == 0 && (bits == 0 || bits == low_bits(len)) {
+                self.rle_value = bits != 0;
+                self.rle_len = len as usize;
+                self.close_rle(out);
+            } else {
+                self.open_packed(out);
+                out.push(bits as u8);
+                self.groups += 1;
+            }
+        }
+
+        self.close_packed(out);
+        let len = (out.len() - self.start - 4) as u32;
+        out[self.start..self.start + 4].copy_from_slice(&len.to_le_bytes());
+        *self = Self::default();
+    }
+
+    #[inline]
+    fn open_packed(&mut self, out: &mut Vec<u8>) {
+        if self.groups == 0 {
+            self.packed_at = out.len();
+            out.push(0);
+        }
+    }
+
+    #[inline]
+    fn close_packed(&mut self, out: &mut [u8]) {
+        if self.groups > 0 {
+            out[self.packed_at] = ((self.groups << 1) | 1) as u8;
+            self.groups = 0;
+        }
+    }
+
+    fn close_rle(&mut self, out: &mut Vec<u8>) {
+        write_varint(out, (self.rle_len as u64) << 1);
+        out.push(u8::from(self.rle_value));
+        self.rle_len = 0;
+    }
+}
+
+/// Whether a byte of `x` is 0x00 or 0xFF.
+#[inline(always)]
+fn has_uniform_byte(x: u64) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let zero = |v: u64| v.wrapping_sub(LO) & !v & HI != 0;
+    zero(x) || zero(!x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniform_bytes() {
+        assert!(has_uniform_byte(0));
+        assert!(has_uniform_byte(u64::MAX));
+        assert!(has_uniform_byte(0x0102_0304_0506_FF08));
+        assert!(has_uniform_byte(0x0102_0304_0500_0708));
+        assert!(!has_uniform_byte(0x0102_0304_0506_0708));
+        assert!(!has_uniform_byte(0x7F80_FE01_0102_0304));
+
+        for b in 1..255u64 {
+            assert!(!has_uniform_byte(b * 0x0101_0101_0101_0101), "{b}");
+        }
+    }
+}

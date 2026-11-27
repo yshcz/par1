@@ -1,0 +1,1175 @@
+//! Arrow primitive arrays in `INT32`, `INT64`, `FLOAT` and `DOUBLE` columns:
+//! dictionary encoding with [`FixedDictionary`], falling back to PLAIN,
+//! `BYTE_STREAM_SPLIT` or `DELTA_BINARY_PACKED`.
+//!
+//! Each dictionary step gathers the valid physical values of up to a check
+//! interval of rows into one slice (the Arrow values themselves when they
+//! need no conversion and have no nulls), finds their min / max in one
+//! vectorized pass, and interns the slice with that range as the hint for
+//! the direct table. The same min / max make the page statistics, so the
+//! values are read once for both. `DELTA_BINARY_PACKED` steps encode the
+//! gathered slice in the same way, and `BYTE_STREAM_SPLIT` pages gather
+//! each segment when the page is encoded.
+
+use arrow_array::types::*;
+use arrow_array::{Array, ArrowPrimitiveType, DictionaryArray, PrimitiveArray};
+use arrow_buffer::ArrowNativeType;
+use arrow_schema::{DataType, TimeUnit};
+use par1_format::errors::Result;
+use par1_format::schema::{ColumnDescriptor, ColumnPath};
+use par1_format::statistics::Statistics;
+use par1_format::types::{Encoding, SortOrder, Type as PhysicalType};
+
+use super::Segment;
+use super::bloom::{ChunkHashes, ChunkSummary};
+use super::dictionary::{AbandonPolicy, Dictionary};
+use super::encoding::{PageCut, delta_layout, fallback_encoding};
+use super::values::{
+    Decision, PageStats, Step, ValueEncoder, ValuesPage, downcast, page_row_limit, plain_page_rows,
+};
+use crate::properties::{EnabledStatistics, WriterProperties};
+use crate::stats::{IndexOrder, MinMax, StatsValue, le_order};
+use par1_arrow::dict_input::{Cached, Remap, downcast_keyed, is_keyed, keyed_state, keyed_values};
+use par1_kernel::byte_stream_split::ByteStreamSplitEncoder;
+use par1_kernel::delta::{DeltaBitPackEncoder, DeltaInt};
+use par1_kernel::dict::{FixedDictionary, FixedValue};
+use par1_kernel::plain::{self, PlainValue};
+use par1_kernel::validity::{compact_into, prefix_with_values, valid_runs};
+
+/// Probe length, in buckets, that signals colliding input, abandoning the
+/// dictionary. The table picks new hash multipliers first.
+const MAX_PROBE_LEN: usize = 32;
+
+/// Appends the valid values of `array[offset..offset + len]` to the page
+/// buffer. The `bool` says whether that range has any nulls.
+pub(crate) type AppendFn = fn(&dyn Array, usize, usize, bool, &mut Vec<u8>) -> Result<()>;
+
+/// Returns the valid physical values of `array[offset..offset + len]`: the
+/// array's own values if they need no conversion and the range has no nulls,
+/// else the values written to the scratch vector. The `bool` says whether
+/// the range has any nulls.
+pub(crate) type GatherFn<P> =
+    for<'a> fn(&'a dyn Array, usize, usize, bool, &'a mut Vec<P>) -> Result<&'a [P]>;
+
+/// Returns the PLAIN bytes of `array[offset..offset + len]`, which has no
+/// nulls, if the array stores them as they are.
+type BorrowFn = for<'a> fn(&'a dyn Array, usize, usize) -> Result<&'a [u8]>;
+
+/// The kernels reading one Arrow type into physical values `P`.
+#[derive(Clone, Copy)]
+pub(crate) struct Kernels<P> {
+    append: AppendFn,
+    gather: GatherFn<P>,
+    borrow: Option<BorrowFn>,
+}
+
+/// A physical value of a primitive column.
+pub(crate) trait PhysicalValue: StatsValue + FixedValue + ArrowNativeType {
+    /// The `DELTA_BINARY_PACKED` integer of the type; floats have none, and
+    /// name an integer only to fill the type parameter.
+    type Delta: DeltaInt;
+
+    /// `values` as `DELTA_BINARY_PACKED` integers, if the type is one.
+    fn as_delta(values: &[Self]) -> Option<&[Self::Delta]>;
+}
+
+impl PhysicalValue for i32 {
+    type Delta = i32;
+    fn as_delta(values: &[Self]) -> Option<&[i32]> {
+        Some(values)
+    }
+}
+
+impl PhysicalValue for i64 {
+    type Delta = i64;
+    fn as_delta(values: &[Self]) -> Option<&[i64]> {
+        Some(values)
+    }
+}
+
+impl PhysicalValue for f32 {
+    type Delta = i32;
+    fn as_delta(_: &[Self]) -> Option<&[i32]> {
+        None
+    }
+}
+
+impl PhysicalValue for f64 {
+    type Delta = i64;
+    fn as_delta(_: &[Self]) -> Option<&[i64]> {
+        None
+    }
+}
+
+/// The encoding of the pages that do not use the dictionary.
+#[derive(Debug)]
+pub(crate) enum Fallback<D: DeltaInt> {
+    Plain,
+    Split(ByteStreamSplitEncoder),
+    /// Encoded as the rows are taken, the blocks to `blocks`, so that pages
+    /// end where the running size estimate reaches the page size limit.
+    Delta {
+        encoder: Box<DeltaBitPackEncoder<D>>,
+        blocks: Vec<u8>,
+        cut: PageCut,
+    },
+}
+
+impl<D: DeltaInt> Fallback<D> {
+    /// The fallback of the column `descr` of `P`, or `None` for an encoding
+    /// this writer cannot write it in.
+    fn try_new<P: PhysicalValue<Delta = D>>(
+        descr: &ColumnDescriptor,
+        props: &WriterProperties,
+    ) -> Option<Self> {
+        Some(match fallback_encoding(descr, props) {
+            Encoding::PLAIN => Self::Plain,
+            Encoding::BYTE_STREAM_SPLIT => {
+                Self::Split(ByteStreamSplitEncoder::try_new(P::WIDTH).ok()?)
+            }
+            Encoding::DELTA_BINARY_PACKED if P::as_delta(&[]).is_some() => {
+                let mut encoder = DeltaBitPackEncoder::new(delta_layout::<D>(descr, props));
+                encoder.begin_open();
+                Self::Delta {
+                    encoder: Box::new(encoder),
+                    blocks: Vec::new(),
+                    cut: PageCut::new(props.column_data_page_size_limit(descr.path())),
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    fn encoding(&self) -> Encoding {
+        match self {
+            Self::Plain => Encoding::PLAIN,
+            Self::Split(_) => Encoding::BYTE_STREAM_SPLIT,
+            Self::Delta { .. } => Encoding::DELTA_BINARY_PACKED,
+        }
+    }
+
+    /// Drops the open page.
+    fn clear(&mut self) {
+        if let Self::Delta {
+            encoder,
+            blocks,
+            cut,
+        } = self
+        {
+            encoder.begin_open();
+            blocks.clear();
+            cut.reset();
+        }
+    }
+}
+
+/// The entries of the Arrow dictionary of `DictionaryArray` input, as
+/// physical values, and their Parquet dictionary keys.
+#[derive(Debug, Default)]
+struct Keyed<P> {
+    entries: Cached,
+    physical: Vec<P>,
+    remap: Remap,
+    /// Physical values of the entries being interned.
+    pending: Vec<P>,
+}
+
+impl<P: PhysicalValue> Keyed<P> {
+    /// Converts the entries of the dictionary of `array`, unless they are
+    /// those of the last one.
+    fn load(&mut self, array: &DictionaryArray<UInt32Type>, gather: GatherFn<P>) -> Result<()> {
+        let values = array.values();
+
+        if self.entries.is_of(values.as_ref()) {
+            return Ok(());
+        }
+
+        let mut scratch = std::mem::take(&mut self.pending);
+        let result = gather(values.as_ref(), 0, values.len(), false, &mut scratch).map(|p| {
+            self.physical.clear();
+            self.physical.extend_from_slice(p);
+        });
+
+        self.pending = scratch;
+
+        if result.is_err() {
+            self.entries.clear();
+        }
+
+        result
+    }
+
+    /// Writes the physical values of the valid rows `offset..offset + len`
+    /// of `array` to `out`, and returns them.
+    fn gather<'a>(
+        &self,
+        array: &DictionaryArray<UInt32Type>,
+        offset: usize,
+        len: usize,
+        out: &'a mut Vec<P>,
+    ) -> &'a [P] {
+        let keys = &array.keys().values()[offset..offset + len];
+        let physical = self.physical.as_slice();
+        out.clear();
+
+        for (s, e) in valid_runs(array.nulls(), offset, len) {
+            out.extend(keys[s..e].iter().map(|&k| physical[k as usize]));
+        }
+
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Config {
+    unsigned: bool,
+    /// Rows per page in the fallback encoding, from the row count limit and,
+    /// for encodings of known size, the byte limit.
+    fallback_rows: usize,
+    statistics: EnabledStatistics,
+    header_statistics: bool,
+}
+
+/// Encoder of a fixed-width physical type `P`, reading one Arrow type.
+pub(crate) struct PrimitiveEncoder<P: PhysicalValue> {
+    kernels: Kernels<P>,
+    config: Config,
+    dict: Dictionary<FixedDictionary<P::Bits>>,
+    fallback: Fallback<P::Delta>,
+    /// For `DictionaryArray` input, made on its first array.
+    keyed: Option<Box<Keyed<P>>>,
+    /// Gathered or converted values of one step, or of one segment of a
+    /// `BYTE_STREAM_SPLIT` page.
+    scratch: Vec<P>,
+    /// Min, max and NaN count of the open page, if dictionary-encoded or
+    /// `DELTA_BINARY_PACKED`.
+    page: MinMax<P>,
+    page_nans: u64,
+    /// Whether the min and max of the open dictionary-encoded page's keys
+    /// are still to be merged into [`Self::page`], as for `DictionaryArray`
+    /// input of a type without NaNs.
+    page_keyed: bool,
+    /// Which keys the open page refers to, while finding their min and max.
+    seen: Vec<bool>,
+    chunk: MinMax<P>,
+    chunk_nans: Option<u64>,
+    hashes: Option<Box<ChunkHashes>>,
+}
+
+impl<P: PhysicalValue> std::fmt::Debug for PrimitiveEncoder<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrimitiveEncoder")
+            .field("config", &self.config)
+            .field("dict", &self.dict)
+            .field("fallback", &self.fallback.encoding())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P: PhysicalValue> PrimitiveEncoder<P> {
+    fn new(
+        kernels: Kernels<P>,
+        unsigned: bool,
+        fallback: Fallback<P::Delta>,
+        policy: AbandonPolicy,
+        path: &ColumnPath,
+        props: &WriterProperties,
+    ) -> Self {
+        let statistics = props.statistics_enabled(path);
+        let fallback_rows = match fallback {
+            Fallback::Delta { .. } => page_row_limit(props, path),
+            _ => plain_page_rows(props, path, 8 * P::WIDTH),
+        };
+
+        Self {
+            kernels,
+            config: Config {
+                unsigned,
+                fallback_rows,
+                statistics,
+                header_statistics: statistics == EnabledStatistics::Page
+                    && props.write_page_header_statistics(path),
+            },
+            dict: Dictionary::new(FixedDictionary::new(), props, path, MAX_PROBE_LEN, policy),
+            fallback,
+            keyed: None,
+            scratch: Vec::new(),
+            page: MinMax::default(),
+            page_nans: 0,
+            page_keyed: false,
+            seen: Vec::new(),
+            chunk: MinMax::default(),
+            chunk_nans: None,
+            hashes: None,
+        }
+    }
+
+    /// The valid physical values of the rows `offset..offset + len` of
+    /// `array`, of plain or dictionary input, see [`GatherFn`].
+    fn gather_rows<'a>(
+        kernels: Kernels<P>,
+        keyed: Option<&mut Keyed<P>>,
+        array: &'a dyn Array,
+        offset: usize,
+        len: usize,
+        has_nulls: bool,
+        scratch: &'a mut Vec<P>,
+    ) -> Result<&'a [P]> {
+        match keyed {
+            None => (kernels.gather)(array, offset, len, has_nulls, scratch),
+            Some(keyed) => {
+                let array = downcast_keyed(array)?;
+                keyed.load(array, kernels.gather)?;
+                Ok(keyed.gather(array, offset, len, scratch))
+            }
+        }
+    }
+
+    /// A dictionary step of `DictionaryArray` input: maps the keys of the
+    /// valid rows `offset..offset + rows` to Parquet keys.
+    fn keyed_step(&mut self, array: &dyn Array, offset: usize, rows: usize) -> Result<()> {
+        let array = downcast_keyed(array)?;
+        let unsigned = self.config.unsigned;
+        let keyed = &mut **self.keyed.get_or_insert_with(Box::default);
+        keyed.load(array, self.kernels.gather)?;
+
+        if self.config.statistics != EnabledStatistics::None {
+            if P::IS_FLOAT {
+                // NaNs are counted per row
+                let physical = keyed.gather(array, offset, rows, &mut self.scratch);
+                if let Some((min, max, nans)) = P::min_max_values(physical, unsigned) {
+                    self.page.update(min, max, unsigned);
+                    self.page_nans += nans;
+                }
+            } else {
+                // The min and max of the page's distinct keys, once it is complete
+                self.page_keyed = true;
+            }
+        }
+
+        let Keyed {
+            physical,
+            remap,
+            pending,
+            ..
+        } = keyed;
+        let dict = &mut self.dict;
+
+        remap.map(array, offset, rows, &mut dict.keys, |entries, out| {
+            pending.clear();
+            pending.extend(entries.iter().map(|&k| physical[k as usize]));
+            let range = match P::IS_FLOAT {
+                true => None,
+                false => P::min_max_values(pending, unsigned).map(|(min, max, _)| (min, max)),
+            };
+
+            dict.values.intern(pending, range, out)
+        })
+    }
+
+    /// Merges the min and max of the values of the open dictionary-encoded
+    /// page's keys into the page's, if [`Self::page_keyed`].
+    fn merge_key_min_max(&mut self) {
+        if !std::mem::take(&mut self.page_keyed) {
+            return;
+        }
+
+        let keys = self.dict.keys.as_slice();
+        let distinct = self.dict.values.len();
+        let page = self.dict.values.page_bytes();
+        let value = |k: u32| {
+            let at = k as usize * P::WIDTH;
+            P::from_le(&page[at..at + P::WIDTH])
+        };
+
+        self.scratch.clear();
+
+        if 2 * distinct < keys.len() {
+            // One store per value, after which each distinct key is read once
+            self.seen.clear();
+            self.seen.resize(distinct, false);
+
+            for &k in keys {
+                self.seen[k as usize] = true;
+            }
+
+            let seen = self.seen.as_slice();
+            let referred = (0..distinct as u32).filter(|&k| seen[k as usize]);
+            self.scratch.extend(referred.map(value));
+        } else {
+            self.scratch.extend(keys.iter().map(|&k| value(k)));
+        }
+
+        let unsigned = self.config.unsigned;
+
+        if let Some((min, max, _)) = P::min_max_values(&self.scratch, unsigned) {
+            self.page.update(min, max, unsigned);
+        }
+    }
+
+    /// The min, max and NaN count of the open page, if it has values,
+    /// leaving them empty for the next page.
+    fn take_page_min_max(&mut self) -> Option<(P, P, u64)> {
+        let page = std::mem::take(&mut self.page);
+        let nans = std::mem::take(&mut self.page_nans);
+        page.min.zip(page.max).map(|(min, max)| (min, max, nans))
+    }
+
+    /// Merges a page's min, max and NaN count into the chunk statistics, and
+    /// returns the page statistics.
+    fn page_stats(&mut self, (min, max, nans): (P, P, u64), null_count: u64) -> PageStats {
+        let unsigned = self.config.unsigned;
+        self.chunk.update(min, max, unsigned);
+        let nan_count = P::IS_FLOAT.then_some(nans);
+
+        if let Some(n) = nan_count {
+            *self.chunk_nans.get_or_insert(0) += n;
+        }
+
+        let header = self.config.header_statistics.then(|| {
+            Statistics::new(Some(min.into()), Some(max.into()))
+                .with_null_count(Some(null_count))
+                .with_nan_count(nan_count)
+        });
+
+        PageStats {
+            min: min.to_le_vec(),
+            max: max.to_le_vec(),
+            nan_count,
+            header,
+        }
+    }
+
+    /// A step of a `DELTA_BINARY_PACKED` page: encodes the valid values of
+    /// the longest prefix of the rows that fits the next cut.
+    fn delta_step(
+        &mut self,
+        array: &dyn Array,
+        offset: usize,
+        rows: usize,
+        force: bool,
+    ) -> Result<Step> {
+        let Fallback::Delta {
+            encoder,
+            blocks,
+            cut,
+        } = &mut self.fallback
+        else {
+            unreachable!("not DELTA_BINARY_PACKED");
+        };
+
+        let cap = if force { usize::MAX } else { cut.step_values() };
+        let (rows, values) = prefix_with_values(array.nulls(), offset, rows, cap);
+
+        if rows == 0 {
+            return Ok(Step::FlushPage);
+        }
+
+        let keyed = keyed_state(&mut self.keyed, array);
+        let has_nulls = values < rows;
+        let scratch = &mut self.scratch;
+        let physical =
+            Self::gather_rows(self.kernels, keyed, array, offset, rows, has_nulls, scratch)?;
+        debug_assert_eq!(physical.len(), values);
+
+        if self.config.statistics != EnabledStatistics::None
+            && let Some((min, max, nans)) = P::min_max_values(physical, self.config.unsigned)
+        {
+            self.page.update(min, max, self.config.unsigned);
+            self.page_nans += nans;
+        }
+
+        if let Some(hashes) = &mut self.hashes {
+            hashes.insert_plain(physical)?;
+        }
+
+        if let Some(ints) = P::as_delta(physical) {
+            encoder.put(blocks, ints);
+        }
+
+        cut.took(values, encoder.estimated_len());
+
+        Ok(Step::Took(rows))
+    }
+
+    /// Encodes the open page's values in the fallback encoding to `out`,
+    /// returning their min, max and NaN count, if any.
+    fn encode_fallback(
+        &mut self,
+        segments: &[Segment],
+        out: &mut Vec<u8>,
+    ) -> Result<Option<(P, P, u64)>> {
+        let stats = self.config.statistics != EnabledStatistics::None;
+        let unsigned = self.config.unsigned;
+
+        match &mut self.fallback {
+            Fallback::Plain => {
+                let values_start = out.len();
+
+                for s in segments {
+                    let (array, has_nulls) = (s.array.as_ref(), s.nulls > 0);
+
+                    match keyed_state(&mut self.keyed, array) {
+                        None => (self.kernels.append)(array, s.offset, s.len, has_nulls, out)?,
+                        keyed => {
+                            let (o, l) = (s.offset, s.len);
+                            let scratch = &mut self.scratch;
+                            let physical =
+                                Self::gather_rows(self.kernels, keyed, array, o, l, true, scratch)?;
+                            plain::encode(physical, None, out);
+                        }
+                    }
+                }
+
+                if let Some(hashes) = &mut self.hashes {
+                    hashes.insert_fixed(&out[values_start..], P::WIDTH)?;
+                }
+
+                Ok(stats
+                    .then(|| P::min_max(&out[values_start..], unsigned))
+                    .flatten())
+            }
+            Fallback::Split(split) => {
+                let values = segments.iter().map(|s| s.len - s.nulls).sum::<usize>();
+                split.begin(out, values);
+
+                for s in segments {
+                    let (array, has_nulls) = (s.array.as_ref(), s.nulls > 0);
+                    let keyed = keyed_state(&mut self.keyed, array);
+                    let scratch = &mut self.scratch;
+                    let physical = Self::gather_rows(
+                        self.kernels,
+                        keyed,
+                        array,
+                        s.offset,
+                        s.len,
+                        has_nulls,
+                        scratch,
+                    )?;
+
+                    if stats && let Some((min, max, nans)) = P::min_max_values(physical, unsigned) {
+                        self.page.update(min, max, unsigned);
+                        self.page_nans += nans;
+                    }
+
+                    if let Some(hashes) = &mut self.hashes {
+                        hashes.insert_plain(physical)?;
+                    }
+
+                    split.put_values(out, physical)?;
+                }
+
+                split.finish()?;
+
+                Ok(self.take_page_min_max())
+            }
+            Fallback::Delta {
+                encoder,
+                blocks,
+                cut,
+            } => {
+                encoder.finish_open(blocks, out);
+                out.extend_from_slice(blocks);
+                blocks.clear();
+                cut.reset();
+                encoder.begin_open();
+                Ok(self.take_page_min_max())
+            }
+        }
+    }
+}
+
+impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
+    fn check_array(&mut self, array: &dyn Array) -> Result<()> {
+        let array = match is_keyed(array) {
+            false => array,
+            true => downcast_keyed(array)?.values().as_ref(),
+        };
+        (self.kernels.append)(array, 0, 0, false, &mut Vec::new())
+    }
+
+    fn page_rows(&self) -> usize {
+        if self.dict.is_fallback() {
+            self.config.fallback_rows
+        } else {
+            self.dict.page_rows()
+        }
+    }
+
+    fn step(&mut self, array: &dyn Array, offset: usize, rows: usize, force: bool) -> Result<Step> {
+        if self.dict.is_fallback() {
+            return match self.fallback {
+                Fallback::Delta { .. } => self.delta_step(array, offset, rows, force),
+                _ => Ok(Step::Took(rows)),
+            };
+        }
+
+        let limits = self.dict.limits(rows, force);
+        let mut by_bytes = limits.bytes / P::WIDTH;
+
+        if by_bytes == 0 && limits.force_first {
+            by_bytes = 1;
+        }
+
+        let (rows, values) = prefix_with_values(
+            array.nulls(),
+            offset,
+            limits.rows,
+            limits.values.min(by_bytes),
+        );
+
+        if rows == 0 {
+            return Ok(self.dict.blocked());
+        }
+
+        if is_keyed(array) {
+            self.keyed_step(array, offset, rows)?;
+            self.dict.took(rows, values, values * P::WIDTH);
+            return Ok(Step::Took(rows));
+        }
+
+        let gather = self.kernels.gather;
+        let physical = gather(array, offset, rows, values < rows, &mut self.scratch)?;
+        debug_assert_eq!(physical.len(), values);
+        let unsigned = self.config.unsigned;
+
+        if let Some((min, max, nans)) = P::min_max_values(physical, unsigned) {
+            self.page.update(min, max, unsigned);
+            self.page_nans += nans;
+            let range = (!P::IS_FLOAT).then_some((min, max));
+            self.dict
+                .values
+                .intern(physical, range, &mut self.dict.keys)?;
+        }
+
+        self.dict.took(rows, values, values * P::WIDTH);
+
+        Ok(Step::Took(rows))
+    }
+
+    fn plain_value_bits(&self) -> u64 {
+        match (self.dict.is_fallback(), &self.fallback) {
+            (true, Fallback::Plain | Fallback::Split(_)) => 8 * P::WIDTH as u64,
+            _ => 0,
+        }
+    }
+
+    fn check_due(&self) -> bool {
+        self.dict.check_due()
+    }
+
+    fn check(&mut self) -> Decision {
+        self.dict.check()
+    }
+
+    fn switch_to_fallback(&mut self) {
+        self.dict.switch_to_fallback();
+    }
+
+    fn discard_dictionary(&mut self) {
+        self.dict.discard();
+
+        if let Some(keyed) = &mut self.keyed {
+            keyed.remap.clear();
+        }
+
+        self.page = MinMax::default();
+        self.page_nans = 0;
+        self.page_keyed = false;
+    }
+
+    fn estimated_page_bytes(&self, values: usize) -> usize {
+        if !self.dict.is_fallback() {
+            return self.dict.keys_bound();
+        }
+
+        match &self.fallback {
+            Fallback::Delta { encoder, .. } => encoder.estimated_len(),
+            _ => values * P::WIDTH,
+        }
+    }
+
+    fn estimated_dictionary_bytes(&self) -> usize {
+        self.dict.page_len()
+    }
+
+    fn header_value_len(&self) -> Option<usize> {
+        self.config.header_statistics.then_some(P::WIDTH)
+    }
+
+    fn encode_page(
+        &mut self,
+        segments: &[Segment],
+        null_count: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<ValuesPage> {
+        let (min_max, encoding) = if self.dict.is_fallback() {
+            self.dict.fallback_page_written();
+            let min_max = self.encode_fallback(segments, out)?;
+            (min_max, self.fallback.encoding())
+        } else {
+            self.merge_key_min_max();
+            self.dict.encode_keys(out)?;
+            (self.take_page_min_max(), Encoding::RLE_DICTIONARY)
+        };
+
+        let stats = match self.config.statistics {
+            EnabledStatistics::None => None,
+            _ => min_max.map(|m| self.page_stats(m, null_count as u64)),
+        };
+
+        Ok(ValuesPage {
+            encoding,
+            stats,
+            unencoded_bytes: None,
+        })
+    }
+
+    fn borrow_page<'a>(
+        &mut self,
+        segments: &'a [Segment],
+        null_count: usize,
+    ) -> Result<Option<(&'a [u8], ValuesPage)>> {
+        if !self.dict.is_fallback() || !matches!(self.fallback, Fallback::Plain) {
+            return Ok(None);
+        }
+
+        let Some(borrow) = self.kernels.borrow else {
+            return Ok(None);
+        };
+
+        let [s] = segments else {
+            return Ok(None);
+        };
+
+        if s.nulls > 0 || is_keyed(s.array.as_ref()) {
+            return Ok(None);
+        }
+
+        let bytes = borrow(s.array.as_ref(), s.offset, s.len)?;
+        self.dict.fallback_page_written();
+
+        if let Some(hashes) = &mut self.hashes {
+            hashes.insert_fixed(bytes, P::WIDTH)?;
+        }
+
+        let stats = match self.config.statistics {
+            EnabledStatistics::None => None,
+            _ => P::min_max(bytes, self.config.unsigned)
+                .map(|m| self.page_stats(m, null_count as u64)),
+        };
+
+        Ok(Some((
+            bytes,
+            ValuesPage {
+                encoding: Encoding::PLAIN,
+                stats,
+                unencoded_bytes: None,
+            },
+        )))
+    }
+
+    fn dictionary_page(&self) -> Option<(&[u8], usize)> {
+        self.dict.dictionary_page()
+    }
+
+    fn index_order(&self) -> IndexOrder {
+        le_order::<P>(self.config.unsigned)
+    }
+
+    fn is_float(&self) -> bool {
+        P::IS_FLOAT
+    }
+
+    fn take_chunk_statistics(
+        &mut self,
+        null_count: u64,
+        signed: bool,
+        distinct: Option<u64>,
+    ) -> Statistics {
+        let chunk = std::mem::take(&mut self.chunk);
+        let (min, max) = (chunk.min.map(P::into), chunk.max.map(P::into));
+        let encoding = if signed {
+            par1_format::statistics::MinMaxEncoding::CurrentAndDeprecated
+        } else {
+            par1_format::statistics::MinMaxEncoding::Current
+        };
+        Statistics::new(min, max)
+            .with_distinct_count(distinct)
+            .with_null_count(Some(null_count))
+            .with_nan_count(self.chunk_nans.take())
+            .with_min_max_encoding(encoding)
+    }
+
+    fn set_hashes(&mut self, hashes: Box<ChunkHashes>) {
+        self.hashes = Some(hashes);
+    }
+
+    fn hashes(&self) -> Option<&ChunkHashes> {
+        self.hashes.as_deref()
+    }
+
+    fn take_summary(&mut self, bloom: bool) -> Result<ChunkSummary> {
+        let Some(hashes) = &mut self.hashes else {
+            return Ok(ChunkSummary::default());
+        };
+
+        let dictionary = self.dict.dictionary_page();
+        hashes.finish(bloom, dictionary.map(|(_, n)| n), |h| match dictionary {
+            Some((values, _)) => h.insert_fixed(values, P::WIDTH),
+            None => Ok(()),
+        })
+    }
+
+    fn reset(&mut self) {
+        if let Some(hashes) = &mut self.hashes {
+            hashes.clear();
+        }
+
+        self.chunk = MinMax::default();
+        self.chunk_nans = None;
+        self.dict.reset();
+        self.fallback.clear();
+
+        if let Some(keyed) = &mut self.keyed {
+            keyed.remap.clear();
+        }
+
+        self.page = MinMax::default();
+        self.page_nans = 0;
+        self.page_keyed = false;
+    }
+}
+
+fn downcast_primitive<S: ArrowPrimitiveType>(array: &dyn Array) -> Result<&PrimitiveArray<S>> {
+    downcast::<PrimitiveArray<S>>(array, S::DATA_TYPE)
+}
+
+/// Appends Arrow values whose native representation is the PLAIN encoding.
+fn append_native_values<S>(
+    array: &dyn Array,
+    offset: usize,
+    len: usize,
+    has_nulls: bool,
+    out: &mut Vec<u8>,
+) -> Result<()>
+where
+    S: ArrowPrimitiveType,
+    S::Native: PlainValue,
+{
+    let array = downcast_primitive::<S>(array)?;
+    let mask = array.nulls().filter(|_| has_nulls).map(|n| (n, offset));
+    plain::encode(&array.values()[offset..offset + len], mask, out);
+
+    Ok(())
+}
+
+/// Appends `convert(v)` for the valid Arrow values `v`.
+#[inline(always)]
+fn append_converted_values<S, P>(
+    array: &dyn Array,
+    offset: usize,
+    len: usize,
+    has_nulls: bool,
+    out: &mut Vec<u8>,
+    convert: impl Fn(S::Native) -> P + Copy,
+) -> Result<()>
+where
+    S: ArrowPrimitiveType,
+    P: PlainValue,
+{
+    let array = downcast_primitive::<S>(array)?;
+    let mask = array.nulls().filter(|_| has_nulls).map(|n| (n, offset));
+    plain::encode_mapped(&array.values()[offset..offset + len], mask, out, |v| {
+        convert(v).plain_bytes()
+    });
+
+    Ok(())
+}
+
+/// Gathers Arrow values that are physical values, see [`GatherFn`].
+fn gather_native<'a, S>(
+    array: &'a dyn Array,
+    offset: usize,
+    len: usize,
+    has_nulls: bool,
+    scratch: &'a mut Vec<S::Native>,
+) -> Result<&'a [S::Native]>
+where
+    S: ArrowPrimitiveType,
+{
+    let array = downcast_primitive::<S>(array)?;
+    let values = &array.values()[offset..offset + len];
+
+    match array.nulls() {
+        Some(nulls) if has_nulls => {
+            scratch.clear();
+            compact_into(values, Some((nulls, offset)), scratch, |v| v);
+            Ok(scratch)
+        }
+        _ => Ok(values),
+    }
+}
+
+/// Gathers `convert(v)` for the valid Arrow values `v`, see [`GatherFn`].
+#[inline(always)]
+fn gather_converted<'a, S, P>(
+    array: &'a dyn Array,
+    offset: usize,
+    len: usize,
+    has_nulls: bool,
+    scratch: &'a mut Vec<P>,
+    convert: impl Fn(S::Native) -> P + Copy,
+) -> Result<&'a [P]>
+where
+    S: ArrowPrimitiveType,
+    P: Copy,
+{
+    let array = downcast_primitive::<S>(array)?;
+    let mask = array.nulls().filter(|_| has_nulls).map(|n| (n, offset));
+    scratch.clear();
+    compact_into(
+        &array.values()[offset..offset + len],
+        mask,
+        scratch,
+        convert,
+    );
+
+    Ok(scratch)
+}
+
+#[cfg(target_endian = "little")]
+fn borrow_native<S: ArrowPrimitiveType>(
+    array: &dyn Array,
+    offset: usize,
+    len: usize,
+) -> Result<&[u8]> {
+    use arrow_buffer::ToByteSlice;
+    let array = downcast_primitive::<S>(array)?;
+    Ok(array.values()[offset..offset + len].to_byte_slice())
+}
+
+/// The kernels of an Arrow type whose values are physical values.
+macro_rules! native {
+    ($t:ty) => {
+        Kernels {
+            append: append_native_values::<$t>,
+            gather: gather_native::<$t>,
+            #[cfg(target_endian = "little")]
+            borrow: Some(borrow_native::<$t>),
+            #[cfg(not(target_endian = "little"))]
+            borrow: None,
+        }
+    };
+}
+
+/// The kernels of an Arrow type whose values are converted with `$conv`.
+macro_rules! converted {
+    ($t:ty => $p:ty, $conv:expr) => {{
+        fn append(
+            array: &dyn Array,
+            offset: usize,
+            len: usize,
+            has_nulls: bool,
+            out: &mut Vec<u8>,
+        ) -> Result<()> {
+            append_converted_values::<$t, $p>(array, offset, len, has_nulls, out, $conv)
+        }
+        fn gather<'a>(
+            array: &'a dyn Array,
+            offset: usize,
+            len: usize,
+            has_nulls: bool,
+            scratch: &'a mut Vec<$p>,
+        ) -> Result<&'a [$p]> {
+            gather_converted::<$t, $p>(array, offset, len, has_nulls, scratch, $conv)
+        }
+        Kernels::<$p> {
+            append,
+            gather,
+            borrow: None,
+        }
+    }};
+}
+
+/// The kernels of an Arrow type whose values have the bits of physical
+/// values of another type.
+macro_rules! reinterpreted {
+    ($t:ty => $p:ty) => {{
+        fn gather<'a>(
+            array: &'a dyn Array,
+            offset: usize,
+            len: usize,
+            has_nulls: bool,
+            scratch: &'a mut Vec<$p>,
+        ) -> Result<&'a [$p]> {
+            gather_converted::<$t, $p>(array, offset, len, has_nulls, scratch, |v| v as $p)
+        }
+        Kernels::<$p> {
+            append: append_native_values::<$t>,
+            gather,
+            #[cfg(target_endian = "little")]
+            borrow: Some(borrow_native::<$t>),
+            #[cfg(not(target_endian = "little"))]
+            borrow: None,
+        }
+    }};
+}
+
+/// The INT32 conversion kernels for `data_type`.
+fn int32_kernels(data_type: &DataType) -> Option<Kernels<i32>> {
+    Some(match data_type {
+        DataType::Int8 => converted!(Int8Type => i32, |v| v as i32),
+        DataType::Int16 => converted!(Int16Type => i32, |v| v as i32),
+        DataType::Int32 => native!(Int32Type),
+        DataType::UInt8 => converted!(UInt8Type => i32, |v| v as i32),
+        DataType::UInt16 => converted!(UInt16Type => i32, |v| v as i32),
+        // Reinterpreted, as the C++ and Rust writers do.
+        DataType::UInt32 => reinterpreted!(UInt32Type => i32),
+        DataType::Date32 => native!(Date32Type),
+        DataType::Date64 => converted!(Date64Type => i32, |v| (v / 86_400_000) as i32),
+        DataType::Time32(TimeUnit::Second) => native!(Time32SecondType),
+        DataType::Time32(TimeUnit::Millisecond) => native!(Time32MillisecondType),
+        DataType::Decimal32(_, _) => native!(Decimal32Type),
+        DataType::Decimal64(_, _) => converted!(Decimal64Type => i32, |v| v as i32),
+        DataType::Decimal128(_, _) => converted!(Decimal128Type => i32, |v| v as i32),
+        DataType::Decimal256(_, _) => {
+            converted!(Decimal256Type => i32, |v| v.as_i128() as i32)
+        }
+        _ => return None,
+    })
+}
+
+/// The INT64 conversion kernels for `data_type`.
+fn int64_kernels(data_type: &DataType) -> Option<Kernels<i64>> {
+    Some(match data_type {
+        DataType::Int64 => native!(Int64Type),
+        DataType::UInt64 => reinterpreted!(UInt64Type => i64),
+        DataType::Date64 => native!(Date64Type),
+        DataType::Time64(TimeUnit::Microsecond) => native!(Time64MicrosecondType),
+        DataType::Time64(TimeUnit::Nanosecond) => native!(Time64NanosecondType),
+        DataType::Timestamp(TimeUnit::Second, _) => native!(TimestampSecondType),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => native!(TimestampMillisecondType),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => native!(TimestampMicrosecondType),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => native!(TimestampNanosecondType),
+        DataType::Duration(TimeUnit::Second) => native!(DurationSecondType),
+        DataType::Duration(TimeUnit::Millisecond) => native!(DurationMillisecondType),
+        DataType::Duration(TimeUnit::Microsecond) => native!(DurationMicrosecondType),
+        DataType::Duration(TimeUnit::Nanosecond) => native!(DurationNanosecondType),
+        DataType::Decimal32(_, _) => converted!(Decimal32Type => i64, |v| v as i64),
+        DataType::Decimal64(_, _) => native!(Decimal64Type),
+        DataType::Decimal128(_, _) => converted!(Decimal128Type => i64, |v| v as i64),
+        DataType::Decimal256(_, _) => {
+            converted!(Decimal256Type => i64, |v| v.as_i128() as i64)
+        }
+        _ => return None,
+    })
+}
+
+/// The encoder of the column `descr`, with the fallback encoding of the
+/// properties.
+fn encoder<P: PhysicalValue>(
+    kernels: Kernels<P>,
+    unsigned: bool,
+    descr: &ColumnDescriptor,
+    props: &WriterProperties,
+) -> Option<Box<dyn ValueEncoder>> {
+    let fallback = Fallback::try_new::<P>(descr, props)?;
+    let policy = AbandonPolicy::of(descr, props);
+    let path = descr.path();
+    let encoder = PrimitiveEncoder::new(kernels, unsigned, fallback, policy, path, props);
+    Some(Box::new(encoder))
+}
+
+/// The encoder for `data_type`, or a dictionary of it, stored in the column
+/// `descr`, or `None` if
+/// this writer cannot encode that combination yet.
+pub(crate) fn try_new(
+    data_type: &DataType,
+    descr: &ColumnDescriptor,
+    props: &WriterProperties,
+) -> Option<Box<dyn ValueEncoder>> {
+    let (data_type, _) = keyed_values(data_type);
+    let unsigned = descr.sort_order() == SortOrder::UNSIGNED;
+
+    match (descr.physical_type(), data_type) {
+        (PhysicalType::INT32, _) => encoder(int32_kernels(data_type)?, unsigned, descr, props),
+        (PhysicalType::INT64, _) => {
+            let kernels = int64_kernels(data_type)?;
+            encoder(kernels, unsigned, descr, props)
+        }
+        (PhysicalType::FLOAT, DataType::Float32) => {
+            encoder(native!(Float32Type), false, descr, props)
+        }
+        (PhysicalType::DOUBLE, DataType::Float64) => {
+            encoder(native!(Float64Type), false, descr, props)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::Int64Array;
+    use rand::prelude::*;
+
+    /// Steps through `values`, checking the keys, and returns whether the
+    /// dictionary ended up hashed.
+    fn intern(e: &mut PrimitiveEncoder<i64>, values: &[i64]) -> bool {
+        let array = Int64Array::from(values.to_vec());
+        let mut offset = 0;
+        while offset < values.len() {
+            match e
+                .step(&array, offset, values.len() - offset, false)
+                .unwrap()
+            {
+                Step::Took(n) => offset += n,
+                Step::Check => assert_eq!(e.check(), Decision::Keep),
+                Step::FlushPage => unreachable!("pages hold 20,000 rows"),
+            }
+        }
+
+        let keys = &e.dict.keys;
+        assert_eq!(keys.len(), values.len());
+
+        for (k, v) in keys.iter().zip(values) {
+            assert_eq!(e.dict.values.value(*k), *v as u64);
+        }
+
+        e.dict.encode_keys(&mut Vec::new()).unwrap();
+        e.take_page_min_max();
+        e.dict.values.is_hashed()
+    }
+
+    #[test]
+    fn strategies_follow_the_value_range() {
+        let props = WriterProperties::default();
+        let path = ColumnPath::from("c");
+        let mut e = PrimitiveEncoder::new(
+            native!(Int64Type),
+            false,
+            Fallback::Plain,
+            AbandonPolicy::Standard,
+            &path,
+            &props,
+        );
+        let mut rng = StdRng::seed_from_u64(2);
+        let dense: Vec<i64> = (0..10_000).map(|_| rng.random_range(-500..500)).collect();
+        assert!(!intern(&mut e, &dense));
+
+        // The direct table grows with the range, up to its limit
+        let wider: Vec<i64> = (0..10_000).map(|_| rng.random_range(0..100_000)).collect();
+        assert!(!intern(&mut e, &wider));
+        let far: Vec<i64> = (0..5000).map(|i| (1 << 40) | (i % 100)).collect();
+        assert!(intern(&mut e, &far));
+        e.reset();
+        assert!(!intern(&mut e, &dense));
+        e.reset();
+        let pool: Vec<i64> = (0..500).map(|_| rng.random::<i64>() >> 3 << 3).collect();
+        let sparse: Vec<i64> = (0..10_000)
+            .map(|_| pool[rng.random_range(0..pool.len())])
+            .collect();
+        assert!(intern(&mut e, &sparse));
+    }
+}

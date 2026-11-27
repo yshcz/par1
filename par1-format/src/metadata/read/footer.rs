@@ -1,0 +1,349 @@
+//! The footer: its location in the file and its `FileMetaData`.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use super::row_group::read_row_groups;
+use super::schema::read_schema;
+use super::{
+    DecodeResult, Fields, MetadataOptions, footer_error, lossy_string, read_list, require, skip_raw,
+};
+use crate::errors::{ParquetError, Result};
+use crate::metadata::{FileMetaData, KeyValue, PARQUET_MAGIC, ParquetMetaData};
+use crate::schema::SchemaDescriptor;
+use crate::thrift::{ElementType, FieldType, Reader, ThriftError};
+use crate::types::{ColumnOrder, SortOrder};
+
+/// The bytes after the footer: its length as a little-endian `u32` and
+/// [`PARQUET_MAGIC`].
+pub const FOOTER_TAIL_LEN: usize = 8;
+
+/// The magic of a file with an encrypted footer.
+const ENCRYPTED_FOOTER_MAGIC: &[u8; 4] = b"PARE";
+
+/// `KeyValue`: `key` and a stop.
+const MIN_KEY_VALUE_LEN: usize = 3;
+
+/// Where the footer of a file is, from [`locate_footer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FooterLocation {
+    file_len: u64,
+    metadata_len: usize,
+}
+
+impl FooterLocation {
+    /// The length of the Thrift `FileMetaData`.
+    #[inline]
+    pub fn metadata_len(&self) -> usize {
+        self.metadata_len
+    }
+
+    /// The file offset of the Thrift `FileMetaData`.
+    #[inline]
+    pub fn metadata_offset(&self) -> u64 {
+        self.file_len - FOOTER_TAIL_LEN as u64 - self.metadata_len as u64
+    }
+
+    /// The file range of the Thrift `FileMetaData`.
+    #[inline]
+    pub fn metadata_range(&self) -> Range<u64> {
+        let start = self.metadata_offset();
+        start..start + self.metadata_len as u64
+    }
+
+    /// The number of bytes at the end of the file that hold the footer and
+    /// its tail. [`locate_footer`] rejects a footer for which this would
+    /// overflow `usize` (only possible where `usize` has 32 bits).
+    #[inline]
+    pub fn footer_len(&self) -> usize {
+        self.metadata_len + FOOTER_TAIL_LEN
+    }
+
+    /// The Thrift `FileMetaData` within `tail`, the last bytes of the file,
+    /// if they hold all of it; otherwise read [`Self::metadata_range`].
+    pub fn metadata_in<'a>(&self, tail: &'a [u8]) -> Option<&'a [u8]> {
+        let start = tail.len().checked_sub(self.footer_len())?;
+        tail.get(start..start + self.metadata_len)
+    }
+}
+
+/// Reads the footer length from the last [`FOOTER_TAIL_LEN`] bytes of `tail`
+/// and checks the magic.
+fn tail_metadata_len(tail: &[u8]) -> Result<usize> {
+    let Some(&[l0, l1, l2, l3, m0, m1, m2, m3]) = tail.last_chunk::<FOOTER_TAIL_LEN>() else {
+        return Err(ParquetError::EOF(format!(
+            "A Parquet file ends with {FOOTER_TAIL_LEN} bytes of footer length and magic, got {} bytes",
+            tail.len()
+        )));
+    };
+    let magic = [m0, m1, m2, m3];
+    if &magic == ENCRYPTED_FOOTER_MAGIC {
+        return Err(ParquetError::NYI(
+            "Parquet files with an encrypted footer are not supported".to_string(),
+        ));
+    }
+    if &magic != PARQUET_MAGIC {
+        return Err(ParquetError::General(
+            "Invalid Parquet file. Corrupt footer".to_string(),
+        ));
+    }
+    let len = u32::from_le_bytes([l0, l1, l2, l3]);
+    // So that `FooterLocation::footer_len` cannot overflow; a footer that
+    // big could not be held in memory on such a target anyway.
+    usize::try_from(len)
+        .ok()
+        .filter(|len| len.checked_add(FOOTER_TAIL_LEN).is_some())
+        .ok_or_else(|| {
+            ParquetError::General(format!(
+                "Footer of {len} bytes and its tail do not fit usize"
+            ))
+        })
+}
+
+/// Finds the footer of a file of `file_len` bytes from `tail`, its last
+/// bytes (at least [`FOOTER_TAIL_LEN`]): checks the magic (an encrypted
+/// footer is [`ParquetError::NYI`]) and that the footer, its tail and the
+/// leading magic fit in the file.
+///
+/// ```
+/// use par1_format::metadata::locate_footer;
+///
+/// let file = [b"PAR1".as_slice(), &[0xaa; 20], &20u32.to_le_bytes(), b"PAR1"].concat();
+/// let tail = &file[file.len() - 28..];
+/// let footer = locate_footer(tail, file.len() as u64).unwrap();
+/// assert_eq!(footer.metadata_range(), 4..24);
+/// assert_eq!(footer.metadata_in(tail), Some(&[0xaa; 20][..]));
+/// assert!(footer.metadata_in(&tail[1..]).is_none());
+/// ```
+pub fn locate_footer(tail: &[u8], file_len: u64) -> Result<FooterLocation> {
+    if !u64::try_from(tail.len()).is_ok_and(|len| len <= file_len) {
+        return Err(ParquetError::General(format!(
+            "A tail of {} bytes is longer than the file of {file_len} bytes",
+            tail.len()
+        )));
+    }
+    let metadata_len = tail_metadata_len(tail)?;
+    let needed = (metadata_len as u64)
+        .saturating_add(FOOTER_TAIL_LEN as u64)
+        .saturating_add(PARQUET_MAGIC.len() as u64);
+    if needed > file_len {
+        return Err(ParquetError::General(format!(
+            "Invalid Parquet file. Reported metadata length of {metadata_len} + {FOOTER_TAIL_LEN} byte footer, but file is only {file_len} bytes"
+        )));
+    }
+    Ok(FooterLocation {
+        file_len,
+        metadata_len,
+    })
+}
+
+/// Decodes a footer as [`crate::metadata::write_footer`] appends it: `buf` ends with
+/// the Thrift `FileMetaData`, its length and [`PARQUET_MAGIC`]; bytes before
+/// the metadata are ignored. See [`read_file_metadata`].
+pub fn read_footer(buf: &[u8], options: &MetadataOptions) -> Result<ParquetMetaData> {
+    let len = tail_metadata_len(buf)?;
+    let end = buf.len() - FOOTER_TAIL_LEN;
+    let Some(start) = end.checked_sub(len) else {
+        return Err(ParquetError::EOF(format!(
+            "Footer of {len} bytes, but only {end} bytes precede its length"
+        )));
+    };
+    read_file_metadata(&buf[start..end], options)
+}
+
+/// Decodes the Thrift `FileMetaData`, the inverse of
+/// [`crate::metadata::write_file_metadata`]. The result has no page index (see
+/// [`read_page_indexes`](super::read_page_indexes)). Bytes after the struct are ignored.
+///
+/// The schema is rebuilt with [`schema_from_elements`](crate::schema::schema_from_elements); every row group
+/// must have one chunk per leaf, and the column orders, if any, one per
+/// leaf. Row group ordinals are kept as written: none are filled in.
+pub fn read_file_metadata(buf: &[u8], options: &MetadataOptions) -> Result<ParquetMetaData> {
+    let mut r = Reader::new(buf);
+    let mut version = None;
+    let mut schema: Option<Arc<SchemaDescriptor>> = None;
+    let mut num_rows = None;
+    let mut row_groups = None;
+    // The row groups, when they come before the schema they need.
+    let mut deferred_row_groups = None;
+    let mut key_value_metadata = None;
+    let mut created_by = None;
+    let mut column_orders = None;
+
+    let mut fields = Fields::default();
+    while let Some(f) = fields.next(&mut r).map_err(footer_error)? {
+        match (f.id, f.ty) {
+            (1, FieldType::I32) => version = Some(r.i32().map_err(footer_error)?),
+            (2, FieldType::List) => schema = Some(read_schema(&mut r, buf.len())?),
+            (3, FieldType::I64) => num_rows = Some(r.i64().map_err(footer_error)?),
+            // The schema cannot change after the row groups are decoded
+            // against it: a field cannot occur twice.
+            (4, FieldType::List) => match &schema {
+                Some(schema) => row_groups = Some(read_row_groups(&mut r, schema, options)?),
+                None => {
+                    deferred_row_groups = Some(skip_raw(&mut r, f.ty).map_err(footer_error)?);
+                }
+            },
+            (5, FieldType::List) => {
+                key_value_metadata = Some(read_key_values(&mut r).map_err(footer_error)?);
+            }
+            (6, FieldType::Binary) => {
+                created_by = Some(lossy_string(r.binary().map_err(footer_error)?));
+            }
+            (7, FieldType::List) => {
+                let orders = read_list(&mut r, ElementType::Struct, 1, read_column_order);
+                column_orders = Some(orders.map_err(footer_error)?);
+            }
+            _ => r.skip(f.ty).map_err(footer_error)?,
+        }
+    }
+
+    let missing = |name| footer_error(ThriftError::MissingField(name));
+    let version = version.ok_or_else(|| missing("FileMetaData.version"))?;
+    let schema = schema.ok_or_else(|| missing("FileMetaData.schema"))?;
+    let num_rows = num_rows.ok_or_else(|| missing("FileMetaData.num_rows"))?;
+    let row_groups = match (row_groups, deferred_row_groups) {
+        (Some(row_groups), _) => row_groups,
+        (None, Some(bytes)) => read_row_groups(&mut Reader::new(bytes), &schema, options)?,
+        (None, None) => return Err(missing("FileMetaData.row_groups")),
+    };
+    let column_orders = column_orders
+        .map(|orders| resolve_column_orders(orders, &schema))
+        .transpose()?;
+
+    let file_metadata = FileMetaData::new(
+        version,
+        num_rows,
+        created_by,
+        key_value_metadata,
+        schema,
+        column_orders,
+    );
+    Ok(ParquetMetaData::new(file_metadata, row_groups.into()))
+}
+
+/// The fields of the footer that do not need the schema, from
+/// [`read_file_summary`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSummary {
+    /// The format version.
+    pub version: i32,
+    /// The number of rows of the file.
+    pub num_rows: i64,
+    /// The number of row groups.
+    pub num_row_groups: usize,
+    /// The application that wrote the file.
+    pub created_by: Option<String>,
+    /// The key-value metadata.
+    pub key_value_metadata: Option<Vec<KeyValue>>,
+}
+
+/// Decodes the fields of the Thrift `FileMetaData` that do not need the
+/// schema; the schema, the row groups and the column orders are skipped
+/// without allocating.
+pub fn read_file_summary(buf: &[u8]) -> Result<FileSummary> {
+    file_summary(&mut Reader::new(buf)).map_err(footer_error)
+}
+
+fn file_summary(r: &mut Reader<'_>) -> DecodeResult<FileSummary> {
+    const REQUIRED: [&str; 3] = [
+        "FileMetaData.version",
+        "FileMetaData.num_rows",
+        "FileMetaData.row_groups",
+    ];
+    let mut summary = FileSummary {
+        version: 0,
+        num_rows: 0,
+        num_row_groups: 0,
+        created_by: None,
+        key_value_metadata: None,
+    };
+    let mut seen = 0;
+    let mut fields = Fields::default();
+    while let Some(f) = fields.next(r)? {
+        match (f.id, f.ty) {
+            (1, FieldType::I32) => {
+                summary.version = r.i32()?;
+                seen |= 1;
+            }
+            (3, FieldType::I64) => {
+                summary.num_rows = r.i64()?;
+                seen |= 2;
+            }
+            (4, FieldType::List) => {
+                let len = r.list_header()?.expect(ElementType::Struct)?;
+                for _ in 0..len {
+                    r.skip(FieldType::Struct)?;
+                }
+                summary.num_row_groups = len;
+                seen |= 4;
+            }
+            (5, FieldType::List) => summary.key_value_metadata = Some(read_key_values(r)?),
+            (6, FieldType::Binary) => summary.created_by = Some(lossy_string(r.binary()?)),
+            _ => r.skip(f.ty)?,
+        }
+    }
+    require(seen, &REQUIRED)?;
+    Ok(summary)
+}
+
+fn read_key_values(r: &mut Reader<'_>) -> DecodeResult<Vec<KeyValue>> {
+    read_list(r, ElementType::Struct, MIN_KEY_VALUE_LEN, |r| {
+        let (mut key, mut value) = (None, None);
+        let mut fields = Fields::default();
+        while let Some(f) = fields.next(r)? {
+            match (f.id, f.ty) {
+                (1, FieldType::Binary) => key = Some(lossy_string(r.binary()?)),
+                (2, FieldType::Binary) => value = Some(lossy_string(r.binary()?)),
+                _ => r.skip(f.ty)?,
+            }
+        }
+        let key = key.ok_or(ThriftError::MissingField("KeyValue.key"))?;
+        Ok(KeyValue { key, value })
+    })
+}
+
+/// Reads a `ColumnOrder` union; the sort order of `TYPE_ORDER` is set later
+/// from the schema. The first member counts; an empty union or an unknown
+/// member is [`ColumnOrder::_Unknown`].
+fn read_column_order(r: &mut Reader<'_>) -> DecodeResult<ColumnOrder> {
+    let mut order = None;
+    let mut fields = Fields::default();
+    while let Some(f) = fields.next(r)? {
+        let member = match (f.id, f.ty) {
+            (1, FieldType::Struct) => ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+            (2, FieldType::Struct) => ColumnOrder::IEEE_754_TOTAL_ORDER,
+            (3, FieldType::Struct) => ColumnOrder::INT96_TIMESTAMP_ORDER,
+            _ => ColumnOrder::_Unknown,
+        };
+        r.skip(f.ty)?;
+        order.get_or_insert(member);
+    }
+    Ok(order.unwrap_or(ColumnOrder::_Unknown))
+}
+
+/// Checks that there is a column order per leaf and sets the sort order of
+/// each `TYPE_ORDER` from the leaf's types.
+fn resolve_column_orders(
+    mut orders: Vec<ColumnOrder>,
+    schema: &SchemaDescriptor,
+) -> Result<Vec<ColumnOrder>> {
+    if orders.len() != schema.num_columns() {
+        return Err(ParquetError::General(format!(
+            "Parquet footer: Column order length mismatch: {} column orders for {} columns",
+            orders.len(),
+            schema.num_columns()
+        )));
+    }
+    for (order, leaf) in orders.iter_mut().zip(schema.columns()) {
+        if let ColumnOrder::TYPE_DEFINED_ORDER(_) = order {
+            *order = ColumnOrder::TYPE_DEFINED_ORDER(ColumnOrder::sort_order_for_type(
+                leaf.logical_type(),
+                leaf.converted_type(),
+                leaf.physical_type(),
+                true,
+            ));
+        }
+    }
+    Ok(orders)
+}

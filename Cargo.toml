@@ -1,0 +1,185 @@
+[workspace]
+members = [
+    "par1",
+    "par1-format",
+    "par1-kernel",
+    "par1-compress",
+    "par1-arrow",
+    "par1-writer",
+    "par1-compat",
+    "par1-bench",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+license = "Apache-2.0"
+authors = ["yshcz"]
+repository = "https://github.com/yshcz/par1"
+categories = ["encoding", "data-structures"]
+keywords = ["arrow", "parquet"]
+edition = "2024"
+rust-version = "1.97"
+
+[workspace.dependencies]
+par1-format = { version = "0.1.0", path = "./par1-format" }
+par1-kernel = { version = "0.1.0", path = "./par1-kernel" }
+par1-compress = { version = "0.1.0", path = "./par1-compress", default-features = false }
+par1-arrow = { version = "0.1.0", path = "./par1-arrow" }
+par1-writer = { version = "0.1.0", path = "./par1-writer", default-features = false }
+par1-compat = { version = "0.1.0", path = "./par1-compat", default-features = false }
+arrow = { version = "60.2.0", default-features = false }
+arrow-array = "60.2.0"
+arrow-buffer = "60.2.0"
+arrow-data = "60.2.0"
+arrow-ipc = "60.2.0"
+arrow-schema = "60.2.0"
+parquet = { version = "60.2.0", default-features = false }
+criterion = { version = "0.8.0", default-features = false }
+crc32fast = { version = "1.5", default-features = false }
+
+[workspace.lints.rust]
+explicit_outlives_requirements = "warn"
+future_incompatible = { level = "warn", priority = -1 }
+nonstandard_style = { level = "warn", priority = -1 }
+rust_2018_idioms = { level = "warn", priority = -1 }
+rust_2021_prelude_collisions = "warn"
+semicolon_in_expressions_from_macros = "warn"
+trivial_numeric_casts = "warn"
+unexpected_cfgs = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_extern_crates = "warn"
+unused_import_braces = "warn"
+unused_lifetimes = "warn"
+
+elided_lifetimes_in_paths = "allow"
+trivial_casts = "allow"
+unused_qualifications = "allow"
+
+[workspace.lints.rustdoc]
+all = { level = "warn", priority = -1 }
+broken_intra_doc_links = "warn"
+missing_crate_level_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+allow_attributes = "warn"
+as_ptr_cast_mut = "warn"
+branches_sharing_code = "warn"
+clear_with_drain = "warn"
+coerce_container_to_any = "warn"
+dbg_macro = "warn"
+debug_assert_with_mut_call = "warn"
+default_union_representation = "warn"
+disallowed_script_idents = "warn"
+doc_include_without_cfg = "warn"
+empty_enum_variants_with_brackets = "warn"
+equatable_if_let = "warn"
+exit = "warn"
+float_cmp_const = "warn"
+fn_to_numeric_cast_any = "warn"
+imprecise_flops = "warn"
+infinite_loop = "warn"
+iter_on_empty_collections = "warn"
+iter_on_single_items = "warn"
+iter_with_drain = "warn"
+large_include_file = "warn"
+large_stack_frames = "warn"
+literal_string_with_formatting_args = "warn"
+lossy_float_literal = "warn"
+mutex_integer = "warn"
+needless_pass_by_ref_mut = "warn"
+needless_type_cast = "warn"
+negative_feature_names = "warn"
+non_zero_suggestions = "warn"
+nonstandard_macro_braces = "warn"
+or_fun_call = "warn"
+path_buf_push_overwrite = "warn"
+pathbuf_init_then_push = "warn"
+precedence_bits = "warn"
+pub_without_shorthand = "warn"
+rc_mutex = "warn"
+redundant_type_annotations = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+return_and_then = "warn"
+set_contains_or_insert = "warn"
+single_option_map = "warn"
+string_lit_as_bytes = "warn"
+string_lit_chars_any = "warn"
+suspicious_xor_used_as_pow = "warn"
+todo = "warn"
+trailing_empty_array = "warn"
+trait_duplication_in_bounds = "warn"
+tuple_array_conversions = "warn"
+uninhabited_references = "warn"
+unnecessary_safety_doc = "warn"
+unnecessary_self_imports = "warn"
+unnecessary_struct_initialization = "warn"
+unused_peekable = "warn"
+unused_rounding = "warn"
+useless_let_if_seq = "warn"
+verbose_file_reads = "warn"
+wildcard_dependencies = "warn"
+
+assert_is_empty = "allow"
+cast_lossless = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+default_trait_access = "allow"
+doc_markdown = "allow"
+enum_glob_use = "allow"
+float_cmp = "allow"
+if_not_else = "allow"
+ignore_without_reason = "allow"
+implicit_hasher = "allow"
+inline_always = "allow"
+items_after_statements = "allow"
+manual_assert = "allow"
+many_single_char_names = "allow"
+map_unwrap_or = "allow"
+match_bool = "allow"
+match_same_arms = "allow"
+missing_errors_doc = "allow"
+missing_fields_in_debug = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+needless_bitwise_bool = "allow"
+needless_for_each = "allow"
+needless_pass_by_value = "allow"
+non_std_lazy_statics = "allow"
+range_plus_one = "allow"
+redundant_closure_for_method_calls = "allow"
+return_self_not_must_use = "allow"
+semicolon_if_nothing_returned = "allow"
+similar_names = "allow"
+single_match_else = "allow"
+struct_excessive_bools = "allow"
+struct_field_names = "allow"
+too_many_lines = "allow"
+trivially_copy_pass_by_ref = "allow"
+unicode_not_nfc = "allow"
+unnecessary_debug_formatting = "allow"
+unnecessary_wraps = "allow"
+unreadable_literal = "allow"
+unused_self = "allow"
+used_underscore_items = "allow"
+verbose_bit_mask = "allow"
+wildcard_imports = "allow"
+
+# The tests are randomized and differential, and dominated by the time of
+# unoptimized code: some optimization makes them several times faster. Debug
+# assertions and overflow checks stay on.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = false

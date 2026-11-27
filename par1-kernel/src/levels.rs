@@ -1,0 +1,696 @@
+//! Definition levels of flat nullable columns, encoded straight from validity
+//! bitmaps.
+//!
+//! The levels are one bit wide, and both Arrow bitmaps and Parquet bit-packed
+//! runs are LSB-first, so a mixed 64-bit word of a bitmap is copied as eight
+//! bit-packed bytes, and all-valid / all-null words become RLE runs.
+
+use arrow_buffer::bit_chunk_iterator::BitChunks;
+
+use crate::bitpack::low_bits;
+
+/// Streaming RLE / bit-packed hybrid encoder of 1-bit definition levels.
+///
+/// Values arrive through [`Self::push_bitmap`] and [`Self::push_constant`]
+/// in any lengths, are regrouped into 64-value words, and leave as runs.
+/// Runs switch between RLE and bit-packed only at multiples of 64 values,
+/// except for the last run of the page.
+#[derive(Debug, Default)]
+pub struct DefLevelEncoder {
+    out: Vec<u8>,
+    /// Pending bit-packed bytes, one per 8 values.
+    packed: Vec<u8>,
+    /// Pending RLE run: length in values, and the repeated bit. Never pending
+    /// together with `packed`.
+    rle_len: usize,
+    rle_value: bool,
+    /// The last `acc_len` (< 64) values, LSB-first, not yet part of a word.
+    acc: u64,
+    acc_len: u32,
+}
+
+impl DefLevelEncoder {
+    pub fn clear(&mut self) {
+        self.out.clear();
+        self.packed.clear();
+        self.rle_len = 0;
+        self.acc = 0;
+        self.acc_len = 0;
+    }
+
+    /// Appends the `len` validity bits of `bitmap` starting at bit `offset`.
+    pub fn push_bitmap(&mut self, bitmap: &[u8], offset: usize, len: usize) {
+        let chunks = BitChunks::new(bitmap, offset, len);
+
+        if self.acc_len == 0 {
+            for word in &chunks {
+                self.push_word(word);
+            }
+        } else {
+            for word in &chunks {
+                self.push_bits(word, 64);
+            }
+        }
+
+        let remainder = chunks.remainder_len() as u32;
+
+        if remainder > 0 {
+            self.push_bits(chunks.remainder_bits(), remainder);
+        }
+    }
+
+    /// Appends `len` copies of `valid`.
+    pub fn push_constant(&mut self, valid: bool, mut len: usize) {
+        let word = if valid { u64::MAX } else { 0 };
+
+        if self.acc_len > 0 && len > 0 {
+            let fill = len.min((64 - self.acc_len) as usize);
+            self.push_bits(word & low_bits(fill as u32), fill as u32);
+            len -= fill;
+        }
+
+        let whole = len & !63;
+
+        if whole > 0 {
+            self.push_run(valid, whole);
+        }
+
+        let remainder = (len & 63) as u32;
+
+        if remainder > 0 {
+            self.push_bits(word & low_bits(remainder), remainder);
+        }
+    }
+
+    /// Writes the levels pushed since the last [`Self::clear`] to `dst` as a
+    /// Data Page v1 level block (4-byte little-endian length prefix), then
+    /// clears the encoder.
+    pub fn finish_into(&mut self, dst: &mut Vec<u8>) {
+        self.finalize();
+        dst.extend_from_slice(&(self.out.len() as u32).to_le_bytes());
+        dst.extend_from_slice(&self.out);
+        self.clear();
+    }
+
+    /// The length of the level block [`Self::finish_into`] writes for the
+    /// levels pushed so far. No levels can be pushed afterwards.
+    pub fn finished_len(&mut self) -> usize {
+        self.finalize();
+        4 + self.out.len()
+    }
+
+    /// The levels pushed so far as a Data Page v2 level block, which has no
+    /// length prefix. No levels can be pushed until [`Self::clear`].
+    pub fn v2_block(&mut self) -> &[u8] {
+        self.finalize();
+        &self.out
+    }
+
+    fn finalize(&mut self) {
+        let remainder = self.acc_len;
+        let bits = std::mem::take(&mut self.acc);
+        self.acc_len = 0;
+
+        if remainder > 0 {
+            if bits == 0 {
+                self.push_run(false, remainder as usize);
+            } else if bits == low_bits(remainder) {
+                self.push_run(true, remainder as usize);
+            } else {
+                self.flush_rle();
+                let bytes = remainder.div_ceil(8) as usize;
+                self.packed.extend_from_slice(&bits.to_le_bytes()[..bytes]);
+            }
+        }
+
+        self.flush_rle();
+        self.flush_packed();
+    }
+
+    /// Appends the low `n` bits of `bits` (whose higher bits are zero).
+    #[inline]
+    fn push_bits(&mut self, bits: u64, n: u32) {
+        debug_assert!(n > 0 && n <= 64 && (n == 64 || bits >> n == 0));
+        let have = self.acc_len;
+
+        if have == 0 && n == 64 {
+            self.push_word(bits);
+            return;
+        }
+
+        self.acc |= bits << have;
+        let total = have + n;
+
+        if total >= 64 {
+            let word = self.acc;
+            self.acc = if have == 0 { 0 } else { bits >> (64 - have) };
+            self.acc_len = total - 64;
+            self.push_word(word);
+        } else {
+            self.acc_len = total;
+        }
+    }
+
+    #[inline]
+    fn push_word(&mut self, word: u64) {
+        if word == 0 || word == u64::MAX {
+            self.push_run(word != 0, 64);
+        } else {
+            self.flush_rle();
+            self.packed.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    /// `len` is a multiple of 64 unless this is the last run of the page.
+    #[inline]
+    fn push_run(&mut self, value: bool, len: usize) {
+        if self.rle_len > 0 && self.rle_value == value {
+            self.rle_len += len;
+        } else {
+            self.flush_rle();
+            self.flush_packed();
+            self.rle_value = value;
+            self.rle_len = len;
+        }
+    }
+
+    fn flush_rle(&mut self) {
+        if self.rle_len > 0 {
+            write_uleb128(&mut self.out, (self.rle_len as u64) << 1);
+            self.out.push(self.rle_value as u8);
+            self.rle_len = 0;
+        }
+    }
+
+    fn flush_packed(&mut self) {
+        if !self.packed.is_empty() {
+            // One byte holds one group of 8 values at bit width 1.
+            write_uleb128(&mut self.out, ((self.packed.len() as u64) << 1) | 1);
+            self.out.extend_from_slice(&self.packed);
+            self.packed.clear();
+        }
+    }
+}
+
+/// Bits of the levels `0..=max`.
+pub fn level_bit_width(max: u8) -> u8 {
+    max.bit_width() as u8
+}
+
+/// The number of `levels` equal to `v`.
+#[inline]
+pub fn count_eq(levels: &[u8], v: u8) -> usize {
+    // Byte counters per chunk, so that the comparisons vectorize
+    let (chunks, rest) = levels.as_chunks::<64>();
+    let mut n = 0;
+    for c in chunks {
+        n += c.iter().map(|&x| u8::from(x == v)).sum::<u8>() as usize;
+    }
+
+    n + rest.iter().map(|&x| usize::from(x == v)).sum::<usize>()
+}
+
+/// Adds the levels' counts by level to `histogram`, which has a bin for
+/// every level.
+pub fn add_histogram(levels: &[u8], histogram: &mut [i64]) {
+    // A vectorized pass costs a fraction of a cycle per level, an increment
+    // of a counter about a cycle, so passes win up to about 8 bins.
+    if histogram.len() <= 8 {
+        let mut rest = levels.len();
+        for (level, bin) in histogram.iter_mut().enumerate().skip(1) {
+            let n = count_eq(levels, level as u8);
+            *bin += n as i64;
+            rest -= n;
+        }
+
+        histogram[0] += rest as i64;
+    } else {
+        // Most levels are equal, and increments of one counter wait on each
+        // other: interleaved partial histograms keep four chains apart.
+        let mut partial = [[0usize; 256]; 4];
+        let (chunks, rest) = levels.as_chunks::<4>();
+        for c in chunks {
+            for (counts, &l) in partial.iter_mut().zip(c) {
+                counts[l as usize] += 1;
+            }
+        }
+
+        for &l in rest {
+            partial[0][l as usize] += 1;
+        }
+
+        for (level, bin) in histogram.iter_mut().enumerate().take(256) {
+            *bin += partial.iter().map(|counts| counts[level]).sum::<usize>() as i64;
+        }
+    }
+}
+
+/// The position of the `k`th row start after `from`, or `rep.len()` if
+/// the levels hold fewer rows. Level `from` starts a row, the first of the
+/// `k` rows skipped.
+pub fn skip_rows(rep: &[u8], from: usize, k: usize) -> usize {
+    if k == 0 {
+        return from;
+    }
+
+    let mut left = k - 1;
+    let mut pos = from + 1;
+    while pos < rep.len() {
+        let block = (rep.len() - pos).min(256);
+        let zeros = count_eq(&rep[pos..pos + block], 0);
+
+        if zeros > left {
+            let mut starts = rep[pos..pos + block]
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| **r == 0);
+
+            if let Some((i, _)) = starts.nth(left) {
+                return pos + i;
+            }
+        }
+
+        left -= zeros.min(left);
+        pos += block;
+    }
+
+    rep.len()
+}
+
+/// What may still be added to the open page of a nested column.
+#[derive(Debug, Clone, Copy)]
+pub struct PageBudget {
+    pub rows: usize,
+    pub levels: usize,
+    /// Estimated encoded bits of levels and fixed-width values.
+    pub bits: u64,
+    /// Bits of the definition and repetition level of each level.
+    pub level_bits: u64,
+    /// Bits of each value, for fixed-width PLAIN values, else 0.
+    pub value_bits: u64,
+}
+
+impl PageBudget {
+    #[inline]
+    fn spent(&self, rows: usize, levels: usize, values: usize) -> bool {
+        rows >= self.rows
+            || levels >= self.levels
+            || levels as u64 * self.level_bits + values as u64 * self.value_bits >= self.bits
+    }
+}
+
+/// A run of whole rows of a nested column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Planned {
+    pub rows: usize,
+    pub levels: usize,
+    /// Levels at the maximum definition level, which have a value.
+    pub values: usize,
+    /// Whether the run spends the budget, so that the page ends after it.
+    pub full: bool,
+}
+
+/// Plans the rows from level `start`, a row start, to `end`, a row start
+/// or the end of the levels: the run ends at the first row start where the
+/// rows so far spend `budget`, or at `end`.
+///
+/// `rep` is `None` without repetition levels, when each level is a row.
+pub fn plan(
+    def: &[u8],
+    rep: Option<&[u8]>,
+    max_def: u8,
+    start: usize,
+    end: usize,
+    budget: &PageBudget,
+) -> Planned {
+    const BLOCK: usize = 64;
+    let (mut rows, mut values) = (0, 0);
+    let mut pos = start;
+    while pos < end {
+        let block = (end - pos).min(BLOCK);
+        let r = rep.map_or(block, |rep| count_eq(&rep[pos..pos + block], 0));
+        let v = count_eq(&def[pos..pos + block], max_def);
+
+        // The budget only grows more spent, so it is not spent at any row
+        // start of this block if it is not spent with all of it.
+        if !budget.spent(rows + r, pos + block - start, values + v) {
+            rows += r;
+            values += v;
+            pos += block;
+            continue;
+        }
+
+        for i in pos..pos + block {
+            let row_start = rep.is_none_or(|rep| rep[i] == 0);
+
+            if row_start && i > start && budget.spent(rows, i - start, values) {
+                return Planned {
+                    rows,
+                    levels: i - start,
+                    values,
+                    full: true,
+                };
+            }
+
+            rows += usize::from(row_start);
+            values += usize::from(def[i] == max_def);
+        }
+
+        pos += block;
+    }
+
+    Planned {
+        rows,
+        levels: end - start,
+        values,
+        full: end > start && budget.spent(rows, end - start, values),
+    }
+}
+
+/// Hybrid encoder of the multi-bit definition and repetition levels of the
+/// pages of nested columns.
+#[derive(Debug, Default)]
+pub struct NestedLevelEncoder {
+    rep: Vec<u8>,
+    def: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+impl NestedLevelEncoder {
+    /// Encodes the levels of a page, given as runs of definition levels and,
+    /// if `rep_bits > 0`, the repetition levels of each run.
+    pub fn encode<'a>(
+        &mut self,
+        runs: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone,
+        def_bits: u8,
+        rep_bits: u8,
+    ) -> par1_format::errors::Result<()> {
+        self.rep.clear();
+        self.def.clear();
+
+        if rep_bits > 0 {
+            let levels = gather(&mut self.scratch, runs.clone().map(|(_, r)| r));
+            crate::rle::encode_levels(levels, rep_bits, &mut self.rep)?;
+        }
+
+        let levels = gather(&mut self.scratch, runs.map(|(d, _)| d));
+        crate::rle::encode_levels(levels, def_bits, &mut self.def)
+    }
+
+    /// The encoded repetition and definition levels.
+    pub fn blocks(&self) -> (&[u8], &[u8]) {
+        (&self.rep, &self.def)
+    }
+
+    /// The length of the Data Page v1 level blocks, see [`Self::write_v1`].
+    pub fn v1_len(&self, has_rep: bool) -> usize {
+        let rep = if has_rep { 4 + self.rep.len() } else { 0 };
+        rep + 4 + self.def.len()
+    }
+
+    /// Appends the Data Page v1 level blocks: the repetition levels if
+    /// `has_rep`, then the definition levels, each behind its 4-byte
+    /// little-endian length.
+    pub fn write_v1(&self, has_rep: bool, dst: &mut Vec<u8>) {
+        if has_rep {
+            dst.extend_from_slice(&(self.rep.len() as u32).to_le_bytes());
+            dst.extend_from_slice(&self.rep);
+        }
+
+        dst.extend_from_slice(&(self.def.len() as u32).to_le_bytes());
+        dst.extend_from_slice(&self.def);
+    }
+}
+
+/// The concatenation of `runs`, borrowed if there is only one.
+fn gather<'s, 'a: 's>(
+    scratch: &'s mut Vec<u8>,
+    mut runs: impl Iterator<Item = &'a [u8]>,
+) -> &'s [u8] {
+    let Some(first) = runs.next() else {
+        return &[];
+    };
+
+    let Some(second) = runs.next() else {
+        return first;
+    };
+
+    scratch.clear();
+    scratch.extend_from_slice(first);
+    scratch.extend_from_slice(second);
+
+    for r in runs {
+        scratch.extend_from_slice(r);
+    }
+
+    scratch
+}
+
+fn write_uleb128(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    /// Decodes a level block written by [`DefLevelEncoder::finish_into`].
+    fn decode(block: &[u8], num_values: usize) -> Vec<bool> {
+        let len = u32::from_le_bytes(block[..4].try_into().unwrap()) as usize;
+        let mut data = &block[4..4 + len];
+        assert_eq!(block.len(), 4 + len);
+        let mut out = Vec::with_capacity(num_values);
+        while !data.is_empty() {
+            let mut header = 0u64;
+            let mut shift = 0;
+            loop {
+                let b = data[0];
+                data = &data[1..];
+                header |= ((b & 0x7f) as u64) << shift;
+                shift += 7;
+
+                if b < 0x80 {
+                    break;
+                }
+            }
+
+            if header & 1 == 1 {
+                let groups = (header >> 1) as usize;
+
+                for byte in &data[..groups] {
+                    for i in 0..8 {
+                        out.push((byte >> i) & 1 == 1);
+                    }
+                }
+
+                data = &data[groups..];
+            } else {
+                let n = (header >> 1) as usize;
+                let v = data[0];
+                assert!(v <= 1);
+                data = &data[1..];
+                out.extend(std::iter::repeat_n(v == 1, n));
+            }
+        }
+
+        assert!(out.len() >= num_values, "{} < {num_values}", out.len());
+        assert!(out.len() < num_values + 8, "trailing padding too long");
+        out.truncate(num_values);
+        out
+    }
+
+    fn bitmap(bits: &[bool]) -> Vec<u8> {
+        let mut out = vec![0u8; bits.len().div_ceil(8)];
+        for (i, b) in bits.iter().enumerate() {
+            out[i / 8] |= (*b as u8) << (i % 8);
+        }
+        out
+    }
+
+    #[test]
+    fn random_pushes_roundtrip() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut enc = DefLevelEncoder::default();
+        for iter in 0..2000 {
+            let mut expected = vec![];
+            let pushes = rng.random_range(0..6);
+
+            for _ in 0..pushes {
+                let len = match rng.random_range(0..4) {
+                    0 => rng.random_range(0..10),
+                    1 => rng.random_range(0..200),
+                    _ => rng.random_range(0..3000),
+                };
+
+                match rng.random_range(0..4) {
+                    0 => {
+                        let v = rng.random_bool(0.5);
+                        enc.push_constant(v, len);
+                        expected.extend(std::iter::repeat_n(v, len));
+                    }
+                    k => {
+                        let density = [0.0, 0.02, 0.5, 0.98, 1.0][rng.random_range(0..5)];
+                        let offset = rng.random_range(0..20);
+                        let runs = k == 1;
+                        let mut bits: Vec<bool> = Vec::with_capacity(offset + len);
+                        while bits.len() < offset + len {
+                            let v = rng.random_bool(density);
+                            let n = if runs { rng.random_range(1..300) } else { 1 };
+                            bits.extend(std::iter::repeat_n(v, n));
+                        }
+
+                        bits.truncate(offset + len);
+                        enc.push_bitmap(&bitmap(&bits), offset, len);
+                        expected.extend_from_slice(&bits[offset..]);
+                    }
+                }
+            }
+
+            let mut block = vec![];
+            enc.finish_into(&mut block);
+            assert_eq!(decode(&block, expected.len()), expected, "iteration {iter}");
+        }
+    }
+
+    /// Reference [`plan`]: one level at a time.
+    fn plan_reference(
+        def: &[u8],
+        rep: Option<&[u8]>,
+        max_def: u8,
+        start: usize,
+        end: usize,
+        b: &PageBudget,
+    ) -> Planned {
+        let (mut rows, mut values) = (0, 0);
+
+        for i in start..end {
+            let row_start = rep.is_none_or(|r| r[i] == 0);
+
+            if row_start && i > start && b.spent(rows, i - start, values) {
+                return Planned {
+                    rows,
+                    levels: i - start,
+                    values,
+                    full: true,
+                };
+            }
+
+            rows += usize::from(row_start);
+            values += usize::from(def[i] == max_def);
+        }
+
+        Planned {
+            rows,
+            levels: end - start,
+            values,
+            full: end > start && b.spent(rows, end - start, values),
+        }
+    }
+
+    #[test]
+    fn plans_match_the_reference() {
+        let mut rng = StdRng::seed_from_u64(9);
+        for _ in 0..3000 {
+            let n = rng.random_range(0..600);
+            let max_def = rng.random_range(1..4u8);
+            let def: Vec<u8> = (0..n).map(|_| rng.random_range(0..=max_def)).collect();
+            let p_row = [0.0, 0.05, 0.5, 1.0][rng.random_range(0..4)];
+            let mut rep: Vec<u8> = (0..n).map(|_| u8::from(!rng.random_bool(p_row))).collect();
+
+            if let Some(r) = rep.first_mut() {
+                *r = 0;
+            }
+
+            let starts: Vec<usize> = (0..n).filter(|&i| rep[i] == 0).chain([n]).collect();
+            let start = starts[rng.random_range(0..starts.len())];
+            let b = PageBudget {
+                rows: rng.random_range(0..50),
+                levels: rng.random_range(0..400),
+                bits: rng.random_range(0..3000),
+                level_bits: rng.random_range(0..4),
+                value_bits: [0, 1, 32][rng.random_range(0..3)],
+            };
+
+            for rep in [Some(rep.as_slice()), None] {
+                let got = plan(&def, rep, max_def, start, n, &b);
+                assert_eq!(got, plan_reference(&def, rep, max_def, start, n, &b));
+            }
+
+            // Skipping rows lands on row starts
+            let k = rng.random_range(0..starts.len());
+            let from = starts[0];
+
+            if n > 0 {
+                assert_eq!(skip_rows(&rep, from, k), starts[k]);
+            }
+
+            let mut h = vec![0i64; max_def as usize + 1];
+            add_histogram(&def, &mut h);
+
+            for (l, c) in h.iter().enumerate() {
+                assert_eq!(
+                    *c as usize,
+                    def.iter()
+                        .map(|&d| usize::from(d == l as u8))
+                        .sum::<usize>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn histograms_match_a_scan() {
+        let mut rng = StdRng::seed_from_u64(11);
+        let lengths = (0..=20).chain([63, 64, 65, 127, 128, 129, 255, 256, 257, 1000, 5000]);
+        for len in lengths {
+            for bins in [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 255, 256] {
+                let max = (bins - 1) as u8;
+
+                for skew in [0.0, 0.9, 1.0] {
+                    let levels: Vec<u8> = (0..len)
+                        .map(|_| match rng.random_bool(skew) {
+                            true => max,
+                            false => rng.random_range(0..=max),
+                        })
+                        .collect();
+
+                    let mut expected = vec![3i64; bins];
+                    for &l in &levels {
+                        expected[l as usize] += 1;
+                    }
+
+                    let mut h = vec![3i64; bins];
+                    add_histogram(&levels, &mut h);
+                    assert_eq!(h, expected, "{len} levels, {bins} bins, skew {skew}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uniform_runs_are_compact() {
+        let mut enc = DefLevelEncoder::default();
+        enc.push_constant(true, 20_000);
+        let mut block = vec![];
+        enc.finish_into(&mut block);
+        assert_eq!(block.len(), 4 + 3 + 1);
+
+        enc.push_bitmap(&[0xFF; 1000], 3, 7000);
+        enc.push_constant(true, 40);
+        enc.push_bitmap(&[0; 10], 0, 70);
+        block.clear();
+        enc.finish_into(&mut block);
+
+        // 7040 valid as one RLE run, 70 null as another
+        assert_eq!(block.len(), 4 + 3 + 3);
+        let mut expected = vec![true; 7040];
+        expected.extend(vec![false; 70]);
+        assert_eq!(decode(&block, expected.len()), expected);
+    }
+}

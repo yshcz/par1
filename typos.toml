@@ -1,0 +1,12 @@
+[default.extend-words]
+ba = "ba"
+fo = "fo"
+tru = "tru"
+fals = "fals"
+flate = "flate"
+
+[files]
+extend-exclude = [
+    "*.lock",
+    "*.parquet",
+]

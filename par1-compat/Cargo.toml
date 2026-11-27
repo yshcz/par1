@@ -1,0 +1,52 @@
+[package]
+name = "par1-compat"
+version = { workspace = true }
+license = { workspace = true }
+description = "Conversions between par1 and the arrow-rs parquet crate, and writers with its signatures"
+authors = { workspace = true }
+repository = { workspace = true }
+keywords = { workspace = true }
+categories = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+par1-arrow = { workspace = true }
+par1-format = { workspace = true }
+par1-writer = { workspace = true }
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+# The `Bytes` of `parquet`'s `ChunkReader`, for `append_to_row_group`.
+bytes = { version = "1.1", default-features = false, features = ["std"] }
+# `encryption` so that converting writer properties sees their encryption
+# settings and rejects them (par1 does not encrypt): without it they are
+# invisible to this crate even when another crate enables `parquet/encryption`,
+# and would be dropped.
+parquet = { workspace = true, features = ["arrow", "encryption"] }
+
+[dev-dependencies]
+arrow = { workspace = true }
+# `parquet`'s reader decodes compressed pages in tests only.
+parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
+
+[features]
+# The codecs of `par1-writer`, all enabled by default as there.
+default = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
+# Enable Snappy
+snap = ["par1-writer/snap"]
+# Enable Brotli
+brotli = ["par1-writer/brotli"]
+# Enable LZ4 and LZ4_RAW
+lz4 = ["par1-writer/lz4"]
+# Enable ZSTD
+zstd = ["par1-writer/zstd"]
+# Enable GZIP with flate2's default Rust backend
+flate2-rust_backend = ["par1-writer/flate2-rust_backend"]
+# Enable GZIP with flate2's zlib-rs backend
+flate2-zlib-rs = ["par1-writer/flate2-zlib-rs"]
+
+[lints]
+workspace = true
