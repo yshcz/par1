@@ -21,7 +21,7 @@ use par1_kernel::dict::gather::{
     OffsetDictionary, ViewDictionary, decode_dict_bytes, decode_dict_views,
     decode_dict_views_spaced,
 };
-use par1_kernel::plain::decode_bytes::{decode_offsets, decode_views, skip};
+use par1_kernel::plain::decode_bytes::{decode_offsets, decode_views_long, skip};
 use par1_kernel::spread::{spread_in_place, spread_offsets_in_place};
 
 use super::chunk::{
@@ -80,6 +80,11 @@ fn page_supply(rest: usize, n: usize, rows: usize) -> usize {
     // At most `bytes`, as `n < rows`
     (bytes as u128 * n as u128 / rows as u128) as usize
 }
+
+/// The most bytes a read of dictionary-encoded byte arrays reserves for
+/// their values, from the mean length of the dictionary's: beyond, the
+/// buffer grows with the values decoded.
+const MAX_GUESS_BYTES: usize = 1 << 24;
 
 /// The bytes past the values that the kernels may write to when they copy
 /// a short value (16 bytes at a time), and keep room for.
@@ -235,6 +240,15 @@ impl<O: OffsetSizeTrait> Family for Offsets<O> {
                 supply.min(room).saturating_add(COPY_SLACK),
             )?;
         }
+        if let Values::Encoded(Indices { dict, .. }) = values {
+            let mean = dict.values().len().div_ceil(dict.len().max(1));
+            let guess = mean
+                .saturating_mul(n)
+                .min(room)
+                .min(self.built_room())
+                .min(MAX_GUESS_BYTES);
+            reserve(&mut self.values, guess.saturating_add(COPY_SLACK))?;
+        }
         let taken = self.append(values, n, room)?;
         if takes_one(taken, n, self.offsets.len() - 1) {
             return self.append(values, 1, usize::MAX);
@@ -354,19 +368,19 @@ impl Views {
     /// Appends the views that `decode` makes of values of `page`, to which
     /// it gives the index in `buffers` that the views of long values name:
     /// the page's, or the next, which the page then takes if one of them is
-    /// long.
+    /// long. `decode` returns whether one is, `None` if it does not tell.
     fn page_views(
         &mut self,
         page: &PageCtx<'_>,
-        decode: impl FnOnce(&mut Vec<u128>, u32) -> Result<()>,
+        decode: impl FnOnce(&mut Vec<u128>, u32) -> Result<Option<bool>>,
     ) -> Result<()> {
         let (index, kept) = match self.page {
             Some((id, index)) if id == page.id => (index, true),
             _ => (self.next_buffer()?, false),
         };
         let start = self.views.len();
-        decode(&mut self.views, index)?;
-        if !kept && any_long(&self.views[start..]) {
+        let long = decode(&mut self.views, index)?;
+        if !kept && long.unwrap_or_else(|| any_long(&self.views[start..])) {
             self.buffers.push(page.buffer.clone());
             self.page = Some((page.id, index));
         }
@@ -410,8 +424,8 @@ impl Views {
     /// page only if a value points into it.
     fn dictionary(&self, page: &Buffer, n: usize) -> Result<ViewDictionary> {
         let mut views = Vec::new();
-        decode_views(page.as_slice(), n, self.utf8, 0, 0, &mut views)?;
-        let buffers = match any_long(&views) {
+        let (_, long) = decode_views_long(page.as_slice(), n, self.utf8, 0, 0, &mut views)?;
+        let buffers = match long {
             true => vec![page.clone()],
             false => Vec::new(),
         };
@@ -454,8 +468,9 @@ impl Family for Views {
             Values::Plain { data, pos } => {
                 let (base, input) = (page.values_start + *pos, rest(data, *pos));
                 self.page_views(page, |views, index| {
-                    *pos += decode_views(input, n, utf8, index, base, views)?;
-                    Ok(())
+                    let (bytes, long) = decode_views_long(input, n, utf8, index, base, views)?;
+                    *pos += bytes;
+                    Ok(Some(long))
                 })?;
             }
             Values::Encoded(Indices { indices, dict }) => {
@@ -465,6 +480,7 @@ impl Family for Views {
             Values::Other(ByteValues::Length(d)) => {
                 self.page_views(page, |views, index| {
                     d.decode_views(n, utf8, index, page.values_start, views)
+                        .map(|()| None)
                 })?;
             }
             Values::Other(ByteValues::Bytes(d)) => {

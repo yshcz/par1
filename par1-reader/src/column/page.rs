@@ -327,13 +327,25 @@ impl Pages {
             )));
         };
 
+        let len = body.uncompressed_size;
         let mut out = match self.last.take().map(Buffer::into_vec::<u8>) {
-            Some(Ok(v)) => v,
+            Some(Ok(out)) => out,
             _ => Vec::new(),
         };
-        out.clear();
-        out.extend_from_slice(level_bytes);
-        decompressor.decompress(values, values_len, &mut out)?;
+        if len <= out.capacity() {
+            // The bytes of the last page are initialized: the codec writes
+            // over them, and only those past them are zero-filled
+            out.resize(len, 0);
+            let (front, rest) = out.split_at_mut(levels);
+            front.copy_from_slice(level_bytes);
+            decompressor.decompress_into(values, rest)?;
+        } else {
+            out.clear();
+            out.try_reserve_exact(len)
+                .map_err(|e| general(format!("cannot allocate a page of {len} bytes: {e}")))?;
+            out.extend_from_slice(level_bytes);
+            decompressor.decompress(values, values_len, &mut out)?;
+        }
 
         let buffer = Buffer::from_vec(out);
         self.last = Some(buffer.clone());
@@ -441,6 +453,65 @@ mod tests {
         // Without a codec the flag changes nothing.
         let none = CompressionCodec::UNCOMPRESSED;
         assert_eq!(bodies(honest, n, none, true).unwrap(), [plain(&values)]);
+    }
+
+    /// The bodies of pages of every size in turn, each decompressed into the
+    /// buffer of the page before it once that is free (larger, smaller, or
+    /// with levels in front), are those written; and so on every prefix of
+    /// the chunk, until it errs.
+    #[cfg(feature = "snap")]
+    #[test]
+    fn reused_page_buffers_hold_each_page_exactly() {
+        let page = |n: u32, levels: &[u8]| {
+            let values: Vec<i32> = (0..n).map(|i| i32::try_from(i * 31 + n).unwrap()).collect();
+            let plain = plain(&values);
+            let mut body = levels.to_vec();
+            let mut compressed = Vec::new();
+            Compressor::try_new(Compression::SNAPPY)
+                .unwrap()
+                .unwrap()
+                .compress(&plain, &mut compressed)
+                .unwrap();
+            body.extend_from_slice(&compressed);
+            let mut out = Vec::new();
+            write_data_page_v2_header(
+                &mut out,
+                &DataPageV2Header {
+                    uncompressed_size: levels.len() + plain.len(),
+                    compressed_size: body.len(),
+                    crc: None,
+                    num_values: n,
+                    num_nulls: 0,
+                    num_rows: n,
+                    encoding: Encoding::PLAIN,
+                    def_levels_byte_len: u32::try_from(levels.len()).unwrap(),
+                    rep_levels_byte_len: 0,
+                    is_compressed: true,
+                    statistics: None,
+                },
+            )
+            .unwrap();
+            out.extend_from_slice(&body);
+            let mut want = levels.to_vec();
+            want.extend_from_slice(&plain);
+            (out, want)
+        };
+        let shapes: [(u32, &[u8]); 6] = [
+            (300, &[]),
+            (10, &[7, 7, 7]),
+            (2000, &[1]),
+            (1, &[]),
+            (0, &[9, 8]),
+            (700, &[5; 40]),
+        ];
+        let (pages, want): (Vec<_>, Vec<_>) = shapes.iter().map(|&(n, l)| page(n, l)).unzip();
+        let rows: u64 = shapes.iter().map(|&(n, _)| u64::from(n)).sum();
+        let chunk = pages.concat();
+        let snappy = CompressionCodec::SNAPPY;
+        assert_eq!(bodies(chunk.clone(), rows, snappy, false).unwrap(), want);
+        for len in 0..chunk.len() {
+            assert!(bodies(chunk[..len].to_vec(), rows, snappy, false).is_err());
+        }
     }
 
     /// A page header of type `page_type` of a body of `len` bytes, holding

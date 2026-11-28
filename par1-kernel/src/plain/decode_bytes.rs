@@ -237,6 +237,19 @@ pub fn decode_views(
     base: usize,
     views: &mut Vec<u128>,
 ) -> Result<usize> {
+    decode_views_long(input, n, utf8, buffer, base, views).map(|(bytes, _)| bytes)
+}
+
+/// [`decode_views`], which also returns whether a value of more than 12
+/// bytes was among the values, that is whether a view points into `buffer`.
+pub fn decode_views_long(
+    input: &[u8],
+    n: usize,
+    utf8: bool,
+    buffer: u32,
+    base: usize,
+    views: &mut Vec<u128>,
+) -> Result<(usize, bool)> {
     if n > input.len() / 4 {
         return Err(eof(n, input.len()));
     }
@@ -244,9 +257,11 @@ pub fn decode_views(
     let dst = &mut views.spare_capacity_mut()[..n];
     let mut page = Values::new(input);
     let mut run = 0;
+    let mut long = false;
     for d in dst.iter_mut() {
         let pos = page.pos;
         let (start, len) = page.next().ok_or_else(|| eof(n, input.len()))?;
+        long |= len > 12;
         let view = if len <= 12 {
             inline_view(input, pos, len)
         } else {
@@ -273,7 +288,7 @@ pub fn decode_views(
     }
     // SAFETY: the loop initialized `n` views after the length
     unsafe { views.set_len(views.len() + n) };
-    Ok(page.pos)
+    Ok((page.pos, long))
 }
 
 /// Appends the `n` PLAIN `BYTE_ARRAY` decimals at the front of `input`,
@@ -438,6 +453,24 @@ mod tests {
             let want = !utf8 || all_utf8;
             assert_eq!(ok_offsets, want, "{values:?}");
             assert_eq!(ok_views, want, "{values:?}");
+        }
+    }
+
+    /// [`decode_views_long`] tells whether a view points into the buffer:
+    /// whether a value of more than 12 bytes was decoded.
+    #[test]
+    fn views_tell_a_long_value() {
+        let mut rng = StdRng::seed_from_u64(9);
+        for _ in 0..300 {
+            let n = rng.random_range(0..40);
+            let values: Vec<Vec<u8>> = (0..n).map(|_| random_value(&mut rng, true)).collect();
+            let page = page_of(&values);
+            let k = rng.random_range(0..=n);
+            let mut views = Vec::new();
+            let (bytes, long) = decode_views_long(&page, k, true, 0, 0, &mut views).unwrap();
+            assert_eq!(bytes, skip(&page, k).unwrap());
+            assert_eq!(long, values[..k].iter().any(|v| v.len() > 12));
+            assert_eq!(long, views.iter().any(|&v| v as u32 > 12));
         }
     }
 

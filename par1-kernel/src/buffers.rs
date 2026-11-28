@@ -12,6 +12,82 @@ use par1_format::errors::{ParquetError, Result};
 /// copy a short value in one 16-byte move.
 const SLACK: usize = 16;
 
+/// Copies `value` to `dst`: from 16 to 128 bytes in two moves of 16, 32 or
+/// 64 bytes, its head and its tail, which may overlap, rather than with a
+/// call to `memcpy`, whose cost dominates the copy of a value this short.
+/// The size classes keep the bytes stored close to the length of the value:
+/// the stores, more than the loads, bound these copies (measured).
+///
+/// # Safety
+///
+/// `dst` is writable for `value.len()` bytes and does not overlap `value`.
+#[inline(always)]
+unsafe fn copy_value(value: &[u8], dst: *mut u8) {
+    /// Writes the `N` bytes of `block` at `dst + at`.
+    ///
+    /// # Safety
+    ///
+    /// `dst + at` is writable for `N` bytes.
+    #[inline(always)]
+    unsafe fn put<const N: usize>(dst: *mut u8, at: usize, block: &[u8; N]) {
+        // SAFETY: as the caller guarantees
+        unsafe { dst.add(at).cast::<[u8; N]>().write_unaligned(*block) };
+    }
+
+    let len = value.len();
+    // The first and the last `N` bytes, which together cover a value of
+    // `N..=2 * N` bytes: each write ends at most at `dst + len`
+    match len {
+        16..=32 => {
+            if let (Some(head), Some(tail)) = (value.first_chunk::<16>(), value.last_chunk::<16>())
+            {
+                // SAFETY: as the caller guarantees, and above
+                unsafe {
+                    put(dst, 0, head);
+                    put(dst, len - 16, tail);
+                }
+                return;
+            }
+        }
+        33..=64 => {
+            if let (Some(head), Some(tail)) = (value.first_chunk::<32>(), value.last_chunk::<32>())
+            {
+                // SAFETY: as the caller guarantees, and above
+                unsafe {
+                    put(dst, 0, head);
+                    put(dst, len - 32, tail);
+                }
+                return;
+            }
+        }
+        65..=96 => {
+            if let (Some(head), Some(tail)) = (value.first_chunk::<64>(), value.last_chunk::<32>())
+            {
+                // SAFETY: as the caller guarantees, and above
+                unsafe {
+                    put(dst, 0, head);
+                    put(dst, len - 32, tail);
+                }
+                return;
+            }
+        }
+        97..=128 => {
+            if let (Some(head), Some(tail)) = (value.first_chunk::<64>(), value.last_chunk::<64>())
+            {
+                // SAFETY: as the caller guarantees, and above
+                unsafe {
+                    put(dst, 0, head);
+                    put(dst, len - 64, tail);
+                }
+                return;
+            }
+        }
+        _ => {}
+    }
+    // SAFETY: as the caller guarantees
+    unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), dst, len) };
+}
+
 #[cold]
 fn alloc_error(what: std::fmt::Arguments<'_>) -> ParquetError {
     ParquetError::General(format!("cannot allocate {what}"))
@@ -170,7 +246,7 @@ impl<'a, O: OffsetSizeTrait> ByteOut<'a, O> {
                     ParquetError::General(format!("value of {len} bytes past its source"))
                 })?;
                 // SAFETY: as above
-                unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), dst, len) };
+                unsafe { copy_value(value, dst) };
             }
         }
 
@@ -262,6 +338,42 @@ mod tests {
         assert_eq!(offset_room::<i64>(0, usize::MAX), i64::MAX as usize);
     }
 
+    /// Values of every length up to past the longest copied in 16-byte
+    /// moves, with and without bytes after them in their source, land whole
+    /// and alone, at every alignment.
+    #[test]
+    fn values_of_every_length_are_copied_exactly() {
+        let source: Vec<u8> = (0..400u32).map(|i| (i * 7 + 3) as u8).collect();
+        for len in 0..=200 {
+            for shift in [0, 1, 7, 15] {
+                // At the end of the source, then with bytes after it
+                for src in [&source[source.len() - len..], &source[shift..]] {
+                    let mut dst = vec![0xAAu8; len + 48];
+                    // SAFETY: `dst` has room for `len` bytes after `shift`
+                    unsafe { copy_value(&src[..len], dst.as_mut_ptr().add(shift)) };
+                    assert_eq!(dst[shift..shift + len], src[..len], "{len} at {shift}");
+                    assert!(dst[..shift].iter().all(|&b| b == 0xAA));
+                    assert!(dst[shift + len..].iter().all(|&b| b == 0xAA), "{len}");
+                }
+            }
+        }
+        let (mut offsets, mut values) = (Vec::<i64>::new(), Vec::new());
+        let mut out = ByteOut::new(&mut offsets, &mut values, 300, usize::MAX).unwrap();
+        for len in 0..=200 {
+            assert!(out.push(&source[source.len() - len..], len).unwrap());
+            assert!(out.push(&source[len..], len).unwrap());
+        }
+        out.finish();
+        let mut want = Vec::new();
+        for len in 0..=200 {
+            want.extend_from_slice(&source[source.len() - len..]);
+            want.extend_from_slice(&source[len..2 * len]);
+        }
+        assert_eq!(values, want);
+        assert_eq!(offsets.len(), 403);
+        assert_eq!(*offsets.last().unwrap() as usize, want.len());
+    }
+
     #[test]
     fn byte_out_limits_and_restores() {
         let (mut offsets, mut values) = (vec![0i32, 2], vec![1u8, 2]);
@@ -285,6 +397,38 @@ mod tests {
         }
         assert_eq!(offsets.len(), 5);
         assert_eq!(values.len(), 42);
+
+        // More values than reserved for grow the offsets as they come; an
+        // error after them restores both buffers
+        {
+            let mut out = ByteOut::new(&mut offsets, &mut values, 0, usize::MAX).unwrap();
+            for i in 0..1000 {
+                assert!(out.push(&[i as u8; 3], i % 4).unwrap());
+            }
+            assert_eq!(out.len(), 1000);
+            assert!(out.push(&[1; 2], 3).is_err());
+        }
+        assert_eq!(offsets, [0, 2, 22, 27, 42]);
+        assert_eq!(values.len(), 42);
+        {
+            let mut out = ByteOut::new(&mut offsets, &mut values, 1, usize::MAX).unwrap();
+            for i in 0..1000 {
+                assert!(out.push(&[i as u8; 3], i % 4).unwrap());
+            }
+            assert_eq!(out.finish(), 1000);
+        }
+        assert_eq!(offsets.len(), 1005);
+        let mut at = 42;
+        for (i, w) in offsets[4..].windows(2).enumerate() {
+            assert_eq!(w, [at, at + (i % 4) as i32]);
+            assert!(
+                values[w[0] as usize..w[1] as usize]
+                    .iter()
+                    .all(|&b| b == i as u8)
+            );
+            at = w[1];
+        }
+        assert_eq!(values.len(), at as usize);
 
         let mut stale = vec![0i64, 5];
         assert!(ByteOut::new(&mut stale, &mut values, 1, 0).is_err());
