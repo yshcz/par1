@@ -1,0 +1,868 @@
+//! PLAIN decoding of fixed-width values and booleans into the buffers of Arrow
+//! arrays.
+//!
+//! Every decoder reads `n` values from the front of an unaligned byte slice,
+//! appends them to a `Vec` through its spare capacity (no zero-fill first),
+//! and returns the number of bytes it consumed. On an error nothing is
+//! appended. A count of values is checked against the bytes present before
+//! anything is reserved for it.
+//!
+//! The Arrow types and the kernel that decodes each, from the physical type
+//! of the column (conversions follow the arrow-rs reader):
+//!
+//! | Physical type | Arrow type | Kernel |
+//! | --- | --- | --- |
+//! | INT32 | Int32, Date32, Time32, Decimal32 | [`decode::<i32>`](decode) |
+//! | INT32 | UInt32 (reinterpreted) | [`decode::<u32>`](decode) |
+//! | INT32 | Int8, Int16, UInt8, UInt16 (truncated, `v as _`) | [`decode_map`] |
+//! | INT32 | Int64, Timestamp, Decimal64, Decimal128 (widened) | [`decode_map`] |
+//! | INT32 | Date64 (`v as i64 * 86_400_000`, which cannot overflow) | [`decode_map`] |
+//! | INT32 | Decimal256 (`i256::from_i128(v as i128)`) | [`decode_map`] |
+//! | INT64 | Int64, Date64, Time64, Timestamp, Duration, Decimal64 | [`decode::<i64>`](decode) |
+//! | INT64 | UInt64 (reinterpreted) | [`decode::<u64>`](decode) |
+//! | INT64 | Decimal128, Decimal256 (widened) | [`decode_map`] |
+//! | FLOAT, DOUBLE | Float32, Float64 | [`decode`] |
+//! | INT96 | Timestamp | [`decode_int96`], [`decode_int96_checked`] |
+//! | BOOLEAN | Boolean | [`decode_bool`] |
+//! | FIXED_LEN_BYTE_ARRAY | FixedSizeBinary | [`decode_fixed_binary`] |
+//! | FIXED_LEN_BYTE_ARRAY(2) | Float16, as its `u16` bits | [`decode::<u16>`](decode) |
+//! | FIXED_LEN_BYTE_ARRAY | Decimal32 to Decimal256 | [`decode_decimal`] |
+//! | FIXED_LEN_BYTE_ARRAY(12) | Interval | [`decode_fixed_map`] |
+//! | BYTE_ARRAY | Decimal32 to Decimal256 | [`super::decode_bytes::decode_decimals`] |
+//!
+//! [`decode_map_spaced`] decodes straight into the slots of a nullable
+//! array, with `T::default()` at the null slots.
+
+use arrow_buffer::{BooleanBufferBuilder, i256};
+use par1_format::errors::{ParquetError, Result};
+
+use crate::spread::{Validity, scatter};
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// A fixed-width value whose PLAIN encoding is its little-endian bytes.
+///
+/// Implemented for the integers of 2, 4 and 8 bytes and the floats, whose
+/// every bit pattern is a value.
+pub trait PlainNative: sealed::Sealed + Copy + 'static {
+    /// `[u8; size_of::<Self>()]`.
+    type Le: Copy;
+
+    /// The value of its PLAIN bytes.
+    fn from_le(bytes: Self::Le) -> Self;
+}
+
+macro_rules! plain_native {
+    ($($t:ty),*) => {$(
+        impl sealed::Sealed for $t {}
+
+        impl PlainNative for $t {
+            type Le = [u8; size_of::<$t>()];
+
+            #[inline(always)]
+            fn from_le(bytes: Self::Le) -> Self {
+                <$t>::from_le_bytes(bytes)
+            }
+        }
+    )*};
+}
+
+plain_native!(i16, u16, i32, u32, i64, u64, f32, f64);
+
+/// The number of bytes of `n` values of `width` bytes, or an error if
+/// `input` is shorter.
+#[inline]
+fn take(input: &[u8], n: usize, width: usize) -> Result<usize> {
+    n.checked_mul(width)
+        .filter(|&b| b <= input.len())
+        .ok_or_else(|| {
+            ParquetError::EOF(format!(
+                "{n} PLAIN values of {width} bytes in {} bytes",
+                input.len()
+            ))
+        })
+}
+
+/// Reads value `i` of the PLAIN values at `src`.
+///
+/// # Safety
+///
+/// `src` is readable for `i + 1` values of `P`.
+#[inline(always)]
+unsafe fn read<P: PlainNative>(src: *const u8, i: usize) -> P {
+    // SAFETY: as the caller guarantees; `P::Le` is a byte array, of
+    // alignment 1 and with any bytes a value
+    P::from_le(unsafe { src.add(i * size_of::<P::Le>()).cast::<P::Le>().read() })
+}
+
+/// Appends the `n` PLAIN values of `T` at the front of `input` to `out`, and
+/// returns the number of bytes consumed.
+///
+/// On a little-endian target this is one `memcpy`.
+pub fn decode<T: PlainNative>(input: &[u8], n: usize, out: &mut Vec<T>) -> Result<usize> {
+    #[cfg(target_endian = "little")]
+    {
+        const { assert!(size_of::<T>() == size_of::<T::Le>()) };
+        let bytes = take(input, n, size_of::<T>())?;
+        out.reserve(n);
+        // SAFETY: `input` has the `bytes` of `n` values, which the reserve
+        // makes room for; the bytes of a little-endian `T` are its value, and
+        // any bytes are a value of `T`
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                input.as_ptr(),
+                out.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
+                bytes,
+            );
+            out.set_len(out.len() + n);
+        }
+        Ok(bytes)
+    }
+
+    #[cfg(not(target_endian = "little"))]
+    decode_map(input, n, out, |v: T| v)
+}
+
+/// Appends `f(v)` for each of the `n` PLAIN values `v` of `P` at the front of
+/// `input` to `out`, and returns the number of bytes consumed.
+///
+/// For the casts of INT32 and INT64 to the narrower or wider Arrow types,
+/// such as `|v: i32| v as i8` or `|v: i64| v as i128`.
+#[inline]
+pub fn decode_map<P: PlainNative, T>(
+    input: &[u8],
+    n: usize,
+    out: &mut Vec<T>,
+    f: impl Fn(P) -> T,
+) -> Result<usize> {
+    let bytes = take(input, n, size_of::<P::Le>())?;
+    out.reserve(n);
+    let src = input.as_ptr();
+    for (i, d) in out.spare_capacity_mut()[..n].iter_mut().enumerate() {
+        // SAFETY: `i < n`, whose values `input` has
+        d.write(f(unsafe { read::<P>(src, i) }));
+    }
+    // SAFETY: the loop initialized `n` values after the length
+    unsafe { out.set_len(out.len() + n) };
+    Ok(bytes)
+}
+
+/// Appends one value per slot of `validity` to `out`: `f(v)` of the next
+/// PLAIN value `v` of `P` from the front of `input` at a valid slot, and
+/// `T::default()` at a null slot. Returns the number of bytes consumed, those
+/// of `validity.valid()` values.
+#[inline]
+pub fn decode_map_spaced<P: PlainNative, T: Copy + Default>(
+    input: &[u8],
+    validity: &Validity<'_>,
+    out: &mut Vec<T>,
+    f: impl Fn(P) -> T,
+) -> Result<usize> {
+    let bytes = take(input, validity.valid(), size_of::<P::Le>())?;
+    let len = validity.len();
+    out.reserve(len);
+    let src = input.as_ptr();
+    let dst = out.spare_capacity_mut().as_mut_ptr().cast::<T>();
+    // SAFETY: the reserve makes `dst` writable for `len` values, and `input`
+    // has `valid` values
+    unsafe { scatter(validity, dst, |k| f(read::<P>(src, k))) };
+    // SAFETY: `scatter` initialized `len` values after the length
+    unsafe { out.set_len(out.len() + len) };
+    Ok(bytes)
+}
+
+/// [`decode_map_spaced`] without a conversion.
+pub fn decode_spaced<T: PlainNative + Default>(
+    input: &[u8],
+    validity: &Validity<'_>,
+    out: &mut Vec<T>,
+) -> Result<usize> {
+    decode_map_spaced(input, validity, out, |v: T| v)
+}
+
+/// Returns the number of bytes of the `n` PLAIN values of `width` bytes at
+/// the front of `input`, to skip them.
+pub fn skip(input: &[u8], n: usize, width: usize) -> Result<usize> {
+    take(input, n, width)
+}
+
+/// Appends the `n` PLAIN `FIXED_LEN_BYTE_ARRAY` values of `width` bytes at the
+/// front of `input` to `out`, the values buffer of a `FixedSizeBinary`
+/// array, and returns the number of bytes consumed.
+pub fn decode_fixed_binary(
+    input: &[u8],
+    n: usize,
+    width: usize,
+    out: &mut Vec<u8>,
+) -> Result<usize> {
+    let bytes = take(input, n, width)?;
+    out.extend_from_slice(&input[..bytes]);
+    Ok(bytes)
+}
+
+/// Appends `f(v)` for each of the `n` PLAIN `FIXED_LEN_BYTE_ARRAY` values `v`
+/// of `W` bytes at the front of `input` to `out`, and returns the number of
+/// bytes consumed.
+///
+/// For intervals, `|v: [u8; 12]| i32::from_le_bytes(v[..4].try_into().unwrap())`
+/// is `YearMonth`, and the days of bytes `4..8` and milliseconds of bytes
+/// `8..12` are `DayTime`.
+#[inline]
+pub fn decode_fixed_map<const W: usize, T>(
+    input: &[u8],
+    n: usize,
+    out: &mut Vec<T>,
+    mut f: impl FnMut([u8; W]) -> T,
+) -> Result<usize> {
+    let bytes = take(input, n, W)?;
+    let (values, _) = input[..bytes].as_chunks::<W>();
+    out.reserve(n);
+    for (d, &v) in out.spare_capacity_mut()[..n].iter_mut().zip(values) {
+        d.write(f(v));
+    }
+    // SAFETY: `values` has `n` values, so the loop initialized `n` values
+    // after the length
+    unsafe { out.set_len(out.len() + n) };
+    Ok(bytes)
+}
+
+/// The integer of an Arrow decimal type, of big-endian two's complement
+/// PLAIN values of 1 to `size_of::<Self>()` bytes.
+pub trait DecimalNative: sealed::Sealed + Copy + Default + 'static {
+    /// Appends the `n` big-endian values of `width` bytes at the front of
+    /// `input`, sign-extended, to `out`, and returns the bytes consumed.
+    fn decode_be(input: &[u8], n: usize, width: usize, out: &mut Vec<Self>) -> Result<usize>;
+
+    /// The value of the big-endian bytes `b`, sign-extended, where `b` is not
+    /// empty and has at most `size_of::<Self>()` bytes.
+    fn from_be_slice(b: &[u8]) -> Self;
+}
+
+macro_rules! decimal_native {
+    ($t:ty, [$($w:literal),*]) => {
+        impl DecimalNative for $t {
+            fn decode_be(
+                input: &[u8],
+                n: usize,
+                width: usize,
+                out: &mut Vec<Self>,
+            ) -> Result<usize> {
+                match width {
+                    $($w => decode_fixed_map::<$w, $t>(input, n, out, |b| {
+                        let mut buf = [0u8; size_of::<$t>()];
+                        buf[..$w].copy_from_slice(&b);
+                        <$t>::from_be_bytes(buf) >> (8 * (size_of::<$t>() - $w)) as u8
+                    }),)*
+                    _ => Err(ParquetError::General(format!(
+                        "decimal of {width} bytes does not fit {}",
+                        stringify!($t)
+                    ))),
+                }
+            }
+
+            #[inline]
+            fn from_be_slice(b: &[u8]) -> Self {
+                debug_assert!(!b.is_empty() && b.len() <= size_of::<$t>());
+                let mut buf = [0u8; size_of::<$t>()];
+                buf[..b.len()].copy_from_slice(b);
+                <$t>::from_be_bytes(buf) >> (8 * (size_of::<$t>() - b.len())) as u8
+            }
+        }
+    };
+}
+
+impl sealed::Sealed for i128 {}
+impl sealed::Sealed for i256 {}
+
+decimal_native!(i32, [1, 2, 3, 4]);
+decimal_native!(i64, [1, 2, 3, 4, 5, 6, 7, 8]);
+decimal_native!(
+    i128,
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+);
+decimal_native!(
+    i256,
+    [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        26, 27, 28, 29, 30, 31, 32
+    ]
+);
+
+/// Appends the `n` PLAIN `FIXED_LEN_BYTE_ARRAY` decimals of `width` bytes at
+/// the front of `input`, big-endian two's complement, to `out` as `T`, and
+/// returns the number of bytes consumed.
+///
+/// Returns an error if `width` is 0 or wider than `T`.
+pub fn decode_decimal<T: DecimalNative>(
+    input: &[u8],
+    n: usize,
+    width: usize,
+    out: &mut Vec<T>,
+) -> Result<usize> {
+    T::decode_be(input, n, width, out)
+}
+
+/// The unit of the timestamps decoded from INT96.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Int96Unit {
+    /// Seconds.
+    Second,
+    /// Milliseconds.
+    Millisecond,
+    /// Microseconds.
+    Microsecond,
+    /// Nanoseconds.
+    Nanosecond,
+}
+
+/// The Julian day of 1970-01-01.
+const JULIAN_DAY_OF_EPOCH: i64 = 2_440_588;
+
+impl Int96Unit {
+    /// Units per day, and nanoseconds per unit.
+    const fn scale(self) -> (i64, i64) {
+        match self {
+            Self::Second => (86_400, 1_000_000_000),
+            Self::Millisecond => (86_400_000, 1_000_000),
+            Self::Microsecond => (86_400_000_000, 1_000),
+            Self::Nanosecond => (86_400_000_000_000, 1),
+        }
+    }
+}
+
+/// The day and the nanoseconds of an INT96 timestamp, as arrow-rs reads them:
+/// the nanoseconds are the first 8 bytes as an `i64`, the Julian day the last
+/// 4 as an `i32`.
+#[inline(always)]
+fn int96_parts(b: [u8; 12]) -> (i64, i64) {
+    let (nanos, day) = b.split_at(8);
+    let nanos = i64::from_le_bytes(nanos.try_into().unwrap());
+    let day = i32::from_le_bytes(day.try_into().unwrap());
+    (day as i64 - JULIAN_DAY_OF_EPOCH, nanos)
+}
+
+/// Appends the `n` PLAIN INT96 timestamps at the front of `input` to `out` as
+/// `i64`s in `unit` since the epoch, and returns the number of bytes
+/// consumed.
+///
+/// The value is `(day - 2_440_588) * units_per_day + nanos / nanos_per_unit`
+/// with wrapping multiplication and addition and a division truncated toward
+/// zero, exactly as the arrow-rs reader computes it (`Int96::to_nanos` and
+/// its siblings): a timestamp outside the range of `i64` in `unit` (for
+/// nanoseconds, before 1677-09-21 or after 2262-04-11) wraps silently to a
+/// wrong value, and nanoseconds of day outside `0..86_400 * 10^9`, negative
+/// ones included, are added as they are. [`decode_int96_checked`] returns an
+/// error instead of wrapping.
+pub fn decode_int96(input: &[u8], n: usize, unit: Int96Unit, out: &mut Vec<i64>) -> Result<usize> {
+    macro_rules! by_unit {
+        ($($u:ident)*) => {
+            match unit {
+                $(Int96Unit::$u => {
+                    const S: (i64, i64) = Int96Unit::$u.scale();
+                    decode_fixed_map::<12, i64>(input, n, out, |b| {
+                        let (day, nanos) = int96_parts(b);
+                        day.wrapping_mul(S.0).wrapping_add(nanos / S.1)
+                    })
+                })*
+            }
+        };
+    }
+    by_unit!(Second Millisecond Microsecond Nanosecond)
+}
+
+/// [`decode_int96`] that returns an error, and appends nothing, if any value
+/// is outside the range of `i64` in `unit`, instead of wrapping it. Values in
+/// range are the same as those of [`decode_int96`].
+pub fn decode_int96_checked(
+    input: &[u8],
+    n: usize,
+    unit: Int96Unit,
+    out: &mut Vec<i64>,
+) -> Result<usize> {
+    let (per_day, per_unit) = unit.scale();
+    let start = out.len();
+    let mut ok = true;
+    let bytes = decode_fixed_map::<12, i64>(input, n, out, |b| {
+        let (day, nanos) = int96_parts(b);
+        let exact = day as i128 * per_day as i128 + (nanos / per_unit) as i128;
+        ok &= i64::try_from(exact).is_ok();
+        exact as i64
+    })?;
+    if !ok {
+        out.truncate(start);
+        return Err(ParquetError::General(format!(
+            "INT96 timestamp out of the range of {unit:?}s"
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Appends the `n` PLAIN booleans from bit `bit_offset` of `input`, bit-packed
+/// LSB first, to `out`, and returns the bit position after them,
+/// `bit_offset + n`.
+pub fn decode_bool(
+    input: &[u8],
+    bit_offset: usize,
+    n: usize,
+    out: &mut BooleanBufferBuilder,
+) -> Result<usize> {
+    let end = skip_bool(input, bit_offset, n)?;
+    out.append_packed_range(bit_offset..end, input);
+    Ok(end)
+}
+
+/// Returns the bit position after the `n` PLAIN booleans from bit
+/// `bit_offset` of `input`, to skip them.
+pub fn skip_bool(input: &[u8], bit_offset: usize, n: usize) -> Result<usize> {
+    bit_offset
+        .checked_add(n)
+        .filter(|&end| end.div_ceil(8) <= input.len())
+        .ok_or_else(|| {
+            ParquetError::EOF(format!(
+                "{n} PLAIN booleans from bit {bit_offset} of {} bytes",
+                input.len()
+            ))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plain::{PlainValue, encode};
+    use crate::spread::tests::random_validity;
+    use rand::prelude::*;
+
+    fn encoded<T: PlainValue + arrow_buffer::ArrowNativeType>(values: &[T]) -> Vec<u8> {
+        let mut page = Vec::new();
+        encode(values, None, &mut page);
+        page
+    }
+
+    fn check_round_trip<T>(seed: u64, value: impl Fn(&mut StdRng) -> T)
+    where
+        T: PlainValue + PlainNative + arrow_buffer::ArrowNativeType + PartialEq + std::fmt::Debug,
+    {
+        let mut rng = StdRng::seed_from_u64(seed);
+        for _ in 0..200 {
+            let n = rng.random_range(0..300);
+            let values: Vec<T> = (0..n).map(|_| value(&mut rng)).collect();
+            let mut page = vec![0xa5; rng.random_range(0..3)];
+            let skip_front = page.len();
+            page.extend(encoded(&values));
+            let tail = rng.random_range(0..9);
+            page.extend(std::iter::repeat_n(0x5a, tail));
+            let input = &page[skip_front..];
+
+            let mut out = vec![value(&mut rng)];
+            let first = out[0];
+            let split = rng.random_range(0..=n);
+            let a = decode(input, split, &mut out).unwrap();
+            let b = decode(&input[a..], n - split, &mut out).unwrap();
+            assert_eq!(a + b, n * T::WIDTH);
+            assert_eq!(out[0], first);
+            assert_eq!(&out[1..], values);
+
+            let mut mapped = Vec::new();
+            decode_map(input, n, &mut mapped, |v: T| v).unwrap();
+            assert_eq!(mapped, values);
+            assert_eq!(skip(input, n, T::WIDTH).unwrap(), n * T::WIDTH);
+
+            if n > 0 {
+                let short = &input[..n * T::WIDTH - 1];
+                let mut out = Vec::new();
+                assert!(decode(short, n, &mut out).is_err());
+                assert!(decode_map(short, n, &mut out, |v: T| v).is_err());
+                assert!(out.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn round_trips() {
+        check_round_trip(1, |r| r.random::<i32>());
+        check_round_trip(2, |r| r.random::<u32>());
+        check_round_trip(3, |r| r.random::<i64>());
+        check_round_trip(4, |r| r.random::<u64>());
+        check_round_trip(5, |r| (r.random::<f32>() - 0.5) * 1e30);
+        check_round_trip(6, |r| (r.random::<f64>() - 0.5) * 1e300);
+    }
+
+    #[test]
+    fn floats_keep_bits() {
+        let values = [f32::NAN, -0.0, f32::INFINITY, f32::from_bits(1)];
+        let page = encoded(&values);
+        let mut out = Vec::new();
+        decode::<f32>(&page, 4, &mut out).unwrap();
+        assert!(
+            out.iter()
+                .zip(&values)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        let mut bits = Vec::new();
+        decode::<u32>(&page, 4, &mut bits).unwrap();
+        assert_eq!(bits[1], 0x8000_0000);
+    }
+
+    #[test]
+    fn casts() {
+        let values = [
+            0i32,
+            -1,
+            127,
+            128,
+            -129,
+            255,
+            256,
+            65_535,
+            i32::MIN,
+            i32::MAX,
+        ];
+        let page = encoded(&values);
+        macro_rules! check {
+            ($t:ty, $f:expr) => {{
+                let mut out: Vec<$t> = Vec::new();
+                decode_map(&page, values.len(), &mut out, $f).unwrap();
+                let want: Vec<$t> = values.iter().map(|&v| $f(v)).collect();
+                assert_eq!(out, want);
+            }};
+        }
+        check!(i8, |v: i32| v as i8);
+        check!(u8, |v: i32| v as u8);
+        check!(i16, |v: i32| v as i16);
+        check!(u16, |v: i32| v as u16);
+        check!(i64, |v: i32| v as i64 * 86_400_000);
+        check!(i128, |v: i32| v as i128);
+        check!(i256, |v: i32| i256::from_i128(v as i128));
+
+        let mut out = Vec::new();
+        decode::<u32>(&page, values.len(), &mut out).unwrap();
+        assert_eq!(out[1], u32::MAX);
+        let mut out = Vec::new();
+        decode_map(&page, 3, &mut out, |v: i32| v as i8).unwrap();
+        assert_eq!(out, [0, -1, 127]);
+        assert_eq!(i32::MIN as i64 * 86_400_000, -185_542_587_187_200_000);
+
+        let wide = [i64::MIN, -1, 0, i64::MAX];
+        let page = encoded(&wide);
+        let mut out = Vec::new();
+        decode_map(&page, 4, &mut out, |v: i64| i256::from_i128(v as i128)).unwrap();
+        assert_eq!(out[0], i256::from_i128(i64::MIN as i128));
+        let mut out = Vec::new();
+        decode::<u64>(&page, 4, &mut out).unwrap();
+        assert_eq!(out[1], u64::MAX);
+    }
+
+    #[test]
+    fn float16_bits() {
+        let bits: Vec<u16> = vec![0x3c00, 0x7e00, 0x8000, 1];
+        let page: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+        let mut out = Vec::new();
+        assert_eq!(decode::<u16>(&page, 4, &mut out).unwrap(), 8);
+        assert_eq!(out, bits);
+    }
+
+    #[test]
+    fn spaced_matches_spread() {
+        let mut rng = StdRng::seed_from_u64(7);
+        for _ in 0..300 {
+            let n = rng.random_range(0..400);
+            let (bits, shift, valid) = random_validity(&mut rng, n);
+            let validity = Validity::new(&bits, shift, n).unwrap();
+            let dense: Vec<i32> = (0..validity.valid()).map(|_| rng.random()).collect();
+            let page = encoded(&dense);
+            let mut out = vec![3i64];
+            let used = decode_map_spaced(&page, &validity, &mut out, |v: i32| v as i64).unwrap();
+            assert_eq!(used, page.len());
+            let mut it = dense.iter();
+            let want: Vec<i64> = valid
+                .iter()
+                .map(|&v| if v { *it.next().unwrap() as i64 } else { 0 })
+                .collect();
+            assert_eq!(&out[1..], want);
+
+            let mut same = Vec::new();
+            decode_spaced::<i32>(&page, &validity, &mut same).unwrap();
+            assert!(same.iter().zip(&want).all(|(&a, &b)| a as i64 == b));
+
+            if !dense.is_empty() {
+                assert!(decode_spaced::<i32>(&page[1..], &validity, &mut same).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_binary() {
+        let mut rng = StdRng::seed_from_u64(8);
+        for width in [0usize, 1, 3, 16, 33] {
+            let n = rng.random_range(0..50);
+            let page: Vec<u8> = (0..n * width + 5).map(|_| rng.random()).collect();
+            let mut out = vec![1u8];
+            assert_eq!(
+                decode_fixed_binary(&page, n, width, &mut out).unwrap(),
+                n * width
+            );
+            assert_eq!(&out[1..], &page[..n * width]);
+            if width > 0 {
+                assert!(decode_fixed_binary(&page, n + 6, width, &mut out).is_err());
+            }
+        }
+        // A huge count of empty values reads nothing and reserves nothing
+        let mut out = Vec::new();
+        assert_eq!(
+            decode_fixed_binary(&[], usize::MAX, 0, &mut out).unwrap(),
+            0
+        );
+        assert!(decode_fixed_binary(&[0; 8], usize::MAX / 2, 3, &mut out).is_err());
+        assert!(decode::<i64>(&[0; 8], usize::MAX / 4, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn intervals() {
+        let mut page = Vec::new();
+        for (m, d, ms) in [(1i32, 2i32, 3i32), (-1, i32::MAX, i32::MIN)] {
+            page.extend(m.to_le_bytes());
+            page.extend(d.to_le_bytes());
+            page.extend(ms.to_le_bytes());
+        }
+        let mut months = Vec::new();
+        decode_fixed_map(&page, 2, &mut months, |v: [u8; 12]| {
+            i32::from_le_bytes(v[..4].try_into().unwrap())
+        })
+        .unwrap();
+        assert_eq!(months, [1, -1]);
+    }
+
+    /// The big-endian two's complement bytes of `v` in `w` bytes, as the
+    /// writer stores a decimal.
+    fn be(v: i256, w: usize) -> Vec<u8> {
+        v.to_be_bytes()[32 - w..].to_vec()
+    }
+
+    fn random_decimal(rng: &mut StdRng, w: usize) -> i256 {
+        let bytes: [u8; 32] = rng.random();
+        let v = i256::from_be_bytes(bytes);
+        // Sign-extend from `w` bytes
+        (v << (8 * (32 - w)) as u8) >> (8 * (32 - w)) as u8
+    }
+
+    #[test]
+    fn decimals_of_every_width() {
+        let mut rng = StdRng::seed_from_u64(9);
+        for w in 1..=32 {
+            let n = rng.random_range(0..40);
+            let mut values: Vec<i256> = (0..n).map(|_| random_decimal(&mut rng, w)).collect();
+            if n >= 2 {
+                let top = i256::ONE << (8 * w - 1) as u8;
+                values[0] = i256::ZERO.wrapping_sub(top);
+                values[1] = top.wrapping_sub(i256::ONE);
+            }
+            let page: Vec<u8> = values.iter().flat_map(|&v| be(v, w)).collect();
+
+            let mut wide = Vec::new();
+            assert_eq!(
+                decode_decimal::<i256>(&page, n, w, &mut wide).unwrap(),
+                n * w
+            );
+            assert_eq!(wide, values);
+
+            let narrow = |out: &mut dyn FnMut() -> Result<Vec<i256>>, size: usize| match out() {
+                Ok(got) => {
+                    assert!(w <= size);
+                    assert_eq!(got, values);
+                }
+                Err(_) => assert!(w > size),
+            };
+            narrow(
+                &mut || {
+                    let mut out = Vec::new();
+                    decode_decimal::<i128>(&page, n, w, &mut out)?;
+                    Ok(out.into_iter().map(i256::from_i128).collect())
+                },
+                16,
+            );
+            narrow(
+                &mut || {
+                    let mut out = Vec::new();
+                    decode_decimal::<i64>(&page, n, w, &mut out)?;
+                    Ok(out
+                        .into_iter()
+                        .map(|v| i256::from_i128(v as i128))
+                        .collect())
+                },
+                8,
+            );
+            narrow(
+                &mut || {
+                    let mut out = Vec::new();
+                    decode_decimal::<i32>(&page, n, w, &mut out)?;
+                    Ok(out
+                        .into_iter()
+                        .map(|v| i256::from_i128(v as i128))
+                        .collect())
+                },
+                4,
+            );
+            if n > 0 {
+                assert!(decode_decimal::<i256>(&page[1..], n, w, &mut wide).is_err());
+            }
+        }
+        let mut out = Vec::new();
+        assert!(decode_decimal::<i128>(&[0; 4], 1, 0, &mut out).is_err());
+        assert!(decode_decimal::<i256>(&[0; 40], 1, 33, &mut Vec::new()).is_err());
+    }
+
+    /// The value arrow-rs computes for an INT96 timestamp.
+    fn arrow_int96(b: [u8; 12], unit: Int96Unit) -> i64 {
+        let data: Vec<u32> = b
+            .chunks(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let day = data[2] as i32 as i64 - JULIAN_DAY_OF_EPOCH;
+        let nanos = ((data[1] as i64) << 32) + data[0] as i64;
+        match unit {
+            Int96Unit::Second => day.wrapping_mul(86_400).wrapping_add(nanos / 1_000_000_000),
+            Int96Unit::Millisecond => day.wrapping_mul(86_400_000).wrapping_add(nanos / 1_000_000),
+            Int96Unit::Microsecond => day.wrapping_mul(86_400_000_000).wrapping_add(nanos / 1_000),
+            Int96Unit::Nanosecond => day.wrapping_mul(86_400_000_000_000).wrapping_add(nanos),
+        }
+    }
+
+    fn int96(day: i32, nanos: i64) -> [u8; 12] {
+        let mut b = [0u8; 12];
+        b[..8].copy_from_slice(&nanos.to_le_bytes());
+        b[8..].copy_from_slice(&day.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn int96_matches_arrow() {
+        let mut rng = StdRng::seed_from_u64(10);
+        let units = [
+            Int96Unit::Second,
+            Int96Unit::Millisecond,
+            Int96Unit::Microsecond,
+            Int96Unit::Nanosecond,
+        ];
+        let mut values: Vec<[u8; 12]> = vec![
+            int96(2_440_588, 0),
+            int96(2_440_588, 86_399_999_999_999),
+            int96(2_440_587, 1),
+            int96(0, 0),
+            int96(i32::MAX, i64::MAX),
+            int96(i32::MIN, i64::MIN),
+            int96(2_440_588, -1),
+            // 2262-04-12, past the nanosecond range
+            int96(2_440_588 + 106_752, 0),
+        ];
+        values.extend((0..200).map(|_| {
+            if rng.random() {
+                int96(
+                    2_440_588 + rng.random_range(-200_000..200_000),
+                    rng.random_range(0..86_400_000_000_000),
+                )
+            } else {
+                rng.random()
+            }
+        }));
+        let page = values.concat();
+        for unit in units {
+            let mut out = vec![5];
+            assert_eq!(
+                decode_int96(&page, values.len(), unit, &mut out).unwrap(),
+                page.len()
+            );
+            let want: Vec<i64> = values.iter().map(|&b| arrow_int96(b, unit)).collect();
+            assert_eq!(&out[1..], want);
+
+            for (b, &w) in values.iter().zip(&want) {
+                let mut checked = vec![5];
+                let r = decode_int96_checked(b, 1, unit, &mut checked);
+                let (day, nanos) = int96_parts(*b);
+                let (per_day, per_unit) = unit.scale();
+                let exact = day as i128 * per_day as i128 + (nanos / per_unit) as i128;
+                match i64::try_from(exact) {
+                    Ok(v) => {
+                        assert_eq!(v, w);
+                        assert_eq!(r.unwrap(), 12);
+                        assert_eq!(checked, [5, v]);
+                    }
+                    Err(_) => {
+                        assert!(r.is_err());
+                        assert_eq!(checked, [5]);
+                    }
+                }
+            }
+            assert!(decode_int96(&page[..11], 1, unit, &mut out).is_err());
+        }
+        let mut out = Vec::new();
+        decode_int96(
+            &int96(2_440_589, 1_500),
+            1,
+            Int96Unit::Microsecond,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, [86_400_000_001]);
+        assert!(
+            decode_int96_checked(
+                &int96(2_440_588 + 106_752, 0),
+                1,
+                Int96Unit::Nanosecond,
+                &mut out
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn booleans() {
+        let mut rng = StdRng::seed_from_u64(11);
+        for _ in 0..500 {
+            let n = rng.random_range(0..300);
+            let bools: Vec<bool> = (0..n).map(|_| rng.random()).collect();
+            let lead = rng.random_range(0..20);
+            let mut page = BooleanBufferBuilder::new(lead + n);
+            page.append_n(lead, true);
+            page.append_slice(&bools);
+            let page = page.as_slice().to_vec();
+
+            let have = rng.random_range(0..20);
+            let mut out = BooleanBufferBuilder::new(0);
+            out.append_n(have, true);
+            let split = rng.random_range(0..=n);
+            let mid = decode_bool(&page, lead, split, &mut out).unwrap();
+            assert_eq!(mid, lead + split);
+            assert_eq!(
+                decode_bool(&page, mid, n - split, &mut out).unwrap(),
+                lead + n
+            );
+            let got = out.finish();
+            assert_eq!(got.len(), have + n);
+            assert!((0..have).all(|i| got.value(i)));
+            assert!((0..n).all(|i| got.value(have + i) == bools[i]));
+            assert_eq!(skip_bool(&page, lead, n).unwrap(), lead + n);
+
+            let mut out = BooleanBufferBuilder::new(0);
+            let too_many = page.len() * 8 - lead + 1;
+            assert!(decode_bool(&page, lead, too_many, &mut out).is_err());
+            assert!(out.is_empty());
+        }
+        assert!(skip_bool(&[0], usize::MAX, 2).is_err());
+    }
+
+    #[test]
+    fn truncation_at_every_prefix() {
+        let values: Vec<i64> = (0..9).map(|i| i * 0x0101_0101_0101).collect();
+        let page = encoded(&values);
+        for cut in 0..page.len() {
+            let n = cut / 8;
+            let mut out = Vec::new();
+            assert_eq!(decode::<i64>(&page[..cut], n, &mut out).unwrap(), n * 8);
+            assert!(decode::<i64>(&page[..cut], n + 1, &mut out).is_err());
+            assert!(decode_int96(&page[..cut], cut / 12 + 1, Int96Unit::Second, &mut out).is_err());
+            assert!(decode_decimal::<i128>(&page[..cut], cut / 5 + 1, 5, &mut Vec::new()).is_err());
+        }
+    }
+}

@@ -1,0 +1,541 @@
+//! Null spreading: from the dense values of a page, which stores only the
+//! non-null ones, to the slotted layout of an Arrow array.
+//!
+//! Every kernel works a 64-slot word of the validity bitmap at a time: a word
+//! of only valid slots is a straight copy, a word of only null slots a fill,
+//! and a mixed word a branch-free loop over its slots. Null slots of
+//! fixed-width values and views get `T::default()` (zero, or the empty view);
+//! null slots of offsets repeat the offset before them.
+//!
+//! Two shapes are offered:
+//!
+//! - in place, from the back: [`spread_in_place`] and
+//!   [`spread_offsets_in_place`] take values decoded densely at the end of
+//!   the output and move them to their slots. Spreading offsets moves no
+//!   value bytes, so byte arrays decode densely and then spread their
+//!   offsets.
+//! - to the slot directly: [`spread`] scatters from a dense slice, and
+//!   [`crate::plain::decode::decode_map_spaced`] and
+//!   [`crate::dict::gather::gather_spaced`] write each value read from the
+//!   page or the dictionary straight to its slot, with no dense copy.
+
+use arrow_array::OffsetSizeTrait;
+use arrow_buffer::BooleanBuffer;
+use arrow_buffer::bit_chunk_iterator::BitChunks;
+use par1_format::errors::{ParquetError, Result};
+
+use crate::validity::SPARSE_WORD;
+
+/// The validity of `len` slots: slot `i` is valid when bit `offset + i` of a
+/// bitmap is set, LSB first.
+#[derive(Debug, Clone, Copy)]
+pub struct Validity<'a> {
+    bits: &'a [u8],
+    offset: usize,
+    len: usize,
+    valid: usize,
+}
+
+impl<'a> Validity<'a> {
+    /// The validity of `len` slots from bit `offset` of `bits`, or an error if
+    /// `bits` has fewer than `offset + len` bits.
+    pub fn new(bits: &'a [u8], offset: usize, len: usize) -> Result<Self> {
+        let end = offset
+            .checked_add(len)
+            .filter(|&end| end.div_ceil(8) <= bits.len())
+            .ok_or_else(|| {
+                ParquetError::InvalidInput(format!(
+                    "validity of {len} slots from bit {offset} exceeds a bitmap of {} bytes",
+                    bits.len()
+                ))
+            })?;
+        debug_assert!(end <= bits.len() * 8);
+        let valid = crate::validity::count_set_bits(&BitChunks::new(bits, offset, len));
+        Ok(Self {
+            bits,
+            offset,
+            len,
+            valid,
+        })
+    }
+
+    /// The number of slots.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether there are no slots.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The number of valid slots, which is the number of dense values.
+    pub fn valid(&self) -> usize {
+        self.valid
+    }
+
+    fn chunks(&self) -> BitChunks<'a> {
+        // The constructor checked the bounds
+        BitChunks::new(self.bits, self.offset, self.len)
+    }
+
+    fn check_dense(&self, dense: usize) -> Result<()> {
+        if dense != self.valid {
+            return Err(ParquetError::InvalidInput(format!(
+                "{dense} dense values for {} valid slots",
+                self.valid
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl<'a> From<&'a BooleanBuffer> for Validity<'a> {
+    fn from(b: &'a BooleanBuffer) -> Self {
+        Self {
+            bits: b.values(),
+            offset: b.offset(),
+            len: b.len(),
+            valid: b.count_set_bits(),
+        }
+    }
+}
+
+/// Writes `validity.len()` values to `dst`: `read(k)` for the `k`-th valid
+/// slot, and `T::default()` for a null slot.
+///
+/// # Safety
+///
+/// `dst` is writable for `validity.len()` values, and `read(k)` may be called
+/// for any `k < validity.valid()`.
+#[inline(always)]
+pub(crate) unsafe fn scatter<T: Copy + Default>(
+    validity: &Validity<'_>,
+    dst: *mut T,
+    read: impl Fn(usize) -> T,
+) {
+    let chunks = validity.chunks();
+    let valid = validity.valid;
+    let mut k = 0;
+    for (w, word) in chunks.iter().enumerate() {
+        // SAFETY: the word's 64 slots are within the `len` of `dst`, and `k`
+        // plus its set bits is at most `valid`
+        k = unsafe { scatter_word(word, 64, dst.add(64 * w), k, valid, &read) };
+    }
+    let rem = chunks.remainder_len();
+    // SAFETY: as above, for the last `rem` slots
+    k = unsafe {
+        scatter_word(
+            chunks.remainder_bits(),
+            rem,
+            dst.add(64 * chunks.chunk_len()),
+            k,
+            valid,
+            &read,
+        )
+    };
+    debug_assert_eq!(k, valid);
+}
+
+/// Writes the `width` slots of `word` to `dst`, reading valid ones from `k`
+/// on, and returns `k` plus the set bits of `word`.
+///
+/// # Safety
+///
+/// `dst` is writable for `width <= 64` values, `word` has no bits at or above
+/// `width`, and `k` plus its set bits is at most `valid`.
+#[inline(always)]
+unsafe fn scatter_word<T: Copy + Default>(
+    word: u64,
+    width: usize,
+    dst: *mut T,
+    k: usize,
+    valid: usize,
+    read: &impl Fn(usize) -> T,
+) -> usize {
+    let ones = word.count_ones() as usize;
+    // SAFETY, for all the writes: `j < width`, and the reads are of valid
+    // values below `k + ones <= valid`
+    unsafe {
+        if ones == width {
+            for j in 0..width {
+                dst.add(j).write(read(k + j));
+            }
+        } else if ones == 0 {
+            for j in 0..width {
+                dst.add(j).write(T::default());
+            }
+        } else if ones <= SPARSE_WORD as usize {
+            for j in 0..width {
+                dst.add(j).write(T::default());
+            }
+            let (mut m, mut i) = (word, k);
+            while m != 0 {
+                dst.add(m.trailing_zeros() as usize).write(read(i));
+                i += 1;
+                m &= m - 1;
+            }
+        } else {
+            // `valid >= 1`, as the word has a set bit; a null slot reads a
+            // valid value and drops it
+            let (last, mut i) = (valid - 1, k);
+            for j in 0..width {
+                let bit = (word >> j) & 1 != 0;
+                let v = read(i.min(last));
+                dst.add(j).write(if bit { v } else { T::default() });
+                i += bit as usize;
+            }
+        }
+    }
+    k + ones
+}
+
+/// Appends `validity.len()` values to `out`: the values of `dense` in order
+/// at the valid slots and `T::default()` at the null ones.
+///
+/// Returns an error unless `dense` has one value per valid slot.
+pub fn spread<T: Copy + Default>(
+    dense: &[T],
+    validity: &Validity<'_>,
+    out: &mut Vec<T>,
+) -> Result<()> {
+    validity.check_dense(dense.len())?;
+    let len = validity.len;
+    out.reserve(len);
+    let dst = out.spare_capacity_mut().as_mut_ptr().cast::<T>();
+    let src = dense.as_ptr();
+    // SAFETY: the reserve makes `dst` writable for `len` values, and `dense`
+    // has `valid` values
+    unsafe { scatter(validity, dst, |k| *src.add(k)) };
+    // SAFETY: `scatter` initialized `len` values after the length
+    unsafe { out.set_len(out.len() + len) };
+    Ok(())
+}
+
+/// Spreads the dense values `values[start..]`, one per valid slot, to the
+/// `validity.len()` slots from `start` on, in place, from the back:
+/// `values` grows to `start + validity.len()` values, `T::default()` at the
+/// null slots.
+///
+/// Returns an error unless `values[start..]` has one value per valid slot.
+pub fn spread_in_place<T: Copy + Default>(
+    values: &mut Vec<T>,
+    start: usize,
+    validity: &Validity<'_>,
+) -> Result<()> {
+    let dense = values.len().checked_sub(start).ok_or_else(|| {
+        ParquetError::InvalidInput(format!(
+            "dense values start at {start}, past the {} values",
+            values.len()
+        ))
+    })?;
+    validity.check_dense(dense)?;
+    let (len, valid) = (validity.len, validity.valid);
+    values.reserve(len - valid);
+    // SAFETY: `start <= values.len()`
+    let p = unsafe { values.as_mut_ptr().add(start) };
+    let chunks = validity.chunks();
+    let words = chunks.chunk_len();
+
+    // SAFETY: `p` is writable for `len` values after the reserve, of which
+    // the first `valid` are the dense values; each word reads dense values
+    // below its slots or at them, before writing the slots
+    unsafe {
+        let mut k = spread_word_back(
+            chunks.remainder_bits(),
+            chunks.remainder_len(),
+            p,
+            64 * words,
+            valid,
+        );
+        let mut w = words;
+        while w > 0 && k < 64 * w {
+            w -= 1;
+            k = spread_word_back(chunks.chunk(w), 64, p, 64 * w, k);
+        }
+        // Slots `0..k` are all valid and their values are in place
+        debug_assert_eq!(k, 64 * w);
+    }
+
+    // SAFETY: the slots `0..len` from `start` are initialized
+    unsafe { values.set_len(start + len) };
+    Ok(())
+}
+
+/// Moves the dense values to the `width` slots from `base` of `word`, from
+/// the last, and returns the number of dense values before them. The `k`
+/// values `p[..k]` are those of the slots before `base + width`.
+///
+/// # Safety
+///
+/// `p` is writable for `base + width` values, `p[..k]` are initialized,
+/// `word` has no bits at or above `width <= 64`, and `k - ones <= base`.
+#[inline(always)]
+unsafe fn spread_word_back<T: Copy + Default>(
+    word: u64,
+    width: usize,
+    p: *mut T,
+    base: usize,
+    k: usize,
+) -> usize {
+    let ones = word.count_ones() as usize;
+    let first = k - ones;
+    debug_assert!(first <= base);
+    // SAFETY: dense value `i` of a slot `s >= i` is read before slot `s` is
+    // written, and slots are written from the last
+    unsafe {
+        if ones == width {
+            if first != base {
+                std::ptr::copy(p.add(first), p.add(base), width);
+            }
+        } else if ones == 0 {
+            for j in 0..width {
+                p.add(base + j).write(T::default());
+            }
+        } else {
+            // `k >= 1`, as the word has a set bit, so `p[0]` is a dense
+            // value; a null slot reads the one below it, or that, and drops it
+            let mut i = k;
+            for j in (0..width).rev() {
+                let bit = (word >> j) & 1;
+                let v = p.add(i.saturating_sub(1)).read();
+                i -= bit as usize;
+                p.add(base + j)
+                    .write(if bit != 0 { v } else { T::default() });
+            }
+        }
+    }
+    first
+}
+
+/// Spreads dense offsets to slotted ones in place, from the back.
+///
+/// `offsets[start..]` holds the dense offsets of the valid slots: the start
+/// of the first value, then the end of each value. It grows to the
+/// `validity.len() + 1` offsets of all slots from `start`, in which a null
+/// slot is empty: it repeats the offset before it. No value bytes move.
+///
+/// Returns an error unless `offsets[start..]` has one offset per valid slot
+/// plus one.
+pub fn spread_offsets_in_place<O: OffsetSizeTrait>(
+    offsets: &mut Vec<O>,
+    start: usize,
+    validity: &Validity<'_>,
+) -> Result<()> {
+    let dense = offsets
+        .len()
+        .checked_sub(start)
+        .and_then(|n| n.checked_sub(1))
+        .ok_or_else(|| {
+            ParquetError::InvalidInput(format!(
+                "dense offsets start at {start}, at or past the {} offsets",
+                offsets.len()
+            ))
+        })?;
+    validity.check_dense(dense)?;
+    let (len, valid) = (validity.len, validity.valid);
+    offsets.reserve(len - valid);
+    // SAFETY: `start < offsets.len()`
+    let q = unsafe { offsets.as_mut_ptr().add(start) };
+    let chunks = validity.chunks();
+    let words = chunks.chunk_len();
+
+    // SAFETY: `q` is writable for `len + 1` offsets after the reserve, of
+    // which the first `valid + 1` are the dense ones; each word reads dense
+    // offsets at or below its slots before writing them
+    unsafe {
+        let mut c = spread_offsets_word_back(
+            chunks.remainder_bits(),
+            chunks.remainder_len(),
+            q,
+            64 * words,
+            valid,
+        );
+        let mut w = words;
+        while w > 0 && c < 64 * w {
+            w -= 1;
+            c = spread_offsets_word_back(chunks.chunk(w), 64, q, 64 * w, c);
+        }
+        debug_assert_eq!(c, 64 * w);
+    }
+
+    // SAFETY: the `len + 1` offsets from `start` are initialized
+    unsafe { offsets.set_len(start + len + 1) };
+    Ok(())
+}
+
+/// Writes the end offsets `q[base + 1..=base + width]` of the `width` slots
+/// of `word`, from the last, where `c` dense values precede slot
+/// `base + width`, and returns the number that precede slot `base`.
+///
+/// # Safety
+///
+/// `q` is writable for `base + width + 1` offsets, `q[..=c]` are initialized,
+/// `word` has no bits at or above `width <= 64`, and `c - ones <= base`.
+#[inline(always)]
+unsafe fn spread_offsets_word_back<O: Copy>(
+    word: u64,
+    width: usize,
+    q: *mut O,
+    base: usize,
+    c: usize,
+) -> usize {
+    let ones = word.count_ones() as usize;
+    let first = c - ones;
+    debug_assert!(first <= base);
+    // SAFETY: the end of slot `s` is dense offset `c(s + 1) <= s + 1`, read
+    // before position `s + 1` is written, from the last slot
+    unsafe {
+        if ones == width {
+            if first != base {
+                std::ptr::copy(q.add(first + 1), q.add(base + 1), width);
+            }
+        } else if ones == 0 {
+            let v = q.add(c).read();
+            for j in 1..=width {
+                q.add(base + j).write(v);
+            }
+        } else {
+            let mut i = c;
+            for j in (0..width).rev() {
+                q.add(base + j + 1).write(q.add(i).read());
+                i -= ((word >> j) & 1) as usize;
+            }
+        }
+    }
+    first
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::validity::tests::mixed_validity;
+    use arrow_buffer::BooleanBufferBuilder;
+    use rand::prelude::*;
+
+    /// Random validity of `n` slots after `shift` bits, as a bitmap and bools.
+    pub(crate) fn random_validity(rng: &mut StdRng, n: usize) -> (Vec<u8>, usize, Vec<bool>) {
+        let shift = rng.random_range(0..70);
+        let mut all = match rng.random_range(0..6) {
+            0 => vec![true; shift + n],
+            1 => vec![false; shift + n],
+            _ => mixed_validity(rng, shift + n, shift),
+        };
+        for v in &mut all[..shift] {
+            *v = rng.random();
+        }
+        let mut b = BooleanBufferBuilder::new(shift + n);
+        b.append_slice(&all);
+        // Trailing bytes past the bits must not matter
+        let mut bits = b.as_slice().to_vec();
+        bits.extend_from_slice(&[0xff; 3]);
+        (bits, shift, all[shift..].to_vec())
+    }
+
+    fn lengths(rng: &mut StdRng) -> usize {
+        match rng.random_range(0..4) {
+            0 => rng.random_range(0..4),
+            1 => 64 * rng.random_range(1..5),
+            2 => 64 * rng.random_range(1..5) + rng.random_range(1..64),
+            _ => rng.random_range(0..700),
+        }
+    }
+
+    #[test]
+    fn validity_bounds() {
+        assert!(Validity::new(&[0xff], 0, 8).is_ok());
+        assert!(Validity::new(&[0xff], 1, 8).is_err());
+        assert!(Validity::new(&[], 0, 0).is_ok());
+        assert!(Validity::new(&[], usize::MAX, 1).is_err());
+        assert!(Validity::new(&[0xff; 2], 3, usize::MAX).is_err());
+        assert_eq!(Validity::new(&[0b1011], 1, 3).unwrap().valid(), 2);
+        let b = BooleanBuffer::from(vec![true, false, true]).slice(1, 2);
+        assert_eq!(Validity::from(&b).valid(), 1);
+    }
+
+    fn model<T: Copy + Default>(dense: &[T], valid: &[bool]) -> Vec<T> {
+        let mut it = dense.iter();
+        valid
+            .iter()
+            .map(|&v| if v { *it.next().unwrap() } else { T::default() })
+            .collect()
+    }
+
+    #[test]
+    fn spread_matches_model() {
+        let mut rng = StdRng::seed_from_u64(1);
+        for _ in 0..600 {
+            let n = lengths(&mut rng);
+            let (bits, shift, valid) = random_validity(&mut rng, n);
+            let validity = Validity::new(&bits, shift, n).unwrap();
+            let count = valid.iter().filter(|&&v| v).count();
+            assert_eq!(validity.valid(), count);
+            let dense: Vec<u64> = (0..count).map(|_| rng.random_range(1..u64::MAX)).collect();
+            let expected = model(&dense, &valid);
+
+            let mut out = vec![7u64];
+            spread(&dense, &validity, &mut out).unwrap();
+            assert_eq!(out[0], 7);
+            assert_eq!(&out[1..], expected);
+
+            let mut inplace = vec![9u64, 9];
+            inplace.extend_from_slice(&dense);
+            spread_in_place(&mut inplace, 2, &validity).unwrap();
+            assert_eq!(&inplace[..2], [9, 9]);
+            assert_eq!(&inplace[2..], expected);
+
+            let views: Vec<u128> = dense.iter().map(|&v| v as u128 * 3).collect();
+            let mut inplace = views.clone();
+            spread_in_place(&mut inplace, 0, &validity).unwrap();
+            assert_eq!(inplace, model(&views, &valid));
+
+            if count > 0 {
+                assert!(spread(&dense[1..], &validity, &mut out).is_err());
+            }
+            let mut bad = dense.clone();
+            bad.push(1);
+            assert!(spread_in_place(&mut bad, 0, &validity).is_err());
+            let past = bad.len() + 1;
+            assert!(spread_in_place(&mut bad, past, &validity).is_err());
+        }
+    }
+
+    #[test]
+    fn offsets_match_model() {
+        let mut rng = StdRng::seed_from_u64(2);
+        for _ in 0..600 {
+            let n = lengths(&mut rng);
+            let (bits, shift, valid) = random_validity(&mut rng, n);
+            let validity = Validity::new(&bits, shift, n).unwrap();
+            let count = validity.valid();
+            let base = rng.random_range(0..100i32);
+            let mut dense = vec![base];
+            for _ in 0..count {
+                let last = *dense.last().unwrap();
+                dense.push(last + rng.random_range(0..5));
+            }
+            let mut expected = vec![base];
+            let mut it = dense[1..].iter();
+            for &v in &valid {
+                let last = *expected.last().unwrap();
+                expected.push(if v { *it.next().unwrap() } else { last });
+            }
+
+            let mut got = vec![-1, -2];
+            got.extend_from_slice(&dense);
+            spread_offsets_in_place(&mut got, 2, &validity).unwrap();
+            assert_eq!(&got[..2], [-1, -2]);
+            assert_eq!(&got[2..], expected);
+
+            let mut wide: Vec<i64> = dense.iter().map(|&v| v as i64).collect();
+            spread_offsets_in_place(&mut wide, 0, &validity).unwrap();
+            assert!(wide.iter().zip(&expected).all(|(&a, &b)| a == b as i64));
+
+            let mut bad = dense.clone();
+            bad.pop();
+            assert!(spread_offsets_in_place(&mut bad, 0, &validity).is_err());
+            let past = bad.len();
+            assert!(spread_offsets_in_place(&mut bad, past, &validity).is_err());
+        }
+    }
+}

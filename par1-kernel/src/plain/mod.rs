@@ -1,6 +1,9 @@
-//! PLAIN encoding of fixed-width values and byte arrays into a page buffer.
+//! PLAIN encoding of fixed-width values and byte arrays into a page buffer,
+//! and PLAIN decoding ([`decode`], [`decode_bytes`]).
 
 pub mod bytes;
+pub mod decode;
+pub mod decode_bytes;
 
 use arrow_buffer::bit_chunk_iterator::BitChunks;
 use arrow_buffer::{ArrowNativeType, NullBuffer};

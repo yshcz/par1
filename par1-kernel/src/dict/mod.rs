@@ -1,7 +1,9 @@
-//! Dictionary interners.
+//! Dictionary interners, and the gather of decoded dictionaries
+//! ([`gather`]).
 
 pub mod bytes;
 pub mod fixed;
+pub mod gather;
 pub mod hash;
 
 pub use bytes::ByteDictionary;
