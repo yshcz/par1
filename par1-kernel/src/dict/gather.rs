@@ -49,6 +49,11 @@ fn eof(n: usize) -> ParquetError {
     ParquetError::EOF(format!("dictionary indices end before {n} values"))
 }
 
+#[cold]
+fn size_overflow(n: usize, width: usize) -> ParquetError {
+    ParquetError::General(format!("{n} values of {width} bytes overflow"))
+}
+
 /// Returns an error unless `max`, the largest of some indices, is below `len`.
 #[inline(always)]
 fn check_max(max: u32, len: usize) -> Result<()> {
@@ -252,11 +257,11 @@ fn decode_to<S: Source + ?Sized>(
 /// multiple of 8, a group of 32 indices at a time, unpacked straight to the
 /// gather.
 ///
-/// Up to 12 bits, the groups of a block are unpacked to `block` first (which
-/// vectorizes), checked with one maximum and gathered from there; wider, each
-/// group is unpacked and checked in registers and gathered at once, which
-/// keeps more loads of a dictionary too large for the L1 cache in flight
-/// (measured faster both ways on Apple M1).
+/// Up to 12 bits, the groups of a block are unpacked to `block` on the stack
+/// first (which vectorizes), checked with one maximum and gathered from
+/// there; wider, each group is unpacked and checked in registers and gathered
+/// at once, which keeps more loads of a dictionary too large for the L1 cache
+/// in flight. The threshold between the two was chosen by measurement.
 ///
 /// The indices before the first group and after the last (fewer than 32
 /// each) are unpacked with the group of 32 that holds them, read from
@@ -368,6 +373,23 @@ fn decode_with<S: Source + ?Sized>(
     Ok(())
 }
 
+/// Writes the next `block.len()` indices of `indices` to `block`, or returns
+/// an error unless each is below `len`.
+#[inline(always)]
+fn decode_checked_block(
+    indices: &mut HybridDecoder<'_>,
+    len: usize,
+    block: &mut [u32],
+) -> Result<()> {
+    // SAFETY: `decode_to` writes only initialized values
+    let max = indices.decode_to::<u32, true>(unsafe { as_uninit(block) })?;
+    // The maximum of no index is 0, which an empty dictionary does not hold
+    if !block.is_empty() {
+        check_max(max, len)?;
+    }
+    Ok(())
+}
+
 /// Appends one value per slot of `validity` to `out`: the value that the next
 /// index of `indices` selects at a valid slot, and `S::Out::default()` at a
 /// null slot.
@@ -389,15 +411,10 @@ where
     while at < len {
         let part = validity.slice(at, (len - at).min(SPACED_BLOCK));
         let block = &mut block[..part.valid()];
-        // SAFETY: `decode_to` writes only initialized values
-        let max = indices.decode_to::<u32, true>(unsafe { as_uninit(block) })?;
-        if !block.is_empty() {
-            check_max(max, dict.len())?;
-        }
+        decode_checked_block(indices, dict.len(), block)?;
         // SAFETY: `dst` is writable for the `len` slots after the reserve, of
         // which `part` covers `at..at + part.len()`; `scatter` reads indices
-        // below `part.valid() == block.len()`, each at most `max`, the largest
-        // `decode_to` wrote, which is below `dict.len()`
+        // below `part.valid() == block.len()`, each below `dict.len()`
         unsafe {
             scatter(&part, dst.add(at), |k| {
                 dict.get_unchecked(*block.get_unchecked(k))
@@ -473,7 +490,7 @@ pub fn decode_dict_fixed(
         n: usize,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        let bytes = n.checked_mul(N).ok_or_else(|| eof(n))?;
+        let bytes = n.checked_mul(N).ok_or_else(|| size_overflow(n, N))?;
         reserve(out, bytes)?;
         let len = out.len();
         let dst = out
@@ -501,30 +518,23 @@ pub fn decode_dict_fixed(
         32 => arrays::<32>(indices, dict, n, out),
         w => {
             let entries = dict.len() / w;
-            let bytes = n.checked_mul(w).ok_or_else(|| eof(n))?;
+            let bytes = n.checked_mul(w).ok_or_else(|| size_overflow(n, w))?;
             reserve(out, bytes)?;
             let len = out.len();
-            let mut block = Vec::new();
+            let mut block = [0u32; BLOCK];
             let mut left = n;
             while left > 0 {
-                let k = left.min(BLOCK);
-                block.clear();
-                if let Err(e) = indices.decode_max(k, &mut block).and_then(|max| {
-                    if k > 0 {
-                        check_max(max, entries)
-                    } else {
-                        Ok(())
-                    }
-                }) {
+                let block = &mut block[..left.min(BLOCK)];
+                if let Err(e) = decode_checked_block(indices, entries, block) {
                     out.truncate(len);
                     return Err(e);
                 }
-                for &i in &block {
+                for &i in &*block {
                     // Below `entries`, so `(i + 1) * w <= dict.len()`
                     let at = i as usize * w;
                     out.extend_from_slice(&dict[at..at + w]);
                 }
-                left -= k;
+                left -= block.len();
             }
             Ok(())
         }
@@ -1350,11 +1360,13 @@ mod tests {
         let mut dec = HybridDecoder::new(&[2, 0], 1).unwrap();
         let mut out = Vec::new();
         assert!(decode_dict_fixed(&mut dec, &[1, 2], 0, 1, &mut out).is_err());
+        // A size that overflows, not an end of the indices
         for n in [usize::MAX / 2, usize::MAX] {
-            let mut dec = HybridDecoder::new(&[2, 0], 1).unwrap();
-            assert!(decode_dict_fixed(&mut dec, &[0; 32], 16, n, &mut out).is_err());
-            let mut dec = HybridDecoder::new(&[2, 0], 1).unwrap();
-            assert!(decode_dict_fixed(&mut dec, &[0; 30], 15, n, &mut out).is_err());
+            for width in [15, 16] {
+                let mut dec = HybridDecoder::new(&[2, 0], 1).unwrap();
+                let e = decode_dict_fixed(&mut dec, &[0; 32], width, n, &mut out).unwrap_err();
+                assert!(matches!(e, ParquetError::General(_)), "{e}");
+            }
         }
         assert!(out.is_empty());
     }
@@ -1377,16 +1389,37 @@ mod tests {
                 let at = rng.random_range(0..flipped.len());
                 flipped[at] ^= 1 << rng.random_range(0..8);
             }
+            let entries = dict.len() / width;
             for cut in 0..=stream.len() {
                 for s in [&stream[..cut], &flipped[..cut]] {
                     let Ok(mut dec) = HybridDecoder::new(s, bit_width) else {
                         continue;
                     };
-                    let mut out = Vec::new();
-                    if decode_dict_fixed(&mut dec, &dict, width, n, &mut out).is_ok() {
-                        assert_eq!(out.len(), n * width);
-                    } else {
-                        assert!(out.is_empty());
+                    // The reference: the indices decoded on their own, each
+                    // in the dictionary, select their values
+                    let mut idx = Vec::new();
+                    let want = dec
+                        .clone()
+                        .decode(n, &mut idx)
+                        .ok()
+                        .filter(|()| idx.iter().all(|&i| (i as usize) < entries))
+                        .map(|()| {
+                            idx.iter()
+                                .flat_map(|&i| &dict[i as usize * width..(i as usize + 1) * width])
+                                .copied()
+                                .collect::<Vec<u8>>()
+                        });
+                    let mut out = vec![5u8];
+                    let r = decode_dict_fixed(&mut dec, &dict, width, n, &mut out);
+                    match want {
+                        Some(want) => {
+                            r.unwrap();
+                            assert_eq!(out[1..], want, "width {width}, cut {cut}");
+                        }
+                        None => {
+                            assert!(r.is_err(), "width {width}, cut {cut}");
+                            assert_eq!(out, [5]);
+                        }
                     }
                 }
             }

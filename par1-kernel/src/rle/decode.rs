@@ -362,6 +362,12 @@ impl<'a> HybridDecoder<'a> {
     /// [`Self::next_run_in_stream`] in one loop over the run headers, which
     /// keeps the position in the stream in registers: the levels of a column
     /// with scattered nulls are mostly short runs.
+    ///
+    /// It repeats the run logic of [`Self::load_run`] at bit width 1 (the end
+    /// at a header of 0, empty and cut bit-packed runs, the width of RLE
+    /// values, the run left half-consumed); the test
+    /// `bit_runs_agree_with_the_run_path` of the level decoder drives both
+    /// over the same hostile streams.
     #[inline(always)]
     pub(crate) fn for_each_bit_run(&mut self, n: usize, to: &mut impl BitRuns) -> Result<()> {
         if self.bit_width != 1 {
@@ -405,11 +411,14 @@ impl<'a> HybridDecoder<'a> {
                 break;
             }
 
-            // At most `2^31 - 1`, so no product below overflows
-            let count = (header >> 1) as usize;
+            // As in `load_run`, a count that `usize` does not hold (on
+            // targets narrower than 32 bits) is clamped
+            let count = usize::try_from(header >> 1).unwrap_or(usize::MAX);
             if header & 1 == 1 {
                 // `count` groups of 8 values of a byte each; those whose
-                // bytes are present
+                // bytes are present. `avail * 8` cannot overflow: `avail` is
+                // at most the length of the stream, at most `usize::MAX / 8`
+                // (checked in `new`)
                 let avail = count.min(data.len());
                 let (stream, values) = (data, avail * 8);
                 data = data.get(avail..).unwrap_or_default();
@@ -1185,6 +1194,166 @@ pub(crate) mod tests {
             }
         }
         (data, values)
+    }
+
+    /// A stream of 1-bit values with every case of the run logic that
+    /// [`HybridDecoder::for_each_bit_run`] repeats from
+    /// [`HybridDecoder::load_run`]: RLE runs of any length (up to the
+    /// largest) behind headers of redundant bytes, empty, cut and truncated
+    /// bit-packed runs, RLE values above 1 and cut before their byte, a
+    /// header of 0 with bytes after it, and headers that do not end or
+    /// overflow; then a few bits flipped, at times.
+    pub(crate) fn hostile_bit_stream(rng: &mut StdRng) -> Vec<u8> {
+        let mut data = Vec::new();
+        let header = |rng: &mut StdRng, v: u64, data: &mut Vec<u8>| match rng.random_range(0..4) {
+            0 => padded_varint(v, rng.random_range(1..9), data),
+            _ => varint(v, data),
+        };
+        for _ in 0..rng.random_range(0..40) {
+            match rng.random_range(0..40) {
+                0..=11 => {
+                    let len: u64 = match rng.random_range(0..10) {
+                        0..=3 => rng.random_range(1..8),
+                        4..=7 => rng.random_range(8..300),
+                        8 => rng.random_range(300..5000),
+                        _ => (1 << 31) - 1,
+                    };
+                    header(rng, len << 1, &mut data);
+                    data.push(u8::from(rng.random_bool(0.5)));
+                }
+                12..=25 => {
+                    let groups = rng.random_range(1..40);
+                    header(rng, (groups << 1) | 1, &mut data);
+                    data.extend((0..groups).map(|_| rng.random::<u8>()));
+                }
+                26..=29 => header(rng, 1, &mut data),
+                30 => {
+                    // Cut: fewer bytes than the run declares, then the end
+                    let groups = rng.random_range(2..40);
+                    header(rng, (groups << 1) | 1, &mut data);
+                    data.extend((0..rng.random_range(0..groups)).map(|_| rng.random::<u8>()));
+                    break;
+                }
+                31 => {
+                    let len: u64 = rng.random_range(1..50);
+                    header(rng, len << 1, &mut data);
+                    data.push(rng.random_range(2..=255));
+                }
+                32 => {
+                    let len: u64 = rng.random_range(1..50);
+                    header(rng, len << 1, &mut data);
+                    break;
+                }
+                33 | 34 => {
+                    header(rng, 0, &mut data);
+                    data.extend((0..rng.random_range(0..9)).map(|_| rng.random::<u8>()));
+                    break;
+                }
+                35 => {
+                    data.extend(std::iter::repeat_n(0x80, rng.random_range(1..12)));
+                    break;
+                }
+                36 => {
+                    varint(rng.random_range(1u64 << 32..1 << 40), &mut data);
+                    data.push(1);
+                }
+                _ => {
+                    // The largest bit-packed run, with the bytes of a few groups
+                    header(rng, (u64::from(u32::MAX >> 1) << 1) | 1, &mut data);
+                    data.extend((0..rng.random_range(0..20)).map(|_| rng.random::<u8>()));
+                    break;
+                }
+            }
+        }
+        if !data.is_empty() && rng.random_bool(0.2) {
+            for _ in 0..rng.random_range(1..4) {
+                let at = rng.random_range(0..data.len());
+                data[at] ^= 1 << rng.random_range(0..8);
+            }
+        }
+        data
+    }
+
+    /// A [`BitRuns`] that records the values it is handed.
+    struct Recorded(Vec<bool>);
+
+    impl BitRuns for Recorded {
+        fn fill(&mut self, value: bool, len: usize) {
+            self.0.extend(std::iter::repeat_n(value, len));
+        }
+
+        fn bits(&mut self, data: &[u8], offset: usize, len: usize) {
+            self.0
+                .extend((offset..offset + len).map(|i| (data[i / 8] >> (i % 8)) & 1 == 1));
+        }
+    }
+
+    /// [`HybridDecoder::for_each_bit_run`] against the run path of every
+    /// other method over the same hostile streams, each decoder in turn
+    /// leaving runs half-consumed for the other methods to continue.
+    #[test]
+    fn bit_runs_agree_with_load_run() {
+        let mut rng = StdRng::seed_from_u64(10);
+        for _ in 0..1500 {
+            let data = hostile_bit_stream(&mut rng);
+            let mut a = HybridDecoder::new(&data, 1).unwrap();
+            let mut b = a.clone();
+            for _ in 0..30 {
+                let k = match rng.random_range(0..4) {
+                    0 => rng.random_range(1..10),
+                    1 => rng.random_range(1..100),
+                    2 => rng.random_range(1..1000),
+                    _ => rng.random_range(1..10_000),
+                };
+                // `a` decodes bits through `for_each_bit_run`, `b` through
+                // the run path; both take the other steps the same way
+                let (ra, rb) = match rng.random_range(0..6) {
+                    0 | 1 => {
+                        let mut got = Recorded(Vec::new());
+                        let ra = a.for_each_bit_run(k, &mut got).map(|()| got.0);
+                        let mut want = Vec::new();
+                        let rb = b
+                            .decode(k, &mut want)
+                            .map(|()| want.iter().map(|&v| v == 1).collect());
+                        (ra, rb)
+                    }
+                    2 => {
+                        let mut got = Recorded(Vec::new());
+                        let ra = a.for_each_bit_run(k, &mut got).map(|()| got.0);
+                        let mut want = BooleanBufferBuilder::new(0);
+                        let rb = b
+                            .decode_bits(k, &mut want)
+                            .map(|_| want.finish().iter().collect());
+                        (ra, rb)
+                    }
+                    3 => {
+                        let (mut x, mut y) = (Vec::new(), Vec::new());
+                        let ra = a
+                            .decode(k, &mut x)
+                            .map(|()| x.iter().map(|&v| v == 1).collect());
+                        let rb = b
+                            .decode(k, &mut y)
+                            .map(|()| y.iter().map(|&v| v == 1).collect());
+                        (ra, rb)
+                    }
+                    4 => (a.skip(k).map(|()| vec![]), b.skip(k).map(|()| vec![])),
+                    _ => {
+                        let peek = |d: &mut HybridDecoder<'_>| {
+                            d.peek_rle().map(|r| match r {
+                                Some((v, len)) => vec![v == 1; len.min(64)],
+                                None => vec![],
+                            })
+                        };
+                        (peek(&mut a), peek(&mut b))
+                    }
+                };
+                match (ra, rb) {
+                    (Ok(x), Ok(y)) => assert_eq!(x, y, "{data:?}"),
+                    (Err(_), Err(_)) => break,
+                    (x, y) => panic!("{x:?} against {y:?} on {data:?}"),
+                }
+            }
+        }
     }
 
     #[test]

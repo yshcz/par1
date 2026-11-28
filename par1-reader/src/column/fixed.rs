@@ -14,6 +14,7 @@ use arrow_schema::DataType;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
+use par1_kernel::bitpack::read_u64_le;
 use par1_kernel::dict::gather::{decode_dict, decode_dict_fixed, decode_dict_spaced};
 use par1_kernel::plain::PlainValue;
 use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit};
@@ -606,15 +607,7 @@ fn deposit_bits(dense: &[u8], slots: &Slots<'_>, out: &mut BooleanBufferBuilder)
 /// The 64 bits of `data` from bit `at` on, zeros past its end.
 #[inline]
 fn bits_at(data: &[u8], at: usize) -> u64 {
-    let word = |byte: usize| match data.get(byte..).and_then(|d| d.first_chunk::<8>()) {
-        Some(b) => u64::from_le_bytes(*b),
-        None => data
-            .get(byte..)
-            .unwrap_or_default()
-            .iter()
-            .rev()
-            .fold(0, |v, &b| (v << 8) | u64::from(b)),
-    };
+    let word = |byte: usize| read_u64_le(data, byte);
     let (byte, shift) = (at / 8, at % 8);
     match shift {
         0 => word(byte),

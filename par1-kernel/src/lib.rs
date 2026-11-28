@@ -16,18 +16,25 @@
 //!   array values, and dictionary gather and decoding ([`dict::gather`]).
 //! - [`spread`]: null spreading of dense values to the slots of an array.
 //! - [`delta`]: `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, and
-//!   `DELTA_BYTE_ARRAY` encoders.
-//! - [`byte_stream_split`]: `BYTE_STREAM_SPLIT` encoder.
+//!   `DELTA_BYTE_ARRAY` encoders and decoders
+//!   ([`delta::DeltaBitPackDecoder`], [`delta::DeltaLengthDecoder`],
+//!   [`delta::DeltaByteArrayDecoder`]).
+//! - [`byte_stream_split`]: `BYTE_STREAM_SPLIT` encoder and decoder
+//!   ([`byte_stream_split::ByteStreamSplitDecoder`]).
 //! - [`levels`]: definition and repetition level encoding and row planning,
-//!   and level decoding to levels, validity and counts
-//!   ([`levels::LevelDecoder`]).
+//!   level decoding to levels, validity and counts
+//!   ([`levels::LevelDecoder`]), and the kernels that assemble nested
+//!   columns from decoded levels ([`levels::nested`]).
 //!
 //! # Decoding contract
 //!
 //! The decoders ([`bitpack::unpack`], [`rle::HybridDecoder`],
-//! [`rle::RleBoolDecoder`], [`levels::LevelDecoder`], [`plain::decode`],
-//! [`plain::decode_bytes`], [`dict::gather`] and [`spread`]) read bytes they
-//! did not write, and for any input bytes and any count argument:
+//! [`rle::RleBoolDecoder`], [`levels::LevelDecoder`], [`levels::nested`],
+//! [`plain::decode`], [`plain::decode_bytes`], [`dict::gather`],
+//! [`delta::DeltaBitPackDecoder`], [`delta::DeltaLengthDecoder`],
+//! [`delta::DeltaByteArrayDecoder`],
+//! [`byte_stream_split::ByteStreamSplitDecoder`] and [`spread`]) read bytes
+//! they did not write, and for any input bytes and any count argument:
 //!
 //! - they return an error, and never panic or abort, on any input; a
 //!   reservation that the bytes present do not bound fails with an error

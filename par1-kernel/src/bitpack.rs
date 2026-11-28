@@ -13,6 +13,19 @@ pub fn low_bits(n: u32) -> u64 {
     if n >= 64 { u64::MAX } else { (1 << n) - 1 }
 }
 
+/// The little-endian word of the 8 bytes of `data` from byte `at` on, zeros
+/// past its end.
+#[inline(always)]
+pub fn read_u64_le(data: &[u8], at: usize) -> u64 {
+    match data.get(at..).and_then(|d| d.first_chunk::<8>()) {
+        Some(b) => u64::from_le_bytes(*b),
+        None => {
+            let tail = data.get(at..).unwrap_or_default();
+            tail.iter().rev().fold(0, |v, &b| (v << 8) | u64::from(b))
+        }
+    }
+}
+
 /// Expands `$body` once for each `$i` in `0..32`, so that every index is a constant.
 macro_rules! unroll32 {
     ($i:ident => $body:block) => {
@@ -285,8 +298,8 @@ fn unpack_uninit_w<const W: usize, T: Lane, const MAX: bool>(
         *dst = unpack32::<W>(bytes).map(|v| MaybeUninit::new(T::from_u32(v)));
     }
     if MAX {
-        // Over the values written, apart from the unpacking, which then
-        // vectorizes, as the maximum does
+        // In a pass of its own over the values written: kept out of the
+        // unpacking, so that both loops vectorize
         for d in &*blocks {
             // SAFETY: the loop wrote every element of `blocks`
             max = max.max(unsafe { d.assume_init() }.to_u32());
@@ -443,6 +456,18 @@ mod tests {
             let pos = i * w + b;
             v | (u32::from((data[pos / 8] >> (pos % 8)) & 1) << b)
         })
+    }
+
+    #[test]
+    fn read_u64_le_pads_with_zeros() {
+        let data: Vec<u8> = (1..=11).collect();
+        for at in 0..=data.len() + 2 {
+            let want = (0..8).fold(0u64, |v, k| {
+                v | (u64::from(data.get(at + k).copied().unwrap_or(0)) << (8 * k))
+            });
+            assert_eq!(read_u64_le(&data, at), want, "{at}");
+        }
+        assert_eq!(read_u64_le(&[], usize::MAX), 0);
     }
 
     #[test]

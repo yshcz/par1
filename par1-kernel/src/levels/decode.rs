@@ -16,7 +16,7 @@ use arrow_buffer::bit_chunk_iterator::UnalignedBitChunk;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 
-use crate::bitpack::{low_bits, packed_len, unpack_into};
+use crate::bitpack::{low_bits, packed_len, read_u64_le, unpack_into};
 use crate::buffers::{as_uninit, reserve, reserve_bits};
 use crate::levels::level_bit_width;
 use crate::rle::{BitRuns, HybridDecoder, Run, split_length_prefixed};
@@ -300,21 +300,9 @@ impl<'a> LevelDecoder<'a> {
                 validity_bits(decoder, n, out.as_slice_mut(), start)
             }
             _ => {
-                let mut sink = BitSink::new(out.as_slice_mut(), start);
-                let mut valid = 0;
-                let r = self.for_each_piece(n, |piece| match piece {
-                    Piece::Const(v, len) => {
-                        sink.fill(v, len);
-                        valid += usize::from(v) * len;
-                    }
-                    Piece::Word(word, k) => {
-                        sink.push(word, k);
-                        valid += word.count_ones() as usize;
-                    }
-                    Piece::Bits(data, offset, len) => valid += sink.copy(data, offset, len),
-                });
-                sink.finish();
-                r.map(|()| valid)
+                let mut to = ValidityOut::new(out.as_slice_mut(), start);
+                self.for_each_piece(n, |piece| to.piece(piece))
+                    .map(|()| to.finish())
             }
         };
 
@@ -357,19 +345,6 @@ impl<'a> LevelDecoder<'a> {
     }
 }
 
-/// The little-endian word of the 8 bytes of `data` from `at`, zeros past its
-/// end.
-#[inline(always)]
-fn read_u64(data: &[u8], at: usize) -> u64 {
-    match data.get(at..).and_then(|d| d.first_chunk::<8>()) {
-        Some(b) => u64::from_le_bytes(*b),
-        None => {
-            let tail = data.get(at..).unwrap_or_default();
-            tail.iter().rev().fold(0, |v, &b| (v << 8) | u64::from(b))
-        }
-    }
-}
-
 /// Writes the next `n` levels of `decoder`, of 1 bit, to the bits of `out`
 /// from bit `start` on, as they are, and returns how many are set.
 ///
@@ -381,31 +356,57 @@ fn validity_bits(
     out: &mut [u8],
     start: usize,
 ) -> Result<usize> {
-    struct Counted<'s> {
-        sink: BitSink<'s>,
-        valid: usize,
-    }
-
-    impl BitRuns for Counted<'_> {
-        #[inline(always)]
-        fn fill(&mut self, value: bool, len: usize) {
-            self.sink.fill(value, len);
-            self.valid += usize::from(value) * len;
-        }
-
-        #[inline(always)]
-        fn bits(&mut self, data: &[u8], offset: usize, len: usize) {
-            self.valid += self.sink.copy(data, offset, len);
-        }
-    }
-
-    let mut to = Counted {
-        sink: BitSink::new(out, start),
-        valid: 0,
-    };
+    let mut to = ValidityOut::new(out, start);
     decoder.for_each_bit_run(n, &mut to)?;
-    to.sink.finish();
-    Ok(to.valid)
+    Ok(to.finish())
+}
+
+/// The validity that [`LevelDecoder::decode_validity`] writes, from runs of
+/// 1-bit levels or from pieces, and the number of its set bits.
+struct ValidityOut<'s> {
+    sink: BitSink<'s>,
+    valid: usize,
+}
+
+impl<'s> ValidityOut<'s> {
+    /// The writer of the bits of `out` from bit `start` on.
+    fn new(out: &'s mut [u8], start: usize) -> Self {
+        Self {
+            sink: BitSink::new(out, start),
+            valid: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn piece(&mut self, piece: Piece<'_>) {
+        match piece {
+            Piece::Const(value, len) => self.fill(value, len),
+            Piece::Word(word, k) => {
+                self.sink.push(word, k);
+                self.valid += word.count_ones() as usize;
+            }
+            Piece::Bits(data, offset, len) => self.bits(data, offset, len),
+        }
+    }
+
+    /// Writes the bits not written yet, and returns the number of set bits.
+    fn finish(self) -> usize {
+        self.sink.finish();
+        self.valid
+    }
+}
+
+impl BitRuns for ValidityOut<'_> {
+    #[inline(always)]
+    fn fill(&mut self, value: bool, len: usize) {
+        self.sink.fill(value, len);
+        self.valid += usize::from(value) * len;
+    }
+
+    #[inline(always)]
+    fn bits(&mut self, data: &[u8], offset: usize, len: usize) {
+        self.valid += self.sink.copy(data, offset, len);
+    }
 }
 
 /// A writer of bits into a bitmap from a bit position on, a word at a time:
@@ -421,7 +422,8 @@ struct BitSink<'a> {
 
 impl<'a> BitSink<'a> {
     /// The writer of the bits of `out` from bit `start` on, which keeps those
-    /// before it. Bits past the end of `out` are dropped.
+    /// before it. The caller pushes no bit past the end of `out` (checked in
+    /// debug builds; a release build drops such bits).
     fn new(out: &'a mut [u8], start: usize) -> Self {
         let (byte, bits) = (start / 8, start % 8);
         let acc = out
@@ -440,8 +442,12 @@ impl<'a> BitSink<'a> {
     #[inline(always)]
     fn push(&mut self, word: u64, k: usize) {
         debug_assert!(k <= 64 && (k == 64 || word >> k == 0));
-        self.acc |= word << self.bits;
         let total = self.bits + k;
+        debug_assert!(
+            self.byte + total.div_ceil(8) <= self.out.len(),
+            "bits pushed past the end of the bitmap"
+        );
+        self.acc |= word << self.bits;
         if total < 64 {
             self.bits = total;
             return;
@@ -480,7 +486,7 @@ impl<'a> BitSink<'a> {
         let (mut at, mut left, mut set) = (offset, len, 0);
         while left > 0 {
             let k = left.min(56);
-            let word = (read_u64(data, at / 8) >> (at % 8)) & low_bits(k as u32);
+            let word = (read_u64_le(data, at / 8) >> (at % 8)) & low_bits(k as u32);
             self.push(word, k);
             set += word.count_ones() as usize;
             (at, left) = (at + k, left - k);
@@ -937,16 +943,93 @@ mod tests {
                 nulls,
                 values[..n].iter().filter(|&&v| v != u32::from(max)).count()
             );
-            // Past the end of the stream: an error, and the bits as they were
+            // Past the end of the stream: an error, and the bits as they were.
+            // A cut last group holds at most 7 values past those of `values`,
+            // the rest of its last byte
             let mut out = BooleanBufferBuilder::new(0);
             out.append_n(lead, false);
-            let past = values.len() + 1 + rng.random_range(0..9);
-            if LevelDecoder::rle(&stream, max)
-                .unwrap()
-                .decode_validity(past, &mut out)
-                .is_err()
-            {
-                assert_eq!(out.len(), lead);
+            let past = values.len() + 8 + rng.random_range(0..9);
+            assert!(
+                LevelDecoder::rle(&stream, max)
+                    .unwrap()
+                    .decode_validity(past, &mut out)
+                    .is_err()
+            );
+            assert_eq!(out.len(), lead);
+            assert!(out.finish().iter().all(|b| !b));
+        }
+    }
+
+    /// The validity of the next `n` levels of `dec` through
+    /// [`LevelDecoder::for_each_piece`], the path of every maximum level but 1.
+    fn validity_by_pieces(dec: &mut LevelDecoder<'_>, n: usize) -> Result<Vec<bool>> {
+        let mut bytes = vec![0u8; n.div_ceil(8)];
+        let mut to = ValidityOut::new(&mut bytes, 0);
+        dec.for_each_piece(n, |piece| to.piece(piece))?;
+        let valid = to.finish();
+        let bits: Vec<bool> = (0..n).map(|i| (bytes[i / 8] >> (i % 8)) & 1 == 1).collect();
+        assert_eq!(valid, bits.iter().filter(|&&b| b).count());
+        Ok(bits)
+    }
+
+    /// The validity of 1-bit levels, which goes through
+    /// [`HybridDecoder::for_each_bit_run`], against that of the run path over
+    /// the same hostile streams, with runs left half-consumed by either and
+    /// continued through `count_max`, `decode`, `skip` and `skip_max_runs`.
+    #[test]
+    fn bit_runs_agree_with_the_run_path() {
+        let mut rng = StdRng::seed_from_u64(10);
+        for _ in 0..1500 {
+            let data = crate::rle::hostile_bit_stream(&mut rng);
+            let mut a = LevelDecoder::rle(&data, 1).unwrap();
+            let mut b = a.clone();
+            for _ in 0..30 {
+                let k = match rng.random_range(0..4) {
+                    0 => rng.random_range(1..10),
+                    1 => rng.random_range(1..100),
+                    2 => rng.random_range(1..1000),
+                    _ => rng.random_range(1..10_000),
+                };
+                // `a` writes validity through `for_each_bit_run`, `b` through
+                // the pieces; both take the other steps the same way
+                let (ra, rb): (Result<Vec<bool>>, Result<Vec<bool>>) = match rng.random_range(0..6)
+                {
+                    0 | 1 => {
+                        let lead = rng.random_range(0..70);
+                        let mut out = BooleanBufferBuilder::new(0);
+                        out.append_n(lead, true);
+                        let ra = a.decode_validity(k, &mut out).map(|nulls| {
+                            let bits: Vec<bool> = out.finish().iter().collect();
+                            assert!(bits[..lead].iter().all(|&b| b));
+                            assert_eq!(nulls, bits[lead..].iter().filter(|&&b| !b).count());
+                            bits[lead..].to_vec()
+                        });
+                        (ra, validity_by_pieces(&mut b, k))
+                    }
+                    2 => (
+                        a.count_max(k).map(|c| vec![true; c]),
+                        b.count_max(k).map(|c| vec![true; c]),
+                    ),
+                    3 => {
+                        let (mut x, mut y) = (Vec::new(), Vec::new());
+                        (
+                            a.decode(k, &mut x)
+                                .map(|()| x.iter().map(|&l| l == 1).collect()),
+                            b.decode(k, &mut y)
+                                .map(|()| y.iter().map(|&l| l == 1).collect()),
+                        )
+                    }
+                    4 => (a.skip(k).map(|()| vec![]), b.skip(k).map(|()| vec![])),
+                    _ => (
+                        a.skip_max_runs(k).map(|c| vec![true; c]),
+                        b.skip_max_runs(k).map(|c| vec![true; c]),
+                    ),
+                };
+                match (ra, rb) {
+                    (Ok(x), Ok(y)) => assert_eq!(x, y, "{data:?}"),
+                    (Err(_), Err(_)) => break,
+                    (x, y) => panic!("{x:?} against {y:?} on {data:?}"),
+                }
             }
         }
     }
