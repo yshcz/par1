@@ -18,6 +18,7 @@ use crate::selection::RowSelection;
 
 /// The columns of the file a read decodes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Projection {
     /// Every column.
     #[default]
@@ -115,7 +116,15 @@ impl VirtualColumn {
 
 /// One row group of a read's plan. The order of the specs is the order the
 /// row groups are read in.
+///
+/// ```
+/// # use par1_reader::{RowGroupSpec, RowSelection};
+/// let spec = RowGroupSpec::all(2)
+///     .with_selection(RowSelection::from_ranges(1000, [0..10]))
+///     .with_apply_filters(false);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RowGroupSpec {
     /// The row group.
     pub row_group: usize,
@@ -136,11 +145,24 @@ impl RowGroupSpec {
             apply_filters: true,
         }
     }
+
+    /// The same spec, reading the rows of `selection` only.
+    pub fn with_selection(mut self, selection: RowSelection) -> Self {
+        self.selection = Some(selection);
+        self
+    }
+
+    /// The same spec, with the read's row filters applied or not.
+    pub fn with_apply_filters(mut self, apply_filters: bool) -> Self {
+        self.apply_filters = apply_filters;
+        self
+    }
 }
 
 /// When the bytes of a row group are fetched, apart from how its filters
 /// run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FetchPolicy {
     /// The reader chooses, from the page index, the filter columns' share of
     /// the bytes and the measured selectivity.
@@ -155,7 +177,16 @@ pub enum FetchPolicy {
 
 /// Which pruning steps the reader runs on [`Filter::Column`] filters, in
 /// this order: statistics, bloom filters, dictionaries, page index.
+///
+/// Start from a constant and change fields:
+///
+/// ```
+/// # use par1_reader::PruningOptions;
+/// let mut pruning = PruningOptions::ALL;
+/// pruning.bloom_filters = false;
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PruningOptions {
     /// Skip row groups by their statistics.
     pub row_group_stats: bool,

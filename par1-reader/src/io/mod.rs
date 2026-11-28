@@ -17,8 +17,10 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 mod planner;
+mod pump;
 
 pub use planner::{IoBudget, IoPlanner, PhysicalRead, PhysicalReadId};
+pub(crate) use pump::{Requester, SyncPump};
 
 /// The future of an [`AsyncReadAt`] request: boxed, `Send` and `'static`, so
 /// that the trait stays dyn-compatible and a caller can spawn the future on
@@ -38,14 +40,24 @@ pub type IoFuture<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'stat
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct IoHints {
-    /// Two ranges at most this many bytes apart are read as one request.
+    /// Two ranges at most this many bytes apart are read as one request,
+    /// the bytes between them included; 0 still reads ranges that touch or
+    /// overlap as one.
     pub coalesce_gap: u64,
-    /// A request larger than this many bytes is split into several.
+    /// A request larger than this many bytes is split into several; 0 means
+    /// no limit.
+    ///
+    /// Splitting is for stores where several range requests in parallel are
+    /// faster than one large one (object stores). It costs one copy: a
+    /// logical request read in pieces is copied into one buffer. A local
+    /// file, read sequentially, gains nothing from it.
     pub max_request: u64,
-    /// The number of requests worth having in flight on one file at once.
+    /// The number of requests worth having in flight on one file at once;
+    /// 0 counts as 1.
     pub concurrency: usize,
     /// The size of the first read of the file's tail when the footer's
-    /// length is not known.
+    /// length is not known. A value below 8 (the footer's length and magic)
+    /// reads those 8 bytes first.
     pub footer_prefetch: u64,
     /// The bytes are in memory already (a buffer, an mmap): every request is
     /// answered at once, without coalescing and without a byte budget.
@@ -53,11 +65,11 @@ pub struct IoHints {
 }
 
 impl IoHints {
-    /// A local file: coalesce within 16 KiB, requests up to 8 MiB, 8 in
-    /// flight, a 64 KiB footer guess.
+    /// A local file: coalesce within 16 KiB, no request limit, 8 in flight,
+    /// a 64 KiB footer guess.
     pub const LOCAL: Self = Self {
         coalesce_gap: 16 * 1024,
-        max_request: 8 * 1024 * 1024,
+        max_request: 0,
         concurrency: 8,
         footer_prefetch: 64 * 1024,
         in_memory: false,
@@ -77,7 +89,7 @@ impl IoHints {
     /// footer guess.
     pub const IN_MEMORY: Self = Self {
         coalesce_gap: 0,
-        max_request: u64::MAX,
+        max_request: 0,
         concurrency: 1,
         footer_prefetch: 64 * 1024,
         in_memory: true,
@@ -192,29 +204,50 @@ impl ReadAt for Bytes {
 }
 
 /// Positioned reads (`pread` on Unix, `seek_read` on Windows) into a new
-/// buffer per range. Each read checks the range against the file's current
-/// length first, so that a range past the end fails before it allocates.
-/// On Windows a read moves the file cursor.
+/// buffer per range. A read does not ask for the file's length: a range
+/// past the end fails with [`UnexpectedEof`](io::ErrorKind::UnexpectedEof)
+/// on the short read, and its buffer, zeroed by the allocator, is not
+/// touched past the bytes the file has. Only an empty range is checked
+/// against the length. On Windows a read moves the file cursor.
 impl ReadAt for File {
     fn size(&self) -> io::Result<u64> {
         Ok(self.metadata()?.len())
     }
 
     fn read_at(&self, range: Range<u64>) -> io::Result<Bytes> {
-        let len = checked_len(&range, self.size()?)?;
+        // No file is longer than `i64::MAX` bytes (`off_t` is signed).
+        let len = checked_len(&range, i64::MAX as u64)?;
         if len == 0 {
+            checked_len(&range, self.size()?)?;
             return Ok(Bytes::new());
         }
-        let len = usize::try_from(len).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!("a {len}-byte read does not fit in memory"),
-            )
-        })?;
-        let mut buf = vec![0; len];
+        let mut buf = zeroed(len)?;
         read_exact_at(self, &mut buf, range.start)?;
         Ok(Bytes::from(buf))
     }
+}
+
+/// A zeroed buffer of `len` (> 0) bytes, or an error if it cannot be
+/// allocated. The allocator zeroes large buffers lazily, so the pages a
+/// short read never reaches cost no memory.
+fn zeroed(len: u64) -> io::Result<Box<[u8]>> {
+    let out_of_memory = || {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("a {len}-byte read does not fit in memory"),
+        )
+    };
+    let len = usize::try_from(len).map_err(|_| out_of_memory())?;
+    let layout = std::alloc::Layout::array::<u8>(len).map_err(|_| out_of_memory())?;
+    // SAFETY: `layout` has a non-zero size (`len > 0`).
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    if ptr.is_null() {
+        return Err(out_of_memory());
+    }
+    // SAFETY: `ptr` was allocated by the global allocator with the layout of
+    // `[u8; len]`, the layout of a `Box<[u8]>` of `len` bytes, and its `len`
+    // bytes are initialized (zero).
+    Ok(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) })
 }
 
 #[cfg(unix)]

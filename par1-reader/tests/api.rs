@@ -23,7 +23,7 @@ fn read_all(path: &Path) -> Result<usize> {
 /// Two columns, the rows with `id > 100`, at most 1000 of them.
 fn read_some(path: &Path) -> Result<usize> {
     let file = std::fs::File::open(path)?;
-    let meta = ReaderMetadata::open(&file, OpenOptions::default())?; // reads the footer; cacheable
+    let meta = ReaderMetadata::open(&file, OpenConfig::default())?; // reads the footer; cacheable
     let reader = ReadBuilder::new(meta)
         .with_projection(Projection::names(["id", "name"]))
         .with_filter(Filter::Column {
@@ -73,10 +73,10 @@ fn metadata_opens_through_any_source() {
     let bytes = Bytes::from_static(b"PAR1");
     let shared: Arc<dyn ReadAt> = Arc::new(bytes.clone());
     for source in [&bytes as &dyn ReadAt, &shared] {
-        let e = ReaderMetadata::open(source, OpenOptions::default()).unwrap_err();
+        let e = ReaderMetadata::open(source, OpenConfig::default()).unwrap_err();
         assert!(matches!(e, ParquetError::NYI(_)), "{e}");
     }
-    let e = MetadataDecoder::from_suffix(3, bytes, OpenOptions::default()).unwrap_err();
+    let e = MetadataDecoder::from_suffix(3, bytes, OpenConfig::default()).unwrap_err();
     assert!(matches!(e, ParquetError::InvalidInput(_)), "{e}");
 }
 
@@ -172,7 +172,7 @@ fn settings_values() {
     assert_eq!(FilterOrder::default(), FilterOrder::Adaptive);
     let options = SchemaOptions::default();
     assert!(options.use_embedded_arrow_schema && options.utf8_mode == Utf8Mode::Strict);
-    assert_eq!(OpenOptions::default().page_index, PageIndexPolicy::Skip);
+    assert_eq!(OpenConfig::default().page_index, PageIndexPolicy::Skip);
     assert_eq!(FieldMatching::default(), FieldMatching::Name);
     assert_eq!(
         StatisticsTrustPolicy::default(),

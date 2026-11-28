@@ -1,8 +1,9 @@
 //! [`IoPlanner`]: logical requests in, coalesced and split physical reads
 //! out, and the bytes of each logical request back.
 
-use std::collections::{HashMap, HashSet};
-use std::ops::Range;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Bound::{Excluded, Unbounded};
+use std::ops::{Range, RangeInclusive};
 
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
@@ -10,34 +11,55 @@ use par1_format::errors::{ParquetError, Result};
 use super::IoHints;
 use crate::decoder::{IoIntent, IoRequest, RequestId};
 
+/// The most prefetches that one required read looks at and leaves out
+/// while it gathers the prefetches it can serve, so that a long prefetch is
+/// not looked at again by every required read near its start.
+const MAX_PREFETCH_SKIPS: usize = 16;
+
 /// The identifier of one physical read handed out by an [`IoPlanner`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PhysicalReadId(pub u64);
 
 /// One read for the source to perform: a coalesced or split byte range.
+///
+/// Only an [`IoPlanner`] makes them.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PhysicalRead {
-    /// The identifier to pass to [`IoPlanner::complete`] with the bytes.
+    /// The identifier to pass to [`IoPlanner::complete`] with the bytes, or
+    /// to [`IoPlanner::fail`].
     pub id: PhysicalReadId,
     /// The byte range to read.
     pub range: Range<u64>,
-    /// The smallest priority of the logical requests this read serves
-    /// (lower is needed sooner).
+    /// The priority of the request the read was planned around: the
+    /// smallest of the requests of its intent that it serves (lower is
+    /// needed sooner).
     pub priority: u64,
 }
 
 /// The memory and concurrency limits of an [`IoPlanner`].
+///
+/// Start from the default and change fields:
+///
+/// ```
+/// # use par1_reader::io::IoBudget;
+/// let mut budget = IoBudget::default();
+/// budget.max_buffered_bytes = 0; // never prefetch
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct IoBudget {
-    /// The bytes of all physical reads in flight at once. A required read
-    /// larger than this is still handed out when nothing else is in flight,
-    /// so that the read cannot stall.
+    /// The bytes of all physical reads in flight at once. A read larger
+    /// than this is still handed out when nothing else is in flight, so that
+    /// the read cannot stall; 0 thus means one read at a time. Coalescing
+    /// never builds a read larger than this.
     pub max_in_flight_bytes: u64,
-    /// The bytes the decoder may hold plus the bytes in flight before a
-    /// prefetch is declined instead of read.
+    /// The bytes the decoder holds plus the bytes the planner has committed
+    /// to (see [`IoPlanner::committed_bytes`]) before a prefetch is declined
+    /// instead of read; 0 declines every prefetch.
     pub max_buffered_bytes: u64,
     /// The physical reads in flight at once. The planner uses the smaller of
-    /// this and [`IoHints::concurrency`], and at least 1.
+    /// this and [`IoHints::concurrency`]; 0 counts as 1.
     pub max_concurrency: usize,
 }
 
@@ -60,160 +82,265 @@ impl Default for IoBudget {
 /// 1. [`enqueue`](Self::enqueue) the requests a decoder drained;
 /// 2. [`next_reads`](Self::next_reads) to get the reads to perform now;
 /// 3. [`complete`](Self::complete) each read with its bytes, which yields
-///    `(RequestId, Bytes)` pairs for the decoder;
+///    `(RequestId, Bytes)` pairs for the decoder, or [`fail`](Self::fail) it,
+///    which yields the requests it served;
 /// 4. [`drain_declined`](Self::drain_declined) the prefetches the planner
 ///    will not read, for the decoder's `decline`.
 ///
-/// Planning: requests whose ranges are at most
-/// [`IoHints::coalesce_gap`] apart are read together while the read stays
-/// within [`IoHints::max_request`] (a range inside the read so far always
-/// joins it); a single range larger than that is split into reads of at most
-/// `max_request` bytes. Reads are handed out in order of intent (a read that
-/// serves a [`Required`](IoIntent::Required) request first), then priority,
-/// then offset, while the [`IoBudget`] allows; a read that does not fit
-/// stops the handing out, so that a later read never overtakes an earlier
-/// one. With [`IoHints::in_memory`] every request is one read, handed out
-/// at once.
+/// Reads are planned one at a time, in order of intent (a
+/// [`Required`](IoIntent::Required) request first), then priority, then
+/// offset: the next request in that order is read together with its
+/// neighbours of the same intent at most [`IoHints::coalesce_gap`] bytes
+/// away, while the read stays within [`IoHints::max_request`] and
+/// [`IoBudget::max_in_flight_bytes`] (a range inside the read so far always
+/// joins it). A required read also serves the prefetches that lie inside it
+/// or end at most `coalesce_gap` bytes past its last required byte, so a
+/// required request never makes a prefetch beyond that a required read; a
+/// required request inside a large prefetch is read on its own. A read
+/// larger than `max_request` is handed out in pieces of at most that many
+/// bytes, each created only when it is handed out. Reads go out while the
+/// [`IoBudget`] allows; a read that does not fit stops the handing out, so
+/// that a later read never overtakes an earlier one. With
+/// [`IoHints::in_memory`] every request is one read, handed out at once.
+///
+/// Planning is incremental: each request is planned once, so `N` requests
+/// cost about `N log N` in all, however many calls they take.
 ///
 /// Overlapping and identical ranges are fine: each request gets exactly its
 /// own bytes, once. A request served by one read gets a zero-copy
 /// [`Bytes::slice`] of it; a caller that keeps such a slice in a long-lived
 /// cache should copy it, or it keeps the whole read alive. A request split
-/// over several reads gets a new buffer.
+/// over several reads gets a new buffer, a copy of its pieces.
 #[derive(Debug)]
 pub struct IoPlanner {
     in_memory: bool,
     coalesce_gap: u64,
-    max_request: u64,
+    /// The length of the pieces of a split read; `u64::MAX` for no limit.
+    piece_len: u64,
+    /// The largest read coalescing builds.
+    coalesce_limit: u64,
     concurrency: usize,
     budget: IoBudget,
-    /// Requests not yet planned into a read.
-    pending: Vec<IoRequest>,
-    /// The ids of every request enqueued and not yet delivered or declined.
+    /// Required requests not yet planned into a read.
+    required: Queue,
+    /// Prefetch requests not yet planned into a read.
+    prefetch: Queue,
+    /// The ids of every request enqueued and not yet delivered, declined or
+    /// failed.
     live: HashSet<RequestId>,
-    /// Reads planned and not yet handed out (the rest of a split request).
-    queued: Vec<Queued>,
-    /// Reads handed out and not yet completed.
+    groups: HashMap<u64, Group>,
+    /// The groups with pieces not yet handed out, in the order they go out.
+    ready: BTreeSet<ReadyKey>,
+    /// Reads handed out and not yet completed or failed.
     in_flight: HashMap<PhysicalReadId, Piece>,
     in_flight_bytes: u64,
-    groups: HashMap<u64, Group>,
+    /// The sum of [`Group::held`].
+    held_bytes: u64,
     declined: Vec<RequestId>,
     next_read: u64,
     next_group: u64,
+    /// The units of planning work done, for the tests of its cost.
+    #[cfg(test)]
+    steps: u64,
 }
 
-/// Requests read together: one contiguous range, cut into pieces of at
+/// The order groups go out in: `(prefetch, priority, start, group)`.
+type ReadyKey = (bool, u64, u64, u64);
+
+/// The order of pending requests by offset: `(start, end, id)`.
+type OffsetKey = (u64, u64, RequestId);
+
+/// The requests of one intent class that wait to be planned.
+#[derive(Debug, Default)]
+struct Queue {
+    by_offset: BTreeMap<OffsetKey, Pending>,
+    by_priority: BTreeSet<(u64, OffsetKey)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+    priority: u64,
+    intent: IoIntent,
+}
+
+impl Queue {
+    fn insert(&mut self, r: &IoRequest) {
+        let key = (r.range.start, r.range.end, r.id);
+        self.by_offset.insert(
+            key,
+            Pending {
+                priority: r.priority,
+                intent: r.intent,
+            },
+        );
+        self.by_priority.insert((r.priority, key));
+    }
+
+    fn remove(&mut self, key: OffsetKey) -> Option<Pending> {
+        let p = self.by_offset.remove(&key)?;
+        self.by_priority.remove(&(p.priority, key));
+        Some(p)
+    }
+
+    /// The request planned next: the smallest priority, then offset.
+    fn first(&self) -> Option<(u64, OffsetKey)> {
+        self.by_priority.first().copied()
+    }
+}
+
+/// The geometry of a group: one contiguous range, cut into pieces of at
 /// most `piece_len` bytes, each one physical read.
-#[derive(Debug)]
-struct Group {
+#[derive(Debug, Clone, Copy)]
+struct Span {
     start: u64,
     end: u64,
     piece_len: u64,
-    /// The bytes of each completed piece, while a member still needs them.
-    pieces: Vec<Option<Bytes>>,
+    /// At least 1, so that an empty range is read (as nothing).
+    num_pieces: u64,
+}
+
+impl Span {
+    fn new(start: u64, end: u64, piece_len: u64) -> Self {
+        Self {
+            start,
+            end,
+            piece_len,
+            num_pieces: (end - start).div_ceil(piece_len).max(1),
+        }
+    }
+
+    fn piece_range(&self, index: u64) -> Range<u64> {
+        // `index < num_pieces`, so `index * piece_len < end - start`.
+        let start = self
+            .start
+            .saturating_add(index.saturating_mul(self.piece_len));
+        start..start.saturating_add(self.piece_len).min(self.end)
+    }
+
+    fn piece_bytes(&self, index: u64) -> u64 {
+        let r = self.piece_range(index);
+        r.end - r.start
+    }
+
+    /// The bytes of the pieces from `index` on.
+    #[cfg(test)]
+    fn bytes_from(&self, index: u64) -> u64 {
+        if index >= self.num_pieces {
+            return 0;
+        }
+        self.end - self.piece_range(index).start
+    }
+
+    /// The piece that holds offset `at` (at least `start`) of the group.
+    fn piece_of(&self, at: u64) -> u64 {
+        ((at - self.start) / self.piece_len).min(self.num_pieces - 1)
+    }
+}
+
+/// Requests read together.
+#[derive(Debug)]
+struct Group {
+    span: Span,
+    /// The next piece to hand out.
+    next_piece: u64,
+    /// The bytes of each completed piece a member still needs.
+    pieces: BTreeMap<u64, Bytes>,
+    /// The bytes of the pieces not handed out yet, and of the completed
+    /// pieces held in `pieces`.
+    held: u64,
     members: Vec<Member>,
     undelivered: usize,
+    priority: u64,
+    ready: ReadyKey,
 }
 
 #[derive(Debug)]
 struct Member {
     id: RequestId,
+    intent: IoIntent,
     range: Range<u64>,
     /// The pieces that hold the range.
-    first: usize,
-    last: usize,
-    /// The pieces of `first..=last` not completed yet; 0 once delivered.
-    missing: usize,
+    first: u64,
+    last: u64,
+    /// The pieces of `first..=last` not completed yet.
+    missing: u64,
+    /// Delivered or failed.
+    done: bool,
+}
+
+impl Member {
+    fn covers(&self, piece: u64) -> bool {
+        (self.first..=self.last).contains(&piece)
+    }
+}
+
+/// Whether a member not yet done needs piece `index`.
+fn needed(members: &[Member], index: u64) -> bool {
+    members.iter().any(|m| !m.done && m.covers(index))
+}
+
+/// The bytes of a member whose pieces are all complete.
+fn assemble(span: &Span, pieces: &BTreeMap<u64, Bytes>, member: &Member) -> Bytes {
+    let piece = |index: u64| -> (Range<u64>, &Bytes) {
+        let bytes = pieces
+            .get(&index)
+            .expect("a member is assembled once all its pieces are complete");
+        (span.piece_range(index), bytes)
+    };
+    if member.first == member.last {
+        let (range, bytes) = piece(member.first);
+        // The member lies inside the piece, and `bytes.len()` is the
+        // piece's length (checked in `complete`).
+        let from = (member.range.start - range.start) as usize;
+        let to = (member.range.end - range.start) as usize;
+        return bytes.slice(from..to);
+    }
+    // Every piece of the member is in memory, so its length fits.
+    let mut out = Vec::with_capacity((member.range.end - member.range.start) as usize);
+    for index in member.first..=member.last {
+        let (range, bytes) = piece(index);
+        let from = (member.range.start.max(range.start) - range.start) as usize;
+        let to = (member.range.end.min(range.end) - range.start) as usize;
+        out.extend_from_slice(&bytes[from..to]);
+    }
+    Bytes::from(out)
 }
 
 /// A physical read of the piece `index` of group `group`.
 #[derive(Debug, Clone, Copy)]
 struct Piece {
     group: u64,
-    index: usize,
+    index: u64,
     len: u64,
-}
-
-#[derive(Debug)]
-struct Queued {
-    read: PhysicalRead,
-    piece: Piece,
-    required: bool,
-}
-
-/// A group planned in [`IoPlanner::next_reads`], not yet created.
-#[derive(Debug)]
-struct Candidate {
-    start: u64,
-    end: u64,
-    required: bool,
-    priority: u64,
-    members: Vec<usize>,
-}
-
-impl Group {
-    fn num_pieces(&self) -> usize {
-        self.pieces.len()
-    }
-
-    fn piece_range(&self, index: usize) -> Range<u64> {
-        // `index < num_pieces`, so `index * piece_len < end - start`.
-        let start = self.start + index as u64 * self.piece_len;
-        start..start.saturating_add(self.piece_len).min(self.end)
-    }
-
-    /// The piece that holds offset `at` of the group.
-    fn piece_of(&self, at: u64) -> usize {
-        let last = self.num_pieces() - 1;
-        let index = (at - self.start) / self.piece_len;
-        usize::try_from(index).map_or(last, |i| i.min(last))
-    }
-
-    /// The bytes of a member whose pieces are all complete.
-    fn assemble(&self, member: &Member) -> Bytes {
-        let piece_bytes = |index: usize| -> (Range<u64>, &Bytes) {
-            let bytes = self.pieces[index]
-                .as_ref()
-                .expect("a member is assembled once all its pieces are complete");
-            (self.piece_range(index), bytes)
-        };
-        if member.first == member.last {
-            let (piece, bytes) = piece_bytes(member.first);
-            // The member lies inside the piece, and `bytes.len()` is the
-            // piece's length (checked in `complete`).
-            let from = (member.range.start - piece.start) as usize;
-            let to = (member.range.end - piece.start) as usize;
-            return bytes.slice(from..to);
-        }
-        let mut out = Vec::with_capacity((member.range.end - member.range.start) as usize);
-        for index in member.first..=member.last {
-            let (piece, bytes) = piece_bytes(index);
-            let from = (member.range.start.max(piece.start) - piece.start) as usize;
-            let to = (member.range.end.min(piece.end) - piece.start) as usize;
-            out.extend_from_slice(&bytes[from..to]);
-        }
-        Bytes::from(out)
-    }
 }
 
 impl IoPlanner {
     /// A planner for a source with `hints`, within `budget`.
     pub fn new(hints: IoHints, budget: IoBudget) -> Self {
+        let piece_len = match hints.max_request {
+            0 => u64::MAX,
+            n => n,
+        };
         Self {
             in_memory: hints.in_memory,
             coalesce_gap: hints.coalesce_gap,
-            max_request: hints.max_request.max(1),
+            piece_len,
+            coalesce_limit: piece_len.min(budget.max_in_flight_bytes),
             concurrency: budget.max_concurrency.min(hints.concurrency).max(1),
             budget,
-            pending: Vec::new(),
+            required: Queue::default(),
+            prefetch: Queue::default(),
             live: HashSet::new(),
-            queued: Vec::new(),
+            groups: HashMap::new(),
+            ready: BTreeSet::new(),
             in_flight: HashMap::new(),
             in_flight_bytes: 0,
-            groups: HashMap::new(),
+            held_bytes: 0,
             declined: Vec::new(),
             next_read: 0,
             next_group: 0,
+            #[cfg(test)]
+            steps: 0,
         }
     }
 
@@ -221,8 +348,8 @@ impl IoPlanner {
     /// [`Self::next_reads`].
     ///
     /// Fails, and registers none of them, if a range's start is after its
-    /// end, or an id is already registered and not yet delivered or declined
-    /// (in this call or an earlier one).
+    /// end, or an id is already registered and not yet delivered, declined
+    /// or failed (in this call or an earlier one).
     pub fn enqueue(&mut self, requests: impl IntoIterator<Item = IoRequest>) -> Result<()> {
         let requests: Vec<IoRequest> = requests.into_iter().collect();
         let mut ids = HashSet::with_capacity(requests.len());
@@ -241,7 +368,13 @@ impl IoPlanner {
             }
         }
         self.live.extend(ids);
-        self.pending.extend(requests);
+        for r in &requests {
+            if r.intent == IoIntent::Required {
+                self.required.insert(r);
+            } else {
+                self.prefetch.insert(r);
+            }
+        }
         Ok(())
     }
 
@@ -253,150 +386,258 @@ impl IoPlanner {
     /// fit [`IoBudget::max_in_flight_bytes`] (or nothing is in flight).
     /// A prefetch is planned only once no required request waits, and is
     /// declined (see [`Self::drain_declined`]) instead of read if its bytes,
-    /// the bytes in flight and `buffered_bytes` exceed
+    /// [`Self::committed_bytes`] and `buffered_bytes` exceed
     /// [`IoBudget::max_buffered_bytes`], or its bytes alone exceed
-    /// `max_in_flight_bytes`.
+    /// `max_in_flight_bytes`; prefetches coalesce only as far as the read
+    /// still fits both.
     pub fn next_reads(&mut self, buffered_bytes: u64, out: &mut Vec<PhysicalRead>) {
         if self.in_memory {
             self.next_reads_in_memory(out);
             return;
         }
-        let candidates = self.plan();
-
-        // The queued reads and the new groups, in the order they go out.
-        enum Next {
-            Queued(usize),
-            Group(usize),
-        }
-        let mut order: Vec<(bool, u64, u64, Next)> = self
-            .queued
-            .iter()
-            .enumerate()
-            .map(|(i, q)| {
-                (
-                    q.required,
-                    q.read.priority,
-                    q.read.range.start,
-                    Next::Queued(i),
-                )
-            })
-            .chain(
-                candidates
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| (c.required, c.priority, c.start, Next::Group(i))),
-            )
-            .collect();
-        order.sort_by_key(|&(required, priority, start, _)| (!required, priority, start));
-
-        let mut issued_queued = vec![false; self.queued.len()];
-        let mut planned = vec![false; candidates.len()];
-        for (_, _, _, next) in order {
-            match next {
-                Next::Queued(i) => {
-                    let len = self.queued[i].piece.len;
-                    if !self.fits(len) {
-                        break;
+        loop {
+            self.count_steps(1);
+            if self.in_flight.len() >= self.concurrency {
+                break;
+            }
+            let ready = self.ready.first().copied();
+            let seed = match self.required.first() {
+                Some(s) => Some((false, s)),
+                None => self.prefetch.first().map(|s| (true, s)),
+            };
+            let (prefetch, (priority, key)) = match (ready, seed) {
+                (None, None) => break,
+                (Some(r), None) => {
+                    if self.hand_out_next(r.3, true, out) {
+                        continue;
                     }
-                    issued_queued[i] = true;
-                    let q = &self.queued[i];
-                    let (read, piece) = (q.read.clone(), q.piece);
-                    self.hand_out(read, piece, out);
+                    break;
                 }
-                Next::Group(i) => {
-                    let c = &candidates[i];
-                    let len = c.end - c.start;
-                    if !c.required {
-                        let memory = buffered_bytes
-                            .saturating_add(self.in_flight_bytes)
-                            .saturating_add(len);
-                        if len > self.budget.max_in_flight_bytes
-                            || memory > self.budget.max_buffered_bytes
-                        {
-                            planned[i] = true;
-                            self.declined
-                                .extend(c.members.iter().map(|&m| self.pending[m].id));
-                            for &m in &c.members {
-                                self.live.remove(&self.pending[m].id);
-                            }
-                            continue;
-                        }
+                (Some(r), Some((p, (priority, key))))
+                    if (r.0, r.1, r.2) <= (p, priority, key.0) =>
+                {
+                    if self.hand_out_next(r.3, true, out) {
+                        continue;
                     }
-                    if !self.fits(len.min(self.max_request)) {
-                        break;
-                    }
-                    planned[i] = true;
-                    if !self.create_group(c, out) {
-                        break;
-                    }
+                    break;
                 }
+                (_, Some(seed)) => seed,
+            };
+            let len = key.1 - key.0;
+            if prefetch {
+                let committed = buffered_bytes
+                    .saturating_add(self.in_flight_bytes)
+                    .saturating_add(self.held_bytes);
+                let room = self
+                    .budget
+                    .max_buffered_bytes
+                    .saturating_sub(committed)
+                    .min(self.budget.max_in_flight_bytes);
+                if len > room {
+                    if self.prefetch.remove(key).is_some() {
+                        self.live.remove(&key.2);
+                        self.declined.push(key.2);
+                    }
+                    continue;
+                }
+                if !self.fits(len.min(self.piece_len)) {
+                    break;
+                }
+                self.form_group(true, priority, key, self.coalesce_limit.min(room));
+            } else {
+                if !self.fits(len.min(self.piece_len)) {
+                    break;
+                }
+                self.form_group(false, priority, key, self.coalesce_limit);
             }
         }
-
-        let mut keep = issued_queued.into_iter().map(|issued| !issued);
-        self.queued.retain(|_| keep.next().unwrap_or(true));
-        let mut taken = vec![false; self.pending.len()];
-        for (c, _) in candidates.iter().zip(&planned).filter(|(_, p)| **p) {
-            for &m in &c.members {
-                taken[m] = true;
-            }
-        }
-        let mut keep = taken.into_iter().map(|t| !t);
-        self.pending.retain(|_| keep.next().unwrap_or(true));
     }
 
     /// Hands out one read per pending request.
     fn next_reads_in_memory(&mut self, out: &mut Vec<PhysicalRead>) {
-        let mut pending = std::mem::take(&mut self.pending);
-        pending.sort_by_key(|r| (r.intent != IoIntent::Required, r.priority, r.range.start));
-        for r in pending {
-            let id = self.new_group(r.range.start, r.range.end, u64::MAX, &[&r]);
-            let piece = Piece {
-                group: id,
-                index: 0,
-                len: r.range.end - r.range.start,
-            };
-            let read = self.new_read(r.range.clone(), r.priority);
-            self.hand_out(read, piece, out);
+        for prefetch in [false, true] {
+            loop {
+                let queue = if prefetch {
+                    &mut self.prefetch
+                } else {
+                    &mut self.required
+                };
+                let Some((_, key)) = queue.first() else {
+                    break;
+                };
+                let Some(p) = queue.remove(key) else {
+                    break;
+                };
+                let id = self.add_group(
+                    prefetch,
+                    p.priority,
+                    Span::new(key.0, key.1, u64::MAX),
+                    vec![(key, p)],
+                );
+                self.hand_out_next(id, false, out);
+            }
         }
     }
 
-    /// The groups the pending requests coalesce into, in offset order.
-    fn plan(&mut self) -> Vec<Candidate> {
-        self.pending
-            .sort_by_key(|r| (r.range.start, r.range.end, r.id));
-        let mut out: Vec<Candidate> = Vec::new();
-        for (i, r) in self.pending.iter().enumerate() {
-            let required = r.intent == IoIntent::Required;
-            if let Some(c) = out.last_mut() {
-                // Sorted by start, so `r.range.start >= c.start`.
-                let joins = r.range.end <= c.end
-                    || (r.range.start <= c.end.saturating_add(self.coalesce_gap)
-                        && r.range.end.max(c.end) - c.start <= self.max_request);
-                if joins {
-                    c.end = c.end.max(r.range.end);
-                    c.required |= required;
-                    c.priority = c.priority.min(r.priority);
-                    c.members.push(i);
-                    continue;
+    #[cfg(test)]
+    fn count_steps(&mut self, n: u64) {
+        self.steps += n;
+    }
+
+    #[cfg(not(test))]
+    fn count_steps(&self, _n: u64) {}
+
+    /// Takes the request `seed` and its neighbours out of the queue of their
+    /// class into a new group, ready to be handed out; a required group also
+    /// takes the prefetches it serves at no more than the cost of a gap.
+    /// Coalescing never grows the group past `limit` bytes.
+    fn form_group(&mut self, prefetch: bool, priority: u64, seed: OffsetKey, limit: u64) {
+        let gap = self.coalesce_gap;
+        let mut steps = 0;
+        let queue = if prefetch {
+            &mut self.prefetch
+        } else {
+            &mut self.required
+        };
+        let Some(p) = queue.remove(seed) else {
+            return;
+        };
+        let mut members = vec![(seed, p)];
+        let (mut start, mut end) = (seed.0, seed.1);
+
+        // To the right: starts at least `start`, in order.
+        let mut cursor = seed;
+        loop {
+            steps += 1;
+            let Some((&key, _)) = queue.by_offset.range((Excluded(cursor), Unbounded)).next()
+            else {
+                break;
+            };
+            let (s, e, _) = key;
+            let inside = e <= end;
+            let near = s <= end.saturating_add(gap) && e.max(end) - start <= limit;
+            if !(inside || near) {
+                break;
+            }
+            let Some(p) = queue.remove(key) else {
+                break;
+            };
+            members.push((key, p));
+            end = end.max(e);
+            cursor = key;
+        }
+
+        // To the left: starts at most `start`, in reverse order.
+        cursor = seed;
+        loop {
+            steps += 1;
+            let Some((&key, _)) = queue.by_offset.range(..cursor).next_back() else {
+                break;
+            };
+            let (s, e, _) = key;
+            let inside = s >= start && e <= end;
+            let near = e.saturating_add(gap) >= start && end.max(e) - s <= limit;
+            if !(inside || near) {
+                break;
+            }
+            let Some(p) = queue.remove(key) else {
+                break;
+            };
+            members.push((key, p));
+            start = start.min(s);
+            end = end.max(e);
+            cursor = key;
+        }
+
+        if !prefetch {
+            // The prefetches inside the read, or past it by at most a gap.
+            let reach = end.saturating_add(gap);
+            let mut taken = Vec::new();
+            let mut skipped = 0;
+            for (&key, _) in self
+                .prefetch
+                .by_offset
+                .range((start, u64::MIN, RequestId(u64::MIN))..)
+            {
+                steps += 1;
+                let (s, e, _) = key;
+                if s > reach {
+                    break;
+                }
+                if e <= reach && (e <= end || e - start <= limit) {
+                    taken.push(key);
+                    end = end.max(e);
+                } else {
+                    skipped += 1;
+                    if skipped > MAX_PREFETCH_SKIPS {
+                        break;
+                    }
                 }
             }
-            out.push(Candidate {
-                start: r.range.start,
-                end: r.range.end,
-                required,
-                priority: r.priority,
-                members: vec![i],
-            });
+            for key in taken {
+                if let Some(p) = self.prefetch.remove(key) {
+                    members.push((key, p));
+                }
+            }
         }
-        out
+        self.count_steps(steps);
+
+        self.add_group(
+            prefetch,
+            priority,
+            Span::new(start, end, self.piece_len),
+            members,
+        );
     }
 
-    /// Whether a read of `len` bytes may be handed out now.
+    /// Creates a group of `members` over `span`, ready to be handed out.
+    fn add_group(
+        &mut self,
+        prefetch: bool,
+        priority: u64,
+        span: Span,
+        members: Vec<(OffsetKey, Pending)>,
+    ) -> u64 {
+        let id = self.next_group;
+        self.next_group += 1;
+        let members: Vec<Member> = members
+            .into_iter()
+            .map(|((s, e, rid), p)| {
+                let first = span.piece_of(s);
+                let last = if e > s { span.piece_of(e - 1) } else { first };
+                Member {
+                    id: rid,
+                    intent: p.intent,
+                    range: s..e,
+                    first,
+                    last,
+                    missing: last - first + 1,
+                    done: false,
+                }
+            })
+            .collect();
+        let held = span.end - span.start;
+        self.held_bytes += held;
+        let ready = (prefetch, priority, span.start, id);
+        self.ready.insert(ready);
+        self.groups.insert(
+            id,
+            Group {
+                span,
+                next_piece: 0,
+                pieces: BTreeMap::new(),
+                held,
+                undelivered: members.len(),
+                members,
+                priority,
+                ready,
+            },
+        );
+        id
+    }
+
+    /// Whether a read of `len` bytes fits the in-flight byte budget now.
     fn fits(&self, len: u64) -> bool {
-        if self.in_flight.len() >= self.concurrency {
-            return false;
-        }
         self.in_flight.is_empty()
             || self
                 .in_flight_bytes
@@ -404,95 +645,67 @@ impl IoPlanner {
                 .is_some_and(|total| total <= self.budget.max_in_flight_bytes)
     }
 
-    /// Creates the group of `c` and hands out as many of its pieces as fit;
-    /// the rest wait in `queued`. Returns whether all were handed out.
-    fn create_group(&mut self, c: &Candidate, out: &mut Vec<PhysicalRead>) -> bool {
-        let members: Vec<IoRequest> = c.members.iter().map(|&m| self.pending[m].clone()).collect();
-        let refs: Vec<&IoRequest> = members.iter().collect();
-        let id = self.new_group(c.start, c.end, self.max_request, &refs);
-        let ranges: Vec<Range<u64>> = {
-            let group = &self.groups[&id];
-            (0..group.num_pieces())
-                .map(|i| group.piece_range(i))
-                .collect()
+    /// Hands out the next needed piece of group `id`, if it fits (or
+    /// `check` is false). Returns false if a piece is left that does not fit.
+    fn hand_out_next(&mut self, id: u64, check: bool, out: &mut Vec<PhysicalRead>) -> bool {
+        let Some(group) = self.groups.get_mut(&id) else {
+            return true;
         };
-        let mut blocked = false;
-        for (index, range) in ranges.into_iter().enumerate() {
-            let piece = Piece {
+        // The pieces whose members all failed are not read.
+        while group.next_piece < group.span.num_pieces && !needed(&group.members, group.next_piece)
+        {
+            let len = group.span.piece_bytes(group.next_piece);
+            group.held -= len;
+            self.held_bytes -= len;
+            group.next_piece += 1;
+        }
+        if group.next_piece == group.span.num_pieces {
+            self.ready.remove(&group.ready);
+            return true;
+        }
+        let index = group.next_piece;
+        let range = group.span.piece_range(index);
+        let len = range.end - range.start;
+        let fits = self.in_flight.is_empty()
+            || self
+                .in_flight_bytes
+                .checked_add(len)
+                .is_some_and(|total| total <= self.budget.max_in_flight_bytes);
+        if check && !fits {
+            return false;
+        }
+        group.next_piece += 1;
+        group.held -= len;
+        self.held_bytes -= len;
+        if group.next_piece == group.span.num_pieces {
+            self.ready.remove(&group.ready);
+        }
+        let read_id = PhysicalReadId(self.next_read);
+        self.next_read += 1;
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(len);
+        self.in_flight.insert(
+            read_id,
+            Piece {
                 group: id,
                 index,
-                len: range.end - range.start,
-            };
-            let read = self.new_read(range, c.priority);
-            if !blocked && self.fits(piece.len) {
-                self.hand_out(read, piece, out);
-            } else {
-                blocked = true;
-                self.queued.push(Queued {
-                    read,
-                    piece,
-                    required: c.required,
-                });
-            }
-        }
-        !blocked
-    }
-
-    fn new_group(&mut self, start: u64, end: u64, piece_len: u64, members: &[&IoRequest]) -> u64 {
-        let piece_len = piece_len.max(1);
-        let span = end - start;
-        // At least one piece, so that an empty range is read (as nothing).
-        let num_pieces = usize::try_from(span.div_ceil(piece_len).max(1)).unwrap_or(usize::MAX);
-        let mut group = Group {
-            start,
-            end,
-            piece_len,
-            pieces: vec![None; num_pieces],
-            members: Vec::with_capacity(members.len()),
-            undelivered: members.len(),
-        };
-        for r in members {
-            let first = group.piece_of(r.range.start);
-            let last = if r.range.end > r.range.start {
-                group.piece_of(r.range.end - 1)
-            } else {
-                first
-            };
-            group.members.push(Member {
-                id: r.id,
-                range: r.range.clone(),
-                first,
-                last,
-                missing: last - first + 1,
-            });
-        }
-        let id = self.next_group;
-        self.next_group += 1;
-        self.groups.insert(id, group);
-        id
-    }
-
-    fn new_read(&mut self, range: Range<u64>, priority: u64) -> PhysicalRead {
-        let id = PhysicalReadId(self.next_read);
-        self.next_read += 1;
-        PhysicalRead {
-            id,
+                len,
+            },
+        );
+        out.push(PhysicalRead {
+            id: read_id,
             range,
-            priority,
-        }
-    }
-
-    fn hand_out(&mut self, read: PhysicalRead, piece: Piece, out: &mut Vec<PhysicalRead>) {
-        self.in_flight_bytes = self.in_flight_bytes.saturating_add(piece.len);
-        self.in_flight.insert(read.id, piece);
-        out.push(read);
+            priority: group.priority,
+        });
+        true
     }
 
     /// Completes the physical read `id` with its bytes, and appends to `out`
     /// every logical request that now has all its bytes, each exactly once.
     ///
-    /// Fails, and changes nothing, if `id` is not a read in flight or `data`
-    /// is not as long as its range; the read can then be completed again.
+    /// Fails, and changes nothing, if `id` is not a read in flight, or
+    /// `data` is shorter than its range ([`ParquetError::EOF`]) or longer
+    /// ([`ParquetError::InvalidInput`]); the read can then be completed
+    /// again, or failed.
     pub fn complete(
         &mut self,
         id: PhysicalReadId,
@@ -504,41 +717,108 @@ impl IoPlanner {
                 "{id:?} is not a physical read in flight"
             )));
         };
-        if data.len() as u64 != piece.len {
+        let got = data.len() as u64;
+        if got < piece.len {
             return Err(ParquetError::EOF(format!(
-                "{id:?} returned {} bytes, its range has {}",
-                data.len(),
+                "{id:?} returned {got} bytes, its range has {}",
+                piece.len
+            )));
+        }
+        if got > piece.len {
+            return Err(ParquetError::InvalidInput(format!(
+                "{id:?} returned {got} bytes, more than the {} of its range",
                 piece.len
             )));
         }
         self.in_flight.remove(&id);
         self.in_flight_bytes -= piece.len;
         let Some(group) = self.groups.get_mut(&piece.group) else {
+            // Every request of the read failed while it was in flight.
             return Ok(());
         };
-        group.pieces[piece.index] = Some(data);
-        let mut still_needed = false;
-        for m in 0..group.members.len() {
-            let member = &group.members[m];
-            if member.missing == 0 || !(member.first..=member.last).contains(&piece.index) {
+        group.pieces.insert(piece.index, data);
+        group.held += piece.len;
+        self.held_bytes += piece.len;
+        let (mut lo, mut hi) = (piece.index, piece.index);
+        let visited = group.members.len() as u64;
+        for m in &mut group.members {
+            if m.done || !m.covers(piece.index) {
                 continue;
             }
-            group.members[m].missing -= 1;
-            let member = &group.members[m];
-            if member.missing == 0 {
-                out.push((member.id, group.assemble(member)));
-                self.live.remove(&member.id);
+            m.missing -= 1;
+            if m.missing == 0 {
+                out.push((m.id, assemble(&group.span, &group.pieces, m)));
+                m.done = true;
                 group.undelivered -= 1;
-            } else {
-                still_needed = true;
+                self.live.remove(&m.id);
+                lo = lo.min(m.first);
+                hi = hi.max(m.last);
             }
         }
-        if group.undelivered == 0 {
-            self.groups.remove(&piece.group);
-        } else if !still_needed {
-            group.pieces[piece.index] = None;
-        }
+        self.release(piece.group, lo..=hi);
+        self.count_steps(visited);
         Ok(())
+    }
+
+    /// Reports that the physical read `id` failed, and appends to `out`
+    /// every logical request it served, with its intent; the read's
+    /// concurrency slot and bytes are free again. Those requests are done
+    /// for the planner (their ids may be enqueued again); the caller answers
+    /// each one with its decoder's `fail` (or `decline`, for a prefetch).
+    /// Requests of the same coalesced read that other reads serve are not
+    /// affected.
+    ///
+    /// Fails, and changes nothing, if `id` is not a read in flight.
+    pub fn fail(&mut self, id: PhysicalReadId, out: &mut Vec<(RequestId, IoIntent)>) -> Result<()> {
+        let Some(piece) = self.in_flight.remove(&id) else {
+            return Err(ParquetError::InvalidInput(format!(
+                "{id:?} is not a physical read in flight"
+            )));
+        };
+        self.in_flight_bytes -= piece.len;
+        let Some(group) = self.groups.get_mut(&piece.group) else {
+            return Ok(());
+        };
+        let (mut lo, mut hi) = (piece.index, piece.index);
+        for m in &mut group.members {
+            if m.done || !m.covers(piece.index) {
+                continue;
+            }
+            out.push((m.id, m.intent));
+            m.done = true;
+            group.undelivered -= 1;
+            self.live.remove(&m.id);
+            lo = lo.min(m.first);
+            hi = hi.max(m.last);
+        }
+        self.release(piece.group, lo..=hi);
+        Ok(())
+    }
+
+    /// Drops the completed pieces of group `id` in `pieces` that no member
+    /// needs any more, and the group once every member is done.
+    fn release(&mut self, id: u64, pieces: RangeInclusive<u64>) {
+        let Some(group) = self.groups.get_mut(&id) else {
+            return;
+        };
+        if group.undelivered == 0 {
+            self.held_bytes -= group.held;
+            self.ready.remove(&group.ready);
+            self.groups.remove(&id);
+            return;
+        }
+        let unneeded: Vec<u64> = group
+            .pieces
+            .range(pieces)
+            .map(|(&i, _)| i)
+            .filter(|&i| !needed(&group.members, i))
+            .collect();
+        for i in unneeded {
+            group.pieces.remove(&i);
+            let len = group.span.piece_bytes(i);
+            group.held -= len;
+            self.held_bytes -= len;
+        }
     }
 
     /// Appends to `out` the prefetch requests the planner declined since the
@@ -556,6 +836,13 @@ impl IoPlanner {
     /// The number of physical reads in flight.
     pub fn in_flight_count(&self) -> usize {
         self.in_flight.len()
+    }
+
+    /// The bytes the planner has committed to: the reads in flight, the
+    /// pieces of planned reads not yet handed out, and the completed pieces
+    /// it holds for a request split over several reads.
+    pub fn committed_bytes(&self) -> u64 {
+        self.in_flight_bytes.saturating_add(self.held_bytes)
     }
 }
 

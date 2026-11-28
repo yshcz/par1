@@ -19,6 +19,7 @@ use crate::settings::Projection;
 
 /// The leaf column a single-column filter applies to.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ColumnTarget {
     /// A Parquet leaf column by index.
     Leaf(usize),
@@ -141,6 +142,7 @@ pub trait DynamicColumnFilter: Send + Sync {
 
 /// One filter of a read; a row is returned if it passes every filter.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum Filter {
     /// A predicate the reader understands on one column.
     Column {
@@ -206,6 +208,7 @@ impl fmt::Debug for Filter {
 
 /// The order a read evaluates its filters in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FilterOrder {
     /// The reader orders them by their measured cost per row dropped.
     #[default]

@@ -9,7 +9,7 @@
 //! ```no_run
 //! use arrow_array::RecordBatch;
 //! use par1_reader::{
-//!     ArrowReader, ColumnPredicate, ColumnTarget, Filter, OpenOptions, Projection, ReadBuilder,
+//!     ArrowReader, ColumnPredicate, ColumnTarget, Filter, OpenConfig, Projection, ReadBuilder,
 //!     ReaderMetadata, Result, ScalarValue,
 //! };
 //!
@@ -22,7 +22,7 @@
 //!
 //! // Two columns, the rows with `id > 100`, at most 1000 of them.
 //! let file = std::fs::File::open(path)?;
-//! let meta = ReaderMetadata::open(&file, OpenOptions::default())?;
+//! let meta = ReaderMetadata::open(&file, OpenConfig::default())?;
 //! let reader = ReadBuilder::new(meta)
 //!     .with_projection(Projection::names(["id", "name"]))
 //!     .with_filter(Filter::Column {
@@ -66,7 +66,7 @@ pub use io::{
     AsyncReadAt, IoBudget, IoFuture, IoHints, IoPlanner, PhysicalRead, PhysicalReadId, ReadAt,
 };
 pub use metadata::{
-    BloomFilterLoader, FieldMatching, MetadataDecoder, OpenOptions, PageIndexLoader,
+    BloomFilterLoader, FieldMatching, MetadataDecoder, OpenConfig, PageIndexLoader,
     PageIndexPolicy, PageIndexProvider, ParquetPageIndex, ReaderMetadata, SchemaOptions, Utf8Mode,
 };
 pub use pruning::{LeafMapping, StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};

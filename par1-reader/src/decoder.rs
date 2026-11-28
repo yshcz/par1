@@ -21,10 +21,24 @@ use crate::metadata::ReaderMetadata;
 use crate::settings::{ReadBuilder, ReadSettings};
 use crate::{nyi, nyi_value};
 
-/// The identifier of one logical I/O request, unique among the requests of
-/// one decoder that are not yet answered.
+/// The identifier of one logical I/O request.
+///
+/// An id is unique for the life of the process, across every decoder and
+/// loader, so that one [`IoPlanner`](crate::IoPlanner) can serve several of
+/// them; it carries no meaning (not an order, not a count).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RequestId(pub u64);
+pub struct RequestId(pub(crate) u64);
+
+impl RequestId {
+    /// A new id, never handed out before in this process: for a caller that
+    /// sends requests of its own through a planner.
+    pub fn fresh() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        // Ids are I/O-scale events: a `u64` does not wrap in practice.
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 /// How much a decoder needs a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

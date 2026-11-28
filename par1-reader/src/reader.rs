@@ -1,40 +1,61 @@
 //! The sync front end: [`ArrowReader`], an iterator of record batches that
 //! drives a [`FileDecoder`] over a [`ReadAt`] source.
 
+use std::io;
+
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
-use par1_format::errors::{ParquetError, Result};
+use par1_format::errors::Result;
 
 use crate::decoder::{DecodeMetrics, FileDecoder, IoRequest, PollDecode, RequestId};
-use crate::io::{IoBudget, IoPlanner, PhysicalRead, ReadAt};
-use crate::metadata::{OpenOptions, ReaderMetadata};
+use crate::io::{IoBudget, ReadAt, Requester, SyncPump};
+use crate::metadata::{OpenConfig, ReaderMetadata};
 use crate::settings::ReadBuilder;
 
 /// Reads record batches from a [`ReadAt`] source on the calling thread.
 ///
-/// The decoder's requests go through an [`IoPlanner`] with the source's
-/// [`ReadAt::hints`] (or those of
+/// The decoder's requests go through an [`IoPlanner`](crate::IoPlanner)
+/// with the source's [`ReadAt::hints`] (or those of
 /// [`ReadBuilder::with_io_hints`](crate::ReadBuilder::with_io_hints)), and
-/// each round of physical reads goes to [`ReadAt::read_ranges`]. After an
-/// error the iterator ends.
+/// each round of physical reads goes to [`ReadAt::read_ranges`]. A failed
+/// prefetch is declined and read again when needed; a failed required read
+/// ends the read with its error. After an error the iterator ends.
 #[derive(Debug)]
 pub struct ArrowReader<R> {
     source: R,
     decoder: FileDecoder,
-    planner: IoPlanner,
-    requests: Vec<IoRequest>,
-    reads: Vec<PhysicalRead>,
-    completed: Vec<(RequestId, Bytes)>,
-    declined: Vec<RequestId>,
+    pump: SyncPump,
     done: bool,
+}
+
+impl Requester for FileDecoder {
+    fn drain_requests(&mut self, out: &mut Vec<IoRequest>) {
+        FileDecoder::drain_requests(self, out);
+    }
+
+    fn complete(&mut self, id: RequestId, data: Bytes) -> Result<()> {
+        FileDecoder::complete(self, id, data)
+    }
+
+    fn decline(&mut self, id: RequestId) -> Result<()> {
+        FileDecoder::decline(self, id)
+    }
+
+    fn fail(&mut self, id: RequestId, error: io::Error) {
+        FileDecoder::fail(self, id, error);
+    }
+
+    fn buffered_bytes(&self) -> u64 {
+        self.memory_usage().buffered_compressed_bytes
+    }
 }
 
 impl<R: ReadAt> ArrowReader<R> {
     /// Opens `source` and reads every column of every row with the default
     /// settings.
     pub fn open(source: R) -> Result<Self> {
-        let metadata = ReaderMetadata::open(&source, OpenOptions::default())?;
+        let metadata = ReaderMetadata::open(&source, OpenConfig::default())?;
         ReadBuilder::new(metadata).build_reader(source)
     }
 
@@ -49,11 +70,7 @@ impl<R: ReadAt> ArrowReader<R> {
         Self {
             source,
             decoder,
-            planner: IoPlanner::new(hints, budget),
-            requests: Vec::new(),
-            reads: Vec::new(),
-            completed: Vec::new(),
-            declined: Vec::new(),
+            pump: SyncPump::new(hints, budget),
             done: false,
         }
     }
@@ -78,49 +95,15 @@ impl<R: ReadAt> ArrowReader<R> {
         self.source
     }
 
-    /// One round of I/O: hands the decoder's requests to the planner, reads
-    /// what it hands out, and answers the decoder.
-    fn pump(&mut self) -> Result<()> {
-        self.decoder.drain_requests(&mut self.requests);
-        self.planner.enqueue(self.requests.drain(..))?;
-        let buffered = self.decoder.memory_usage().buffered_compressed_bytes;
-        self.planner.next_reads(buffered, &mut self.reads);
-        self.planner.drain_declined(&mut self.declined);
-        if self.reads.is_empty() && self.declined.is_empty() {
-            return Err(ParquetError::General(
-                "The decoder waits for I/O it did not request".to_string(),
-            ));
-        }
-        for id in self.declined.drain(..) {
-            self.decoder.decline(id)?;
-        }
-        if self.reads.is_empty() {
-            return Ok(());
-        }
-        let ranges: Vec<_> = self.reads.iter().map(|r| r.range.clone()).collect();
-        let data = self.source.read_ranges(&ranges)?;
-        if data.len() != ranges.len() {
-            return Err(ParquetError::General(format!(
-                "read_ranges returned {} buffers for {} ranges",
-                data.len(),
-                ranges.len()
-            )));
-        }
-        for (read, bytes) in self.reads.drain(..).zip(data) {
-            self.planner.complete(read.id, bytes, &mut self.completed)?;
-        }
-        for (id, bytes) in self.completed.drain(..) {
-            self.decoder.complete(id, bytes)?;
-        }
-        Ok(())
-    }
-
     fn step(&mut self) -> Result<Option<RecordBatch>> {
         loop {
             match self.decoder.poll_batch()? {
-                PollDecode::Ready(batch) => return Ok(Some(batch)),
-                PollDecode::RowGroupSkipped { .. } => {}
-                PollDecode::NeedIo => self.pump()?,
+                PollDecode::Ready(batch) => {
+                    self.pump.progressed();
+                    return Ok(Some(batch));
+                }
+                PollDecode::RowGroupSkipped { .. } => self.pump.progressed(),
+                PollDecode::NeedIo => self.pump.round(&self.source, &mut self.decoder)?,
                 PollDecode::Finished => return Ok(None),
             }
         }

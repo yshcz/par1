@@ -54,8 +54,11 @@ fn check(s: &RowSelection, model: &[bool]) {
     assert_eq!(s.total_rows(), model.len());
     let selected = model.iter().filter(|&&b| b).count();
     assert_eq!(s.selected_rows(), selected);
-    assert_eq!(s.is_empty(), selected == 0);
+    assert_eq!(s.selects_none(), selected == 0);
     assert_eq!(s.selects_all(), selected == model.len());
+    let runs: Vec<RowSelector> = s.selectors().collect();
+    assert_eq!(runs, s.selectors);
+    assert_eq!(RowSelection::from_selectors(runs), *s);
     assert!(s.selectors.iter().all(|r| r.count > 0));
     assert!(s.selectors.windows(2).all(|w| w[0].skip != w[1].skip));
     assert_eq!(s.selectors.iter().map(|r| r.count).sum::<usize>(), s.total);
@@ -71,9 +74,13 @@ fn padded(mask: &[bool], len: usize) -> Vec<bool> {
 fn basics() {
     check(&RowSelection::all(5), &[true; 5]);
     check(&RowSelection::all(0), &[]);
-    check(&RowSelection::empty(), &[]);
-    assert_eq!(RowSelection::all(0), RowSelection::empty());
-    assert!(RowSelection::empty().selects_all() && RowSelection::empty().is_empty());
+    check(&RowSelection::none(5), &[false; 5]);
+    check(&RowSelection::none(0), &[]);
+    assert_eq!(RowSelection::all(0), RowSelection::none(0));
+    assert_eq!(RowSelection::default(), RowSelection::none(0));
+    assert!(RowSelection::none(0).selects_all() && RowSelection::none(0).selects_none());
+    assert!(RowSelection::none(3).selects_none() && !RowSelection::none(3).selects_all());
+    assert!(RowSelection::all(3).selects_all() && !RowSelection::all(3).selects_none());
     let s = RowSelection::from_selectors(vec![
         RowSelector {
             count: 2,

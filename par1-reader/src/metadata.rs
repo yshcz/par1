@@ -3,6 +3,8 @@
 //! read the footer, the page index and bloom filters with the same request
 //! protocol as [`FileDecoder`](crate::FileDecoder).
 
+use std::collections::HashMap;
+use std::io;
 use std::sync::Arc;
 
 use arrow_schema::{SchemaRef, TimeUnit};
@@ -13,17 +15,19 @@ use par1_format::metadata::{ColumnIndex, MetadataOptions, OffsetIndex, ParquetMe
 use par1_format::schema::SchemaDescriptor;
 
 use crate::decoder::{IoRequest, RequestId};
-use crate::io::ReadAt;
+use crate::io::{IoBudget, ReadAt, Requester, SyncPump};
 use crate::pruning::LeafMapping;
 use crate::{nyi, nyi_value};
 
 /// Whether opening a file loads its page index.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PageIndexPolicy {
     /// Not on open; a [`PageIndexLoader`] can load parts of it later.
     #[default]
     Skip,
-    /// If the file has one; a missing or invalid one is left out.
+    /// If the file has one; a missing or invalid one, or one whose read
+    /// fails, is left out.
     Optional,
     /// A missing or invalid page index fails the open.
     Required,
@@ -32,6 +36,7 @@ pub enum PageIndexPolicy {
 /// How strings are checked. An Arrow string array never holds invalid
 /// UTF-8.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Utf8Mode {
     /// Invalid UTF-8 is an error.
     #[default]
@@ -42,6 +47,7 @@ pub enum Utf8Mode {
 
 /// How the fields of a requested schema find their Parquet columns.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FieldMatching {
     /// By name.
     #[default]
@@ -54,7 +60,16 @@ pub enum FieldMatching {
 }
 
 /// How Parquet types map to Arrow types.
+///
+/// Start from the default and change fields:
+///
+/// ```
+/// # use par1_reader::SchemaOptions;
+/// let mut options = SchemaOptions::default();
+/// options.force_view_types = true;
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SchemaOptions {
     /// Follow the Arrow schema embedded in the file's `ARROW:schema`
     /// metadata, when there is one (default: `true`).
@@ -90,13 +105,23 @@ impl Default for SchemaOptions {
 }
 
 /// How a file is opened.
+///
+/// Start from the default and change fields:
+///
+/// ```
+/// # use par1_reader::{OpenConfig, PageIndexPolicy};
+/// let mut options = OpenConfig::default();
+/// options.page_index = PageIndexPolicy::Optional;
+/// ```
 #[derive(Debug, Clone, Default)]
-pub struct OpenOptions {
-    /// The file's length, if known (from a listing): saves asking the
-    /// source.
+#[non_exhaustive]
+pub struct OpenConfig {
+    /// The file's length, if known (from a listing): saves
+    /// [`ReaderMetadata::open`] asking the source. A [`MetadataDecoder`]
+    /// takes the length as an argument instead.
     pub file_size: Option<u64>,
-    /// The length of the first read of the file's tail, instead of
-    /// [`IoHints::footer_prefetch`](crate::IoHints::footer_prefetch); the
+    /// The length of the first read of the file's tail, instead of the
+    /// source's [`footer_prefetch`](crate::IoHints::footer_prefetch); the
     /// footer's exact length, if known, saves a second read.
     pub footer_size_hint: Option<u64>,
     /// The footer fields to leave out.
@@ -111,7 +136,8 @@ pub struct OpenOptions {
 /// [`ReaderMetadata`] without copying its [`ParquetMetaData`].
 ///
 /// Dyn-compatible, so that a caller can attach a sparse or shared cache of
-/// its own.
+/// its own. The indexes are handed out as [`Arc`]s, so that a provider can
+/// keep them behind a lock and evict them while a read still uses one.
 pub trait PageIndexProvider: std::fmt::Debug + Send + Sync {
     /// Whether any column index is present.
     fn has_column_indexes(&self) -> bool;
@@ -120,10 +146,10 @@ pub trait PageIndexProvider: std::fmt::Debug + Send + Sync {
     fn has_offset_indexes(&self) -> bool;
 
     /// The column index of leaf `column` of `row_group`, if present.
-    fn column_index(&self, row_group: usize, column: usize) -> Option<&ColumnIndex>;
+    fn column_index(&self, row_group: usize, column: usize) -> Option<Arc<ColumnIndex>>;
 
     /// The offset index of leaf `column` of `row_group`, if present.
-    fn offset_index(&self, row_group: usize, column: usize) -> Option<&OffsetIndex>;
+    fn offset_index(&self, row_group: usize, column: usize) -> Option<Arc<OffsetIndex>>;
 
     /// The heap bytes it holds, about, for cache accounting.
     fn memory_size(&self) -> usize;
@@ -133,8 +159,8 @@ pub trait PageIndexProvider: std::fmt::Debug + Send + Sync {
 /// `(row group, leaf column)` pairs of a file.
 #[derive(Debug, Clone, Default)]
 pub struct ParquetPageIndex {
-    column_indexes: std::collections::HashMap<(usize, usize), ColumnIndex>,
-    offset_indexes: std::collections::HashMap<(usize, usize), OffsetIndex>,
+    column_indexes: HashMap<(usize, usize), Arc<ColumnIndex>>,
+    offset_indexes: HashMap<(usize, usize), Arc<OffsetIndex>>,
     memory_size: usize,
 }
 
@@ -147,12 +173,12 @@ impl PageIndexProvider for ParquetPageIndex {
         !self.offset_indexes.is_empty()
     }
 
-    fn column_index(&self, row_group: usize, column: usize) -> Option<&ColumnIndex> {
-        self.column_indexes.get(&(row_group, column))
+    fn column_index(&self, row_group: usize, column: usize) -> Option<Arc<ColumnIndex>> {
+        self.column_indexes.get(&(row_group, column)).cloned()
     }
 
-    fn offset_index(&self, row_group: usize, column: usize) -> Option<&OffsetIndex> {
-        self.offset_indexes.get(&(row_group, column))
+    fn offset_index(&self, row_group: usize, column: usize) -> Option<Arc<OffsetIndex>> {
+        self.offset_indexes.get(&(row_group, column)).cloned()
     }
 
     fn memory_size(&self) -> usize {
@@ -184,30 +210,33 @@ impl ReaderMetadata {
 
     /// Opens `source`: reads and parses its footer, and its page index if
     /// `options` say so. Fails on an I/O error or an invalid footer.
-    pub fn open<R: ReadAt + ?Sized>(source: &R, options: OpenOptions) -> Result<Self> {
+    ///
+    /// The file's length is [`OpenConfig::file_size`], or else
+    /// [`ReadAt::size`]; the first tail read is
+    /// [`OpenConfig::footer_size_hint`] bytes, or else the source's
+    /// [`IoHints::footer_prefetch`](crate::IoHints::footer_prefetch). The
+    /// reads go through an
+    /// [`IoPlanner`](crate::IoPlanner) with the source's hints.
+    pub fn open<R: ReadAt + ?Sized>(source: &R, options: OpenConfig) -> Result<Self> {
         let file_size = match options.file_size {
             Some(size) => size,
             None => source.size()?,
         };
-        let mut decoder = MetadataDecoder::new(OpenOptions {
-            file_size: Some(file_size),
-            ..options
-        });
-        let mut requests = Vec::new();
+        let hints = source.hints();
+        let footer_size_hint = options.footer_size_hint.or(Some(hints.footer_prefetch));
+        let mut decoder = MetadataDecoder::new(
+            file_size,
+            OpenConfig {
+                footer_size_hint,
+                ..options
+            },
+        );
+        let mut pump = SyncPump::new(hints, IoBudget::default());
         loop {
             if let Some(metadata) = decoder.poll_metadata()? {
                 return Ok(metadata);
             }
-            decoder.drain_requests(&mut requests);
-            if requests.is_empty() {
-                return Err(ParquetError::General(
-                    "The metadata decoder waits for I/O it did not request".to_string(),
-                ));
-            }
-            for request in std::mem::take(&mut requests) {
-                let data = source.read_at(request.range)?;
-                decoder.complete(request.id, data)?;
-            }
+            pump.round(source, &mut decoder)?;
         }
     }
 
@@ -269,17 +298,22 @@ impl ReaderMetadata {
 /// [`ReaderMetadata::open`] drives one over a [`ReadAt`].
 #[derive(Debug)]
 pub struct MetadataDecoder {
-    options: OpenOptions,
+    file_size: u64,
+    options: OpenConfig,
     /// The tail read so far, and its file offset.
     #[expect(dead_code, reason = "read by the footer decoding, not built yet")]
     tail: Option<(u64, Bytes)>,
 }
 
 impl MetadataDecoder {
-    /// A decoder for a file of `options.file_size` bytes. Without a file
-    /// size it cannot place its requests, and its first poll fails.
-    pub fn new(options: OpenOptions) -> Self {
+    /// A decoder for a file of `file_size` bytes; `options.file_size` is
+    /// not read. The first tail read is `options.footer_size_hint` bytes, or
+    /// else the `footer_prefetch` of [`IoHints::LOCAL`](crate::IoHints::LOCAL)
+    /// (a driver should pass the hint of its source, as
+    /// [`ReaderMetadata::open`] does).
+    pub fn new(file_size: u64, options: OpenConfig) -> Self {
         Self {
+            file_size,
             options,
             tail: None,
         }
@@ -289,7 +323,7 @@ impl MetadataDecoder {
     /// [`AsyncReadAt::read_suffix`](crate::AsyncReadAt::read_suffix)): the
     /// last `tail.len()` bytes of a file of `file_size` bytes. Fails if the
     /// tail is longer than the file.
-    pub fn from_suffix(file_size: u64, tail: Bytes, options: OpenOptions) -> Result<Self> {
+    pub fn from_suffix(file_size: u64, tail: Bytes, options: OpenConfig) -> Result<Self> {
         let Some(offset) = file_size.checked_sub(tail.len() as u64) else {
             return Err(ParquetError::InvalidInput(format!(
                 "A {}-byte tail of a {file_size}-byte file",
@@ -297,17 +331,16 @@ impl MetadataDecoder {
             )));
         };
         Ok(Self {
-            options: OpenOptions {
-                file_size: Some(file_size),
-                ..options
-            },
+            file_size,
+            options,
             tail: Some((offset, tail)),
         })
     }
 
-    /// Appends to `out` the requests made since the last call.
+    /// Appends to `out` the requests made since the last call. They are all
+    /// [`Required`](crate::IoIntent::Required).
     pub fn drain_requests(&mut self, out: &mut Vec<IoRequest>) {
-        let _ = (out, &self.options);
+        let _ = (out, self.file_size, &self.options);
         nyi_value("MetadataDecoder::drain_requests", ());
     }
 
@@ -318,10 +351,45 @@ impl MetadataDecoder {
         nyi("MetadataDecoder::complete")
     }
 
+    /// Reports that request `id` failed. A failed footer request fails the
+    /// open: the next poll returns the error as
+    /// [`ParquetError::Io`](crate::ParquetError::Io). A failed page index
+    /// request does so under [`PageIndexPolicy::Required`]; under
+    /// [`PageIndexPolicy::Optional`] the page index is left out. An `id`
+    /// not awaiting an answer is ignored.
+    pub fn fail(&mut self, id: RequestId, error: io::Error) {
+        nyi_value("MetadataDecoder::fail", ());
+        let _ = (id, error);
+    }
+
     /// The metadata once the footer (and the page index, if the options ask
     /// for it) is read and parsed; `None` while it waits for requests.
     pub fn poll_metadata(&mut self) -> Result<Option<ReaderMetadata>> {
         nyi("MetadataDecoder::poll_metadata")
+    }
+}
+
+impl Requester for MetadataDecoder {
+    fn drain_requests(&mut self, out: &mut Vec<IoRequest>) {
+        MetadataDecoder::drain_requests(self, out);
+    }
+
+    fn complete(&mut self, id: RequestId, data: Bytes) -> Result<()> {
+        MetadataDecoder::complete(self, id, data)
+    }
+
+    fn decline(&mut self, id: RequestId) -> Result<()> {
+        Err(ParquetError::General(format!(
+            "I/O request {id:?} of the metadata decoder is required and cannot be declined"
+        )))
+    }
+
+    fn fail(&mut self, id: RequestId, error: io::Error) {
+        MetadataDecoder::fail(self, id, error);
+    }
+
+    fn buffered_bytes(&self) -> u64 {
+        0
     }
 }
 
@@ -384,6 +452,14 @@ impl PageIndexLoader {
         nyi("PageIndexLoader::complete")
     }
 
+    /// Reports that request `id` failed: [`Self::finish`] then fails with
+    /// the error, and [`Self::finish_lenient`] leaves out the indexes the
+    /// request held. An `id` not awaiting an answer is ignored.
+    pub fn fail(&mut self, id: RequestId, error: io::Error) {
+        nyi_value("PageIndexLoader::fail", ());
+        let _ = (id, error);
+    }
+
     /// The page indexes, once every request is answered. Fails if one is
     /// still waiting, or an index is invalid.
     pub fn finish(self) -> Result<ParquetPageIndex> {
@@ -431,6 +507,14 @@ impl BloomFilterLoader {
     pub fn complete(&mut self, id: RequestId, data: Bytes) -> Result<()> {
         let _ = (id, data);
         nyi("BloomFilterLoader::complete")
+    }
+
+    /// Reports that request `id` failed: the targets the request held are
+    /// left out of [`Self::poll_filters`] (a missing bloom filter only
+    /// prunes less). An `id` not awaiting an answer is ignored.
+    pub fn fail(&mut self, id: RequestId, error: io::Error) {
+        nyi_value("BloomFilterLoader::fail", ());
+        let _ = (id, error);
     }
 
     /// The bloom filters of the targets that have one, keyed by

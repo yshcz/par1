@@ -424,9 +424,9 @@ impl<W: Write> ArrowWriter<W> {
     /// Writes `buf` to the file after the row groups written so far, for
     /// data that Parquet readers skip, such as custom indexes.
     pub fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        self.check_usable().map_err(std::io::Error::other)?;
+        self.check_usable().map_err(std::io::Error::from)?;
         let result = self.writer.framer.write_all(buf);
-        self.fail_on_err(result).map_err(std::io::Error::other)
+        self.fail_on_err(result).map_err(std::io::Error::from)
     }
 
     /// Passes the written bytes to the sink and flushes it. Buffered rows

@@ -66,6 +66,7 @@ impl LeafMapping {
 
 /// Which min/max statistics a [`StatisticsConverter`] trusts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StatisticsTrustPolicy {
     /// The specification's rules and the known writer bugs: no deprecated
     /// `min`/`max` for unsigned and binary types, the `created_by` checks

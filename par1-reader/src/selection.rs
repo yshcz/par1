@@ -21,7 +21,9 @@ pub struct RowSelector {
 /// two selections of the same rows are equal. The binary operations accept
 /// selections of different lengths: a row past the end of a selection
 /// counts as not selected. A selection never covers more than `usize::MAX`
-/// rows; rows past that are dropped.
+/// rows; rows past that are dropped. A selection of zero rows is
+/// [`none(0)`](Self::none), which is also [`all(0)`](Self::all) and the
+/// default.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RowSelection {
     selectors: Vec<RowSelector>,
@@ -32,20 +34,22 @@ pub struct RowSelection {
 impl RowSelection {
     /// All of `num_rows` rows.
     pub fn all(num_rows: usize) -> Self {
-        let mut s = Self::empty();
+        let mut s = Self::default();
         s.push(num_rows, false);
         s
     }
 
-    /// A selection of no rows at all (zero rows long).
-    pub fn empty() -> Self {
-        Self::default()
+    /// None of `num_rows` rows.
+    pub fn none(num_rows: usize) -> Self {
+        let mut s = Self::default();
+        s.push(num_rows, true);
+        s
     }
 
     /// The selection of these runs, in order. Empty runs are dropped and
     /// neighbouring runs of the same kind are merged.
     pub fn from_selectors(selectors: Vec<RowSelector>) -> Self {
-        let mut s = Self::empty();
+        let mut s = Self::default();
         for r in selectors {
             s.push(r.count, r.skip);
         }
@@ -61,7 +65,7 @@ impl RowSelection {
             .filter(|r| r.start < r.end)
             .collect();
         ranges.sort_unstable_by_key(|r| r.start);
-        let mut s = Self::empty();
+        let mut s = Self::default();
         let mut at = 0;
         for r in ranges {
             if r.end <= at {
@@ -78,7 +82,7 @@ impl RowSelection {
 
     /// The rows set in `mask`, out of `mask.len()`.
     pub fn from_mask(mask: BooleanBuffer) -> Self {
-        let mut s = Self::empty();
+        let mut s = Self::default();
         let mut at = 0;
         for (start, end) in mask.set_slices() {
             s.push(start - at, true);
@@ -105,7 +109,7 @@ impl RowSelection {
     /// past [`self.selected_rows()`](Self::selected_rows) are ignored, and
     /// selected rows of `self` past the end of `relative` are not selected.
     pub fn and_then(&self, relative: &Self) -> Self {
-        let mut out = Self::empty();
+        let mut out = Self::default();
         let mut rel = Runs::new(&relative.selectors);
         for r in &self.selectors {
             if r.skip {
@@ -132,7 +136,7 @@ impl RowSelection {
     /// Rows `offset..offset + len` of the selection, as a selection that
     /// starts at row 0; cut short at the end of the selection.
     pub fn slice(&self, offset: usize, len: usize) -> Self {
-        let mut out = Self::empty();
+        let mut out = Self::default();
         let mut runs = Runs::new(&self.selectors);
         let mut skip = offset;
         while skip > 0 {
@@ -164,14 +168,20 @@ impl RowSelection {
         self.total
     }
 
-    /// Whether no row is selected.
-    pub fn is_empty(&self) -> bool {
+    /// Whether every row covered is selected (true of a zero-row selection).
+    pub fn selects_all(&self) -> bool {
+        self.selected == self.total
+    }
+
+    /// Whether no row is selected (true of a zero-row selection).
+    pub fn selects_none(&self) -> bool {
         self.selected == 0
     }
 
-    /// Whether every row covered is selected.
-    pub fn selects_all(&self) -> bool {
-        self.selected == self.total
+    /// The runs of the selection, in row order: none is empty, and
+    /// neighbouring runs differ.
+    pub fn selectors(&self) -> impl ExactSizeIterator<Item = RowSelector> + '_ {
+        self.selectors.iter().copied()
     }
 
     /// One bit per row covered, set where selected.
@@ -201,7 +211,7 @@ impl RowSelection {
 
     /// Row by row `f(self, other)`, over the longer of the two.
     fn combine(&self, other: &Self, f: impl Fn(bool, bool) -> bool) -> Self {
-        let mut out = Self::empty();
+        let mut out = Self::default();
         let mut a = Runs::new(&self.selectors);
         let mut b = Runs::new(&other.selectors);
         loop {

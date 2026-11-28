@@ -291,10 +291,14 @@ fn invalid_input_is_an_error_and_changes_nothing() {
         p.complete(PhysicalReadId(99), Bytes::new(), &mut out)
             .is_err()
     );
-    assert!(
-        p.complete(reads[0].id, Bytes::from_static(b"short"), &mut out)
-            .is_err()
-    );
+    assert!(matches!(
+        p.complete(reads[0].id, Bytes::from_static(b"short"), &mut out),
+        Err(ParquetError::EOF(_))
+    ));
+    assert!(matches!(
+        p.complete(reads[0].id, file(11), &mut out),
+        Err(ParquetError::InvalidInput(_))
+    ));
     assert!(out.is_empty());
     assert_eq!(p.in_flight_count(), 1);
     p.complete(reads[0].id, file(10), &mut out).unwrap();
@@ -307,14 +311,12 @@ fn invalid_input_is_an_error_and_changes_nothing() {
 
 #[test]
 fn in_memory_reads_each_request_at_once() {
-    let mut p = IoPlanner::new(
-        IoHints::IN_MEMORY,
-        IoBudget {
-            max_in_flight_bytes: 0,
-            max_buffered_bytes: 0,
-            max_concurrency: 1,
-        },
-    );
+    let budget = IoBudget {
+        max_in_flight_bytes: 0,
+        max_buffered_bytes: 0,
+        max_concurrency: 1,
+    };
+    let mut p = IoPlanner::new(IoHints::IN_MEMORY, budget);
     p.enqueue([
         request(0, 0..10, IoIntent::Prefetch, 0),
         required(1, 10..20),
@@ -327,6 +329,335 @@ fn in_memory_reads_each_request_at_once() {
     let mut declined = Vec::new();
     p.drain_declined(&mut declined);
     assert!(declined.is_empty());
+}
+
+fn prefetch(id: u64, range: Range<u64>) -> IoRequest {
+    request(id, range, IoIntent::Prefetch, 0)
+}
+
+fn budget(max_in_flight_bytes: u64, max_buffered_bytes: u64) -> IoBudget {
+    IoBudget {
+        max_in_flight_bytes,
+        max_buffered_bytes,
+        max_concurrency: usize::MAX,
+    }
+}
+
+fn drain(p: &mut IoPlanner) -> Vec<RequestId> {
+    let mut out = Vec::new();
+    p.drain_declined(&mut out);
+    out.sort();
+    out
+}
+
+/// The counters of the planner against its structures.
+fn check_invariants(p: &IoPlanner) {
+    let in_flight: u64 = p.in_flight.values().map(|piece| piece.len).sum();
+    assert_eq!(p.in_flight_bytes, in_flight);
+    let mut held = 0;
+    let mut undelivered = 0;
+    for (&id, g) in &p.groups {
+        let pieces: u64 = g.pieces.keys().map(|&i| g.span.piece_bytes(i)).sum();
+        assert_eq!(
+            g.held,
+            g.span.bytes_from(g.next_piece) + pieces,
+            "group {id}"
+        );
+        held += g.held;
+        let open = g.members.iter().filter(|m| !m.done).count();
+        assert_eq!(g.undelivered, open);
+        assert!(open > 0, "a group whose members are all done is dropped");
+        undelivered += open;
+        assert_eq!(
+            p.ready.contains(&g.ready),
+            g.next_piece < g.span.num_pieces,
+            "group {id}"
+        );
+    }
+    assert_eq!(p.held_bytes, held);
+    assert_eq!(
+        p.ready.len(),
+        p.groups
+            .values()
+            .filter(|g| g.next_piece < g.span.num_pieces)
+            .count()
+    );
+    for piece in p.in_flight.values() {
+        if let Some(g) = p.groups.get(&piece.group) {
+            assert!(piece.index < g.next_piece && !g.pieces.contains_key(&piece.index));
+        }
+    }
+    for q in [&p.required, &p.prefetch] {
+        assert_eq!(q.by_offset.len(), q.by_priority.len());
+    }
+    assert_eq!(
+        p.live.len(),
+        p.required.by_offset.len() + p.prefetch.by_offset.len() + undelivered
+    );
+}
+
+#[test]
+fn zero_hints_mean_no_limit_or_one() {
+    // `max_request == 0`: no split.
+    let mut p = IoPlanner::new(hints(0, 0, 0), unlimited());
+    p.enqueue([required(0, 0..10_000), required(1, 20_000..30_000)])
+        .unwrap();
+    let mut reads = Vec::new();
+    p.next_reads(0, &mut reads);
+    // Concurrency 0 counts as 1.
+    assert_eq!(ranges(&reads), [0..10_000]);
+    assert_eq!(IoHints::LOCAL.max_request, 0);
+    assert_eq!(IoHints::IN_MEMORY.max_request, 0);
+}
+
+/// Hands out, and completes (or fails, if longer than 1000 bytes), every
+/// read of `p`; returns the requests delivered.
+fn run_to_end(p: &mut IoPlanner) -> usize {
+    let mut reads = Vec::new();
+    let mut out = Vec::new();
+    loop {
+        p.next_reads(0, &mut reads);
+        if reads.is_empty() {
+            return out.len();
+        }
+        for r in std::mem::take(&mut reads) {
+            let len = (r.range.end - r.range.start) as usize;
+            if len > 1000 {
+                p.fail(r.id, &mut Vec::new()).unwrap();
+            } else {
+                p.complete(r.id, Bytes::from(vec![0; len]), &mut out)
+                    .unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn planning_is_incremental() {
+    // `n` separate required requests at once, 8 at a time.
+    let at_once = |n: u64| -> u64 {
+        let mut p = IoPlanner::new(hints(0, 0, 8), unlimited());
+        p.enqueue((0..n).map(|i| required(i, i * 100..i * 100 + 10)))
+            .unwrap();
+        assert_eq!(run_to_end(&mut p) as u64, n);
+        p.steps
+    };
+    // `n` required requests one after the other, each inside the start of
+    // `n` long prefetches that no required read can take: each read looks
+    // at a bounded number of them.
+    let past_prefetches = |n: u64| -> u64 {
+        let mut p = IoPlanner::new(hints(0, 0, 1), unlimited());
+        p.enqueue((0..n).map(|i| prefetch(n + i, 50..u64::MAX / 2)))
+            .unwrap();
+        for i in 0..n {
+            p.enqueue([required(i, 0..100)]).unwrap();
+            let mut reads = Vec::new();
+            p.next_reads(0, &mut reads);
+            assert_eq!(ranges(&reads), [0..100]);
+            let mut out = Vec::new();
+            p.complete(reads[0].id, file(100), &mut out).unwrap();
+            assert_eq!(out.len(), 1);
+        }
+        run_to_end(&mut p);
+        assert!(p.live.is_empty());
+        p.steps
+    };
+    for work in [&at_once as &dyn Fn(u64) -> u64, &past_prefetches] {
+        let small = work(2_000);
+        let large = work(16_000);
+        // Linear work grows 8 times; quadratic work 64 times.
+        assert!(
+            large < small * 16,
+            "{small} steps for 2000 requests, {large} for 16000"
+        );
+        assert!(large < 16_000 * 40, "{large} steps for 16000 requests");
+    }
+}
+
+#[test]
+fn the_prefetch_budget_counts_committed_bytes() {
+    let data = file(1000);
+    // Request A is 90 bytes in 10-byte pieces, one complete and held.
+    let mut p = IoPlanner::new(hints(0, 10, 1), budget(1000, 100));
+    p.enqueue([request(0, 0..90, IoIntent::Prefetch, 5)])
+        .unwrap();
+    let mut reads = Vec::new();
+    p.next_reads(0, &mut reads);
+    assert_eq!(ranges(&reads), [0..10]);
+    assert!(complete(&mut p, &reads[0], &data).is_empty());
+    assert_eq!(p.committed_bytes(), 90);
+    // Prefetch B, needed sooner, does not fit beside the 90 bytes of A.
+    p.enqueue([request(1, 200..290, IoIntent::Prefetch, 0)])
+        .unwrap();
+    reads.clear();
+    p.next_reads(0, &mut reads);
+    assert_eq!(drain(&mut p), [RequestId(1)]);
+    assert_eq!(ranges(&reads), [10..20]);
+    check_invariants(&p);
+}
+
+#[test]
+fn a_required_request_never_makes_a_large_prefetch_required() {
+    let mut p = IoPlanner::new(hints(100, 0, 8), budget(u64::MAX, 0));
+    p.enqueue([prefetch(0, 0..1_000_000), required(1, 5..15)])
+        .unwrap();
+    let mut reads = Vec::new();
+    p.next_reads(0, &mut reads);
+    assert_eq!(ranges(&reads), [5..15]);
+    assert_eq!(drain(&mut p), [RequestId(0)]);
+
+    // Prefetches inside a required read, or past it by at most the gap,
+    // are served by it; others are not.
+    let data = file(1000);
+    let mut p = IoPlanner::new(hints(100, 0, 8), budget(u64::MAX, 0));
+    p.enqueue([
+        required(0, 100..200),
+        prefetch(1, 120..130),
+        prefetch(2, 190..300),
+        prefetch(3, 250..301),
+        prefetch(4, 90..110),
+    ])
+    .unwrap();
+    let mut reads = Vec::new();
+    p.next_reads(0, &mut reads);
+    assert_eq!(ranges(&reads), [100..300]);
+    assert_eq!(drain(&mut p), [RequestId(3), RequestId(4)]);
+    let mut got: Vec<RequestId> = complete(&mut p, &reads[0], &data)
+        .into_iter()
+        .map(|(id, bytes)| {
+            let len = bytes.len();
+            assert!(len > 0);
+            id
+        })
+        .collect();
+    got.sort();
+    assert_eq!(got, [RequestId(0), RequestId(1), RequestId(2)]);
+}
+
+#[test]
+fn coalesced_prefetches_fit_the_budget() {
+    let mut p = IoPlanner::new(hints(0, 0, 8), budget(250, u64::MAX));
+    p.enqueue((0..4).map(|i| prefetch(i, i * 100..i * 100 + 100)))
+        .unwrap();
+    let data = file(400);
+    let mut reads = Vec::new();
+    p.next_reads(0, &mut reads);
+    assert_eq!(ranges(&reads), [0..200]);
+    assert!(drain(&mut p).is_empty(), "each prefetch fits on its own");
+    complete(&mut p, &reads[0], &data);
+    reads.clear();
+    p.next_reads(0, &mut reads);
+    assert_eq!(ranges(&reads), [200..400]);
+
+    // The memory budget caps coalescing too.
+    let mut p = IoPlanner::new(hints(0, 0, 8), budget(u64::MAX, 250));
+    p.enqueue((0..4).map(|i| prefetch(i, i * 100..i * 100 + 100)))
+        .unwrap();
+    reads.clear();
+    p.next_reads(0, &mut reads);
+    assert_eq!(ranges(&reads), [0..200]);
+    assert_eq!(drain(&mut p), [RequestId(2), RequestId(3)]);
+}
+
+#[test]
+fn a_failed_read_frees_its_slot_and_reports_its_requests() {
+    let data = file(1000);
+    let mut p = IoPlanner::new(hints(0, 100, 2), unlimited());
+    p.enqueue([
+        required(0, 0..300),
+        request(1, 50..60, IoIntent::Prefetch, 0),
+        required(2, 150..160),
+        required(3, 500..510),
+        required(4, 600..610),
+    ])
+    .unwrap();
+    let mut reads = Vec::new();
+    p.next_reads(0, &mut reads);
+    assert_eq!(ranges(&reads), [0..100, 100..200]);
+    let mut failed = Vec::new();
+    p.fail(reads[0].id, &mut failed).unwrap();
+    failed.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        failed,
+        [
+            (RequestId(0), IoIntent::Required),
+            (RequestId(1), IoIntent::Prefetch)
+        ]
+    );
+    assert!(p.fail(reads[0].id, &mut failed).is_err(), "failed twice");
+    // Request 2 is still served by the second piece; the third piece,
+    // which only request 0 needed, is not read.
+    assert_eq!(
+        complete(&mut p, &reads[1], &data),
+        [(RequestId(2), data.slice(150..160))]
+    );
+    reads.clear();
+    p.next_reads(0, &mut reads);
+    assert_eq!(ranges(&reads), [500..510, 600..610]);
+    // Failing every read in flight does not stall the planner.
+    failed.clear();
+    for r in &reads {
+        p.fail(r.id, &mut failed).unwrap();
+    }
+    assert_eq!(failed.len(), 2);
+    p.enqueue([required(0, 0..10)]).unwrap();
+    reads.clear();
+    p.next_reads(0, &mut reads);
+    assert_eq!(ranges(&reads), [0..10]);
+    complete(&mut p, &reads[0], &data);
+    check_invariants(&p);
+    assert_eq!((p.committed_bytes(), p.groups.len()), (0, 0));
+}
+
+#[test]
+fn a_huge_request_creates_its_pieces_as_they_go_out() {
+    let mut p = IoPlanner::new(hints(0, 1 << 20, 4), unlimited());
+    p.enqueue([required(0, 0..1 << 62), required(1, 10..20)])
+        .unwrap();
+    let mut reads = Vec::new();
+    p.next_reads(0, &mut reads);
+    assert_eq!(reads.len(), 4);
+    assert_eq!(p.committed_bytes(), 1 << 62);
+    let data = Bytes::from(vec![7; 1 << 20]);
+    let mut out = Vec::new();
+    p.complete(reads[0].id, data.clone(), &mut out).unwrap();
+    assert_eq!(out, [(RequestId(1), data.slice(10..20))]);
+    let mut failed = Vec::new();
+    p.fail(reads[1].id, &mut failed).unwrap();
+    assert_eq!(failed, [(RequestId(0), IoIntent::Required)]);
+    // The group is gone; the reads still in flight free their slots.
+    assert!(p.groups.is_empty() && p.ready.is_empty());
+    for r in &reads[2..] {
+        p.complete(r.id, data.clone(), &mut out).unwrap();
+    }
+    assert_eq!((p.committed_bytes(), p.in_flight_count()), (0, 0));
+    reads.clear();
+    p.next_reads(0, &mut reads);
+    assert!(reads.is_empty());
+}
+
+#[test]
+fn fresh_request_ids_are_unique_across_threads() {
+    let ids: Vec<RequestId> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| s.spawn(|| (0..1000).map(|_| RequestId::fresh()).collect::<Vec<_>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    let unique: HashSet<RequestId> = ids.iter().copied().collect();
+    assert_eq!(unique.len(), ids.len());
+    // Requests of several decoders share one planner.
+    let mut p = IoPlanner::new(hints(0, 0, 8), unlimited());
+    for chunk in ids.chunks(100) {
+        p.enqueue(chunk.iter().enumerate().map(|(i, &id)| IoRequest {
+            id,
+            ..required(0, i as u64..i as u64 + 1)
+        }))
+        .unwrap();
+    }
 }
 
 /// A deterministic random number generator for the model checks.
@@ -350,172 +681,248 @@ impl Rng {
     }
 }
 
-/// Random requests through random hints and budgets, completed in random
-/// order: every request gets exactly its bytes, exactly once, or (only a
-/// prefetch) is declined once; the limits hold; the planner never stalls.
+/// How often the interesting cases came up, over all seeds.
+#[derive(Default)]
+struct Seen {
+    declined: usize,
+    failed: usize,
+    split: usize,
+    coalesced: usize,
+    mixed: usize,
+}
+
+/// Random requests through random hints and budgets, completed or failed
+/// in random order: every request gets exactly its bytes, exactly once, or
+/// is declined (only a prefetch) or failed once; the limits hold, the
+/// committed bytes stay within the prefetch budget when a prefetch is
+/// accepted, a required read takes prefetch bytes only within a gap; the
+/// planner never stalls.
 #[test]
 fn model_check() {
-    // How often the interesting cases came up, over all seeds.
-    let (mut total_declined, mut split, mut coalesced) = (0, 0, 0);
+    let mut seen = Seen::default();
     for seed in 0..4000 {
-        let mut rng = Rng(seed);
-        let size = rng.below(3000) as usize;
-        let data = file(size);
-        let size = size as u64;
-        let in_memory = rng.chance(10);
-        let mut h = hints(
-            rng.below(300),
-            1 + rng.below(700),
-            1 + rng.below(5) as usize,
-        );
-        h.in_memory = in_memory;
-        let budget = IoBudget {
-            max_in_flight_bytes: rng.below(2500),
-            max_buffered_bytes: rng.below(4000),
-            max_concurrency: rng.below(6) as usize,
-        };
-        let concurrency = budget.max_concurrency.min(h.concurrency).max(1);
-        let mut p = IoPlanner::new(h, budget);
+        model_check_seed(seed, &mut seen);
+    }
+    assert!(seen.declined > 1000, "{}", seen.declined);
+    assert!(seen.failed > 1000, "{}", seen.failed);
+    assert!(seen.split > 1000, "{}", seen.split);
+    assert!(seen.coalesced > 1000, "{}", seen.coalesced);
+    assert!(seen.mixed > 300, "{}", seen.mixed);
+}
 
-        let n = rng.below(40);
-        let mut requests: Vec<IoRequest> = Vec::new();
-        for id in 0..n {
-            let range = if !requests.is_empty() && rng.chance(15) {
-                requests[rng.below(requests.len() as u64) as usize]
-                    .range
-                    .clone()
-            } else {
-                let start = rng.below(size + 1);
-                let end = start + rng.below(size - start + 1).min(rng.below(900));
-                start..end
-            };
-            let intent = if rng.chance(30) {
-                IoIntent::Prefetch
-            } else {
-                IoIntent::Required
-            };
-            requests.push(request(id, range, intent, rng.below(10)));
-        }
-        let by_id: HashMap<RequestId, IoRequest> =
-            requests.iter().map(|r| (r.id, r.clone())).collect();
+#[expect(clippy::too_many_lines, reason = "one model, step by step")]
+fn model_check_seed(seed: u64, seen: &mut Seen) {
+    let mut rng = Rng(seed);
+    let size = rng.below(3000) as usize;
+    let data = file(size);
+    let size = size as u64;
+    let in_memory = rng.chance(10);
+    let max_request = if rng.chance(20) {
+        0
+    } else {
+        1 + rng.below(700)
+    };
+    let mut h = hints(rng.below(300), max_request, rng.below(5) as usize);
+    h.in_memory = in_memory;
+    let budget = IoBudget {
+        max_in_flight_bytes: rng.below(2500),
+        max_buffered_bytes: rng.below(4000),
+        max_concurrency: rng.below(6) as usize,
+    };
+    let concurrency = budget.max_concurrency.min(h.concurrency).max(1);
+    let fail_percent = rng.below(30);
+    let mut p = IoPlanner::new(h, budget);
 
-        let mut to_enqueue = requests.into_iter().peekable();
-        let mut in_flight: Vec<PhysicalRead> = Vec::new();
-        let mut delivered: HashSet<RequestId> = HashSet::new();
-        let mut declined: HashSet<RequestId> = HashSet::new();
-        let mut out = Vec::new();
-        let mut finished = |out: &mut Vec<(RequestId, Bytes)>,
-                            declined_now: &mut Vec<RequestId>| {
-            for (id, bytes) in out.drain(..) {
-                let r = &by_id[&id];
-                assert_eq!(
-                    bytes,
-                    data.slice(r.range.start as usize..r.range.end as usize)
-                );
-                assert!(
-                    !declined.contains(&id) && delivered.insert(id),
-                    "seed {seed}: {id:?} twice"
-                );
-            }
-            for id in declined_now.drain(..) {
-                assert_eq!(by_id[&id].intent, IoIntent::Prefetch, "seed {seed}");
-                assert!(
-                    !delivered.contains(&id) && declined.insert(id),
-                    "seed {seed}: {id:?} twice"
-                );
-            }
+    let n = rng.below(40);
+    let mut requests: Vec<IoRequest> = Vec::new();
+    for id in 0..n {
+        let range = if !requests.is_empty() && rng.chance(15) {
+            requests[rng.below(requests.len() as u64) as usize]
+                .range
+                .clone()
+        } else {
+            let start = rng.below(size + 1);
+            let end = start + rng.below(size - start + 1).min(rng.below(900));
+            start..end
         };
-        let mut declined_now = Vec::new();
-        for _step in 0..10_000 {
-            let all_enqueued = to_enqueue.peek().is_none();
-            if all_enqueued && in_flight.is_empty() {
+        let intent = if rng.chance(30) {
+            IoIntent::Prefetch
+        } else {
+            IoIntent::Required
+        };
+        requests.push(request(id, range, intent, rng.below(10)));
+    }
+    let by_id: HashMap<RequestId, IoRequest> = requests.iter().map(|r| (r.id, r.clone())).collect();
+
+    let mut to_enqueue = requests.into_iter().peekable();
+    let mut in_flight: Vec<PhysicalRead> = Vec::new();
+    let mut done: HashSet<RequestId> = HashSet::new();
+    let (mut delivered, mut declined, mut failed) = (0, 0, 0);
+    let mut out = Vec::new();
+    let mut failed_now = Vec::new();
+    let mut declined_now = Vec::new();
+    for _step in 0..10_000 {
+        let mut finished = false;
+        let all_enqueued = to_enqueue.peek().is_none();
+        let action = if all_enqueued && in_flight.is_empty() {
+            1
+        } else {
+            rng.below(4)
+        };
+        match action {
+            0 if !all_enqueued => {
+                let k = 1 + rng.below(6);
+                let batch: Vec<_> = to_enqueue.by_ref().take(k as usize).collect();
+                p.enqueue(batch).unwrap();
+            }
+            1 => {
+                let buffered = rng.below(5000);
+                let groups_before = p.next_group;
+                let before = in_flight.len();
                 let mut reads = Vec::new();
-                p.next_reads(rng.below(5000), &mut reads);
-                p.drain_declined(&mut declined_now);
-                finished(&mut out, &mut declined_now);
-                if reads.is_empty() {
-                    break;
-                }
-                in_flight.extend(reads);
-                continue;
-            }
-            match rng.below(4) {
-                0 if !all_enqueued => {
-                    let k = 1 + rng.below(6);
-                    let batch: Vec<_> = to_enqueue.by_ref().take(k as usize).collect();
-                    p.enqueue(batch).unwrap();
-                }
-                1 => {
-                    let before = in_flight.len();
-                    let mut reads = Vec::new();
-                    p.next_reads(rng.below(5000), &mut reads);
-                    for r in &reads {
-                        let covering = by_id
+                p.next_reads(buffered, &mut reads);
+                for r in &reads {
+                    let covering = by_id
+                        .values()
+                        .filter(|q| q.range.start >= r.range.start && q.range.end <= r.range.end)
+                        .count();
+                    seen.coalesced += usize::from(covering > 1);
+                    seen.split += usize::from(
+                        by_id
                             .values()
-                            .filter(|q| {
-                                q.range.start >= r.range.start && q.range.end <= r.range.end
-                            })
-                            .count();
-                        coalesced += usize::from(covering > 1);
-                        split +=
-                            usize::from(by_id.values().any(|q| {
-                                q.range.start < r.range.start && q.range.end > r.range.start
-                            }));
-                        assert!(r.range.end <= size, "seed {seed}");
-                        assert!(r.range.end - r.range.start <= h.max_request.max(1) || in_memory);
+                            .any(|q| q.range.start < r.range.start && q.range.end > r.range.start),
+                    );
+                    assert!(r.range.end <= size, "seed {seed}");
+                    if !in_memory && max_request > 0 {
+                        assert!(r.range.end - r.range.start <= max_request, "seed {seed}");
                     }
+                }
+                if !in_memory {
+                    check_new_groups(&p, groups_before, buffered, budget, h, seed, seen);
                     // A read that serves only prefetches goes out once no
                     // required request waits.
                     let prefetch_only = reads.iter().any(|r| {
-                        let group = &p.groups[&p.in_flight[&r.id].group];
-                        group
-                            .members
-                            .iter()
-                            .all(|m| by_id[&m.id].intent == IoIntent::Prefetch)
+                        p.groups
+                            .get(&p.in_flight[&r.id].group)
+                            .is_some_and(|g| g.ready.0)
                     });
-                    if prefetch_only && !in_memory {
-                        assert!(
-                            p.pending.iter().all(|r| r.intent == IoIntent::Prefetch),
-                            "seed {seed}"
-                        );
-                        assert!(p.queued.iter().all(|q| !q.required), "seed {seed}");
-                    }
-                    in_flight.extend(reads);
-                    assert_eq!(p.in_flight_count(), in_flight.len());
-                    if !in_memory && in_flight.len() > before {
-                        assert!(in_flight.len() <= concurrency, "seed {seed}");
-                        assert!(
-                            p.in_flight_bytes() <= budget.max_in_flight_bytes
-                                || in_flight.len() == 1,
-                            "seed {seed}"
-                        );
+                    if prefetch_only {
+                        assert!(p.required.by_offset.is_empty(), "seed {seed}");
+                        assert!(p.ready.iter().all(|k| k.0), "seed {seed}");
                     }
                 }
-                _ if !in_flight.is_empty() => {
-                    let read = in_flight.swap_remove(rng.below(in_flight.len() as u64) as usize);
+                in_flight.extend(reads);
+                assert_eq!(p.in_flight_count(), in_flight.len());
+                if !in_memory && in_flight.len() > before {
+                    assert!(in_flight.len() <= concurrency, "seed {seed}");
+                    assert!(
+                        p.in_flight_bytes() <= budget.max_in_flight_bytes || in_flight.len() == 1,
+                        "seed {seed}"
+                    );
+                }
+                finished = all_enqueued && in_flight.is_empty();
+            }
+            _ if !in_flight.is_empty() => {
+                let read = in_flight.swap_remove(rng.below(in_flight.len() as u64) as usize);
+                if rng.chance(fail_percent) {
+                    p.fail(read.id, &mut failed_now).unwrap();
+                    for (id, intent) in std::mem::take(&mut failed_now) {
+                        let r = &by_id[&id];
+                        assert_eq!(intent, r.intent, "seed {seed}");
+                        assert!(
+                            r.range.start <= read.range.end && r.range.end >= read.range.start,
+                            "seed {seed}: {id:?} {:?} is not served by {:?}",
+                            r.range,
+                            read.range
+                        );
+                        assert!(done.insert(id), "seed {seed}: {id:?} twice");
+                        failed += 1;
+                    }
+                } else {
                     let bytes = data.slice(read.range.start as usize..read.range.end as usize);
                     p.complete(read.id, bytes, &mut out).unwrap();
                 }
-                _ => {}
             }
-            p.drain_declined(&mut declined_now);
-            finished(&mut out, &mut declined_now);
+            _ => {}
         }
+        for (id, bytes) in std::mem::take(&mut out) {
+            let r = &by_id[&id];
+            assert_eq!(
+                bytes,
+                data.slice(r.range.start as usize..r.range.end as usize)
+            );
+            assert!(done.insert(id), "seed {seed}: {id:?} twice");
+            delivered += 1;
+        }
+        p.drain_declined(&mut declined_now);
+        for id in std::mem::take(&mut declined_now) {
+            assert_eq!(by_id[&id].intent, IoIntent::Prefetch, "seed {seed}");
+            assert!(done.insert(id), "seed {seed}: {id:?} twice");
+            declined += 1;
+        }
+        check_invariants(&p);
+        if finished {
+            break;
+        }
+    }
+    assert!(
+        in_flight.is_empty() && p.in_flight_count() == 0,
+        "seed {seed}"
+    );
+    assert_eq!(p.committed_bytes(), 0, "seed {seed}");
+    assert_eq!(
+        delivered + declined + failed,
+        by_id.len(),
+        "seed {seed}: stalled"
+    );
+    assert!(
+        p.groups.is_empty() && p.ready.is_empty() && p.live.is_empty(),
+        "seed {seed}"
+    );
+    seen.declined += declined;
+    seen.failed += failed;
+}
+
+/// The groups created by the last `next_reads`: a prefetch group fits the
+/// prefetch budget with every committed byte counted, and a required group
+/// takes prefetch bytes only within a gap of its required bytes.
+fn check_new_groups(
+    p: &IoPlanner,
+    groups_before: u64,
+    buffered: u64,
+    budget: IoBudget,
+    h: IoHints,
+    seed: u64,
+    seen: &mut Seen,
+) {
+    let new: Vec<&Group> = (groups_before..p.next_group)
+        .filter_map(|id| p.groups.get(&id))
+        .collect();
+    // An empty prefetch costs nothing, and is never declined.
+    if new.iter().any(|g| g.ready.0 && g.span.end > g.span.start) {
         assert!(
-            in_flight.is_empty() && p.in_flight_count() == 0,
-            "seed {seed}"
-        );
-        assert_eq!(p.in_flight_bytes(), 0, "seed {seed}");
-        assert_eq!(
-            delivered.len() + declined.len(),
-            by_id.len(),
-            "seed {seed}: stalled"
-        );
-        total_declined += declined.len();
-        assert!(
-            p.groups.is_empty() && p.pending.is_empty() && p.live.is_empty(),
+            buffered.saturating_add(p.committed_bytes()) <= budget.max_buffered_bytes,
             "seed {seed}"
         );
     }
-    assert!(total_declined > 1000 && split > 1000 && coalesced > 1000);
+    for g in new {
+        let span = g.span.end - g.span.start;
+        if g.ready.0 {
+            assert!(
+                g.members.iter().all(|m| m.intent == IoIntent::Prefetch),
+                "seed {seed}"
+            );
+            assert!(span <= budget.max_in_flight_bytes, "seed {seed}");
+            continue;
+        }
+        let required = g.members.iter().filter(|m| m.intent == IoIntent::Required);
+        let start = required.clone().map(|m| m.range.start).min().unwrap();
+        let end = required.map(|m| m.range.end).max().unwrap();
+        assert_eq!(g.span.start, start, "seed {seed}");
+        assert!(
+            g.span.end <= end.saturating_add(h.coalesce_gap),
+            "seed {seed}"
+        );
+        seen.mixed += usize::from(g.members.iter().any(|m| m.intent == IoIntent::Prefetch));
+    }
 }
