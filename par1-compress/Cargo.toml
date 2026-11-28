@@ -19,7 +19,7 @@ par1-format = { workspace = true }
 # Optional page compression codecs.
 brotli = { version = "9.0", default-features = false, features = ["std"], optional = true }
 # To use `flate2` you must enable either the `flate2-zlib-rs` or `flate2-rust_backend` backend
-flate2 = { version = "1.1", default-features = false, optional = true }
+flate2 = { version = "1.1.9", default-features = false, optional = true }
 lz4_flex = { version = "0.14", default-features = false, features = ["std"], optional = true }
 snap = { version = "1.0", default-features = false, optional = true }
 zstd = { version = "0.14", default-features = false, optional = true }
@@ -52,6 +52,10 @@ bench = false
 
 [[test]]
 name = "compress"
+required-features = ["snap", "brotli", "flate2", "lz4", "zstd"]
+
+[[test]]
+name = "decompress"
 required-features = ["snap", "brotli", "flate2", "lz4", "zstd"]
 
 [lints]

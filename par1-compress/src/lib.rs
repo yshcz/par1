@@ -1,4 +1,6 @@
-//! Page compression that appends straight to a destination buffer.
+//! Page compression that appends straight to a destination buffer, and
+//! [`Decompressor`], page decompression that writes straight into one (its
+//! documentation has the table for decompression).
 //!
 //! Per codec, [`Compressor::compress`]:
 //!
@@ -45,6 +47,9 @@ use par1_format::types::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
 
 pub mod buffer;
 pub use buffer::SegmentBuf;
+
+mod decompress;
+pub use decompress::Decompressor;
 
 /// The largest page body, compressed or not, that a page header can describe.
 pub const MAX_PAGE_LEN: usize = i32::MAX as usize;

@@ -1,5 +1,7 @@
 //! Reusable byte buffer that tracks its high-water mark of initialized bytes.
 
+use std::mem::MaybeUninit;
+
 /// A byte buffer whose internal `Vec` length tracks the high-water mark of
 /// initialized bytes (`len <= buf.len() <= buf.capacity()`), so reusing or
 /// writing within previously initialized bytes needs no zero-fill.
@@ -91,6 +93,58 @@ impl SegmentBuf {
         let need = self.len.saturating_add(additional);
         if need > self.buf.capacity() {
             self.buf.reserve(need - self.buf.len());
+        }
+    }
+
+    /// [`Self::reserve`] of exactly `additional` bytes that reports an
+    /// allocation failure or a capacity overflow instead of aborting.
+    pub(crate) fn try_reserve_exact(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        let need = self.len.saturating_add(additional);
+        if need > self.buf.capacity() {
+            self.buf.try_reserve_exact(need - self.buf.len())?;
+        }
+
+        Ok(())
+    }
+
+    /// The `len` bytes past `self.len()`, which must be within the capacity,
+    /// and how many of them, from the start, are initialized.
+    pub(crate) fn spare_mut(&mut self, len: usize) -> (&mut [MaybeUninit<u8>], usize) {
+        assert!(len <= self.spare_capacity());
+        let initialized = (self.buf.len() - self.len).min(len);
+
+        // SAFETY: `self.len + len` is at most the capacity, so the range is
+        // inside the allocation, and `MaybeUninit<u8>` may view initialized
+        // bytes. The borrow of `self` keeps the `Vec` from reallocating.
+        let spare = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.buf
+                    .as_mut_ptr()
+                    .add(self.len)
+                    .cast::<MaybeUninit<u8>>(),
+                len,
+            )
+        };
+
+        (spare, initialized)
+    }
+
+    /// Advances the logical length by `n` bytes written through
+    /// [`Self::spare_mut`], raising the high-water mark if they pass it.
+    ///
+    /// # Safety
+    ///
+    /// The `n` bytes past `self.len()` must be initialized and within the
+    /// capacity.
+    pub(crate) unsafe fn assume_appended(&mut self, n: usize) {
+        self.len += n;
+        if self.len > self.buf.len() {
+            // SAFETY: the caller guarantees the bytes up to `self.len` are
+            // initialized and within the capacity.
+            unsafe { self.buf.set_len(self.len) };
         }
     }
 
