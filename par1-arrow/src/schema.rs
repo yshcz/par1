@@ -513,7 +513,7 @@ fn normalize_metadata_children(data_type: &DataType) -> DataType {
 }
 
 /// Base64 of `bytes` with the standard alphabet and `=` padding (RFC 4648).
-fn base64_encode(bytes: &[u8]) -> String {
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -529,7 +529,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use std::collections::HashMap;
@@ -716,25 +716,25 @@ mod tests {
 
     /// A xorshift generator, so that the generated schemas are the same on
     /// every run.
-    struct Rng(u64);
+    pub(crate) struct Rng(pub(crate) u64);
 
     impl Rng {
-        fn next(&mut self) -> u64 {
+        pub(crate) fn next(&mut self) -> u64 {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             self.0
         }
 
-        fn below(&mut self, n: usize) -> usize {
+        pub(crate) fn below(&mut self, n: usize) -> usize {
             (self.next() % n as u64) as usize
         }
 
-        fn one_in(&mut self, n: usize) -> bool {
+        pub(crate) fn one_in(&mut self, n: usize) -> bool {
             self.below(n) == 0
         }
 
-        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        pub(crate) fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
             &items[self.below(items.len())]
         }
     }
@@ -762,7 +762,7 @@ mod tests {
 
     /// Every type without children that `parquet` converts (or rejects)
     /// without panicking.
-    fn leaf_types() -> Vec<DataType> {
+    pub(crate) fn leaf_types() -> Vec<DataType> {
         use ArrowTimeUnit::*;
         let mut types = vec![
             DataType::Null,
@@ -923,7 +923,7 @@ mod tests {
         }
     }
 
-    fn random_schema(rng: &mut Rng, leaves: &[DataType]) -> Schema {
+    pub(crate) fn random_schema(rng: &mut Rng, leaves: &[DataType]) -> Schema {
         let n = rng.below(5);
         let depth = rng.below(5);
         let fields: Vec<Field> = (0..n).map(|_| random_field(rng, depth, leaves)).collect();

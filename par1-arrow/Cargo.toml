@@ -22,6 +22,10 @@ arrow-schema = { workspace = true }
 
 [dev-dependencies]
 parquet = { workspace = true, features = ["arrow"] }
+# Path-only (no version) so that `cargo package` strips it: `par1-compat`
+# depends on this crate, and a versioned dev-dependency would leave no
+# publish order.
+par1-compat = { path = "../par1-compat", default-features = false }
 
 [lints]
 workspace = true

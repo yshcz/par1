@@ -1,0 +1,1772 @@
+//! Tests of the Parquet to Arrow schema conversion: differential against
+//! arrow-rs over generated schemas, the specification's legacy shapes, type
+//! rules, the embedded schema, options, requested schemas, lookups,
+//! projections, and hostile schemas.
+
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+
+use arrow_schema::{DataType, Field, FieldRef, Fields, IntervalUnit, Schema, TimeUnit};
+use par1_format::metadata::KeyValue;
+use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, Type};
+use par1_format::types::{ConvertedType, LogicalType, Repetition, Type as PhysicalType};
+use parquet::arrow::{ProjectionMask, parquet_to_arrow_field_levels, parquet_to_arrow_schema};
+use parquet::schema::parser::parse_message_type;
+
+use super::primitive::is_dictionary_value;
+use super::*;
+use crate::schema::tests::{Rng, leaf_types, random_schema};
+use crate::schema::{PARQUET_FIELD_ID_META_KEY, arrow_to_parquet_schema, embed_arrow_schema};
+
+// ---------------------------------------------------------------------------
+// Helpers
+
+fn descriptor(message: &str) -> SchemaDescriptor {
+    let parsed = parse_message_type(message).unwrap();
+    let Type::Group(root) = par1_compat::schema::schema_type_from_parquet(&parsed).unwrap() else {
+        panic!("not a group: {message}");
+    };
+    SchemaDescriptor::try_new(root).unwrap()
+}
+
+fn convert(schema: &SchemaDescriptor) -> ArrowSchemaMapping {
+    parquet_to_arrow(schema, None, &ArrowSchemaOptions::default()).unwrap()
+}
+
+fn convert_message(message: &str) -> ArrowSchemaMapping {
+    convert(&descriptor(message))
+}
+
+/// The levels of every node in pre-order (the root first), and the leaves.
+type Levels = (Vec<(i16, i16, bool)>, Vec<usize>);
+
+/// arrow-rs's schema and levels, or its error (a panic is an error).
+fn theirs(schema: &SchemaDescriptor, kv: Option<&[KeyValue]>) -> Result<(Schema, Levels), String> {
+    let kv: Option<Vec<_>> = kv.map(|kv| {
+        kv.iter()
+            .map(par1_compat::metadata::key_value_to_parquet)
+            .collect()
+    });
+    catch_unwind(AssertUnwindSafe(|| {
+        let pq =
+            par1_compat::schema::schema_descriptor_to_parquet(schema).map_err(|e| e.to_string())?;
+        let schema = parquet_to_arrow_schema(&pq, kv.as_ref()).map_err(|e| e.to_string())?;
+        let levels = parquet_to_arrow_field_levels(&pq, ProjectionMask::all(), None)
+            .map_err(|e| e.to_string())?;
+        Ok((schema, their_levels(&format!("{levels:?}"))))
+    }))
+    .unwrap_or_else(|_| Err("panic".to_string()))
+}
+
+/// The levels in the `Debug` of arrow-rs's `FieldLevels` (its
+/// `ParquetField` is not public).
+fn their_levels(debug: &str) -> Levels {
+    let number = |text: &str, key: &str| -> Option<i64> {
+        let rest = &text[text.find(key)? + key.len()..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        rest[..end].parse().ok()
+    };
+    let nodes = debug
+        .match_indices("ParquetField { rep_level: ")
+        .map(|(i, _)| {
+            let text = &debug[i..];
+            let rep = number(text, "rep_level: ").unwrap() as i16;
+            let def = number(text, "def_level: ").unwrap() as i16;
+            let nullable = text[text.find("nullable: ").unwrap() + 10..].starts_with("true");
+            (rep, def, nullable)
+        })
+        .collect();
+    let leaves = debug
+        .match_indices("col_idx: ")
+        .map(|(i, _)| number(&debug[i..], "col_idx: ").unwrap() as usize)
+        .collect();
+    (nodes, leaves)
+}
+
+fn our_levels(mapping: &ArrowSchemaMapping) -> Levels {
+    fn walk(node: &ParquetField, out: &mut Levels) {
+        out.0
+            .push((node.rep_level(), node.def_level(), node.nullable()));
+        match node.kind() {
+            ParquetFieldKind::Primitive { leaf } => out.1.push(*leaf),
+            ParquetFieldKind::Struct { children } => {
+                children.iter().for_each(|c| walk(c, out));
+            }
+            ParquetFieldKind::List { element } => walk(element, out),
+            ParquetFieldKind::Map { key, value } => {
+                walk(key, out);
+                walk(value, out);
+            }
+        }
+    }
+    let mut out = (Vec::new(), Vec::new());
+    if !mapping.fields().is_empty() {
+        out.0.push((0, 0, false));
+    }
+    for field in mapping.fields() {
+        walk(field, &mut out);
+    }
+    out
+}
+
+/// arrow-rs's type with the differences of this conversion on purpose:
+/// `INTERVAL` is `MonthDayNano` without a hint (arrow-rs drops the months
+/// with `DayTime`), and a dictionary of values Arrow cannot build a
+/// dictionary of is its values.
+fn expected_type(data_type: &DataType, hinted: bool) -> DataType {
+    let field = |f: &FieldRef| Arc::new(expected_field(f, hinted));
+    match data_type {
+        DataType::Interval(IntervalUnit::DayTime) if !hinted => {
+            DataType::Interval(IntervalUnit::MonthDayNano)
+        }
+        DataType::Dictionary(_, value) if !is_dictionary_value(value) => {
+            expected_type(value, hinted)
+        }
+        DataType::Dictionary(key, value) => {
+            DataType::Dictionary(key.clone(), Box::new(expected_type(value, hinted)))
+        }
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(field).collect()),
+        DataType::List(f) => DataType::List(field(f)),
+        DataType::LargeList(f) => DataType::LargeList(field(f)),
+        DataType::ListView(f) => DataType::ListView(field(f)),
+        DataType::LargeListView(f) => DataType::LargeListView(field(f)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(field(f), *n),
+        DataType::Map(f, sorted) => DataType::Map(field(f), *sorted),
+        other => other.clone(),
+    }
+}
+
+fn expected_field(field: &Field, hinted: bool) -> Field {
+    field
+        .clone()
+        .with_data_type(expected_type(field.data_type(), hinted))
+}
+
+fn expected_schema(schema: &Schema, hinted: bool) -> Schema {
+    Schema::new_with_metadata(
+        schema
+            .fields()
+            .iter()
+            .map(|f| expected_field(f, hinted))
+            .collect::<Vec<_>>(),
+        schema.metadata().clone(),
+    )
+}
+
+/// Asserts that both conversions fail, or give the same schema and levels.
+/// Returns whether they succeeded.
+fn assert_agrees(schema: &SchemaDescriptor, kv: Option<&[KeyValue]>, what: &str) -> bool {
+    let ours = parquet_to_arrow(schema, kv, &ArrowSchemaOptions::default());
+    match (ours, theirs(schema, kv)) {
+        (Ok(ours), Ok((theirs, levels))) => {
+            let expected = expected_schema(&theirs, kv.is_some());
+            assert_eq!(ours.schema().as_ref(), &expected, "{what}");
+            assert_eq!(our_levels(&ours), levels, "levels of {what}");
+            true
+        }
+        (Err(_), Err(_)) => false,
+        (ours, theirs) => panic!("ours {ours:?}, arrow-rs {theirs:?} for {what}"),
+    }
+}
+
+fn field_id_metadata(id: i32) -> HashMap<String, String> {
+    HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())])
+}
+
+fn field(name: &str, data_type: DataType, nullable: bool) -> FieldRef {
+    Arc::new(Field::new(name, data_type, nullable))
+}
+
+fn types(mapping: &ArrowSchemaMapping) -> Vec<DataType> {
+    mapping
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.data_type().clone())
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Differential tests over generated Arrow schemas
+
+/// The leaf types of the writer's tests that are valid Arrow types (not a
+/// `Decimal256` of more than 76 digits).
+fn valid_leaf_types() -> Vec<DataType> {
+    leaf_types()
+        .into_iter()
+        .filter(|t| !matches!(t, DataType::Decimal256(p, _) if *p > 76))
+        .collect()
+}
+
+#[test]
+fn generated_schemas_match_arrow_rs() {
+    let leaves = valid_leaf_types();
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let (mut converted, mut hinted) = (0, 0);
+    for i in 0..1500 {
+        let arrow = random_schema(&mut rng, &leaves);
+        let coerce = rng.one_in(2);
+        let Ok(parquet) = arrow_to_parquet_schema(&arrow, coerce, None) else {
+            continue;
+        };
+        converted += usize::from(assert_agrees(&parquet, None, &format!("#{i} {arrow:?}")));
+
+        let mut kv = None;
+        embed_arrow_schema(&arrow, &mut kv);
+        if rng.one_in(3) {
+            kv.get_or_insert_with(Vec::new)
+                .push(KeyValue::new("extra".to_string(), "x".to_string()));
+        }
+        let kv = kv.unwrap();
+        hinted += usize::from(assert_agrees(
+            &parquet,
+            Some(&kv),
+            &format!("#{i} hinted {arrow:?}"),
+        ));
+    }
+    assert!(converted > 600, "{converted}");
+    assert!(hinted > 600, "{hinted}");
+}
+
+#[test]
+fn every_leaf_type_round_trips_through_the_embedded_schema() {
+    // With the embedded schema, a file written from an Arrow schema reads
+    // back as that schema wherever arrow-rs does.
+    for data_type in valid_leaf_types() {
+        for nullable in [false, true] {
+            let arrow = Schema::new(vec![Field::new("f", data_type.clone(), nullable)]);
+            let Ok(parquet) = arrow_to_parquet_schema(&arrow, false, None) else {
+                continue;
+            };
+            let mut kv = None;
+            embed_arrow_schema(&arrow, &mut kv);
+            let kv = kv.unwrap();
+            assert!(assert_agrees(&parquet, Some(&kv), &format!("{arrow:?}")));
+            let ours =
+                parquet_to_arrow(&parquet, Some(&kv), &ArrowSchemaOptions::default()).unwrap();
+            // IPC drops an empty timezone: the embedded schema as decoded.
+            let decoded = decode_arrow_schema(kv[0].value.as_deref().unwrap()).unwrap();
+            assert_eq!(ours.schema().fields(), decoded.fields(), "{data_type}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hand-written Parquet schemas
+
+/// Schemas where this conversion agrees with arrow-rs (or both reject).
+const AGREEING: &[&str] = &[
+    "message m {}",
+    // Every converted type, without logical types.
+    "message converted {
+        required int32 u8 (UINT_8); required int32 u16 (UINT_16); required int32 u32 (UINT_32);
+        required int64 u64 (UINT_64); required int32 i8 (INT_8); required int32 i16 (INT_16);
+        required int32 i32 (INT_32); required int64 i64 (INT_64); optional int32 d (DATE);
+        optional int32 tm (TIME_MILLIS); optional int64 tu (TIME_MICROS);
+        optional int64 tsm (TIMESTAMP_MILLIS); optional int64 tsu (TIMESTAMP_MICROS);
+        optional binary s (UTF8); optional binary e (ENUM); optional binary j (JSON);
+        optional binary b (BSON); optional int32 d1 (DECIMAL(9,2));
+        optional int64 d2 (DECIMAL(18,3)); optional fixed_len_byte_array(16) d3 (DECIMAL(38,4));
+        optional fixed_len_byte_array(20) d4 (DECIMAL(40,5)); optional binary d5 (DECIMAL(20,1));
+        optional binary d6 (DECIMAL(60,0));
+    }",
+    // Every logical type of a primitive.
+    "message logical {
+        required int32 a (INTEGER(8,true)); required int32 b (INTEGER(16,false));
+        required int32 c (INTEGER(32,false)); required int64 d (INTEGER(64,false));
+        required int64 d2 (INTEGER(64,true)); optional int32 e (DATE);
+        optional int32 f (TIME(MILLIS,true)); optional int64 g (TIME(MICROS,false));
+        optional int64 h (TIME(NANOS,true)); optional int64 i (TIMESTAMP(MILLIS,true));
+        optional int64 j (TIMESTAMP(MICROS,false)); optional int64 k (TIMESTAMP(NANOS,true));
+        optional binary l (STRING); optional binary m (ENUM); optional binary n (JSON);
+        optional binary o (BSON); optional fixed_len_byte_array(16) p (UUID);
+        optional fixed_len_byte_array(2) q (FLOAT16); optional int32 r (UNKNOWN);
+        optional binary r2 (UNKNOWN); optional int32 s (DECIMAL(5,2));
+        optional fixed_len_byte_array(3) t (DECIMAL(6,1));
+        optional fixed_len_byte_array(17) t2 (DECIMAL(10,1)); optional binary t3 (DECIMAL(76,2));
+    }",
+    "message physical {
+        required boolean a; required int32 b; required int64 c; required int96 d;
+        required float e; required double f; required binary g;
+        required fixed_len_byte_array(7) h; required fixed_len_byte_array(0) i;
+    }",
+    "message ids {
+        required int32 a = 1;
+        optional group s = 2 { optional int64 x = 3; required binary y (STRING) = 4; }
+        optional group l (LIST) = 5 { repeated group list = 6 { optional int32 element = 7; } }
+        optional group m (MAP) = 8 {
+            repeated group key_value { required binary key (STRING) = 9; optional int32 value = 10; }
+        }
+    }",
+    // 2-level lists, rule 1: a repeated primitive is the element.
+    "message rule1 { optional group my_list (LIST) { repeated int32 element; } }",
+    // Rule 2: a repeated group of several fields is a struct element.
+    "message rule2 {
+        optional group my_list (LIST) {
+            repeated group element { required binary str (STRING); required int32 num; }
+        }
+    }",
+    // Rule 3, with a LIST annotation: the element is a list.
+    "message rule3 {
+        optional group my_list (LIST) { repeated group array (LIST) { repeated int32 array; } }
+    }",
+    // Rule 4: one field named `array` or `<name>_tuple` is a struct.
+    "message rule4 {
+        optional group my_list (LIST) { repeated group array { required binary str (STRING); } }
+        optional group my_list2 (LIST) {
+            repeated group my_list2_tuple { required binary str (STRING); }
+        }
+    }",
+    // Rule 5: otherwise the one field is the element.
+    "message rule5 {
+        optional group my_list (LIST) { repeated group element { optional binary str (STRING); } }
+        required group l2 (LIST) { repeated group bag { required int64 item; } }
+        optional group l3 (LIST) {
+            repeated group list { optional group element (LIST) { repeated group list { optional int32 element; } } }
+        }
+    }",
+    // Legacy maps.
+    "message maps {
+        optional group my_map (MAP) {
+            repeated group map { required binary str (STRING); required int32 num; }
+        }
+        optional group my_map2 (MAP_KEY_VALUE) {
+            repeated group map { required binary key (STRING); optional int32 value; }
+        }
+        required group my_map3 (MAP) {
+            repeated group map (MAP_KEY_VALUE) { required binary key (UTF8); optional int64 value; }
+        }
+        optional group set (MAP) { repeated group key_value { required int32 key; } }
+        optional group optional_key (MAP) {
+            repeated group key_value { optional int32 key; required int32 value; }
+        }
+        optional group nested (MAP) {
+            repeated group key_value {
+                required group key { required int32 a; }
+                optional group value (MAP) {
+                    repeated group key_value { required int32 key; optional group value (LIST) {
+                        repeated group list { required double element; }
+                    } }
+                }
+            }
+        }
+    }",
+    // Repeated fields outside LIST groups.
+    "message repeated {
+        repeated int32 a;
+        repeated group b { required int32 x; repeated binary y (STRING); }
+        optional group c { repeated group d { repeated int64 e; } }
+    }",
+    // Groups without leaves are left out.
+    "message empty {
+        optional group e {}
+        required int32 a;
+        optional group s { optional group inner {} required int32 b; }
+        optional group l (LIST) { repeated group element {} }
+    }",
+    // Rejected by both.
+    "message bad { repeated group l (LIST) { repeated int32 element; } }",
+    "message bad { repeated group m (MAP) { repeated group kv { required int32 key; } } }",
+    "message bad { optional group l (LIST) { repeated int32 a; repeated int32 b; } }",
+    "message bad { optional group l (LIST) { optional int32 a; } }",
+    "message bad { optional group l (LIST) {} }",
+    "message bad { optional group m (MAP) { optional group kv { required int32 key; required int32 value; } } }",
+    "message bad { optional group m (MAP) { repeated int32 kv; } }",
+    "message bad {
+        optional group m (MAP) { repeated group kv { required int32 a; required int32 b; required int32 c; } }
+    }",
+    "message bad { optional group m (MAP) { repeated group kv { repeated int32 key; required int32 value; } } }",
+    "message bad { optional group m (MAP) {} }",
+];
+
+#[test]
+fn hand_written_schemas_match_arrow_rs() {
+    for message in AGREEING {
+        let converted = assert_agrees(&descriptor(message), None, message);
+        assert_eq!(converted, !message.starts_with("message bad"), "{message}");
+    }
+}
+
+#[test]
+fn hand_written_types_are_as_specified() {
+    let mapping = convert_message(AGREEING[1]);
+    use DataType::*;
+    let utc = || Some(Arc::<str>::from("UTC"));
+    assert_eq!(
+        types(&mapping),
+        [
+            UInt8,
+            UInt16,
+            UInt32,
+            UInt64,
+            Int8,
+            Int16,
+            Int32,
+            Int64,
+            Date32,
+            Time32(TimeUnit::Millisecond),
+            Time64(TimeUnit::Microsecond),
+            Timestamp(TimeUnit::Millisecond, utc()),
+            Timestamp(TimeUnit::Microsecond, utc()),
+            Utf8,
+            Binary,
+            Utf8,
+            Binary,
+            Decimal128(9, 2),
+            Decimal128(18, 3),
+            Decimal128(38, 4),
+            Decimal256(40, 5),
+            Decimal128(20, 1),
+            Decimal256(60, 0),
+        ]
+    );
+
+    let mapping = convert_message(
+        "message m {
+            required group l (LIST) { repeated group list { optional int32 element; } }
+            optional group m (MAP) { repeated group key_value { required binary key (STRING); required int64 value; } }
+            repeated int32 r;
+        }",
+    );
+    let fields = mapping.schema().fields();
+    assert_eq!(
+        fields[0].as_ref(),
+        &Field::new("l", List(field("element", Int32, true)), false)
+    );
+    assert_eq!(
+        fields[1].as_ref(),
+        &Field::new(
+            "m",
+            Map(
+                field(
+                    "key_value",
+                    Struct(Fields::from(vec![
+                        Field::new("key", Utf8, false),
+                        Field::new("value", Int64, false),
+                    ])),
+                    false
+                ),
+                false
+            ),
+            true
+        )
+    );
+    assert_eq!(
+        fields[2].as_ref(),
+        &Field::new("r", List(field("r", Int32, false)), false)
+    );
+    assert_eq!(
+        our_levels(&mapping),
+        (
+            vec![
+                (0, 0, false),
+                (1, 1, false),
+                (1, 2, true),
+                (1, 2, true),
+                (1, 2, false),
+                (1, 2, false),
+                (1, 1, false),
+                (1, 1, false),
+            ],
+            vec![0, 1, 2, 3],
+        )
+    );
+}
+
+/// Schemas where this conversion differs from arrow-rs on purpose, with the
+/// type of the first field it gives.
+#[test]
+fn hand_written_schemas_that_differ_from_arrow_rs() {
+    use DataType::*;
+    let cases: Vec<(&str, DataType)> = vec![
+        // Rule 3 without a LIST annotation: the repeated group is a struct
+        // element (as the specification and Arrow C++ say); arrow-rs makes
+        // the inner repeated field the element.
+        (
+            "message m { optional group l (LIST) { repeated group bag { repeated int32 x; } } }",
+            List(field(
+                "bag",
+                Struct(Fields::from(vec![field(
+                    "x",
+                    List(field("x", Int32, false)),
+                    false,
+                )])),
+                false,
+            )),
+        ),
+        // Rule 3 with a MAP annotation: the element is a map; arrow-rs
+        // makes a list of lists.
+        (
+            "message m { optional group l (LIST) { repeated group m (MAP) {
+                repeated group key_value { required int32 key; optional int32 value; } } } }",
+            List(field(
+                "m",
+                Map(
+                    field(
+                        "key_value",
+                        Struct(Fields::from(vec![
+                            Field::new("key", Int32, false),
+                            Field::new("value", Int32, true),
+                        ])),
+                        false,
+                    ),
+                    false,
+                ),
+                false,
+            )),
+        ),
+        // A repeated map value is a list; arrow-rs rejects it.
+        (
+            "message m { optional group m (MAP) { repeated group key_value {
+                required int32 key; repeated int32 value; } } }",
+            Map(
+                field(
+                    "key_value",
+                    Struct(Fields::from(vec![
+                        Field::new("key", Int32, false),
+                        Field::new("value", List(field("value", Int32, false)), false),
+                    ])),
+                    false,
+                ),
+                false,
+            ),
+        ),
+        // INTERVAL keeps its months; arrow-rs's `DayTime` drops them.
+        (
+            "message m { optional fixed_len_byte_array(12) i (INTERVAL); }",
+            Interval(IntervalUnit::MonthDayNano),
+        ),
+        // A decimal no Arrow decimal holds is its physical type; arrow-rs
+        // makes an invalid `Decimal256(80, 2)`, or fails.
+        ("message m { optional binary d (DECIMAL(80,2)); }", Binary),
+        (
+            "message m { optional fixed_len_byte_array(40) d (DECIMAL(90,0)); }",
+            FixedSizeBinary(40),
+        ),
+    ];
+    for (message, expected) in cases {
+        let schema = descriptor(message);
+        let ours = convert(&schema);
+        assert_eq!(ours.schema().field(0).data_type(), &expected, "{message}");
+        if let Ok((theirs, _)) = theirs(&schema, None) {
+            assert_ne!(ours.schema().as_ref(), &theirs, "{message}");
+        }
+    }
+
+    // A 2-level list element keeps the field id of its repeated node;
+    // arrow-rs drops it.
+    let ours =
+        convert_message("message m { optional group l (LIST) = 1 { repeated int32 e = 2; } }");
+    assert_eq!(
+        ours.schema().field(0),
+        &Field::new(
+            "l",
+            List(Arc::new(
+                Field::new("e", Int32, false).with_metadata(field_id_metadata(2))
+            )),
+            true
+        )
+        .with_metadata(field_id_metadata(1))
+    );
+}
+
+/// A primitive of `physical` with `logical` and `converted` types.
+fn leaf(
+    physical: PhysicalType,
+    logical: Option<LogicalType>,
+    converted: Option<ConvertedType>,
+) -> PrimitiveType {
+    PrimitiveType::builder("f", physical)
+        .with_logical_type(logical)
+        .with_converted_type(converted)
+        .with_length((physical == PhysicalType::FIXED_LEN_BYTE_ARRAY).then_some(4))
+        .build()
+        .unwrap()
+}
+
+fn single(primitive: PrimitiveType) -> SchemaDescriptor {
+    SchemaDescriptor::try_new(
+        GroupType::builder("m")
+            .with_fields(vec![primitive.into()])
+            .build()
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn unknown_annotations_fall_back_to_the_physical_type() {
+    use PhysicalType::*;
+    let unknown = || Some(LogicalType::_Unknown { field_id: 99 });
+    for (physical, expected) in [
+        (BOOLEAN, DataType::Boolean),
+        (INT32, DataType::Int32),
+        (INT64, DataType::Int64),
+        (INT96, DataType::Timestamp(TimeUnit::Nanosecond, None)),
+        (FLOAT, DataType::Float32),
+        (DOUBLE, DataType::Float64),
+        (BYTE_ARRAY, DataType::Binary),
+        (FIXED_LEN_BYTE_ARRAY, DataType::FixedSizeBinary(4)),
+    ] {
+        for (logical, converted) in [(unknown(), None), (None, Some(ConvertedType::_Unknown(77)))] {
+            let mapping = convert(&single(leaf(physical, logical.clone(), converted)));
+            assert_eq!(
+                mapping.schema().field(0).data_type(),
+                &expected,
+                "{physical}"
+            );
+        }
+        // UNKNOWN is null whatever the physical type.
+        let mapping = convert(&single(leaf(physical, Some(LogicalType::Unknown), None)));
+        assert_eq!(mapping.schema().field(0).data_type(), &DataType::Null);
+    }
+    // arrow-rs rejects an unknown logical type of INT32 and INT64.
+    assert!(theirs(&single(leaf(INT32, unknown(), None)), None).is_err());
+}
+
+#[test]
+fn contradictory_group_annotations_are_errors() {
+    let element = PrimitiveType::builder("element", PhysicalType::INT32)
+        .with_repetition(Repetition::REPEATED)
+        .build()
+        .unwrap();
+    let group = GroupType::builder("g")
+        .with_repetition(Repetition::OPTIONAL)
+        .with_logical_type(LogicalType::List)
+        .with_converted_type(ConvertedType::MAP)
+        .with_fields(vec![element.clone().into()])
+        .build()
+        .unwrap();
+    let schema = SchemaDescriptor::try_new(
+        GroupType::builder("m")
+            .with_fields(vec![group.into()])
+            .build()
+            .unwrap(),
+    )
+    .unwrap();
+    let error = parquet_to_arrow(&schema, None, &ArrowSchemaOptions::default()).unwrap_err();
+    assert!(
+        error.to_string().contains("both a list and a map"),
+        "{error}"
+    );
+
+    // A primitive-only annotation on a group is ignored: a struct.
+    let group = GroupType::builder("g")
+        .with_repetition(Repetition::OPTIONAL)
+        .with_logical_type(LogicalType::String)
+        .with_fields(vec![
+            PrimitiveType::builder("x", PhysicalType::INT32)
+                .build()
+                .unwrap()
+                .into(),
+        ])
+        .build()
+        .unwrap();
+    let schema = SchemaDescriptor::try_new(
+        GroupType::builder("m")
+            .with_fields(vec![group.into()])
+            .build()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        convert(&schema).schema().field(0).data_type(),
+        DataType::Struct(_)
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// The embedded schema
+
+fn embedded(schema: &Schema) -> Vec<KeyValue> {
+    let mut kv = None;
+    embed_arrow_schema(schema, &mut kv);
+    kv.unwrap()
+}
+
+#[test]
+fn absent_or_undecodable_embedded_schema_gives_the_defaults() {
+    let parquet = descriptor(
+        "message m { optional binary s (STRING); optional binary b; optional int64 t; }",
+    );
+    let defaults = [DataType::Utf8, DataType::Binary, DataType::Int64];
+    assert_eq!(types(&convert(&parquet)), defaults);
+    for value in [Some("not base64!"), Some("AAAA"), Some(""), None] {
+        let kv = vec![
+            KeyValue::new("ARROW:schema".to_string(), value.map(str::to_string)),
+            KeyValue::new("k".to_string(), "v".to_string()),
+            KeyValue::new("no_value".to_string(), None),
+        ];
+        let mapping =
+            parquet_to_arrow(&parquet, Some(&kv), &ArrowSchemaOptions::default()).unwrap();
+        assert_eq!(types(&mapping), defaults);
+        assert_eq!(
+            mapping.schema().metadata(),
+            &HashMap::from([("k".to_string(), "v".to_string())])
+        );
+    }
+    // arrow-rs fails on an undecodable one.
+    let kv = vec![KeyValue::new(
+        "ARROW:schema".to_string(),
+        "AAAA".to_string(),
+    )];
+    assert!(theirs(&parquet, Some(&kv)).is_err());
+}
+
+#[test]
+fn inconsistent_embedded_schema_is_ignored_where_it_does_not_fit() {
+    let parquet = descriptor(
+        "message m {
+            optional binary s (STRING);
+            optional group g { optional binary a; optional int64 b; }
+            optional group l (LIST) { repeated group list { optional binary element; } }
+        }",
+    );
+    let hint = |g: DataType, l: DataType| {
+        Schema::new_with_metadata(
+            vec![
+                Field::new("s", DataType::LargeUtf8, true),
+                Field::new("g", g, true),
+                Field::new("l", l, true),
+            ],
+            HashMap::from([("from_hint".to_string(), "1".to_string())]),
+        )
+    };
+    let good_struct = DataType::Struct(Fields::from(vec![
+        Field::new("a", DataType::LargeBinary, true),
+        Field::new("b", DataType::Duration(TimeUnit::Second), true),
+    ]));
+    let good_list = DataType::LargeList(field("element", DataType::Utf8, true));
+    let cases = [
+        // Fits.
+        (
+            hint(good_struct.clone(), good_list.clone()),
+            [true, true, true],
+        ),
+        // A struct of other names, or a list hint for it.
+        (
+            hint(
+                DataType::Struct(Fields::from(vec![
+                    Field::new("x", DataType::LargeBinary, true),
+                    Field::new("b", DataType::Duration(TimeUnit::Second), true),
+                ])),
+                good_list.clone(),
+            ),
+            [true, false, true],
+        ),
+        (
+            hint(good_list.clone(), good_list.clone()),
+            [true, false, true],
+        ),
+        // A struct of another length; a struct hint for a list.
+        (
+            hint(
+                DataType::Struct(Fields::from(vec![Field::new("a", DataType::Utf8, true)])),
+                good_struct.clone(),
+            ),
+            [true, false, false],
+        ),
+        // A leaf type that cannot be read leaves the default.
+        (
+            hint(good_struct.clone(), DataType::Int32),
+            [true, true, false],
+        ),
+    ];
+    let defaults = types(&convert(&parquet));
+    for (hint, fits) in cases {
+        let kv = embedded(&hint);
+        let mapping =
+            parquet_to_arrow(&parquet, Some(&kv), &ArrowSchemaOptions::default()).unwrap();
+        for (i, fits) in fits.into_iter().enumerate() {
+            let expected = if fits {
+                hint.field(i).data_type()
+            } else {
+                &defaults[i]
+            };
+            assert_eq!(
+                mapping.schema().field(i).data_type(),
+                expected,
+                "{hint:?} {i}"
+            );
+        }
+        assert_eq!(mapping.schema().metadata()["from_hint"], "1");
+        assert_eq!(our_levels(&mapping), our_levels(&convert(&parquet)));
+    }
+    // The root of another length is ignored whole.
+    let kv = embedded(&Schema::new(vec![Field::new(
+        "s",
+        DataType::LargeUtf8,
+        true,
+    )]));
+    let mapping = parquet_to_arrow(&parquet, Some(&kv), &ArrowSchemaOptions::default()).unwrap();
+    assert_eq!(types(&mapping), defaults);
+    assert!(theirs(&parquet, Some(&kv)).is_err());
+}
+
+#[test]
+fn embedded_metadata_does_not_override_the_file() {
+    let parquet = descriptor("message m { optional int32 a; }");
+    let arrow = Schema::new_with_metadata(
+        vec![Field::new("a", DataType::Int32, true)],
+        HashMap::from([
+            ("shared".to_string(), "hint".to_string()),
+            ("only_hint".to_string(), "h".to_string()),
+        ]),
+    );
+    let mut kv = Some(vec![KeyValue::new(
+        "shared".to_string(),
+        "file".to_string(),
+    )]);
+    embed_arrow_schema(&arrow, &mut kv);
+    let kv = kv.unwrap();
+    assert!(assert_agrees(&parquet, Some(&kv), "metadata"));
+    let mapping = parquet_to_arrow(&parquet, Some(&kv), &ArrowSchemaOptions::default()).unwrap();
+    let metadata = mapping.schema().metadata();
+    assert_eq!(metadata["shared"], "file");
+    assert_eq!(metadata["only_hint"], "h");
+    assert!(!metadata.contains_key("ARROW:schema"));
+}
+
+#[test]
+fn embedded_schema_hints_types() {
+    use DataType::*;
+    let parquet = descriptor(
+        "message m {
+            optional int96 i96;
+            optional int64 ts (TIMESTAMP(NANOS,false));
+            optional int64 tsu (TIMESTAMP(MICROS,true));
+            optional binary s (STRING);
+            optional int32 d (DECIMAL(5,2));
+        }",
+    );
+    let tz = || Some(Arc::<str>::from("Europe/Paris"));
+    let hinted = Schema::new(vec![
+        Field::new("i96", Timestamp(TimeUnit::Millisecond, tz()), true),
+        // A unit change of an INT64 timestamp would misread the values.
+        Field::new("ts", Timestamp(TimeUnit::Millisecond, None), true),
+        Field::new("tsu", Timestamp(TimeUnit::Microsecond, tz()), true),
+        Field::new("s", Dictionary(Box::new(Int8), Box::new(Utf8View)), true),
+        // A decimal of another scale would misread the values.
+        Field::new("d", Decimal32(5, 3), true),
+    ]);
+    let mapping = parquet_to_arrow(
+        &parquet,
+        Some(&embedded(&hinted)),
+        &ArrowSchemaOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        types(&mapping),
+        [
+            Timestamp(TimeUnit::Millisecond, tz()),
+            Timestamp(TimeUnit::Nanosecond, None),
+            Timestamp(TimeUnit::Microsecond, tz()),
+            Dictionary(Box::new(Int8), Box::new(Utf8View)),
+            Decimal128(5, 2),
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Options
+
+#[test]
+fn options_choose_types() {
+    use DataType::*;
+    let parquet = descriptor(
+        "message m {
+            optional binary s (STRING);
+            optional binary b;
+            optional binary e (ENUM);
+            optional int96 t;
+            optional group l (LIST) { repeated group list { optional binary element; } }
+        }",
+    );
+    let hint = Schema::new(vec![
+        Field::new("s", LargeUtf8, true),
+        Field::new(
+            "b",
+            Dictionary(Box::new(Int32), Box::new(LargeBinary)),
+            true,
+        ),
+        Field::new("e", Binary, true),
+        Field::new("t", Timestamp(TimeUnit::Second, None), true),
+        Field::new("l", List(field("element", LargeBinary, true)), true),
+    ]);
+    let kv = embedded(&hint);
+    let run = |options: ArrowSchemaOptions| {
+        let mapping = parquet_to_arrow(&parquet, Some(&kv), &options).unwrap();
+        let mut types = types(&mapping);
+        let List(element) = types.pop().unwrap() else {
+            panic!()
+        };
+        types.push(element.data_type().clone());
+        types
+    };
+    let dictionary = |value| Dictionary(Box::new(Int32), Box::new(value));
+    assert_eq!(
+        run(ArrowSchemaOptions::default()),
+        [
+            LargeUtf8,
+            dictionary(LargeBinary),
+            Binary,
+            Timestamp(TimeUnit::Second, None),
+            LargeBinary
+        ]
+    );
+    assert_eq!(
+        run(ArrowSchemaOptions {
+            use_embedded_arrow_schema: false,
+            ..Default::default()
+        }),
+        [
+            Utf8,
+            Binary,
+            Binary,
+            Timestamp(TimeUnit::Nanosecond, None),
+            Binary
+        ]
+    );
+    assert_eq!(
+        run(ArrowSchemaOptions {
+            binary_as_string: true,
+            force_view_types: true,
+            ..Default::default()
+        }),
+        [
+            Utf8View,
+            dictionary(LargeUtf8),
+            BinaryView,
+            Timestamp(TimeUnit::Second, None),
+            Utf8View
+        ]
+    );
+    let int96 = Int96Timestamp {
+        unit: TimeUnit::Microsecond,
+        timezone: Some("UTC".into()),
+    };
+    assert_eq!(
+        run(ArrowSchemaOptions {
+            int96: Some(int96),
+            use_embedded_arrow_schema: false,
+            binary_as_string: true,
+            ..Default::default()
+        })[1..4],
+        [
+            Utf8,
+            Binary,
+            Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Requested schemas
+
+const REQUESTED_PARQUET: &str = "message m {
+    required int32 a = 1;
+    optional binary b = 2;
+    optional group s = 3 { optional int64 x = 4; required binary y (STRING) = 5; }
+    optional group l (LIST) = 6 { repeated group list { optional int96 element = 7; } }
+    optional group m (MAP) = 8 {
+        repeated group key_value { required binary key (STRING) = 9; optional int32 value = 10; }
+    }
+}";
+
+fn with_id(field: Field, id: i32) -> Field {
+    field.with_metadata(field_id_metadata(id))
+}
+
+#[test]
+fn requested_schema_matches_by_name_id_and_position() {
+    use DataType::*;
+    let parquet = descriptor(REQUESTED_PARQUET);
+    let struct_type = |x: &str, y: &str| {
+        Struct(Fields::from(vec![
+            with_id(Field::new(y, LargeUtf8, true), 5),
+            with_id(Field::new(x, Timestamp(TimeUnit::Second, None), true), 4),
+        ]))
+    };
+    let requested = |names: [&str; 5]| {
+        Schema::new_with_metadata(
+            vec![
+                with_id(
+                    Field::new(names[0], struct_type(names[1], names[2]), true),
+                    3,
+                ),
+                with_id(Field::new(names[3], Utf8View, true), 2),
+                with_id(
+                    Field::new(
+                        names[4],
+                        LargeList(field("item", Timestamp(TimeUnit::Millisecond, None), true)),
+                        true,
+                    ),
+                    6,
+                ),
+            ],
+            HashMap::from([("requested".to_string(), "yes".to_string())]),
+        )
+    };
+    let by_name = requested(["s", "x", "y", "b", "l"]);
+    let renamed = requested(["S", "X", "Y", "B", "L"]);
+    for (schema, matching) in [
+        (&by_name, FieldMatching::Name),
+        (&renamed, FieldMatching::FieldId),
+    ] {
+        let mapping = parquet_to_arrow_requested(&parquet, schema, matching).unwrap();
+        assert_eq!(mapping.schema().as_ref(), schema);
+        assert_eq!(mapping.leaves(), [1, 2, 3, 4]);
+        let ParquetFieldKind::Struct { children } = mapping.fields()[0].kind() else {
+            panic!()
+        };
+        // The requested order: y (leaf 3) before x (leaf 2).
+        assert_eq!(children[0].kind(), &ParquetFieldKind::Primitive { leaf: 3 });
+        assert_eq!(children[1].kind(), &ParquetFieldKind::Primitive { leaf: 2 });
+        assert_eq!(
+            mapping.field_for_leaf(4).unwrap().data_type(),
+            &Timestamp(TimeUnit::Millisecond, None)
+        );
+        assert_eq!(mapping.root_for_leaf(4), Some(2));
+        assert_eq!(mapping.root_for_leaf(0), None);
+    }
+
+    // By position: the first fields, nullable where Parquet is not.
+    let positional = Schema::new(vec![
+        Field::new("first", Time32(TimeUnit::Millisecond), true),
+        Field::new("second", Dictionary(Box::new(UInt16), Box::new(Utf8)), true),
+    ]);
+    let mapping =
+        parquet_to_arrow_requested(&parquet, &positional, FieldMatching::Position).unwrap();
+    assert_eq!(mapping.schema().as_ref(), &positional);
+    assert!(!mapping.fields()[0].nullable());
+    assert_eq!(mapping.leaves(), [0, 1]);
+
+    // A map, its key and value by place.
+    let map = Schema::new(vec![Field::new(
+        "m",
+        Map(
+            field(
+                "entries",
+                Struct(Fields::from(vec![
+                    Field::new("k", Utf8View, false),
+                    Field::new("v", Timestamp(TimeUnit::Second, None), true),
+                ])),
+                false,
+            ),
+            true,
+        ),
+        true,
+    )]);
+    let mapping = parquet_to_arrow_requested(&parquet, &map, FieldMatching::Name).unwrap();
+    assert_eq!(mapping.leaves(), [5, 6]);
+}
+
+#[test]
+fn requested_schema_errors_name_the_column() {
+    use DataType::*;
+    let parquet = descriptor(REQUESTED_PARQUET);
+    let request = |fields: Vec<Field>, matching| {
+        parquet_to_arrow_requested(&parquet, &Schema::new(fields), matching)
+            .unwrap_err()
+            .to_string()
+    };
+    let error = request(vec![Field::new("a", Utf8, false)], FieldMatching::Name);
+    assert!(
+        error.contains("column 'a'") && error.contains("INT32"),
+        "{error}"
+    );
+    let error = request(
+        vec![Field::new(
+            "s",
+            Struct(Fields::from(vec![Field::new("x", Decimal128(10, 2), true)])),
+            true,
+        )],
+        FieldMatching::Name,
+    );
+    assert!(error.contains("column 's.x'"), "{error}");
+    let error = request(vec![Field::new("b", Binary, false)], FieldMatching::Name);
+    assert!(
+        error.contains("not nullable") && error.contains("'b'"),
+        "{error}"
+    );
+    let error = request(vec![Field::new("zz", Int32, true)], FieldMatching::Name);
+    assert!(error.contains("'zz' matches no field"), "{error}");
+    let error = request(vec![Field::new("a", Int32, true)], FieldMatching::FieldId);
+    assert!(error.contains("no PARQUET:field_id"), "{error}");
+    let error = request(
+        vec![with_id(Field::new("a", Int32, true), 99)],
+        FieldMatching::FieldId,
+    );
+    assert!(error.contains("matches no field"), "{error}");
+    let error = request(
+        vec![
+            with_id(Field::new("a", Int32, true), 1),
+            with_id(Field::new("again", Int64, true), 1),
+        ],
+        FieldMatching::FieldId,
+    );
+    assert!(error.contains("matched already"), "{error}");
+    let error = request(
+        vec![Field::new("l", Struct(Fields::empty()), true)],
+        FieldMatching::Name,
+    );
+    assert!(error.contains("list 'l'"), "{error}");
+    let one = descriptor("message m { required int32 a; }");
+    let error = parquet_to_arrow_requested(
+        &one,
+        &Schema::new(vec![
+            Field::new("f0", Int32, true),
+            Field::new("f1", Int32, true),
+        ]),
+        FieldMatching::Position,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("'f1' matches no field"), "{error}");
+}
+
+#[test]
+fn requested_types_follow_the_accepted_table() {
+    use DataType::*;
+    let dictionary = |value| Dictionary(Box::new(Int16), Box::new(value));
+    let cases: Vec<(&str, Vec<DataType>, Vec<DataType>)> = vec![
+        (
+            "required int32 f;",
+            vec![
+                Int32,
+                Timestamp(TimeUnit::Second, None),
+                Time32(TimeUnit::Millisecond),
+                dictionary(Int32),
+            ],
+            vec![
+                Int64,
+                Time32(TimeUnit::Microsecond),
+                Date32,
+                Utf8,
+                dictionary(Int64),
+            ],
+        ),
+        (
+            "required int64 f;",
+            vec![
+                Duration(TimeUnit::Nanosecond),
+                Date64,
+                Time64(TimeUnit::Nanosecond),
+                Timestamp(TimeUnit::Microsecond, Some("+02:00".into())),
+            ],
+            vec![
+                Int32,
+                Time64(TimeUnit::Second),
+                UInt64,
+                dictionary(Duration(TimeUnit::Second)),
+            ],
+        ),
+        (
+            "required int64 f (TIMESTAMP(MILLIS,true));",
+            vec![Timestamp(TimeUnit::Millisecond, Some("Asia/Seoul".into()))],
+            vec![
+                Timestamp(TimeUnit::Millisecond, None),
+                Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                Int64,
+            ],
+        ),
+        (
+            "required int96 f;",
+            vec![
+                Timestamp(TimeUnit::Second, None),
+                Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            ],
+            vec![Int64, FixedSizeBinary(12)],
+        ),
+        (
+            "required binary f;",
+            vec![
+                LargeBinary,
+                BinaryView,
+                Utf8,
+                LargeUtf8,
+                Utf8View,
+                dictionary(Utf8),
+            ],
+            vec![FixedSizeBinary(3), dictionary(Int8)],
+        ),
+        (
+            "required binary f (STRING);",
+            vec![LargeUtf8, Utf8View, dictionary(LargeUtf8)],
+            vec![Binary, BinaryView],
+        ),
+        (
+            "required int32 f (DATE);",
+            vec![Date64, dictionary(Date32)],
+            vec![Int32, Timestamp(TimeUnit::Second, None)],
+        ),
+        (
+            "required fixed_len_byte_array(9) f (DECIMAL(20,3));",
+            vec![Decimal256(20, 3), dictionary(Decimal128(20, 3))],
+            vec![
+                Decimal64(20, 3),
+                Decimal128(20, 2),
+                Decimal128(21, 3),
+                FixedSizeBinary(9),
+            ],
+        ),
+        (
+            "required int32 f (DECIMAL(9,3));",
+            vec![Decimal32(9, 3), Decimal64(9, 3), Decimal256(9, 3)],
+            vec![Int32, Decimal32(8, 3)],
+        ),
+        (
+            "required fixed_len_byte_array(12) f (INTERVAL);",
+            vec![
+                Interval(IntervalUnit::YearMonth),
+                Interval(IntervalUnit::DayTime),
+            ],
+            vec![FixedSizeBinary(12)],
+        ),
+        (
+            "required boolean f;",
+            vec![Boolean],
+            vec![dictionary(Boolean), Int8],
+        ),
+        (
+            "required fixed_len_byte_array(2) f (FLOAT16);",
+            vec![Float16, dictionary(Float16)],
+            vec![FixedSizeBinary(2), Float32],
+        ),
+    ];
+    for (leaf, accepted, rejected) in cases {
+        let parquet = descriptor(&format!("message m {{ {leaf} }}"));
+        for (target, ok) in accepted
+            .into_iter()
+            .map(|t| (t, true))
+            .chain(rejected.into_iter().map(|t| (t, false)))
+        {
+            let requested = Schema::new(vec![Field::new("f", target.clone(), false)]);
+            let result = parquet_to_arrow_requested(&parquet, &requested, FieldMatching::Name);
+            assert_eq!(result.is_ok(), ok, "{leaf} as {target}: {result:?}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lookups and projections
+
+const NESTED: &str = "message m {
+    required int32 a = 1;
+    optional group s = 2 {
+        optional int64 x = 3;
+        optional group t { required binary y (STRING) = 4; required double z; }
+    }
+    optional group l (LIST) { repeated group list { optional group element = 5 {
+        optional int32 p; optional int32 q;
+    } } }
+    optional group m (MAP) {
+        repeated group key_value { required binary key (STRING); optional int32 value = 6; }
+    }
+    optional int32 `dotted.name`;
+}";
+
+#[test]
+fn lookups_find_leaves() {
+    // `parse_message_type` has no quoting: build the dotted name natively.
+    let message = NESTED.replace("`dotted.name`", "dotted_name");
+    let parquet = descriptor(&message);
+    let mut root = parquet.root().clone();
+    let fields: Vec<Type> = root
+        .fields()
+        .iter()
+        .map(|f| match f.name() {
+            "dotted_name" => PrimitiveType::builder("dotted.name", PhysicalType::INT32)
+                .build()
+                .unwrap()
+                .into(),
+            _ => f.clone(),
+        })
+        .collect();
+    root = GroupType::builder("m").with_fields(fields).build().unwrap();
+    let parquet = SchemaDescriptor::try_new(root).unwrap();
+    let mapping = convert(&parquet);
+
+    assert_eq!(mapping.num_parquet_leaves(), 9);
+    assert_eq!(mapping.leaf_for_name("a"), Some(0));
+    assert_eq!(mapping.leaf_for_name("s"), None);
+    assert_eq!(mapping.leaf_for_name("dotted.name"), Some(8));
+    assert_eq!(mapping.leaf_for_path(&["dotted.name"]), Some(8));
+    assert_eq!(mapping.leaf_for_path(&["dotted", "name"]), None);
+    assert_eq!(mapping.leaf_for_path(&["s", "t", "z"]), Some(3));
+    assert_eq!(
+        mapping.leaf_for_path(&["l", "list", "element", "q"]),
+        Some(5)
+    );
+    assert_eq!(mapping.leaf_for_path(&["s", "t"]), None);
+    assert_eq!(mapping.leaves_for_path(&["s"]), [1, 2, 3]);
+    assert_eq!(mapping.leaves_for_path(&["s", "t"]), [2, 3]);
+    assert_eq!(mapping.leaves_for_path(&["l"]), [4, 5]);
+    assert_eq!(mapping.leaves_for_path(&["a"]), [0]);
+    assert!(mapping.leaves_for_path(&["nope"]).is_empty());
+    assert_eq!(mapping.leaves_for_path(&[]).len(), 9);
+    assert_eq!(mapping.leaf_for_field_id(4), Some(2));
+    assert_eq!(mapping.leaf_for_field_id(2), None);
+    assert_eq!(mapping.leaves_for_field_id(2), [1, 2, 3]);
+    assert_eq!(mapping.leaves_for_field_id(5), [4, 5]);
+    assert_eq!(mapping.leaves_for_field_id(6), [7]);
+    assert!(mapping.leaves_for_field_id(99).is_empty());
+
+    assert_eq!(mapping.field_for_leaf(2).unwrap().name(), "y");
+    assert_eq!(mapping.field_for_leaf(5).unwrap().name(), "q");
+    assert_eq!(
+        mapping.field_for_leaf(6).unwrap().data_type(),
+        &DataType::Utf8
+    );
+    assert!(!mapping.field_for_leaf(6).unwrap().is_nullable());
+    assert_eq!(mapping.root_for_leaf(5), Some(2));
+    assert_eq!(mapping.root_for_leaf(8), Some(4));
+    assert!(mapping.field_for_leaf(9).is_none());
+}
+
+#[test]
+fn projections_keep_parents() {
+    let parquet = descriptor(&NESTED.replace("`dotted.name`", "dotted_name"));
+    let mapping = convert(&parquet);
+    let pq = par1_compat::schema::schema_descriptor_to_parquet(&parquet).unwrap();
+    for leaves in [
+        vec![],
+        vec![0],
+        vec![2, 0],
+        vec![3],
+        vec![2, 3],
+        vec![5],
+        vec![4, 5, 5],
+        vec![0, 1, 2, 3, 4, 5, 6, 7, 8],
+        vec![7, 8],
+        vec![6],
+    ] {
+        let projected = mapping.project_leaves(&leaves).unwrap();
+        // arrow-rs drops a map unless both key and value are selected; this
+        // projection keeps a map whole.
+        let mut expanded = leaves.clone();
+        if leaves.contains(&6) || leaves.contains(&7) {
+            expanded.extend([6, 7]);
+        }
+        let mask = ProjectionMask::leaves(&pq, expanded.iter().copied());
+        let theirs = parquet::arrow::parquet_to_arrow_schema_by_columns(&pq, mask, None).unwrap();
+        assert_eq!(
+            projected.schema().as_ref(),
+            &expected_schema(&theirs, false),
+            "{leaves:?}"
+        );
+        let mut sorted = expanded.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(projected.leaves(), sorted);
+        for leaf in 0..9 {
+            assert_eq!(
+                projected.field_for_leaf(leaf).is_some(),
+                sorted.contains(&leaf)
+            );
+        }
+    }
+    // A map is kept whole.
+    let projected = mapping.project_leaves(&[7]).unwrap();
+    assert_eq!(projected.leaves(), [6, 7]);
+    assert!(mapping.project_leaves(&[9]).is_err());
+
+    let roots = mapping.project_roots(&[3, 1, 1]).unwrap();
+    assert_eq!(roots.leaves(), [1, 2, 3, 6, 7]);
+    assert_eq!(roots.schema().field(0).name(), "s");
+    assert_eq!(roots.root_for_leaf(7), Some(1));
+    assert!(mapping.project_roots(&[5]).is_err());
+    // Projecting a projection: a leaf not in it is an error.
+    assert!(roots.project_leaves(&[0]).is_err());
+    assert_eq!(roots.project_leaves(&[3]).unwrap().leaves(), [3]);
+}
+
+// ---------------------------------------------------------------------------
+// Hostile schemas
+
+fn nested_structs(depth: usize, repetition: Repetition) -> SchemaDescriptor {
+    let mut node: Type = PrimitiveType::builder("leaf", PhysicalType::INT32)
+        .build()
+        .unwrap()
+        .into();
+    for i in 0..depth {
+        node = GroupType::builder(&format!("g{i}"))
+            .with_repetition(repetition)
+            .with_fields(vec![node])
+            .build()
+            .unwrap()
+            .into();
+    }
+    SchemaDescriptor::try_new(
+        GroupType::builder("m")
+            .with_fields(vec![node])
+            .build()
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn deep_schemas_are_errors_not_overflows() {
+    // On a thread of the default test stack (2 MiB).
+    std::thread::spawn(|| {
+        // Repeated groups are lists of structs: twice as deep in Arrow.
+        for repetition in [Repetition::OPTIONAL, Repetition::REPEATED] {
+            let ok = nested_structs(MAX_NESTING_DEPTH, repetition);
+            let mapping = convert(&ok);
+            assert_eq!(mapping.leaves(), [0]);
+            let requested = Schema::new(vec![mapping.schema().field(0).clone()]);
+            parquet_to_arrow_requested(&ok, &requested, FieldMatching::Name).unwrap();
+            let kv = embedded(&requested);
+            parquet_to_arrow(&ok, Some(&kv), &ArrowSchemaOptions::default()).unwrap();
+            mapping.project_leaves(&[0]).unwrap();
+        }
+        for depth in [MAX_NESTING_DEPTH + 1, 1000] {
+            let error = parquet_to_arrow(
+                &nested_structs(depth, Repetition::OPTIONAL),
+                None,
+                &ArrowSchemaOptions::default(),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("nested deeper"), "{error}");
+        }
+    })
+    .join()
+    .unwrap();
+}
+
+/// A random Parquet node of valid shape or not, built by the schema
+/// builders (which reject some).
+fn random_node(rng: &mut Rng, depth: usize, name: &str) -> Option<Type> {
+    use PhysicalType::*;
+    let repetition = *rng.pick(&[
+        Repetition::REQUIRED,
+        Repetition::OPTIONAL,
+        Repetition::REPEATED,
+    ]);
+    let id = rng.one_in(12).then(|| rng.below(5) as i32);
+    if depth == 0 || rng.one_in(3) {
+        let (physical, logical, converted, length): (
+            _,
+            Option<LogicalType>,
+            Option<ConvertedType>,
+            Option<i32>,
+        ) = rng
+            .pick(&[
+                (INT32, None, None, None),
+                (
+                    INT64,
+                    Some(LogicalType::timestamp(
+                        true,
+                        par1_format::types::TimeUnit::MICROS,
+                    )),
+                    None,
+                    None,
+                ),
+                (BYTE_ARRAY, Some(LogicalType::String), None, None),
+                (BYTE_ARRAY, None, None, None),
+                (INT96, None, None, None),
+                (BOOLEAN, None, None, None),
+                (FIXED_LEN_BYTE_ARRAY, None, None, Some(3)),
+                (INT32, None, Some(ConvertedType::UINT_16), None),
+                (INT32, Some(LogicalType::Unknown), None, None),
+            ])
+            .clone();
+        return PrimitiveType::builder(name, physical)
+            .with_repetition(repetition)
+            .with_logical_type(logical)
+            .with_converted_type(converted)
+            .with_length(length)
+            .with_id(id)
+            .build()
+            .ok()
+            .map(Type::from);
+    }
+    let names = [
+        "list",
+        "element",
+        "array",
+        "key_value",
+        "key",
+        "value",
+        "map",
+        "x",
+    ];
+    let tuple = format!("{name}_tuple");
+    let child = |rng: &mut Rng| {
+        let child_name = if rng.one_in(8) {
+            tuple.as_str()
+        } else {
+            *rng.pick(&names)
+        };
+        random_node(rng, depth - 1, child_name)
+    };
+    let n = *rng.pick(&[0, 1, 1, 1, 2, 2, 3]);
+    let fields: Vec<Type> = (0..n).filter_map(|_| child(rng)).collect();
+    let (logical, converted) = rng
+        .pick(&[
+            (None, None),
+            (None, None),
+            (Some(LogicalType::List), None),
+            (None, Some(ConvertedType::LIST)),
+            (Some(LogicalType::Map), None),
+            (None, Some(ConvertedType::MAP_KEY_VALUE)),
+        ])
+        .clone();
+    GroupType::builder(name)
+        .with_repetition(repetition)
+        .with_logical_type(logical)
+        .with_converted_type(converted)
+        .with_fields(fields)
+        .with_id(id)
+        .build()
+        .ok()
+        .map(Type::from)
+}
+
+/// Whether `node` has a shape this conversion reads differently from
+/// arrow-rs on purpose: rule 3 of lists (the element is the repeated group,
+/// named after it), a repeated map value, or a field id on the repeated
+/// field of a list or map (kept on a 2-level list element or the map
+/// entries).
+fn differs_on_purpose(node: &Type) -> bool {
+    let Type::Group(group) = node else {
+        return false;
+    };
+    let annotated = |g: &GroupType, logical: LogicalType, converted: &[ConvertedType]| {
+        g.logical_type() == Some(&logical)
+            || g.converted_type().is_some_and(|c| converted.contains(&c))
+    };
+    let is_list = |g: &GroupType| annotated(g, LogicalType::List, &[ConvertedType::LIST]);
+    let is_map = |g: &GroupType| {
+        annotated(
+            g,
+            LogicalType::Map,
+            &[ConvertedType::MAP, ConvertedType::MAP_KEY_VALUE],
+        )
+    };
+    if (is_list(group) || is_map(group))
+        && let [Type::Group(r)] = group.fields()
+        && let [child] = r.fields()
+        && child.repetition() == Some(Repetition::REPEATED)
+    {
+        return true;
+    }
+    if (is_list(group) || is_map(group))
+        && let [repeated] = group.fields()
+        && repeated.field_id().is_some()
+    {
+        return true;
+    }
+    if is_map(group)
+        && !is_list(group)
+        && let [Type::Group(kv)] = group.fields()
+        && let [_, value] = kv.fields()
+        && value.repetition() == Some(Repetition::REPEATED)
+    {
+        return true;
+    }
+    group.fields().iter().any(differs_on_purpose)
+}
+
+#[test]
+fn random_parquet_schemas_match_arrow_rs_or_differ_on_purpose() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let (mut agreed, mut both_failed, mut on_purpose) = (0, 0, 0);
+    for i in 0..3000 {
+        let fields: Vec<Type> = (0..1 + rng.below(3))
+            .filter_map(|j| random_node(&mut rng, 4, &format!("c{j}")))
+            .collect();
+        let Ok(root) = GroupType::builder("m").with_fields(fields).build() else {
+            continue;
+        };
+        let Ok(schema) = SchemaDescriptor::try_new(root) else {
+            continue;
+        };
+        let ours = parquet_to_arrow(&schema, None, &ArrowSchemaOptions::default());
+        if schema.root().fields().iter().any(differs_on_purpose) {
+            on_purpose += 1;
+            continue;
+        }
+        match (ours, theirs(&schema, None)) {
+            (Ok(ours), Ok((theirs, levels))) => {
+                assert_eq!(
+                    ours.schema().as_ref(),
+                    &expected_schema(&theirs, false),
+                    "#{i} {schema:?}"
+                );
+                assert_eq!(our_levels(&ours), levels, "#{i} {schema:?}");
+                agreed += 1;
+            }
+            (Err(_), Err(_)) => both_failed += 1,
+            (ours, theirs) => panic!("#{i}: ours {ours:?}, arrow-rs {theirs:?} for {schema:?}"),
+        }
+    }
+    eprintln!("{agreed} agreed, {both_failed} failed, {on_purpose} differ");
+    assert!(
+        agreed > 300,
+        "{agreed} agreed, {both_failed} failed, {on_purpose} differ"
+    );
+    assert!(
+        both_failed > 300,
+        "{agreed} agreed, {both_failed} failed, {on_purpose} differ"
+    );
+}
+
+#[test]
+fn any_embedded_schema_keeps_the_structure() {
+    // The embedded schema of another Arrow schema: never a failure, never a
+    // change of structure or levels.
+    let leaves = valid_leaf_types();
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let mut parquet_schemas = Vec::new();
+    let mut hints = Vec::new();
+    for _ in 0..400 {
+        let arrow = random_schema(&mut rng, &leaves);
+        if let Ok(parquet) = arrow_to_parquet_schema(&arrow, rng.one_in(2), None) {
+            parquet_schemas.push(parquet);
+            hints.push(embedded(&arrow));
+        }
+    }
+    for (i, parquet) in parquet_schemas.iter().enumerate() {
+        let plain = convert(parquet);
+        for kv in hints.iter().skip(i % 7).step_by(37) {
+            let hinted =
+                parquet_to_arrow(parquet, Some(kv), &ArrowSchemaOptions::default()).unwrap();
+            assert_eq!(our_levels(&hinted), our_levels(&plain));
+            assert_eq!(
+                hinted.schema().fields().len(),
+                plain.schema().fields().len()
+            );
+        }
+    }
+}
+
+#[test]
+fn corrupt_embedded_schemas_are_ignored() {
+    // Every prefix and random bit flips of the IPC bytes of a nested
+    // schema: the conversion never fails or panics, and keeps the
+    // structure.
+    use DataType::*;
+    let arrow = Schema::new(vec![
+        Field::new("a", Dictionary(Box::new(Int8), Box::new(Utf8)), true),
+        Field::new(
+            "s",
+            Struct(Fields::from(vec![
+                Field::new(
+                    "x",
+                    Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                    true,
+                ),
+                Field::new("l", LargeList(field("item", Decimal64(10, 2), true)), true),
+            ])),
+            true,
+        ),
+        Field::new(
+            "m",
+            Map(
+                field(
+                    "entries",
+                    Struct(Fields::from(vec![
+                        Field::new("key", Utf8, false),
+                        Field::new(
+                            "value",
+                            FixedSizeList(field("item", Float16, true), 3),
+                            true,
+                        ),
+                    ])),
+                    false,
+                ),
+                false,
+            ),
+            true,
+        ),
+    ]);
+    let parquet = arrow_to_parquet_schema(&arrow, false, None).unwrap();
+    let plain = our_levels(&convert(&parquet));
+    let value = embedded(&arrow).pop().unwrap().value.unwrap();
+    let bytes = super::embedded::base64_decode(&value).unwrap();
+    let check = |bytes: &[u8]| {
+        let kv = vec![KeyValue::new(
+            "ARROW:schema".to_string(),
+            crate::schema::base64_encode(bytes),
+        )];
+        let mapping =
+            parquet_to_arrow(&parquet, Some(&kv), &ArrowSchemaOptions::default()).unwrap();
+        assert_eq!(our_levels(&mapping), plain);
+    };
+    check(&bytes);
+    for len in 0..bytes.len() {
+        check(&bytes[..len]);
+    }
+    let mut rng = Rng(0xA076_1D64_78BD_642F);
+    for _ in 0..3000 {
+        let mut flipped = bytes.clone();
+        for _ in 0..1 + rng.below(3) {
+            let i = rng.below(flipped.len());
+            flipped[i] ^= 1 << rng.below(8);
+        }
+        check(&flipped);
+    }
+}
+
+#[test]
+fn out_of_scope_annotations_read_as_their_storage() {
+    use par1_format::types::Type as P;
+    let primitive = |name: &str, physical, logical| -> Type {
+        PrimitiveType::builder(name, physical)
+            .with_logical_type(logical)
+            .build()
+            .unwrap()
+            .into()
+    };
+    let group = |name: &str, logical, fields| -> Type {
+        GroupType::builder(name)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(logical)
+            .with_fields(fields)
+            .build()
+            .unwrap()
+            .into()
+    };
+    let root = GroupType::builder("m")
+        .with_fields(vec![
+            primitive("geometry", P::BYTE_ARRAY, Some(LogicalType::geometry(None))),
+            primitive(
+                "geography",
+                P::BYTE_ARRAY,
+                Some(LogicalType::geography(None, None)),
+            ),
+            group(
+                "variant",
+                Some(LogicalType::variant(Some(1))),
+                vec![
+                    primitive("metadata", P::BYTE_ARRAY, None),
+                    primitive("value", P::BYTE_ARRAY, None),
+                ],
+            ),
+            group(
+                "file",
+                Some(LogicalType::File),
+                vec![primitive("uri", P::BYTE_ARRAY, Some(LogicalType::String))],
+            ),
+        ])
+        .build()
+        .unwrap();
+    let schema = SchemaDescriptor::try_new(root).unwrap();
+    let mapping = convert(&schema);
+    let binary = |name: &str| Field::new(name, DataType::Binary, true);
+    assert_eq!(
+        types(&mapping),
+        [
+            DataType::Binary,
+            DataType::Binary,
+            DataType::Struct(Fields::from(vec![binary("metadata"), binary("value")])),
+            DataType::Struct(Fields::from(vec![Field::new("uri", DataType::Utf8, true)])),
+        ]
+    );
+    assert!(assert_agrees(&schema, None, "out of scope annotations"));
+}

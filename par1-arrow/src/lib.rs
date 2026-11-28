@@ -4,6 +4,7 @@
 pub mod dict_input;
 pub mod leaf;
 pub mod nested;
+pub mod read_schema;
 pub mod schema;
 
 pub use leaf::LeafColumn;

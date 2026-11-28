@@ -1,0 +1,452 @@
+//! The walk of a Parquet schema that builds the default [`ParquetField`]
+//! tree: the structure, levels and default leaf types, before hints and
+//! options.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arrow_schema::{DataType, Field, FieldRef, Fields};
+use par1_format::errors::{ParquetError, Result};
+use par1_format::schema::{ColumnDescriptor, GroupType, PrimitiveType, SchemaDescriptor, Type};
+use par1_format::types::{ConvertedType, LogicalType, Repetition};
+
+use super::primitive::default_type;
+use super::{MAX_NESTING_DEPTH, ParquetField, ParquetFieldKind};
+use crate::schema::PARQUET_FIELD_ID_META_KEY;
+
+fn general(message: String) -> ParquetError {
+    ParquetError::General(message)
+}
+
+/// The definition and repetition levels at a node.
+#[derive(Clone, Copy, Default)]
+struct Levels {
+    rep: i16,
+    def: i16,
+}
+
+impl Levels {
+    fn overflow(name: &str) -> ParquetError {
+        general(format!("Schema levels exceed {} at '{name}'", i16::MAX))
+    }
+
+    /// The levels of an optional field below `self`.
+    fn optional(self, name: &str) -> Result<Self> {
+        Ok(Self {
+            rep: self.rep,
+            def: self
+                .def
+                .checked_add(1)
+                .ok_or_else(|| Self::overflow(name))?,
+        })
+    }
+
+    /// The levels of a repeated field below `self`.
+    fn repeated(self, name: &str) -> Result<Self> {
+        Ok(Self {
+            rep: self
+                .rep
+                .checked_add(1)
+                .ok_or_else(|| Self::overflow(name))?,
+            def: self
+                .def
+                .checked_add(1)
+                .ok_or_else(|| Self::overflow(name))?,
+        })
+    }
+}
+
+/// How a group is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupKind {
+    Struct,
+    List,
+    Map,
+}
+
+/// The kind of `group` from its annotations: `LIST` makes a list; `MAP`, or
+/// `MAP_KEY_VALUE` outside a map, a map; anything else (no annotation, or
+/// one of a primitive type) a struct. Errors when it says both.
+fn group_kind(group: &GroupType) -> Result<GroupKind> {
+    let list = group.converted_type() == Some(ConvertedType::LIST)
+        || group.logical_type() == Some(&LogicalType::List);
+    let map = matches!(
+        group.converted_type(),
+        Some(ConvertedType::MAP | ConvertedType::MAP_KEY_VALUE)
+    ) || group.logical_type() == Some(&LogicalType::Map);
+    match (list, map) {
+        (true, true) => Err(general(format!(
+            "Group '{}' is annotated as both a list and a map ({:?}, {:?})",
+            group.name(),
+            group.logical_type(),
+            group.converted_type()
+        ))),
+        (true, false) => Ok(GroupKind::List),
+        (false, true) => Ok(GroupKind::Map),
+        (false, false) => Ok(GroupKind::Struct),
+    }
+}
+
+/// A field named `name` with the metadata `PARQUET:field_id` when `id` is
+/// set.
+pub(super) fn new_field(
+    name: &str,
+    data_type: DataType,
+    nullable: bool,
+    id: Option<i32>,
+) -> FieldRef {
+    let mut field = Field::new(name, data_type, nullable);
+    if let Some(id) = id {
+        field.set_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.to_string(),
+            id.to_string(),
+        )]));
+    }
+    Arc::new(field)
+}
+
+/// A list of `element`, at its levels.
+fn list_of(name: &str, id: Option<i32>, element: ParquetField, nullable: bool) -> ParquetField {
+    ParquetField {
+        field: new_field(
+            name,
+            DataType::List(Arc::clone(&element.field)),
+            nullable,
+            id,
+        ),
+        rep_level: element.rep_level,
+        def_level: element.def_level,
+        nullable,
+        kind: ParquetFieldKind::List {
+            element: Box::new(element),
+        },
+    }
+}
+
+pub(super) struct Visitor<'a> {
+    columns: &'a [Arc<ColumnDescriptor>],
+    next_leaf: usize,
+    depth: usize,
+}
+
+impl<'a> Visitor<'a> {
+    /// The default trees of the fields of `schema`'s root. Fields without a
+    /// leaf (empty groups) are left out.
+    pub(super) fn visit_schema(schema: &'a SchemaDescriptor) -> Result<Vec<ParquetField>> {
+        let mut visitor = Visitor {
+            columns: schema.columns(),
+            next_leaf: 0,
+            depth: 0,
+        };
+        let fields = visitor.visit_fields(schema.root().fields(), Levels::default())?;
+        if visitor.next_leaf != schema.num_columns() {
+            return Err(general(format!(
+                "The schema walk found {} leaves of {}",
+                visitor.next_leaf,
+                schema.num_columns()
+            )));
+        }
+        Ok(fields)
+    }
+
+    fn visit_fields(&mut self, fields: &[Type], levels: Levels) -> Result<Vec<ParquetField>> {
+        let mut out = Vec::new();
+        for field in fields {
+            if let Some(field) = self.visit_field(field, levels)? {
+                out.push(field);
+            }
+        }
+        Ok(out)
+    }
+
+    /// A field of a struct (or of the root, or a map's key or value), below
+    /// `parent`: its own repetition applies, and a repeated field is a
+    /// non-nullable list of its non-nullable values.
+    fn visit_field(&mut self, node: &Type, parent: Levels) -> Result<Option<ParquetField>> {
+        let name = node.name();
+        match node.repetition() {
+            None => Err(general(format!("Field '{name}' has no repetition"))),
+            Some(Repetition::REQUIRED) => self.visit_node(node, parent, false, true),
+            Some(Repetition::OPTIONAL) => self.visit_node(node, parent.optional(name)?, true, true),
+            Some(Repetition::REPEATED) => {
+                if let Type::Group(group) = node {
+                    let kind = group_kind(group)?;
+                    if kind != GroupKind::Struct {
+                        let kind = if kind == GroupKind::List {
+                            "LIST"
+                        } else {
+                            "MAP"
+                        };
+                        return Err(general(format!(
+                            "The {kind} group '{name}' is repeated outside a LIST group"
+                        )));
+                    }
+                }
+                // The field id belongs to the list, the one Arrow field of the
+                // node.
+                let levels = parent.repeated(name)?;
+                Ok(self
+                    .visit_node(node, levels, false, false)?
+                    .map(|element| list_of(name, node.field_id(), element, false)))
+            }
+        }
+    }
+
+    /// `node` as a value at `levels` (its own repetition counted already),
+    /// `nullable` when it is optional.
+    fn visit_node(
+        &mut self,
+        node: &Type,
+        levels: Levels,
+        nullable: bool,
+        with_id: bool,
+    ) -> Result<Option<ParquetField>> {
+        let id = node.field_id().filter(|_| with_id);
+        match node {
+            Type::Primitive(primitive) => self.visit_primitive(primitive, levels, nullable, id),
+            Type::Group(group) => {
+                self.depth += 1;
+                if self.depth > MAX_NESTING_DEPTH {
+                    return Err(general(format!(
+                        "Schema is nested deeper than {MAX_NESTING_DEPTH} groups at '{}'",
+                        group.name()
+                    )));
+                }
+                let field = match group_kind(group)? {
+                    GroupKind::Struct => self.visit_struct(group, levels, nullable, id),
+                    GroupKind::List => self.visit_list(group, levels, nullable, id, false),
+                    GroupKind::Map => self.visit_map(group, levels, nullable, id),
+                };
+                self.depth -= 1;
+                field
+            }
+        }
+    }
+
+    fn visit_primitive(
+        &mut self,
+        primitive: &PrimitiveType,
+        levels: Levels,
+        nullable: bool,
+        id: Option<i32>,
+    ) -> Result<Option<ParquetField>> {
+        let leaf = self.next_leaf;
+        self.next_leaf += 1;
+        // The tree and the descriptor must agree on the leaf order and the
+        // levels, or the decoder would read the wrong column.
+        let column = self
+            .columns
+            .get(leaf)
+            .filter(|column| std::ptr::eq(column.primitive(), primitive))
+            .ok_or_else(|| {
+                general(format!(
+                    "Leaf '{}' is not column {leaf} of the schema",
+                    primitive.name()
+                ))
+            })?;
+        if (column.max_rep_level(), column.max_def_level()) != (levels.rep, levels.def) {
+            return Err(general(format!(
+                "Leaf '{}' has levels ({}, {}) in the schema and ({}, {}) in its Arrow tree",
+                column.path(),
+                column.max_rep_level(),
+                column.max_def_level(),
+                levels.rep,
+                levels.def
+            )));
+        }
+        Ok(Some(ParquetField {
+            field: new_field(primitive.name(), default_type(primitive), nullable, id),
+            rep_level: levels.rep,
+            def_level: levels.def,
+            nullable,
+            kind: ParquetFieldKind::Primitive { leaf },
+        }))
+    }
+
+    fn visit_struct(
+        &mut self,
+        group: &GroupType,
+        levels: Levels,
+        nullable: bool,
+        id: Option<i32>,
+    ) -> Result<Option<ParquetField>> {
+        let children = self.visit_fields(group.fields(), levels)?;
+        if children.is_empty() {
+            return Ok(None);
+        }
+        let fields: Fields = children.iter().map(|c| Arc::clone(&c.field)).collect();
+        Ok(Some(ParquetField {
+            field: new_field(group.name(), DataType::Struct(fields), nullable, id),
+            rep_level: levels.rep,
+            def_level: levels.def,
+            nullable,
+            kind: ParquetFieldKind::Struct { children },
+        }))
+    }
+
+    /// A `LIST` group, by the rules of the specification
+    /// (`LogicalTypes.md`, "Backward-compatibility rules"), with `levels` of
+    /// the group itself; or a `MAP` group of keys only (`in_map`), whose
+    /// key-value group is not a map of its own.
+    fn visit_list(
+        &mut self,
+        group: &GroupType,
+        levels: Levels,
+        nullable: bool,
+        id: Option<i32>,
+        in_map: bool,
+    ) -> Result<Option<ParquetField>> {
+        let name = group.name();
+        let [repeated] = group.fields() else {
+            return Err(general(format!(
+                "LIST group '{name}' has {} fields instead of one",
+                group.fields().len()
+            )));
+        };
+        if repeated.repetition() != Some(Repetition::REPEATED) {
+            return Err(general(format!(
+                "The field '{}' of LIST group '{name}' is not repeated",
+                repeated.name()
+            )));
+        }
+        let inner = levels.repeated(repeated.name())?;
+        let element = match repeated {
+            // 1: a repeated primitive is the element.
+            Type::Primitive(_) => self.visit_node(repeated, inner, false, true)?,
+            Type::Group(r) => match r.fields() {
+                // 2: a repeated group of several fields is a struct element.
+                [] | [_, _, ..] => self.visit_struct_element(r, inner)?,
+                // 3: so is one of a single repeated field, as what its own
+                // annotation makes it.
+                [child] if child.repetition() == Some(Repetition::REPEATED) => {
+                    if in_map && group_kind(r)? == GroupKind::Map {
+                        self.visit_struct_element(r, inner)?
+                    } else {
+                        self.visit_node(repeated, inner, false, true)?
+                    }
+                }
+                // 4: and one named `array` or `<list>_tuple`.
+                [_] if group_kind(r)? != GroupKind::List
+                    && (r.name() == "array" || r.name().strip_suffix("_tuple") == Some(name)) =>
+                {
+                    self.visit_struct_element(r, inner)?
+                }
+                // 5: otherwise its one field is the element.
+                [child] => self.visit_field(child, inner)?,
+            },
+        };
+        let Some(element) = element else {
+            return Ok(None);
+        };
+        Ok(Some(ParquetField {
+            field: new_field(
+                name,
+                DataType::List(Arc::clone(&element.field)),
+                nullable,
+                id,
+            ),
+            rep_level: inner.rep,
+            def_level: inner.def,
+            nullable,
+            kind: ParquetFieldKind::List {
+                element: Box::new(element),
+            },
+        }))
+    }
+
+    /// The repeated group of a list as its struct element.
+    fn visit_struct_element(
+        &mut self,
+        group: &GroupType,
+        levels: Levels,
+    ) -> Result<Option<ParquetField>> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING_DEPTH {
+            return Err(general(format!(
+                "Schema is nested deeper than {MAX_NESTING_DEPTH} groups at '{}'",
+                group.name()
+            )));
+        }
+        let field = self.visit_struct(group, levels, false, group.field_id());
+        self.depth -= 1;
+        field
+    }
+
+    /// A `MAP` (or lone `MAP_KEY_VALUE`) group with `levels` of the group
+    /// itself. A key-value group of one field (keys without values) is a
+    /// list of the keys; a repeated value is a list.
+    fn visit_map(
+        &mut self,
+        group: &GroupType,
+        levels: Levels,
+        nullable: bool,
+        id: Option<i32>,
+    ) -> Result<Option<ParquetField>> {
+        let name = group.name();
+        let [key_value] = group.fields() else {
+            return Err(general(format!(
+                "MAP group '{name}' has {} fields instead of one",
+                group.fields().len()
+            )));
+        };
+        if key_value.repetition() != Some(Repetition::REPEATED) {
+            return Err(general(format!(
+                "The field '{}' of MAP group '{name}' is not repeated",
+                key_value.name()
+            )));
+        }
+        let Type::Group(entries) = key_value else {
+            return Err(general(format!(
+                "The field '{}' of MAP group '{name}' is not a group",
+                key_value.name()
+            )));
+        };
+        let (key, value) = match entries.fields() {
+            [_] => return self.visit_list(group, levels, nullable, id, true),
+            [key, value] => (key, value),
+            fields => {
+                return Err(general(format!(
+                    "The key-value group '{}' of MAP group '{name}' has {} fields instead of two",
+                    entries.name(),
+                    fields.len()
+                )));
+            }
+        };
+        if key.repetition() == Some(Repetition::REPEATED) {
+            return Err(general(format!(
+                "The key '{}' of MAP group '{name}' is repeated",
+                key.name()
+            )));
+        }
+        let inner = levels.repeated(entries.name())?;
+        let key = self.visit_field(key, inner)?;
+        let value = self.visit_field(value, inner)?;
+        let (Some(mut key), Some(value)) = (key, value) else {
+            return Ok(None);
+        };
+        // An Arrow map key cannot be null; the decoder rejects a null key of
+        // an optional one.
+        if key.field.is_nullable() {
+            key.field = Arc::new(key.field.as_ref().clone().with_nullable(false));
+        }
+        let entries_field = new_field(
+            entries.name(),
+            DataType::Struct(Fields::from(vec![
+                Arc::clone(&key.field),
+                Arc::clone(&value.field),
+            ])),
+            false,
+            entries.field_id(),
+        );
+        Ok(Some(ParquetField {
+            field: new_field(name, DataType::Map(entries_field, false), nullable, id),
+            rep_level: inner.rep,
+            def_level: inner.def,
+            nullable,
+            kind: ParquetFieldKind::Map {
+                key: Box::new(key),
+                value: Box::new(value),
+            },
+        }))
+    }
+}
