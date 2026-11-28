@@ -9,7 +9,9 @@ use std::sync::Arc;
 use arrow_array::types::ArrowPrimitiveType;
 use arrow_array::{ArrayRef, BooleanArray, FixedSizeBinaryArray, PrimitiveArray};
 use arrow_buffer::bit_chunk_iterator::BitChunks;
-use arrow_buffer::{ArrowNativeType, BooleanBufferBuilder, Buffer, NullBuffer, ScalarBuffer};
+use arrow_buffer::{
+    ArrowNativeType, BooleanBufferBuilder, Buffer, IntervalDayTime, NullBuffer, ScalarBuffer,
+};
 use arrow_schema::DataType;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
@@ -511,15 +513,56 @@ impl Plain for NarrowI64 {
     }
 }
 
-/// INT96 timestamps, in a unit; a value the unit cannot hold in an `i64` is
-/// an error.
+/// The Julian day of 1970-01-01.
+const JULIAN_DAY_OF_EPOCH: i64 = 2_440_588;
+
+/// INT96 timestamps, in a unit: the day (the last 4 bytes, a Julian day) and
+/// the nanoseconds of the day (the first 8), as arrow-rs reads them, with
+/// the nanoseconds below the unit dropped, rounding toward negative
+/// infinity (the instant read is never later than the one stored). A value
+/// the unit cannot hold in an `i64` is an error.
 pub(super) struct Int96(pub(super) Int96Unit);
+
+impl Int96 {
+    /// [`Plain::decode`] in the unit of `PER_DAY` units a day, of
+    /// `PER_UNIT` nanoseconds each.
+    #[inline]
+    fn decode_in<const PER_DAY: i64, const PER_UNIT: i64>(
+        input: &[u8],
+        n: usize,
+        out: &mut Vec<i64>,
+    ) -> Result<usize> {
+        let start = out.len();
+        let mut fits = true;
+        let bytes = plain::decode_fixed_map::<12, i64>(input, n, out, |b| {
+            let [n0, n1, n2, n3, n4, n5, n6, n7, d0, d1, d2, d3] = b;
+            let nanos = i64::from_le_bytes([n0, n1, n2, n3, n4, n5, n6, n7]);
+            let day = i64::from(i32::from_le_bytes([d0, d1, d2, d3])) - JULIAN_DAY_OF_EPOCH;
+            let exact =
+                i128::from(day) * i128::from(PER_DAY) + i128::from(nanos.div_euclid(PER_UNIT));
+            fits &= i64::try_from(exact).is_ok();
+            exact as i64
+        })?;
+        if !fits {
+            out.truncate(start);
+            return Err(ParquetError::General(format!(
+                "INT96 timestamp out of the range of i64 in units of {PER_UNIT} nanoseconds"
+            )));
+        }
+        Ok(bytes)
+    }
+}
 
 impl Plain for Int96 {
     type T = i64;
 
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<i64>) -> Result<usize> {
-        plain::decode_int96_checked(input, n, self.0, out)
+        match self.0 {
+            Int96Unit::Second => Self::decode_in::<86_400, 1_000_000_000>(input, n, out),
+            Int96Unit::Millisecond => Self::decode_in::<86_400_000, 1_000_000>(input, n, out),
+            Int96Unit::Microsecond => Self::decode_in::<86_400_000_000, 1_000>(input, n, out),
+            Int96Unit::Nanosecond => Self::decode_in::<86_400_000_000_000, 1>(input, n, out),
+        }
     }
 
     fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
@@ -545,6 +588,187 @@ impl Plain for Int96 {
 
     fn skip_other(&self, values: &mut Never, _n: usize) -> Result<()> {
         values.absurd()
+    }
+}
+
+/// An Arrow interval that keeps some of the parts of a Parquet `INTERVAL`
+/// (months, days and milliseconds, little-endian `u32`s, read as `i32` as
+/// arrow-rs reads them).
+pub(super) trait IntervalParts: Send + Sync + 'static {
+    /// The value in the array.
+    type T: ArrowNativeType;
+    /// The parts it drops, for errors.
+    const DROPPED: &'static str;
+    /// The parts it keeps.
+    fn keep(b: [u8; 12]) -> Self::T;
+    /// The bits of the parts it drops: 0 if they are all zero.
+    fn dropped(b: [u8; 12]) -> u32;
+}
+
+/// The months and days and milliseconds of an `INTERVAL`.
+fn interval_parts(b: [u8; 12]) -> (u32, u32, u32) {
+    let [m0, m1, m2, m3, d0, d1, d2, d3, s0, s1, s2, s3] = b;
+    (
+        u32::from_le_bytes([m0, m1, m2, m3]),
+        u32::from_le_bytes([d0, d1, d2, d3]),
+        u32::from_le_bytes([s0, s1, s2, s3]),
+    )
+}
+
+/// `Interval(YearMonth)`: the months.
+pub(super) struct YearMonth;
+
+impl IntervalParts for YearMonth {
+    type T = i32;
+    const DROPPED: &'static str = "days and milliseconds";
+
+    #[inline(always)]
+    fn keep(b: [u8; 12]) -> i32 {
+        interval_parts(b).0 as i32
+    }
+
+    #[inline(always)]
+    fn dropped(b: [u8; 12]) -> u32 {
+        let (_, days, millis) = interval_parts(b);
+        days | millis
+    }
+}
+
+/// `Interval(DayTime)`: the days and milliseconds.
+pub(super) struct DayTime;
+
+impl IntervalParts for DayTime {
+    type T = IntervalDayTime;
+    const DROPPED: &'static str = "months";
+
+    #[inline(always)]
+    fn keep(b: [u8; 12]) -> IntervalDayTime {
+        let (_, days, millis) = interval_parts(b);
+        IntervalDayTime::new(days as i32, millis as i32)
+    }
+
+    #[inline(always)]
+    fn dropped(b: [u8; 12]) -> u32 {
+        interval_parts(b).0
+    }
+}
+
+/// `INTERVAL` values (`FIXED_LEN_BYTE_ARRAY(12)`) as an Arrow interval that
+/// drops some of their parts (`par1_arrow`'s `LossyTarget`): a value whose
+/// dropped parts are not all zero is an error that names it. The values a
+/// call takes are checked with one reduction over them and no branch per
+/// value; a dictionary is checked whole, when its page is decoded.
+pub(super) struct NarrowInterval<U> {
+    /// The column and the target, for errors.
+    what: Arc<str>,
+    _u: PhantomData<fn() -> U>,
+}
+
+impl<U: IntervalParts> NarrowInterval<U> {
+    pub(super) fn new(what: Arc<str>) -> Self {
+        Self {
+            what,
+            _u: PhantomData,
+        }
+    }
+
+    /// Keeps the values a call appended to `out` from `start` if `dropped`
+    /// is zero; else drops them and returns the error of the first value
+    /// whose dropped parts are not, which `find` finds.
+    #[inline]
+    fn check(
+        &self,
+        dropped: u32,
+        out: &mut Vec<U::T>,
+        start: usize,
+        find: impl FnOnce() -> Option<[u8; 12]>,
+    ) -> Result<()> {
+        if dropped == 0 {
+            return Ok(());
+        }
+        out.truncate(start);
+        Err(self.lost(find()))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lost(&self, value: Option<[u8; 12]>) -> ParquetError {
+        let (months, days, millis) = interval_parts(value.unwrap_or_default());
+        ParquetError::General(format!(
+            "{}: the INTERVAL of {} months, {} days and {} milliseconds would lose its {}",
+            self.what,
+            months as i32,
+            days as i32,
+            millis as i32,
+            U::DROPPED
+        ))
+    }
+}
+
+/// The first value of the PLAIN `INTERVAL`s `values` whose parts that `U`
+/// drops are not zero.
+fn first_lost<U: IntervalParts>(values: &[u8]) -> Option<[u8; 12]> {
+    let (values, _) = values.as_chunks::<12>();
+    values.iter().copied().find(|&b| U::dropped(b) != 0)
+}
+
+impl<U: IntervalParts> Plain for NarrowInterval<U> {
+    type T = U::T;
+
+    fn decode(&self, input: &[u8], n: usize, out: &mut Vec<U::T>) -> Result<usize> {
+        let (start, mut dropped) = (out.len(), 0);
+        let bytes = plain::decode_fixed_map::<12, U::T>(input, n, out, |b| {
+            dropped |= U::dropped(b);
+            U::keep(b)
+        })?;
+        self.check(dropped, out, start, || first_lost::<U>(&input[..bytes]))?;
+        Ok(bytes)
+    }
+
+    fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
+        fixed_len(input, n, 12)
+    }
+
+    type Other<'a> = FlbaValues<'a>;
+
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FlbaValues<'a>>> {
+        FlbaValues::new(encoding, section, 12)
+    }
+
+    fn decode_other(
+        &self,
+        values: &mut FlbaValues<'_>,
+        n: usize,
+        out: &mut Vec<U::T>,
+        scratch: &mut Scratch,
+    ) -> Result<()> {
+        match values {
+            FlbaValues::Bytes(d) => {
+                scratch.bytes.clear();
+                d.decode_fixed(n, 12, &mut scratch.bytes)?;
+                self.decode(&scratch.bytes, n, out).map(drop)
+            }
+            FlbaValues::Split(d) => {
+                let saved = d.clone();
+                let (start, mut dropped) = (out.len(), 0);
+                d.decode_fixed_map::<12, U::T>(n, out, |b| {
+                    dropped |= U::dropped(b);
+                    U::keep(b)
+                })?;
+                self.check(dropped, out, start, || {
+                    let mut raw = Vec::new();
+                    let mut saved = saved;
+                    saved
+                        .decode_fixed_map::<12, [u8; 12]>(n, &mut raw, |b| b)
+                        .ok()?;
+                    raw.into_iter().find(|&b| U::dropped(b) != 0)
+                })
+            }
+        }
+    }
+
+    fn skip_other(&self, values: &mut FlbaValues<'_>, n: usize) -> Result<()> {
+        values.skip(n)
     }
 }
 

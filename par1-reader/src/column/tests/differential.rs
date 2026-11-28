@@ -281,6 +281,22 @@ fn int96_timestamps() {
             ] {
                 let target = DataType::Timestamp(unit, Some("UTC".into()));
                 let got = chunk.reader(&target).unwrap().read(1000).unwrap();
+                // arrow-rs, asked for the unit, truncates the same way
+                let schema = Arc::new(Schema::new(vec![Field::new("t", target.clone(), true)]));
+                let options =
+                    parquet::arrow::arrow_reader::ArrowReaderOptions::new().with_schema(schema);
+                let theirs = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new_with_options(
+                    file.clone(),
+                    options,
+                )
+                .unwrap()
+                .with_batch_size(1000)
+                .build()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+                assert_eq!(got.as_ref(), theirs.column(0).as_ref(), "{unit:?}");
                 let want = arrow_cast_timestamp(&expected, unit);
                 assert_eq!(got.data_type(), &target);
                 assert_eq!(got.len(), want.len());
@@ -295,8 +311,8 @@ fn int96_timestamps() {
     }
 }
 
-/// The nanosecond timestamps of `a` in `unit`, truncated toward zero as
-/// arrow-rs reads INT96.
+/// The nanosecond timestamps of `a` in `unit`, rounded toward negative
+/// infinity.
 fn arrow_cast_timestamp(a: &ArrayRef, unit: arrow_schema::TimeUnit) -> Vec<Option<i64>> {
     let a = a
         .as_any()
@@ -758,9 +774,10 @@ fn targets_the_column_cannot_be_read_as() {
         let err = chunk.reader(&target).unwrap_err();
         assert!(matches!(err, ParquetError::General(_)), "{err}");
     }
-    let dictionary = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int32));
+    // A dictionary of values the column cannot be read as either
+    let dictionary = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
     let err = chunk.reader(&dictionary).unwrap_err();
-    assert!(matches!(err, ParquetError::NYI(_)), "{err}");
+    assert!(matches!(err, ParquetError::General(_)), "{err}");
 }
 
 #[test]

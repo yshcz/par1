@@ -310,7 +310,20 @@ pub(super) struct DictionaryCtx<'c, D> {
     pages: &'c mut Pages,
 }
 
-impl<D> DictionaryCtx<'_, D> {
+impl<'c, D> DictionaryCtx<'c, D> {
+    /// The pages of this context with `dictionary` in place of the chunk's,
+    /// for a family that hands a page in an encoding that is not the
+    /// dictionary to the family it wraps.
+    pub(super) fn with<'d, E>(self, dictionary: &'d mut Dictionary<E>) -> DictionaryCtx<'d, E>
+    where
+        'c: 'd,
+    {
+        DictionaryCtx {
+            dictionary,
+            pages: self.pages,
+        }
+    }
+
     /// The entries of the dictionary, decoded by `decode` from the PLAIN
     /// body of the dictionary page and its number of entries the first
     /// time; an error if the chunk has no dictionary page.
@@ -458,8 +471,10 @@ pub(super) trait Family: Send + 'static {
     fn reserve(&mut self, rows: usize) -> Result<()>;
 
     /// Appends `n` slots of the next `n` values; returns how many it took,
-    /// fewer than `n` only if 32-bit offsets would overflow or the batch
-    /// reached its cap on value bytes, with exactly those values consumed.
+    /// fewer than `n` only if 32-bit offsets would overflow, the batch
+    /// reached its cap on value bytes, or (for a flat column read as an
+    /// Arrow dictionary) the batch holds slots of another kind of page,
+    /// with exactly those values consumed.
     fn dense<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
@@ -468,9 +483,8 @@ pub(super) trait Family: Send + 'static {
     ) -> Result<usize>;
 
     /// Appends one slot per slot of `slots`, with the next value at a valid
-    /// slot; returns how many slots it took, fewer than `slots.len` only if
-    /// 32-bit offsets would overflow or the batch reached its cap on value
-    /// bytes, with exactly their values consumed.
+    /// slot; returns how many slots it took, fewer than `slots.len` only as
+    /// [`Self::dense`] does, with exactly their values consumed.
     fn spaced<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,

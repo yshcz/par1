@@ -4,7 +4,8 @@
 //! the definition levels and the values of each data page straight into the
 //! buffers of the batch being built ([`chunk`](mod@chunk)), with one family
 //! of value decoders per kind of Arrow array ([`fixed`](mod@fixed),
-//! [`bytes`]), and hands out the batch as an array.
+//! [`bytes`], and [`dict`] around another for an Arrow dictionary), and
+//! hands out the batch as an array.
 //!
 //! A flat column (no repetition, a maximum definition level of 0 or 1) is
 //! read by a [`ColumnChunkReader`] into its arrays; a leaf of a nested field
@@ -13,13 +14,15 @@
 //! of values the format defines for the physical type of the column but
 //! ALP: PLAIN, dictionary (`PLAIN_DICTIONARY`, `RLE_DICTIONARY`), boolean
 //! `RLE`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`,
-//! `DELTA_BYTE_ARRAY` and `BYTE_STREAM_SPLIT`, mixed freely in a chunk.
-//! ALP, a boolean dictionary and Arrow dictionary targets are
-//! [`ParquetError::NYI`]; an encoding the format does not allow for the
-//! physical type is an error of the file.
+//! `DELTA_BYTE_ARRAY` and `BYTE_STREAM_SPLIT`, mixed freely in a chunk,
+//! into every target the column can be read as, an Arrow dictionary of one
+//! of those too. ALP and a boolean dictionary page (but into an Arrow
+//! dictionary of booleans) are [`ParquetError::NYI`]; an encoding the
+//! format does not allow for the physical type is an error of the file.
 
 mod bytes;
 mod chunk;
+mod dict;
 mod fixed;
 mod leaf;
 mod page;
@@ -29,7 +32,7 @@ pub(crate) mod tests;
 
 use arrow_array::ArrayRef;
 use arrow_array::types::*;
-use arrow_buffer::{IntervalDayTime, IntervalMonthDayNano, i256};
+use arrow_buffer::{IntervalMonthDayNano, i256};
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use par1_compress::{Decompressor, MAX_PAGE_LEN};
 use par1_format::errors::{ParquetError, Result};
@@ -39,11 +42,12 @@ use par1_format::types::{CompressionCodec, Type as PhysicalType};
 use par1_kernel::plain::decode::Int96Unit;
 
 use crate::metadata::Utf8Mode;
-use bytes::{Offsets, Views};
+use bytes::{LossyOffsets, LossyViews, Offsets, Views};
 use chunk::{Chunk, ChunkDecode, Family, NullChunk};
+use dict::{DictFamily, KeyBuf};
 use fixed::{
-    Bool, ByteDecimal, Cast, Fixed, FixedBinary, FixedMap, FlbaDecimal, Int96, NarrowI64, Native,
-    Plain,
+    Bool, ByteDecimal, Cast, DayTime, Fixed, FixedBinary, FixedMap, FlbaDecimal, Int96, NarrowI64,
+    NarrowInterval, Native, Plain, YearMonth,
 };
 pub(crate) use leaf::{LeafBatch, LeafShape, RowPlan};
 use leaf::{LeafChunk, LeafDecode, NullValues};
@@ -100,7 +104,8 @@ pub(crate) struct ChunkOptions {
     /// a mismatch is [`ParquetError::ChecksumMismatch`]. Pages skipped
     /// without being decoded are not verified.
     pub(crate) verify_checksums: bool,
-    /// How strings are checked; only [`Utf8Mode::Strict`] is implemented.
+    /// How strings are checked: invalid UTF-8 is an error, or is replaced
+    /// (see [`Utf8Mode`]).
     pub(crate) utf8: Utf8Mode,
     /// The most bytes one page may make the reader allocate: a compressed
     /// page whose header claims a larger body is an error before anything
@@ -149,10 +154,17 @@ impl Default for ChunkOptions {
 /// (an uncompressed page is a slice of the chunk's `Bytes`, so the array
 /// keeps the chunk).
 ///
+/// For an Arrow dictionary target, the keys of a batch of dictionary-encoded
+/// pages are their indices, and its values the dictionary page's, decoded
+/// once and shared by the batches of the chunk; a batch of other pages
+/// makes a dictionary of its distinct values (see `dict`). A batch holds the
+/// rows of one of the two kinds, so it ends where they change.
+///
 /// Values follow the arrow-rs reader, but for an `INT96` timestamp that
 /// the target unit cannot hold in an `i64` (for nanoseconds, outside
 /// 1677-2262), which is an error here where arrow-rs wraps it to a wrong
-/// value.
+/// value, and for the replacement of invalid UTF-8, which arrow-rs does
+/// not do.
 ///
 /// # Conversions
 ///
@@ -167,8 +179,15 @@ impl Default for ChunkOptions {
 /// - `FIXED_LEN_BYTE_ARRAY` and `BYTE_ARRAY` decimals wider than the
 ///   target are an error unless the extra bytes only extend the sign;
 /// - `INT96` timestamps are an error outside the range of the unit (above);
-/// - `INTERVAL` as `YearMonth` or `DayTime` drops a part by design (see
-///   `par1_arrow`'s `LossyTarget`).
+///   in a unit coarser than nanoseconds they drop the nanoseconds below
+///   it, truncated toward negative infinity, as arrow-rs and Spark do (see
+///   `par1_arrow`'s `LossyTarget`);
+/// - `INTERVAL` as `YearMonth` or `DayTime` keeps only some of its parts:
+///   a value whose other parts are not zero is an error that names the
+///   column, the value and the part (a dictionary entry is checked when
+///   the dictionary page is decoded, whether a row selects it or not);
+/// - the values of a batch read as an Arrow dictionary whose keys cannot
+///   index them all are an error, never wrapped keys.
 ///
 /// The others widen (`INT32` as `Date64` multiplies in `i64`, which holds
 /// any product) or reinterpret the bits (`UINT_32`, `UINT_64`).
@@ -211,10 +230,11 @@ impl ColumnChunkReader {
     /// # Errors
     ///
     /// [`ParquetError::NYI`] for a nested column (maximum repetition level
-    /// above 0 or maximum definition level above 1), an Arrow dictionary
-    /// target, [`Utf8Mode::Replace`], or a codec that is disabled or not
-    /// implemented; [`ParquetError::General`] for a target the column cannot
-    /// be read as, or a `FIXED_LEN_BYTE_ARRAY` without a positive length.
+    /// above 0 or maximum definition level above 1), or a codec that is
+    /// disabled or not implemented; [`ParquetError::General`] for a target
+    /// the column cannot be read as (a dictionary of values it cannot be
+    /// read as, of dictionaries, or of keys that are not integers too), or a
+    /// `FIXED_LEN_BYTE_ARRAY` without a positive length.
     pub(crate) fn try_new(
         data: ::bytes::Bytes,
         column: &ColumnDescriptor,
@@ -232,17 +252,13 @@ impl ColumnChunkReader {
                 ));
             }
         };
-        if options.utf8 != Utf8Mode::Strict {
-            return crate::nyi("Replacing invalid UTF-8");
-        }
-
         let pages = pages(data, chunk, options)?;
         let make = Flat {
             pages,
             rows: chunk.num_values,
             nullable,
         };
-        let inner = select(make, column, data_type)?;
+        let inner = select(make, column, data_type, options.utf8)?;
         Ok(Self::from_inner(inner, data_type))
     }
 
@@ -278,10 +294,12 @@ impl ColumnChunkReader {
     /// Returns fewer than `n` rows only at the end of the chunk (an empty
     /// array once it is exhausted), when the next value would overflow the
     /// 32-bit offsets of a `Utf8` or `Binary` array, when the values of a
-    /// `FixedSizeBinary` array would pass 2 GiB, or when those of
+    /// `FixedSizeBinary` array would pass 2 GiB, when those of
     /// `DELTA_BYTE_ARRAY` pages in a `LargeUtf8` or `LargeBinary` array
     /// would (a value of a few bytes of such a page can repeat a long value
-    /// before it); the next read goes on from there.
+    /// before it), or, for an Arrow dictionary, where the pages change from
+    /// dictionary-encoded ones to others or back; the next read goes on
+    /// from there.
     pub(crate) fn read(&mut self, n: usize) -> Result<ArrayRef> {
         self.guard(|inner| inner.read(n))
     }
@@ -330,7 +348,9 @@ fn pages(data: ::bytes::Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Res
 /// from their levels alone. The values are decoded as by
 /// [`ColumnChunkReader`], with its conversions, for the slots of the leaf
 /// only (see [`LeafShape`]): the levels of null and empty lists above it
-/// have none.
+/// have none. Read as an Arrow dictionary, a batch holds its rows across a
+/// change from dictionary-encoded pages to others: it then makes a
+/// dictionary of the values of all its slots.
 ///
 /// # Untrusted input
 ///
@@ -384,16 +404,13 @@ impl LeafReader {
                 column.path().parts().join(".")
             )));
         }
-        if options.utf8 != Utf8Mode::Strict {
-            return crate::nyi("Replacing invalid UTF-8");
-        }
         let make = Leaf {
             pages: pages(data, chunk, options)?,
             rows: chunk.num_rows,
             shape,
         };
         Ok(Self {
-            inner: select(make, column, data_type)?,
+            inner: select(make, column, data_type, options.utf8)?,
             spent: false,
         })
     }
@@ -438,12 +455,38 @@ impl LeafReader {
 
 /// What [`select`] makes of the family that decodes a column into its
 /// target.
-trait Make {
+trait Make: Sized {
     type Out;
+    /// Whether a read may return fewer rows than it is asked for (a flat
+    /// column), or must return them all (a leaf of a nested field).
+    const SHORT_READS: bool;
     /// The reader whose values `family` decodes.
     fn family<F: Family>(self, family: F) -> Self::Out;
     /// The reader of a column read as `Null`.
     fn null(self) -> Self::Out;
+    /// The reader of `column` read as `target`, `Dictionary(key, value)`.
+    fn dictionary(
+        self,
+        column: &ColumnDescriptor,
+        key: &DataType,
+        value: &DataType,
+        target: &DataType,
+        utf8: Utf8Mode,
+    ) -> Result<Self::Out> {
+        let what = format!("column {} as {target}", column.path().parts().join("."));
+        let Some(keys) = KeyBuf::new(key) else {
+            return Err(ParquetError::General(format!(
+                "cannot read {what}: {key} is not a dictionary key type"
+            )));
+        };
+        let make = DictMake {
+            make: self,
+            keys,
+            value: value.clone(),
+            what: what.into(),
+        };
+        select(make, column, value, utf8)
+    }
 }
 
 /// A flat column chunk reader.
@@ -455,6 +498,7 @@ struct Flat {
 
 impl Make for Flat {
     type Out = Box<dyn ChunkDecode>;
+    const SHORT_READS: bool = true;
 
     fn family<F: Family>(self, family: F) -> Self::Out {
         Box::new(Chunk::new(self.pages, self.rows, self.nullable, family))
@@ -474,6 +518,7 @@ struct Leaf {
 
 impl Make for Leaf {
     type Out = Box<dyn LeafDecode>;
+    const SHORT_READS: bool = false;
 
     fn family<F: Family>(self, family: F) -> Self::Out {
         Box::new(LeafChunk::new(self.pages, self.rows, self.shape, family))
@@ -484,8 +529,52 @@ impl Make for Leaf {
     }
 }
 
-/// The reader of the leaf `column` into arrays of `target`.
-fn select<M: Make>(make: M, column: &ColumnDescriptor, target: &DataType) -> Result<M::Out> {
+/// The reader of a column read as a dictionary whose values the family
+/// given to [`Make::family`] decodes, made by `make`.
+struct DictMake<M> {
+    make: M,
+    keys: KeyBuf,
+    value: DataType,
+    /// The column and the target, for errors.
+    what: std::sync::Arc<str>,
+}
+
+impl<M: Make> Make for DictMake<M> {
+    type Out = M::Out;
+    const SHORT_READS: bool = M::SHORT_READS;
+
+    fn family<F: Family>(self, family: F) -> Self::Out {
+        let family = DictFamily::new(family, self.keys, &self.value, M::SHORT_READS, self.what);
+        self.make.family(family)
+    }
+
+    fn null(self) -> Self::Out {
+        self.family(NullValues)
+    }
+
+    fn dictionary(
+        self,
+        _column: &ColumnDescriptor,
+        _key: &DataType,
+        _value: &DataType,
+        _target: &DataType,
+        _utf8: Utf8Mode,
+    ) -> Result<Self::Out> {
+        Err(ParquetError::General(format!(
+            "cannot read {}: its values are a dictionary",
+            self.what
+        )))
+    }
+}
+
+/// The reader of the leaf `column` into arrays of `target`, with strings
+/// checked as `utf8` says.
+fn select<M: Make>(
+    make: M,
+    column: &ColumnDescriptor,
+    target: &DataType,
+    utf8: Utf8Mode,
+) -> Result<M::Out> {
     use DataType as D;
     use PhysicalType as P;
 
@@ -535,7 +624,7 @@ fn select<M: Make>(make: M, column: &ColumnDescriptor, target: &DataType) -> Res
 
     match (physical, target) {
         (_, D::Null) => Ok(make.null()),
-        (_, D::Dictionary(_, _)) => crate::nyi("Reading a column as an Arrow dictionary"),
+        (_, D::Dictionary(key, value)) => make.dictionary(column, key, value, target, utf8),
 
         (P::BOOLEAN, D::Boolean) => Ok(make.family(Bool::new())),
 
@@ -600,11 +689,20 @@ fn select<M: Make>(make: M, column: &ColumnDescriptor, target: &DataType) -> Res
         (P::FLOAT, D::Float32) => fixed!(Native::<f32>::new(), Float32Type),
         (P::DOUBLE, D::Float64) => fixed!(Native::<f64>::new(), Float64Type),
 
-        (P::BYTE_ARRAY, D::Utf8) => Ok(make.family(Offsets::<i32>::new(true))),
-        (P::BYTE_ARRAY, D::LargeUtf8) => Ok(make.family(Offsets::<i64>::new(true))),
+        (P::BYTE_ARRAY, D::Utf8) => Ok(match utf8 {
+            Utf8Mode::Strict => make.family(Offsets::<i32>::new(true)),
+            Utf8Mode::Replace => make.family(LossyOffsets::<i32>::new()),
+        }),
+        (P::BYTE_ARRAY, D::LargeUtf8) => Ok(match utf8 {
+            Utf8Mode::Strict => make.family(Offsets::<i64>::new(true)),
+            Utf8Mode::Replace => make.family(LossyOffsets::<i64>::new()),
+        }),
         (P::BYTE_ARRAY, D::Binary) => Ok(make.family(Offsets::<i32>::new(false))),
         (P::BYTE_ARRAY, D::LargeBinary) => Ok(make.family(Offsets::<i64>::new(false))),
-        (P::BYTE_ARRAY, D::Utf8View) => Ok(make.family(Views::new(true))),
+        (P::BYTE_ARRAY, D::Utf8View) => Ok(match utf8 {
+            Utf8Mode::Strict => make.family(Views::new(true)),
+            Utf8Mode::Replace => make.family(LossyViews::new()),
+        }),
         (P::BYTE_ARRAY, D::BinaryView) => Ok(make.family(Views::new(false))),
         (P::BYTE_ARRAY, D::Decimal32(_, _)) => {
             fixed!(ByteDecimal::<i32>::new(what()), Decimal32Type)
@@ -640,19 +738,16 @@ fn select<M: Make>(make: M, column: &ColumnDescriptor, target: &DataType) -> Res
             fixed!(FlbaDecimal::<i256>::new(width()?, what()), Decimal256Type)
         }
         // Months, days and milliseconds, little-endian, as arrow-rs reads
-        // them (as `i32`)
+        // them (as `i32`); `YearMonth` and `DayTime` fail on a value whose
+        // other parts are not zero
         (P::FIXED_LEN_BYTE_ARRAY, D::Interval(unit)) if width()? == 12 => match unit {
             IntervalUnit::YearMonth => fixed!(
-                FixedMap::<12, _>(|b: [u8; 12]| interval_parts(b).0),
+                NarrowInterval::<YearMonth>::new(what()),
                 IntervalYearMonthType
             ),
-            IntervalUnit::DayTime => fixed!(
-                FixedMap::<12, _>(|b: [u8; 12]| {
-                    let (_, days, millis) = interval_parts(b);
-                    IntervalDayTime::new(days, millis)
-                }),
-                IntervalDayTimeType
-            ),
+            IntervalUnit::DayTime => {
+                fixed!(NarrowInterval::<DayTime>::new(what()), IntervalDayTimeType)
+            }
             IntervalUnit::MonthDayNano => fixed!(
                 FixedMap::<12, _>(|b: [u8; 12]| {
                     let (months, days, millis) = interval_parts(b);

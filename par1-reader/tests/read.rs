@@ -851,38 +851,236 @@ fn settings_not_built_yet_are_nyi() {
     }
 }
 
-#[test]
-fn dictionary_columns_are_nyi_at_build() {
-    let list = arrow_array::builder::ListBuilder::new(arrow_array::builder::Int32Builder::new());
-    let mut list = list;
-    list.values().append_value(1);
-    list.append(true);
-    let keys = Int32Array::from(vec![0]);
-    let dict = DictionaryArray::<Int32Type>::try_new(keys, Arc::new(StringArray::from(vec!["x"])))
-        .unwrap();
-    let batch = RecordBatch::try_from_iter([
-        ("flat", Arc::new(Int32Array::from(vec![7])) as ArrayRef),
-        ("list", Arc::new(list.finish()) as ArrayRef),
-        ("dict", Arc::new(dict) as ArrayRef),
-    ])
-    .unwrap();
+/// A column of `rows` rows drawn from `values` as a `Dictionary(Int32, _)`,
+/// in a file of the arrow-rs writer: the dictionary cases of the reader
+/// benchmark.
+fn dictionary_file(rows: usize, values: ArrayRef, seed: u64, page_limit: usize) -> Bytes {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let n = values.len() as i32;
+    let keys: Int32Array = (0..rows)
+        .map(|_| (!rng.random_bool(0.05)).then(|| rng.random_range(0..n)))
+        .collect();
+    let array = DictionaryArray::try_new(keys, values).unwrap();
+    let batch = RecordBatch::try_from_iter([("d", Arc::new(array) as ArrayRef)]).unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_page_size_limit(page_limit)
+        .build();
     let mut out = Vec::new();
-    let mut writer = parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), None).unwrap();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
-    let meta = ReaderMetadata::open(&Bytes::from(out), OpenConfig::default()).unwrap();
+    Bytes::from(out)
+}
 
-    let list = ReadBuilder::new(meta.clone())
-        .with_projection(Projection::names(["list"]))
-        .build_decoder();
-    assert!(list.is_ok(), "{list:?}");
-    let m =
-        nyi_message(ReadBuilder::new(meta.clone()).with_projection(Projection::names(["dict"])));
-    assert!(m.contains("dictionary") && m.contains("\"dict\""), "{m}");
-    let flat = ReadBuilder::new(meta)
-        .with_projection(Projection::names(["flat"]))
-        .build_decoder();
-    assert!(flat.is_ok(), "{flat:?}");
+/// The reader benchmark's dictionary cases, and the same with a dictionary
+/// page small enough to fall back to PLAIN part-way.
+#[test]
+fn dictionary_columns_match_arrow_rs() {
+    let mut rng = StdRng::seed_from_u64(0x5eed_0007);
+    let strings: StringArray = (0..4096)
+        .map(|i| Some(format!("{i:08}{}", "x".repeat(24))))
+        .collect();
+    let ints: Int64Array = (0..100).map(|_| rng.random::<i64>()).collect();
+    let bound = 10i128.pow(38) - 1;
+    let decimals: Decimal128Array = (0..100).map(|_| rng.random_range(-bound..=bound)).collect();
+    let decimals = decimals.with_precision_and_scale(38, 10).unwrap();
+    let cases: [(&str, ArrayRef); 3] = [
+        ("dict_str_c4k_l32", Arc::new(strings)),
+        ("dict_i64_card100", Arc::new(ints)),
+        ("dict_dec128_card100", Arc::new(decimals)),
+    ];
+    for (name, values) in cases {
+        for page_limit in [1 << 20, 2048] {
+            let file = dictionary_file(30_000, Arc::clone(&values), 16, page_limit);
+            let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+            let field = metadata.arrow_schema().field(0).clone();
+            assert!(
+                matches!(field.data_type(), DataType::Dictionary(_, _)),
+                "{name}: {field}"
+            );
+            if name != "dict_dec128_card100" {
+                // Offsets and limits
+                for _ in 0..4 {
+                    let mut pick = || rng.random_bool(0.7).then(|| rng.random_range(0..31_000));
+                    let read = Read {
+                        offset: pick(),
+                        limit: pick(),
+                        ..Read::all(*[1, 333, 8192].choose(&mut rng).unwrap())
+                    };
+                    compare(&file, &read, &(name, page_limit));
+                }
+            }
+            for batch_size in [8192, 1000, 7] {
+                let read = Read::all(batch_size);
+                // arrow-rs does not read a dictionary of FIXED_LEN_BYTE_ARRAY
+                // decimals: without the embedded schema, it reads the values
+                let theirs = match name {
+                    "dict_dec128_card100" => {
+                        let options = parquet::arrow::arrow_reader::ArrowReaderOptions::new()
+                            .with_skip_arrow_metadata(true);
+                        ParquetRecordBatchReaderBuilder::try_new_with_options(file.clone(), options)
+                            .unwrap()
+                            .with_batch_size(batch_size)
+                            .build()
+                            .unwrap()
+                            .map(Result::unwrap)
+                            .collect()
+                    }
+                    _ => theirs(&file, &read).1,
+                };
+                let (schema, ours) = ours(file.clone(), &read);
+                assert_batch_shapes(&ours, &schema, &read);
+                let their_type = theirs[0].schema().field(0).data_type().clone();
+                if &their_type == field.data_type() {
+                    assert_same_rows(&ours, &theirs, &(name, page_limit, batch_size));
+                } else {
+                    // The values of each row are the same
+                    let unpack = |batches: &[RecordBatch]| -> Vec<ArrayRef> {
+                        batches
+                            .iter()
+                            .map(|b| {
+                                let column = b.column(0);
+                                let Some(dict) = arrow_array::cast::AsArray::as_any_dictionary_opt(
+                                    column.as_ref(),
+                                ) else {
+                                    return Arc::clone(column);
+                                };
+                                let values = dict.values().to_data();
+                                let mut m = arrow_data::transform::MutableArrayData::new(
+                                    vec![&values],
+                                    true,
+                                    column.len(),
+                                );
+                                for (i, k) in dict.normalized_keys().into_iter().enumerate() {
+                                    match column.is_valid(i) {
+                                        true => m.try_extend(0, k, k + 1).unwrap(),
+                                        false => m.try_extend_nulls(1).unwrap(),
+                                    }
+                                }
+                                make_array(m.freeze())
+                            })
+                            .collect()
+                    };
+                    let (a, b) = (unpack(&ours), unpack(&theirs));
+                    let a: Vec<&dyn Array> = a.iter().map(|a| a.as_ref()).collect();
+                    let b: Vec<&dyn Array> = b.iter().map(|a| a.as_ref()).collect();
+                    let a = arrow_concat(&a);
+                    let b = arrow_concat(&b);
+                    assert_eq!(a.as_ref(), b.as_ref(), "{name} {page_limit} {batch_size}");
+                }
+            }
+        }
+    }
+}
+
+/// The arrays one after the other.
+fn arrow_concat(arrays: &[&dyn Array]) -> ArrayRef {
+    let data: Vec<arrow_data::ArrayData> = arrays.iter().map(|a| a.to_data()).collect();
+    let len = arrays.iter().map(|a| a.len()).sum();
+    let mut m = arrow_data::transform::MutableArrayData::new(data.iter().collect(), true, len);
+    for (i, a) in arrays.iter().enumerate() {
+        m.try_extend(i, 0, a.len()).unwrap();
+    }
+    make_array(m.freeze())
+}
+
+/// The values of the flat `BYTE_ARRAY` leaf `column` of `file`, as stored
+/// (`None` for a null), read by the arrow-rs column reader.
+fn stored_byte_arrays(file: &Bytes, column: usize) -> Vec<Option<Vec<u8>>> {
+    use parquet::column::reader::ColumnReader;
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    let reader = SerializedFileReader::new(file.clone()).unwrap();
+    let max_def = reader
+        .metadata()
+        .file_metadata()
+        .schema_descr()
+        .column(column)
+        .max_def_level();
+    let mut out = Vec::new();
+    for rg in 0..reader.num_row_groups() {
+        let ColumnReader::ByteArrayColumnReader(mut r) = reader
+            .get_row_group(rg)
+            .unwrap()
+            .get_column_reader(column)
+            .unwrap()
+        else {
+            panic!("column {column} is not a BYTE_ARRAY");
+        };
+        let (mut def, mut values) = (Vec::new(), Vec::new());
+        while r
+            .read_records(1 << 20, Some(&mut def), None, &mut values)
+            .unwrap()
+            .0
+            > 0
+        {}
+        let mut values = values.into_iter();
+        for d in def {
+            out.push((d == max_def).then(|| values.next().unwrap().data().to_vec()));
+        }
+    }
+    out
+}
+
+/// The corpus files with invalid UTF-8 in DELTA pages, under the directory
+/// of `PAR1_PARQUET_CORPUS` (DuckDB's `data/parquet-testing`), read with
+/// invalid UTF-8 replaced, against `String::from_utf8_lossy` of the values
+/// as stored. Without the variable, or the files, the test does nothing.
+#[test]
+fn corpus_files_with_invalid_utf8_are_replaced() {
+    let Some(dir) = std::env::var_os("PAR1_PARQUET_CORPUS") else {
+        return;
+    };
+    for name in ["invalid_utf8_dba.parquet", "invalid_utf8_dlba.parquet"] {
+        let Ok(bytes) = std::fs::read(PathBuf::from(&dir).join(name)) else {
+            continue;
+        };
+        let file = Bytes::from(bytes);
+        let mut config = OpenConfig::default();
+        config.schema.utf8_mode = Utf8Mode::Replace;
+        let metadata = ReaderMetadata::open(&file, config).unwrap();
+        let strict = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let schema = Arc::clone(metadata.arrow_schema());
+        for batch_size in [1, 3, 8192] {
+            let batches: Vec<RecordBatch> = ReadBuilder::new(metadata.clone())
+                .with_batch_size(batch_size)
+                .build_reader(file.clone())
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let mut replaced = 0;
+            for (c, field) in schema.fields().iter().enumerate() {
+                if !matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
+                    continue;
+                }
+                let want: Vec<Option<String>> = stored_byte_arrays(&file, c)
+                    .into_iter()
+                    .map(|v| v.map(|v| String::from_utf8_lossy(&v).into_owned()))
+                    .collect();
+                let got: Vec<Option<String>> = batches
+                    .iter()
+                    .flat_map(|b| {
+                        let a = arrow_array::cast::AsArray::as_string::<i32>(b.column(c));
+                        a.iter().map(|v| v.map(str::to_string)).collect::<Vec<_>>()
+                    })
+                    .collect();
+                assert_eq!(got, want, "{name} column {c}");
+                replaced += want
+                    .iter()
+                    .flatten()
+                    .filter(|v| v.contains('\u{FFFD}'))
+                    .count();
+            }
+            assert!(replaced > 0, "{name}");
+            // Strict: the invalid values are an error
+            let strict = ReadBuilder::new(strict.clone())
+                .with_batch_size(batch_size)
+                .build_reader(file.clone())
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>();
+            assert!(strict.is_err(), "{name}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

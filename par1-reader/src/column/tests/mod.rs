@@ -3,10 +3,12 @@
 //! malformed, corrupted and hostile chunks ([`hostile`]).
 
 mod conversions;
+mod dictionary;
 mod differential;
 mod generate;
 mod hostile;
 mod memory;
+mod utf8;
 
 use std::sync::Arc;
 

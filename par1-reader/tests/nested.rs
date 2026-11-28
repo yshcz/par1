@@ -664,6 +664,194 @@ fn list_views_and_large_lists_match_arrow_rs() {
     }
 }
 
+/// The type `data_type` with its leaves (but map keys) as dictionaries of
+/// the types arrow-rs reads as dictionaries: integers, floats, timestamps
+/// and byte arrays.
+fn as_dictionaries(data_type: &DataType) -> DataType {
+    use DataType as D;
+    let f = |f: &FieldRef| field(f.name(), as_dictionaries(f.data_type()), f.is_nullable());
+    let dict = |k: DataType| D::Dictionary(Box::new(k), Box::new(data_type.clone()));
+    match data_type {
+        D::List(e) => D::List(f(e)),
+        D::LargeList(e) => D::LargeList(f(e)),
+        D::FixedSizeList(e, size) => D::FixedSizeList(f(e), *size),
+        D::Struct(fields) => D::Struct(fields.iter().map(f).collect()),
+        D::Map(entries, sorted) => {
+            let D::Struct(kv) = entries.data_type() else {
+                unreachable!()
+            };
+            let kv = struct_of(vec![Arc::clone(&kv[0]), f(&kv[1])]);
+            D::Map(field(entries.name(), kv, false), *sorted)
+        }
+        D::Utf8 => dict(D::Int32),
+        D::Utf8View => dict(D::UInt16),
+        D::FixedSizeBinary(_) => dict(D::Int64),
+        D::Int16 | D::Int32 => dict(D::UInt16),
+        D::Int64 | D::Timestamp(_, _) => dict(D::Int16),
+        D::Float64 => dict(D::UInt32),
+        other => other.clone(),
+    }
+}
+
+#[test]
+fn dictionary_leaves_match_arrow_rs() {
+    let mut rng = StdRng::seed_from_u64(0x5eed_0104);
+    for case in 0..40 {
+        let rows = *[1, 17, 300, 1500].choose(&mut rng).unwrap();
+        let batch = random_batch(&mut rng, rows);
+        let settings = Settings {
+            other_encodings: rng.random_bool(0.5),
+            ..Settings::random(&mut rng)
+        };
+        let file = write_arrow_rs(&batch, &settings, &mut rng);
+        let fields: Vec<Field> = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| Field::new(f.name(), as_dictionaries(f.data_type()), f.is_nullable()))
+            .collect();
+        let schema = Arc::new(Schema::new(fields));
+        let context = (case, &settings, &schema);
+        for _ in 0..3 {
+            let read = Read {
+                schema: Some(Arc::clone(&schema)),
+                ..Read::random(&mut rng, &file, batch.num_columns(), rows)
+            };
+            compare(&file, &read, &context);
+        }
+    }
+}
+
+/// `a`, of binaries in lists and structs, with its binaries as the strings
+/// of `target` (`Utf8` or `Utf8View` for each), invalid UTF-8 replaced as
+/// `String::from_utf8_lossy` does.
+fn lossy_strings(a: &ArrayRef, target: &DataType) -> ArrayRef {
+    use arrow_array::cast::AsArray;
+    match (a.data_type(), target) {
+        (DataType::Binary, _) => {
+            let strings = a
+                .as_binary::<i32>()
+                .iter()
+                .map(|v| v.map(|v| String::from_utf8_lossy(v).into_owned()));
+            match target {
+                DataType::Utf8View => Arc::new(strings.collect::<StringViewArray>()),
+                _ => Arc::new(strings.collect::<StringArray>()),
+            }
+        }
+        (DataType::List(_), DataType::List(f)) => {
+            let l = a.as_list::<i32>();
+            let values = lossy_strings(l.values(), f.data_type());
+            Arc::new(
+                ListArray::try_new(f.clone(), l.offsets().clone(), values, l.nulls().cloned())
+                    .unwrap(),
+            )
+        }
+        (DataType::Struct(_), DataType::Struct(fields)) => {
+            let s = a.as_struct();
+            let children = s
+                .columns()
+                .iter()
+                .zip(fields)
+                .map(|(c, f)| lossy_strings(c, f.data_type()))
+                .collect();
+            Arc::new(StructArray::try_new(fields.clone(), children, s.nulls().cloned()).unwrap())
+        }
+        _ => Arc::clone(a),
+    }
+}
+
+#[test]
+fn invalid_utf8_of_leaves_is_replaced() {
+    let mut rng = StdRng::seed_from_u64(0x5eed_0105);
+    let pieces: [&[u8]; 6] = [
+        b"ok",
+        b"\xFF",
+        b"\xE6\xBC",
+        "漢字".as_bytes(),
+        b"\x80abc",
+        b"a value of some length",
+    ];
+    let blob = |rng: &mut StdRng| -> Vec<u8> {
+        (0..rng.random_range(0..4))
+            .flat_map(|_| pieces.choose(rng).unwrap().to_vec())
+            .collect()
+    };
+    for case in 0..12 {
+        let rows = *[1, 50, 700].choose(&mut rng).unwrap();
+        let mut offsets = vec![0i32];
+        let mut items = Vec::new();
+        let mut valid = Vec::new();
+        for _ in 0..rows {
+            let n = rng.random_range(0..4);
+            for _ in 0..n {
+                items.push(rng.random_bool(0.9).then(|| blob(&mut rng)));
+            }
+            offsets.push(items.len() as i32);
+            valid.push(rng.random_bool(0.9));
+        }
+        let values: ArrayRef = Arc::new(BinaryArray::from_iter(items));
+        let list = ListArray::try_new(
+            field("item", DataType::Binary, true),
+            OffsetBuffer::new(offsets.into()),
+            values,
+            Some(NullBuffer::from(valid)),
+        )
+        .unwrap();
+        let flat: ArrayRef = Arc::new(BinaryArray::from_iter(
+            (0..rows).map(|_| Some(blob(&mut rng))),
+        ));
+        let s = StructArray::try_new(
+            vec![field("b", DataType::Binary, true)].into(),
+            vec![flat],
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_from_iter([
+            ("l", Arc::new(list) as ArrayRef),
+            ("s", Arc::new(s) as ArrayRef),
+        ])
+        .unwrap();
+        let settings = Settings {
+            other_encodings: rng.random_bool(0.5),
+            ..Settings::random(&mut rng)
+        };
+        let file = write_arrow_rs(&batch, &settings, &mut rng);
+        let string = [DataType::Utf8, DataType::Utf8View][case % 2].clone();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("l", list_of(string.clone(), true), true),
+            Field::new("s", struct_of(vec![field("b", string, true)]), true),
+        ]));
+        let mut config = OpenConfig::default();
+        config.schema.utf8_mode = Utf8Mode::Replace;
+        let metadata = ReaderMetadata::open(&file, config)
+            .unwrap()
+            .with_requested_schema(Arc::clone(&schema))
+            .unwrap();
+        let want: Vec<RecordBatch> = ours(&file, &Read::all(100_000))
+            .unwrap()
+            .iter()
+            .map(|b| {
+                let columns = b
+                    .columns()
+                    .iter()
+                    .zip(schema.fields())
+                    .map(|(c, f)| lossy_strings(c, f.data_type()))
+                    .collect();
+                RecordBatch::try_new(Arc::clone(&schema), columns).unwrap()
+            })
+            .collect();
+        for batch_size in [1, 7, 4096] {
+            let got: Vec<RecordBatch> = ReadBuilder::new(metadata.clone())
+                .with_batch_size(batch_size)
+                .build_reader(file.clone())
+                .unwrap()
+                .collect::<Result<_>>()
+                .unwrap();
+            assert_same_rows(&got, &want, &(case, batch_size));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rows that span pages
 

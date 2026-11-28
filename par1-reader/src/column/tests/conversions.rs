@@ -223,3 +223,155 @@ fn widening_conversions_are_exact_at_their_bounds() {
         ]
     );
 }
+
+/// The PLAIN `INTERVAL`s of `(months, days, millis)`.
+fn intervals(values: &[(i32, i32, i32)]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|&v| int32s(&<[i32; 3]>::from(v)))
+        .collect()
+}
+
+#[test]
+fn intervals_that_would_lose_a_part_are_errors() {
+    use arrow_buffer::IntervalDayTime;
+    let year_month = DataType::Interval(IntervalUnit::YearMonth);
+    let day_time = DataType::Interval(IntervalUnit::DayTime);
+
+    // Values whose dropped parts are zero read
+    let body = intervals(&[(14, 0, 0), (-3, 0, 0), (i32::MAX, 0, 0)]);
+    let a = read_page(
+        PhysicalType::FIXED_LEN_BYTE_ARRAY,
+        12,
+        3,
+        &body,
+        &year_month,
+    )
+    .unwrap();
+    assert_eq!(
+        a.as_primitive::<IntervalYearMonthType>().values(),
+        &[14, -3, i32::MAX]
+    );
+    let body = intervals(&[(0, 3, 1500), (0, -1, -2), (0, i32::MIN, i32::MAX)]);
+    let a = read_page(PhysicalType::FIXED_LEN_BYTE_ARRAY, 12, 3, &body, &day_time).unwrap();
+    assert_eq!(
+        a.as_primitive::<IntervalDayTimeType>().values(),
+        &[
+            IntervalDayTime::new(3, 1500),
+            IntervalDayTime::new(-1, -2),
+            IntervalDayTime::new(i32::MIN, i32::MAX)
+        ]
+    );
+
+    // A value that would lose a part fails, naming the column, the value
+    // and the part
+    let cases = [
+        (&year_month, (5, 1, 0), "days and milliseconds"),
+        (&year_month, (5, 0, -1), "days and milliseconds"),
+        (&day_time, (1, 0, 0), "months"),
+        (&day_time, (-1, 7, 8), "months"),
+    ];
+    for (target, bad, part) in cases {
+        let body = intervals(&[(0, 0, 0), bad, (0, 0, 0)]);
+        let e = read_page(PhysicalType::FIXED_LEN_BYTE_ARRAY, 12, 3, &body, target)
+            .unwrap_err()
+            .to_string();
+        let value = format!(
+            "{} months, {} days and {} milliseconds",
+            bad.0, bad.1, bad.2
+        );
+        assert!(
+            e.contains("column c") && e.contains(&value) && e.contains(part),
+            "{e}"
+        );
+
+        // In a dictionary, whose values are checked when its page is
+        // decoded
+        let column = column_of_length(PhysicalType::FIXED_LEN_BYTE_ARRAY, 1, 0, 12);
+        let mut chunk = dictionary(2, &intervals(&[(0, 0, 0), bad]));
+        let mut page = v1_levels(&rle_run(2, 1));
+        page.push(1);
+        page.extend(rle_run(2, 0));
+        chunk.extend(plain_v1(2, Encoding::RLE_DICTIONARY, &page));
+        let mut r = reader(
+            chunk,
+            &column,
+            &meta(2, CompressionCodec::UNCOMPRESSED),
+            target,
+        )
+        .unwrap();
+        let e = r.read(2).unwrap_err().to_string();
+        assert!(e.contains(&value) && e.contains(part), "{e}");
+    }
+}
+
+/// The PLAIN INT96 of a Julian day and the nanoseconds of the day.
+fn int96(day: i32, nanos: i64) -> Vec<u8> {
+    [nanos.to_le_bytes().as_slice(), &day.to_le_bytes()].concat()
+}
+
+#[test]
+fn int96_below_the_unit_rounds_toward_negative_infinity() {
+    use arrow_schema::TimeUnit;
+    const EPOCH: i32 = 2_440_588;
+    const DAY: i64 = 86_400_000_000_000;
+    // Before and after the epoch, at the edges of a day; the last with
+    // nanoseconds of day out of a day, as some writers store them
+    let values = [
+        (EPOCH, 0),
+        (EPOCH, 1),
+        (EPOCH, 999_999_999),
+        (EPOCH - 1, DAY - 1),
+        (EPOCH - 1, 1),
+        (EPOCH - 1, 0),
+        (EPOCH - 100_000, 123_456_789_012),
+        (EPOCH + 100_000, 987_654_321_987),
+        (EPOCH, -1),
+        (EPOCH, -1_500_000_001),
+        (EPOCH, DAY + 1),
+    ];
+    let body: Vec<u8> = values.iter().flat_map(|&(d, n)| int96(d, n)).collect();
+    for (unit, per) in [
+        (TimeUnit::Second, 1_000_000_000i64),
+        (TimeUnit::Millisecond, 1_000_000),
+        (TimeUnit::Microsecond, 1_000),
+        (TimeUnit::Nanosecond, 1),
+    ] {
+        let target = DataType::Timestamp(unit, None);
+        let a = read_page(PhysicalType::INT96, 0, values.len() as u32, &body, &target).unwrap();
+        let got: Vec<i64> = match unit {
+            TimeUnit::Second => a.as_primitive::<TimestampSecondType>().values().to_vec(),
+            TimeUnit::Millisecond => a
+                .as_primitive::<TimestampMillisecondType>()
+                .values()
+                .to_vec(),
+            TimeUnit::Microsecond => a
+                .as_primitive::<TimestampMicrosecondType>()
+                .values()
+                .to_vec(),
+            TimeUnit::Nanosecond => a
+                .as_primitive::<TimestampNanosecondType>()
+                .values()
+                .to_vec(),
+        };
+        for (&(day, nanos), got) in values.iter().zip(got) {
+            let exact = i128::from(day - EPOCH) * i128::from(DAY) + i128::from(nanos);
+            let want = exact.div_euclid(i128::from(per));
+            assert_eq!(i128::from(got), want, "{unit:?} {day} {nanos}");
+            // Never later than the stored instant
+            assert!(i128::from(got) * i128::from(per) <= exact);
+        }
+    }
+
+    // Out of the range of the unit: an error, not a wrapped value
+    for (unit, day) in [
+        (TimeUnit::Nanosecond, EPOCH + 110_000),
+        (TimeUnit::Nanosecond, EPOCH - 110_000),
+        (TimeUnit::Microsecond, i32::MAX),
+        (TimeUnit::Second, i32::MAX),
+    ] {
+        let target = DataType::Timestamp(unit, None);
+        let ok = read_page(PhysicalType::INT96, 0, 1, &int96(day, 0), &target).is_ok();
+        assert_eq!(ok, unit == TimeUnit::Second, "{unit:?} {day}");
+    }
+}

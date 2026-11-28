@@ -99,8 +99,9 @@ impl Default for ArrowSchemaOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Int96Timestamp {
     /// The unit. The decoder fails on a value the unit cannot hold in an
-    /// `i64`, and in a unit other than nanoseconds on one with nanoseconds
-    /// below the unit (see [`LossyTarget::Int96BelowUnit`]).
+    /// `i64`; in a unit other than nanoseconds, it truncates the
+    /// nanoseconds below the unit toward negative infinity (see
+    /// [`LossyTarget::Int96BelowUnit`]).
     pub unit: TimeUnit,
     /// The timezone of the Arrow type; the values are not shifted.
     pub timezone: Option<Arc<str>>,
@@ -212,15 +213,17 @@ impl FieldMatching {
 /// [`Self::lossy`] says which part (in a dictionary too). They are accepted
 /// because arrow-rs stores `Interval(YearMonth)` and `Interval(DayTime)` as
 /// `INTERVAL` and embeds the type, and readers ask for `INT96` timestamps in
-/// coarser units (the `int96` option, a hint, a requested schema); a
-/// decoder fails on a value whose dropped part is not zero rather than lose
-/// it:
+/// coarser units (the `int96` option, a hint, a requested schema). What a
+/// decoder does with the dropped part:
 ///
-/// | Column | Target | Dropped ([`LossyTarget`]) |
-/// | --- | --- | --- |
-/// | `INTERVAL` | `Interval(YearMonth)` | the days and milliseconds ([`LossyTarget::IntervalDaysAndMillis`]) |
-/// | `INTERVAL` | `Interval(DayTime)` | the months ([`LossyTarget::IntervalMonths`]) |
-/// | `INT96` | `Timestamp(Second \| Millisecond \| Microsecond, _)` | the nanoseconds below the unit ([`LossyTarget::Int96BelowUnit`]) |
+/// | Column | Target | Dropped ([`LossyTarget`]) | A value whose dropped part is not zero |
+/// | --- | --- | --- | --- |
+/// | `INTERVAL` | `Interval(YearMonth)` | the days and milliseconds ([`LossyTarget::IntervalDaysAndMillis`]) | an error, naming the column, the value and the part |
+/// | `INTERVAL` | `Interval(DayTime)` | the months ([`LossyTarget::IntervalMonths`]) | an error, naming the column, the value and the part |
+/// | `INT96` | `Timestamp(Second \| Millisecond \| Microsecond, _)` | the nanoseconds below the unit ([`LossyTarget::Int96BelowUnit`]) | truncated toward negative infinity, silently: the instant read is never later than the one stored, as arrow-rs and Spark read it |
+///
+/// An `INT96` value outside the range of `i64` in the target unit is an
+/// error, whatever the unit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParquetField {
     field: FieldRef,
@@ -233,18 +236,25 @@ pub struct ParquetField {
 }
 
 /// The part of the stored values a leaf's type drops (see
-/// [`ParquetField`]). A decoder fails on a value whose dropped part is not
-/// zero.
+/// [`ParquetField`]), and what a decoder does with a value whose dropped
+/// part is not zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LossyTarget {
     /// `INTERVAL` read as `Interval(YearMonth)`: the days and the
-    /// milliseconds.
+    /// milliseconds. A value with days or milliseconds is an error that
+    /// names the column, the value and the part.
     IntervalDaysAndMillis,
-    /// `INTERVAL` read as `Interval(DayTime)`: the months.
+    /// `INTERVAL` read as `Interval(DayTime)`: the months. A value with
+    /// months is an error that names the column, the value and the part.
     IntervalMonths,
     /// `INT96` read as a timestamp in seconds, milliseconds or
-    /// microseconds: the nanoseconds below the unit.
+    /// microseconds: the nanoseconds below the unit, which are truncated
+    /// toward negative infinity without an error (floor division: the
+    /// instant read is never later than the one stored), as arrow-rs and
+    /// Spark read them; files of Impala store nanoseconds and are read at
+    /// microseconds. A value outside the range of `i64` in the unit is an
+    /// error.
     Int96BelowUnit,
 }
 

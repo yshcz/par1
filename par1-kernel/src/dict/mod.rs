@@ -1,10 +1,11 @@
-//! Dictionary interners, and the gather of decoded dictionaries
-//! ([`gather`]).
+//! Dictionary interners, the gather of decoded dictionaries ([`gather`]),
+//! and the keys of a dictionary array from dictionary indices ([`keys`]).
 
 pub mod bytes;
 pub mod fixed;
 pub mod gather;
 pub mod hash;
+pub mod keys;
 
 pub use bytes::ByteDictionary;
 pub use fixed::{Bits, FixedDictionary, FixedValue};

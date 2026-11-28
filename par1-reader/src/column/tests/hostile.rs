@@ -1184,17 +1184,27 @@ fn delta_and_split_pages_by_hand() {
                 .iter()
                 .map(|s| s.map(|i| i32::from_le_bytes(*fixed[i]))),
         ));
-        // Intervals are 12 bytes
+        // Intervals are 12 bytes; as `YearMonth`, their days and
+        // milliseconds must be zero
         let twelve = column_of_length(PhysicalType::FIXED_LEN_BYTE_ARRAY, 1, 0, 12);
-        let (chunk12, meta12) = paged(&slots, |valid, values| {
-            let v: Vec<Vec<u8>> = values
-                .iter()
-                .map(|&i| [&fixed[i][..], &[1; 8]].concat())
-                .collect();
-            let v: Vec<&[u8]> = v.iter().map(Vec::as_slice).collect();
-            optional_page(valid, encoding, &bytes_section(&v, encoding))
-        });
+        let intervals = |rest: [u8; 8]| {
+            paged(&slots, |valid, values| {
+                let v: Vec<Vec<u8>> = values
+                    .iter()
+                    .map(|&i| [&fixed[i][..], &rest].concat())
+                    .collect();
+                let v: Vec<&[u8]> = v.iter().map(Vec::as_slice).collect();
+                optional_page(valid, encoding, &bytes_section(&v, encoding))
+            })
+        };
+        let (chunk12, meta12) = intervals([0; 8]);
         read_as(&chunk12, &twelve, &meta12, &interval);
+        if slots.iter().any(Option::is_some) {
+            let (chunk12, meta12) = intervals([0, 0, 0, 0, 1, 0, 0, 0]);
+            let mut r = reader(chunk12, &twelve, &meta12, interval.data_type()).unwrap();
+            let e = r.read(slots.len()).unwrap_err().to_string();
+            assert!(e.contains("would lose its days and milliseconds"), "{e}");
+        }
         // Float16, 2 bytes
         let two = column_of_length(PhysicalType::FIXED_LEN_BYTE_ARRAY, 1, 0, 2);
         let (chunk2, meta2) = paged(&slots, |valid, values| {

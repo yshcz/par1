@@ -1,6 +1,11 @@
 //! The families of byte arrays: offsets and values ([`Offsets`], for
 //! `Utf8`, `Binary` and their `Large` forms) and views ([`Views`], for
-//! `Utf8View` and `BinaryView`).
+//! `Utf8View` and `BinaryView`), and their forms that replace invalid
+//! UTF-8 ([`lossy`]).
+
+mod lossy;
+
+pub(super) use lossy::{LossyOffsets, LossyViews};
 
 use std::sync::Arc;
 
