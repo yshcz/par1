@@ -593,6 +593,23 @@ fn hadoop_blocks(parts: &[&[u8]]) -> Vec<u8> {
     out
 }
 
+/// Hadoop framing as `BlockCompressorStream` writes one write larger than
+/// its buffer: one block per part, each the uncompressed length of the
+/// part and then a chunk per `chunk` bytes of it.
+fn hadoop_chunks(parts: &[&[u8]], chunk: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in parts {
+        out.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        for piece in part.chunks(chunk) {
+            let block = lz4_flex::block::compress(piece);
+            out.extend_from_slice(&(block.len() as u32).to_be_bytes());
+            out.extend_from_slice(&block);
+        }
+    }
+
+    out
+}
+
 fn brotli_stream(input: &[u8], quality: u32, lgwin: u32) -> Vec<u8> {
     let mut out = Vec::new();
     {
@@ -702,6 +719,23 @@ fn variants(codec: CompressionCodec) -> Vec<Variant> {
                     hadoop_blocks(&[parts[0], parts[2], parts[3]]),
                     &input,
                 ),
+                // `parquet` reads one chunk per block only.
+                Variant {
+                    parquet: false,
+                    ..variant(
+                        "Hadoop chunks",
+                        hadoop_chunks(&[parts[0], parts[2], parts[3]], 64 * KIB),
+                        &input,
+                    )
+                },
+                Variant {
+                    parquet: false,
+                    ..variant(
+                        "Hadoop 256 KiB chunks",
+                        hadoop_chunks(&[&input], 256 * KIB),
+                        &input,
+                    )
+                },
                 variant("frame", lz4_frame(&input, FrameInfo::new()), &input),
                 variant("linked frame", lz4_frame(&input, linked), &input),
                 // `parquet` reads only the first frame, and its
@@ -801,8 +835,10 @@ fn small_pages(codec: CompressionCodec) -> Vec<Variant> {
             let info = lz4_flex::frame::FrameInfo::new()
                 .block_mode(lz4_flex::frame::BlockMode::Linked)
                 .content_size(Some(input.len() as u64))
+                .block_checksums(true)
                 .content_checksum(true);
             pages.push(variant("Hadoop blocks", hadoop_blocks(&parts), &input));
+            pages.push(variant("Hadoop chunks", hadoop_chunks(&parts, 70), &input));
             pages.push(variant("frame", lz4_frame(&input, info), &input));
             pages.push(variant(
                 "raw block",
@@ -1005,6 +1041,96 @@ fn hostile_lz4() {
     );
 }
 
+/// Hadoop chunks that do not add up to their block, or the page.
+#[test]
+fn hostile_lz4_hadoop_chunks() {
+    let page = text(3000, 6);
+    let valid = hadoop_chunks(&[&page], 1000);
+    let with_len = |block_len: u32| {
+        let mut body = valid.clone();
+        body[..4].copy_from_slice(&block_len.to_be_bytes());
+        body
+    };
+
+    let mut empty_chunk = 3000u32.to_be_bytes().to_vec();
+    empty_chunk.extend_from_slice(&[0; 4]);
+    empty_chunk.extend_from_slice(&valid[4..]);
+
+    assert_rejects(
+        CompressionCodec::LZ4,
+        &[
+            ("block longer than its chunks", with_len(3001), 3001),
+            ("block shorter than its chunks", with_len(2999), 2999),
+            ("chunks past the block", with_len(2000), 2000),
+            ("chunks past the block, page claimed", with_len(2000), 3000),
+            ("empty chunk", empty_chunk, 3000),
+            ("truncated", valid[..valid.len() - 1].to_vec(), 3000),
+            ("claim too long", valid.clone(), 3001),
+            ("claim too short", valid.clone(), 2999),
+        ],
+    );
+}
+
+/// A frame whose header, block or content checksum does not match is
+/// rejected.
+#[test]
+fn lz4_frame_checksums() {
+    use lz4_flex::frame::FrameInfo;
+
+    let page = text(3000, 7);
+    let frame = lz4_frame(
+        &page,
+        FrameInfo::new()
+            .block_checksums(true)
+            .content_checksum(true),
+    );
+
+    // Magic, FLG, BD, the header checksum, one block (its length, data and
+    // checksum), the end mark and the content checksum.
+    assert_eq!(frame[4] & 0x08, 0, "a content size");
+    let block_len = u32::from_le_bytes(frame[7..11].try_into().unwrap()) & 0x7FFF_FFFF;
+    let block_end = 11 + block_len as usize;
+    assert_eq!(frame.len(), block_end + 12);
+
+    // Incompressible: the block is stored, so any byte of it is content.
+    let noise = random(3000, 8);
+    let stored = lz4_frame(&noise, FrameInfo::new().content_checksum(true));
+    assert_ne!(stored[10] & 0x80, 0, "a compressed block");
+
+    let mut d = decompressor(CompressionCodec::LZ4);
+    let mut seg = SegmentBuf::default();
+    check(
+        &mut d,
+        &mut seg,
+        &frame,
+        &page,
+        "block and content checksums",
+    );
+    check(&mut d, &mut seg, &stored, &noise, "content checksum");
+
+    let flip = |frame: &[u8], at: usize| {
+        let mut body = frame.to_vec();
+        body[at] ^= 1;
+        body
+    };
+
+    assert_rejects(
+        CompressionCodec::LZ4,
+        &[
+            ("header checksum", flip(&frame, 6), 3000),
+            ("block checksum", flip(&frame, block_end), 3000),
+            ("block data", flip(&frame, 20), 3000),
+            ("content checksum", flip(&frame, frame.len() - 1), 3000),
+            ("stored content", flip(&stored, 1000), 3000),
+            (
+                "stored content checksum",
+                flip(&stored, stored.len() - 2),
+                3000,
+            ),
+        ],
+    );
+}
+
 #[test]
 fn hostile_zstd() {
     let frame = zstd::bulk::compress(&text(1000, 3), 3).unwrap();
@@ -1072,6 +1198,124 @@ fn hostile_gzip() {
             ),
         ],
     );
+}
+
+/// A page of 5,000 empty members claiming the most their 100,000 bytes
+/// could hold fails (the unit tests check that it is zero-filled at most
+/// once), and holds an empty page.
+#[test]
+fn many_empty_gzip_members() {
+    let members = gzip_member(&[], 6).repeat(5000);
+    assert_eq!(members.len(), 100_000);
+    let mut d = decompressor(CompressionCodec::GZIP);
+    let len = members.len() * 1032;
+    assert!(d.decompress(&members, len, &mut Vec::new()).is_err());
+    assert!(
+        d.decompress_buf(&members, len, &mut SegmentBuf::default())
+            .is_err()
+    );
+
+    let mut seg = SegmentBuf::default();
+    assert_eq!(outcome(&mut d, &mut seg, &members, 0), Some(Vec::new()));
+}
+
+/// Pages near the largest expansion of each codec decompress: a bound
+/// tightened by mistake fails here. They expand 21.3 (Snappy), 254.9 (LZ4),
+/// 1027.5 (deflate) and 32202 (ZSTD) times.
+#[test]
+fn pages_near_the_expansion_bounds() {
+    let mut pages: Vec<(CompressionCodec, Vec<u8>, Vec<u8>, usize)> = Vec::new();
+
+    // Snappy (22): one literal, then copies of 64 bytes, 3 bytes each.
+    let copies = 10_000;
+    let len = 1 + 64 * copies;
+    let mut snappy = Vec::new();
+    let mut n = len;
+    while n >= 0x80 {
+        snappy.push(n as u8 | 0x80);
+        n >>= 7;
+    }
+    snappy.push(n as u8);
+    snappy.extend_from_slice(&[0x00, b'a']);
+    for _ in 0..copies {
+        snappy.extend_from_slice(&[(63 << 2) | 2, 1, 0]);
+    }
+    pages.push((CompressionCodec::SNAPPY, snappy, vec![b'a'; len], 21));
+
+    // LZ4 (255): one literal and one match as long as its length bytes make
+    // it, then an empty last sequence.
+    let len = 4 * MIB;
+    let mut lz4 = vec![0x1F, b'a', 1, 0];
+    let mut extension = len - 1 - 19;
+    while extension >= 255 {
+        lz4.push(255);
+        extension -= 255;
+    }
+    lz4.extend_from_slice(&[extension as u8, 0x00]);
+    let mut hadoop = (len as u32).to_be_bytes().to_vec();
+    hadoop.extend_from_slice(&(lz4.len() as u32).to_be_bytes());
+    hadoop.extend_from_slice(&lz4);
+    let page = vec![b'a'; len];
+    pages.push((CompressionCodec::LZ4_RAW, lz4.clone(), page.clone(), 254));
+    pages.push((CompressionCodec::LZ4, lz4, page.clone(), 254));
+    pages.push((CompressionCodec::LZ4, hadoop, page, 254));
+
+    // Deflate (1032): zeros, as zlib-rs compresses them.
+    let zeros = vec![0; 16 * MIB];
+    pages.push((CompressionCodec::GZIP, gzip_member(&zeros, 9), zeros, 1027));
+
+    // ZSTD (32768): a frame of 128 RLE blocks of 128 KiB, 4 bytes each.
+    let blocks = 128;
+    let len = blocks * 128 * KIB;
+    let mut zstd = vec![0x28, 0xB5, 0x2F, 0xFD, 0xA0];
+    zstd.extend_from_slice(&(len as u32).to_le_bytes());
+    for block in 0..blocks {
+        let header = ((128 * KIB as u32) << 3) | (1 << 1) | u32::from(block == blocks - 1);
+        zstd.extend_from_slice(&header.to_le_bytes()[..3]);
+        zstd.push(b'a');
+    }
+    pages.push((CompressionCodec::ZSTD, zstd, vec![b'a'; len], 32200));
+
+    let mut seg = SegmentBuf::default();
+    for (codec, body, page, floor) in pages {
+        assert!(
+            page.len() > body.len() * floor,
+            "{codec}: {} times",
+            page.len() / body.len()
+        );
+        let mut d = decompressor(codec);
+        check(&mut d, &mut seg, &body, &page, "near the bound");
+    }
+}
+
+/// An empty `Vec` or `SegmentBuf` grows to exactly the page, and one that
+/// holds pages grows amortized.
+#[test]
+fn appending_pages_grows_amortized() {
+    let page = text(1000, 9);
+    for codec in all_codecs() {
+        let body = compress(codec, &page);
+        let mut d = decompressor(codec);
+        let mut vec = Vec::new();
+        let mut seg = SegmentBuf::default();
+        d.decompress(&body, page.len(), &mut vec).unwrap();
+        d.decompress_buf(&body, page.len(), &mut seg).unwrap();
+        assert_eq!((vec.capacity(), seg.capacity()), (1000, 1000), "{codec}");
+
+        let before = allocations();
+        for _ in 1..256 {
+            d.decompress(&body, page.len(), &mut vec).unwrap();
+            d.decompress_buf(&body, page.len(), &mut seg).unwrap();
+        }
+
+        let allocated = allocations() - before;
+        if codec.codec() != CompressionCodec::BROTLI {
+            assert!(allocated <= 2 * 9, "{codec}: {allocated}");
+        }
+
+        let pages = page.repeat(256);
+        assert!(vec == pages && seg.as_slice() == pages, "{codec}");
+    }
 }
 
 #[test]

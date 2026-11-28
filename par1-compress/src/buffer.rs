@@ -96,15 +96,23 @@ impl SegmentBuf {
         }
     }
 
-    /// [`Self::reserve`] of exactly `additional` bytes that reports an
-    /// allocation failure or a capacity overflow instead of aborting.
-    pub(crate) fn try_reserve_exact(
+    /// [`Self::reserve`] that reports an allocation failure or a capacity
+    /// overflow instead of aborting. An empty buffer grows to exactly
+    /// `additional` bytes, one that holds bytes as `Vec::reserve` does
+    /// (amortized), so that appending many pages does not reallocate for
+    /// each.
+    pub(crate) fn try_reserve(
         &mut self,
         additional: usize,
     ) -> Result<(), std::collections::TryReserveError> {
         let need = self.len.saturating_add(additional);
         if need > self.buf.capacity() {
-            self.buf.try_reserve_exact(need - self.buf.len())?;
+            let missing = need - self.buf.len();
+            if self.len == 0 {
+                self.buf.try_reserve_exact(missing)?;
+            } else {
+                self.buf.try_reserve(missing)?;
+            }
         }
 
         Ok(())

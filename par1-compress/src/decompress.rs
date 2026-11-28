@@ -9,6 +9,9 @@ use par1_format::types::CompressionCodec;
 
 use crate::{MAX_PAGE_LEN, SegmentBuf};
 
+#[cfg(test)]
+mod tests;
+
 /// A decompressor for one Parquet codec, created once per column chunk
 /// reader and reused for every page.
 ///
@@ -26,14 +29,20 @@ use crate::{MAX_PAGE_LEN, SegmentBuf};
 /// | `ZSTD`    | uninitialised, no zero-fill                    | nothing after warm-up     |
 /// | `LZ4_RAW` | after zero-filling it                          | nothing                   |
 /// | `LZ4`     | after zero-filling it                          | nothing                   |
-/// | `GZIP`    | uninitialised, no zero-fill                    | nothing after warm-up [^gzip] |
-/// | `BROTLI`  | after zero-filling as the output grows, at most twice what it holds | a new decoder [^brotli] |
+/// | `GZIP`    | uninitialised, no zero-fill; after zero-filling it with only `flate2-rust_backend` [^miniz] | nothing after warm-up [^gzip] |
+/// | `BROTLI`  | after zero-filling as the output grows: at most the page, and at most the largest of 64 KiB, 4 times the input and twice the output | a new decoder [^brotli] |
 ///
 /// The zero-fill covers only the bytes past the high-water mark of a
 /// [`SegmentBuf`], and none of an initialized `&mut [u8]` given to
 /// [`Self::decompress_into`]. It is unavoidable in safe code: `snap`,
 /// `lz4_flex` and `brotli` only write into `&mut [u8]`. zstd and `flate2`'s
 /// `decompress_uninit` write into uninitialised memory.
+///
+/// [^miniz]: With miniz_oxide as its backend, `flate2`'s
+/// `decompress_uninit` zero-fills all the output space of every call; the
+/// zlib-rs backend (`flate2-zlib-rs`, or any crate that enables
+/// `flate2/zlib-rs`) does not. miniz_oxide also zero-fills its 32 KiB window
+/// at each gzip member.
 ///
 /// [^gzip]: The inflate state and its window are allocated on the first
 /// page and reset, not freed, between pages and members.
@@ -48,8 +57,9 @@ use crate::{MAX_PAGE_LEN, SegmentBuf};
 /// The claimed length is trusted only as an upper bound: nothing is written
 /// or allocated past it, so no stream can expand beyond it. Before any work
 /// a claim the input cannot produce is rejected: it must match the sizes the
-/// stream records (the Snappy preamble, the content sizes of ZSTD and LZ4
-/// frames, the Hadoop LZ4 prefixes) and stay within the codec's largest
+/// stream records (the Snappy preamble, the content sizes of ZSTD frames;
+/// for `LZ4`, the Hadoop prefixes, or the length its LZ4 frames or raw block
+/// decode to, read from their sequences) and stay within the codec's largest
 /// expansion of the input (Snappy 22, LZ4 255, deflate 1032 and ZSTD 32768
 /// times; Brotli has no useful bound). Within that, the destination is
 /// reserved up front at the claimed length, at most [`MAX_PAGE_LEN`]:
@@ -62,11 +72,16 @@ use crate::{MAX_PAGE_LEN, SegmentBuf};
 ///   length checked.
 /// * `ZSTD`: any number of frames, with or without their content size, and
 ///   skippable frames.
-/// * `LZ4`: as Arrow C++ and arrow-rs read it, tried in order: Hadoop framing
-///   (blocks each with a big-endian uncompressed and compressed length, as
-///   [`crate::Compressor`] and parquet-mr write), then LZ4 frames (any
-///   number, skippable ones included, linked or independent blocks; their
-///   checksums are not verified), then one raw LZ4 block.
+/// * `LZ4`: tried in order, as arrow-rs reads it: Hadoop framing, then LZ4
+///   frames, then one raw LZ4 block (Arrow C++ tries Hadoop framing, then a
+///   raw block). Hadoop framing is a sequence of blocks, each a big-endian
+///   uncompressed length followed by chunks, each a big-endian compressed
+///   length and an LZ4 block, until the chunks hold the block: one chunk per
+///   block as [`crate::Compressor`], parquet-mr and Arrow write it, several
+///   where Hadoop's `BlockCompressorStream` splits a write larger than its
+///   buffer. LZ4 frames: any number, skippable ones included, linked or
+///   independent blocks, with their header, block and content checksums
+///   verified.
 pub struct Decompressor {
     codec: CompressionCodec,
     inner: Codec,
@@ -130,9 +145,9 @@ impl Decompressor {
     /// Decompresses `input` and appends exactly `uncompressed_len` bytes to
     /// `out`.
     ///
-    /// Reserves exactly what is missing for `uncompressed_len` bytes, so
-    /// appending several pages to one `Vec` should reserve for all of them
-    /// first. On an error the length of `out` is as it was.
+    /// An empty `out` grows to exactly `uncompressed_len` bytes; one that
+    /// already holds pages grows as `Vec::reserve` does (amortized, at least
+    /// doubling). On an error the length of `out` is as it was.
     pub fn decompress(
         &mut self,
         input: &[u8],
@@ -140,8 +155,12 @@ impl Decompressor {
         out: &mut Vec<u8>,
     ) -> Result<()> {
         self.check_claim(input, uncompressed_len)?;
-        out.try_reserve_exact(uncompressed_len)
-            .map_err(|e| reserve_failed(uncompressed_len, &e))?;
+        if out.is_empty() {
+            out.try_reserve_exact(uncompressed_len)
+        } else {
+            out.try_reserve(uncompressed_len)
+        }
+        .map_err(|e| reserve_failed(uncompressed_len, &e))?;
         let start = out.len();
         let mut dst = Dst::uninit(&mut out.spare_capacity_mut()[..uncompressed_len]);
         self.decompress_dst(input, &mut dst)?;
@@ -162,7 +181,7 @@ impl Decompressor {
         out: &mut SegmentBuf,
     ) -> Result<()> {
         self.check_claim(input, uncompressed_len)?;
-        out.try_reserve_exact(uncompressed_len)
+        out.try_reserve(uncompressed_len)
             .map_err(|e| reserve_failed(uncompressed_len, &e))?;
         let (spare, initialized) = out.spare_mut(uncompressed_len);
 
@@ -226,8 +245,8 @@ impl Decompressor {
             Codec::Snappy(_) => check_snappy_len(input, len),
             #[cfg(feature = "zstd")]
             Codec::Zstd(_) => check_zstd_len(input, len),
-            // The Hadoop prefixes are checked in `decompress_lz4_hadoop`:
-            // the input may be in another LZ4 variant.
+            // The sizes LZ4 records are checked in `decompress_lz4`, per
+            // variant, before it zero-fills the page.
             #[cfg(any(feature = "lz4", feature = "flate2", feature = "brotli"))]
             _ => Ok(()),
         };
@@ -281,9 +300,9 @@ impl Decompressor {
             #[cfg(feature = "lz4")]
             Codec::Lz4Raw => decompress_lz4_raw(input, dst.init_to(dst.len())),
             #[cfg(feature = "lz4")]
-            Codec::Lz4Hadoop => decompress_lz4(input, dst.init_to(dst.len())),
+            Codec::Lz4Hadoop => decompress_lz4(input, dst),
             #[cfg(feature = "flate2")]
-            Codec::Gzip(ref mut inflate) => decompress_gzip(inflate, input, dst),
+            Codec::Gzip(ref mut inflate) => decompress_gzip(inflate, input, dst, INFLATE_UNINIT),
             #[cfg(feature = "brotli")]
             Codec::Brotli => decompress_brotli(input, dst),
         };
@@ -379,6 +398,8 @@ impl<'a> Dst<'a> {
     fn init_to(&mut self, n: usize) -> &mut [u8] {
         let n = n.min(self.buf.len());
         if self.init < n {
+            #[cfg(test)]
+            tests::count_zeroed(n - self.init);
             self.buf[self.init..n].fill(MaybeUninit::new(0));
             self.init = n;
         }
@@ -587,16 +608,25 @@ fn decompress_lz4_raw(input: &[u8], dst: &mut [u8]) -> std::result::Result<(), S
 }
 
 /// The deprecated `LZ4` codec: Hadoop framing, else LZ4 frames, else a raw
-/// block.
+/// block. Each variant is decompressed only if the sizes it records, read
+/// without output, add up to the page, so the page is zero-filled only for
+/// a claim that some variant backs.
 #[cfg(feature = "lz4")]
-fn decompress_lz4(input: &[u8], dst: &mut [u8]) -> std::result::Result<(), String> {
-    let hadoop = match decompress_lz4_hadoop(input, dst) {
-        Ok(()) => return Ok(()),
+fn decompress_lz4(input: &[u8], dst: &mut Dst<'_>) -> std::result::Result<(), String> {
+    let len = dst.len();
+    let hadoop = match check_lz4_hadoop(input, len) {
+        Ok(()) => match decompress_lz4_hadoop(input, dst.init_to(len)) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        },
         Err(e) => e,
     };
 
     let frame = if is_lz4_frame(input) {
-        match decompress_lz4_frames(input, dst) {
+        let decoded = lz4_frames_len(input)
+            .and_then(|n| holds(n, len, "the frames"))
+            .and_then(|()| decompress_lz4_frames(input, dst.init_to(len)));
+        match decoded {
             Ok(()) => return Ok(()),
             Err(e) => e,
         }
@@ -604,66 +634,181 @@ fn decompress_lz4(input: &[u8], dst: &mut [u8]) -> std::result::Result<(), Strin
         "no frame magic".to_string()
     };
 
-    decompress_lz4_raw(input, dst).map_err(|raw| {
-        format!(
-            "not Hadoop-framed ({hadoop}), not LZ4 frames ({frame}), not a raw LZ4 block ({raw})"
-        )
-    })
-}
-
-/// Splits one Hadoop block off `input`: its uncompressed length and its
-/// compressed bytes.
-#[cfg(feature = "lz4")]
-fn hadoop_block<'a>(input: &mut &'a [u8]) -> std::result::Result<(usize, &'a [u8]), String> {
-    let prefix = take_array::<8>(input)?;
-    let [d0, d1, d2, d3, c0, c1, c2, c3] = prefix;
-    let uncompressed = u32::from_be_bytes([d0, d1, d2, d3]) as usize;
-    let compressed = u32::from_be_bytes([c0, c1, c2, c3]) as usize;
-    let block = take(input, compressed)
-        .map_err(|_| format!("a block of {compressed} bytes is truncated"))?;
-    Ok((uncompressed, block))
+    lz4_block_len(input)
+        .and_then(|n| holds(n, len, "the block"))
+        .and_then(|()| decompress_lz4_raw(input, dst.init_to(len)))
+        .map_err(|raw| {
+            format!(
+                "not Hadoop-framed ({hadoop}), not LZ4 frames ({frame}), not a raw LZ4 block ({raw})"
+            )
+        })
 }
 
 #[cfg(feature = "lz4")]
-fn decompress_lz4_hadoop(input: &[u8], dst: &mut [u8]) -> std::result::Result<(), String> {
-    // The prefixes must account for exactly the input and the page before
-    // any block is decompressed.
-    let mut rest = input;
-    let mut total = 0usize;
-    while !rest.is_empty() {
-        let (uncompressed, _) = hadoop_block(&mut rest)?;
-        total = total.saturating_add(uncompressed);
-    }
-
-    if total != dst.len() {
-        return Err(format!("the blocks hold {total} bytes"));
-    }
-
-    let mut rest = input;
-    let mut pos = 0;
-    while !rest.is_empty() {
-        let (uncompressed, block) = hadoop_block(&mut rest)?;
-        let end = pos + uncompressed;
-        let out = dst
-            .get_mut(pos..end)
-            .ok_or("the blocks hold more than the page")?;
-
-        // Hadoop writes an empty input as an empty block, which `lz4_flex`
-        // rejects.
-        if !(uncompressed == 0 && block.is_empty()) {
-            let written =
-                lz4_flex::block::decompress_into(block, out).map_err(|e| e.to_string())?;
-            if written != uncompressed {
-                return Err(format!(
-                    "a block of {uncompressed} bytes decompresses to {written}"
-                ));
-            }
-        }
-
-        pos = end;
+fn holds(n: usize, len: usize, what: &str) -> std::result::Result<(), String> {
+    if n != len {
+        return Err(format!("{what} hold {n} bytes"));
     }
 
     Ok(())
+}
+
+/// The length a raw LZ4 block decompresses to, read from its sequences
+/// without decompressing it. It fails where `lz4_flex` fails for want of
+/// bytes; match offsets are left to `lz4_flex`.
+#[cfg(feature = "lz4")]
+fn lz4_block_len(mut input: &[u8]) -> std::result::Result<usize, String> {
+    /// The bytes that extend a length field of 15: their sum, up to and
+    /// including the first that is not 255.
+    fn extension(input: &mut &[u8]) -> std::result::Result<usize, String> {
+        let mut n = 0usize;
+        loop {
+            let [byte] = take_array(input)?;
+            n = n.saturating_add(usize::from(byte));
+            if byte != 0xFF {
+                return Ok(n);
+            }
+        }
+    }
+
+    let mut len = 0usize;
+    loop {
+        let [token] = take_array(&mut input)?;
+        let mut literals = usize::from(token >> 4);
+        if literals == 15 {
+            literals = literals.saturating_add(extension(&mut input)?);
+        }
+
+        take(&mut input, literals)?;
+        len = len.saturating_add(literals);
+
+        // The last sequence has literals only.
+        if input.is_empty() {
+            return Ok(len);
+        }
+
+        take_array::<2>(&mut input)?;
+        let mut matched = usize::from(token & 0xF) + 4;
+        if token & 0xF == 0xF {
+            matched = matched.saturating_add(extension(&mut input)?);
+        }
+
+        len = len.saturating_add(matched);
+        if input.is_empty() {
+            return Err("the block ends with a match".to_string());
+        }
+    }
+}
+
+#[cfg(feature = "lz4")]
+fn be_u32(input: &mut &[u8]) -> std::result::Result<usize, String> {
+    Ok(u32::from_be_bytes(take_array(input)?) as usize)
+}
+
+/// Splits one Hadoop chunk off `input`: its compressed bytes.
+#[cfg(feature = "lz4")]
+fn hadoop_chunk<'a>(input: &mut &'a [u8]) -> std::result::Result<&'a [u8], String> {
+    let compressed = be_u32(input)?;
+    take(input, compressed).map_err(|_| format!("a chunk of {compressed} bytes is truncated"))
+}
+
+/// Checks that the Hadoop framing of `input` holds exactly `len` bytes,
+/// without decompressing it: as blocks of one chunk each, by their
+/// uncompressed lengths, else as blocks of several chunks, whose lengths
+/// are read from their sequences.
+#[cfg(feature = "lz4")]
+fn check_lz4_hadoop(input: &[u8], len: usize) -> std::result::Result<(), String> {
+    let mut rest = input;
+    let mut total = 0usize;
+    let one_chunk_each = loop {
+        if rest.is_empty() {
+            break true;
+        }
+
+        let Ok(block_len) = be_u32(&mut rest) else {
+            break false;
+        };
+        if hadoop_chunk(&mut rest).is_err() {
+            break false;
+        }
+
+        total = total.saturating_add(block_len);
+    };
+
+    if one_chunk_each && total == len {
+        return Ok(());
+    }
+
+    let mut rest = input;
+    let mut total = 0usize;
+    while !rest.is_empty() {
+        let block_len = be_u32(&mut rest)?;
+        let mut left = block_len;
+        loop {
+            let chunk = hadoop_chunk(&mut rest)?;
+            let n = if chunk.is_empty() {
+                0
+            } else {
+                lz4_block_len(chunk)?
+            };
+
+            left = left
+                .checked_sub(n)
+                .ok_or_else(|| format!("a block of {block_len} bytes has more in its chunks"))?;
+            if left == 0 {
+                break;
+            }
+
+            if n == 0 {
+                return Err("an empty chunk in a block".to_string());
+            }
+        }
+
+        total = total.saturating_add(block_len);
+        if total > len {
+            return Err(format!("the blocks hold at least {total} bytes"));
+        }
+    }
+
+    holds(total, len, "the blocks")
+}
+
+/// Called after [`check_lz4_hadoop`].
+#[cfg(feature = "lz4")]
+fn decompress_lz4_hadoop(input: &[u8], dst: &mut [u8]) -> std::result::Result<(), String> {
+    let mut rest = input;
+    let mut pos = 0usize;
+    while !rest.is_empty() {
+        let block_len = be_u32(&mut rest)?;
+        let end = pos
+            .checked_add(block_len)
+            .filter(|&end| end <= dst.len())
+            .ok_or("the blocks hold more than the page")?;
+
+        loop {
+            let chunk = hadoop_chunk(&mut rest)?;
+            let out = dst.get_mut(pos..end).ok_or("a chunk overran its block")?;
+
+            // Hadoop writes an empty input as an empty chunk, which
+            // `lz4_flex` rejects.
+            let written = if chunk.is_empty() {
+                0
+            } else {
+                lz4_flex::block::decompress_into(chunk, out).map_err(|e| e.to_string())?
+            };
+
+            pos += written.min(out.len());
+            if pos == end {
+                break;
+            }
+
+            if written == 0 {
+                return Err("an empty chunk in a block".to_string());
+            }
+        }
+    }
+
+    holds(pos, dst.len(), "the blocks")
 }
 
 #[cfg(feature = "lz4")]
@@ -685,12 +830,37 @@ fn is_lz4_frame(input: &[u8]) -> bool {
         .is_some_and(|magic| magic == LZ4_FRAME_MAGIC || magic & !0xF == LZ4_SKIPPABLE_MAGIC)
 }
 
-/// Decompresses a sequence of LZ4 frames (the format of `lz4 -c`), without
-/// verifying their checksums.
+/// The descriptor of an LZ4 frame.
 #[cfg(feature = "lz4")]
-fn decompress_lz4_frames(mut input: &[u8], dst: &mut [u8]) -> std::result::Result<(), String> {
+struct Lz4Frame {
+    linked: bool,
+    block_max: usize,
+    content_size: Option<u64>,
+}
+
+/// What [`walk_lz4_frames`] finds, in order.
+#[cfg(feature = "lz4")]
+enum Lz4Item<'a> {
+    Frame(Lz4Frame),
+    /// A block, stored uncompressed or not.
+    Block {
+        data: &'a [u8],
+        stored: bool,
+    },
+    /// The end of a frame, with its content checksum if it has one.
+    End(Option<u32>),
+}
+
+/// Walks a sequence of LZ4 frames (the format of `lz4 -c`), skippable ones
+/// included, checking the header checksums and, with `verify_blocks`, the
+/// block checksums (xxHash32 of the stored block).
+#[cfg(feature = "lz4")]
+fn walk_lz4_frames<'a>(
+    mut input: &'a [u8],
+    verify_blocks: bool,
+    mut visit: impl FnMut(Lz4Item<'a>) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
     let u32_le = |b: [u8; 4]| u32::from_le_bytes(b);
-    let mut pos = 0;
 
     while !input.is_empty() {
         let magic = u32_le(take_array(&mut input)?);
@@ -704,6 +874,7 @@ fn decompress_lz4_frames(mut input: &[u8], dst: &mut [u8]) -> std::result::Resul
             return Err(format!("unknown frame magic {magic:#010x}"));
         }
 
+        let descriptor = input;
         let [flags, block_descriptor] = take_array(&mut input)?;
         if flags >> 6 != 1 || flags & 0x02 != 0 || block_descriptor & 0x8F != 0 {
             return Err(format!(
@@ -719,28 +890,29 @@ fn decompress_lz4_frames(mut input: &[u8], dst: &mut [u8]) -> std::result::Resul
             code => return Err(format!("invalid block maximum size code {code}")),
         };
 
-        let linked = flags & 0x20 == 0;
-        let block_checksums = flags & 0x10 != 0;
-        let content_checksum = flags & 0x04 != 0;
+        if flags & 0x01 != 0 {
+            return Err("the frame needs a dictionary".to_string());
+        }
+
         let content_size = if flags & 0x08 != 0 {
             Some(u64::from_le_bytes(take_array(&mut input)?))
         } else {
             None
         };
 
-        if flags & 0x01 != 0 {
-            return Err("the frame needs a dictionary".to_string());
+        let descriptor = &descriptor[..descriptor.len() - input.len()];
+        let [header_checksum] = take_array(&mut input)?;
+        if (xxh32(descriptor, 0) >> 8) as u8 != header_checksum {
+            return Err("frame header checksum mismatch".to_string());
         }
 
-        // The header checksum.
-        take(&mut input, 1)?;
-
-        let frame_start = pos;
-        if let Some(size) = content_size
-            && size > (dst.len() - pos) as u64
-        {
-            return Err(format!("a frame of {size} bytes exceeds the page"));
-        }
+        let block_checksums = flags & 0x10 != 0;
+        let content_checksum = flags & 0x04 != 0;
+        visit(Lz4Item::Frame(Lz4Frame {
+            linked: flags & 0x20 == 0,
+            block_max,
+            content_size,
+        }))?;
 
         loop {
             let word = u32_le(take_array(&mut input)?);
@@ -755,52 +927,202 @@ fn decompress_lz4_frames(mut input: &[u8], dst: &mut [u8]) -> std::result::Resul
                 ));
             }
 
-            let block = take(&mut input, size)?;
-            let (before, after) = dst.split_at_mut(pos);
-            let limit = after.len().min(block_max);
-            let out = &mut after[..limit];
-            let written = if word & 0x8000_0000 != 0 {
-                out.get_mut(..size)
-                    .ok_or("the frames hold more than the page")?
-                    .copy_from_slice(block);
-                size
-            } else if linked {
-                let dict = &before[pos.saturating_sub(LZ4_WINDOW).max(frame_start)..];
-                lz4_flex::block::decompress_into_with_dict(block, out, dict)
-                    .map_err(|e| e.to_string())?
-            } else {
-                lz4_flex::block::decompress_into(block, out).map_err(|e| e.to_string())?
-            };
-
-            pos = pos
-                .checked_add(written)
-                .filter(|&end| end <= dst.len())
-                .ok_or("lz4_flex reported more than it was given")?;
-
+            let data = take(&mut input, size)?;
             if block_checksums {
-                take(&mut input, 4)?;
+                let checksum = u32_le(take_array(&mut input)?);
+                if verify_blocks && xxh32(data, 0) != checksum {
+                    return Err("block checksum mismatch".to_string());
+                }
             }
+
+            visit(Lz4Item::Block {
+                data,
+                stored: word & 0x8000_0000 != 0,
+            })?;
         }
 
-        if content_checksum {
-            take(&mut input, 4)?;
-        }
+        let checksum = if content_checksum {
+            Some(u32_le(take_array(&mut input)?))
+        } else {
+            None
+        };
 
-        if let Some(size) = content_size
-            && (pos - frame_start) as u64 != size
-        {
-            return Err(format!(
-                "a frame of {size} bytes decompresses to {}",
-                pos - frame_start
-            ));
-        }
-    }
-
-    if pos != dst.len() {
-        return Err(format!("the frames hold {pos} bytes"));
+        visit(Lz4Item::End(checksum))?;
     }
 
     Ok(())
+}
+
+/// The length a sequence of LZ4 frames decompresses to, read from the
+/// lengths of their blocks' sequences and checked against the content sizes
+/// they record, with their header and block checksums verified.
+#[cfg(feature = "lz4")]
+fn lz4_frames_len(input: &[u8]) -> std::result::Result<usize, String> {
+    let mut total = 0usize;
+    let mut frame_len = 0usize;
+    let mut frame = None;
+    walk_lz4_frames(input, true, |item| {
+        match item {
+            Lz4Item::Frame(descriptor) => {
+                frame_len = 0;
+                frame = Some(descriptor);
+            }
+            Lz4Item::Block { data, stored } => {
+                let block_max = frame.as_ref().map_or(0, |f| f.block_max);
+                let n = if stored {
+                    data.len()
+                } else {
+                    lz4_block_len(data)?
+                };
+                if n > block_max {
+                    return Err(format!(
+                        "a block of {n} bytes exceeds the frame's maximum of {block_max}"
+                    ));
+                }
+
+                frame_len = frame_len.saturating_add(n);
+            }
+            Lz4Item::End(_) => {
+                if let Some(size) = frame.as_ref().and_then(|f| f.content_size)
+                    && size != frame_len as u64
+                {
+                    return Err(format!("a frame of {size} bytes holds {frame_len}"));
+                }
+
+                total = total.saturating_add(frame_len);
+            }
+        }
+
+        Ok(())
+    })?;
+
+    Ok(total)
+}
+
+/// Called after [`lz4_frames_len`] (which verifies the block checksums);
+/// verifies the content checksums.
+#[cfg(feature = "lz4")]
+fn decompress_lz4_frames(input: &[u8], dst: &mut [u8]) -> std::result::Result<(), String> {
+    let mut pos = 0;
+    let mut frame_start = 0;
+    let mut frame = None;
+
+    walk_lz4_frames(input, false, |item| {
+        match item {
+            Lz4Item::Frame(descriptor) => {
+                frame_start = pos;
+                frame = Some(descriptor);
+            }
+            Lz4Item::Block { data, stored } => {
+                let (linked, block_max) = frame
+                    .as_ref()
+                    .map_or((false, 0), |f| (f.linked, f.block_max));
+                let (before, after) = dst.split_at_mut(pos);
+                let limit = after.len().min(block_max);
+                let out = &mut after[..limit];
+                let written = if stored {
+                    out.get_mut(..data.len())
+                        .ok_or("the frames hold more than the page")?
+                        .copy_from_slice(data);
+                    data.len()
+                } else if linked {
+                    let dict = &before[pos.saturating_sub(LZ4_WINDOW).max(frame_start)..];
+                    lz4_flex::block::decompress_into_with_dict(data, out, dict)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    lz4_flex::block::decompress_into(data, out).map_err(|e| e.to_string())?
+                };
+
+                pos = pos
+                    .checked_add(written)
+                    .filter(|&end| end <= dst.len())
+                    .ok_or("lz4_flex reported more than it was given")?;
+            }
+            Lz4Item::End(checksum) => {
+                let content = &dst[frame_start..pos];
+                if let Some(size) = frame.as_ref().and_then(|f| f.content_size)
+                    && size != content.len() as u64
+                {
+                    return Err(format!(
+                        "a frame of {size} bytes decompresses to {}",
+                        content.len()
+                    ));
+                }
+
+                if checksum.is_some_and(|checksum| xxh32(content, 0) != checksum) {
+                    return Err("content checksum mismatch".to_string());
+                }
+            }
+        }
+
+        Ok(())
+    })?;
+
+    holds(pos, dst.len(), "the frames")
+}
+
+/// xxHash32 of `input`, the checksum of LZ4 frames.
+#[cfg(feature = "lz4")]
+fn xxh32(input: &[u8], seed: u32) -> u32 {
+    const P1: u32 = 0x9E37_79B1;
+    const P2: u32 = 0x85EB_CA77;
+    const P3: u32 = 0xC2B2_AE3D;
+    const P4: u32 = 0x27D4_EB2F;
+    const P5: u32 = 0x1656_67B1;
+
+    let round = |acc: u32, lane: &[u8; 4]| {
+        acc.wrapping_add(u32::from_le_bytes(*lane).wrapping_mul(P2))
+            .rotate_left(13)
+            .wrapping_mul(P1)
+    };
+
+    let (stripes, tail) = input.as_chunks::<16>();
+    let mut h = if stripes.is_empty() {
+        seed.wrapping_add(P5)
+    } else {
+        let mut v = [
+            seed.wrapping_add(P1).wrapping_add(P2),
+            seed.wrapping_add(P2),
+            seed,
+            seed.wrapping_sub(P1),
+        ];
+        for stripe in stripes {
+            let (lanes, _) = stripe.as_chunks::<4>();
+            for (v, lane) in v.iter_mut().zip(lanes) {
+                *v = round(*v, lane);
+            }
+        }
+
+        let [v1, v2, v3, v4] = v;
+        v1.rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18))
+    };
+
+    // The length is added modulo 2^32.
+    h = h.wrapping_add(input.len() as u32);
+
+    let (words, bytes) = tail.as_chunks::<4>();
+    for word in words {
+        h = h
+            .wrapping_add(u32::from_le_bytes(*word).wrapping_mul(P3))
+            .rotate_left(17)
+            .wrapping_mul(P4);
+    }
+
+    for &byte in bytes {
+        h = h
+            .wrapping_add(u32::from(byte).wrapping_mul(P5))
+            .rotate_left(11)
+            .wrapping_mul(P1);
+    }
+
+    h ^= h >> 15;
+    h = h.wrapping_mul(P2);
+    h ^= h >> 13;
+    h = h.wrapping_mul(P3);
+    h ^ (h >> 16)
 }
 
 #[cfg(feature = "flate2")]
@@ -860,12 +1182,22 @@ fn gzip_header(input: &mut &[u8]) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Decompresses one or more concatenated gzip members.
+/// Whether `flate2`'s inflate writes into uninitialised memory as it is.
+/// With miniz_oxide as the backend (`flate2-rust_backend` alone),
+/// `decompress_uninit` zero-fills all the output space of every call, the
+/// rest of the page once per gzip member; zlib-rs, which `flate2-zlib-rs`
+/// selects over miniz_oxide, does not.
+#[cfg(feature = "flate2")]
+const INFLATE_UNINIT: bool = cfg!(feature = "flate2-zlib-rs");
+
+/// Decompresses one or more concatenated gzip members: into the
+/// uninitialised page with `uninit`, else into the page zero-filled once.
 #[cfg(feature = "flate2")]
 fn decompress_gzip(
     inflate: &mut flate2::Decompress,
     mut input: &[u8],
     dst: &mut Dst<'_>,
+    uninit: bool,
 ) -> std::result::Result<(), String> {
     use flate2::{FlushDecompress, Status};
 
@@ -878,11 +1210,15 @@ fn decompress_gzip(
 
         loop {
             let (in_before, out_before) = (inflate.total_in(), inflate.total_out());
-            let out = &mut dst.uninit_mut()[written..];
-            let room = out.len();
-            let status = inflate
-                .decompress_uninit(input, out, FlushDecompress::None)
-                .map_err(|e| format!("invalid deflate stream: {e}"))?;
+            let room = len - written;
+            let status = if uninit {
+                let out = &mut dst.uninit_mut()[written..];
+                inflate.decompress_uninit(input, out, FlushDecompress::None)
+            } else {
+                let out = &mut dst.init_to(len)[written..];
+                inflate.decompress(input, out, FlushDecompress::None)
+            }
+            .map_err(|e| format!("invalid deflate stream: {e}"))?;
             let consumed = inflate.total_in() - in_before;
             let produced = inflate.total_out() - out_before;
             if produced > room as u64 || consumed > input.len() as u64 {

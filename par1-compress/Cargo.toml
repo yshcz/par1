@@ -58,5 +58,9 @@ required-features = ["snap", "brotli", "flate2", "lz4", "zstd"]
 name = "decompress"
 required-features = ["snap", "brotli", "flate2", "lz4", "zstd"]
 
+[[test]]
+name = "parquet_testing"
+required-features = ["snap", "brotli", "flate2", "lz4", "zstd"]
+
 [lints]
 workspace = true
