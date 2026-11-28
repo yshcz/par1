@@ -12,18 +12,13 @@
 //! BYTE_STREAM_SPLIT, nested columns and Arrow dictionary targets are
 //! [`ParquetError::NYI`].
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "FileDecoder does not read columns yet")
-)]
-
 mod bytes;
 mod chunk;
 mod fixed;
 mod page;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use arrow_array::ArrayRef;
 use arrow_array::types::*;

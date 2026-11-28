@@ -1,0 +1,1314 @@
+//! Reading whole files: [`ArrowReader`] and [`FileDecoder`] against the
+//! arrow-rs reader, on random flat files of the arrow-rs and par1 writers;
+//! the decoder driven by hand; and corrupted files.
+
+use std::fs::File;
+use std::io::Write as _;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use arrow_array::types::*;
+use arrow_array::*;
+use arrow_buffer::{Buffer, IntervalDayTime, NullBuffer, ScalarBuffer, i256};
+use arrow_schema::{DataType, Field, IntervalUnit, Schema, SchemaRef, TimeUnit};
+use bytes::Bytes;
+use par1_reader::*;
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
+use parquet::file::properties::{WriterProperties, WriterVersion};
+use parquet::schema::types::ColumnPath;
+use rand::prelude::*;
+
+// ---------------------------------------------------------------------------
+// Random files
+
+/// The types read from files of the arrow-rs writer.
+fn arrow_rs_types() -> Vec<DataType> {
+    use DataType::*;
+    let utc = || Some("UTC".into());
+    vec![
+        Boolean,
+        Int8,
+        Int16,
+        Int32,
+        Int64,
+        UInt8,
+        UInt16,
+        UInt32,
+        UInt64,
+        Float16,
+        Float32,
+        Float64,
+        Date32,
+        Date64,
+        Time32(TimeUnit::Second),
+        Time32(TimeUnit::Millisecond),
+        Time64(TimeUnit::Microsecond),
+        Time64(TimeUnit::Nanosecond),
+        Timestamp(TimeUnit::Second, None),
+        Timestamp(TimeUnit::Millisecond, utc()),
+        Timestamp(TimeUnit::Microsecond, None),
+        Timestamp(TimeUnit::Nanosecond, utc()),
+        Duration(TimeUnit::Second),
+        Duration(TimeUnit::Millisecond),
+        Duration(TimeUnit::Microsecond),
+        Duration(TimeUnit::Nanosecond),
+        Decimal32(7, 2),
+        Decimal64(15, 3),
+        Decimal128(5, 1),
+        Decimal128(15, 2),
+        Decimal128(30, 5),
+        Decimal256(40, 4),
+        Utf8,
+        LargeUtf8,
+        Utf8View,
+        Binary,
+        LargeBinary,
+        BinaryView,
+        FixedSizeBinary(5),
+        FixedSizeBinary(16),
+        Interval(IntervalUnit::YearMonth),
+        Interval(IntervalUnit::DayTime),
+        Null,
+    ]
+}
+
+/// The types read from files of the par1 writer.
+fn par1_types() -> Vec<DataType> {
+    use DataType::*;
+    vec![
+        Boolean,
+        Int16,
+        Int32,
+        Int64,
+        UInt32,
+        UInt64,
+        Float32,
+        Float64,
+        Date32,
+        Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        Decimal128(9, 2),
+        Decimal128(25, 3),
+        Utf8,
+        LargeUtf8,
+        Utf8View,
+        Binary,
+        BinaryView,
+        FixedSizeBinary(3),
+    ]
+}
+
+/// A random string, mostly ASCII, some of it longer than the 12 bytes a
+/// view inlines.
+fn string(rng: &mut StdRng) -> String {
+    let len = *[0, 1, 3, 11, 12, 13, 30].choose(rng).unwrap();
+    (0..len)
+        .map(|_| match rng.random_range(0..20) {
+            0 => 'é',
+            1 => '漢',
+            _ => rng.random_range(b'a'..=b'z') as char,
+        })
+        .collect()
+}
+
+fn blob(rng: &mut StdRng, len: usize) -> Vec<u8> {
+    (0..len).map(|_| rng.random()).collect()
+}
+
+/// A random array of `data_type` and `len` slots, null with probability
+/// `null_p`, of values drawn from a pool of `distinct`.
+fn array(
+    rng: &mut StdRng,
+    data_type: &DataType,
+    len: usize,
+    null_p: f64,
+    distinct: usize,
+) -> ArrayRef {
+    let distinct = distinct.max(1);
+    let pool: Vec<u64> = (0..distinct).map(|_| rng.random()).collect();
+    let slots: Vec<Option<usize>> = (0..len)
+        .map(|_| (!rng.random_bool(null_p)).then(|| rng.random_range(0..distinct)))
+        .collect();
+
+    macro_rules! prim {
+        ($t:ty, $f:expr) => {{
+            let f = $f;
+            let a: PrimitiveArray<$t> = slots.iter().map(|s| s.map(|i| f(pool[i]))).collect();
+            Arc::new(a.with_data_type(data_type.clone())) as ArrayRef
+        }};
+    }
+
+    use DataType as D;
+    match data_type {
+        D::Boolean => {
+            let a: BooleanArray = slots.iter().map(|s| s.map(|i| pool[i] & 1 == 1)).collect();
+            Arc::new(a)
+        }
+        D::Int8 => prim!(Int8Type, |v: u64| v as i8),
+        D::Int16 => prim!(Int16Type, |v: u64| v as i16),
+        D::Int32 => prim!(Int32Type, |v: u64| v as i32),
+        D::Int64 => prim!(Int64Type, |v: u64| v as i64),
+        D::UInt8 => prim!(UInt8Type, |v: u64| v as u8),
+        D::UInt16 => prim!(UInt16Type, |v: u64| v as u16),
+        D::UInt32 => prim!(UInt32Type, |v: u64| v as u32),
+        D::UInt64 => prim!(UInt64Type, |v: u64| v),
+        D::Float16 => {
+            // Finite values only: a NaN is not equal to itself.
+            let bits: Vec<u16> = slots
+                .iter()
+                .map(|s| s.map_or(0, |i| pool[i] as u16 & 0x7bff))
+                .collect();
+            let nulls = NullBuffer::from(slots.iter().map(Option::is_some).collect::<Vec<_>>());
+            let values = ScalarBuffer::new(Buffer::from_vec(bits), 0, len);
+            Arc::new(Float16Array::new(values, Some(nulls)))
+        }
+        D::Float32 => prim!(Float32Type, |v: u64| (v % 1_000_000) as f32 / 7.0),
+        D::Float64 => prim!(Float64Type, |v: u64| (v % 1_000_000_000) as f64 / 7.0),
+        D::Date32 => prim!(Date32Type, |v: u64| (v % 100_000) as i32),
+        D::Date64 => prim!(Date64Type, |v: u64| (v % 100_000) as i64 * 86_400_000),
+        D::Time32(TimeUnit::Second) => prim!(Time32SecondType, |v: u64| (v % 86_400) as i32),
+        D::Time32(_) => prim!(Time32MillisecondType, |v: u64| (v % 86_400_000) as i32),
+        D::Time64(TimeUnit::Microsecond) => {
+            prim!(Time64MicrosecondType, |v: u64| (v % 86_400_000_000) as i64)
+        }
+        D::Time64(_) => prim!(Time64NanosecondType, |v: u64| (v % 86_400_000_000_000)
+            as i64),
+        D::Timestamp(TimeUnit::Second, _) => prim!(TimestampSecondType, |v: u64| v as i64 >> 20),
+        D::Timestamp(TimeUnit::Millisecond, _) => {
+            prim!(TimestampMillisecondType, |v: u64| v as i64 >> 10)
+        }
+        D::Timestamp(TimeUnit::Microsecond, _) => {
+            prim!(TimestampMicrosecondType, |v: u64| v as i64)
+        }
+        D::Timestamp(TimeUnit::Nanosecond, _) => prim!(TimestampNanosecondType, |v: u64| v as i64),
+        D::Duration(TimeUnit::Second) => prim!(DurationSecondType, |v: u64| v as i64),
+        D::Duration(TimeUnit::Millisecond) => prim!(DurationMillisecondType, |v: u64| v as i64),
+        D::Duration(TimeUnit::Microsecond) => prim!(DurationMicrosecondType, |v: u64| v as i64),
+        D::Duration(TimeUnit::Nanosecond) => prim!(DurationNanosecondType, |v: u64| v as i64),
+        D::Decimal32(p, _) => {
+            let m = 10i64.pow(u32::from(*p));
+            prim!(Decimal32Type, move |v: u64| (v as i64 % m) as i32)
+        }
+        D::Decimal64(p, _) => {
+            let m = 10i64.pow(u32::from(*p));
+            prim!(Decimal64Type, move |v: u64| v as i64 % m)
+        }
+        D::Decimal128(p, _) => {
+            let m = 10i128.pow(u32::from(*p).min(36));
+            prim!(Decimal128Type, move |v: u64| (i128::from(v as i64)
+                * 0x1_0000_0001)
+                % m)
+        }
+        D::Decimal256(_, _) => prim!(Decimal256Type, |v: u64| {
+            i256::from_i128(i128::from(v as i64)).wrapping_mul(i256::from_i128(1 << 100))
+        }),
+        D::Utf8 | D::LargeUtf8 | D::Utf8View => {
+            let strings: Vec<String> = (0..distinct).map(|_| string(rng)).collect();
+            let values = slots.iter().map(|s| s.map(|i| strings[i].as_str()));
+            match data_type {
+                D::Utf8 => Arc::new(values.collect::<StringArray>()),
+                D::LargeUtf8 => Arc::new(values.collect::<LargeStringArray>()),
+                _ => Arc::new(values.collect::<StringViewArray>()),
+            }
+        }
+        D::Binary | D::LargeBinary | D::BinaryView => {
+            let blobs: Vec<Vec<u8>> = (0..distinct)
+                .map(|_| {
+                    let len = rng.random_range(0..40);
+                    blob(rng, len)
+                })
+                .collect();
+            let values = slots.iter().map(|s| s.map(|i| blobs[i].as_slice()));
+            match data_type {
+                D::Binary => Arc::new(values.collect::<BinaryArray>()),
+                D::LargeBinary => Arc::new(values.collect::<LargeBinaryArray>()),
+                _ => Arc::new(values.collect::<BinaryViewArray>()),
+            }
+        }
+        D::FixedSizeBinary(w) => {
+            let blobs: Vec<Vec<u8>> = (0..distinct).map(|_| blob(rng, *w as usize)).collect();
+            let values = slots.iter().map(|s| s.map(|i| blobs[i].as_slice()));
+            Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(values, *w).unwrap())
+        }
+        D::Interval(IntervalUnit::YearMonth) => prim!(IntervalYearMonthType, |v: u64| v as i32),
+        D::Interval(_) => prim!(IntervalDayTimeType, |v: u64| IntervalDayTime::new(
+            v as i32,
+            (v >> 32) as i32
+        )),
+        D::Null => Arc::new(NullArray::new(len)),
+        other => panic!("no generator for {other}"),
+    }
+}
+
+const CODECS: [&str; 7] = [
+    "uncompressed",
+    "snappy",
+    "gzip",
+    "lz4",
+    "lz4_raw",
+    "zstd",
+    "brotli",
+];
+
+fn arrow_rs_codec(name: &str) -> Compression {
+    match name {
+        "uncompressed" => Compression::UNCOMPRESSED,
+        "snappy" => Compression::SNAPPY,
+        "gzip" => Compression::GZIP(GzipLevel::default()),
+        "lz4" => Compression::LZ4,
+        "lz4_raw" => Compression::LZ4_RAW,
+        "zstd" => Compression::ZSTD(ZstdLevel::default()),
+        "brotli" => Compression::BROTLI(BrotliLevel::default()),
+        other => panic!("codec {other}"),
+    }
+}
+
+fn par1_codec(name: &str) -> par1_writer::Compression {
+    use par1_writer::Compression as C;
+    match name {
+        "uncompressed" => C::UNCOMPRESSED,
+        "snappy" => C::SNAPPY,
+        "gzip" => C::GZIP(Default::default()),
+        "lz4" => C::LZ4,
+        "lz4_raw" => C::LZ4_RAW,
+        "zstd" => C::ZSTD(Default::default()),
+        "brotli" => C::BROTLI(Default::default()),
+        other => panic!("codec {other}"),
+    }
+}
+
+/// Writer settings, chosen at random.
+#[derive(Debug, Clone)]
+struct Settings {
+    v2: bool,
+    dictionary: bool,
+    dictionary_page_size: usize,
+    data_page_size: usize,
+    page_rows: usize,
+    codec: &'static str,
+    row_group_rows: usize,
+    rle_booleans: bool,
+}
+
+impl Settings {
+    fn random(rng: &mut StdRng) -> Self {
+        Self {
+            v2: rng.random_bool(0.5),
+            dictionary: rng.random_bool(0.6),
+            dictionary_page_size: *[64, 512, 1 << 20].choose(rng).unwrap(),
+            data_page_size: *[64, 300, 4096, 1 << 20].choose(rng).unwrap(),
+            page_rows: *[7, 50, 1000, 20_000].choose(rng).unwrap(),
+            codec: CODECS.choose(rng).unwrap(),
+            row_group_rows: *[37, 300, 1000, 1 << 20].choose(rng).unwrap(),
+            rle_booleans: rng.random_bool(0.5),
+        }
+    }
+}
+
+/// A random batch of 1 to 6 columns of `types`, nullable or not.
+fn random_batch(rng: &mut StdRng, types: &[DataType]) -> RecordBatch {
+    let rows = *[0, 1, 50, 700, 2500].choose(rng).unwrap();
+    let columns = rng.random_range(1..=6);
+    let mut fields = Vec::new();
+    let mut arrays = Vec::new();
+    for c in 0..columns {
+        let data_type = types.choose(rng).unwrap();
+        let nullable = rng.random_bool(0.6) || data_type == &DataType::Null;
+        let null_p = match nullable {
+            true => *[0.0, 0.1, 0.5, 1.0].choose(rng).unwrap(),
+            false => 0.0,
+        };
+        let distinct = *[1, 5, 100, rows.max(1)].choose(rng).unwrap();
+        arrays.push(array(rng, data_type, rows, null_p, distinct));
+        fields.push(Field::new(format!("c{c}"), data_type.clone(), nullable));
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
+}
+
+/// `batch` written by the arrow-rs writer with `s`, in slices of random
+/// lengths.
+fn write_arrow_rs(batch: &RecordBatch, s: &Settings, rng: &mut StdRng) -> Bytes {
+    let mut props = WriterProperties::builder()
+        .set_writer_version(match s.v2 {
+            true => WriterVersion::PARQUET_2_0,
+            false => WriterVersion::PARQUET_1_0,
+        })
+        .set_dictionary_enabled(s.dictionary)
+        .set_dictionary_page_size_limit(s.dictionary_page_size)
+        .set_data_page_size_limit(s.data_page_size)
+        .set_data_page_row_count_limit(s.page_rows)
+        .set_write_batch_size(*[3, 64, 1024].choose(rng).unwrap())
+        .set_max_row_group_row_count(Some(s.row_group_rows))
+        .set_compression(arrow_rs_codec(s.codec))
+        // Not the DELTA encodings that v2 falls back to by default.
+        .set_encoding(Encoding::PLAIN);
+    for field in batch.schema().fields() {
+        if field.data_type() == &DataType::Boolean && s.rle_booleans {
+            props =
+                props.set_column_encoding(ColumnPath::from(field.name().as_str()), Encoding::RLE);
+        }
+    }
+    let mut out = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), Some(props.build()))
+            .unwrap();
+    let mut at = 0;
+    while at < batch.num_rows() {
+        let n = rng.random_range(1..=batch.num_rows() - at);
+        writer.write(&batch.slice(at, n)).unwrap();
+        at += n;
+    }
+    writer.close().unwrap();
+    Bytes::from(out)
+}
+
+/// `batch` written by the par1 writer with `s`, with page checksums.
+fn write_par1(batch: &RecordBatch, s: &Settings) -> Bytes {
+    use par1_writer::{Encoding as E, WriterProperties as P, WriterVersion as V};
+    let mut props = P::builder()
+        .set_writer_version(match s.v2 {
+            true => V::PARQUET_2_0,
+            false => V::PARQUET_1_0,
+        })
+        .set_dictionary_enabled(s.dictionary)
+        .set_dictionary_page_size_limit(s.dictionary_page_size)
+        .set_data_page_size_limit(s.data_page_size)
+        .set_data_page_row_count_limit(s.page_rows)
+        .set_max_row_group_row_count(Some(s.row_group_rows))
+        .set_compression(par1_codec(s.codec))
+        .set_encoding(E::PLAIN)
+        .set_page_checksum_enabled(true);
+    for field in batch.schema().fields() {
+        if field.data_type() == &DataType::Boolean && s.rle_booleans {
+            props = props.set_column_encoding(field.name().as_str().into(), E::RLE);
+        }
+    }
+    let mut out = Vec::new();
+    let mut writer =
+        par1_writer::ArrowWriter::try_new(&mut out, batch.schema(), Some(props.build())).unwrap();
+    writer.write(batch).unwrap();
+    writer.close().unwrap();
+    Bytes::from(out)
+}
+
+/// A random file of either writer, with its writer settings.
+fn random_file(rng: &mut StdRng) -> (Bytes, Settings) {
+    let s = Settings::random(rng);
+    let file = match rng.random_bool(0.5) {
+        true => {
+            let batch = random_batch(rng, &arrow_rs_types());
+            write_arrow_rs(&batch, &s, rng)
+        }
+        false => {
+            let batch = random_batch(rng, &par1_types());
+            write_par1(&batch, &s)
+        }
+    };
+    (file, s)
+}
+
+// ---------------------------------------------------------------------------
+// Reads and their comparison
+
+/// The settings of one read, given to both readers.
+#[derive(Debug, Clone)]
+struct Read {
+    batch_size: usize,
+    /// Top-level fields; `None` for all.
+    roots: Option<Vec<usize>>,
+    row_groups: Option<Vec<usize>>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+impl Read {
+    fn all(batch_size: usize) -> Self {
+        Self {
+            batch_size,
+            roots: None,
+            row_groups: None,
+            offset: None,
+            limit: None,
+        }
+    }
+
+    fn random(rng: &mut StdRng, fields: usize, row_groups: usize, rows: usize) -> Self {
+        let roots = rng.random_bool(0.5).then(|| {
+            let mut roots: Vec<usize> = (0..fields).filter(|_| rng.random_bool(0.6)).collect();
+            roots.shuffle(rng);
+            roots
+        });
+        let row_groups = rng.random_bool(0.5).then(|| {
+            let mut groups: Vec<usize> = (0..row_groups).filter(|_| rng.random_bool(0.7)).collect();
+            groups.shuffle(rng);
+            groups
+        });
+        let mut pick = |p| rng.random_bool(p).then(|| rng.random_range(0..=rows + 3));
+        let (offset, limit) = (pick(0.4), pick(0.4));
+        Self {
+            batch_size: *[1, 3, 64, 333, 1024, 8192].choose(rng).unwrap(),
+            roots,
+            row_groups,
+            offset,
+            limit,
+        }
+    }
+
+    fn builder(&self, metadata: ReaderMetadata) -> ReadBuilder {
+        let mut builder = ReadBuilder::new(metadata).with_batch_size(self.batch_size);
+        if let Some(roots) = &self.roots {
+            builder = builder.with_projection(Projection::roots(roots.iter().copied()));
+        }
+        if let Some(groups) = &self.row_groups {
+            builder = builder.with_row_groups(groups.iter().copied());
+        }
+        if let Some(offset) = self.offset {
+            builder = builder.with_offset(offset);
+        }
+        if let Some(limit) = self.limit {
+            builder = builder.with_limit(limit);
+        }
+        builder
+    }
+}
+
+/// The schema and batches of the arrow-rs reader.
+fn theirs(file: &Bytes, read: &Read) -> (SchemaRef, Vec<RecordBatch>) {
+    let mut builder = ParquetRecordBatchReaderBuilder::try_new(file.clone())
+        .unwrap()
+        .with_batch_size(read.batch_size);
+    if let Some(roots) = &read.roots {
+        let mask = ProjectionMask::roots(builder.parquet_schema(), roots.iter().copied());
+        builder = builder.with_projection(mask);
+    }
+    if let Some(groups) = &read.row_groups {
+        builder = builder.with_row_groups(groups.clone());
+    }
+    if let Some(offset) = read.offset {
+        builder = builder.with_offset(offset);
+    }
+    if let Some(limit) = read.limit {
+        builder = builder.with_limit(limit);
+    }
+    let reader = builder.build().unwrap();
+    let schema = reader.schema();
+    (schema, reader.map(Result::unwrap).collect())
+}
+
+/// Asserts that the two sequences of batches hold the same rows, whatever
+/// their batch boundaries.
+fn assert_same_rows(ours: &[RecordBatch], theirs: &[RecordBatch], context: &dyn std::fmt::Debug) {
+    let count = |b: &[RecordBatch]| b.iter().map(RecordBatch::num_rows).sum::<usize>();
+    assert_eq!(count(ours), count(theirs), "row counts: {context:?}");
+    let (mut i, mut at_i, mut j, mut at_j) = (0, 0, 0, 0);
+    while i < ours.len() && j < theirs.len() {
+        let (a, b) = (&ours[i], &theirs[j]);
+        assert_eq!(a.num_columns(), b.num_columns(), "{context:?}");
+        let n = (a.num_rows() - at_i).min(b.num_rows() - at_j);
+        for c in 0..a.num_columns() {
+            let x = a.column(c).slice(at_i, n);
+            let y = b.column(c).slice(at_j, n);
+            assert_eq!(x.as_ref(), y.as_ref(), "column {c}: {context:?}");
+        }
+        at_i += n;
+        at_j += n;
+        if at_i == a.num_rows() {
+            (i, at_i) = (i + 1, 0);
+        }
+        if at_j == b.num_rows() {
+            (j, at_j) = (j + 1, 0);
+        }
+    }
+}
+
+/// Asserts that our batches are non-empty, of at most the batch size, with
+/// the reader's schema.
+fn assert_batch_shapes(batches: &[RecordBatch], schema: &SchemaRef, read: &Read) {
+    for batch in batches {
+        assert!(
+            batch.num_rows() > 0 && batch.num_rows() <= read.batch_size,
+            "{read:?}"
+        );
+        assert_eq!(batch.schema_ref(), schema);
+    }
+}
+
+/// Reads `file` as `read` with the par1 reader from `source`.
+fn ours<R: ReadAt>(source: R, read: &Read) -> (SchemaRef, Vec<RecordBatch>) {
+    let metadata = ReaderMetadata::open(&source, OpenConfig::default()).unwrap();
+    let reader = read.builder(metadata).build_reader(source).unwrap();
+    let schema = Arc::clone(reader.schema());
+    let batches = reader.map(Result::unwrap).collect();
+    (schema, batches)
+}
+
+fn compare(file: &Bytes, read: &Read, context: &dyn std::fmt::Debug) {
+    let (their_schema, their_batches) = theirs(file, read);
+    let (schema, batches) = ours(file.clone(), read);
+    assert_eq!(
+        schema.fields(),
+        their_schema.fields(),
+        "{read:?} {context:?}"
+    );
+    assert_batch_shapes(&batches, &schema, read);
+    assert_same_rows(&batches, &their_batches, &(read, context));
+}
+
+fn temp_path(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("par1-reader-read-{tag}-{}", std::process::id()))
+}
+
+#[test]
+fn random_files_match_arrow_rs() {
+    let mut rng = StdRng::seed_from_u64(0x5eed_0001);
+    for case in 0..70 {
+        let (file, settings) = random_file(&mut rng);
+        let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let fields = metadata.arrow_schema().fields().len();
+        let row_groups = metadata.parquet_metadata().row_groups.len();
+        let rows = metadata.parquet_metadata().file_metadata.num_rows as usize;
+        compare(
+            &file,
+            &Read::all(*[1, 1000, 8192].choose(&mut rng).unwrap()),
+            &(case, &settings),
+        );
+        for _ in 0..4 {
+            let read = Read::random(&mut rng, fields, row_groups, rows);
+            compare(&file, &read, &(case, &settings));
+        }
+    }
+}
+
+#[test]
+fn files_read_from_a_file_match_bytes() {
+    let mut rng = StdRng::seed_from_u64(0x5eed_0002);
+    let path = temp_path("file");
+    for case in 0..8 {
+        let (bytes, settings) = random_file(&mut rng);
+        File::create(&path).unwrap().write_all(&bytes).unwrap();
+        let metadata = ReaderMetadata::open(&bytes, OpenConfig::default()).unwrap();
+        let read = Read::random(
+            &mut rng,
+            metadata.arrow_schema().fields().len(),
+            metadata.parquet_metadata().row_groups.len(),
+            metadata.parquet_metadata().file_metadata.num_rows as usize,
+        );
+        let (their_schema, theirs) = theirs(&bytes, &read);
+        let (schema, batches) = ours(File::open(&path).unwrap(), &read);
+        assert_eq!(schema.fields(), their_schema.fields());
+        assert_same_rows(&batches, &theirs, &(case, &settings, &read));
+
+        // `ArrowReader::open` reads everything.
+        let reader = ArrowReader::open(File::open(&path).unwrap()).unwrap();
+        assert_eq!(reader.metadata().file_size(), Some(bytes.len() as u64));
+        let all: Vec<RecordBatch> = reader.map(Result::unwrap).collect();
+        let (_, expected) = theirs_all(&bytes);
+        assert_same_rows(&all, &expected, &(case, &settings));
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Every row of `file` by the arrow-rs reader, with our default batch size.
+fn theirs_all(file: &Bytes) -> (SchemaRef, Vec<RecordBatch>) {
+    theirs(file, &Read::all(8192))
+}
+
+/// The par1 reader writes what arrow-rs reads too, verifying checksums.
+#[test]
+fn checksums_verify_on_good_files() {
+    let mut rng = StdRng::seed_from_u64(0x5eed_0003);
+    for _ in 0..10 {
+        let s = Settings::random(&mut rng);
+        let batch = random_batch(&mut rng, &par1_types());
+        let file = write_par1(&batch, &s);
+        let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let batches: Vec<RecordBatch> = ReadBuilder::new(metadata)
+            .with_verify_checksums(true)
+            .build_reader(file.clone())
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let (_, expected) = theirs_all(&file);
+        assert_same_rows(&batches, &expected, &s);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The builder
+
+fn simple_file(rows: usize, row_group_rows: usize) -> Bytes {
+    simple_file_with(rows, row_group_rows, true)
+}
+
+fn simple_file_with(rows: usize, row_group_rows: usize, dictionary: bool) -> Bytes {
+    let ids: Int64Array = (0..rows as i64).collect();
+    let names: StringArray = (0..rows)
+        .map(|i| (i % 3 != 0).then(|| format!("name {i}")))
+        .collect();
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(ids) as ArrayRef),
+        ("name", Arc::new(names) as ArrayRef),
+    ])
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(row_group_rows))
+        .set_dictionary_enabled(dictionary)
+        .build();
+    let mut out = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    Bytes::from(out)
+}
+
+fn nyi_message(builder: ReadBuilder) -> String {
+    match builder.build_decoder() {
+        Err(ParquetError::NYI(m)) => m,
+        other => panic!("not NYI: {other:?}"),
+    }
+}
+
+#[test]
+fn settings_not_built_yet_are_nyi() {
+    let meta = ReaderMetadata::open(&simple_file(10, 4), OpenConfig::default()).unwrap();
+    let b = || ReadBuilder::new(meta.clone());
+    let filter = Filter::Column {
+        target: ColumnTarget::Name("id".into()),
+        predicate: ColumnPredicate::IsNotNull,
+        null_allowed: false,
+    };
+    let cases = [
+        (b().with_filter(filter.clone()), "with_filter"),
+        (b().with_filters([filter]), "with_filter"),
+        (
+            b().with_virtual_columns(vec![VirtualColumn::row_number("rn")]),
+            "with_virtual_columns",
+        ),
+        (b().with_batch_bytes(1000), "with_batch_bytes"),
+        (b().with_window_bytes(1000), "with_window_bytes"),
+        (
+            b().with_fetch_policy(FetchPolicy::FilterFirst),
+            "FilterFirst",
+        ),
+        (b().with_prefetch_bytes(10), "with_prefetch_bytes"),
+        (
+            b().with_row_group_specs(vec![
+                RowGroupSpec::all(0).with_selection(RowSelection::from_ranges(4, [1..2, 3..4])),
+            ]),
+            "RowGroupSpec::selection",
+        ),
+    ];
+    for (builder, named) in cases {
+        let m = nyi_message(builder);
+        assert!(m.contains(named), "{m}");
+    }
+
+    // The defaults, and settings that only act on filters, are accepted.
+    let decoder = b()
+        .with_fetch_policy(FetchPolicy::RowGroup)
+        .with_filter_order(FilterOrder::Fixed)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_batch_bytes(16 * 1024 * 1024)
+        .with_prefetch_bytes(64 * 1024 * 1024)
+        .with_io_hints(IoHints::REMOTE)
+        .with_verify_checksums(true)
+        .build_decoder();
+    assert!(decoder.is_ok(), "{decoder:?}");
+
+    // Wrong settings.
+    for builder in [
+        b().with_batch_size(0),
+        b().with_row_groups([3]),
+        b().with_row_group_specs(vec![
+            RowGroupSpec::all(0).with_selection(RowSelection::all(5)),
+        ]),
+    ] {
+        let e = builder.build_decoder().unwrap_err();
+        assert!(matches!(e, ParquetError::InvalidInput(_)), "{e}");
+    }
+}
+
+#[test]
+fn nested_and_dictionary_columns_are_nyi_at_build() {
+    let list = arrow_array::builder::ListBuilder::new(arrow_array::builder::Int32Builder::new());
+    let mut list = list;
+    list.values().append_value(1);
+    list.append(true);
+    let keys = Int32Array::from(vec![0]);
+    let dict = DictionaryArray::<Int32Type>::try_new(keys, Arc::new(StringArray::from(vec!["x"])))
+        .unwrap();
+    let batch = RecordBatch::try_from_iter([
+        ("flat", Arc::new(Int32Array::from(vec![7])) as ArrayRef),
+        ("list", Arc::new(list.finish()) as ArrayRef),
+        ("dict", Arc::new(dict) as ArrayRef),
+    ])
+    .unwrap();
+    let mut out = Vec::new();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let meta = ReaderMetadata::open(&Bytes::from(out), OpenConfig::default()).unwrap();
+
+    let m = nyi_message(ReadBuilder::new(meta.clone()));
+    assert!(m.contains("\"list\""), "{m}");
+    let m =
+        nyi_message(ReadBuilder::new(meta.clone()).with_projection(Projection::names(["dict"])));
+    assert!(m.contains("dictionary") && m.contains("\"dict\""), "{m}");
+    let flat = ReadBuilder::new(meta)
+        .with_projection(Projection::names(["flat"]))
+        .build_decoder();
+    assert!(flat.is_ok(), "{flat:?}");
+}
+
+// ---------------------------------------------------------------------------
+// The decoder driven by hand
+
+/// Answers every request drained from `decoder` from `file`, in a random
+/// order.
+fn answer_all(decoder: &mut FileDecoder, file: &Bytes, rng: &mut StdRng) -> Vec<IoRequest> {
+    let mut requests = Vec::new();
+    decoder.drain_requests(&mut requests);
+    let mut shuffled = requests.clone();
+    shuffled.shuffle(rng);
+    for r in shuffled {
+        let data = file.slice(r.range.start as usize..r.range.end as usize);
+        decoder.complete(r.id, data).unwrap();
+    }
+    requests
+}
+
+/// Drives `decoder` with `poll_task`, and returns its tasks and skips in
+/// plan order.
+fn all_tasks(
+    decoder: &mut FileDecoder,
+    file: &Bytes,
+    rng: &mut StdRng,
+) -> (Vec<DecodeTask>, Vec<(usize, SkipReason)>) {
+    let mut tasks = Vec::new();
+    let mut skips = Vec::new();
+    loop {
+        match decoder.poll_task().unwrap() {
+            PollDecode::Ready(task) => tasks.push(task),
+            PollDecode::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
+            PollDecode::NeedIo => {
+                let requests = answer_all(decoder, file, rng);
+                assert!(!requests.is_empty());
+                for r in &requests {
+                    assert_eq!(r.intent, IoIntent::Required);
+                    assert_eq!(r.kind, RangeKind::ColumnChunk);
+                    assert!(r.row_group.is_some() && r.column.is_some());
+                    assert!(r.range.end <= file.len() as u64);
+                }
+                // Priorities in read order.
+                assert!(requests.windows(2).all(|w| w[0].priority < w[1].priority));
+            }
+            PollDecode::Finished => return (tasks, skips),
+        }
+    }
+}
+
+#[test]
+fn tasks_run_anywhere_give_the_same_rows() {
+    let mut rng = StdRng::seed_from_u64(0x5eed_0004);
+    for case in 0..25 {
+        let (file, settings) = random_file(&mut rng);
+        let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let read = Read::random(
+            &mut rng,
+            metadata.arrow_schema().fields().len(),
+            metadata.parquet_metadata().row_groups.len(),
+            metadata.parquet_metadata().file_metadata.num_rows as usize,
+        );
+        let mut decoder = read.builder(metadata).build_decoder().unwrap();
+        let (tasks, _) = all_tasks(&mut decoder, &file, &mut rng);
+        assert!(decoder.is_at_row_group_boundary());
+        assert_eq!(decoder.next_row_group(), None);
+        let schema = Arc::clone(decoder.schema());
+
+        // Each task on its own thread, started in reverse order.
+        let handles: Vec<_> = tasks
+            .into_iter()
+            .rev()
+            .map(|task| {
+                std::thread::spawn(move || {
+                    let mut task = task;
+                    let batches: Vec<RecordBatch> = task.by_ref().map(Result::unwrap).collect();
+                    (batches, task.into_report())
+                })
+            })
+            .collect();
+        let mut results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        results.reverse();
+        let mut batches = Vec::new();
+        for (task_batches, report) in results {
+            assert_eq!(
+                report.rows_emitted,
+                task_batches
+                    .iter()
+                    .map(RecordBatch::num_rows)
+                    .sum::<usize>()
+            );
+            decoder.report_task(report);
+            batches.extend(task_batches);
+        }
+        assert_batch_shapes(&batches, &schema, &read);
+        let (_, expected) = theirs(&file, &read);
+        assert_same_rows(&batches, &expected, &(case, &settings, &read));
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(decoder.metrics().rows_emitted, rows as u64);
+    }
+}
+
+/// `poll_batch` and `poll_task` mixed: a task taken mid row group holds the
+/// rest of it.
+#[test]
+fn poll_task_hands_out_the_rest_of_a_row_group() {
+    let file = simple_file(100, 40);
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let mut rng = StdRng::seed_from_u64(5);
+    let mut decoder = ReadBuilder::new(meta)
+        .with_batch_size(15)
+        .build_decoder()
+        .unwrap();
+    let mut batches = Vec::new();
+    let first = loop {
+        match decoder.poll_batch().unwrap() {
+            PollDecode::Ready(batch) => break batch,
+            PollDecode::NeedIo => {
+                answer_all(&mut decoder, &file, &mut rng);
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(first.num_rows(), 15);
+    assert!(!decoder.is_at_row_group_boundary());
+    assert_eq!(decoder.next_row_group(), Some(1));
+    batches.push(first);
+    let PollDecode::Ready(rest) = decoder.poll_task().unwrap() else {
+        panic!()
+    };
+    assert_eq!((rest.row_group(), rest.row_range()), (0, 0..40));
+    assert!(decoder.is_at_row_group_boundary());
+    batches.extend(rest.map(Result::unwrap));
+    loop {
+        match decoder.poll_batch().unwrap() {
+            PollDecode::Ready(batch) => batches.push(batch),
+            PollDecode::NeedIo => {
+                answer_all(&mut decoder, &file, &mut rng);
+            }
+            PollDecode::Finished => break,
+            other @ PollDecode::RowGroupSkipped { .. } => panic!("{other:?}"),
+        }
+    }
+    let sizes: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
+    assert_eq!(sizes, [15, 15, 10, 15, 15, 10, 15, 5]);
+    let (_, expected) = theirs(&file, &Read::all(100));
+    assert_same_rows(&batches, &expected, &"mixed");
+}
+
+/// The offset and the limit from the footer alone: row groups outside them
+/// are never requested, and reported.
+#[test]
+fn offset_and_limit_skip_row_groups_without_io() {
+    // Row groups of 10 rows: 0..10, 10..20, ..., 40..50.
+    let file = simple_file(50, 10);
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let mut rng = StdRng::seed_from_u64(6);
+    let mut decoder = ReadBuilder::new(meta.clone())
+        .with_offset(15)
+        .with_limit(12)
+        .build_decoder()
+        .unwrap();
+    let (tasks, skips) = all_tasks(&mut decoder, &file, &mut rng);
+    let ranges: Vec<_> = tasks
+        .iter()
+        .map(|t| (t.row_group(), t.row_range()))
+        .collect();
+    assert_eq!(ranges, [(1, 5..10), (2, 0..7)]);
+    assert_eq!(
+        skips,
+        [
+            (0, SkipReason::OffsetSkipped),
+            (3, SkipReason::LimitReached),
+            (4, SkipReason::LimitReached)
+        ]
+    );
+    assert_eq!(decoder.metrics().row_groups_pruned, 3);
+
+    // A limit of 0 reads nothing.
+    let mut decoder = ReadBuilder::new(meta.clone())
+        .with_limit(0)
+        .build_decoder()
+        .unwrap();
+    let (tasks, skips) = all_tasks(&mut decoder, &file, &mut rng);
+    assert!(tasks.is_empty() && skips.len() == 5);
+
+    // An offset past the end.
+    let mut decoder = ReadBuilder::new(meta)
+        .with_offset(500)
+        .build_decoder()
+        .unwrap();
+    let (tasks, skips) = all_tasks(&mut decoder, &file, &mut rng);
+    assert!(tasks.is_empty());
+    assert!(skips.iter().all(|s| s.1 == SkipReason::OffsetSkipped));
+}
+
+#[test]
+fn skip_row_group_and_tighten_limit() {
+    let file = simple_file(50, 10);
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let mut rng = StdRng::seed_from_u64(7);
+
+    // Skipping the row group being fetched drops its requests; the limit
+    // goes on to the next row groups.
+    let mut decoder = ReadBuilder::new(meta.clone())
+        .with_row_groups([3, 1, 4, 0])
+        .with_limit(15)
+        .build_decoder()
+        .unwrap();
+    assert_eq!(decoder.next_row_group(), Some(3));
+    assert!(matches!(decoder.poll_task().unwrap(), PollDecode::NeedIo));
+    let mut requests = Vec::new();
+    decoder.drain_requests(&mut requests);
+    assert_eq!(requests.len(), 2);
+    assert!(decoder.memory_usage().in_flight_request_bytes > 0);
+    assert!(decoder.skip_row_group(3));
+    assert!(!decoder.skip_row_group(3));
+    assert!(decoder.skip_row_group(0));
+    assert!(!decoder.skip_row_group(7));
+    // The answers are dropped.
+    for r in &requests {
+        let data = file.slice(r.range.start as usize..r.range.end as usize);
+        decoder.complete(r.id, data).unwrap();
+    }
+    assert_eq!(decoder.memory_usage(), MemoryUsage::default());
+    assert!(matches!(
+        decoder.poll_task().unwrap(),
+        PollDecode::RowGroupSkipped {
+            row_group: 3,
+            reason: SkipReason::CallerSkipped
+        }
+    ));
+    let (tasks, skips) = all_tasks(&mut decoder, &file, &mut rng);
+    let ranges: Vec<_> = tasks
+        .iter()
+        .map(|t| (t.row_group(), t.row_range()))
+        .collect();
+    assert_eq!(ranges, [(1, 0..10), (4, 0..5)]);
+    assert_eq!(skips, [(0, SkipReason::CallerSkipped)]);
+
+    // Tightening the limit mid row group, in place.
+    let mut decoder = ReadBuilder::new(meta.clone())
+        .with_batch_size(4)
+        .build_decoder()
+        .unwrap();
+    let mut rows = 0;
+    let mut skips = Vec::new();
+    loop {
+        match decoder.poll_batch().unwrap() {
+            PollDecode::Ready(batch) => {
+                rows += batch.num_rows();
+                if rows == 4 {
+                    decoder.tighten_limit(13);
+                    // A limit never grows.
+                    decoder.tighten_limit(100);
+                }
+            }
+            PollDecode::NeedIo => {
+                answer_all(&mut decoder, &file, &mut rng);
+            }
+            PollDecode::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
+            PollDecode::Finished => break,
+        }
+    }
+    assert_eq!(rows, 17);
+    assert_eq!(
+        skips,
+        [
+            (2, SkipReason::LimitReached),
+            (3, SkipReason::LimitReached),
+            (4, SkipReason::LimitReached)
+        ]
+    );
+    let metrics = decoder.metrics();
+    assert_eq!((metrics.rows_emitted, metrics.row_groups_read), (17, 2));
+    assert!(metrics.compressed_bytes_consumed > 0);
+
+    // Tightening to 0 while a row group is fetched.
+    let mut decoder = ReadBuilder::new(meta).build_decoder().unwrap();
+    assert!(matches!(decoder.poll_task().unwrap(), PollDecode::NeedIo));
+    decoder.tighten_limit(0);
+    let (tasks, skips) = all_tasks(&mut decoder, &file, &mut rng);
+    assert!(tasks.is_empty());
+    assert_eq!(skips.len(), 5);
+    assert!(!decoder.set_row_group_filter_enabled(1, false));
+}
+
+#[test]
+fn failed_and_declined_requests_end_the_read() {
+    let file = simple_file(50, 10);
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    for decline in [false, true] {
+        let mut decoder = ReadBuilder::new(meta.clone()).build_decoder().unwrap();
+        assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+        let mut requests = Vec::new();
+        decoder.drain_requests(&mut requests);
+        let (first, second) = (&requests[0], &requests[1]);
+        if decline {
+            let e = decoder.decline(first.id).unwrap_err();
+            assert!(e.to_string().contains("required"), "{e}");
+        } else {
+            decoder.fail(first.id, std::io::Error::other("disk on fire"));
+        }
+        // The other answer is dropped.
+        let data = file.slice(second.range.start as usize..second.range.end as usize);
+        decoder.complete(second.id, data).unwrap();
+        let e = decoder.poll_batch().unwrap_err();
+        match decline {
+            true => assert!(e.to_string().contains("declined"), "{e}"),
+            false => assert!(matches!(&e, ParquetError::Io(e) if e.to_string() == "disk on fire")),
+        }
+        assert!(decoder.poll_batch().is_err());
+        assert!(decoder.poll_task().is_err());
+    }
+
+    // Answers that do not fit.
+    let mut decoder = ReadBuilder::new(meta).build_decoder().unwrap();
+    assert!(matches!(decoder.poll_task().unwrap(), PollDecode::NeedIo));
+    let mut requests = Vec::new();
+    decoder.drain_requests(&mut requests);
+    let r = &requests[0];
+    assert!(
+        decoder
+            .complete(r.id, Bytes::from_static(b"short"))
+            .is_err()
+    );
+    assert!(decoder.complete(RequestId::fresh(), Bytes::new()).is_err());
+    assert!(decoder.decline(RequestId::fresh()).is_err());
+    decoder.fail(RequestId::fresh(), std::io::Error::other("ignored"));
+    let data = file.slice(r.range.start as usize..r.range.end as usize);
+    decoder.complete(r.id, data).unwrap();
+    assert!(decoder.memory_usage().buffered_compressed_bytes > 0);
+}
+
+/// A projection of no columns gives batches of row counts only, and reads
+/// nothing.
+#[test]
+fn no_columns_count_rows() {
+    let file = simple_file(50, 10);
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let mut decoder = ReadBuilder::new(meta)
+        .with_projection(Projection::none())
+        .with_batch_size(7)
+        .with_offset(3)
+        .build_decoder()
+        .unwrap();
+    let mut rows = 0;
+    loop {
+        match decoder.poll_batch().unwrap() {
+            PollDecode::Ready(batch) => {
+                assert_eq!(batch.num_columns(), 0);
+                assert!(batch.num_rows() <= 7);
+                rows += batch.num_rows();
+            }
+            PollDecode::NeedIo => panic!("no I/O for no columns"),
+            PollDecode::RowGroupSkipped { .. } => panic!("nothing skipped"),
+            PollDecode::Finished => break,
+        }
+    }
+    assert_eq!(rows, 47);
+}
+
+/// A reader over a source whose reads fail ends with the error, once.
+#[test]
+fn the_reader_yields_an_error_once() {
+    struct Failing(Bytes);
+    impl ReadAt for Failing {
+        fn size(&self) -> std::io::Result<u64> {
+            self.0.size()
+        }
+
+        fn read_at(&self, range: std::ops::Range<u64>) -> std::io::Result<Bytes> {
+            // The footer reads work, the column chunks fail.
+            if range.end + 1000 < self.0.len() as u64 {
+                return Err(std::io::Error::other("unreadable"));
+            }
+            self.0.read_at(range)
+        }
+    }
+    let file = simple_file(5000, 1000);
+    let mut reader = ArrowReader::open(Failing(file)).unwrap();
+    let first = reader.next().unwrap();
+    assert!(matches!(first, Err(ParquetError::Io(_))), "{first:?}");
+    assert!(reader.next().is_none());
+    let _: Failing = reader.into_inner();
+}
+
+// ---------------------------------------------------------------------------
+// Corrupted files
+
+/// Reads all of `file` with the par1 reader; whether it was read without an
+/// error. A panic fails the test, naming `context`.
+fn read_corrupt(file: Bytes, verify: bool, context: &dyn std::fmt::Debug) -> bool {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+        let metadata = ReaderMetadata::open(&file, OpenConfig::default())?;
+        let reader = ReadBuilder::new(metadata)
+            .with_batch_size(100)
+            .with_verify_checksums(verify)
+            .build_reader(file.clone())?;
+        for batch in reader {
+            batch?;
+        }
+        Ok(())
+    }));
+    match result {
+        Ok(result) => result.is_ok(),
+        Err(panic) => std::panic::resume_unwind(Box::new(format!(
+            "a panic reading a corrupted file: {context:?}: {:?}",
+            panic.downcast_ref::<String>()
+        ))),
+    }
+}
+
+#[test]
+fn corrupted_files_fail_without_panics() {
+    let mut rng = StdRng::seed_from_u64(0x5eed_0005);
+    for case in 0..12 {
+        let (file, settings) = random_file(&mut rng);
+        if file.len() > 100_000 {
+            continue;
+        }
+        let verify = rng.random_bool(0.5);
+        // Bit flips anywhere, and in the footer (the last bytes).
+        for flip in 0..300 {
+            let mut bytes = file.to_vec();
+            let at = match flip % 3 {
+                0 => rng.random_range(bytes.len().saturating_sub(300)..bytes.len()),
+                _ => rng.random_range(0..bytes.len()),
+            };
+            bytes[at] ^= 1 << rng.random_range(0..8);
+            if rng.random_bool(0.3) {
+                let at = rng.random_range(0..bytes.len());
+                bytes[at] = rng.random();
+            }
+            read_corrupt(Bytes::from(bytes), verify, &(case, &settings, at));
+        }
+        // Truncated anywhere, and cut out of the middle.
+        for _ in 0..100 {
+            let len = rng.random_range(0..file.len());
+            read_corrupt(file.slice(..len), verify, &(case, &settings, len));
+            let mut cut = file.to_vec();
+            let from = rng.random_range(0..cut.len());
+            let to = rng.random_range(from..cut.len());
+            cut.drain(from..to);
+            read_corrupt(Bytes::from(cut), verify, &(case, &settings, from, to));
+        }
+    }
+}
+
+/// Footer claims that point the chunks out of the file, or give them the
+/// wrong number of values, are errors before any I/O.
+#[test]
+fn chunk_claims_are_checked() {
+    use par1_format::metadata::{ParquetMetaData, RowGroupMetaData};
+
+    let file = simple_file(30, 10);
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let patched = |patch: &dyn Fn(&mut ParquetMetaData)| {
+        let mut parquet = meta.parquet_metadata().as_ref().clone();
+        patch(&mut parquet);
+        ReaderMetadata::try_new(Arc::new(parquet), SchemaOptions::default())
+            .unwrap()
+            .with_file_size(file.len() as u64)
+    };
+    let groups = meta.parquet_metadata().row_groups.to_vec();
+    type Edit = fn(&mut RowGroupMetaData);
+    let cases: [(&str, Edit); 6] = [
+        ("past the end", |rg| {
+            rg.columns[0].total_compressed_size = 1 << 40
+        }),
+        ("negative", |rg| rg.columns[0].data_page_offset = -3),
+        ("values", |rg| rg.columns[1].num_values += 1),
+        ("rows", |rg| rg.num_rows = -1),
+        ("no bytes", |rg| rg.columns[0].total_compressed_size = 0),
+        ("column chunks", |rg| rg.columns.truncate(1)),
+    ];
+    for (name, edit) in cases {
+        let mut edited = groups.clone();
+        edit(&mut edited[1]);
+        let metadata = patched(&|p| p.row_groups = edited.clone().into());
+        let mut decoder = ReadBuilder::new(metadata).build_decoder().unwrap();
+        let mut rng = StdRng::seed_from_u64(8);
+        let mut error = None;
+        for _ in 0..20 {
+            match decoder.poll_batch() {
+                Ok(PollDecode::NeedIo) => {
+                    let requests = answer_all(&mut decoder, &file, &mut rng);
+                    assert!(requests.iter().all(|r| r.row_group == Some(0)), "{name}");
+                }
+                Ok(PollDecode::Finished) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            }
+        }
+        assert!(error.is_some(), "{name}");
+    }
+
+    // A dictionary page offset of 0, or after the data, is not used.
+    let file = simple_file_with(30, 10, false);
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let mut groups = meta.parquet_metadata().row_groups.to_vec();
+    groups[1].columns[0].dictionary_page_offset = Some(0);
+    groups[2].columns[1].dictionary_page_offset = Some(groups[2].columns[1].data_page_offset + 3);
+    let mut parquet = meta.parquet_metadata().as_ref().clone();
+    parquet.row_groups = groups.into();
+    let metadata = ReaderMetadata::try_new(Arc::new(parquet), SchemaOptions::default()).unwrap();
+    assert_eq!(metadata.file_size(), None);
+    let batches: Vec<RecordBatch> = ReadBuilder::new(metadata)
+        .build_reader(file.clone())
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let (_, expected) = theirs(&file, &Read::all(8192));
+    assert_same_rows(&batches, &expected, &"dictionary page offsets");
+}
+
+/// An old parquet-mr writer's chunks are padded, within the file.
+#[test]
+fn old_parquet_mr_chunks_are_padded() {
+    let file = simple_file(30, 10);
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let mut parquet = meta.parquet_metadata().as_ref().clone();
+    parquet.file_metadata.created_by = Some("parquet-mr version 1.2.8".into());
+    let old = ReaderMetadata::try_new(Arc::new(parquet), SchemaOptions::default())
+        .unwrap()
+        .with_file_size(file.len() as u64);
+    let ranges = |metadata: ReaderMetadata| {
+        let mut decoder = ReadBuilder::new(metadata).build_decoder().unwrap();
+        assert!(matches!(decoder.poll_task().unwrap(), PollDecode::NeedIo));
+        let mut requests = Vec::new();
+        decoder.drain_requests(&mut requests);
+        requests.into_iter().map(|r| r.range).collect::<Vec<_>>()
+    };
+    let exact = ranges(meta);
+    let padded = ranges(old.clone());
+    for (e, p) in exact.iter().zip(&padded) {
+        assert_eq!(
+            (p.start, p.end),
+            (e.start, (e.end + 100).min(file.len() as u64))
+        );
+    }
+    let batches: Vec<RecordBatch> = ReadBuilder::new(old)
+        .build_reader(file.clone())
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let (_, expected) = theirs(&file, &Read::all(8192));
+    assert_same_rows(&batches, &expected, &"padded");
+}

@@ -217,6 +217,7 @@ pub struct ReaderMetadata {
     leaf_mapping: Arc<LeafMapping>,
     page_index: Option<Arc<dyn PageIndexProvider>>,
     schema_options: Arc<SchemaOptions>,
+    file_size: Option<u64>,
 }
 
 impl ReaderMetadata {
@@ -253,6 +254,7 @@ impl ReaderMetadata {
             leaf_mapping: Arc::new(LeafMapping::new(mapping)),
             page_index,
             schema_options,
+            file_size: None,
         }
     }
 
@@ -339,12 +341,36 @@ impl ReaderMetadata {
             FieldMatching::Position => par1_arrow::read_schema::FieldMatching::Position,
         };
         let mapping = parquet_to_arrow_requested(self.parquet_schema(), &schema, matching)?;
-        Ok(Self::from_mapping(
-            Arc::clone(&self.parquet),
-            mapping,
-            self.page_index.clone(),
-            Arc::clone(&self.schema_options),
-        ))
+        Ok(Self {
+            file_size: self.file_size,
+            ..Self::from_mapping(
+                Arc::clone(&self.parquet),
+                mapping,
+                self.page_index.clone(),
+                Arc::clone(&self.schema_options),
+            )
+        })
+    }
+
+    /// The length of the file in bytes, if known: [`Self::open`] and a
+    /// [`MetadataDecoder`] record it, [`Self::try_new`] cannot. A read
+    /// checks every byte range it asks for against it.
+    pub fn file_size(&self) -> Option<u64> {
+        self.file_size
+    }
+
+    /// The same metadata for a file of `file_size` bytes (see
+    /// [`Self::file_size`]); nothing else is copied or derived again.
+    pub fn with_file_size(&self, file_size: u64) -> Self {
+        Self {
+            file_size: Some(file_size),
+            ..self.clone()
+        }
+    }
+
+    /// The options the schema was mapped with.
+    pub(crate) fn schema_options(&self) -> &SchemaOptions {
+        &self.schema_options
     }
 
     /// The heap bytes it holds, about: footer, mapping and page index.
@@ -852,7 +878,8 @@ impl MetadataDecoder {
     /// ask for it.
     fn parse(&self, footer: &[u8]) -> Result<Step> {
         let parquet = read_file_metadata(footer, &self.options.metadata)?;
-        let metadata = ReaderMetadata::try_new(Arc::new(parquet), self.options.schema.clone())?;
+        let metadata = ReaderMetadata::try_new(Arc::new(parquet), self.options.schema.clone())?
+            .with_file_size(self.file_size);
         if self.options.page_index == PageIndexPolicy::Skip {
             return Ok(Step::Done(metadata));
         }

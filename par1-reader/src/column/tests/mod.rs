@@ -19,11 +19,11 @@ use rand::prelude::*;
 use super::{ChunkMeta, ChunkOptions, ColumnChunkReader};
 
 /// The first column chunk of a row group of a file.
-pub(super) struct TestChunk {
-    pub(super) data: Bytes,
-    pub(super) column: Arc<ColumnDescriptor>,
-    pub(super) meta: ChunkMeta,
-    pub(super) rows: usize,
+pub(crate) struct TestChunk {
+    pub(crate) data: Bytes,
+    pub(crate) column: Arc<ColumnDescriptor>,
+    pub(crate) meta: ChunkMeta,
+    pub(crate) rows: usize,
 }
 
 impl TestChunk {
@@ -181,7 +181,7 @@ pub(super) fn compare_file(
 /// A reader of `chunk` into `Utf8`, `Binary` or `LargeBinary` arrays whose
 /// batches hold at most `max_bytes` bytes of values: the partial reads that
 /// a 32-bit offset overflow causes, without gigabytes of values.
-pub(super) fn byte_limited_reader(
+pub(crate) fn byte_limited_reader(
     chunk: &TestChunk,
     target: &arrow_schema::DataType,
     max_bytes: usize,

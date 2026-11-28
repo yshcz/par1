@@ -10,6 +10,7 @@ rust-version = { workspace = true }
 publish = false
 
 [dev-dependencies]
+par1 = { version = "0.1.0", path = "../par1", features = ["reader"] }
 par1-compress = { workspace = true, features = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
 par1-kernel = { workspace = true }
 par1-format = { workspace = true }
@@ -20,6 +21,8 @@ arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
 brotli = { version = "9.0", default-features = false, features = ["std"] }
+# The `Bytes` the readers read from.
+bytes = { version = "1.1", default-features = false, features = ["std"] }
 criterion = { workspace = true, default-features = false }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
@@ -34,6 +37,10 @@ bench = false
 
 [[bench]]
 name = "writer"
+harness = false
+
+[[bench]]
+name = "reader"
 harness = false
 
 [[bench]]

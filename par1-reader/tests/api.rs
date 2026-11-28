@@ -73,13 +73,17 @@ fn small_file() -> Vec<u8> {
 }
 
 #[test]
-fn the_usage_example_runs_into_nyi() {
+fn the_usage_example_runs() {
     let path = temp_file(&small_file());
     let all = read_all(&path);
     let some = read_some(&path);
     std::fs::remove_file(&path).unwrap();
-    assert!(matches!(all, Err(ParquetError::NYI(_))), "{all:?}");
-    assert!(matches!(some, Err(ParquetError::NYI(_))), "{some:?}");
+    assert_eq!(all.unwrap(), 2);
+    // Filters are not built yet.
+    assert!(
+        matches!(&some, Err(ParquetError::NYI(m)) if m.contains("with_filter")),
+        "{some:?}"
+    );
 
     let missing = read_all(Path::new("/nonexistent/par1-reader"));
     assert!(

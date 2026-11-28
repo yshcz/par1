@@ -6,10 +6,13 @@
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, FieldRef, SchemaRef};
-use par1_arrow::read_schema::{ArrowSchemaMapping, ParquetField};
+use bytes::Bytes;
+use par1_arrow::read_schema::{ArrowSchemaMapping, ParquetField, ParquetFieldKind};
 use par1_format::errors::{ParquetError, Result};
+use par1_format::types::CompressionCodec;
 
-use crate::decoder::FileDecoder;
+use crate::column::{ChunkMeta, ChunkOptions, ColumnChunkReader};
+use crate::decoder::{DecodeColumn, FileDecoder, PlanEntry, SkipReason};
 use crate::filter::{Filter, FilterOrder};
 use crate::io::{IoHints, ReadAt};
 use crate::metadata::ReaderMetadata;
@@ -107,17 +110,9 @@ pub(crate) struct ResolvedProjection {
     /// The leaf columns to decode, sorted, without repeats.
     pub(crate) leaves: Vec<usize>,
     /// The projected Arrow schema and one assembly tree per field of it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the decoder, not built yet")
-    )]
     pub(crate) mapping: ArrowSchemaMapping,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the decoder, not built yet")
-)]
 impl ResolvedProjection {
     /// The projected Arrow schema.
     pub(crate) fn schema(&self) -> &SchemaRef {
@@ -441,7 +436,10 @@ impl ReadBuilder {
     }
 
     /// Reads the plan `specs`: row groups in this order, each with its own
-    /// selection and filter switch.
+    /// selection and filter switch. A selection of some but not all rows of
+    /// its row group is not built yet ([`ParquetError::NYI`] at build); one
+    /// of no rows reports the row group as
+    /// [`SkipReason::Empty`].
     pub fn with_row_group_specs(mut self, specs: Vec<RowGroupSpec>) -> Self {
         self.settings.row_groups = Some(specs);
         self
@@ -529,13 +527,154 @@ impl ReadBuilder {
         self
     }
 
-    /// Builds the decoder of the read. Fails on a setting that does not fit
-    /// the file: a row group or a column that does not exist, a selection
-    /// whose length is not its row group's.
+    /// Builds the decoder of the read.
+    ///
+    /// Fails on a setting that does not fit the file: a column that does
+    /// not exist, a row group that does not exist, a selection whose length
+    /// is not its row group's, a batch size of 0
+    /// ([`ParquetError::InvalidInput`]).
+    ///
+    /// Returns [`ParquetError::NYI`], naming it, for what is not built yet:
+    /// a projected column that is nested or that the reader cannot decode
+    /// into its Arrow type yet (an Arrow dictionary, invalid UTF-8
+    /// replaced), and any of these settings when it is not the default:
+    /// filters, a selection that selects some but not all rows of a row
+    /// group, virtual columns, a batch byte limit, row windows,
+    /// [`FetchPolicy::FilterFirst`], the prefetch byte limit. The filter
+    /// order and the pruning steps apply to filters only, and are accepted.
     pub fn build_decoder(self) -> Result<FileDecoder> {
         let projection = self.resolve_projection()?;
-        let _ = (projection, self.settings);
-        nyi("ReadBuilder::build_decoder")
+        self.check_supported()?;
+        if self.settings.batch_size == 0 {
+            return Err(ParquetError::InvalidInput(
+                "The batch size must be at least 1 row".to_string(),
+            ));
+        }
+        let columns = self.decode_columns(&projection)?;
+        let plan = self.plan()?;
+        Ok(FileDecoder::new(
+            self.metadata,
+            Arc::clone(projection.schema()),
+            self.settings,
+            columns.into(),
+            plan,
+        ))
+    }
+
+    /// Fails with [`ParquetError::NYI`] on a setting not built yet.
+    fn check_supported(&self) -> Result<()> {
+        let s = &self.settings;
+        let default = ReadSettings::default();
+        if !s.filters.is_empty() {
+            return nyi("Filtering rows (ReadBuilder::with_filter)");
+        }
+        if !s.virtual_columns.is_empty() {
+            return nyi("Virtual columns (ReadBuilder::with_virtual_columns)");
+        }
+        if s.batch_bytes != default.batch_bytes {
+            return nyi("A batch byte limit (ReadBuilder::with_batch_bytes)");
+        }
+        if s.window_bytes != default.window_bytes {
+            return nyi("Row windows (ReadBuilder::with_window_bytes)");
+        }
+        if s.fetch_policy == FetchPolicy::FilterFirst {
+            return nyi("FetchPolicy::FilterFirst (ReadBuilder::with_fetch_policy)");
+        }
+        if s.prefetch_bytes != default.prefetch_bytes {
+            return nyi("Prefetching (ReadBuilder::with_prefetch_bytes)");
+        }
+        Ok(())
+    }
+
+    /// The columns of `projection` to decode, one per field: each a flat
+    /// leaf that a chunk reader can decode into the field's type.
+    fn decode_columns(&self, projection: &ResolvedProjection) -> Result<Vec<DecodeColumn>> {
+        let leaves = self.metadata.parquet_schema().columns();
+        let options = ChunkOptions {
+            verify_checksums: self.settings.verify_checksums,
+            utf8: self.metadata.schema_options().utf8_mode,
+        };
+        // A reader of no bytes: making it checks the column and its type.
+        let probe = ChunkMeta {
+            codec: CompressionCodec::UNCOMPRESSED,
+            num_values: 0,
+            max_page_size: 0,
+            file_offset: 0,
+        };
+        let mut columns = Vec::with_capacity(projection.fields().len());
+        for field in projection.fields() {
+            let name = field.field().name();
+            let leaf = match field.kind() {
+                ParquetFieldKind::Primitive { leaf } if field.rep_level() == 0 => *leaf,
+                _ => return nyi(format_args!("Reading the nested column {name:?}")),
+            };
+            let Some(descriptor) = leaves.get(leaf) else {
+                return Err(ParquetError::General(format!(
+                    "The field {name:?} maps to leaf {leaf}, which the schema does not have"
+                )));
+            };
+            ColumnChunkReader::try_new(
+                Bytes::new(),
+                descriptor,
+                &probe,
+                field.data_type(),
+                &options,
+            )
+            .map_err(|e| match e {
+                ParquetError::NYI(m) => ParquetError::NYI(format!("{m} (column {name:?})")),
+                e => e,
+            })?;
+            columns.push(DecodeColumn {
+                leaf,
+                descriptor: Arc::clone(descriptor),
+                data_type: field.data_type().clone(),
+            });
+        }
+        Ok(columns)
+    }
+
+    /// The row groups to read, in order, with those known to produce
+    /// nothing already marked.
+    fn plan(&self) -> Result<Vec<PlanEntry>> {
+        let row_groups = &self.metadata.parquet_metadata().row_groups;
+        let Some(specs) = &self.settings.row_groups else {
+            return Ok((0..row_groups.len())
+                .map(|row_group| PlanEntry {
+                    row_group,
+                    skip: None,
+                })
+                .collect());
+        };
+        let mut plan = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let row_group = spec.row_group;
+            let Some(rg) = row_groups.get(row_group) else {
+                return Err(ParquetError::InvalidInput(format!(
+                    "The file has {} row groups, no row group {row_group}",
+                    row_groups.len()
+                )));
+            };
+            let mut skip = None;
+            if let Some(selection) = &spec.selection {
+                let rows = usize::try_from(rg.num_rows).map_err(|_| {
+                    ParquetError::General(format!("Row group {row_group} has {} rows", rg.num_rows))
+                })?;
+                if selection.total_rows() != rows {
+                    return Err(ParquetError::InvalidInput(format!(
+                        "The selection of row group {row_group} is of {} rows, the row group has \
+                         {rows}",
+                        selection.total_rows()
+                    )));
+                }
+                if selection.selects_none() && rows > 0 {
+                    skip = Some(SkipReason::Empty);
+                } else if !selection.selects_all() {
+                    return nyi("Selecting rows inside a row group (RowGroupSpec::selection)");
+                }
+            }
+            plan.push(PlanEntry { row_group, skip });
+        }
+        Ok(plan)
     }
 
     /// The projection resolved against the metadata's Arrow schema (see
