@@ -45,6 +45,7 @@
 //! [Apache Parquet]: https://parquet.apache.org/
 //! [Apache Arrow]: https://arrow.apache.org/
 
+mod column;
 pub mod decoder;
 pub mod filter;
 pub mod io;
