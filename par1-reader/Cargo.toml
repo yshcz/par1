@@ -25,6 +25,19 @@ arrow-schema = { workspace = true }
 # The byte buffers of the I/O traits: they become Arrow buffers without a
 # copy, and `arrow-buffer` already depends on them.
 bytes = { version = "1.1", default-features = false, features = ["std"] }
+# CRC-32 of the page checksums; `std` detects the CRC instructions at run time.
+crc32fast = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+# The reference reader and writer of the comparison tests.
+parquet = { workspace = true, features = ["arrow"] }
+par1-writer = { workspace = true }
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng"] }
+
+# The codecs of the reference writer and reader of the column tests; the
+# features add up with those of the `parquet` dev-dependency above.
+[target.'cfg(all())'.dev-dependencies]
+parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
 
 [features]
 # All codecs enabled by default.

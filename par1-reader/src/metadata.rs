@@ -5,17 +5,27 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::ops::Range;
 use std::sync::Arc;
 
-use arrow_schema::{SchemaRef, TimeUnit};
+use arrow_schema::{Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
+use par1_arrow::read_schema::{
+    ArrowSchemaMapping, ArrowSchemaOptions, Int96Timestamp, ParquetField, ParquetFieldKind,
+    parquet_to_arrow, parquet_to_arrow_requested,
+};
 use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::{ColumnIndex, MetadataOptions, OffsetIndex, ParquetMetaData};
-use par1_format::schema::SchemaDescriptor;
+use par1_format::metadata::{
+    ColumnChunkMetaData, ColumnIndex, FOOTER_TAIL_LEN, FooterLocation, MetadataOptions,
+    OffsetIndex, PARQUET_MAGIC, PageLocation, ParquetMetaData, column_index_range, locate_footer,
+    offset_index_range, read_column_index, read_file_metadata, read_offset_index,
+};
+use par1_format::schema::{SchemaDescriptor, Type};
+use par1_format::types::Type as PhysicalType;
 
-use crate::decoder::{IoRequest, RequestId};
-use crate::io::{IoBudget, ReadAt, Requester, SyncPump};
+use crate::decoder::{IoIntent, IoRequest, RangeKind, RequestId};
+use crate::io::{IoBudget, IoHints, ReadAt, Requester, SyncPump};
 use crate::pruning::LeafMapping;
 use crate::{nyi, nyi_value};
 
@@ -26,10 +36,12 @@ pub enum PageIndexPolicy {
     /// Not on open; a [`PageIndexLoader`] can load parts of it later.
     #[default]
     Skip,
-    /// If the file has one; a missing or invalid one, or one whose read
-    /// fails, is left out.
+    /// The column and offset indexes of every column chunk that records
+    /// them; one that is invalid, or whose read fails, is left out, and so
+    /// is the page index if no index is left.
     Optional,
-    /// A missing or invalid page index fails the open.
+    /// As [`Self::Optional`], but the open fails if no column chunk records
+    /// an index, or a recorded one is invalid or its read fails.
     Required,
 }
 
@@ -83,8 +95,15 @@ pub struct SchemaOptions {
     /// How strings are checked (default: [`Utf8Mode::Strict`]).
     pub utf8_mode: Utf8Mode,
     /// The unit of `INT96` timestamps (default: nanoseconds).
+    ///
+    /// With this default and no [`Self::int96_timezone`], an embedded Arrow
+    /// schema chooses the type of each `INT96` leaf (arrow-rs writes
+    /// microseconds as such a hint), else it is `Timestamp(Nanosecond,
+    /// None)`; any other unit or a timezone applies to every `INT96` leaf,
+    /// over the embedded schema.
     pub int96_time_unit: TimeUnit,
-    /// The timezone of `INT96` timestamps (default: none).
+    /// The timezone of `INT96` timestamps (default: none); see
+    /// [`Self::int96_time_unit`]. The values are not shifted.
     pub int96_timezone: Option<Arc<str>>,
     /// How a requested schema is matched (default: [`FieldMatching::Name`]).
     pub field_matching: FieldMatching,
@@ -203,9 +222,38 @@ pub struct ReaderMetadata {
 impl ReaderMetadata {
     /// The reader metadata of a footer parsed already, with the Arrow schema
     /// `options` give. Fails if the schema cannot be mapped to Arrow.
+    ///
+    /// A page index in `parquet` itself
+    /// ([`ParquetMetaData::column_index`]) is not used: attach one with
+    /// [`Self::with_page_index`].
     pub fn try_new(parquet: Arc<ParquetMetaData>, options: SchemaOptions) -> Result<Self> {
-        let _ = (parquet, options);
-        nyi("ReaderMetadata::try_new")
+        let file = &parquet.file_metadata;
+        let mapping = parquet_to_arrow(
+            &file.schema_descr,
+            file.key_value_metadata.as_deref(),
+            &arrow_options(&options),
+        )?;
+        Ok(Self::from_mapping(
+            parquet,
+            mapping,
+            None,
+            Arc::new(options),
+        ))
+    }
+
+    fn from_mapping(
+        parquet: Arc<ParquetMetaData>,
+        mapping: ArrowSchemaMapping,
+        page_index: Option<Arc<dyn PageIndexProvider>>,
+        schema_options: Arc<SchemaOptions>,
+    ) -> Self {
+        Self {
+            parquet,
+            arrow_schema: Arc::clone(mapping.schema()),
+            leaf_mapping: Arc::new(LeafMapping::new(mapping)),
+            page_index,
+            schema_options,
+        }
     }
 
     /// Opens `source`: reads and parses its footer, and its page index if
@@ -280,20 +328,292 @@ impl ReaderMetadata {
     /// [`SchemaOptions::field_matching`]. Fails if a field does not match a
     /// column, or its type cannot be read from the column's type. The
     /// Parquet metadata is not copied.
+    ///
+    /// The types are those of `schema`: the type options of
+    /// [`SchemaOptions`] and an embedded Arrow schema do not apply. Columns
+    /// `schema` does not name are not read. The page index is kept.
     pub fn with_requested_schema(&self, schema: SchemaRef) -> Result<Self> {
-        let _ = (schema, &self.schema_options);
-        nyi("ReaderMetadata::with_requested_schema")
+        let matching = match self.schema_options.field_matching {
+            FieldMatching::Name => par1_arrow::read_schema::FieldMatching::Name,
+            FieldMatching::FieldId => par1_arrow::read_schema::FieldMatching::FieldId,
+            FieldMatching::Position => par1_arrow::read_schema::FieldMatching::Position,
+        };
+        let mapping = parquet_to_arrow_requested(self.parquet_schema(), &schema, matching)?;
+        Ok(Self::from_mapping(
+            Arc::clone(&self.parquet),
+            mapping,
+            self.page_index.clone(),
+            Arc::clone(&self.schema_options),
+        ))
     }
 
     /// The heap bytes it holds, about: footer, mapping and page index.
+    ///
+    /// Everything it refers to counts, shared with clones or not.
     pub fn memory_size(&self) -> usize {
         let page_index = self.page_index.as_ref().map_or(0, |p| p.memory_size());
-        nyi_value("ReaderMetadata::memory_size", page_index)
+        size_of::<ParquetMetaData>()
+            + parquet_metadata_heap_size(&self.parquet)
+            + schema_heap_size(&self.arrow_schema)
+            + mapping_heap_size(self.leaf_mapping.arrow_mapping(), self.parquet_schema())
+            + size_of::<SchemaOptions>()
+            + page_index
     }
+}
+
+/// The options of the Parquet to Arrow mapping. `INT96` follows the
+/// embedded schema under the default unit and timezone: the defaults of
+/// `par1_arrow` and of arrow-rs.
+fn arrow_options(options: &SchemaOptions) -> ArrowSchemaOptions {
+    let int96 = (options.int96_time_unit != TimeUnit::Nanosecond
+        || options.int96_timezone.is_some())
+    .then(|| Int96Timestamp {
+        unit: options.int96_time_unit,
+        timezone: options.int96_timezone.clone(),
+    });
+    ArrowSchemaOptions {
+        use_embedded_arrow_schema: options.use_embedded_arrow_schema,
+        force_view_types: options.force_view_types,
+        binary_as_string: options.binary_as_string,
+        int96,
+    }
+}
+
+/// The heap bytes of `metadata`, about.
+fn parquet_metadata_heap_size(metadata: &ParquetMetaData) -> usize {
+    let file = &metadata.file_metadata;
+    let key_values = file.key_value_metadata.as_deref().unwrap_or_default();
+    let mut size = file.created_by.as_ref().map_or(0, String::len)
+        + key_values
+            .iter()
+            .map(|kv| size_of_val(kv) + kv.key.len() + kv.value.as_ref().map_or(0, String::len))
+            .sum::<usize>()
+        + file
+            .column_orders
+            .as_ref()
+            .map_or(0, |orders| size_of_val(orders.as_slice()))
+        + schema_descriptor_heap_size(&file.schema_descr);
+    for row_group in metadata.row_groups.iter() {
+        size += size_of_val(row_group)
+            + row_group
+                .sorting_columns
+                .as_ref()
+                .map_or(0, |s| size_of_val(s.as_slice()));
+        size += row_group
+            .columns
+            .iter()
+            .map(column_chunk_heap_size)
+            .sum::<usize>();
+    }
+    if let Some(indexes) = &metadata.column_index {
+        size += page_indexes_heap_size(indexes, column_index_heap_size);
+    }
+    if let Some(indexes) = &metadata.offset_index {
+        size += page_indexes_heap_size(indexes, offset_index_heap_size);
+    }
+    size
+}
+
+fn page_indexes_heap_size<T>(
+    indexes: &par1_format::metadata::PageIndexes<T>,
+    heap_size: fn(&T) -> usize,
+) -> usize {
+    let mut size = 0;
+    for rg in 0..indexes.num_row_groups() {
+        for col in 0..indexes.num_columns() {
+            size += size_of::<Option<T>>() + indexes.get(rg, col).map_or(0, heap_size);
+        }
+    }
+    size
+}
+
+fn column_chunk_heap_size(chunk: &ColumnChunkMetaData) -> usize {
+    let statistics = chunk.statistics.as_ref().map_or(0, |s| {
+        s.min_bytes().map_or(0, <[u8]>::len) + s.max_bytes().map_or(0, <[u8]>::len)
+    });
+    let histogram = |h: Option<&par1_format::metadata::LevelHistogram>| {
+        h.map_or(0, |h| h.len() * size_of::<i64>())
+    };
+    size_of_val(chunk)
+        + chunk.file_path.as_ref().map_or(0, String::len)
+        + statistics
+        + chunk
+            .encoding_stats
+            .as_ref()
+            .map_or(0, |s| size_of_val(s.as_slice()))
+        + histogram(chunk.repetition_level_histogram.as_ref())
+        + histogram(chunk.definition_level_histogram.as_ref())
+}
+
+/// The heap bytes of a schema descriptor: its tree and a descriptor with a
+/// path per leaf.
+fn schema_descriptor_heap_size(schema: &SchemaDescriptor) -> usize {
+    fn tree(ty: &Type) -> usize {
+        size_of::<Type>() + ty.name().len() + ty.fields().iter().map(tree).sum::<usize>()
+    }
+    let root = schema.root();
+    let leaves: usize = schema
+        .columns()
+        .iter()
+        .map(|leaf| {
+            // An `Arc` holds two counts besides its value.
+            2 * size_of::<usize>()
+                + size_of_val(leaf.as_ref())
+                + path_heap_size(leaf.path().parts())
+        })
+        .sum();
+    root.name().len() + root.fields().iter().map(tree).sum::<usize>() + leaves
+}
+
+fn path_heap_size(parts: &[String]) -> usize {
+    size_of_val(parts) + parts.iter().map(String::len).sum::<usize>()
+}
+
+fn schema_heap_size(schema: &Schema) -> usize {
+    size_of::<Schema>()
+        + schema.fields().size()
+        + schema
+            .metadata()
+            .iter()
+            .map(|(k, v)| size_of::<(String, String)>() + k.len() + v.len())
+            .sum::<usize>()
+}
+
+/// The heap bytes of the assembly trees and the lookups of a mapping, about;
+/// its Arrow fields are those of the schema, counted there.
+fn mapping_heap_size(mapping: &ArrowSchemaMapping, schema: &SchemaDescriptor) -> usize {
+    fn tree(field: &ParquetField) -> usize {
+        size_of::<ParquetField>()
+            + match field.kind() {
+                ParquetFieldKind::Primitive { .. } => 0,
+                ParquetFieldKind::Struct { children } => children.iter().map(tree).sum(),
+                ParquetFieldKind::List { element } => tree(element),
+                ParquetFieldKind::Map { key, value } => tree(key) + tree(value),
+            }
+    }
+    // The lookups hold each leaf's path, its field id and its place in the
+    // leaf table.
+    let lookups: usize = schema
+        .columns()
+        .iter()
+        .map(|leaf| path_heap_size(leaf.path().parts()) + 6 * size_of::<usize>())
+        .sum();
+    mapping.fields().iter().map(tree).sum::<usize>() + lookups
+}
+
+/// The heap bytes of a column index, about.
+fn column_index_heap_size(index: &ColumnIndex) -> usize {
+    let pages = index.num_pages();
+    let values: usize = (0..pages)
+        .map(|i| {
+            index.min_value(i).map_or(0, <[u8]>::len) + index.max_value(i).map_or(0, <[u8]>::len)
+        })
+        .sum();
+    let counts: usize = [
+        index.null_counts(),
+        index.nan_counts(),
+        index.repetition_level_histograms(),
+        index.definition_level_histograms(),
+    ]
+    .iter()
+    .map(|c| c.map_or(0, <[i64]>::len) * size_of::<i64>())
+    .sum();
+    size_of::<ColumnIndex>()
+        + values
+        + 2 * (pages + 1) * size_of::<usize>()
+        + pages.div_ceil(64) * size_of::<u64>()
+        + counts
+}
+
+/// The heap bytes of an offset index.
+fn offset_index_heap_size(index: &OffsetIndex) -> usize {
+    size_of::<OffsetIndex>()
+        + index.page_locations.len() * size_of::<PageLocation>()
+        + index
+            .unencoded_byte_array_data_bytes
+            .as_ref()
+            .map_or(0, |b| b.len() * size_of::<i64>())
+}
+
+/// The shortest Parquet file: the leading magic, then the footer's length
+/// and the trailing magic.
+const MIN_FILE_LEN: u64 = (PARQUET_MAGIC.len() + FOOTER_TAIL_LEN) as u64;
+
+/// Fails if a file of `file_size` bytes is too short to be a Parquet file.
+fn check_file_size(file_size: u64) -> Result<()> {
+    if file_size < MIN_FILE_LEN {
+        return Err(ParquetError::General(format!(
+            "A Parquet file has at least {MIN_FILE_LEN} bytes (two magics and the footer length), this one has {file_size}"
+        )));
+    }
+    Ok(())
+}
+
+/// Fails if `data` is not the length of `range`.
+fn check_answer_len(id: RequestId, range: &Range<u64>, data: &Bytes) -> Result<()> {
+    let want = range.end - range.start;
+    if data.len() as u64 == want {
+        Ok(())
+    } else {
+        Err(ParquetError::InvalidInput(format!(
+            "I/O request {id:?} for {range:?} answered with {} bytes instead of {want}",
+            data.len()
+        )))
+    }
+}
+
+/// A new required request of `range`.
+fn new_request(range: Range<u64>, kind: RangeKind, target: Option<(usize, usize)>) -> IoRequest {
+    IoRequest {
+        id: RequestId::fresh(),
+        range,
+        intent: IoIntent::Required,
+        priority: 0,
+        kind,
+        row_group: target.and_then(|(rg, _)| u32::try_from(rg).ok()),
+        column: target.and_then(|(_, col)| u32::try_from(col).ok()),
+        page: None,
+    }
+}
+
+/// Where a [`MetadataDecoder`] is.
+#[derive(Debug)]
+enum Step {
+    /// The tail (from [`MetadataDecoder::from_suffix`]) is to be looked at.
+    Tail,
+    /// Waits for the tail.
+    WaitTail { id: RequestId, range: Range<u64> },
+    /// Waits for the start of the footer, which the tail does not hold.
+    WaitFooter {
+        id: RequestId,
+        range: Range<u64>,
+        location: FooterLocation,
+    },
+    /// The start of the footer is read; the tail holds the rest.
+    FooterRead {
+        location: FooterLocation,
+        head: Bytes,
+    },
+    /// The footer is parsed; waits for the page index.
+    PageIndex {
+        metadata: ReaderMetadata,
+        loader: PageIndexLoader,
+    },
+    /// The metadata is ready.
+    Done(ReaderMetadata),
+    /// The open failed: the error, until a poll returns it.
+    Failed(Option<ParquetError>),
 }
 
 /// Reads a footer with the request protocol of
 /// [`FileDecoder`](crate::FileDecoder), for a caller doing its own I/O.
+///
+/// It asks for the tail of the file first, and for the rest of the footer
+/// once the tail gives its length, if the tail does not hold it all; then
+/// for the page index, if [`OpenConfig::page_index`] asks for it (the
+/// indexes that the tail holds are taken from it). Every length in the file
+/// is checked against the file's size before anything is asked for, so that
+/// no request ends past the end of the file.
 ///
 /// [`ReaderMetadata::open`] drives one over a [`ReadAt`].
 #[derive(Debug)]
@@ -301,8 +621,10 @@ pub struct MetadataDecoder {
     file_size: u64,
     options: OpenConfig,
     /// The tail read so far, and its file offset.
-    #[expect(dead_code, reason = "read by the footer decoding, not built yet")]
     tail: Option<(u64, Bytes)>,
+    step: Step,
+    /// The requests made and not drained yet.
+    requests: Vec<IoRequest>,
 }
 
 impl MetadataDecoder {
@@ -310,19 +632,31 @@ impl MetadataDecoder {
     /// not read. The first tail read is `options.footer_size_hint` bytes, or
     /// else the `footer_prefetch` of [`IoHints::LOCAL`](crate::IoHints::LOCAL)
     /// (a driver should pass the hint of its source, as
-    /// [`ReaderMetadata::open`] does).
+    /// [`ReaderMetadata::open`] does); at least 8 bytes, at most the file.
+    ///
+    /// A file shorter than a Parquet file can be fails the first poll,
+    /// without a request.
     pub fn new(file_size: u64, options: OpenConfig) -> Self {
-        Self {
+        let mut decoder = Self {
             file_size,
             options,
             tail: None,
-        }
+            step: Step::Tail,
+            requests: Vec::new(),
+        };
+        decoder.step = match check_file_size(file_size) {
+            Ok(()) => decoder.request_tail(),
+            Err(e) => Step::Failed(Some(e)),
+        };
+        decoder
     }
 
     /// A decoder that starts from a tail read already (by
     /// [`AsyncReadAt::read_suffix`](crate::AsyncReadAt::read_suffix)): the
     /// last `tail.len()` bytes of a file of `file_size` bytes. Fails if the
-    /// tail is longer than the file.
+    /// tail is longer than the file, or the file is shorter than a Parquet
+    /// file can be. A tail shorter than 8 bytes is read again, as
+    /// [`Self::new`] would.
     pub fn from_suffix(file_size: u64, tail: Bytes, options: OpenConfig) -> Result<Self> {
         let Some(offset) = file_size.checked_sub(tail.len() as u64) else {
             return Err(ParquetError::InvalidInput(format!(
@@ -330,42 +664,241 @@ impl MetadataDecoder {
                 tail.len()
             )));
         };
+        check_file_size(file_size)?;
         Ok(Self {
             file_size,
             options,
             tail: Some((offset, tail)),
+            step: Step::Tail,
+            requests: Vec::new(),
         })
     }
 
     /// Appends to `out` the requests made since the last call. They are all
     /// [`Required`](crate::IoIntent::Required).
     pub fn drain_requests(&mut self, out: &mut Vec<IoRequest>) {
-        let _ = (out, self.file_size, &self.options);
-        nyi_value("MetadataDecoder::drain_requests", ());
+        out.append(&mut self.requests);
     }
 
     /// Answers request `id` with its bytes. Fails if `data` is not as long
     /// as the request's range, or `id` is not a request awaiting an answer.
     pub fn complete(&mut self, id: RequestId, data: Bytes) -> Result<()> {
-        let _ = (id, data);
-        nyi("MetadataDecoder::complete")
+        match &mut self.step {
+            Step::WaitTail { id: want, range } if *want == id => {
+                check_answer_len(id, range, &data)?;
+                self.tail = Some((range.start, data));
+                self.step = Step::Tail;
+                Ok(())
+            }
+            Step::WaitFooter {
+                id: want,
+                range,
+                location,
+            } if *want == id => {
+                check_answer_len(id, range, &data)?;
+                self.step = Step::FooterRead {
+                    location: *location,
+                    head: data,
+                };
+                Ok(())
+            }
+            Step::PageIndex { loader, .. } => loader.complete(id, data),
+            _ => Err(ParquetError::InvalidInput(format!(
+                "I/O request {id:?} does not await an answer from the metadata decoder"
+            ))),
+        }
     }
 
     /// Reports that request `id` failed. A failed footer request fails the
     /// open: the next poll returns the error as
-    /// [`ParquetError::Io`](crate::ParquetError::Io). A failed page index
+    /// [`ParquetError::Io`]. A failed page index
     /// request does so under [`PageIndexPolicy::Required`]; under
     /// [`PageIndexPolicy::Optional`] the page index is left out. An `id`
     /// not awaiting an answer is ignored.
     pub fn fail(&mut self, id: RequestId, error: io::Error) {
-        nyi_value("MetadataDecoder::fail", ());
-        let _ = (id, error);
+        match &mut self.step {
+            Step::WaitTail { id: want, .. } | Step::WaitFooter { id: want, .. } if *want == id => {
+                self.step = Step::Failed(Some(ParquetError::Io(error)));
+            }
+            Step::PageIndex { loader, .. } => loader.fail(id, error),
+            _ => {}
+        }
     }
 
     /// The metadata once the footer (and the page index, if the options ask
     /// for it) is read and parsed; `None` while it waits for requests.
+    ///
+    /// Once it has returned an error, every later poll fails.
     pub fn poll_metadata(&mut self) -> Result<Option<ReaderMetadata>> {
-        nyi("MetadataDecoder::poll_metadata")
+        if let Err(e) = self.advance() {
+            self.requests.clear();
+            self.step = Step::Failed(Some(e));
+        }
+        match &mut self.step {
+            Step::Done(metadata) => Ok(Some(metadata.clone())),
+            Step::Failed(error) => Err(error.take().unwrap_or_else(|| {
+                ParquetError::General("The metadata decoder failed already".to_string())
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    /// Requests the tail.
+    fn request_tail(&mut self) -> Step {
+        let hint = self
+            .options
+            .footer_size_hint
+            .unwrap_or(IoHints::LOCAL.footer_prefetch);
+        let len = hint.max(FOOTER_TAIL_LEN as u64).min(self.file_size);
+        let range = self.file_size - len..self.file_size;
+        let request = new_request(range.clone(), RangeKind::FooterTail, None);
+        let id = request.id;
+        self.requests.push(request);
+        Step::WaitTail { id, range }
+    }
+
+    /// Does the CPU work that the answers so far allow.
+    fn advance(&mut self) -> Result<()> {
+        loop {
+            let step = std::mem::replace(&mut self.step, Step::Failed(None));
+            self.step = match step {
+                Step::Tail => self.read_tail()?,
+                Step::FooterRead { location, head } => self.read_footer(location, &head)?,
+                Step::PageIndex {
+                    metadata,
+                    mut loader,
+                } => {
+                    self.forward_page_index_requests(&mut loader)?;
+                    if loader.is_waiting() {
+                        self.step = Step::PageIndex { metadata, loader };
+                        return Ok(());
+                    }
+                    let index = match self.options.page_index {
+                        PageIndexPolicy::Required => loader.finish()?,
+                        _ => loader.finish_lenient(),
+                    };
+                    Step::Done(if index.is_empty() {
+                        metadata
+                    } else {
+                        metadata.with_page_index(Arc::new(index))
+                    })
+                }
+                step => {
+                    self.step = step;
+                    return Ok(());
+                }
+            };
+        }
+    }
+
+    /// Finds the footer in the tail: parses it if the tail holds it, or
+    /// requests the rest of it.
+    fn read_tail(&mut self) -> Result<Step> {
+        let Some((offset, tail)) = &self.tail else {
+            return Ok(self.request_tail());
+        };
+        if tail.len() < FOOTER_TAIL_LEN {
+            self.tail = None;
+            return Ok(self.request_tail());
+        }
+        let location = locate_footer(tail, self.file_size)?;
+        if let Some(footer) = location.metadata_in(tail) {
+            return self.parse(footer);
+        }
+        // `locate_footer` checked that the footer is in the file after the
+        // leading magic, and the tail does not hold its start.
+        let range = location.metadata_offset()..*offset;
+        let request = new_request(range.clone(), RangeKind::Footer, None);
+        let id = request.id;
+        self.requests.push(request);
+        Ok(Step::WaitFooter {
+            id,
+            range,
+            location,
+        })
+    }
+
+    /// Parses the footer from `head`, its start, and the tail.
+    fn read_footer(&self, location: FooterLocation, head: &[u8]) -> Result<Step> {
+        let Some((offset, tail)) = &self.tail else {
+            return Err(ParquetError::General(
+                "The metadata decoder lost its tail".to_string(),
+            ));
+        };
+        // The footer ends `FOOTER_TAIL_LEN` bytes before the file, inside
+        // the tail.
+        let in_tail = location
+            .metadata_range()
+            .end
+            .checked_sub(*offset)
+            .and_then(|end| usize::try_from(end).ok())
+            .and_then(|end| tail.get(..end));
+        let Some(in_tail) = in_tail else {
+            return Err(ParquetError::General(format!(
+                "The tail at {offset} does not hold the end of the footer at {:?}",
+                location.metadata_range()
+            )));
+        };
+        if in_tail.is_empty() {
+            return self.parse(head);
+        }
+        let mut footer = Vec::with_capacity(location.metadata_len());
+        footer.extend_from_slice(head);
+        footer.extend_from_slice(in_tail);
+        self.parse(&footer)
+    }
+
+    /// Parses the footer `footer`, and starts the page index if the options
+    /// ask for it.
+    fn parse(&self, footer: &[u8]) -> Result<Step> {
+        let parquet = read_file_metadata(footer, &self.options.metadata)?;
+        let metadata = ReaderMetadata::try_new(Arc::new(parquet), self.options.schema.clone())?;
+        if self.options.page_index == PageIndexPolicy::Skip {
+            return Ok(Step::Done(metadata));
+        }
+        let loader = PageIndexLoader::for_all(&metadata.parquet);
+        if loader.entries.is_empty() {
+            if self.options.page_index == PageIndexPolicy::Required {
+                return Err(ParquetError::General(
+                    "The page index is required, and no column chunk of the file has one"
+                        .to_string(),
+                ));
+            }
+            return Ok(Step::Done(metadata));
+        }
+        Ok(Step::PageIndex { metadata, loader })
+    }
+
+    /// Takes the loader's new requests: answers those the tail holds, fails
+    /// those that end past the end of the file, and passes on the others.
+    fn forward_page_index_requests(&mut self, loader: &mut PageIndexLoader) -> Result<()> {
+        let mut requests = Vec::new();
+        loader.drain_requests(&mut requests);
+        for request in requests {
+            if request.range.end > self.file_size {
+                let message = format!(
+                    "The page index at {:?} ends past the end of the {}-byte file",
+                    request.range, self.file_size
+                );
+                loader.fail(
+                    request.id,
+                    io::Error::new(io::ErrorKind::UnexpectedEof, message),
+                );
+            } else if let Some(bytes) = self.tail_slice(&request.range) {
+                loader.complete(request.id, bytes)?;
+            } else {
+                self.requests.push(request);
+            }
+        }
+        Ok(())
+    }
+
+    /// The bytes of `range` if the tail holds them.
+    fn tail_slice(&self, range: &Range<u64>) -> Option<Bytes> {
+        let (offset, tail) = self.tail.as_ref()?;
+        let start = usize::try_from(range.start.checked_sub(*offset)?).ok()?;
+        let end = usize::try_from(range.end.checked_sub(*offset)?).ok()?;
+        (start <= end && end <= tail.len()).then(|| tail.slice(start..end))
     }
 }
 
@@ -408,23 +941,99 @@ fn check_targets(metadata: &ParquetMetaData, targets: &[(usize, usize)]) -> Resu
     }
 }
 
+/// Which index of a column chunk.
+#[derive(Debug, Clone, Copy)]
+enum IndexKind {
+    /// A column index, of a column of this physical type.
+    Column(PhysicalType),
+    Offset,
+}
+
+/// Where one index of a [`PageIndexLoader`] is.
+#[derive(Debug)]
+enum IndexState {
+    /// Requested.
+    Waiting,
+    Read(Bytes),
+    Failed(ParquetError),
+}
+
+/// One index a [`PageIndexLoader`] loads.
+#[derive(Debug)]
+struct IndexEntry {
+    row_group: usize,
+    column: usize,
+    kind: IndexKind,
+    range: Range<u64>,
+    state: IndexState,
+}
+
+impl IndexEntry {
+    fn describe(&self) -> String {
+        let what = match self.kind {
+            IndexKind::Column(_) => "column index",
+            IndexKind::Offset => "offset index",
+        };
+        format!(
+            "The {what} of row group {}, column {} at {:?}",
+            self.row_group, self.column, self.range
+        )
+    }
+
+    /// Decodes the index into `out`.
+    fn decode_into(&self, bytes: &[u8], out: &mut ParquetPageIndex) -> Result<()> {
+        let key = (self.row_group, self.column);
+        let context = |e: ParquetError| ParquetError::General(format!("{}: {e}", self.describe()));
+        match self.kind {
+            IndexKind::Column(physical_type) => {
+                let index = read_column_index(bytes, physical_type).map_err(context)?;
+                out.memory_size += column_index_heap_size(&index) + PAGE_INDEX_ENTRY_SIZE;
+                out.column_indexes.insert(key, Arc::new(index));
+            }
+            IndexKind::Offset => {
+                let index = read_offset_index(bytes).map_err(context)?;
+                out.memory_size += offset_index_heap_size(&index) + PAGE_INDEX_ENTRY_SIZE;
+                out.offset_indexes.insert(key, Arc::new(index));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The bytes of a map entry of a [`ParquetPageIndex`] besides its index,
+/// about: the key, the `Arc` and its counts, and the table's slack.
+const PAGE_INDEX_ENTRY_SIZE: usize = 6 * size_of::<usize>();
+
+impl ParquetPageIndex {
+    /// Whether it holds no index.
+    fn is_empty(&self) -> bool {
+        self.column_indexes.is_empty() && self.offset_indexes.is_empty()
+    }
+}
+
 /// Reads the page index of some `(row group, leaf column)` pairs, with the
 /// request protocol of [`FileDecoder`](crate::FileDecoder). The result goes
 /// to [`ReaderMetadata::with_page_index`].
+///
+/// It requests one range per index, the range its column chunk records;
+/// coalescing them is the driver's (an [`IoPlanner`](crate::IoPlanner)'s).
+/// A target whose chunk records no index of a kind has none. An index whose
+/// recorded range is negative, empty, or overlaps another requested one is
+/// invalid and not requested: an index decodes only bytes no other index
+/// claims, so the work stays bounded by the file's size.
 #[derive(Debug)]
 pub struct PageIndexLoader {
-    #[expect(dead_code, reason = "read by the page index loading, not built yet")]
-    targets: Vec<(usize, usize)>,
-    #[expect(dead_code, reason = "read by the page index loading, not built yet")]
-    load_column_index: bool,
-    #[expect(dead_code, reason = "read by the page index loading, not built yet")]
-    load_offset_index: bool,
+    entries: Vec<IndexEntry>,
+    /// The requests made and not drained yet.
+    requests: Vec<IoRequest>,
+    /// The entry of each request awaiting an answer.
+    awaiting: HashMap<RequestId, usize>,
 }
 
 impl PageIndexLoader {
     /// A loader of the column indexes and/or offset indexes of `targets`,
     /// pairs of `(row group, leaf column)` of `metadata`. Fails if a target
-    /// does not exist.
+    /// does not exist. A target named twice is loaded once.
     pub fn new(
         metadata: &ParquetMetaData,
         targets: &[(usize, usize)],
@@ -432,47 +1041,219 @@ impl PageIndexLoader {
         load_offset_index: bool,
     ) -> Result<Self> {
         check_targets(metadata, targets)?;
-        Ok(Self {
-            targets: targets.to_vec(),
+        let mut targets = targets.to_vec();
+        targets.sort_unstable();
+        targets.dedup();
+        Ok(Self::for_targets(
+            metadata,
+            targets.into_iter(),
             load_column_index,
             load_offset_index,
-        })
+        ))
+    }
+
+    /// A loader of every index of `metadata`.
+    fn for_all(metadata: &ParquetMetaData) -> Self {
+        let num_columns = metadata.file_metadata.schema_descr.num_columns();
+        let targets = (0..metadata.num_row_groups())
+            .flat_map(|rg| (0..num_columns).map(move |col| (rg, col)));
+        Self::for_targets(metadata, targets, true, true)
+    }
+
+    /// A loader of the indexes of `targets`, which exist and are distinct.
+    fn for_targets(
+        metadata: &ParquetMetaData,
+        targets: impl Iterator<Item = (usize, usize)>,
+        load_column_index: bool,
+        load_offset_index: bool,
+    ) -> Self {
+        let leaves = metadata.file_metadata.schema_descr.columns();
+        let mut entries = Vec::new();
+        for (row_group, column) in targets {
+            let chunk = metadata
+                .row_groups
+                .get(row_group)
+                .and_then(|rg| rg.columns.get(column));
+            let (Some(chunk), Some(leaf)) = (chunk, leaves.get(column)) else {
+                continue;
+            };
+            let mut push = |kind, range: Result<Option<Range<u64>>>| {
+                let (range, state) = match range {
+                    Ok(None) => return,
+                    Ok(Some(range)) if range.is_empty() => (range, None),
+                    Ok(Some(range)) => (range, Some(IndexState::Waiting)),
+                    Err(e) => (0..0, Some(IndexState::Failed(e))),
+                };
+                let mut entry = IndexEntry {
+                    row_group,
+                    column,
+                    kind,
+                    range,
+                    state: IndexState::Waiting,
+                };
+                entry.state = state.unwrap_or_else(|| {
+                    IndexState::Failed(ParquetError::General(format!(
+                        "{} is empty",
+                        entry.describe()
+                    )))
+                });
+                entries.push(entry);
+            };
+            if load_column_index {
+                push(
+                    IndexKind::Column(leaf.physical_type()),
+                    column_index_range(chunk),
+                );
+            }
+            if load_offset_index {
+                push(IndexKind::Offset, offset_index_range(chunk));
+            }
+        }
+        fail_overlapping(&mut entries);
+
+        let mut requests = Vec::new();
+        let mut awaiting = HashMap::new();
+        for (i, entry) in entries.iter().enumerate() {
+            if matches!(entry.state, IndexState::Waiting) {
+                let kind = match entry.kind {
+                    IndexKind::Column(_) => RangeKind::ColumnIndex,
+                    IndexKind::Offset => RangeKind::OffsetIndex,
+                };
+                let request = new_request(
+                    entry.range.clone(),
+                    kind,
+                    Some((entry.row_group, entry.column)),
+                );
+                awaiting.insert(request.id, i);
+                requests.push(request);
+            }
+        }
+        Self {
+            entries,
+            requests,
+            awaiting,
+        }
     }
 
     /// Appends to `out` the requests made since the last call.
     pub fn drain_requests(&mut self, out: &mut Vec<IoRequest>) {
-        let _ = out;
-        nyi_value("PageIndexLoader::drain_requests", ());
+        out.append(&mut self.requests);
     }
 
     /// Answers request `id` with its bytes. Fails if `data` is not as long
     /// as the request's range, or `id` is not a request awaiting an answer.
     pub fn complete(&mut self, id: RequestId, data: Bytes) -> Result<()> {
-        let _ = (id, data);
-        nyi("PageIndexLoader::complete")
+        let entry = self
+            .awaiting
+            .get(&id)
+            .and_then(|&i| self.entries.get_mut(i))
+            .ok_or_else(|| {
+                ParquetError::InvalidInput(format!(
+                    "I/O request {id:?} does not await an answer from the page index loader"
+                ))
+            })?;
+        check_answer_len(id, &entry.range, &data)?;
+        entry.state = IndexState::Read(data);
+        self.awaiting.remove(&id);
+        Ok(())
     }
 
     /// Reports that request `id` failed: [`Self::finish`] then fails with
     /// the error, and [`Self::finish_lenient`] leaves out the indexes the
     /// request held. An `id` not awaiting an answer is ignored.
     pub fn fail(&mut self, id: RequestId, error: io::Error) {
-        nyi_value("PageIndexLoader::fail", ());
-        let _ = (id, error);
+        if let Some(entry) = self
+            .awaiting
+            .remove(&id)
+            .and_then(|i| self.entries.get_mut(i))
+        {
+            entry.state = IndexState::Failed(ParquetError::Io(error));
+        }
+    }
+
+    /// Whether a request awaits an answer.
+    fn is_waiting(&self) -> bool {
+        !self.awaiting.is_empty()
     }
 
     /// The page indexes, once every request is answered. Fails if one is
-    /// still waiting, or an index is invalid.
+    /// still waiting, or an index is invalid or its read failed.
     pub fn finish(self) -> Result<ParquetPageIndex> {
-        nyi("PageIndexLoader::finish")
+        if self.is_waiting() {
+            return Err(ParquetError::General(format!(
+                "{} page index requests await an answer",
+                self.awaiting.len()
+            )));
+        }
+        let mut out = ParquetPageIndex::default();
+        for mut entry in self.entries {
+            match std::mem::replace(&mut entry.state, IndexState::Waiting) {
+                IndexState::Read(bytes) => entry.decode_into(&bytes, &mut out)?,
+                IndexState::Failed(ParquetError::Io(e)) => {
+                    return Err(ParquetError::Io(io::Error::new(
+                        e.kind(),
+                        format!("{}: {e}", entry.describe()),
+                    )));
+                }
+                IndexState::Failed(e) => return Err(e),
+                IndexState::Waiting => {
+                    return Err(ParquetError::General(format!(
+                        "{} was not read",
+                        entry.describe()
+                    )));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The page indexes that are answered and valid; the others are left
     /// out.
     pub fn finish_lenient(self) -> ParquetPageIndex {
-        nyi_value(
-            "PageIndexLoader::finish_lenient",
-            ParquetPageIndex::default(),
-        )
+        let mut out = ParquetPageIndex::default();
+        for entry in &self.entries {
+            if let IndexState::Read(bytes) = &entry.state {
+                // An invalid index is left out.
+                let _ = entry.decode_into(bytes, &mut out);
+            }
+        }
+        out
+    }
+}
+
+/// Fails each waiting entry whose range overlaps that of another.
+fn fail_overlapping(entries: &mut [IndexEntry]) {
+    let mut order: Vec<usize> = (0..entries.len())
+        .filter(|&i| matches!(entries[i].state, IndexState::Waiting))
+        .collect();
+    order.sort_unstable_by_key(|&i| (entries[i].range.start, entries[i].range.end));
+    // The entry with the furthest end so far.
+    let mut furthest: Option<usize> = None;
+    let mut overlapping = Vec::new();
+    for &i in &order {
+        if let Some(f) = furthest {
+            if entries[i].range.start < entries[f].range.end {
+                overlapping.push((i, f));
+            }
+            if entries[i].range.end <= entries[f].range.end {
+                continue;
+            }
+        }
+        furthest = Some(i);
+    }
+    for (i, other) in overlapping {
+        let message = format!(
+            "{} overlaps another page index at {:?}",
+            entries[i].describe(),
+            entries[other].range
+        );
+        let other_message = format!(
+            "{} overlaps another page index at {:?}",
+            entries[other].describe(),
+            entries[i].range
+        );
+        entries[i].state = IndexState::Failed(ParquetError::General(message));
+        entries[other].state = IndexState::Failed(ParquetError::General(other_message));
     }
 }
 

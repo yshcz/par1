@@ -5,62 +5,71 @@
 
 use arrow_array::{ArrayRef, BooleanArray, UInt64Array};
 use arrow_schema::FieldRef;
+use par1_arrow::read_schema::ArrowSchemaMapping;
 use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 
 use crate::filter::ScalarValue;
 use crate::metadata::ReaderMetadata;
-use crate::settings::Projection;
+use crate::settings::{Projection, resolve_projection};
 use crate::{nyi, nyi_value};
 
 /// Maps names, paths and Parquet `field_id`s to Parquet leaf column
 /// indices, and leaves to their Arrow fields, for one file.
-#[derive(Debug, Clone, Default)]
+///
+/// Names, paths and field ids are those of the Parquet schema: a path has
+/// one name per level, the `list` and `element` levels of a list included.
+/// A leaf the Arrow schema does not read (one a requested schema left out)
+/// is still found, and has no Arrow field.
+#[derive(Debug, Clone)]
 pub struct LeafMapping {
-    /// The path of every leaf and the leaf, sorted by path.
-    paths: Vec<(Vec<String>, usize)>,
-    /// The `field_id` of every leaf that has one and the leaf, sorted.
-    field_ids: Vec<(i32, usize)>,
-    /// The Arrow field of every leaf, by leaf index.
-    fields: Vec<FieldRef>,
+    mapping: ArrowSchemaMapping,
 }
 
 impl LeafMapping {
+    /// The mapping of the Arrow schema of `mapping`.
+    pub(crate) fn new(mapping: ArrowSchemaMapping) -> Self {
+        Self { mapping }
+    }
+
+    /// The Arrow schema and the assembly trees.
+    pub(crate) fn arrow_mapping(&self) -> &ArrowSchemaMapping {
+        &self.mapping
+    }
+
     /// The leaf of the top-level primitive column `name`.
     pub fn leaf_for_name(&self, name: &str) -> Option<usize> {
-        self.leaf_for_path(&[name])
+        self.mapping.leaf_for_name(name)
     }
 
-    /// The leaf at `path`, one name per level.
+    /// The leaf at `path`, one name per level; the first in schema order if
+    /// a corrupt schema has several.
     pub fn leaf_for_path(&self, path: &[&str]) -> Option<usize> {
-        let i = self
-            .paths
-            .binary_search_by(|(p, _)| p.iter().map(String::as_str).cmp(path.iter().copied()))
-            .ok()?;
-        Some(self.paths[i].1)
+        self.mapping.leaf_for_path(path)
     }
 
-    /// The leaf with Parquet `field_id`.
+    /// The leaf with Parquet `field_id`; the first in schema order if
+    /// several have it.
     pub fn leaf_for_field_id(&self, field_id: i32) -> Option<usize> {
-        let i = self
-            .field_ids
-            .binary_search_by_key(&field_id, |&(id, _)| id)
-            .ok()?;
-        Some(self.field_ids[i].1)
+        self.mapping.leaf_for_field_id(field_id)
     }
 
-    /// The Arrow field leaf `leaf` is read as.
+    /// The Arrow field leaf `leaf` is read as (for a list of integers, its
+    /// element field); `None` for a leaf that does not exist or that the
+    /// Arrow schema does not read.
     pub fn arrow_field_for_leaf(&self, leaf: usize) -> Option<&FieldRef> {
-        self.fields.get(leaf)
+        self.mapping.field_for_leaf(leaf)
     }
 
-    /// The leaves `projection` selects, in schema order, for
-    /// [`Projection::Leaves`]. Fails if it names a field that does not
-    /// exist.
+    /// The leaves `projection` selects, sorted and without repeats, for
+    /// [`Projection::Leaves`]. Fails if it names a field, a path, a field id
+    /// or a leaf that does not exist or that the Arrow schema does not read.
+    ///
+    /// The leaves are those the read decodes: a map is read whole, so
+    /// selecting one of its leaves selects all of them.
     pub fn resolve_projection(&self, projection: &Projection) -> Result<Vec<usize>> {
-        let _ = projection;
-        nyi("LeafMapping::resolve_projection")
+        Ok(resolve_projection(&self.mapping, projection)?.leaves)
     }
 }
 

@@ -5,8 +5,9 @@
 
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, FieldRef};
-use par1_format::errors::Result;
+use arrow_schema::{DataType, Field, FieldRef, SchemaRef};
+use par1_arrow::read_schema::{ArrowSchemaMapping, ParquetField};
+use par1_format::errors::{ParquetError, Result};
 
 use crate::decoder::FileDecoder;
 use crate::filter::{Filter, FilterOrder};
@@ -17,6 +18,13 @@ use crate::reader::ArrowReader;
 use crate::selection::RowSelection;
 
 /// The columns of the file a read decodes.
+///
+/// A projection is a set: the fields come out in the order of the schema,
+/// whatever the order they are named in, and a field named twice, or named
+/// whole and through a leaf under it, is read once. Naming some leaves of a
+/// struct reads the struct with those children only; naming any leaf of a
+/// map reads the whole map. A name, path, id or index that selects nothing
+/// the Arrow schema reads fails the build, naming it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Projection {
@@ -25,17 +33,19 @@ pub enum Projection {
     All,
     /// No column of the file: for a row count, or virtual columns only.
     None,
-    /// Top-level fields by name.
+    /// Top-level fields of the Arrow schema by name (the Parquet names,
+    /// unless a requested schema renamed them).
     Names(Vec<String>),
-    /// Fields by path, one name per level (safe for names that contain a
-    /// `.`). A path to a group selects every leaf under it.
+    /// Fields by Parquet path, one name per level (safe for names that
+    /// contain a `.`), the `list` and `element` levels of a list included.
+    /// A path to a group selects every leaf under it.
     Paths(Vec<Vec<String>>),
     /// Fields by Parquet `field_id`, leaves or whole groups.
     FieldIds(Vec<i32>),
     /// Parquet leaf columns by index, as resolved by
     /// [`LeafMapping::resolve_projection`](crate::LeafMapping::resolve_projection).
     Leaves(Vec<usize>),
-    /// Top-level fields by index.
+    /// Top-level fields of the Arrow schema by index.
     Roots(Vec<usize>),
 }
 
@@ -88,6 +98,131 @@ impl Projection {
     pub fn roots(roots: impl IntoIterator<Item = usize>) -> Self {
         Self::Roots(roots.into_iter().collect())
     }
+}
+
+/// A [`Projection`] resolved against the Arrow schema of a file: the leaves
+/// to decode, and the projected schema with its assembly trees.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedProjection {
+    /// The leaf columns to decode, sorted, without repeats.
+    pub(crate) leaves: Vec<usize>,
+    /// The projected Arrow schema and one assembly tree per field of it.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the decoder, not built yet")
+    )]
+    pub(crate) mapping: ArrowSchemaMapping,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the decoder, not built yet")
+)]
+impl ResolvedProjection {
+    /// The projected Arrow schema.
+    pub(crate) fn schema(&self) -> &SchemaRef {
+        self.mapping.schema()
+    }
+
+    /// One assembly tree per field of [`Self::schema`].
+    pub(crate) fn fields(&self) -> &[ParquetField] {
+        self.mapping.fields()
+    }
+}
+
+/// Resolves `projection` against `mapping`, the Arrow schema of a read of
+/// every column.
+///
+/// The projected schema is always in schema order, whatever the order of
+/// the projection, and a field, path, id or leaf named twice, or a field
+/// named both whole and through a leaf under it, is read once: a
+/// projection is a set. A selection of some leaves of a group keeps the
+/// group with those leaves only, except a map, which is read whole once any
+/// of its leaves is selected.
+///
+/// - [`Projection::Names`] are the names of top-level fields of the Arrow
+///   schema (the Parquet names, unless a requested schema renamed them); a
+///   name that several fields of a corrupt schema have selects them all.
+/// - [`Projection::Paths`] are Parquet paths (the `list` and `element`
+///   levels of a list included); a path to a group selects the leaves under
+///   it that the Arrow schema reads.
+/// - [`Projection::FieldIds`] are Parquet field ids of leaves or groups,
+///   with the leaves under them that the Arrow schema reads.
+/// - [`Projection::Leaves`] are Parquet leaf indices, and
+///   [`Projection::Roots`] indices of top-level fields of the Arrow schema.
+///
+/// Fails, naming it, on a name, path, id, leaf or root that does not exist
+/// or that selects no leaf the Arrow schema reads.
+pub(crate) fn resolve_projection(
+    mapping: &ArrowSchemaMapping,
+    projection: &Projection,
+) -> Result<ResolvedProjection> {
+    let projected = match projection {
+        Projection::All => mapping.clone(),
+        Projection::None => mapping.project_roots(&[])?,
+        Projection::Names(names) => {
+            let fields = mapping.schema().fields();
+            let mut roots = Vec::with_capacity(names.len());
+            for name in names {
+                let before = roots.len();
+                roots.extend(
+                    fields
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| f.name() == name)
+                        .map(|(i, _)| i),
+                );
+                if roots.len() == before {
+                    return Err(ParquetError::InvalidInput(format!(
+                        "The schema has no field named {name:?}"
+                    )));
+                }
+            }
+            mapping.project_roots(&roots)?
+        }
+        Projection::Paths(paths) => {
+            let mut leaves = Vec::new();
+            for path in paths {
+                let parts: Vec<&str> = path.iter().map(String::as_str).collect();
+                let found = read_leaves(mapping, mapping.leaves_for_path(&parts), &mut leaves);
+                if !found {
+                    return Err(ParquetError::InvalidInput(format!(
+                        "The schema has no column at path {path:?}"
+                    )));
+                }
+            }
+            mapping.project_leaves(&leaves)?
+        }
+        Projection::FieldIds(ids) => {
+            let mut leaves = Vec::new();
+            for &id in ids {
+                if !read_leaves(mapping, mapping.leaves_for_field_id(id), &mut leaves) {
+                    return Err(ParquetError::InvalidInput(format!(
+                        "The schema has no column with field id {id}"
+                    )));
+                }
+            }
+            mapping.project_leaves(&leaves)?
+        }
+        Projection::Leaves(leaves) => mapping.project_leaves(leaves)?,
+        Projection::Roots(roots) => mapping.project_roots(roots)?,
+    };
+    Ok(ResolvedProjection {
+        leaves: projected.leaves(),
+        mapping: projected,
+    })
+}
+
+/// Appends to `out` the leaves of `found` that `mapping` reads; whether
+/// there was one.
+fn read_leaves(mapping: &ArrowSchemaMapping, found: Vec<usize>, out: &mut Vec<usize>) -> bool {
+    let before = out.len();
+    out.extend(
+        found
+            .into_iter()
+            .filter(|&leaf| mapping.root_for_leaf(leaf).is_some()),
+    );
+    out.len() > before
 }
 
 /// A column the reader makes up instead of reading it, appended after the
@@ -388,7 +523,7 @@ impl ReadBuilder {
     }
 
     /// Verifies the CRC-32 of the pages that have one (default: `false`); a
-    /// mismatch is [`ParquetError::ChecksumMismatch`](crate::ParquetError::ChecksumMismatch).
+    /// mismatch is [`ParquetError::ChecksumMismatch`].
     pub fn with_verify_checksums(mut self, verify: bool) -> Self {
         self.settings.verify_checksums = verify;
         self
@@ -398,8 +533,18 @@ impl ReadBuilder {
     /// the file: a row group or a column that does not exist, a selection
     /// whose length is not its row group's.
     pub fn build_decoder(self) -> Result<FileDecoder> {
-        let _ = (self.metadata, self.settings);
+        let projection = self.resolve_projection()?;
+        let _ = (projection, self.settings);
         nyi("ReadBuilder::build_decoder")
+    }
+
+    /// The projection resolved against the metadata's Arrow schema (see
+    /// [`resolve_projection`]).
+    pub(crate) fn resolve_projection(&self) -> Result<ResolvedProjection> {
+        resolve_projection(
+            self.metadata.leaf_mapping().arrow_mapping(),
+            &self.settings.projection,
+        )
     }
 
     /// Builds a reader of the read over `source`, with the errors of
@@ -408,3 +553,6 @@ impl ReadBuilder {
         Ok(ArrowReader::from_decoder(source, self.build_decoder()?))
     }
 }
+
+#[cfg(test)]
+mod tests;

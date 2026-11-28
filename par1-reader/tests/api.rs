@@ -52,9 +52,29 @@ fn temp_file(data: &[u8]) -> PathBuf {
     path
 }
 
+/// A file of an `id` and a `name` column, written by arrow-rs.
+fn small_file() -> Vec<u8> {
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(arrow_array::Int64Array::from(vec![1, 200])) as arrow_array::ArrayRef,
+        ),
+        (
+            "name",
+            Arc::new(arrow_array::StringArray::from(vec!["a", "b"])) as arrow_array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let mut out = Vec::new();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    out
+}
+
 #[test]
 fn the_usage_example_runs_into_nyi() {
-    let path = temp_file(b"PAR1 not really PAR1");
+    let path = temp_file(&small_file());
     let all = read_all(&path);
     let some = read_some(&path);
     std::fs::remove_file(&path).unwrap();
@@ -70,13 +90,13 @@ fn the_usage_example_runs_into_nyi() {
 
 #[test]
 fn metadata_opens_through_any_source() {
-    let bytes = Bytes::from_static(b"PAR1");
+    let bytes = Bytes::from(small_file());
     let shared: Arc<dyn ReadAt> = Arc::new(bytes.clone());
     for source in [&bytes as &dyn ReadAt, &shared] {
-        let e = ReaderMetadata::open(source, OpenConfig::default()).unwrap_err();
-        assert!(matches!(e, ParquetError::NYI(_)), "{e}");
+        let meta = ReaderMetadata::open(source, OpenConfig::default()).unwrap();
+        assert_eq!(meta.arrow_schema().fields().len(), 2);
     }
-    let e = MetadataDecoder::from_suffix(3, bytes, OpenConfig::default()).unwrap_err();
+    let e = MetadataDecoder::from_suffix(3, bytes.slice(..4), OpenConfig::default()).unwrap_err();
     assert!(matches!(e, ParquetError::InvalidInput(_)), "{e}");
 }
 
