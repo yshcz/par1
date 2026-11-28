@@ -41,23 +41,18 @@ pub(crate) fn needs_parquet_816_padding(created_by: Option<&str>) -> bool {
 }
 
 /// The byte range of the column chunk `meta` in a file of `file_size`
-/// bytes (if known), checked against it.
+/// bytes, checked against it, before any [`pad_range`].
 ///
 /// It starts at the dictionary page if `dictionary_page_offset` is greater
 /// than 0 and less than `data_page_offset`, and at the first data page
 /// otherwise (writers put 0 there, or garbage, for no dictionary); it is
-/// `total_compressed_size` long, plus [`PARQUET_816_PADDING`] bytes, as far
-/// as the file goes, with `pad`. `file_offset` is never read: writers
+/// `total_compressed_size` long. `file_offset` is never read: writers
 /// disagree on what it means.
 ///
-/// Fails on a negative offset or size, an end that overflows or lies past
-/// the end of the file, and a chunk in another file (`file_path`), which
-/// is [`ParquetError::NYI`].
-pub(crate) fn chunk_range(
-    meta: &ColumnChunkMetaData,
-    file_size: Option<u64>,
-    pad: bool,
-) -> Result<Range<u64>> {
+/// Fails on a negative offset or size, an empty chunk, an end that
+/// overflows or lies past the end of the file, and a chunk in another file
+/// (`file_path`), which is [`ParquetError::NYI`].
+pub(crate) fn chunk_range(meta: &ColumnChunkMetaData, file_size: u64) -> Result<Range<u64>> {
     if meta.file_path.as_deref().is_some_and(|p| !p.is_empty()) {
         return crate::nyi("Reading column chunks in other files (ColumnChunk.file_path)");
     }
@@ -75,22 +70,29 @@ pub(crate) fn chunk_range(
     };
     let start = u64::try_from(start).map_err(|_| invalid("a negative offset"))?;
     let len = u64::try_from(meta.total_compressed_size).map_err(|_| invalid("a negative size"))?;
+    if len == 0 {
+        return Err(invalid(&format!("no bytes for {} values", meta.num_values)));
+    }
     let end = start
         .checked_add(len)
         .ok_or_else(|| invalid("an end past 2^64"))?;
-    let Some(file_size) = file_size else {
-        return Ok(start..end);
-    };
     if end > file_size {
         return Err(invalid(&format!(
             "the chunk ends at {end}, past the end of the {file_size}-byte file"
         )));
     }
-    let end = match pad {
-        true => end.saturating_add(PARQUET_816_PADDING).min(file_size),
-        false => end,
-    };
     Ok(start..end)
+}
+
+/// `range`, a [`chunk_range`], padded by [`PARQUET_816_PADDING`] bytes for
+/// an old parquet-mr file, as far as the file of `file_size` bytes goes.
+pub(crate) fn pad_range(range: Range<u64>, file_size: u64) -> Range<u64> {
+    let end = range
+        .end
+        .saturating_add(PARQUET_816_PADDING)
+        .min(file_size)
+        .max(range.end);
+    range.start..end
 }
 
 #[cfg(test)]
@@ -130,34 +132,37 @@ mod tests {
 
     #[test]
     fn chunk_ranges() {
-        let size = Some(1000);
-        let range = |c: &ColumnChunkMetaData, pad| chunk_range(c, size, pad);
-        assert_eq!(range(&chunk(100, None, 50), false).unwrap(), 100..150);
-        assert_eq!(range(&chunk(100, Some(40), 110), false).unwrap(), 40..150);
+        let size = 1000;
+        let range = |c: &ColumnChunkMetaData| chunk_range(c, size);
+        assert_eq!(range(&chunk(100, None, 50)).unwrap(), 100..150);
+        assert_eq!(range(&chunk(100, Some(40), 110)).unwrap(), 40..150);
         // A dictionary offset of 0, or not before the data, is not used.
-        assert_eq!(range(&chunk(100, Some(0), 50), false).unwrap(), 100..150);
-        assert_eq!(range(&chunk(100, Some(100), 50), false).unwrap(), 100..150);
-        assert_eq!(range(&chunk(100, Some(120), 50), false).unwrap(), 100..150);
-        assert_eq!(range(&chunk(100, Some(-5), 50), false).unwrap(), 100..150);
+        assert_eq!(range(&chunk(100, Some(0), 50)).unwrap(), 100..150);
+        assert_eq!(range(&chunk(100, Some(100), 50)).unwrap(), 100..150);
+        assert_eq!(range(&chunk(100, Some(120), 50)).unwrap(), 100..150);
+        assert_eq!(range(&chunk(100, Some(-5), 50)).unwrap(), 100..150);
         // Padding, up to the end of the file.
-        assert_eq!(range(&chunk(100, None, 50), true).unwrap(), 100..250);
-        assert_eq!(range(&chunk(900, None, 50), true).unwrap(), 900..1000);
-        assert_eq!(range(&chunk(900, None, 100), true).unwrap(), 900..1000);
-        assert_eq!(range(&chunk(0, None, 0), false).unwrap(), 0..0);
+        assert_eq!(pad_range(100..150, size), 100..250);
+        assert_eq!(pad_range(900..950, size), 900..1000);
+        assert_eq!(pad_range(900..1000, size), 900..1000);
         for bad in [
             chunk(-1, None, 10),
             chunk(10, None, -1),
             chunk(900, None, 101),
             chunk(i64::MAX, None, i64::MAX),
             chunk(1000, None, 1),
+            // Empty: checked before any padding would make it 100 bytes.
+            chunk(0, None, 0),
+            chunk(100, None, 0),
+            chunk(100, Some(40), 0),
         ] {
-            assert!(range(&bad, false).is_err(), "{bad:?}");
-            assert!(range(&bad, true).is_err(), "{bad:?}");
+            assert!(range(&bad).is_err(), "{bad:?}");
         }
-        assert!(chunk_range(&chunk(i64::MAX, None, i64::MAX), None, false).is_ok());
+        let e = range(&chunk(100, None, 0)).unwrap_err();
+        assert!(e.to_string().contains("no bytes"), "{e}");
         let mut elsewhere = chunk(100, None, 50);
         elsewhere.file_path = Some("other.parquet".into());
-        let e = range(&elsewhere, false).unwrap_err();
+        let e = range(&elsewhere).unwrap_err();
         assert!(matches!(e, ParquetError::NYI(_)), "{e}");
     }
 }

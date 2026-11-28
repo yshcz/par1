@@ -5,7 +5,7 @@
 
 use arrow_array::{ArrayRef, BooleanArray, UInt64Array};
 use arrow_schema::FieldRef;
-use par1_arrow::read_schema::ArrowSchemaMapping;
+use par1_arrow::read_schema::{ArrowSchemaMapping, ParquetFieldKind};
 use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
@@ -18,19 +18,44 @@ use crate::{nyi, nyi_value};
 /// Maps names, paths and Parquet `field_id`s to Parquet leaf column
 /// indices, and leaves to their Arrow fields, for one file.
 ///
-/// Names, paths and field ids are those of the Parquet schema: a path has
-/// one name per level, the `list` and `element` levels of a list included.
+/// The words mean what they mean everywhere in this crate
+/// ([`Projection`], [`ColumnTarget`](crate::ColumnTarget)):
+///
+/// - a *name* is the name of a top-level field of the Arrow schema of the
+///   metadata ([`ReaderMetadata::arrow_schema`]), which is the Parquet name
+///   unless a requested schema
+///   ([`ReaderMetadata::with_requested_schema`]) renamed it. With
+///   [`FieldMatching::Position`](crate::FieldMatching::Position) and a
+///   requested schema that calls column `c0` `a`, the name is `a`, and `c0`
+///   names nothing;
+/// - a *path* is a Parquet column path, one Parquet name per level, the
+///   `list` and `element` levels of a list included;
+/// - a *field id* is a Parquet `field_id`.
+///
 /// A leaf the Arrow schema does not read (one a requested schema left out)
-/// is still found, and has no Arrow field.
+/// has no name and no Arrow field, but is still found by path and field
+/// id.
 #[derive(Debug, Clone)]
 pub struct LeafMapping {
     mapping: ArrowSchemaMapping,
+    /// The top-level fields of the Arrow schema that are flat columns, by
+    /// index, sorted by name and then index.
+    by_name: Vec<usize>,
 }
 
 impl LeafMapping {
     /// The mapping of the Arrow schema of `mapping`.
     pub(crate) fn new(mapping: ArrowSchemaMapping) -> Self {
-        Self { mapping }
+        let fields = mapping.fields();
+        let mut by_name: Vec<usize> = fields
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| matches!(field.kind(), ParquetFieldKind::Primitive { .. }))
+            .map(|(root, _)| root)
+            .collect();
+        // Stable: the roots of one name stay in schema order.
+        by_name.sort_by(|&a, &b| fields[a].field().name().cmp(fields[b].field().name()));
+        Self { mapping, by_name }
     }
 
     /// The Arrow schema and the assembly trees.
@@ -38,9 +63,29 @@ impl LeafMapping {
         &self.mapping
     }
 
-    /// The leaf of the top-level primitive column `name`.
+    /// The heap bytes of the name lookup.
+    pub(crate) fn lookup_heap_size(&self) -> usize {
+        size_of_val(self.by_name.as_slice())
+    }
+
+    /// The leaf of the top-level field `name` of the Arrow schema, if it is
+    /// a flat (primitive) column; the first in schema order if a corrupt
+    /// schema has several. `name` is the Arrow name: the one a requested
+    /// schema gave, not the Parquet name it renamed.
     pub fn leaf_for_name(&self, name: &str) -> Option<usize> {
-        self.mapping.leaf_for_name(name)
+        let fields = self.mapping.fields();
+        let name_of = |root: usize| fields.get(root).map(|f| f.field().name().as_str());
+        let at = self
+            .by_name
+            .partition_point(|&root| name_of(root).is_some_and(|n| n < name));
+        let root = *self.by_name.get(at)?;
+        if name_of(root) != Some(name) {
+            return None;
+        }
+        match fields.get(root)?.kind() {
+            ParquetFieldKind::Primitive { leaf } => Some(*leaf),
+            _ => None,
+        }
     }
 
     /// The leaf at `path`, one name per level; the first in schema order if
@@ -86,6 +131,10 @@ pub enum StatisticsTrustPolicy {
     IgnoreWriterWorkarounds,
 }
 
+/// Not implemented yet: the statistics methods return
+/// [`ParquetError::NYI`] (and [`Self::min_max_trusted`] `false`); making
+/// one, and its accessors, work.
+///
 /// Turns the statistics of one leaf column into Arrow arrays, one entry per
 /// row group or page, for a caller's own pruning.
 #[derive(Debug, Clone, Copy)]
@@ -116,8 +165,8 @@ impl<'a> StatisticsConverter<'a> {
         })
     }
 
-    /// A converter for the top-level primitive column `name`. Fails if there
-    /// is none.
+    /// A converter for the flat top-level column `name` of the Arrow schema
+    /// (see [`LeafMapping::leaf_for_name`]). Fails if there is none.
     pub fn for_name(metadata: &'a ReaderMetadata, name: &str) -> Result<Self> {
         let leaf = metadata.leaf_mapping().leaf_for_name(name).ok_or_else(|| {
             ParquetError::InvalidInput(format!("The file has no primitive column {name:?}"))
@@ -225,6 +274,8 @@ impl<'a> StatisticsConverter<'a> {
     }
 }
 
+/// Not implemented yet: returns [`ParquetError::NYI`].
+///
 /// Whether `value` may be in a column chunk with bloom filter `filter`:
 /// `false` proves it is not. The value is hashed as the specification says
 /// (xxHash64, seed 0, over its PLAIN encoding in the type of `descr`).

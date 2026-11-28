@@ -25,7 +25,7 @@ use par1_format::errors::{ParquetError, Result};
 use crate::column::{ChunkMeta, ChunkOptions};
 use crate::metadata::ReaderMetadata;
 use crate::settings::{ReadBuilder, ReadSettings};
-use ranges::{chunk_range, needs_parquet_816_padding};
+use ranges::{chunk_range, needs_parquet_816_padding, pad_range};
 pub(crate) use task::DecodeColumn;
 pub use task::DecodeTask;
 use task::TaskChunk;
@@ -190,14 +190,21 @@ pub struct DecodeMetrics {
 
 impl DecodeMetrics {
     /// Adds `other` to these counters.
+    ///
+    /// The counters saturate: row counts come from the footer, and an empty
+    /// projection emits a row group's claimed rows without decoding them.
     fn add(&mut self, other: &Self) {
-        self.row_groups_read += other.row_groups_read;
-        self.row_groups_pruned += other.row_groups_pruned;
-        self.pages_decompressed += other.pages_decompressed;
-        self.pages_skipped += other.pages_skipped;
-        self.rows_decoded += other.rows_decoded;
-        self.rows_emitted += other.rows_emitted;
-        self.compressed_bytes_consumed += other.compressed_bytes_consumed;
+        let add = |a: &mut u64, b: u64| *a = a.saturating_add(b);
+        add(&mut self.row_groups_read, other.row_groups_read);
+        add(&mut self.row_groups_pruned, other.row_groups_pruned);
+        add(&mut self.pages_decompressed, other.pages_decompressed);
+        add(&mut self.pages_skipped, other.pages_skipped);
+        add(&mut self.rows_decoded, other.rows_decoded);
+        add(&mut self.rows_emitted, other.rows_emitted);
+        add(
+            &mut self.compressed_bytes_consumed,
+            other.compressed_bytes_consumed,
+        );
     }
 }
 
@@ -209,7 +216,8 @@ impl DecodeMetrics {
 pub struct TaskReport {
     /// The row group of the task.
     pub row_group: usize,
-    /// Rows in the batches the task returned.
+    /// Rows in the batches the task returned (since it was handed out: not
+    /// those [`FileDecoder::poll_batch`] returned of its row group before).
     pub rows_emitted: usize,
     /// The task's counters.
     pub metrics: DecodeMetrics,
@@ -275,11 +283,19 @@ struct Fetch {
 /// required [`RangeKind::ColumnChunk`] request per projected column chunk,
 /// with priorities in read order. Each chunk's range is computed from its
 /// page offsets and compressed size (never from `file_offset`) and checked
-/// against the file's size, if the metadata knows it
-/// ([`ReaderMetadata::file_size`]); for an old parquet-mr file, whose sizes
-/// leave out the dictionary page header (PARQUET-816), the range is padded
-/// by 100 bytes, within the file. A flat chunk must hold as many values as
-/// its row group has rows.
+/// against the file's size ([`ReaderMetadata::file_size`]): it must be
+/// non-empty and end within the file, and the projected chunks of a row
+/// group must not claim more bytes together than the file has (chunks are
+/// disjoint), so that the bytes requested and held for a row group are
+/// bounded by the file's size. For an old parquet-mr file, whose sizes
+/// leave out the dictionary page header (PARQUET-816), each range is then
+/// padded by 100 bytes, within the file. A flat chunk must hold as many
+/// values as its row group has rows.
+///
+/// A read that projects no column ([`Projection::None`](crate::Projection::None))
+/// requests nothing and yields one batch of no columns per row group, of
+/// the row group's rows (after the offset and the limit): the batch size
+/// does not apply, as such a batch costs the same whatever its row count.
 ///
 /// # Errors
 ///
@@ -296,19 +312,25 @@ pub struct FileDecoder {
     pad_chunks: bool,
     /// The row groups not handed out or reported yet, in order.
     plan: VecDeque<PlanEntry>,
+    /// Per row group of the file, the entries of `plan` of it without a
+    /// skip reason, and whether the caller skipped it
+    /// ([`Self::skip_row_group`]): a skip is O(1), whatever the plan.
+    to_come: Vec<usize>,
+    caller_skipped: Vec<bool>,
     /// The fetch of the front of `plan`, once it is planned.
     head: Option<Fetch>,
     /// The rows the offset still skips, and the rows the limit still
-    /// allows, beyond the row groups handed out and the head.
+    /// allows (`None` without a limit), beyond the row groups handed out
+    /// and the head.
     offset_left: usize,
-    limit_left: usize,
+    limit_left: Option<usize>,
     /// The task [`Self::poll_batch`] decodes.
     current: Option<DecodeTask>,
     /// The requests made and not drained yet.
     requests: Vec<IoRequest>,
     outstanding: HashMap<RequestId, Outstanding>,
     /// Requests handed out that the decoder no longer needs, with their
-    /// lengths: their answers are dropped.
+    /// lengths: their answers are dropped. Cleared when the read finishes.
     abandoned: HashMap<RequestId, u64>,
     in_flight_bytes: u64,
     next_priority: u64,
@@ -341,9 +363,18 @@ impl FileDecoder {
                 .created_by
                 .as_deref(),
         );
+        let num_row_groups = metadata.parquet_metadata().row_groups.len();
+        let mut to_come = vec![0usize; num_row_groups];
+        for entry in plan.iter().filter(|entry| entry.skip.is_none()) {
+            if let Some(count) = to_come.get_mut(entry.row_group) {
+                *count += 1;
+            }
+        }
         Self {
+            to_come,
+            caller_skipped: vec![false; num_row_groups],
             offset_left: settings.offset,
-            limit_left: settings.limit.unwrap_or(usize::MAX),
+            limit_left: settings.limit,
             metadata,
             schema,
             settings,
@@ -399,8 +430,15 @@ impl FileDecoder {
     ///
     /// Fails if `data` is not as long as the request's range, or if `id` is
     /// not a request awaiting an answer. Bytes for a request the decoder no
-    /// longer needs (its row group was skipped, or the read failed) are
-    /// dropped.
+    /// longer needs (its row group was skipped or cut by the limit, or the
+    /// read failed) are dropped.
+    ///
+    /// Such an abandoned request needs no answer: a driver may answer it
+    /// (with [`Self::complete`], [`Self::decline`] or [`Self::fail`], each
+    /// accepted and dropped), cancel its read, or forget it. Until it is
+    /// answered, [`MemoryUsage::in_flight_request_bytes`] counts it; once a
+    /// poll returns [`PollDecode::Finished`], the decoder forgets every
+    /// abandoned request, and an answer to one is then an unknown id.
     pub fn complete(&mut self, id: RequestId, data: Bytes) -> Result<()> {
         if let Some(len) = self.abandoned.remove(&id) {
             self.in_flight_bytes -= len;
@@ -456,7 +494,14 @@ impl FileDecoder {
     /// Reports that request `id` failed. A failed prefetch counts as
     /// declined; a failed required request fails the read, and the next poll
     /// returns the error as [`ParquetError::Io`].
-    /// An `id` not awaiting an answer is ignored.
+    ///
+    /// Unlike [`Self::complete`] and [`Self::decline`], an `id` not awaiting
+    /// an answer is ignored, not an error: a failure carries no bytes that
+    /// could go to the wrong request, and a driver whose physical read
+    /// failed reports the failure to every request that read covered, some
+    /// of which this decoder may no longer know (abandoned ones, after the
+    /// read finished). Answering an unknown id with bytes, or declining
+    /// one, is a driver's bug, and is reported as one.
     pub fn fail(&mut self, id: RequestId, error: io::Error) {
         if let Some(len) = self.abandoned.remove(&id) {
             self.in_flight_bytes -= len;
@@ -471,10 +516,18 @@ impl FileDecoder {
     ///
     /// Rows of the tasks handed out are the tasks': the decoder does not
     /// count them again (see [`Self::tighten_limit`]).
+    ///
+    /// Called while [`Self::poll_batch`] has returned some of the batches of
+    /// a row group, it returns a task of the rest: its
+    /// [`DecodeTask::row_range`] and its report cover only the rows it
+    /// yields itself; the decoder keeps the counters of the rows
+    /// `poll_batch` returned.
     pub fn poll_task(&mut self) -> Result<PollDecode<DecodeTask>> {
         self.check_failed()?;
-        if let Some(task) = self.current.take() {
+        if let Some(mut task) = self.current.take() {
             if !task.is_done() {
+                let done = task.hand_off();
+                self.metrics.add(&done);
                 return Ok(PollDecode::Ready(task));
             }
             self.metrics.add(&task.metrics());
@@ -531,30 +584,38 @@ impl FileDecoder {
     }
 
     /// Skips `row_group` if it is still to come (every time the plan has
-    /// it): its requests are dropped, its buffered bytes released, and it is
-    /// reported as [`SkipReason::CallerSkipped`]. Its rows no longer count
-    /// for the offset and the limit, which go on to the next row groups.
-    /// Returns whether it was skipped.
+    /// it, without another reason to skip it already): its requests are
+    /// dropped, its buffered bytes released, and it is reported as
+    /// [`SkipReason::CallerSkipped`]. Its rows no longer count for the
+    /// offset and the limit, which go on to the next row groups. Returns
+    /// whether it was skipped. Constant time.
+    ///
+    /// The tasks of it handed out already, and the rest of it
+    /// [`Self::poll_batch`] decodes, are not affected.
     pub fn skip_row_group(&mut self, row_group: usize) -> bool {
-        let mut skipped = false;
-        for at in 0..self.plan.len() {
-            let Some(entry) = self.plan.get_mut(at) else {
-                break;
-            };
-            if entry.row_group != row_group || entry.skip.is_some() {
-                continue;
-            }
-            entry.skip = Some(SkipReason::CallerSkipped);
-            skipped = true;
-            if at == 0
-                && let Some(fetch) = self.head.take()
-            {
-                self.offset_left += fetch.offset_taken;
-                self.limit_left = self.limit_left.saturating_add(fetch.rows.len());
-                self.abandon_requests();
-            }
+        let (Some(skipped), Some(&to_come)) = (
+            self.caller_skipped.get_mut(row_group),
+            self.to_come.get(row_group),
+        ) else {
+            return false;
+        };
+        if *skipped || to_come == 0 {
+            return false;
         }
-        skipped
+        *skipped = true;
+        if self
+            .plan
+            .front()
+            .is_some_and(|entry| entry.row_group == row_group && entry.skip.is_none())
+            && let Some(fetch) = self.head.take()
+        {
+            self.offset_left += fetch.offset_taken;
+            if let Some(limit) = &mut self.limit_left {
+                *limit = limit.saturating_add(fetch.rows.len());
+            }
+            self.abandon_requests();
+        }
+        true
     }
 
     /// Turns the row filters on or off for `row_group` if it is still to
@@ -587,12 +648,17 @@ impl FileDecoder {
             if keep == 0 {
                 self.head = None;
                 self.abandon_requests();
-                if let Some(entry) = self.plan.front_mut() {
+                if let Some(entry) = self.plan.front_mut()
+                    && entry.skip.is_none()
+                {
                     entry.skip = Some(SkipReason::LimitReached);
+                    if let Some(count) = self.to_come.get_mut(entry.row_group) {
+                        *count = count.saturating_sub(1);
+                    }
                 }
             }
         }
-        self.limit_left = self.limit_left.min(budget);
+        self.limit_left = Some(self.limit_left.map_or(budget, |limit| limit.min(budget)));
     }
 
     /// The memory the decoder holds now: the decode state is an estimate,
@@ -675,6 +741,27 @@ impl FileDecoder {
         }
     }
 
+    /// Pops the front of the plan.
+    fn pop_entry(&mut self) -> Option<PlanEntry> {
+        let entry = self.plan.pop_front()?;
+        if entry.skip.is_none()
+            && let Some(count) = self.to_come.get_mut(entry.row_group)
+        {
+            *count = count.saturating_sub(1);
+        }
+        Some(entry)
+    }
+
+    /// Why `entry` produces nothing, if that is known already.
+    fn skip_of(&self, entry: &PlanEntry) -> Option<SkipReason> {
+        entry.skip.or_else(|| {
+            let skipped = self.caller_skipped.get(entry.row_group).copied();
+            skipped
+                .unwrap_or(false)
+                .then_some(SkipReason::CallerSkipped)
+        })
+    }
+
     /// Adds the counters of the in-place task to the decoder's, and drops it.
     fn finish_current(&mut self) {
         if let Some(task) = self.current.take() {
@@ -694,7 +781,7 @@ impl FileDecoder {
             if fetch.missing > 0 {
                 return Ok(PollDecode::NeedIo);
             }
-            let (Some(fetch), Some(entry)) = (self.head.take(), self.plan.pop_front()) else {
+            let (Some(fetch), Some(entry)) = (self.head.take(), self.pop_entry()) else {
                 return Err(ParquetError::General(
                     "The decoder fetched a row group not in its plan".to_string(),
                 ));
@@ -717,37 +804,44 @@ impl FileDecoder {
         }
 
         let Some(&entry) = self.plan.front() else {
+            // Every request still unanswered is abandoned: forget them.
+            self.abandoned.clear();
+            self.in_flight_bytes = 0;
             return Ok(PollDecode::Finished);
         };
         let row_group = entry.row_group;
-        if let Some(reason) = entry.skip {
-            self.plan.pop_front();
+        if let Some(reason) = self.skip_of(&entry) {
+            self.pop_entry();
             return Ok(self.skipped(row_group, reason));
         }
         let (rows, offset_taken) = match self.reserve(row_group)? {
             Ok(reserved) => reserved,
             Err(reason) => {
-                self.plan.pop_front();
+                self.pop_entry();
                 return Ok(self.skipped(row_group, reason));
             }
         };
         if self.columns.is_empty() {
-            self.plan.pop_front();
+            self.pop_entry();
             return Ok(PollDecode::Ready(self.task(row_group, rows, Vec::new())));
         }
         self.request(row_group, rows, offset_taken)?;
         Ok(PollDecode::NeedIo)
     }
 
-    /// A task of `rows` of `row_group`.
+    /// A task of `rows` of `row_group`: of no columns, one batch of them.
     fn task(&self, row_group: usize, rows: Range<usize>, chunks: Vec<TaskChunk>) -> DecodeTask {
+        let batch_size = match self.columns.is_empty() {
+            true => usize::MAX,
+            false => self.settings.batch_size,
+        };
         DecodeTask::new(
             row_group,
             rows,
             Arc::clone(&self.schema),
             Arc::clone(&self.columns),
             chunks,
-            self.settings.batch_size,
+            batch_size,
             self.chunk_options,
         )
     }
@@ -777,7 +871,7 @@ impl FileDecoder {
         if rows == 0 {
             return Ok(Err(SkipReason::Empty));
         }
-        if self.limit_left == 0 {
+        if self.limit_left == Some(0) {
             return Ok(Err(SkipReason::LimitReached));
         }
         let taken = self.offset_left.min(rows);
@@ -785,8 +879,14 @@ impl FileDecoder {
         if taken == rows {
             return Ok(Err(SkipReason::OffsetSkipped));
         }
-        let len = (rows - taken).min(self.limit_left);
-        self.limit_left -= len;
+        let len = match &mut self.limit_left {
+            Some(limit) => {
+                let len = (rows - taken).min(*limit);
+                *limit -= len;
+                len
+            }
+            None => rows - taken,
+        };
         Ok(Ok((taken..taken + len, taken)))
     }
 
@@ -802,6 +902,10 @@ impl FileDecoder {
         let file_size = self.metadata.file_size();
         let mut metas = Vec::with_capacity(self.columns.len());
         let mut ranges = Vec::with_capacity(self.columns.len());
+        // The chunks of a row group are disjoint: together they fit in the
+        // file. Each range is checked on its own below; their sum bounds
+        // the bytes requested and held for the row group by the file's size.
+        let mut total: u64 = 0;
         for column in self.columns.iter() {
             let Some(chunk) = rg.columns.get(column.leaf) else {
                 return Err(ParquetError::General(format!(
@@ -820,23 +924,28 @@ impl FileDecoder {
                     rg.num_rows
                 )));
             }
-            let range = chunk_range(chunk, file_size, self.pad_chunks).map_err(|e| match e {
+            let range = chunk_range(chunk, file_size).map_err(|e| match e {
                 ParquetError::General(m) => ParquetError::General(format!(
                     "The column chunk of {} in row group {row_group}: {m}",
                     name()
                 )),
                 e => e,
             })?;
-            if range.is_empty() {
-                return Err(ParquetError::General(format!(
-                    "The column chunk of {} in row group {row_group} has no bytes and {} values",
-                    name(),
-                    chunk.num_values
-                )));
-            }
+            total = total
+                .checked_add(range.end - range.start)
+                .filter(|&total| total <= file_size)
+                .ok_or_else(|| {
+                    ParquetError::General(format!(
+                        "The projected column chunks of row group {row_group} claim more bytes \
+                         than the {file_size}-byte file holds"
+                    ))
+                })?;
             let uncompressed = u64::try_from(chunk.total_uncompressed_size).unwrap_or(0);
             metas.push((ChunkMeta::from_metadata(chunk, range.start)?, uncompressed));
-            ranges.push(range);
+            ranges.push(match self.pad_chunks {
+                true => pad_range(range, file_size),
+                false => range,
+            });
         }
 
         let row_group_id = u32::try_from(row_group).ok();

@@ -183,7 +183,9 @@
 //!
 //! The reader reads flat columns so far: a nested column, a filter, or a
 //! setting not built yet is [`ParquetError::NYI`] when the read is built,
-//! and an encoding or a codec not built yet when it is decoded.
+//! and an encoding or a codec not built yet when it is decoded. The
+//! statistics converter and the bloom filter loader and probe are not built
+//! yet either: they are in the `reader` module only, not at the root.
 //!
 //! # Unsupported input
 //!
@@ -269,15 +271,17 @@ pub use par1_writer::{
 };
 // The reader.
 #[cfg(feature = "reader")]
+// `StatisticsConverter`, `BloomFilterLoader` and `check_bloom_filter` are
+// not built yet: they are in the `reader` module only.
 pub use par1_reader::{
-    ArrayEvaluator, ArrowReader, AsyncReadAt, BatchEvaluator, BloomFilterLoader, ColumnPredicate,
-    ColumnTarget, DecodeMetrics, DecodeTask, DynamicColumnFilter, FetchPolicy, FieldMatching,
-    FileDecoder, Filter, FilterOrder, IoBudget, IoFuture, IoHints, IoIntent, IoPlanner, IoRequest,
-    LeafMapping, MemoryUsage, MetadataDecoder, OpenConfig, PageIndexLoader, PageIndexPolicy,
-    PageIndexProvider, ParquetPageIndex, PhysicalRead, PhysicalReadId, PollDecode, Projection,
-    PruningOptions, RangeKind, ReadAt, ReadBuilder, ReaderMetadata, RequestId, RowGroupSpec,
-    RowSelection, RowSelector, ScalarValue, SchemaOptions, SkipReason, StatisticsConverter,
-    StatisticsTrustPolicy, TaskReport, Utf8Mode, VirtualColumn, check_bloom_filter,
+    ArrayEvaluator, ArrowReader, AsyncReadAt, BatchEvaluator, ColumnPredicate, ColumnTarget,
+    DecodeMetrics, DecodeTask, DynamicColumnFilter, FetchPolicy, FieldMatching, FileDecoder,
+    Filter, FilterOrder, IoBudget, IoFuture, IoHints, IoIntent, IoPlanner, IoRequest, LeafMapping,
+    MemoryUsage, MetadataDecoder, OpenConfig, PageIndexLoader, PageIndexPolicy, PageIndexProvider,
+    ParquetPageIndex, PhysicalRead, PhysicalReadId, PollDecode, Projection, PruningOptions,
+    RangeKind, ReadAt, ReadBuilder, ReaderMetadata, RequestId, RowGroupSpec, RowSelection,
+    RowSelector, ScalarValue, SchemaOptions, SkipReason, StatisticsTrustPolicy, TaskReport,
+    Utf8Mode, VirtualColumn,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -417,7 +421,8 @@ mod reader_tests {
         // `ReaderMetadata`
         let _: fn(&File, OpenConfig) -> Result<ReaderMetadata> = ReaderMetadata::open::<File>;
         let _: fn(&ReaderMetadata) -> &LeafMapping = ReaderMetadata::leaf_mapping;
-        let _: fn(&ReaderMetadata) -> Option<u64> = ReaderMetadata::file_size;
+        let _: fn(&ReaderMetadata) -> u64 = ReaderMetadata::file_size;
+        let _: fn(_, u64, SchemaOptions) -> Result<ReaderMetadata> = ReaderMetadata::try_new;
         let _: fn(u64, OpenConfig) -> MetadataDecoder = MetadataDecoder::new;
         let _ = (
             SchemaOptions::default(),
@@ -467,8 +472,12 @@ mod reader_tests {
         let _: Option<(ColumnTarget, ColumnPredicate, ScalarValue)> = None;
         let _: Option<(&dyn ArrayEvaluator, &dyn BatchEvaluator)> = None;
         let _: Option<(&dyn DynamicColumnFilter, &dyn PageIndexProvider)> = None;
-        let _: Option<(BloomFilterLoader, PageIndexLoader)> = None;
-        let _: Option<(StatisticsConverter, StatisticsTrustPolicy)> = None;
-        let _ = check_bloom_filter;
+        type Targets<'a> = &'a [(usize, usize)];
+        let _: fn(&ReaderMetadata, Targets, bool, bool) -> Result<PageIndexLoader> =
+            PageIndexLoader::new;
+        let _ = StatisticsTrustPolicy::SpecCompliant;
+        // Not built yet, and only in the `reader` module.
+        let _: Option<(reader::BloomFilterLoader, reader::StatisticsConverter)> = None;
+        let _ = reader::check_bloom_filter;
     }
 }

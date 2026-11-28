@@ -1,5 +1,5 @@
-//! The public API as a caller sees it: the usage example of the design, and
-//! the shapes of the filter and evaluator types.
+//! The public API as a caller sees it: the usage example of the crate's
+//! documentation, and the shapes of the filter and evaluator types.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,12 +20,27 @@ fn read_all(path: &Path) -> Result<usize> {
     Ok(rows)
 }
 
-/// Two columns, the rows with `id > 100`, at most 1000 of them.
+/// Two columns, from row 1 on, at most 1000 rows.
 fn read_some(path: &Path) -> Result<usize> {
     let file = std::fs::File::open(path)?;
     let meta = ReaderMetadata::open(&file, OpenConfig::default())?; // reads the footer; cacheable
     let reader = ReadBuilder::new(meta)
         .with_projection(Projection::names(["id", "name"]))
+        .with_offset(1)
+        .with_limit(1000)
+        .build_reader(file)?;
+    let mut rows = 0;
+    for batch in reader {
+        rows += batch?.num_rows();
+    }
+    Ok(rows)
+}
+
+/// The rows with `id > 100`: filters are not built yet.
+fn read_filtered(path: &Path) -> Result<usize> {
+    let file = std::fs::File::open(path)?;
+    let meta = ReaderMetadata::open(&file, OpenConfig::default())?;
+    let reader = ReadBuilder::new(meta)
         .with_filter(Filter::Column {
             target: ColumnTarget::Name("id".into()),
             predicate: ColumnPredicate::Range {
@@ -34,13 +49,8 @@ fn read_some(path: &Path) -> Result<usize> {
             },
             null_allowed: false,
         })
-        .with_limit(1000)
         .build_reader(file)?;
-    let mut rows = 0;
-    for batch in reader {
-        rows += batch?.num_rows();
-    }
-    Ok(rows)
+    Ok(reader.count())
 }
 
 fn temp_file(data: &[u8]) -> PathBuf {
@@ -77,12 +87,13 @@ fn the_usage_example_runs() {
     let path = temp_file(&small_file());
     let all = read_all(&path);
     let some = read_some(&path);
+    let filtered = read_filtered(&path);
     std::fs::remove_file(&path).unwrap();
     assert_eq!(all.unwrap(), 2);
-    // Filters are not built yet.
+    assert_eq!(some.unwrap(), 1);
     assert!(
-        matches!(&some, Err(ParquetError::NYI(m)) if m.contains("with_filter")),
-        "{some:?}"
+        matches!(&filtered, Err(ParquetError::NYI(m)) if m.contains("with_filter")),
+        "{filtered:?}"
     );
 
     let missing = read_all(Path::new("/nonexistent/par1-reader"));

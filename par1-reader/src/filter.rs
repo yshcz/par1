@@ -23,9 +23,12 @@ use crate::settings::Projection;
 pub enum ColumnTarget {
     /// A Parquet leaf column by index.
     Leaf(usize),
-    /// A top-level primitive column by name.
+    /// A flat top-level column by its name in the Arrow schema of the read
+    /// (the Parquet name, unless a requested schema renamed it), as
+    /// [`LeafMapping::leaf_for_name`](crate::LeafMapping::leaf_for_name)
+    /// finds it.
     Name(String),
-    /// A leaf column by path, one name per level.
+    /// A leaf column by Parquet path, one Parquet name per level.
     Path(Vec<String>),
     /// A leaf column by Parquet `field_id`.
     FieldId(i32),

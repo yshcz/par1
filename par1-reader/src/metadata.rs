@@ -217,17 +217,27 @@ pub struct ReaderMetadata {
     leaf_mapping: Arc<LeafMapping>,
     page_index: Option<Arc<dyn PageIndexProvider>>,
     schema_options: Arc<SchemaOptions>,
-    file_size: Option<u64>,
+    file_size: u64,
 }
 
 impl ReaderMetadata {
-    /// The reader metadata of a footer parsed already, with the Arrow schema
-    /// `options` give. Fails if the schema cannot be mapped to Arrow.
+    /// The reader metadata of a footer parsed already, from a file of
+    /// `file_size` bytes, with the Arrow schema `options` give. Fails if the
+    /// schema cannot be mapped to Arrow.
+    ///
+    /// `file_size` is the length of the file the footer was read from: a
+    /// read checks every byte range it asks for against it (see
+    /// [`Self::file_size`]), so a wrong size makes valid reads fail, never
+    /// reads past it.
     ///
     /// A page index in `parquet` itself
     /// ([`ParquetMetaData::column_index`]) is not used: attach one with
     /// [`Self::with_page_index`].
-    pub fn try_new(parquet: Arc<ParquetMetaData>, options: SchemaOptions) -> Result<Self> {
+    pub fn try_new(
+        parquet: Arc<ParquetMetaData>,
+        file_size: u64,
+        options: SchemaOptions,
+    ) -> Result<Self> {
         let file = &parquet.file_metadata;
         let mapping = parquet_to_arrow(
             &file.schema_descr,
@@ -236,6 +246,7 @@ impl ReaderMetadata {
         )?;
         Ok(Self::from_mapping(
             parquet,
+            file_size,
             mapping,
             None,
             Arc::new(options),
@@ -244,6 +255,7 @@ impl ReaderMetadata {
 
     fn from_mapping(
         parquet: Arc<ParquetMetaData>,
+        file_size: u64,
         mapping: ArrowSchemaMapping,
         page_index: Option<Arc<dyn PageIndexProvider>>,
         schema_options: Arc<SchemaOptions>,
@@ -254,7 +266,7 @@ impl ReaderMetadata {
             leaf_mapping: Arc::new(LeafMapping::new(mapping)),
             page_index,
             schema_options,
-            file_size: None,
+            file_size,
         }
     }
 
@@ -341,31 +353,24 @@ impl ReaderMetadata {
             FieldMatching::Position => par1_arrow::read_schema::FieldMatching::Position,
         };
         let mapping = parquet_to_arrow_requested(self.parquet_schema(), &schema, matching)?;
-        Ok(Self {
-            file_size: self.file_size,
-            ..Self::from_mapping(
-                Arc::clone(&self.parquet),
-                mapping,
-                self.page_index.clone(),
-                Arc::clone(&self.schema_options),
-            )
-        })
+        Ok(Self::from_mapping(
+            Arc::clone(&self.parquet),
+            self.file_size,
+            mapping,
+            self.page_index.clone(),
+            Arc::clone(&self.schema_options),
+        ))
     }
 
-    /// The length of the file in bytes, if known: [`Self::open`] and a
-    /// [`MetadataDecoder`] record it, [`Self::try_new`] cannot. A read
-    /// checks every byte range it asks for against it.
-    pub fn file_size(&self) -> Option<u64> {
+    /// The length of the file in bytes, as [`Self::open`], a
+    /// [`MetadataDecoder`] or the caller of [`Self::try_new`] gave it.
+    ///
+    /// A read checks every byte range it asks for against it: a column
+    /// chunk, or the projected column chunks of a row group together, that
+    /// do not fit in the file are an error before any I/O, and so is a page
+    /// index range of a [`PageIndexLoader`].
+    pub fn file_size(&self) -> u64 {
         self.file_size
-    }
-
-    /// The same metadata for a file of `file_size` bytes (see
-    /// [`Self::file_size`]); nothing else is copied or derived again.
-    pub fn with_file_size(&self, file_size: u64) -> Self {
-        Self {
-            file_size: Some(file_size),
-            ..self.clone()
-        }
     }
 
     /// The options the schema was mapped with.
@@ -382,6 +387,7 @@ impl ReaderMetadata {
             + parquet_metadata_heap_size(&self.parquet)
             + schema_heap_size(&self.arrow_schema)
             + mapping_heap_size(self.leaf_mapping.arrow_mapping(), self.parquet_schema())
+            + self.leaf_mapping.lookup_heap_size()
             + size_of::<SchemaOptions>()
             + page_index
     }
@@ -878,12 +884,15 @@ impl MetadataDecoder {
     /// ask for it.
     fn parse(&self, footer: &[u8]) -> Result<Step> {
         let parquet = read_file_metadata(footer, &self.options.metadata)?;
-        let metadata = ReaderMetadata::try_new(Arc::new(parquet), self.options.schema.clone())?
-            .with_file_size(self.file_size);
+        let metadata = ReaderMetadata::try_new(
+            Arc::new(parquet),
+            self.file_size,
+            self.options.schema.clone(),
+        )?;
         if self.options.page_index == PageIndexPolicy::Skip {
             return Ok(Step::Done(metadata));
         }
-        let loader = PageIndexLoader::for_all(&metadata.parquet);
+        let loader = PageIndexLoader::for_all(&metadata);
         if loader.entries.is_empty() {
             if self.options.page_index == PageIndexPolicy::Required {
                 return Err(ParquetError::General(
@@ -896,22 +905,14 @@ impl MetadataDecoder {
         Ok(Step::PageIndex { metadata, loader })
     }
 
-    /// Takes the loader's new requests: answers those the tail holds, fails
-    /// those that end past the end of the file, and passes on the others.
+    /// Takes the loader's new requests (each within the file: the loader
+    /// leaves out an index that is not): answers those the tail holds, and
+    /// passes on the others.
     fn forward_page_index_requests(&mut self, loader: &mut PageIndexLoader) -> Result<()> {
         let mut requests = Vec::new();
         loader.drain_requests(&mut requests);
         for request in requests {
-            if request.range.end > self.file_size {
-                let message = format!(
-                    "The page index at {:?} ends past the end of the {}-byte file",
-                    request.range, self.file_size
-                );
-                loader.fail(
-                    request.id,
-                    io::Error::new(io::ErrorKind::UnexpectedEof, message),
-                );
-            } else if let Some(bytes) = self.tail_slice(&request.range) {
+            if let Some(bytes) = self.tail_slice(&request.range) {
                 loader.complete(request.id, bytes)?;
             } else {
                 self.requests.push(request);
@@ -1045,9 +1046,12 @@ impl ParquetPageIndex {
 /// It requests one range per index, the range its column chunk records;
 /// coalescing them is the driver's (an [`IoPlanner`](crate::IoPlanner)'s).
 /// A target whose chunk records no index of a kind has none. An index whose
-/// recorded range is negative, empty, or overlaps another requested one is
-/// invalid and not requested: an index decodes only bytes no other index
-/// claims, so the work stays bounded by the file's size.
+/// recorded range is negative, empty, ends past the end of the file
+/// ([`ReaderMetadata::file_size`]), or overlaps another requested one is
+/// invalid and not requested, as [`MetadataDecoder`] does: an index decodes
+/// only bytes of the file that no other index claims, so the work stays
+/// bounded by the file's size. An invalid index fails [`Self::finish`] and
+/// is left out by [`Self::finish_lenient`].
 #[derive(Debug)]
 pub struct PageIndexLoader {
     entries: Vec<IndexEntry>,
@@ -1059,15 +1063,16 @@ pub struct PageIndexLoader {
 
 impl PageIndexLoader {
     /// A loader of the column indexes and/or offset indexes of `targets`,
-    /// pairs of `(row group, leaf column)` of `metadata`. Fails if a target
+    /// pairs of `(row group, leaf column)` of `metadata`, whose ranges are
+    /// checked against its [`ReaderMetadata::file_size`]. Fails if a target
     /// does not exist. A target named twice is loaded once.
     pub fn new(
-        metadata: &ParquetMetaData,
+        metadata: &ReaderMetadata,
         targets: &[(usize, usize)],
         load_column_index: bool,
         load_offset_index: bool,
     ) -> Result<Self> {
-        check_targets(metadata, targets)?;
+        check_targets(&metadata.parquet, targets)?;
         let mut targets = targets.to_vec();
         targets.sort_unstable();
         targets.dedup();
@@ -1080,20 +1085,22 @@ impl PageIndexLoader {
     }
 
     /// A loader of every index of `metadata`.
-    fn for_all(metadata: &ParquetMetaData) -> Self {
-        let num_columns = metadata.file_metadata.schema_descr.num_columns();
-        let targets = (0..metadata.num_row_groups())
+    fn for_all(metadata: &ReaderMetadata) -> Self {
+        let num_columns = metadata.parquet_schema().num_columns();
+        let targets = (0..metadata.parquet.num_row_groups())
             .flat_map(|rg| (0..num_columns).map(move |col| (rg, col)));
         Self::for_targets(metadata, targets, true, true)
     }
 
     /// A loader of the indexes of `targets`, which exist and are distinct.
     fn for_targets(
-        metadata: &ParquetMetaData,
+        reader_metadata: &ReaderMetadata,
         targets: impl Iterator<Item = (usize, usize)>,
         load_column_index: bool,
         load_offset_index: bool,
     ) -> Self {
+        let metadata = reader_metadata.parquet.as_ref();
+        let file_size = reader_metadata.file_size;
         let leaves = metadata.file_metadata.schema_descr.columns();
         let mut entries = Vec::new();
         for (row_group, column) in targets {
@@ -1105,11 +1112,24 @@ impl PageIndexLoader {
                 continue;
             };
             let mut push = |kind, range: Result<Option<Range<u64>>>| {
-                let (range, state) = match range {
+                let (range, problem) = match range {
                     Ok(None) => return,
-                    Ok(Some(range)) if range.is_empty() => (range, None),
-                    Ok(Some(range)) => (range, Some(IndexState::Waiting)),
-                    Err(e) => (0..0, Some(IndexState::Failed(e))),
+                    Ok(Some(range)) if range.is_empty() => (range, Some("is empty".to_string())),
+                    Ok(Some(range)) if range.end > file_size => (
+                        range,
+                        Some(format!("ends past the end of the {file_size}-byte file")),
+                    ),
+                    Ok(Some(range)) => (range, None),
+                    Err(e) => {
+                        entries.push(IndexEntry {
+                            row_group,
+                            column,
+                            kind,
+                            range: 0..0,
+                            state: IndexState::Failed(e),
+                        });
+                        return;
+                    }
                 };
                 let mut entry = IndexEntry {
                     row_group,
@@ -1118,12 +1138,12 @@ impl PageIndexLoader {
                     range,
                     state: IndexState::Waiting,
                 };
-                entry.state = state.unwrap_or_else(|| {
-                    IndexState::Failed(ParquetError::General(format!(
-                        "{} is empty",
+                if let Some(problem) = problem {
+                    entry.state = IndexState::Failed(ParquetError::General(format!(
+                        "{} {problem}",
                         entry.describe()
-                    )))
-                });
+                    )));
+                }
                 entries.push(entry);
             };
             if load_column_index {
@@ -1284,6 +1304,9 @@ fn fail_overlapping(entries: &mut [IndexEntry]) {
     }
 }
 
+/// Not implemented yet: every method but [`Self::new`] returns
+/// [`ParquetError::NYI`] or does nothing.
+///
 /// Reads the bloom filters of some `(row group, leaf column)` pairs, with
 /// the request protocol of [`FileDecoder`](crate::FileDecoder): one round
 /// trip when the column chunks record the filters' lengths, two when not.

@@ -8,10 +8,7 @@
 //!
 //! ```no_run
 //! use arrow_array::RecordBatch;
-//! use par1_reader::{
-//!     ArrowReader, ColumnPredicate, ColumnTarget, Filter, OpenConfig, Projection, ReadBuilder,
-//!     ReaderMetadata, Result, ScalarValue,
-//! };
+//! use par1_reader::{ArrowReader, OpenConfig, Projection, ReadBuilder, ReaderMetadata, Result};
 //!
 //! # fn main() -> Result<()> {
 //! # let path = "data.parquet";
@@ -20,19 +17,12 @@
 //!     let batch: RecordBatch = batch?;
 //! }
 //!
-//! // Two columns, the rows with `id > 100`, at most 1000 of them.
+//! // Two columns, from row 100 on, at most 1000 rows.
 //! let file = std::fs::File::open(path)?;
 //! let meta = ReaderMetadata::open(&file, OpenConfig::default())?;
 //! let reader = ReadBuilder::new(meta)
 //!     .with_projection(Projection::names(["id", "name"]))
-//!     .with_filter(Filter::Column {
-//!         target: ColumnTarget::Name("id".into()),
-//!         predicate: ColumnPredicate::Range {
-//!             lower: Some((ScalarValue::Int64(100), false)),
-//!             upper: None,
-//!         },
-//!         null_allowed: false,
-//!     })
+//!     .with_offset(100)
 //!     .with_limit(1000)
 //!     .build_reader(file)?;
 //! for batch in reader {
@@ -41,6 +31,12 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! The reader reads flat columns so far. Row filters, virtual columns and
+//! some settings of [`ReadBuilder`] are not built yet: setting them makes
+//! the build of the read return [`ParquetError::NYI`] (each setter says
+//! so), as do [`StatisticsConverter`], [`BloomFilterLoader`] and
+//! [`check_bloom_filter`].
 //!
 //! [Apache Parquet]: https://parquet.apache.org/
 //! [Apache Arrow]: https://arrow.apache.org/

@@ -152,8 +152,10 @@ impl DecodeTask {
         self.row_group
     }
 
-    /// The rows of the row group the task covers, in row-group-local
-    /// coordinates.
+    /// The rows of the row group the task yields, in row-group-local
+    /// coordinates, from when it was handed out: for a task of the rest of
+    /// a row group ([`FileDecoder::poll_task`](crate::FileDecoder::poll_task)
+    /// after [`poll_batch`](crate::FileDecoder::poll_batch)), the rest only.
     pub fn row_range(&self) -> Range<usize> {
         self.row_range.clone()
     }
@@ -169,7 +171,8 @@ impl DecodeTask {
         self.estimated_memory_bytes
     }
 
-    /// Consumes the task, finished or not, and returns its report.
+    /// Consumes the task, finished or not, and returns its report: the rows
+    /// and counters of the batches it yielded since it was handed out.
     pub fn into_report(self) -> TaskReport {
         TaskReport {
             row_group: self.row_group,
@@ -189,6 +192,16 @@ impl DecodeTask {
     /// Whether the task returns nothing more.
     pub(crate) fn is_done(&self) -> bool {
         self.rows_left() == 0
+    }
+
+    /// Makes the rows returned so far the decoder's, for a task handed out
+    /// mid row group: the range starts after them, and their counters are
+    /// returned and no longer the task's.
+    pub(crate) fn hand_off(&mut self) -> DecodeMetrics {
+        // `rows_emitted` never exceeds the range's length.
+        self.row_range.start += self.rows_emitted;
+        self.rows_emitted = 0;
+        std::mem::take(&mut self.metrics)
     }
 
     /// Returns at most `rows` more rows.

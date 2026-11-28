@@ -314,7 +314,11 @@ fn a_requested_schema_reads_some_columns() {
         .unwrap();
     assert_eq!(ours.arrow_schema().as_ref(), &requested);
     let mapping = ours.leaf_mapping();
-    assert_eq!(mapping.leaf_for_name("ts"), Some(3));
+    // A name is one of the Arrow schema: `ts`, left out, has none; its
+    // path still finds it.
+    assert_eq!(mapping.leaf_for_name("ts"), None);
+    assert_eq!(mapping.leaf_for_path(&["ts"]), Some(3));
+    assert_eq!(mapping.leaf_for_name("name"), Some(1));
     assert!(mapping.arrow_field_for_leaf(3).is_none());
     assert_eq!(
         mapping.arrow_field_for_leaf(1).unwrap().data_type(),
@@ -351,6 +355,39 @@ fn a_requested_schema_reads_some_columns() {
         .with_requested_schema(Arc::new(renamed.clone()))
         .unwrap();
     assert_eq!(ours.arrow_schema().as_ref(), &renamed);
+    // Every lookup by name uses the new name, the Parquet name selects
+    // nothing; paths are Parquet paths.
+    let mapping = ours.leaf_mapping();
+    assert_eq!(mapping.leaf_for_name("first"), Some(0));
+    assert_eq!(mapping.leaf_for_name("id"), None);
+    assert_eq!(mapping.leaf_for_path(&["id"]), Some(0));
+    assert_eq!(
+        mapping
+            .resolve_projection(&Projection::names(["first"]))
+            .unwrap(),
+        [0]
+    );
+    assert!(
+        mapping
+            .resolve_projection(&Projection::names(["id"]))
+            .is_err()
+    );
+    assert_eq!(
+        mapping
+            .resolve_projection(&Projection::paths([["id"]]))
+            .unwrap(),
+        [0]
+    );
+    assert_eq!(converter_leaf(&ours, "first"), Some(0));
+    assert_eq!(converter_leaf(&ours, "id"), None);
+}
+
+/// The leaf of `StatisticsConverter::for_name(meta, name)`, which is not
+/// built beyond its lookup.
+fn converter_leaf(meta: &ReaderMetadata, name: &str) -> Option<usize> {
+    StatisticsConverter::for_name(meta, name)
+        .ok()
+        .map(|c| c.leaf_index())
 }
 
 #[test]
@@ -378,7 +415,7 @@ fn schema_options_map_to_the_arrow_types() {
     ));
 
     let types = |options: SchemaOptions| {
-        let meta = ReaderMetadata::try_new(Arc::clone(&parquet), options).unwrap();
+        let meta = ReaderMetadata::try_new(Arc::clone(&parquet), 1000, options).unwrap();
         let schema = meta.arrow_schema();
         (
             schema.field(0).data_type().clone(),
@@ -734,7 +771,7 @@ fn the_loader_reads_only_its_targets() {
     let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
     let parquet = meta.parquet_metadata();
 
-    let mut loader = PageIndexLoader::new(parquet, &[(1, 0), (2, 3), (1, 0)], false, true).unwrap();
+    let mut loader = PageIndexLoader::new(&meta, &[(1, 0), (2, 3), (1, 0)], false, true).unwrap();
     let requests = answer(&mut loader, &file);
     let mut kinds: Vec<_> = requests
         .iter()
@@ -757,11 +794,11 @@ fn the_loader_reads_only_its_targets() {
     assert!(attached.page_index().unwrap().offset_index(1, 0).is_some());
     assert!(Arc::ptr_eq(attached.parquet_metadata(), parquet));
 
-    assert!(PageIndexLoader::new(parquet, &[(3, 0)], true, true).is_err());
-    assert!(PageIndexLoader::new(parquet, &[(0, 10)], true, true).is_err());
+    assert!(PageIndexLoader::new(&meta, &[(3, 0)], true, true).is_err());
+    assert!(PageIndexLoader::new(&meta, &[(0, 10)], true, true).is_err());
 
     // Unanswered and failed requests.
-    let mut loader = PageIndexLoader::new(parquet, &[(0, 0), (0, 1)], true, false).unwrap();
+    let mut loader = PageIndexLoader::new(&meta, &[(0, 0), (0, 1)], true, false).unwrap();
     let mut requests = Vec::new();
     loader.drain_requests(&mut requests);
     assert_eq!(requests.len(), 2);
@@ -782,9 +819,9 @@ fn the_loader_reads_only_its_targets() {
         ),
         (true, false)
     );
-    let mut loader = PageIndexLoader::new(parquet, &[(0, 0)], true, true).unwrap();
+    let mut loader = PageIndexLoader::new(&meta, &[(0, 0)], true, true).unwrap();
     assert!(loader.finish().is_err(), "requests await answers");
-    loader = PageIndexLoader::new(parquet, &[(0, 0)], true, false).unwrap();
+    loader = PageIndexLoader::new(&meta, &[(0, 0)], true, false).unwrap();
     let mut requests = Vec::new();
     loader.drain_requests(&mut requests);
     loader.fail(requests[0].id, std::io::Error::other("gone"));
@@ -798,27 +835,40 @@ fn hostile_index_locations_are_left_out() {
     let mut parquet = meta.parquet_metadata().as_ref().clone();
     let mut row_groups: Vec<RowGroupMetaData> = parquet.row_groups.to_vec();
     // Column 1 claims the column index of column 0; column 2 a negative
-    // offset; column 3 an empty range; column 4 a range past the end.
+    // offset; column 3 an empty range; column 4 a range past the end;
+    // column 5 a range far past it, of a length that would be 2 GiB.
     let first = row_groups[0].columns[0].clone();
     row_groups[0].columns[1].column_index_offset = first.column_index_offset;
     row_groups[0].columns[1].column_index_length = first.column_index_length;
     row_groups[0].columns[2].column_index_offset = Some(-5);
     row_groups[0].columns[3].column_index_length = Some(0);
     row_groups[0].columns[4].column_index_offset = Some(file.len() as i64 - 2);
+    row_groups[0].columns[5].column_index_offset = Some(1 << 50);
+    row_groups[0].columns[5].column_index_length = Some(i32::MAX);
+    // Column 6 is left alone.
     parquet.row_groups = row_groups.into();
-    let parquet = Arc::new(parquet);
+    let meta = ReaderMetadata::try_new(
+        Arc::new(parquet),
+        file.len() as u64,
+        SchemaOptions::default(),
+    )
+    .unwrap();
 
-    let targets: Vec<_> = (0..5).map(|col| (0, col)).collect();
-    let mut loader = PageIndexLoader::new(&parquet, &targets, true, false).unwrap();
+    // Only the valid index is requested, and every request is in the file.
+    let targets: Vec<_> = (0..7).map(|col| (0, col)).collect();
+    let mut loader = PageIndexLoader::new(&meta, &targets, true, false).unwrap();
+    let requests = answer(&mut loader, &file);
+    let columns: Vec<_> = requests.iter().map(|r| r.column).collect();
+    assert_eq!(columns, [Some(6)], "{requests:?}");
+    let index = loader.finish_lenient();
+    assert!(index.column_index(0, 6).is_some());
+    assert!((0..6).all(|col| index.column_index(0, col).is_none()));
+    let mut loader = PageIndexLoader::new(&meta, &[(0, 5)], true, false).unwrap();
     let mut requests = Vec::new();
     loader.drain_requests(&mut requests);
-    let columns: Vec<_> = requests.iter().map(|r| r.column).collect();
-    assert_eq!(columns, [Some(4)], "{requests:?}");
-    loader.fail(requests[0].id, std::io::Error::other("past the end"));
-    let index = loader.finish_lenient();
-    assert!(!index.has_column_indexes());
-    let loader = PageIndexLoader::new(&parquet, &targets, true, false).unwrap();
-    assert!(loader.finish().is_err());
+    assert!(requests.is_empty());
+    let e = loader.finish().unwrap_err();
+    assert!(e.to_string().contains("past the end"), "{e}");
 }
 
 // ---------------------------------------------------------------------------

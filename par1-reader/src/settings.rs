@@ -22,6 +22,15 @@ use crate::selection::RowSelection;
 
 /// The columns of the file a read decodes.
 ///
+/// A *name* is the name of a top-level field of the Arrow schema of the
+/// read's metadata ([`ReaderMetadata::arrow_schema`]): the Parquet name,
+/// unless a requested schema
+/// ([`ReaderMetadata::with_requested_schema`]) renamed the field, in which
+/// case only the new name selects it. A *path* is a Parquet column path,
+/// of Parquet names. These are the words of
+/// [`ColumnTarget`](crate::ColumnTarget) and
+/// [`LeafMapping`](crate::LeafMapping) too.
+///
 /// A projection is a set: the fields come out in the order of the schema,
 /// whatever the order they are named in, and a field named twice, or named
 /// whole and through a leaf under it, is read once. Naming some leaves of a
@@ -35,6 +44,8 @@ pub enum Projection {
     #[default]
     All,
     /// No column of the file: for a row count, or virtual columns only.
+    /// The read yields one batch of no columns per row group, whatever the
+    /// batch size (see [`FileDecoder`]).
     None,
     /// Top-level fields of the Arrow schema by name (the Parquet names,
     /// unless a requested schema renamed them).
@@ -424,6 +435,9 @@ impl ReadBuilder {
     }
 
     /// Appends `columns`, made up by the reader, after the file's columns.
+    ///
+    /// Not built yet: any column makes the build return
+    /// [`ParquetError::NYI`].
     pub fn with_virtual_columns(mut self, columns: Vec<VirtualColumn>) -> Self {
         self.settings.virtual_columns = columns;
         self
@@ -458,57 +472,81 @@ impl ReadBuilder {
     }
 
     /// Adds a filter; a row is returned if it passes every filter.
+    ///
+    /// Not built yet: any filter makes the build return
+    /// [`ParquetError::NYI`].
     pub fn with_filter(mut self, filter: Filter) -> Self {
         self.settings.filters.push(filter);
         self
     }
 
     /// Adds filters; a row is returned if it passes every filter.
+    ///
+    /// Not built yet: any filter makes the build return
+    /// [`ParquetError::NYI`].
     pub fn with_filters(mut self, filters: impl IntoIterator<Item = Filter>) -> Self {
         self.settings.filters.extend(filters);
         self
     }
 
     /// The order the filters are evaluated in (default:
-    /// [`FilterOrder::Adaptive`]).
+    /// [`FilterOrder::Adaptive`]). Accepted, and without effect until
+    /// filters are built.
     pub fn with_filter_order(mut self, order: FilterOrder) -> Self {
         self.settings.filter_order = order;
         self
     }
 
     /// The pruning steps the reader runs (default: [`PruningOptions::ALL`]).
+    /// Accepted, and without effect until filters are built.
     pub fn with_pruning(mut self, pruning: PruningOptions) -> Self {
         self.settings.pruning = pruning;
         self
     }
 
-    /// The most rows per batch (default: 8192).
+    /// The most rows per batch (default: 8192). It does not apply to a
+    /// read of no columns ([`Projection::None`]), which yields one batch
+    /// per row group.
     pub fn with_batch_size(mut self, rows: usize) -> Self {
         self.settings.batch_size = rows;
         self
     }
 
-    /// A soft limit on the bytes of a batch (default: 16 MiB): wide rows get
-    /// fewer rows per batch.
+    /// A soft limit on the bytes of a batch: wide rows get fewer rows per
+    /// batch.
+    ///
+    /// Not built yet: a value other than 16 MiB makes the build return
+    /// [`ParquetError::NYI`], and no byte limit is applied (batches are cut
+    /// by [`Self::with_batch_size`] only).
     pub fn with_batch_bytes(mut self, max_bytes: usize) -> Self {
         self.settings.batch_bytes = max_bytes;
         self
     }
 
-    /// The bytes of the row windows the filters run on (default: 16 MiB).
+    /// The bytes of the row windows the filters run on.
+    ///
+    /// Not built yet: a value other than 16 MiB makes the build return
+    /// [`ParquetError::NYI`].
     pub fn with_window_bytes(mut self, max_bytes: usize) -> Self {
         self.settings.window_bytes = max_bytes;
         self
     }
 
     /// When row group bytes are fetched (default: [`FetchPolicy::Adaptive`]).
+    ///
+    /// Every row group is fetched whole for now:
+    /// [`FetchPolicy::FilterFirst`] is not built yet and makes the build
+    /// return [`ParquetError::NYI`].
     pub fn with_fetch_policy(mut self, policy: FetchPolicy) -> Self {
         self.settings.fetch_policy = policy;
         self
     }
 
     /// The bytes the reader may hold ahead of the decoding, buffered or in
-    /// flight, before it declines prefetches (default: 64 MiB).
+    /// flight, before it declines prefetches.
+    ///
+    /// Not built yet (the decoder makes no prefetches): a value other than
+    /// 64 MiB makes the build return [`ParquetError::NYI`].
     pub fn with_prefetch_bytes(mut self, max_bytes: u64) -> Self {
         self.settings.prefetch_bytes = max_bytes;
         self

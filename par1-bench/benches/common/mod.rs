@@ -2,7 +2,7 @@
 //! and the settings both take from the environment (`PAR1_BENCH_ROWS`,
 //! `PAR1_BENCH_CASES`, `PAR1_BENCH_COMPRESSION`,
 //! `PAR1_BENCH_WRITER_VERSION`, `PAR1_BENCH_BLOOM`): see the `writer`
-//! benchmark, which keeps a copy of its own.
+//! benchmark.
 
 use std::sync::Arc;
 
