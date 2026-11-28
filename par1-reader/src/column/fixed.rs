@@ -14,11 +14,11 @@ use arrow_schema::DataType;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
-use par1_kernel::dict::gather::{decode_dict, decode_dict_spaced};
+use par1_kernel::dict::gather::{decode_dict, decode_dict_fixed, decode_dict_spaced};
 use par1_kernel::plain::PlainValue;
 use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit};
 use par1_kernel::plain::decode_bytes;
-use par1_kernel::rle::{HybridDecoder, RleBoolDecoder};
+use par1_kernel::rle::RleBoolDecoder;
 use par1_kernel::spread::{Validity, spread_in_place};
 
 use super::chunk::{
@@ -582,27 +582,66 @@ fn deposit_bits(dense: &[u8], slots: &Slots<'_>, out: &mut BooleanBufferBuilder)
     for (word, width) in words {
         let ones = word.count_ones() as usize;
         if ones == width {
-            out.append_packed_range(k..k + width, dense);
+            out.append_word(bits_at(dense, k), width);
         } else if ones == 0 {
-            out.append_n(width, false);
+            out.append_word(0, width);
         } else {
-            let mut bits = 0u64;
-            let mut m = word;
-            while m != 0 {
-                let j = m.trailing_zeros();
-                let b = dense
-                    .get(k / 8)
-                    .is_some_and(|&byte| (byte >> (k % 8)) & 1 != 0);
-                bits |= u64::from(b) << j;
-                k += 1;
-                m &= m - 1;
+            // The next `ones` bits of `dense`, deposited at the set bits of
+            // the word a nibble at a time
+            let src = bits_at(dense, k);
+            let (mut bits, mut taken) = (0u64, 0);
+            for n in 0..16 {
+                let m = (word >> (4 * n)) & 0xF;
+                // `taken` is at most the 60 set bits before the last nibble
+                let s = (src >> taken) & 0xF;
+                bits |= u64::from(EXPAND4[((m << 4) | s) as usize]) << (4 * n);
+                taken += m.count_ones();
             }
             out.append_word(bits, width);
-            continue;
         }
         k += ones;
     }
 }
+
+/// The 64 bits of `data` from bit `at` on, zeros past its end.
+#[inline]
+fn bits_at(data: &[u8], at: usize) -> u64 {
+    let word = |byte: usize| match data.get(byte..).and_then(|d| d.first_chunk::<8>()) {
+        Some(b) => u64::from_le_bytes(*b),
+        None => data
+            .get(byte..)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .fold(0, |v, &b| (v << 8) | u64::from(b)),
+    };
+    let (byte, shift) = (at / 8, at % 8);
+    match shift {
+        0 => word(byte),
+        s => (word(byte) >> s) | (word(byte + 8) << (64 - s)),
+    }
+}
+
+/// Entry `m << 4 | s` deposits the low bits of `s` at the set bits of the
+/// nibble `m`, in order.
+static EXPAND4: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        let (m, s) = (i >> 4, i & 0xF);
+        let (mut j, mut next, mut out) = (0, 0, 0);
+        while j < 4 {
+            if (m >> j) & 1 != 0 {
+                out |= ((s >> next) & 1) << j;
+                next += 1;
+            }
+            j += 1;
+        }
+        t[i] = out as u8;
+        i += 1;
+    }
+    t
+};
 
 /// The bytes of values a `FixedSizeBinary` batch holds by default, besides
 /// one value: 2 GiB, the most a `Utf8` or `Binary` batch holds (its 32-bit
@@ -618,8 +657,6 @@ const MAX_RESERVE_BYTES: usize = 1 << 24;
 pub(super) struct FixedBinary {
     width: usize,
     values: Vec<u8>,
-    /// The dictionary indices of a page, before they are gathered.
-    indices: Vec<u32>,
     /// The most bytes of values in a batch, besides one value.
     max_bytes: usize,
 }
@@ -636,7 +673,6 @@ impl FixedBinary {
         Self {
             width,
             values: Vec::new(),
-            indices: Vec::new(),
             max_bytes,
         }
     }
@@ -644,26 +680,6 @@ impl FixedBinary {
     fn bytes(&self, n: usize) -> Result<usize> {
         n.checked_mul(self.width)
             .ok_or_else(|| ParquetError::General(format!("{n} values of {} bytes", self.width)))
-    }
-
-    /// Appends the `n` values of the dictionary `dict` that the next `n`
-    /// indices of `indices` select.
-    fn gather(&mut self, indices: &mut HybridDecoder<'_>, dict: &[u8], n: usize) -> Result<()> {
-        let w = self.width;
-        let entries = u32::try_from(dict.len() / w).unwrap_or(u32::MAX);
-        self.indices.clear();
-        indices.decode_checked(n, entries, &mut self.indices)?;
-        let bytes = self.bytes(n)?;
-        reserve(&mut self.values, bytes)?;
-        for &i in &self.indices {
-            // Every index is below `entries`, checked by `decode_checked`
-            let at = i as usize * w;
-            let value = dict.get(at..at + w).ok_or_else(|| {
-                ParquetError::General(format!("dictionary index {i} out of range"))
-            })?;
-            self.values.extend_from_slice(value);
-        }
-        Ok(())
     }
 }
 
@@ -704,7 +720,9 @@ impl Family for FixedBinary {
                 *pos +=
                     plain::decode_fixed_binary(rest(data, *pos), n, self.width, &mut self.values)?;
             }
-            Values::Encoded(Indices { indices, dict }) => self.gather(indices, dict, n)?,
+            Values::Encoded(Indices { indices, dict }) => {
+                decode_dict_fixed(indices, dict, self.width, n, &mut self.values)?;
+            }
         }
         Ok(n)
     }
@@ -780,6 +798,63 @@ fn spread_fixed(values: &mut Vec<u8>, start: usize, width: usize, slots: &Slots<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Booleans spread to the valid slots of words of every density, against
+    /// one slot at a time, after bits already in the output.
+    #[test]
+    fn deposit_bits_matches_slot_by_slot() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..300 {
+            let len = (next() % 1500) as usize;
+            let density = [0, 1, 50, 90, 99, 100][round % 6];
+            let valid: Vec<bool> = (0..len).map(|_| next() % 100 < density).collect();
+            let mut b = BooleanBufferBuilder::new(len);
+            b.append_slice(&valid);
+            let bits = b.finish();
+            let ones = valid.iter().filter(|&&v| v).count();
+            let values: Vec<bool> = (0..ones).map(|_| next() % 2 == 0).collect();
+            let mut d = BooleanBufferBuilder::new(ones);
+            d.append_slice(&values);
+            let dense = d.finish();
+
+            let lead = (next() % 70) as usize;
+            let mut out = BooleanBufferBuilder::new(0);
+            out.append_n(lead, true);
+            let slots = Slots {
+                bits: bits.values(),
+                len,
+                valid: ones,
+            };
+            deposit_bits(dense.values(), &slots, &mut out);
+            let got = out.finish();
+            let mut it = values.iter();
+            let want = valid.iter().map(|&v| v && *it.next().unwrap());
+            assert!(got.iter().take(lead).all(|b| b));
+            assert!(
+                got.iter().skip(lead).eq(want),
+                "len {len} density {density}"
+            );
+        }
+        assert_eq!(bits_at(&[0xAB], 0), 0xAB);
+        assert_eq!(bits_at(&[0xAB, 0xCD], 4), 0xCDA);
+        assert_eq!(bits_at(&[0xFF; 9], 7), u64::MAX);
+        assert_eq!(bits_at(&[0xFF; 8], 7), u64::MAX >> 7);
+        assert_eq!(bits_at(&[], 3), 0);
+        assert_eq!(bits_at(&[1; 4], usize::MAX), 0);
+        for (m, s) in [(0b1010, 0b11), (0b1111, 0b1001), (0, 0xF)] {
+            let want = (0..4)
+                .filter(|j| (m >> j) & 1 != 0)
+                .enumerate()
+                .fold(0, |w, (r, j)| w | (((s >> r) & 1) << j));
+            assert_eq!(EXPAND4[(m << 4) | s], want as u8);
+        }
+    }
 
     #[test]
     fn wide_fixed_size_binaries_reserve_a_bounded_amount() {

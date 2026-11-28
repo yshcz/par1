@@ -193,6 +193,25 @@ unsafe fn scatter_word<T: Copy + Default>(
                 i += 1;
                 m &= m - 1;
             }
+        } else if k + ones < valid {
+            // A valid value follows the word, so a null slot reads one (at
+            // most `k + ones`) and drops it; 8 slots at a time, unrolled
+            let mut i = k;
+            for c in 0..width / 8 {
+                let byte = word >> (8 * c);
+                for j in 0..8 {
+                    let bit = (byte >> j) & 1 != 0;
+                    let v = read(i);
+                    dst.add(8 * c + j).write(if bit { v } else { T::default() });
+                    i += bit as usize;
+                }
+            }
+            for j in width / 8 * 8..width {
+                let bit = (word >> j) & 1 != 0;
+                let v = read(i);
+                dst.add(j).write(if bit { v } else { T::default() });
+                i += bit as usize;
+            }
         } else {
             // `valid >= 1`, as the word has a set bit; a null slot reads a
             // valid value and drops it
@@ -309,6 +328,28 @@ unsafe fn spread_word_back<T: Copy + Default>(
         } else if ones == 0 {
             for j in 0..width {
                 p.add(base + j).write(T::default());
+            }
+        } else if first > 0 {
+            // A dense value precedes the word's, so a null slot reads the
+            // one below it (at least `first - 1`) and drops it; 8 slots at a
+            // time, unrolled
+            let mut i = k;
+            for j in (width / 8 * 8..width).rev() {
+                let bit = (word >> j) & 1;
+                let v = p.add(i - 1).read();
+                i -= bit as usize;
+                p.add(base + j)
+                    .write(if bit != 0 { v } else { T::default() });
+            }
+            for c in (0..width / 8).rev() {
+                let byte = word >> (8 * c);
+                for j in (0..8).rev() {
+                    let bit = (byte >> j) & 1;
+                    let v = p.add(i - 1).read();
+                    i -= bit as usize;
+                    p.add(base + 8 * c + j)
+                        .write(if bit != 0 { v } else { T::default() });
+                }
             }
         } else {
             // `k >= 1`, as the word has a set bit, so `p[0]` is a dense
@@ -515,6 +556,37 @@ pub(crate) mod tests {
             assert!(spread_in_place(&mut bad, 0, &validity).is_err());
             let past = bad.len() + 1;
             assert!(spread_in_place(&mut bad, past, &validity).is_err());
+        }
+    }
+
+    /// Long validities of words of every density, for values of 1, 8 and 16
+    /// bytes, in both shapes: the words with a valid value after (or before)
+    /// them, unrolled, and the last ones.
+    #[test]
+    fn long_validities_of_every_density() {
+        fn check<T: Copy + Default + PartialEq + std::fmt::Debug>(
+            rng: &mut StdRng,
+            value: impl Fn(usize) -> T,
+        ) {
+            let n = rng.random_range(0..5000);
+            let (bits, shift, valid) = random_validity(rng, n);
+            let validity = Validity::new(&bits, shift, n).unwrap();
+            let dense: Vec<T> = (0..validity.valid()).map(&value).collect();
+            let expected = model(&dense, &valid);
+            let mut out = vec![value(9999)];
+            spread(&dense, &validity, &mut out).unwrap();
+            assert_eq!(out[1..], expected);
+            let mut inplace = vec![value(9998)];
+            inplace.extend_from_slice(&dense);
+            spread_in_place(&mut inplace, 1, &validity).unwrap();
+            assert_eq!(inplace[1..], expected);
+        }
+
+        let mut rng = StdRng::seed_from_u64(4);
+        for _ in 0..200 {
+            check(&mut rng, |i| (i % 251) as u8 + 1);
+            check(&mut rng, |i| i as u64 + 1);
+            check(&mut rng, |i| (i as u128 + 1) << 64);
         }
     }
 

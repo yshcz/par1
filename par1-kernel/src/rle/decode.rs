@@ -76,6 +76,16 @@ impl Run<'_> {
     }
 }
 
+/// A receiver of values of 1 bit, as [`HybridDecoder::for_each_bit_run`]
+/// hands them out.
+pub(crate) trait BitRuns {
+    /// `len` copies of `value`.
+    fn fill(&mut self, value: bool, len: usize);
+    /// The bits `offset..offset + len` of `data`, a bitmap that may go on
+    /// past them.
+    fn bits(&mut self, data: &[u8], offset: usize, len: usize);
+}
+
 /// Decoder of a stream of values in the RLE / bit-packing hybrid encoding, without
 /// length prefix, at a fixed bit width of at most 32.
 ///
@@ -92,12 +102,23 @@ pub struct HybridDecoder<'a> {
     /// The present bytes of the current bit-packed run, the position of its next
     /// value, and the number of its values left, all of whose bits are in `packed`.
     packed: &'a [u8],
+    /// The stream from the start of the current bit-packed run on: `packed`
+    /// and the bytes after it.
+    packed_stream: &'a [u8],
     packed_pos: usize,
     packed_left: usize,
 }
 
+#[cold]
 fn eof(what: &str) -> ParquetError {
     ParquetError::EOF(format!("RLE / bit-packed stream ends before {what}"))
+}
+
+#[cold]
+fn value_too_wide(value: u32, bit_width: u8) -> ParquetError {
+    ParquetError::General(format!(
+        "RLE run value {value} exceeds bit width {bit_width}"
+    ))
 }
 
 fn eof_values(n: usize) -> ParquetError {
@@ -149,6 +170,7 @@ impl<'a> HybridDecoder<'a> {
             rle_left: 0,
             rle_value: 0,
             packed: &[],
+            packed_stream: &[],
             packed_pos: 0,
             packed_left: 0,
         })
@@ -170,7 +192,21 @@ impl<'a> HybridDecoder<'a> {
     }
 
     /// Reads the ULEB128 header of the next run.
+    #[inline]
     fn read_header(&mut self) -> Result<u32> {
+        // A run of fewer than 64 groups or values has a header of one byte
+        if let Some((&b, rest)) = self.data.split_first()
+            && b & 0x80 == 0
+        {
+            self.data = rest;
+            return Ok(u32::from(b));
+        }
+        self.read_long_header()
+    }
+
+    /// [`Self::read_header`] of more than one byte.
+    #[inline(never)]
+    fn read_long_header(&mut self) -> Result<u32> {
         let mut v = 0u64;
         for (i, &b) in self.data.iter().take(10).enumerate() {
             if i == 9 && b > 1 {
@@ -196,6 +232,7 @@ impl<'a> HybridDecoder<'a> {
     }
 
     /// Starts the next run, or returns `false` at the end of the stream.
+    #[inline]
     fn load_run(&mut self) -> Result<bool> {
         if self.data.is_empty() {
             return Ok(false);
@@ -219,9 +256,15 @@ impl<'a> HybridDecoder<'a> {
         } else if header & 1 == 1 {
             let declared = count * w;
             let avail = declared.min(self.data.len() as u64) as usize;
-            let values = (avail as u64 * 8 / w).min(count * 8);
+            // The values whose bits are all present: all of them but in a
+            // run cut short
+            let values = match avail as u64 == declared {
+                true => count * 8,
+                false => (avail as u64 * 8 / w).min(count * 8),
+            };
 
             let (packed, rest) = self.data.split_at(avail);
+            self.packed_stream = self.data;
             self.packed = packed;
             self.data = rest;
             self.packed_pos = 0;
@@ -232,15 +275,14 @@ impl<'a> HybridDecoder<'a> {
                 return Err(eof("an RLE run value ends"));
             };
 
-            let mut buf = [0u8; 4];
-            buf[..bytes.len()].copy_from_slice(bytes);
-            let value = u32::from_le_bytes(buf);
+            // Byte by byte: a copy of at most 4 bytes would call `memcpy`
+            let value = bytes
+                .iter()
+                .rev()
+                .fold(0u32, |v, &b| (v << 8) | u32::from(b));
 
             if u64::from(value) > low_bits(self.bit_width.into()) {
-                return Err(ParquetError::General(format!(
-                    "RLE run value {value} exceeds bit width {}",
-                    self.bit_width
-                )));
+                return Err(value_too_wide(value, self.bit_width));
             }
 
             self.data = rest;
@@ -257,6 +299,14 @@ impl<'a> HybridDecoder<'a> {
     ///
     /// A `max` of 0 is an error, so that `None` always means the end.
     pub fn next_run(&mut self, max: usize) -> Result<Option<Run<'a>>> {
+        Ok(self.next_run_in_stream(max)?.map(|(run, _)| run))
+    }
+
+    /// [`Self::next_run`], with the bytes of the stream from the start of the
+    /// `data` of a bit-packed run on (empty for an RLE run), of which `data`
+    /// is the front: words can be read from them past the end of `data`.
+    #[inline(always)]
+    pub(crate) fn next_run_in_stream(&mut self, max: usize) -> Result<Option<(Run<'a>, &'a [u8])>> {
         if max == 0 {
             return Err(ParquetError::InvalidInput(
                 "next run of at most 0 values".to_string(),
@@ -267,10 +317,11 @@ impl<'a> HybridDecoder<'a> {
             if self.rle_left > 0 {
                 let len = max.min(self.rle_left);
                 self.rle_left -= len;
-                return Ok(Some(Run::Rle {
+                let run = Run::Rle {
                     value: self.rle_value,
                     len,
-                }));
+                };
+                return Ok(Some((run, &[])));
             }
 
             if self.packed_left > 0 {
@@ -287,19 +338,116 @@ impl<'a> HybridDecoder<'a> {
                     .get(start..end)
                     .ok_or_else(|| eof("a bit-packed run ends"))?;
 
+                // `packed` is the front of `packed_stream`
+                let stream = self.packed_stream.get(start..).unwrap_or_default();
                 self.packed_pos += len;
                 self.packed_left -= len;
-                return Ok(Some(Run::BitPacked {
+                let run = Run::BitPacked {
                     data,
                     offset: pos % 8,
                     len,
-                }));
+                };
+                return Ok(Some((run, stream)));
             }
 
             if !self.load_run()? {
                 return Ok(None);
             }
         }
+    }
+
+    /// Consumes the next `n` values, of bit width 1, handing them to `to` in
+    /// order, as runs of one value and as bits of the stream.
+    ///
+    /// [`Self::next_run_in_stream`] in one loop over the run headers, which
+    /// keeps the position in the stream in registers: the levels of a column
+    /// with scattered nulls are mostly short runs.
+    #[inline(always)]
+    pub(crate) fn for_each_bit_run(&mut self, n: usize, to: &mut impl BitRuns) -> Result<()> {
+        if self.bit_width != 1 {
+            return Err(ParquetError::General(format!(
+                "bit width {} is not 1",
+                self.bit_width
+            )));
+        }
+
+        let mut left = n;
+        // The rest of a run already started
+        while left > 0 && (self.rle_left > 0 || self.packed_left > 0) {
+            let Some((run, stream)) = self.next_run_in_stream(left)? else {
+                return Err(eof_values(n));
+            };
+            match run {
+                Run::Rle { value, len } => to.fill(value != 0, len),
+                Run::BitPacked { offset, len, .. } => to.bits(stream, offset, len),
+            }
+            left -= run.len();
+        }
+
+        let mut data = self.data;
+        while left > 0 {
+            let header = match data.split_first() {
+                Some((&b, rest)) if b & 0x80 == 0 => {
+                    data = rest;
+                    u32::from(b)
+                }
+                Some(_) => {
+                    self.data = data;
+                    let header = self.read_long_header()?;
+                    data = self.data;
+                    header
+                }
+                None => break,
+            };
+            // As in `load_run`: a header of 0 ends the stream
+            if header == 0 {
+                data = &[];
+                break;
+            }
+
+            // At most `2^31 - 1`, so no product below overflows
+            let count = (header >> 1) as usize;
+            if header & 1 == 1 {
+                // `count` groups of 8 values of a byte each; those whose
+                // bytes are present
+                let avail = count.min(data.len());
+                let (stream, values) = (data, avail * 8);
+                data = data.get(avail..).unwrap_or_default();
+                if values == 0 {
+                    continue;
+                }
+                let k = values.min(left);
+                to.bits(stream, 0, k);
+                left -= k;
+                if k < values {
+                    self.packed_stream = stream;
+                    self.packed = stream.get(..avail).unwrap_or_default();
+                    self.packed_pos = k;
+                    self.packed_left = values - k;
+                }
+            } else {
+                let Some((&value, rest)) = data.split_first() else {
+                    return Err(eof("an RLE run value ends"));
+                };
+                if value > 1 {
+                    return Err(value_too_wide(value.into(), 1));
+                }
+                data = rest;
+                let k = count.min(left);
+                to.fill(value != 0, k);
+                left -= k;
+                if k < count {
+                    self.rle_value = value.into();
+                    self.rle_left = count - k;
+                }
+            }
+        }
+
+        self.data = data;
+        if left > 0 {
+            return Err(eof_values(n));
+        }
+        Ok(())
     }
 
     /// If the next value is in an RLE run, that run's value and number of values

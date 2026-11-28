@@ -19,7 +19,7 @@ use par1_format::types::Encoding;
 use crate::bitpack::{low_bits, packed_len, unpack_into};
 use crate::buffers::{as_uninit, reserve, reserve_bits};
 use crate::levels::level_bit_width;
-use crate::rle::{HybridDecoder, Run, split_length_prefixed};
+use crate::rle::{BitRuns, HybridDecoder, Run, split_length_prefixed};
 
 /// Levels unpacked at a time to compute validity or counts.
 const BLOCK: usize = 64;
@@ -54,7 +54,8 @@ enum Piece<'a> {
     Const(bool, usize),
     /// The low `k` bits of a word.
     Word(u64, usize),
-    /// The bits `offset..offset + len` of a bitmap: levels of 1 bit as they are.
+    /// The bits `offset..offset + len` of a bitmap: levels of 1 bit as they
+    /// are. The bitmap may go on past them, as the stream does.
     Bits(&'a [u8], usize, usize),
 }
 
@@ -228,7 +229,7 @@ impl<'a> LevelDecoder<'a> {
         let bit_width = decoder.bit_width();
         let mut left = n;
         while left > 0 {
-            let Some(run) = decoder.next_run(left)? else {
+            let Some((run, stream)) = decoder.next_run_in_stream(left)? else {
                 return Err(eof(left));
             };
 
@@ -241,8 +242,8 @@ impl<'a> LevelDecoder<'a> {
                     f(Piece::Const(value == u32::from(max), len));
                 }
                 // Levels of 1 bit cannot exceed the maximum of 1
-                Run::BitPacked { data, offset, len } if bit_width == 1 => {
-                    f(Piece::Bits(data, offset, len));
+                Run::BitPacked { offset, len, .. } if bit_width == 1 => {
+                    f(Piece::Bits(stream, offset, len));
                 }
                 Run::BitPacked { data, offset, len } => {
                     let mut done = 0;
@@ -291,29 +292,39 @@ impl<'a> LevelDecoder<'a> {
     pub fn decode_validity(&mut self, n: usize, out: &mut BooleanBufferBuilder) -> Result<usize> {
         reserve_bits(out, n)?;
         let start = out.len();
-        let mut valid = 0;
-        let r = self.for_each_piece(n, |piece| match piece {
-            Piece::Const(v, len) => {
-                out.append_n(len, v);
-                valid += usize::from(v) * len;
+        // The bits are then written in place, a word at a time
+        out.append_n(n, false);
+        let r = match &mut self.inner {
+            // Levels of 1 bit (a maximum of 1) are their validity
+            Inner::Hybrid(decoder) if decoder.bit_width() == 1 => {
+                validity_bits(decoder, n, out.as_slice_mut(), start)
             }
-            Piece::Word(word, k) => {
-                out.append_word(word, k);
-                valid += word.count_ones() as usize;
+            _ => {
+                let mut sink = BitSink::new(out.as_slice_mut(), start);
+                let mut valid = 0;
+                let r = self.for_each_piece(n, |piece| match piece {
+                    Piece::Const(v, len) => {
+                        sink.fill(v, len);
+                        valid += usize::from(v) * len;
+                    }
+                    Piece::Word(word, k) => {
+                        sink.push(word, k);
+                        valid += word.count_ones() as usize;
+                    }
+                    Piece::Bits(data, offset, len) => valid += sink.copy(data, offset, len),
+                });
+                sink.finish();
+                r.map(|()| valid)
             }
-            Piece::Bits(data, offset, len) => {
-                // `data` holds the `ceil((offset + len) / 8)` bytes both need
-                out.append_packed_range(offset..offset + len, data);
-                valid += UnalignedBitChunk::new(data, offset, len).count_ones();
-            }
-        });
+        };
 
-        if let Err(e) = r {
-            out.truncate(start);
-            return Err(e);
+        match r {
+            Ok(valid) => Ok(n - valid),
+            Err(e) => {
+                out.truncate(start);
+                Err(e)
+            }
         }
-
-        Ok(n - valid)
     }
 
     /// Consumes the levels at the maximum level that come next in RLE runs, at most
@@ -343,6 +354,146 @@ impl<'a> LevelDecoder<'a> {
         }
 
         Ok(done)
+    }
+}
+
+/// The little-endian word of the 8 bytes of `data` from `at`, zeros past its
+/// end.
+#[inline(always)]
+fn read_u64(data: &[u8], at: usize) -> u64 {
+    match data.get(at..).and_then(|d| d.first_chunk::<8>()) {
+        Some(b) => u64::from_le_bytes(*b),
+        None => {
+            let tail = data.get(at..).unwrap_or_default();
+            tail.iter().rev().fold(0, |v, &b| (v << 8) | u64::from(b))
+        }
+    }
+}
+
+/// Writes the next `n` levels of `decoder`, of 1 bit, to the bits of `out`
+/// from bit `start` on, as they are, and returns how many are set.
+///
+/// The loop of [`LevelDecoder::decode_validity`] for the levels of a flat
+/// nullable column, with the writer in registers.
+fn validity_bits(
+    decoder: &mut HybridDecoder<'_>,
+    n: usize,
+    out: &mut [u8],
+    start: usize,
+) -> Result<usize> {
+    struct Counted<'s> {
+        sink: BitSink<'s>,
+        valid: usize,
+    }
+
+    impl BitRuns for Counted<'_> {
+        #[inline(always)]
+        fn fill(&mut self, value: bool, len: usize) {
+            self.sink.fill(value, len);
+            self.valid += usize::from(value) * len;
+        }
+
+        #[inline(always)]
+        fn bits(&mut self, data: &[u8], offset: usize, len: usize) {
+            self.valid += self.sink.copy(data, offset, len);
+        }
+    }
+
+    let mut to = Counted {
+        sink: BitSink::new(out, start),
+        valid: 0,
+    };
+    decoder.for_each_bit_run(n, &mut to)?;
+    to.sink.finish();
+    Ok(to.valid)
+}
+
+/// A writer of bits into a bitmap from a bit position on, a word at a time:
+/// the bits pushed are gathered in a word, written whole once it fills.
+struct BitSink<'a> {
+    out: &'a mut [u8],
+    /// The byte of `out` where `acc` goes.
+    byte: usize,
+    /// The bits from `byte` on not written yet, `bits` of them.
+    acc: u64,
+    bits: usize,
+}
+
+impl<'a> BitSink<'a> {
+    /// The writer of the bits of `out` from bit `start` on, which keeps those
+    /// before it. Bits past the end of `out` are dropped.
+    fn new(out: &'a mut [u8], start: usize) -> Self {
+        let (byte, bits) = (start / 8, start % 8);
+        let acc = out
+            .get(byte)
+            .map_or(0, |&b| u64::from(b) & low_bits(bits as u32));
+        Self {
+            out,
+            byte,
+            acc,
+            bits,
+        }
+    }
+
+    /// Appends the low `k` (at most 64) bits of `word`, which has no bits at
+    /// or above `k`.
+    #[inline(always)]
+    fn push(&mut self, word: u64, k: usize) {
+        debug_assert!(k <= 64 && (k == 64 || word >> k == 0));
+        self.acc |= word << self.bits;
+        let total = self.bits + k;
+        if total < 64 {
+            self.bits = total;
+            return;
+        }
+        if let Some(dst) = self.out.get_mut(self.byte..self.byte + 8) {
+            dst.copy_from_slice(&self.acc.to_le_bytes());
+        }
+        self.byte += 8;
+        self.acc = match self.bits {
+            0 => 0,
+            b => word >> (64 - b),
+        };
+        self.bits = total - 64;
+    }
+
+    /// Appends `len` bits of `value`.
+    #[inline(always)]
+    fn fill(&mut self, value: bool, len: usize) {
+        let word = if value { u64::MAX } else { 0 };
+        let mut left = len;
+        while left >= 64 {
+            self.push(word, 64);
+            left -= 64;
+        }
+        if left > 0 {
+            self.push(word & low_bits(left as u32), left);
+        }
+    }
+
+    /// Appends the bits `offset..offset + len` of `data`, which may hold
+    /// more bytes after them, and returns how many are set.
+    #[inline(always)]
+    fn copy(&mut self, data: &[u8], offset: usize, len: usize) -> usize {
+        // 56 bits at a time from where they start a byte, so that a word read
+        // from that byte holds them
+        let (mut at, mut left, mut set) = (offset, len, 0);
+        while left > 0 {
+            let k = left.min(56);
+            let word = (read_u64(data, at / 8) >> (at % 8)) & low_bits(k as u32);
+            self.push(word, k);
+            set += word.count_ones() as usize;
+            (at, left) = (at + k, left - k);
+        }
+        set
+    }
+
+    /// Writes the bits not written yet.
+    fn finish(self) {
+        let bytes = self.bits.div_ceil(8);
+        if let Some(dst) = self.out.get_mut(self.byte..self.byte + bytes) {
+            dst.copy_from_slice(&self.acc.to_le_bytes()[..bytes]);
+        }
     }
 }
 
@@ -753,6 +904,51 @@ mod tests {
         assert_eq!(rest, b"values");
         check_decoder(&mut rng, dec, &[0; 1000]);
         check_decoder(&mut rng, LevelDecoder::rle(&[], 0).unwrap(), &[0; 1000]);
+    }
+
+    /// The validity of 1-bit levels from the streams of other writers (RLE
+    /// runs of any length, cut and empty bit-packed runs, long headers),
+    /// appended after any number of bits, in pieces, and of 2-bit levels
+    /// through the general path.
+    #[test]
+    fn validity_of_foreign_streams() {
+        let mut rng = StdRng::seed_from_u64(9);
+        for _ in 0..300 {
+            let max = [1u8, 1, 1, 2, 3][rng.random_range(0..5)];
+            let n = rng.random_range(0..3000);
+            let (stream, values) =
+                crate::rle::foreign_stream(&mut rng, n, level_bit_width(max), u32::from(max));
+            let mut dec = LevelDecoder::rle(&stream, max).unwrap();
+            let lead = rng.random_range(0..200);
+            let mut out = BooleanBufferBuilder::new(0);
+            out.append_n(lead, true);
+            let (mut pos, mut nulls) = (0, 0);
+            while pos < n {
+                let k = rng.random_range(1..700).min(n - pos);
+                nulls += dec.decode_validity(k, &mut out).unwrap();
+                pos += k;
+            }
+            let bits = out.finish();
+            assert_eq!(bits.len(), lead + n);
+            assert!(bits.iter().take(lead).all(|b| b));
+            let want = values[..n].iter().map(|&v| v == u32::from(max));
+            assert!(bits.iter().skip(lead).eq(want));
+            assert_eq!(
+                nulls,
+                values[..n].iter().filter(|&&v| v != u32::from(max)).count()
+            );
+            // Past the end of the stream: an error, and the bits as they were
+            let mut out = BooleanBufferBuilder::new(0);
+            out.append_n(lead, false);
+            let past = values.len() + 1 + rng.random_range(0..9);
+            if LevelDecoder::rle(&stream, max)
+                .unwrap()
+                .decode_validity(past, &mut out)
+                .is_err()
+            {
+                assert_eq!(out.len(), lead);
+            }
+        }
     }
 
     #[test]

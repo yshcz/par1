@@ -28,7 +28,7 @@ use arrow_array::OffsetSizeTrait;
 use arrow_buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 use par1_format::errors::{ParquetError, Result};
 
-use crate::bitpack::unpack_into;
+use crate::bitpack::{Lanes, Whole32, unpack_into, unpack32, with_bit_width};
 use crate::buffers::{ByteOut, as_uninit, reserve};
 use crate::rle::{HybridDecoder, Run};
 use crate::spread::{Validity, scatter};
@@ -225,7 +225,7 @@ fn decode_to<S: Source + ?Sized>(
     let mut block = [0u32; BLOCK];
     let mut rest = dst;
     while !rest.is_empty() {
-        let Some(run) = indices.next_run(rest.len())? else {
+        let Some((run, stream)) = indices.next_run_in_stream(rest.len())? else {
             return Err(eof(n));
         };
 
@@ -233,22 +233,122 @@ fn decode_to<S: Source + ?Sized>(
         let (d, tail) = std::mem::take(&mut rest).split_at_mut(k);
         match run {
             Run::Rle { value, .. } => d.fill(MaybeUninit::new(dict.get(value)?)),
-            Run::BitPacked { data, offset, .. } => {
-                for (c, chunk) in d.chunks_mut(BLOCK).enumerate() {
-                    let block = &mut block[..chunk.len()];
-                    let at = offset + c * BLOCK;
-                    let max = unpack_into::<u32, true>(bit_width, data, at, block);
-                    check_max(max, dict.len())?;
-                    // SAFETY: every index is at most `max`, the largest
-                    // `unpack_into` wrote, which is below `dict.len()`
-                    unsafe { gather_to(dict, block, chunk) };
-                }
-            }
+            Run::BitPacked { data, offset, .. } => with_bit_width!(
+                bit_width,
+                [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32],
+                W => gather_packed::<W, S>(data, stream, offset, dict, &mut block, d)?,
+                _ => gather_blocks(bit_width, data, offset, dict, &mut block, d)?
+            ),
         }
 
         rest = tail;
     }
 
+    Ok(())
+}
+
+/// Writes the values that the indices `offset..offset + dst.len()` of the
+/// `W`-bit indices packed in `data` select to `dst`: from the first at a
+/// multiple of 8, a group of 32 indices at a time, unpacked straight to the
+/// gather.
+///
+/// Up to 12 bits, the groups of a block are unpacked to `block` first (which
+/// vectorizes), checked with one maximum and gathered from there; wider, each
+/// group is unpacked and checked in registers and gathered at once, which
+/// keeps more loads of a dictionary too large for the L1 cache in flight
+/// (measured faster both ways on Apple M1).
+///
+/// The indices before the first group and after the last (fewer than 32
+/// each) are unpacked with the group of 32 that holds them, read from
+/// `stream`, the stream from the start of `data` on, when it has its bytes.
+#[inline(always)]
+fn gather_packed<const W: usize, S: Source + ?Sized>(
+    data: &[u8],
+    stream: &[u8],
+    offset: usize,
+    dict: &S,
+    block: &mut [u32; BLOCK],
+    dst: &mut [MaybeUninit<S::Out>],
+) -> Result<()> {
+    let w = Whole32::new::<W>(data, offset, dst.len());
+    let (head, rest) = dst.split_at_mut(w.head);
+    let (groups, tail) = rest.split_at_mut(32 * w.groups);
+    gather_part::<W, S>(data, stream, offset, dict, block, head)?;
+    let mut bytes = w.bytes::<W>();
+    if W <= 12 {
+        for d in groups.chunks_mut(BLOCK) {
+            let block = &mut block[..d.len()];
+            for (b, src) in block.as_chunks_mut::<32>().0.iter_mut().zip(&mut bytes) {
+                *b = unpack32::<W>(src);
+            }
+            check_indices(block, dict.len())?;
+            // SAFETY: every index is below `dict.len()`
+            unsafe { gather_to(dict, block, d) };
+        }
+    } else {
+        for (d, src) in groups.as_chunks_mut::<32>().0.iter_mut().zip(bytes) {
+            let indices = unpack32::<W>(src);
+            let mut lanes = Lanes::default();
+            lanes.add(&indices);
+            check_max(lanes.max(), dict.len())?;
+            // SAFETY: every index is at most the maximum, below `dict.len()`
+            unsafe { gather_to(dict, &indices, d) };
+        }
+    }
+    gather_part::<W, S>(data, stream, w.tail_offset, dict, block, tail)
+}
+
+/// Writes the values that the fewer than 32 indices `offset..offset +
+/// dst.len()` of the `W`-bit indices packed in `data` select to `dst`, all
+/// within the group of 8 of `offset` and the 3 after it. The group of 32 from
+/// there is unpacked from `stream`, of which `data` is the front, if it has
+/// its bytes; the indices after those of `dst` are not used, nor checked.
+#[inline(always)]
+fn gather_part<const W: usize, S: Source + ?Sized>(
+    data: &[u8],
+    stream: &[u8],
+    offset: usize,
+    dict: &S,
+    block: &mut [u32; BLOCK],
+    dst: &mut [MaybeUninit<S::Out>],
+) -> Result<()> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let (byte, skip) = ((offset / 8).saturating_mul(W), offset % 8);
+    let group = byte
+        .checked_add(4 * W)
+        .and_then(|end| stream.get(byte..end))
+        .filter(|_| skip + dst.len() <= 32);
+    let Some(group) = group else {
+        return gather_blocks(W as u8, data, offset, dict, block, dst);
+    };
+    let unpacked = unpack32::<W>(group);
+    let indices = &unpacked[skip..skip + dst.len()];
+    check_indices(indices, dict.len())?;
+    // SAFETY: every index is below `dict.len()`
+    unsafe { gather_to(dict, indices, dst) };
+    Ok(())
+}
+
+/// [`gather_packed`] at any bit width, a block of indices at a time.
+fn gather_blocks<S: Source + ?Sized>(
+    bit_width: u8,
+    data: &[u8],
+    offset: usize,
+    dict: &S,
+    block: &mut [u32; BLOCK],
+    dst: &mut [MaybeUninit<S::Out>],
+) -> Result<()> {
+    for (c, chunk) in dst.chunks_mut(BLOCK).enumerate() {
+        let block = &mut block[..chunk.len()];
+        let at = offset + c * BLOCK;
+        let max = unpack_into::<u32, true>(bit_width, data, at, block);
+        check_max(max, dict.len())?;
+        // SAFETY: every index is at most `max`, the largest `unpack_into`
+        // wrote, which is below `dict.len()`
+        unsafe { gather_to(dict, block, chunk) };
+    }
     Ok(())
 }
 
@@ -351,6 +451,84 @@ pub fn decode_dict_spaced<T: Copy + Default>(
     out: &mut Vec<T>,
 ) -> Result<()> {
     decode_spaced_with(indices, dict, validity, out)
+}
+
+/// Appends the values that the next `n` indices of `indices` select from
+/// `dict`, the values of `width` bytes of a `FIXED_LEN_BYTE_ARRAY` dictionary
+/// back to back, to `out`, the values buffer of a `FixedSizeBinary` array.
+///
+/// The usual widths (2, 4, 8, 12, 16 and 32 bytes) gather as fixed-size
+/// arrays, the others a block of indices at a time. Returns an error if
+/// `width` is 0.
+pub fn decode_dict_fixed(
+    indices: &mut HybridDecoder<'_>,
+    dict: &[u8],
+    width: usize,
+    n: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    fn arrays<const N: usize>(
+        indices: &mut HybridDecoder<'_>,
+        dict: &[u8],
+        n: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let bytes = n.checked_mul(N).ok_or_else(|| eof(n))?;
+        reserve(out, bytes)?;
+        let len = out.len();
+        let dst = out
+            .spare_capacity_mut()
+            .as_mut_ptr()
+            .cast::<MaybeUninit<[u8; N]>>();
+        // SAFETY: the reserve makes the spare capacity hold `bytes = n * N`
+        // bytes, which are `n` arrays of `N` bytes, of alignment 1
+        let dst = unsafe { std::slice::from_raw_parts_mut(dst, n) };
+        decode_to(indices, dict.as_chunks::<N>().0, dst)?;
+        // SAFETY: `decode_to` succeeded, so it wrote the `bytes` after `len`
+        unsafe { out.set_len(len + bytes) };
+        Ok(())
+    }
+
+    match width {
+        0 => Err(ParquetError::InvalidInput(
+            "fixed-size values of 0 bytes".to_string(),
+        )),
+        2 => arrays::<2>(indices, dict, n, out),
+        4 => arrays::<4>(indices, dict, n, out),
+        8 => arrays::<8>(indices, dict, n, out),
+        12 => arrays::<12>(indices, dict, n, out),
+        16 => arrays::<16>(indices, dict, n, out),
+        32 => arrays::<32>(indices, dict, n, out),
+        w => {
+            let entries = dict.len() / w;
+            let bytes = n.checked_mul(w).ok_or_else(|| eof(n))?;
+            reserve(out, bytes)?;
+            let len = out.len();
+            let mut block = Vec::new();
+            let mut left = n;
+            while left > 0 {
+                let k = left.min(BLOCK);
+                block.clear();
+                if let Err(e) = indices.decode_max(k, &mut block).and_then(|max| {
+                    if k > 0 {
+                        check_max(max, entries)
+                    } else {
+                        Ok(())
+                    }
+                }) {
+                    out.truncate(len);
+                    return Err(e);
+                }
+                for &i in &block {
+                    // Below `entries`, so `(i + 1) * w <= dict.len()`
+                    let at = i as usize * w;
+                    out.extend_from_slice(&dict[at..at + w]);
+                }
+                left -= k;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// A dictionary of byte array values, the Arrow views `views` into the data
@@ -1084,6 +1262,133 @@ mod tests {
                 }
                 dec = probe;
                 pos += k;
+            }
+        }
+    }
+
+    /// Long bit-packed runs at every bit width, which gather whole groups of
+    /// 32 indices from a block or from registers, with an index out of the
+    /// dictionary anywhere in them.
+    #[test]
+    fn every_bit_width_and_bad_index_position() {
+        let mut rng = StdRng::seed_from_u64(6);
+        for bit_width in 1..=32u8 {
+            for _ in 0..12 {
+                let dict_len = rng.random_range(1..=(1usize << bit_width.min(13)));
+                let dict: Vec<u64> = (0..dict_len as u64).map(|i| i * 3 + 1).collect();
+                let n = rng.random_range(1..1500);
+                // No runs of equal indices, so that the stream is bit-packed
+                let mut indices: Vec<u32> = (0..n)
+                    .map(|i| (i as u32 ^ rng.random_range(0..4)) % dict_len as u32)
+                    .collect();
+                // An index out of the dictionary that the bit width holds
+                let top = u32::try_from((1u64 << bit_width) - 1).unwrap_or(u32::MAX);
+                let bad = (rng.random_bool(0.5) && top as usize >= dict_len)
+                    .then(|| rng.random_range(0..n));
+                if let Some(at) = bad {
+                    indices[at] = rng.random_range(dict_len as u32..=top);
+                }
+                let mut stream = Vec::new();
+                encode_hybrid(&indices, bit_width, &mut stream).unwrap();
+                let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
+                // A split point, so that a run starts at any offset
+                let split = rng.random_range(0..=n);
+                let mut out = vec![5u64];
+                let r = decode_dict(&mut dec, &dict, split, &mut out)
+                    .and_then(|()| decode_dict(&mut dec, &dict, n - split, &mut out));
+                match bad {
+                    None => {
+                        r.unwrap();
+                        assert_eq!(out[1..], model(&dict, &indices, None), "w={bit_width}");
+                    }
+                    Some(_) => assert!(r.is_err(), "w={bit_width}"),
+                }
+            }
+        }
+    }
+
+    /// The fixed-size binary gather of every width, the usual ones as arrays,
+    /// against the values it selects; and its errors.
+    #[test]
+    fn fixed_size_binaries() {
+        let mut rng = StdRng::seed_from_u64(7);
+        for width in (1..=40).chain([64, 100]) {
+            for _ in 0..8 {
+                let dict_len = rng.random_range(1..300);
+                let dict: Vec<u8> = (0..dict_len * width).map(|_| rng.random()).collect();
+                let n = rng.random_range(0..900);
+                let indices = random_indices(&mut rng, n, dict_len);
+                let want: Vec<u8> = indices
+                    .iter()
+                    .flat_map(|&i| &dict[i as usize * width..(i as usize + 1) * width])
+                    .copied()
+                    .collect();
+                let (stream, bit_width) = encoded(&indices, dict_len);
+                let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
+                let split = rng.random_range(0..=n);
+                let mut out = vec![9u8; 3];
+                decode_dict_fixed(&mut dec, &dict, width, split, &mut out).unwrap();
+                decode_dict_fixed(&mut dec, &dict, width, n - split, &mut out).unwrap();
+                assert_eq!(out[..3], [9; 3]);
+                assert_eq!(out[3..], want, "width {width}");
+
+                // An index out of the dictionary, or too few indices, and
+                // the output is as it was
+                if n > 0 {
+                    let short = &dict[..(*indices.iter().max().unwrap() as usize) * width];
+                    let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
+                    let mut out = vec![1u8];
+                    assert!(decode_dict_fixed(&mut dec, short, width, n, &mut out).is_err());
+                    assert_eq!(out, [1]);
+                }
+                let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
+                let mut out = vec![1u8];
+                assert!(decode_dict_fixed(&mut dec, &dict, width, n + 9, &mut out).is_err());
+                assert_eq!(out, [1]);
+            }
+        }
+        let mut dec = HybridDecoder::new(&[2, 0], 1).unwrap();
+        let mut out = Vec::new();
+        assert!(decode_dict_fixed(&mut dec, &[1, 2], 0, 1, &mut out).is_err());
+        for n in [usize::MAX / 2, usize::MAX] {
+            let mut dec = HybridDecoder::new(&[2, 0], 1).unwrap();
+            assert!(decode_dict_fixed(&mut dec, &[0; 32], 16, n, &mut out).is_err());
+            let mut dec = HybridDecoder::new(&[2, 0], 1).unwrap();
+            assert!(decode_dict_fixed(&mut dec, &[0; 30], 15, n, &mut out).is_err());
+        }
+        assert!(out.is_empty());
+    }
+
+    /// Hostile index streams: truncated at every prefix and with bits flipped,
+    /// decode to the values they select or fail, and never panic.
+    #[test]
+    fn fixed_size_binaries_from_hostile_streams() {
+        let mut rng = StdRng::seed_from_u64(8);
+        for _ in 0..40 {
+            let width = [3, 12, 16, 17][rng.random_range(0..4)];
+            let bit_width = rng.random_range(0..=32u8);
+            let n = rng.random_range(0..400);
+            let (stream, _) = foreign_stream(&mut rng, n, bit_width, 3000);
+            let dict: Vec<u8> = (0..rng.random_range(0..2000) * width)
+                .map(|_| rng.random())
+                .collect();
+            let mut flipped = stream.clone();
+            if !flipped.is_empty() {
+                let at = rng.random_range(0..flipped.len());
+                flipped[at] ^= 1 << rng.random_range(0..8);
+            }
+            for cut in 0..=stream.len() {
+                for s in [&stream[..cut], &flipped[..cut]] {
+                    let Ok(mut dec) = HybridDecoder::new(s, bit_width) else {
+                        continue;
+                    };
+                    let mut out = Vec::new();
+                    if decode_dict_fixed(&mut dec, &dict, width, n, &mut out).is_ok() {
+                        assert_eq!(out.len(), n * width);
+                    } else {
+                        assert!(out.is_empty());
+                    }
+                }
             }
         }
     }

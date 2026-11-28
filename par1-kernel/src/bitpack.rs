@@ -154,6 +154,7 @@ macro_rules! with_bit_width {
         }
     };
 }
+pub(crate) use with_bit_width;
 
 /// An integer that unpacked values are narrowed to.
 pub(crate) trait Lane: Copy {
@@ -161,6 +162,8 @@ pub(crate) trait Lane: Copy {
     const MAX_WIDTH: u8;
 
     fn from_u32(v: u32) -> Self;
+
+    fn to_u32(self) -> u32;
 
     /// Writes the values `offset..offset + out.len()` of the `bit_width`-bit values
     /// packed in `data` to `out`, and returns their maximum if `MAX` (else 0).
@@ -196,6 +199,11 @@ impl Lane for u32 {
         v
     }
 
+    #[inline(always)]
+    fn to_u32(self) -> u32 {
+        self
+    }
+
     #[inline]
     fn unpack_uninit<const MAX: bool>(
         bit_width: u8,
@@ -223,6 +231,11 @@ impl Lane for u8 {
         v as u8
     }
 
+    #[inline(always)]
+    fn to_u32(self) -> u32 {
+        self.into()
+    }
+
     #[inline]
     fn unpack_uninit<const MAX: bool>(
         bit_width: u8,
@@ -243,8 +256,110 @@ impl Lane for u8 {
 }
 
 /// [`Lane::unpack_uninit`] at a bit width known at compile time.
+///
+/// From the first value at a multiple of 8, which starts a byte, the values
+/// are unpacked 32 at a time straight into `out`; the at most 7 values
+/// before it and the at most 31 after the last whole 32 go through
+/// [`for_each_chunk`].
 #[inline(always)]
 fn unpack_uninit_w<const W: usize, T: Lane, const MAX: bool>(
+    data: &[u8],
+    offset: usize,
+    out: &mut [MaybeUninit<T>],
+) -> u32 {
+    if W == 0 {
+        out.fill(MaybeUninit::new(T::from_u32(0)));
+        return 0;
+    }
+
+    let w = Whole32::new::<W>(data, offset, out.len());
+    let (head_out, rest) = out.split_at_mut(w.head);
+    let (blocks, tail) = rest.split_at_mut(32 * w.groups);
+    let mut max = unpack_chunks_w::<W, T, MAX>(data, offset, head_out);
+    for (dst, bytes) in blocks
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .zip(w.bytes::<W>())
+    {
+        *dst = unpack32::<W>(bytes).map(|v| MaybeUninit::new(T::from_u32(v)));
+    }
+    if MAX {
+        // Over the values written, apart from the unpacking, which then
+        // vectorizes, as the maximum does
+        for d in &*blocks {
+            // SAFETY: the loop wrote every element of `blocks`
+            max = max.max(unsafe { d.assume_init() }.to_u32());
+        }
+    }
+
+    max.max(unpack_chunks_w::<W, T, MAX>(data, w.tail_offset, tail))
+}
+
+/// How the values `offset..offset + n` of the `W`-bit values packed in a
+/// buffer split for unpacking 32 at a time from where they start a byte: the
+/// `head` (at most 7) values before the first at a multiple of 8, `groups`
+/// whole groups of 32 whose bytes are all present, and the values after,
+/// from `tail_offset`.
+pub(crate) struct Whole32<'a> {
+    pub(crate) head: usize,
+    pub(crate) groups: usize,
+    pub(crate) tail_offset: usize,
+    /// The bytes from the first group on.
+    src: &'a [u8],
+}
+
+impl<'a> Whole32<'a> {
+    /// The split of the values `offset..offset + n` of `data`, at a bit width
+    /// `W` of 1 to 32 (at 0, no group).
+    #[inline(always)]
+    pub(crate) fn new<const W: usize>(data: &'a [u8], offset: usize, n: usize) -> Self {
+        let head = (offset.wrapping_neg() % 8).min(n);
+        // A multiple of 8 unless `n` is within the head; the byte of the
+        // first group saturates, as a position past `data` reads as zeros
+        let pos = offset.saturating_add(head);
+        let src = data.get((pos / 8).saturating_mul(W)..).unwrap_or_default();
+        let groups = ((n - head) / 32).min(src.len().checked_div(4 * W).unwrap_or(0));
+        Self {
+            head,
+            groups,
+            tail_offset: pos.saturating_add(32 * groups),
+            src,
+        }
+    }
+
+    /// The `4 * W` bytes of each whole group, `groups` of them.
+    #[inline(always)]
+    pub(crate) fn bytes<const W: usize>(&self) -> std::slice::ChunksExact<'a, u8> {
+        self.src.chunks_exact((4 * W).max(1))
+    }
+}
+
+/// The maximum of groups of 32 values in independent lanes, which a fold of
+/// one value would chain value after value.
+#[derive(Default)]
+pub(crate) struct Lanes([u32; 8]);
+
+impl Lanes {
+    #[inline(always)]
+    pub(crate) fn add(&mut self, values: &[u32; 32]) {
+        for c in values.as_chunks::<8>().0 {
+            for (l, &v) in self.0.iter_mut().zip(c) {
+                *l = (*l).max(v);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn max(&self) -> u32 {
+        self.0.iter().fold(0, |m, &l| m.max(l))
+    }
+}
+
+/// [`Lane::unpack_uninit`] at a bit width known at compile time, a chunk of
+/// at most 32 values at a time through a buffer.
+#[inline(always)]
+fn unpack_chunks_w<const W: usize, T: Lane, const MAX: bool>(
     data: &[u8],
     offset: usize,
     out: &mut [MaybeUninit<T>],
@@ -385,6 +500,62 @@ mod tests {
         assert!(unpack(33, &[0; 8], 0, 1, &mut Vec::new()).is_err());
         assert!(unpack(1, &[0; 8], usize::MAX, 2, &mut Vec::new()).is_err());
         assert!(unpack(32, &[0; 8], usize::MAX / 8, 1, &mut Vec::new()).is_err());
+    }
+
+    /// The lanes unpack whole groups of 32 from the first value at a multiple
+    /// of 8, and the values around them through a buffer: every split of a
+    /// range, its maximum, and values past the end of the bytes as zeros.
+    #[test]
+    fn lanes_unpack_any_range_and_short_data() {
+        let mut rng = StdRng::seed_from_u64(4);
+        for bit_width in 0..=32u8 {
+            let n = rng.random_range(0..700);
+            let full: Vec<u8> = (0..packed_len(n, bit_width).unwrap())
+                .map(|_| rng.random())
+                .collect();
+            for _ in 0..30 {
+                // Cut the bytes anywhere, as a bit-packed run may be
+                let data = &full[..rng.random_range(0..=full.len())];
+                let value = |i: usize| match (i + 1) * bit_width as usize <= data.len() * 8 {
+                    true => reference(data, bit_width, i),
+                    false => (0..bit_width as usize)
+                        .filter(|b| (i * bit_width as usize + b) / 8 < data.len())
+                        .fold(0, |v, b| {
+                            let pos = i * bit_width as usize + b;
+                            v | (u32::from((data[pos / 8] >> (pos % 8)) & 1) << b)
+                        }),
+                };
+                let offset = rng.random_range(0..=n);
+                let len = rng.random_range(0..=n - offset);
+                let want: Vec<u32> = (offset..offset + len).map(value).collect();
+                let mut out = vec![u32::MAX; len];
+                let max = unpack_into::<u32, true>(bit_width, data, offset, &mut out);
+                assert_eq!(out, want, "w={bit_width} offset={offset} len={len}");
+                assert_eq!(max, want.iter().copied().max().unwrap_or(0));
+                assert_eq!(
+                    unpack_into::<u32, false>(bit_width, data, offset, &mut out),
+                    0
+                );
+                assert_eq!(out, want);
+                if bit_width <= 8 {
+                    let mut bytes = vec![u8::MAX; len];
+                    let max = unpack_into::<u8, true>(bit_width, data, offset, &mut bytes);
+                    assert!(bytes.iter().zip(&want).all(|(&b, &v)| u32::from(b) == v));
+                    assert_eq!(max, want.iter().copied().max().unwrap_or(0));
+                }
+            }
+        }
+        // Positions past any slice read as zeros
+        let mut out = [7u32; 40];
+        assert_eq!(
+            unpack_into::<u32, true>(5, &[0xff; 3], usize::MAX - 50, &mut out),
+            0
+        );
+        assert_eq!(out, [0; 40]);
+        assert_eq!(unpack_into::<u32, true>(33, &[0xff; 9], 0, &mut out), 0);
+        let mut out = [7u8; 40];
+        assert_eq!(unpack_into::<u8, true>(9, &[0xff; 9], 0, &mut out), 0);
+        assert_eq!(out, [0; 40]);
     }
 
     #[test]
