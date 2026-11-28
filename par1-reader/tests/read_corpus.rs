@@ -80,6 +80,12 @@ const PAR1_ONLY_FAILURES: &[(&str, &str)] = &[
         "the chunk claims 0 values for a row group of 8 rows; a flat chunk must hold one value \
          per row (arrow-rs reads the pages)",
     ),
+    // Page sequences the format does not allow.
+    (
+        "corrupt/f1_scratch_buffer_stale_ptr.parquet",
+        "a dictionary page after a DELTA_BINARY_PACKED data page; the format puts the dictionary \
+         page first, and par1 rejects one after a data page (arrow-rs and DuckDB accept it)",
+    ),
     // The footer decoder and the schema conversion (see their corpus tests).
     (
         "broken/deep_schema.parquet",

@@ -123,7 +123,7 @@ pub(super) trait LeafDecode: Send {
 struct LeafPage<F: Family> {
     rep: LevelDecoder<'static>,
     def: LevelDecoder<'static>,
-    values: Values<'static, F::Encoded<'static>>,
+    values: Values<'static, F::Encoded<'static>, F::Other<'static>>,
     /// The levels of the page not read yet.
     levels_left: usize,
     values_start: usize,
@@ -610,6 +610,7 @@ pub(super) struct NullValues;
 impl Family for NullValues {
     type Dict = ();
     type Encoded<'a> = ();
+    type Other<'a> = ();
 
     fn encoded(
         &self,
@@ -620,13 +621,17 @@ impl Family for NullValues {
         Some(Ok(()))
     }
 
+    fn other(&self, _encoding: Encoding, _section: &[u8]) -> Option<Result<()>> {
+        Some(Ok(()))
+    }
+
     fn reserve(&mut self, _rows: usize) -> Result<()> {
         Ok(())
     }
 
     fn dense(
         &mut self,
-        _values: &mut Values<'_, ()>,
+        _values: &mut Values<'_, (), ()>,
         _page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize> {
@@ -635,7 +640,7 @@ impl Family for NullValues {
 
     fn spaced(
         &mut self,
-        _values: &mut Values<'_, ()>,
+        _values: &mut Values<'_, (), ()>,
         _page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
@@ -646,7 +651,7 @@ impl Family for NullValues {
         Ok(())
     }
 
-    fn skip(&mut self, _values: &mut Values<'_, ()>, _n: usize) -> Result<()> {
+    fn skip(&mut self, _values: &mut Values<'_, (), ()>, _n: usize) -> Result<()> {
         Ok(())
     }
 

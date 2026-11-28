@@ -290,6 +290,10 @@ struct Settings {
     codec: &'static str,
     row_group_rows: usize,
     rle_booleans: bool,
+    /// Each column in a DELTA encoding or BYTE_STREAM_SPLIT that its
+    /// physical type allows, chosen at random, or PLAIN; with a dictionary
+    /// (whose fallback it is) if `dictionary`, for some columns.
+    other_encodings: bool,
 }
 
 impl Settings {
@@ -303,8 +307,42 @@ impl Settings {
             codec: CODECS.choose(rng).unwrap(),
             row_group_rows: *[37, 300, 1000, 1 << 20].choose(rng).unwrap(),
             rle_booleans: rng.random_bool(0.5),
+            other_encodings: false,
         }
     }
+}
+
+/// The encodings besides PLAIN and the dictionary that the format allows
+/// for the values of `physical`.
+fn other_encodings(physical: parquet::basic::Type) -> &'static [Encoding] {
+    use Encoding as E;
+    use parquet::basic::Type as T;
+    match physical {
+        T::INT32 | T::INT64 => &[E::DELTA_BINARY_PACKED, E::BYTE_STREAM_SPLIT],
+        T::FLOAT | T::DOUBLE => &[E::BYTE_STREAM_SPLIT],
+        T::BYTE_ARRAY => &[E::DELTA_LENGTH_BYTE_ARRAY, E::DELTA_BYTE_ARRAY],
+        T::FIXED_LEN_BYTE_ARRAY => &[E::DELTA_BYTE_ARRAY, E::BYTE_STREAM_SPLIT],
+        T::BOOLEAN | T::INT96 => &[],
+    }
+}
+
+/// For each column of `schema` (flat), an encoding its physical type allows
+/// other than PLAIN, if it has one, or PLAIN, and whether it may have a
+/// dictionary.
+fn column_encodings(schema: &Schema, rng: &mut StdRng) -> Vec<(Encoding, bool)> {
+    let descriptor = parquet::arrow::ArrowSchemaConverter::new()
+        .convert(schema)
+        .unwrap();
+    (0..schema.fields().len())
+        .map(|i| {
+            let others = other_encodings(descriptor.column(i).physical_type());
+            let encoding = match rng.random_bool(0.9) {
+                true => others.choose(rng).copied().unwrap_or(Encoding::PLAIN),
+                false => Encoding::PLAIN,
+            };
+            (encoding, rng.random_bool(0.3))
+        })
+        .collect()
 }
 
 /// A random batch of 1 to 6 columns of `types`, nullable or not.
@@ -350,6 +388,15 @@ fn write_arrow_rs(batch: &RecordBatch, s: &Settings, rng: &mut StdRng) -> Bytes 
                 props.set_column_encoding(ColumnPath::from(field.name().as_str()), Encoding::RLE);
         }
     }
+    if s.other_encodings {
+        let encodings = column_encodings(&batch.schema(), rng);
+        for (field, (encoding, dictionary)) in batch.schema().fields().iter().zip(encodings) {
+            let path = || ColumnPath::from(field.name().as_str());
+            props = props
+                .set_column_encoding(path(), encoding)
+                .set_column_dictionary_enabled(path(), s.dictionary && dictionary);
+        }
+    }
     let mut out = Vec::new();
     let mut writer =
         parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), Some(props.build()))
@@ -366,6 +413,11 @@ fn write_arrow_rs(batch: &RecordBatch, s: &Settings, rng: &mut StdRng) -> Bytes 
 
 /// `batch` written by the par1 writer with `s`, with page checksums.
 fn write_par1(batch: &RecordBatch, s: &Settings) -> Bytes {
+    write_par1_with(batch, s, &mut StdRng::seed_from_u64(0))
+}
+
+/// [`write_par1`], with `rng` for the encodings of the columns.
+fn write_par1_with(batch: &RecordBatch, s: &Settings, rng: &mut StdRng) -> Bytes {
     use par1_writer::{Encoding as E, WriterProperties as P, WriterVersion as V};
     let mut props = P::builder()
         .set_writer_version(match s.v2 {
@@ -383,6 +435,16 @@ fn write_par1(batch: &RecordBatch, s: &Settings) -> Bytes {
     for field in batch.schema().fields() {
         if field.data_type() == &DataType::Boolean && s.rle_booleans {
             props = props.set_column_encoding(field.name().as_str().into(), E::RLE);
+        }
+    }
+    if s.other_encodings {
+        let encodings = column_encodings(&batch.schema(), rng);
+        for (field, (encoding, dictionary)) in batch.schema().fields().iter().zip(encodings) {
+            let encoding: E = format!("{encoding:?}").parse().unwrap();
+            let path = || par1_writer::ColumnPath::from(field.name().as_str());
+            props = props
+                .set_column_encoding(path(), encoding)
+                .set_column_dictionary_enabled(path(), s.dictionary && dictionary);
         }
     }
     let mut out = Vec::new();
@@ -404,6 +466,26 @@ fn random_file(rng: &mut StdRng) -> (Bytes, Settings) {
         false => {
             let batch = random_batch(rng, &par1_types());
             write_par1(&batch, &s)
+        }
+    };
+    (file, s)
+}
+
+/// A random file of either writer whose columns are in the DELTA encodings
+/// and BYTE_STREAM_SPLIT (see [`Settings::other_encodings`]).
+fn random_file_in_other_encodings(rng: &mut StdRng) -> (Bytes, Settings) {
+    let s = Settings {
+        other_encodings: true,
+        ..Settings::random(rng)
+    };
+    let file = match rng.random_bool(0.5) {
+        true => {
+            let batch = random_batch(rng, &arrow_rs_types());
+            write_arrow_rs(&batch, &s, rng)
+        }
+        false => {
+            let batch = random_batch(rng, &par1_types());
+            write_par1_with(&batch, &s, rng)
         }
     };
     (file, s)
@@ -580,6 +662,42 @@ fn random_files_match_arrow_rs() {
             let read = Read::random(&mut rng, fields, row_groups, rows);
             compare(&file, &read, &(case, &settings));
         }
+    }
+}
+
+#[test]
+fn delta_and_split_files_match_arrow_rs() {
+    let mut rng = StdRng::seed_from_u64(0x5eed_0004);
+    let mut seen = std::collections::BTreeSet::new();
+    for case in 0..50 {
+        let (file, s) = random_file_in_other_encodings(&mut rng);
+        let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        for rg in metadata.parquet_metadata().row_groups.iter() {
+            for c in &rg.columns {
+                seen.extend(c.encodings().map(|e| e.to_string()));
+            }
+        }
+        let fields = metadata.arrow_schema().fields().len();
+        let row_groups = metadata.parquet_metadata().row_groups.len();
+        let rows = metadata.parquet_metadata().file_metadata.num_rows as usize;
+        compare(
+            &file,
+            &Read::all(*[1, 1000, 8192].choose(&mut rng).unwrap()),
+            &(case, &s),
+        );
+        for _ in 0..4 {
+            let read = Read::random(&mut rng, fields, row_groups, rows);
+            compare(&file, &read, &(case, &s));
+        }
+    }
+    for encoding in [
+        "DELTA_BINARY_PACKED",
+        "DELTA_LENGTH_BYTE_ARRAY",
+        "DELTA_BYTE_ARRAY",
+        "BYTE_STREAM_SPLIT",
+        "RLE_DICTIONARY",
+    ] {
+        assert!(seen.contains(encoding), "{encoding} not in {seen:?}");
     }
 }
 
@@ -1369,8 +1487,11 @@ fn read_corrupt(file: Bytes, verify: bool, context: &dyn std::fmt::Debug) -> boo
 #[test]
 fn corrupted_files_fail_without_panics() {
     let mut rng = StdRng::seed_from_u64(0x5eed_0005);
-    for case in 0..12 {
-        let (file, settings) = random_file(&mut rng);
+    for case in 0..20 {
+        let (file, settings) = match case < 12 {
+            true => random_file(&mut rng),
+            false => random_file_in_other_encodings(&mut rng),
+        };
         if file.len() > 100_000 {
             continue;
         }

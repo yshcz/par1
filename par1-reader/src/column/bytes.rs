@@ -9,6 +9,7 @@ use arrow_array::{
     ArrayRef, GenericBinaryArray, GenericByteViewArray, GenericStringArray, OffsetSizeTrait,
 };
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_kernel::dict::gather::{
@@ -19,17 +20,25 @@ use par1_kernel::plain::decode_bytes::{decode_offsets, decode_views, skip};
 use par1_kernel::spread::{spread_in_place, spread_offsets_in_place};
 
 use super::chunk::{
-    DictionaryCtx, Family, Indices, PageCtx, Slots, Values, indices, reserve, rest,
+    ByteValues, DictionaryCtx, Family, Indices, PageCtx, Slots, Values, indices, reserve, rest,
 };
 
 /// Skips `n` byte array values.
-fn skip_values<D>(values: &mut Values<'_, Indices<'_, D>>, n: usize) -> Result<()> {
+fn skip_values<D>(values: &mut Values<'_, Indices<'_, D>, ByteValues<'_>>, n: usize) -> Result<()> {
     match values {
         Values::Plain { data, pos } => *pos += skip(rest(data, *pos), n)?,
         Values::Encoded(Indices { indices, .. }) => indices.skip(n)?,
+        Values::Other(d) => d.skip(n)?,
     }
     Ok(())
 }
+
+/// The most bytes of `DELTA_BYTE_ARRAY` values a batch of byte arrays holds,
+/// whatever its offsets: a value of a few bytes of the page can repeat a
+/// value before it of up to all the bytes of the page, so the values of a
+/// batch are bounded by a size, not by the bytes of its pages. A batch holds
+/// at least one value, which is no longer than its page.
+const MAX_BUILT_BYTES: usize = MAX_PAGE_LEN;
 
 /// The bytes of values that the next `n` PLAIN byte arrays of a page take
 /// at most, of the `rows` the page has left (at least its values) in
@@ -87,7 +96,7 @@ impl<O: OffsetSizeTrait> Offsets<O> {
     /// Appends the next of `n` values, as many as fit `room` bytes.
     fn append(
         &mut self,
-        values: &mut Values<'_, Indices<'_, OffsetDictionary<i32>>>,
+        values: &mut Values<'_, Indices<'_, OffsetDictionary<i32>>, ByteValues<'_>>,
         n: usize,
         room: usize,
     ) -> Result<usize> {
@@ -106,6 +115,14 @@ impl<O: OffsetSizeTrait> Offsets<O> {
             }
             Values::Encoded(Indices { indices, dict }) => {
                 decode_dict_bytes(indices, dict, n, room, &mut self.offsets, &mut self.values)
+            }
+            Values::Other(ByteValues::Length(d)) => {
+                d.decode_offsets(n, self.utf8, room, &mut self.offsets, &mut self.values)
+            }
+            Values::Other(ByteValues::Bytes(d)) => {
+                let built = MAX_BUILT_BYTES.saturating_sub(self.values.len());
+                let room = room.min(built);
+                d.decode_offsets(n, self.utf8, room, &mut self.offsets, &mut self.values)
             }
         }
     }
@@ -136,6 +153,7 @@ impl<O: OffsetSizeTrait> Offsets<O> {
 impl<O: OffsetSizeTrait> Family for Offsets<O> {
     type Dict = OffsetDictionary<i32>;
     type Encoded<'a> = Indices<'a, OffsetDictionary<i32>>;
+    type Other<'a> = ByteValues<'a>;
 
     fn encoded<'a>(
         &self,
@@ -148,13 +166,17 @@ impl<O: OffsetSizeTrait> Family for Offsets<O> {
         })
     }
 
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<ByteValues<'a>>> {
+        ByteValues::new(encoding, section)
+    }
+
     fn reserve(&mut self, rows: usize) -> Result<()> {
         reserve(&mut self.offsets, rows)
     }
 
     fn dense<'a>(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
         page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize> {
@@ -180,7 +202,7 @@ impl<O: OffsetSizeTrait> Family for Offsets<O> {
 
     fn spaced<'a>(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
         page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
@@ -202,7 +224,11 @@ impl<O: OffsetSizeTrait> Family for Offsets<O> {
         Ok(())
     }
 
-    fn skip<'a>(&mut self, values: &mut Values<'a, Self::Encoded<'a>>, n: usize) -> Result<()> {
+    fn skip<'a>(
+        &mut self,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        n: usize,
+    ) -> Result<()> {
         skip_values(values, n)
     }
 
@@ -211,9 +237,10 @@ impl<O: OffsetSizeTrait> Family for Offsets<O> {
         let values = Buffer::from_vec(std::mem::take(&mut self.values));
         debug_assert_eq!(offsets.len(), len + 1);
         // SAFETY: the offsets start at 0 and ascend within the values: each
-        // kernel that appends a value (`decode_offsets`, `decode_dict_bytes`)
-        // appends the offset of its end, and `spread_offsets_in_place` and
-        // `Self::nulls` only repeat offsets
+        // kernel that appends a value (the `decode_offsets` of PLAIN and the
+        // DELTA decoders, `decode_dict_bytes`) appends the offset of its
+        // end, and `spread_offsets_in_place` and `Self::nulls` only repeat
+        // offsets
         let offsets = unsafe { OffsetBuffer::new_unchecked(ScalarBuffer::from(offsets)) };
         if !self.utf8 {
             debug_assert!(
@@ -230,11 +257,11 @@ impl<O: OffsetSizeTrait> Family for Offsets<O> {
             GenericStringArray::<O>::try_new(offsets.clone(), values.clone(), nulls.clone())
                 .is_ok()
         );
-        // SAFETY: every value is valid UTF-8: `decode_offsets` with `utf8`
-        // checked each value it took from a data page or from the dictionary
-        // page (`Self::dictionary`), and `decode_dict_bytes` copies whole
-        // values of that dictionary; null slots are empty. The offsets are
-        // valid as above.
+        // SAFETY: every value is valid UTF-8: the `decode_offsets` kernels
+        // with `utf8` checked each value they took from a data page or from
+        // the dictionary page (`Self::dictionary`), and `decode_dict_bytes`
+        // copies whole values of that dictionary; null slots are empty. The
+        // offsets are valid as above.
         let array = unsafe { GenericStringArray::<O>::new_unchecked(offsets, values, nulls) };
         Ok(Arc::new(array))
     }
@@ -250,6 +277,12 @@ pub(super) struct Views {
     page: Option<(u64, u32)>,
     /// The index of the first dictionary buffer in `buffers`, once added.
     dict_shift: Option<u32>,
+    /// The values of more than 12 bytes of `DELTA_BYTE_ARRAY` pages, which
+    /// are built rather than in a page, and the index in `buffers` that
+    /// their views name, whose buffer is a placeholder until the batch is
+    /// finished.
+    built: Vec<u8>,
+    built_index: Option<u32>,
     utf8: bool,
 }
 
@@ -260,6 +293,8 @@ impl Views {
             buffers: Vec::new(),
             page: None,
             dict_shift: None,
+            built: Vec::new(),
+            built_index: None,
             utf8,
         }
     }
@@ -297,6 +332,7 @@ impl Views {
 impl Family for Views {
     type Dict = ViewDictionary;
     type Encoded<'a> = Indices<'a, ViewDictionary>;
+    type Other<'a> = ByteValues<'a>;
 
     fn encoded<'a>(
         &self,
@@ -309,13 +345,17 @@ impl Family for Views {
         })
     }
 
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<ByteValues<'a>>> {
+        ByteValues::new(encoding, section)
+    }
+
     fn reserve(&mut self, rows: usize) -> Result<()> {
         reserve(&mut self.views, rows)
     }
 
     fn dense<'a>(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
         page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize> {
@@ -340,13 +380,38 @@ impl Family for Views {
                 let shift = self.dict_buffers(dict)?;
                 decode_dict_views(indices, dict, shift, n, &mut self.views)?;
             }
+            Values::Other(ByteValues::Length(d)) => {
+                // As PLAIN: the views of long values point into the page
+                let (index, kept) = match self.page {
+                    Some((id, index)) if id == page.id => (index, true),
+                    _ => (self.next_buffer()?, false),
+                };
+                let start = self.views.len();
+                d.decode_views(n, self.utf8, index, page.values_start, &mut self.views)?;
+                if !kept && any_long(&self.views[start..]) {
+                    self.buffers.push(page.buffer.clone());
+                    self.page = Some((page.id, index));
+                }
+            }
+            Values::Other(ByteValues::Bytes(d)) => {
+                let index = match self.built_index {
+                    Some(index) => index,
+                    None => self.next_buffer()?,
+                };
+                let had = self.built.len();
+                d.decode_views(n, self.utf8, index, &mut self.built, &mut self.views)?;
+                if self.built_index.is_none() && self.built.len() > had {
+                    self.buffers.push(Buffer::from_vec(Vec::<u8>::new()));
+                    self.built_index = Some(index);
+                }
+            }
         }
         Ok(n)
     }
 
     fn spaced<'a>(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
         page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
@@ -356,7 +421,7 @@ impl Family for Views {
                 let shift = self.dict_buffers(dict)?;
                 decode_dict_views_spaced(indices, dict, shift, &validity, &mut self.views)?;
             }
-            Values::Plain { .. } => {
+            Values::Plain { .. } | Values::Other(_) => {
                 let start = self.views.len();
                 self.dense(values, page, slots.valid)?;
                 spread_in_place(&mut self.views, start, &validity)?;
@@ -371,12 +436,22 @@ impl Family for Views {
         Ok(())
     }
 
-    fn skip<'a>(&mut self, values: &mut Values<'a, Self::Encoded<'a>>, n: usize) -> Result<()> {
+    fn skip<'a>(
+        &mut self,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        n: usize,
+    ) -> Result<()> {
         skip_values(values, n)
     }
 
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
         let views = ScalarBuffer::from(std::mem::take(&mut self.views));
+        if let Some(index) = self.built_index.take() {
+            let built = Buffer::from_vec(std::mem::take(&mut self.built));
+            if let Some(slot) = self.buffers.get_mut(index as usize) {
+                *slot = built;
+            }
+        }
         let buffers: Arc<[Buffer]> = std::mem::take(&mut self.buffers).into();
         self.page = None;
         self.dict_shift = None;
@@ -394,7 +469,10 @@ impl Family for Views {
             // made the views of a page from the values in its buffer, at
             // the index of `Self::dense`, and the buffer is at that index
             // whenever a view points into it (an inline view points
-            // nowhere); `ViewDictionary::try_new` checked the views of the
+            // nowhere), and so for `DeltaLengthDecoder::decode_views`;
+            // `DeltaByteArrayDecoder::decode_views` made views into
+            // `built`, which is at their index once a value is in it;
+            // `ViewDictionary::try_new` checked the views of the
             // dictionary for its buffers, which `decode_dict_views` shifts
             // to their index in `buffers`; null slots are the empty view
             let array = unsafe {
@@ -412,8 +490,8 @@ impl Family for Views {
             .is_ok()
         );
         // SAFETY: the views are valid for the buffers, as above, and every
-        // value is valid UTF-8: `decode_views` with `utf8` checked the
-        // values of the data pages and of the dictionary page
+        // value is valid UTF-8: the `decode_views` kernels with `utf8`
+        // checked the values of the data pages and of the dictionary page
         // (`Self::dictionary`), whose views `decode_dict_views` copies
         let array =
             unsafe { GenericByteViewArray::<StringViewType>::new_unchecked(views, buffers, nulls) };

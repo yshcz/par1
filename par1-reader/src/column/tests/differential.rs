@@ -12,7 +12,7 @@ use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
 use parquet::file::properties::{WriterProperties, WriterVersion};
 use rand::prelude::*;
 
-use super::generate::{Settings, array, arrow_rs_types, par1_types};
+use super::generate::{Settings, array, arrow_rs_types, other_encodings, par1_types, physical_of};
 use super::{
     ChunkOptions, byte_limited_reader, chunks, compare_file, compare_reader, drain, reference,
 };
@@ -68,10 +68,12 @@ pub(super) fn write_arrow_rs(array: &ArrayRef, s: &Settings, rng: &mut StdRng) -
         .set_write_batch_size(s.write_batch)
         .set_max_row_group_row_count(Some(s.row_group_rows))
         .set_compression(arrow_rs_codec(s.codec))
-        // Not the DELTA encodings that v2 falls back to by default
-        .set_encoding(match boolean && s.rle_booleans {
-            true => Encoding::RLE,
-            false => Encoding::PLAIN,
+        // Not the DELTA encodings that v2 falls back to by default, unless
+        // the settings say so
+        .set_encoding(match (s.encoding, boolean && s.rle_booleans) {
+            (Some(encoding), _) => encoding,
+            (None, true) => Encoding::RLE,
+            (None, false) => Encoding::PLAIN,
         })
         .build();
     let batch = batch(Arc::clone(array), s.required);
@@ -402,25 +404,347 @@ fn checksums_are_verified() {
     }
 }
 
+/// Settings for a column in `encoding`, without a dictionary.
+fn encoded(encoding: Encoding, rng: &mut StdRng) -> Settings {
+    Settings {
+        dictionary: false,
+        encoding: Some(encoding),
+        ..Settings::random(rng)
+    }
+}
+
+/// Asserts that the data pages of column 0 of `file` are in `encoding`.
+fn assert_encoded(file: &Bytes, encoding: Encoding) {
+    let footer = super::footer(file);
+    let want: par1_format::types::Encoding = format!("{encoding:?}").parse().unwrap();
+    for rg in footer.row_groups.iter() {
+        let used: Vec<_> = rg.column(0).encodings().collect();
+        assert!(used.contains(&want), "{used:?}, not {encoding}");
+    }
+}
+
 #[test]
-fn delta_pages_are_not_implemented() {
+fn delta_and_split_pages_match_arrow_rs() {
     let mut rng = StdRng::seed_from_u64(7);
-    for data_type in [DataType::Int32, DataType::Utf8] {
-        let array = array(&mut rng, &data_type, 100, 0.1, 100);
-        let props = WriterProperties::builder()
-            .set_writer_version(WriterVersion::PARQUET_2_0)
-            .set_dictionary_enabled(false)
-            .build();
-        let batch = batch(array, false);
-        let mut out = Vec::new();
-        let mut writer =
-            parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
-        let file = Bytes::from(out);
-        let chunk = &chunks(&file)[0];
-        let err = chunk.reader(&data_type).unwrap().read(10).unwrap_err();
-        assert!(matches!(err, ParquetError::NYI(_)), "{err}");
+    for data_type in arrow_rs_types() {
+        for &encoding in other_encodings(physical_of(&data_type)) {
+            let mut compared = 0;
+            for _ in 0..8 {
+                let array = random_array(&mut rng, &data_type);
+                let settings = encoded(encoding, &mut rng);
+                let file = write_arrow_rs(&array, &settings, &mut rng);
+                if array.len() > array.null_count() {
+                    assert_encoded(&file, encoding);
+                }
+                assert_eq!(reference(&file).data_type(), &data_type, "{settings:?}");
+                compared += compare_file(&file, &mut rng, 2, &ChunkOptions::default());
+            }
+            assert!(compared > 0, "{data_type} {encoding}: {compared} rows");
+        }
+    }
+}
+
+/// Values that the kernels of the DELTA encodings and BYTE_STREAM_SPLIT
+/// treat apart, for a column of `data_type`, `len` of them: constant
+/// deltas (bit width 0), arithmetic progressions, the full range of the
+/// type (deltas that wrap), runs; for byte arrays long shared prefixes,
+/// empty values, and non-ASCII strings whose shared prefix ends inside a
+/// character.
+fn kernel_cases(rng: &mut StdRng, data_type: &DataType, len: usize) -> Vec<ArrayRef> {
+    use arrow_array::*;
+    let ints = |rng: &mut StdRng| -> Vec<Vec<i64>> {
+        let step: i64 = rng.random_range(-1000..1000);
+        let start: i64 = rng.random();
+        vec![
+            vec![start; len],
+            (0..len as i64)
+                .map(|i| start.wrapping_add(i * step))
+                .collect(),
+            (0..len).map(|_| rng.random()).collect(),
+            (0..len)
+                .map(|i| [i64::MIN, i64::MAX, 0, -1][i % 4])
+                .collect(),
+            (0..len).map(|i| (i / 37) as i64 * step).collect(),
+        ]
+    };
+    let strings = |rng: &mut StdRng| -> Vec<Vec<String>> {
+        let long = "a long prefix shared by every value of the page ".repeat(3);
+        vec![
+            (0..len).map(|i| format!("{long}{}", i / 3)).collect(),
+            (0..len)
+                .map(|i| match i % 3 {
+                    0 => String::new(),
+                    _ => format!("v{}", i % 7),
+                })
+                .collect(),
+            vec![String::new(); len],
+            // Shared prefixes that end inside a character
+            (0..len)
+                .map(|i| {
+                    ["xé", "xê", "x漢", "x漣", "x🦀", "x🦁", "x"][(i + rng.random_range(0..2)) % 7]
+                        .to_string()
+                })
+                .collect(),
+            (0..len)
+                .map(|i| {
+                    let mut s = long.clone();
+                    s.truncate(rng.random_range(0..long.len()));
+                    format!("{s}{}", ["", "é", "漢字"][i % 3])
+                })
+                .collect(),
+        ]
+    };
+    use DataType as D;
+    match data_type {
+        D::Int32 => ints(rng)
+            .into_iter()
+            .map(|v| {
+                let narrow = v.into_iter().map(|v| match v {
+                    i64::MIN => i32::MIN,
+                    i64::MAX => i32::MAX,
+                    v => v as i32,
+                });
+                Arc::new(Int32Array::from_iter_values(narrow)) as ArrayRef
+            })
+            .collect(),
+        D::Int64 => ints(rng)
+            .into_iter()
+            .map(|v| Arc::new(Int64Array::from(v)) as ArrayRef)
+            .collect(),
+        D::UInt64 => ints(rng)
+            .into_iter()
+            .map(|v| {
+                Arc::new(UInt64Array::from_iter_values(
+                    v.into_iter().map(|v| v as u64),
+                )) as ArrayRef
+            })
+            .collect(),
+        D::Float64 => ints(rng)
+            .into_iter()
+            .map(|v| {
+                Arc::new(Float64Array::from_iter_values(
+                    v.into_iter().map(|v| v as f64),
+                )) as ArrayRef
+            })
+            .collect(),
+        D::Utf8 | D::LargeUtf8 | D::Utf8View => strings(rng)
+            .into_iter()
+            .map(|v| match data_type {
+                D::Utf8 => Arc::new(StringArray::from_iter_values(v)) as ArrayRef,
+                D::LargeUtf8 => Arc::new(LargeStringArray::from_iter_values(v)),
+                _ => Arc::new(StringViewArray::from_iter_values(v)),
+            })
+            .collect(),
+        D::Binary | D::BinaryView => strings(rng)
+            .into_iter()
+            .map(|v| match data_type {
+                D::Binary => Arc::new(BinaryArray::from_iter_values(v)) as ArrayRef,
+                _ => Arc::new(BinaryViewArray::from_iter_values(v)),
+            })
+            .collect(),
+        D::FixedSizeBinary(w) => strings(rng)
+            .into_iter()
+            .map(|v| {
+                let fixed = v.iter().map(|s| {
+                    let mut b = s.as_bytes().to_vec();
+                    b.resize(*w as usize, b'.');
+                    b
+                });
+                Arc::new(FixedSizeBinaryArray::try_from_iter(fixed).unwrap()) as ArrayRef
+            })
+            .collect(),
+        other => panic!("{other}"),
+    }
+}
+
+/// `array` with the slots of `nulls` (a density) null.
+fn with_nulls(array: &ArrayRef, density: f64, rng: &mut StdRng) -> ArrayRef {
+    let valid: Vec<bool> = (0..array.len())
+        .map(|_| !rng.random_bool(density))
+        .collect();
+    let data = array
+        .to_data()
+        .into_builder()
+        .nulls(Some(arrow_buffer::NullBuffer::from(valid)))
+        .build()
+        .unwrap();
+    arrow_array::make_array(data)
+}
+
+#[test]
+fn delta_and_split_kernel_cases() {
+    let mut rng = StdRng::seed_from_u64(14);
+    for data_type in [
+        DataType::Int32,
+        DataType::Int64,
+        DataType::UInt64,
+        DataType::Float64,
+        DataType::Utf8,
+        DataType::LargeUtf8,
+        DataType::Utf8View,
+        DataType::Binary,
+        DataType::BinaryView,
+        DataType::FixedSizeBinary(70),
+    ] {
+        for &encoding in other_encodings(physical_of(&data_type)) {
+            for array in kernel_cases(&mut rng, &data_type, 700) {
+                for density in [0.0, 0.1, 0.9] {
+                    let array = with_nulls(&array, density, &mut rng);
+                    for v2 in [false, true] {
+                        let settings = Settings {
+                            v2,
+                            page_rows: *[7, 100, 1000].choose(&mut rng).unwrap(),
+                            data_page_size: 1 << 20,
+                            required: density == 0.0,
+                            ..encoded(encoding, &mut rng)
+                        };
+                        let file = write_arrow_rs(&array, &settings, &mut rng);
+                        assert_encoded(&file, encoding);
+                        compare_file(&file, &mut rng, 2, &ChunkOptions::default());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dictionary_overflowing_into_delta_and_split() {
+    let mut rng = StdRng::seed_from_u64(15);
+    for data_type in [
+        DataType::Int32,
+        DataType::Int64,
+        DataType::Float32,
+        DataType::Utf8,
+        DataType::Utf8View,
+        DataType::LargeBinary,
+        DataType::FixedSizeBinary(5),
+        DataType::Decimal128(30, 2),
+    ] {
+        for &encoding in other_encodings(physical_of(&data_type)) {
+            for v2 in [false, true] {
+                let array = array(&mut rng, &data_type, 2000, 0.1, 2000);
+                let settings = Settings {
+                    v2,
+                    dictionary: true,
+                    dictionary_page_size: 256,
+                    data_page_size: 512,
+                    page_rows: 100,
+                    write_batch: 16,
+                    row_group_rows: 1 << 20,
+                    encoding: Some(encoding),
+                    ..Settings::random(&mut rng)
+                };
+                let file = write_arrow_rs(&array, &settings, &mut rng);
+                assert_encoded(&file, encoding);
+                assert_encoded(&file, Encoding::RLE_DICTIONARY);
+                compare_file(&file, &mut rng, 3, &ChunkOptions::default());
+            }
+        }
+    }
+}
+
+/// The arrays one after the other.
+fn concat(arrays: &[ArrayRef]) -> ArrayRef {
+    let data: Vec<arrow_data::ArrayData> = arrays.iter().map(|a| a.to_data()).collect();
+    let len = arrays.iter().map(|a| a.len()).sum();
+    let mut m = arrow_data::transform::MutableArrayData::new(data.iter().collect(), false, len);
+    for (i, a) in arrays.iter().enumerate() {
+        m.try_extend(i, 0, a.len()).unwrap();
+    }
+    arrow_array::make_array(m.freeze())
+}
+
+#[test]
+fn every_encoding_in_one_chunk() {
+    // The pages of chunks of one column in different encodings, back to
+    // back in one chunk: dictionary pages (first, with their dictionary),
+    // then PLAIN pages and pages of each other encoding, of either version
+    let mut rng = StdRng::seed_from_u64(16);
+    for data_type in [
+        DataType::Int32,
+        DataType::Int64,
+        DataType::Float64,
+        DataType::Utf8,
+        DataType::BinaryView,
+        DataType::LargeUtf8,
+        DataType::FixedSizeBinary(3),
+        DataType::Decimal128(30, 2),
+        DataType::Decimal32(7, 2),
+    ] {
+        for codec in ["uncompressed", "zstd"] {
+            let mut encodings = vec![None, Some(Encoding::PLAIN)];
+            encodings.extend(
+                other_encodings(physical_of(&data_type))
+                    .iter()
+                    .map(|&e| Some(e)),
+            );
+            encodings.extend(
+                other_encodings(physical_of(&data_type))
+                    .iter()
+                    .map(|&e| Some(e)),
+            );
+            encodings[1..].shuffle(&mut rng);
+            let mut parts = Vec::new();
+            let mut arrays = Vec::new();
+            for (i, encoding) in encodings.into_iter().enumerate() {
+                let array = array(&mut rng, &data_type, 300, 0.2, 30);
+                let settings = Settings {
+                    dictionary: i == 0,
+                    encoding: encoding.or(Some(Encoding::PLAIN)),
+                    codec,
+                    page_rows: 50,
+                    row_group_rows: 1 << 20,
+                    required: false,
+                    ..Settings::random(&mut rng)
+                };
+                let file = write_arrow_rs(&array, &settings, &mut rng);
+                arrays.push(reference(&file));
+                parts.push(chunks(&file).remove(0));
+            }
+            let rows: usize = parts.iter().map(|c| c.rows).sum();
+            let data: Vec<u8> = parts.iter().flat_map(|c| c.data.to_vec()).collect();
+            let chunk = super::TestChunk {
+                data: Bytes::from(data),
+                column: Arc::clone(&parts[0].column),
+                meta: super::ChunkMeta {
+                    num_values: rows as u64,
+                    num_rows: rows as u64,
+                    ..parts[0].meta.clone()
+                },
+                rows,
+            };
+            let expected = concat(&arrays);
+            for _ in 0..4 {
+                super::compare_chunk(&chunk, &expected, 0, &mut rng, &ChunkOptions::default());
+            }
+        }
+    }
+}
+
+#[test]
+fn delta_batches_cut_by_their_bytes() {
+    let mut rng = StdRng::seed_from_u64(17);
+    for data_type in [
+        DataType::Utf8,
+        DataType::Binary,
+        DataType::LargeBinary,
+        DataType::FixedSizeBinary(5),
+    ] {
+        for &encoding in other_encodings(physical_of(&data_type)) {
+            for _ in 0..6 {
+                let array = random_array(&mut rng, &data_type);
+                let file = write_arrow_rs(&array, &encoded(encoding, &mut rng), &mut rng);
+                let expected = reference(&file);
+                let mut at = 0;
+                for chunk in chunks(&file) {
+                    let max_bytes = *[0, 1, 30, 200, 2000].choose(&mut rng).unwrap();
+                    let reader = byte_limited_reader(&chunk, &data_type, max_bytes);
+                    compare_reader(reader, chunk.rows, &expected, at, &mut rng, false);
+                    at += chunk.rows;
+                }
+            }
+        }
     }
 }
 

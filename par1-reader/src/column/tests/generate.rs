@@ -7,6 +7,7 @@ use arrow_array::types::*;
 use arrow_array::*;
 use arrow_buffer::{Buffer, IntervalDayTime, NullBuffer, ScalarBuffer, i256};
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
+use parquet::basic::{Encoding, Type as PhysicalType};
 use rand::prelude::*;
 
 /// The types read from files of the arrow-rs writer, with their values.
@@ -262,6 +263,9 @@ pub(super) struct Settings {
     pub(super) rle_booleans: bool,
     /// A required column, where the array has no nulls.
     pub(super) required: bool,
+    /// The encoding of the values (the fallback of a dictionary), instead
+    /// of PLAIN (or `RLE` booleans).
+    pub(super) encoding: Option<Encoding>,
 }
 
 impl Settings {
@@ -277,6 +281,32 @@ impl Settings {
             row_group_rows: *[300, 1000, 1 << 20].choose(rng).unwrap(),
             rle_booleans: rng.random_bool(0.5),
             required: rng.random_bool(0.5),
+            encoding: None,
         }
+    }
+}
+
+/// The physical type that the arrow-rs writer stores a column of
+/// `data_type` as.
+pub(super) fn physical_of(data_type: &DataType) -> PhysicalType {
+    let schema =
+        arrow_schema::Schema::new(vec![arrow_schema::Field::new("c", data_type.clone(), true)]);
+    let descriptor = parquet::arrow::ArrowSchemaConverter::new()
+        .convert(&schema)
+        .unwrap();
+    descriptor.column(0).physical_type()
+}
+
+/// The encodings besides PLAIN and the dictionary that the format allows
+/// for the values of `physical`.
+pub(super) fn other_encodings(physical: PhysicalType) -> &'static [Encoding] {
+    use Encoding as E;
+    use PhysicalType as T;
+    match physical {
+        T::INT32 | T::INT64 => &[E::DELTA_BINARY_PACKED, E::BYTE_STREAM_SPLIT],
+        T::FLOAT | T::DOUBLE => &[E::BYTE_STREAM_SPLIT],
+        T::BYTE_ARRAY => &[E::DELTA_LENGTH_BYTE_ARRAY, E::DELTA_BYTE_ARRAY],
+        T::FIXED_LEN_BYTE_ARRAY => &[E::DELTA_BYTE_ARRAY, E::BYTE_STREAM_SPLIT],
+        T::BOOLEAN | T::INT96 => &[],
     }
 }

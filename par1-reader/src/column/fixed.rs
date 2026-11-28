@@ -15,6 +15,7 @@ use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_kernel::bitpack::read_u64_le;
+use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
 use par1_kernel::dict::gather::{decode_dict, decode_dict_fixed, decode_dict_spaced};
 use par1_kernel::plain::PlainValue;
 use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit};
@@ -23,7 +24,8 @@ use par1_kernel::rle::RleBoolDecoder;
 use par1_kernel::spread::{Validity, spread_in_place};
 
 use super::chunk::{
-    DictionaryCtx, Family, Indices, PageCtx, Slots, Values, indices, reserve, rest,
+    ByteValues, DictionaryCtx, Family, FlbaValues, Indices, IntValues, Never, PageCtx, Slots,
+    Values, indices, reserve, rest,
 };
 
 fn eof(n: usize, width: usize, len: usize) -> ParquetError {
@@ -43,7 +45,9 @@ fn arrow_error(e: arrow_schema::ArrowError) -> ParquetError {
     ParquetError::General(e.to_string())
 }
 
-/// The PLAIN decoding of one physical type to the values of an Arrow array.
+/// The decoding of one physical type to the values of an Arrow array:
+/// PLAIN, and the DELTA encodings and BYTE_STREAM_SPLIT the type allows.
+/// The dictionary of a column is PLAIN values, decoded by the same methods.
 pub(super) trait Plain: Send + Sync + 'static {
     /// The value in the array.
     type T: ArrowNativeType;
@@ -69,6 +73,220 @@ pub(super) trait Plain: Send + Sync + 'static {
 
     /// The bytes of the `n` values at the front of `input`.
     fn skip(&self, input: &[u8], n: usize) -> Result<usize>;
+
+    /// The decoder of the DELTA encodings and BYTE_STREAM_SPLIT that the
+    /// physical type allows ([`Never`] for none).
+    type Other<'a>: Send;
+
+    /// The decoder of the values section `section` of a page in
+    /// `encoding`, a DELTA encoding or BYTE_STREAM_SPLIT, if the physical
+    /// type allows it.
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<Self::Other<'a>>>;
+
+    /// Appends the next `n` values of `values` to `out`, with `scratch` for
+    /// the decodings that need a buffer.
+    fn decode_other(
+        &self,
+        values: &mut Self::Other<'_>,
+        n: usize,
+        out: &mut Vec<Self::T>,
+        scratch: &mut Scratch,
+    ) -> Result<()>;
+
+    /// Skips the next `n` values of `values`.
+    fn skip_other(&self, values: &mut Self::Other<'_>, n: usize) -> Result<()>;
+}
+
+/// The buffers of the decodings of [`Plain::decode_other`] that go through
+/// one, kept from page to page.
+#[derive(Default)]
+pub(super) struct Scratch {
+    /// The PLAIN bytes of `FIXED_LEN_BYTE_ARRAY` values.
+    bytes: Vec<u8>,
+    /// `INT64` values to check before they narrow.
+    wide: Vec<i64>,
+}
+
+/// A physical type, in the type of its PLAIN values, and its decoding in the
+/// DELTA encodings and BYTE_STREAM_SPLIT it allows: `INT32` (`i32`, and
+/// `u32` for its bits), `INT64` (`i64`, `u64`), `FLOAT`, `DOUBLE`, and the
+/// `u16` bits of a `Float16`, a `FIXED_LEN_BYTE_ARRAY(2)`.
+pub(super) trait Stored: PlainValue {
+    /// The decoder of the other encodings.
+    type Other<'a>: Send;
+
+    /// See [`Plain::other`].
+    fn other(encoding: Encoding, section: &[u8]) -> Option<Result<Self::Other<'_>>>;
+
+    /// Appends the next `n` values of `values` to `out`, with `scratch` for
+    /// the decodings that need a buffer.
+    fn decode(
+        values: &mut Self::Other<'_>,
+        n: usize,
+        out: &mut Vec<Self>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<()>;
+
+    /// Appends `f(v)` for each of the next `n` values `v` of `values` to
+    /// `out`.
+    fn decode_map<T: Copy>(
+        values: &mut Self::Other<'_>,
+        n: usize,
+        out: &mut Vec<T>,
+        f: impl Fn(Self) -> T,
+        scratch: &mut Vec<u8>,
+    ) -> Result<()>;
+
+    fn skip(values: &mut Self::Other<'_>, n: usize) -> Result<()>;
+}
+
+/// [`Stored`] for the integers of `INT32` (`$delta` = `i32`) or `INT64`,
+/// `$bits` converting a value of the delta decoder to `$t`.
+macro_rules! stored_int {
+    ($t:ty, $delta:ty, $bits:expr) => {
+        impl Stored for $t {
+            type Other<'a> = IntValues<'a, $delta>;
+
+            fn other(encoding: Encoding, section: &[u8]) -> Option<Result<Self::Other<'_>>> {
+                IntValues::new(encoding, section)
+            }
+
+            #[inline]
+            fn decode(
+                values: &mut Self::Other<'_>,
+                n: usize,
+                out: &mut Vec<$t>,
+                _scratch: &mut Vec<u8>,
+            ) -> Result<()> {
+                match values {
+                    IntValues::Delta(d) => d.decode_map(n, out, $bits),
+                    IntValues::Split(d) => d.decode(n, out),
+                }
+            }
+
+            #[inline]
+            fn decode_map<T: Copy>(
+                values: &mut Self::Other<'_>,
+                n: usize,
+                out: &mut Vec<T>,
+                f: impl Fn($t) -> T,
+                _scratch: &mut Vec<u8>,
+            ) -> Result<()> {
+                match values {
+                    IntValues::Delta(d) => {
+                        let bits = $bits;
+                        d.decode_map(n, out, |v| f(bits(v)))
+                    }
+                    IntValues::Split(d) => d.decode_map::<$t, T>(n, out, f),
+                }
+            }
+
+            fn skip(values: &mut Self::Other<'_>, n: usize) -> Result<()> {
+                values.skip(n)
+            }
+        }
+    };
+}
+
+stored_int!(i32, i32, |v: i32| v);
+stored_int!(u32, i32, |v: i32| v as u32);
+stored_int!(i64, i64, |v: i64| v);
+stored_int!(u64, i64, |v: i64| v as u64);
+
+/// [`Stored`] for the floats, whose only other encoding is BYTE_STREAM_SPLIT.
+macro_rules! stored_float {
+    ($t:ty) => {
+        impl Stored for $t {
+            type Other<'a> = ByteStreamSplitDecoder<'a>;
+
+            fn other(encoding: Encoding, section: &[u8]) -> Option<Result<Self::Other<'_>>> {
+                (encoding == Encoding::BYTE_STREAM_SPLIT)
+                    .then(|| ByteStreamSplitDecoder::try_new(section, size_of::<$t>()))
+            }
+
+            #[inline]
+            fn decode(
+                values: &mut Self::Other<'_>,
+                n: usize,
+                out: &mut Vec<$t>,
+                _scratch: &mut Vec<u8>,
+            ) -> Result<()> {
+                values.decode(n, out)
+            }
+
+            #[inline]
+            fn decode_map<T: Copy>(
+                values: &mut Self::Other<'_>,
+                n: usize,
+                out: &mut Vec<T>,
+                f: impl Fn($t) -> T,
+                _scratch: &mut Vec<u8>,
+            ) -> Result<()> {
+                values.decode_map::<$t, T>(n, out, f)
+            }
+
+            fn skip(values: &mut Self::Other<'_>, n: usize) -> Result<()> {
+                values.skip(n)
+            }
+        }
+    };
+}
+
+stored_float!(f32);
+stored_float!(f64);
+
+/// The bits of `Float16` values, `FIXED_LEN_BYTE_ARRAY(2)`: `DELTA_BYTE_ARRAY`
+/// values go through their PLAIN bytes.
+impl Stored for u16 {
+    type Other<'a> = FlbaValues<'a>;
+
+    fn other(encoding: Encoding, section: &[u8]) -> Option<Result<Self::Other<'_>>> {
+        FlbaValues::new(encoding, section, 2)
+    }
+
+    fn decode(
+        values: &mut Self::Other<'_>,
+        n: usize,
+        out: &mut Vec<u16>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<()> {
+        match values {
+            FlbaValues::Bytes(d) => {
+                scratch.clear();
+                d.decode_fixed(n, 2, scratch)?;
+                plain::decode(scratch, n, out).map(drop)
+            }
+            FlbaValues::Split(d) => d.decode(n, out),
+        }
+    }
+
+    fn decode_map<T: Copy>(
+        values: &mut Self::Other<'_>,
+        n: usize,
+        out: &mut Vec<T>,
+        f: impl Fn(u16) -> T,
+        scratch: &mut Vec<u8>,
+    ) -> Result<()> {
+        match values {
+            FlbaValues::Bytes(d) => {
+                scratch.clear();
+                d.decode_fixed(n, 2, scratch)?;
+                plain::decode_map(scratch, n, out, f).map(drop)
+            }
+            FlbaValues::Split(d) => d.decode_map::<u16, T>(n, out, f),
+        }
+    }
+
+    fn skip(values: &mut Self::Other<'_>, n: usize) -> Result<()> {
+        values.skip(n)
+    }
+}
+
+/// The error of a decimal of `what` that the kernel of an encoding other
+/// than PLAIN refused, naming the column and the target.
+#[cold]
+fn decimal_error(what: &str, e: ParquetError) -> ParquetError {
+    ParquetError::General(format!("{what}: {e}"))
 }
 
 /// A physical type whose values are those of the array, as they are.
@@ -80,8 +298,9 @@ impl<P> Native<P> {
     }
 }
 
-impl<P: PlainValue + ArrowNativeType> Plain for Native<P> {
+impl<P: Stored + ArrowNativeType> Plain for Native<P> {
     type T = P;
+    type Other<'a> = P::Other<'a>;
 
     #[inline]
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<P>) -> Result<usize> {
@@ -101,6 +320,25 @@ impl<P: PlainValue + ArrowNativeType> Plain for Native<P> {
     fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
         fixed_len(input, n, P::WIDTH)
     }
+
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<P::Other<'a>>> {
+        P::other(encoding, section)
+    }
+
+    #[inline]
+    fn decode_other(
+        &self,
+        values: &mut P::Other<'_>,
+        n: usize,
+        out: &mut Vec<P>,
+        scratch: &mut Scratch,
+    ) -> Result<()> {
+        P::decode(values, n, out, &mut scratch.bytes)
+    }
+
+    fn skip_other(&self, values: &mut P::Other<'_>, n: usize) -> Result<()> {
+        P::skip(values, n)
+    }
 }
 
 /// A physical type whose values convert to those of the array with `f`,
@@ -119,11 +357,12 @@ impl<P, F> Cast<P, F> {
 
 impl<P, T, F> Plain for Cast<P, F>
 where
-    P: PlainValue,
+    P: Stored,
     T: ArrowNativeType,
     F: Fn(P) -> T + Copy + Send + Sync + 'static,
 {
     type T = T;
+    type Other<'a> = P::Other<'a>;
 
     #[inline]
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<T>) -> Result<usize> {
@@ -142,6 +381,25 @@ where
 
     fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
         fixed_len(input, n, P::WIDTH)
+    }
+
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<P::Other<'a>>> {
+        P::other(encoding, section)
+    }
+
+    #[inline]
+    fn decode_other(
+        &self,
+        values: &mut P::Other<'_>,
+        n: usize,
+        out: &mut Vec<T>,
+        scratch: &mut Scratch,
+    ) -> Result<()> {
+        P::decode_map(values, n, out, self.f, &mut scratch.bytes)
+    }
+
+    fn skip_other(&self, values: &mut P::Other<'_>, n: usize) -> Result<()> {
+        P::skip(values, n)
     }
 }
 
@@ -173,6 +431,20 @@ impl NarrowI64 {
             return Ok(());
         }
         Err(self.out_of_range(values))
+    }
+
+    /// Appends the values of `wide` to `out` if they all fit `i32`.
+    fn narrow(&self, wide: &[i64], out: &mut Vec<i32>) -> Result<()> {
+        let bits = wide
+            .iter()
+            .fold(0u64, |acc, &v| acc | (v ^ i64::from(v as i32)) as u64);
+        if bits != 0 {
+            let v = wide.iter().find(|&&v| i32::try_from(v).is_err());
+            return Err(self.out_of_range(&[v.copied().unwrap_or_default().to_le_bytes()]));
+        }
+        reserve(out, wide.len())?;
+        out.extend(wide.iter().map(|&v| v as i32));
+        Ok(())
     }
 
     #[cold]
@@ -213,6 +485,28 @@ impl Plain for NarrowI64 {
     fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
         fixed_len(input, n, 8)
     }
+
+    type Other<'a> = IntValues<'a, i64>;
+
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<Self::Other<'a>>> {
+        IntValues::new(encoding, section)
+    }
+
+    fn decode_other(
+        &self,
+        values: &mut Self::Other<'_>,
+        n: usize,
+        out: &mut Vec<i32>,
+        scratch: &mut Scratch,
+    ) -> Result<()> {
+        scratch.wide.clear();
+        <i64 as Stored>::decode(values, n, &mut scratch.wide, &mut scratch.bytes)?;
+        self.narrow(&scratch.wide, out)
+    }
+
+    fn skip_other(&self, values: &mut Self::Other<'_>, n: usize) -> Result<()> {
+        values.skip(n)
+    }
 }
 
 /// INT96 timestamps, in a unit; a value the unit cannot hold in an `i64` is
@@ -228,6 +522,27 @@ impl Plain for Int96 {
 
     fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
         fixed_len(input, n, 12)
+    }
+
+    /// INT96 has PLAIN and dictionary encodings only.
+    type Other<'a> = Never;
+
+    fn other(&self, _encoding: Encoding, _section: &[u8]) -> Option<Result<Never>> {
+        None
+    }
+
+    fn decode_other(
+        &self,
+        values: &mut Never,
+        _n: usize,
+        _out: &mut Vec<i64>,
+        _scratch: &mut Scratch,
+    ) -> Result<()> {
+        values.absurd()
+    }
+
+    fn skip_other(&self, values: &mut Never, _n: usize) -> Result<()> {
+        values.absurd()
     }
 }
 
@@ -283,6 +598,37 @@ impl<T: DecimalNative + ArrowNativeType> Plain for FlbaDecimal<T> {
     fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
         fixed_len(input, n, self.width)
     }
+
+    type Other<'a> = FlbaValues<'a>;
+
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FlbaValues<'a>>> {
+        FlbaValues::new(encoding, section, self.width)
+    }
+
+    fn decode_other(
+        &self,
+        values: &mut FlbaValues<'_>,
+        n: usize,
+        out: &mut Vec<T>,
+        scratch: &mut Scratch,
+    ) -> Result<()> {
+        match values {
+            // Through the PLAIN bytes, whose decoding names a decimal that
+            // does not fit
+            FlbaValues::Bytes(d) => {
+                scratch.bytes.clear();
+                d.decode_fixed(n, self.width, &mut scratch.bytes)?;
+                self.decode(&scratch.bytes, n, out).map(drop)
+            }
+            FlbaValues::Split(d) => d
+                .decode_decimal(n, out)
+                .map_err(|e| decimal_error(&self.what, e)),
+        }
+    }
+
+    fn skip_other(&self, values: &mut FlbaValues<'_>, n: usize) -> Result<()> {
+        values.skip(n)
+    }
 }
 
 /// `FIXED_LEN_BYTE_ARRAY` values of `W` bytes, converted with `f`.
@@ -301,6 +647,33 @@ where
 
     fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
         fixed_len(input, n, W)
+    }
+
+    type Other<'a> = FlbaValues<'a>;
+
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FlbaValues<'a>>> {
+        FlbaValues::new(encoding, section, W)
+    }
+
+    fn decode_other(
+        &self,
+        values: &mut FlbaValues<'_>,
+        n: usize,
+        out: &mut Vec<T>,
+        scratch: &mut Scratch,
+    ) -> Result<()> {
+        match values {
+            FlbaValues::Bytes(d) => {
+                scratch.bytes.clear();
+                d.decode_fixed(n, W, &mut scratch.bytes)?;
+                plain::decode_fixed_map::<W, T>(&scratch.bytes, n, out, self.0).map(drop)
+            }
+            FlbaValues::Split(d) => d.decode_fixed_map::<W, T>(n, out, self.0),
+        }
+    }
+
+    fn skip_other(&self, values: &mut FlbaValues<'_>, n: usize) -> Result<()> {
+        values.skip(n)
     }
 }
 
@@ -347,6 +720,30 @@ impl<T: DecimalNative + ArrowNativeType> Plain for ByteDecimal<T> {
     fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
         decode_bytes::skip(input, n)
     }
+
+    type Other<'a> = ByteValues<'a>;
+
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<ByteValues<'a>>> {
+        ByteValues::new(encoding, section)
+    }
+
+    fn decode_other(
+        &self,
+        values: &mut ByteValues<'_>,
+        n: usize,
+        out: &mut Vec<T>,
+        _scratch: &mut Scratch,
+    ) -> Result<()> {
+        match values {
+            ByteValues::Length(d) => d.decode_decimals(n, out),
+            ByteValues::Bytes(d) => d.decode_decimals(n, out),
+        }
+        .map_err(|e| decimal_error(&self.what, e))
+    }
+
+    fn skip_other(&self, values: &mut ByteValues<'_>, n: usize) -> Result<()> {
+        values.skip(n)
+    }
 }
 
 /// A primitive array of `A`, whose values `K` decodes: its `T` has the
@@ -355,6 +752,7 @@ impl<T: DecimalNative + ArrowNativeType> Plain for ByteDecimal<T> {
 pub(super) struct Fixed<K: Plain, A> {
     kind: K,
     values: Vec<K::T>,
+    scratch: Scratch,
     data_type: DataType,
     _a: PhantomData<fn() -> A>,
 }
@@ -375,6 +773,7 @@ impl<K: Plain, A: ArrowPrimitiveType> Fixed<K, A> {
         Ok(Self {
             kind,
             values: Vec::new(),
+            scratch: Scratch::default(),
             data_type: data_type.clone(),
             _a: PhantomData,
         })
@@ -384,6 +783,7 @@ impl<K: Plain, A: ArrowPrimitiveType> Fixed<K, A> {
 impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
     type Dict = Vec<K::T>;
     type Encoded<'a> = Indices<'a, Vec<K::T>>;
+    type Other<'a> = K::Other<'a>;
 
     fn encoded<'a>(
         &self,
@@ -398,6 +798,10 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
         })
     }
 
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<K::Other<'a>>> {
+        self.kind.other(encoding, section)
+    }
+
     fn reserve(&mut self, rows: usize) -> Result<()> {
         reserve(&mut self.values, rows)
     }
@@ -405,7 +809,7 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
     #[inline]
     fn dense<'a>(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
         _page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize> {
@@ -416,6 +820,10 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
             Values::Encoded(Indices { indices, dict }) => {
                 decode_dict(indices, dict, n, &mut self.values)?;
             }
+            Values::Other(d) => {
+                self.kind
+                    .decode_other(d, n, &mut self.values, &mut self.scratch)?;
+            }
         }
         Ok(n)
     }
@@ -423,7 +831,7 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
     #[inline]
     fn spaced<'a>(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
         _page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
@@ -437,6 +845,12 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
             Values::Encoded(Indices { indices, dict }) => {
                 decode_dict_spaced(indices, dict, &validity, &mut self.values)?;
             }
+            Values::Other(d) => {
+                let start = self.values.len();
+                self.kind
+                    .decode_other(d, slots.valid, &mut self.values, &mut self.scratch)?;
+                spread_in_place(&mut self.values, start, &validity)?;
+            }
         }
         Ok(slots.len)
     }
@@ -447,10 +861,15 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
         Ok(())
     }
 
-    fn skip<'a>(&mut self, values: &mut Values<'a, Self::Encoded<'a>>, n: usize) -> Result<()> {
+    fn skip<'a>(
+        &mut self,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        n: usize,
+    ) -> Result<()> {
         match values {
             Values::Plain { data, pos } => *pos += self.kind.skip(rest(data, *pos), n)?,
             Values::Encoded(Indices { indices, .. }) => indices.skip(n)?,
+            Values::Other(d) => self.kind.skip_other(d, n)?,
         }
         Ok(())
     }
@@ -485,7 +904,7 @@ impl Bool {
 
 /// Appends `n` booleans of `values` to `out`.
 fn decode_bools(
-    values: &mut Values<'_, RleBoolDecoder<'_>>,
+    values: &mut Values<'_, RleBoolDecoder<'_>, Never>,
     n: usize,
     out: &mut BooleanBufferBuilder,
 ) -> Result<()> {
@@ -494,6 +913,7 @@ fn decode_bools(
         Values::Encoded(decoder) => {
             decoder.decode(n, out)?;
         }
+        Values::Other(never) => never.absurd(),
     }
     Ok(())
 }
@@ -502,6 +922,8 @@ impl Family for Bool {
     /// Booleans have no dictionary encoding here.
     type Dict = ();
     type Encoded<'a> = RleBoolDecoder<'a>;
+    /// Booleans have no DELTA encoding nor BYTE_STREAM_SPLIT.
+    type Other<'a> = Never;
 
     fn encoded<'a>(
         &self,
@@ -519,6 +941,10 @@ impl Family for Bool {
         })
     }
 
+    fn other(&self, _encoding: Encoding, _section: &[u8]) -> Option<Result<Never>> {
+        None
+    }
+
     fn reserve(&mut self, rows: usize) -> Result<()> {
         self.values.reserve(rows);
         Ok(())
@@ -526,7 +952,7 @@ impl Family for Bool {
 
     fn dense<'a>(
         &mut self,
-        values: &mut Values<'a, RleBoolDecoder<'a>>,
+        values: &mut Values<'a, RleBoolDecoder<'a>, Never>,
         _page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize> {
@@ -536,7 +962,7 @@ impl Family for Bool {
 
     fn spaced<'a>(
         &mut self,
-        values: &mut Values<'a, RleBoolDecoder<'a>>,
+        values: &mut Values<'a, RleBoolDecoder<'a>, Never>,
         _page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
@@ -551,7 +977,11 @@ impl Family for Bool {
         Ok(())
     }
 
-    fn skip<'a>(&mut self, values: &mut Values<'a, RleBoolDecoder<'a>>, n: usize) -> Result<()> {
+    fn skip<'a>(
+        &mut self,
+        values: &mut Values<'a, RleBoolDecoder<'a>, Never>,
+        n: usize,
+    ) -> Result<()> {
         match values {
             Values::Plain { data, pos } => {
                 *pos = pos
@@ -560,6 +990,7 @@ impl Family for Bool {
                     .ok_or_else(|| eof(n, 1, data.len()))?;
             }
             Values::Encoded(decoder) => decoder.skip(n)?,
+            Values::Other(never) => never.absurd(),
         }
         Ok(())
     }
@@ -679,6 +1110,7 @@ impl FixedBinary {
 impl Family for FixedBinary {
     type Dict = Vec<u8>;
     type Encoded<'a> = Indices<'a, Vec<u8>>;
+    type Other<'a> = FlbaValues<'a>;
 
     fn encoded<'a>(
         &self,
@@ -693,6 +1125,10 @@ impl Family for FixedBinary {
         })
     }
 
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FlbaValues<'a>>> {
+        FlbaValues::new(encoding, section, self.width)
+    }
+
     fn max_rows(&self) -> usize {
         (self.max_bytes / self.width).max(1)
     }
@@ -704,7 +1140,7 @@ impl Family for FixedBinary {
 
     fn dense<'a>(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
         _page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize> {
@@ -716,13 +1152,14 @@ impl Family for FixedBinary {
             Values::Encoded(Indices { indices, dict }) => {
                 decode_dict_fixed(indices, dict, self.width, n, &mut self.values)?;
             }
+            Values::Other(d) => d.decode_fixed(n, self.width, &mut self.values)?,
         }
         Ok(n)
     }
 
     fn spaced<'a>(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
         page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
@@ -741,10 +1178,15 @@ impl Family for FixedBinary {
         Ok(())
     }
 
-    fn skip<'a>(&mut self, values: &mut Values<'a, Self::Encoded<'a>>, n: usize) -> Result<()> {
+    fn skip<'a>(
+        &mut self,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        n: usize,
+    ) -> Result<()> {
         match values {
             Values::Plain { data, pos } => *pos += fixed_len(rest(data, *pos), n, self.width)?,
             Values::Encoded(Indices { indices, .. }) => indices.skip(n)?,
+            Values::Other(d) => d.skip(n)?,
         }
         Ok(())
     }

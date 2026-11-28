@@ -278,6 +278,10 @@ struct Settings {
     page_rows: usize,
     row_group_rows: usize,
     zstd: bool,
+    /// Each leaf in a DELTA encoding or BYTE_STREAM_SPLIT that its physical
+    /// type allows, chosen at random, or PLAIN; with a dictionary (whose
+    /// fallback it is) if `dictionary`, for some leaves.
+    other_encodings: bool,
 }
 
 impl Settings {
@@ -289,14 +293,29 @@ impl Settings {
             page_rows: *[2, 7, 50, 20_000].choose(rng).unwrap(),
             row_group_rows: *[13, 300, 1 << 20].choose(rng).unwrap(),
             zstd: rng.random_bool(0.3),
+            other_encodings: false,
         }
+    }
+}
+
+/// The encodings besides PLAIN and the dictionary that the format allows
+/// for the values of `physical`.
+fn other_encodings(physical: parquet::basic::Type) -> &'static [Encoding] {
+    use Encoding as E;
+    use parquet::basic::Type as T;
+    match physical {
+        T::INT32 | T::INT64 => &[E::DELTA_BINARY_PACKED, E::BYTE_STREAM_SPLIT],
+        T::FLOAT | T::DOUBLE => &[E::BYTE_STREAM_SPLIT],
+        T::BYTE_ARRAY => &[E::DELTA_LENGTH_BYTE_ARRAY, E::DELTA_BYTE_ARRAY],
+        T::FIXED_LEN_BYTE_ARRAY => &[E::DELTA_BYTE_ARRAY, E::BYTE_STREAM_SPLIT],
+        T::BOOLEAN | T::INT96 => &[],
     }
 }
 
 /// `batch` written by the arrow-rs writer with `s`, in slices of random
 /// lengths.
 fn write_arrow_rs(batch: &RecordBatch, s: &Settings, rng: &mut StdRng) -> Bytes {
-    let props = WriterProperties::builder()
+    let mut props = WriterProperties::builder()
         .set_writer_version(match s.v2 {
             true => WriterVersion::PARQUET_2_0,
             false => WriterVersion::PARQUET_1_0,
@@ -311,8 +330,24 @@ fn write_arrow_rs(batch: &RecordBatch, s: &Settings, rng: &mut StdRng) -> Bytes 
             true => Compression::ZSTD(ZstdLevel::default()),
             false => Compression::UNCOMPRESSED,
         })
-        .set_encoding(Encoding::PLAIN)
-        .build();
+        .set_encoding(Encoding::PLAIN);
+    if s.other_encodings {
+        let descriptor = parquet::arrow::ArrowSchemaConverter::new()
+            .convert(&batch.schema())
+            .unwrap();
+        for leaf in descriptor.columns() {
+            let others = other_encodings(leaf.physical_type());
+            let encoding = match rng.random_bool(0.9) {
+                true => others.choose(rng).copied().unwrap_or(Encoding::PLAIN),
+                false => Encoding::PLAIN,
+            };
+            let dictionary = s.dictionary && rng.random_bool(0.3);
+            props = props
+                .set_column_encoding(leaf.path().clone(), encoding)
+                .set_column_dictionary_enabled(leaf.path().clone(), dictionary);
+        }
+    }
+    let props = props.build();
     let mut out = Vec::new();
     let mut writer =
         parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).unwrap();
@@ -479,6 +514,46 @@ fn as_views(data_type: &DataType, large: bool) -> DataType {
         D::Struct(fields) => D::Struct(fields.iter().map(f).collect()),
         D::Map(entries, sorted) => D::Map(f(entries), *sorted),
         other => other.clone(),
+    }
+}
+
+#[test]
+fn delta_and_split_leaves_match_arrow_rs() {
+    let mut rng = StdRng::seed_from_u64(0x5eed_0103);
+    let mut seen = std::collections::BTreeSet::new();
+    for case in 0..60 {
+        let rows = *[1, 17, 300, 1500].choose(&mut rng).unwrap();
+        let batch = random_batch(&mut rng, rows);
+        let settings = Settings {
+            other_encodings: true,
+            ..Settings::random(&mut rng)
+        };
+        let file = write_arrow_rs(&batch, &settings, &mut rng);
+        let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        for rg in metadata.parquet_metadata().row_groups.iter() {
+            for c in &rg.columns {
+                seen.extend(c.encodings().map(|e| e.to_string()));
+            }
+        }
+        let context = (case, &settings, batch.schema());
+        compare(
+            &file,
+            &Read::all(*[1, 5, 1024].choose(&mut rng).unwrap()),
+            &context,
+        );
+        for _ in 0..3 {
+            let read = Read::random(&mut rng, batch.num_columns(), rows);
+            compare(&file, &read, &context);
+        }
+    }
+    for encoding in [
+        "DELTA_BINARY_PACKED",
+        "DELTA_LENGTH_BYTE_ARRAY",
+        "DELTA_BYTE_ARRAY",
+        "BYTE_STREAM_SPLIT",
+        "RLE_DICTIONARY",
+    ] {
+        assert!(seen.contains(encoding), "{encoding} not in {seen:?}");
     }
 }
 
@@ -810,11 +885,12 @@ fn chunk_ranges(file: &Bytes) -> Vec<std::ops::Range<usize>> {
 #[test]
 fn corrupted_nested_chunks_fail_without_panics() {
     let mut rng = StdRng::seed_from_u64(0x5eed_0104);
-    for case in 0..10 {
+    for case in 0..16 {
         let rows = *[20, 300].choose(&mut rng).unwrap();
         let batch = random_batch(&mut rng, rows);
         let mut settings = Settings::random(&mut rng);
         settings.zstd = false;
+        settings.other_encodings = case % 2 == 1;
         let file = write_arrow_rs(&batch, &settings, &mut rng);
         let file = match rng.random_bool(0.3) {
             true => repaged(&file, &mut rng, 7).0,
@@ -911,6 +987,7 @@ fn leaves_that_disagree_are_an_error() {
             page_rows: 20_000,
             row_group_rows: 1 << 20,
             zstd: false,
+            other_encodings: false,
         };
         let file = write_arrow_rs(&batch, &settings, &mut rng);
         let metadata = swapped(&file, leaves, 1);
@@ -948,6 +1025,7 @@ fn row_counts_of_leaves_are_checked() {
         page_rows: 20_000,
         row_group_rows: 40,
         zstd: false,
+        other_encodings: false,
     };
     let file = write_arrow_rs(&batch, &settings, &mut rng);
     let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();

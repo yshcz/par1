@@ -9,6 +9,10 @@ use arrow_buffer::{BooleanBufferBuilder, Buffer, NullBuffer};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
+use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
+use par1_kernel::delta::{
+    DeltaBitPackDecoder, DeltaByteArrayDecoder, DeltaLengthDecoder, DeltaValue,
+};
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::Validity;
@@ -16,17 +20,138 @@ use par1_kernel::spread::Validity;
 use super::page::{DataHeader, DataKind, DictionaryHeader, Page, Pages};
 
 /// The values section of a data page, with the position of the next value:
-/// PLAIN, or in the one other encoding of its [`Family`], which `E`
+/// PLAIN, in the dictionary (or boolean `RLE`) encoding of its [`Family`],
+/// which `E` decodes, or in a DELTA encoding or BYTE_STREAM_SPLIT, which `X`
 /// decodes.
 ///
-/// The DELTA encodings and BYTE_STREAM_SPLIT become variants here, and
-/// methods of [`Family`] that decode them.
-pub(super) enum Values<'a, E> {
+/// Each method of a family matches on it once per call, never per value.
+pub(super) enum Values<'a, E, X> {
     /// PLAIN values from byte `pos` of `data` (from bit `pos` for booleans).
     Plain { data: &'a [u8], pos: usize },
     /// The family's other encoding: dictionary indices ([`Indices`]), or
     /// `RLE` for booleans.
     Encoded(E),
+    /// `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`
+    /// or `BYTE_STREAM_SPLIT`, those of them the physical type allows.
+    Other(X),
+}
+
+/// The decoder of the other encodings of a family that has none: no value
+/// of it is ever made.
+pub(super) enum Never {}
+
+impl Never {
+    /// Any type, from the value that does not exist.
+    pub(super) fn absurd<T>(&self) -> T {
+        #[expect(
+            clippy::uninhabited_references,
+            reason = "a reference to a `Never` is never made either"
+        )]
+        match *self {}
+    }
+}
+
+/// An `INT32` (`T` = `i32`) or `INT64` (`i64`) values section in
+/// `DELTA_BINARY_PACKED` or `BYTE_STREAM_SPLIT`.
+pub(super) enum IntValues<'a, T: DeltaValue> {
+    Delta(DeltaBitPackDecoder<'a, T>),
+    Split(ByteStreamSplitDecoder<'a>),
+}
+
+impl<'a, T: DeltaValue> IntValues<'a, T> {
+    /// The decoder of `section` in `encoding`, `None` if it is not one of
+    /// the two.
+    pub(super) fn new(encoding: Encoding, section: &'a [u8]) -> Option<Result<Self>> {
+        match encoding {
+            Encoding::DELTA_BINARY_PACKED => {
+                Some(DeltaBitPackDecoder::try_new(section).map(Self::Delta))
+            }
+            Encoding::BYTE_STREAM_SPLIT => {
+                Some(ByteStreamSplitDecoder::try_new(section, size_of::<T>()).map(Self::Split))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn skip(&mut self, n: usize) -> Result<()> {
+        match self {
+            Self::Delta(d) => d.skip(n),
+            Self::Split(d) => d.skip(n),
+        }
+    }
+}
+
+/// A `FIXED_LEN_BYTE_ARRAY` values section in `DELTA_BYTE_ARRAY` or
+/// `BYTE_STREAM_SPLIT`.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per data page, which holds it once: its size does not matter"
+)]
+pub(super) enum FlbaValues<'a> {
+    Bytes(DeltaByteArrayDecoder<'a>),
+    Split(ByteStreamSplitDecoder<'a>),
+}
+
+impl<'a> FlbaValues<'a> {
+    /// The decoder of `section` in `encoding`, of values of `width` bytes;
+    /// `None` if it is not one of the two.
+    pub(super) fn new(encoding: Encoding, section: &'a [u8], width: usize) -> Option<Result<Self>> {
+        match encoding {
+            Encoding::DELTA_BYTE_ARRAY => {
+                Some(DeltaByteArrayDecoder::try_new(section).map(Self::Bytes))
+            }
+            Encoding::BYTE_STREAM_SPLIT => {
+                Some(ByteStreamSplitDecoder::try_new(section, width).map(Self::Split))
+            }
+            _ => None,
+        }
+    }
+
+    /// Appends the bytes of the next `n` values, of `width` bytes (that of
+    /// [`Self::new`]), to `out`: those of PLAIN values.
+    pub(super) fn decode_fixed(&mut self, n: usize, width: usize, out: &mut Vec<u8>) -> Result<()> {
+        match self {
+            Self::Bytes(d) => d.decode_fixed(n, width, out),
+            Self::Split(d) => d.decode_fixed(n, out),
+        }
+    }
+
+    pub(super) fn skip(&mut self, n: usize) -> Result<()> {
+        match self {
+            Self::Bytes(d) => d.skip(n),
+            Self::Split(d) => d.skip(n),
+        }
+    }
+}
+
+/// A `BYTE_ARRAY` values section in `DELTA_LENGTH_BYTE_ARRAY` or
+/// `DELTA_BYTE_ARRAY`.
+pub(super) enum ByteValues<'a> {
+    Length(DeltaLengthDecoder<'a>),
+    Bytes(DeltaByteArrayDecoder<'a>),
+}
+
+impl<'a> ByteValues<'a> {
+    /// The decoder of `section` in `encoding`, `None` if it is not one of
+    /// the two.
+    pub(super) fn new(encoding: Encoding, section: &'a [u8]) -> Option<Result<Self>> {
+        match encoding {
+            Encoding::DELTA_LENGTH_BYTE_ARRAY => {
+                Some(DeltaLengthDecoder::try_new(section).map(Self::Length))
+            }
+            Encoding::DELTA_BYTE_ARRAY => {
+                Some(DeltaByteArrayDecoder::try_new(section).map(Self::Bytes))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn skip(&mut self, n: usize) -> Result<()> {
+        match self {
+            Self::Length(d) => d.skip(n),
+            Self::Bytes(d) => d.skip(n),
+        }
+    }
 }
 
 /// The PLAIN bytes of `data` from `pos` on.
@@ -52,15 +177,22 @@ pub(super) fn known(code: EncodingCode) -> Result<Encoding> {
 }
 
 /// The error of the values of a data page in `encoding`, which the family
-/// of the column does not decode: not implemented if the format allows it
-/// for some values, invalid if it allows it for none (`RLE` is only for
-/// booleans, which accept it, and `BIT_PACKED` only for levels).
+/// of the column does not decode: invalid if the format does not allow it
+/// for the physical type of the column (`RLE` is only for booleans, which
+/// accept it, `BIT_PACKED` only for levels, and the DELTA encodings and
+/// BYTE_STREAM_SPLIT for the types whose families decode them), not
+/// implemented otherwise.
 #[cold]
 #[expect(deprecated, reason = "BIT_PACKED is a code of the format")]
 fn not_decoded(encoding: Encoding) -> ParquetError {
     match encoding {
-        Encoding::RLE | Encoding::BIT_PACKED => ParquetError::General(format!(
-            "{encoding} is not a valid encoding of the values of this column"
+        Encoding::RLE
+        | Encoding::BIT_PACKED
+        | Encoding::DELTA_BINARY_PACKED
+        | Encoding::DELTA_LENGTH_BYTE_ARRAY
+        | Encoding::DELTA_BYTE_ARRAY
+        | Encoding::BYTE_STREAM_SPLIT => ParquetError::General(format!(
+            "{encoding} is not a valid encoding of the values of this column's physical type"
         )),
         Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY => ParquetError::NYI(format!(
             "Decoding {encoding} pages of this column type is not implemented yet"
@@ -98,20 +230,28 @@ impl<D> Dictionary<D> {
 }
 
 /// The decoder of the values section `section` of a data page in
-/// `encoding`, for `family`: PLAIN, or the family's other encoding, with
-/// the chunk's dictionary decoded from `pages` if it needs it.
+/// `encoding`, for `family`: PLAIN, the family's other encoding, with the
+/// chunk's dictionary decoded from `pages` if it needs it, or a DELTA
+/// encoding or BYTE_STREAM_SPLIT.
 pub(super) fn values_of<'a, F: Family>(
     family: &F,
     encoding: EncodingCode,
     section: &'a [u8],
     dictionary: &mut Dictionary<F::Dict>,
     pages: &mut Pages,
-) -> Result<Values<'a, F::Encoded<'a>>> {
+) -> Result<Values<'a, F::Encoded<'a>, F::Other<'a>>> {
     match known(encoding)? {
         Encoding::PLAIN => Ok(Values::Plain {
             data: section,
             pos: 0,
         }),
+        e @ (Encoding::DELTA_BINARY_PACKED
+        | Encoding::DELTA_LENGTH_BYTE_ARRAY
+        | Encoding::DELTA_BYTE_ARRAY
+        | Encoding::BYTE_STREAM_SPLIT) => match family.other(e, section) {
+            Some(decoder) => Ok(Values::Other(decoder?)),
+            None => Err(not_decoded(e)),
+        },
         e => {
             let dictionary = DictionaryCtx { dictionary, pages };
             match family.encoded(e, section, dictionary) {
@@ -249,6 +389,9 @@ pub(super) trait Family: Send + 'static {
     type Dict: Send + Sync + 'static;
     /// The decoder of the family's encoding besides PLAIN.
     type Encoded<'a>: Send;
+    /// The decoder of the DELTA encodings and BYTE_STREAM_SPLIT that the
+    /// physical type allows ([`Never`] for none).
+    type Other<'a>: Send;
 
     /// The decoder of the values section `section` of a page in `encoding`
     /// (not PLAIN), if that is the family's other encoding; `dictionary`
@@ -259,6 +402,11 @@ pub(super) trait Family: Send + 'static {
         section: &'a [u8],
         dictionary: DictionaryCtx<'_, Self::Dict>,
     ) -> Option<Result<Self::Encoded<'a>>>;
+
+    /// The decoder of the values section `section` of a page in `encoding`,
+    /// a DELTA encoding or BYTE_STREAM_SPLIT, if the physical type allows
+    /// it.
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<Self::Other<'a>>>;
 
     /// The most rows a batch holds, at least 1.
     fn max_rows(&self) -> usize {
@@ -273,7 +421,7 @@ pub(super) trait Family: Send + 'static {
     /// those values consumed.
     fn dense<'a>(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
         page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize>;
@@ -283,7 +431,7 @@ pub(super) trait Family: Send + 'static {
     /// 32-bit offsets would overflow, with exactly their values consumed.
     fn spaced<'a>(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
         page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize>;
@@ -292,7 +440,11 @@ pub(super) trait Family: Send + 'static {
     fn nulls(&mut self, n: usize) -> Result<()>;
 
     /// Skips the next `n` values.
-    fn skip<'a>(&mut self, values: &mut Values<'a, Self::Encoded<'a>>, n: usize) -> Result<()>;
+    fn skip<'a>(
+        &mut self,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        n: usize,
+    ) -> Result<()>;
 
     /// Takes the batch of `len` slots as an array, leaving the buffers empty.
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef>;
@@ -324,7 +476,7 @@ pub(super) trait ChunkDecode: Send {
 struct DataPage<F: Family> {
     /// The definition levels (none, at maximum level 0).
     levels: LevelDecoder<'static>,
-    values: Values<'static, F::Encoded<'static>>,
+    values: Values<'static, F::Encoded<'static>, F::Other<'static>>,
     /// The levels (rows: the column is flat) of the page not read yet.
     rows_left: usize,
     values_start: usize,

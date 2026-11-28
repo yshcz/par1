@@ -9,10 +9,14 @@
 //! A flat column (no repetition, a maximum definition level of 0 or 1) is
 //! read by a [`ColumnChunkReader`] into its arrays; a leaf of a nested field
 //! by a [`LeafReader`] into its levels and the array of its slots, from which
-//! `crate::nested` assembles the field ([`leaf`]). Both read the PLAIN,
-//! dictionary (`PLAIN_DICTIONARY`, `RLE_DICTIONARY`) and boolean `RLE`
-//! encodings; the DELTA encodings, BYTE_STREAM_SPLIT and Arrow dictionary
-//! targets are [`ParquetError::NYI`].
+//! `crate::nested` assembles the field ([`leaf`]). Both read every encoding
+//! of values the format defines for the physical type of the column but
+//! ALP: PLAIN, dictionary (`PLAIN_DICTIONARY`, `RLE_DICTIONARY`), boolean
+//! `RLE`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`,
+//! `DELTA_BYTE_ARRAY` and `BYTE_STREAM_SPLIT`, mixed freely in a chunk.
+//! ALP, a boolean dictionary and Arrow dictionary targets are
+//! [`ParquetError::NYI`]; an encoding the format does not allow for the
+//! physical type is an error of the file.
 
 mod bytes;
 mod chunk;
@@ -263,9 +267,11 @@ impl ColumnChunkReader {
     ///
     /// Returns fewer than `n` rows only at the end of the chunk (an empty
     /// array once it is exhausted), when the next value would overflow the
-    /// 32-bit offsets of a `Utf8` or `Binary` array, or when the values of
-    /// a `FixedSizeBinary` array would pass 2 GiB; the next read goes on
-    /// from there.
+    /// 32-bit offsets of a `Utf8` or `Binary` array, when the values of a
+    /// `FixedSizeBinary` array would pass 2 GiB, or when those of
+    /// `DELTA_BYTE_ARRAY` pages in a `LargeUtf8` or `LargeBinary` array
+    /// would (a value of a few bytes of such a page can repeat a long value
+    /// before it); the next read goes on from there.
     pub(crate) fn read(&mut self, n: usize) -> Result<ArrayRef> {
         self.guard(|inner| inner.read(n))
     }

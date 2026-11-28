@@ -450,28 +450,74 @@ fn invalid_page_sequences() {
         assert!(drain(&mut r, &mut StdRng::seed_from_u64(0)).is_err());
     }
 
-    // Encodings: the format's, not implemented, are NYI naming them; those
-    // the format does not allow for values are invalid
+    // Encodings: those the format does not allow for the values of the
+    // physical type are invalid, ALP is NYI; both name the encoding
     #[expect(deprecated, reason = "BIT_PACKED is a code of the format")]
     let bit_packed = Encoding::BIT_PACKED;
-    for (encoding, nyi) in [
-        (Encoding::DELTA_BINARY_PACKED, true),
-        (Encoding::BYTE_STREAM_SPLIT, true),
-        (Encoding::DELTA_LENGTH_BYTE_ARRAY, true),
-        (Encoding::DELTA_BYTE_ARRAY, true),
-        (Encoding::ALP, true),
-        (Encoding::RLE, false),
-        (bit_packed, false),
-    ] {
+    let (dbp, bss) = (Encoding::DELTA_BINARY_PACKED, Encoding::BYTE_STREAM_SPLIT);
+    let (dlba, dba) = (
+        Encoding::DELTA_LENGTH_BYTE_ARRAY,
+        Encoding::DELTA_BYTE_ARRAY,
+    );
+    let cases = [
+        (PhysicalType::INT32, DataType::Int32, dlba, false),
+        (PhysicalType::INT32, DataType::Int64, dba, false),
+        (PhysicalType::INT32, DataType::Int32, Encoding::ALP, true),
+        (PhysicalType::INT32, DataType::Int32, Encoding::RLE, false),
+        (PhysicalType::INT32, DataType::Int32, bit_packed, false),
+        (PhysicalType::INT64, DataType::Decimal32(9, 0), dba, false),
+        (PhysicalType::BOOLEAN, DataType::Boolean, dbp, false),
+        (PhysicalType::BOOLEAN, DataType::Boolean, bss, false),
+        (PhysicalType::BOOLEAN, DataType::Boolean, dba, false),
+        (PhysicalType::FLOAT, DataType::Float32, dbp, false),
+        (PhysicalType::DOUBLE, DataType::Float64, dlba, false),
+        (PhysicalType::BYTE_ARRAY, DataType::Utf8, dbp, false),
+        (PhysicalType::BYTE_ARRAY, DataType::Utf8View, bss, false),
+        (
+            PhysicalType::BYTE_ARRAY,
+            DataType::Decimal128(9, 0),
+            bss,
+            false,
+        ),
+        (
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            DataType::FixedSizeBinary(4),
+            dlba,
+            false,
+        ),
+        (
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            DataType::Decimal64(9, 0),
+            dbp,
+            false,
+        ),
+        (
+            PhysicalType::INT96,
+            DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, None),
+            bss,
+            false,
+        ),
+        (
+            PhysicalType::INT96,
+            DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, None),
+            dbp,
+            false,
+        ),
+    ];
+    for (physical, target, encoding, nyi) in cases {
         let mut r = reader(
-            plain_v1(1, encoding, &[0; 8]),
-            &required,
+            plain_v1(1, encoding, &[0; 12]),
+            &column(physical, 0, 0),
             &meta(1, none),
-            &int32,
+            &target,
         )
         .unwrap();
         let err = r.read(1).unwrap_err();
-        assert_eq!(matches!(err, ParquetError::NYI(_)), nyi, "{err}");
+        let kind = match nyi {
+            true => matches!(err, ParquetError::NYI(_)),
+            false => matches!(err, ParquetError::General(_)),
+        };
+        assert!(kind, "{physical} {encoding}: {err}");
         assert!(err.to_string().contains(&encoding.to_string()), "{err}");
     }
 
@@ -715,18 +761,33 @@ fn intervals_as_month_day_nano() {
 
 /// Small chunks of the arrow-rs writer, of several types and codecs.
 fn sample_chunks(rng: &mut StdRng) -> Vec<(super::TestChunk, DataType)> {
+    use parquet::basic::Encoding as E;
     let types = [
-        DataType::Int32,
-        DataType::Float64,
-        DataType::Boolean,
-        DataType::Utf8,
-        DataType::Utf8View,
-        DataType::LargeBinary,
-        DataType::FixedSizeBinary(4),
-        DataType::Decimal128(30, 2),
+        (DataType::Int32, E::PLAIN),
+        (DataType::Float64, E::PLAIN),
+        (DataType::Boolean, E::PLAIN),
+        (DataType::Utf8, E::PLAIN),
+        (DataType::Utf8View, E::PLAIN),
+        (DataType::LargeBinary, E::PLAIN),
+        (DataType::FixedSizeBinary(4), E::PLAIN),
+        (DataType::Decimal128(30, 2), E::PLAIN),
+        // The DELTA encodings and BYTE_STREAM_SPLIT, as the fallback of a
+        // dictionary for two of every three
+        (DataType::Int32, E::DELTA_BINARY_PACKED),
+        (DataType::Int64, E::DELTA_BINARY_PACKED),
+        (DataType::Decimal32(7, 2), E::BYTE_STREAM_SPLIT),
+        (DataType::Float64, E::BYTE_STREAM_SPLIT),
+        (DataType::Utf8, E::DELTA_LENGTH_BYTE_ARRAY),
+        (DataType::Utf8View, E::DELTA_BYTE_ARRAY),
+        (DataType::Utf8View, E::DELTA_LENGTH_BYTE_ARRAY),
+        (DataType::LargeBinary, E::DELTA_BYTE_ARRAY),
+        (DataType::FixedSizeBinary(4), E::BYTE_STREAM_SPLIT),
+        (DataType::FixedSizeBinary(4), E::DELTA_BYTE_ARRAY),
+        (DataType::Decimal128(30, 2), E::DELTA_BYTE_ARRAY),
+        (DataType::Decimal128(30, 2), E::BYTE_STREAM_SPLIT),
     ];
     let mut out = Vec::new();
-    for (i, data_type) in types.iter().enumerate() {
+    for (i, (data_type, encoding)) in types.iter().enumerate() {
         let array: ArrayRef = array(rng, data_type, 120, 0.3, 10 + 40 * (i % 2));
         let batch = arrow_array::RecordBatch::try_from_iter([("c", array)]).unwrap();
         let codec = super::generate::Settings {
@@ -738,7 +799,7 @@ fn sample_chunks(rng: &mut StdRng) -> Vec<(super::TestChunk, DataType)> {
                 0 => WriterVersion::PARQUET_1_0,
                 _ => WriterVersion::PARQUET_2_0,
             })
-            .set_encoding(parquet::basic::Encoding::PLAIN)
+            .set_encoding(*encoding)
             .set_dictionary_enabled(i % 3 != 0)
             .set_data_page_row_count_limit(25)
             .set_write_batch_size(5)
@@ -786,4 +847,639 @@ fn corrupted_chunks() {
             }
         }
     }
+}
+
+/// The `INT32` values section of `values` in `encoding`,
+/// `DELTA_BINARY_PACKED` or `BYTE_STREAM_SPLIT`.
+fn int32_section(values: &[i32], encoding: Encoding) -> Vec<u8> {
+    use par1_kernel::delta::{DeltaBitPackEncoder, DeltaLayout};
+    match encoding {
+        Encoding::DELTA_BINARY_PACKED => {
+            let mut enc = DeltaBitPackEncoder::<i32>::new(DeltaLayout::default_for::<i32>());
+            let mut out = Vec::new();
+            enc.begin(values.len());
+            enc.put(&mut out, values);
+            enc.finish(&mut out).unwrap();
+            out
+        }
+        _ => split(&int32s(values), 4),
+    }
+}
+
+/// The BYTE_STREAM_SPLIT section of the PLAIN values `plain`, of `width`
+/// bytes each.
+fn split(plain: &[u8], width: usize) -> Vec<u8> {
+    let n = plain.len() / width;
+    (0..width)
+        .flat_map(|k| (0..n).map(move |i| plain[i * width + k]))
+        .collect()
+}
+
+/// The values section of `values` in `encoding`: a DELTA encoding of byte
+/// arrays, or BYTE_STREAM_SPLIT of values of the length of the first.
+fn bytes_section(values: &[&[u8]], encoding: Encoding) -> Vec<u8> {
+    use par1_kernel::delta::{DeltaByteArrayEncoder, DeltaLayout, DeltaLengthEncoder};
+    let mut offsets = vec![0i32];
+    let mut data = Vec::new();
+    for v in values {
+        data.extend_from_slice(v);
+        offsets.push(data.len() as i32);
+    }
+    let layout = DeltaLayout::default_for::<i32>();
+    let mut out = Vec::new();
+    match encoding {
+        Encoding::DELTA_LENGTH_BYTE_ARRAY => DeltaLengthEncoder::new(layout)
+            .encode(&mut out, &offsets, &data)
+            .unwrap(),
+        Encoding::DELTA_BYTE_ARRAY => DeltaByteArrayEncoder::new(layout)
+            .encode(&mut out, &offsets, &data)
+            .unwrap(),
+        _ => out = split(&data, values.first().map_or(1, |v| v.len())),
+    }
+    out
+}
+
+/// A v1 page of an optional column, of the definition levels `valid` and
+/// the values section `section` in `encoding`.
+fn optional_page(valid: &[bool], encoding: Encoding, section: &[u8]) -> Vec<u8> {
+    let runs: Vec<u8> = valid
+        .iter()
+        .flat_map(|&v| rle_run(1, u8::from(v)))
+        .collect();
+    let mut body = v1_levels(&runs);
+    body.extend_from_slice(section);
+    plain_v1(valid.len() as u32, encoding, &body)
+}
+
+/// The levels of `slots`: whether each is valid.
+fn validity(slots: &[Option<usize>]) -> Vec<bool> {
+    slots.iter().map(Option::is_some).collect()
+}
+
+/// A chunk of the pages of `page` for `slots` cut in pages of 4 slots, the
+/// values of the valid slots taken from `values`.
+fn paged(
+    slots: &[Option<usize>],
+    page: impl Fn(&[bool], &[usize]) -> Vec<u8>,
+) -> (Vec<u8>, ChunkMeta) {
+    let mut chunk = Vec::new();
+    for part in slots.chunks(4) {
+        let valid = validity(part);
+        let values: Vec<usize> = part.iter().flatten().copied().collect();
+        chunk.extend(page(&valid, &values));
+    }
+    (
+        chunk,
+        meta(slots.len() as u64, CompressionCodec::UNCOMPRESSED),
+    )
+}
+
+/// Reads `chunk` whole, then with random reads and skips, and asserts that
+/// it gives `want` both times.
+fn read_as(chunk: &[u8], column: &ColumnDescriptor, meta: &ChunkMeta, want: &ArrayRef) {
+    let mut r = reader(chunk.to_vec(), column, meta, want.data_type()).unwrap();
+    let got = r.read(1000).unwrap();
+    assert_eq!(got.as_ref(), want.as_ref(), "{}", want.data_type());
+    let test = super::TestChunk {
+        data: Bytes::from(chunk.to_vec()),
+        column: Arc::new(column.clone()),
+        meta: meta.clone(),
+        rows: want.len(),
+    };
+    let mut rng = StdRng::seed_from_u64(want.len() as u64);
+    for _ in 0..10 {
+        super::compare_chunk(&test, want, 0, &mut rng, &ChunkOptions::default());
+    }
+}
+
+#[test]
+fn delta_and_split_pages_by_hand() {
+    use arrow_array::*;
+    // Slots of 3 pages of 4, then one of nulls only (whose section is empty)
+    let slots = [
+        Some(0),
+        None,
+        Some(1),
+        Some(2),
+        None,
+        None,
+        Some(3),
+        None,
+        Some(4),
+        Some(5),
+        Some(6),
+        Some(7),
+        None,
+        None,
+    ];
+    let optional = |physical| column(physical, 1, 0);
+
+    let ints = [7, -8, i32::MAX, i32::MIN, 0, 5, 5, 5];
+    for encoding in [Encoding::DELTA_BINARY_PACKED, Encoding::BYTE_STREAM_SPLIT] {
+        let (chunk, meta) = paged(&slots, |valid, values| {
+            let v: Vec<i32> = values.iter().map(|&i| ints[i]).collect();
+            optional_page(valid, encoding, &int32_section(&v, encoding))
+        });
+        let of = |f: &dyn Fn(i32) -> Option<i64>| -> Vec<Option<i64>> {
+            slots.iter().map(|s| s.and_then(|i| f(ints[i]))).collect()
+        };
+        let want: ArrayRef = Arc::new(Int32Array::from_iter(
+            slots.iter().map(|s| s.map(|i| ints[i])),
+        ));
+        read_as(&chunk, &optional(PhysicalType::INT32), &meta, &want);
+        let want: ArrayRef = Arc::new(Int64Array::from(of(&|v| Some(i64::from(v)))));
+        read_as(&chunk, &optional(PhysicalType::INT32), &meta, &want);
+        let want: ArrayRef = Arc::new(UInt32Array::from_iter(
+            slots.iter().map(|s| s.map(|i| ints[i] as u32)),
+        ));
+        read_as(&chunk, &optional(PhysicalType::INT32), &meta, &want);
+        let want: ArrayRef = Arc::new(Int8Array::from_iter(
+            slots.iter().map(|s| s.map(|i| ints[i] as i8)),
+        ));
+        read_as(&chunk, &optional(PhysicalType::INT32), &meta, &want);
+        let want: ArrayRef = Arc::new(
+            Decimal128Array::from_iter(slots.iter().map(|s| s.map(|i| i128::from(ints[i]))))
+                .with_precision_and_scale(20, 0)
+                .unwrap(),
+        );
+        read_as(&chunk, &optional(PhysicalType::INT32), &meta, &want);
+
+        // INT64 as Decimal32: values in range, then one out of it
+        let wide: Vec<i64> = ints.iter().map(|&v| i64::from(v)).collect();
+        let int64_page = |wide: &[i64]| {
+            let (chunk, meta) = paged(&slots, |valid, values| {
+                let v: Vec<i64> = values.iter().map(|&i| wide[i]).collect();
+                let section = match encoding {
+                    Encoding::DELTA_BINARY_PACKED => {
+                        use par1_kernel::delta::{DeltaBitPackEncoder, DeltaLayout};
+                        let layout = DeltaLayout::default_for::<i64>();
+                        let mut enc = DeltaBitPackEncoder::<i64>::new(layout);
+                        let mut out = Vec::new();
+                        enc.begin(v.len());
+                        enc.put(&mut out, &v);
+                        enc.finish(&mut out).unwrap();
+                        out
+                    }
+                    _ => split(
+                        &v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+                        8,
+                    ),
+                };
+                optional_page(valid, encoding, &section)
+            });
+            (chunk, meta)
+        };
+        let (chunk, meta) = int64_page(&wide);
+        let want: ArrayRef = Arc::new(
+            Decimal32Array::from_iter(slots.iter().map(|s| s.map(|i| ints[i])))
+                .with_precision_and_scale(9, 0)
+                .unwrap(),
+        );
+        read_as(&chunk, &optional(PhysicalType::INT64), &meta, &want);
+        let mut out_of_range = wide.clone();
+        out_of_range[6] = 1 << 40;
+        let (chunk, meta) = int64_page(&out_of_range);
+        let mut r = reader(
+            chunk,
+            &optional(PhysicalType::INT64),
+            &meta,
+            &DataType::Decimal32(9, 0),
+        )
+        .unwrap();
+        assert_eq!(r.read(8).unwrap().len(), 8);
+        let err = r.read(8).unwrap_err().to_string();
+        assert!(err.contains(&(1i64 << 40).to_string()), "{err}");
+    }
+
+    // Floats
+    let floats = [1.5f64, -0.0, f64::MAX, 3.25, 7.0, 1e-300, 2.0, 0.5];
+    let (chunk, meta) = paged(&slots, |valid, values| {
+        let plain: Vec<u8> = values
+            .iter()
+            .flat_map(|&i| floats[i].to_le_bytes())
+            .collect();
+        optional_page(valid, Encoding::BYTE_STREAM_SPLIT, &split(&plain, 8))
+    });
+    let want: ArrayRef = Arc::new(Float64Array::from_iter(
+        slots.iter().map(|s| s.map(|i| floats[i])),
+    ));
+    read_as(&chunk, &optional(PhysicalType::DOUBLE), &meta, &want);
+
+    // Byte arrays: short and long values, a shared prefix that ends inside
+    // a character
+    let strings = [
+        "a",
+        "a value longer than twelve bytes",
+        "",
+        "a value longer than twelve bytes, and more",
+        "xé",
+        "xê",
+        "x",
+        "漢字 and a long tail to point into a buffer",
+    ];
+    for encoding in [
+        Encoding::DELTA_LENGTH_BYTE_ARRAY,
+        Encoding::DELTA_BYTE_ARRAY,
+    ] {
+        let (chunk, meta) = paged(&slots, |valid, values| {
+            let v: Vec<&[u8]> = values.iter().map(|&i| strings[i].as_bytes()).collect();
+            optional_page(valid, encoding, &bytes_section(&v, encoding))
+        });
+        let column = optional(PhysicalType::BYTE_ARRAY);
+        let values = || slots.iter().map(|s| s.map(|i| strings[i]));
+        let want: ArrayRef = Arc::new(StringArray::from_iter(values()));
+        read_as(&chunk, &column, &meta, &want);
+        let want: ArrayRef = Arc::new(LargeStringArray::from_iter(values()));
+        read_as(&chunk, &column, &meta, &want);
+        let want: ArrayRef = Arc::new(StringViewArray::from_iter(values()));
+        read_as(&chunk, &column, &meta, &want);
+        let want: ArrayRef = Arc::new(BinaryViewArray::from_iter(
+            values().map(|v| v.map(str::as_bytes)),
+        ));
+        read_as(&chunk, &column, &meta, &want);
+        let want: ArrayRef = Arc::new(LargeBinaryArray::from_iter(
+            values().map(|v| v.map(str::as_bytes)),
+        ));
+        read_as(&chunk, &column, &meta, &want);
+
+        // Invalid UTF-8 as a string, valid as binary
+        let bad: [&[u8]; 2] = [b"ok", b"\xc3"];
+        let chunk = optional_page(&[true, true], encoding, &bytes_section(&bad, encoding));
+        let meta2 = super::hostile::meta(2, CompressionCodec::UNCOMPRESSED);
+        for (target, ok) in [
+            (DataType::Utf8, false),
+            (DataType::Utf8View, false),
+            (DataType::Binary, true),
+        ] {
+            let mut r = reader(chunk.clone(), &column, &meta2, &target).unwrap();
+            assert_eq!(r.read(2).is_ok(), ok, "{target}");
+        }
+
+        // Decimals of any length
+        let decimals: [&[u8]; 3] = [
+            &[0x01, 0x00],
+            &[0xff],
+            &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7f],
+        ];
+        let chunk = optional_page(
+            &[true, false, true, true],
+            encoding,
+            &bytes_section(&decimals, encoding),
+        );
+        let meta4 = super::hostile::meta(4, CompressionCodec::UNCOMPRESSED);
+        let want: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(256), None, Some(-1), Some(127)])
+                .with_precision_and_scale(30, 0)
+                .unwrap(),
+        );
+        read_as(&chunk, &column, &meta4, &want);
+        let mut r = reader(chunk, &column, &meta4, &DataType::Decimal32(9, 0)).unwrap();
+        assert_eq!(r.read(4).unwrap().len(), 4);
+    }
+
+    // Fixed-size binaries and FIXED_LEN_BYTE_ARRAY decimals
+    let fixed = [
+        b"abcd",
+        b"abce",
+        b"zzzz",
+        b"\0\0\0\x01",
+        b"\xff\xff\xff\xfe",
+        b"abcd",
+        b"abcd",
+        b"0000",
+    ];
+    for encoding in [Encoding::DELTA_BYTE_ARRAY, Encoding::BYTE_STREAM_SPLIT] {
+        let (chunk, meta) = paged(&slots, |valid, values| {
+            let v: Vec<&[u8]> = values.iter().map(|&i| &fixed[i][..]).collect();
+            optional_page(valid, encoding, &bytes_section(&v, encoding))
+        });
+        let column = optional(PhysicalType::FIXED_LEN_BYTE_ARRAY);
+        let want: ArrayRef = Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                slots.iter().map(|s| s.map(|i| fixed[i])),
+                4,
+            )
+            .unwrap(),
+        );
+        read_as(&chunk, &column, &meta, &want);
+        let want: ArrayRef = Arc::new(
+            Decimal64Array::from_iter(
+                slots
+                    .iter()
+                    .map(|s| s.map(|i| i64::from(i32::from_be_bytes(*fixed[i])))),
+            )
+            .with_precision_and_scale(10, 0)
+            .unwrap(),
+        );
+        read_as(&chunk, &column, &meta, &want);
+        let interval: ArrayRef = Arc::new(arrow_array::IntervalYearMonthArray::from_iter(
+            slots
+                .iter()
+                .map(|s| s.map(|i| i32::from_le_bytes(*fixed[i]))),
+        ));
+        // Intervals are 12 bytes
+        let twelve = column_of_length(PhysicalType::FIXED_LEN_BYTE_ARRAY, 1, 0, 12);
+        let (chunk12, meta12) = paged(&slots, |valid, values| {
+            let v: Vec<Vec<u8>> = values
+                .iter()
+                .map(|&i| [&fixed[i][..], &[1; 8]].concat())
+                .collect();
+            let v: Vec<&[u8]> = v.iter().map(Vec::as_slice).collect();
+            optional_page(valid, encoding, &bytes_section(&v, encoding))
+        });
+        read_as(&chunk12, &twelve, &meta12, &interval);
+        // Float16, 2 bytes
+        let two = column_of_length(PhysicalType::FIXED_LEN_BYTE_ARRAY, 1, 0, 2);
+        let (chunk2, meta2) = paged(&slots, |valid, values| {
+            let v: Vec<&[u8]> = values.iter().map(|&i| &fixed[i][..2]).collect();
+            optional_page(valid, encoding, &bytes_section(&v, encoding))
+        });
+        let bits: Vec<u16> = slots
+            .iter()
+            .map(|s| s.map_or(0, |i| u16::from_le_bytes([fixed[i][0], fixed[i][1]])))
+            .collect();
+        let nulls = arrow_buffer::NullBuffer::from(validity(&slots));
+        let values =
+            arrow_buffer::ScalarBuffer::new(arrow_buffer::Buffer::from_vec(bits), 0, slots.len());
+        let want: ArrayRef = Arc::new(Float16Array::new(values, Some(nulls)));
+        read_as(&chunk2, &two, &meta2, &want);
+    }
+}
+
+/// Reads pages of `valid` levels whose values section in `encoding` is
+/// `section` cut at every length, and with bits flipped: `Ok` or `Err`, no
+/// panic; whole, the values are those of `want`.
+fn mangle(
+    valid: &[bool],
+    encoding: Encoding,
+    section: &[u8],
+    column: &ColumnDescriptor,
+    want: &ArrayRef,
+    rng: &mut StdRng,
+) {
+    let meta = meta(valid.len() as u64, CompressionCodec::UNCOMPRESSED);
+    let target = want.data_type();
+    let page = optional_page(valid, encoding, section);
+    let got = reader(page, column, &meta, target).unwrap().read(1000);
+    assert_eq!(got.unwrap().as_ref(), want.as_ref(), "{target} {encoding}");
+    for cut in 0..section.len() {
+        let page = optional_page(valid, encoding, &section[..cut]);
+        let mut r = reader(page, column, &meta, target).unwrap();
+        let _ = drain(&mut r, rng);
+    }
+    for _ in 0..300 {
+        let mut bad = section.to_vec();
+        for _ in 0..rng.random_range(1..4) {
+            let at = rng.random_range(0..bad.len());
+            bad[at] ^= 1 << rng.random_range(0..8);
+        }
+        let page = optional_page(valid, encoding, &bad);
+        let mut r = reader(page, column, &meta, target).unwrap();
+        let _ = drain(&mut r, rng);
+    }
+}
+
+#[test]
+fn truncated_and_corrupted_delta_and_split_sections() {
+    use arrow_array::*;
+    let mut rng = StdRng::seed_from_u64(12);
+    let valid: Vec<bool> = (0..300).map(|_| rng.random_bool(0.7)).collect();
+    let n = valid.iter().filter(|&&v| v).count();
+    let slots = |values: Vec<Option<usize>>| values;
+    let index: Vec<Option<usize>> = {
+        let mut k = 0;
+        slots(
+            valid
+                .iter()
+                .map(|&v| {
+                    k += usize::from(v);
+                    v.then_some(k - 1)
+                })
+                .collect(),
+        )
+    };
+
+    let ints: Vec<i32> = (0..n)
+        .map(|i| match i % 50 {
+            0..20 => i as i32 * 3,
+            20..40 => rng.random(),
+            _ => 77,
+        })
+        .collect();
+    let optional = |physical| column(physical, 1, 0);
+    for encoding in [Encoding::DELTA_BINARY_PACKED, Encoding::BYTE_STREAM_SPLIT] {
+        let section = int32_section(&ints, encoding);
+        let want: ArrayRef = Arc::new(Int32Array::from_iter(
+            index.iter().map(|s| s.map(|i| ints[i])),
+        ));
+        mangle(
+            &valid,
+            encoding,
+            &section,
+            &optional(PhysicalType::INT32),
+            &want,
+            &mut rng,
+        );
+        let want: ArrayRef = Arc::new(Int64Array::from_iter(
+            index.iter().map(|s| s.map(|i| i64::from(ints[i]))),
+        ));
+        mangle(
+            &valid,
+            encoding,
+            &section,
+            &optional(PhysicalType::INT32),
+            &want,
+            &mut rng,
+        );
+    }
+
+    let floats: Vec<u8> = (0..n)
+        .flat_map(|i| (i as f32 / 3.0).to_le_bytes())
+        .collect();
+    let want: ArrayRef = Arc::new(Float32Array::from_iter(
+        index.iter().map(|s| s.map(|i| i as f32 / 3.0)),
+    ));
+    let section = split(&floats, 4);
+    mangle(
+        &valid,
+        Encoding::BYTE_STREAM_SPLIT,
+        &section,
+        &optional(PhysicalType::FLOAT),
+        &want,
+        &mut rng,
+    );
+
+    let strings: Vec<String> = (0..n)
+        .map(|i| match i % 4 {
+            0 => String::new(),
+            1 => format!("shared prefix é{}", i / 4),
+            2 => format!("shared prefix ê{i} and a tail longer than twelve bytes"),
+            _ => "漢".repeat(i % 5),
+        })
+        .collect();
+    let refs: Vec<&[u8]> = strings.iter().map(|s| s.as_bytes()).collect();
+    for encoding in [
+        Encoding::DELTA_LENGTH_BYTE_ARRAY,
+        Encoding::DELTA_BYTE_ARRAY,
+    ] {
+        let section = bytes_section(&refs, encoding);
+        let values = || index.iter().map(|s| s.map(|i| strings[i].as_str()));
+        let column = optional(PhysicalType::BYTE_ARRAY);
+        let want: ArrayRef = Arc::new(StringArray::from_iter(values()));
+        mangle(&valid, encoding, &section, &column, &want, &mut rng);
+        let want: ArrayRef = Arc::new(StringViewArray::from_iter(values()));
+        mangle(&valid, encoding, &section, &column, &want, &mut rng);
+        let want: ArrayRef = Arc::new(LargeBinaryArray::from_iter(
+            values().map(|v| v.map(str::as_bytes)),
+        ));
+        mangle(&valid, encoding, &section, &column, &want, &mut rng);
+    }
+
+    let fixed: Vec<[u8; 4]> = (0..n).map(|i| [0, (i / 7) as u8, 1, i as u8]).collect();
+    let refs: Vec<&[u8]> = fixed.iter().map(|v| &v[..]).collect();
+    for encoding in [Encoding::DELTA_BYTE_ARRAY, Encoding::BYTE_STREAM_SPLIT] {
+        let section = bytes_section(&refs, encoding);
+        let column = optional(PhysicalType::FIXED_LEN_BYTE_ARRAY);
+        let want: ArrayRef = Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                index.iter().map(|s| s.map(|i| fixed[i])),
+                4,
+            )
+            .unwrap(),
+        );
+        mangle(&valid, encoding, &section, &column, &want, &mut rng);
+        let want: ArrayRef = Arc::new(
+            Decimal128Array::from_iter(
+                index
+                    .iter()
+                    .map(|s| s.map(|i| i128::from(i32::from_be_bytes(fixed[i])))),
+            )
+            .with_precision_and_scale(20, 0)
+            .unwrap(),
+        );
+        mangle(&valid, encoding, &section, &column, &want, &mut rng);
+    }
+}
+
+#[test]
+fn delta_counts_are_checked_against_the_page() {
+    // The values a section holds must be at least those the levels of the
+    // page need: more are not read, fewer are an error (as arrow-rs, Arrow
+    // C++ and DuckDB read them)
+    let required = column(PhysicalType::INT32, 0, 0);
+    let optional = column(PhysicalType::INT32, 1, 0);
+    let strings = column(PhysicalType::BYTE_ARRAY, 0, 0);
+    let none = CompressionCodec::UNCOMPRESSED;
+    let ints: Vec<i32> = (0..8).map(|i| i * i).collect();
+    let words: Vec<&[u8]> = vec![b"a", b"ab", b"abc", b"b", b"bc", b"bcd", b"c", b"cd"];
+    for held in [3, 5, 8] {
+        for encoding in [Encoding::DELTA_BINARY_PACKED, Encoding::BYTE_STREAM_SPLIT] {
+            let section = int32_section(&ints[..held], encoding);
+            let chunk = plain_v1(5, encoding, &section);
+            let mut r = reader(chunk.clone(), &required, &meta(5, none), &DataType::Int32).unwrap();
+            match held >= 5 {
+                true => {
+                    let a = r.read(10).unwrap();
+                    assert_eq!(a.as_primitive::<Int32Type>().values(), &ints[..5]);
+                }
+                false => assert!(matches!(r.read(10), Err(ParquetError::EOF(_)))),
+            }
+            // A skip of the whole page does not decode it; one within it does
+            let mut r = reader(chunk, &required, &meta(5, none), &DataType::Int32).unwrap();
+            assert_eq!(r.skip(4).is_ok(), held >= 4);
+
+            // 4 valid levels of 6
+            let valid = [true, false, true, true, false, true];
+            let chunk = optional_page(&valid, encoding, &section);
+            let mut r = reader(chunk, &optional, &meta(6, none), &DataType::Int32).unwrap();
+            assert_eq!(r.read(10).is_ok(), held >= 4, "{encoding} {held}");
+        }
+        for encoding in [
+            Encoding::DELTA_LENGTH_BYTE_ARRAY,
+            Encoding::DELTA_BYTE_ARRAY,
+        ] {
+            let chunk = plain_v1(5, encoding, &bytes_section(&words[..held], encoding));
+            for target in [
+                DataType::Utf8,
+                DataType::Utf8View,
+                DataType::Decimal128(9, 0),
+            ] {
+                let mut r = reader(chunk.clone(), &strings, &meta(5, none), &target).unwrap();
+                assert_eq!(r.read(10).is_ok(), held >= 5, "{encoding} {target} {held}");
+            }
+        }
+    }
+
+    // A section of a few bytes that claims 2^60 values (one block of bit
+    // width 0): the page reads the values its levels need
+    let mut section = uleb(1 << 60);
+    section.extend(uleb(1));
+    section.extend(uleb(1 << 60));
+    section.extend(uleb(10)); // zigzag 5
+    section.extend(uleb(6)); // min delta zigzag 3
+    section.push(0);
+    for target in [DataType::Int32, DataType::Int64] {
+        let chunk = plain_v1(10, Encoding::DELTA_BINARY_PACKED, &section);
+        let mut r = reader(chunk, &required, &meta(10, none), &target).unwrap();
+        let a = r.read(100).unwrap();
+        let a = arrow_cast_i64(&a);
+        assert_eq!(a, (0..10).map(|i| 5 + 3 * i).collect::<Vec<i64>>());
+    }
+}
+
+/// The values of an `Int32` or `Int64` array without nulls, as `i64`.
+fn arrow_cast_i64(a: &ArrayRef) -> Vec<i64> {
+    match a.data_type() {
+        DataType::Int32 => a
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .map(|&v| i64::from(v))
+            .collect(),
+        _ => a
+            .as_primitive::<arrow_array::types::Int64Type>()
+            .values()
+            .to_vec(),
+    }
+}
+
+#[test]
+fn delta_byte_arrays_that_repeat_a_long_value() {
+    // 3001 values of 5000 bytes in a page of a few kilobytes: each value
+    // after the first is the whole of the one before it
+    let long = vec![b'x'; 5000];
+    let values: Vec<&[u8]> = vec![&long[..]; 3001];
+    let section = bytes_section(&values, Encoding::DELTA_BYTE_ARRAY);
+    assert!(section.len() < 6000, "{}", section.len());
+    let chunk = plain_v1(3001, Encoding::DELTA_BYTE_ARRAY, &section);
+    let column = column(PhysicalType::BYTE_ARRAY, 0, 0);
+    let test = super::TestChunk {
+        data: Bytes::from(chunk.clone()),
+        column: Arc::new(column.clone()),
+        meta: meta(3001, CompressionCodec::UNCOMPRESSED),
+        rows: 3001,
+    };
+    // Batches cut by their bytes
+    for target in [DataType::Utf8, DataType::LargeBinary] {
+        let mut r = super::byte_limited_reader(&test, &target, 1 << 20);
+        let mut rows = 0;
+        loop {
+            let a = r.read(10_000).unwrap();
+            if a.is_empty() {
+                break;
+            }
+            assert!(a.len() <= (1 << 20) / 5000, "{}", a.len());
+            rows += a.len();
+        }
+        assert_eq!(rows, 3001);
+    }
+    // Views of values built in one buffer of the batch
+    let mut r = reader(chunk, &column, &test.meta, &DataType::Utf8View).unwrap();
+    let a = r.read(1000).unwrap();
+    let a = a.as_string_view();
+    assert_eq!(a.len(), 1000);
+    assert!(a.iter().all(|v| v.unwrap().as_bytes() == long.as_slice()));
+    assert_eq!(a.data_buffers().len(), 1);
+    let a = r.read(5000).unwrap();
+    assert_eq!(a.len(), 2001);
 }
