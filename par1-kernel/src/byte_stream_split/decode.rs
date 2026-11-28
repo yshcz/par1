@@ -320,8 +320,13 @@ fn gather4(page: &[u8], count: usize, at: usize, dst: &mut [MaybeUninit<u8>]) {
     let n = dst.len() / 4;
     let s: [&[u8]; 4] = std::array::from_fn(|k| stream(page, count, k, at, n));
     let values = dst.as_chunks_mut::<4>().0.iter_mut();
+    // Four stores of a byte each, which LLVM turns into an interleaving
+    // store; a store of the 4 bytes as one array it builds out of shifts
     for ((((v, &a), &b), &c), &d) in values.zip(s[0]).zip(s[1]).zip(s[2]).zip(s[3]) {
-        *v = [a, b, c, d].map(MaybeUninit::new);
+        v[0].write(a);
+        v[1].write(b);
+        v[2].write(c);
+        v[3].write(d);
     }
 }
 
@@ -346,8 +351,12 @@ fn gather8(page: &[u8], count: usize, at: usize, dst: &mut [MaybeUninit<u8>]) {
 
         let [p0, p1, p2, p3] = &pairs;
         let halves = block.as_chunks_mut::<4>().0.iter_mut();
+        // A byte at a time, as in `gather4`
         for ((((h, &a), &b), &c), &d) in halves.zip(p0).zip(p1).zip(p2).zip(p3) {
-            *h = [a, b, c, d].map(MaybeUninit::new);
+            h[0].write(a);
+            h[1].write(b);
+            h[2].write(c);
+            h[3].write(d);
         }
     }
 }

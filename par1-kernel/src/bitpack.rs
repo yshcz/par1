@@ -95,9 +95,25 @@ pub fn pack<const W: usize>(values: &[u32], out: &mut [u8]) {
 #[inline(always)]
 pub fn unpack32<const W: usize>(input: &[u8]) -> [u32; 32] {
     let mut out = [0u32; 32];
+    unpack32_with::<W>(input, |i, v| out[i] = v);
+    out
+}
 
+/// [`unpack32`] handing value `i` to `put(i, value)`, `i` a constant once
+/// unrolled: a caller that writes the values to their destination keeps
+/// them out of a copy through the stack, which costs as much as the
+/// unpacking (measured).
+///
+/// # Panics
+///
+/// If `input` is shorter than `4 * W` bytes.
+#[inline(always)]
+pub(crate) fn unpack32_with<const W: usize>(input: &[u8], mut put: impl FnMut(usize, u32)) {
     if W == 0 {
-        return out;
+        unroll32!(i => {
+            put(i, 0);
+        });
+        return;
     }
 
     let input = &input[..4 * W];
@@ -116,10 +132,36 @@ pub fn unpack32<const W: usize>(input: &[u8]) -> [u32; 32] {
             v |= words[w + 1] << (32 - s);
         }
 
-        out[i] = v & mask;
+        put(i, v & mask);
     });
+}
 
-    out
+/// [`unpack32`] narrowed to `T` and written straight to `out`.
+#[inline(always)]
+fn unpack32_to<const W: usize, T: Lane>(input: &[u8], out: &mut [MaybeUninit<T>; 32]) {
+    if W == 0 {
+        out.fill(MaybeUninit::new(T::from_u32(0)));
+        return;
+    }
+
+    let input = &input[..4 * W];
+    let mut words = [0u32; W];
+    for (w, c) in words.iter_mut().zip(input.as_chunks::<4>().0) {
+        *w = u32::from_le_bytes(*c);
+    }
+
+    let mask = low_bits(W as u32) as u32;
+    unroll32!(i => {
+        let bit = i * W;
+        let (w, s) = (bit / 32, bit % 32);
+        let mut v = words[w] >> s;
+
+        if s + W > 32 {
+            v |= words[w + 1] << (32 - s);
+        }
+
+        out[i].write(T::from_u32(v & mask));
+    });
 }
 
 /// Calls `f` with the values `offset..offset + n` of the `W`-bit values packed
@@ -295,7 +337,7 @@ fn unpack_uninit_w<const W: usize, T: Lane, const MAX: bool>(
         .iter_mut()
         .zip(w.bytes::<W>())
     {
-        *dst = unpack32::<W>(bytes).map(|v| MaybeUninit::new(T::from_u32(v)));
+        unpack32_to::<W, T>(bytes, dst);
     }
     if MAX {
         // In a pass of its own over the values written: kept out of the

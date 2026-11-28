@@ -88,6 +88,104 @@ unsafe fn copy_value(value: &[u8], dst: *mut u8) {
     unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), dst, len) };
 }
 
+/// Appends the `p` bytes of `values` from `from`, then `suffix`, to
+/// `values`: a value that shares a prefix with one before it. Copies with
+/// [`copy_any`] rather than two calls to `memcpy`, whose cost dominates
+/// the copy of values this short (measured).
+///
+/// Fails if those `p` bytes are not all in `values`, or the allocation
+/// fails; then `values` is unchanged.
+#[inline(always)]
+pub(crate) fn append_prefixed(
+    values: &mut Vec<u8>,
+    from: usize,
+    p: usize,
+    suffix: &[u8],
+) -> Result<()> {
+    let len = values.len();
+    if from.checked_add(p).is_none_or(|end| end > len) {
+        return Err(ParquetError::General(format!(
+            "prefix of {p} bytes at {from} past the {len} bytes of values"
+        )));
+    }
+    let total = p
+        .checked_add(suffix.len())
+        .ok_or_else(|| alloc_error(format_args!("{p} + {} bytes", suffix.len())))?;
+    reserve(values, total)?;
+    let base = values.as_mut_ptr();
+    // SAFETY: `from + p <= len`, checked above, so the prefix is within the
+    // initialized bytes and before `len`, where the copies write: they do
+    // not overlap it, nor `suffix`, borrowed apart from `values`. The
+    // reserve made room for the `total` bytes written from `len`, which are
+    // then all initialized
+    unsafe {
+        copy_any(std::slice::from_raw_parts(base.add(from), p), base.add(len));
+        copy_any(suffix, base.add(len + p));
+        values.set_len(len + total);
+    }
+    Ok(())
+}
+
+/// Appends `prefix`, then `suffix`, to `values`, as [`append_prefixed`]
+/// does; on an error `values` is unchanged.
+#[inline(always)]
+pub(crate) fn append_two(values: &mut Vec<u8>, prefix: &[u8], suffix: &[u8]) -> Result<()> {
+    let len = values.len();
+    let total = prefix
+        .len()
+        .checked_add(suffix.len())
+        .ok_or_else(|| alloc_error(format_args!("{} + {} bytes", prefix.len(), suffix.len())))?;
+    reserve(values, total)?;
+    let base = values.as_mut_ptr();
+    // SAFETY: the reserve made room for the `total` bytes written from
+    // `len`, which are then all initialized; `prefix` and `suffix` are
+    // borrowed apart from `values`, so the copies do not overlap them
+    unsafe {
+        copy_any(prefix, base.add(len));
+        copy_any(suffix, base.add(len + prefix.len()));
+        values.set_len(len + total);
+    }
+    Ok(())
+}
+
+/// [`copy_value`], with values below 16 bytes in two moves of 4 or 8
+/// bytes (a byte at a time below 4) too: kept apart, as the arms ahead of
+/// the others slow the copies of [`ByteOut::push`] down (measured).
+///
+/// # Safety
+///
+/// As [`copy_value`].
+#[inline(always)]
+unsafe fn copy_any(value: &[u8], dst: *mut u8) {
+    let len = value.len();
+    if len >= 16 {
+        // SAFETY: as the caller guarantees
+        unsafe { copy_value(value, dst) };
+        return;
+    }
+    if let (Some(head), Some(tail)) = (value.first_chunk::<8>(), value.last_chunk::<8>()) {
+        // SAFETY: as the caller guarantees: both moves end at `dst + len`
+        // at most
+        unsafe {
+            dst.cast::<[u8; 8]>().write_unaligned(*head);
+            dst.add(len - 8).cast::<[u8; 8]>().write_unaligned(*tail);
+        }
+        return;
+    }
+    if let (Some(head), Some(tail)) = (value.first_chunk::<4>(), value.last_chunk::<4>()) {
+        // SAFETY: as above
+        unsafe {
+            dst.cast::<[u8; 4]>().write_unaligned(*head);
+            dst.add(len - 4).cast::<[u8; 4]>().write_unaligned(*tail);
+        }
+        return;
+    }
+    for (i, &b) in value.iter().enumerate() {
+        // SAFETY: as the caller guarantees, `i < len`
+        unsafe { dst.add(i).write(b) };
+    }
+}
+
 #[cold]
 fn alloc_error(what: std::fmt::Arguments<'_>) -> ParquetError {
     ParquetError::General(format!("cannot allocate {what}"))
@@ -309,6 +407,37 @@ impl<O: OffsetSizeTrait> Drop for ByteOut<'_, O> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefixed_values_append_every_length() {
+        let source: Vec<u8> = (0..=255).collect();
+        for p in 0..=140 {
+            for s in [
+                0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 33, 64, 65, 97, 128, 129, 200,
+            ] {
+                let suffix = &source[50..50 + s];
+                // From within: a value of `p + 3` bytes at 5, after junk
+                let mut values: Vec<u8> = (0..5).chain(100..100 + p as u8 + 3).collect();
+                append_prefixed(&mut values, 5, p, suffix).unwrap();
+                let mut want: Vec<u8> = (0..5).chain(100..100 + p as u8 + 3).collect();
+                want.extend_from_within(5..5 + p);
+                want.extend_from_slice(suffix);
+                assert_eq!(values, want, "{p} {s}");
+                // From outside
+                let mut values = vec![9u8; 3];
+                append_two(&mut values, &source[7..7 + p], suffix).unwrap();
+                let mut want = vec![9u8; 3];
+                want.extend_from_slice(&source[7..7 + p]);
+                want.extend_from_slice(suffix);
+                assert_eq!(values, want, "{p} {s}");
+            }
+        }
+        // A prefix past the values is an error, and changes nothing
+        let mut values = vec![1u8, 2, 3];
+        assert!(append_prefixed(&mut values, 2, 2, b"x").is_err());
+        assert!(append_prefixed(&mut values, usize::MAX, 2, b"x").is_err());
+        assert_eq!(values, [1, 2, 3]);
+    }
 
     #[test]
     fn bits_reserve_keeps_the_bits() {

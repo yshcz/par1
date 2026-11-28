@@ -201,6 +201,27 @@ fn count_lt(levels: &[u8], v: u8) -> usize {
     levels.len() - count_ge(levels, v)
 }
 
+/// The number of pairs of `def` and `rep` (of one length) for which `f`
+/// holds, counted in bytes per chunk so that the comparisons vectorize.
+#[inline(always)]
+fn count_pairs(def: &[u8], rep: &[u8], f: impl Fn(u8, u8) -> bool) -> usize {
+    let (dc, dr) = def.as_chunks::<64>();
+    let (rc, rr) = rep.as_chunks::<64>();
+    let mut n = 0;
+    for (d, r) in dc.iter().zip(rc) {
+        n += d
+            .iter()
+            .zip(r)
+            .map(|(&d, &r)| u8::from(f(d, r)))
+            .sum::<u8>() as usize;
+    }
+    n + dr
+        .iter()
+        .zip(rr)
+        .map(|(&d, &r)| usize::from(f(d, r)))
+        .sum::<usize>()
+}
+
 /// The position in `rep` of its `k`th repetition level 0 (from 0): the start
 /// of row `k` of levels that start a row. `Err` with the number of 0s when
 /// `rep` has `k` or fewer.
@@ -253,13 +274,7 @@ pub fn check_nesting(def: &[u8], rep: &[u8], list_defs: &[u8], prev_def: u8) -> 
         *slot = u16::from(d);
     }
 
-    let mut prev = prev_def;
-    let mut bad = false;
-    for (&d, &r) in def.iter().zip(rep) {
-        bad |= u16::from(d.min(prev)) < need[usize::from(r)];
-        prev = d;
-    }
-    if !bad {
+    if !nesting_bad(def, rep, list_defs, prev_def, &need) {
         return Ok(());
     }
 
@@ -275,6 +290,62 @@ pub fn check_nesting(def: &[u8], rep: &[u8], list_defs: &[u8], prev_def: u8) -> 
         prev = d;
     }
     Ok(())
+}
+
+/// Whether a level of `def` and `rep` (of one length) does not fit the
+/// lists `list_defs` (see [`check_nesting`]), whose needs by repetition
+/// level are `need`.
+///
+/// With element levels that ascend (as those of nested lists do), a level
+/// of repetition level `r` fits if `r` is at most the number of lists whose
+/// element level is at most the lower of its definition level and the one
+/// before: comparisons of whole chunks, which vectorize, rather than a
+/// lookup per level.
+fn nesting_bad(def: &[u8], rep: &[u8], list_defs: &[u8], prev_def: u8, need: &[u16; 256]) -> bool {
+    const CHUNK: usize = 64;
+    let ascending = list_defs.windows(2).all(|w| w[0] < w[1]);
+    if !ascending || list_defs.len() > 8 {
+        let mut prev = prev_def;
+        let mut bad = false;
+        for (&d, &r) in def.iter().zip(rep) {
+            bad |= u16::from(d.min(prev)) < need[usize::from(r)];
+            prev = d;
+        }
+        return bad;
+    }
+
+    let fits = |d: &[u8], prev: &[u8], r: &[u8]| {
+        let mut bad = 0u8;
+        let mut lists = [0u8; CHUNK];
+        for &l in list_defs {
+            for ((n, &d), &p) in lists.iter_mut().zip(d).zip(prev) {
+                *n += u8::from(d.min(p) >= l);
+            }
+        }
+        for (&r, &n) in r.iter().zip(&lists) {
+            bad |= u8::from(r > n);
+        }
+        bad == 0
+    };
+    let mut prev = prev_def;
+    let (def_chunks, def_rest) = def.as_chunks::<CHUNK>();
+    let (rep_chunks, rep_rest) = rep.as_chunks::<CHUNK>();
+    let mut before = [0u8; CHUNK];
+    for (d, r) in def_chunks.iter().zip(rep_chunks) {
+        before[0] = prev;
+        before[1..].copy_from_slice(&d[..CHUNK - 1]);
+        if !fits(d, &before, r) {
+            return true;
+        }
+        prev = d[CHUNK - 1];
+    }
+    let n = def_rest.len();
+    if n == 0 {
+        return false;
+    }
+    before[0] = prev;
+    before[1..n].copy_from_slice(&def_rest[..n - 1]);
+    !fits(def_rest, &before[..n], rep_rest)
 }
 
 /// The slots of a node among some levels: those whose definition level is at
@@ -363,31 +434,70 @@ pub fn slot_bits(
         return Ok((n, set));
     }
 
-    // Compaction: a slot's bit goes at the next free position, which only a
-    // slot advances
-    let (mut acc, mut bits, mut slots, mut set) = (0u64, 0usize, 0usize, 0usize);
-    let mut emit = |slot: bool, d: u8| {
-        let bit = slot & (d >= level);
-        acc |= u64::from(bit) << bits;
-        bits += usize::from(slot);
-        set += usize::from(bit);
-        if bits == 64 {
-            push_word(out, acc, 64);
-            (acc, bits) = (0, 0);
-            slots += 64;
-        }
-    };
+    // Compaction, a chunk of levels at a time: the definition levels of the
+    // slots are gathered into a buffer, each written to the next free
+    // position, which only a slot advances; then their bits are compared
+    // as one word
+    let mut acc = Compacted::default();
     match levels.rep {
-        None => def.iter().for_each(|&d| emit(d >= slot_def, d)),
+        None => {
+            let (chunks, rest) = def.as_chunks::<64>();
+            for d in chunks {
+                acc.chunk(d.iter().map(|&d| (d, d >= slot_def)), level, out);
+            }
+            acc.chunk(rest.iter().map(|&d| (d, d >= slot_def)), level, out);
+        }
         Some(rep) => {
             let slot_rep = levels.slot_rep;
-            for (&d, &r) in def.iter().zip(rep) {
-                emit((d >= slot_def) & (r <= slot_rep), d);
+            let slot = |(&d, &r): (&u8, &u8)| (d, (d >= slot_def) & (r <= slot_rep));
+            let (chunks, rest) = def.as_chunks::<64>();
+            let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
+            for (d, r) in chunks.iter().zip(rep_chunks) {
+                acc.chunk(d.iter().zip(r).map(slot), level, out);
             }
+            acc.chunk(rest.iter().zip(rep_rest).map(slot), level, out);
         }
     }
-    push_word(out, acc, bits);
-    Ok((slots + bits, set))
+    Ok((acc.slots, acc.set))
+}
+
+/// The slots and bits set that [`slot_bits`] appended so far.
+#[derive(Default)]
+struct Compacted {
+    slots: usize,
+    set: usize,
+}
+
+impl Compacted {
+    /// Appends a bit to `out` for each of the at most 64 levels of `levels`
+    /// (a definition level, and whether it is a slot) that is a slot, set
+    /// if its definition level is at least `level`.
+    #[inline(always)]
+    fn chunk(
+        &mut self,
+        levels: impl Iterator<Item = (u8, bool)>,
+        level: u8,
+        out: &mut BooleanBufferBuilder,
+    ) {
+        let mut buf = [0u8; 64];
+        let mut k = 0usize;
+        for (d, slot) in levels.take(64) {
+            // `k` is below 64 until the last level of a chunk of 64 slots
+            buf[k % 64] = d;
+            k += usize::from(slot);
+        }
+        let word = buf
+            .iter()
+            .enumerate()
+            .fold(0u64, |w, (i, &d)| w | (u64::from(d >= level) << i));
+        let word = match k {
+            64 => word,
+            k => word & ((1u64 << k) - 1),
+        };
+        self.set += word.count_ones() as usize;
+        self.slots += k;
+        push_word(out, word, k);
+    }
 }
 
 /// The number of slots of `levels` (see [`SlotLevels`]).
@@ -400,11 +510,10 @@ pub fn count_slots(levels: &SlotLevels<'_>) -> Result<usize> {
             Some(above) => count_lt(rep, above),
             None => n,
         },
-        (Some(def), Some(rep)) => def
-            .iter()
-            .zip(rep)
-            .map(|(&d, &r)| usize::from((d >= levels.slot_def) & (r <= levels.slot_rep)))
-            .sum(),
+        (Some(def), Some(rep)) => {
+            let (slot_def, slot_rep) = (levels.slot_def, levels.slot_rep);
+            count_pairs(def, rep, |d, r| (d >= slot_def) & (r <= slot_rep))
+        }
     })
 }
 
@@ -465,58 +574,191 @@ pub fn list_offsets<O: OffsetSizeTrait>(
         )));
     }
 
-    let ListLevels {
-        slot_def,
-        elem_def,
-        rep: list_rep,
-    } = list;
+    let (slot_def, list_rep) = (list.slot_def, list.rep);
     let starts = match def {
         // Every level at the maximum is a slot
         None => count_lt(rep, list_rep),
-        Some(def) => def
-            .iter()
-            .zip(rep)
-            .map(|(&d, &r)| usize::from((d >= slot_def) & (r < list_rep)))
-            .sum(),
+        Some(def) => count_pairs(def, rep, |d, r| (d >= slot_def) & (r < list_rep)),
     };
+    if starts == 0 {
+        return Ok(0);
+    }
     reserve(offsets, starts)?;
     if let Some(v) = validity.as_deref_mut() {
         reserve_bits(v, starts)?;
     }
 
+    // The offset at each list start is written to the next free slot of a
+    // window that begins at the last offset (the start of the first list),
+    // whatever the level, and the slot taken only at a start: no branch per
+    // level. The window's first slot, the elements before the first start,
+    // is then given back the base
+    let len = offsets.len();
+    offsets.truncate(len - 1);
+    let window = offsets.spare_capacity_mut();
+    let lists = match validity {
+        Some(v) => offset_window::<O, true>(def, rep, list, base, window, v),
+        None => offset_window::<O, false>(def, rep, list, base, window, &mut DummyBits),
+    };
+    if lists != starts {
+        // Unreachable: the levels counted as starts above are the starts
+        // taken. The window's slots are not all written
+        offsets.push(O::usize_as(base));
+        return Err(ParquetError::General("list starts miscounted".to_string()));
+    }
+    if let Some(first) = window.first_mut() {
+        first.write(O::usize_as(base));
+    }
+    // SAFETY: `offset_window` wrote every slot of the window from 0 to
+    // `starts` (each start takes the slot it wrote, and it wrote the last
+    // after the levels), and `reserve` made room for them: the slot of the
+    // old last offset and `starts` more
+    unsafe { offsets.set_len(len + starts) };
+    Ok(starts)
+}
+
+/// A sink of validity bits, for [`offset_window`] with and without one.
+trait Bits {
+    fn word(&mut self, word: u64, k: usize);
+}
+
+impl Bits for BooleanBufferBuilder {
+    #[inline(always)]
+    fn word(&mut self, word: u64, k: usize) {
+        push_word(self, word, k);
+    }
+}
+
+struct DummyBits;
+
+impl Bits for DummyBits {
+    #[inline(always)]
+    fn word(&mut self, _word: u64, _k: usize) {}
+}
+
+/// The loop of [`list_offsets`]: writes the elements before each list start
+/// to `window[k]`, `k` the starts before it, and the elements after the
+/// levels to `window[starts]`; appends the validity of the lists to `bits`
+/// if `VALID`. Returns the starts. Writes no slot past `window`.
+///
+/// A chunk of 64 levels at a time: masks of the levels that start a list,
+/// that are an element and that are present (compared a chunk at a time,
+/// which vectorizes), then a step per list start, its offset the elements
+/// before it.
+#[inline(always)]
+fn offset_window<O: OffsetSizeTrait, const VALID: bool>(
+    def: Option<&[u8]>,
+    rep: &[u8],
+    list: ListLevels,
+    base: usize,
+    window: &mut [std::mem::MaybeUninit<O>],
+    bits_out: &mut impl Bits,
+) -> usize {
+    let ListLevels {
+        slot_def,
+        elem_def,
+        rep: list_rep,
+    } = list;
     let present = elem_def.saturating_sub(1);
-    let mut elems = base;
-    let mut open = false;
-    let (mut acc, mut bits) = (0u64, 0usize);
-    let mut level = |d: u8, r: u8| {
-        if (d >= slot_def) & (r < list_rep) {
-            if open {
-                // At most `base + rep.len()`, checked above to fit `O`
-                offsets.push(O::usize_as(elems));
-            }
-            open = true;
-            acc |= u64::from(d >= present) << bits;
-            bits += 1;
-            if bits == 64 {
-                if let Some(v) = validity.as_deref_mut() {
-                    push_word(v, acc, 64);
-                }
-                (acc, bits) = (0, 0);
-            }
-        }
-        elems += usize::from((d >= elem_def) & (r <= list_rep));
+    let mut w = Window {
+        elems: base,
+        k: 0,
+        acc: 0,
+        bits: 0,
     };
     match def {
-        None => rep.iter().for_each(|&r| level(u8::MAX, r)),
-        Some(def) => def.iter().zip(rep).for_each(|(&d, &r)| level(d, r)),
+        // Every level at the maximum: a slot, present, and an element if
+        // its repetition level is at most the elements'
+        None => {
+            let (chunks, rest) = rep.as_chunks::<64>();
+            let masks = |r: &[u8]| {
+                let start = mask(r.iter().map(|&r| r < list_rep));
+                let elem = mask(r.iter().map(|&r| r <= list_rep));
+                (start, elem, u64::MAX)
+            };
+            for r in chunks {
+                w.chunk::<O, VALID>(masks(r), window, bits_out);
+            }
+            w.chunk::<O, VALID>(masks(rest), window, bits_out);
+        }
+        Some(def) => {
+            let masks = |d: &[u8], r: &[u8]| {
+                let pairs = || d.iter().zip(r);
+                let start = mask(pairs().map(|(&d, &r)| (d >= slot_def) & (r < list_rep)));
+                let elem = mask(pairs().map(|(&d, &r)| (d >= elem_def) & (r <= list_rep)));
+                let present = match VALID {
+                    true => mask(d.iter().map(|&d| d >= present)),
+                    false => 0,
+                };
+                (start, elem, present)
+            };
+            let (chunks, rest) = def.as_chunks::<64>();
+            let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
+            for (d, r) in chunks.iter().zip(rep_chunks) {
+                w.chunk::<O, VALID>(masks(d, r), window, bits_out);
+            }
+            w.chunk::<O, VALID>(masks(rest, rep_rest), window, bits_out);
+        }
     }
-    if open {
-        offsets.push(O::usize_as(elems));
+    if let Some(slot) = window.get_mut(w.k) {
+        slot.write(O::usize_as(w.elems));
     }
-    if let Some(v) = validity {
-        push_word(v, acc, bits);
+    if VALID {
+        bits_out.word(w.acc, w.bits);
     }
-    Ok(starts)
+    w.k
+}
+
+/// The bits of at most 64 conditions, the first the lowest.
+#[inline(always)]
+fn mask(bits: impl Iterator<Item = bool>) -> u64 {
+    bits.take(64)
+        .enumerate()
+        .fold(0u64, |w, (i, b)| w | (u64::from(b) << i))
+}
+
+/// The state of [`offset_window`] between chunks.
+struct Window {
+    /// The elements before the chunk.
+    elems: usize,
+    /// The list starts before the chunk.
+    k: usize,
+    /// The validity bits not appended yet, and how many.
+    acc: u64,
+    bits: usize,
+}
+
+impl Window {
+    /// Takes the list starts of a chunk whose masks are `(start, elem,
+    /// present)`.
+    #[inline(always)]
+    fn chunk<O: OffsetSizeTrait, const VALID: bool>(
+        &mut self,
+        (start, elem, present): (u64, u64, u64),
+        window: &mut [std::mem::MaybeUninit<O>],
+        bits_out: &mut impl Bits,
+    ) {
+        let mut m = start;
+        while m != 0 {
+            let p = m.trailing_zeros();
+            let before = (elem & ((1u64 << p) - 1)).count_ones() as usize;
+            // At most `base + rep.len()`, checked by the caller to fit `O`
+            if let Some(slot) = window.get_mut(self.k) {
+                slot.write(O::usize_as(self.elems + before));
+            }
+            self.k += 1;
+            if VALID {
+                self.acc |= ((present >> p) & 1) << self.bits;
+                self.bits += 1;
+                if self.bits == 64 {
+                    bits_out.word(self.acc, 64);
+                    (self.acc, self.bits) = (0, 0);
+                }
+            }
+            m &= m - 1;
+        }
+        self.elems += elem.count_ones() as usize;
+    }
 }
 
 #[cfg(test)]
@@ -629,6 +871,63 @@ mod tests {
             assert!(check_nesting(&def2, &[0, 1], &list_defs, 0).is_err());
         }
         assert!(check_nesting(&[1], &[], &[1], 0).is_err());
+    }
+
+    #[test]
+    fn nesting_check_matches_the_reference() {
+        // The rule of `check_nesting`, a level at a time
+        fn fits(def: &[u8], rep: &[u8], list_defs: &[u8], prev_def: u8) -> bool {
+            let mut prev = prev_def;
+            def.iter().zip(rep).all(|(&d, &r)| {
+                let need = match r {
+                    0 => Some(0),
+                    r => list_defs.get(usize::from(r) - 1).copied(),
+                };
+                let ok = need.is_some_and(|n| d.min(prev) >= n);
+                prev = d;
+                ok
+            })
+        }
+        let mut rng = StdRng::seed_from_u64(6);
+        for _ in 0..3000 {
+            let depth = rng.random_range(1..11);
+            let mut list_defs = Vec::new();
+            let mut d = 0u8;
+            for _ in 0..depth {
+                // Mostly ascending, as nested lists are; sometimes not
+                d = match rng.random_bool(0.05) {
+                    true => rng.random_range(0..=d.max(1)),
+                    false => d + rng.random_range(1..3),
+                };
+                list_defs.push(d);
+            }
+            let max_def = d.max(1) + 1;
+            let n = rng.random_range(0..300);
+            let def: Vec<u8> = (0..n).map(|_| rng.random_range(0..=max_def)).collect();
+            // Mostly well-formed repetition levels
+            let rep: Vec<u8> = (0..n)
+                .map(|_| match rng.random_bool(0.002) {
+                    true => rng.random_range(0..=255),
+                    false => rng.random_range(0..=depth as u8),
+                })
+                .collect();
+            let prev = rng.random_range(0..=max_def);
+            let want = fits(&def, &rep, &list_defs, prev);
+            assert_eq!(check_nesting(&def, &rep, &list_defs, prev).is_ok(), want);
+            // Levels that fit, then one that may not, anywhere
+            if !list_defs.windows(2).all(|w| w[0] < w[1]) {
+                continue;
+            }
+            let (def, rep) = nested_levels(&mut rng, 60, &list_defs, max_def);
+            check_nesting(&def, &rep, &list_defs, 0).unwrap();
+            if !def.is_empty() {
+                let mut bad = rep.clone();
+                let at = rng.random_range(0..bad.len());
+                bad[at] = rng.random_range(1..=255);
+                let want = fits(&def, &bad, &list_defs, 0);
+                assert_eq!(check_nesting(&def, &bad, &list_defs, 0).is_ok(), want);
+            }
+        }
     }
 
     /// Reference [`slot_bits`].

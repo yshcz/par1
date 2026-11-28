@@ -334,6 +334,99 @@ impl Ahead {
     }
 }
 
+/// The levels [`LeafChunk::scan`] counts at a time without a branch.
+const SCAN_CHUNK: usize = 64;
+
+/// The tables of the estimate of a level (see [`LevelCost`]).
+struct Costs<'a> {
+    base: u64,
+    by_def: &'a [u64; 256],
+    by_rep: &'a [u64; 256],
+    /// The estimate of a level (without its value bytes) by repetition
+    /// level times 16 plus definition level, if both maxima are below 16.
+    pair: Option<&'a [u64; 256]>,
+    /// The value bits of a level at the maximum definition level, the only
+    /// one with value bits.
+    value: u64,
+    max_def: u8,
+}
+
+impl Costs<'_> {
+    /// Counts the estimates of the levels `rep` and `def` of a chunk, the
+    /// first at position `at`, from the running estimates `start` (without
+    /// and with the value bytes), a row open before them if `open`: appends
+    /// the end of every row they end to `ends`, and returns the estimates
+    /// after them. The same sums as the loop of [`LeafChunk::scan`], which
+    /// has no row end before a level of repetition level 0 that starts the
+    /// chunk without a row open.
+    ///
+    /// The running sums of the levels' own estimates come first, a level at
+    /// a time without a branch; then a step per row end, which adds the
+    /// estimates of the row ends before it.
+    #[inline]
+    fn chunk(
+        &self,
+        rep: &[u8; SCAN_CHUNK],
+        def: &[u8; SCAN_CHUNK],
+        start: (u64, u64),
+        open: bool,
+        at: u64,
+        ends: &mut Vec<RowEnd>,
+    ) -> (u64, u64) {
+        // Before each level: the estimates of the levels before it in the
+        // chunk, without the row ends and the value bytes
+        let mut before = [0u64; SCAN_CHUNK];
+        let mut sum = 0u64;
+        match self.pair {
+            Some(pair) => {
+                for (j, (&r, &d)) in rep.iter().zip(def).enumerate() {
+                    before[j] = sum;
+                    sum += pair[usize::from((r << 4) | (d & 15))];
+                }
+            }
+            None => {
+                for (j, (&r, &d)) in rep.iter().zip(def).enumerate() {
+                    before[j] = sum;
+                    sum += self.base
+                        + self.by_def[usize::from(d)].saturating_sub(self.by_rep[usize::from(r)]);
+                }
+            }
+        }
+        let at_max = match self.value {
+            0 => 0,
+            _ => def
+                .iter()
+                .enumerate()
+                .fold(0u64, |w, (j, &d)| w | (u64::from(d == self.max_def) << j)),
+        };
+        let mut row_ends = rep
+            .iter()
+            .enumerate()
+            .fold(0u64, |w, (j, &r)| w | (u64::from(r == 0) << j));
+        if !open {
+            row_ends &= !1;
+        }
+        let (bits, soft) = start;
+        let mut k = 0;
+        while row_ends != 0 {
+            let j = row_ends.trailing_zeros() as usize;
+            k += 1;
+            let own = before[j % SCAN_CHUNK] + k * ROW_END_BITS;
+            ends.push(RowEnd {
+                at: at + j as u64,
+                bits: bits + own,
+                soft: soft + own + self.value * u64::from((at_max & ((1 << j) - 1)).count_ones()),
+            });
+            row_ends &= row_ends - 1;
+        }
+        let own = sum + k * ROW_END_BITS;
+        (
+            bits + own,
+            soft + own + self.value * u64::from(at_max.count_ones()),
+        )
+    }
+}
+
 /// What a scan of decoded levels stopped at.
 enum Scanned {
     /// The rows asked for are whole.
@@ -355,6 +448,9 @@ pub(super) struct LeafChunk<F: Family> {
     by_def: Box<[u64; 256]>,
     by_rep: Box<[u64; 256]>,
     value_bits: Box<[u64; 256]>,
+    /// The estimate of a level without its value bytes by repetition level
+    /// times 16 plus definition level, if both maxima are below 16.
+    pair: Option<Box<[u64; 256]>>,
     /// The most estimated bits of a level at repetition level 0, with the
     /// value bits: a row of a leaf without lists.
     row_bits: u64,
@@ -406,6 +502,15 @@ impl<F: Family> LeafChunk<F> {
             .map(|d| base + by_def[d].saturating_sub(by_rep[0]) + value_bits[d])
             .max()
             .unwrap_or(base);
+        let pair = (shape.max_def < 16 && shape.max_rep() < 16).then(|| {
+            let mut pair = Box::new([0u64; 256]);
+            for r in 0..=usize::from(shape.max_rep()) {
+                for d in 0..=usize::from(shape.max_def) {
+                    pair[(r << 4) | d] = base + by_def[d].saturating_sub(by_rep[r]);
+                }
+            }
+            pair
+        });
         Self {
             pages,
             family,
@@ -413,6 +518,7 @@ impl<F: Family> LeafChunk<F> {
             by_def,
             by_rep,
             value_bits,
+            pair,
             row_bits,
             dictionary: Dictionary::new(),
             loaded: VecDeque::new(),
@@ -605,6 +711,7 @@ impl<F: Family> LeafChunk<F> {
             by_def,
             by_rep,
             value_bits,
+            pair,
             shape,
             rows_begun,
             num_rows,
@@ -616,6 +723,42 @@ impl<F: Family> LeafChunk<F> {
         let rep = a.rep.get(start..).unwrap_or_default();
         let def = a.def.get(start..).unwrap_or_default();
         let mut i = start;
+
+        // Whole chunks that start no row past the row group's, end fewer
+        // rows than those wanted and stay within both stops, without a
+        // branch per level; the chunk where the scan stops goes through
+        // the loop below, level by level
+        let costs = Costs {
+            base,
+            by_def,
+            by_rep,
+            pair: pair.as_deref(),
+            value: value_bits[usize::from(shape.max_def)],
+            max_def: shape.max_def,
+        };
+        let (rep_chunks, _) = rep.as_chunks::<SCAN_CHUNK>();
+        let (def_chunks, _) = def.as_chunks::<SCAN_CHUNK>();
+        for (r, d) in rep_chunks.iter().zip(def_chunks) {
+            let starts = count_eq(r, 0);
+            let ready = a.ends.len() - a.ends_head;
+            if *rows_begun + starts as u64 > *num_rows || ready + starts >= want {
+                break;
+            }
+            let at = a.offset + i as u64;
+            let len = a.ends.len();
+            let (b, s) = costs.chunk(r, d, (bits, soft), a.open, at, &mut a.ends);
+            if b > stop_hard || s > stop_soft {
+                a.ends.truncate(len);
+                break;
+            }
+            (bits, soft) = (b, s);
+            a.open = true;
+            *rows_begun += starts as u64;
+            i += SCAN_CHUNK;
+        }
+        let rep = a.rep.get(i..).unwrap_or_default();
+        let def = a.def.get(i..).unwrap_or_default();
+
         let mut result = Scanned::More;
         for (&r, &d) in rep.iter().zip(def) {
             if r == 0 {
@@ -1240,5 +1383,82 @@ impl Family for NullValues {
 
     fn finish(&mut self, len: usize, _nulls: Option<NullBuffer>) -> Result<ArrayRef> {
         Ok(Arc::new(NullArray::new(len)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::prelude::*;
+
+    /// [`Costs::chunk`], with and without the table by both levels, gives
+    /// the row ends and estimates of the scan's loop, a level at a time.
+    #[test]
+    fn chunks_count_as_the_level_loop() {
+        let mut rng = StdRng::seed_from_u64(7);
+        for _ in 0..2000 {
+            let max_def = rng.random_range(0..20u8);
+            let max_rep = rng.random_range(0..20u8);
+            let base = rng.random_range(0..100);
+            let mut by_def = Box::new([0u64; 256]);
+            let mut by_rep = Box::new([0u64; 256]);
+            for d in by_def.iter_mut().take(usize::from(max_def) + 1) {
+                *d = rng.random_range(0..1000);
+            }
+            for r in by_rep.iter_mut().take(usize::from(max_rep) + 1) {
+                *r = rng.random_range(0..1000);
+            }
+            let value = match rng.random_bool(0.5) {
+                true => rng.random_range(1..500),
+                false => 0,
+            };
+            let mut pair = Box::new([0u64; 256]);
+            for r in 0..=usize::from(max_rep.min(15)) {
+                for d in 0..=usize::from(max_def.min(15)) {
+                    pair[(r << 4) | d] = base + by_def[d].saturating_sub(by_rep[r]);
+                }
+            }
+            let starts = rng.random_range(0.0..1.0);
+            let rep: [u8; SCAN_CHUNK] = std::array::from_fn(|_| match rng.random_bool(starts) {
+                true => 0,
+                false => rng.random_range(0..=max_rep),
+            });
+            let def: [u8; SCAN_CHUNK] = std::array::from_fn(|_| rng.random_range(0..=max_def));
+            let open = rng.random_bool(0.5);
+            let bits = rng.random_range(0..1u64 << 40);
+            let start = (bits, bits + rng.random_range(0..1u64 << 30));
+            let at = rng.random_range(0..1u64 << 40);
+
+            let (mut b, mut s, mut o) = (start.0, start.1, open);
+            let mut want = Vec::new();
+            for (j, (&r, &d)) in rep.iter().zip(&def).enumerate() {
+                if r == 0 && o {
+                    b += ROW_END_BITS;
+                    s += ROW_END_BITS;
+                    want.push((at + j as u64, b, s));
+                }
+                let cost = base + by_def[usize::from(d)].saturating_sub(by_rep[usize::from(r)]);
+                b += cost;
+                s += cost + if d == max_def { value } else { 0 };
+                o = true;
+            }
+
+            let fits = max_def < 16 && max_rep < 16;
+            for pair in [fits.then_some(&*pair), None] {
+                let costs = Costs {
+                    base,
+                    by_def: &by_def,
+                    by_rep: &by_rep,
+                    pair,
+                    value,
+                    max_def,
+                };
+                let mut ends = Vec::new();
+                let got = costs.chunk(&rep, &def, start, open, at, &mut ends);
+                assert_eq!(got, (b, s));
+                let ends: Vec<_> = ends.iter().map(|e| (e.at, e.bits, e.soft)).collect();
+                assert_eq!(ends, want);
+            }
+        }
     }
 }

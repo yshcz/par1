@@ -127,6 +127,49 @@ fn same_bits(a: &[u8], b: &[u8], len: usize) -> bool {
     x.iter().eq(y.iter()) && x.remainder_bits() == y.remainder_bits()
 }
 
+/// Whether the levels `a` and `b` are the same once capped: of one length,
+/// the definition levels equal up to `def_cap` (a level of `None` stands
+/// for the maximum, above it), and the repetition levels up to `rep_cap`,
+/// or both without. A kernel whose result depends on the levels only
+/// through their capped values gives the same for both.
+fn same_capped(a: &SlotLevels<'_>, b: &SlotLevels<'_>, def_cap: u8, rep_cap: u8) -> bool {
+    let len = a.len;
+    let fits = |l: Option<&[u8]>| l.is_none_or(|l| l.len() == len);
+    if b.len != len || ![a.def, b.def, a.rep, b.rep].into_iter().all(fits) {
+        return false;
+    }
+    let defs = match (a.def, b.def) {
+        (None, None) => true,
+        (Some(x), Some(y)) => capped_eq(x, y, def_cap),
+        (Some(x), None) | (None, Some(x)) => at_least(x, def_cap),
+    };
+    defs && match (a.rep, b.rep) {
+        (None, None) => true,
+        (Some(x), Some(y)) => capped_eq(x, y, rep_cap),
+        _ => false,
+    }
+}
+
+/// Whether `x` and `y`, of one length, are equal once capped at `cap`.
+fn capped_eq(x: &[u8], y: &[u8], cap: u8) -> bool {
+    let (xc, xr) = x.as_chunks::<64>();
+    let (yc, yr) = y.as_chunks::<64>();
+    let differ = |x: &[u8], y: &[u8]| {
+        x.iter()
+            .zip(y)
+            .fold(0u8, |acc, (&a, &b)| acc | (a.min(cap) ^ b.min(cap)))
+            != 0
+    };
+    !xc.iter().zip(yc).any(|(x, y)| differ(x, y)) && !differ(xr, yr)
+}
+
+/// Whether every level of `x` is at least `cap`.
+fn at_least(x: &[u8], cap: u8) -> bool {
+    let (chunks, rest) = x.as_chunks::<64>();
+    let below = |x: &[u8]| x.iter().fold(false, |acc, &a| acc | (a < cap));
+    !chunks.iter().any(|c| below(c)) && !below(rest)
+}
+
 /// The validity of `bits` (of `len` slots), `None` without a null.
 fn nulls(bits: BooleanBufferBuilder) -> Option<NullBuffer> {
     let mut bits = bits;
@@ -234,10 +277,17 @@ fn struct_validity(
 ) -> Result<Option<NullBuffer>> {
     let ((leaf, batch), others) = leaves_of(node, leaves, levels)?;
     let mut bits = BooleanBufferBuilder::new(0);
-    let (slots, set) = slot_bits(&slot_levels(node, leaf, batch), node.def, &mut bits)?;
+    let first = slot_levels(node, leaf, batch);
+    let (slots, set) = slot_bits(&first, node.def, &mut bits)?;
     for (leaf, batch) in others {
+        let levels = slot_levels(node, leaf, batch);
+        // The validity is a function of the levels capped at the struct's
+        // definition level and one past its slot repetition level
+        if same_capped(&first, &levels, node.def, node.slot_rep.saturating_add(1)) {
+            continue;
+        }
         let other = scratch.bits();
-        let (n, s) = slot_bits(&slot_levels(node, leaf, batch), node.def, other)?;
+        let (n, s) = slot_bits(&levels, node.def, other)?;
         if n != slots || s != set || !same_bits(bits.as_slice(), other.as_slice(), slots) {
             return Err(disagree(node, "validity"));
         }
@@ -273,7 +323,25 @@ fn lists<O: Offset>(
         nullable.then_some(&mut validity),
         &mut offsets,
     )?;
+    let first = SlotLevels {
+        len: batch.len,
+        def: batch.def(),
+        rep: Some(batch.rep),
+        slot_def: 0,
+        slot_rep: 0,
+    };
     for (_, batch) in others {
+        // The offsets and validity are a function of the levels capped at
+        // the element level and one past the elements' repetition level
+        let levels = SlotLevels {
+            len: batch.len,
+            def: batch.def(),
+            rep: Some(batch.rep),
+            ..first
+        };
+        if same_capped(&first, &levels, node.def, node.rep.saturating_add(1)) {
+            continue;
+        }
         let (other, bits) = O::scratch(scratch);
         other.clear();
         other.push(O::usize_as(0));
@@ -507,4 +575,92 @@ fn strip_nulls(node: &Node, data: ArrayData) -> Result<(ArrayData, bool)> {
         builder = builder.nulls(None);
     }
     Ok((builder.build().map_err(arrow_error(node))?, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::prelude::*;
+
+    /// Levels the shortcut of the checks between leaves calls the same
+    /// give the same slot validity and list offsets, and it calls levels
+    /// that differ once capped different.
+    #[test]
+    fn capped_levels_that_match_give_the_same_slots_and_lists() {
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut same = 0;
+        for _ in 0..3000 {
+            let n = rng.random_range(0..200);
+            let def: Vec<u8> = (0..n).map(|_| rng.random_range(0..5)).collect();
+            let rep: Vec<u8> = (0..n).map(|_| rng.random_range(0..3)).collect();
+            // The other leaf: the same levels, some changed, some raised
+            // above the caps
+            let mut def2 = def.clone();
+            let mut rep2 = rep.clone();
+            for _ in 0..rng.random_range(0..3) {
+                if n > 0 {
+                    let i = rng.random_range(0..n);
+                    match rng.random_range(0..4) {
+                        0 => def2[i] = rng.random_range(0..5),
+                        1 => rep2[i] = rng.random_range(0..3),
+                        2 => def2[i] = def2[i].max(rng.random_range(0..8)),
+                        _ => rep2[i] = rep2[i].max(rng.random_range(0..5)),
+                    }
+                }
+            }
+            let (slot_def, def_cap) = (rng.random_range(0..3), rng.random_range(2..5));
+            let (slot_rep, list_rep) = (rng.random_range(0..2), rng.random_range(1..3));
+            fn pick(l: &[u8], none: bool) -> Option<&[u8]> {
+                (!none).then_some(l)
+            }
+            let (none_a, none_b) = (rng.random_bool(0.1), rng.random_bool(0.1));
+            let a = SlotLevels {
+                len: n,
+                def: pick(&def, none_a),
+                rep: Some(&rep),
+                slot_def,
+                slot_rep,
+            };
+            let b = SlotLevels {
+                def: pick(&def2, none_b),
+                rep: Some(&rep2),
+                ..a
+            };
+
+            // Struct validity, capped at its level and one past its slot
+            // repetition level
+            if same_capped(&a, &b, def_cap, slot_rep + 1) {
+                same += 1;
+                let (mut x, mut y) = (BooleanBufferBuilder::new(0), BooleanBufferBuilder::new(0));
+                let rx = slot_bits(&a, def_cap, &mut x).unwrap();
+                let ry = slot_bits(&b, def_cap, &mut y).unwrap();
+                assert_eq!(rx, ry);
+                assert_eq!(x.finish(), y.finish());
+            }
+            // List offsets, capped at the element level and one past the
+            // elements' repetition level
+            let list = ListLevels {
+                slot_def,
+                elem_def: def_cap,
+                rep: list_rep,
+            };
+            if same_capped(&a, &b, def_cap, list_rep + 1) {
+                let (mut ox, mut oy) = (vec![0i32], vec![0i32]);
+                let (mut x, mut y) = (BooleanBufferBuilder::new(0), BooleanBufferBuilder::new(0));
+                list_offsets(a.def, &rep, list, Some(&mut x), &mut ox).unwrap();
+                list_offsets(b.def, &rep2, list, Some(&mut y), &mut oy).unwrap();
+                assert_eq!(ox, oy);
+                assert_eq!(x.finish(), y.finish());
+            }
+            // Levels that differ below the caps are never the same
+            let differ = (0..n).any(|i| {
+                let d = |l: Option<&[u8]>| l.map_or(def_cap, |l| l[i].min(def_cap));
+                d(a.def) != d(b.def) || rep[i].min(list_rep + 1) != rep2[i].min(list_rep + 1)
+            });
+            if differ {
+                assert!(!same_capped(&a, &b, def_cap, list_rep + 1));
+            }
+        }
+        assert!(same > 100, "{same}");
+    }
 }

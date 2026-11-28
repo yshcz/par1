@@ -64,7 +64,7 @@ use std::mem::MaybeUninit;
 use par1_format::errors::{ParquetError, Result};
 
 use super::binary_packed::DeltaInt;
-use crate::bitpack::unpack32;
+use crate::bitpack::unpack32_with;
 use crate::buffers::reserve;
 
 /// Deltas unpacked per call of the unpack kernel: 4 groups of 32.
@@ -133,9 +133,10 @@ fn padded(src: &[u8], start: usize) -> [u8; 256] {
 }
 
 /// Unpacks 32 values of `W` (33 to 64) bits each from the first `4 * W` bytes
-/// of `input`, LSB first.
+/// of `input`, LSB first, handing value `i` to `put(i, value)` (written to
+/// their destination, the values skip a copy through the stack).
 #[inline(always)]
-fn unpack32_wide<const W: usize>(input: &[u8]) -> [u64; 32] {
+fn unpack32_wide<const W: usize>(input: &[u8], mut put: impl FnMut(usize, u64)) {
     let input = &input[..4 * W];
     // One word more than the values span, so that a value read across two
     // words never indexes past the end
@@ -149,7 +150,6 @@ fn unpack32_wide<const W: usize>(input: &[u8]) -> [u64; 32] {
     }
 
     let mask = u64::MAX >> (64 - W);
-    let mut out = [0u64; 32];
     unroll32!(i => {
         let bit = i * W;
         let (w, s) = (bit / 64, bit % 64);
@@ -159,9 +159,8 @@ fn unpack32_wide<const W: usize>(input: &[u8]) -> [u64; 32] {
             v |= words[w + 1] << (64 - s);
         }
 
-        out[i] = v & mask;
+        put(i, v & mask);
     });
-    out
 }
 
 /// [`DeltaValue::unpack`] at a bit width `W` of 1 to 32.
@@ -169,11 +168,11 @@ fn unpack32_wide<const W: usize>(input: &[u8]) -> [u64; 32] {
 fn unpack_narrow<const W: usize, L: Copy>(src: &[u8], out: &mut [L], conv: impl Fn(u32) -> L) {
     for (g, dst) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
         let start = 4 * W * g;
-        let values = match src.get(start..start + 4 * W) {
-            Some(bytes) => unpack32::<W>(bytes),
-            None => unpack32::<W>(&padded(src, start)),
-        };
-        *dst = values.map(&conv);
+        let put = |i: usize, v| dst[i] = conv(v);
+        match src.get(start..start + 4 * W) {
+            Some(bytes) => unpack32_with::<W>(bytes, put),
+            None => unpack32_with::<W>(&padded(src, start), put),
+        }
     }
 }
 
@@ -182,11 +181,11 @@ fn unpack_narrow<const W: usize, L: Copy>(src: &[u8], out: &mut [L], conv: impl 
 fn unpack_wide<const W: usize, L: Copy>(src: &[u8], out: &mut [L], conv: impl Fn(u64) -> L) {
     for (g, dst) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
         let start = 4 * W * g;
-        let values = match src.get(start..start + 4 * W) {
-            Some(bytes) => unpack32_wide::<W>(bytes),
-            None => unpack32_wide::<W>(&padded(src, start)),
-        };
-        *dst = values.map(&conv);
+        let put = |i: usize, v| dst[i] = conv(v);
+        match src.get(start..start + 4 * W) {
+            Some(bytes) => unpack32_wide::<W>(bytes, put),
+            None => unpack32_wide::<W>(&padded(src, start), put),
+        }
     }
 }
 
@@ -678,7 +677,25 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
 
             let k = (32 * groups - skip).min(dst.len());
             let (head, rest) = std::mem::take(&mut dst).split_at_mut(k);
-            for (d, &r) in head.iter_mut().zip(&deltas[skip..]) {
+            let deltas = deltas.get(skip..skip + k).unwrap_or_default();
+            // Four values at a time: their sums from `last` are independent
+            // of it but for one addition each, so that `last` advances by
+            // one addition per four values (the additions wrap, so the
+            // order does not change the sums)
+            let (heads, head_rest) = head.as_chunks_mut::<4>();
+            let (quads, quad_rest) = deltas.as_chunks::<4>();
+            for (d, r) in heads.iter_mut().zip(quads) {
+                let a0 = T::add(min, r[0]);
+                let a1 = T::add(a0, T::add(min, r[1]));
+                let a2 = T::add(a1, T::add(min, r[2]));
+                let a3 = T::add(a2, T::add(min, r[3]));
+                d[0].write(f(T::value(T::add(last, a0))));
+                d[1].write(f(T::value(T::add(last, a1))));
+                d[2].write(f(T::value(T::add(last, a2))));
+                d[3].write(f(T::value(T::add(last, a3))));
+                last = T::add(last, a3);
+            }
+            for (d, &r) in head_rest.iter_mut().zip(quad_rest) {
                 last = T::add(last, T::add(min, r));
                 d.write(f(T::value(last)));
             }

@@ -28,7 +28,7 @@ use arrow_array::OffsetSizeTrait;
 use arrow_buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 use par1_format::errors::{ParquetError, Result};
 
-use crate::bitpack::{Lanes, Whole32, unpack_into, unpack32, with_bit_width};
+use crate::bitpack::{Lanes, Whole32, unpack_into, unpack32, unpack32_with, with_bit_width};
 use crate::buffers::{ByteOut, as_uninit, reserve};
 use crate::rle::{HybridDecoder, Run};
 use crate::spread::{Validity, scatter};
@@ -284,7 +284,7 @@ fn gather_packed<const W: usize, S: Source + ?Sized>(
         for d in groups.chunks_mut(BLOCK) {
             let block = &mut block[..d.len()];
             for (b, src) in block.as_chunks_mut::<32>().0.iter_mut().zip(&mut bytes) {
-                *b = unpack32::<W>(src);
+                unpack32_with::<W>(src, |i, v| b[i] = v);
             }
             check_indices(block, dict.len())?;
             // SAFETY: every index is below `dict.len()`

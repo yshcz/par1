@@ -65,7 +65,7 @@ use arrow_array::OffsetSizeTrait;
 use par1_format::errors::{ParquetError, Result};
 
 use super::decode::DeltaBitPackDecoder;
-use crate::buffers::{offset_room, reserve};
+use crate::buffers::{append_prefixed, append_two, offset_room, reserve};
 #[cfg(doc)]
 use crate::plain::decode::MAX_DECIMAL_LEN;
 use crate::plain::decode::{DecimalNative, decimal_error, decimal_from_be};
@@ -757,14 +757,12 @@ impl<'a> DeltaByteArrayDecoder<'a> {
                 if len > room - (start - base) {
                     return Ok(false);
                 }
-                reserve(values, len)?;
                 // `p` is at most the length of the value before, which
                 // `walk` checked
                 match last {
-                    Some(at) => values.extend_from_within(at..at + p),
-                    None => values.extend_from_slice(&prev[..p]),
+                    Some(at) => append_prefixed(values, at, p, s)?,
+                    None => append_two(values, prev.get(..p).unwrap_or_default(), s)?,
                 }
-                values.extend_from_slice(s);
                 offsets.push(O::usize_as(values.len()));
                 last = Some(start);
                 Ok(true)
@@ -876,16 +874,13 @@ impl<'a> DeltaByteArrayDecoder<'a> {
                             .ok()
                             .filter(|_| u32::try_from(len).is_ok())
                             .ok_or_else(|| view_overflow(len, start))?;
-                        reserve(data, len)?;
                         match last {
                             Some(v) if view_len(v) > 12 => {
-                                let from = view_offset(v);
-                                data.extend_from_within(from..from + p);
+                                append_prefixed(data, view_offset(v), p, s)?;
                             }
-                            Some(v) => data.extend_from_slice(&v.to_le_bytes()[4..4 + p]),
-                            None => data.extend_from_slice(&prev[..p]),
+                            Some(v) => append_two(data, &v.to_le_bytes()[4..4 + p], s)?,
+                            None => append_two(data, prev.get(..p).unwrap_or_default(), s)?,
                         }
-                        data.extend_from_slice(s);
                         let value = &data[start..];
                         if utf8 && !is_utf8(value) {
                             return Err(invalid_utf8());

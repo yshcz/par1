@@ -81,20 +81,20 @@ pub(crate) fn props() -> (OldProperties, WriterProperties) {
     (old, new)
 }
 
-fn rng(seed: u64) -> StdRng {
+pub(crate) fn rng(seed: u64) -> StdRng {
     StdRng::seed_from_u64(seed)
 }
 
-fn single(name: &str, array: ArrayRef) -> RecordBatch {
+pub(crate) fn single(name: &str, array: ArrayRef) -> RecordBatch {
     let field = Field::new(name, array.data_type().clone(), array.null_count() > 0);
     RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array]).unwrap()
 }
 
-fn nullable<T>(rng: &mut StdRng, null_density: f64, value: T) -> Option<T> {
+pub(crate) fn nullable<T>(rng: &mut StdRng, null_density: f64, value: T) -> Option<T> {
     (!rng.random_bool(null_density)).then_some(value)
 }
 
-fn i64_random(rows: usize, null_density: f64) -> RecordBatch {
+pub(crate) fn i64_random(rows: usize, null_density: f64) -> RecordBatch {
     let mut rng = rng(1);
     let array: Int64Array = (0..rows)
         .map(|_| {
@@ -227,7 +227,7 @@ fn str_sorted_urls(rows: usize) -> RecordBatch {
 }
 
 /// A URL of the shape of [`str_sorted_urls`]: 67 bytes, the first 41 shared.
-fn url(rng: &mut StdRng) -> String {
+pub(crate) fn url(rng: &mut StdRng) -> String {
     format!(
         "https://www.example.com/catalog/category-{:03}/products/item-{:08}",
         rng.random_range(0..200),
@@ -265,7 +265,7 @@ fn string_column(rng: &mut StdRng, values: Vec<String>, null_density: f64) -> Re
 /// `rows` values from `one`: each drawn independently if `cardinality` is
 /// `None` (unique for the shapes used), else drawn uniformly from that many
 /// distinct ones; sorted if `sorted`.
-fn shaped(
+pub(crate) fn shaped(
     rows: usize,
     seed: u64,
     cardinality: Option<usize>,
@@ -292,7 +292,7 @@ fn shaped(
 }
 
 /// Random alphanumeric strings of 4 to 48 bytes.
-fn varlen(rng: &mut StdRng) -> String {
+pub(crate) fn varlen(rng: &mut StdRng) -> String {
     let len = rng.random_range(4..=48);
     random_string(rng, len)
 }
@@ -443,7 +443,7 @@ fn i32_random(rows: usize) -> RecordBatch {
     single("i32", Arc::new(array))
 }
 
-fn f64_random(rows: usize, null_density: f64) -> RecordBatch {
+pub(crate) fn f64_random(rows: usize, null_density: f64) -> RecordBatch {
     let mut rng = rng(5);
     let array: Float64Array = (0..rows)
         .map(|_| {
