@@ -21,14 +21,24 @@ use rand::prelude::*;
 use super::generate::{CODECS, array};
 use super::{ChunkMeta, ChunkOptions, ColumnChunkReader, chunks, drain};
 
-fn column(physical: PhysicalType, max_def: i16, max_rep: i16) -> ColumnDescriptor {
+pub(super) fn column(physical: PhysicalType, max_def: i16, max_rep: i16) -> ColumnDescriptor {
+    column_of_length(physical, max_def, max_rep, 4)
+}
+
+/// A column `c`, of `length` bytes if it is a `FIXED_LEN_BYTE_ARRAY`.
+pub(super) fn column_of_length(
+    physical: PhysicalType,
+    max_def: i16,
+    max_rep: i16,
+    length: i32,
+) -> ColumnDescriptor {
     let repetition = match max_def {
         0 => Repetition::REQUIRED,
         _ => Repetition::OPTIONAL,
     };
     let mut builder = PrimitiveType::builder("c", physical).with_repetition(repetition);
     if physical == PhysicalType::FIXED_LEN_BYTE_ARRAY {
-        builder = builder.with_length(4);
+        builder = builder.with_length(length);
     }
     ColumnDescriptor::new(
         Arc::new(builder.build().unwrap()),
@@ -38,16 +48,15 @@ fn column(physical: PhysicalType, max_def: i16, max_rep: i16) -> ColumnDescripto
     )
 }
 
-fn meta(num_values: u64, codec: CompressionCodec) -> ChunkMeta {
+pub(super) fn meta(num_values: u64, codec: CompressionCodec) -> ChunkMeta {
     ChunkMeta {
         codec,
         num_values,
-        max_page_size: 1 << 20,
         file_offset: 1000,
     }
 }
 
-fn reader(
+pub(super) fn reader(
     chunk: Vec<u8>,
     column: &ColumnDescriptor,
     meta: &ChunkMeta,
@@ -62,7 +71,7 @@ fn reader(
     )
 }
 
-fn v1(num_values: u32, encoding: Encoding, body: &[u8], uncompressed: usize) -> Vec<u8> {
+pub(super) fn v1(num_values: u32, encoding: Encoding, body: &[u8], uncompressed: usize) -> Vec<u8> {
     let mut out = Vec::new();
     write_data_page_v1_header(
         &mut out,
@@ -82,11 +91,11 @@ fn v1(num_values: u32, encoding: Encoding, body: &[u8], uncompressed: usize) -> 
     out
 }
 
-fn plain_v1(num_values: u32, encoding: Encoding, body: &[u8]) -> Vec<u8> {
+pub(super) fn plain_v1(num_values: u32, encoding: Encoding, body: &[u8]) -> Vec<u8> {
     v1(num_values, encoding, body, body.len())
 }
 
-fn dictionary(num_values: u32, body: &[u8]) -> Vec<u8> {
+pub(super) fn dictionary(num_values: u32, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     write_dictionary_page_header(
         &mut out,
@@ -104,7 +113,7 @@ fn dictionary(num_values: u32, body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn uleb(mut v: u64) -> Vec<u8> {
+pub(super) fn uleb(mut v: u64) -> Vec<u8> {
     let mut out = Vec::new();
     loop {
         let byte = (v & 0x7f) as u8;
@@ -118,20 +127,20 @@ fn uleb(mut v: u64) -> Vec<u8> {
 }
 
 /// An RLE run of `count` copies of a value of at most 8 bits.
-fn rle_run(count: u64, value: u8) -> Vec<u8> {
+pub(super) fn rle_run(count: u64, value: u8) -> Vec<u8> {
     let mut out = uleb(count << 1);
     out.push(value);
     out
 }
 
 /// Data Page v1 levels: their length, then the runs.
-fn v1_levels(runs: &[u8]) -> Vec<u8> {
+pub(super) fn v1_levels(runs: &[u8]) -> Vec<u8> {
     let mut out = (runs.len() as u32).to_le_bytes().to_vec();
     out.extend_from_slice(runs);
     out
 }
 
-fn int32s(values: &[i32]) -> Vec<u8> {
+pub(super) fn int32s(values: &[i32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
@@ -172,20 +181,60 @@ fn plain_pages_by_hand() {
 #[test]
 fn values_beyond_the_footer() {
     let required = column(PhysicalType::INT32, 0, 0);
-    let mut chunk = plain_v1(10, Encoding::PLAIN, &int32s(&[0; 10]));
-    chunk.extend(plain_v1(10, Encoding::PLAIN, &int32s(&[0; 10])));
+    let values: Vec<i32> = (0..20).collect();
+    let mut chunk = plain_v1(10, Encoding::PLAIN, &int32s(&values[..10]));
+    chunk.extend(plain_v1(10, Encoding::PLAIN, &int32s(&values[10..])));
+    // A page after the footer's count, which is not read at all
+    let mut surplus = chunk.clone();
+    surplus.extend(plain_v1(3, Encoding::PLAIN, &[0xff; 5]));
 
-    // More values in the pages than the footer says
+    // More values in the pages than the footer says: the reader stops at
+    // the footer's count, within a page or at its end
+    for (num_values, data) in [(15, &chunk), (10, &chunk), (20, &surplus), (1, &surplus)] {
+        for target in [DataType::Int32, DataType::Null] {
+            let mut r = reader(
+                data.clone(),
+                &required,
+                &meta(num_values, CompressionCodec::UNCOMPRESSED),
+                &target,
+            )
+            .unwrap();
+            let a = r.read(100).unwrap();
+            assert_eq!(a.len(), num_values as usize, "{num_values} {target}");
+            if target == DataType::Int32 {
+                let want = &values[..num_values as usize];
+                assert_eq!(a.as_primitive::<Int32Type>().values(), want);
+            }
+            assert_eq!(r.read(10).unwrap().len(), 0);
+            assert_eq!(r.rows_left(), 0);
+
+            let mut r = reader(
+                data.clone(),
+                &required,
+                &meta(num_values, CompressionCodec::UNCOMPRESSED),
+                &target,
+            )
+            .unwrap();
+            assert_eq!(r.skip(usize::MAX).unwrap(), num_values as usize);
+            assert_eq!(r.read(10).unwrap().len(), 0);
+        }
+    }
+
+    // The same with nulls: the levels past the count are not read
+    let optional = column(PhysicalType::INT32, 1, 0);
+    let mut body = v1_levels(&[rle_run(3, 1), rle_run(3, 0), rle_run(4, 1)].concat());
+    body.extend(int32s(&[1, 2, 3, 4, 5, 6, 7]));
     let mut r = reader(
-        chunk.clone(),
-        &required,
-        &meta(15, CompressionCodec::UNCOMPRESSED),
+        plain_v1(10, Encoding::PLAIN, &body),
+        &optional,
+        &meta(5, CompressionCodec::UNCOMPRESSED),
         &DataType::Int32,
     )
     .unwrap();
-    assert_eq!(r.read(10).unwrap().len(), 10);
-    let err = r.read(10).unwrap_err();
-    assert!(err.to_string().contains("more than"), "{err}");
+    let a = r.read(10).unwrap();
+    let got: Vec<Option<i32>> = a.as_primitive::<Int32Type>().iter().collect();
+    assert_eq!(got, [Some(1), Some(2), Some(3), None, None]);
+    assert_eq!(r.read(10).unwrap().len(), 0);
 
     // Fewer
     let mut r = reader(
@@ -248,18 +297,36 @@ fn huge_claims_allocate_nothing() {
     assert_eq!(r.skip(usize::MAX).unwrap(), i32::MAX as usize - 1000);
     assert_eq!(r.read(1).unwrap().len(), 0);
 
-    // An uncompressed size beyond the bound of the chunk, and beyond what
-    // the input can hold
+    // An uncompressed size beyond the limit of the options, and beyond
+    // what the input can hold
     let snappy = CompressionCodec::SNAPPY;
-    for size in [i32::MAX as usize, (1 << 20) + 1, 1 << 19] {
+    let limited = ChunkOptions {
+        max_page_size: 1 << 20,
+        ..ChunkOptions::default()
+    };
+    for (size, options) in [
+        (i32::MAX as usize, ChunkOptions::default()),
+        ((1 << 20) + 1, limited),
+        (1 << 19, limited),
+        (1 << 19, ChunkOptions::default()),
+    ] {
         let chunk = v1(
             10,
             Encoding::PLAIN,
             &[0x80, 0x80, 0x80, 0x04, 0, 0, 0, 0],
             size,
         );
-        let mut r = reader(chunk, &required, &meta(10, snappy), &int32).unwrap();
-        assert!(r.read(10).is_err());
+        let mut r = ColumnChunkReader::try_new(
+            Bytes::from(chunk),
+            &required,
+            &meta(10, snappy),
+            &int32,
+            &options,
+        )
+        .unwrap();
+        let err = r.read(10).unwrap_err();
+        let over_limit = size > options.max_page_size;
+        assert_eq!(err.to_string().contains("limit"), over_limit, "{err}");
     }
 
     // A page that claims more bytes than the chunk has
@@ -382,12 +449,18 @@ fn invalid_page_sequences() {
         assert!(drain(&mut r, &mut StdRng::seed_from_u64(0)).is_err());
     }
 
-    // Encodings
+    // Encodings: the format's, not implemented, are NYI naming them; those
+    // the format does not allow for values are invalid
+    #[expect(deprecated, reason = "BIT_PACKED is a code of the format")]
+    let bit_packed = Encoding::BIT_PACKED;
     for (encoding, nyi) in [
         (Encoding::DELTA_BINARY_PACKED, true),
         (Encoding::BYTE_STREAM_SPLIT, true),
         (Encoding::DELTA_LENGTH_BYTE_ARRAY, true),
+        (Encoding::DELTA_BYTE_ARRAY, true),
+        (Encoding::ALP, true),
         (Encoding::RLE, false),
+        (bit_packed, false),
     ] {
         let mut r = reader(
             plain_v1(1, encoding, &[0; 8]),
@@ -398,9 +471,21 @@ fn invalid_page_sequences() {
         .unwrap();
         let err = r.read(1).unwrap_err();
         assert_eq!(matches!(err, ParquetError::NYI(_)), nyi, "{err}");
+        assert!(err.to_string().contains(&encoding.to_string()), "{err}");
     }
 
-    // A boolean dictionary
+    // An encoding the format does not define (42, where ALP's 10 was)
+    let mut unknown = plain_v1(1, Encoding::ALP, &[0; 8]);
+    let alp = 2 * 10;
+    let at = unknown.iter().position(|&b| b == alp).unwrap();
+    assert!(!unknown[at + 1..].contains(&alp));
+    unknown[at] = 2 * 42;
+    let mut r = reader(unknown, &required, &meta(1, none), &int32).unwrap();
+    let err = r.read(1).unwrap_err();
+    assert!(matches!(err, ParquetError::General(_)), "{err}");
+    assert!(err.to_string().contains("42"), "{err}");
+
+    // A boolean dictionary, which the format allows
     let boolean = column(PhysicalType::BOOLEAN, 0, 0);
     let chunk = [
         dictionary(1, &[1]),
@@ -408,7 +493,8 @@ fn invalid_page_sequences() {
     ]
     .concat();
     let mut r = reader(chunk, &boolean, &meta(1, none), &DataType::Boolean).unwrap();
-    assert!(r.read(1).is_err());
+    let err = r.read(1).unwrap_err();
+    assert!(matches!(err, ParquetError::NYI(_)), "{err}");
 
     // Nested columns
     for (def, rep) in [(2, 0), (1, 1), (3, 1)] {
@@ -422,17 +508,19 @@ fn invalid_page_sequences() {
         assert!(matches!(err, ParquetError::NYI(_)), "{err}");
     }
 
-    // A v2 page whose rows are not its values
+    // A v2 page that claims fewer rows than values: the rows of a flat
+    // column are its values, and `num_rows` is not used (more rows than
+    // values is an error of the page header)
     let mut chunk = Vec::new();
     write_data_page_v2_header(
         &mut chunk,
         &DataPageV2Header {
-            uncompressed_size: 4,
-            compressed_size: 4,
+            uncompressed_size: 8,
+            compressed_size: 8,
             crc: None,
-            num_values: 1,
+            num_values: 2,
             num_nulls: 0,
-            num_rows: 2,
+            num_rows: 1,
             encoding: Encoding::PLAIN,
             def_levels_byte_len: 0,
             rep_levels_byte_len: 0,
@@ -441,9 +529,121 @@ fn invalid_page_sequences() {
         },
     )
     .unwrap();
-    chunk.extend(int32s(&[1]));
-    let mut r = reader(chunk, &required, &meta(1, none), &int32).unwrap();
-    assert!(r.read(1).is_err());
+    chunk.extend(int32s(&[1, 2]));
+    let mut r = reader(chunk, &required, &meta(2, none), &int32).unwrap();
+    let a = r.read(2).unwrap();
+    assert_eq!(a.as_primitive::<Int32Type>().values(), &[1, 2]);
+}
+
+/// A Data Page v2 of `num_values` with `rep` bytes of repetition levels and
+/// `def` of definition levels in front of `values`.
+fn v2(num_values: u32, rep: &[u8], def: &[u8], values: &[u8]) -> Vec<u8> {
+    let len = rep.len() + def.len() + values.len();
+    let mut chunk = Vec::new();
+    write_data_page_v2_header(
+        &mut chunk,
+        &DataPageV2Header {
+            uncompressed_size: len,
+            compressed_size: len,
+            crc: None,
+            num_values,
+            num_nulls: 0,
+            num_rows: num_values,
+            encoding: Encoding::PLAIN,
+            def_levels_byte_len: def.len() as u32,
+            rep_levels_byte_len: rep.len() as u32,
+            is_compressed: false,
+            statistics: None,
+        },
+    )
+    .unwrap();
+    chunk.extend(rep);
+    chunk.extend(def);
+    chunk.extend(values);
+    chunk
+}
+
+#[test]
+fn repetition_levels_of_a_flat_v2_page_are_skipped() {
+    // A writer may write the (all zero) repetition levels of a flat column
+    let rep = rle_run(4, 0);
+    let def = [rle_run(1, 1), rle_run(1, 0), rle_run(2, 1)].concat();
+    let chunk = v2(4, &rep, &def, &int32s(&[5, 6, 7]));
+    let optional = column(PhysicalType::INT32, 1, 0);
+    let mut r = reader(
+        chunk,
+        &optional,
+        &meta(4, CompressionCodec::UNCOMPRESSED),
+        &DataType::Int32,
+    )
+    .unwrap();
+    let a = r.read(4).unwrap();
+    let got: Vec<Option<i32>> = a.as_primitive::<Int32Type>().iter().collect();
+    assert_eq!(got, [Some(5), None, Some(6), Some(7)]);
+
+    // Levels that overrun the page
+    let mut chunk = v2(4, &rep, &def, &[]);
+    let at = chunk.len() - rep.len() - def.len();
+    chunk.truncate(at + 1);
+    let mut r = reader(
+        chunk,
+        &optional,
+        &meta(4, CompressionCodec::UNCOMPRESSED),
+        &DataType::Int32,
+    );
+    assert!(r.as_mut().map_or(true, |r| r.read(4).is_err()));
+}
+
+#[test]
+fn a_reader_is_spent_after_an_error() {
+    // A data page, a dictionary page after it, a data page: the second
+    // read must not go on after the error of the first
+    let required = column(PhysicalType::INT32, 0, 0);
+    let chunk = [
+        plain_v1(5, Encoding::PLAIN, &int32s(&[1; 5])),
+        dictionary(1, &int32s(&[5])),
+        plain_v1(5, Encoding::PLAIN, &int32s(&[2; 5])),
+    ]
+    .concat();
+    for target in [DataType::Null, DataType::Int32, DataType::Int64] {
+        let mut r = reader(
+            chunk.clone(),
+            &required,
+            &meta(10, CompressionCodec::UNCOMPRESSED),
+            &target,
+        )
+        .unwrap();
+        assert!(r.read(10).is_err(), "{target}");
+        assert!(r.read(10).is_err(), "{target}");
+        assert!(r.skip(10).is_err(), "{target}");
+    }
+}
+
+/// A chunk reader that panics.
+struct Panics;
+
+impl super::super::chunk::ChunkDecode for Panics {
+    fn read(&mut self, _: usize) -> Result<ArrayRef> {
+        panic!("read")
+    }
+    fn skip(&mut self, _: usize) -> Result<usize> {
+        Ok(0)
+    }
+    fn rows_left(&self) -> u64 {
+        1
+    }
+    fn page_address(&self) -> Option<usize> {
+        None
+    }
+}
+
+#[test]
+fn a_reader_is_spent_after_a_panic() {
+    let mut r = ColumnChunkReader::from_inner(Box::new(Panics), &DataType::Int32);
+    assert_eq!(r.skip(1).unwrap(), 0);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.read(1)));
+    assert!(caught.is_err());
+    assert!(r.skip(1).is_err());
 }
 
 #[test]

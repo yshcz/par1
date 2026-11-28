@@ -61,8 +61,9 @@ enum Columns {
 ///
 /// A batch is shorter than the batch size also when a column cannot hold
 /// more of the rows in one array (a `Utf8` or `Binary` column past the
-/// 2 GiB of its 32-bit offsets): the batch is cut to the rows every column
-/// holds, and the next one starts after them.
+/// 2 GiB of its 32-bit offsets, a `FixedSizeBinary` column past 2 GiB of
+/// values): the batch is cut to the rows every column holds, and the next
+/// one starts after them.
 #[derive(Debug)]
 pub struct DecodeTask {
     row_group: usize,

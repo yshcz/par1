@@ -593,12 +593,12 @@ impl ReadBuilder {
         let options = ChunkOptions {
             verify_checksums: self.settings.verify_checksums,
             utf8: self.metadata.schema_options().utf8_mode,
+            ..ChunkOptions::default()
         };
         // A reader of no bytes: making it checks the column and its type.
         let probe = ChunkMeta {
             codec: CompressionCodec::UNCOMPRESSED,
             num_values: 0,
-            max_page_size: 0,
             file_offset: 0,
         };
         let mut columns = Vec::with_capacity(projection.fields().len());

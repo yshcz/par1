@@ -2,6 +2,7 @@
 //! the PLAIN decoding of each physical type in a [`Plain`]), booleans
 //! ([`Bool`]) and fixed-size binaries ([`FixedBinary`]).
 
+use std::fmt::Write as _;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -10,14 +11,19 @@ use arrow_array::{ArrayRef, BooleanArray, FixedSizeBinaryArray, PrimitiveArray};
 use arrow_buffer::bit_chunk_iterator::BitChunks;
 use arrow_buffer::{ArrowNativeType, BooleanBufferBuilder, Buffer, NullBuffer, ScalarBuffer};
 use arrow_schema::DataType;
+use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
+use par1_format::types::Encoding;
 use par1_kernel::dict::gather::{decode_dict, decode_dict_spaced};
 use par1_kernel::plain::PlainValue;
 use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit};
 use par1_kernel::plain::decode_bytes;
+use par1_kernel::rle::{HybridDecoder, RleBoolDecoder};
 use par1_kernel::spread::{Validity, spread_in_place};
 
-use super::chunk::{Family, PageCtx, Slots, Values, no_dictionary, wrong_encoding};
+use super::chunk::{
+    DictionaryCtx, Family, Indices, PageCtx, Slots, Values, indices, reserve, rest,
+};
 
 fn eof(n: usize, width: usize, len: usize) -> ParquetError {
     ParquetError::EOF(format!(
@@ -34,12 +40,6 @@ fn fixed_len(input: &[u8], n: usize, width: usize) -> Result<usize> {
 
 fn arrow_error(e: arrow_schema::ArrowError) -> ParquetError {
     ParquetError::General(e.to_string())
-}
-
-/// Reserves room for `n` more values, or an error.
-fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<()> {
-    v.try_reserve(n)
-        .map_err(|e| ParquetError::General(format!("cannot allocate {n} values: {e}")))
 }
 
 /// The PLAIN decoding of one physical type to the values of an Arrow array.
@@ -102,7 +102,9 @@ impl<P: PlainValue + ArrowNativeType> Plain for Native<P> {
     }
 }
 
-/// A physical type whose values convert to those of the array with `f`.
+/// A physical type whose values convert to those of the array with `f`,
+/// which must be exact for every value of a conforming file (see
+/// `ColumnChunkReader` for the conversions).
 pub(super) struct Cast<P, F> {
     f: F,
     _p: PhantomData<fn(P)>,
@@ -142,6 +144,76 @@ where
     }
 }
 
+/// INT64 values as `i32` (an INT64 decimal read as `Decimal32`): a value
+/// out of the range of `i32` is an error that names it.
+///
+/// The values a call takes are checked first, with one reduction over them
+/// and no branch per value.
+pub(super) struct NarrowI64 {
+    /// The column and the target, for errors.
+    what: Arc<str>,
+}
+
+impl NarrowI64 {
+    pub(super) fn new(what: Arc<str>) -> Self {
+        Self { what }
+    }
+
+    /// Checks that the PLAIN INT64 values of `input` fit `i32`.
+    #[inline]
+    fn check(&self, input: &[u8], n: usize) -> Result<()> {
+        let bytes = fixed_len(input, n, 8)?;
+        let (values, _) = input[..bytes].as_chunks::<8>();
+        let wide = values.iter().fold(0u64, |acc, &b| {
+            let v = i64::from_le_bytes(b);
+            acc | (v ^ i64::from(v as i32)) as u64
+        });
+        if wide == 0 {
+            return Ok(());
+        }
+        Err(self.out_of_range(values))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn out_of_range(&self, values: &[[u8; 8]]) -> ParquetError {
+        let v = values
+            .iter()
+            .map(|&b| i64::from_le_bytes(b))
+            .find(|&v| i32::try_from(v).is_err())
+            .unwrap_or_default();
+        ParquetError::General(format!(
+            "{}: the INT64 value {v} does not fit a 32-bit decimal",
+            self.what
+        ))
+    }
+}
+
+impl Plain for NarrowI64 {
+    type T = i32;
+
+    #[inline]
+    fn decode(&self, input: &[u8], n: usize, out: &mut Vec<i32>) -> Result<usize> {
+        self.check(input, n)?;
+        plain::decode_map(input, n, out, |v: i64| v as i32)
+    }
+
+    #[inline]
+    fn decode_spaced(
+        &self,
+        input: &[u8],
+        validity: &Validity<'_>,
+        out: &mut Vec<i32>,
+    ) -> Result<usize> {
+        self.check(input, validity.valid())?;
+        plain::decode_map_spaced(input, validity, out, |v: i64| v as i32)
+    }
+
+    fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
+        fixed_len(input, n, 8)
+    }
+}
+
 /// INT96 timestamps, in a unit; a value the unit cannot hold in an `i64` is
 /// an error.
 pub(super) struct Int96(pub(super) Int96Unit);
@@ -158,16 +230,36 @@ impl Plain for Int96 {
     }
 }
 
-/// `FIXED_LEN_BYTE_ARRAY` decimals of `width` bytes.
+/// The error of the decimal `value` (big-endian bytes) of `what`, wider
+/// than `T`.
+#[cold]
+fn decimal_overflow<T>(what: &str, value: &[u8]) -> ParquetError {
+    let mut hex = String::with_capacity(2 * value.len().min(64));
+    for b in value.iter().take(64) {
+        let _ = write!(hex, "{b:02x}");
+    }
+    let more = if value.len() > 64 { "…" } else { "" };
+    ParquetError::General(format!(
+        "{what}: the decimal 0x{hex}{more} of {} bytes does not fit {} bits",
+        value.len(),
+        8 * size_of::<T>()
+    ))
+}
+
+/// `FIXED_LEN_BYTE_ARRAY` decimals of `width` bytes; one wider than `T`
+/// whose extra bytes are not sign extension is an error that names it.
 pub(super) struct FlbaDecimal<T> {
     width: usize,
+    /// The column and the target, for errors.
+    what: Arc<str>,
     _t: PhantomData<fn() -> T>,
 }
 
 impl<T> FlbaDecimal<T> {
-    pub(super) fn new(width: usize) -> Self {
+    pub(super) fn new(width: usize, what: Arc<str>) -> Self {
         Self {
             width,
+            what,
             _t: PhantomData,
         }
     }
@@ -177,7 +269,14 @@ impl<T: DecimalNative + ArrowNativeType> Plain for FlbaDecimal<T> {
     type T = T;
 
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<T>) -> Result<usize> {
-        plain::decode_decimal(input, n, self.width, out)
+        plain::decode_decimal(input, n, self.width, out).map_err(|e| {
+            let mut one = Vec::new();
+            input
+                .chunks_exact(self.width)
+                .take(n)
+                .find(|v| plain::decode_decimal::<T>(v, 1, self.width, &mut one).is_err())
+                .map_or(e, |v| decimal_overflow::<T>(&self.what, v))
+        })
     }
 
     fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
@@ -204,12 +303,20 @@ where
     }
 }
 
-/// `BYTE_ARRAY` decimals.
-pub(super) struct ByteDecimal<T>(PhantomData<fn() -> T>);
+/// `BYTE_ARRAY` decimals; one longer than `T` whose extra bytes are not
+/// sign extension is an error that names it.
+pub(super) struct ByteDecimal<T> {
+    /// The column and the target, for errors.
+    what: Arc<str>,
+    _t: PhantomData<fn() -> T>,
+}
 
 impl<T> ByteDecimal<T> {
-    pub(super) fn new() -> Self {
-        Self(PhantomData)
+    pub(super) fn new(what: Arc<str>) -> Self {
+        Self {
+            what,
+            _t: PhantomData,
+        }
     }
 }
 
@@ -217,7 +324,23 @@ impl<T: DecimalNative + ArrowNativeType> Plain for ByteDecimal<T> {
     type T = T;
 
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<T>) -> Result<usize> {
-        decode_bytes::decode_decimals(input, n, out)
+        decode_bytes::decode_decimals(input, n, out).map_err(|e| {
+            // The value that does not fit, read one at a time
+            let mut one = Vec::new();
+            let mut pos = 0;
+            for _ in 0..n {
+                let value = rest(input, pos);
+                let Ok(len) = decode_bytes::skip(value, 1) else {
+                    break;
+                };
+                if decode_bytes::decode_decimals::<T>(value, 1, &mut one).is_err() {
+                    let bytes = value.get(4..len).unwrap_or_default();
+                    return decimal_overflow::<T>(&self.what, bytes);
+                }
+                pos += len;
+            }
+            e
+        })
     }
 
     fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
@@ -259,11 +382,19 @@ impl<K: Plain, A: ArrowPrimitiveType> Fixed<K, A> {
 
 impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
     type Dict = Vec<K::T>;
+    type Encoded<'a> = Indices<'a, Vec<K::T>>;
 
-    fn dictionary(&self, page: &Buffer, n: usize) -> Result<Vec<K::T>> {
-        let mut dict = Vec::new();
-        self.kind.decode(page.as_slice(), n, &mut dict)?;
-        Ok(dict)
+    fn encoded<'a>(
+        &self,
+        encoding: Encoding,
+        section: &'a [u8],
+        dictionary: DictionaryCtx<'_, Vec<K::T>>,
+    ) -> Option<Result<Self::Encoded<'a>>> {
+        indices(encoding, section, dictionary, |page, n| {
+            let mut dict = Vec::new();
+            self.kind.decode(page.as_slice(), n, &mut dict)?;
+            Ok(dict)
+        })
     }
 
     fn reserve(&mut self, rows: usize) -> Result<()> {
@@ -271,54 +402,40 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
     }
 
     #[inline]
-    fn dense(
+    fn dense<'a>(
         &mut self,
-        values: &mut Values<'_>,
-        dict: Option<&Vec<K::T>>,
+        values: &mut Values<'a, Self::Encoded<'a>>,
         _page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize> {
         match values {
             Values::Plain { data, pos } => {
-                *pos += self
-                    .kind
-                    .decode(Values::rest(data, *pos), n, &mut self.values)?;
+                *pos += self.kind.decode(rest(data, *pos), n, &mut self.values)?;
             }
-            Values::Dictionary(indices) => {
-                decode_dict(
-                    indices,
-                    dict.ok_or_else(no_dictionary)?,
-                    n,
-                    &mut self.values,
-                )?;
+            Values::Encoded(Indices { indices, dict }) => {
+                decode_dict(indices, dict, n, &mut self.values)?;
             }
-            Values::Rle(_) => return Err(wrong_encoding("RLE")),
         }
         Ok(n)
     }
 
     #[inline]
-    fn spaced(
+    fn spaced<'a>(
         &mut self,
-        values: &mut Values<'_>,
-        dict: Option<&Vec<K::T>>,
+        values: &mut Values<'a, Self::Encoded<'a>>,
         _page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
         let validity = slots.validity(slots.len)?;
         match values {
             Values::Plain { data, pos } => {
-                *pos += self.kind.decode_spaced(
-                    Values::rest(data, *pos),
-                    &validity,
-                    &mut self.values,
-                )?;
+                *pos += self
+                    .kind
+                    .decode_spaced(rest(data, *pos), &validity, &mut self.values)?;
             }
-            Values::Dictionary(indices) => {
-                let dict = dict.ok_or_else(no_dictionary)?;
+            Values::Encoded(Indices { indices, dict }) => {
                 decode_dict_spaced(indices, dict, &validity, &mut self.values)?;
             }
-            Values::Rle(_) => return Err(wrong_encoding("RLE")),
         }
         Ok(slots.len)
     }
@@ -329,11 +446,10 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
         Ok(())
     }
 
-    fn skip(&mut self, values: &mut Values<'_>, n: usize) -> Result<()> {
+    fn skip<'a>(&mut self, values: &mut Values<'a, Self::Encoded<'a>>, n: usize) -> Result<()> {
         match values {
-            Values::Plain { data, pos } => *pos += self.kind.skip(Values::rest(data, *pos), n)?,
-            Values::Dictionary(indices) => indices.skip(n)?,
-            Values::Rle(_) => return Err(wrong_encoding("RLE")),
+            Values::Plain { data, pos } => *pos += self.kind.skip(rest(data, *pos), n)?,
+            Values::Encoded(Indices { indices, .. }) => indices.skip(n)?,
         }
         Ok(())
     }
@@ -367,25 +483,39 @@ impl Bool {
 }
 
 /// Appends `n` booleans of `values` to `out`.
-fn decode_bools(values: &mut Values<'_>, n: usize, out: &mut BooleanBufferBuilder) -> Result<()> {
+fn decode_bools(
+    values: &mut Values<'_, RleBoolDecoder<'_>>,
+    n: usize,
+    out: &mut BooleanBufferBuilder,
+) -> Result<()> {
     match values {
         Values::Plain { data, pos } => *pos = plain::decode_bool(data, *pos, n, out)?,
-        Values::Rle(decoder) => {
+        Values::Encoded(decoder) => {
             decoder.decode(n, out)?;
         }
-        Values::Dictionary(_) => return Err(wrong_encoding("dictionary-encoded boolean")),
     }
     Ok(())
 }
 
 impl Family for Bool {
+    /// Booleans have no dictionary encoding here.
     type Dict = ();
+    type Encoded<'a> = RleBoolDecoder<'a>;
 
-    const DICTIONARY: bool = false;
-    const RLE: bool = true;
-
-    fn dictionary(&self, _page: &Buffer, _n: usize) -> Result<()> {
-        Err(wrong_encoding("dictionary-encoded boolean"))
+    fn encoded<'a>(
+        &self,
+        encoding: Encoding,
+        section: &'a [u8],
+        _dictionary: DictionaryCtx<'_, ()>,
+    ) -> Option<Result<RleBoolDecoder<'a>>> {
+        // A page of nulls only may have no values at all, not even the
+        // length of the runs
+        (encoding == Encoding::RLE).then(|| {
+            RleBoolDecoder::new(match section {
+                [] => &[0; 4],
+                s => s,
+            })
+        })
     }
 
     fn reserve(&mut self, rows: usize) -> Result<()> {
@@ -393,10 +523,9 @@ impl Family for Bool {
         Ok(())
     }
 
-    fn dense(
+    fn dense<'a>(
         &mut self,
-        values: &mut Values<'_>,
-        _dict: Option<&()>,
+        values: &mut Values<'a, RleBoolDecoder<'a>>,
         _page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize> {
@@ -404,10 +533,9 @@ impl Family for Bool {
         Ok(n)
     }
 
-    fn spaced(
+    fn spaced<'a>(
         &mut self,
-        values: &mut Values<'_>,
-        _dict: Option<&()>,
+        values: &mut Values<'a, RleBoolDecoder<'a>>,
         _page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
@@ -422,7 +550,7 @@ impl Family for Bool {
         Ok(())
     }
 
-    fn skip(&mut self, values: &mut Values<'_>, n: usize) -> Result<()> {
+    fn skip<'a>(&mut self, values: &mut Values<'a, RleBoolDecoder<'a>>, n: usize) -> Result<()> {
         match values {
             Values::Plain { data, pos } => {
                 *pos = pos
@@ -430,8 +558,7 @@ impl Family for Bool {
                     .filter(|&end| end.div_ceil(8) <= data.len())
                     .ok_or_else(|| eof(n, 1, data.len()))?;
             }
-            Values::Rle(decoder) => decoder.skip(n)?,
-            Values::Dictionary(_) => return Err(wrong_encoding("dictionary-encoded boolean")),
+            Values::Encoded(decoder) => decoder.skip(n)?,
         }
         Ok(())
     }
@@ -477,21 +604,40 @@ fn deposit_bits(dense: &[u8], slots: &Slots<'_>, out: &mut BooleanBufferBuilder)
     }
 }
 
+/// The bytes of values a `FixedSizeBinary` batch holds by default, besides
+/// one value: 2 GiB, the most a `Utf8` or `Binary` batch holds (its 32-bit
+/// offsets) and the most one page may decompress to, so that a column of
+/// values of any usual width is never cut short of the batch size.
+pub(super) const FIXED_BINARY_BATCH_BYTES: usize = MAX_PAGE_LEN;
+
+/// The most bytes a read of fixed-size binaries reserves before decoding
+/// them: beyond, the buffer grows with the values decoded.
+const MAX_RESERVE_BYTES: usize = 1 << 24;
+
 /// `FIXED_LEN_BYTE_ARRAY` values as a `FixedSizeBinary` array.
 pub(super) struct FixedBinary {
     width: usize,
     values: Vec<u8>,
     /// The dictionary indices of a page, before they are gathered.
     indices: Vec<u32>,
+    /// The most bytes of values in a batch, besides one value.
+    max_bytes: usize,
 }
 
 impl FixedBinary {
     /// The family of values of `width` bytes, at least 1.
     pub(super) fn new(width: usize) -> Self {
+        Self::with_max_bytes(width, FIXED_BINARY_BATCH_BYTES)
+    }
+
+    /// The family whose batches hold at most `max_bytes` bytes of values,
+    /// and at least one value.
+    pub(super) fn with_max_bytes(width: usize, max_bytes: usize) -> Self {
         Self {
             width,
             values: Vec::new(),
             indices: Vec::new(),
+            max_bytes,
         }
     }
 
@@ -501,11 +647,8 @@ impl FixedBinary {
     }
 
     /// Appends the `n` values of the dictionary `dict` that the next `n`
-    /// indices select.
-    fn gather(&mut self, values: &mut Values<'_>, dict: &[u8], n: usize) -> Result<()> {
-        let Values::Dictionary(indices) = values else {
-            return Err(wrong_encoding("PLAIN"));
-        };
+    /// indices of `indices` select.
+    fn gather(&mut self, indices: &mut HybridDecoder<'_>, dict: &[u8], n: usize) -> Result<()> {
         let w = self.width;
         let entries = u32::try_from(dict.len() / w).unwrap_or(u32::MAX);
         self.indices.clear();
@@ -526,49 +669,54 @@ impl FixedBinary {
 
 impl Family for FixedBinary {
     type Dict = Vec<u8>;
+    type Encoded<'a> = Indices<'a, Vec<u8>>;
 
-    fn dictionary(&self, page: &Buffer, n: usize) -> Result<Vec<u8>> {
-        let mut dict = Vec::new();
-        plain::decode_fixed_binary(page.as_slice(), n, self.width, &mut dict)?;
-        Ok(dict)
+    fn encoded<'a>(
+        &self,
+        encoding: Encoding,
+        section: &'a [u8],
+        dictionary: DictionaryCtx<'_, Vec<u8>>,
+    ) -> Option<Result<Self::Encoded<'a>>> {
+        indices(encoding, section, dictionary, |page, n| {
+            let mut dict = Vec::new();
+            plain::decode_fixed_binary(page.as_slice(), n, self.width, &mut dict)?;
+            Ok(dict)
+        })
+    }
+
+    fn max_rows(&self) -> usize {
+        (self.max_bytes / self.width).max(1)
     }
 
     fn reserve(&mut self, rows: usize) -> Result<()> {
-        let bytes = self.bytes(rows)?;
+        let bytes = rows.saturating_mul(self.width).min(MAX_RESERVE_BYTES);
         reserve(&mut self.values, bytes)
     }
 
-    fn dense(
+    fn dense<'a>(
         &mut self,
-        values: &mut Values<'_>,
-        dict: Option<&Vec<u8>>,
+        values: &mut Values<'a, Self::Encoded<'a>>,
         _page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize> {
         match values {
             Values::Plain { data, pos } => {
-                *pos += plain::decode_fixed_binary(
-                    Values::rest(data, *pos),
-                    n,
-                    self.width,
-                    &mut self.values,
-                )?;
+                *pos +=
+                    plain::decode_fixed_binary(rest(data, *pos), n, self.width, &mut self.values)?;
             }
-            Values::Dictionary(_) => self.gather(values, dict.ok_or_else(no_dictionary)?, n)?,
-            Values::Rle(_) => return Err(wrong_encoding("RLE")),
+            Values::Encoded(Indices { indices, dict }) => self.gather(indices, dict, n)?,
         }
         Ok(n)
     }
 
-    fn spaced(
+    fn spaced<'a>(
         &mut self,
-        values: &mut Values<'_>,
-        dict: Option<&Vec<u8>>,
+        values: &mut Values<'a, Self::Encoded<'a>>,
         page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
         let start = self.values.len();
-        self.dense(values, dict, page, slots.valid)?;
+        self.dense(values, page, slots.valid)?;
         let null_bytes = self.bytes(slots.len - slots.valid)?;
         reserve(&mut self.values, null_bytes)?;
         spread_fixed(&mut self.values, start, self.width, slots);
@@ -582,13 +730,10 @@ impl Family for FixedBinary {
         Ok(())
     }
 
-    fn skip(&mut self, values: &mut Values<'_>, n: usize) -> Result<()> {
+    fn skip<'a>(&mut self, values: &mut Values<'a, Self::Encoded<'a>>, n: usize) -> Result<()> {
         match values {
-            Values::Plain { data, pos } => {
-                *pos += fixed_len(Values::rest(data, *pos), n, self.width)?;
-            }
-            Values::Dictionary(indices) => indices.skip(n)?,
-            Values::Rle(_) => return Err(wrong_encoding("RLE")),
+            Values::Plain { data, pos } => *pos += fixed_len(rest(data, *pos), n, self.width)?,
+            Values::Encoded(Indices { indices, .. }) => indices.skip(n)?,
         }
         Ok(())
     }
@@ -629,5 +774,22 @@ fn spread_fixed(values: &mut Vec<u8>, start: usize, width: usize, slots: &Slots<
         } else {
             out[at..at + width].fill(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_fixed_size_binaries_reserve_a_bounded_amount() {
+        let mut f = FixedBinary::new(1 << 20);
+        assert_eq!(f.max_rows(), 2047);
+        f.reserve(65536).unwrap();
+        assert!(f.values.capacity() <= MAX_RESERVE_BYTES);
+        let mut f = FixedBinary::new(16);
+        f.reserve(65536).unwrap();
+        assert!(f.values.capacity() >= 16 << 16);
+        assert_eq!(FixedBinary::new(i32::MAX as usize).max_rows(), 1);
     }
 }

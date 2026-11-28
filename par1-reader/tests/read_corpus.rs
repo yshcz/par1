@@ -89,12 +89,6 @@ const PAR1_ONLY_FAILURES: &[(&str, &str)] = &[
         "corrupt/variant_shredded_value_not_binary.parquet",
         "par1-format rejects a column chunk whose physical type differs from the schema",
     ),
-    // An encoding out of the reader's scope, which the column reader
-    // rejects as invalid rather than as NYI.
-    (
-        "alp_extended.zstd.parquet",
-        "ALP (2026) is out of scope; arrow-rs 60.2 decodes it",
-    ),
 ];
 
 /// The reason of the INT96 entries of [`PAR1_ONLY_FAILURES`].

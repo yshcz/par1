@@ -35,14 +35,10 @@ use crate::metadata::Utf8Mode;
 use bytes::{Offsets, Views};
 use chunk::{Chunk, ChunkDecode, Family, NullChunk};
 use fixed::{
-    Bool, ByteDecimal, Cast, Fixed, FixedBinary, FixedMap, FlbaDecimal, Int96, Native, Plain,
+    Bool, ByteDecimal, Cast, Fixed, FixedBinary, FixedMap, FlbaDecimal, Int96, NarrowI64, Native,
+    Plain,
 };
 use page::Pages;
-
-/// How much larger than the footer's `total_uncompressed_size` of its
-/// chunk a page may claim to be once decompressed; see
-/// [`ChunkMeta::from_metadata`].
-pub(crate) const PAGE_SIZE_SLACK: usize = 64 * 1024;
 
 /// What the footer says about a column chunk, as the reader uses it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,39 +46,33 @@ pub(crate) struct ChunkMeta {
     /// The codec of the pages.
     pub(crate) codec: CompressionCodec,
     /// The number of values (levels) of the chunk, nulls included: for a
-    /// flat column, its rows. The data pages must hold exactly this many.
+    /// flat column, its rows. The data pages must hold at least this many;
+    /// the reader stops there.
     pub(crate) num_values: u64,
-    /// The largest body a page may decompress to. Memory for a page is
-    /// reserved only up to this bound, before decompressing it.
-    pub(crate) max_page_size: usize,
     /// The file offset of the first byte of the chunk, for errors.
     pub(crate) file_offset: u64,
 }
 
 impl ChunkMeta {
     /// The chunk of `meta`, whose bytes start at `file_offset` in the file.
+    /// A negative count of values is an error.
     ///
-    /// A page may decompress to at most the chunk's
-    /// `total_uncompressed_size` (which includes every page and header)
-    /// plus [`PAGE_SIZE_SLACK`], for writers that get it a little wrong,
-    /// and never more than [`MAX_PAGE_LEN`] (`i32::MAX`, the largest size a
-    /// page header holds). A negative count of values is an error.
+    /// The sizes of the footer are not used: the writer of the file wrote
+    /// them too, and the bound on a page is [`ChunkOptions::max_page_size`].
     pub(crate) fn from_metadata(meta: &ColumnChunkMetaData, file_offset: u64) -> Result<Self> {
         let num_values = u64::try_from(meta.num_values).map_err(|_| {
             ParquetError::General(format!("column chunk with {} values", meta.num_values))
         })?;
-        let total = usize::try_from(meta.total_uncompressed_size.max(0)).unwrap_or(usize::MAX);
         Ok(Self {
             codec: meta.compression,
             num_values,
-            max_page_size: total.saturating_add(PAGE_SIZE_SLACK).min(MAX_PAGE_LEN),
             file_offset,
         })
     }
 }
 
 /// How a column chunk is read.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChunkOptions {
     /// Verify the CRC-32 of every page that has one before decoding it;
     /// a mismatch is [`ParquetError::ChecksumMismatch`]. Pages skipped
@@ -90,6 +80,23 @@ pub(crate) struct ChunkOptions {
     pub(crate) verify_checksums: bool,
     /// How strings are checked; only [`Utf8Mode::Strict`] is implemented.
     pub(crate) utf8: Utf8Mode,
+    /// The most bytes one page may make the reader allocate: a compressed
+    /// page whose header claims a larger body is an error before anything
+    /// is allocated for it. The default is [`MAX_PAGE_LEN`] (`i32::MAX`,
+    /// the largest size a page header holds). Within it, the codecs of
+    /// `par1-compress` reject a claim beyond what the compressed bytes can
+    /// expand to.
+    pub(crate) max_page_size: usize,
+}
+
+impl Default for ChunkOptions {
+    fn default() -> Self {
+        Self {
+            verify_checksums: false,
+            utf8: Utf8Mode::default(),
+            max_page_size: MAX_PAGE_LEN,
+        }
+    }
 }
 
 /// The reader of one flat column chunk, held in memory, into Arrow arrays of
@@ -115,17 +122,39 @@ pub(crate) struct ChunkOptions {
 /// 1677-2262), which is an error here where arrow-rs wraps it to a wrong
 /// value.
 ///
+/// # Conversions
+///
+/// Every conversion of a stored value to a narrower one is exact for the
+/// values a conforming file holds, or checked:
+/// - `INT32` as `Int8`, `Int16`, `UInt8`, `UInt16` (the targets of the
+///   `INT(8)` and `INT(16)` annotations, which promise values in range)
+///   keeps the low bits of a value out of range, as arrow-rs and
+///   parquet-cpp do;
+/// - `INT64` as `Decimal32` (a `DECIMAL` of at most 9 digits) is an error
+///   for a value outside `i32`, naming the column and the value;
+/// - `FIXED_LEN_BYTE_ARRAY` and `BYTE_ARRAY` decimals wider than the
+///   target are an error unless the extra bytes only extend the sign;
+/// - `INT96` timestamps are an error outside the range of the unit (above);
+/// - `INTERVAL` as `YearMonth` or `DayTime` drops a part by design (see
+///   `par1_arrow`'s `LossyTarget`).
+///
+/// The others widen (`INT32` as `Date64` multiplies in `i64`, which holds
+/// any product) or reinterpret the bits (`UINT_32`, `UINT_64`).
+///
 /// # Untrusted input
 ///
 /// Page headers, sizes, counts, levels and indices are claims, checked
 /// before anything is allocated or looped on: every error is a
-/// [`ParquetError`], never a panic. The data pages must hold exactly the
-/// values of [`ChunkMeta::num_values`]: a page past them, or the end of the
-/// bytes before them, is an error. After an error the reader is spent: any
-/// further call fails.
+/// [`ParquetError`], never a panic. The data pages must hold at least the
+/// values of [`ChunkMeta::num_values`], and are read up to them: values
+/// past them are ignored, the end of the bytes before them is an error.
+/// After an error, or a panic of a call caught by the caller, the reader is
+/// spent: any further call fails.
 pub(crate) struct ColumnChunkReader {
     inner: Box<dyn ChunkDecode>,
     data_type: DataType,
+    /// Set during a call, cleared when it succeeds.
+    spent: bool,
 }
 
 impl std::fmt::Debug for ColumnChunkReader {
@@ -180,14 +209,34 @@ impl ColumnChunkReader {
             chunk.file_offset,
             chunk.num_values,
             Decompressor::try_new(chunk.codec)?,
-            chunk.max_page_size,
+            options.max_page_size,
             options.verify_checksums,
         );
         let inner = select(pages, chunk.num_values, nullable, column, data_type)?;
-        Ok(Self {
+        Ok(Self::from_inner(inner, data_type))
+    }
+
+    /// The reader of `inner`, into arrays of `data_type`.
+    fn from_inner(inner: Box<dyn ChunkDecode>, data_type: &DataType) -> Self {
+        Self {
             inner,
             data_type: data_type.clone(),
-        })
+            spent: false,
+        }
+    }
+
+    /// Runs `f` on the inner reader, unless the reader is spent: an error
+    /// (or a panic) leaves the decoders at unspecified positions.
+    fn guard<T>(&mut self, f: impl FnOnce(&mut dyn ChunkDecode) -> Result<T>) -> Result<T> {
+        if self.spent {
+            return Err(ParquetError::General(
+                "column chunk reader used after an error".to_string(),
+            ));
+        }
+        self.spent = true;
+        let r = f(self.inner.as_mut())?;
+        self.spent = false;
+        Ok(r)
     }
 
     /// Reads the next rows, at most `n`, as an array of the target type.
@@ -197,17 +246,24 @@ impl ColumnChunkReader {
     /// of nulls).
     ///
     /// Returns fewer than `n` rows only at the end of the chunk (an empty
-    /// array once it is exhausted) or when the next value would overflow
-    /// the 32-bit offsets of a `Utf8` or `Binary` array; the next read goes
-    /// on from there.
+    /// array once it is exhausted), when the next value would overflow the
+    /// 32-bit offsets of a `Utf8` or `Binary` array, or when the values of
+    /// a `FixedSizeBinary` array would pass 2 GiB; the next read goes on
+    /// from there.
     pub(crate) fn read(&mut self, n: usize) -> Result<ArrayRef> {
-        self.inner.read(n)
+        self.guard(|inner| inner.read(n))
     }
 
     /// Skips the next rows, at most `n`, and returns how many it skipped:
     /// fewer than `n` only at the end of the chunk.
     pub(crate) fn skip(&mut self, n: usize) -> Result<usize> {
-        self.inner.skip(n)
+        self.guard(|inner| inner.skip(n))
+    }
+
+    /// The address of the body of the data page being read, if any.
+    #[cfg(test)]
+    pub(crate) fn page_address(&self) -> Option<usize> {
+        self.inner.page_address()
     }
 
     /// The rows not read or skipped yet, per the footer.
@@ -270,6 +326,10 @@ fn select(
     }
 
     let physical = column.physical_type();
+    // The column and the target, for the errors of checked conversions
+    let what = || -> std::sync::Arc<str> {
+        format!("column {} as {target}", column.path().parts().join(".")).into()
+    };
     let width = || match column.type_length() {
         Some(w) if w > 0 => Ok(w as usize),
         w => Err(ParquetError::General(format!(
@@ -329,7 +389,7 @@ fn select(
                 DurationNanosecondType
             ]
         ),
-        (P::INT64, D::Decimal32(_, _)) => fixed!(Cast::new(|v: i64| v as i32), Decimal32Type),
+        (P::INT64, D::Decimal32(_, _)) => fixed!(NarrowI64::new(what()), Decimal32Type),
         (P::INT64, D::Decimal64(_, _)) => fixed!(Native::<i64>::new(), Decimal64Type),
         (P::INT64, D::Decimal128(_, _)) => {
             fixed!(Cast::new(|v: i64| i128::from(v)), Decimal128Type)
@@ -354,13 +414,17 @@ fn select(
         }
         (P::BYTE_ARRAY, D::Utf8View) => Ok(chunk(pages, rows, nullable, Views::new(true))),
         (P::BYTE_ARRAY, D::BinaryView) => Ok(chunk(pages, rows, nullable, Views::new(false))),
-        (P::BYTE_ARRAY, D::Decimal32(_, _)) => fixed!(ByteDecimal::<i32>::new(), Decimal32Type),
-        (P::BYTE_ARRAY, D::Decimal64(_, _)) => fixed!(ByteDecimal::<i64>::new(), Decimal64Type),
+        (P::BYTE_ARRAY, D::Decimal32(_, _)) => {
+            fixed!(ByteDecimal::<i32>::new(what()), Decimal32Type)
+        }
+        (P::BYTE_ARRAY, D::Decimal64(_, _)) => {
+            fixed!(ByteDecimal::<i64>::new(what()), Decimal64Type)
+        }
         (P::BYTE_ARRAY, D::Decimal128(_, _)) => {
-            fixed!(ByteDecimal::<i128>::new(), Decimal128Type)
+            fixed!(ByteDecimal::<i128>::new(what()), Decimal128Type)
         }
         (P::BYTE_ARRAY, D::Decimal256(_, _)) => {
-            fixed!(ByteDecimal::<i256>::new(), Decimal256Type)
+            fixed!(ByteDecimal::<i256>::new(what()), Decimal256Type)
         }
 
         (P::FIXED_LEN_BYTE_ARRAY, D::FixedSizeBinary(w))
@@ -372,16 +436,16 @@ fn select(
             fixed!(Native::<u16>::new(), Float16Type)
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal32(_, _)) => {
-            fixed!(FlbaDecimal::<i32>::new(width()?), Decimal32Type)
+            fixed!(FlbaDecimal::<i32>::new(width()?, what()), Decimal32Type)
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal64(_, _)) => {
-            fixed!(FlbaDecimal::<i64>::new(width()?), Decimal64Type)
+            fixed!(FlbaDecimal::<i64>::new(width()?, what()), Decimal64Type)
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal128(_, _)) => {
-            fixed!(FlbaDecimal::<i128>::new(width()?), Decimal128Type)
+            fixed!(FlbaDecimal::<i128>::new(width()?, what()), Decimal128Type)
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal256(_, _)) => {
-            fixed!(FlbaDecimal::<i256>::new(width()?), Decimal256Type)
+            fixed!(FlbaDecimal::<i256>::new(width()?, what()), Decimal256Type)
         }
         // Months, days and milliseconds, little-endian, as arrow-rs reads
         // them (as `i32`)

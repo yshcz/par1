@@ -2,9 +2,11 @@
 //! reader on files of the arrow-rs and par1 writers ([`differential`]), and
 //! malformed, corrupted and hostile chunks ([`hostile`]).
 
+mod conversions;
 mod differential;
 mod generate;
 mod hostile;
+mod memory;
 
 use std::sync::Arc;
 
@@ -178,9 +180,10 @@ pub(super) fn compare_file(
     compared
 }
 
-/// A reader of `chunk` into `Utf8`, `Binary` or `LargeBinary` arrays whose
-/// batches hold at most `max_bytes` bytes of values: the partial reads that
-/// a 32-bit offset overflow causes, without gigabytes of values.
+/// A reader of `chunk` into `Utf8`, `Binary`, `LargeBinary` or
+/// `FixedSizeBinary` arrays whose batches hold at most `max_bytes` bytes of
+/// values: the partial reads that a 32-bit offset overflow or the byte
+/// budget of fixed-size binaries cause, without gigabytes of values.
 pub(crate) fn byte_limited_reader(
     chunk: &TestChunk,
     target: &arrow_schema::DataType,
@@ -188,6 +191,7 @@ pub(crate) fn byte_limited_reader(
 ) -> ColumnChunkReader {
     use super::bytes::Offsets;
     use super::chunk::{Chunk, ChunkDecode};
+    use super::fixed::FixedBinary;
     use arrow_schema::DataType as D;
 
     let pages = super::page::Pages::new(
@@ -195,7 +199,7 @@ pub(crate) fn byte_limited_reader(
         chunk.meta.file_offset,
         chunk.meta.num_values,
         par1_compress::Decompressor::try_new(chunk.meta.codec).unwrap(),
-        chunk.meta.max_page_size,
+        ChunkOptions::default().max_page_size,
         false,
     );
     let nullable = chunk.column.max_def_level() == 1;
@@ -219,12 +223,15 @@ pub(crate) fn byte_limited_reader(
             nullable,
             Offsets::<i64>::with_max_bytes(false, max_bytes),
         )),
+        D::FixedSizeBinary(w) => Box::new(Chunk::new(
+            pages,
+            rows,
+            nullable,
+            FixedBinary::with_max_bytes(*w as usize, max_bytes),
+        )),
         other => panic!("{other}"),
     };
-    ColumnChunkReader {
-        inner,
-        data_type: target.clone(),
-    }
+    ColumnChunkReader::from_inner(inner, target)
 }
 
 /// Reads the whole chunk with random batches, for malformed input: returns

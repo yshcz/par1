@@ -1,52 +1,144 @@
 //! The driver of a column chunk read: pages, levels and validity, generic
 //! over the [`Family`] that decodes the values into the batch's buffers.
 
+use std::sync::Arc;
+
 use arrow_array::{ArrayRef, NullArray};
 use arrow_buffer::bit_chunk_iterator::{BitChunks, UnalignedBitChunk};
 use arrow_buffer::{BooleanBufferBuilder, Buffer, NullBuffer};
 use par1_format::errors::{ParquetError, Result};
+use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
 use par1_kernel::levels::LevelDecoder;
-use par1_kernel::rle::{HybridDecoder, RleBoolDecoder};
+use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::Validity;
 
-use super::page::{Kind, PageInfo, Pages};
+use super::page::{DataHeader, DataKind, DictionaryHeader, Page, Pages};
 
-/// The values section of a data page, by its encoding, with the position of
-/// the next value.
+/// The values section of a data page, with the position of the next value:
+/// PLAIN, or in the one other encoding of its [`Family`], which `E`
+/// decodes.
 ///
 /// The DELTA encodings and BYTE_STREAM_SPLIT become variants here, and
 /// methods of [`Family`] that decode them.
-pub(super) enum Values<'a> {
+pub(super) enum Values<'a, E> {
     /// PLAIN values from byte `pos` of `data` (from bit `pos` for booleans).
     Plain { data: &'a [u8], pos: usize },
-    /// Dictionary indices (`RLE_DICTIONARY` and `PLAIN_DICTIONARY`).
-    Dictionary(HybridDecoder<'a>),
-    /// `RLE` booleans.
-    Rle(RleBoolDecoder<'a>),
+    /// The family's other encoding: dictionary indices ([`Indices`]), or
+    /// `RLE` for booleans.
+    Encoded(E),
 }
 
-impl Values<'_> {
-    /// The PLAIN bytes from the position on.
-    pub(super) fn rest(data: &[u8], pos: usize) -> &[u8] {
-        data.get(pos..).unwrap_or_default()
+/// The PLAIN bytes of `data` from `pos` on.
+pub(super) fn rest(data: &[u8], pos: usize) -> &[u8] {
+    data.get(pos..).unwrap_or_default()
+}
+
+/// Reserves room for `n` more values, or an error.
+pub(super) fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<()> {
+    v.try_reserve(n)
+        .map_err(|e| ParquetError::General(format!("cannot allocate {n} values: {e}")))
+}
+
+/// The encoding of `code`, or an error if the Parquet format defines no
+/// encoding of that code.
+pub(super) fn known(code: EncodingCode) -> Result<Encoding> {
+    code.known().ok_or_else(|| {
+        ParquetError::General(format!(
+            "encoding {} is not one the Parquet format defines",
+            code.code()
+        ))
+    })
+}
+
+/// The error of the values of a data page in `encoding`, which the family
+/// of the column does not decode: not implemented if the format allows it
+/// for some values, invalid if it allows it for none (`RLE` is only for
+/// booleans, which accept it, and `BIT_PACKED` only for levels).
+#[cold]
+#[expect(deprecated, reason = "BIT_PACKED is a code of the format")]
+fn not_decoded(encoding: Encoding) -> ParquetError {
+    match encoding {
+        Encoding::RLE | Encoding::BIT_PACKED => ParquetError::General(format!(
+            "{encoding} is not a valid encoding of the values of this column"
+        )),
+        Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY => ParquetError::NYI(format!(
+            "Decoding {encoding} pages of this column type is not implemented yet"
+        )),
+        e => ParquetError::NYI(format!("Decoding {e} pages is not implemented yet")),
     }
 }
 
-/// The error of a family handed values in an encoding it cannot decode,
-/// which [`Chunk`] does not do.
-#[cold]
-pub(super) fn wrong_encoding(what: &str) -> ParquetError {
-    ParquetError::General(format!(
-        "{what} values in an encoding the column cannot have"
-    ))
+/// Dictionary indices and the dictionary they select from.
+pub(super) struct Indices<'a, D> {
+    pub(super) indices: HybridDecoder<'a>,
+    pub(super) dict: Arc<D>,
 }
 
-/// The error of dictionary indices without a decoded dictionary, which
-/// [`Chunk`] does not do.
-#[cold]
-pub(super) fn no_dictionary() -> ParquetError {
-    ParquetError::General("dictionary indices without a dictionary".to_string())
+/// The dictionary page of a chunk: its header until a dictionary-encoded
+/// data page is loaded, then its entries, shared by the pages that use it.
+struct Dictionary<D> {
+    pending: Option<DictionaryHeader>,
+    decoded: Option<Arc<D>>,
+}
+
+/// The dictionary of a chunk, for a family that builds the decoder of a
+/// dictionary-encoded page: see [`Self::get`].
+pub(super) struct DictionaryCtx<'c, D> {
+    dictionary: &'c mut Dictionary<D>,
+    pages: &'c mut Pages,
+}
+
+impl<D> DictionaryCtx<'_, D> {
+    /// The entries of the dictionary, decoded by `decode` from the PLAIN
+    /// body of the dictionary page and its number of entries the first
+    /// time; an error if the chunk has no dictionary page.
+    pub(super) fn get(self, decode: impl FnOnce(&Buffer, usize) -> Result<D>) -> Result<Arc<D>> {
+        if let Some(dict) = &self.dictionary.decoded {
+            return Ok(Arc::clone(dict));
+        }
+        let Some(header) = self.dictionary.pending.take() else {
+            return Err(ParquetError::General(
+                "dictionary-encoded data page in a column chunk without a dictionary page"
+                    .to_string(),
+            ));
+        };
+        match known(header.encoding)? {
+            Encoding::PLAIN | Encoding::PLAIN_DICTIONARY => {}
+            e => {
+                return Err(ParquetError::General(format!(
+                    "dictionary page in {e}, not PLAIN"
+                )));
+            }
+        }
+        let body = self.pages.body(&header.body)?;
+        let dict = Arc::new(decode(&body, header.num_values as usize)?);
+        self.dictionary.decoded = Some(Arc::clone(&dict));
+        Ok(dict)
+    }
+}
+
+/// The [`Family::encoded`] of a family whose other encoding is the
+/// dictionary: the indices of a page in `encoding` `PLAIN_DICTIONARY` or
+/// `RLE_DICTIONARY` in `section`, with the dictionary, which `decode`
+/// decodes from the dictionary page; `None` for another encoding.
+pub(super) fn indices<'a, D>(
+    encoding: Encoding,
+    section: &'a [u8],
+    dictionary: DictionaryCtx<'_, D>,
+    decode: impl FnOnce(&Buffer, usize) -> Result<D>,
+) -> Option<Result<Indices<'a, D>>> {
+    match encoding {
+        Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY => {
+            Some(dictionary.get(decode).and_then(|dict| {
+                Ok(Indices {
+                    indices: HybridDecoder::dictionary_indices(section)?,
+                    dict,
+                })
+            }))
+        }
+        _ => None,
+    }
 }
 
 /// The page that values come from.
@@ -57,6 +149,9 @@ pub(super) struct PageCtx<'a> {
     pub(super) values_start: usize,
     /// A number unique to the page among the pages of the chunk.
     pub(super) id: u64,
+    /// The rows of the page not read yet, those being decoded included: at
+    /// least its values left.
+    pub(super) rows_left: usize,
 }
 
 /// The validity of some slots of a page: bit `i` of `bits` is slot `i`, and
@@ -109,27 +204,36 @@ fn rows_for(bits: &[u8], len: usize, t: usize) -> usize {
 /// Every method appends to the batch's buffers and advances `values`; on an
 /// error the reader is not used again, so neither needs restoring.
 pub(super) trait Family: Send + 'static {
-    /// The decoded dictionary page.
-    type Dict: Send + 'static;
+    /// The decoded dictionary page, for a family whose other encoding is
+    /// the dictionary.
+    type Dict: Send + Sync + 'static;
+    /// The decoder of the family's encoding besides PLAIN.
+    type Encoded<'a>: Send;
 
-    /// Whether the dictionary encodings are valid for the column.
-    const DICTIONARY: bool = true;
-    /// Whether `RLE` is a valid value encoding (booleans).
-    const RLE: bool = false;
+    /// The decoder of the values section `section` of a page in `encoding`
+    /// (not PLAIN), if that is the family's other encoding; `dictionary`
+    /// gives the chunk's dictionary to the dictionary encodings.
+    fn encoded<'a>(
+        &self,
+        encoding: Encoding,
+        section: &'a [u8],
+        dictionary: DictionaryCtx<'_, Self::Dict>,
+    ) -> Option<Result<Self::Encoded<'a>>>;
 
-    /// Decodes the `n` PLAIN entries of the dictionary page `page`.
-    fn dictionary(&self, page: &Buffer, n: usize) -> Result<Self::Dict>;
+    /// The most rows a batch holds, at least 1.
+    fn max_rows(&self) -> usize {
+        usize::MAX
+    }
 
-    /// Reserves room for `rows` more slots.
+    /// Reserves room for `rows` more slots, ahead of decoding them.
     fn reserve(&mut self, rows: usize) -> Result<()>;
 
     /// Appends `n` slots of the next `n` values; returns how many it took,
     /// fewer than `n` only if 32-bit offsets would overflow, with exactly
     /// those values consumed.
-    fn dense(
+    fn dense<'a>(
         &mut self,
-        values: &mut Values<'_>,
-        dict: Option<&Self::Dict>,
+        values: &mut Values<'a, Self::Encoded<'a>>,
         page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize>;
@@ -137,10 +241,9 @@ pub(super) trait Family: Send + 'static {
     /// Appends one slot per slot of `slots`, with the next value at a valid
     /// slot; returns how many slots it took, fewer than `slots.len` only if
     /// 32-bit offsets would overflow, with exactly their values consumed.
-    fn spaced(
+    fn spaced<'a>(
         &mut self,
-        values: &mut Values<'_>,
-        dict: Option<&Self::Dict>,
+        values: &mut Values<'a, Self::Encoded<'a>>,
         page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize>;
@@ -149,7 +252,7 @@ pub(super) trait Family: Send + 'static {
     fn nulls(&mut self, n: usize) -> Result<()>;
 
     /// Skips the next `n` values.
-    fn skip(&mut self, values: &mut Values<'_>, n: usize) -> Result<()>;
+    fn skip<'a>(&mut self, values: &mut Values<'a, Self::Encoded<'a>>, n: usize) -> Result<()>;
 
     /// Takes the batch of `len` slots as an array, leaving the buffers empty.
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef>;
@@ -160,6 +263,9 @@ pub(super) trait ChunkDecode: Send {
     fn read(&mut self, n: usize) -> Result<ArrayRef>;
     fn skip(&mut self, n: usize) -> Result<usize>;
     fn rows_left(&self) -> u64;
+    /// The address of the body of the data page being read, if any.
+    #[cfg(test)]
+    fn page_address(&self) -> Option<usize>;
 }
 
 /// The data page being read.
@@ -175,10 +281,10 @@ pub(super) trait ChunkDecode: Send {
 /// - no slice of the page leaves this struct: the families decode from it
 ///   into their own buffers, and their functions are generic over the
 ///   lifetime of [`Values`], so they cannot keep a borrow either.
-struct DataPage {
+struct DataPage<F: Family> {
     /// The definition levels (none, at maximum level 0).
     levels: LevelDecoder<'static>,
-    values: Values<'static>,
+    values: Values<'static, F::Encoded<'static>>,
     /// The levels (rows: the column is flat) of the page not read yet.
     rows_left: usize,
     values_start: usize,
@@ -252,18 +358,16 @@ pub(super) struct Chunk<F: Family> {
     family: F,
     /// Whether the maximum definition level is 1 (else 0).
     nullable: bool,
-    dictionary: Option<F::Dict>,
-    /// The dictionary page, decoded when a dictionary-encoded page is first
-    /// decoded (pages that are only skipped do not need it).
-    pending: Option<PageInfo>,
-    page: Option<DataPage>,
+    /// Decoded when a dictionary-encoded page is first loaded (pages that
+    /// are only skipped whole do not need it).
+    dictionary: Dictionary<F::Dict>,
+    page: Option<DataPage<F>>,
     next_id: u64,
     /// The validity of the levels being decoded, reused.
     scratch: BooleanBufferBuilder,
     batch: Batch,
     /// The rows of the chunk not read or skipped yet, per the footer.
     rows_left: u64,
-    failed: bool,
 }
 
 impl<F: Family> Chunk<F> {
@@ -272,113 +376,84 @@ impl<F: Family> Chunk<F> {
             pages,
             family,
             nullable,
-            dictionary: None,
-            pending: None,
+            dictionary: Dictionary {
+                pending: None,
+                decoded: None,
+            },
             page: None,
             next_id: 0,
             scratch: BooleanBufferBuilder::new(0),
             batch: Batch::default(),
             rows_left: rows,
-            failed: false,
         }
     }
 
     /// The header of the next data page, keeping a dictionary page before it
     /// for later.
-    fn next_data_page(&mut self) -> Result<Option<PageInfo>> {
-        while let Some(info) = self.pages.next()? {
-            if let Kind::Dictionary { .. } = info.kind {
-                self.pending = Some(info);
-                continue;
+    fn next_data_page(&mut self) -> Result<Option<DataHeader>> {
+        while let Some(page) = self.pages.next()? {
+            match page {
+                Page::Dictionary(header) => self.dictionary.pending = Some(header),
+                Page::Data(header) => return Ok(Some(header)),
             }
-            return Ok(Some(info));
         }
         Ok(None)
     }
 
-    /// Makes the data page `info` the current page.
-    fn load(&mut self, info: &PageInfo) -> Result<()> {
+    /// Makes the data page `header` the current page.
+    fn load(&mut self, header: &DataHeader) -> Result<()> {
         self.page = None;
-        let buffer = self.pages.body(info)?;
+        let buffer = self.pages.body(&header.body)?;
         // SAFETY: see `DataPage`: `buffer` moves into the `DataPage` that
         // holds every decoder built from `data`
         let data: &'static [u8] = unsafe { &*std::ptr::from_ref::<[u8]>(buffer.as_slice()) };
         let max_def = u8::from(self.nullable);
 
-        let (rows, encoding, levels, values_start) = match info.kind {
-            Kind::V1 {
+        let (levels, values_start) = match header.kind {
+            DataKind::V1 {
                 num_values,
-                encoding,
                 def_level_encoding,
             } => {
-                let rows = num_values as usize;
                 let level_encoding = match max_def {
                     0 => Encoding::RLE,
-                    _ => def_level_encoding.encoding()?,
+                    _ => known(def_level_encoding)?,
                 };
-                let (levels, rest) = LevelDecoder::v1(level_encoding, data, max_def, rows)?;
-                (rows, encoding, levels, data.len() - rest.len())
+                let (levels, rest) =
+                    LevelDecoder::v1(level_encoding, data, max_def, num_values as usize)?;
+                (levels, data.len() - rest.len())
             }
-            Kind::V2 {
-                num_values,
-                encoding,
+            DataKind::V2 {
                 rep_levels_len,
                 def_levels_len,
-                ..
             } => {
                 let end = rep_levels_len.checked_add(def_levels_len);
-                let Some(def) = end.and_then(|end| data.get(rep_levels_len..end)) else {
+                let Some((def, end)) =
+                    end.and_then(|end| Some((data.get(rep_levels_len..end)?, end)))
+                else {
                     return Err(ParquetError::EOF(format!(
                         "levels of {rep_levels_len} and {def_levels_len} bytes overrun a page of {} bytes",
                         data.len()
                     )));
                 };
-                let levels = LevelDecoder::rle(def, max_def)?;
-                (
-                    num_values as usize,
-                    encoding,
-                    levels,
-                    rep_levels_len + def_levels_len,
-                )
-            }
-            Kind::Dictionary { .. } => {
-                return Err(ParquetError::General(
-                    "a dictionary page is not a data page".to_string(),
-                ));
+                (LevelDecoder::rle(def, max_def)?, end)
             }
         };
 
-        let section = data.get(values_start..).unwrap_or_default();
-        let values = match encoding.encoding()? {
+        let section = rest(data, values_start);
+        let values = match known(header.encoding)? {
             Encoding::PLAIN => Values::Plain {
                 data: section,
                 pos: 0,
             },
-            Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY if F::DICTIONARY => {
-                if self.dictionary.is_none() && self.pending.is_none() {
-                    return Err(ParquetError::General(
-                        "dictionary-encoded data page in a column chunk without a dictionary page"
-                            .to_string(),
-                    ));
-                }
-                Values::Dictionary(HybridDecoder::dictionary_indices(section)?)
-            }
-            // A page of nulls only may have no values at all, not even the
-            // length of the runs
-            Encoding::RLE if F::RLE => Values::Rle(RleBoolDecoder::new(match section {
-                [] => &[0; 4],
-                s => s,
-            })?),
-            e @ (Encoding::DELTA_BINARY_PACKED
-            | Encoding::DELTA_LENGTH_BYTE_ARRAY
-            | Encoding::DELTA_BYTE_ARRAY
-            | Encoding::BYTE_STREAM_SPLIT) => {
-                return crate::nyi(format_args!("Decoding {e} pages"));
-            }
             e => {
-                return Err(ParquetError::General(format!(
-                    "{e} is not a valid encoding of the values of this column"
-                )));
+                let dictionary = DictionaryCtx {
+                    dictionary: &mut self.dictionary,
+                    pages: &mut self.pages,
+                };
+                match self.family.encoded(e, section, dictionary) {
+                    Some(decoder) => Values::Encoded(decoder?),
+                    None => return Err(not_decoded(e)),
+                }
             }
         };
 
@@ -387,7 +462,7 @@ impl<F: Family> Chunk<F> {
         self.page = Some(DataPage {
             levels,
             values,
-            rows_left: rows,
+            rows_left: header.rows,
             values_start,
             id,
             buffer,
@@ -395,49 +470,12 @@ impl<F: Family> Chunk<F> {
         Ok(())
     }
 
-    /// Decodes the dictionary page, if it is not decoded yet.
-    fn ensure_dictionary(&mut self) -> Result<()> {
-        if self.dictionary.is_some() {
-            return Ok(());
-        }
-        let Some(info) = self.pending.take() else {
-            return Err(no_dictionary());
-        };
-        let Kind::Dictionary {
-            num_values,
-            encoding,
-        } = info.kind
-        else {
-            return Err(no_dictionary());
-        };
-        match encoding.encoding()? {
-            Encoding::PLAIN | Encoding::PLAIN_DICTIONARY => {}
-            e => {
-                return Err(ParquetError::General(format!(
-                    "dictionary page in {e}, not PLAIN"
-                )));
-            }
-        }
-        let buffer = self.pages.body(&info)?;
-        self.dictionary = Some(self.family.dictionary(&buffer, num_values as usize)?);
-        Ok(())
-    }
-
     /// Reads `want` rows, at most those left in the current page, and
     /// returns how many it read: fewer only if offsets would overflow.
     fn read_page(&mut self, want: usize) -> Result<usize> {
-        if self
-            .page
-            .as_ref()
-            .is_some_and(|p| matches!(p.values, Values::Dictionary(_)))
-        {
-            self.ensure_dictionary()?;
-        }
-
         let Self {
             page,
             family,
-            dictionary,
             scratch,
             batch,
             nullable,
@@ -446,15 +484,15 @@ impl<F: Family> Chunk<F> {
         let Some(page) = page.as_mut() else {
             return Ok(0);
         };
-        let ctx = PageCtx {
+        let mut ctx = PageCtx {
             buffer: &page.buffer,
             values_start: page.values_start,
             id: page.id,
+            rows_left: page.rows_left,
         };
-        let dict = dictionary.as_ref();
 
         if !*nullable {
-            let t = family.dense(&mut page.values, dict, &ctx, want)?;
+            let t = family.dense(&mut page.values, &ctx, want)?;
             page.rows_left -= t;
             batch.valid(t);
             return Ok(t);
@@ -466,7 +504,7 @@ impl<F: Family> Chunk<F> {
         let m = page.levels.skip_max_runs(want)?;
         let mut done = 0;
         if m > 0 {
-            let t = family.dense(&mut page.values, dict, &ctx, m)?;
+            let t = family.dense(&mut page.values, &ctx, m)?;
             page.rows_left -= t;
             batch.valid(t);
             done = t;
@@ -482,12 +520,13 @@ impl<F: Family> Chunk<F> {
             return Ok(done);
         }
 
+        ctx.rows_left = page.rows_left;
         let saved = page.levels.clone();
         scratch.truncate(0);
         let nulls = page.levels.decode_validity(rest, scratch)?;
         let valid = rest - nulls;
         let rows = if nulls == 0 {
-            family.dense(&mut page.values, dict, &ctx, rest)?
+            family.dense(&mut page.values, &ctx, rest)?
         } else if valid == 0 {
             family.nulls(rest)?;
             rest
@@ -497,7 +536,7 @@ impl<F: Family> Chunk<F> {
                 len: rest,
                 valid,
             };
-            family.spaced(&mut page.values, dict, &ctx, &slots)?
+            family.spaced(&mut page.values, &ctx, &slots)?
         };
 
         if rows < rest {
@@ -521,7 +560,9 @@ impl<F: Family> Chunk<F> {
     }
 
     fn read_rows(&mut self, n: usize) -> Result<ArrayRef> {
-        let n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
+        let n = n
+            .min(usize::try_from(self.rows_left).unwrap_or(usize::MAX))
+            .min(self.family.max_rows());
         // The rows left are a claim of the footer: beyond a batch of a
         // usual size, the buffers grow with the rows the pages hold
         let reserve = n.min(MAX_RESERVE);
@@ -533,7 +574,7 @@ impl<F: Family> Chunk<F> {
             if page_rows == 0 {
                 self.page = None;
                 match self.next_data_page()? {
-                    Some(info) => self.load(&info)?,
+                    Some(header) => self.load(&header)?,
                     None => break,
                 }
                 continue;
@@ -566,15 +607,14 @@ impl<F: Family> Chunk<F> {
             let page_rows = self.page.as_ref().map_or(0, |p| p.rows_left);
             if page_rows == 0 {
                 self.page = None;
-                let Some(info) = self.next_data_page()? else {
+                let Some(header) = self.next_data_page()? else {
                     break;
                 };
-                let rows = info.num_values() as usize;
                 // A page entirely skipped is not decompressed
-                if rows <= n - done {
-                    done += rows;
+                if header.rows <= n - done {
+                    done += header.rows;
                 } else {
-                    self.load(&info)?;
+                    self.load(&header)?;
                 }
                 continue;
             }
@@ -597,34 +637,24 @@ impl<F: Family> Chunk<F> {
         self.rows_left -= done as u64;
         Ok(done)
     }
-
-    /// Runs `f`, and fails every call after one that failed: an error
-    /// leaves the decoders at unspecified positions.
-    fn guard<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        if self.failed {
-            return Err(ParquetError::General(
-                "column chunk reader used after an error".to_string(),
-            ));
-        }
-        let r = f(self);
-        if r.is_err() {
-            self.failed = true;
-        }
-        r
-    }
 }
 
 impl<F: Family> ChunkDecode for Chunk<F> {
     fn read(&mut self, n: usize) -> Result<ArrayRef> {
-        self.guard(|c| c.read_rows(n))
+        self.read_rows(n)
     }
 
     fn skip(&mut self, n: usize) -> Result<usize> {
-        self.guard(|c| c.skip_rows(n))
+        self.skip_rows(n)
     }
 
     fn rows_left(&self) -> u64 {
         self.rows_left
+    }
+
+    #[cfg(test)]
+    fn page_address(&self) -> Option<usize> {
+        self.page.as_ref().map(|p| p.buffer.as_ptr() as usize)
     }
 }
 
@@ -649,7 +679,7 @@ impl NullChunk {
 impl ChunkDecode for NullChunk {
     fn read(&mut self, n: usize) -> Result<ArrayRef> {
         let rows = self.skip(n)?;
-        Ok(std::sync::Arc::new(NullArray::new(rows)))
+        Ok(Arc::new(NullArray::new(rows)))
     }
 
     fn skip(&mut self, n: usize) -> Result<usize> {
@@ -658,8 +688,8 @@ impl ChunkDecode for NullChunk {
         while done < n {
             if self.page_rows == 0 {
                 match self.pages.next()? {
-                    Some(info) if matches!(info.kind, Kind::Dictionary { .. }) => {}
-                    Some(info) => self.page_rows = info.num_values() as usize,
+                    Some(Page::Dictionary(_)) => {}
+                    Some(Page::Data(header)) => self.page_rows = header.rows,
                     None => break,
                 }
                 continue;
@@ -674,6 +704,11 @@ impl ChunkDecode for NullChunk {
 
     fn rows_left(&self) -> u64 {
         self.rows_left
+    }
+
+    #[cfg(test)]
+    fn page_address(&self) -> Option<usize> {
+        None
     }
 }
 

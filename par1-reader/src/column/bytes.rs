@@ -10,6 +10,7 @@ use arrow_array::{
 };
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use par1_format::errors::{ParquetError, Result};
+use par1_format::types::Encoding;
 use par1_kernel::dict::gather::{
     OffsetDictionary, ViewDictionary, decode_dict_bytes, decode_dict_views,
     decode_dict_views_spaced,
@@ -17,22 +18,42 @@ use par1_kernel::dict::gather::{
 use par1_kernel::plain::decode_bytes::{decode_offsets, decode_views, skip};
 use par1_kernel::spread::{spread_in_place, spread_offsets_in_place};
 
-use super::chunk::{Family, PageCtx, Slots, Values, no_dictionary, wrong_encoding};
-
-/// Reserves room for `n` more values, or an error.
-fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<()> {
-    v.try_reserve(n)
-        .map_err(|e| ParquetError::General(format!("cannot allocate {n} values: {e}")))
-}
+use super::chunk::{
+    DictionaryCtx, Family, Indices, PageCtx, Slots, Values, indices, reserve, rest,
+};
 
 /// Skips `n` byte array values.
-fn skip_values(values: &mut Values<'_>, n: usize) -> Result<()> {
+fn skip_values<D>(values: &mut Values<'_, Indices<'_, D>>, n: usize) -> Result<()> {
     match values {
-        Values::Plain { data, pos } => *pos += skip(Values::rest(data, *pos), n)?,
-        Values::Dictionary(indices) => indices.skip(n)?,
-        Values::Rle(_) => return Err(wrong_encoding("RLE")),
+        Values::Plain { data, pos } => *pos += skip(rest(data, *pos), n)?,
+        Values::Encoded(Indices { indices, .. }) => indices.skip(n)?,
     }
     Ok(())
+}
+
+/// The bytes of values that the next `n` PLAIN byte arrays of a page take
+/// at most, of the `rows` the page has left (at least its values) in
+/// `rest` bytes: all the bytes after their lengths if they are all its
+/// values, else their share of them.
+fn page_supply(rest: usize, n: usize, rows: usize) -> usize {
+    let bytes = rest.saturating_sub(n.saturating_mul(4));
+    if n >= rows {
+        return bytes;
+    }
+    // At most `bytes`, as `n < rows`
+    (bytes as u128 * n as u128 / rows as u128) as usize
+}
+
+/// The bytes past the values that the kernels may write to when they copy
+/// a short value (16 bytes at a time), and keep room for.
+const COPY_SLACK: usize = 16;
+
+/// Whether a view of `views` is of a value of more than 12 bytes, which
+/// points into a buffer.
+fn any_long(views: &[u128]) -> bool {
+    views
+        .iter()
+        .fold(false, |long, &v| long | ((v as u32) > 12))
 }
 
 /// Byte arrays as offsets `O` into one values buffer. With `utf8`, every
@@ -66,15 +87,14 @@ impl<O: OffsetSizeTrait> Offsets<O> {
     /// Appends the next of `n` values, as many as fit `room` bytes.
     fn append(
         &mut self,
-        values: &mut Values<'_>,
-        dict: Option<&OffsetDictionary<i32>>,
+        values: &mut Values<'_, Indices<'_, OffsetDictionary<i32>>>,
         n: usize,
         room: usize,
     ) -> Result<usize> {
         match values {
             Values::Plain { data, pos } => {
                 let taken = decode_offsets(
-                    Values::rest(data, *pos),
+                    rest(data, *pos),
                     n,
                     self.utf8,
                     room,
@@ -84,22 +104,13 @@ impl<O: OffsetSizeTrait> Offsets<O> {
                 *pos += taken.bytes;
                 Ok(taken.values)
             }
-            Values::Dictionary(indices) => decode_dict_bytes(
-                indices,
-                dict.ok_or_else(no_dictionary)?,
-                n,
-                room,
-                &mut self.offsets,
-                &mut self.values,
-            ),
-            Values::Rle(_) => Err(wrong_encoding("RLE")),
+            Values::Encoded(Indices { indices, dict }) => {
+                decode_dict_bytes(indices, dict, n, room, &mut self.offsets, &mut self.values)
+            }
         }
     }
-}
 
-impl<O: OffsetSizeTrait> Family for Offsets<O> {
-    type Dict = OffsetDictionary<i32>;
-
+    /// The dictionary of the `n` PLAIN values of `page`.
     fn dictionary(&self, page: &Buffer, n: usize) -> Result<OffsetDictionary<i32>> {
         let (mut offsets, mut values) = (Vec::new(), Vec::new());
         let taken = decode_offsets::<i32>(
@@ -120,38 +131,62 @@ impl<O: OffsetSizeTrait> Family for Offsets<O> {
         }
         OffsetDictionary::try_new(offsets, Buffer::from_vec(values))
     }
+}
+
+impl<O: OffsetSizeTrait> Family for Offsets<O> {
+    type Dict = OffsetDictionary<i32>;
+    type Encoded<'a> = Indices<'a, OffsetDictionary<i32>>;
+
+    fn encoded<'a>(
+        &self,
+        encoding: Encoding,
+        section: &'a [u8],
+        dictionary: DictionaryCtx<'_, OffsetDictionary<i32>>,
+    ) -> Option<Result<Self::Encoded<'a>>> {
+        indices(encoding, section, dictionary, |page, n| {
+            self.dictionary(page, n)
+        })
+    }
 
     fn reserve(&mut self, rows: usize) -> Result<()> {
         reserve(&mut self.offsets, rows)
     }
 
-    fn dense(
+    fn dense<'a>(
         &mut self,
-        values: &mut Values<'_>,
-        dict: Option<&OffsetDictionary<i32>>,
-        _page: &PageCtx<'_>,
+        values: &mut Values<'a, Self::Encoded<'a>>,
+        page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize> {
         let room = self.max_bytes.saturating_sub(self.values.len());
-        let taken = self.append(values, dict, n, room)?;
+        // The bytes of a PLAIN page are there: reserve for those of the
+        // batch at once. Dictionary indices do not tell the bytes they
+        // select, which grow the buffer as they come.
+        if let Values::Plain { data, pos } = values {
+            let supply = page_supply(rest(data, *pos).len(), n, page.rows_left);
+            reserve(
+                &mut self.values,
+                supply.min(room).saturating_add(COPY_SLACK),
+            )?;
+        }
+        let taken = self.append(values, n, room)?;
         // A batch without values takes the next one whatever its size, so
         // that every read makes progress
         if taken == 0 && n > 0 && self.values.is_empty() {
-            return self.append(values, dict, 1, usize::MAX);
+            return self.append(values, 1, usize::MAX);
         }
         Ok(taken)
     }
 
-    fn spaced(
+    fn spaced<'a>(
         &mut self,
-        values: &mut Values<'_>,
-        dict: Option<&OffsetDictionary<i32>>,
+        values: &mut Values<'a, Self::Encoded<'a>>,
         page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
         // The offsets end with the start of the next value
         let start = self.offsets.len() - 1;
-        let taken = self.dense(values, dict, page, slots.valid)?;
+        let taken = self.dense(values, page, slots.valid)?;
         let rows = match taken == slots.valid {
             true => slots.len,
             false => slots.rows_for(taken),
@@ -167,7 +202,7 @@ impl<O: OffsetSizeTrait> Family for Offsets<O> {
         Ok(())
     }
 
-    fn skip(&mut self, values: &mut Values<'_>, n: usize) -> Result<()> {
+    fn skip<'a>(&mut self, values: &mut Values<'a, Self::Encoded<'a>>, n: usize) -> Result<()> {
         skip_values(values, n)
     }
 
@@ -206,8 +241,8 @@ impl<O: OffsetSizeTrait> Family for Offsets<O> {
 }
 
 /// Byte arrays as views (`Utf8View` with `utf8`, `BinaryView`): values of
-/// more than 12 bytes point into the page buffers, which the array keeps,
-/// and into the dictionary page.
+/// more than 12 bytes point into the page buffers, and into the dictionary
+/// page. The array keeps a buffer only if a value points into it.
 pub(super) struct Views {
     views: Vec<u128>,
     buffers: Vec<Buffer>,
@@ -234,19 +269,6 @@ impl Views {
             .map_err(|_| ParquetError::General("too many view buffers".to_string()))
     }
 
-    /// The index of the buffer of `page` in the batch, adding it first.
-    fn page_buffer(&mut self, page: &PageCtx<'_>) -> Result<u32> {
-        if let Some((id, index)) = self.page
-            && id == page.id
-        {
-            return Ok(index);
-        }
-        let index = self.next_buffer()?;
-        self.buffers.push(page.buffer.clone());
-        self.page = Some((page.id, index));
-        Ok(index)
-    }
-
     /// The index of the first buffer of `dict` in the batch, adding them
     /// first.
     fn dict_buffers(&mut self, dict: &ViewDictionary) -> Result<u32> {
@@ -258,62 +280,85 @@ impl Views {
         self.dict_shift = Some(shift);
         Ok(shift)
     }
+
+    /// The dictionary of the `n` PLAIN values of `page`, which keeps the
+    /// page only if a value points into it.
+    fn dictionary(&self, page: &Buffer, n: usize) -> Result<ViewDictionary> {
+        let mut views = Vec::new();
+        decode_views(page.as_slice(), n, self.utf8, 0, 0, &mut views)?;
+        let buffers = match any_long(&views) {
+            true => vec![page.clone()],
+            false => Vec::new(),
+        };
+        ViewDictionary::try_new(views, buffers)
+    }
 }
 
 impl Family for Views {
     type Dict = ViewDictionary;
+    type Encoded<'a> = Indices<'a, ViewDictionary>;
 
-    fn dictionary(&self, page: &Buffer, n: usize) -> Result<ViewDictionary> {
-        let mut views = Vec::new();
-        decode_views(page.as_slice(), n, self.utf8, 0, 0, &mut views)?;
-        ViewDictionary::try_new(views, vec![page.clone()])
+    fn encoded<'a>(
+        &self,
+        encoding: Encoding,
+        section: &'a [u8],
+        dictionary: DictionaryCtx<'_, ViewDictionary>,
+    ) -> Option<Result<Self::Encoded<'a>>> {
+        indices(encoding, section, dictionary, |page, n| {
+            self.dictionary(page, n)
+        })
     }
 
     fn reserve(&mut self, rows: usize) -> Result<()> {
         reserve(&mut self.views, rows)
     }
 
-    fn dense(
+    fn dense<'a>(
         &mut self,
-        values: &mut Values<'_>,
-        dict: Option<&ViewDictionary>,
+        values: &mut Values<'a, Self::Encoded<'a>>,
         page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize> {
         match values {
             Values::Plain { data, pos } => {
-                let index = self.page_buffer(page)?;
+                // The views of long values name the buffer of the page: the
+                // index it has, or gets if one of them is long
+                let (index, kept) = match self.page {
+                    Some((id, index)) if id == page.id => (index, true),
+                    _ => (self.next_buffer()?, false),
+                };
+                let start = self.views.len();
                 let base = page.values_start + *pos;
-                let input = Values::rest(data, *pos);
+                let input = rest(data, *pos);
                 *pos += decode_views(input, n, self.utf8, index, base, &mut self.views)?;
+                if !kept && any_long(&self.views[start..]) {
+                    self.buffers.push(page.buffer.clone());
+                    self.page = Some((page.id, index));
+                }
             }
-            Values::Dictionary(indices) => {
-                let dict = dict.ok_or_else(no_dictionary)?;
+            Values::Encoded(Indices { indices, dict }) => {
                 let shift = self.dict_buffers(dict)?;
                 decode_dict_views(indices, dict, shift, n, &mut self.views)?;
             }
-            Values::Rle(_) => return Err(wrong_encoding("RLE")),
         }
         Ok(n)
     }
 
-    fn spaced(
+    fn spaced<'a>(
         &mut self,
-        values: &mut Values<'_>,
-        dict: Option<&ViewDictionary>,
+        values: &mut Values<'a, Self::Encoded<'a>>,
         page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
         let validity = slots.validity(slots.len)?;
         match values {
-            Values::Dictionary(indices) => {
-                let dict = dict.ok_or_else(no_dictionary)?;
+            Values::Encoded(Indices { indices, dict }) => {
                 let shift = self.dict_buffers(dict)?;
                 decode_dict_views_spaced(indices, dict, shift, &validity, &mut self.views)?;
             }
-            _ => {
+            Values::Plain { .. } => {
                 let start = self.views.len();
-                self.dense(values, dict, page, slots.valid)?;
+                self.dense(values, page, slots.valid)?;
                 spread_in_place(&mut self.views, start, &validity)?;
             }
         }
@@ -326,7 +371,7 @@ impl Family for Views {
         Ok(())
     }
 
-    fn skip(&mut self, values: &mut Values<'_>, n: usize) -> Result<()> {
+    fn skip<'a>(&mut self, values: &mut Values<'a, Self::Encoded<'a>>, n: usize) -> Result<()> {
         skip_values(values, n)
     }
 
@@ -347,10 +392,11 @@ impl Family for Views {
             );
             // SAFETY: every view is valid for the buffers: `decode_views`
             // made the views of a page from the values in its buffer, at
-            // the index `page_buffer` gave it; `ViewDictionary::try_new`
-            // checked the views of the dictionary for its buffers, which
-            // `decode_dict_views` shifts to their index in `buffers`; null
-            // slots are the empty view
+            // the index of `Self::dense`, and the buffer is at that index
+            // whenever a view points into it (an inline view points
+            // nowhere); `ViewDictionary::try_new` checked the views of the
+            // dictionary for its buffers, which `decode_dict_views` shifts
+            // to their index in `buffers`; null slots are the empty view
             let array = unsafe {
                 GenericByteViewArray::<BinaryViewType>::new_unchecked(views, buffers, nulls)
             };

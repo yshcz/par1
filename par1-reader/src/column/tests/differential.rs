@@ -54,7 +54,7 @@ fn batch(array: ArrayRef, required: bool) -> RecordBatch {
 
 /// `array` written by the arrow-rs writer with `s`, in batches of random
 /// sizes.
-fn write_arrow_rs(array: &ArrayRef, s: &Settings, rng: &mut StdRng) -> Bytes {
+pub(super) fn write_arrow_rs(array: &ArrayRef, s: &Settings, rng: &mut StdRng) -> Bytes {
     let boolean = array.data_type() == &DataType::Boolean;
     let props = WriterProperties::builder()
         .set_writer_version(match s.v2 {
@@ -331,7 +331,7 @@ fn timestamp_value(a: &ArrayRef, i: usize) -> i64 {
 }
 
 /// The page bodies of a chunk: header position, body start and length.
-fn page_bodies(data: &[u8]) -> Vec<(usize, usize, usize)> {
+pub(super) fn page_bodies(data: &[u8]) -> Vec<(usize, usize, usize)> {
     let mut pages = Vec::new();
     let mut pos = 0;
     while pos < data.len() {
@@ -442,7 +442,12 @@ fn targets_the_column_cannot_be_read_as() {
 #[test]
 fn batches_cut_by_their_bytes() {
     let mut rng = StdRng::seed_from_u64(9);
-    for data_type in [DataType::Utf8, DataType::Binary, DataType::LargeBinary] {
+    for data_type in [
+        DataType::Utf8,
+        DataType::Binary,
+        DataType::LargeBinary,
+        DataType::FixedSizeBinary(5),
+    ] {
         for _ in 0..12 {
             let array = random_array(&mut rng, &data_type);
             let settings = Settings::random(&mut rng);
