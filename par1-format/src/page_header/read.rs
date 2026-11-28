@@ -281,8 +281,9 @@ pub struct DataPageV2Fields<'a> {
 /// What the header alone shows to be wrong is an error: a missing required
 /// field, a field that occurs twice, a negative size or count (except
 /// `num_nulls`, which reads as unknown), a data page,
-/// dictionary page or Data Page v2 without its page-specific struct, a
-/// page-specific struct of another page type, a Data Page v2 whose level
+/// dictionary page or Data Page v2 without its page-specific struct or with
+/// that of another page type (an index page or a page of an unknown type
+/// may carry any), a Data Page v2 whose level
 /// bytes do not fit in its compressed or uncompressed size, or that has more
 /// nulls or rows than values.
 ///
@@ -391,8 +392,11 @@ fn decode_page_header<'a>(
     let uncompressed_size = size(uncompressed, "negative uncompressed_page_size")?;
     let compressed_size = size(compressed, "negative compressed_page_size")?;
 
-    // The page-specific struct of the type is required (except for index
-    // pages, whose struct has no fields) and no other may be set.
+    // The page-specific struct of a page that is read is required and no
+    // other may be set. The caller skips an index page and a page of a type
+    // it does not know whatever structs they carry, so for them any is
+    // accepted: the struct of an index page has no fields, and a future
+    // page type may carry the struct of a known type as well as its own.
     let present = usize::from(v1.is_some())
         + usize::from(index)
         + usize::from(dictionary.is_some())
@@ -402,7 +406,7 @@ fn decode_page_header<'a>(
             Some(h) => (PageKind::DataPage(h), 1),
             None => return Err(ThriftError::MissingField("PageHeader.data_page_header")),
         },
-        1 => (PageKind::IndexPage, usize::from(index)),
+        1 => (PageKind::IndexPage, present),
         2 => match dictionary {
             Some(h) => (PageKind::DictionaryPage(h), 1),
             None => {
@@ -423,7 +427,7 @@ fn decode_page_header<'a>(
             }
             None => return Err(ThriftError::MissingField("PageHeader.data_page_header_v2")),
         },
-        code => (PageKind::Unknown(code), 0),
+        code => (PageKind::Unknown(code), present),
     };
     if present != own {
         return Err(ThriftError::Invalid(

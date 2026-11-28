@@ -51,6 +51,7 @@ use crate::types::{ColumnOrder, CompressionCodec, Encoding, EncodingMask, PageTy
 mod page_index;
 mod read;
 mod write;
+mod writer_version;
 
 #[cfg(test)]
 mod tests;
@@ -61,11 +62,12 @@ pub use page_index::{
 pub use read::{
     FOOTER_TAIL_LEN, FileSummary, FooterLocation, MetadataOptions, column_index_range,
     locate_footer, offset_index_range, read_column_index, read_file_metadata, read_file_summary,
-    read_footer, read_offset_index, read_page_indexes,
+    read_footer, read_leaf_column_index, read_offset_index, read_page_indexes,
 };
 pub use write::{
     PARQUET_MAGIC, write_column_index, write_file_metadata, write_footer, write_offset_index,
 };
+pub use writer_version::WriterVersion;
 
 /// A key and an optional value of the file's key-value metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -412,6 +414,11 @@ impl FileMetaData {
     /// orders (the order of `min_value` and `max_value` is then undefined).
     pub fn column_order(&self, i: usize) -> Option<ColumnOrder> {
         self.column_orders.as_deref()?.get(i).copied()
+    }
+
+    /// The writer [`Self::created_by`] names (see [`WriterVersion::of`]).
+    pub fn writer_version(&self) -> WriterVersion {
+        WriterVersion::of(self.created_by.as_deref())
     }
 }
 

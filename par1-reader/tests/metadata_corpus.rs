@@ -68,6 +68,17 @@ const DIFFERENT_ON_PURPOSE: &[(&str, &str)] = &[
         "arrow-rs's footer decoder rejects a list of I16 where it expects I64",
     ),
     (
+        "flba12_timestamp.parquet",
+        "TIMESTAMP on FIXED_LEN_BYTE_ARRAY(12) is a logical type on a physical type the \
+         specification read here does not define it for: par1 ignores it as the specification \
+         asks and reads FixedSizeBinary(12); arrow-rs rejects the file",
+    ),
+    (
+        "int32_with_uuid_logical_type.parquet",
+        "UUID on INT32: par1 ignores the logical type as the specification asks and reads the \
+         INT32; arrow-rs rejects the file",
+    ),
+    (
         "broken/delta_byte_array_length_overflow.parquet",
         "arrow-rs's footer decoder ends with an EOF error; par1-format's reads the footer",
     ),

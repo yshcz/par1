@@ -895,8 +895,12 @@ fn the_page_specific_struct_matches_the_type() {
             let own = usize::try_from(page_type).ok().filter(|&t| t < 4);
             let own_bit = own.map_or(0, |t| 1 << t);
             let result = read_page_header(&buf, &ALL);
-            if mask & !own_bit != 0 {
-                if let Some(t) = own.filter(|&t| t != 1 && mask & own_bit == 0) {
+            // A page the caller skips may carry any page-specific struct.
+            let skipped = matches!(own, Some(1) | None);
+            if skipped {
+                assert!(result.is_ok(), "{page_type} {mask}");
+            } else if mask & !own_bit != 0 {
+                if let Some(t) = own.filter(|_| mask & own_bit == 0) {
                     assert!(general(&buf).contains(names[t]), "{page_type} {mask}");
                 } else {
                     assert!(general(&buf).contains("the header of another page type"));
@@ -904,7 +908,7 @@ fn the_page_specific_struct_matches_the_type() {
                 continue;
             }
             match own {
-                Some(1) | None => assert!(result.is_ok(), "{page_type} {mask}"),
+                _ if skipped => {}
                 Some(t) if mask & own_bit == 0 => {
                     let m = general(&buf);
                     assert!(
@@ -912,7 +916,7 @@ fn the_page_specific_struct_matches_the_type() {
                         "{m}"
                     );
                 }
-                Some(_) => assert!(result.is_ok()),
+                _ => assert!(result.is_ok()),
             }
             if let Ok((h, len)) = result {
                 assert_eq!(len, buf.len());

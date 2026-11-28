@@ -754,6 +754,59 @@ fn a_file_without_a_page_index() {
     assert!(e.to_string().contains("page index"), "{e}");
 }
 
+/// A level histogram list of a column index must hold one entry per level
+/// of the leaf and page, as in the footer: one of another length is left
+/// out (a length that only divides into the pages is not enough).
+#[test]
+fn column_index_histograms_of_another_length_than_the_leaf_are_left_out() {
+    use par1_format::metadata::{ColumnIndexBuilder, write_column_index};
+
+    let file = arrow_rs_file(&wide_batch(60), 25, None);
+    let mut options = OpenConfig::default();
+    options.page_index = PageIndexPolicy::Required;
+    let meta = ReaderMetadata::open(&file, options).unwrap();
+    // `name`: optional, levels 0 and 1 of definition, 0 of repetition.
+    let leaf = &meta.parquet_schema().columns()[1];
+    assert_eq!((leaf.max_def_level(), leaf.max_rep_level()), (1, 0));
+    let pages = meta
+        .page_index()
+        .and_then(|p| p.column_index(0, 1))
+        .unwrap()
+        .num_pages();
+    let mut builder = ColumnIndexBuilder::new(PhysicalType::BYTE_ARRAY);
+    for _ in 0..pages {
+        builder.append(true, &[], &[], Some(0), None);
+        builder.append_histograms(Some(&[4]), Some(&[1, 2, 3]));
+    }
+    let mut index = Vec::new();
+    write_column_index(&mut index, &builder.build().unwrap()).unwrap();
+    let mut grown = file.to_vec();
+    grown.extend_from_slice(&index);
+    let grown = Bytes::from(grown);
+
+    let mut parquet = meta.parquet_metadata().as_ref().clone();
+    let mut row_groups: Vec<RowGroupMetaData> = parquet.row_groups.to_vec();
+    row_groups[0].columns[1].column_index_offset = Some(file.len() as i64);
+    row_groups[0].columns[1].column_index_length = Some(index.len() as i32);
+    parquet.row_groups = row_groups.into();
+    let meta = ReaderMetadata::try_new(
+        Arc::new(parquet),
+        grown.len() as u64,
+        SchemaOptions::default(),
+    )
+    .unwrap();
+    let mut loader = PageIndexLoader::new(&meta, &[(0, 1)], true, false).unwrap();
+    answer(&mut loader, &grown);
+    let loaded = loader.finish().unwrap();
+    let index = loaded.column_index(0, 1).unwrap();
+    assert_eq!(index.num_pages(), pages);
+    assert_eq!(
+        index.repetition_level_histograms().map(<[i64]>::len),
+        Some(pages)
+    );
+    assert_eq!(index.definition_level_histograms(), None);
+}
+
 /// Answers every request of `loader` from `file`.
 fn answer(loader: &mut PageIndexLoader, file: &[u8]) -> Vec<IoRequest> {
     let mut requests = Vec::new();

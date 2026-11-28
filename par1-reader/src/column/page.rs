@@ -90,7 +90,8 @@ pub(super) enum Page {
 ///
 /// Each call to [`Self::next`] consumes at least one byte of the chunk, so a
 /// chunk cannot make the reader loop in place. Index pages and page types
-/// this crate does not know are skipped.
+/// this crate does not know are skipped by their size, as the format asks,
+/// whatever page-specific struct their header carries.
 pub(super) struct Pages {
     chunk: Bytes,
     /// The position of the next header.
@@ -104,6 +105,9 @@ pub(super) struct Pages {
     values_left: u64,
     data_seen: bool,
     dictionary_seen: bool,
+    /// Whether the codec applies to every Data Page v2, whatever its
+    /// `is_compressed` says (see [`Self::with_v2_always_compressed`]).
+    v2_always_compressed: bool,
     /// The body last decompressed, taken back as the next buffer once no
     /// array or page holds it any more.
     last: Option<Buffer>,
@@ -146,8 +150,28 @@ impl Pages {
             values_left: num_values,
             data_seen: false,
             dictionary_seen: false,
+            v2_always_compressed: false,
             last: None,
         }
+    }
+
+    /// Sets whether every Data Page v2 is decompressed with the chunk's
+    /// codec, even one whose header says it is stored uncompressed: for the
+    /// files of a writer that marks the pages it compresses as not
+    /// compressed, parquet-cpp before Arrow 3.0 (ARROW-10353), which
+    /// `WriterVersion::marks_compressed_v2_pages_uncompressed` recognizes
+    /// from `created_by`. Both choices are safe on any input: a body that is
+    /// not a stream of the codec fails to decompress.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "set from `created_by` once `ChunkOptions` carries the flag"
+        )
+    )]
+    pub(super) fn with_v2_always_compressed(mut self, always: bool) -> Self {
+        self.v2_always_compressed = always;
+        self
     }
 
     /// The header of the next dictionary or data page, or `None` once the
@@ -224,7 +248,7 @@ impl Pages {
                     let def_levels_len = d.def_levels_byte_len as usize;
                     Page::Data(DataHeader {
                         body: body(
-                            d.is_compressed,
+                            d.is_compressed || self.v2_always_compressed,
                             rep_levels_len.saturating_add(def_levels_len),
                         ),
                         rows: self.claim(d.num_values),
@@ -321,5 +345,161 @@ impl Pages {
         let buffer = Buffer::from_vec(out);
         self.last = Some(buffer.clone());
         Ok(buffer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use par1_compress::{Compressor, Decompressor};
+    use par1_format::page_header::{
+        DataPageV1Header, DataPageV2Header, write_data_page_v1_header, write_data_page_v2_header,
+    };
+    use par1_format::types::{Compression, CompressionCodec, Encoding};
+
+    use super::*;
+
+    /// A Data Page v2 of `values` PLAIN `INT32`s of a required column,
+    /// compressed with `codec`, whose header says `is_compressed`.
+    fn v2_page(values: &[i32], codec: Compression, is_compressed: bool) -> Vec<u8> {
+        let plain: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut body = Vec::new();
+        match Compressor::try_new(codec).unwrap() {
+            Some(mut c) => c.compress(&plain, &mut body).unwrap(),
+            None => body.clone_from(&plain),
+        }
+        let n = u32::try_from(values.len()).unwrap();
+        let mut out = Vec::new();
+        write_data_page_v2_header(
+            &mut out,
+            &DataPageV2Header {
+                uncompressed_size: plain.len(),
+                compressed_size: body.len(),
+                crc: None,
+                num_values: n,
+                num_nulls: 0,
+                num_rows: n,
+                encoding: Encoding::PLAIN,
+                def_levels_byte_len: 0,
+                rep_levels_byte_len: 0,
+                is_compressed,
+                statistics: None,
+            },
+        )
+        .unwrap();
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// The bodies of the data pages of `chunk`, of `num_values` values in
+    /// `codec`.
+    fn bodies(
+        chunk: Vec<u8>,
+        num_values: u64,
+        codec: CompressionCodec,
+        always: bool,
+    ) -> Result<Vec<Vec<u8>>> {
+        let decompressor = Decompressor::try_new(codec)?;
+        let mut pages = Pages::new(
+            Bytes::from(chunk),
+            4,
+            num_values,
+            decompressor,
+            1 << 20,
+            false,
+        )
+        .with_v2_always_compressed(always);
+        let mut out = Vec::new();
+        while let Some(page) = pages.next()? {
+            if let Page::Data(header) = page {
+                out.push(pages.body(&header.body)?.to_vec());
+            }
+        }
+        Ok(out)
+    }
+
+    fn plain(values: &[i32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// parquet-cpp before Arrow 3.0 marked the Data Page v2 it compressed
+    /// as not compressed (ARROW-10353): with the flag its pages decompress,
+    /// and a page honestly stored uncompressed then fails.
+    #[cfg(feature = "snap")]
+    #[test]
+    fn v2_pages_marked_uncompressed_by_old_parquet_cpp() {
+        let values: Vec<i32> = (0..100).map(|i| i % 7).collect();
+        let snappy = CompressionCodec::SNAPPY;
+        let lying = v2_page(&values, Compression::SNAPPY, false);
+        let n = values.len() as u64;
+        assert_eq!(
+            bodies(lying.clone(), n, snappy, true).unwrap(),
+            [plain(&values)]
+        );
+        // Read as the header says, the body is the Snappy stream.
+        let raw = bodies(lying, n, snappy, false).unwrap();
+        assert_ne!(raw, [plain(&values)]);
+
+        let honest = v2_page(&values, Compression::UNCOMPRESSED, false);
+        assert_eq!(
+            bodies(honest.clone(), n, snappy, false).unwrap(),
+            [plain(&values)]
+        );
+        assert!(bodies(honest.clone(), n, snappy, true).is_err());
+        // Without a codec the flag changes nothing.
+        let none = CompressionCodec::UNCOMPRESSED;
+        assert_eq!(bodies(honest, n, none, true).unwrap(), [plain(&values)]);
+    }
+
+    /// A page header of type `page_type` of a body of `len` bytes, holding
+    /// the struct of a Data Page v1 as well: a future page type may carry
+    /// the struct of a known one.
+    fn unknown_page(page_type: i32, len: usize) -> Vec<u8> {
+        let mut v1 = Vec::new();
+        write_data_page_v1_header(
+            &mut v1,
+            &DataPageV1Header {
+                uncompressed_size: len,
+                compressed_size: len,
+                crc: None,
+                num_values: 1000,
+                encoding: Encoding::PLAIN,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            },
+        )
+        .unwrap();
+        // The header starts with the page type, field 1 (an i32, a zigzag
+        // varint of one byte for the small types here).
+        assert_eq!(v1.first(), Some(&0x15));
+        let zigzag = u8::try_from((page_type << 1) ^ (page_type >> 31)).unwrap();
+        v1[1] = zigzag;
+        v1.extend(std::iter::repeat_n(0xee, len));
+        v1
+    }
+
+    #[test]
+    fn pages_of_unknown_types_and_index_pages_are_skipped() {
+        let none = CompressionCodec::UNCOMPRESSED;
+        let page = |values: &[i32]| v2_page(values, Compression::UNCOMPRESSED, true);
+        let chunk = [
+            unknown_page(1, 5),
+            page(&[1, 2]),
+            unknown_page(9, 0),
+            unknown_page(42, 17),
+            page(&[3]),
+            unknown_page(50, 3),
+        ]
+        .concat();
+        let got = bodies(chunk.clone(), 3, none, false).unwrap();
+        assert_eq!(got, [plain(&[1, 2]), plain(&[3])]);
+        // A chunk of only skipped pages holds none of its values.
+        let only = [unknown_page(42, 3), unknown_page(1, 3)].concat();
+        let e = bodies(only, 1, none, false).unwrap_err();
+        assert!(matches!(e, ParquetError::EOF(_)), "{e}");
+        // Every prefix of the chunk: an error or the pages, no panic.
+        for len in 0..chunk.len() {
+            let _ = bodies(chunk[..len].to_vec(), 3, none, false);
+        }
     }
 }

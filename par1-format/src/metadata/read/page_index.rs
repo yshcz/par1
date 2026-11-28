@@ -12,6 +12,7 @@ use crate::metadata::{
     ColumnChunkMetaData, ColumnIndex, OffsetIndex, PageIndexes, PageLocation, ParquetMetaData,
     RowGroupMetaData,
 };
+use crate::schema::ColumnDescriptor;
 use crate::statistics::{cut_to_width, fixed_width};
 use crate::thrift::{ElementType, FieldType, Reader};
 use crate::types::{BoundaryOrder, Type};
@@ -29,6 +30,16 @@ const MIN_PAGE_LOCATION_LEN: usize = 3 * 2 + 1;
 pub fn read_column_index(buf: &[u8], physical_type: Type) -> Result<ColumnIndex> {
     column_index(&mut Reader::new(buf), physical_type)
         .map_err(|e| e.into_parquet(format_args!("Column index")))
+}
+
+/// [`read_column_index`] of the column index of the leaf `leaf`: its level
+/// histograms are also checked against the levels of the leaf, as
+/// [`read_page_indexes`] checks them, and a histogram list whose length is
+/// not one per level and page is dropped.
+pub fn read_leaf_column_index(buf: &[u8], leaf: &ColumnDescriptor) -> Result<ColumnIndex> {
+    let mut index = read_column_index(buf, leaf.physical_type())?;
+    fit_histograms(&mut index, leaf);
+    Ok(index)
 }
 
 /// The values of a `list<binary>`, in one buffer.

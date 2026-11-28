@@ -67,7 +67,13 @@
 //! length are dropped while keeping the rest of the chunk or index, so
 //! histograms summed across row groups always share the same length. When the
 //! leaf is unknown ([`read_column_index`]), only divisibility by the page
-//! count is checked.
+//! count is checked; [`read_leaf_column_index`] is given the leaf.
+//!
+//! # Logical types
+//!
+//! A logical type that the specification does not define on the leaf's
+//! physical type reads as [`LogicalType::_Unknown`](crate::types::LogicalType::_Unknown)
+//! (see [`schema_from_elements`](crate::schema::schema_from_elements)).
 
 mod footer;
 mod page_index;
@@ -79,7 +85,8 @@ pub use footer::{
     read_file_summary, read_footer,
 };
 pub use page_index::{
-    column_index_range, offset_index_range, read_column_index, read_offset_index, read_page_indexes,
+    column_index_range, offset_index_range, read_column_index, read_leaf_column_index,
+    read_offset_index, read_page_indexes,
 };
 
 use std::fmt;

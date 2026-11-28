@@ -742,6 +742,8 @@ fn level_histograms_of_another_length_than_the_leaf_are_dropped() {
         if !fits.1 {
             want.definition_level_histograms = None;
         }
+        let leaf = &metadata.schema_descr.columns()[2];
+        assert_eq!(read_leaf_column_index(&bytes, leaf).unwrap(), want);
         assert_eq!(got, want, "{rep} and {def} levels a page");
         assert_eq!(
             read_column_index(&bytes, PhysicalType::INT32).unwrap(),

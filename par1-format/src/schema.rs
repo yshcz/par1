@@ -877,12 +877,32 @@ impl PendingGroup<'_> {
 }
 
 /// Builds a node without fields: a primitive, or an empty group.
-fn leaf_from_element(element: SchemaElement<'_>) -> Result<Type> {
+fn leaf_from_element(mut element: SchemaElement<'_>) -> Result<Type> {
     let Some(repetition) = element.repetition else {
         return Err(general(
             "Repetition level must be defined for a primitive type".to_string(),
         ));
     };
+    if let (Some(logical_type), Some(physical_type)) =
+        (&element.logical_type, element.physical_type)
+        && !logical_type_applies(logical_type, physical_type, element.type_length)
+    {
+        // The specification: a reader ignores a logical type on a physical
+        // type it does not define it for, and the column order with it,
+        // and reads the physical type, as it does an unknown logical type
+        // (Arrow C++ drops such a logical type too). The converted type it
+        // implies goes with it; another one is the annotation for older
+        // readers, kept as next to an unknown logical type.
+        let field_id = logical_type_field_id(logical_type);
+        if element.converted_type.is_none()
+            || element.converted_type == converted_type_of(Some(logical_type))
+        {
+            element.converted_type = None;
+            element.logical_type = Some(LogicalType::_Unknown { field_id });
+        } else {
+            element.logical_type = None;
+        }
+    }
     match element.physical_type {
         Some(physical_type) => Ok(PrimitiveType::builder(element.name, physical_type)
             .with_repetition(repetition)
@@ -904,11 +924,87 @@ fn leaf_from_element(element: SchemaElement<'_>) -> Result<Type> {
     }
 }
 
+/// Whether the specification defines `logical_type` on a leaf of
+/// `physical_type` (of `length` bytes, for a `FIXED_LEN_BYTE_ARRAY`), as
+/// Arrow C++'s `LogicalType::is_applicable` judges it, except for decimals.
+/// Parameters are not judged here (a decimal scale above its precision, or
+/// a precision that its type cannot hold): the builder rejects them.
+fn logical_type_applies(
+    logical_type: &LogicalType,
+    physical_type: PhysicalType,
+    length: Option<i32>,
+) -> bool {
+    use PhysicalType as P;
+    let flba = |len: i32| physical_type == P::FIXED_LEN_BYTE_ARRAY && length == Some(len);
+    match logical_type {
+        LogicalType::String
+        | LogicalType::Enum
+        | LogicalType::Json
+        | LogicalType::Bson
+        | LogicalType::Geometry(_)
+        | LogicalType::Geography(_) => physical_type == P::BYTE_ARRAY,
+        LogicalType::Map | LogicalType::List | LogicalType::Variant(_) | LogicalType::File => false,
+        // A precision the type cannot hold is wrong, not unknown: reading
+        // the integers without their scale would misread every value
+        // (DuckDB reads them as wider decimals; Arrow C++ drops the type).
+        LogicalType::Decimal(_) => matches!(
+            physical_type,
+            P::INT32 | P::INT64 | P::BYTE_ARRAY | P::FIXED_LEN_BYTE_ARRAY
+        ),
+        LogicalType::Date => physical_type == P::INT32,
+        LogicalType::Time(t) => match t.unit {
+            TimeUnit::MILLIS => physical_type == P::INT32,
+            TimeUnit::MICROS | TimeUnit::NANOS => physical_type == P::INT64,
+        },
+        LogicalType::Timestamp(_) => physical_type == P::INT64,
+        LogicalType::Integer(int) => match physical_type {
+            P::INT32 => int.bit_width <= 32,
+            P::INT64 => int.bit_width == 64,
+            _ => false,
+        },
+        LogicalType::Uuid => flba(16),
+        LogicalType::Float16 => flba(2),
+        LogicalType::Unknown | LogicalType::_Unknown { .. } => true,
+    }
+}
+
+/// The member of the Thrift `LogicalType` union that holds `logical_type`.
+fn logical_type_field_id(logical_type: &LogicalType) -> i16 {
+    match logical_type {
+        LogicalType::String => 1,
+        LogicalType::Map => 2,
+        LogicalType::List => 3,
+        LogicalType::Enum => 4,
+        LogicalType::Decimal(_) => 5,
+        LogicalType::Date => 6,
+        LogicalType::Time(_) => 7,
+        LogicalType::Timestamp(_) => 8,
+        LogicalType::Integer(_) => 10,
+        LogicalType::Unknown => 11,
+        LogicalType::Json => 12,
+        LogicalType::Bson => 13,
+        LogicalType::Uuid => 14,
+        LogicalType::Float16 => 15,
+        LogicalType::Variant(_) => 16,
+        LogicalType::Geometry(_) => 17,
+        LogicalType::Geography(_) => 18,
+        LogicalType::File => 19,
+        LogicalType::_Unknown { field_id } => *field_id,
+    }
+}
+
 /// Rebuilds a schema tree from the Thrift `FileMetaData.schema` list: the
 /// first element is the root (its repetition is ignored, and without children
 /// it is an empty schema), an element with children is a group, and one
 /// without is a primitive when it has a physical type and an empty group
 /// otherwise.
+///
+/// A leaf whose logical type the specification does not define on its
+/// physical type (UUID on an `INT32`, a timestamp on a
+/// `FIXED_LEN_BYTE_ARRAY`) reads as one of an unknown logical type,
+/// [`LogicalType::_Unknown`] with the union member of the type, which
+/// readers read as the physical type and whose column order is undefined;
+/// the converted type that logical type implies is dropped with it.
 ///
 /// Errors on a list that is not exactly one tree, a node other than the root
 /// without a repetition, a negative number of children, nesting deeper than
@@ -2002,10 +2098,34 @@ mod tests {
                     ..int("a")
                 },
             ],
+            // A decimal whose scale is above its precision, on any type.
             vec![
                 group("r", 1, None),
                 SchemaElement {
-                    logical_type: Some(LogicalType::Uuid),
+                    logical_type: Some(LogicalType::decimal(5, 3)),
+                    converted_type: Some(ConvertedType::DECIMAL),
+                    scale: Some(5),
+                    precision: Some(3),
+                    ..int("a")
+                },
+            ],
+            // A converted type alone is still checked.
+            vec![
+                group("r", 1, None),
+                SchemaElement {
+                    converted_type: Some(ConvertedType::UTF8),
+                    ..int("a")
+                },
+            ],
+            // A decimal of more digits than its type holds: a wrong
+            // precision, not an unknown type.
+            vec![
+                group("r", 1, None),
+                SchemaElement {
+                    logical_type: Some(LogicalType::decimal(2, 39)),
+                    converted_type: Some(ConvertedType::DECIMAL),
+                    scale: Some(2),
+                    precision: Some(39),
                     ..int("a")
                 },
             ],
@@ -2029,6 +2149,134 @@ mod tests {
         let descr = SchemaDescriptor::new(ok);
         assert_eq!(descr.column(0).max_def_level(), MAX_SCHEMA_DEPTH as i16 - 1);
         assert!(schema_from_elements(deep(MAX_SCHEMA_DEPTH + 1)).is_err());
+    }
+
+    #[test]
+    fn logical_types_not_defined_on_the_physical_type_read_as_unknown() {
+        let flba = |name, len| SchemaElement {
+            physical_type: Some(PhysicalType::FIXED_LEN_BYTE_ARRAY),
+            type_length: Some(len),
+            ..int(name)
+        };
+        let int64 = |name| SchemaElement {
+            physical_type: Some(PhysicalType::INT64),
+            ..int(name)
+        };
+        let decimal = |precision| LogicalType::decimal(0, precision);
+        let unknown = |field_id| Some(LogicalType::_Unknown { field_id });
+        let cases = [
+            // UUID on an INT32 (parquet-testing's int32_with_uuid_logical_type).
+            (int("a"), Some(LogicalType::Uuid), None, unknown(14), None),
+            // A timestamp on FIXED_LEN_BYTE_ARRAY(12) (flba12_timestamp).
+            (
+                flba("b", 12),
+                Some(LogicalType::timestamp(true, TimeUnit::MILLIS)),
+                Some(ConvertedType::TIMESTAMP_MILLIS),
+                unknown(8),
+                None,
+            ),
+            // A decimal on a type that holds none; the implied converted
+            // type goes too.
+            (
+                SchemaElement {
+                    physical_type: Some(PhysicalType::DOUBLE),
+                    ..int("c")
+                },
+                Some(decimal(10)),
+                Some(ConvertedType::DECIMAL),
+                unknown(5),
+                None,
+            ),
+            (
+                SchemaElement {
+                    physical_type: Some(PhysicalType::BOOLEAN),
+                    ..int("d")
+                },
+                Some(decimal(1)),
+                None,
+                unknown(5),
+                None,
+            ),
+            (
+                int64("e"),
+                Some(LogicalType::integer(32, true)),
+                None,
+                unknown(10),
+                None,
+            ),
+            (int("f"), Some(LogicalType::String), None, unknown(1), None),
+            (
+                int("g"),
+                Some(LogicalType::Float16),
+                None,
+                unknown(15),
+                None,
+            ),
+            (
+                flba("h", 3),
+                Some(LogicalType::Float16),
+                None,
+                unknown(15),
+                None,
+            ),
+            (int("i"), Some(LogicalType::List), None, unknown(3), None),
+            // Another converted type is kept, as next to an unknown logical
+            // type, and checked.
+            (
+                int("j"),
+                Some(LogicalType::String),
+                Some(ConvertedType::DATE),
+                None,
+                Some(ConvertedType::DATE),
+            ),
+            // Logical types that apply are kept.
+            (
+                int("k"),
+                Some(decimal(9)),
+                None,
+                Some(decimal(9)),
+                Some(ConvertedType::DECIMAL),
+            ),
+            (
+                flba("l", 16),
+                Some(LogicalType::Uuid),
+                None,
+                Some(LogicalType::Uuid),
+                None,
+            ),
+            (
+                int("m"),
+                Some(LogicalType::integer(16, false)),
+                None,
+                Some(LogicalType::integer(16, false)),
+                Some(ConvertedType::UINT_16),
+            ),
+        ];
+        for (element, logical_type, converted_type, want_logical, want_converted) in cases {
+            let (scale, precision) = match &logical_type {
+                Some(LogicalType::Decimal(d)) => (Some(d.scale), Some(d.precision)),
+                _ => (None, None),
+            };
+            let name = element.name;
+            let element = SchemaElement {
+                converted_type,
+                scale,
+                precision,
+                logical_type,
+                ..element
+            };
+            let root = schema_from_elements(vec![group("r", 1, None), element])
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let descr = SchemaDescriptor::new(root);
+            let leaf = descr.column(0);
+            assert_eq!(leaf.logical_type(), want_logical.as_ref(), "{name}");
+            assert_eq!(leaf.converted_type(), want_converted, "{name}");
+            // Floats keep their IEEE 754 order, whatever the annotation.
+            let float = leaf.physical_type() == PhysicalType::DOUBLE;
+            if matches!(want_logical, Some(LogicalType::_Unknown { .. })) && !float {
+                assert_eq!(leaf.sort_order(), SortOrder::UNDEFINED, "{name}");
+            }
+        }
     }
 
     #[test]

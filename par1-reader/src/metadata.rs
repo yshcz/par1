@@ -19,10 +19,9 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{
     ColumnChunkMetaData, ColumnIndex, FOOTER_TAIL_LEN, FooterLocation, MetadataOptions,
     OffsetIndex, PARQUET_MAGIC, PageLocation, ParquetMetaData, column_index_range, locate_footer,
-    offset_index_range, read_column_index, read_file_metadata, read_offset_index,
+    offset_index_range, read_file_metadata, read_leaf_column_index, read_offset_index,
 };
-use par1_format::schema::{SchemaDescriptor, Type};
-use par1_format::types::Type as PhysicalType;
+use par1_format::schema::{ColumnDescriptor, SchemaDescriptor, Type};
 
 use crate::decoder::{IoIntent, IoRequest, RangeKind, RequestId};
 use crate::io::{IoBudget, IoHints, ReadAt, Requester, SyncPump};
@@ -45,15 +44,25 @@ pub enum PageIndexPolicy {
     Required,
 }
 
-/// How strings are checked. An Arrow string array never holds invalid
-/// UTF-8.
+/// How strings are checked: the values of a column read as `Utf8`,
+/// `LargeUtf8`, `Utf8View` or a dictionary of them, in every encoding. An
+/// Arrow string array never holds invalid UTF-8.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Utf8Mode {
     /// Invalid UTF-8 is an error.
     #[default]
     Strict,
-    /// Invalid UTF-8 sequences become U+FFFD.
+    /// Every maximal invalid sequence of a value becomes U+FFFD, as
+    /// `String::from_utf8_lossy` does. Valid values cost what they cost in
+    /// [`Self::Strict`]: only the values of a read that fails the check are
+    /// replaced, the other ones are kept as they are. A value of a
+    /// `DELTA_BYTE_ARRAY` page is checked and replaced whole, with the
+    /// prefix it shares with the value before as stored. Replacement makes
+    /// values longer: a batch may hold more bytes of values than its usual
+    /// budgets (up to three times them), and a read whose values then pass
+    /// the 2 GiB of 32-bit offsets (`Utf8`) is an error that asks for a
+    /// smaller batch size.
     Replace,
 }
 
@@ -970,10 +979,10 @@ fn check_targets(metadata: &ParquetMetaData, targets: &[(usize, usize)]) -> Resu
 }
 
 /// Which index of a column chunk.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum IndexKind {
-    /// A column index, of a column of this physical type.
-    Column(PhysicalType),
+    /// A column index, of this leaf.
+    Column(Arc<ColumnDescriptor>),
     Offset,
 }
 
@@ -1012,9 +1021,9 @@ impl IndexEntry {
     fn decode_into(&self, bytes: &[u8], out: &mut ParquetPageIndex) -> Result<()> {
         let key = (self.row_group, self.column);
         let context = |e: ParquetError| ParquetError::General(format!("{}: {e}", self.describe()));
-        match self.kind {
-            IndexKind::Column(physical_type) => {
-                let index = read_column_index(bytes, physical_type).map_err(context)?;
+        match &self.kind {
+            IndexKind::Column(leaf) => {
+                let index = read_leaf_column_index(bytes, leaf).map_err(context)?;
                 out.memory_size += column_index_heap_size(&index) + PAGE_INDEX_ENTRY_SIZE;
                 out.column_indexes.insert(key, Arc::new(index));
             }
@@ -1148,7 +1157,7 @@ impl PageIndexLoader {
             };
             if load_column_index {
                 push(
-                    IndexKind::Column(leaf.physical_type()),
+                    IndexKind::Column(Arc::clone(leaf)),
                     column_index_range(chunk),
                 );
             }
