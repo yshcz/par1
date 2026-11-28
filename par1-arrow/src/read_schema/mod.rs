@@ -99,7 +99,8 @@ impl Default for ArrowSchemaOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Int96Timestamp {
     /// The unit. The decoder fails on a value the unit cannot hold in an
-    /// `i64`.
+    /// `i64`, and in a unit other than nanoseconds on one with nanoseconds
+    /// below the unit (see [`LossyTarget::Int96BelowUnit`]).
     pub unit: TimeUnit,
     /// The timezone of the Arrow type; the values are not shifted.
     pub timezone: Option<Arc<str>>,
@@ -133,13 +134,62 @@ impl FieldMatching {
 /// One Arrow field and how a decoder assembles it from Parquet leaf
 /// columns.
 ///
-/// The levels follow arrow-rs's `ParquetField`. A leaf's are those of its
-/// column. A list's or map's are those at which an element (an entry) is
-/// present: [`Self::rep_level`] is the repetition level that starts a new
-/// element of this list, [`Self::def_level`] the definition level at which
-/// one exists; one level below (two for a nullable list) the list is empty,
-/// and below that (when [`Self::nullable`]) null. A struct's
-/// [`Self::def_level`] is the level at which it is not null.
+/// # Levels
+///
+/// The levels are those of arrow-rs's `ParquetField`. Each value of a leaf
+/// column has a definition level `d` (how many of the optional and repeated
+/// fields on its path are present) and a repetition level `r` (0 for the
+/// first value of a record, else the depth, in repeated fields, of the one
+/// that repeats). A node reads them from any leaf under it, for the slots
+/// its parent has; with `D` its [`Self::def_level`] and `R` its
+/// [`Self::rep_level`]:
+///
+/// - Primitive: `D` and `R` are the maximum levels of its column. `d == D`
+///   is a value; `d == D - 1`, when [`Self::nullable`], a null; a lower `d`
+///   belongs to an ancestor (a null struct above, under which this slot is
+///   null too, or a null or empty list or map above, which has no slot for
+///   it). Example: `optional group s { optional int32 x; }`: `x` has `D` 2,
+///   `R` 0: `d` 2 is a value, 1 a null `x`, 0 a null `s`.
+/// - Struct: `D` is the level at which the struct is present (its parent's,
+///   plus one when it is optional) and `R` its parent's (a struct repeats
+///   only with a list above it). `d >= D` is a present struct; `d == D - 1`,
+///   when [`Self::nullable`], a null one; a lower `d` belongs to an
+///   ancestor. Example: `optional group s { required int32 a; optional
+///   int32 b; }`: `s` has `D` 1, `R` 0 (`d` 1 or more is present, 0 null),
+///   `a` `D` 1 and `b` `D` 2.
+/// - List: `D` is the level at which an element exists, one above the
+///   list's own, and `R` the repetition level of its elements. `d >= D` is
+///   an element (the element's own levels say whether it is null);
+///   `d == D - 1` an empty list, whether or not the list is nullable;
+///   `d == D - 2`, only when [`Self::nullable`], a null list; a lower `d`
+///   belongs to an ancestor. `r < R` starts a new list, `r == R` a new
+///   element of the same list, and `r > R` continues the element (a list
+///   inside it repeats). Example: `optional group a (LIST) { repeated group
+///   list { optional int32 element; } }`: `a` has `D` 2, `R` 1: `d` 0 is a
+///   null list, 1 an empty list, 2 a null element and 3 a value (the
+///   element has `D` 3, `R` 1); `r` 0 starts a list, 1 continues it. A
+///   repeated field outside a `LIST` group is a list that is not nullable:
+///   `repeated int32 r;` has `D` 1, `R` 1, and its element `D` 1.
+/// - Map: as a list of entries. `D` is the level at which an entry exists,
+///   one above the map's own, and `R` the repetition level of its entries;
+///   `d == D - 1` is an empty map, `d == D - 2` (only when
+///   [`Self::nullable`]) a null map; `r` as for a list. The key and the value
+///   are at or above `D`. Example: `optional group m (MAP) { repeated group
+///   key_value { required binary key (STRING); optional int32 value; } }`:
+///   `m` has `D` 2, `R` 1, the key `D` 2 and the value `D` 3; on the value's
+///   column `d` 0 is a null map, 1 an empty map, 2 an entry whose value is
+///   null and 3 a value. An optional Parquet key is [`Self::nullable`],
+///   with a `D` one above the map's, but its Arrow field is not: the
+///   decoder fails on a null key (on the key's column, a `d` equal to the
+///   map's `D`).
+///
+/// In a list of lists, `optional group o (LIST) { repeated group list {
+/// optional group element (LIST) { repeated group list { optional int32
+/// element; } } } }`, the outer list has `R` 1 and the inner one `R` 2: on
+/// the leaf, `r` 0 starts a record, 1 a new outer element (a new inner
+/// list) and 2 a new inner element.
+///
+/// # Leaf types
 ///
 /// The types a decoder must produce for a leaf of a given default type
 /// (the type [`parquet_to_arrow`] gives without hints or options) are:
@@ -149,14 +199,28 @@ impl FieldMatching {
 /// | `Int32` | `Timestamp(_, _)`, `Time32(Second)`, `Time32(Millisecond)` |
 /// | `Int64` | `Timestamp(_, _)`, `Time64(Microsecond)`, `Time64(Nanosecond)`, `Duration(_)`, `Date64` |
 /// | `Date32` | `Date64` |
-/// | `Timestamp(u, _)` | `Timestamp(u, Some(_))`; from `INT96`, any `Timestamp(_, _)` |
+/// | `Timestamp(u, _)` | `Timestamp(u, Some(_))`; from `INT96`, any `Timestamp(_, _)` (lossy for a unit other than `Nanosecond`) |
 /// | `Utf8` | `LargeUtf8`, `Utf8View` |
 /// | `Binary` | `LargeBinary`, `BinaryView`, `Utf8`, `LargeUtf8`, `Utf8View` |
-/// | `Interval(_)` | `Interval(_)` |
+/// | `Interval(MonthDayNano)` (from `INTERVAL`) | `Interval(YearMonth)`, `Interval(DayTime)` (both lossy) |
 /// | `Decimal128(p, s)`, `Decimal256(p, s)` | `Decimal32(p, s)`, `Decimal64(p, s)`, `Decimal128(p, s)`, `Decimal256(p, s)` that hold `p` digits |
-/// | any of the above | `Dictionary(k, v)` with an integer `k` and an accepted `v` that is an integer, float, decimal, date, time, timestamp, string or binary |
+/// | any | `Dictionary(k, v)` with an integer `k` and a `v` accepted by the rows above (or the default type itself) that is not nested: null, boolean, integer, float, decimal, date, time, timestamp, duration, interval, string, binary or fixed-size binary |
 ///
 /// The same table bounds the embedded schema and a requested schema.
+///
+/// The lossy targets drop part of what the column stores, and
+/// [`Self::lossy`] says which part (in a dictionary too). They are accepted
+/// because arrow-rs stores `Interval(YearMonth)` and `Interval(DayTime)` as
+/// `INTERVAL` and embeds the type, and readers ask for `INT96` timestamps in
+/// coarser units (the `int96` option, a hint, a requested schema); a
+/// decoder fails on a value whose dropped part is not zero rather than lose
+/// it:
+///
+/// | Column | Target | Dropped ([`LossyTarget`]) |
+/// | --- | --- | --- |
+/// | `INTERVAL` | `Interval(YearMonth)` | the days and milliseconds ([`LossyTarget::IntervalDaysAndMillis`]) |
+/// | `INTERVAL` | `Interval(DayTime)` | the months ([`LossyTarget::IntervalMonths`]) |
+/// | `INT96` | `Timestamp(Second \| Millisecond \| Microsecond, _)` | the nanoseconds below the unit ([`LossyTarget::Int96BelowUnit`]) |
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParquetField {
     field: FieldRef,
@@ -164,6 +228,24 @@ pub struct ParquetField {
     def_level: i16,
     nullable: bool,
     kind: ParquetFieldKind,
+    /// Of a leaf whose type drops part of the stored values.
+    lossy: Option<LossyTarget>,
+}
+
+/// The part of the stored values a leaf's type drops (see
+/// [`ParquetField`]). A decoder fails on a value whose dropped part is not
+/// zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LossyTarget {
+    /// `INTERVAL` read as `Interval(YearMonth)`: the days and the
+    /// milliseconds.
+    IntervalDaysAndMillis,
+    /// `INTERVAL` read as `Interval(DayTime)`: the months.
+    IntervalMonths,
+    /// `INT96` read as a timestamp in seconds, milliseconds or
+    /// microseconds: the nanoseconds below the unit.
+    Int96BelowUnit,
 }
 
 /// The shape of a [`ParquetField`].
@@ -232,6 +314,14 @@ impl ParquetField {
     #[inline]
     pub fn kind(&self) -> &ParquetFieldKind {
         &self.kind
+    }
+
+    /// For a leaf whose type drops part of the stored values (its own or a
+    /// dictionary's values), the part; `None` for other leaves and for
+    /// groups.
+    #[inline]
+    pub fn lossy(&self) -> Option<LossyTarget> {
+        self.lossy
     }
 
     /// Appends the leaf columns under this field to `out`, in schema order.
@@ -496,11 +586,16 @@ pub fn parquet_to_arrow(
 /// requested are not read. The Arrow schema is `requested`, field for field.
 ///
 /// A requested field may be nullable where the Parquet field is not, not
-/// the other way round.
+/// the other way round. A requested struct must select a leaf (at any
+/// depth): a decoder learns its length and nulls from a leaf's levels, so
+/// an empty struct is an error, as the element of a list or the value of a
+/// map too. An empty `requested` schema is not: it reads no column, and the
+/// rows are those of the row groups.
 ///
 /// Errors (naming the field and the Parquet column) on a requested field
 /// that matches no Parquet field, matches one matched already or several,
-/// or cannot be read from it; and where [`parquet_to_arrow`] errors.
+/// or cannot be read from it, on an empty requested struct; and where
+/// [`parquet_to_arrow`] errors.
 pub fn parquet_to_arrow_requested(
     schema: &SchemaDescriptor,
     requested: &Schema,

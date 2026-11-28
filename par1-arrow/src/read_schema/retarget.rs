@@ -3,6 +3,7 @@
 //! ([`apply_hints`]), or to the types of a requested schema
 //! ([`retarget_fields`]). Neither changes the structure or the levels.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, FieldRef, Fields};
@@ -11,7 +12,7 @@ use par1_format::schema::ColumnDescriptor;
 use par1_format::types::Type as PhysicalType;
 
 use super::primitive::{
-    accepts, binary_as_string, default_type, hinted_type, is_unannotated_binary, view_type,
+    accepts, binary_as_string, default_type, hinted_type, is_unannotated_binary, lossy, view_type,
 };
 use super::{ArrowSchemaOptions, FieldMatching, ParquetField, ParquetFieldKind};
 use crate::schema::PARQUET_FIELD_ID_META_KEY;
@@ -84,6 +85,7 @@ fn apply_hint(
     context: &Context<'_>,
 ) -> Result<ParquetField> {
     let base = node.field.as_ref();
+    let mut leaf_lossy = None;
     let (field, kind) = match &node.kind {
         ParquetFieldKind::Primitive { leaf } => {
             let primitive = context.column(*leaf)?.primitive();
@@ -104,6 +106,7 @@ fn apply_hint(
             if options.force_view_types {
                 data_type = view_type(data_type);
             }
+            leaf_lossy = lossy(base.data_type(), physical, &data_type);
             (rebuild(base, data_type, hint), node.kind.clone())
         }
         ParquetFieldKind::Struct { children } => {
@@ -206,6 +209,7 @@ fn apply_hint(
         def_level: node.def_level,
         nullable: node.nullable,
         kind,
+        lossy: leaf_lossy,
     })
 }
 
@@ -221,6 +225,74 @@ fn field_id(field: &Field) -> Option<i32> {
         .trim()
         .parse()
         .ok()
+}
+
+/// Where the nodes of one struct level are, by what requested fields match:
+/// the node of each name or field id, `None` when several have it.
+enum NodeIndex<'a> {
+    Name(HashMap<&'a str, Option<usize>>),
+    FieldId(HashMap<i32, Option<usize>>),
+    Position(usize),
+}
+
+impl<'a> NodeIndex<'a> {
+    fn new(nodes: &'a [ParquetField], matching: FieldMatching) -> Self {
+        fn insert<K: Eq + std::hash::Hash>(map: &mut HashMap<K, Option<usize>>, key: K, i: usize) {
+            map.entry(key)
+                .and_modify(|found| *found = None)
+                .or_insert(Some(i));
+        }
+        match matching {
+            FieldMatching::Name => {
+                let mut map = HashMap::with_capacity(nodes.len());
+                for (i, node) in nodes.iter().enumerate() {
+                    insert(&mut map, node.field.name().as_str(), i);
+                }
+                Self::Name(map)
+            }
+            FieldMatching::FieldId => {
+                let mut map = HashMap::with_capacity(nodes.len());
+                for (i, node) in nodes.iter().enumerate() {
+                    if let Some(id) = field_id(&node.field) {
+                        insert(&mut map, id, i);
+                    }
+                }
+                Self::FieldId(map)
+            }
+            FieldMatching::Position => Self::Position(nodes.len()),
+        }
+    }
+
+    /// The node `requested`, at `position` among the requested fields,
+    /// matches; `None` when none does. Errors when several do, or when it
+    /// has no field id to match by.
+    fn find(&self, requested: &Field, position: usize, place: &str) -> Result<Option<usize>> {
+        let several = |what: String| {
+            invalid(format!(
+                "Requested field '{}'{what} matches several fields of {place}",
+                requested.name()
+            ))
+        };
+        match self {
+            Self::Name(map) => match map.get(requested.name().as_str()) {
+                Some(None) => Err(several(String::new())),
+                found => Ok(found.copied().flatten()),
+            },
+            Self::FieldId(map) => {
+                let Some(id) = field_id(requested) else {
+                    return Err(invalid(format!(
+                        "Requested field '{}' has no {PARQUET_FIELD_ID_META_KEY} to match",
+                        requested.name()
+                    )));
+                };
+                match map.get(&id) {
+                    Some(None) => Err(several(format!(" (field id {id})"))),
+                    found => Ok(found.copied().flatten()),
+                }
+            }
+            Self::Position(len) => Ok((position < *len).then_some(position)),
+        }
+    }
 }
 
 /// The nodes `requested` asks for, in its order, matched by `matching`
@@ -241,62 +313,26 @@ pub(super) fn retarget_fields(
     } else {
         format!("Parquet group '{path}'")
     };
+    let index = NodeIndex::new(nodes, matching);
     requested
         .iter()
         .enumerate()
         .map(|(position, requested)| {
-            let found = match matching {
-                FieldMatching::Name => {
-                    let mut matches = nodes
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, node)| node.field.name() == requested.name());
-                    let found = matches.next().map(|(i, _)| i);
-                    if matches.next().is_some() {
-                        return Err(invalid(format!(
-                            "Requested field '{}' matches several fields of {place}",
-                            requested.name()
-                        )));
-                    }
-                    found
-                }
-                FieldMatching::FieldId => {
-                    let Some(id) = field_id(requested) else {
-                        return Err(invalid(format!(
-                            "Requested field '{}' has no {PARQUET_FIELD_ID_META_KEY} to match",
-                            requested.name()
-                        )));
-                    };
-                    let mut matches = nodes
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, node)| field_id(&node.field) == Some(id));
-                    let found = matches.next().map(|(i, _)| i);
-                    if matches.next().is_some() {
-                        return Err(invalid(format!(
-                            "Requested field '{}' (field id {id}) matches several fields of {place}",
-                            requested.name()
-                        )));
-                    }
-                    found
-                }
-                FieldMatching::Position => (position < nodes.len()).then_some(position),
-            };
-            let Some(index) = found else {
+            let found = index.find(requested, position, &place)?;
+            let Some((node, used)) = found.and_then(|i| nodes.get(i).zip(used.get_mut(i))) else {
                 return Err(invalid(format!(
                     "Requested field '{}' matches no field of {place} (by {})",
                     requested.name(),
                     matching.describe()
                 )));
             };
-            if std::mem::replace(&mut used[index], true) {
+            if std::mem::replace(used, true) {
                 return Err(invalid(format!(
                     "Requested field '{}' matches field '{}' of {place}, matched already",
                     requested.name(),
-                    nodes[index].field.name()
+                    node.field.name()
                 )));
             }
-            let node = &nodes[index];
             let child_path = if path.is_empty() {
                 node.field.name().clone()
             } else {
@@ -328,6 +364,7 @@ fn retarget(
             requested.data_type()
         ))
     };
+    let mut leaf_lossy = None;
     let kind = match (&node.kind, requested.data_type()) {
         (ParquetFieldKind::Primitive { leaf }, target) => {
             let column = context.column(*leaf)?;
@@ -345,7 +382,15 @@ fn retarget(
                     primitive.converted_type(),
                 )));
             }
+            leaf_lossy = lossy(&default, primitive.physical_type(), target);
             node.kind.clone()
+        }
+        (ParquetFieldKind::Struct { .. }, DataType::Struct(fields)) if fields.is_empty() => {
+            return Err(invalid(format!(
+                "Requested struct field '{}' selects no column of Parquet group '{path}': a \
+                 struct needs a leaf to read its length and nulls from",
+                requested.name()
+            )));
         }
         (ParquetFieldKind::Struct { children }, DataType::Struct(fields)) => {
             ParquetFieldKind::Struct {
@@ -388,5 +433,6 @@ fn retarget(
         def_level: node.def_level,
         nullable: node.nullable,
         kind,
+        lossy: leaf_lossy,
     })
 }

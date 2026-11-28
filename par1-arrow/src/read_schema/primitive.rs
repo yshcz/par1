@@ -5,6 +5,8 @@ use arrow_schema::{DataType, IntervalUnit, TimeUnit as ArrowTimeUnit};
 use par1_format::schema::PrimitiveType;
 use par1_format::types::{ConvertedType, IntType, LogicalType, TimeUnit, Type as PhysicalType};
 
+use super::LossyTarget;
+
 /// The largest precision of each Arrow decimal type.
 const DECIMAL32_MAX_PRECISION: u8 = 9;
 const DECIMAL64_MAX_PRECISION: u8 = 18;
@@ -192,10 +194,10 @@ fn arrow_time_unit(unit: TimeUnit) -> ArrowTimeUnit {
 /// | `Int32` | `Timestamp(_, _)`, `Time32(Second)`, `Time32(Millisecond)` |
 /// | `Int64` | `Timestamp(_, _)`, `Time64(Microsecond)`, `Time64(Nanosecond)`, `Duration(_)`, `Date64` |
 /// | `Date32` | `Date64` |
-/// | `Timestamp(u, _)` | `Timestamp(u, Some(_))`; from `INT96`, `Timestamp(_, _)` |
+/// | `Timestamp(u, _)` | `Timestamp(u, Some(_))`; from `INT96`, `Timestamp(_, _)` (see [`lossy`]) |
 /// | `Utf8` | `LargeUtf8`, `Utf8View` |
 /// | `Binary` | `LargeBinary`, `BinaryView`, `Utf8`, `LargeUtf8`, `Utf8View` |
-/// | `Interval(_)` | `Interval(_)` |
+/// | `Interval(MonthDayNano)` | `Interval(YearMonth)`, `Interval(DayTime)` (see [`lossy`]) |
 /// | `Decimal128(p, s)`, `Decimal256(p, s)` | `Decimal32(p, s)`, `Decimal64(p, s)`, `Decimal128(p, s)`, `Decimal256(p, s)` that hold `p` digits |
 /// | any | `Dictionary(k, v)` with an integer `k`, `v` accepted and one of [`is_dictionary_value`] |
 pub(crate) fn accepts(default: &DataType, physical: PhysicalType, target: &DataType) -> bool {
@@ -233,14 +235,19 @@ pub(crate) fn accepts(default: &DataType, physical: PhysicalType, target: &DataT
     }
 }
 
-/// The value types of a dictionary a decoder builds: those Arrow can build
-/// a dictionary of (integers, floats, decimals, dates, times, timestamps,
-/// strings, binaries).
+/// The value types of a dictionary a decoder builds: those of the
+/// dictionary arrays the par1 and arrow-rs writers write, which is every
+/// type of a leaf (null, boolean, integers, floats, decimals, dates, times,
+/// timestamps, durations, intervals, strings, binaries, fixed-size
+/// binaries). Not a nested type, a dictionary or run-end encoding: the
+/// writers flatten those.
 pub(crate) fn is_dictionary_value(data_type: &DataType) -> bool {
     use DataType::*;
     matches!(
         data_type,
-        Int8 | Int16
+        Null | Boolean
+            | Int8
+            | Int16
             | Int32
             | Int64
             | UInt8
@@ -259,13 +266,43 @@ pub(crate) fn is_dictionary_value(data_type: &DataType) -> bool {
             | Time32(_)
             | Time64(_)
             | Timestamp(_, _)
+            | Duration(_)
+            | Interval(_)
             | Utf8
             | LargeUtf8
             | Utf8View
             | Binary
             | LargeBinary
             | BinaryView
+            | FixedSizeBinary(_)
     )
+}
+
+/// The part of the stored values that `target` (accepted for a leaf of
+/// `physical` type whose [`default_type`] is `default`) drops, in a
+/// dictionary too.
+pub(crate) fn lossy(
+    default: &DataType,
+    physical: PhysicalType,
+    target: &DataType,
+) -> Option<LossyTarget> {
+    let mut target = target;
+    while let DataType::Dictionary(_, value) = target {
+        target = value;
+    }
+    match (default, target) {
+        (DataType::Interval(IntervalUnit::MonthDayNano), DataType::Interval(unit)) => match unit {
+            IntervalUnit::YearMonth => Some(LossyTarget::IntervalDaysAndMillis),
+            IntervalUnit::DayTime => Some(LossyTarget::IntervalMonths),
+            IntervalUnit::MonthDayNano => None,
+        },
+        (DataType::Timestamp(..), DataType::Timestamp(unit, _))
+            if physical == PhysicalType::INT96 && *unit != ArrowTimeUnit::Nanosecond =>
+        {
+            Some(LossyTarget::Int96BelowUnit)
+        }
+        _ => None,
+    }
 }
 
 /// The type of a leaf whose embedded Arrow schema says `hint`: the hint

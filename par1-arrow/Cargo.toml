@@ -19,6 +19,9 @@ arrow-buffer = { workspace = true }
 arrow-data = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
+# The version `arrow-ipc` requires: its verifier options bound the embedded
+# Arrow schema.
+flatbuffers = { version = "25.2.10", default-features = false }
 
 [dev-dependencies]
 parquet = { workspace = true, features = ["arrow"] }

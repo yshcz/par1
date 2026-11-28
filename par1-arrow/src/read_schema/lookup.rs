@@ -191,5 +191,6 @@ pub(super) fn project(node: &ParquetField, selected: &[bool]) -> Option<ParquetF
         def_level: node.def_level,
         nullable: node.nullable,
         kind,
+        lossy: node.lossy,
     })
 }

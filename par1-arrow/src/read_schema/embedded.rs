@@ -2,10 +2,54 @@
 //! [`ARROW_SCHEMA_META_KEY`](crate::schema::ARROW_SCHEMA_META_KEY).
 
 use arrow_schema::Schema;
+use flatbuffers::VerifierOptions;
 use par1_format::errors::{ParquetError, Result};
+
+use super::MAX_NESTING_DEPTH;
 
 fn general(message: String) -> ParquetError {
     ParquetError::General(message)
+}
+
+/// The most bytes the flatbuffer verifier may visit per byte of the
+/// message.
+///
+/// Flatbuffers lets any number of offsets point at the same table or
+/// string, and the conversion to an Arrow schema allocates a field and its
+/// name for every visit, so a few kilobytes that share their tables could
+/// expand to gigabytes. The verifier counts every byte it visits, once per
+/// visit (the apparent size: each table's offset, vtable and the vtable
+/// entries of its fields, scalars, vectors and strings without their
+/// terminators). A message that shares nothing visits each table once:
+/// schemas written by arrow-rs visit at most 1.85 times their bytes
+/// (measured over wide and deep schemas of every shape), and by count a
+/// writer that packs the smallest fields as tightly as the format allows,
+/// all sharing one vtable, under 3 times.
+const APPARENT_SIZE_PER_BYTE: usize = 8;
+
+/// The fewest bytes of the message per table it visits. A table starts with
+/// a 4-byte aligned offset to its vtable, so a message that shares nothing
+/// has at most one table per 4 bytes (arrow-rs writes one per 19 or more).
+const BYTES_PER_TABLE: usize = 4;
+
+/// The deepest nesting of flatbuffer tables. A Parquet schema within
+/// [`MAX_NESTING_DEPTH`] maps to Arrow fields nested at most
+/// `2 * MAX_NESTING_DEPTH + 1` deep (a repeated group is a list of
+/// structs), below the message and the schema tables and above the type of
+/// a leaf, its dictionary encoding and the dictionary's index type (or a
+/// metadata pair).
+const MAX_TABLE_DEPTH: usize = 2 * MAX_NESTING_DEPTH + 8;
+
+/// The verifier limits for a message of `len` bytes: work in proportion to
+/// the bytes present, and the depth an embedded schema of a convertible
+/// Parquet schema can have.
+fn verifier_options(len: usize) -> VerifierOptions {
+    VerifierOptions {
+        max_depth: MAX_TABLE_DEPTH,
+        max_tables: len / BYTES_PER_TABLE,
+        max_apparent_size: len.saturating_mul(APPARENT_SIZE_PER_BYTE),
+        ..VerifierOptions::default()
+    }
 }
 
 /// Decodes the value of an `ARROW:schema` key-value pair: base64 (standard
@@ -14,7 +58,12 @@ fn general(message: String) -> ParquetError {
 /// the length alone (the format before Arrow 0.15), or nothing.
 ///
 /// The value comes from a file: errors on invalid base64, a message that is
-/// not a valid flatbuffer `Schema` message, and a schema Arrow rejects.
+/// not a valid flatbuffer `Schema` message, and a schema Arrow rejects. The
+/// work and memory are in proportion to the length of `value`: errors on a
+/// message whose tables are nested deeper than an Arrow schema of a
+/// convertible Parquet schema can be, or that would expand beyond a small
+/// multiple of its size (tables or strings shared by several offsets, which
+/// no writer of Arrow schemas produces).
 pub fn decode_arrow_schema(value: &str) -> Result<Schema> {
     let bytes = base64_decode(value)?;
     let message = match bytes.as_slice() {
@@ -28,7 +77,8 @@ pub fn decode_arrow_schema(value: &str) -> Result<Schema> {
         }
         all => all,
     };
-    let message = arrow_ipc::root_as_message(message).map_err(|e| {
+    let options = verifier_options(message.len());
+    let message = arrow_ipc::root_as_message_with_opts(&options, message).map_err(|e| {
         general(format!(
             "The embedded Arrow schema is not an IPC message: {e}"
         ))

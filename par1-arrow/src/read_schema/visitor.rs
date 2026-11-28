@@ -120,6 +120,7 @@ fn list_of(name: &str, id: Option<i32>, element: ParquetField, nullable: bool) -
         kind: ParquetFieldKind::List {
             element: Box::new(element),
         },
+        lossy: None,
     }
 }
 
@@ -260,6 +261,7 @@ impl<'a> Visitor<'a> {
             def_level: levels.def,
             nullable,
             kind: ParquetFieldKind::Primitive { leaf },
+            lossy: None,
         }))
     }
 
@@ -281,6 +283,7 @@ impl<'a> Visitor<'a> {
             def_level: levels.def,
             nullable,
             kind: ParquetFieldKind::Struct { children },
+            lossy: None,
         }))
     }
 
@@ -351,6 +354,7 @@ impl<'a> Visitor<'a> {
             kind: ParquetFieldKind::List {
                 element: Box::new(element),
             },
+            lossy: None,
         }))
     }
 
@@ -447,6 +451,7 @@ impl<'a> Visitor<'a> {
                 key: Box::new(key),
                 value: Box::new(value),
             },
+            lossy: None,
         }))
     }
 }
