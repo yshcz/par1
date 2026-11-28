@@ -1036,19 +1036,26 @@ fn delta_and_split_pages_by_hand() {
                 .unwrap(),
         );
         read_as(&chunk, &optional(PhysicalType::INT64), &meta, &want);
-        let mut out_of_range = wide.clone();
-        out_of_range[6] = 1 << 40;
-        let (chunk, meta) = int64_page(&out_of_range);
-        let mut r = reader(
-            chunk,
-            &optional(PhysicalType::INT64),
-            &meta,
-            &DataType::Decimal32(9, 0),
-        )
-        .unwrap();
-        assert_eq!(r.read(8).unwrap().len(), 8);
-        let err = r.read(8).unwrap_err().to_string();
-        assert!(err.contains(&(1i64 << 40).to_string()), "{err}");
+        for bad in [
+            1 << 40,
+            i64::from(i32::MAX) + 1,
+            i64::from(i32::MIN) - 1,
+            i64::MIN,
+        ] {
+            let mut out_of_range = wide.clone();
+            out_of_range[6] = bad;
+            let (chunk, meta) = int64_page(&out_of_range);
+            let mut r = reader(
+                chunk,
+                &optional(PhysicalType::INT64),
+                &meta,
+                &DataType::Decimal32(9, 0),
+            )
+            .unwrap();
+            assert_eq!(r.read(8).unwrap().len(), 8);
+            let err = r.read(8).unwrap_err().to_string();
+            assert!(err.contains(&bad.to_string()), "{err}");
+        }
     }
 
     // Floats
@@ -1473,13 +1480,71 @@ fn delta_byte_arrays_that_repeat_a_long_value() {
         }
         assert_eq!(rows, 3001);
     }
-    // Views of values built in one buffer of the batch
+    // Views of a repeated value point at its one copy in the batch
     let mut r = reader(chunk, &column, &test.meta, &DataType::Utf8View).unwrap();
     let a = r.read(1000).unwrap();
     let a = a.as_string_view();
     assert_eq!(a.len(), 1000);
     assert!(a.iter().all(|v| v.unwrap().as_bytes() == long.as_slice()));
     assert_eq!(a.data_buffers().len(), 1);
+    assert_eq!(a.data_buffers()[0].len(), 5000);
     let a = r.read(5000).unwrap();
     assert_eq!(a.len(), 2001);
+    assert_eq!(a.as_string_view().data_buffers()[0].len(), 5000);
+}
+
+/// `DELTA_BYTE_ARRAY` values that each repeat the one before and add a
+/// byte, so that each is a copy: batches of views end at their byte budget,
+/// with and without nulls.
+#[test]
+fn delta_byte_array_views_end_at_their_budget() {
+    let values: Vec<Vec<u8>> = (0..600)
+        .map(|i| [vec![b'x'; 5000], vec![b'a'; i]].concat())
+        .collect();
+    let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
+    let section = bytes_section(&refs, Encoding::DELTA_BYTE_ARRAY);
+    assert!(section.len() < 7000, "{}", section.len());
+    let budget = 1 << 20;
+    for nullable in [false, true] {
+        // Every third slot null, in the optional column
+        let (chunk, slots) = match nullable {
+            false => (plain_v1(600, Encoding::DELTA_BYTE_ARRAY, &section), 600),
+            true => {
+                let valid: Vec<bool> = (0..900).map(|i| i % 3 != 1).collect();
+                (
+                    optional_page(&valid, Encoding::DELTA_BYTE_ARRAY, &section),
+                    900,
+                )
+            }
+        };
+        let test = super::TestChunk {
+            data: Bytes::from(chunk),
+            column: Arc::new(column(PhysicalType::BYTE_ARRAY, i16::from(nullable), 0)),
+            meta: meta(slots, CompressionCodec::UNCOMPRESSED),
+            rows: slots as usize,
+        };
+        let mut r = super::byte_limited_reader(&test, &DataType::Utf8View, budget);
+        let mut got: Vec<Option<Vec<u8>>> = Vec::new();
+        let mut batches = 0;
+        loop {
+            let a = r.read(10_000).unwrap();
+            if a.is_empty() {
+                break;
+            }
+            let a = a.as_string_view();
+            let built: usize = a.data_buffers().iter().map(|b| b.len()).sum();
+            assert!(built <= budget, "{built}");
+            got.extend(a.iter().map(|v| v.map(|v| v.as_bytes().to_vec())));
+            batches += 1;
+        }
+        assert!(batches > 2, "{batches}");
+        let mut want = values.iter().cloned().map(Some);
+        let want: Vec<Option<Vec<u8>>> = (0..slots)
+            .map(|i| match nullable && i % 3 == 1 {
+                true => None,
+                false => want.next().unwrap(),
+            })
+            .collect();
+        assert!(got == want, "nullable {nullable}");
+    }
 }

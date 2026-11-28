@@ -182,14 +182,15 @@ pub(super) fn compare_file(
 
 /// A reader of `chunk` into `Utf8`, `Binary`, `LargeBinary` or
 /// `FixedSizeBinary` arrays whose batches hold at most `max_bytes` bytes of
-/// values: the partial reads that a 32-bit offset overflow or the byte
-/// budget of fixed-size binaries cause, without gigabytes of values.
+/// values, or `Utf8View` arrays whose batches hold at most `max_bytes` bytes
+/// of built `DELTA_BYTE_ARRAY` values: the partial reads that a 32-bit
+/// offset overflow or the byte budgets cause, without gigabytes of values.
 pub(crate) fn byte_limited_reader(
     chunk: &TestChunk,
     target: &arrow_schema::DataType,
     max_bytes: usize,
 ) -> ColumnChunkReader {
-    use super::bytes::Offsets;
+    use super::bytes::{Offsets, Views};
     use super::chunk::{Chunk, ChunkDecode};
     use super::fixed::FixedBinary;
     use arrow_schema::DataType as D;
@@ -228,6 +229,12 @@ pub(crate) fn byte_limited_reader(
             rows,
             nullable,
             FixedBinary::with_max_bytes(*w as usize, max_bytes),
+        )),
+        D::Utf8View => Box::new(Chunk::new(
+            pages,
+            rows,
+            nullable,
+            Views::with_max_built(true, max_bytes),
         )),
         other => panic!("{other}"),
     };

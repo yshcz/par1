@@ -6,11 +6,13 @@
 //! with a byte limit and the number of values taken; views; and decimals.
 //! [`DeltaByteArrayDecoder`] also reads `FIXED_LEN_BYTE_ARRAY` values.
 //!
-//! The lengths of the values ([`DeltaBitPackDecoder`] streams) are decoded
-//! [`LENGTHS`] at a time into buffers of the decoder, so that a call can
-//! stop before a value that does not fit and leave it for the next, and so
-//! that the memory a decoder holds does not depend on the counts that the
-//! page claims.
+//! The lengths of the values ([`DeltaBitPackDecoder`] streams, which other
+//! bytes follow, so padded: see [`DeltaBitPackDecoder::try_new_followed`])
+//! are decoded up to [`LENGTHS`] at a time into a buffer on the stack of the
+//! call, never more than the call asks for; a call that stops before a value
+//! that does not fit gives the lengths it decoded and did not take back to
+//! the stream. The memory a decoder holds does not depend on the counts that
+//! the page claims.
 //!
 //! [`DeltaLengthDecoder`]: the values are the bytes after the lengths, back
 //! to back. Offsets are a prefix sum of the lengths and one copy of the
@@ -20,24 +22,38 @@
 //!
 //! [`DeltaByteArrayDecoder`]: each value is the first `prefix` bytes of the
 //! value before it, then its suffix; the suffixes are a
-//! `DELTA_LENGTH_BYTE_ARRAY` stream after the prefix lengths. The decoder
-//! keeps the last value across calls and skips. A prefix longer than the
-//! value before it, a negative length, or prefix and suffix streams of
-//! different counts are errors. Values are built, so views of values of more
-//! than 12 bytes point into a buffer of the caller, to which their bytes are
-//! appended.
+//! `DELTA_LENGTH_BYTE_ARRAY` stream after the prefix lengths. A prefix
+//! longer than the value before it, a negative length, or prefix and suffix
+//! streams of different counts are errors. The first value of a page has no
+//! value before it: files of parquet-mr before 1.8.0 that take its prefix
+//! from the last value of the page before (PARQUET-246) are not read, as in
+//! arrow-rs and DuckDB (the prefix is then longer than the empty value, an
+//! error). Values are built in the output: offsets copy the prefix from the
+//! value before in the values buffer and the suffix from the page; views of
+//! values of more than 12 bytes point into a buffer of the caller, to which
+//! their bytes are appended, except that a value with an empty suffix, a
+//! prefix of the value before, points at the bytes of that value, without a
+//! copy. The decoder keeps a copy of the last value of a call, and of a
+//! skip, for the first value of the next.
 //!
 //! UTF-8 is validated on whole values, never on suffixes alone: a prefix may
 //! end inside a character. As in [`crate::plain::decode_bytes`], offsets
 //! validate the bytes appended in one pass (an ASCII fast path, else one
 //! `from_utf8` and a check that every value starts at a character boundary);
 //! views of `DELTA_LENGTH_BYTE_ARRAY` validate the bytes of the page that the
-//! values span in one pass, and those of `DELTA_BYTE_ARRAY` each value.
+//! values span in one pass, and those of `DELTA_BYTE_ARRAY` each value that
+//! is built, and of a value that points at the one before (valid already),
+//! that it ends at a character boundary of it.
 //!
 //! The values of a page take no more bytes than the page for
 //! `DELTA_LENGTH_BYTE_ARRAY`, but a `DELTA_BYTE_ARRAY` value of a few bytes
 //! can repeat a long value before it, so the caller bounds the counts it asks
-//! for by its batch size, and the bytes by `max_bytes` where it can.
+//! for by its batch size, and the bytes by `max_bytes`: the offsets and the
+//! views of `DELTA_BYTE_ARRAY` take one. As for PLAIN, a call with a limit
+//! that asks for more values than are left fails only if the values run out
+//! before the limit stops it; the calls without one fail at once.
+
+use std::mem::MaybeUninit;
 
 use arrow_array::OffsetSizeTrait;
 use par1_format::errors::{ParquetError, Result};
@@ -45,8 +61,9 @@ use par1_format::errors::{ParquetError, Result};
 use super::decode::DeltaBitPackDecoder;
 use crate::buffers::{offset_room, reserve};
 use crate::plain::decode::{DecimalNative, decimal_from_be};
+use crate::plain::decode_bytes::{invalid_utf8, is_utf8, starts_at_boundaries};
 
-/// Lengths decoded at a time into the buffer of a decoder.
+/// The most lengths decoded at a time into the buffer of a call.
 pub const LENGTHS: usize = 256;
 
 #[cold]
@@ -62,14 +79,18 @@ fn too_many(n: usize, left: usize) -> ParquetError {
 }
 
 #[cold]
-fn invalid_utf8() -> ParquetError {
-    ParquetError::General("invalid UTF-8 in a byte array value".to_string())
+fn decimal_overflow<T>(len: usize) -> ParquetError {
+    ParquetError::General(format!(
+        "decimal of {len} bytes overflows {} bytes",
+        size_of::<T>()
+    ))
 }
 
-/// Whether `b` is valid UTF-8, with an ASCII fast path.
-#[inline]
-fn is_utf8(b: &[u8]) -> bool {
-    b.is_ascii() || std::str::from_utf8(b).is_ok()
+#[cold]
+fn view_overflow(len: usize, at: usize) -> ParquetError {
+    ParquetError::General(format!(
+        "byte array value of {len} bytes at {at} past the u32 offsets of views"
+    ))
 }
 
 /// Whether byte `i` of `data` starts a character, or is past its end, where
@@ -84,14 +105,12 @@ fn starts_char(data: &[u8], i: usize) -> bool {
 /// of the value starts.
 fn utf8_values<O: OffsetSizeTrait>(data: &[u8], base: usize, starts: &[O]) -> bool {
     data.is_ascii()
-        || (std::str::from_utf8(data).is_ok()
-            && starts.iter().fold(true, |ok, &s| {
-                ok & starts_char(data, s.as_usize().wrapping_sub(base))
-            }))
+        || (std::str::from_utf8(data).is_ok() && starts_at_boundaries(data, base, starts))
 }
 
-/// The 16-byte Arrow view of `value`, of at most 12 bytes, which `block`
-/// holds at its start and may follow with more bytes.
+/// The 16-byte Arrow view of a value of at most 12 bytes, `len`, which
+/// `block` holds at its start and may follow with more bytes: one load when
+/// `block` has 16 bytes.
 #[inline(always)]
 fn inline_view(block: &[u8], len: usize) -> u128 {
     debug_assert!(len <= 12);
@@ -118,6 +137,53 @@ fn long_view(value: &[u8], buffer: u32, at: u32) -> u128 {
         | ((u32::from_le_bytes(head) as u128) << 32)
         | ((buffer as u128) << 64)
         | ((at as u128) << 96)
+}
+
+/// The length of the value of view `v`.
+#[inline(always)]
+fn view_len(v: u128) -> usize {
+    v as u32 as usize
+}
+
+/// The offset of the value of `v`, a view of a value of more than 12 bytes,
+/// in its buffer.
+#[inline(always)]
+fn view_offset(v: u128) -> usize {
+    (v >> 96) as u32 as usize
+}
+
+/// The value of view `v`, made by a [`DeltaByteArrayDecoder::decode_views`]
+/// call that appends to `data`, whose bytes are in `data` or, for a value
+/// of at most 12 bytes, `inline`.
+#[inline(always)]
+fn view_value<'v>(v: u128, data: &'v [u8], inline: &'v [u8; 16]) -> &'v [u8] {
+    let len = view_len(v);
+    match len > 12 {
+        // Within `data`, where the call put the value
+        true => &data[view_offset(v)..view_offset(v) + len],
+        false => &inline[4..4 + len],
+    }
+}
+
+/// The view of the first `p` bytes of the value of view `v`, of at least `p`
+/// bytes, made by a [`DeltaByteArrayDecoder::decode_views`] call that
+/// appends to `data`: the same bytes, without a copy. Returns whether the
+/// prefix ends at a character boundary of the value too.
+#[inline(always)]
+fn prefix_view(v: u128, p: usize, data: &[u8]) -> (u128, bool) {
+    let inline = v.to_le_bytes();
+    let value = view_value(v, data, &inline);
+    let ok = starts_char(value, p);
+    let view = if p > 12 {
+        // The value is longer still: its buffer, offset and first 4 bytes
+        ((v >> 32) << 32) | p as u128
+    } else if value.len() > 12 {
+        inline_view(&data[view_offset(v)..], p)
+    } else {
+        let mask = u128::MAX.checked_shr(128 - 8 * p as u32).unwrap_or(0);
+        (((v >> 32) & mask) << 32) | p as u128
+    };
+    (view, ok)
 }
 
 /// Checks that `offsets` ends at `values.len()`, or is empty and then gets
@@ -149,13 +215,18 @@ fn start_offsets<O: OffsetSizeTrait>(
     Ok((had, base))
 }
 
-/// A stream of lengths, decoded [`LENGTHS`] at a time.
+/// The buffer of a call for the lengths it decodes at a time.
+type LengthBuf = [MaybeUninit<u32>; LENGTHS];
+
+const fn length_buf() -> LengthBuf {
+    [MaybeUninit::uninit(); LENGTHS]
+}
+
+/// A stream of lengths, decoded up to [`LENGTHS`] at a time into a
+/// [`LengthBuf`] of the call that reads them.
 #[derive(Debug, Clone)]
 struct Lengths<'a> {
     decoder: DeltaBitPackDecoder<'a, i32>,
-    /// Decoded lengths, all at most `i32::MAX`, of which `head` are taken.
-    buf: Vec<u32>,
-    head: usize,
     /// What the lengths are of, for errors.
     what: &'static str,
 }
@@ -163,47 +234,68 @@ struct Lengths<'a> {
 impl<'a> Lengths<'a> {
     fn new(data: &'a [u8], what: &'static str) -> Result<Self> {
         Ok(Self {
-            decoder: DeltaBitPackDecoder::try_new(data)?,
-            buf: Vec::new(),
-            head: 0,
+            decoder: DeltaBitPackDecoder::try_new_followed(data)?,
             what,
         })
     }
 
     fn len(&self) -> usize {
-        self.decoder.len() + (self.buf.len() - self.head)
+        self.decoder.len()
     }
 
-    /// The lengths decoded and not taken, after decoding the next ones if
-    /// there are none: empty only after the last.
+    /// Decodes the next lengths into `buf`, `want` of them or fewer
+    /// ([`LENGTHS`], or those left), and returns them, all at most
+    /// `i32::MAX`: empty only after the last.
     #[inline(always)]
-    fn peek(&mut self) -> Result<&[u32]> {
-        if self.head == self.buf.len() {
-            self.refill()?;
-        }
-        Ok(&self.buf[self.head..])
-    }
-
-    #[inline(never)]
-    fn refill(&mut self) -> Result<()> {
-        self.buf.clear();
-        self.head = 0;
-        let k = self.decoder.len().min(LENGTHS);
-        self.decoder
-            .decode_map(k, &mut self.buf, |v: i32| v as u32)?;
-        if self.buf.iter().fold(0, |m, &l| m | l) > i32::MAX as u32 {
-            self.buf.clear();
+    fn next<'b>(&mut self, buf: &'b mut LengthBuf, want: usize) -> Result<&'b [u32]> {
+        let k = want.min(LENGTHS).min(self.decoder.len());
+        let dst = &mut buf[..k];
+        self.decoder.decode_uninit(dst, |v: i32| v as u32)?;
+        // SAFETY: `decode_uninit` returned `Ok`, so it initialized `dst`, and
+        // `MaybeUninit<u32>` has the layout of `u32`
+        let lens = unsafe { &*(std::ptr::from_ref::<[MaybeUninit<u32>]>(dst) as *const [u32]) };
+        if lens.iter().fold(0, |m, &l| m | l) > i32::MAX as u32 {
             return Err(ParquetError::General(format!(
                 "negative {} length in a DELTA_BINARY_PACKED stream",
                 self.what
             )));
         }
-        Ok(())
+        Ok(lens)
     }
 
-    fn take(&mut self, k: usize) {
-        self.head += k;
+    /// Gives back the lengths decoded since `saved`, the stream as it was,
+    /// but the first `used` of them.
+    #[cold]
+    fn give_back(&mut self, saved: Self, used: usize) -> Result<()> {
+        *self = saved;
+        self.decoder.skip(used)
     }
+}
+
+/// A decoder whose values are read one whole value at a time, for the
+/// outputs that convert each value.
+trait Whole {
+    fn len(&self) -> usize;
+
+    /// Calls `f` with each of the next `n` values, at most those left.
+    fn each(&mut self, n: usize, f: impl FnMut(&[u8]) -> Result<()>) -> Result<()>;
+}
+
+/// The `decode_decimals` of the decoders.
+fn decimals<T: DecimalNative>(d: &mut impl Whole, n: usize, out: &mut Vec<T>) -> Result<()> {
+    if n > d.len() {
+        return Err(too_many(n, d.len()));
+    }
+    reserve(out, n)?;
+    let had = out.len();
+    let r = d.each(n, |v| {
+        out.push(decimal_from_be(v).ok_or_else(|| decimal_overflow::<T>(v.len()))?);
+        Ok(())
+    });
+    if r.is_err() {
+        out.truncate(had);
+    }
+    r
 }
 
 /// Decoder of a page of `DELTA_LENGTH_BYTE_ARRAY` values, a batch at a time:
@@ -256,7 +348,8 @@ impl<'a> DeltaLengthDecoder<'a> {
 
     /// Takes the next values, `n` or the fewer whose bytes fit `room` in
     /// all, calling `f` with the position in `data` of each and its bytes.
-    /// Returns the number of values taken and of their bytes.
+    /// Returns the number of values taken and of their bytes; an error if
+    /// the values run out first.
     #[inline(always)]
     fn walk(
         &mut self,
@@ -268,9 +361,10 @@ impl<'a> DeltaLengthDecoder<'a> {
         let start = self.pos;
         let avail = data.len() - start;
         let (mut taken, mut bytes) = (0, 0);
+        let mut buf = length_buf();
         while taken < n {
-            let lens = self.lengths.peek()?;
-            let lens = &lens[..lens.len().min(n - taken)];
+            let saved = self.lengths.clone();
+            let lens = self.lengths.next(&mut buf, n - taken)?;
             if lens.is_empty() {
                 return Err(too_many(n, taken));
             }
@@ -292,9 +386,9 @@ impl<'a> DeltaLengthDecoder<'a> {
                 bytes += len;
                 used += 1;
             }
-            self.lengths.take(used);
             taken += used;
             if full {
+                self.lengths.give_back(saved, used)?;
                 break;
             }
         }
@@ -306,8 +400,8 @@ impl<'a> DeltaLengthDecoder<'a> {
     /// values buffer (`Binary`, `Utf8`, and their `Large` forms), as many as
     /// fit: at most `max_bytes` bytes of values in all, and offsets that fit
     /// `O`. Returns the number of values taken, fewer than `n` only if the
-    /// next one does not fit. With `utf8`, returns an error unless every value
-    /// taken is valid UTF-8.
+    /// next one does not fit; an error if the values run out first. With
+    /// `utf8`, returns an error unless every value taken is valid UTF-8.
     ///
     /// `offsets` ends with `values.len()`, or is empty, and then gets that
     /// offset first.
@@ -319,8 +413,7 @@ impl<'a> DeltaLengthDecoder<'a> {
         offsets: &mut Vec<O>,
         values: &mut Vec<u8>,
     ) -> Result<usize> {
-        self.check_count(n)?;
-        let (had, base) = start_offsets(offsets, values, n)?;
+        let (had, base) = start_offsets(offsets, values, n.min(self.len()))?;
         let first = offsets.len();
         let room = offset_room::<O>(base, max_bytes);
         let run = self.pos;
@@ -409,17 +502,7 @@ impl<'a> DeltaLengthDecoder<'a> {
     /// any length, to `out` as `T`, as
     /// [`crate::plain::decode_bytes::decode_decimals`] does.
     pub fn decode_decimals<T: DecimalNative>(&mut self, n: usize, out: &mut Vec<T>) -> Result<()> {
-        self.check_count(n)?;
-        reserve(out, n)?;
-        let had = out.len();
-        let r = self.walk(n, usize::MAX, |_, v| {
-            out.push(decimal_from_be(v).ok_or_else(|| decimal_overflow::<T>(v.len()))?);
-            Ok(())
-        });
-        if r.is_err() {
-            out.truncate(had);
-        }
-        r.map(|_| ())
+        decimals(self, n, out)
     }
 
     /// Skips the next `n` values.
@@ -429,12 +512,75 @@ impl<'a> DeltaLengthDecoder<'a> {
     }
 }
 
-#[cold]
-fn decimal_overflow<T>(len: usize) -> ParquetError {
-    ParquetError::General(format!(
-        "decimal of {len} bytes overflows {} bytes",
-        size_of::<T>()
-    ))
+impl Whole for DeltaLengthDecoder<'_> {
+    fn len(&self) -> usize {
+        self.lengths.len()
+    }
+
+    fn each(&mut self, n: usize, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        self.walk(n, usize::MAX, |_, v| f(v)).map(|_| ())
+    }
+}
+
+/// Takes the next `DELTA_BYTE_ARRAY` values of `prefixes` and `suffixes`,
+/// `n` or fewer, calling `f` with the prefix length and the suffix of each,
+/// after checking that the prefix is no longer than the value before it, of
+/// `prev_len` bytes for the first. `f` returns whether it took the value;
+/// the walk stops at the first it does not take. Returns the number of
+/// values taken; an error if the values run out first.
+#[inline(always)]
+fn walk<'a>(
+    prefixes: &mut Lengths<'a>,
+    suffixes: &mut DeltaLengthDecoder<'a>,
+    mut prev_len: usize,
+    n: usize,
+    mut f: impl FnMut(usize, &[u8]) -> Result<bool>,
+) -> Result<usize> {
+    let data = suffixes.data;
+    let mut pos = suffixes.pos;
+    let mut taken = 0;
+    let (mut pbuf, mut sbuf) = (length_buf(), length_buf());
+    while taken < n {
+        let (psaved, ssaved) = (prefixes.clone(), suffixes.lengths.clone());
+        let ps = prefixes.next(&mut pbuf, n - taken)?;
+        let ss = suffixes.lengths.next(&mut sbuf, n - taken)?;
+        // The streams have the same count, checked when the decoder was
+        // made, and advance together
+        if ps.is_empty() || ss.is_empty() {
+            return Err(too_many(n, taken));
+        }
+
+        let mut used = 0;
+        let mut full = false;
+        for (&p, &s) in ps.iter().zip(ss) {
+            let (p, s) = (p as usize, s as usize);
+            if p > prev_len {
+                return Err(ParquetError::General(format!(
+                    "DELTA_BYTE_ARRAY prefix of {p} bytes of a value of {prev_len}"
+                )));
+            }
+            let suffix = data
+                .get(pos..)
+                .and_then(|d| d.get(..s))
+                .ok_or_else(|| eof("DELTA_BYTE_ARRAY"))?;
+            if !f(p, suffix)? {
+                full = true;
+                break;
+            }
+            pos += s;
+            // At most `isize::MAX + i32::MAX`, which fits `usize`
+            prev_len = p + s;
+            used += 1;
+        }
+        taken += used;
+        if full {
+            prefixes.give_back(psaved, used)?;
+            suffixes.lengths.give_back(ssaved, used)?;
+            break;
+        }
+    }
+    suffixes.pos = pos;
+    Ok(taken)
 }
 
 /// Decoder of a page of `DELTA_BYTE_ARRAY` values, a batch at a time: see the
@@ -443,7 +589,8 @@ fn decimal_overflow<T>(len: usize) -> ParquetError {
 pub struct DeltaByteArrayDecoder<'a> {
     prefixes: Lengths<'a>,
     suffixes: DeltaLengthDecoder<'a>,
-    /// The last value taken or skipped, empty before the first.
+    /// The last value taken or skipped, empty before the first: what the
+    /// first value of the next call takes its prefix from.
     prev: Vec<u8>,
 }
 
@@ -486,64 +633,34 @@ impl<'a> DeltaByteArrayDecoder<'a> {
         }
     }
 
-    /// Takes the next values, `n` or the fewer whose bytes fit `room` in
-    /// all, building each in `prev` and calling `f` with it. Returns the
-    /// number of values taken.
+    /// Takes the next `n` values, building each in `prev` and calling `f`
+    /// with it.
     #[inline(always)]
-    fn walk(
-        &mut self,
-        n: usize,
-        mut room: usize,
-        mut f: impl FnMut(&[u8]) -> Result<()>,
-    ) -> Result<usize> {
-        let data = self.suffixes.data;
-        let mut pos = self.suffixes.pos;
-        let mut taken = 0;
-        while taken < n {
-            let ps = self.prefixes.peek()?;
-            let ss = self.suffixes.lengths.peek()?;
-            let k = ps.len().min(ss.len()).min(n - taken);
-            if k == 0 {
-                return Err(too_many(n, taken));
-            }
+    fn built(&mut self, n: usize, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let prev = &mut self.prev;
+        let prev_len = prev.len();
+        walk(
+            &mut self.prefixes,
+            &mut self.suffixes,
+            prev_len,
+            n,
+            |p, s| {
+                prev.truncate(p);
+                reserve(prev, s.len())?;
+                prev.extend_from_slice(s);
+                f(prev)?;
+                Ok(true)
+            },
+        )
+        .map(|_| ())
+    }
 
-            let mut used = 0;
-            let mut full = false;
-            for (&p, &s) in ps[..k].iter().zip(&ss[..k]) {
-                let (p, s) = (p as usize, s as usize);
-                if p > self.prev.len() {
-                    return Err(ParquetError::General(format!(
-                        "DELTA_BYTE_ARRAY prefix of {p} bytes of a value of {}",
-                        self.prev.len()
-                    )));
-                }
-                // At most `isize::MAX + i32::MAX`, which fits `usize`
-                let len = p + s;
-                if len > room {
-                    full = true;
-                    break;
-                }
-                let suffix = data
-                    .get(pos..)
-                    .and_then(|d| d.get(..s))
-                    .ok_or_else(|| eof("DELTA_BYTE_ARRAY"))?;
-                self.prev.truncate(p);
-                reserve(&mut self.prev, s)?;
-                self.prev.extend_from_slice(suffix);
-                f(&self.prev)?;
-                pos += s;
-                room -= len;
-                used += 1;
-            }
-            self.prefixes.take(used);
-            self.suffixes.lengths.take(used);
-            taken += used;
-            if full {
-                break;
-            }
-        }
-        self.suffixes.pos = pos;
-        Ok(taken)
+    /// Keeps `value`, the last value a call took, for the next call.
+    fn keep(&mut self, value: &[u8]) -> Result<()> {
+        self.prev.clear();
+        reserve(&mut self.prev, value.len())?;
+        self.prev.extend_from_slice(value);
+        Ok(())
     }
 
     /// Appends the next of the `n` values to an Arrow offsets buffer and
@@ -557,81 +674,171 @@ impl<'a> DeltaByteArrayDecoder<'a> {
         offsets: &mut Vec<O>,
         values: &mut Vec<u8>,
     ) -> Result<usize> {
-        self.check_count(n)?;
-        let (had, base) = start_offsets(offsets, values, n)?;
+        let (had, base) = start_offsets(offsets, values, n.min(self.len()))?;
         let first = offsets.len();
         let room = offset_room::<O>(base, max_bytes);
+        let prev = &self.prev;
+        // Where the last value taken starts in `values`, once one is
+        let mut last: Option<usize> = None;
         // Offsets up to `base + room` fit `O`
-        let r = self.walk(n, room, |v| {
-            reserve(values, v.len())?;
-            values.extend_from_slice(v);
-            offsets.push(O::usize_as(values.len()));
-            Ok(())
-        });
+        let r = walk(
+            &mut self.prefixes,
+            &mut self.suffixes,
+            prev.len(),
+            n,
+            |p, s| {
+                let start = values.len();
+                let len = p + s.len();
+                // `start - base` is at most `room`
+                if len > room - (start - base) {
+                    return Ok(false);
+                }
+                reserve(values, len)?;
+                // `p` is at most the length of the value before, which
+                // `walk` checked
+                match last {
+                    Some(at) => values.extend_from_within(at..at + p),
+                    None => values.extend_from_slice(&prev[..p]),
+                }
+                values.extend_from_slice(s);
+                offsets.push(O::usize_as(values.len()));
+                last = Some(start);
+                Ok(true)
+            },
+        );
+        let restore = |offsets: &mut Vec<O>, values: &mut Vec<u8>| {
+            offsets.truncate(had);
+            values.truncate(base);
+        };
         let taken = match r {
             Ok(taken) => taken,
             Err(e) => {
-                offsets.truncate(had);
-                values.truncate(base);
+                restore(offsets, values);
                 return Err(e);
             }
         };
         let starts = &offsets[first - 1..first - 1 + taken];
         if utf8 && !utf8_values(&values[base..], base, starts) {
-            offsets.truncate(had);
-            values.truncate(base);
+            restore(offsets, values);
             return Err(invalid_utf8());
+        }
+        if let Some(at) = last
+            && let Err(e) = self.keep(&values[at..])
+        {
+            restore(offsets, values);
+            return Err(e);
         }
         Ok(taken)
     }
 
-    /// Appends the Arrow views (`BinaryView`, `Utf8View`) of the next `n`
-    /// values to `views`. With `utf8`, returns an error unless every value is
-    /// valid UTF-8.
+    /// Appends the Arrow views (`BinaryView`, `Utf8View`) of the next of the
+    /// `n` values to `views`, as many as fit: at most `max_bytes` bytes
+    /// appended to `data` in all. Returns the number of values taken, fewer
+    /// than `n` only if the next one does not fit; an error if the values
+    /// run out first. With `utf8`, returns an error unless every value taken
+    /// is valid UTF-8.
     ///
-    /// Values of more than 12 bytes are appended to `data`, which is the data
-    /// buffer `buffer` of the array, and point there; shorter ones are
-    /// inlined. Returns an error if such a value would start past `u32::MAX`.
+    /// Values of more than 12 bytes point into `data`, which is the data
+    /// buffer `buffer` of the array; shorter ones are inlined. A value is
+    /// appended to `data`, but for one that is a prefix of the value before
+    /// it (its suffix is empty), which points at the bytes of that value
+    /// when the call took that value too. Returns an error if a value would
+    /// start past `u32::MAX`.
     pub fn decode_views(
         &mut self,
         n: usize,
         utf8: bool,
+        max_bytes: usize,
         buffer: u32,
         data: &mut Vec<u8>,
         views: &mut Vec<u128>,
-    ) -> Result<()> {
-        self.check_count(n)?;
-        reserve(views, n)?;
+    ) -> Result<usize> {
+        reserve(views, n.min(self.len()))?;
         let (had, base) = (views.len(), data.len());
-        let r = self.walk(n, usize::MAX, |v| {
-            if utf8 && !is_utf8(v) {
-                return Err(invalid_utf8());
+        let prev = &self.prev;
+        // The view of the last value taken, once one is: a value of more
+        // than 12 bytes is in `data`, where this call put it
+        let mut last: Option<u128> = None;
+        let r = walk(
+            &mut self.prefixes,
+            &mut self.suffixes,
+            prev.len(),
+            n,
+            |p, s| {
+                let len = p + s.len();
+                let view = match last {
+                    Some(v) if s.is_empty() => {
+                        let (view, ok) = prefix_view(v, p, data);
+                        if utf8 && !ok {
+                            return Err(invalid_utf8());
+                        }
+                        view
+                    }
+                    _ if len <= 12 => {
+                        let mut block = [0u8; 16];
+                        let inline = last.map(u128::to_le_bytes).unwrap_or_default();
+                        let before = match last {
+                            Some(v) => view_value(v, data, &inline),
+                            None => prev,
+                        };
+                        // `p` is at most the length of the value before,
+                        // which `walk` checked
+                        block[..p].copy_from_slice(&before[..p]);
+                        block[p..len].copy_from_slice(s);
+                        if utf8 && !is_utf8(&block[..len]) {
+                            return Err(invalid_utf8());
+                        }
+                        inline_view(&block, len)
+                    }
+                    _ => {
+                        // `data.len() - base` is at most `max_bytes`
+                        if len > max_bytes - (data.len() - base) {
+                            return Ok(false);
+                        }
+                        let start = data.len();
+                        let at = u32::try_from(start)
+                            .ok()
+                            .filter(|_| u32::try_from(len).is_ok())
+                            .ok_or_else(|| view_overflow(len, start))?;
+                        reserve(data, len)?;
+                        match last {
+                            Some(v) if view_len(v) > 12 => {
+                                let from = view_offset(v);
+                                data.extend_from_within(from..from + p);
+                            }
+                            Some(v) => data.extend_from_slice(&v.to_le_bytes()[4..4 + p]),
+                            None => data.extend_from_slice(&prev[..p]),
+                        }
+                        data.extend_from_slice(s);
+                        let value = &data[start..];
+                        if utf8 && !is_utf8(value) {
+                            return Err(invalid_utf8());
+                        }
+                        long_view(value, buffer, at)
+                    }
+                };
+                views.push(view);
+                last = Some(view);
+                Ok(true)
+            },
+        );
+        let taken = match r {
+            Ok(taken) => taken,
+            Err(e) => {
+                views.truncate(had);
+                data.truncate(base);
+                return Err(e);
             }
-            let view = if v.len() <= 12 {
-                inline_view(v, v.len())
-            } else {
-                let at = u32::try_from(data.len())
-                    .ok()
-                    .filter(|_| u32::try_from(v.len()).is_ok())
-                    .ok_or_else(|| {
-                        ParquetError::General(format!(
-                            "byte array value of {} bytes at {} past the u32 offsets of views",
-                            v.len(),
-                            data.len()
-                        ))
-                    })?;
-                reserve(data, v.len())?;
-                data.extend_from_slice(v);
-                long_view(v, buffer, at)
-            };
-            views.push(view);
-            Ok(())
-        });
-        if r.is_err() {
-            views.truncate(had);
-            data.truncate(base);
+        };
+        if let Some(v) = last {
+            let inline = v.to_le_bytes();
+            if let Err(e) = self.keep(view_value(v, data, &inline)) {
+                views.truncate(had);
+                data.truncate(base);
+                return Err(e);
+            }
         }
-        r.map(|_| ())
+        Ok(taken)
     }
 
     /// Appends the next `n` values, `FIXED_LEN_BYTE_ARRAY` values of `width`
@@ -648,7 +855,7 @@ impl<'a> DeltaByteArrayDecoder<'a> {
         })?;
         reserve(out, bytes)?;
         let had = out.len();
-        let r = self.walk(n, usize::MAX, |v| {
+        let r = self.built(n, |v| {
             if v.len() != width {
                 return Err(ParquetError::General(format!(
                     "DELTA_BYTE_ARRAY value of {} bytes in a FIXED_LEN_BYTE_ARRAY({width}) column",
@@ -661,30 +868,30 @@ impl<'a> DeltaByteArrayDecoder<'a> {
         if r.is_err() {
             out.truncate(had);
         }
-        r.map(|_| ())
+        r
     }
 
     /// Appends the next `n` values, decimals in big-endian two's complement of
     /// any length, to `out` as `T`, as
     /// [`crate::plain::decode_bytes::decode_decimals`] does.
     pub fn decode_decimals<T: DecimalNative>(&mut self, n: usize, out: &mut Vec<T>) -> Result<()> {
-        self.check_count(n)?;
-        reserve(out, n)?;
-        let had = out.len();
-        let r = self.walk(n, usize::MAX, |v| {
-            out.push(decimal_from_be(v).ok_or_else(|| decimal_overflow::<T>(v.len()))?);
-            Ok(())
-        });
-        if r.is_err() {
-            out.truncate(had);
-        }
-        r.map(|_| ())
+        decimals(self, n, out)
     }
 
     /// Skips the next `n` values.
     pub fn skip(&mut self, n: usize) -> Result<()> {
         self.check_count(n)?;
-        self.walk(n, usize::MAX, |_| Ok(())).map(|_| ())
+        self.built(n, |_| Ok(()))
+    }
+}
+
+impl Whole for DeltaByteArrayDecoder<'_> {
+    fn len(&self) -> usize {
+        self.prefixes.len()
+    }
+
+    fn each(&mut self, n: usize, f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        self.built(n, f)
     }
 }
 
@@ -781,7 +988,8 @@ mod tests {
                 }
                 Self::Bytes(d) => {
                     let mut data = vec![0xee; 3];
-                    d.decode_views(n, utf8, 3, &mut data, &mut views)?;
+                    let taken = d.decode_views(n, utf8, usize::MAX, 3, &mut data, &mut views)?;
+                    assert_eq!(taken, n);
                     data
                 }
             };
@@ -1211,7 +1419,11 @@ mod tests {
         let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
         let mut data = vec![1, 2];
         let mut views = Vec::new();
-        d.decode_views(4, true, 0, &mut data, &mut views).unwrap();
+        assert_eq!(
+            d.decode_views(4, true, usize::MAX, 0, &mut data, &mut views)
+                .unwrap(),
+            4
+        );
         assert_eq!(data[..2], [1, 2]);
         assert_eq!(&data[2..27], &values[0][..]);
         assert_eq!(views[0] >> 96, 2);
@@ -1367,7 +1579,10 @@ mod tests {
             assert!(values.is_empty());
             let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
             let (mut views, mut data) = (vec![1], vec![2]);
-            assert!(d.decode_views(n, false, 0, &mut data, &mut views).is_err());
+            assert!(
+                d.decode_views(n, false, usize::MAX, 0, &mut data, &mut views)
+                    .is_err()
+            );
             assert_eq!((views, data), (vec![1], vec![2]));
             let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
             let mut fixed = vec![3];
@@ -1434,8 +1649,10 @@ mod tests {
         }
     }
 
+    /// Mutated valid pages never panic, and an error leaves every output as
+    /// it was (contract A).
     #[test]
-    fn bit_flips_do_not_panic() {
+    fn bit_flips_keep_the_contract() {
         let mut rng = StdRng::seed_from_u64(7);
         for _ in 0..1500 {
             let kind = [Kind::Length, Kind::Bytes][rng.random_range(0..2)];
@@ -1450,19 +1667,36 @@ mod tests {
             let Ok(mut d) = Dec::new(kind, &page) else {
                 continue;
             };
-            let k = d.len().min(2000);
-            let (mut offsets, mut bytes) = (Vec::<i32>::new(), Vec::new());
-            if d.offsets(k, true, usize::MAX, &mut offsets, &mut bytes)
-                .is_ok()
-            {
-                let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
-                StringArray::try_new(offsets, Buffer::from_vec(bytes), None).unwrap();
+            // At times one value more than the page has
+            let k = d.len().min(2000) + usize::from(rng.random_bool(0.2));
+            let max_bytes = [usize::MAX, rng.random_range(0..200)][rng.random_range(0..2)];
+            let (mut offsets, mut bytes) = (vec![0i32, 2], vec![b'p', b'q']);
+            match d.offsets(k, true, max_bytes, &mut offsets, &mut bytes) {
+                Ok(_) => {
+                    let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
+                    StringArray::try_new(offsets, Buffer::from_vec(bytes), None).unwrap();
+                }
+                Err(_) => assert_eq!((offsets, bytes), (vec![0, 2], vec![b'p', b'q'])),
             }
-            let mut d = Dec::new(kind, &page).unwrap();
-            let _ = d.views(k, true, &page, 0);
+
+            let mut views = vec![9u128];
+            let mut data = vec![4u8];
+            let r = match Dec::new(kind, &page).unwrap() {
+                Dec::Length(mut d) => d.decode_views(k, true, 0, 0, &mut views),
+                Dec::Bytes(mut d) => d
+                    .decode_views(k, true, max_bytes, 0, &mut data, &mut views)
+                    .map(drop),
+            };
+            if r.is_err() {
+                assert_eq!((views, data), (vec![9], vec![4]));
+            }
+
             let mut d = Dec::new(kind, &page).unwrap();
             let _ = d.skip(k / 2);
-            let _ = d.decimals::<i64>(k - k / 2, &mut Vec::new());
+            let mut out = vec![1i64];
+            if d.decimals::<i64>(k - k / 2, &mut out).is_err() {
+                assert_eq!(out, [1]);
+            }
         }
     }
 
@@ -1515,7 +1749,9 @@ mod tests {
                         Dec::Length(mut d) => d.decode_views(n, utf8, 0, 0, &mut views),
                         Dec::Bytes(mut d) => {
                             let mut data = vec![6];
-                            let r = d.decode_views(n, utf8, 0, &mut data, &mut views);
+                            let r = d
+                                .decode_views(n, utf8, usize::MAX, 0, &mut data, &mut views)
+                                .map(drop);
                             if r.is_err() {
                                 assert_eq!(data, [6]);
                             }
@@ -1562,5 +1798,244 @@ mod tests {
             assert_eq!(offsets, [0]);
             assert!(d.skip(1).is_err());
         }
+    }
+    /// The page of the hostile case of review: a value of `len` bytes, then
+    /// `n - 1` values that take all of the value before as their prefix and
+    /// `suffix` more bytes.
+    fn repeating_page(len: usize, n: usize, suffix: usize) -> Vec<u8> {
+        let mut prefixes = vec![0];
+        let mut suffixes = vec![len as i32];
+        let mut bytes = vec![b'r'; len];
+        let mut prev = len;
+        for i in 1..n {
+            prefixes.push(prev as i32);
+            suffixes.push(suffix as i32);
+            bytes.extend((0..suffix).map(|j| b'a' + ((i + j) % 26) as u8));
+            prev += suffix;
+        }
+        byte_array_page(&prefixes, &suffixes, &bytes)
+    }
+
+    /// A value repeated by values of an empty suffix costs its bytes once in
+    /// views, whatever the count, and a byte limit bounds the copies of
+    /// values that do add a suffix, and the offsets.
+    #[test]
+    fn repeated_values_do_not_amplify() {
+        let page = repeating_page(100_000, 1000, 0);
+        assert!(page.len() < 100_500);
+        let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
+        let (mut data, mut views) = (Vec::new(), Vec::new());
+        let taken = d
+            .decode_views(1000, true, 200_000, 3, &mut data, &mut views)
+            .unwrap();
+        assert_eq!(taken, 1000);
+        assert_eq!(data.len(), 100_000);
+        assert!(views.iter().all(|&v| v == views[0]));
+        assert_eq!(view_value(views[999], &data), vec![b'r'; 100_000]);
+
+        // Offsets copy every value: the limit ends the call
+        let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
+        let (mut offsets, mut values) = (Vec::<i64>::new(), Vec::new());
+        let taken = d
+            .decode_offsets(1000, false, 450_000, &mut offsets, &mut values)
+            .unwrap();
+        assert_eq!((taken, values.len()), (4, 400_000));
+        // The rest follows, from the value kept across calls
+        let taken = d
+            .decode_offsets(996, false, usize::MAX, &mut offsets, &mut values)
+            .unwrap();
+        assert_eq!((taken, values.len()), (996, 100_000_000));
+        assert!(d.is_empty());
+
+        // One byte of suffix per value: each is a copy, up to the limit
+        let page = repeating_page(10_000, 1000, 1);
+        let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
+        let (mut data, mut views) = (Vec::new(), Vec::new());
+        let taken = d
+            .decode_views(1000, false, 50_000, 3, &mut data, &mut views)
+            .unwrap();
+        assert_eq!(taken, 4);
+        assert_eq!(data.len(), 10_000 + 10_001 + 10_002 + 10_003);
+        let taken = d
+            .decode_views(996, false, 15_000, 3, &mut data, &mut views)
+            .unwrap();
+        assert_eq!(taken, 1);
+        assert_eq!(view_len(views[4]), 10_004);
+        assert_eq!(view_value(views[4], &data)[10_000..], *b"bcde");
+    }
+
+    /// Values that point at the bytes of the value before them, shorter
+    /// ones too, inline or not, and through characters of several bytes.
+    #[test]
+    fn views_of_prefixes_point_at_the_value_before() {
+        let long = "été, l'hiver, puis le printemps".as_bytes().to_vec();
+        let values: Vec<Vec<u8>> = vec![
+            long.clone(),
+            long.clone(),
+            long[..20].to_vec(),
+            long[..13].to_vec(),
+            long[..12].to_vec(),
+            long[..5].to_vec(),
+            long[..5].to_vec(),
+            long[..0].to_vec(),
+            long.clone(),
+            [&long[..], b"!"].concat(),
+            long[..14].to_vec(),
+        ];
+        let page = page_of(Kind::Bytes, &values, DeltaLayout::default_for::<i32>());
+        for split in 0..=values.len() {
+            let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
+            let (mut data, mut views) = (Vec::new(), Vec::new());
+            d.decode_views(split, true, usize::MAX, 3, &mut data, &mut views)
+                .unwrap();
+            d.decode_views(
+                values.len() - split,
+                true,
+                usize::MAX,
+                3,
+                &mut data,
+                &mut views,
+            )
+            .unwrap();
+            let got: Vec<Vec<u8>> = views.iter().map(|&v| view_value(v, &data)).collect();
+            assert_eq!(got, values, "{split}");
+            let array = StringViewArray::try_new(
+                ScalarBuffer::from(views.clone()),
+                vec![
+                    Buffer::from(Vec::<u8>::new()),
+                    Buffer::from(Vec::<u8>::new()),
+                    Buffer::from(Vec::<u8>::new()),
+                    Buffer::from(data.clone()),
+                ],
+                None,
+            );
+            array.unwrap();
+            if split == 0 {
+                // The long value, again after the empty one, and the one with
+                // a suffix are copied; the rest point at them
+                assert_eq!(data.len(), 2 * long.len() + long.len() + 1);
+                assert_eq!(views[1], views[0]);
+                assert_eq!(views[2] >> 32, views[0] >> 32);
+                assert_eq!(views[10] >> 64, views[9] >> 64);
+            }
+        }
+
+        // A prefix that ends inside a character of the value before is an
+        // invalid value, and an error with `utf8`
+        let values = vec![long.clone(), long[..1].to_vec()];
+        let page = page_of(Kind::Bytes, &values, DeltaLayout::default_for::<i32>());
+        let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
+        let (mut data, mut views) = (vec![1], vec![2]);
+        assert!(
+            d.decode_views(2, true, usize::MAX, 0, &mut data, &mut views)
+                .is_err()
+        );
+        assert_eq!((data, views), (vec![1], vec![2]));
+        let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
+        let (mut data, mut views) = (Vec::new(), Vec::new());
+        d.decode_views(2, false, usize::MAX, 0, &mut data, &mut views)
+            .unwrap();
+    }
+
+    /// Views up to a byte limit, and the rest by the next calls, against
+    /// offsets of the same values.
+    #[test]
+    fn view_byte_limits() {
+        let mut rng = StdRng::seed_from_u64(9);
+        for _ in 0..300 {
+            let n = rng.random_range(0..80);
+            let ascii = rng.random_bool(0.5);
+            let values = random_values(&mut rng, n, ascii);
+            let page = page_of(Kind::Bytes, &values, DeltaLayout::default_for::<i32>());
+            let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
+            let limit = rng.random_range(0..200);
+            let (mut data, mut views) = (Vec::new(), Vec::new());
+            let mut got = 0;
+            while got < n {
+                let before = data.len();
+                let mut t = d
+                    .decode_views(n - got, false, limit, 1, &mut data, &mut views)
+                    .unwrap();
+                assert!(data.len() - before <= limit);
+                if t == 0 {
+                    t = d
+                        .decode_views(1, false, usize::MAX, 1, &mut data, &mut views)
+                        .unwrap();
+                    assert_eq!(t, 1);
+                }
+                got += t;
+            }
+            assert_eq!(views.len(), n);
+            let decoded: Vec<Vec<u8>> = views
+                .iter()
+                .map(|&v| match view_len(v) > 12 {
+                    true => data[view_offset(v)..view_offset(v) + view_len(v)].to_vec(),
+                    false => v.to_le_bytes()[4..4 + view_len(v)].to_vec(),
+                })
+                .collect();
+            assert_eq!(decoded, values);
+        }
+    }
+
+    /// As for PLAIN, a count past the values left is an error only if the
+    /// values run out before the byte limit stops the call.
+    #[test]
+    fn counts_past_the_values_with_a_limit() {
+        let values = vec![vec![b'x'; 30], vec![b'y'; 30], vec![b'z'; 30]];
+        for kind in [Kind::Length, Kind::Bytes] {
+            let page = page_of(kind, &values, DeltaLayout::default_for::<i32>());
+            let mut d = Dec::new(kind, &page).unwrap();
+            let (mut offsets, mut bytes) = (Vec::<i32>::new(), Vec::new());
+            assert_eq!(
+                d.offsets(10, false, 70, &mut offsets, &mut bytes).unwrap(),
+                2
+            );
+            assert!(
+                d.offsets(10, false, usize::MAX, &mut offsets, &mut bytes)
+                    .is_err()
+            );
+            assert_eq!(bytes.len(), 60);
+            for n in [usize::MAX / 2, usize::MAX] {
+                let mut d = Dec::new(kind, &page).unwrap();
+                assert_eq!(
+                    d.offsets(n, false, 0, &mut Vec::<i64>::new(), &mut Vec::new())
+                        .unwrap(),
+                    0
+                );
+            }
+        }
+        let page = page_of(Kind::Bytes, &values, DeltaLayout::default_for::<i32>());
+        let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
+        let (mut data, mut views) = (Vec::new(), Vec::new());
+        assert_eq!(
+            d.decode_views(usize::MAX, false, 40, 0, &mut data, &mut views)
+                .unwrap(),
+            1
+        );
+        assert!(
+            d.decode_views(3, false, usize::MAX, 0, &mut data, &mut views)
+                .is_err()
+        );
+        assert_eq!((data.len(), views.len()), (30, 1));
+    }
+
+    /// The lengths of DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY are
+    /// padded: a stream that lacks the padding of its last miniblock is an
+    /// error, rather than bytes after it read as the padding.
+    #[test]
+    fn unpadded_lengths_are_an_error() {
+        use crate::delta::decode::tests::raw;
+        // Three lengths in a miniblock of 32 at 8 bits: 2 bytes of the 32
+        let lengths = raw(128, 4, 3, 2, &[(1, vec![8, 0, 0, 0], vec![0, 0])], false);
+        let mut short = lengths.clone();
+        short.extend_from_slice(b"abcdefghi");
+        assert!(DeltaLengthDecoder::try_new(&short).is_err());
+        let mut padded = raw(128, 4, 3, 2, &[(1, vec![8, 0, 0, 0], vec![0, 0])], true);
+        padded.extend_from_slice(b"abcdefghi");
+        let mut d = DeltaLengthDecoder::try_new(&padded).unwrap();
+        let (mut offsets, mut values) = (Vec::<i32>::new(), Vec::new());
+        d.decode_offsets(3, true, usize::MAX, &mut offsets, &mut values)
+            .unwrap();
+        assert_eq!((offsets, values), (vec![0, 2, 5, 9], b"abcdefghi".to_vec()));
     }
 }

@@ -33,11 +33,16 @@ fn skip_values<D>(values: &mut Values<'_, Indices<'_, D>, ByteValues<'_>>, n: us
     Ok(())
 }
 
-/// The most bytes of `DELTA_BYTE_ARRAY` values a batch of byte arrays holds,
-/// whatever its offsets: a value of a few bytes of the page can repeat a
-/// value before it of up to all the bytes of the page, so the values of a
-/// batch are bounded by a size, not by the bytes of its pages. A batch holds
-/// at least one value, which is no longer than its page.
+/// The most bytes of `DELTA_BYTE_ARRAY` and dictionary values a batch of
+/// byte arrays holds, whatever its offsets (and views): a value of a few
+/// bytes of the page can repeat a value before it of up to all the bytes of
+/// the page, and an index of a few bits a dictionary value of up to all the
+/// bytes of the dictionary page, so the values of a batch are bounded by a
+/// size, not by the bytes of its pages. A batch holds at least one value,
+/// which is no longer than its page.
+///
+/// For 32-bit offsets this is no bound beyond theirs; views of dictionary
+/// values point into the dictionary page and copy nothing.
 const MAX_BUILT_BYTES: usize = MAX_PAGE_LEN;
 
 /// The bytes of values that the next `n` PLAIN byte arrays of a page take
@@ -93,6 +98,11 @@ impl<O: OffsetSizeTrait> Offsets<O> {
         }
     }
 
+    /// The bytes of built values the batch has room for.
+    fn built_room(&self) -> usize {
+        MAX_BUILT_BYTES.saturating_sub(self.values.len())
+    }
+
     /// Appends the next of `n` values, as many as fit `room` bytes.
     fn append(
         &mut self,
@@ -114,14 +124,16 @@ impl<O: OffsetSizeTrait> Offsets<O> {
                 Ok(taken.values)
             }
             Values::Encoded(Indices { indices, dict }) => {
+                // One bound more per call, none per value: the kernel checks
+                // every value against `room` already
+                let room = room.min(self.built_room());
                 decode_dict_bytes(indices, dict, n, room, &mut self.offsets, &mut self.values)
             }
             Values::Other(ByteValues::Length(d)) => {
                 d.decode_offsets(n, self.utf8, room, &mut self.offsets, &mut self.values)
             }
             Values::Other(ByteValues::Bytes(d)) => {
-                let built = MAX_BUILT_BYTES.saturating_sub(self.values.len());
-                let room = room.min(built);
+                let room = room.min(self.built_room());
                 d.decode_offsets(n, self.utf8, room, &mut self.offsets, &mut self.values)
             }
         }
@@ -283,11 +295,19 @@ pub(super) struct Views {
     /// finished.
     built: Vec<u8>,
     built_index: Option<u32>,
+    /// The most bytes of `built` in a batch.
+    max_built: usize,
     utf8: bool,
 }
 
 impl Views {
     pub(super) fn new(utf8: bool) -> Self {
+        Self::with_max_built(utf8, MAX_BUILT_BYTES)
+    }
+
+    /// The family whose batches hold at most `max_built` bytes of built
+    /// values (and at least one value).
+    pub(super) fn with_max_built(utf8: bool, max_built: usize) -> Self {
         Self {
             views: Vec::new(),
             buffers: Vec::new(),
@@ -295,6 +315,7 @@ impl Views {
             dict_shift: None,
             built: Vec::new(),
             built_index: None,
+            max_built,
             utf8,
         }
     }
@@ -399,11 +420,19 @@ impl Family for Views {
                     None => self.next_buffer()?,
                 };
                 let had = self.built.len();
-                d.decode_views(n, self.utf8, index, &mut self.built, &mut self.views)?;
+                let room = self.max_built.saturating_sub(had);
+                let (utf8, built, views) = (self.utf8, &mut self.built, &mut self.views);
+                let mut taken = d.decode_views(n, utf8, room, index, built, views)?;
+                // A batch without built values takes the next one whatever
+                // its size, so that every read makes progress
+                if taken == 0 && n > 0 && built.is_empty() {
+                    taken = d.decode_views(1, utf8, usize::MAX, index, built, views)?;
+                }
                 if self.built_index.is_none() && self.built.len() > had {
                     self.buffers.push(Buffer::from_vec(Vec::<u8>::new()));
                     self.built_index = Some(index);
                 }
+                return Ok(taken);
             }
         }
         Ok(n)
@@ -415,19 +444,25 @@ impl Family for Views {
         page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
-        let validity = slots.validity(slots.len)?;
         match values {
             Values::Encoded(Indices { indices, dict }) => {
+                let validity = slots.validity(slots.len)?;
                 let shift = self.dict_buffers(dict)?;
                 decode_dict_views_spaced(indices, dict, shift, &validity, &mut self.views)?;
+                Ok(slots.len)
             }
             Values::Plain { .. } | Values::Other(_) => {
                 let start = self.views.len();
-                self.dense(values, page, slots.valid)?;
-                spread_in_place(&mut self.views, start, &validity)?;
+                // Fewer only for the bytes of `DELTA_BYTE_ARRAY` values
+                let taken = self.dense(values, page, slots.valid)?;
+                let rows = match taken == slots.valid {
+                    true => slots.len,
+                    false => slots.rows_for(taken),
+                };
+                spread_in_place(&mut self.views, start, &slots.validity(rows)?)?;
+                Ok(rows)
             }
         }
-        Ok(slots.len)
     }
 
     fn nulls(&mut self, n: usize) -> Result<()> {

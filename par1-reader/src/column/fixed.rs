@@ -103,8 +103,6 @@ pub(super) trait Plain: Send + Sync + 'static {
 pub(super) struct Scratch {
     /// The PLAIN bytes of `FIXED_LEN_BYTE_ARRAY` values.
     bytes: Vec<u8>,
-    /// `INT64` values to check before they narrow.
-    wide: Vec<i64>,
 }
 
 /// A physical type, in the type of its PLAIN values, and its decoding in the
@@ -406,8 +404,10 @@ where
 /// INT64 values as `i32` (an INT64 decimal read as `Decimal32`): a value
 /// out of the range of `i32` is an error that names it.
 ///
-/// The values a call takes are checked first, with one reduction over them
-/// and no branch per value.
+/// The values a call takes are checked with one reduction over them and no
+/// branch per value: PLAIN values first, those of the other encodings as
+/// they are decoded into the batch, which drops them again if one is out of
+/// range.
 pub(super) struct NarrowI64 {
     /// The column and the target, for errors.
     what: Arc<str>,
@@ -431,20 +431,6 @@ impl NarrowI64 {
             return Ok(());
         }
         Err(self.out_of_range(values))
-    }
-
-    /// Appends the values of `wide` to `out` if they all fit `i32`.
-    fn narrow(&self, wide: &[i64], out: &mut Vec<i32>) -> Result<()> {
-        let bits = wide
-            .iter()
-            .fold(0u64, |acc, &v| acc | (v ^ i64::from(v as i32)) as u64);
-        if bits != 0 {
-            let v = wide.iter().find(|&&v| i32::try_from(v).is_err());
-            return Err(self.out_of_range(&[v.copied().unwrap_or_default().to_le_bytes()]));
-        }
-        reserve(out, wide.len())?;
-        out.extend(wide.iter().map(|&v| v as i32));
-        Ok(())
     }
 
     #[cold]
@@ -497,11 +483,27 @@ impl Plain for NarrowI64 {
         values: &mut Self::Other<'_>,
         n: usize,
         out: &mut Vec<i32>,
-        scratch: &mut Scratch,
+        _scratch: &mut Scratch,
     ) -> Result<()> {
-        scratch.wide.clear();
-        <i64 as Stored>::decode(values, n, &mut scratch.wide, &mut scratch.bytes)?;
-        self.narrow(&scratch.wide, out)
+        // The range of the values, a reduction that the decoding loops keep
+        // in registers; the kernels call the closure on every distinct value
+        let (mut lo, mut hi) = (0i64, 0i64);
+        let narrow = |v: i64| {
+            lo = lo.min(v);
+            hi = hi.max(v);
+            v as i32
+        };
+        let start = out.len();
+        match values {
+            IntValues::Delta(d) => d.decode_map(n, out, narrow)?,
+            IntValues::Split(d) => d.decode_map::<i64, i32>(n, out, narrow)?,
+        }
+        if lo < i64::from(i32::MIN) || hi > i64::from(i32::MAX) {
+            out.truncate(start);
+            let v = if hi > i64::from(i32::MAX) { hi } else { lo };
+            return Err(self.out_of_range(&[v.to_le_bytes()]));
+        }
+        Ok(())
     }
 
     fn skip_other(&self, values: &mut Self::Other<'_>, n: usize) -> Result<()> {

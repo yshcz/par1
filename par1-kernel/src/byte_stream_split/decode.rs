@@ -52,8 +52,6 @@ pub struct ByteStreamSplitDecoder<'a> {
     count: usize,
     /// The index of the next value.
     pos: usize,
-    /// Values gathered for a conversion that reads them from a buffer.
-    scratch: Vec<u8>,
 }
 
 impl<'a> ByteStreamSplitDecoder<'a> {
@@ -71,7 +69,6 @@ impl<'a> ByteStreamSplitDecoder<'a> {
             width,
             count: data.len() / width,
             pos: 0,
-            scratch: Vec::new(),
         })
     }
 
@@ -169,11 +166,14 @@ impl<'a> ByteStreamSplitDecoder<'a> {
 
     /// Appends `f(v)` for each of the next `n` values `v` of `P` to `out`,
     /// for the casts of the values to the Arrow types, as `|v: i32| v as i64`.
+    ///
+    /// `f` is called once per value, in order, so that a closure can fold a
+    /// check over the values (a range, for a narrowing).
     pub fn decode_map<P: PlainValue, T>(
         &mut self,
         n: usize,
         out: &mut Vec<T>,
-        f: impl Fn(P) -> T,
+        mut f: impl FnMut(P) -> T,
     ) -> Result<()> {
         const { assert!(size_of::<P::PlainBytes>() <= 8) };
         self.check_width(P::WIDTH)?;
@@ -245,32 +245,52 @@ impl<'a> ByteStreamSplitDecoder<'a> {
     /// big-endian two's complement, to `out` as `T`, as
     /// [`crate::plain::decode::decode_decimal`] does: a decimal wider than
     /// `T` is accepted when its extra leading bytes only repeat the sign.
+    ///
+    /// The values are gathered 4096 bytes at a time into a buffer on
+    /// the stack, or, for a decimal wider than that (which no precision
+    /// needs), one at a time into a buffer of this call.
     pub fn decode_decimal<T: DecimalNative>(&mut self, n: usize, out: &mut Vec<T>) -> Result<()> {
         self.check_count(n)?;
         reserve(out, n)?;
         let had = out.len();
-        let per_chunk = (DECIMAL_BYTES / self.width).max(1);
-        let mut scratch = std::mem::take(&mut self.scratch);
-        let mut left = n;
-        let mut r = Ok(());
-        while left > 0 && r.is_ok() {
-            let k = left.min(per_chunk);
-            let bytes = k * self.width;
-            scratch.clear();
-            r = reserve(&mut scratch, bytes).and_then(|()| {
-                self.gather(&mut scratch.spare_capacity_mut()[..bytes]);
-                // SAFETY: `gather` initialized the `bytes` bytes after the
-                // empty length
-                unsafe { scratch.set_len(bytes) };
-                decode_decimal(&scratch, k, self.width, out).map(|_| ())
-            });
-            left -= k;
-        }
-        self.scratch = scratch;
+        let r = match self.width <= DECIMAL_BYTES {
+            true => {
+                let mut buf = [0u8; DECIMAL_BYTES];
+                self.decimals_through(n, &mut buf, out)
+            }
+            false => {
+                let mut buf = Vec::new();
+                reserve(&mut buf, self.width).and_then(|()| {
+                    buf.resize(self.width, 0);
+                    self.decimals_through(n, &mut buf, out)
+                })
+            }
+        };
         if r.is_err() {
             out.truncate(had);
         }
         r
+    }
+
+    /// The decimals of [`Self::decode_decimal`], gathered into `buf`, of at
+    /// least one value.
+    fn decimals_through<T: DecimalNative>(
+        &mut self,
+        n: usize,
+        buf: &mut [u8],
+        out: &mut Vec<T>,
+    ) -> Result<()> {
+        let per_chunk = buf.len() / self.width;
+        let mut left = n;
+        while left > 0 {
+            let k = left.min(per_chunk);
+            let bytes = &mut buf[..k * self.width];
+            // SAFETY: `gather` writes only initialized bytes
+            self.gather(unsafe { as_uninit(bytes) });
+            decode_decimal(bytes, k, self.width, out)?;
+            left -= k;
+        }
+        Ok(())
     }
 
     /// Skips the next `n` values.
@@ -593,5 +613,181 @@ mod tests {
         let mut out = Vec::new();
         d.decode_fixed(7, &mut out).unwrap();
         assert_eq!(out, [5; 28]);
+    }
+    /// The `INT32` column `ints` of `byte_stream_split.parquet` (DuckDB
+    /// parquet-testing), Arrow C++ 24.0.0, as arrow-rs reads it: bytes this
+    /// crate's encoder did not write.
+    const ARROW_CPP_BSS_INT32: &[u8] = &[
+        57, 219, 44, 113, 128, 153, 75, 246, 49, 140, 184, 189, 56, 28, 106, 247, 85, 13, 246, 33,
+        69, 77, 131, 96, 233, 91, 12, 9, 184, 202, 33, 237, 219, 219, 52, 195, 180, 77, 127, 235,
+        158, 200, 3, 204, 45, 191, 128, 190, 251, 42, 59, 255, 196, 143, 199, 55, 156, 104, 41,
+        103, 186, 3, 117, 201, 232, 117, 120, 142, 100, 223, 65, 107, 232, 79, 234, 214, 157, 136,
+        104, 41, 232, 171, 230, 31, 221, 30, 254, 76, 212, 182, 133, 75, 112, 151, 241, 71, 43,
+        222, 234, 115, 143, 167, 151, 129, 172, 180, 229, 142, 97, 90, 213, 88, 172, 92, 118, 249,
+        149, 56, 66, 44, 23, 187, 246, 87, 47, 235, 163, 84, 14, 244, 56, 186, 10, 45, 121, 172,
+        34, 151, 231, 36, 188, 171, 107, 123, 219, 4, 93, 230, 44, 60, 189, 104, 43, 82, 105, 251,
+        144, 203, 169, 150, 40, 57, 162, 216, 163, 139, 33, 136, 87, 42, 3, 132, 21, 253, 74, 12,
+        242, 3, 85, 35, 233, 95, 27, 108, 223, 230, 123, 227, 61, 196, 182, 78, 247, 3, 212, 163,
+        17, 143, 76, 201, 63, 214, 106, 0, 166, 42, 97, 242, 204, 227, 163, 44, 102, 97, 107, 127,
+        166, 254, 21, 125, 186, 94, 27, 88, 2, 25, 141, 211, 98, 119, 120, 36, 187, 159, 40, 232,
+        146, 161, 145, 19, 220, 82, 236, 157, 3, 213, 71, 0, 253, 109, 51, 82, 67, 31, 61, 221,
+        162, 121, 103, 105, 184, 252, 68, 217, 146, 233, 225, 39, 146, 190, 109, 41, 152, 125, 37,
+        226, 83, 37, 201, 27, 243, 213, 122, 136, 15, 8, 194, 51, 96, 67, 163, 84, 129, 182, 75,
+        231, 255, 181, 15, 193, 119, 209, 76, 176, 220, 44, 20, 177, 40, 19, 107, 26, 98, 118, 150,
+        146, 0, 255, 14, 62, 208, 173, 46, 227, 110, 144, 53, 57, 197, 150, 209, 229, 122, 95, 187,
+        248, 25, 105, 162, 68, 108, 106, 198, 160, 24, 146, 161, 146, 181, 94, 44, 34, 124, 255,
+        138, 169, 194, 44, 219, 209, 156, 53, 134, 245, 62, 1, 47, 74, 185, 151, 142, 20, 195, 178,
+        60, 78, 116, 253, 5, 125, 0, 174, 193, 118, 139, 77, 37, 251, 85, 80, 240, 26, 67, 39, 252,
+        105, 97, 144, 12, 85,
+    ];
+    const ARROW_CPP_BSS_INT32_VALUES: &[i32] = &[
+        2000654137,
+        -774461477,
+        1282053932,
+        -1342144143,
+        -593056640,
+        740996249,
+        341960011,
+        -1309503754,
+        684482865,
+        333666956,
+        1805899192,
+        439113917,
+        1650895928,
+        1986092060,
+        -1771342230,
+        -1837106697,
+        10917205,
+        -116723,
+        236274422,
+        1048390689,
+        -793110715,
+        -1386300595,
+        773584515,
+        -480749728,
+        1845637097,
+        -1877349541,
+        898474764,
+        970150921,
+        -983429448,
+        -1770523446,
+        -780650463,
+        -450577683,
+        2059078363,
+        1604267483,
+        -1154975436,
+        -118969149,
+        429007540,
+        1772197709,
+        -1567496321,
+        1142105323,
+        1826405534,
+        1783802824,
+        -957584637,
+        -1600291892,
+        402905901,
+        -1831533377,
+        -1589158528,
+        -1845434690,
+        -1241699077,
+        1584217130,
+        741588283,
+        575826175,
+        2084776900,
+        -14724465,
+        -1975686713,
+        -1445070025,
+        -1029533540,
+        746179432,
+        -613963479,
+        -781609369,
+        -1665652550,
+        905722115,
+        -2042322315,
+        -170272567,
+        1049797608,
+        32082805,
+        803283320,
+        1244104846,
+        -1181591708,
+        -1749144865,
+        -1905458367,
+        338265195,
+        -1013443096,
+        -1300366001,
+        1009076970,
+        1323437270,
+        1951658653,
+        -47905912,
+        97080680,
+        2098930473,
+        15985128,
+        -1361748053,
+        -1048962074,
+        1988652063,
+        -1961893923,
+        1292428830,
+        633502718,
+        -80485556,
+        1432370644,
+        1346618550,
+        -257706363,
+        441732683,
+        1132590960,
+        666239895,
+        -62139151,
+        1776788295,
+        1644106027,
+        -1867149346,
+        202329322,
+        1438763379,
+    ];
+
+    #[test]
+    fn values_of_arrow_cpp() {
+        let mut d = ByteStreamSplitDecoder::try_new(ARROW_CPP_BSS_INT32, 4).unwrap();
+        let mut got: Vec<i32> = Vec::new();
+        d.decode(100, &mut got).unwrap();
+        assert_eq!(got, ARROW_CPP_BSS_INT32_VALUES);
+        // A narrowing that folds a check over the values it maps
+        let mut d = ByteStreamSplitDecoder::try_new(ARROW_CPP_BSS_INT32, 4).unwrap();
+        d.skip(7).unwrap();
+        let (mut lo, mut hi) = (0i32, 0i32);
+        let mut low: Vec<i16> = Vec::new();
+        d.decode_map(93, &mut low, |v: i32| {
+            lo = lo.min(v);
+            hi = hi.max(v);
+            v as i16
+        })
+        .unwrap();
+        let want = &ARROW_CPP_BSS_INT32_VALUES[7..];
+        assert_eq!(
+            (lo, hi),
+            (*want.iter().min().unwrap(), *want.iter().max().unwrap())
+        );
+        assert!(low.iter().zip(want).all(|(&l, &v)| l == v as i16));
+    }
+
+    /// Decimals wider than the buffer on the stack, one at a time.
+    #[test]
+    fn decimals_wider_than_the_stack_buffer() {
+        for width in [4096, 4097, 5000] {
+            let mut flat = Vec::new();
+            for v in [-3i128, 7, i128::MIN] {
+                let sign = if v < 0 { 0xff } else { 0 };
+                flat.extend(std::iter::repeat_n(sign, width - 16));
+                flat.extend(v.to_be_bytes());
+            }
+            let page = encode(&flat, width);
+            let mut d = ByteStreamSplitDecoder::try_new(&page, width).unwrap();
+            let mut out: Vec<i128> = vec![1];
+            d.decode_decimal(3, &mut out).unwrap();
+            assert_eq!(out, [1, -3, 7, i128::MIN]);
+            // Wider than `i64`: an error, and the output as it was
+            let mut d = ByteStreamSplitDecoder::try_new(&page, width).unwrap();
+            let mut out: Vec<i64> = vec![1];
+            assert!(d.decode_decimal(3, &mut out).is_err());
+            assert_eq!(out, [1]);
+        }
     }
 }

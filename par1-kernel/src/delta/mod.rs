@@ -5,6 +5,8 @@ pub mod binary_packed;
 pub mod byte_array;
 pub mod decode;
 pub mod decode_bytes;
+#[cfg(test)]
+mod fixtures;
 pub mod length;
 
 pub use binary_packed::{DeltaBitPackEncoder, DeltaInt, DeltaLayout};

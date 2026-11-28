@@ -76,13 +76,13 @@ pub fn skip(input: &[u8], n: usize) -> Result<usize> {
 }
 
 /// An error for invalid UTF-8.
-fn invalid_utf8() -> ParquetError {
+pub(crate) fn invalid_utf8() -> ParquetError {
     ParquetError::General("invalid UTF-8 in a byte array value".to_string())
 }
 
 /// Whether `b` is valid UTF-8, with an ASCII fast path.
 #[inline]
-fn is_utf8(b: &[u8]) -> bool {
+pub(crate) fn is_utf8(b: &[u8]) -> bool {
     b.is_ascii() || std::str::from_utf8(b).is_ok()
 }
 
@@ -131,7 +131,11 @@ pub fn decode_offsets<O: OffsetSizeTrait>(
 /// Whether every value of `data`, the values from offset `base`, starts at a
 /// character boundary, given the offsets of the value starts.
 #[inline(never)]
-fn starts_at_boundaries<O: OffsetSizeTrait>(data: &[u8], base: usize, starts: &[O]) -> bool {
+pub(crate) fn starts_at_boundaries<O: OffsetSizeTrait>(
+    data: &[u8],
+    base: usize,
+    starts: &[O],
+) -> bool {
     starts.iter().fold(true, |ok, &s| {
         // A start at the end is that of an empty value
         let b = data

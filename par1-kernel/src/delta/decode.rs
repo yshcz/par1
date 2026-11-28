@@ -24,20 +24,37 @@
 //! - The bit widths of the miniblocks after the last value are neither checked
 //!   nor used, as the format allows any value there.
 //! - The last miniblock is padded to its full length, as the format requires
-//!   and as parquet-java, Arrow C++, arrow-rs, DuckDB, polars and par1 write
-//!   it. If the input ends before the padding does, the stream ends after
-//!   the bytes of the last value, which is then also [`DeltaBitPackDecoder::end`].
+//!   and as parquet-java, Arrow C++, arrow-go, arrow-rs, DuckDB, polars and
+//!   par1 write it. Where the stream ends depends on that padding, and the
+//!   rule depends on what follows the stream in its section:
+//!   - A stream that ends its section ([`DeltaBitPackDecoder::try_new`]: the
+//!     values of a `DELTA_BINARY_PACKED` page) may lack the padding: if the
+//!     input ends before the padding does, the stream ends after the bytes of
+//!     the last value. Nothing is read after it, so this decodes the values
+//!     of a writer that does not pad without changing those of one that does.
+//!   - A stream that other bytes follow
+//!     ([`DeltaBitPackDecoder::try_new_followed`]: the lengths of
+//!     `DELTA_LENGTH_BYTE_ARRAY`, the prefix and suffix lengths of
+//!     `DELTA_BYTE_ARRAY`) is always taken as padded, and a section too short
+//!     for the padding is an error. Taking it as unpadded there only when the
+//!     section is too short would decode a writer that does not pad right on
+//!     small pages and wrong, silently, on the others, where the bytes after
+//!     the stream fill in for the padding.
 //! - The layout must have miniblocks of a positive multiple of 32 values,
 //!   which the unpacking needs, but blocks need not be a multiple of 128
-//!   values; it is not checked at all in a page of at most one value, which
-//!   has no block.
+//!   values. It is checked in a page of at most one value too, which has no
+//!   block: every writer writes its usual layout there as well (128 values
+//!   in 4 miniblocks for parquet-java, Arrow C++, arrow-go and arrow-rs, 2048
+//!   in 8 for DuckDB), so a header of zero miniblocks or a zero block size is
+//!   no writer's.
 //! - An empty input is a page of no values, as some writers leave for a page
 //!   of nulls only. Bytes after the end are ignored.
 //!
 //! Errors: varints longer than 10 bytes or above `u64::MAX`, counts and
 //! layouts that do not fit `usize`, zero miniblocks, miniblocks of a length
 //! that is not a multiple of 32, a bit width above 64 in a miniblock that
-//! holds values, and blocks that end past the input.
+//! holds values, blocks that end past the input, and a last miniblock
+//! without its padding in a stream that other bytes follow.
 //!
 //! A block of bit width 0 of a few bytes stands for any number of values, so
 //! the caller bounds the counts it asks for by its batch size.
@@ -314,16 +331,17 @@ fn packed_len(n: usize, width: u8) -> Option<usize> {
 }
 
 /// The end of the blocks of `deltas` deltas from `pos` of `data`, after
-/// checking that every byte they need is present.
+/// checking that every byte they need is present: with `padded`, the
+/// padding of the last miniblock too (see the [module documentation](self)).
 ///
 /// Each block takes at least `1 + miniblocks` bytes, so the walk ends within
 /// the bytes of `data`.
 fn scan(
     data: &[u8],
     mut pos: usize,
-    miniblocks: usize,
-    miniblock_len: usize,
+    (miniblocks, miniblock_len): (usize, usize),
     mut deltas: usize,
+    padded: bool,
 ) -> Result<usize> {
     while deltas > 0 {
         let (_, p) = uleb(data, pos)?;
@@ -348,10 +366,13 @@ fn scan(
                 continue;
             }
 
-            // The last miniblock: padded, or else its values only
+            // The last miniblock: padded, or else, without `padded`, its
+            // values only
             let values = packed_len(deltas, width).unwrap_or(usize::MAX);
             pos += if full <= rest {
                 full
+            } else if padded {
+                return Err(eof("the padding of the last miniblock"));
             } else if values <= rest {
                 values
             } else {
@@ -392,9 +413,23 @@ pub struct DeltaBitPackDecoder<'a, T: DeltaValue> {
 }
 
 impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
-    /// A decoder of the stream at the front of `data`, after checking its
-    /// header and that the bytes of all its blocks are present.
+    /// A decoder of the stream at the front of `data`, the last thing in its
+    /// section (the values of a `DELTA_BINARY_PACKED` page), after checking
+    /// its header and that the bytes of all its blocks are present. Its last
+    /// miniblock may lack its padding: see the [module documentation](self).
     pub fn try_new(data: &'a [u8]) -> Result<Self> {
+        Self::open(data, false)
+    }
+
+    /// [`Self::try_new`] for a stream that other bytes of its section follow
+    /// (the lengths of `DELTA_LENGTH_BYTE_ARRAY` and `DELTA_BYTE_ARRAY`):
+    /// its last miniblock is always padded, and an error if `data` ends
+    /// before the padding does.
+    pub fn try_new_followed(data: &'a [u8]) -> Result<Self> {
+        Self::open(data, true)
+    }
+
+    fn open(data: &'a [u8], padded: bool) -> Result<Self> {
         if data.is_empty() {
             return Ok(Self::at_header_end(data, 0, 0, 0, (1, 32), 0));
         }
@@ -405,11 +440,8 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
         let (first, p) = uleb(data, p)?;
         let total = usize::try_from(total)
             .map_err(|_| invalid(format!("{total} values do not fit usize")))?;
-        let layout = match total > 1 {
-            true => layout(block_size, miniblocks)?,
-            false => (1, 32),
-        };
-        let end = scan(data, p, layout.0, layout.1, total.saturating_sub(1))?;
+        let layout = layout(block_size, miniblocks)?;
+        let end = scan(data, p, layout, total.saturating_sub(1), padded)?;
         Ok(Self::at_header_end(data, p, end, total, layout, first))
     }
 
@@ -476,20 +508,37 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
     /// Appends `f(v)` for each of the next `n` values `v` to `out`, for the
     /// casts of the values to the Arrow types, as `|v: i32| v as i64` (see
     /// [`crate::plain::decode`]).
+    ///
+    /// `f` is called once per value in order, but for a run of equal values,
+    /// for which it may be called once: a closure that folds a check over
+    /// the values it sees (a range, for a narrowing) sees every distinct one.
     #[inline]
     pub fn decode_map<U: Copy>(
         &mut self,
         n: usize,
         out: &mut Vec<U>,
-        f: impl Fn(T) -> U,
+        mut f: impl FnMut(T) -> U,
     ) -> Result<()> {
         self.check_count(n)?;
         reserve(out, n)?;
-        self.fill(&mut out.spare_capacity_mut()[..n], &f)?;
+        self.fill(&mut out.spare_capacity_mut()[..n], &mut f)?;
         // SAFETY: `fill` returned `Ok`, so it initialized the `n` values
         // after the length, which the reserve made room for
         unsafe { out.set_len(out.len() + n) };
         Ok(())
+    }
+
+    /// Writes `f(v)` for each of the next `dst.len()` values `v` to `dst`, a
+    /// buffer of the caller that is not a `Vec`, every element of it when it
+    /// returns `Ok`; on an error `dst` is partly written.
+    #[inline]
+    pub(crate) fn decode_uninit<U: Copy>(
+        &mut self,
+        dst: &mut [MaybeUninit<U>],
+        mut f: impl FnMut(T) -> U,
+    ) -> Result<()> {
+        self.check_count(dst.len())?;
+        self.fill(dst, &mut f)
     }
 
     /// Skips the next `n` values.
@@ -557,7 +606,11 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
     /// Writes the next `dst.len()` values to `dst`, every element when it
     /// returns `Ok`.
     #[inline(always)]
-    fn fill<U: Copy>(&mut self, mut dst: &mut [MaybeUninit<U>], f: &impl Fn(T) -> U) -> Result<()> {
+    fn fill<U: Copy>(
+        &mut self,
+        mut dst: &mut [MaybeUninit<U>],
+        f: &mut impl FnMut(T) -> U,
+    ) -> Result<()> {
         if self.first
             && let Some((d, rest)) = std::mem::take(&mut dst).split_first_mut()
         {
@@ -590,7 +643,7 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
     /// delta, so value `j` is `last + (j + 1) * min`, without a dependency
     /// from one value to the next.
     #[inline(always)]
-    fn run<U: Copy>(&mut self, dst: &mut [MaybeUninit<U>], f: &impl Fn(T) -> U) {
+    fn run<U: Copy>(&mut self, dst: &mut [MaybeUninit<U>], f: &mut impl FnMut(T) -> U) {
         let (min, last) = (self.min, self.last);
         if min == T::Lane::default() {
             dst.fill(MaybeUninit::new(f(T::value(last))));
@@ -608,7 +661,7 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
     fn packed<U>(
         &mut self,
         mut dst: &mut [MaybeUninit<U>],
-        f: &impl Fn(T) -> U,
+        f: &mut impl FnMut(T) -> U,
         buf: &mut [T::Lane; CHUNK],
     ) {
         let bytes = self.data.get(self.at..).unwrap_or_default();
@@ -978,6 +1031,20 @@ pub(crate) mod tests {
             check_pieces(&short, &want, &mut rng);
             let want32 = reference::<i32>(-3, &blocks);
             assert_eq!(decode_all::<i32>(&short).unwrap(), want32);
+
+            // Followed by more bytes, the stream is padded, always
+            let followed = DeltaBitPackDecoder::<i64>::try_new_followed(&padded).unwrap();
+            assert_eq!(followed.end(), padded.len());
+            let unpadded = short.len() < padded.len();
+            assert_eq!(
+                DeltaBitPackDecoder::<i64>::try_new_followed(&short).is_err(),
+                unpadded
+            );
+            // Bytes after an unpadded stream are read as its padding
+            let mut more = short.clone();
+            more.extend((0..padded.len() - short.len()).map(|_| rng.random::<u8>()));
+            let d = DeltaBitPackDecoder::<i64>::try_new_followed(&more).unwrap();
+            assert_eq!(d.end(), padded.len());
         }
     }
 
@@ -1041,19 +1108,27 @@ pub(crate) mod tests {
 
     #[test]
     fn small_pages() {
-        // No values, and one value, have no block, and their layout is not
-        // checked
+        // No values, and one value, have no block
         for page in [
             vec![],
             raw(128, 4, 0, 0, &[], true),
-            raw(0, 0, 0, 0, &[], true),
-            raw(0, 0, 1, -77, &[], true),
+            raw(2048, 8, 0, 0, &[], true),
             raw(128, 4, 1, -77, &[], true),
+            raw(2048, 8, 1, -77, &[], true),
         ] {
             let d = DeltaBitPackDecoder::<i32>::try_new(&page).unwrap();
             assert_eq!(d.end(), page.len());
             let all = decode_all::<i32>(&page).unwrap();
             assert!(all.is_empty() || all == [-77]);
+            let d = DeltaBitPackDecoder::<i32>::try_new_followed(&page).unwrap();
+            assert_eq!(d.end(), page.len());
+        }
+        // But their layout is checked, as no writer writes one it could not
+        // use for more values (DuckDB `internal_6129.parquet` has zero
+        // miniblocks per block)
+        for (b, m, total) in [(0, 0, 0), (0, 0, 1), (128, 0, 1), (0, 4, 0), (100, 4, 1)] {
+            let page = raw(b, m, total, 3, &[], true);
+            assert!(DeltaBitPackDecoder::<i32>::try_new(&page).is_err());
         }
         let one = raw(128, 4, 1, 5, &[], true);
         let mut d = DeltaBitPackDecoder::<i64>::try_new(&one).unwrap();
@@ -1086,11 +1161,12 @@ pub(crate) mod tests {
             (1 << 63, 1),
             (u64::MAX, u64::MAX),
         ] {
-            assert!(
-                DeltaBitPackDecoder::<i32>::try_new(&header(b, m, 10)).is_err(),
-                "{b} {m}"
-            );
-            assert!(DeltaBitPackDecoder::<i64>::try_new(&header(b, m, 1)).is_ok());
+            for total in [0, 1, 10] {
+                assert!(
+                    DeltaBitPackDecoder::<i32>::try_new(&header(b, m, total)).is_err(),
+                    "{b} {m} {total}"
+                );
+            }
         }
         // Enormous miniblock counts need their bit widths
         assert!(DeltaBitPackDecoder::<i32>::try_new(&header(1 << 40, 1 << 35, 10)).is_err());
@@ -1157,9 +1233,18 @@ pub(crate) mod tests {
                 d.skip(k / 4).unwrap();
                 d.decode(k - k / 2 - k / 4, &mut out).unwrap();
             }
+            // Cut anywhere, and asked for one value more than it has at
+            // times: an error leaves the output as it was
             let mut wide = page.clone();
             wide.truncate(rng.random_range(0..=page.len()));
-            let _ = decode_all::<i64>(&wide);
+            if let Ok(mut d) = DeltaBitPackDecoder::<i64>::try_new(&wide) {
+                let k = d.len().min(3000) + usize::from(rng.random_bool(0.2));
+                let mut out = vec![7i64];
+                match d.decode(k, &mut out) {
+                    Ok(()) => assert_eq!(out.len(), k + 1),
+                    Err(_) => assert_eq!(out, [7]),
+                }
+            }
         }
     }
 
