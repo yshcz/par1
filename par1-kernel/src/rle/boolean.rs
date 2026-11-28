@@ -12,11 +12,11 @@
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_buffer::bit_chunk_iterator::BitChunks;
 
-use par1_format::errors::{ParquetError, Result};
+use par1_format::errors::Result;
 use par1_format::thrift::{varint_len, write_varint};
 
 use crate::bitpack::low_bits;
-use crate::rle::HybridDecoder;
+use crate::rle::{HybridDecoder, split_length_prefixed};
 
 /// Maximum number of 8-value groups in a single bit-packed run.
 const MAX_GROUPS: usize = 63;
@@ -240,7 +240,8 @@ impl RleBoolEncoder {
     }
 }
 
-/// Decoder of the `RLE` encoded `BOOLEAN` values of a data page.
+/// Decoder of the `RLE` encoded `BOOLEAN` values of a data page, under the
+/// [decoding contract](crate#decoding-contract).
 #[derive(Debug, Clone)]
 pub struct RleBoolDecoder<'a> {
     decoder: HybridDecoder<'a>,
@@ -251,29 +252,14 @@ impl<'a> RleBoolDecoder<'a> {
     /// 4-byte little-endian length of the encoded values. Bytes after them are
     /// ignored.
     pub fn new(data: &'a [u8]) -> Result<Self> {
-        let Some((len, rest)) = data.split_first_chunk::<4>() else {
-            return Err(ParquetError::EOF(
-                "RLE booleans end before their length".to_string(),
-            ));
-        };
-
-        let len = u32::from_le_bytes(*len);
-        let Some(values) = usize::try_from(len).ok().and_then(|len| rest.get(..len)) else {
-            return Err(ParquetError::EOF(format!(
-                "RLE booleans of {len} bytes overrun the {} bytes of the page",
-                rest.len()
-            )));
-        };
-
+        let (values, _) = split_length_prefixed(data, "RLE booleans")?;
         Ok(Self {
             decoder: HybridDecoder::new(values, 1)?,
         })
     }
 
-    /// Appends the next `n` values to `out` and returns how many are true.
-    ///
-    /// Fails if the page holds fewer values; `out` then holds those that were
-    /// decoded.
+    /// Appends the next `n` values to `out` and returns how many are true; fails
+    /// if the page holds fewer values.
     pub fn decode(&mut self, n: usize, out: &mut BooleanBufferBuilder) -> Result<usize> {
         self.decoder.decode_bits(n, out)
     }
@@ -407,6 +393,19 @@ mod tests {
                 let _ = dec.clone().skip(500);
                 let _ = dec.decode(500, &mut BooleanBufferBuilder::new(0));
             }
+        }
+    }
+
+    #[test]
+    fn errors_leave_outputs_unchanged() {
+        let page = encode_page(&[true, false, true, true, false]);
+        let mut out = BooleanBufferBuilder::new(0);
+        out.append_slice(&[false, true]);
+        for n in [9, usize::MAX] {
+            let mut dec = RleBoolDecoder::new(&page).unwrap();
+            assert!(dec.decode(n, &mut out).is_err());
+            assert_eq!(out.len(), 2);
+            assert_eq!(out.as_slice(), [0b10]);
         }
     }
 

@@ -1,49 +1,33 @@
 //! Decoders of definition and repetition levels: to `u8` levels, to validity
-//! bitmaps, and to counts.
+//! bitmaps, and to counts, under the [decoding contract](crate#decoding-contract).
 //!
 //! Levels are RLE / bit-packing hybrid encoded (with a 4-byte length prefix in Data
 //! Page v1, without in v2), or in the deprecated `BIT_PACKED` encoding of v1 pages:
 //! `ceil(num_values * bit_width / 8)` bytes of values packed from the most
 //! significant bit of each byte down, without prefix.
+//!
+//! A run of 5 bytes stands for up to `2^31 - 1` levels, and a maximum level of 0
+//! for any number, so callers bound the counts they ask for by their batch size.
+
+use std::mem::MaybeUninit;
 
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_buffer::bit_chunk_iterator::UnalignedBitChunk;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 
-use crate::bitpack::{for_each_chunk, low_bits, packed_len, with_bit_width};
-use crate::levels::{count_eq, level_bit_width};
-use crate::rle::{HybridDecoder, Run};
+use crate::bitpack::{low_bits, packed_len, unpack_into};
+use crate::buffers::{as_uninit, reserve, reserve_bits};
+use crate::levels::level_bit_width;
+use crate::rle::{HybridDecoder, Run, split_length_prefixed};
 
-/// Splits a Data Page v1 RLE level block, behind its 4-byte little-endian length,
-/// off the front of `data`: returns the block, without the length, and the bytes
-/// after it.
-pub fn split_v1_levels(data: &[u8]) -> Result<(&[u8], &[u8])> {
-    let Some((len, rest)) = data.split_first_chunk::<4>() else {
-        return Err(ParquetError::EOF(
-            "page ends before the length of its levels".to_string(),
-        ));
-    };
-
-    let len = u32::from_le_bytes(*len);
-    usize::try_from(len)
-        .ok()
-        .and_then(|len| rest.split_at_checked(len))
-        .ok_or_else(|| {
-            ParquetError::EOF(format!(
-                "levels of {len} bytes overrun the {} bytes of the page",
-                rest.len()
-            ))
-        })
-}
-
-/// Levels decoded at a time from `BIT_PACKED` data.
+/// Levels unpacked at a time to compute validity or counts.
 const BLOCK: usize = 64;
 
 /// Decoder of the definition or repetition levels of a page.
 ///
 /// With a maximum level of 0 there are no level bytes: every level is 0, as many as
-/// asked for.
+/// asked for. The caller bounds the counts it asks for by its batch size.
 #[derive(Debug, Clone)]
 pub struct LevelDecoder<'a> {
     inner: Inner<'a>,
@@ -64,6 +48,16 @@ enum Inner<'a> {
     },
 }
 
+/// Consecutive levels as validity, set at the levels at the maximum.
+enum Piece<'a> {
+    /// `len` levels, all at the maximum or none.
+    Const(bool, usize),
+    /// The low `k` bits of a word.
+    Word(u64, usize),
+    /// The bits `offset..offset + len` of a bitmap: levels of 1 bit as they are.
+    Bits(&'a [u8], usize, usize),
+}
+
 fn level_error(level: u32, max: u8) -> ParquetError {
     ParquetError::General(format!("level {level} exceeds the maximum level {max}"))
 }
@@ -74,8 +68,7 @@ fn eof(n: usize) -> ParquetError {
 
 impl<'a> LevelDecoder<'a> {
     /// A decoder of levels up to `max_level` RLE / bit-packing hybrid encoded in
-    /// `data`, without length prefix: a Data Page v2 level block, or a v1 block
-    /// after [`split_v1_levels`].
+    /// `data`, without length prefix: a Data Page v2 level block.
     pub fn rle(data: &'a [u8], max_level: u8) -> Result<Self> {
         let inner = match max_level {
             0 => Inner::Zero,
@@ -126,7 +119,7 @@ impl<'a> LevelDecoder<'a> {
 
         match encoding {
             Encoding::RLE => {
-                let (block, rest) = split_v1_levels(data)?;
+                let (block, rest) = split_length_prefixed(data, "levels")?;
                 Ok((Self::rle(block, max_level)?, rest))
             }
             Encoding::BIT_PACKED => {
@@ -143,75 +136,53 @@ impl<'a> LevelDecoder<'a> {
         }
     }
 
-    /// The maximum level.
     pub fn max_level(&self) -> u8 {
         self.max_level
     }
 
-    /// Writes the next `levels.len()` (at most [`BLOCK`]) `BIT_PACKED` levels to
-    /// `levels`.
-    fn bit_packed_block(&mut self, levels: &mut [u8]) -> Result<()> {
-        let Inner::BitPacked {
-            data,
-            bit_width,
-            pos,
-            left,
-        } = &mut self.inner
-        else {
-            return Ok(());
+    /// Writes the next `dst.len()` levels to `dst`; on success every element of
+    /// `dst` is written.
+    fn levels_to(&mut self, dst: &mut [MaybeUninit<u8>]) -> Result<()> {
+        let max_level = self.max_level;
+        let top = match &mut self.inner {
+            Inner::Zero => {
+                dst.fill(MaybeUninit::new(0));
+                0
+            }
+            Inner::Hybrid(decoder) => decoder.decode_to::<u8, true>(dst)?,
+            Inner::BitPacked {
+                data,
+                bit_width,
+                pos,
+                left,
+            } => {
+                if dst.len() > *left {
+                    return Err(eof(dst.len()));
+                }
+
+                let top = unpack_msb(data, *bit_width, *pos, dst);
+                *pos += dst.len();
+                *left -= dst.len();
+                top.into()
+            }
         };
 
-        if levels.len() > *left {
-            return Err(eof(levels.len()));
+        if top > u32::from(max_level) {
+            return Err(level_error(top, max_level));
         }
 
-        let w = *bit_width as usize;
-        let mask = low_bits(w as u32) as u16;
-        let mut max = 0;
-        for (i, l) in levels.iter_mut().enumerate() {
-            // Within `data`, which holds the bits of the `left` levels from `pos`
-            let bit = (*pos + i) * w;
-            let byte = |k| data.get(k).copied().unwrap_or(0);
-            let window = u16::from_be_bytes([byte(bit / 8), byte(bit / 8 + 1)]);
-            *l = ((window >> (16 - bit % 8 - w)) & mask) as u8;
-            max = max.max(*l);
-        }
-
-        if max > self.max_level {
-            return Err(level_error(max.into(), self.max_level));
-        }
-
-        *pos += levels.len();
-        *left -= levels.len();
         Ok(())
     }
 
-    /// Appends the next `n` levels to `out`.
-    ///
-    /// Fails if fewer levels remain, or a level exceeds the maximum; `out` then
-    /// holds the levels decoded before.
+    /// Appends the next `n` levels to `out`; fails if fewer levels remain, or a
+    /// level exceeds the maximum.
     pub fn decode(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()> {
-        match &mut self.inner {
-            Inner::Zero => out.resize(out.len() + n, 0),
-            Inner::Hybrid(decoder) => {
-                let max = decoder.decode_into::<u8, true>(n, out)?;
-
-                if max > u32::from(self.max_level) {
-                    return Err(level_error(max, self.max_level));
-                }
-            }
-            Inner::BitPacked { .. } => {
-                let mut left = n;
-                let mut block = [0; BLOCK];
-                while left > 0 {
-                    let k = left.min(BLOCK);
-                    self.bit_packed_block(&mut block[..k])?;
-                    out.extend_from_slice(&block[..k]);
-                    left -= k;
-                }
-            }
-        }
-
+        reserve(out, n)?;
+        let len = out.len();
+        self.levels_to(&mut out.spare_capacity_mut()[..n])?;
+        // SAFETY: `levels_to` succeeded, so it wrote the `n` elements after
+        // the first `len`
+        unsafe { out.set_len(len + n) };
         Ok(())
     }
 
@@ -232,29 +203,30 @@ impl<'a> LevelDecoder<'a> {
         }
     }
 
-    /// Consumes the next `n` levels and returns how many equal the maximum level:
-    /// for definition levels, the number of values they hold.
-    pub fn count_max(&mut self, n: usize) -> Result<usize> {
+    /// Consumes the next `n` levels, handing them to `f` as validity in order.
+    fn for_each_piece(&mut self, n: usize, mut f: impl FnMut(Piece<'_>)) -> Result<()> {
         let max = self.max_level;
-        let decoder = match &mut self.inner {
-            Inner::Zero => return Ok(n),
-            Inner::Hybrid(decoder) => decoder,
-            Inner::BitPacked { .. } => {
-                let (mut left, mut count) = (n, 0);
-                let mut block = [0; BLOCK];
-                while left > 0 {
-                    let k = left.min(BLOCK);
-                    self.bit_packed_block(&mut block[..k])?;
-                    count += count_eq(&block[..k], max);
-                    left -= k;
-                }
-
-                return Ok(count);
+        let mut block = [0u8; BLOCK];
+        if matches!(self.inner, Inner::BitPacked { .. }) {
+            let mut left = n;
+            while left > 0 {
+                let k = left.min(BLOCK);
+                // SAFETY: `levels_to` writes only initialized values
+                self.levels_to(unsafe { as_uninit(&mut block[..k]) })?;
+                f(Piece::Word(validity_word(&block[..k], max), k));
+                left -= k;
             }
+
+            return Ok(());
+        }
+
+        let Inner::Hybrid(decoder) = &mut self.inner else {
+            f(Piece::Const(true, n));
+            return Ok(());
         };
 
         let bit_width = decoder.bit_width();
-        let (mut left, mut count) = (n, 0);
+        let mut left = n;
         while left > 0 {
             let Some(run) = decoder.next_run(left)? else {
                 return Err(eof(left));
@@ -266,31 +238,47 @@ impl<'a> LevelDecoder<'a> {
                         return Err(level_error(value, max));
                     }
 
-                    count += if value == u32::from(max) { len } else { 0 };
+                    f(Piece::Const(value == u32::from(max), len));
                 }
                 // Levels of 1 bit cannot exceed the maximum of 1
                 Run::BitPacked { data, offset, len } if bit_width == 1 => {
-                    count += UnalignedBitChunk::new(data, offset, len).count_ones();
+                    f(Piece::Bits(data, offset, len));
                 }
                 Run::BitPacked { data, offset, len } => {
-                    let mut top = 0;
-                    with_bit_width!(bit_width, [2 3 4 5 6 7 8], W => {
-                        for_each_chunk::<W>(data, offset, len, |values| {
-                            for &v in values {
-                                count += usize::from(v == u32::from(max));
-                                top = top.max(v);
-                            }
-                        });
-                    }, _ => {});
+                    let mut done = 0;
+                    while done < len {
+                        let k = (len - done).min(BLOCK);
+                        let levels = &mut block[..k];
+                        let top = unpack_into::<u8, true>(bit_width, data, offset + done, levels);
+                        if top > u32::from(max) {
+                            return Err(level_error(top, max));
+                        }
 
-                    if top > u32::from(max) {
-                        return Err(level_error(top, max));
+                        f(Piece::Word(validity_word(levels, max), k));
+                        done += k;
                     }
                 }
             }
 
             left -= run.len();
         }
+
+        Ok(())
+    }
+
+    /// Consumes the next `n` levels and returns how many equal the maximum level:
+    /// for definition levels, the number of values they hold.
+    pub fn count_max(&mut self, n: usize) -> Result<usize> {
+        let mut count = 0;
+        self.for_each_piece(n, |piece| {
+            count += match piece {
+                Piece::Const(valid, len) => usize::from(valid) * len,
+                Piece::Word(word, _) => word.count_ones() as usize,
+                Piece::Bits(data, offset, len) => {
+                    UnalignedBitChunk::new(data, offset, len).count_ones()
+                }
+            };
+        })?;
 
         Ok(count)
     }
@@ -301,75 +289,31 @@ impl<'a> LevelDecoder<'a> {
     ///
     /// Bit-packed runs of 1-bit levels are copied as they are.
     pub fn decode_validity(&mut self, n: usize, out: &mut BooleanBufferBuilder) -> Result<usize> {
-        let max = self.max_level;
-        let decoder = match &mut self.inner {
-            Inner::Zero => {
-                out.append_n(n, true);
-                return Ok(0);
+        reserve_bits(out, n)?;
+        let start = out.len();
+        let mut valid = 0;
+        let r = self.for_each_piece(n, |piece| match piece {
+            Piece::Const(v, len) => {
+                out.append_n(len, v);
+                valid += usize::from(v) * len;
             }
-            Inner::Hybrid(decoder) if decoder.bit_width() == 1 => {
-                let valid = decoder.decode_bits(n, out)?;
-                return Ok(n - valid);
+            Piece::Word(word, k) => {
+                out.append_word(word, k);
+                valid += word.count_ones() as usize;
             }
-            Inner::Hybrid(decoder) => decoder,
-            Inner::BitPacked { .. } => {
-                let (mut left, mut nulls) = (n, 0);
-                let mut block = [0; BLOCK];
-                while left > 0 {
-                    let k = left.min(BLOCK);
-                    self.bit_packed_block(&mut block[..k])?;
-                    let word = validity_word(&block[..k], max);
-                    out.append_word(word, k);
-                    nulls += k - word.count_ones() as usize;
-                    left -= k;
-                }
-
-                return Ok(nulls);
+            Piece::Bits(data, offset, len) => {
+                // `data` holds the `ceil((offset + len) / 8)` bytes both need
+                out.append_packed_range(offset..offset + len, data);
+                valid += UnalignedBitChunk::new(data, offset, len).count_ones();
             }
-        };
+        });
 
-        let bit_width = decoder.bit_width();
-        let (mut left, mut nulls) = (n, 0);
-        while left > 0 {
-            let Some(run) = decoder.next_run(left)? else {
-                return Err(eof(left));
-            };
-
-            match run {
-                Run::Rle { value, len } => {
-                    if value > u32::from(max) {
-                        return Err(level_error(value, max));
-                    }
-
-                    let valid = value == u32::from(max);
-                    out.append_n(len, valid);
-                    nulls += if valid { 0 } else { len };
-                }
-                Run::BitPacked { data, offset, len } => {
-                    let mut top = 0;
-                    with_bit_width!(bit_width, [2 3 4 5 6 7 8], W => {
-                        for_each_chunk::<W>(data, offset, len, |values| {
-                            let mut word = 0u64;
-                            for (i, &v) in values.iter().enumerate() {
-                                word |= u64::from(v == u32::from(max)) << i;
-                                top = top.max(v);
-                            }
-
-                            out.append_word(word, values.len());
-                            nulls += values.len() - word.count_ones() as usize;
-                        });
-                    }, _ => {});
-
-                    if top > u32::from(max) {
-                        return Err(level_error(top, max));
-                    }
-                }
-            }
-
-            left -= run.len();
+        if let Err(e) = r {
+            out.truncate(start);
+            return Err(e);
         }
 
-        Ok(nulls)
+        Ok(n - valid)
     }
 
     /// Consumes the levels at the maximum level that come next in RLE runs, at most
@@ -402,6 +346,25 @@ impl<'a> LevelDecoder<'a> {
     }
 }
 
+/// Writes the `BIT_PACKED` levels of `bit_width` (1 to 8) bits from level `pos` of
+/// `data` to every element of `dst`, and returns their maximum. Levels past the end
+/// of `data` read as zeros.
+fn unpack_msb(data: &[u8], bit_width: u8, pos: usize, dst: &mut [MaybeUninit<u8>]) -> u8 {
+    let w = usize::from(bit_width.clamp(1, 8));
+    let mask = low_bits(w as u32) as u16;
+    let byte = |k: usize| data.get(k).copied().unwrap_or(0);
+    let mut max = 0;
+    for (i, l) in dst.iter_mut().enumerate() {
+        let bit = pos.saturating_add(i).saturating_mul(w);
+        let window = u16::from_be_bytes([byte(bit / 8), byte(bit / 8 + 1)]);
+        let v = ((window >> (16 - bit % 8 - w)) & mask) as u8;
+        l.write(v);
+        max = max.max(v);
+    }
+
+    max
+}
+
 /// The bits of `levels` (at most 64) equal to `max`.
 #[inline]
 fn validity_word(levels: &[u8], max: u8) -> u64 {
@@ -414,7 +377,7 @@ fn validity_word(levels: &[u8], max: u8) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::levels::{DefLevelEncoder, NestedLevelEncoder};
+    use crate::levels::{DefLevelEncoder, NestedLevelEncoder, count_eq};
     use crate::rle::encode_levels;
     use rand::prelude::*;
 
@@ -601,6 +564,104 @@ mod tests {
         assert!(LevelDecoder::bit_packed(&[], 1, usize::MAX).is_err());
     }
 
+    /// The bytes parquet-mr 1.15.2 writes for `BIT_PACKED` levels.
+    #[test]
+    #[expect(deprecated, reason = "BIT_PACKED levels are still read")]
+    fn parquet_mr_bit_packed_levels() {
+        let cases: [(&[u8], u8, &[u8]); 2] = [
+            (
+                &[0, 1, 2, 3, 4, 5, 6, 7],
+                7,
+                &[0b0000_0101, 0b0011_1001, 0b0111_0111],
+            ),
+            (&[1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0], 1, &[0x80, 0xC0]),
+        ];
+        for (levels, max, bytes) in cases {
+            assert_eq!(bit_packed(levels, level_bit_width(max)), bytes);
+            let n = levels.len();
+            let mut page = bytes.to_vec();
+            page.push(0xAB);
+            let (mut dec, rest) = LevelDecoder::v1(Encoding::BIT_PACKED, &page, max, n).unwrap();
+            assert_eq!(rest, [0xAB]);
+            let mut out = Vec::new();
+            dec.clone().decode(n, &mut out).unwrap();
+            assert_eq!(out, levels);
+            let mut validity = BooleanBufferBuilder::new(0);
+            let nulls = dec.clone().decode_validity(n, &mut validity).unwrap();
+            assert_eq!(nulls, n - count_eq(levels, max));
+            assert!(
+                validity
+                    .finish()
+                    .iter()
+                    .eq(levels.iter().map(|&l| l == max))
+            );
+            assert_eq!(dec.count_max(n).unwrap(), count_eq(levels, max));
+        }
+    }
+
+    /// Contract A: on every error the outputs are as they were, and no count
+    /// panics.
+    #[test]
+    fn errors_leave_outputs_unchanged() {
+        let mut block = Vec::new();
+        encode_levels(&[0, 1, 2, 3, 0, 1, 2, 0, 0, 1, 2, 2], 2, &mut block).unwrap();
+        let bad = bit_packed(&[1, 0, 3, 2, 1], 2);
+        let decoders = [
+            LevelDecoder::rle(&block, 2).unwrap(),
+            LevelDecoder::rle(&block, 3).unwrap(),
+            LevelDecoder::bit_packed(&bad, 2, 5).unwrap(),
+            LevelDecoder::bit_packed(&bad, 3, 5).unwrap(),
+            LevelDecoder::rle(&[], 0).unwrap(),
+            LevelDecoder::rle(&[0b11, 0b1010_1010], 1).unwrap(),
+        ];
+        for dec in decoders {
+            for n in [5, 12, 17, 1000, usize::MAX / 2, usize::MAX] {
+                let mut out = vec![7u8, 7];
+                if dec.clone().decode(n, &mut out).is_err() {
+                    assert_eq!(out, [7, 7]);
+                }
+                let mut bits = BooleanBufferBuilder::new(0);
+                bits.append_slice(&[true, false, true]);
+                if dec.clone().decode_validity(n, &mut bits).is_err() {
+                    assert_eq!(bits.len(), 3);
+                    assert_eq!(bits.as_slice(), [0b101]);
+                }
+                let _ = dec.clone().count_max(n);
+                let _ = dec.clone().skip(n);
+                let _ = dec.clone().skip_max_runs(n);
+            }
+        }
+
+        // The level 3 of the maximum 2 fails at any count that reaches it
+        let dec = LevelDecoder::rle(&block, 2).unwrap();
+        let mut out = vec![7u8];
+        assert!(dec.clone().decode(4, &mut out).is_err());
+        assert_eq!(out, [7]);
+        dec.clone().decode(3, &mut out).unwrap();
+        assert_eq!(out, [7, 0, 1, 2]);
+        let mut out = vec![7u8];
+        assert!(
+            LevelDecoder::bit_packed(&bad, 2, 5)
+                .unwrap()
+                .decode(3, &mut out)
+                .is_err()
+        );
+        assert_eq!(out, [7]);
+        assert!(
+            LevelDecoder::rle(&[], 0)
+                .unwrap()
+                .decode(usize::MAX, &mut out)
+                .is_err()
+        );
+        assert_eq!(
+            LevelDecoder::rle(&[], 0)
+                .unwrap()
+                .count_max(usize::MAX)
+                .unwrap(),
+            usize::MAX
+        );
+    }
+
     #[test]
     fn def_level_encoder_round_trip() {
         let mut rng = StdRng::seed_from_u64(3);
@@ -749,13 +810,11 @@ mod tests {
     #[test]
     #[expect(deprecated, reason = "BIT_PACKED levels are still read")]
     fn malformed_level_blocks() {
-        assert!(split_v1_levels(&[1, 0]).is_err());
-        assert!(split_v1_levels(&[1, 0, 0, 0]).is_err());
-        assert!(split_v1_levels(&[0xFF, 0xFF, 0xFF, 0xFF, 1]).is_err());
-        assert_eq!(
-            split_v1_levels(&[1, 0, 0, 0, 7, 8]).unwrap(),
-            (&[7][..], &[8][..])
-        );
+        let split = |data| split_length_prefixed(data, "levels");
+        assert!(split(&[1, 0]).is_err());
+        assert!(split(&[1, 0, 0, 0]).is_err());
+        assert!(split(&[0xFF, 0xFF, 0xFF, 0xFF, 1]).is_err());
+        assert_eq!(split(&[1, 0, 0, 0, 7, 8]).unwrap(), (&[7][..], &[8][..]));
         assert!(LevelDecoder::v1(Encoding::PLAIN, &[0; 8], 1, 1).is_err());
         assert!(LevelDecoder::v1(Encoding::BIT_PACKED, &[0; 8], 1, 65).is_err());
 

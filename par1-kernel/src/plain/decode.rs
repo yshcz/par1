@@ -1,11 +1,10 @@
 //! PLAIN decoding of fixed-width values and booleans into the buffers of Arrow
-//! arrays.
+//! arrays, under the [decoding contract](crate#decoding-contract).
 //!
 //! Every decoder reads `n` values from the front of an unaligned byte slice,
 //! appends them to a `Vec` through its spare capacity (no zero-fill first),
-//! and returns the number of bytes it consumed. On an error nothing is
-//! appended. A count of values is checked against the bytes present before
-//! anything is reserved for it.
+//! and returns the number of bytes it consumed. A count of values is checked
+//! against the bytes present before anything is reserved for it.
 //!
 //! The Arrow types and the kernel that decodes each, from the physical type
 //! of the column (conversions follow the arrow-rs reader):
@@ -36,45 +35,14 @@
 use arrow_buffer::{BooleanBufferBuilder, i256};
 use par1_format::errors::{ParquetError, Result};
 
+use super::PlainValue;
+use crate::buffers::{reserve, reserve_bits};
 use crate::spread::{Validity, scatter};
-
-mod sealed {
-    pub trait Sealed {}
-}
-
-/// A fixed-width value whose PLAIN encoding is its little-endian bytes.
-///
-/// Implemented for the integers of 2, 4 and 8 bytes and the floats, whose
-/// every bit pattern is a value.
-pub trait PlainNative: sealed::Sealed + Copy + 'static {
-    /// `[u8; size_of::<Self>()]`.
-    type Le: Copy;
-
-    /// The value of its PLAIN bytes.
-    fn from_le(bytes: Self::Le) -> Self;
-}
-
-macro_rules! plain_native {
-    ($($t:ty),*) => {$(
-        impl sealed::Sealed for $t {}
-
-        impl PlainNative for $t {
-            type Le = [u8; size_of::<$t>()];
-
-            #[inline(always)]
-            fn from_le(bytes: Self::Le) -> Self {
-                <$t>::from_le_bytes(bytes)
-            }
-        }
-    )*};
-}
-
-plain_native!(i16, u16, i32, u32, i64, u64, f32, f64);
 
 /// The number of bytes of `n` values of `width` bytes, or an error if
 /// `input` is shorter.
 #[inline]
-fn take(input: &[u8], n: usize, width: usize) -> Result<usize> {
+fn bytes_of(input: &[u8], n: usize, width: usize) -> Result<usize> {
     n.checked_mul(width)
         .filter(|&b| b <= input.len())
         .ok_or_else(|| {
@@ -91,25 +59,28 @@ fn take(input: &[u8], n: usize, width: usize) -> Result<usize> {
 ///
 /// `src` is readable for `i + 1` values of `P`.
 #[inline(always)]
-unsafe fn read<P: PlainNative>(src: *const u8, i: usize) -> P {
-    // SAFETY: as the caller guarantees; `P::Le` is a byte array, of
-    // alignment 1 and with any bytes a value
-    P::from_le(unsafe { src.add(i * size_of::<P::Le>()).cast::<P::Le>().read() })
+unsafe fn read<P: PlainValue>(src: *const u8, i: usize) -> P {
+    // SAFETY: as the caller guarantees; any bytes are a `P::PlainBytes`
+    P::from_plain_bytes(unsafe {
+        src.add(i * size_of::<P::PlainBytes>())
+            .cast::<P::PlainBytes>()
+            .read_unaligned()
+    })
 }
 
 /// Appends the `n` PLAIN values of `T` at the front of `input` to `out`, and
 /// returns the number of bytes consumed.
 ///
 /// On a little-endian target this is one `memcpy`.
-pub fn decode<T: PlainNative>(input: &[u8], n: usize, out: &mut Vec<T>) -> Result<usize> {
+pub fn decode<T: PlainValue>(input: &[u8], n: usize, out: &mut Vec<T>) -> Result<usize> {
     #[cfg(target_endian = "little")]
     {
-        const { assert!(size_of::<T>() == size_of::<T::Le>()) };
-        let bytes = take(input, n, size_of::<T>())?;
-        out.reserve(n);
+        const { assert!(size_of::<T>() == size_of::<T::PlainBytes>()) };
+        let bytes = bytes_of(input, n, size_of::<T>())?;
+        reserve(out, n)?;
         // SAFETY: `input` has the `bytes` of `n` values, which the reserve
         // makes room for; the bytes of a little-endian `T` are its value, and
-        // any bytes are a value of `T`
+        // any bytes are a value of the sealed `T`
         unsafe {
             std::ptr::copy_nonoverlapping(
                 input.as_ptr(),
@@ -131,14 +102,14 @@ pub fn decode<T: PlainNative>(input: &[u8], n: usize, out: &mut Vec<T>) -> Resul
 /// For the casts of INT32 and INT64 to the narrower or wider Arrow types,
 /// such as `|v: i32| v as i8` or `|v: i64| v as i128`.
 #[inline]
-pub fn decode_map<P: PlainNative, T>(
+pub fn decode_map<P: PlainValue, T>(
     input: &[u8],
     n: usize,
     out: &mut Vec<T>,
     f: impl Fn(P) -> T,
 ) -> Result<usize> {
-    let bytes = take(input, n, size_of::<P::Le>())?;
-    out.reserve(n);
+    let bytes = bytes_of(input, n, size_of::<P::PlainBytes>())?;
+    reserve(out, n)?;
     let src = input.as_ptr();
     for (i, d) in out.spare_capacity_mut()[..n].iter_mut().enumerate() {
         // SAFETY: `i < n`, whose values `input` has
@@ -154,15 +125,15 @@ pub fn decode_map<P: PlainNative, T>(
 /// `T::default()` at a null slot. Returns the number of bytes consumed, those
 /// of `validity.valid()` values.
 #[inline]
-pub fn decode_map_spaced<P: PlainNative, T: Copy + Default>(
+pub fn decode_map_spaced<P: PlainValue, T: Copy + Default>(
     input: &[u8],
     validity: &Validity<'_>,
     out: &mut Vec<T>,
     f: impl Fn(P) -> T,
 ) -> Result<usize> {
-    let bytes = take(input, validity.valid(), size_of::<P::Le>())?;
+    let bytes = bytes_of(input, validity.valid(), size_of::<P::PlainBytes>())?;
     let len = validity.len();
-    out.reserve(len);
+    reserve(out, len)?;
     let src = input.as_ptr();
     let dst = out.spare_capacity_mut().as_mut_ptr().cast::<T>();
     // SAFETY: the reserve makes `dst` writable for `len` values, and `input`
@@ -174,18 +145,12 @@ pub fn decode_map_spaced<P: PlainNative, T: Copy + Default>(
 }
 
 /// [`decode_map_spaced`] without a conversion.
-pub fn decode_spaced<T: PlainNative + Default>(
+pub fn decode_spaced<T: PlainValue + Default>(
     input: &[u8],
     validity: &Validity<'_>,
     out: &mut Vec<T>,
 ) -> Result<usize> {
     decode_map_spaced(input, validity, out, |v: T| v)
-}
-
-/// Returns the number of bytes of the `n` PLAIN values of `width` bytes at
-/// the front of `input`, to skip them.
-pub fn skip(input: &[u8], n: usize, width: usize) -> Result<usize> {
-    take(input, n, width)
 }
 
 /// Appends the `n` PLAIN `FIXED_LEN_BYTE_ARRAY` values of `width` bytes at the
@@ -197,14 +162,15 @@ pub fn decode_fixed_binary(
     width: usize,
     out: &mut Vec<u8>,
 ) -> Result<usize> {
-    let bytes = take(input, n, width)?;
+    let bytes = bytes_of(input, n, width)?;
+    reserve(out, bytes)?;
     out.extend_from_slice(&input[..bytes]);
     Ok(bytes)
 }
 
 /// Appends `f(v)` for each of the `n` PLAIN `FIXED_LEN_BYTE_ARRAY` values `v`
-/// of `W` bytes at the front of `input` to `out`, and returns the number of
-/// bytes consumed.
+/// of `W` (at least 1) bytes at the front of `input` to `out`, and returns the
+/// number of bytes consumed.
 ///
 /// For intervals, `|v: [u8; 12]| i32::from_le_bytes(v[..4].try_into().unwrap())`
 /// is `YearMonth`, and the days of bytes `4..8` and milliseconds of bytes
@@ -216,9 +182,10 @@ pub fn decode_fixed_map<const W: usize, T>(
     out: &mut Vec<T>,
     mut f: impl FnMut([u8; W]) -> T,
 ) -> Result<usize> {
-    let bytes = take(input, n, W)?;
+    const { assert!(W > 0) };
+    let bytes = bytes_of(input, n, W)?;
     let (values, _) = input[..bytes].as_chunks::<W>();
-    out.reserve(n);
+    reserve(out, n)?;
     for (d, &v) in out.spare_capacity_mut()[..n].iter_mut().zip(values) {
         d.write(f(v));
     }
@@ -228,21 +195,87 @@ pub fn decode_fixed_map<const W: usize, T>(
     Ok(bytes)
 }
 
-/// The integer of an Arrow decimal type, of big-endian two's complement
-/// PLAIN values of 1 to `size_of::<Self>()` bytes.
-pub trait DecimalNative: sealed::Sealed + Copy + Default + 'static {
-    /// Appends the `n` big-endian values of `width` bytes at the front of
-    /// `input`, sign-extended, to `out`, and returns the bytes consumed.
-    fn decode_be(input: &[u8], n: usize, width: usize, out: &mut Vec<Self>) -> Result<usize>;
+mod private {
+    use par1_format::errors::Result;
 
-    /// The value of the big-endian bytes `b`, sign-extended, where `b` is not
-    /// empty and has at most `size_of::<Self>()` bytes.
-    fn from_be_slice(b: &[u8]) -> Self;
+    pub trait Decimal: Sized {
+        /// The value of the big-endian two's complement bytes `b`,
+        /// sign-extended: 0 if `b` is empty, and the value of its last
+        /// `size_of::<Self>()` bytes if it is longer.
+        fn from_be_tail(b: &[u8]) -> Self;
+
+        /// [`super::decode_decimal`].
+        fn decode_be(input: &[u8], n: usize, width: usize, out: &mut Vec<Self>) -> Result<usize>;
+    }
+}
+
+/// The integer of an Arrow decimal type: `i32`, `i64`, `i128` or `i256`.
+pub trait DecimalNative: private::Decimal + Copy + Default + 'static {}
+
+/// The value of the big-endian two's complement bytes `b` as `T`, or `None`
+/// if they are longer than `T` and their extra leading bytes are not pure
+/// sign extension. An empty `b` is zero.
+#[inline]
+pub(crate) fn decimal_from_be<T: DecimalNative>(b: &[u8]) -> Option<T> {
+    if let Some(extra) = b.len().checked_sub(size_of::<T>()).filter(|&e| e > 0) {
+        let (high, low) = b.split_at(extra);
+        let sign = if low.first().is_some_and(|&x| x & 0x80 != 0) {
+            0xff
+        } else {
+            0
+        };
+        if high.iter().any(|&h| h != sign) {
+            return None;
+        }
+    }
+    Some(T::from_be_tail(b))
+}
+
+fn decimal_overflow<T>(len: usize) -> ParquetError {
+    ParquetError::General(format!(
+        "decimal of {len} bytes overflows {} bytes",
+        size_of::<T>()
+    ))
+}
+
+/// [`decode_decimal`] of decimals wider than `T`.
+fn decode_wide<T: DecimalNative>(
+    input: &[u8],
+    n: usize,
+    width: usize,
+    out: &mut Vec<T>,
+) -> Result<usize> {
+    if width == 0 {
+        return Err(ParquetError::General("decimal of 0 bytes".to_string()));
+    }
+
+    let bytes = bytes_of(input, n, width)?;
+    reserve(out, n)?;
+    let dst = &mut out.spare_capacity_mut()[..n];
+    for (d, b) in dst.iter_mut().zip(input[..bytes].chunks_exact(width)) {
+        d.write(decimal_from_be(b).ok_or_else(|| decimal_overflow::<T>(width))?);
+    }
+    // SAFETY: `input[..bytes]` has `n` chunks of `width > 0` bytes, so the loop
+    // initialized `n` values after the length
+    unsafe { out.set_len(out.len() + n) };
+    Ok(bytes)
 }
 
 macro_rules! decimal_native {
     ($t:ty, [$($w:literal),*]) => {
-        impl DecimalNative for $t {
+        impl DecimalNative for $t {}
+
+        impl private::Decimal for $t {
+            #[inline]
+            fn from_be_tail(b: &[u8]) -> Self {
+                const SIZE: usize = size_of::<$t>();
+                let b = &b[b.len().saturating_sub(SIZE)..];
+                let sign = if b.first().is_some_and(|&x| x & 0x80 != 0) { 0xff } else { 0 };
+                let mut buf = [sign; SIZE];
+                buf[SIZE - b.len()..].copy_from_slice(b);
+                <$t>::from_be_bytes(buf)
+            }
+
             fn decode_be(
                 input: &[u8],
                 n: usize,
@@ -255,26 +288,12 @@ macro_rules! decimal_native {
                         buf[..$w].copy_from_slice(&b);
                         <$t>::from_be_bytes(buf) >> (8 * (size_of::<$t>() - $w)) as u8
                     }),)*
-                    _ => Err(ParquetError::General(format!(
-                        "decimal of {width} bytes does not fit {}",
-                        stringify!($t)
-                    ))),
+                    _ => decode_wide(input, n, width, out),
                 }
-            }
-
-            #[inline]
-            fn from_be_slice(b: &[u8]) -> Self {
-                debug_assert!(!b.is_empty() && b.len() <= size_of::<$t>());
-                let mut buf = [0u8; size_of::<$t>()];
-                buf[..b.len()].copy_from_slice(b);
-                <$t>::from_be_bytes(buf) >> (8 * (size_of::<$t>() - b.len())) as u8
             }
         }
     };
 }
-
-impl sealed::Sealed for i128 {}
-impl sealed::Sealed for i256 {}
 
 decimal_native!(i32, [1, 2, 3, 4]);
 decimal_native!(i64, [1, 2, 3, 4, 5, 6, 7, 8]);
@@ -294,7 +313,9 @@ decimal_native!(
 /// the front of `input`, big-endian two's complement, to `out` as `T`, and
 /// returns the number of bytes consumed.
 ///
-/// Returns an error if `width` is 0 or wider than `T`.
+/// A decimal wider than `T` is accepted when its extra leading bytes only
+/// repeat the sign, as for `decimal(10, 2)` in 17 bytes, and is an error
+/// otherwise; a `width` of 0 is an error.
 pub fn decode_decimal<T: DecimalNative>(
     input: &[u8],
     n: usize,
@@ -307,13 +328,9 @@ pub fn decode_decimal<T: DecimalNative>(
 /// The unit of the timestamps decoded from INT96.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Int96Unit {
-    /// Seconds.
     Second,
-    /// Milliseconds.
     Millisecond,
-    /// Microseconds.
     Microsecond,
-    /// Nanoseconds.
     Nanosecond,
 }
 
@@ -372,8 +389,7 @@ pub fn decode_int96(input: &[u8], n: usize, unit: Int96Unit, out: &mut Vec<i64>)
     by_unit!(Second Millisecond Microsecond Nanosecond)
 }
 
-/// [`decode_int96`] that returns an error, and appends nothing, if any value
-/// is outside the range of `i64` in `unit`, instead of wrapping it. Values in
+/// [`decode_int96`] that returns an error if any value is outside the range of `i64` in `unit`, instead of wrapping it. Values in
 /// range are the same as those of [`decode_int96`].
 pub fn decode_int96_checked(
     input: &[u8],
@@ -408,15 +424,7 @@ pub fn decode_bool(
     n: usize,
     out: &mut BooleanBufferBuilder,
 ) -> Result<usize> {
-    let end = skip_bool(input, bit_offset, n)?;
-    out.append_packed_range(bit_offset..end, input);
-    Ok(end)
-}
-
-/// Returns the bit position after the `n` PLAIN booleans from bit
-/// `bit_offset` of `input`, to skip them.
-pub fn skip_bool(input: &[u8], bit_offset: usize, n: usize) -> Result<usize> {
-    bit_offset
+    let end = bit_offset
         .checked_add(n)
         .filter(|&end| end.div_ceil(8) <= input.len())
         .ok_or_else(|| {
@@ -424,13 +432,16 @@ pub fn skip_bool(input: &[u8], bit_offset: usize, n: usize) -> Result<usize> {
                 "{n} PLAIN booleans from bit {bit_offset} of {} bytes",
                 input.len()
             ))
-        })
+        })?;
+    reserve_bits(out, n)?;
+    out.append_packed_range(bit_offset..end, input);
+    Ok(end)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plain::{PlainValue, encode};
+    use crate::plain::encode;
     use crate::spread::tests::random_validity;
     use rand::prelude::*;
 
@@ -442,7 +453,7 @@ mod tests {
 
     fn check_round_trip<T>(seed: u64, value: impl Fn(&mut StdRng) -> T)
     where
-        T: PlainValue + PlainNative + arrow_buffer::ArrowNativeType + PartialEq + std::fmt::Debug,
+        T: PlainValue + arrow_buffer::ArrowNativeType + PartialEq + std::fmt::Debug,
     {
         let mut rng = StdRng::seed_from_u64(seed);
         for _ in 0..200 {
@@ -467,7 +478,6 @@ mod tests {
             let mut mapped = Vec::new();
             decode_map(input, n, &mut mapped, |v: T| v).unwrap();
             assert_eq!(mapped, values);
-            assert_eq!(skip(input, n, T::WIDTH).unwrap(), n * T::WIDTH);
 
             if n > 0 {
                 let short = &input[..n * T::WIDTH - 1];
@@ -667,12 +677,17 @@ mod tests {
             );
             assert_eq!(wide, values);
 
-            let narrow = |out: &mut dyn FnMut() -> Result<Vec<i256>>, size: usize| match out() {
-                Ok(got) => {
-                    assert!(w <= size);
-                    assert_eq!(got, values);
+            // Values wider than the target fit if they only extend the sign
+            let narrow = |out: &mut dyn FnMut() -> Result<Vec<i256>>, size: usize| {
+                let shift = (8 * (32 - size)) as u8;
+                let fits = values.iter().all(|&v| (v << shift) >> shift == v);
+                match out() {
+                    Ok(got) => {
+                        assert!(fits);
+                        assert_eq!(got, values);
+                    }
+                    Err(_) => assert!(!fits),
                 }
-                Err(_) => assert!(w > size),
             };
             narrow(
                 &mut || {
@@ -686,10 +701,7 @@ mod tests {
                 &mut || {
                     let mut out = Vec::new();
                     decode_decimal::<i64>(&page, n, w, &mut out)?;
-                    Ok(out
-                        .into_iter()
-                        .map(|v| i256::from_i128(v as i128))
-                        .collect())
+                    Ok(out.into_iter().map(|v| i256::from_i128(v.into())).collect())
                 },
                 8,
             );
@@ -697,10 +709,7 @@ mod tests {
                 &mut || {
                     let mut out = Vec::new();
                     decode_decimal::<i32>(&page, n, w, &mut out)?;
-                    Ok(out
-                        .into_iter()
-                        .map(|v| i256::from_i128(v as i128))
-                        .collect())
+                    Ok(out.into_iter().map(|v| i256::from_i128(v.into())).collect())
                 },
                 4,
             );
@@ -710,7 +719,80 @@ mod tests {
         }
         let mut out = Vec::new();
         assert!(decode_decimal::<i128>(&[0; 4], 1, 0, &mut out).is_err());
-        assert!(decode_decimal::<i256>(&[0; 40], 1, 33, &mut Vec::new()).is_err());
+        let mut wide = Vec::new();
+        decode_decimal::<i256>(&[0xff; 40], 1, 33, &mut wide).unwrap();
+        assert_eq!(wide, [i256::MINUS_ONE]);
+        assert!(decode_decimal::<i256>(&[1; 40], 1, 33, &mut wide).is_err());
+        assert_eq!(wide.len(), 1);
+    }
+
+    /// `decimal(10, 2)` in a `FIXED_LEN_BYTE_ARRAY(17)`, as some writers store
+    /// it, into `i64` and `i32`.
+    #[test]
+    fn wide_fixed_decimals() {
+        let values: [i64; 6] = [0, -1, 12_345_678_901, -99_999_999_999, i64::MIN, 1 << 40];
+        let page: Vec<u8> = values
+            .iter()
+            .flat_map(|&v| be(i256::from_i128(v.into()), 17))
+            .collect();
+        let mut out = vec![7i64];
+        assert_eq!(decode_decimal(&page, 6, 17, &mut out).unwrap(), 6 * 17);
+        assert_eq!(out[1..], values);
+
+        let small: [i32; 4] = [0, -1, i32::MAX, i32::MIN];
+        let page: Vec<u8> = small
+            .iter()
+            .flat_map(|&v| be(i256::from_i128(v.into()), 17))
+            .collect();
+        let mut out = vec![7i32];
+        decode_decimal(&page, 4, 17, &mut out).unwrap();
+        assert_eq!(out[1..], small);
+
+        // One value that does not fit leaves the output as it was
+        let mut page = page;
+        page.extend(be(i256::from_i128(i128::from(i32::MAX) + 1), 17));
+        let mut out = vec![7i32];
+        assert!(decode_decimal(&page, 5, 17, &mut out).is_err());
+        assert_eq!(out, [7]);
+    }
+
+    /// Contract A: on every error the outputs are as they were, and no count
+    /// panics.
+    #[test]
+    fn errors_leave_outputs_unchanged() {
+        let page = [0u8; 50];
+        let validity_bits = [0xffu8; 16];
+        let validity = Validity::new(&validity_bits, 0, 100).unwrap();
+        for n in [26, 51, usize::MAX / 16, usize::MAX / 4, usize::MAX] {
+            let mut a = vec![1i64];
+            assert!(decode::<i64>(&page, n, &mut a).is_err());
+            assert!(decode_map(&page, n, &mut a, |v: i64| v).is_err());
+            assert!(decode_int96(&page, n, Int96Unit::Second, &mut a).is_err());
+            assert!(decode_int96_checked(&page, n, Int96Unit::Second, &mut a).is_err());
+            assert_eq!(a, [1]);
+            let mut b = vec![1u8];
+            assert!(decode_fixed_binary(&page, n, 2, &mut b).is_err());
+            assert_eq!(b, [1]);
+            let mut c = vec![1i128];
+            assert!(decode_decimal(&page, n, 3, &mut c).is_err());
+            assert!(decode_decimal(&page, n, 17, &mut c).is_err());
+            assert!(decode_fixed_map(&page, n, &mut c, |v: [u8; 5]| v[0].into()).is_err());
+            assert_eq!(c, [1]);
+            let mut bits = BooleanBufferBuilder::new(0);
+            bits.append(true);
+            assert!(decode_bool(&page, 3, n.max(400), &mut bits).is_err());
+            assert_eq!(bits.len(), 1);
+        }
+        let mut a = vec![1i64];
+        assert!(decode_spaced::<i64>(&page, &validity, &mut a).is_err());
+        assert!(decode_map_spaced(&page, &validity, &mut a, |v: i32| v.into()).is_err());
+        assert!(
+            decode_int96_checked(&int96(i32::MAX, 0), 1, Int96Unit::Nanosecond, &mut a).is_err()
+        );
+        assert_eq!(a, [1]);
+        // Empty values take no bytes, however many
+        let mut b = Vec::new();
+        assert_eq!(decode_fixed_binary(&[], usize::MAX, 0, &mut b).unwrap(), 0);
     }
 
     /// The value arrow-rs computes for an INT96 timestamp.
@@ -842,14 +924,15 @@ mod tests {
             assert_eq!(got.len(), have + n);
             assert!((0..have).all(|i| got.value(i)));
             assert!((0..n).all(|i| got.value(have + i) == bools[i]));
-            assert_eq!(skip_bool(&page, lead, n).unwrap(), lead + n);
 
             let mut out = BooleanBufferBuilder::new(0);
             let too_many = page.len() * 8 - lead + 1;
             assert!(decode_bool(&page, lead, too_many, &mut out).is_err());
             assert!(out.is_empty());
         }
-        assert!(skip_bool(&[0], usize::MAX, 2).is_err());
+        let mut out = BooleanBufferBuilder::new(0);
+        assert!(decode_bool(&[0], usize::MAX, 2, &mut out).is_err());
+        assert!(decode_bool(&[0], 0, usize::MAX, &mut out).is_err());
     }
 
     #[test]

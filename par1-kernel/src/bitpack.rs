@@ -5,6 +5,8 @@ use std::mem::MaybeUninit;
 
 use par1_format::errors::{ParquetError, Result};
 
+use crate::buffers::{as_uninit, reserve};
+
 /// The low `n` bits set, all 64 if `n >= 64`.
 #[inline(always)]
 pub fn low_bits(n: u32) -> u64 {
@@ -108,36 +110,34 @@ pub fn unpack32<const W: usize>(input: &[u8]) -> [u32; 32] {
 }
 
 /// Calls `f` with the values `offset..offset + n` of the `W`-bit values packed
-/// LSB-first in `data`, in pieces of at most 32 that end at multiples of 32.
+/// LSB-first in `data`, in pieces of at most 32 that end at multiples of 32,
+/// `n` values in all.
 ///
 /// Values whose bits lie past the end of `data` read as if `data` were padded
-/// with zeros, so `f` always sees exactly `n` values.
+/// with zeros.
 #[inline(always)]
-pub(crate) fn for_each_chunk<const W: usize>(
-    data: &[u8],
-    offset: usize,
-    n: usize,
-    mut f: impl FnMut(&[u32]),
-) {
-    let end = offset.saturating_add(n);
-    let mut pos = offset;
-    while pos < end {
+fn for_each_chunk<const W: usize>(data: &[u8], offset: usize, n: usize, mut f: impl FnMut(&[u32])) {
+    let (mut pos, mut left) = (offset, n);
+    while left > 0 {
         let skip = pos % 32;
-        let take = (32 - skip).min(end - pos);
+        let take = (32 - skip).min(left);
         let start = (pos / 32).saturating_mul(4 * W);
-        let values = match data.get(start..start.saturating_add(4 * W)) {
-            Some(bytes) => unpack32::<W>(bytes),
+        let mut buf = [0u8; 128];
+        let bytes = match data.get(start..start.saturating_add(4 * W)) {
+            Some(bytes) => bytes,
             None => {
-                let tail = data.get(start..).unwrap_or(&[]);
-                let mut buf = [0u8; 128];
+                let tail = data.get(start..).unwrap_or_default();
                 let k = tail.len().min(buf.len());
                 buf[..k].copy_from_slice(&tail[..k]);
-                unpack32::<W>(&buf)
+                &buf
             }
         };
 
+        let values = unpack32::<W>(bytes);
         f(&values[skip..skip + take]);
-        pos += take;
+        // Past `usize::MAX` the values read as zeros, `start` saturating
+        pos = pos.saturating_add(take);
+        left -= take;
     }
 }
 
@@ -155,8 +155,6 @@ macro_rules! with_bit_width {
     };
 }
 
-pub(crate) use with_bit_width;
-
 /// An integer that unpacked values are narrowed to.
 pub(crate) trait Lane: Copy {
     /// The widest values it holds, in bits.
@@ -167,15 +165,27 @@ pub(crate) trait Lane: Copy {
     /// Writes the values `offset..offset + out.len()` of the `bit_width`-bit values
     /// packed in `data` to `out`, and returns their maximum if `MAX` (else 0).
     ///
-    /// Every element of `out` is written, whatever `data` holds: values past its
-    /// end read as zeros, and all values are zeros if `bit_width` exceeds
-    /// [`Self::MAX_WIDTH`].
+    /// Every element of `out` is written, whatever the arguments: values past the
+    /// end of `data` read as zeros, and all values are zeros if `bit_width`
+    /// exceeds [`Self::MAX_WIDTH`].
     fn unpack_uninit<const MAX: bool>(
         bit_width: u8,
         data: &[u8],
         offset: usize,
         out: &mut [MaybeUninit<Self>],
     ) -> u32;
+}
+
+/// [`Lane::unpack_uninit`] into initialized elements.
+#[inline]
+pub(crate) fn unpack_into<T: Lane, const MAX: bool>(
+    bit_width: u8,
+    data: &[u8],
+    offset: usize,
+    out: &mut [T],
+) -> u32 {
+    // SAFETY: `unpack_uninit` writes only initialized values
+    T::unpack_uninit::<MAX>(bit_width, data, offset, unsafe { as_uninit(out) })
 }
 
 impl Lane for u32 {
@@ -242,7 +252,8 @@ fn unpack_uninit_w<const W: usize, T: Lane, const MAX: bool>(
     let mut max = 0;
     let mut rest = &mut *out;
     for_each_chunk::<W>(data, offset, rest.len(), |values| {
-        let (dst, tail) = std::mem::take(&mut rest).split_at_mut(values.len());
+        let k = values.len().min(rest.len());
+        let (dst, tail) = std::mem::take(&mut rest).split_at_mut(k);
         for (d, &v) in dst.iter_mut().zip(values) {
             d.write(T::from_u32(v));
         }
@@ -254,6 +265,9 @@ fn unpack_uninit_w<const W: usize, T: Lane, const MAX: bool>(
         rest = tail;
     });
 
+    // Empty, as `for_each_chunk` hands out `out.len()` values; written anyway so
+    // that every element of `out` is written whatever it does
+    rest.fill(MaybeUninit::new(T::from_u32(0)));
     max
 }
 
@@ -266,7 +280,9 @@ pub fn packed_len(num_values: usize, bit_width: u8) -> Option<usize> {
 /// Appends the values `offset..offset + n` of the `bit_width`-bit values packed
 /// LSB-first in `data` to `out`: the inverse of [`pack`].
 ///
-/// Fails if `bit_width` exceeds 32 or `data` ends before the last value does.
+/// Fails if `bit_width` exceeds 32 or `data` ends before the last value does,
+/// and leaves `out` as it was then. At bit width 0 the values take no bytes:
+/// the caller bounds `n`.
 pub fn unpack(
     bit_width: u8,
     data: &[u8],
@@ -291,10 +307,11 @@ pub fn unpack(
         )));
     }
 
-    out.reserve(n);
+    reserve(out, n)?;
     let len = out.len();
     u32::unpack_uninit::<false>(bit_width, data, offset, &mut out.spare_capacity_mut()[..n]);
-    // SAFETY: `unpack_uninit` wrote the `n` elements after the first `len`
+    // SAFETY: `unpack_uninit` writes every element of the `n` after the first
+    // `len`, which the reserve made room for
     unsafe { out.set_len(len + n) };
     Ok(())
 }

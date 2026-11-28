@@ -13,7 +13,7 @@
 //!   [`plain::decode_bytes`]).
 //! - [`stats`]: prefix-key accelerated min / max tracking for byte strings.
 //! - [`dict`]: SIMD-accelerated dictionary interners for fixed-width and byte
-//!   array values, and dictionary gather ([`dict::gather`]).
+//!   array values, and dictionary gather and decoding ([`dict::gather`]).
 //! - [`spread`]: null spreading of dense values to the slots of an array.
 //! - [`delta`]: `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, and
 //!   `DELTA_BYTE_ARRAY` encoders.
@@ -21,8 +21,26 @@
 //! - [`levels`]: definition and repetition level encoding and row planning,
 //!   and level decoding to levels, validity and counts
 //!   ([`levels::LevelDecoder`]).
+//!
+//! # Decoding contract
+//!
+//! The decoders ([`bitpack::unpack`], [`rle::HybridDecoder`],
+//! [`rle::RleBoolDecoder`], [`levels::LevelDecoder`], [`plain::decode`],
+//! [`plain::decode_bytes`], [`dict::gather`] and [`spread`]) read bytes they
+//! did not write, and for any input bytes and any count argument:
+//!
+//! - they return an error, and never panic or abort, on any input; a
+//!   reservation that the bytes present do not bound fails with an error
+//!   instead of aborting;
+//! - on an error every output buffer they were given is exactly as it was
+//!   on entry, its length and contents; a decoder they advance, such as a
+//!   [`rle::HybridDecoder`], is then at an unspecified position;
+//! - a few bytes can stand for billions of values (an RLE run, a maximum level
+//!   of 0, a run of bit width 0), so the caller bounds every count it asks for,
+//!   and every validity it spreads, by its batch size.
 
 pub mod bitpack;
+mod buffers;
 pub mod byte_stream_split;
 pub mod delta;
 pub mod dict;

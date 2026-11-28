@@ -10,21 +10,36 @@ use arrow_buffer::{ArrowNativeType, NullBuffer};
 
 use crate::validity::{compact, count_set_bits};
 
-/// A fixed-width value with a little-endian PLAIN representation.
-pub trait PlainValue: Copy + Send + Sync + 'static {
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// A fixed-width value whose PLAIN encoding is its little-endian bytes, which
+/// [`encode`] writes and [`decode::decode`] reads.
+///
+/// Implemented for the integers of 2, 4 and 8 bytes and the floats, whose
+/// every bit pattern is a value.
+pub trait PlainValue: sealed::Sealed + Copy + Send + Sync + 'static {
+    /// `size_of::<Self>()`.
     const WIDTH: usize;
 
-    /// The PLAIN bytes of a value.
+    /// `[u8; Self::WIDTH]`.
     type PlainBytes: Bytes;
 
+    /// Writes the PLAIN bytes of `self` to `dst`, which is `WIDTH` long.
     fn write_le(self, dst: &mut [u8]);
 
     /// The PLAIN bytes of `self`.
     fn plain_bytes(self) -> Self::PlainBytes;
+
+    /// The value of its PLAIN bytes.
+    fn from_plain_bytes(bytes: Self::PlainBytes) -> Self;
 }
 
 macro_rules! plain_value {
     ($($t:ty),*) => {$(
+        impl sealed::Sealed for $t {}
+
         impl PlainValue for $t {
             const WIDTH: usize = std::mem::size_of::<$t>();
 
@@ -39,11 +54,16 @@ macro_rules! plain_value {
             fn plain_bytes(self) -> Self::PlainBytes {
                 self.to_le_bytes()
             }
+
+            #[inline(always)]
+            fn from_plain_bytes(bytes: Self::PlainBytes) -> Self {
+                <$t>::from_le_bytes(bytes)
+            }
         }
     )*};
 }
 
-plain_value!(i32, u32, i64, u64, f32, f64);
+plain_value!(u16, i32, u32, i64, u64, f32, f64);
 
 /// A type whose values are plain bytes, so that they can be written into a
 /// byte buffer as they are.

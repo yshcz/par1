@@ -12,7 +12,7 @@ use crate::bitpack::low_bits;
 
 mod decode;
 
-pub use decode::{LevelDecoder, split_v1_levels};
+pub use decode::LevelDecoder;
 
 /// Streaming RLE / bit-packed hybrid encoder of 1-bit definition levels.
 ///

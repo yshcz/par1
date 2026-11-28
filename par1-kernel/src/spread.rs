@@ -1,5 +1,6 @@
 //! Null spreading: from the dense values of a page, which stores only the
-//! non-null ones, to the slotted layout of an Arrow array.
+//! non-null ones, to the slotted layout of an Arrow array, under the
+//! [decoding contract](crate#decoding-contract).
 //!
 //! Every kernel works a 64-slot word of the validity bitmap at a time: a word
 //! of only valid slots is a straight copy, a word of only null slots a fill,
@@ -15,15 +16,20 @@
 //!   value bytes, so byte arrays decode densely and then spread their
 //!   offsets.
 //! - to the slot directly: [`spread`] scatters from a dense slice, and
-//!   [`crate::plain::decode::decode_map_spaced`] and
-//!   [`crate::dict::gather::gather_spaced`] write each value read from the
-//!   page or the dictionary straight to its slot, with no dense copy.
+//!   [`crate::plain::decode::decode_map_spaced`],
+//!   [`crate::dict::gather::gather_spaced`] and the fused
+//!   [`crate::dict::gather::decode_dict_spaced`] write each value read from
+//!   the page or the dictionary straight to its slot, with no dense copy.
+//!
+//! The outputs grow by the length of the validity, which the caller bounds by
+//! its batch size.
 
 use arrow_array::OffsetSizeTrait;
 use arrow_buffer::BooleanBuffer;
 use arrow_buffer::bit_chunk_iterator::BitChunks;
 use par1_format::errors::{ParquetError, Result};
 
+use crate::buffers::reserve;
 use crate::validity::SPARSE_WORD;
 
 /// The validity of `len` slots: slot `i` is valid when bit `offset + i` of a
@@ -59,12 +65,10 @@ impl<'a> Validity<'a> {
         })
     }
 
-    /// The number of slots.
     pub fn len(&self) -> usize {
         self.len
     }
 
-    /// Whether there are no slots.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -72,6 +76,20 @@ impl<'a> Validity<'a> {
     /// The number of valid slots, which is the number of dense values.
     pub fn valid(&self) -> usize {
         self.valid
+    }
+
+    /// The validity of the `len` slots from slot `start`, which are within.
+    pub(crate) fn slice(&self, start: usize, len: usize) -> Self {
+        debug_assert!(start + len <= self.len);
+        let len = len.min(self.len.saturating_sub(start));
+        let offset = self.offset + start.min(self.len);
+        let valid = crate::validity::count_set_bits(&BitChunks::new(self.bits, offset, len));
+        Self {
+            bits: self.bits,
+            offset,
+            len,
+            valid,
+        }
     }
 
     fn chunks(&self) -> BitChunks<'a> {
@@ -201,7 +219,7 @@ pub fn spread<T: Copy + Default>(
 ) -> Result<()> {
     validity.check_dense(dense.len())?;
     let len = validity.len;
-    out.reserve(len);
+    reserve(out, len)?;
     let dst = out.spare_capacity_mut().as_mut_ptr().cast::<T>();
     let src = dense.as_ptr();
     // SAFETY: the reserve makes `dst` writable for `len` values, and `dense`
@@ -231,7 +249,7 @@ pub fn spread_in_place<T: Copy + Default>(
     })?;
     validity.check_dense(dense)?;
     let (len, valid) = (validity.len, validity.valid);
-    values.reserve(len - valid);
+    reserve(values, len - valid)?;
     // SAFETY: `start <= values.len()`
     let p = unsafe { values.as_mut_ptr().add(start) };
     let chunks = validity.chunks();
@@ -334,7 +352,7 @@ pub fn spread_offsets_in_place<O: OffsetSizeTrait>(
         })?;
     validity.check_dense(dense)?;
     let (len, valid) = (validity.len, validity.valid);
-    offsets.reserve(len - valid);
+    reserve(offsets, len - valid)?;
     // SAFETY: `start < offsets.len()`
     let q = unsafe { offsets.as_mut_ptr().add(start) };
     let chunks = validity.chunks();
@@ -498,6 +516,59 @@ pub(crate) mod tests {
             let past = bad.len() + 1;
             assert!(spread_in_place(&mut bad, past, &validity).is_err());
         }
+    }
+
+    /// A validity from a sliced `BooleanBuffer`, whose bit offset is not 0 and
+    /// whose bytes extend past its bits on both sides.
+    #[test]
+    fn sliced_boolean_buffers() {
+        let mut rng = StdRng::seed_from_u64(3);
+        for _ in 0..300 {
+            let total = rng.random_range(0..600);
+            let all: Vec<bool> = (0..total).map(|_| rng.random_bool(0.6)).collect();
+            let buffer = BooleanBuffer::from(all.clone());
+            let start = rng.random_range(0..=total);
+            let len = rng.random_range(0..=total - start);
+            let sliced = buffer.slice(start, len);
+            let validity = Validity::from(&sliced);
+            let valid = &all[start..start + len];
+            assert_eq!(validity.len(), len);
+            assert_eq!(validity.valid(), valid.iter().filter(|&&v| v).count());
+
+            let dense: Vec<u32> = (0..validity.valid() as u32).map(|i| i + 1).collect();
+            let mut out = vec![9u32];
+            spread(&dense, &validity, &mut out).unwrap();
+            assert_eq!(out[1..], model(&dense, valid));
+            let mut inplace = dense.clone();
+            spread_in_place(&mut inplace, 0, &validity).unwrap();
+            assert_eq!(inplace, model(&dense, valid));
+            let mut offsets: Vec<i32> = (0..=dense.len() as i32).collect();
+            spread_offsets_in_place(&mut offsets, 0, &validity).unwrap();
+            assert_eq!(offsets.len(), len + 1);
+            let mut k = 0;
+            for (i, &v) in valid.iter().enumerate() {
+                k += i32::from(v);
+                assert_eq!(offsets[i + 1], k);
+            }
+        }
+    }
+
+    /// Contract A: on every error the outputs are as they were.
+    #[test]
+    fn errors_leave_outputs_unchanged() {
+        let bits = [0b1011_0110u8; 4];
+        let validity = Validity::new(&bits, 1, 30).unwrap();
+        let mut out = vec![1u64, 2];
+        assert!(spread(&[5; 3], &validity, &mut out).is_err());
+        assert_eq!(out, [1, 2]);
+        let mut values = vec![1u64, 2, 3];
+        assert!(spread_in_place(&mut values, 0, &validity).is_err());
+        assert!(spread_in_place(&mut values, 4, &validity).is_err());
+        assert_eq!(values, [1, 2, 3]);
+        let mut offsets = vec![0i64, 1, 2];
+        assert!(spread_offsets_in_place(&mut offsets, 0, &validity).is_err());
+        assert!(spread_offsets_in_place(&mut offsets, 3, &validity).is_err());
+        assert_eq!(offsets, [0, 1, 2]);
     }
 
     #[test]

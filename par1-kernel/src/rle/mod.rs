@@ -9,6 +9,9 @@ pub mod boolean;
 mod decode;
 
 pub use boolean::{RleBoolDecoder, RleBoolEncoder};
+pub(crate) use decode::split_length_prefixed;
+#[cfg(test)]
+pub(crate) use decode::tests::foreign_stream;
 pub use decode::{HybridDecoder, Run};
 
 use crate::bitpack;
