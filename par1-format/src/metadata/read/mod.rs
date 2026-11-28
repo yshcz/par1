@@ -85,7 +85,7 @@ pub use page_index::{
 use std::fmt;
 
 use crate::errors::ParquetError;
-use crate::thrift::{ElementType, FieldHeader, FieldType, Reader, ThriftError, ThriftResult};
+use crate::thrift::{self, ElementType, FieldType, Fields, Reader, ThriftError, ThriftResult};
 use crate::types::Type;
 
 /// A decode error without heap data, for the hot paths. It converts into a
@@ -144,6 +144,9 @@ impl DecodeError {
                 "{context}: Column count mismatch. Schema has {schema} columns while Row Group has {row_group}"
             ),
         };
+        // A collection longer than the input (`TooManyElements`) is General
+        // here, where the input is always the whole footer or index, and EOF
+        // in the page header reader, which may be given a prefix.
         match self.kind {
             ErrorKind::Thrift(ThriftError::Eof) => ParquetError::EOF(message),
             ErrorKind::Nyi(_) => ParquetError::NYI(message),
@@ -163,41 +166,10 @@ fn invalid(what: &'static str) -> DecodeError {
     ThriftError::Invalid(what).into()
 }
 
-/// The fields of a struct as they are read: [`Reader::next_field`], and an
-/// error for a field id from 0 to 63 (every field this crate reads) that
-/// occurs a second time.
-#[derive(Default)]
-struct Fields {
-    last: i16,
-    seen: u64,
-}
-
-impl Fields {
-    #[inline]
-    fn next(&mut self, r: &mut Reader<'_>) -> ThriftResult<Option<FieldHeader>> {
-        let Some(f) = r.next_field(&mut self.last)? else {
-            return Ok(None);
-        };
-        if let Ok(id @ 0..64) = u8::try_from(f.id) {
-            let bit = 1 << id;
-            if self.seen & bit != 0 {
-                return Err(ThriftError::Invalid("a field occurs twice in a struct"));
-            }
-            self.seen |= bit;
-        }
-        Ok(Some(f))
-    }
-}
-
-/// Fails with the first of `names` whose bit is not set in `seen`.
+/// [`thrift::require`] with the error of this module.
 #[inline]
-fn require(seen: u8, names: &[&'static str]) -> DecodeResult<()> {
-    let all = (1u8 << names.len()) - 1;
-    if seen & all == all {
-        return Ok(());
-    }
-    let first = (!seen & all).trailing_zeros() as usize;
-    Err(ThriftError::MissingField(names[first]).into())
+fn require<const N: usize>(seen: u8, names: &[&'static str; N]) -> DecodeResult<()> {
+    Ok(thrift::require(seen, names)?)
 }
 
 /// What [`read_file_metadata`] leaves out of each column chunk.

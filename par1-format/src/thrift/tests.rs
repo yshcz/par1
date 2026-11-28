@@ -1264,3 +1264,58 @@ fn malformed_input_never_panics() {
         }
     }
 }
+
+#[test]
+fn require_names_the_first_missing_field() {
+    const EIGHT: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    assert_eq!(require(0, &[]), Ok(()));
+    assert_eq!(require(0xff, &EIGHT), Ok(()));
+    // Bits past the names are ignored.
+    assert_eq!(require(0b1111_0111, &["x", "y", "z"]), Ok(()));
+    for (i, name) in (0..8).zip(EIGHT) {
+        for seen in [!(1u8 << i), (1u8 << i) - 1] {
+            assert_eq!(require(seen, &EIGHT), Err(ThriftError::MissingField(name)));
+        }
+    }
+    assert_eq!(
+        require(0b0101, &["x", "y", "z", "w"]),
+        Err(ThriftError::MissingField("y"))
+    );
+}
+
+#[test]
+fn fields_reject_a_repeated_id_below_64() {
+    let decode = |bytes: &[u8]| {
+        let mut r = Reader::new(bytes);
+        let mut fields = Fields::default();
+        let mut ids = Vec::new();
+        while let Some(f) = fields.next(&mut r)? {
+            ids.push(f.id);
+            r.skip(f.ty)?;
+        }
+        Ok::<_, ThriftError>(ids)
+    };
+    let twice = |id: i16| {
+        written(|w| {
+            w.i32(id, 1);
+            w.i32(id, 2);
+        })
+    };
+    for id in [0, 1, 63] {
+        assert_eq!(
+            decode(&twice(id)),
+            Err(ThriftError::Invalid("a field occurs twice in a struct"))
+        );
+    }
+    for id in [-1, 64, i16::MAX] {
+        assert_eq!(decode(&twice(id)), Ok(vec![id, id]));
+    }
+    assert_eq!(
+        decode(&written(|w| {
+            w.i32(2, 1);
+            w.i32(1, 2);
+            w.i32(63, 3);
+        })),
+        Ok(vec![2, 1, 63])
+    );
+}

@@ -27,7 +27,7 @@ use crate::page_header::{
     DataPageV1Header, DataPageV2Header, DictionaryPageHeader, write_data_page_v1_header,
     write_data_page_v2_header, write_dictionary_page_header,
 };
-use crate::thrift::{ElementType, StructWriter, write_varint};
+use crate::thrift::{ElementType, StructWriter, write_varint, write_zigzag};
 
 const ALL: PageHeaderOptions = PageHeaderOptions::new().with_statistics(true);
 const SKIP: PageHeaderOptions = PageHeaderOptions::new();
@@ -71,7 +71,7 @@ fn as_v2<'a>(h: &PageHeader<'a>) -> DataPageV2Header<'a> {
         compressed_size: h.compressed_size,
         crc: h.crc,
         num_values: d.num_values,
-        num_nulls: d.num_nulls,
+        num_nulls: d.num_nulls.unwrap(),
         num_rows: d.num_rows,
         encoding: known(d.encoding),
         def_levels_byte_len: d.def_levels_byte_len,
@@ -375,7 +375,7 @@ fn check_against_page(h: &PageHeader<'_>, page: &Page) {
         ) => {
             assert_eq!(d.num_values, *num_values);
             assert_eq!(d.encoding.code(), *encoding as i32);
-            assert_eq!(d.num_nulls, *num_nulls);
+            assert_eq!(d.num_nulls, Some(*num_nulls));
             assert_eq!(d.num_rows, *num_rows);
             assert_eq!(d.def_levels_byte_len, *def_levels_byte_len);
             assert_eq!(d.rep_levels_byte_len, *rep_levels_byte_len);
@@ -747,9 +747,10 @@ fn negative_sizes_and_counts_are_errors() {
         );
         let m = general(&v1_page(v, [0, 3, 3]));
         assert!(m.contains("negative DataPageHeader.num_values"), "{m}");
+        // A negative `num_nulls` and the encoding are not errors.
         for (i, name) in [
             "num_values",
-            "num_nulls",
+            "",
             "num_rows",
             "",
             "definition_levels_byte_length",
@@ -1343,4 +1344,266 @@ fn options() {
     assert_eq!(PageHeaderOptions::default(), PageHeaderOptions::new());
     assert!(ALL.statistics());
     assert!(!ALL.with_statistics(false).statistics());
+}
+
+#[test]
+fn negative_num_nulls_is_unknown() {
+    for v in [-1, -2, -1000, i32::MIN] {
+        for fields in [[5, v, 5, 0, 0, 0], [0, v, 0, 0, 0, 0], [5, v, 1, 0, 4, 6]] {
+            let buf = v2_page([10, 10], fields);
+            let h = read_written(&buf);
+            let PageKind::DataPageV2(d) = h.kind else {
+                panic!("{h:?}")
+            };
+            assert_eq!(d.num_nulls, None);
+            assert_eq!(
+                (d.num_values, d.num_rows),
+                (fields[0] as u32, fields[2] as u32)
+            );
+            check_prefix_closed(&buf);
+        }
+    }
+    // Known counts are still checked against the values.
+    for (nulls, ok) in [(0, true), (5, true), (6, false), (i32::MAX, false)] {
+        let buf = v2_page([10, 10], [5, nulls, 5, 0, 0, 0]);
+        if ok {
+            let PageKind::DataPageV2(d) = read_owned(buf).kind else {
+                panic!()
+            };
+            assert_eq!(d.num_nulls, Some(nulls as u32));
+        } else {
+            assert!(general(&buf).contains("more nulls than values"));
+        }
+    }
+    // `parquet` writes a count above `i32::MAX` as a negative number, as
+    // parquet-java writes an unknown one.
+    let header = reference_header(
+        Page::DataPageV2 {
+            buf: body(4),
+            num_values: 10,
+            encoding: pq::Encoding::PLAIN,
+            num_nulls: u32::MAX,
+            num_rows: 10,
+            def_levels_byte_len: 0,
+            rep_levels_byte_len: 0,
+            is_compressed: true,
+            statistics: None,
+        },
+        4,
+    )
+    .unwrap();
+    let PageKind::DataPageV2(d) = read_written(&header).kind else {
+        panic!()
+    };
+    assert_eq!(d.num_nulls, None);
+}
+
+/// A Data Page v1 header whose statistics struct holds `statistics`, hand
+/// written: `StructWriter` cannot write a field id past `i16::MAX`.
+fn v1_page_with_raw_statistics(statistics: &[u8]) -> Vec<u8> {
+    // type 0, sizes 4 and 4, then field 5: num_values 1, encodings 0, 3, 3,
+    // then field 5 of that, the statistics.
+    let mut buf = vec![0x15, 0x00, 0x15, 0x08, 0x15, 0x08, 0x2c];
+    buf.extend([0x15, 0x02, 0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x1c]);
+    buf.extend_from_slice(statistics);
+    buf.extend([0x00, 0x00, 0x00]);
+    buf
+}
+
+/// Skipped statistics are skipped as a Thrift value: what only decoding
+/// them notices fails only when they are decoded.
+#[test]
+fn skipped_statistics_are_not_decoded() {
+    let mut overflow = vec![0x06];
+    write_zigzag(&mut overflow, i64::from(i16::MAX));
+    // null_count 1 with the long form of its id, then a field one past
+    // `i16::MAX`.
+    overflow.extend([0x02, 0x16, 0x02]);
+    let mut twice = Vec::new();
+    for _ in 0..2 {
+        twice.push(0x06);
+        write_zigzag(&mut twice, 3);
+        twice.push(0x02);
+    }
+    for (statistics, message) in [
+        (overflow, "field id overflows i16"),
+        (twice, "a field occurs twice"),
+    ] {
+        let buf = v1_page_with_raw_statistics(&statistics);
+        let (h, len) = read_page_header(&buf, &SKIP).unwrap();
+        assert_eq!(len, buf.len());
+        assert_eq!(h.kind.num_values(), Some(1));
+        assert_eq!(h.statistics(), None);
+        match read_page_header(&buf, &ALL) {
+            Err(ParquetError::General(m)) => assert!(m.contains(message), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        check_prefix_closed(&buf);
+    }
+    // The same statistics, well formed, read when decoded.
+    let mut ok = vec![0x06];
+    write_zigzag(&mut ok, 3);
+    ok.push(0x02);
+    let buf = v1_page_with_raw_statistics(&ok);
+    let (h, _) = read_both(&buf);
+    assert_eq!(h.statistics().and_then(|s| s.null_count), Some(1));
+}
+
+#[test]
+fn huge_maps_are_eof_or_skipped() {
+    // An unknown map field of the page header, and one of its statistics,
+    // whose count is far more than the input holds.
+    for count in [1 << 40, u64::MAX >> 1, 1 << 20] {
+        for types in [0x55, 0xcc, 0x77, 0x8d] {
+            let mut map = Vec::new();
+            write_varint(&mut map, count);
+            map.push(types);
+            map.extend([0; 32]);
+            let mut top = hand(|w| fixed(w, 2, 4, 4));
+            top.pop();
+            // Field 9: delta 6 from field 3.
+            top.push(0x6b);
+            top.extend_from_slice(&map);
+            // Field 20 of the statistics, a map.
+            let mut stats = vec![0x0b];
+            write_zigzag(&mut stats, 20);
+            stats.extend_from_slice(&map);
+            let nested = v1_page_with_raw_statistics(&stats);
+            for buf in [&top, &nested] {
+                assert!(is_eof(buf, &ALL) && is_eof(buf, &SKIP), "{buf:?}");
+                check_prefix_closed(buf);
+            }
+        }
+    }
+    // A map of a thousand pairs of empty structs, as large as the input
+    // allows, is skipped.
+    let mut top = hand(|w| {
+        fixed(w, 2, 4, 4);
+        dictionary_struct(w, 7, 1, 0);
+    });
+    top.pop();
+    // Field 9: delta 2 from field 7.
+    top.push(0x2b);
+    write_varint(&mut top, 1000);
+    top.push(0xcc);
+    top.extend([0; 2000]);
+    top.push(0x00);
+    let (h, len) = read_both(&top);
+    assert_eq!((h.kind.num_values(), len), (Some(1), top.len()));
+    // One byte short, the input cannot hold the pairs: EOF.
+    top.truncate(top.len() - 2);
+    assert!(is_eof(&top, &ALL) && is_eof(&top, &SKIP));
+}
+
+/// A field header with the long form of its id.
+fn long_field(out: &mut Vec<u8>, ty: FieldType, id: i16) {
+    out.push(ty as u8);
+    write_zigzag(out, id.into());
+}
+
+fn long_i32(out: &mut Vec<u8>, id: i16, v: i32) {
+    long_field(out, FieldType::I32, id);
+    write_zigzag(out, v.into());
+}
+
+/// Known fields whose ids are written in the long form, which writers may
+/// use for any id, read as in the short form.
+#[test]
+fn known_fields_with_long_field_ids() {
+    let stats = PageStatistics {
+        null_count: Some(5),
+        max_value: Some(b"zz"),
+        is_max_value_exact: Some(true),
+        ..Default::default()
+    };
+    let long_statistics = |out: &mut Vec<u8>, id| {
+        long_field(out, FieldType::Struct, id);
+        long_field(out, FieldType::I64, 3);
+        write_zigzag(out, 5);
+        long_field(out, FieldType::Binary, 5);
+        write_varint(out, 2);
+        out.extend(b"zz");
+        long_field(out, FieldType::BooleanTrue, 7);
+        out.push(0x00);
+    };
+
+    let mut v2 = Vec::new();
+    for (id, v) in [(1, 3), (2, 100), (3, 90), (4, 0x1234)] {
+        long_i32(&mut v2, id, v);
+    }
+    long_field(&mut v2, FieldType::Struct, 8);
+    for (id, v) in (1..).zip([10, 2, 4, 8, 6, 3]) {
+        long_i32(&mut v2, id, v);
+    }
+    long_field(&mut v2, FieldType::BooleanFalse, 7);
+    long_statistics(&mut v2, 8);
+    v2.extend([0x00, 0x00]);
+    let h = read_written(&v2);
+    assert_eq!(
+        as_v2(&h),
+        DataPageV2Header {
+            uncompressed_size: 100,
+            compressed_size: 90,
+            crc: Some(0x1234),
+            num_values: 10,
+            num_nulls: 2,
+            num_rows: 4,
+            encoding: Encoding::RLE_DICTIONARY,
+            def_levels_byte_len: 6,
+            rep_levels_byte_len: 3,
+            is_compressed: false,
+            statistics: Some(stats),
+        }
+    );
+
+    let mut v1 = Vec::new();
+    for (id, v) in [(1, 0), (2, 20), (3, 20)] {
+        long_i32(&mut v1, id, v);
+    }
+    long_field(&mut v1, FieldType::Struct, 5);
+    for (id, v) in (1..).zip([7, 0, 3, 3]) {
+        long_i32(&mut v1, id, v);
+    }
+    long_statistics(&mut v1, 5);
+    v1.extend([0x00, 0x00]);
+    let h = read_written(&v1);
+    assert_eq!(h.kind.num_values(), Some(7));
+    assert_eq!(h.statistics(), Some(&stats));
+
+    let mut dictionary = Vec::new();
+    for (id, v) in [(1, 2), (2, 40), (3, 30)] {
+        long_i32(&mut dictionary, id, v);
+    }
+    long_field(&mut dictionary, FieldType::Struct, 7);
+    long_i32(&mut dictionary, 1, 9);
+    long_i32(&mut dictionary, 2, 0);
+    long_field(&mut dictionary, FieldType::BooleanTrue, 3);
+    dictionary.extend([0x00, 0x00]);
+    assert_eq!(
+        as_dictionary(&read_written(&dictionary)),
+        DictionaryPageHeader {
+            uncompressed_size: 40,
+            compressed_size: 30,
+            crc: None,
+            num_values: 9,
+            encoding: Encoding::PLAIN,
+            is_sorted: true,
+        }
+    );
+}
+
+#[test]
+fn num_values_of_each_kind() {
+    let v1 = read_owned(v1_page(7, [0, 3, 3]));
+    let v2 = read_owned(v2_page([4, 4], [9, 1, 2, 0, 0, 0]));
+    let dictionary = read_owned(hand(|w| {
+        fixed(w, 2, 4, 4);
+        dictionary_struct(w, 7, 11, 0);
+    }));
+    let index = read_owned(hand(|w| fixed(w, 1, 4, 4)));
+    let unknown = read_owned(hand(|w| fixed(w, 9, 4, 4)));
+    assert_eq!(
+        [v1, v2, dictionary, index, unknown].map(|h| h.kind.num_values()),
+        [Some(7), Some(9), Some(11), None, None]
+    );
 }

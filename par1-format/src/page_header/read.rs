@@ -5,7 +5,7 @@ use std::fmt;
 
 use super::PageStatistics;
 use crate::errors::{ParquetError, Result};
-use crate::thrift::{FieldHeader, FieldType, Reader, ThriftError, ThriftResult};
+use crate::thrift::{FieldType, Fields, Reader, ThriftError, ThriftResult, require};
 use crate::types::{Encoding, PageType};
 
 #[cfg(test)]
@@ -81,6 +81,13 @@ impl fmt::Display for EncodingCode {
 /// Page statistics are skipped by default: most reads do not look at them
 /// (the column index holds the same values for pruning), and they are most
 /// of the bytes of a header that has them.
+///
+/// Skipping is cheap because the statistics struct is then skipped as a
+/// Thrift value, not decoded: its framing is checked (wire types, lengths,
+/// nesting depth), but not what only decoding notices, a field that occurs
+/// twice or a field id past `i16::MAX`. A header whose statistics are
+/// malformed in such a way reads with the statistics skipped and fails with
+/// them decoded.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct PageHeaderOptions {
     statistics: bool,
@@ -93,7 +100,8 @@ impl PageHeaderOptions {
     }
 
     /// Sets whether the statistics of data pages are decoded; when they are
-    /// not, they read as `None`.
+    /// not, they read as `None`, and a duplicate field or a field id
+    /// overflow inside them goes unnoticed (see [`PageHeaderOptions`]).
     pub const fn with_statistics(self, read: bool) -> Self {
         Self { statistics: read }
     }
@@ -160,6 +168,18 @@ impl PageKind<'_> {
         }
     }
 
+    /// The number of values (levels) of a data page, or of entries of a
+    /// dictionary page; `None` for an index page and an unknown page type.
+    #[inline]
+    pub fn num_values(&self) -> Option<u32> {
+        match self {
+            Self::DataPage(h) => Some(h.num_values),
+            Self::DictionaryPage(h) => Some(h.num_values),
+            Self::DataPageV2(h) => Some(h.num_values),
+            Self::IndexPage | Self::Unknown(_) => None,
+        }
+    }
+
     /// The page type, `None` for [`PageKind::Unknown`].
     #[inline]
     pub fn page_type(&self) -> Option<PageType> {
@@ -205,10 +225,13 @@ pub struct DictionaryPageFields {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataPageV2Fields<'a> {
     /// The number of values, nulls included: the number of levels. At least
-    /// `num_nulls` and `num_rows`.
+    /// `num_nulls` (when known) and `num_rows`.
     pub num_values: u32,
-    /// The number of nulls.
-    pub num_nulls: u32,
+    /// The number of nulls, `None` when the header stores a negative
+    /// number. parquet-java (1.15 and later) writes -1 in every Data Page v2
+    /// header of a column whose statistics are disabled. The count is a
+    /// hint: the definition levels say which values are null.
+    pub num_nulls: Option<u32>,
     /// The number of rows; pages of this kind start at a row boundary.
     pub num_rows: u32,
     /// The encoding of the values.
@@ -239,15 +262,25 @@ pub struct DataPageV2Fields<'a> {
 /// more bytes cannot change it: such an error depends only on the bytes read
 /// before it.
 ///
-/// A header can claim to be as long as it likes (a statistics value of a
-/// gigabyte), so a caller that fetches more bytes on `EOF` stops at the end
-/// of the column chunk: `EOF` with the rest of the chunk in the slice means
-/// the header is corrupt.
+/// # Reading from a prefix
+///
+/// A caller that does not hold the column chunk can read from a prefix of
+/// it and fetch more bytes on `EOF`. `EOF` does not say how many more the
+/// header needs, and a header can claim to be as long as it likes (a
+/// statistics value or an unknown list of a gigabyte). Such a caller:
+/// - grows the prefix geometrically (doubles it), so that a header of `n`
+///   bytes takes `O(log n)` attempts and `O(n)` bytes parsed in all;
+/// - never fetches past the end of the column chunk, and treats `EOF` with
+///   everything up to that end in the slice as a corrupt header.
+///
+/// A claim alone allocates nothing here: binaries borrow from `buf`, and
+/// unknown lists, sets and maps are skipped in place.
 ///
 /// # What is validated
 ///
 /// What the header alone shows to be wrong is an error: a missing required
-/// field, a field that occurs twice, a negative size or count, a data page,
+/// field, a field that occurs twice, a negative size or count (except
+/// `num_nulls`, which reads as unknown), a data page,
 /// dictionary page or Data Page v2 without its page-specific struct, a
 /// page-specific struct of another page type, a Data Page v2 whose level
 /// bytes do not fit in its compressed or uncompressed size, or that has more
@@ -263,7 +296,9 @@ pub struct DataPageV2Fields<'a> {
 ///   Page v1 (they are in its body), the position of the dictionary page,
 ///   `is_compressed` against the codec, and the CRC of the body.
 /// - Statistics, which are the raw Thrift fields: their values, their sort
-///   order and whether to trust them.
+///   order and whether to trust them. When they are skipped, duplicate
+///   fields and field id overflows inside them are not checked
+///   ([`PageHeaderOptions`]).
 ///
 /// # Forward compatibility
 ///
@@ -291,50 +326,13 @@ pub fn read_page_header<'a>(
 fn page_header_error(e: ThriftError) -> ParquetError {
     let message = format!("Parquet page header: {e}");
     match e {
-        // Both say that the header goes on past the end of the slice.
+        // Both say that the header goes on past the end of the slice, which
+        // may be a prefix: more bytes can make either read. The footer
+        // reader, whose input is always whole, reports `TooManyElements` as
+        // General instead (see `ThriftError::TooManyElements`).
         ThriftError::Eof | ThriftError::TooManyElements => ParquetError::EOF(message),
         _ => ParquetError::General(message),
     }
-}
-
-/// The fields of a struct as they are read, with an error for a field id
-/// from 0 to 63 (every field read here) that occurs a second time.
-#[derive(Default)]
-struct Fields {
-    last: i16,
-    seen: u64,
-}
-
-impl Fields {
-    #[inline]
-    fn next(&mut self, r: &mut Reader<'_>) -> ThriftResult<Option<FieldHeader>> {
-        let Some(f) = r.next_field(&mut self.last)? else {
-            return Ok(None);
-        };
-        if let Ok(id @ 0..64) = u8::try_from(f.id) {
-            let bit = 1 << id;
-            if self.seen & bit != 0 {
-                return Err(ThriftError::Invalid("a field occurs twice in a struct"));
-            }
-            self.seen |= bit;
-        }
-        Ok(Some(f))
-    }
-}
-
-/// Fails with the first of `names` whose bit is not set in `seen`.
-#[inline]
-fn require(seen: u8, names: &[&'static str]) -> ThriftResult<()> {
-    let all = (1u8 << names.len()) - 1;
-    if seen & all == all {
-        return Ok(());
-    }
-    let first = (!seen & all).trailing_zeros() as usize;
-    Err(names
-        .get(first)
-        .map_or(ThriftError::Invalid("missing field"), |&name| {
-            ThriftError::MissingField(name)
-        }))
 }
 
 /// A count or size, which must not be negative.
@@ -532,7 +530,7 @@ fn read_data_page_v2<'a>(
     ];
     let mut h = DataPageV2Fields {
         num_values: 0,
-        num_nulls: 0,
+        num_nulls: None,
         num_rows: 0,
         encoding: EncodingCode(0),
         def_levels_byte_len: 0,
@@ -549,7 +547,7 @@ fn read_data_page_v2<'a>(
                 seen |= 1;
             }
             (2, FieldType::I32) => {
-                h.num_nulls = non_negative(r.i32()?, "negative DataPageHeaderV2.num_nulls")?;
+                h.num_nulls = u32::try_from(r.i32()?).ok();
                 seen |= 2;
             }
             (3, FieldType::I32) => {
@@ -583,7 +581,7 @@ fn read_data_page_v2<'a>(
     }
     require(seen, &REQUIRED)?;
     // Every row has at least one level, and a null is a level.
-    if h.num_nulls > h.num_values {
+    if h.num_nulls.is_some_and(|n| n > h.num_values) {
         return Err(ThriftError::Invalid(
             "Data Page v2 has more nulls than values",
         ));

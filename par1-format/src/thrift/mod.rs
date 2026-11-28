@@ -80,6 +80,7 @@ mod write;
 mod tests;
 
 pub use read::{FieldHeader, ListHeader, MAX_SKIP_DEPTH, Reader};
+pub(crate) use read::{Fields, require};
 pub use write::{ListWriter, StructWriter, varint_len, write_varint, write_zigzag};
 
 /// The longest varint: a `u64` in groups of 7 bits.
@@ -231,6 +232,14 @@ pub enum ThriftError {
     /// A `string` that is not UTF-8.
     InvalidUtf8,
     /// A list, set or map with more elements than the remaining input holds.
+    ///
+    /// Whether that is truncation or corruption depends on whether the input
+    /// is whole, which only the struct decoder knows. A page header may be
+    /// parsed from a prefix, so its reader reports this as
+    /// [`ParquetError::EOF`] (more bytes may hold the elements); a footer or
+    /// page index is always parsed whole, so its reader, like the `From`
+    /// conversion here, reports it as [`ParquetError::General`]. A `binary`
+    /// longer than the input is [`ThriftError::Eof`] on both paths.
     TooManyElements,
     /// Values nested deeper than [`MAX_SKIP_DEPTH`].
     DepthLimit,

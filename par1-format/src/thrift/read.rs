@@ -37,6 +37,58 @@ impl FieldHeader {
     }
 }
 
+/// The fields of a struct as they are read: [`Reader::next_field`], and an
+/// error for a field id from 0 to 63 (every field this crate reads) that
+/// occurs a second time.
+#[derive(Default)]
+pub(crate) struct Fields {
+    last: i16,
+    seen: u64,
+}
+
+impl Fields {
+    /// The next field, `None` at the end of the struct.
+    #[inline]
+    pub(crate) fn next(&mut self, r: &mut Reader<'_>) -> ThriftResult<Option<FieldHeader>> {
+        let Some(f) = r.next_field(&mut self.last)? else {
+            return Ok(None);
+        };
+        if let Ok(id @ 0..64) = u8::try_from(f.id) {
+            let bit = 1 << id;
+            if self.seen & bit != 0 {
+                return Err(ThriftError::Invalid("a field occurs twice in a struct"));
+            }
+            self.seen |= bit;
+        }
+        Ok(Some(f))
+    }
+}
+
+/// Fails with [`ThriftError::MissingField`] of the first of `names` whose
+/// bit is not set in `seen`: bit `i` stands for `names[i]`.
+#[inline]
+pub(crate) fn require<const N: usize>(seen: u8, names: &[&'static str; N]) -> ThriftResult<()> {
+    let all: u8 = const {
+        assert!(N <= 8, "a u8 holds the bits of at most 8 required fields");
+        if N == 8 { u8::MAX } else { (1 << N) - 1 }
+    };
+    if seen & all == all {
+        return Ok(());
+    }
+    missing(seen, names)
+}
+
+#[cold]
+#[inline(never)]
+fn missing(seen: u8, names: &[&'static str]) -> ThriftResult<()> {
+    for (bit, &name) in (0..u8::BITS).zip(names) {
+        if seen & (1 << bit) == 0 {
+            return Err(ThriftError::MissingField(name));
+        }
+    }
+    Ok(())
+}
+
 /// The header of a list or set. Its length is at most what the remaining
 /// input can hold, so it is safe to reserve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
