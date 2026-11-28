@@ -21,6 +21,8 @@ par1-kernel = { workspace = true }
 par1-format = { workspace = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
+# The null padding of fixed-size lists (`MutableArrayData`).
+arrow-data = { workspace = true }
 arrow-schema = { workspace = true }
 # The byte buffers of the I/O traits: they become Arrow buffers without a
 # copy, and `arrow-buffer` already depends on them.

@@ -77,9 +77,49 @@ pub(super) struct Indices<'a, D> {
 
 /// The dictionary page of a chunk: its header until a dictionary-encoded
 /// data page is loaded, then its entries, shared by the pages that use it.
-struct Dictionary<D> {
+pub(super) struct Dictionary<D> {
     pending: Option<DictionaryHeader>,
     decoded: Option<Arc<D>>,
+}
+
+impl<D> Dictionary<D> {
+    /// The dictionary of a chunk before its first page.
+    pub(super) fn new() -> Self {
+        Self {
+            pending: None,
+            decoded: None,
+        }
+    }
+
+    /// Keeps the dictionary page `header` for later.
+    pub(super) fn keep(&mut self, header: DictionaryHeader) {
+        self.pending = Some(header);
+    }
+}
+
+/// The decoder of the values section `section` of a data page in
+/// `encoding`, for `family`: PLAIN, or the family's other encoding, with
+/// the chunk's dictionary decoded from `pages` if it needs it.
+pub(super) fn values_of<'a, F: Family>(
+    family: &F,
+    encoding: EncodingCode,
+    section: &'a [u8],
+    dictionary: &mut Dictionary<F::Dict>,
+    pages: &mut Pages,
+) -> Result<Values<'a, F::Encoded<'a>>> {
+    match known(encoding)? {
+        Encoding::PLAIN => Ok(Values::Plain {
+            data: section,
+            pos: 0,
+        }),
+        e => {
+            let dictionary = DictionaryCtx { dictionary, pages };
+            match family.encoded(e, section, dictionary) {
+                Some(decoder) => Ok(Values::Encoded(decoder?)),
+                None => Err(not_decoded(e)),
+            }
+        }
+    }
 }
 
 /// The dictionary of a chunk, for a family that builds the decoder of a
@@ -294,7 +334,7 @@ struct DataPage<F: Family> {
 
 /// The validity of the batch being built, made only once a null comes.
 #[derive(Default)]
-struct Batch {
+pub(super) struct Batch {
     validity: Option<BooleanBufferBuilder>,
     nulls: usize,
     len: usize,
@@ -311,21 +351,26 @@ impl Batch {
         })
     }
 
-    fn valid(&mut self, n: usize) {
+    /// The slots of the batch so far.
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn valid(&mut self, n: usize) {
         if let Some(v) = &mut self.validity {
             v.append_n(n, true);
         }
         self.len += n;
     }
 
-    fn null(&mut self, n: usize) {
+    pub(super) fn null(&mut self, n: usize) {
         self.validity().append_n(n, false);
         self.nulls += n;
         self.len += n;
     }
 
     /// Appends the first `rows` bits of `bits`, of which `valid` are set.
-    fn bits(&mut self, bits: &[u8], rows: usize, valid: usize) {
+    pub(super) fn bits(&mut self, bits: &[u8], rows: usize, valid: usize) {
         if valid == rows {
             self.valid(rows);
             return;
@@ -335,7 +380,7 @@ impl Batch {
         self.len += rows;
     }
 
-    fn take(&mut self) -> (usize, Option<NullBuffer>) {
+    pub(super) fn take(&mut self) -> (usize, Option<NullBuffer>) {
         let len = std::mem::take(&mut self.len);
         let nulls = std::mem::take(&mut self.nulls);
         let validity = self.validity.take().map(|mut b| {
@@ -350,7 +395,7 @@ impl Batch {
 }
 
 /// The most rows a read reserves room for before decoding them.
-const MAX_RESERVE: usize = 1 << 16;
+pub(super) const MAX_RESERVE: usize = 1 << 16;
 
 /// The reader of a flat column chunk whose values `F` decodes.
 pub(super) struct Chunk<F: Family> {
@@ -376,10 +421,7 @@ impl<F: Family> Chunk<F> {
             pages,
             family,
             nullable,
-            dictionary: Dictionary {
-                pending: None,
-                decoded: None,
-            },
+            dictionary: Dictionary::new(),
             page: None,
             next_id: 0,
             scratch: BooleanBufferBuilder::new(0),
@@ -393,7 +435,7 @@ impl<F: Family> Chunk<F> {
     fn next_data_page(&mut self) -> Result<Option<DataHeader>> {
         while let Some(page) = self.pages.next()? {
             match page {
-                Page::Dictionary(header) => self.dictionary.pending = Some(header),
+                Page::Dictionary(header) => self.dictionary.keep(header),
                 Page::Data(header) => return Ok(Some(header)),
             }
         }
@@ -413,6 +455,7 @@ impl<F: Family> Chunk<F> {
             DataKind::V1 {
                 num_values,
                 def_level_encoding,
+                ..
             } => {
                 let level_encoding = match max_def {
                     0 => Encoding::RLE,
@@ -425,6 +468,7 @@ impl<F: Family> Chunk<F> {
             DataKind::V2 {
                 rep_levels_len,
                 def_levels_len,
+                ..
             } => {
                 let end = rep_levels_len.checked_add(def_levels_len);
                 let Some((def, end)) =
@@ -440,22 +484,13 @@ impl<F: Family> Chunk<F> {
         };
 
         let section = rest(data, values_start);
-        let values = match known(header.encoding)? {
-            Encoding::PLAIN => Values::Plain {
-                data: section,
-                pos: 0,
-            },
-            e => {
-                let dictionary = DictionaryCtx {
-                    dictionary: &mut self.dictionary,
-                    pages: &mut self.pages,
-                };
-                match self.family.encoded(e, section, dictionary) {
-                    Some(decoder) => Values::Encoded(decoder?),
-                    None => return Err(not_decoded(e)),
-                }
-            }
-        };
+        let values = values_of(
+            &self.family,
+            header.encoding,
+            section,
+            &mut self.dictionary,
+            &mut self.pages,
+        )?;
 
         let id = self.next_id;
         self.next_id += 1;

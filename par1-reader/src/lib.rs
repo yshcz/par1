@@ -46,6 +46,7 @@ pub mod decoder;
 pub mod filter;
 pub mod io;
 pub mod metadata;
+mod nested;
 pub mod pruning;
 pub mod reader;
 pub mod selection;

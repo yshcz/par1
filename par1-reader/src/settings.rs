@@ -11,11 +11,12 @@ use par1_arrow::read_schema::{ArrowSchemaMapping, ParquetField, ParquetFieldKind
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::CompressionCodec;
 
-use crate::column::{ChunkMeta, ChunkOptions, ColumnChunkReader};
-use crate::decoder::{DecodeColumn, FileDecoder, PlanEntry, SkipReason};
+use crate::column::{ChunkMeta, ChunkOptions, ColumnChunkReader, LeafReader};
+use crate::decoder::{DecodeColumn, DecodeLeaf, FileDecoder, PlanEntry, SkipReason};
 use crate::filter::{Filter, FilterOrder};
 use crate::io::{IoHints, ReadAt};
 use crate::metadata::ReaderMetadata;
+use crate::nested::NestedField;
 use crate::nyi;
 use crate::reader::ArrowReader;
 use crate::selection::RowSelection;
@@ -573,9 +574,9 @@ impl ReadBuilder {
     /// ([`ParquetError::InvalidInput`]).
     ///
     /// Returns [`ParquetError::NYI`], naming it, for what is not built yet:
-    /// a projected column that is nested or that the reader cannot decode
-    /// into its Arrow type yet (an Arrow dictionary, invalid UTF-8
-    /// replaced), and any of these settings when it is not the default:
+    /// a projected column that the reader cannot decode into its Arrow type
+    /// yet (an Arrow dictionary, invalid UTF-8 replaced, levels deeper than
+    /// 255), and any of these settings when it is not the default:
     /// filters, a selection that selects some but not all rows of a row
     /// group, virtual columns, a batch byte limit, row windows,
     /// [`FetchPolicy::FilterFirst`], the prefetch byte limit. The filter
@@ -624,8 +625,9 @@ impl ReadBuilder {
         Ok(())
     }
 
-    /// The columns of `projection` to decode, one per field: each a flat
-    /// leaf that a chunk reader can decode into the field's type.
+    /// The columns of `projection` to decode, one per field: a flat leaf, or
+    /// the leaves of a nested field and its tree; making a reader of each
+    /// leaf checks that it can be decoded into its type.
     fn decode_columns(&self, projection: &ResolvedProjection) -> Result<Vec<DecodeColumn>> {
         let leaves = self.metadata.parquet_schema().columns();
         let options = ChunkOptions {
@@ -637,35 +639,66 @@ impl ReadBuilder {
         let probe = ChunkMeta {
             codec: CompressionCodec::UNCOMPRESSED,
             num_values: 0,
+            num_rows: 0,
             file_offset: 0,
+        };
+        let descriptor = |leaf: usize, name: &str| {
+            leaves.get(leaf).cloned().ok_or_else(|| {
+                ParquetError::General(format!(
+                    "The field {name:?} maps to leaf {leaf}, which the schema does not have"
+                ))
+            })
         };
         let mut columns = Vec::with_capacity(projection.fields().len());
         for field in projection.fields() {
             let name = field.field().name();
-            let leaf = match field.kind() {
-                ParquetFieldKind::Primitive { leaf } if field.rep_level() == 0 => *leaf,
-                _ => return nyi(format_args!("Reading the nested column {name:?}")),
-            };
-            let Some(descriptor) = leaves.get(leaf) else {
-                return Err(ParquetError::General(format!(
-                    "The field {name:?} maps to leaf {leaf}, which the schema does not have"
-                )));
-            };
-            ColumnChunkReader::try_new(
-                Bytes::new(),
-                descriptor,
-                &probe,
-                field.data_type(),
-                &options,
-            )
-            .map_err(|e| match e {
+            let named = |e| match e {
                 ParquetError::NYI(m) => ParquetError::NYI(format!("{m} (column {name:?})")),
                 e => e,
-            })?;
+            };
+            if let ParquetFieldKind::Primitive { leaf } = field.kind()
+                && field.rep_level() == 0
+                && field.def_level() <= 1
+            {
+                let descriptor = descriptor(*leaf, name)?;
+                ColumnChunkReader::try_new(
+                    Bytes::new(),
+                    &descriptor,
+                    &probe,
+                    field.data_type(),
+                    &options,
+                )
+                .map_err(named)?;
+                columns.push(DecodeColumn::flat(
+                    *leaf,
+                    descriptor,
+                    field.data_type().clone(),
+                ));
+                continue;
+            }
+
+            let nested = NestedField::new(field).map_err(named)?;
+            let mut decode_leaves = Vec::with_capacity(nested.leaves.len());
+            for leaf in &nested.leaves {
+                let descriptor = descriptor(leaf.column, name)?;
+                LeafReader::try_new(
+                    Bytes::new(),
+                    &descriptor,
+                    &probe,
+                    &leaf.data_type,
+                    &options,
+                    leaf.shape.clone(),
+                )
+                .map_err(named)?;
+                decode_leaves.push(DecodeLeaf {
+                    leaf: leaf.column,
+                    descriptor,
+                });
+            }
             columns.push(DecodeColumn {
-                leaf,
-                descriptor: Arc::clone(descriptor),
+                leaves: decode_leaves,
                 data_type: field.data_type().clone(),
+                nested: Some(Arc::new(nested)),
             });
         }
         Ok(columns)

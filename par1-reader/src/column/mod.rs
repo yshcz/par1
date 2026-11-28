@@ -6,15 +6,18 @@
 //! of value decoders per kind of Arrow array ([`fixed`](mod@fixed),
 //! [`bytes`]), and hands out the batch as an array.
 //!
-//! Only flat columns are read for now (maximum repetition level 0, maximum
-//! definition level 0 or 1), in the PLAIN, dictionary (`PLAIN_DICTIONARY`,
-//! `RLE_DICTIONARY`) and boolean `RLE` encodings; the DELTA encodings,
-//! BYTE_STREAM_SPLIT, nested columns and Arrow dictionary targets are
-//! [`ParquetError::NYI`].
+//! A flat column (no repetition, a maximum definition level of 0 or 1) is
+//! read by a [`ColumnChunkReader`] into its arrays; a leaf of a nested field
+//! by a [`LeafReader`] into its levels and the array of its slots, from which
+//! `crate::nested` assembles the field ([`leaf`]). Both read the PLAIN,
+//! dictionary (`PLAIN_DICTIONARY`, `RLE_DICTIONARY`) and boolean `RLE`
+//! encodings; the DELTA encodings, BYTE_STREAM_SPLIT and Arrow dictionary
+//! targets are [`ParquetError::NYI`].
 
 mod bytes;
 mod chunk;
 mod fixed;
+mod leaf;
 mod page;
 
 #[cfg(test)]
@@ -38,6 +41,8 @@ use fixed::{
     Bool, ByteDecimal, Cast, Fixed, FixedBinary, FixedMap, FlbaDecimal, Int96, NarrowI64, Native,
     Plain,
 };
+pub(crate) use leaf::{BATCH_LEVEL_BUDGET, LeafBatch, LeafShape};
+use leaf::{LeafChunk, LeafDecode, NullValues};
 use page::Pages;
 
 /// What the footer says about a column chunk, as the reader uses it.
@@ -49,13 +54,17 @@ pub(crate) struct ChunkMeta {
     /// flat column, its rows. The data pages must hold at least this many;
     /// the reader stops there.
     pub(crate) num_values: u64,
+    /// The rows of the row group: a leaf of a nested field must hold that
+    /// many, no fewer and no more. Not used for a flat column.
+    pub(crate) num_rows: u64,
     /// The file offset of the first byte of the chunk, for errors.
     pub(crate) file_offset: u64,
 }
 
 impl ChunkMeta {
-    /// The chunk of `meta`, whose bytes start at `file_offset` in the file.
-    /// A negative count of values is an error.
+    /// The chunk of `meta`, whose bytes start at `file_offset` in the file,
+    /// of a row group of as many rows as it has values (see
+    /// [`Self::with_rows`]). A negative count of values is an error.
     ///
     /// The sizes of the footer are not used: the writer of the file wrote
     /// them too, and the bound on a page is [`ChunkOptions::max_page_size`].
@@ -66,8 +75,17 @@ impl ChunkMeta {
         Ok(Self {
             codec: meta.compression,
             num_values,
+            num_rows: num_values,
             file_offset,
         })
+    }
+
+    /// The chunk of a row group of `rows` rows; a negative count is an
+    /// error.
+    pub(crate) fn with_rows(self, rows: i64) -> Result<Self> {
+        let num_rows = u64::try_from(rows)
+            .map_err(|_| ParquetError::General(format!("row group with {rows} rows")))?;
+        Ok(Self { num_rows, ..self })
     }
 }
 
@@ -204,15 +222,13 @@ impl ColumnChunkReader {
             return crate::nyi("Replacing invalid UTF-8");
         }
 
-        let pages = Pages::new(
-            data,
-            chunk.file_offset,
-            chunk.num_values,
-            Decompressor::try_new(chunk.codec)?,
-            options.max_page_size,
-            options.verify_checksums,
-        );
-        let inner = select(pages, chunk.num_values, nullable, column, data_type)?;
+        let pages = pages(data, chunk, options)?;
+        let make = Flat {
+            pages,
+            rows: chunk.num_values,
+            nullable,
+        };
+        let inner = select(make, column, data_type)?;
         Ok(Self::from_inner(inner, data_type))
     }
 
@@ -277,26 +293,179 @@ impl ColumnChunkReader {
     }
 }
 
-/// A chunk reader of `family`.
-fn chunk<F: Family>(pages: Pages, rows: u64, nullable: bool, family: F) -> Box<dyn ChunkDecode> {
-    Box::new(Chunk::new(pages, rows, nullable, family))
+/// The pages of the chunk `data`.
+fn pages(data: ::bytes::Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Result<Pages> {
+    Ok(Pages::new(
+        data,
+        chunk.file_offset,
+        chunk.num_values,
+        Decompressor::try_new(chunk.codec)?,
+        options.max_page_size,
+        options.verify_checksums,
+    ))
 }
 
-/// The chunk reader of the leaf `column` into arrays of `target`.
-fn select(
+/// The reader of a leaf column chunk of a nested field, held in memory: its
+/// levels and the array of its slots, for the assembly of the field.
+///
+/// Reads are batches of rows ([`Self::read`]), mixed freely with skips
+/// ([`Self::skip`]); a row may span pages. The values are decoded as by
+/// [`ColumnChunkReader`], with its conversions, for the slots of the leaf
+/// only (see [`LeafShape`]): the levels of null and empty lists above it
+/// have none.
+///
+/// # Untrusted input
+///
+/// As [`ColumnChunkReader`], and: a level past the maximum, a first level
+/// that starts no row, a level that does not fit the lists above
+/// (`par1_kernel::levels::nested::check_nesting`), fewer or more rows than
+/// [`ChunkMeta::num_rows`], and a read whose rows hold more than
+/// [`MAX_BATCH_LEVELS`](leaf::MAX_BATCH_LEVELS) levels or overflow the array of the leaf (2 GiB of
+/// `Utf8` values) are errors. After an error the reader is spent.
+pub(crate) struct LeafReader {
+    inner: Box<dyn LeafDecode>,
+    spent: bool,
+}
+
+impl std::fmt::Debug for LeafReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeafReader")
+            .field("rows_left", &self.inner.rows_left())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LeafReader {
+    /// The reader of the chunk whose bytes are `data` of the leaf `column`,
+    /// of the levels `shape`, into arrays of `data_type`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ColumnChunkReader::try_new`], but for a column with repetition
+    /// or a definition level above 1; [`ParquetError::General`] for a
+    /// `shape` whose levels are not those of `column`.
+    pub(crate) fn try_new(
+        data: ::bytes::Bytes,
+        column: &ColumnDescriptor,
+        chunk: &ChunkMeta,
+        data_type: &DataType,
+        options: &ChunkOptions,
+        shape: LeafShape,
+    ) -> Result<Self> {
+        let levels = (column.max_def_level(), column.max_rep_level());
+        let list_defs_ascend = shape.list_defs.windows(2).all(|w| w[0] < w[1]);
+        if levels != (i16::from(shape.max_def), shape.list_defs.len() as i16)
+            || !list_defs_ascend
+            || shape.slot_def() > shape.max_def
+        {
+            return Err(ParquetError::General(format!(
+                "column {} has the levels {levels:?}, not those of its field",
+                column.path().parts().join(".")
+            )));
+        }
+        if options.utf8 != Utf8Mode::Strict {
+            return crate::nyi("Replacing invalid UTF-8");
+        }
+        let make = Leaf {
+            pages: pages(data, chunk, options)?,
+            rows: chunk.num_rows,
+            shape,
+        };
+        Ok(Self {
+            inner: select(make, column, data_type)?,
+            spent: false,
+        })
+    }
+
+    /// Runs `f` on the inner reader, unless the reader is spent.
+    fn guard<T>(&mut self, f: impl FnOnce(&mut dyn LeafDecode) -> Result<T>) -> Result<T> {
+        if self.spent {
+            return Err(ParquetError::General(
+                "leaf column reader used after an error".to_string(),
+            ));
+        }
+        self.spent = true;
+        let r = f(self.inner.as_mut())?;
+        self.spent = false;
+        Ok(r)
+    }
+
+    /// Reads the next rows, at most `n`, into `out`: fewer at the end of
+    /// the chunk, or if they hold more than `budget` levels (at least one
+    /// row then).
+    pub(crate) fn read(&mut self, n: usize, budget: usize, out: &mut LeafBatch) -> Result<()> {
+        self.guard(|inner| inner.read(n, budget, out))
+    }
+
+    /// Skips the next rows, at most `n`, and returns how many it skipped:
+    /// fewer only at the end of the chunk.
+    pub(crate) fn skip(&mut self, n: usize) -> Result<usize> {
+        self.guard(|inner| inner.skip(n))
+    }
+
+    /// The rows of the row group not read or skipped yet.
+    pub(crate) fn rows_left(&self) -> u64 {
+        self.inner.rows_left()
+    }
+}
+
+/// What [`select`] makes of the family that decodes a column into its
+/// target.
+trait Make {
+    type Out;
+    /// The reader whose values `family` decodes.
+    fn family<F: Family>(self, family: F) -> Self::Out;
+    /// The reader of a column read as `Null`.
+    fn null(self) -> Self::Out;
+}
+
+/// A flat column chunk reader.
+struct Flat {
     pages: Pages,
     rows: u64,
     nullable: bool,
-    column: &ColumnDescriptor,
-    target: &DataType,
-) -> Result<Box<dyn ChunkDecode>> {
+}
+
+impl Make for Flat {
+    type Out = Box<dyn ChunkDecode>;
+
+    fn family<F: Family>(self, family: F) -> Self::Out {
+        Box::new(Chunk::new(self.pages, self.rows, self.nullable, family))
+    }
+
+    fn null(self) -> Self::Out {
+        Box::new(NullChunk::new(self.pages, self.rows))
+    }
+}
+
+/// A leaf reader of a nested field.
+struct Leaf {
+    pages: Pages,
+    rows: u64,
+    shape: LeafShape,
+}
+
+impl Make for Leaf {
+    type Out = Box<dyn LeafDecode>;
+
+    fn family<F: Family>(self, family: F) -> Self::Out {
+        Box::new(LeafChunk::new(self.pages, self.rows, self.shape, family))
+    }
+
+    fn null(self) -> Self::Out {
+        self.family(NullValues)
+    }
+}
+
+/// The reader of the leaf `column` into arrays of `target`.
+fn select<M: Make>(make: M, column: &ColumnDescriptor, target: &DataType) -> Result<M::Out> {
     use DataType as D;
     use PhysicalType as P;
 
     // A primitive array of `$arrow` whose values `$kind` decodes.
     macro_rules! fixed {
         ($kind:expr, $arrow:ty) => {
-            fixed::<_, $arrow>(pages, rows, nullable, $kind, target)
+            fixed::<_, $arrow, _>(make, $kind, target)
         };
     }
     // The same, for the four units of a timestamp or duration.
@@ -338,10 +507,10 @@ fn select(
     };
 
     match (physical, target) {
-        (_, D::Null) => Ok(Box::new(NullChunk::new(pages, rows))),
+        (_, D::Null) => Ok(make.null()),
         (_, D::Dictionary(_, _)) => crate::nyi("Reading a column as an Arrow dictionary"),
 
-        (P::BOOLEAN, D::Boolean) => Ok(chunk(pages, rows, nullable, Bool::new())),
+        (P::BOOLEAN, D::Boolean) => Ok(make.family(Bool::new())),
 
         (P::INT32, D::Int32) => fixed!(Native::<i32>::new(), Int32Type),
         (P::INT32, D::UInt32) => fixed!(Native::<u32>::new(), UInt32Type),
@@ -404,16 +573,12 @@ fn select(
         (P::FLOAT, D::Float32) => fixed!(Native::<f32>::new(), Float32Type),
         (P::DOUBLE, D::Float64) => fixed!(Native::<f64>::new(), Float64Type),
 
-        (P::BYTE_ARRAY, D::Utf8) => Ok(chunk(pages, rows, nullable, Offsets::<i32>::new(true))),
-        (P::BYTE_ARRAY, D::LargeUtf8) => {
-            Ok(chunk(pages, rows, nullable, Offsets::<i64>::new(true)))
-        }
-        (P::BYTE_ARRAY, D::Binary) => Ok(chunk(pages, rows, nullable, Offsets::<i32>::new(false))),
-        (P::BYTE_ARRAY, D::LargeBinary) => {
-            Ok(chunk(pages, rows, nullable, Offsets::<i64>::new(false)))
-        }
-        (P::BYTE_ARRAY, D::Utf8View) => Ok(chunk(pages, rows, nullable, Views::new(true))),
-        (P::BYTE_ARRAY, D::BinaryView) => Ok(chunk(pages, rows, nullable, Views::new(false))),
+        (P::BYTE_ARRAY, D::Utf8) => Ok(make.family(Offsets::<i32>::new(true))),
+        (P::BYTE_ARRAY, D::LargeUtf8) => Ok(make.family(Offsets::<i64>::new(true))),
+        (P::BYTE_ARRAY, D::Binary) => Ok(make.family(Offsets::<i32>::new(false))),
+        (P::BYTE_ARRAY, D::LargeBinary) => Ok(make.family(Offsets::<i64>::new(false))),
+        (P::BYTE_ARRAY, D::Utf8View) => Ok(make.family(Views::new(true))),
+        (P::BYTE_ARRAY, D::BinaryView) => Ok(make.family(Views::new(false))),
         (P::BYTE_ARRAY, D::Decimal32(_, _)) => {
             fixed!(ByteDecimal::<i32>::new(what()), Decimal32Type)
         }
@@ -430,7 +595,7 @@ fn select(
         (P::FIXED_LEN_BYTE_ARRAY, D::FixedSizeBinary(w))
             if usize::try_from(*w).ok() == width().ok() =>
         {
-            Ok(chunk(pages, rows, nullable, FixedBinary::new(width()?)))
+            Ok(make.family(FixedBinary::new(width()?)))
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Float16) if width()? == 2 => {
             fixed!(Native::<u16>::new(), Float16Type)
@@ -498,19 +663,11 @@ fn interval_parts(b: [u8; 12]) -> (i32, i32, i32) {
     )
 }
 
-/// The chunk reader of a primitive array of `A`, whose values `kind`
-/// decodes.
-fn fixed<K: Plain, A: ArrowPrimitiveType>(
-    pages: Pages,
-    rows: u64,
-    nullable: bool,
+/// The reader of a primitive array of `A`, whose values `kind` decodes.
+fn fixed<K: Plain, A: ArrowPrimitiveType, M: Make>(
+    make: M,
     kind: K,
     target: &DataType,
-) -> Result<Box<dyn ChunkDecode>> {
-    Ok(chunk(
-        pages,
-        rows,
-        nullable,
-        Fixed::<K, A>::try_new(kind, target)?,
-    ))
+) -> Result<M::Out> {
+    Ok(make.family(Fixed::<K, A>::try_new(kind, target)?))
 }

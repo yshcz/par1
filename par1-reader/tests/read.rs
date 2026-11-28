@@ -734,7 +734,7 @@ fn settings_not_built_yet_are_nyi() {
 }
 
 #[test]
-fn nested_and_dictionary_columns_are_nyi_at_build() {
+fn dictionary_columns_are_nyi_at_build() {
     let list = arrow_array::builder::ListBuilder::new(arrow_array::builder::Int32Builder::new());
     let mut list = list;
     list.values().append_value(1);
@@ -754,8 +754,10 @@ fn nested_and_dictionary_columns_are_nyi_at_build() {
     writer.close().unwrap();
     let meta = ReaderMetadata::open(&Bytes::from(out), OpenConfig::default()).unwrap();
 
-    let m = nyi_message(ReadBuilder::new(meta.clone()));
-    assert!(m.contains("\"list\""), "{m}");
+    let list = ReadBuilder::new(meta.clone())
+        .with_projection(Projection::names(["list"]))
+        .build_decoder();
+    assert!(list.is_ok(), "{list:?}");
     let m =
         nyi_message(ReadBuilder::new(meta.clone()).with_projection(Projection::names(["dict"])));
     assert!(m.contains("dictionary") && m.contains("\"dict\""), "{m}");

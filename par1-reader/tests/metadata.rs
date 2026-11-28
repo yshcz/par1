@@ -1056,9 +1056,9 @@ fn projections_resolve_like_projection_masks() {
             .unwrap_err();
         assert!(matches!(e, ParquetError::InvalidInput(_)), "{e}");
     }
-    let e = ReadBuilder::new(meta.clone())
+    // A nested projection builds.
+    ReadBuilder::new(meta.clone())
         .with_projection(Projection::paths([["s", "x"]]))
         .build_decoder()
-        .unwrap_err();
-    assert!(matches!(e, ParquetError::NYI(_)), "{e}");
+        .unwrap();
 }

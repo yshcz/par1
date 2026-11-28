@@ -52,6 +52,7 @@ pub(super) fn meta(num_values: u64, codec: CompressionCodec) -> ChunkMeta {
     ChunkMeta {
         codec,
         num_values,
+        num_rows: num_values,
         file_offset: 1000,
     }
 }

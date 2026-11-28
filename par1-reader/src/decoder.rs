@@ -26,9 +26,9 @@ use crate::column::{ChunkMeta, ChunkOptions};
 use crate::metadata::ReaderMetadata;
 use crate::settings::{ReadBuilder, ReadSettings};
 use ranges::{chunk_range, needs_parquet_816_padding, pad_range};
-pub(crate) use task::DecodeColumn;
 pub use task::DecodeTask;
 use task::TaskChunk;
+pub(crate) use task::{DecodeColumn, DecodeLeaf};
 
 /// The identifier of one logical I/O request.
 ///
@@ -289,8 +289,8 @@ struct Fetch {
 /// disjoint), so that the bytes requested and held for a row group are
 /// bounded by the file's size. For an old parquet-mr file, whose sizes
 /// leave out the dictionary page header (PARQUET-816), each range is then
-/// padded by 100 bytes, within the file. A flat chunk must hold as many
-/// values as its row group has rows.
+/// padded by 100 bytes, within the file. A chunk must hold as many values
+/// as its row group has rows, or more for a column with repetition.
 ///
 /// A read that projects no column ([`Projection::None`](crate::Projection::None))
 /// requests nothing and yields one batch of no columns per row group, of
@@ -342,8 +342,8 @@ pub struct FileDecoder {
 }
 
 impl FileDecoder {
-    /// The decoder of a read of `columns` (the leaves of the fields of
-    /// `schema`, in order) over the row groups of `plan`.
+    /// The decoder of a read of `columns` (the fields of `schema`, in
+    /// order, with their leaves) over the row groups of `plan`.
     pub(crate) fn new(
         metadata: ReaderMetadata,
         schema: SchemaRef,
@@ -906,7 +906,7 @@ impl FileDecoder {
         // file. Each range is checked on its own below; their sum bounds
         // the bytes requested and held for the row group by the file's size.
         let mut total: u64 = 0;
-        for column in self.columns.iter() {
+        for column in self.columns.iter().flat_map(|c| &c.leaves) {
             let Some(chunk) = rg.columns.get(column.leaf) else {
                 return Err(ParquetError::General(format!(
                     "Row group {row_group} has {} column chunks, the schema {} leaves",
@@ -915,7 +915,9 @@ impl FileDecoder {
                 )));
             };
             let name = || column.descriptor.path().parts().join(".");
-            if chunk.num_values != rg.num_rows {
+            // A column with repetition has at least one value per row
+            let repeated = column.descriptor.max_rep_level() > 0;
+            if chunk.num_values != rg.num_rows && !(repeated && chunk.num_values > rg.num_rows) {
                 return Err(ParquetError::General(format!(
                     "The column chunk of {} in row group {row_group} has {} values, its row group \
                      {} rows",
@@ -941,7 +943,8 @@ impl FileDecoder {
                     ))
                 })?;
             let uncompressed = u64::try_from(chunk.total_uncompressed_size).unwrap_or(0);
-            metas.push((ChunkMeta::from_metadata(chunk, range.start)?, uncompressed));
+            let meta = ChunkMeta::from_metadata(chunk, range.start)?.with_rows(rg.num_rows)?;
+            metas.push((meta, uncompressed));
             ranges.push(match self.pad_chunks {
                 true => pad_range(range, file_size),
                 false => range,
@@ -949,7 +952,8 @@ impl FileDecoder {
         }
 
         let row_group_id = u32::try_from(row_group).ok();
-        for (slot, (range, column)) in ranges.into_iter().zip(self.columns.iter()).enumerate() {
+        let leaves = self.columns.iter().flat_map(|c| &c.leaves);
+        for (slot, (range, column)) in ranges.into_iter().zip(leaves).enumerate() {
             let id = RequestId::fresh();
             self.outstanding.insert(
                 id,

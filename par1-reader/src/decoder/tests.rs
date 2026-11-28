@@ -108,10 +108,8 @@ fn a_batch_is_cut_to_its_shortest_column() {
             let columns: Vec<DecodeColumn> = chunks
                 .iter()
                 .zip(schema.fields())
-                .map(|(chunk, field)| DecodeColumn {
-                    leaf: 0,
-                    descriptor: Arc::clone(&chunk.column),
-                    data_type: field.data_type().clone(),
+                .map(|(chunk, field)| {
+                    DecodeColumn::flat(0, Arc::clone(&chunk.column), field.data_type().clone())
                 })
                 .collect();
             let readers: Vec<ColumnChunkReader> = chunks

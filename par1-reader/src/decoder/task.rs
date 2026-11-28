@@ -11,17 +11,85 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 
 use super::{DecodeMetrics, TaskReport};
-use crate::column::{ChunkMeta, ChunkOptions, ColumnChunkReader};
+use crate::column::{ChunkMeta, ChunkOptions, ColumnChunkReader, LeafReader};
+use crate::nested::{NestedField, NestedReader};
 
-/// A projected column of a read: the leaf it decodes and the type of its
-/// arrays. Shared by the decoder and its tasks.
+/// A leaf column a projected column is read from.
 #[derive(Debug)]
-pub(crate) struct DecodeColumn {
+pub(crate) struct DecodeLeaf {
     /// The leaf column in the Parquet schema.
     pub(crate) leaf: usize,
     pub(crate) descriptor: Arc<ColumnDescriptor>,
+}
+
+/// A projected column of a read: the leaves it decodes, the type of its
+/// arrays, and for a nested field how they make them. Shared by the decoder
+/// and its tasks.
+#[derive(Debug)]
+pub(crate) struct DecodeColumn {
+    /// The leaves, in schema order: one for a flat column, those of
+    /// `nested` for a nested field.
+    pub(crate) leaves: Vec<DecodeLeaf>,
     /// The type of the field in the projected schema.
     pub(crate) data_type: DataType,
+    /// The tree of a nested field; `None` for a flat column.
+    pub(crate) nested: Option<Arc<NestedField>>,
+}
+
+impl DecodeColumn {
+    /// The flat column of the leaf `leaf`, of the schema's column
+    /// `descriptor`, read as `data_type`.
+    pub(crate) fn flat(
+        leaf: usize,
+        descriptor: Arc<ColumnDescriptor>,
+        data_type: DataType,
+    ) -> Self {
+        Self {
+            leaves: vec![DecodeLeaf { leaf, descriptor }],
+            data_type,
+            nested: None,
+        }
+    }
+
+    /// The name of the column, for errors: its path in the Parquet schema
+    /// for a flat column, the field's name for a nested one.
+    fn name(&self) -> String {
+        match (&self.nested, self.leaves.first()) {
+            (Some(field), _) => field.root.field.name().clone(),
+            (None, Some(leaf)) => leaf.descriptor.path().parts().join("."),
+            (None, None) => String::new(),
+        }
+    }
+}
+
+/// The reader of a projected column.
+#[derive(Debug)]
+enum Reader {
+    Flat(ColumnChunkReader),
+    Nested(NestedReader),
+}
+
+impl Reader {
+    fn read(&mut self, n: usize) -> Result<ArrayRef> {
+        match self {
+            Self::Flat(r) => r.read(n),
+            Self::Nested(r) => r.read(n),
+        }
+    }
+
+    fn skip(&mut self, n: usize) -> Result<usize> {
+        match self {
+            Self::Flat(r) => r.skip(n),
+            Self::Nested(r) => r.skip(n),
+        }
+    }
+
+    fn rows_left(&self) -> u64 {
+        match self {
+            Self::Flat(r) => r.rows_left(),
+            Self::Nested(r) => r.rows_left(),
+        }
+    }
 }
 
 /// The bytes of one column chunk and what the footer says about it.
@@ -36,13 +104,13 @@ pub(crate) struct TaskChunk {
 /// What a task holds of its columns.
 #[derive(Debug)]
 enum Columns {
-    /// The chunks, before the first batch: the readers are made on the
-    /// thread that runs the task.
+    /// The chunks, one per leaf of each column in order, before the first
+    /// batch: the readers are made on the thread that runs the task.
     Chunks(Vec<TaskChunk>),
     /// One reader per column, and the rows a reader returned beyond the
     /// last batch (when another column of it returned fewer).
     Open {
-        readers: Vec<ColumnChunkReader>,
+        readers: Vec<Reader>,
         pending: Vec<Option<ArrayRef>>,
     },
     /// The task failed.
@@ -62,8 +130,9 @@ enum Columns {
 /// A batch is shorter than the batch size also when a column cannot hold
 /// more of the rows in one array (a `Utf8` or `Binary` column past the
 /// 2 GiB of its 32-bit offsets, a `FixedSizeBinary` column past 2 GiB of
-/// values): the batch is cut to the rows every column holds, and the next
-/// one starts after them.
+/// values), or when the rows of a nested column hold many values (see
+/// `NestedReader::read`): the batch is cut to the rows every column holds,
+/// and the next one starts after them.
 #[derive(Debug)]
 pub struct DecodeTask {
     row_group: usize,
@@ -82,7 +151,8 @@ pub struct DecodeTask {
 
 impl DecodeTask {
     /// A task that decodes `row_range` of `row_group` from `chunks`, one per
-    /// column of `columns`, in batches of `batch_size` rows.
+    /// leaf of each column of `columns` in order, in batches of `batch_size`
+    /// rows.
     pub(crate) fn new(
         row_group: usize,
         row_range: Range<usize>,
@@ -99,7 +169,7 @@ impl DecodeTask {
         let batches: usize = chunks
             .iter()
             .map(|c| {
-                let per_row = c.uncompressed_size / c.meta.num_values.max(1);
+                let per_row = c.uncompressed_size / c.meta.num_rows.max(1);
                 usize::try_from(per_row)
                     .unwrap_or(usize::MAX)
                     .saturating_mul(rows)
@@ -142,7 +212,7 @@ impl DecodeTask {
         );
         task.state = Columns::Open {
             pending: vec![None; readers.len()],
-            readers,
+            readers: readers.into_iter().map(Reader::Flat).collect(),
         };
         task
     }
@@ -223,27 +293,65 @@ impl DecodeTask {
         }
     }
 
-    /// Makes the column readers and skips the rows before the range.
-    fn open(&mut self, chunks: Vec<TaskChunk>) -> Result<()> {
-        let mut readers = Vec::with_capacity(chunks.len());
-        for (column, chunk) in self.columns.iter().zip(chunks) {
-            let mut reader = ColumnChunkReader::try_new(
+    /// Makes the reader of `column` from its chunks.
+    fn reader(
+        &self,
+        column: &DecodeColumn,
+        chunks: &mut impl Iterator<Item = TaskChunk>,
+    ) -> Result<Reader> {
+        let mut chunk = || {
+            chunks.next().ok_or_else(|| {
+                ParquetError::General(format!("The task has no chunk of {}", column.name()))
+            })
+        };
+        let Some(field) = &column.nested else {
+            let (Some(leaf), chunk) = (column.leaves.first(), chunk()?) else {
+                return Err(ParquetError::General(format!(
+                    "{} has no leaf",
+                    column.name()
+                )));
+            };
+            let reader = ColumnChunkReader::try_new(
                 chunk.data,
-                &column.descriptor,
+                &leaf.descriptor,
                 &chunk.meta,
                 &column.data_type,
                 &self.options,
             )?;
             debug_assert_eq!(reader.data_type(), &column.data_type);
+            return Ok(Reader::Flat(reader));
+        };
+        let mut leaves = Vec::with_capacity(column.leaves.len());
+        for (leaf, plan) in column.leaves.iter().zip(&field.leaves) {
+            let chunk = chunk()?;
+            leaves.push(LeafReader::try_new(
+                chunk.data,
+                &leaf.descriptor,
+                &chunk.meta,
+                &plan.data_type,
+                &self.options,
+                plan.shape.clone(),
+            )?);
+        }
+        Ok(Reader::Nested(NestedReader::new(Arc::clone(field), leaves)))
+    }
+
+    /// Makes the column readers and skips the rows before the range.
+    fn open(&mut self, chunks: Vec<TaskChunk>) -> Result<()> {
+        let mut readers = Vec::with_capacity(self.columns.len());
+        let mut chunks = chunks.into_iter();
+        let columns = Arc::clone(&self.columns);
+        for column in columns.iter() {
+            let mut reader = self.reader(column, &mut chunks)?;
             let skip = self.row_range.start;
             if skip > 0 {
                 let skipped = reader.skip(skip)?;
                 if skipped != skip {
-                    return Err(chunk_ended(&column.descriptor, self.row_group));
+                    return Err(chunk_ended(column, self.row_group));
                 }
             }
             if reader.rows_left() < self.row_range.len() as u64 {
-                return Err(chunk_ended(&column.descriptor, self.row_group));
+                return Err(chunk_ended(column, self.row_group));
             }
             readers.push(reader);
         }
@@ -292,7 +400,7 @@ impl DecodeTask {
                 None => reader.read(want)?,
             };
             if array.is_empty() {
-                return Err(chunk_ended(&column.descriptor, self.row_group));
+                return Err(chunk_ended(column, self.row_group));
             }
             rows = rows.min(array.len());
             arrays.push(array);
@@ -316,10 +424,10 @@ fn arrow_error(e: arrow_schema::ArrowError) -> ParquetError {
 }
 
 /// The error of a column chunk that ends before the rows its footer gives.
-fn chunk_ended(column: &ColumnDescriptor, row_group: usize) -> ParquetError {
+fn chunk_ended(column: &DecodeColumn, row_group: usize) -> ParquetError {
     ParquetError::General(format!(
         "The column chunk of {} in row group {row_group} ends before its rows",
-        column.path().parts().join(".")
+        column.name()
     ))
 }
 

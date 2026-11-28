@@ -45,11 +45,15 @@ pub(super) enum DataKind {
         /// The levels of the page, as its header gives them.
         num_values: u32,
         def_level_encoding: EncodingCode,
+        rep_level_encoding: EncodingCode,
     },
     /// A Data Page v2: the levels come first, never compressed.
     V2 {
         rep_levels_len: usize,
         def_levels_len: usize,
+        /// The rows of the page, as its header gives them: a page of a
+        /// column with repetition starts at a row and ends at its end.
+        num_rows: u32,
     },
 }
 
@@ -57,8 +61,8 @@ pub(super) enum DataKind {
 #[derive(Debug, Clone)]
 pub(super) struct DataHeader {
     pub(super) body: Body,
-    /// The rows (levels: the column is flat) of the page that the chunk
-    /// reads: those of its header, but no more than the footer gives the
+    /// The levels of the page that the chunk reads (its rows, for a flat
+    /// column): those of its header, but no more than the footer gives the
     /// chunk once the pages before it are counted.
     pub(super) rows: usize,
     /// The encoding of the values.
@@ -212,10 +216,9 @@ impl Pages {
                     kind: DataKind::V1 {
                         num_values: d.num_values,
                         def_level_encoding: d.def_level_encoding,
+                        rep_level_encoding: d.rep_level_encoding,
                     },
                 }),
-                // `num_rows` is not used: the column is flat, its rows are
-                // its levels
                 PageKind::DataPageV2(d) => {
                     let rep_levels_len = d.rep_levels_byte_len as usize;
                     let def_levels_len = d.def_levels_byte_len as usize;
@@ -229,6 +232,7 @@ impl Pages {
                         kind: DataKind::V2 {
                             rep_levels_len,
                             def_levels_len,
+                            num_rows: d.num_rows,
                         },
                     })
                 }
