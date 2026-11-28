@@ -1,0 +1,50 @@
+[package]
+name = "par1-reader"
+version = { workspace = true }
+license = { workspace = true }
+description = "High-performance Apache Parquet reader into Apache Arrow record batches"
+authors = { workspace = true }
+repository = { workspace = true }
+documentation = "https://docs.rs/par1-reader"
+categories = { workspace = true }
+keywords = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+par1-arrow = { workspace = true }
+par1-compress = { workspace = true }
+par1-kernel = { workspace = true }
+par1-format = { workspace = true }
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-schema = { workspace = true }
+# The byte buffers of the I/O traits: they become Arrow buffers without a
+# copy, and `arrow-buffer` already depends on them.
+bytes = { version = "1.1", default-features = false, features = ["std"] }
+
+[features]
+# All codecs enabled by default.
+default = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
+# Enable Snappy
+snap = ["par1-compress/snap"]
+# Enable Brotli
+brotli = ["par1-compress/brotli"]
+# Enable LZ4 and LZ4_RAW
+lz4 = ["par1-compress/lz4"]
+# Enable ZSTD
+zstd = ["par1-compress/zstd"]
+# Enable GZIP with flate2's default Rust backend
+flate2-rust_backend = ["par1-compress/flate2-rust_backend"]
+# Enable GZIP with flate2's zlib-rs backend
+flate2-zlib-rs = ["par1-compress/flate2-zlib-rs"]
+
+[lib]
+name = "par1_reader"
+bench = false
+
+[lints]
+workspace = true

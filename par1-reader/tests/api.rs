@@ -1,0 +1,183 @@
+//! The public API as a caller sees it: the usage example of the design, and
+//! the shapes of the filter and evaluator types.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use arrow_array::{Array, BooleanArray, RecordBatch};
+use arrow_schema::DataType;
+use bytes::Bytes;
+use par1_reader::*;
+
+/// Every column of every row.
+fn read_all(path: &Path) -> Result<usize> {
+    let mut rows = 0;
+    for batch in ArrowReader::open(std::fs::File::open(path)?)? {
+        let batch: RecordBatch = batch?;
+        rows += batch.num_rows();
+    }
+    Ok(rows)
+}
+
+/// Two columns, the rows with `id > 100`, at most 1000 of them.
+fn read_some(path: &Path) -> Result<usize> {
+    let file = std::fs::File::open(path)?;
+    let meta = ReaderMetadata::open(&file, OpenOptions::default())?; // reads the footer; cacheable
+    let reader = ReadBuilder::new(meta)
+        .with_projection(Projection::names(["id", "name"]))
+        .with_filter(Filter::Column {
+            target: ColumnTarget::Name("id".into()),
+            predicate: ColumnPredicate::Range {
+                lower: Some((ScalarValue::Int64(100), false)),
+                upper: None,
+            },
+            null_allowed: false,
+        })
+        .with_limit(1000)
+        .build_reader(file)?;
+    let mut rows = 0;
+    for batch in reader {
+        rows += batch?.num_rows();
+    }
+    Ok(rows)
+}
+
+fn temp_file(data: &[u8]) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("par1-reader-api-{}", std::process::id()));
+    std::fs::File::create(&path)
+        .unwrap()
+        .write_all(data)
+        .unwrap();
+    path
+}
+
+#[test]
+fn the_usage_example_runs_into_nyi() {
+    let path = temp_file(b"PAR1 not really PAR1");
+    let all = read_all(&path);
+    let some = read_some(&path);
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(all, Err(ParquetError::NYI(_))), "{all:?}");
+    assert!(matches!(some, Err(ParquetError::NYI(_))), "{some:?}");
+
+    let missing = read_all(Path::new("/nonexistent/par1-reader"));
+    assert!(
+        matches!(&missing, Err(ParquetError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound),
+        "{missing:?}"
+    );
+}
+
+#[test]
+fn metadata_opens_through_any_source() {
+    let bytes = Bytes::from_static(b"PAR1");
+    let shared: Arc<dyn ReadAt> = Arc::new(bytes.clone());
+    for source in [&bytes as &dyn ReadAt, &shared] {
+        let e = ReaderMetadata::open(source, OpenOptions::default()).unwrap_err();
+        assert!(matches!(e, ParquetError::NYI(_)), "{e}");
+    }
+    let e = MetadataDecoder::from_suffix(3, bytes, OpenOptions::default()).unwrap_err();
+    assert!(matches!(e, ParquetError::InvalidInput(_)), "{e}");
+}
+
+struct Lowercase;
+
+impl ArrayEvaluator for Lowercase {
+    fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray> {
+        Ok(BooleanArray::from(vec![true; values.len()]))
+    }
+}
+
+struct Bound(u64);
+
+impl DynamicColumnFilter for Bound {
+    fn generation(&self) -> u64 {
+        self.0
+    }
+
+    fn current(&self) -> Option<ColumnPredicate> {
+        Some(ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(
+            b"x",
+        ))))
+    }
+}
+
+#[test]
+fn filters_take_evaluators_and_closures() {
+    let filters = vec![
+        Filter::ColumnEval {
+            target: ColumnTarget::Path(vec!["a".into(), "b.c".into()]),
+            evaluator: Arc::new(Lowercase),
+        },
+        Filter::DynamicColumn {
+            target: ColumnTarget::FieldId(3),
+            source: Arc::new(Bound(7)),
+        },
+        Filter::Batch {
+            projection: Projection::leaves([0, 2]),
+            evaluator: Arc::new(|batch: &RecordBatch| {
+                Ok(BooleanArray::from(vec![false; batch.num_rows()]))
+            }),
+        },
+        Filter::Column {
+            target: ColumnTarget::Leaf(1),
+            predicate: ColumnPredicate::In(Arc::from([
+                ScalarValue::Int32(1),
+                ScalarValue::Int32(2),
+            ])),
+            null_allowed: true,
+        },
+    ];
+    // Shared with another thread.
+    let moved = filters.clone();
+    std::thread::spawn(move || drop(moved)).join().unwrap();
+    let text = format!("{filters:?}");
+    assert!(
+        text.contains("generation: 7") && text.contains("Leaf(1)"),
+        "{text}"
+    );
+    assert!(!Lowercase.null_matches());
+}
+
+#[test]
+fn settings_values() {
+    assert_eq!(
+        Projection::paths([["a", "b"]]),
+        Projection::Paths(vec![vec!["a".to_string(), "b".to_string()]])
+    );
+    assert_eq!(Projection::all(), Projection::All);
+    assert_eq!(Projection::none(), Projection::None);
+    assert_eq!(Projection::field_ids([4]), Projection::FieldIds(vec![4]));
+    assert_eq!(Projection::roots([1]), Projection::Roots(vec![1]));
+    let VirtualColumn::RowNumber(field) = VirtualColumn::row_number("rn") else {
+        panic!()
+    };
+    assert_eq!(
+        (field.name().as_str(), field.data_type()),
+        ("rn", &DataType::Int64)
+    );
+    let VirtualColumn::RowGroupIndex(field) = VirtualColumn::row_group_index("rg") else {
+        panic!()
+    };
+    assert_eq!(field.data_type(), &DataType::Int32);
+    let spec = RowGroupSpec::all(3);
+    assert!(spec.apply_filters && spec.selection.is_none());
+    assert_eq!(PruningOptions::default(), PruningOptions::ALL);
+    const {
+        assert!(
+            PruningOptions::DECODE_ONLY.dictionary_pages && !PruningOptions::DECODE_ONLY.page_index
+        )
+    };
+    assert_eq!(FetchPolicy::default(), FetchPolicy::Adaptive);
+    assert_eq!(FilterOrder::default(), FilterOrder::Adaptive);
+    let options = SchemaOptions::default();
+    assert!(options.use_embedded_arrow_schema && options.utf8_mode == Utf8Mode::Strict);
+    assert_eq!(OpenOptions::default().page_index, PageIndexPolicy::Skip);
+    assert_eq!(FieldMatching::default(), FieldMatching::Name);
+    assert_eq!(
+        StatisticsTrustPolicy::default(),
+        StatisticsTrustPolicy::SpecCompliant
+    );
+    let page_index = ParquetPageIndex::default();
+    assert!(!page_index.has_column_indexes() && page_index.offset_index(0, 0).is_none());
+}

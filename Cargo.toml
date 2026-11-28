@@ -6,6 +6,7 @@ members = [
     "par1-compress",
     "par1-arrow",
     "par1-writer",
+    "par1-reader",
     "par1-compat",
     "par1-bench",
 ]
@@ -27,6 +28,7 @@ par1-kernel = { version = "0.1.0", path = "./par1-kernel" }
 par1-compress = { version = "0.1.0", path = "./par1-compress", default-features = false }
 par1-arrow = { version = "0.1.0", path = "./par1-arrow" }
 par1-writer = { version = "0.1.0", path = "./par1-writer", default-features = false }
+par1-reader = { version = "0.1.0", path = "./par1-reader", default-features = false }
 par1-compat = { version = "0.1.0", path = "./par1-compat", default-features = false }
 arrow = { version = "60.2.0", default-features = false }
 arrow-array = "60.2.0"

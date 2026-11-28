@@ -228,7 +228,7 @@ fn errors_keep_variant_and_message() {
             ParquetError::General("g".to_string()),
             ParquetError::NYI("n".to_string()),
             ParquetError::EOF("e".to_string()),
-            ParquetError::External(Box::new(std::io::Error::other("io"))),
+            ParquetError::External(Box::new(std::fmt::Error)),
         ]
     };
     for (n, text) in native()
@@ -244,11 +244,30 @@ fn errors_keep_variant_and_message() {
     assert!(matches!(&arrow, PqError::ArrowError(m) if m == "a"));
     let back = error_from_parquet(arrow);
     assert!(matches!(&back, ParquetError::InvalidInput(m) if m == "a"));
-    let io = error_to_parquet(ParquetError::External(Box::new(std::io::Error::other("x"))));
-    let PqError::External(e) = io else {
+    // `parquet` holds I/O errors in `External`; they come back as `Io`.
+    let kind = std::io::ErrorKind::UnexpectedEof;
+    let io = error_to_parquet(ParquetError::Io(std::io::Error::new(kind, "x")));
+    let PqError::External(e) = &io else {
         panic!("{io:?}")
     };
-    assert!(e.downcast_ref::<std::io::Error>().is_some());
+    assert!(
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == kind)
+    );
+    let back = error_from_parquet(io);
+    assert!(matches!(&back, ParquetError::Io(e) if e.kind() == kind && e.to_string() == "x"));
+    let back = error_from_parquet(PqError::from(std::io::Error::other("y")));
+    assert!(matches!(&back, ParquetError::Io(e) if e.to_string() == "y"));
+    let io = error_to_parquet(ParquetError::External(Box::new(std::io::Error::other("z"))));
+    assert!(matches!(error_from_parquet(io), ParquetError::Io(_)));
+
+    let crc = ParquetError::ChecksumMismatch {
+        offset: 4,
+        expected: 1,
+        actual: 2,
+    };
+    let text = crc.to_string();
+    assert!(matches!(error_to_parquet(crc), PqError::General(m) if m == text));
 
     // The variants without a native counterpart.
     let e = error_from_parquet(PqError::IndexOutOfBound(3, 2));

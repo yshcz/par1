@@ -1,0 +1,310 @@
+//! The I/O traits the reader reads through, and the planner that coalesces,
+//! splits and budgets its requests.
+//!
+//! A source only hands out the bytes of a range: [`ReadAt`] (sync) and
+//! [`AsyncReadAt`] (async) both take `&self`, so many requests can be in
+//! flight at once. Coalescing, priorities, the memory budget and caching
+//! belong to the reader ([`IoPlanner`]); the source only describes itself
+//! through [`IoHints`].
+
+use std::fs::File;
+use std::future::Future;
+use std::io;
+use std::ops::Range;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use bytes::Bytes;
+
+mod planner;
+
+pub use planner::{IoBudget, IoPlanner, PhysicalRead, PhysicalReadId};
+
+/// The future of an [`AsyncReadAt`] request: boxed, `Send` and `'static`, so
+/// that the trait stays dyn-compatible and a caller can spawn the future on
+/// a runtime of its own.
+pub type IoFuture<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'static>>;
+
+/// What a source tells the reader about its storage.
+///
+/// The constants are trade-offs taken from other readers, not measurements.
+/// A source with other needs starts from one of them and changes fields:
+///
+/// ```
+/// # use par1_reader::io::IoHints;
+/// let mut hints = IoHints::REMOTE;
+/// hints.coalesce_gap = 0; // the client coalesces already
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IoHints {
+    /// Two ranges at most this many bytes apart are read as one request.
+    pub coalesce_gap: u64,
+    /// A request larger than this many bytes is split into several.
+    pub max_request: u64,
+    /// The number of requests worth having in flight on one file at once.
+    pub concurrency: usize,
+    /// The size of the first read of the file's tail when the footer's
+    /// length is not known.
+    pub footer_prefetch: u64,
+    /// The bytes are in memory already (a buffer, an mmap): every request is
+    /// answered at once, without coalescing and without a byte budget.
+    pub in_memory: bool,
+}
+
+impl IoHints {
+    /// A local file: coalesce within 16 KiB, requests up to 8 MiB, 8 in
+    /// flight, a 64 KiB footer guess.
+    pub const LOCAL: Self = Self {
+        coalesce_gap: 16 * 1024,
+        max_request: 8 * 1024 * 1024,
+        concurrency: 8,
+        footer_prefetch: 64 * 1024,
+        in_memory: false,
+    };
+
+    /// An object store: coalesce within 1 MiB, requests up to 16 MiB, 16 in
+    /// flight, a 512 KiB footer guess.
+    pub const REMOTE: Self = Self {
+        coalesce_gap: 1024 * 1024,
+        max_request: 16 * 1024 * 1024,
+        concurrency: 16,
+        footer_prefetch: 512 * 1024,
+        in_memory: false,
+    };
+
+    /// Bytes in memory: no coalescing, no splitting, no budget, a 64 KiB
+    /// footer guess.
+    pub const IN_MEMORY: Self = Self {
+        coalesce_gap: 0,
+        max_request: u64::MAX,
+        concurrency: 1,
+        footer_prefetch: 64 * 1024,
+        in_memory: true,
+    };
+}
+
+/// A source of positioned, synchronous reads (`pread`): no cursor, shared
+/// by reference across threads.
+///
+/// Dyn-compatible. Implemented for [`Bytes`] (memory, or an mmap through
+/// [`Bytes::from_owner`]), [`std::fs::File`], and for `&R`, [`Arc<R>`] and
+/// [`Box<R>`] of a source `R`.
+pub trait ReadAt: Send + Sync {
+    /// The length of the source in bytes.
+    fn size(&self) -> io::Result<u64>;
+
+    /// Reads exactly the bytes of `range`.
+    ///
+    /// A range that ends past the end of the source, or a short read, is an
+    /// error of kind [`UnexpectedEof`](io::ErrorKind::UnexpectedEof); a range
+    /// whose start is after its end is one of kind
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput). Neither panics.
+    fn read_at(&self, range: Range<u64>) -> io::Result<Bytes>;
+
+    /// Reads several ranges, returning one buffer per range in the same
+    /// order, or the first error. The default calls [`Self::read_at`] for
+    /// each range in turn.
+    fn read_ranges(&self, ranges: &[Range<u64>]) -> io::Result<Vec<Bytes>> {
+        ranges.iter().map(|r| self.read_at(r.clone())).collect()
+    }
+
+    /// The storage hints of this source; the default is [`IoHints::LOCAL`].
+    fn hints(&self) -> IoHints {
+        IoHints::LOCAL
+    }
+}
+
+/// A source of positioned, asynchronous reads.
+///
+/// Every method takes `&self` and returns a `'static` future, so that many
+/// requests can be in flight at once and the caller can spawn them on an
+/// I/O runtime. Dyn-compatible. Implemented for [`Arc<R>`] and [`Box<R>`]
+/// of a source `R`.
+pub trait AsyncReadAt: Send + Sync + 'static {
+    /// The length of the source in bytes.
+    fn size(&self) -> IoFuture<u64>;
+
+    /// Reads exactly the bytes of `range`, with the errors of
+    /// [`ReadAt::read_at`].
+    fn read_at(&self, range: Range<u64>) -> IoFuture<Bytes>;
+
+    /// Reads the last `len` bytes and the length of the source in one round
+    /// trip, for a store with suffix requests. The future resolves to
+    /// `(size, tail)` with `tail.len() == min(len, size)`.
+    ///
+    /// `None` (the default) means the store has none; the reader then calls
+    /// [`Self::size`] and [`Self::read_at`]. A default that did so itself
+    /// cannot exist: the `'static` future cannot borrow `self`.
+    fn read_suffix(&self, _len: u64) -> Option<IoFuture<(u64, Bytes)>> {
+        None
+    }
+
+    /// Reads several ranges, one future per range, in the same order; the
+    /// futures may resolve in any order. The default calls
+    /// [`Self::read_at`] for each range.
+    fn read_ranges(&self, ranges: &[Range<u64>]) -> Vec<IoFuture<Bytes>> {
+        ranges.iter().map(|r| self.read_at(r.clone())).collect()
+    }
+
+    /// The storage hints of this source; the default is [`IoHints::REMOTE`].
+    fn hints(&self) -> IoHints {
+        IoHints::REMOTE
+    }
+}
+
+/// The length of `range`, or an error if it is reversed or ends past `size`.
+fn checked_len(range: &Range<u64>, size: u64) -> io::Result<u64> {
+    if range.start > range.end {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("reversed range {}..{}", range.start, range.end),
+        ));
+    }
+    if range.end > size {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "range {}..{} ends past the end of the {size}-byte source",
+                range.start, range.end
+            ),
+        ));
+    }
+    Ok(range.end - range.start)
+}
+
+/// Memory, or an mmap wrapped with [`Bytes::from_owner`]: reads are
+/// zero-copy slices.
+impl ReadAt for Bytes {
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.len() as u64)
+    }
+
+    fn read_at(&self, range: Range<u64>) -> io::Result<Bytes> {
+        checked_len(&range, self.len() as u64)?;
+        // Both ends are at most `self.len()`, a `usize`.
+        Ok(self.slice(range.start as usize..range.end as usize))
+    }
+
+    fn hints(&self) -> IoHints {
+        IoHints::IN_MEMORY
+    }
+}
+
+/// Positioned reads (`pread` on Unix, `seek_read` on Windows) into a new
+/// buffer per range. Each read checks the range against the file's current
+/// length first, so that a range past the end fails before it allocates.
+/// On Windows a read moves the file cursor.
+impl ReadAt for File {
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+
+    fn read_at(&self, range: Range<u64>) -> io::Result<Bytes> {
+        let len = checked_len(&range, self.size()?)?;
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        let len = usize::try_from(len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!("a {len}-byte read does not fit in memory"),
+            )
+        })?;
+        let mut buf = vec![0; len];
+        read_exact_at(self, &mut buf, range.start)?;
+        Ok(Bytes::from(buf))
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the file ended before the range did",
+                ));
+            }
+            Ok(n) => {
+                buf = std::mem::take(&mut buf).get_mut(n..).ok_or_else(|| {
+                    io::Error::other("seek_read reported more bytes than asked for")
+                })?;
+                offset = offset.saturating_add(n as u64);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(_file: &File, _buf: &mut [u8], _offset: u64) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "positioned file reads are not supported on this platform",
+    ))
+}
+
+macro_rules! forward_read_at {
+    ($($ty:ty),*) => {$(
+        impl<R: ReadAt + ?Sized> ReadAt for $ty {
+            fn size(&self) -> io::Result<u64> {
+                (**self).size()
+            }
+
+            fn read_at(&self, range: Range<u64>) -> io::Result<Bytes> {
+                (**self).read_at(range)
+            }
+
+            fn read_ranges(&self, ranges: &[Range<u64>]) -> io::Result<Vec<Bytes>> {
+                (**self).read_ranges(ranges)
+            }
+
+            fn hints(&self) -> IoHints {
+                (**self).hints()
+            }
+        }
+    )*};
+}
+
+forward_read_at!(&R, Arc<R>, Box<R>);
+
+macro_rules! forward_async_read_at {
+    ($($ty:ty),*) => {$(
+        impl<R: AsyncReadAt + ?Sized> AsyncReadAt for $ty {
+            fn size(&self) -> IoFuture<u64> {
+                (**self).size()
+            }
+
+            fn read_at(&self, range: Range<u64>) -> IoFuture<Bytes> {
+                (**self).read_at(range)
+            }
+
+            fn read_suffix(&self, len: u64) -> Option<IoFuture<(u64, Bytes)>> {
+                (**self).read_suffix(len)
+            }
+
+            fn read_ranges(&self, ranges: &[Range<u64>]) -> Vec<IoFuture<Bytes>> {
+                (**self).read_ranges(ranges)
+            }
+
+            fn hints(&self) -> IoHints {
+                (**self).hints()
+            }
+        }
+    )*};
+}
+
+forward_async_read_at!(Arc<R>, Box<R>);
+
+#[cfg(test)]
+mod tests;
