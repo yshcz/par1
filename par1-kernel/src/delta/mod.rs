@@ -3,8 +3,12 @@
 
 pub mod binary_packed;
 pub mod byte_array;
+pub mod decode;
+pub mod decode_bytes;
 pub mod length;
 
 pub use binary_packed::{DeltaBitPackEncoder, DeltaInt, DeltaLayout};
 pub use byte_array::DeltaByteArrayEncoder;
+pub use decode::{DeltaBitPackDecoder, DeltaValue};
+pub use decode_bytes::{DeltaByteArrayDecoder, DeltaLengthDecoder};
 pub use length::DeltaLengthEncoder;

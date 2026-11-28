@@ -1,0 +1,1202 @@
+//! `DELTA_BINARY_PACKED` decoding of `INT32` and `INT64` values, under the
+//! [decoding contract](crate#decoding-contract).
+//!
+//! [`DeltaBitPackDecoder`] decodes a page `n` values at a time. A miniblock is
+//! unpacked up to 128 deltas per call of the unpack kernel, then turned into
+//! values by a prefix sum over the unpacked deltas; a miniblock of bit width
+//! 0, whose deltas are all the min delta, is a fill or an arithmetic
+//! progression without unpacking.
+//!
+//! The constructor walks the block headers of the whole page, without
+//! unpacking anything, so that it knows the exact end of the encoded values
+//! ([`DeltaBitPackDecoder::end`], where the bytes of `DELTA_LENGTH_BYTE_ARRAY`
+//! and the suffix lengths of `DELTA_BYTE_ARRAY` start), and every later read
+//! is within the bytes present.
+//!
+//! What is accepted, chosen so that nothing a writer is known to produce
+//! fails:
+//!
+//! - Arithmetic wraps in the width of the values, as the format specifies. For
+//!   `INT32`, a first value or min delta outside the range of `i32` is taken
+//!   modulo `2^32`, and deltas may be packed in up to 64 bits, of which the
+//!   low 32 count: a writer that computes the deltas of `INT32` values in 64
+//!   bits needs 33.
+//! - The bit widths of the miniblocks after the last value are neither checked
+//!   nor used, as the format allows any value there.
+//! - The last miniblock is padded to its full length, as the format requires
+//!   and as parquet-java, Arrow C++, arrow-rs, DuckDB, polars and par1 write
+//!   it. If the input ends before the padding does, the stream ends after
+//!   the bytes of the last value, which is then also [`DeltaBitPackDecoder::end`].
+//! - The layout must have miniblocks of a positive multiple of 32 values,
+//!   which the unpacking needs, but blocks need not be a multiple of 128
+//!   values; it is not checked at all in a page of at most one value, which
+//!   has no block.
+//! - An empty input is a page of no values, as some writers leave for a page
+//!   of nulls only. Bytes after the end are ignored.
+//!
+//! Errors: varints longer than 10 bytes or above `u64::MAX`, counts and
+//! layouts that do not fit `usize`, zero miniblocks, miniblocks of a length
+//! that is not a multiple of 32, a bit width above 64 in a miniblock that
+//! holds values, and blocks that end past the input.
+//!
+//! A block of bit width 0 of a few bytes stands for any number of values, so
+//! the caller bounds the counts it asks for by its batch size.
+
+use std::mem::MaybeUninit;
+
+use par1_format::errors::{ParquetError, Result};
+
+use super::binary_packed::DeltaInt;
+use crate::bitpack::unpack32;
+use crate::buffers::reserve;
+
+/// Deltas unpacked per call of the unpack kernel: 4 groups of 32.
+const CHUNK: usize = 128;
+
+/// The widest bit width of a delta.
+const MAX_WIDTH: u8 = 64;
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for i32 {}
+    impl Sealed for i64 {}
+}
+
+/// A physical type that [`DeltaBitPackDecoder`] decodes: `i32` or `i64`.
+pub trait DeltaValue: DeltaInt + sealed::Sealed {
+    /// The unsigned integer of the width of the type, in which the arithmetic
+    /// wraps.
+    #[doc(hidden)]
+    type Lane: Copy + Default + PartialEq + Send + Sync + std::fmt::Debug + 'static;
+
+    /// The low bits of `v`.
+    #[doc(hidden)]
+    fn lane(v: u64) -> Self::Lane;
+
+    #[doc(hidden)]
+    fn add(a: Self::Lane, b: Self::Lane) -> Self::Lane;
+
+    /// `a * k`, wrapping.
+    #[doc(hidden)]
+    fn mul(a: Self::Lane, k: usize) -> Self::Lane;
+
+    #[doc(hidden)]
+    fn value(lane: Self::Lane) -> Self;
+
+    /// Unpacks the `out.len() / 32` groups of 32 values of `width` (1 to 64)
+    /// bits at the front of `src` to `out`, the low bits of each; bytes past
+    /// the end of `src` read as zeros.
+    #[doc(hidden)]
+    fn unpack(width: u8, src: &[u8], out: &mut [Self::Lane]);
+}
+
+/// Expands `$body` once for each `$i` in `0..32`, so that every index is a constant.
+macro_rules! unroll32 {
+    ($i:ident => $body:block) => {
+        unroll32!(@ $i $body; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)
+    };
+    (@ $i:ident $body:block; $($n:literal)*) => {
+        $({
+            let $i: usize = $n;
+            $body
+        })*
+    };
+}
+
+/// The bytes of `src` from `start` on, at most 256, padded with zeros to 256:
+/// a group of 32 values of at most 64 bits.
+#[cold]
+#[inline(never)]
+fn padded(src: &[u8], start: usize) -> [u8; 256] {
+    let mut buf = [0u8; 256];
+    let tail = src.get(start..).unwrap_or_default();
+    let k = tail.len().min(buf.len());
+    buf[..k].copy_from_slice(&tail[..k]);
+    buf
+}
+
+/// Unpacks 32 values of `W` (33 to 64) bits each from the first `4 * W` bytes
+/// of `input`, LSB first.
+#[inline(always)]
+fn unpack32_wide<const W: usize>(input: &[u8]) -> [u64; 32] {
+    let input = &input[..4 * W];
+    // One word more than the values span, so that a value read across two
+    // words never indexes past the end
+    let mut words = [0u64; 33];
+    let (whole, half) = input.as_chunks::<8>();
+    for (w, c) in words.iter_mut().zip(whole) {
+        *w = u64::from_le_bytes(*c);
+    }
+    if let Some(h) = half.first_chunk::<4>() {
+        words[whole.len()] = u32::from_le_bytes(*h).into();
+    }
+
+    let mask = u64::MAX >> (64 - W);
+    let mut out = [0u64; 32];
+    unroll32!(i => {
+        let bit = i * W;
+        let (w, s) = (bit / 64, bit % 64);
+        let mut v = words[w] >> s;
+
+        if s + W > 64 {
+            v |= words[w + 1] << (64 - s);
+        }
+
+        out[i] = v & mask;
+    });
+    out
+}
+
+/// [`DeltaValue::unpack`] at a bit width `W` of 1 to 32.
+#[inline(always)]
+fn unpack_narrow<const W: usize, L: Copy>(src: &[u8], out: &mut [L], conv: impl Fn(u32) -> L) {
+    for (g, dst) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        let start = 4 * W * g;
+        let values = match src.get(start..start + 4 * W) {
+            Some(bytes) => unpack32::<W>(bytes),
+            None => unpack32::<W>(&padded(src, start)),
+        };
+        *dst = values.map(&conv);
+    }
+}
+
+/// [`DeltaValue::unpack`] at a bit width `W` of 33 to 64.
+#[inline(always)]
+fn unpack_wide<const W: usize, L: Copy>(src: &[u8], out: &mut [L], conv: impl Fn(u64) -> L) {
+    for (g, dst) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        let start = 4 * W * g;
+        let values = match src.get(start..start + 4 * W) {
+            Some(bytes) => unpack32_wide::<W>(bytes),
+            None => unpack32_wide::<W>(&padded(src, start)),
+        };
+        *dst = values.map(&conv);
+    }
+}
+
+/// Unpacks at the bit width `$width`, a constant in each arm.
+macro_rules! by_width {
+    ($width:expr, $src:expr, $out:expr, $narrow:expr, $wide:expr) => {
+        by_width!(@ $width, $src, $out, $narrow, $wide;
+            [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32]
+            [33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64])
+    };
+    (@ $width:expr, $src:expr, $out:expr, $narrow:expr, $wide:expr;
+        [$($n:literal)*] [$($w:literal)*]) => {
+        match $width {
+            $($n => unpack_narrow::<$n, _>($src, $out, $narrow),)*
+            $($w => unpack_wide::<$w, _>($src, $out, $wide),)*
+            _ => $out.fill(Default::default()),
+        }
+    };
+}
+
+impl DeltaValue for i32 {
+    type Lane = u32;
+
+    #[inline(always)]
+    fn lane(v: u64) -> u32 {
+        v as u32
+    }
+
+    #[inline(always)]
+    fn add(a: u32, b: u32) -> u32 {
+        a.wrapping_add(b)
+    }
+
+    #[inline(always)]
+    fn mul(a: u32, k: usize) -> u32 {
+        a.wrapping_mul(k as u32)
+    }
+
+    #[inline(always)]
+    fn value(lane: u32) -> i32 {
+        lane as i32
+    }
+
+    #[inline]
+    fn unpack(width: u8, src: &[u8], out: &mut [u32]) {
+        by_width!(width, src, out, |v| v, |v: u64| v as u32);
+    }
+}
+
+impl DeltaValue for i64 {
+    type Lane = u64;
+
+    #[inline(always)]
+    fn lane(v: u64) -> u64 {
+        v
+    }
+
+    #[inline(always)]
+    fn add(a: u64, b: u64) -> u64 {
+        a.wrapping_add(b)
+    }
+
+    #[inline(always)]
+    fn mul(a: u64, k: usize) -> u64 {
+        a.wrapping_mul(k as u64)
+    }
+
+    #[inline(always)]
+    fn value(lane: u64) -> i64 {
+        lane as i64
+    }
+
+    #[inline]
+    fn unpack(width: u8, src: &[u8], out: &mut [u64]) {
+        by_width!(width, src, out, u64::from, |v| v);
+    }
+}
+
+#[cold]
+fn eof(what: &str) -> ParquetError {
+    ParquetError::EOF(format!("DELTA_BINARY_PACKED stream ends before {what}"))
+}
+
+#[cold]
+fn invalid(what: String) -> ParquetError {
+    ParquetError::General(format!("invalid DELTA_BINARY_PACKED stream: {what}"))
+}
+
+/// Reads the ULEB128 varint at `pos` of `data`: its value and the position
+/// after it.
+#[inline]
+fn uleb(data: &[u8], pos: usize) -> Result<(u64, usize)> {
+    let bytes = data.get(pos..).unwrap_or_default();
+    let mut v = 0u64;
+    for (i, &b) in bytes.iter().take(10).enumerate() {
+        // The 10th byte holds bit 63 only
+        if i == 9 && b > 1 {
+            return Err(invalid("varint above u64::MAX".to_string()));
+        }
+        v |= u64::from(b & 0x7f) << (7 * i);
+        if b & 0x80 == 0 {
+            return Ok((v, pos + i + 1));
+        }
+    }
+    match bytes.len() >= 10 {
+        true => Err(invalid("varint longer than 10 bytes".to_string())),
+        false => Err(eof("the end of a varint")),
+    }
+}
+
+/// The two's complement bits of the zigzag-encoded `v`.
+#[inline(always)]
+fn unzigzag(v: u64) -> u64 {
+    (v >> 1) ^ (v & 1).wrapping_neg()
+}
+
+/// The number of miniblocks per block and of values per miniblock of a
+/// header, or an error if the decoder cannot read that layout.
+fn layout(block_size: u64, miniblocks: u64) -> Result<(usize, usize)> {
+    let len = block_size
+        .checked_div(miniblocks)
+        .filter(|&len| block_size.is_multiple_of(miniblocks) && len > 0 && len.is_multiple_of(32));
+    // A bit position in a miniblock of the widest values fits `usize`
+    let fits = |len: u64| {
+        Some((
+            usize::try_from(miniblocks).ok()?,
+            usize::try_from(len).ok()?,
+        ))
+        .filter(|&(_, len)| len <= usize::MAX / 8)
+    };
+    len.and_then(fits).ok_or_else(|| {
+        invalid(format!(
+            "{miniblocks} miniblocks per block of {block_size} values"
+        ))
+    })
+}
+
+/// The bytes of `n` values of `width` bits.
+#[inline]
+fn packed_len(n: usize, width: u8) -> Option<usize> {
+    usize::try_from((n as u128 * u128::from(width)).div_ceil(8)).ok()
+}
+
+/// The end of the blocks of `deltas` deltas from `pos` of `data`, after
+/// checking that every byte they need is present.
+///
+/// Each block takes at least `1 + miniblocks` bytes, so the walk ends within
+/// the bytes of `data`.
+fn scan(
+    data: &[u8],
+    mut pos: usize,
+    miniblocks: usize,
+    miniblock_len: usize,
+    mut deltas: usize,
+) -> Result<usize> {
+    while deltas > 0 {
+        let (_, p) = uleb(data, pos)?;
+        let widths = data
+            .get(p..)
+            .and_then(|d| d.get(..miniblocks))
+            .ok_or_else(|| eof("the bit widths of a block"))?;
+        pos = p + miniblocks;
+
+        for &width in widths {
+            if width > MAX_WIDTH {
+                return Err(invalid(format!("bit width {width}")));
+            }
+            let full = miniblock_len / 8 * width as usize;
+            let rest = data.len() - pos;
+            if deltas > miniblock_len {
+                if full > rest {
+                    return Err(eof("the end of a miniblock"));
+                }
+                pos += full;
+                deltas -= miniblock_len;
+                continue;
+            }
+
+            // The last miniblock: padded, or else its values only
+            let values = packed_len(deltas, width).unwrap_or(usize::MAX);
+            pos += if full <= rest {
+                full
+            } else if values <= rest {
+                values
+            } else {
+                return Err(eof("the last value"));
+            };
+            deltas = 0;
+            break;
+        }
+    }
+    Ok(pos)
+}
+
+/// Decoder of a page of `DELTA_BINARY_PACKED` values of `T`, a batch at a
+/// time: see the [module documentation](self) for what it accepts.
+#[derive(Debug, Clone)]
+pub struct DeltaBitPackDecoder<'a, T: DeltaValue> {
+    data: &'a [u8],
+    end: usize,
+    miniblocks: usize,
+    miniblock_len: usize,
+    /// Values left, the first value included until it is taken.
+    left: usize,
+    /// Whether the first value, `last`, is still to be taken.
+    first: bool,
+    /// The last value taken, or the first value.
+    last: T::Lane,
+    /// The min delta of the current block.
+    min: T::Lane,
+    /// Where the bit widths of the current block start, and the index of the
+    /// current miniblock in it.
+    widths: usize,
+    miniblock: usize,
+    width: u8,
+    /// Where the bytes of the current miniblock start, and the index of its
+    /// next value (`miniblock_len` when it has no more).
+    at: usize,
+    index: usize,
+}
+
+impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
+    /// A decoder of the stream at the front of `data`, after checking its
+    /// header and that the bytes of all its blocks are present.
+    pub fn try_new(data: &'a [u8]) -> Result<Self> {
+        if data.is_empty() {
+            return Ok(Self::at_header_end(data, 0, 0, 0, (1, 32), 0));
+        }
+
+        let (block_size, p) = uleb(data, 0)?;
+        let (miniblocks, p) = uleb(data, p)?;
+        let (total, p) = uleb(data, p)?;
+        let (first, p) = uleb(data, p)?;
+        let total = usize::try_from(total)
+            .map_err(|_| invalid(format!("{total} values do not fit usize")))?;
+        let layout = match total > 1 {
+            true => layout(block_size, miniblocks)?,
+            false => (1, 32),
+        };
+        let end = scan(data, p, layout.0, layout.1, total.saturating_sub(1))?;
+        Ok(Self::at_header_end(data, p, end, total, layout, first))
+    }
+
+    /// The decoder before the first value, whose header ends at `pos`.
+    fn at_header_end(
+        data: &'a [u8],
+        pos: usize,
+        end: usize,
+        total: usize,
+        (miniblocks, miniblock_len): (usize, usize),
+        first: u64,
+    ) -> Self {
+        // As if a miniblock of bit width 0 that ends a block ended at `pos`,
+        // so that the next miniblock is the first of the first block there
+        Self {
+            data,
+            end,
+            miniblocks,
+            miniblock_len,
+            left: total,
+            first: total > 0,
+            last: T::lane(unzigzag(first)),
+            min: T::Lane::default(),
+            widths: pos,
+            miniblock: miniblocks - 1,
+            width: 0,
+            at: pos,
+            index: miniblock_len,
+        }
+    }
+
+    /// The number of values left.
+    pub fn len(&self) -> usize {
+        self.left
+    }
+
+    /// Whether no value is left.
+    pub fn is_empty(&self) -> bool {
+        self.left == 0
+    }
+
+    /// The number of bytes of the input that the stream takes: what follows
+    /// it in a page starts there.
+    pub fn end(&self) -> usize {
+        self.end
+    }
+
+    fn check_count(&self, n: usize) -> Result<()> {
+        if n > self.left {
+            return Err(ParquetError::EOF(format!(
+                "{n} DELTA_BINARY_PACKED values requested of the {} left",
+                self.left
+            )));
+        }
+        Ok(())
+    }
+
+    /// Appends the next `n` values to `out`.
+    #[inline]
+    pub fn decode(&mut self, n: usize, out: &mut Vec<T>) -> Result<()> {
+        self.decode_map(n, out, |v| v)
+    }
+
+    /// Appends `f(v)` for each of the next `n` values `v` to `out`, for the
+    /// casts of the values to the Arrow types, as `|v: i32| v as i64` (see
+    /// [`crate::plain::decode`]).
+    #[inline]
+    pub fn decode_map<U: Copy>(
+        &mut self,
+        n: usize,
+        out: &mut Vec<U>,
+        f: impl Fn(T) -> U,
+    ) -> Result<()> {
+        self.check_count(n)?;
+        reserve(out, n)?;
+        self.fill(&mut out.spare_capacity_mut()[..n], &f)?;
+        // SAFETY: `fill` returned `Ok`, so it initialized the `n` values
+        // after the length, which the reserve made room for
+        unsafe { out.set_len(out.len() + n) };
+        Ok(())
+    }
+
+    /// Skips the next `n` values.
+    pub fn skip(&mut self, n: usize) -> Result<()> {
+        self.check_count(n)?;
+        let mut n = n;
+        if self.first && n > 0 {
+            self.first = false;
+            self.left -= 1;
+            n -= 1;
+        }
+
+        let mut buf = [T::Lane::default(); CHUNK];
+        while n > 0 {
+            if self.index == self.miniblock_len {
+                self.next_miniblock()?;
+            }
+            let k = n.min(self.miniblock_len - self.index);
+            let mut step = T::mul(self.min, k);
+            if self.width > 0 {
+                step = T::add(step, self.residual_sum(k, &mut buf));
+            }
+            self.last = T::add(self.last, step);
+            self.index += k;
+            self.left -= k;
+            n -= k;
+        }
+        Ok(())
+    }
+
+    /// Moves to the next miniblock, reading the header of the next block
+    /// after the last miniblock of a block.
+    #[cold]
+    #[inline(never)]
+    fn next_miniblock(&mut self) -> Result<()> {
+        let len = self.miniblock_len / 8 * self.width as usize;
+        let pos = self.at.checked_add(len).ok_or_else(|| eof("a miniblock"))?;
+        if self.miniblock + 1 < self.miniblocks {
+            self.miniblock += 1;
+            self.at = pos;
+        } else {
+            let (min, p) = uleb(self.data, pos)?;
+            self.min = T::lane(unzigzag(min));
+            self.widths = p;
+            self.miniblock = 0;
+            self.at = p
+                .checked_add(self.miniblocks)
+                .ok_or_else(|| eof("a block"))?;
+        }
+
+        let width = self
+            .widths
+            .checked_add(self.miniblock)
+            .and_then(|i| self.data.get(i))
+            .copied()
+            .ok_or_else(|| eof("a bit width"))?;
+        if width > MAX_WIDTH {
+            return Err(invalid(format!("bit width {width}")));
+        }
+        self.width = width;
+        self.index = 0;
+        Ok(())
+    }
+
+    /// Writes the next `dst.len()` values to `dst`, every element when it
+    /// returns `Ok`.
+    #[inline(always)]
+    fn fill<U: Copy>(&mut self, mut dst: &mut [MaybeUninit<U>], f: &impl Fn(T) -> U) -> Result<()> {
+        if self.first
+            && let Some((d, rest)) = std::mem::take(&mut dst).split_first_mut()
+        {
+            d.write(f(T::value(self.last)));
+            self.first = false;
+            self.left -= 1;
+            dst = rest;
+        }
+
+        // The unpacked deltas, once per call rather than once per miniblock
+        let mut buf = [T::Lane::default(); CHUNK];
+        while !dst.is_empty() {
+            if self.index == self.miniblock_len {
+                self.next_miniblock()?;
+            }
+            let k = dst.len().min(self.miniblock_len - self.index);
+            let (head, rest) = std::mem::take(&mut dst).split_at_mut(k);
+            match self.width {
+                0 => self.run(head, f),
+                _ => self.packed(head, f, &mut buf),
+            }
+            self.index += k;
+            self.left -= k;
+            dst = rest;
+        }
+        Ok(())
+    }
+
+    /// The values of a miniblock of bit width 0: every delta is the min
+    /// delta, so value `j` is `last + (j + 1) * min`, without a dependency
+    /// from one value to the next.
+    #[inline(always)]
+    fn run<U: Copy>(&mut self, dst: &mut [MaybeUninit<U>], f: &impl Fn(T) -> U) {
+        let (min, last) = (self.min, self.last);
+        if min == T::Lane::default() {
+            dst.fill(MaybeUninit::new(f(T::value(last))));
+            return;
+        }
+        for (j, d) in dst.iter_mut().enumerate() {
+            d.write(f(T::value(T::add(last, T::mul(min, j + 1)))));
+        }
+        self.last = T::add(last, T::mul(min, dst.len()));
+    }
+
+    /// The values from `index` of a packed miniblock, at most to its end:
+    /// unpacked a chunk at a time, then summed up in a separate loop.
+    #[inline(always)]
+    fn packed<U>(
+        &mut self,
+        mut dst: &mut [MaybeUninit<U>],
+        f: &impl Fn(T) -> U,
+        buf: &mut [T::Lane; CHUNK],
+    ) {
+        let bytes = self.data.get(self.at..).unwrap_or_default();
+        let width = self.width;
+        let (min, mut last, mut index) = (self.min, self.last, self.index);
+
+        while !dst.is_empty() {
+            let skip = index % 32;
+            let groups = (skip + dst.len()).div_ceil(32).min(CHUNK / 32);
+            // Within the bytes of the miniblock, whose length fits `usize`
+            let src = bytes.get(index / 32 * 4 * width as usize..);
+            let deltas = &mut buf[..32 * groups];
+            T::unpack(width, src.unwrap_or_default(), deltas);
+
+            let k = (32 * groups - skip).min(dst.len());
+            let (head, rest) = std::mem::take(&mut dst).split_at_mut(k);
+            for (d, &r) in head.iter_mut().zip(&deltas[skip..]) {
+                last = T::add(last, T::add(min, r));
+                d.write(f(T::value(last)));
+            }
+            index += k;
+            dst = rest;
+        }
+        self.last = last;
+    }
+
+    /// The sum of the next `k` packed deltas of the current miniblock, minus
+    /// the min delta, which are within it.
+    fn residual_sum(&self, k: usize, buf: &mut [T::Lane; CHUNK]) -> T::Lane {
+        let bytes = self.data.get(self.at..).unwrap_or_default();
+        let (mut index, mut left) = (self.index, k);
+        let mut sum = T::Lane::default();
+
+        while left > 0 {
+            let skip = index % 32;
+            let groups = (skip + left).div_ceil(32).min(CHUNK / 32);
+            let src = bytes.get(index / 32 * 4 * self.width as usize..);
+            let deltas = &mut buf[..32 * groups];
+            T::unpack(self.width, src.unwrap_or_default(), deltas);
+
+            let take = (32 * groups - skip).min(left);
+            sum = deltas[skip..skip + take]
+                .iter()
+                .fold(sum, |s, &r| T::add(s, r));
+            index += take;
+            left -= take;
+        }
+        sum
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::delta::{DeltaBitPackEncoder, DeltaLayout};
+    use rand::prelude::*;
+
+    pub(crate) fn encode<T: DeltaInt>(values: &[T], layout: DeltaLayout) -> Vec<u8> {
+        let mut enc = DeltaBitPackEncoder::new(layout);
+        let mut page = Vec::new();
+        enc.begin(values.len());
+        enc.put(&mut page, values);
+        enc.finish(&mut page).unwrap();
+        page
+    }
+
+    pub(crate) fn layouts<T: DeltaInt>() -> Vec<DeltaLayout> {
+        let mut v = vec![DeltaLayout::default_for::<T>()];
+        for (b, m) in [
+            (128, 1),
+            (128, 2),
+            (128, 4),
+            (256, 8),
+            (256, 2),
+            (512, 4),
+            (1024, 32),
+        ] {
+            v.push(DeltaLayout::try_new(b, m).unwrap());
+        }
+        v
+    }
+
+    /// A value of `T` from 64 random bits, its low bits.
+    trait FromBits: DeltaValue + PartialEq {
+        fn from_bits(v: u64) -> Self;
+        fn wrapping_add_bits(self, v: u64) -> Self;
+    }
+
+    impl FromBits for i32 {
+        fn from_bits(v: u64) -> Self {
+            v as i32
+        }
+        fn wrapping_add_bits(self, v: u64) -> Self {
+            self.wrapping_add(v as i32)
+        }
+    }
+
+    impl FromBits for i64 {
+        fn from_bits(v: u64) -> Self {
+            v as i64
+        }
+        fn wrapping_add_bits(self, v: u64) -> Self {
+            self.wrapping_add(v as i64)
+        }
+    }
+
+    /// Values whose deltas are of every kind: constant, of a few bits, of
+    /// every bit, runs of equal values, wrapping at the extremes.
+    fn random_values<T: FromBits>(rng: &mut StdRng, n: usize) -> Vec<T> {
+        let mut values = Vec::with_capacity(n);
+        let mut v = T::from_bits(rng.random());
+        let mut kind = 0;
+        let mut step = 0u64;
+        for i in 0..n {
+            if i % 97 == 0 || rng.random_ratio(1, 200) {
+                kind = rng.random_range(0..6);
+                step = rng.random_range(0..1000);
+            }
+            v = match kind {
+                0 => v,
+                1 => v.wrapping_add_bits(step),
+                2 => v.wrapping_add_bits(rng.random_range(0..16)),
+                3 => T::from_bits(rng.random()),
+                4 => v.wrapping_add_bits(rng.random::<u64>() >> rng.random_range(0..64)),
+                _ => [
+                    T::from_bits(0),
+                    T::from_bits(u64::MAX >> 1),
+                    T::from_bits(1 << 63),
+                ][rng.random_range(0..3)],
+            };
+            values.push(v);
+        }
+        values
+    }
+
+    fn decode_all<T: DeltaValue>(page: &[u8]) -> Result<Vec<T>> {
+        let mut d = DeltaBitPackDecoder::<T>::try_new(page)?;
+        let mut out = Vec::new();
+        d.decode(d.len(), &mut out)?;
+        Ok(out)
+    }
+
+    /// Decodes in random pieces, with skips, and checks every value.
+    fn check_pieces<T: FromBits>(page: &[u8], values: &[T], rng: &mut StdRng) {
+        let mut d = DeltaBitPackDecoder::<T>::try_new(page).unwrap();
+        assert_eq!(d.len(), values.len());
+        assert_eq!(d.end(), page.len());
+        let mut out = vec![T::from_bits(7)];
+        let mut at = 0;
+        while at < values.len() {
+            let k = match rng.random_range(0..4) {
+                0 => 1,
+                1 => rng.random_range(1..40),
+                _ => rng.random_range(1..400),
+            }
+            .min(values.len() - at);
+            if rng.random_ratio(1, 4) {
+                d.skip(k).unwrap();
+                out.extend_from_slice(&values[at..at + k]);
+            } else {
+                d.decode(k, &mut out).unwrap();
+            }
+            at += k;
+            assert_eq!(d.len(), values.len() - at);
+        }
+        assert_eq!(out[0], T::from_bits(7));
+        assert_eq!(out[1..], *values);
+        assert!(d.decode(1, &mut out).is_err());
+        assert_eq!(out.len(), values.len() + 1);
+    }
+
+    fn check_round_trips<T: FromBits>(seed: u64) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        for layout in layouts::<T>() {
+            for _ in 0..40 {
+                let n = match rng.random_range(0..4) {
+                    0 => rng.random_range(0..4),
+                    1 => layout.block_size() + rng.random_range(0..3),
+                    _ => rng.random_range(0..1500),
+                };
+                let values = random_values::<T>(&mut rng, n);
+                let page = encode(&values, layout);
+                check_pieces(&page, &values, &mut rng);
+
+                // Bytes after the stream are not part of it
+                let mut longer = page.clone();
+                longer.extend([0xff; 9]);
+                let d = DeltaBitPackDecoder::<T>::try_new(&longer).unwrap();
+                assert_eq!(d.end(), page.len());
+                assert_eq!(decode_all::<T>(&longer).unwrap(), values);
+            }
+        }
+    }
+
+    #[test]
+    fn round_trips() {
+        check_round_trips::<i32>(1);
+        check_round_trips::<i64>(2);
+    }
+
+    /// Every piece size over one page, which puts the ends of the pieces at
+    /// every position of a group and a miniblock.
+    #[test]
+    fn every_piece_size() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let values = random_values::<i64>(&mut rng, 700);
+        let layout = DeltaLayout::try_new(256, 4).unwrap();
+        let page = encode(&values, layout);
+        for piece in 1..=150 {
+            let mut d = DeltaBitPackDecoder::<i64>::try_new(&page).unwrap();
+            let mut out = Vec::new();
+            let (mut at, mut turn) = (0, 0);
+            while at < values.len() {
+                let k = piece.min(values.len() - at);
+                // Every third piece is skipped
+                if turn % 3 == 2 {
+                    d.skip(k).unwrap();
+                    out.extend_from_slice(&values[at..at + k]);
+                } else {
+                    d.decode(k, &mut out).unwrap();
+                }
+                at += k;
+                turn += 1;
+            }
+            assert!(d.is_empty());
+            assert!(out == values, "piece {piece}");
+        }
+    }
+
+    /// Deltas of every bit width, from the min delta up.
+    #[test]
+    fn every_bit_width() {
+        fn check<T: FromBits>(rng: &mut StdRng) {
+            for width in 0..=T::BITS as u32 {
+                let n = rng.random_range(100..400);
+                let min: u64 = rng.random();
+                let mut v = T::from_bits(rng.random());
+                let mut values = vec![v];
+                for i in 1..n {
+                    let r = match width {
+                        0 => 0,
+                        64 => rng.random(),
+                        w if i == 5 => (1u64 << w) - 1,
+                        w => rng.random::<u64>() & ((1 << w) - 1),
+                    };
+                    v = v.wrapping_add_bits(min).wrapping_add_bits(r);
+                    values.push(v);
+                }
+                for layout in layouts::<T>() {
+                    let page = encode(&values, layout);
+                    check_pieces(&page, &values, rng);
+                }
+            }
+        }
+        let mut rng = StdRng::seed_from_u64(4);
+        check::<i32>(&mut rng);
+        check::<i64>(&mut rng);
+    }
+
+    #[test]
+    fn maps() {
+        let values = [0i32, -1, 127, 128, i32::MIN, i32::MAX, 65_535];
+        let page = encode(&values, DeltaLayout::default_for::<i32>());
+        let mut d = DeltaBitPackDecoder::<i32>::try_new(&page).unwrap();
+        let mut out = vec![1i64];
+        d.decode_map(3, &mut out, |v| i64::from(v) * 86_400_000)
+            .unwrap();
+        let mut bits: Vec<u32> = Vec::new();
+        d.decode_map(4, &mut bits, |v| v as u32).unwrap();
+        assert_eq!(out, [1, 0, -86_400_000, 127 * 86_400_000]);
+        assert_eq!(bits, [128, 1 << 31, i32::MAX as u32, 65_535]);
+    }
+
+    /// A stream with the given header and blocks of `(min delta, bit widths,
+    /// residuals)`, the residuals of the miniblocks back to back, packed bit
+    /// by bit; the last miniblock that holds values is padded if `pad`.
+    pub(crate) fn raw(
+        block_size: u64,
+        miniblocks: u64,
+        total: u64,
+        first: i64,
+        blocks: &[(i64, Vec<u8>, Vec<u64>)],
+        pad: bool,
+    ) -> Vec<u8> {
+        use par1_format::thrift::write_varint;
+        let mut out = Vec::new();
+        write_varint(&mut out, block_size);
+        write_varint(&mut out, miniblocks);
+        write_varint(&mut out, total);
+        write_varint(&mut out, crate::zigzag(first));
+        let len = block_size.checked_div(miniblocks).unwrap_or(1).max(1) as usize;
+        for (min, widths, residuals) in blocks {
+            write_varint(&mut out, crate::zigzag(*min));
+            out.extend_from_slice(widths);
+            for (m, chunk) in residuals.chunks(len).enumerate() {
+                let w = widths[m] as usize;
+                let values = if pad { len } else { chunk.len() };
+                let mut bits = vec![0u8; (values * w).div_ceil(8)];
+                for (i, &r) in chunk.iter().enumerate() {
+                    for b in 0..w {
+                        if b < 64 && (r >> b) & 1 != 0 {
+                            bits[(i * w + b) / 8] |= 1 << ((i * w + b) % 8);
+                        }
+                    }
+                }
+                out.extend_from_slice(&bits);
+            }
+        }
+        out
+    }
+
+    /// The values of `raw` blocks, in the arithmetic of `T`.
+    fn reference<T: FromBits>(first: i64, blocks: &[(i64, Vec<u8>, Vec<u64>)]) -> Vec<T> {
+        let mut v = T::from_bits(first as u64);
+        let mut values = vec![v];
+        for (min, _, residuals) in blocks {
+            for &r in residuals {
+                v = v.wrapping_add_bits(*min as u64).wrapping_add_bits(r);
+                values.push(v);
+            }
+        }
+        values
+    }
+
+    /// The case of arrow-rs `test_delta_bit_packed_padding`: bit widths of
+    /// miniblocks past the last value that are not zero, and whose bytes are
+    /// absent.
+    #[test]
+    fn garbage_widths_after_the_last_value() {
+        let run = |a: usize, b: usize, c: usize, d: usize| {
+            [vec![0; a], vec![1; b], vec![3; c], vec![0; d]].concat()
+        };
+        let blocks = vec![
+            (0, vec![0, 1, 0, 0], run(64, 64, 0, 128)),
+            (0, vec![0, 1, 2, 0xff], run(64, 64, 34, 0)),
+        ];
+        let mut page = raw(256, 4, 419, 7, &blocks, true);
+        let want = reference::<i32>(7, &blocks);
+        let mut rng = StdRng::seed_from_u64(5);
+        check_pieces(&page, &want, &mut rng);
+        let last_width = page.len() - 24 - 1;
+        page[last_width] = 200;
+        check_pieces(&page, &want, &mut rng);
+    }
+
+    /// A last miniblock whose padding is absent decodes the same, and its
+    /// end is that of its last value.
+    #[test]
+    fn unpadded_last_miniblock() {
+        let mut rng = StdRng::seed_from_u64(6);
+        for _ in 0..200 {
+            let width = rng.random_range(1..=64u8);
+            let n = rng.random_range(1..300);
+            let residuals: Vec<u64> = (0..n)
+                .map(|_| rng.random::<u64>() >> (64 - u32::from(width)))
+                .collect();
+            let blocks: Vec<(i64, Vec<u8>, Vec<u64>)> = residuals
+                .chunks(128)
+                .map(|c| (rng.random::<i64>() >> 3, vec![width; 4], c.to_vec()))
+                .collect();
+            let want = reference::<i64>(-3, &blocks);
+            let padded = raw(128, 4, n as u64 + 1, -3, &blocks, true);
+            let short = raw(128, 4, n as u64 + 1, -3, &blocks, false);
+            check_pieces(&padded, &want, &mut rng);
+            let d = DeltaBitPackDecoder::<i64>::try_new(&short).unwrap();
+            assert_eq!(d.end(), short.len());
+            check_pieces(&short, &want, &mut rng);
+            let want32 = reference::<i32>(-3, &blocks);
+            assert_eq!(decode_all::<i32>(&short).unwrap(), want32);
+        }
+    }
+
+    /// `INT32` deltas of more than 32 bits, as a writer that computes the
+    /// deltas in 64 bits stores them: the low 32 bits count.
+    #[test]
+    fn wide_int32_deltas() {
+        let values = [i32::MIN, i32::MAX, i32::MIN, 0, i32::MAX, -1];
+        let deltas: Vec<i64> = values
+            .windows(2)
+            .map(|w| i64::from(w[1]) - i64::from(w[0]))
+            .collect();
+        let min = *deltas.iter().min().unwrap();
+        let residuals: Vec<u64> = deltas.iter().map(|&d| (d - min) as u64).collect();
+        let width = (64 - residuals.iter().max().unwrap().leading_zeros()) as u8;
+        assert_eq!(width, 33);
+        let blocks = vec![(min, vec![width, 0, 0, 0], residuals)];
+        let page = raw(128, 4, 6, values[0].into(), &blocks, true);
+        assert_eq!(decode_all::<i32>(&page).unwrap(), values);
+
+        // A first value and min delta out of the range of `i32` wrap
+        let blocks = vec![(1 << 40, vec![64, 0], vec![u64::MAX - 1; 3])];
+        let page = raw(64, 2, 4, (1 << 35) + 5, &blocks, true);
+        assert_eq!(decode_all::<i32>(&page).unwrap(), [5, 3, 1, -1]);
+    }
+
+    /// Layouts other than the default, including blocks that are not a
+    /// multiple of 128 values and an enormous block of bit width 0.
+    #[test]
+    fn unusual_layouts() {
+        let mut rng = StdRng::seed_from_u64(7);
+        for (block, miniblocks) in [(32u64, 1u64), (96, 3), (64, 2), (4096, 1), (8192, 256)] {
+            let n = rng.random_range(1..3 * block as usize);
+            let residuals: Vec<u64> = (0..n).map(|_| rng.random_range(0..1000)).collect();
+            let blocks: Vec<(i64, Vec<u8>, Vec<u64>)> = residuals
+                .chunks(block as usize)
+                .map(|c| (-500, vec![10; miniblocks as usize], c.to_vec()))
+                .collect();
+            let page = raw(block, miniblocks, n as u64 + 1, 9, &blocks, true);
+            let want = reference::<i32>(9, &blocks);
+            check_pieces(&page, &want, &mut rng);
+        }
+
+        // 2^60 values of an arithmetic progression in a dozen bytes
+        let huge = 1u64 << 60;
+        let page = raw(1 << 60, 1, huge, 5, &[(3, vec![0], vec![])], true);
+        let mut d = DeltaBitPackDecoder::<i64>::try_new(&page).unwrap();
+        assert_eq!(d.len() as u64, huge);
+        assert_eq!(d.end(), page.len());
+        let mut out = Vec::new();
+        d.decode(1000, &mut out).unwrap();
+        d.skip(1 << 59).unwrap();
+        d.decode(2, &mut out).unwrap();
+        assert!((0..1000).all(|i| out[i] == 5 + 3 * i as i64));
+        assert_eq!(out[1000], 5 + 3 * (1000 + (1 << 59)));
+        // A count the memory cannot hold fails instead of aborting
+        assert!(d.decode(1 << 58, &mut out).is_err());
+        assert!(d.decode(usize::MAX, &mut out).is_err());
+        assert_eq!(out.len(), 1002);
+    }
+
+    #[test]
+    fn small_pages() {
+        // No values, and one value, have no block, and their layout is not
+        // checked
+        for page in [
+            vec![],
+            raw(128, 4, 0, 0, &[], true),
+            raw(0, 0, 0, 0, &[], true),
+            raw(0, 0, 1, -77, &[], true),
+            raw(128, 4, 1, -77, &[], true),
+        ] {
+            let d = DeltaBitPackDecoder::<i32>::try_new(&page).unwrap();
+            assert_eq!(d.end(), page.len());
+            let all = decode_all::<i32>(&page).unwrap();
+            assert!(all.is_empty() || all == [-77]);
+        }
+        let one = raw(128, 4, 1, 5, &[], true);
+        let mut d = DeltaBitPackDecoder::<i64>::try_new(&one).unwrap();
+        d.skip(1).unwrap();
+        assert!(d.is_empty());
+        assert!(d.skip(1).is_err());
+    }
+
+    #[test]
+    fn hostile_headers() {
+        use par1_format::thrift::write_varint;
+        let header = |b: u64, m: u64, total: u64| {
+            let mut v = Vec::new();
+            for x in [b, m, total, 0] {
+                write_varint(&mut v, x);
+            }
+            // One block of bit width 0, for a layout that is accepted
+            v.extend([0; 300]);
+            v
+        };
+        for (b, m) in [
+            (128, 0),
+            (0, 4),
+            (0, 0),
+            (100, 4),
+            (128, 3),
+            (128, 8),
+            (48, 1),
+            (u64::MAX, 1),
+            (1 << 63, 1),
+            (u64::MAX, u64::MAX),
+        ] {
+            assert!(
+                DeltaBitPackDecoder::<i32>::try_new(&header(b, m, 10)).is_err(),
+                "{b} {m}"
+            );
+            assert!(DeltaBitPackDecoder::<i64>::try_new(&header(b, m, 1)).is_ok());
+        }
+        // Enormous miniblock counts need their bit widths
+        assert!(DeltaBitPackDecoder::<i32>::try_new(&header(1 << 40, 1 << 35, 10)).is_err());
+        // Varints too long or too large
+        let mut long = vec![0x80u8; 10];
+        long.push(0);
+        assert!(DeltaBitPackDecoder::<i32>::try_new(&long).is_err());
+        let mut big = vec![0xffu8; 9];
+        big.push(0x02);
+        assert!(DeltaBitPackDecoder::<i32>::try_new(&big).is_err());
+        let mut max = vec![0xffu8; 9];
+        max.push(0x01);
+        assert_eq!(uleb(&max, 0).unwrap(), (u64::MAX, 10));
+        // A bit width above 64 in a miniblock that holds values
+        let page = raw(128, 4, 40, 0, &[(0, vec![65, 0, 0, 0], vec![0; 39])], true);
+        assert!(DeltaBitPackDecoder::<i64>::try_new(&page).is_err());
+        let page = raw(128, 4, 40, 0, &[(0, vec![1, 0, 65, 66], vec![0; 39])], true);
+        assert!(DeltaBitPackDecoder::<i64>::try_new(&page).is_ok());
+        // More values claimed than the blocks hold
+        let page = raw(128, 4, 300, 0, &[(0, vec![1; 4], vec![0; 128])], true);
+        assert!(DeltaBitPackDecoder::<i32>::try_new(&page).is_err());
+    }
+
+    /// Every prefix of a page either fails to open, or lacks only padding
+    /// and decodes every value.
+    #[test]
+    fn truncation_at_every_prefix() {
+        let mut rng = StdRng::seed_from_u64(8);
+        for layout in layouts::<i64>() {
+            let values = random_values::<i64>(&mut rng, 300);
+            let page = encode(&values, layout);
+            for cut in 0..page.len() {
+                match DeltaBitPackDecoder::<i64>::try_new(&page[..cut]) {
+                    // The empty page has no values
+                    Ok(d) if cut == 0 => assert!(d.is_empty()),
+                    Ok(d) => {
+                        assert!(d.end() <= cut);
+                        assert_eq!(decode_all::<i64>(&page[..cut]).unwrap(), values);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bit_flips_do_not_panic() {
+        let mut rng = StdRng::seed_from_u64(9);
+        for _ in 0..1500 {
+            let n = rng.random_range(1..400);
+            let values = random_values::<i32>(&mut rng, n);
+            let layouts = layouts::<i32>();
+            let mut page = encode(&values, layouts[rng.random_range(0..layouts.len())]);
+            for _ in 0..rng.random_range(1..4) {
+                let bit = rng.random_range(0..page.len() * 8);
+                page[bit / 8] ^= 1 << (bit % 8);
+            }
+            if let Ok(mut d) = DeltaBitPackDecoder::<i32>::try_new(&page) {
+                assert!(d.end() <= page.len());
+                let k = d.len().min(3000);
+                let mut out = Vec::new();
+                // Once open, a stream decodes without error
+                d.decode(k / 2, &mut out).unwrap();
+                d.skip(k / 4).unwrap();
+                d.decode(k - k / 2 - k / 4, &mut out).unwrap();
+            }
+            let mut wide = page.clone();
+            wide.truncate(rng.random_range(0..=page.len()));
+            let _ = decode_all::<i64>(&wide);
+        }
+    }
+
+    #[test]
+    fn random_bytes_do_not_panic() {
+        let mut rng = StdRng::seed_from_u64(10);
+        for _ in 0..3000 {
+            let len = rng.random_range(0..80);
+            let mut page: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+            // A plausible layout, so that some streams open
+            if len > 4 && rng.random_bool(0.7) {
+                page[..3].copy_from_slice(&[128, 1, 4]);
+                page[3] = rng.random_range(0..120);
+            }
+            if let Ok(mut d) = DeltaBitPackDecoder::<i64>::try_new(&page) {
+                let k = d.len().min(2000);
+                d.skip(k / 3).unwrap();
+                d.decode(k - k / 3, &mut Vec::new()).unwrap();
+            }
+        }
+    }
+
+    /// Contract A: a count past the values fails and changes nothing.
+    #[test]
+    fn errors_leave_outputs_unchanged() {
+        let values: Vec<i32> = (0..300).map(|i| i * i).collect();
+        let page = encode(&values, DeltaLayout::default_for::<i32>());
+        let mut d = DeltaBitPackDecoder::<i32>::try_new(&page).unwrap();
+        let mut out = vec![5];
+        d.decode(10, &mut out).unwrap();
+        for n in [291, 1000, usize::MAX / 4, usize::MAX] {
+            assert!(d.decode(n, &mut out).is_err());
+            assert!(d.decode_map(n, &mut Vec::new(), i64::from).is_err());
+            assert!(d.skip(n).is_err());
+            assert_eq!(out.len(), 11);
+        }
+        d.decode(290, &mut out).unwrap();
+        assert_eq!(out[1..], values);
+    }
+}

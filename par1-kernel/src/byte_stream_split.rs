@@ -2,8 +2,12 @@
 //! `FIXED_LEN_BYTE_ARRAY` values: byte `k` of every value goes to stream `k`,
 //! and the streams follow each other.
 
+pub mod decode;
+
 use arrow_buffer::{ArrowNativeType, ToByteSlice};
 use par1_format::errors::{ParquetError, Result};
+
+pub use decode::ByteStreamSplitDecoder;
 
 /// Values converted per call of the kernel by [`ByteStreamSplitEncoder::put_map`].
 const CHUNK: usize = 256;
