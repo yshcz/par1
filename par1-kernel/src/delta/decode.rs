@@ -1267,7 +1267,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Contract A: a count past the values fails and changes nothing.
+    /// The decoding contract: a count past the values fails and changes
+    /// nothing.
     #[test]
     fn errors_leave_outputs_unchanged() {
         let values: Vec<i32> = (0..300).map(|i| i * i).collect();

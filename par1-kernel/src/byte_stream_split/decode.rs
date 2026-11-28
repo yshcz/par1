@@ -31,7 +31,7 @@ use par1_format::errors::{ParquetError, Result};
 
 use crate::buffers::{as_uninit, reserve};
 use crate::plain::PlainValue;
-use crate::plain::decode::{DecimalNative, decode_decimal};
+use crate::plain::decode::{DecimalNative, MAX_DECIMAL_LEN, decimal_error, decode_decimal};
 
 /// Values gathered at a time by the conversions through a buffer.
 const CHUNK: usize = 256;
@@ -244,28 +244,20 @@ impl<'a> ByteStreamSplitDecoder<'a> {
     /// Appends the next `n` values, `FIXED_LEN_BYTE_ARRAY` decimals in
     /// big-endian two's complement, to `out` as `T`, as
     /// [`crate::plain::decode::decode_decimal`] does: a decimal wider than
-    /// `T` is accepted when its extra leading bytes only repeat the sign.
+    /// `T` is accepted when its extra leading bytes only repeat the sign,
+    /// and a decimal of more than [`MAX_DECIMAL_LEN`] bytes is an error.
     ///
-    /// The values are gathered 4096 bytes at a time into a buffer on
-    /// the stack, or, for a decimal wider than that (which no precision
-    /// needs), one at a time into a buffer of this call.
+    /// The values are gathered 4096 bytes at a time into a buffer on the
+    /// stack.
     pub fn decode_decimal<T: DecimalNative>(&mut self, n: usize, out: &mut Vec<T>) -> Result<()> {
         self.check_count(n)?;
+        if self.width > MAX_DECIMAL_LEN {
+            return Err(decimal_error::<T>(self.width));
+        }
         reserve(out, n)?;
         let had = out.len();
-        let r = match self.width <= DECIMAL_BYTES {
-            true => {
-                let mut buf = [0u8; DECIMAL_BYTES];
-                self.decimals_through(n, &mut buf, out)
-            }
-            false => {
-                let mut buf = Vec::new();
-                reserve(&mut buf, self.width).and_then(|()| {
-                    buf.resize(self.width, 0);
-                    self.decimals_through(n, &mut buf, out)
-                })
-            }
-        };
+        let mut buf = [0u8; DECIMAL_BYTES];
+        let r = self.decimals_through(n, &mut buf, out);
         if r.is_err() {
             out.truncate(had);
         }
@@ -768,10 +760,11 @@ mod tests {
         assert!(low.iter().zip(want).all(|(&l, &v)| l == v as i16));
     }
 
-    /// Decimals wider than the buffer on the stack, one at a time.
+    /// Decimals of the widest width a decimal may take, and an error past
+    /// it.
     #[test]
-    fn decimals_wider_than_the_stack_buffer() {
-        for width in [4096, 4097, 5000] {
+    fn decimals_of_every_width_up_to_the_bound() {
+        for width in [16, 17, 64, 65, 4096] {
             let mut flat = Vec::new();
             for v in [-3i128, 7, i128::MIN] {
                 let sign = if v < 0 { 0xff } else { 0 };
@@ -781,8 +774,18 @@ mod tests {
             let page = encode(&flat, width);
             let mut d = ByteStreamSplitDecoder::try_new(&page, width).unwrap();
             let mut out: Vec<i128> = vec![1];
-            d.decode_decimal(3, &mut out).unwrap();
-            assert_eq!(out, [1, -3, 7, i128::MIN]);
+            let r = d.decode_decimal(3, &mut out);
+            match width <= MAX_DECIMAL_LEN {
+                true => {
+                    r.unwrap();
+                    assert_eq!(out, [1, -3, 7, i128::MIN]);
+                }
+                false => {
+                    let e = r.unwrap_err().to_string();
+                    assert!(e.contains("longer than"), "{e}");
+                    assert_eq!(out, [1]);
+                }
+            }
             // Wider than `i64`: an error, and the output as it was
             let mut d = ByteStreamSplitDecoder::try_new(&page, width).unwrap();
             let mut out: Vec<i64> = vec![1];

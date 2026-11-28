@@ -974,6 +974,56 @@ fn dictionary_columns_match_arrow_rs() {
     }
 }
 
+/// A required leaf under a nullable struct, read as an Arrow dictionary
+/// from pages that are not dictionary-encoded: the slots under null structs
+/// take a key of the batch's dictionary without adding a value to it, so
+/// that 128 distinct values fit `Int8` keys.
+#[test]
+fn required_dictionary_leaves_under_null_structs_add_no_value() {
+    use arrow_array::cast::AsArray;
+    let rows = 400;
+    let valid: Vec<bool> = (0..rows).map(|i| i % 3 != 0).collect();
+    let mut k = 0;
+    let strings: Vec<String> = valid
+        .iter()
+        .map(|&v| match v {
+            true => {
+                k += 1;
+                format!("value {}", (k - 1) % 128)
+            }
+            false => "value 0".to_string(),
+        })
+        .collect();
+    let leaf: DictionaryArray<Int8Type> = strings.iter().map(|s| s.as_str()).collect();
+    let child = Field::new("a", leaf.data_type().clone(), false);
+    let structs = StructArray::new(
+        vec![child].into(),
+        vec![Arc::new(leaf) as ArrayRef],
+        Some(NullBuffer::from(valid.clone())),
+    );
+    let batch = RecordBatch::try_from_iter([("s", Arc::new(structs) as ArrayRef)]).unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .build();
+    let mut out = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let file = Bytes::from(out);
+    let (_, ours) = ours(file, &Read::all(1000));
+    assert_eq!(ours.len(), 1);
+    let s = ours[0].column(0).as_struct();
+    assert_eq!(s.nulls().map(|n| n.null_count()), Some(rows / 3 + 1));
+    let a = s.column(0).as_dictionary::<Int8Type>();
+    let values = a.values().as_string::<i32>();
+    assert_eq!(values.len(), 128);
+    for (i, want) in strings.iter().enumerate().filter(|&(i, _)| valid[i]) {
+        let key = a.keys().value(i) as usize;
+        assert_eq!(values.value(key), want, "row {i}");
+    }
+}
+
 /// The arrays one after the other.
 fn arrow_concat(arrays: &[&dyn Array]) -> ArrayRef {
     let data: Vec<arrow_data::ArrayData> = arrays.iter().map(|a| a.to_data()).collect();

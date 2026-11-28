@@ -39,7 +39,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::ColumnChunkMetaData;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{CompressionCodec, Type as PhysicalType};
-use par1_kernel::plain::decode::Int96Unit;
+use par1_kernel::plain::decode::{Int96Unit, MAX_DECIMAL_LEN};
 
 use crate::metadata::Utf8Mode;
 use bytes::{LossyOffsets, LossyViews, Offsets, Views};
@@ -47,10 +47,12 @@ use chunk::{Chunk, ChunkDecode, Family, NullChunk};
 use dict::{DictFamily, KeyBuf};
 use fixed::{
     Bool, ByteDecimal, Cast, DayTime, Fixed, FixedBinary, FixedMap, FlbaDecimal, Int96, NarrowI64,
-    NarrowInterval, Native, Plain, YearMonth,
+    NarrowInterval, Native, Plain, YearMonth, interval_parts,
 };
-pub(crate) use leaf::{LeafBatch, LeafShape, RowPlan};
+pub(crate) use leaf::{LeafBatch, LeafLevels, LeafShape, LevelCost, Limit};
 use leaf::{LeafChunk, LeafDecode, NullValues};
+#[cfg(test)]
+pub(crate) use leaf::{PAGE_BYTES, ROW_END_BITS};
 use page::Pages;
 
 /// What the footer says about a column chunk, as the reader uses it.
@@ -120,6 +122,13 @@ pub(crate) struct ChunkOptions {
     /// row past this is an error, before any of its values is decoded. The
     /// default is [`DEFAULT_MAX_ROW_BYTES`].
     pub(crate) max_row_bytes: usize,
+    /// Decompress every Data Page v2 with the chunk's codec, whatever its
+    /// `is_compressed` says: for a file of a writer that marks the pages it
+    /// compresses as not compressed (parquet-cpp before Arrow 3.0,
+    /// ARROW-10353, which `WriterVersion::marks_compressed_v2_pages_uncompressed`
+    /// recognizes). Both settings are safe on any input. The default is
+    /// false.
+    pub(crate) v2_always_compressed: bool,
 }
 
 /// The default of [`ChunkOptions::max_row_bytes`]: 1 GiB.
@@ -132,6 +141,7 @@ impl Default for ChunkOptions {
             utf8: Utf8Mode::default(),
             max_page_size: MAX_PAGE_LEN,
             max_row_bytes: DEFAULT_MAX_ROW_BYTES,
+            v2_always_compressed: false,
         }
     }
 }
@@ -177,15 +187,22 @@ impl Default for ChunkOptions {
 /// - `INT64` as `Decimal32` (a `DECIMAL` of at most 9 digits) is an error
 ///   for a value outside `i32`, naming the column and the value;
 /// - `FIXED_LEN_BYTE_ARRAY` and `BYTE_ARRAY` decimals wider than the
-///   target are an error unless the extra bytes only extend the sign;
+///   target are an error unless the extra bytes only extend the sign, and
+///   a decimal of more than 64 bytes (twice a `Decimal256`, more than any
+///   writer writes) is an error of the file: a `FIXED_LEN_BYTE_ARRAY`
+///   column of that length when the reader is made, a `BYTE_ARRAY` value
+///   when it is read (a dictionary entry when its page is decoded);
 /// - `INT96` timestamps are an error outside the range of the unit (above);
 ///   in a unit coarser than nanoseconds they drop the nanoseconds below
-///   it, truncated toward negative infinity, as arrow-rs and Spark do (see
-///   `par1_arrow`'s `LossyTarget`);
+///   it, truncated toward negative infinity (see `par1_arrow`'s
+///   `LossyTarget`): as arrow-rs and Spark read them when the nanoseconds
+///   of the day are not negative, as in a conforming file; they truncate
+///   toward zero, so for a negative one par1 reads the earlier instant;
 /// - `INTERVAL` as `YearMonth` or `DayTime` keeps only some of its parts:
 ///   a value whose other parts are not zero is an error that names the
-///   column, the value and the part (a dictionary entry is checked when
-///   the dictionary page is decoded, whether a row selects it or not);
+///   column, the value and the part, when a read returns it (a value
+///   skipped, or a dictionary entry that no row read selects, is no
+///   error), and so for an `INT64` decimal read as `Decimal32` (above);
 /// - the values of a batch read as an Arrow dictionary whose keys cannot
 ///   index them all are an error, never wrapped keys.
 ///
@@ -233,8 +250,9 @@ impl ColumnChunkReader {
     /// above 0 or maximum definition level above 1), or a codec that is
     /// disabled or not implemented; [`ParquetError::General`] for a target
     /// the column cannot be read as (a dictionary of values it cannot be
-    /// read as, of dictionaries, or of keys that are not integers too), or a
-    /// `FIXED_LEN_BYTE_ARRAY` without a positive length.
+    /// read as, of dictionaries, or of keys that are not integers too), a
+    /// `FIXED_LEN_BYTE_ARRAY` without a positive length, or a
+    /// `FIXED_LEN_BYTE_ARRAY` decimal of more than 64 bytes.
     pub(crate) fn try_new(
         data: ::bytes::Bytes,
         column: &ColumnDescriptor,
@@ -297,7 +315,11 @@ impl ColumnChunkReader {
     /// `FixedSizeBinary` array would pass 2 GiB, when those of
     /// `DELTA_BYTE_ARRAY` pages in a `LargeUtf8` or `LargeBinary` array
     /// would (a value of a few bytes of such a page can repeat a long value
-    /// before it), or, for an Arrow dictionary, where the pages change from
+    /// before it), when strings whose invalid UTF-8 is replaced would pass
+    /// 2 GiB once replaced (the values of a `Utf8` or `LargeUtf8` batch, the
+    /// values copied to a `Utf8View` batch: those built from
+    /// `DELTA_BYTE_ARRAY` pages and the replaced ones of more than 12
+    /// bytes), or, for an Arrow dictionary, where the pages change from
     /// dictionary-encoded ones to others or back; the next read goes on
     /// from there.
     pub(crate) fn read(&mut self, n: usize) -> Result<ArrayRef> {
@@ -336,7 +358,8 @@ fn pages(data: ::bytes::Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Res
         Decompressor::try_new(chunk.codec)?,
         options.max_page_size,
         options.verify_checksums,
-    ))
+    )
+    .with_v2_always_compressed(options.v2_always_compressed))
 }
 
 /// The reader of a leaf column chunk of a nested field, held in memory: its
@@ -344,8 +367,9 @@ fn pages(data: ::bytes::Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Res
 ///
 /// Reads are batches of rows ([`Self::read`]), mixed freely with skips
 /// ([`Self::skip`]); a row may span pages. Before a read, a plan
-/// ([`Self::plan`]) tells how many rows fit in a number of estimated bytes,
-/// from their levels alone. The values are decoded as by
+/// ([`Self::extend`]) decodes the levels of the rows to come into a buffer
+/// the reads then take them from, and tells their estimated bytes
+/// ([`Self::bytes`]), without decoding a value. The values are decoded as by
 /// [`ColumnChunkReader`], with its conversions, for the slots of the leaf
 /// only (see [`LeafShape`]): the levels of null and empty lists above it
 /// have none. Read as an Arrow dictionary, a batch holds its rows across a
@@ -397,7 +421,7 @@ impl LeafReader {
         if levels != (i16::from(shape.max_def), shape.list_defs.len() as i16)
             || !list_defs_ascend
             || shape.slot_def() > shape.max_def
-            || shape.level_bytes.len() != usize::from(shape.max_def) + 1
+            || !shape.costs_fit()
         {
             return Err(ParquetError::General(format!(
                 "column {} has the levels {levels:?}, not those of its field",
@@ -428,11 +452,37 @@ impl LeafReader {
         Ok(r)
     }
 
-    /// How many of the next rows, at most `n`, fit in `share` estimated
-    /// bytes (at least one), and the estimated bytes of the first; the scan
-    /// of the first row stops past `max_row` bytes. Decodes levels only.
-    pub(crate) fn plan(&mut self, n: usize, share: u64, max_row: u64) -> Result<RowPlan> {
-        self.guard(|inner| inner.plan(n, share, max_row))
+    /// Decodes the levels of the next rows, at most `rows`, ahead: `true`
+    /// once they are whole (or the chunk ends), `false` once the bytes held
+    /// ahead pass `limit`. Decodes levels only.
+    pub(crate) fn extend(&mut self, rows: usize, limit: Limit) -> Result<bool> {
+        self.guard(|inner| inner.extend(rows, limit))
+    }
+
+    /// The rows whose levels are whole ahead.
+    pub(crate) fn ready(&self) -> usize {
+        self.inner.ready()
+    }
+
+    /// The estimated bytes held ahead, with the value bytes if `values`.
+    pub(crate) fn held(&self, values: bool) -> u64 {
+        self.inner.held(values)
+    }
+
+    /// The estimated bytes of the next `rows` rows, at most those ready.
+    pub(crate) fn bytes(&self, rows: usize) -> u64 {
+        self.inner.bytes(rows)
+    }
+
+    /// The levels of the last read.
+    pub(crate) fn levels(&self) -> LeafLevels<'_> {
+        self.inner.levels()
+    }
+
+    /// The levels decoded so far.
+    #[cfg(test)]
+    pub(crate) fn decoded(&self) -> u64 {
+        self.inner.decoded()
     }
 
     /// Reads the next rows, at most `n`, into `out`: fewer at the end of
@@ -622,6 +672,17 @@ fn select<M: Make>(
         ))),
     };
 
+    // No writer writes a decimal of more bytes, and a reader that took one
+    // would convert values of any length
+    let decimal_width = || match width()? {
+        w if w > MAX_DECIMAL_LEN => Err(ParquetError::General(format!(
+            "{}: a FIXED_LEN_BYTE_ARRAY decimal of {w} bytes, more than the \
+             {MAX_DECIMAL_LEN} a decimal may take",
+            what()
+        ))),
+        w => Ok(w),
+    };
+
     match (physical, target) {
         (_, D::Null) => Ok(make.null()),
         (_, D::Dictionary(key, value)) => make.dictionary(column, key, value, target, utf8),
@@ -726,16 +787,28 @@ fn select<M: Make>(
             fixed!(Native::<u16>::new(), Float16Type)
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal32(_, _)) => {
-            fixed!(FlbaDecimal::<i32>::new(width()?, what()), Decimal32Type)
+            fixed!(
+                FlbaDecimal::<i32>::new(decimal_width()?, what()),
+                Decimal32Type
+            )
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal64(_, _)) => {
-            fixed!(FlbaDecimal::<i64>::new(width()?, what()), Decimal64Type)
+            fixed!(
+                FlbaDecimal::<i64>::new(decimal_width()?, what()),
+                Decimal64Type
+            )
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal128(_, _)) => {
-            fixed!(FlbaDecimal::<i128>::new(width()?, what()), Decimal128Type)
+            fixed!(
+                FlbaDecimal::<i128>::new(decimal_width()?, what()),
+                Decimal128Type
+            )
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal256(_, _)) => {
-            fixed!(FlbaDecimal::<i256>::new(width()?, what()), Decimal256Type)
+            fixed!(
+                FlbaDecimal::<i256>::new(decimal_width()?, what()),
+                Decimal256Type
+            )
         }
         // Months, days and milliseconds, little-endian, as arrow-rs reads
         // them (as `i32`); `YearMonth` and `DayTime` fail on a value whose
@@ -772,17 +845,6 @@ fn int96_unit(unit: TimeUnit) -> Int96Unit {
         TimeUnit::Microsecond => Int96Unit::Microsecond,
         TimeUnit::Nanosecond => Int96Unit::Nanosecond,
     }
-}
-
-/// The months, days and milliseconds of a Parquet `INTERVAL`.
-#[inline(always)]
-fn interval_parts(b: [u8; 12]) -> (i32, i32, i32) {
-    let [m0, m1, m2, m3, d0, d1, d2, d3, s0, s1, s2, s3] = b;
-    (
-        i32::from_le_bytes([m0, m1, m2, m3]),
-        i32::from_le_bytes([d0, d1, d2, d3]),
-        i32::from_le_bytes([s0, s1, s2, s3]),
-    )
 }
 
 /// The reader of a primitive array of `A`, whose values `kind` decodes.

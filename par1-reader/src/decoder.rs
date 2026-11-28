@@ -25,7 +25,7 @@ use par1_format::errors::{ParquetError, Result};
 use crate::column::{ChunkMeta, ChunkOptions};
 use crate::metadata::ReaderMetadata;
 use crate::settings::{ReadBuilder, ReadSettings};
-use ranges::{chunk_range, needs_parquet_816_padding, pad_range};
+use ranges::{chunk_range, pad_range};
 pub use task::DecodeTask;
 use task::TaskChunk;
 pub(crate) use task::{DecodeColumn, DecodeLeaf};
@@ -351,19 +351,15 @@ impl FileDecoder {
         columns: Arc<[DecodeColumn]>,
         plan: Vec<PlanEntry>,
     ) -> Self {
+        let writer = metadata.parquet_metadata().file_metadata.writer_version();
         let chunk_options = ChunkOptions {
             verify_checksums: settings.verify_checksums,
             utf8: metadata.schema_options().utf8_mode,
             max_row_bytes: settings.max_row_bytes,
+            v2_always_compressed: writer.marks_compressed_v2_pages_uncompressed(),
             ..ChunkOptions::default()
         };
-        let pad_chunks = needs_parquet_816_padding(
-            metadata
-                .parquet_metadata()
-                .file_metadata
-                .created_by
-                .as_deref(),
-        );
+        let pad_chunks = writer.omits_dictionary_header_from_chunk_size();
         let num_row_groups = metadata.parquet_metadata().row_groups.len();
         let mut to_come = vec![0usize; num_row_groups];
         for entry in plan.iter().filter(|entry| entry.skip.is_none()) {

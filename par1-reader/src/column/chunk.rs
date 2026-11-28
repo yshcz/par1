@@ -375,6 +375,56 @@ pub(super) fn indices<'a, D>(
     }
 }
 
+/// The entries of a dictionary that a read must not return: those that the
+/// conversion to the target refuses (an `INTERVAL` that would lose a part).
+/// A read of rows that select one fails with its error; a read whose rows
+/// do not, or a skip, does not.
+pub(super) struct Lossy {
+    /// Whether each entry is refused.
+    refused: Vec<bool>,
+    /// The error of a refused entry.
+    error: Box<dyn Fn(usize) -> ParquetError + Send + Sync>,
+}
+
+impl Lossy {
+    /// The entries `refused` of a dictionary, whose errors `error` makes;
+    /// `None` if none is.
+    pub(super) fn new(
+        refused: Vec<bool>,
+        error: impl Fn(usize) -> ParquetError + Send + Sync + 'static,
+    ) -> Option<Self> {
+        refused.contains(&true).then(|| Self {
+            refused,
+            error: Box::new(error),
+        })
+    }
+
+    /// Checks that no index of `indices` selects a refused entry: one
+    /// reduction over them, and the error of the first that does.
+    pub(super) fn check(&self, indices: &[u32]) -> Result<()> {
+        let refused = |&i: &u32| self.refused.get(i as usize).copied().unwrap_or(false);
+        if !indices.iter().fold(false, |any, i| any | refused(i)) {
+            return Ok(());
+        }
+        let first = indices.iter().find(|i| refused(i)).copied().unwrap_or(0);
+        Err((self.error)(first as usize))
+    }
+
+    /// Checks the next `n` indices of `indices` as [`Self::check`] does,
+    /// without consuming them, with `buf` for them.
+    pub(super) fn check_next(
+        &self,
+        indices: &HybridDecoder<'_>,
+        n: usize,
+        buf: &mut Vec<u32>,
+    ) -> Result<()> {
+        let mut ahead = indices.clone();
+        buf.clear();
+        ahead.decode_checked(n, u32::MAX, buf)?;
+        self.check(buf)
+    }
+}
+
 /// The page that values come from.
 pub(super) struct PageCtx<'a> {
     /// The body of the page, levels included.
@@ -504,6 +554,34 @@ pub(super) trait Family: Send + 'static {
 
     /// Takes the batch of `len` slots as an array, leaving the buffers empty.
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef>;
+
+    /// The `n` PLAIN values of the dictionary page `body` as one array, for
+    /// a column read as an Arrow dictionary, and the entries that a read
+    /// must not return; `None` if the values do not fit one array. The
+    /// family holds no slot before, and holds none after.
+    fn dictionary_array(
+        &mut self,
+        body: &Buffer,
+        n: usize,
+    ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
+        let mut values = Values::Plain {
+            data: body.as_slice(),
+            pos: 0,
+        };
+        let page = PageCtx {
+            buffer: body,
+            values_start: 0,
+            id: u64::MAX,
+            rows_left: n,
+        };
+        let taken = self.dense(&mut values, &page, n)?;
+        if taken < n {
+            // The bytes are not kept: they do not fit one array
+            let _ = self.finish(taken, None);
+            return Ok(None);
+        }
+        Ok(Some((self.finish(n, None)?, None)))
+    }
 }
 
 /// The operations of a column chunk reader, whatever its family.

@@ -50,6 +50,24 @@ fn skip_values<D>(values: &mut Values<'_, Indices<'_, D>, ByteValues<'_>>, n: us
 /// values point into the dictionary page and copy nothing.
 const MAX_BUILT_BYTES: usize = MAX_PAGE_LEN;
 
+/// Whether a call that took none of the `n` values it was asked for takes
+/// the next one whatever its size: when the batch, of `slots` slots, has
+/// none yet, so that a batch holds at least one value and every read makes
+/// progress. A batch with slots ends instead.
+fn takes_one(taken: usize, n: usize, slots: usize) -> bool {
+    taken == 0 && n > 0 && slots == 0
+}
+
+/// The slots of `slots` that a call of [`Family::spaced`] took, for the
+/// `taken` of their valid values its values call took: all of them, or
+/// those before the first value not taken.
+fn rows_taken(slots: &Slots<'_>, taken: usize) -> usize {
+    match taken == slots.valid {
+        true => slots.len,
+        false => slots.rows_for(taken),
+    }
+}
+
 /// The bytes of values that the next `n` PLAIN byte arrays of a page take
 /// at most, of the `rows` the page has left (at least its values) in
 /// `rest` bytes: all the bytes after their lengths if they are all its
@@ -106,6 +124,15 @@ impl<O: OffsetSizeTrait> Offsets<O> {
     /// The bytes of built values the batch has room for.
     fn built_room(&self) -> usize {
         MAX_BUILT_BYTES.saturating_sub(self.values.len())
+    }
+
+    /// Spreads the `taken` values a [`Family::spaced`] call appended after
+    /// the offsets of `start` slots to the slots of `slots` they fill, and
+    /// returns how many those are.
+    fn spread(&mut self, start: usize, slots: &Slots<'_>, taken: usize) -> Result<usize> {
+        let rows = rows_taken(slots, taken);
+        spread_offsets_in_place(&mut self.offsets, start, &slots.validity(rows)?)?;
+        Ok(rows)
     }
 
     /// Appends the next of `n` values, as many as fit `room` bytes.
@@ -209,9 +236,7 @@ impl<O: OffsetSizeTrait> Family for Offsets<O> {
             )?;
         }
         let taken = self.append(values, n, room)?;
-        // A batch without values takes the next one whatever its size, so
-        // that every read makes progress
-        if taken == 0 && n > 0 && self.values.is_empty() {
+        if takes_one(taken, n, self.offsets.len() - 1) {
             return self.append(values, 1, usize::MAX);
         }
         Ok(taken)
@@ -226,12 +251,7 @@ impl<O: OffsetSizeTrait> Family for Offsets<O> {
         // The offsets end with the start of the next value
         let start = self.offsets.len() - 1;
         let taken = self.dense(values, page, slots.valid)?;
-        let rows = match taken == slots.valid {
-            true => slots.len,
-            false => slots.rows_for(taken),
-        };
-        spread_offsets_in_place(&mut self.offsets, start, &slots.validity(rows)?)?;
-        Ok(rows)
+        self.spread(start, slots, taken)
     }
 
     fn nulls(&mut self, n: usize) -> Result<()> {
@@ -276,9 +296,10 @@ impl<O: OffsetSizeTrait> Family for Offsets<O> {
         );
         // SAFETY: every value is valid UTF-8: the `decode_offsets` kernels
         // with `utf8` checked each value they took from a data page or from
-        // the dictionary page (`Self::dictionary`), and `decode_dict_bytes`
-        // copies whole values of that dictionary; null slots are empty. The
-        // offsets are valid as above.
+        // the dictionary page (`Self::dictionary`), `LossyOffsets` appends
+        // values it replaced (`lossy::push_replaced`), and
+        // `decode_dict_bytes` copies whole values of a dictionary of either;
+        // null slots are empty. The offsets are valid as above.
         let array = unsafe { GenericStringArray::<O>::new_unchecked(offsets, values, nulls) };
         Ok(Arc::new(array))
     }
@@ -328,6 +349,49 @@ impl Views {
     fn next_buffer(&self) -> Result<u32> {
         u32::try_from(self.buffers.len())
             .map_err(|_| ParquetError::General("too many view buffers".to_string()))
+    }
+
+    /// Appends the views that `decode` makes of values of `page`, to which
+    /// it gives the index in `buffers` that the views of long values name:
+    /// the page's, or the next, which the page then takes if one of them is
+    /// long.
+    fn page_views(
+        &mut self,
+        page: &PageCtx<'_>,
+        decode: impl FnOnce(&mut Vec<u128>, u32) -> Result<()>,
+    ) -> Result<()> {
+        let (index, kept) = match self.page {
+            Some((id, index)) if id == page.id => (index, true),
+            _ => (self.next_buffer()?, false),
+        };
+        let start = self.views.len();
+        decode(&mut self.views, index)?;
+        if !kept && any_long(&self.views[start..]) {
+            self.buffers.push(page.buffer.clone());
+            self.page = Some((page.id, index));
+        }
+        Ok(())
+    }
+
+    /// The index in `buffers` of the values built in `built`, which the
+    /// batch gets the first time.
+    fn built_buffer(&mut self) -> Result<u32> {
+        if let Some(index) = self.built_index {
+            return Ok(index);
+        }
+        let index = self.next_buffer()?;
+        self.buffers.push(Buffer::from_vec(Vec::<u8>::new()));
+        self.built_index = Some(index);
+        Ok(index)
+    }
+
+    /// Spreads the `taken` views a [`Family::spaced`] call appended after
+    /// `start` views to the slots of `slots` they fill, and returns how many
+    /// those are.
+    fn spread(&mut self, start: usize, slots: &Slots<'_>, taken: usize) -> Result<usize> {
+        let rows = rows_taken(slots, taken);
+        spread_in_place(&mut self.views, start, &slots.validity(rows)?)?;
+        Ok(rows)
     }
 
     /// The index of the first buffer of `dict` in the batch, adding them
@@ -385,39 +449,23 @@ impl Family for Views {
         page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize> {
+        let utf8 = self.utf8;
         match values {
             Values::Plain { data, pos } => {
-                // The views of long values name the buffer of the page: the
-                // index it has, or gets if one of them is long
-                let (index, kept) = match self.page {
-                    Some((id, index)) if id == page.id => (index, true),
-                    _ => (self.next_buffer()?, false),
-                };
-                let start = self.views.len();
-                let base = page.values_start + *pos;
-                let input = rest(data, *pos);
-                *pos += decode_views(input, n, self.utf8, index, base, &mut self.views)?;
-                if !kept && any_long(&self.views[start..]) {
-                    self.buffers.push(page.buffer.clone());
-                    self.page = Some((page.id, index));
-                }
+                let (base, input) = (page.values_start + *pos, rest(data, *pos));
+                self.page_views(page, |views, index| {
+                    *pos += decode_views(input, n, utf8, index, base, views)?;
+                    Ok(())
+                })?;
             }
             Values::Encoded(Indices { indices, dict }) => {
                 let shift = self.dict_buffers(dict)?;
                 decode_dict_views(indices, dict, shift, n, &mut self.views)?;
             }
             Values::Other(ByteValues::Length(d)) => {
-                // As PLAIN: the views of long values point into the page
-                let (index, kept) = match self.page {
-                    Some((id, index)) if id == page.id => (index, true),
-                    _ => (self.next_buffer()?, false),
-                };
-                let start = self.views.len();
-                d.decode_views(n, self.utf8, index, page.values_start, &mut self.views)?;
-                if !kept && any_long(&self.views[start..]) {
-                    self.buffers.push(page.buffer.clone());
-                    self.page = Some((page.id, index));
-                }
+                self.page_views(page, |views, index| {
+                    d.decode_views(n, utf8, index, page.values_start, views)
+                })?;
             }
             Values::Other(ByteValues::Bytes(d)) => {
                 let index = match self.built_index {
@@ -426,16 +474,14 @@ impl Family for Views {
                 };
                 let had = self.built.len();
                 let room = self.max_built.saturating_sub(had);
-                let (utf8, built, views) = (self.utf8, &mut self.built, &mut self.views);
+                let slots = self.views.len();
+                let (built, views) = (&mut self.built, &mut self.views);
                 let mut taken = d.decode_views(n, utf8, room, index, built, views)?;
-                // A batch without built values takes the next one whatever
-                // its size, so that every read makes progress
-                if taken == 0 && n > 0 && built.is_empty() {
+                if takes_one(taken, n, slots) {
                     taken = d.decode_views(1, utf8, usize::MAX, index, built, views)?;
                 }
-                if self.built_index.is_none() && self.built.len() > had {
-                    self.buffers.push(Buffer::from_vec(Vec::<u8>::new()));
-                    self.built_index = Some(index);
+                if self.built.len() > had {
+                    self.built_buffer()?;
                 }
                 return Ok(taken);
             }
@@ -460,12 +506,7 @@ impl Family for Views {
                 let start = self.views.len();
                 // Fewer only for the bytes of `DELTA_BYTE_ARRAY` values
                 let taken = self.dense(values, page, slots.valid)?;
-                let rows = match taken == slots.valid {
-                    true => slots.len,
-                    false => slots.rows_for(taken),
-                };
-                spread_in_place(&mut self.views, start, &slots.validity(rows)?)?;
-                Ok(rows)
+                self.spread(start, slots, taken)
             }
         }
     }
@@ -529,10 +570,13 @@ impl Family for Views {
             )
             .is_ok()
         );
-        // SAFETY: the views are valid for the buffers, as above, and every
-        // value is valid UTF-8: the `decode_views` kernels with `utf8`
-        // checked the values of the data pages and of the dictionary page
-        // (`Self::dictionary`), whose views `decode_dict_views` copies
+        // SAFETY: the views are valid for the buffers, as above (and for the
+        // views `LossyViews` makes, which point into the page or `built` as
+        // those of the kernels do), and every value is valid UTF-8: the
+        // `decode_views` kernels with `utf8` checked the values of the data
+        // pages and of the dictionary page (`Self::dictionary`), whose views
+        // `decode_dict_views` copies, and `LossyViews` makes views of valid
+        // or replaced values only
         let array =
             unsafe { GenericByteViewArray::<StringViewType>::new_unchecked(views, buffers, nulls) };
         Ok(Arc::new(array))

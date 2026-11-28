@@ -65,6 +65,10 @@ pub(crate) fn assert_unpacks_to(got: &ArrayRef, want: &ArrayRef, context: &dyn s
         assert_eq!(got.logical_null_count(), got.len());
         return;
     }
+    // The keys within the values, and the values valid for their type
+    got.to_data()
+        .validate_full()
+        .unwrap_or_else(|e| panic!("{context:?}: {e}"));
     let values = unpack(got);
     if values.as_ref() != want.as_ref() {
         panic!("{context:?}\n got {values:?}\nwant {want:?}");

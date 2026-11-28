@@ -1469,7 +1469,7 @@ fn partial_map_projections_match_arrow_rs() {
 #[test]
 fn rows_of_many_elements_cut_batches() {
     use DataType::*;
-    let (rows, per_row) = (680, 10_000);
+    let (rows, per_row) = (900, 10_000);
     let item = field("item", Boolean, true);
     let empty = ListArray::new(
         item.clone(),
@@ -1492,12 +1492,12 @@ fn rows_of_many_elements_cut_batches() {
     let file = write_default(&batch);
     let read = Read::all(8192);
     let ours = ours(&file, &read).unwrap();
-    // A row of `b` is estimated at 3 bytes a level: the default soft target
-    // of 16 MiB holds fewer than 560 of them
+    // A level of `b` is estimated at its 2 bytes of levels and a few bits:
+    // the default soft target of 16 MiB holds fewer than 840 rows
     assert!(ours.len() >= 2, "{} batches", ours.len());
     for batch in &ours {
         assert!(
-            batch.num_rows() * per_row * 3 <= 16 << 20,
+            batch.num_rows() * per_row * 2 <= 16 << 20,
             "{}",
             batch.num_rows()
         );

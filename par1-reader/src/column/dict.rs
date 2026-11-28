@@ -17,7 +17,9 @@
 //! then the values its indices select, so that it fails only if they are
 //! more than the keys index (arrow-rs fails on such a dictionary page for
 //! byte arrays, and builds the batch's dictionary from its values for the
-//! other types).
+//! other types). So is a dictionary with entries that a read must not
+//! return (`super::chunk::Lossy`), whose indices are checked against them:
+//! the batch fails only if a row selects one.
 //!
 //! # Other pages
 //!
@@ -35,7 +37,10 @@
 //! values. A flat column ends the batch where the kind changes (a read may
 //! return fewer rows than asked for); a leaf of a nested field, whose reads
 //! hold the rows they are asked for, keeps the slots before the change as
-//! values and builds the batch's dictionary from all of them.
+//! values and builds the batch's dictionary from all of them. The slots of
+//! a required leaf under a null struct, valid in its array but without a
+//! value, take key 0 and add no value to that dictionary, but the default
+//! of the value type when it would be empty.
 
 use std::sync::{Arc, OnceLock};
 
@@ -43,7 +48,8 @@ use arrow_array::types::*;
 use arrow_array::{
     Array, ArrayRef, DictionaryArray, PrimitiveArray, make_array, new_empty_array, new_null_array,
 };
-use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
+use arrow_buffer::bit_chunk_iterator::UnalignedBitChunk;
+use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, Buffer, NullBuffer, ScalarBuffer};
 use arrow_data::ArrayData;
 use arrow_data::transform::MutableArrayData;
 use arrow_schema::DataType;
@@ -53,18 +59,38 @@ use par1_kernel::dict::keys::{Key, decode_keys};
 use par1_kernel::dict::{ByteDictionary, FixedDictionary};
 use par1_kernel::spread::{Validity, spread_in_place};
 
-use super::chunk::{Dictionary, DictionaryCtx, Family, Indices, PageCtx, Slots, Values, indices};
+use super::chunk::{
+    Dictionary, DictionaryCtx, Family, Indices, Lossy, PageCtx, Slots, Values, indices,
+};
 
 fn arrow_error(e: arrow_schema::ArrowError) -> ParquetError {
     ParquetError::General(e.to_string())
 }
 
 /// The dictionary page of a chunk: its PLAIN body and number of values,
-/// and the array of its values once a page selects from them.
+/// and its values once a page selects from them.
 pub(super) struct DictPage {
     body: Buffer,
     len: usize,
-    values: OnceLock<ArrayRef>,
+    values: OnceLock<DictValues>,
+}
+
+/// The values of a dictionary page as an array, and the entries a read must
+/// not return.
+struct DictValues {
+    array: ArrayRef,
+    lossy: Option<Lossy>,
+}
+
+impl DictPage {
+    /// Checks that no index of `indices` selects an entry that a read must
+    /// not return.
+    fn check(&self, indices: &[u32]) -> Result<()> {
+        match self.values.get().and_then(|v| v.lossy.as_ref()) {
+            Some(lossy) => lossy.check(indices),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The values section of a page of a column read as a dictionary: the
@@ -230,15 +256,15 @@ impl KeyBuf {
     }
 }
 
-/// What the slots of the batch since its last change of kind are.
+/// What the slots of the batch since its last change of kind are, once
+/// they are of a kind (before, they are nulls only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    /// Nulls only, of no kind yet.
-    Empty,
+enum Kind {
     /// Keys of the dictionary of the batch.
     Keys,
     /// Indices of the dictionary of the batch, which holds more values than
-    /// the keys index.
+    /// the keys index, or values that a read must not return: the batch's
+    /// dictionary is the values its indices select.
     Indices,
     /// Values of the inner family.
     Values,
@@ -250,7 +276,9 @@ pub(super) struct DictFamily<F: Family> {
     inner: F,
     keys: KeyBuf,
     indices: Vec<u32>,
-    mode: Mode,
+    /// The kind of the slots since the last change, `None` while they are
+    /// nulls only.
+    kind: Option<Kind>,
     /// The dictionary page of the keys or indices of the batch, and its
     /// values.
     dict: Option<(Arc<DictPage>, ArrayRef)>,
@@ -261,14 +289,40 @@ pub(super) struct DictFamily<F: Family> {
     nulls: usize,
     /// The values of the slots before the current kind, for a leaf.
     segments: Vec<ArrayRef>,
-    /// Whether a batch ends where the kind of page changes.
+    /// Whether a batch ends where the kind of page changes: a flat column.
     short_reads: bool,
+    /// For a leaf, once a slot of the batch is null, which slots are: the
+    /// slots of a required leaf under a null struct are valid in its array,
+    /// which has no validity, but hold no value.
+    slots: Option<BooleanBufferBuilder>,
     /// The slots to reserve room for once the kind of the batch is known.
     reserve: usize,
     value_type: DataType,
     /// The column and the target, for errors.
     what: Arc<str>,
     interner: Interner,
+}
+
+/// The values of a page for the inner family, or the indices of a
+/// dictionary-encoded page.
+fn split<'a, E, X>(
+    values: Values<'a, DictEncoded<'a, E>, X>,
+) -> std::result::Result<Values<'a, E, X>, Indices<'a, DictPage>> {
+    match values {
+        Values::Plain { data, pos } => Ok(Values::Plain { data, pos }),
+        Values::Encoded(DictEncoded::Inner(e)) => Ok(Values::Encoded(e)),
+        Values::Encoded(DictEncoded::Keys(ix)) => Err(ix),
+        Values::Other(x) => Ok(Values::Other(x)),
+    }
+}
+
+/// The values of the inner family, as those of a page of a dictionary.
+fn join<E, X>(values: Values<'_, E, X>) -> Values<'_, DictEncoded<'_, E>, X> {
+    match values {
+        Values::Plain { data, pos } => Values::Plain { data, pos },
+        Values::Encoded(e) => Values::Encoded(DictEncoded::Inner(e)),
+        Values::Other(x) => Values::Other(x),
+    }
 }
 
 impl<F: Family> DictFamily<F> {
@@ -286,13 +340,14 @@ impl<F: Family> DictFamily<F> {
             inner,
             keys,
             indices: Vec::new(),
-            mode: Mode::Empty,
+            kind: None,
             dict: None,
             len: 0,
             start: 0,
             nulls: 0,
             segments: Vec::new(),
             short_reads,
+            slots: None,
             reserve: 0,
             value_type: value_type.clone(),
             what,
@@ -301,101 +356,131 @@ impl<F: Family> DictFamily<F> {
     }
 
     /// The values of `dict`, decoded the first time by the inner family,
-    /// which holds no slot then (see [`Self::enter`]).
-    fn dict_values(&mut self, dict: &DictPage) -> Result<ArrayRef> {
+    /// which holds no slot then (see [`Self::enter_dict`]).
+    fn dict_values<'d>(&mut self, dict: &'d DictPage) -> Result<&'d DictValues> {
         if let Some(values) = dict.values.get() {
-            return Ok(Arc::clone(values));
+            return Ok(values);
         }
-        let mut values = Values::Plain {
-            data: dict.body.as_slice(),
-            pos: 0,
-        };
-        let page = PageCtx {
-            buffer: &dict.body,
-            values_start: 0,
-            id: u64::MAX,
-            rows_left: dict.len,
-        };
-        let taken = self.inner.dense(&mut values, &page, dict.len)?;
-        if taken < dict.len {
-            // The bytes are not kept: they do not fit one array
-            let _ = self.inner.finish(taken, None);
+        let Some((array, lossy)) = self.inner.dictionary_array(&dict.body, dict.len)? else {
             return Err(ParquetError::General(format!(
                 "{}: the {} values of the dictionary page do not fit one array",
                 self.what, dict.len
             )));
-        }
-        let array = self.inner.finish(dict.len, None)?;
-        let _ = dict.values.set(Arc::clone(&array));
-        Ok(array)
-    }
-
-    /// The kind of the slots of a page of keys of `dict`.
-    fn keys_mode(&self, dict: &DictPage) -> Mode {
-        match dict.len as u64 <= self.keys.entries() {
-            true => Mode::Keys,
-            false => Mode::Indices,
-        }
-    }
-
-    /// Makes `mode` (with the dictionary page `dict` for keys and indices)
-    /// the kind of the next slots; `false` if the batch must end first.
-    fn enter(&mut self, mode: Mode, dict: Option<&Arc<DictPage>>) -> Result<bool> {
-        let same = match (&self.dict, dict) {
-            (Some((d, _)), Some(new)) => Arc::ptr_eq(d, new),
-            (None, None) => true,
-            _ => false,
         };
-        if self.mode == mode && same {
+        Ok(dict.values.get_or_init(|| DictValues { array, lossy }))
+    }
+
+    /// Runs `keys` on the indices of a dictionary-encoded page, and `inner`
+    /// on the values of any other page, as those of the inner family.
+    fn run<'a, R>(
+        &mut self,
+        values: &mut Values<'a, DictEncoded<'a, F::Encoded<'a>>, F::Other<'a>>,
+        keys: impl FnOnce(&mut Self, &mut Indices<'a, DictPage>) -> Result<R>,
+        inner: impl FnOnce(&mut Self, &mut Values<'a, F::Encoded<'a>, F::Other<'a>>) -> Result<R>,
+    ) -> Result<R> {
+        let r;
+        *values = match split(std::mem::replace(
+            values,
+            Values::Plain { data: &[], pos: 0 },
+        )) {
+            Err(mut ix) => {
+                r = keys(self, &mut ix);
+                Values::Encoded(DictEncoded::Keys(ix))
+            }
+            Ok(mut own) => {
+                r = inner(self, &mut own);
+                join(own)
+            }
+        };
+        r
+    }
+
+    /// Ends the slots of the current kind: `false` if the batch must end
+    /// there (a flat column), else they become a segment of values.
+    fn leave(&mut self) -> Result<bool> {
+        if self.kind.is_none() {
             return Ok(true);
         }
-        if self.mode != Mode::Empty {
-            if self.short_reads {
-                return Ok(false);
-            }
-            self.close_segment()?;
+        if self.short_reads {
+            return Ok(false);
         }
+        self.close_segment()?;
+        Ok(true)
+    }
 
+    /// Makes the next slots keys (or indices) of the dictionary page `dict`,
+    /// and returns which; `None` if the batch must end first.
+    fn enter_dict(&mut self, dict: &Arc<DictPage>) -> Result<Option<Kind>> {
+        if let (Some(kind @ (Kind::Keys | Kind::Indices)), Some((d, _))) = (self.kind, &self.dict)
+            && Arc::ptr_eq(d, dict)
+        {
+            return Ok(Some(kind));
+        }
+        if !self.leave()? {
+            return Ok(None);
+        }
         // The inner family holds no slot: the batch had none of its values,
-        // or `close_segment` took them
-        self.dict = match dict {
-            Some(dict) => Some((Arc::clone(dict), self.dict_values(dict)?)),
-            None => None,
+        // or `leave` took them
+        let values = self.dict_values(dict)?;
+        let kind = match values.lossy.is_none() && dict.len as u64 <= self.keys.entries() {
+            true => Kind::Keys,
+            false => Kind::Indices,
         };
-        self.mode = mode;
+        self.dict = Some((Arc::clone(dict), Arc::clone(&values.array)));
+        self.begin(kind)?;
+        Ok(Some(kind))
+    }
+
+    /// Makes the next slots values of the inner family; `false` if the batch
+    /// must end first.
+    fn enter_values(&mut self) -> Result<bool> {
+        if self.kind == Some(Kind::Values) {
+            return Ok(true);
+        }
+        if !self.leave()? {
+            return Ok(false);
+        }
+        self.dict = None;
+        self.begin(Kind::Values)?;
+        Ok(true)
+    }
+
+    /// Makes `kind` that of the next slots, after the null slots of none.
+    fn begin(&mut self, kind: Kind) -> Result<()> {
+        self.kind = Some(kind);
         let nulls = std::mem::take(&mut self.nulls);
         let room = self.reserve.max(nulls);
-        match mode {
-            Mode::Empty => {}
-            Mode::Keys => {
+        match kind {
+            Kind::Keys => {
                 self.keys.reserve(room)?;
-                self.keys.nulls(nulls)?;
+                self.keys.nulls(nulls)
             }
-            Mode::Indices => {
+            Kind::Indices => {
                 super::chunk::reserve(&mut self.indices, room)?;
                 self.indices.resize(self.indices.len() + nulls, 0);
+                Ok(())
             }
-            Mode::Values => {
+            Kind::Values => {
                 self.inner.reserve(room)?;
-                if nulls > 0 {
-                    self.inner.nulls(nulls)?;
+                match nulls {
+                    0 => Ok(()),
+                    n => self.inner.nulls(n),
                 }
             }
         }
-        Ok(true)
     }
 
     /// Takes the slots of the current kind as values, into `segments`.
     fn close_segment(&mut self) -> Result<()> {
         let n = self.len - self.start;
-        let values = match self.mode {
-            Mode::Empty => return Ok(()),
-            Mode::Values => self.inner.finish(n, None)?,
-            Mode::Keys => {
+        let values = match self.kind {
+            None => return Ok(()),
+            Some(Kind::Values) => self.inner.finish(n, None)?,
+            Some(Kind::Keys) => {
                 let positions = self.keys.take_positions();
                 self.select(&positions)?
             }
-            Mode::Indices => {
+            Some(Kind::Indices) => {
                 let positions: Vec<usize> = std::mem::take(&mut self.indices)
                     .into_iter()
                     .map(|i| i as usize)
@@ -404,7 +489,7 @@ impl<F: Family> DictFamily<F> {
             }
         };
         self.segments.push(values);
-        self.mode = Mode::Empty;
+        self.kind = None;
         self.start = self.len;
         self.dict = None;
         Ok(())
@@ -419,31 +504,35 @@ impl<F: Family> DictFamily<F> {
         }
     }
 
-    /// Runs `f` on the inner family and `values`, which are not keys, as the
-    /// values of the inner family.
-    fn with_inner<'a, R>(
-        &mut self,
-        values: &mut Values<'a, DictEncoded<'a, F::Encoded<'a>>, F::Other<'a>>,
-        f: impl FnOnce(&mut F, &mut Values<'a, F::Encoded<'a>, F::Other<'a>>) -> Result<R>,
-    ) -> Result<R> {
-        let mut own = match std::mem::replace(values, Values::Plain { data: &[], pos: 0 }) {
-            Values::Plain { data, pos } => Values::Plain { data, pos },
-            Values::Encoded(DictEncoded::Inner(e)) => Values::Encoded(e),
-            Values::Other(x) => Values::Other(x),
-            keys @ Values::Encoded(DictEncoded::Keys(_)) => {
-                *values = keys;
-                return Err(ParquetError::General(
-                    "dictionary keys decoded as values".to_string(),
-                ));
-            }
-        };
-        let r = f(&mut self.inner, &mut own);
-        *values = match own {
-            Values::Plain { data, pos } => Values::Plain { data, pos },
-            Values::Encoded(e) => Values::Encoded(DictEncoded::Inner(e)),
-            Values::Other(x) => Values::Other(x),
-        };
-        r
+    /// Appends `n` slots with a value to the record of [`Self::slots`].
+    fn valid_slots(&mut self, n: usize) {
+        if let Some(b) = &mut self.slots {
+            b.append_n(n, true);
+        }
+    }
+
+    /// The record of [`Self::slots`], made at the first null slot of a leaf.
+    fn null_record(&mut self) -> Option<&mut BooleanBufferBuilder> {
+        if self.short_reads {
+            return None;
+        }
+        let len = self.len;
+        Some(self.slots.get_or_insert_with(|| {
+            let mut b = BooleanBufferBuilder::new(len.max(64));
+            b.append_n(len, true);
+            b
+        }))
+    }
+
+    /// Appends the first `len` slots of `bits`, of which `valid` are set, to
+    /// the record of [`Self::slots`].
+    fn slot_bits(&mut self, bits: &[u8], len: usize, valid: usize) {
+        if valid == len {
+            return self.valid_slots(len);
+        }
+        if let Some(b) = self.null_record() {
+            b.append_packed_range(0..len, bits);
+        }
     }
 
     /// The keys of the batch from `ids` (see [`renumber`]) and the values
@@ -452,11 +541,11 @@ impl<F: Family> DictFamily<F> {
         &mut self,
         ids: &[u32],
         distinct: usize,
-        nulls: Option<&NullBuffer>,
+        held: Option<&NullBuffer>,
         source: &ArrayRef,
         at: impl Fn(usize) -> usize,
     ) -> Result<ArrayRef> {
-        let (ids, firsts) = renumber(ids, distinct, nulls);
+        let (ids, firsts) = renumber(ids, distinct, held);
         if firsts.len() as u64 > self.keys.entries() {
             return Err(ParquetError::General(format!(
                 "{}: {} distinct values in a batch overflow the keys; read with a wider key \
@@ -474,38 +563,44 @@ impl<F: Family> DictFamily<F> {
     /// [`Family::finish`].
     fn finish_batch(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
         debug_assert_eq!(len, self.len);
+        // The slots that hold a value: the valid ones, and of a required
+        // leaf those not under a null struct
+        let record = self.slots.take();
+        let held = nulls
+            .clone()
+            .or_else(|| record.map(|mut b| NullBuffer::new(b.finish())));
         let values = if self.segments.is_empty() {
-            match self.mode {
-                Mode::Empty => {
+            match self.kind {
+                None => {
                     self.keys.nulls(len)?;
                     new_empty_array(&self.value_type)
                 }
-                Mode::Keys => match &self.dict {
+                Some(Kind::Keys) => match &self.dict {
                     Some((_, values)) => Arc::clone(values),
                     None => new_empty_array(&self.value_type),
                 },
-                Mode::Indices => {
+                Some(Kind::Indices) => {
                     let indices = std::mem::take(&mut self.indices);
                     let (ids, distinct) = self.interner.indices(&indices, self.dict_len())?;
                     let source = match &self.dict {
                         Some((_, values)) => Arc::clone(values),
                         None => new_empty_array(&self.value_type),
                     };
-                    self.keys_of(&ids, distinct, nulls.as_ref(), &source, |slot| {
+                    self.keys_of(&ids, distinct, held.as_ref(), &source, |slot| {
                         indices[slot] as usize
                     })?
                 }
-                Mode::Values => {
+                Some(Kind::Values) => {
                     let values = self.inner.finish(len, None)?;
-                    self.pack(&values, nulls.as_ref())?
+                    self.pack(&values, held.as_ref())?
                 }
             }
         } else {
             self.close_segment()?;
             let values = concat(&std::mem::take(&mut self.segments))?;
-            self.pack(&values, nulls.as_ref())?
+            self.pack(&values, held.as_ref())?
         };
-        self.mode = Mode::Empty;
+        self.kind = None;
         self.dict = None;
         self.len = 0;
         self.start = 0;
@@ -519,9 +614,10 @@ impl<F: Family> DictFamily<F> {
             // SAFETY: no slot is valid
             return Ok(unsafe { self.keys.finish(none, new_empty_array(&DataType::Null)) });
         }
-        // The slots without a validity (a required leaf under a null
-        // struct) hold key 0, which must select a value: the inner family's
-        // default
+        // The slots without a validity that hold no value (a required leaf
+        // under a null struct, and the padding the assembly of a field adds
+        // to a batch of none) hold key 0, which must select a value: the
+        // inner family's default when the batch has no value of its own
         let values = match nulls.is_none() && values.is_empty() {
             true => {
                 self.inner.nulls(1)?;
@@ -533,8 +629,8 @@ impl<F: Family> DictFamily<F> {
         // values: `decode_keys` checked those of the dictionary pages
         // against the length of the dictionary, whose values are `values`;
         // `keys_of` gives the batch's own keys, below the number of values
-        // it takes; the other slots hold 0, and are null or (above) select
-        // a value
+        // it takes, and 0 to the slots that hold no value; the other slots
+        // hold 0, and are null or (above) select a value
         Ok(unsafe { self.keys.finish(nulls, values) })
     }
 
@@ -544,10 +640,10 @@ impl<F: Family> DictFamily<F> {
     }
 
     /// The keys of `values`, one per slot, and the dictionary of the
-    /// distinct values of the valid slots of `nulls`.
-    fn pack(&mut self, values: &ArrayRef, nulls: Option<&NullBuffer>) -> Result<ArrayRef> {
+    /// distinct values of the slots `held` says hold one.
+    fn pack(&mut self, values: &ArrayRef, held: Option<&NullBuffer>) -> Result<ArrayRef> {
         let (ids, distinct) = self.interner.values(&values.to_data())?;
-        self.keys_of(&ids, distinct, nulls, values, |slot| slot)
+        self.keys_of(&ids, distinct, held, values, |slot| slot)
     }
 }
 
@@ -677,19 +773,19 @@ impl Interner {
             }
             D::Utf8 | D::Binary => {
                 let d = self.bytes.get_or_insert_with(ByteDictionary::new);
-                d.clear();
+                d.clear_sparse();
                 d.intern_offsets(data.buffer::<i32>(0), buffer(1)?, &mut ids)?;
                 d.len()
             }
             D::LargeUtf8 | D::LargeBinary => {
                 let d = self.bytes.get_or_insert_with(ByteDictionary::new);
-                d.clear();
+                d.clear_sparse();
                 d.intern_offsets(data.buffer::<i64>(0), buffer(1)?, &mut ids)?;
                 d.len()
             }
             D::Utf8View | D::BinaryView => {
                 let d = self.bytes.get_or_insert_with(ByteDictionary::new);
-                d.clear();
+                d.clear_sparse();
                 let buffers = data.buffers().get(1..).unwrap_or_default();
                 d.intern_views(data.buffer::<u128>(0), buffers, &mut ids)?;
                 d.len()
@@ -757,7 +853,7 @@ impl Interner {
                 let n = bytes.len() / w;
                 let offsets: Vec<i64> = (0..=n).map(|i| (i * w) as i64).collect();
                 let d = self.bytes.get_or_insert_with(ByteDictionary::new);
-                d.clear();
+                d.clear_sparse();
                 d.intern_offsets(&offsets, bytes, ids)?;
                 Ok(d.len())
             }
@@ -805,11 +901,11 @@ impl<F: Family> Family for DictFamily<F> {
 
     fn reserve(&mut self, rows: usize) -> Result<()> {
         self.reserve = rows;
-        match self.mode {
-            Mode::Empty => Ok(()),
-            Mode::Keys => self.keys.reserve(rows),
-            Mode::Indices => super::chunk::reserve(&mut self.indices, rows),
-            Mode::Values => self.inner.reserve(rows),
+        match self.kind {
+            None => Ok(()),
+            Some(Kind::Keys) => self.keys.reserve(rows),
+            Some(Kind::Indices) => super::chunk::reserve(&mut self.indices, rows),
+            Some(Kind::Values) => self.inner.reserve(rows),
         }
     }
 
@@ -819,25 +915,28 @@ impl<F: Family> Family for DictFamily<F> {
         page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize> {
-        if let Values::Encoded(DictEncoded::Keys(ix)) = values {
-            let dict = Arc::clone(&ix.dict);
-            let mode = self.keys_mode(&dict);
-            if !self.enter(mode, Some(&dict))? {
-                return Ok(0);
-            }
-            match mode {
-                Mode::Keys => self.keys.decode(ix, n)?,
-                _ => ix
-                    .indices
-                    .decode_checked(n, dict.len as u32, &mut self.indices)?,
-            }
-            self.len += n;
-            return Ok(n);
-        }
-        if !self.enter(Mode::Values, None)? {
-            return Ok(0);
-        }
-        let taken = self.with_inner(values, |inner, v| inner.dense(v, page, n))?;
+        let taken = self.run(
+            values,
+            |s, ix| {
+                let dict = Arc::clone(&ix.dict);
+                match s.enter_dict(&dict)? {
+                    None => return Ok(0),
+                    Some(Kind::Keys) => s.keys.decode(ix, n)?,
+                    Some(_) => {
+                        let start = s.indices.len();
+                        ix.indices
+                            .decode_checked(n, dict.len as u32, &mut s.indices)?;
+                        dict.check(&s.indices[start..])?;
+                    }
+                }
+                Ok(n)
+            },
+            |s, v| match s.enter_values()? {
+                true => s.inner.dense(v, page, n),
+                false => Ok(0),
+            },
+        )?;
+        self.valid_slots(taken);
         self.len += taken;
         Ok(taken)
     }
@@ -848,43 +947,51 @@ impl<F: Family> Family for DictFamily<F> {
         page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
-        if let Values::Encoded(DictEncoded::Keys(ix)) = values {
-            let dict = Arc::clone(&ix.dict);
-            let mode = self.keys_mode(&dict);
-            if !self.enter(mode, Some(&dict))? {
-                return Ok(0);
-            }
-            let validity = slots.validity(slots.len)?;
-            match mode {
-                Mode::Keys => self.keys.decode_spaced(ix, &validity)?,
-                _ => {
-                    let start = self.indices.len();
-                    let bound = dict.len as u32;
-                    ix.indices
-                        .decode_checked(validity.valid(), bound, &mut self.indices)?;
-                    spread_in_place(&mut self.indices, start, &validity)?;
+        let taken = self.run(
+            values,
+            |s, ix| {
+                let dict = Arc::clone(&ix.dict);
+                let validity = slots.validity(slots.len)?;
+                match s.enter_dict(&dict)? {
+                    None => return Ok(0),
+                    Some(Kind::Keys) => s.keys.decode_spaced(ix, &validity)?,
+                    Some(_) => {
+                        let start = s.indices.len();
+                        let bound = dict.len as u32;
+                        ix.indices
+                            .decode_checked(validity.valid(), bound, &mut s.indices)?;
+                        dict.check(&s.indices[start..])?;
+                        spread_in_place(&mut s.indices, start, &validity)?;
+                    }
                 }
-            }
-            self.len += slots.len;
-            return Ok(slots.len);
-        }
-        if !self.enter(Mode::Values, None)? {
-            return Ok(0);
-        }
-        let taken = self.with_inner(values, |inner, v| inner.spaced(v, page, slots))?;
+                Ok(slots.len)
+            },
+            |s, v| match s.enter_values()? {
+                true => s.inner.spaced(v, page, slots),
+                false => Ok(0),
+            },
+        )?;
+        let valid = match taken == slots.len {
+            true => slots.valid,
+            false => UnalignedBitChunk::new(slots.bits, 0, taken).count_ones(),
+        };
+        self.slot_bits(slots.bits, taken, valid);
         self.len += taken;
         Ok(taken)
     }
 
     fn nulls(&mut self, n: usize) -> Result<()> {
-        match self.mode {
-            Mode::Empty => self.nulls += n,
-            Mode::Keys => self.keys.nulls(n)?,
-            Mode::Indices => {
+        match self.kind {
+            None => self.nulls += n,
+            Some(Kind::Keys) => self.keys.nulls(n)?,
+            Some(Kind::Indices) => {
                 super::chunk::reserve(&mut self.indices, n)?;
                 self.indices.resize(self.indices.len() + n, 0);
             }
-            Mode::Values => self.inner.nulls(n)?,
+            Some(Kind::Values) => self.inner.nulls(n)?,
+        }
+        if let Some(b) = self.null_record() {
+            b.append_n(n, false);
         }
         self.len += n;
         Ok(())
@@ -895,10 +1002,11 @@ impl<F: Family> Family for DictFamily<F> {
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
         n: usize,
     ) -> Result<()> {
-        if let Values::Encoded(DictEncoded::Keys(ix)) = values {
-            return ix.indices.skip(n);
-        }
-        self.with_inner(values, |inner, v| inner.skip(v, n))
+        self.run(
+            values,
+            |_, ix| ix.indices.skip(n),
+            |s, v| s.inner.skip(v, n),
+        )
     }
 
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {

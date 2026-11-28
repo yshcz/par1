@@ -9,26 +9,35 @@
 //! The slot is valid when the level is the maximum. The values are decoded
 //! for those slots only, never for the levels of null or empty lists.
 //!
-//! A read of `n` rows ends at a row boundary, which is known only once the
-//! level after the row is seen (a level of repetition level 0) or the chunk
-//! ends: the repetition levels are decoded a block at a time, ahead, and the
-//! decoder is wound back to the start of the next row. Rows may span pages.
+//! # The levels ahead
 //!
-//! Before a read, a plan ([`LeafDecode::plan`]) scans the levels of the rows
-//! to come, without decoding a value, and tells how many of them fit in a
-//! number of estimated bytes (see `crate::nested`): the pages it reaches are
-//! loaded then, and kept for the reads that follow.
+//! A leaf with lists above decodes its levels ahead of its reads, into a
+//! buffer it keeps from batch to batch: a plan ([`LeafDecode::extend`])
+//! decodes levels a block at a time to the end of the buffer, noting where
+//! each row ends and the running estimate of its bytes (see
+//! `crate::nested`), until the buffer holds the rows asked for or the
+//! estimate passes a limit; a read takes rows from the front of the buffer,
+//! hands their levels to the assembly as they are, and decodes the values
+//! of their slots from the pages they came from; a skip passes buffered
+//! rows first, then skips in the pages a run at a time. Every level is so
+//! decoded once, whatever the batches are cut to. A leaf without lists has
+//! a row per level: it decodes its levels as it reads them.
+//!
+//! The pages a plan reaches are loaded then, and charged to the estimate of
+//! the row being scanned (their decompressed bodies and [`PAGE_BYTES`]): a
+//! limit is checked at every page loaded as at every level, and a page
+//! without levels is never loaded. The page a read stops in stays loaded for
+//! the next: its charge is carried with the rows ahead.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, NullArray};
 use arrow_buffer::{BooleanBufferBuilder, Buffer, NullBuffer};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
-use par1_kernel::levels::nested::{
-    RepDecoder, SlotLevels, check_nesting, count_ge, find_row_start, slot_bits,
-};
+use par1_kernel::levels::nested::{RepDecoder, SlotLevels, check_nesting, count_ge, slot_bits};
 use par1_kernel::levels::{LevelDecoder, count_eq};
 
 use super::chunk::{
@@ -37,12 +46,28 @@ use super::chunk::{
 };
 use super::page::{DataHeader, DataKind, Pages};
 
-/// The fewest and the most repetition levels decoded ahead at a time.
-const MIN_BLOCK: usize = 64;
-const MAX_BLOCK: usize = 1 << 16;
-
-/// The levels a plan decodes at a time.
+/// The levels decoded at a time.
 const SCAN_BLOCK: usize = 4096;
+
+/// The bytes a loaded data page is charged besides its decompressed body:
+/// at least its struct (checked at compile time).
+pub(crate) const PAGE_BYTES: u64 = 1024;
+
+/// The most estimated bits of one level (128 TiB): a level past every
+/// limit a read can have.
+pub(crate) const MAX_LEVEL_BITS: u64 = 1 << 50;
+
+/// The running estimate of a chunk, in bits, past which it is an error: a
+/// block of levels of [`MAX_LEVEL_BITS`] at most each cannot overflow it.
+const MAX_BITS: u64 = 1 << 62;
+
+/// The buffers of levels ahead that hold room for more than this and for
+/// four times their levels are shrunk.
+const KEEP_BYTES: usize = 1 << 20;
+
+/// The estimated bits of a row whole ahead besides its levels: where it
+/// ends.
+pub(crate) const ROW_END_BITS: u64 = 8 * size_of::<RowEnd>() as u64;
 
 /// The levels of a leaf and of the lists above it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,10 +82,37 @@ pub(crate) struct LeafShape {
     /// A required leaf has slots that are null only because a struct above
     /// is null: they hold the default value (zero, empty), without one.
     pub(crate) nullable: bool,
-    /// The estimated bytes of a level, by definition level (`max_def + 1`
-    /// of them): its levels, and its slot or the padding of the fixed-size
-    /// list it leaves empty (see `crate::nested`).
-    pub(crate) level_bytes: Vec<u64>,
+    /// The estimated bits of a level.
+    pub(crate) cost: LevelCost,
+}
+
+/// The estimated bits of the levels of a leaf, in what the assembly of its
+/// field makes of them (see `crate::nested`): a level of repetition level
+/// `r` and definition level `d` costs `base + by_def[d] - by_rep[r]` (at
+/// least `base`), and `value` more if `d` is the maximum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LevelCost {
+    /// What every level costs: its two levels, and a validity bit of each
+    /// node above that may have one.
+    pub(crate) base: u64,
+    /// By definition level (`max_def + 1` of them): the slots of the nodes
+    /// from the top down to the last one with a slot at that level, and the
+    /// padding of that node if it is a fixed-size list left null or empty.
+    pub(crate) by_def: Vec<u64>,
+    /// By repetition level (`max_rep + 1` of them): the part of `by_def` of
+    /// the nodes that a level of that repetition level continues, rather
+    /// than opens a slot of.
+    pub(crate) by_rep: Vec<u64>,
+    /// The bytes of a value, in bits, estimated from the chunk's metadata
+    /// for a byte array (0 otherwise). It shortens batches, and does not
+    /// count against the limit on one row.
+    pub(crate) value: u64,
+    /// The bits `value` counts a byte of value at: 8, or 16 below a
+    /// fixed-size list.
+    pub(crate) value_scale: u64,
+    /// The estimated bytes of a row of one slot of the leaf, for the soft
+    /// target of a batch: 2, and the width of a slot.
+    pub(crate) weight: u64,
 }
 
 impl LeafShape {
@@ -75,110 +127,221 @@ impl LeafShape {
         self.list_defs.last().copied().unwrap_or(0)
     }
 
-    /// The estimated bytes of a level that is a slot: of a row of a flat
-    /// column of the leaf's type.
-    pub(crate) fn slot_bytes(&self) -> u64 {
-        self.level_bytes
-            .get(usize::from(self.max_def))
-            .copied()
-            .unwrap_or(1)
+    /// Whether `cost` has a cost for every level of the shape.
+    pub(crate) fn costs_fit(&self) -> bool {
+        self.cost.by_def.len() == usize::from(self.max_def) + 1
+            && self.cost.by_rep.len() == self.list_defs.len() + 1
     }
 }
 
-/// The levels and values of the rows of one read of a leaf, with buffers
-/// reused from read to read.
+/// What a read gives the assembly besides its levels
+/// ([`LeafDecode::levels`]): the rows, and the array of the slots.
 #[derive(Debug, Default)]
 pub(crate) struct LeafBatch {
-    /// The definition levels; empty at a maximum definition level of 0.
-    pub(crate) def: Vec<u8>,
-    /// The repetition levels; empty at a maximum repetition level of 0.
-    pub(crate) rep: Vec<u8>,
-    /// The number of levels.
-    pub(crate) levels: usize,
-    /// The levels at the maximum definition level (the values).
-    pub(crate) at_max: usize,
     /// The rows read.
     pub(crate) rows: usize,
     /// The array of the leaf's slots, until assembly takes it.
     pub(crate) values: Option<ArrayRef>,
 }
 
-impl LeafBatch {
-    fn clear(&mut self) {
-        self.def.clear();
-        self.rep.clear();
-        self.levels = 0;
-        self.at_max = 0;
-        self.rows = 0;
-        self.values = None;
-    }
+/// The levels of the last read of a leaf, borrowed from its reader.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LeafLevels<'a> {
+    /// The definition levels; empty at a maximum definition level of 0.
+    pub(crate) def: &'a [u8],
+    /// The repetition levels; empty at a maximum repetition level of 0.
+    pub(crate) rep: &'a [u8],
+    /// The number of levels.
+    pub(crate) len: usize,
+    /// The levels at the maximum definition level.
+    pub(crate) at_max: usize,
+}
 
+impl<'a> LeafLevels<'a> {
     /// The definition levels, `None` if they are all at the maximum.
-    pub(crate) fn def(&self) -> Option<&[u8]> {
-        (self.at_max < self.levels).then_some(self.def.as_slice())
+    pub(crate) fn def(&self) -> Option<&'a [u8]> {
+        (self.at_max < self.def.len()).then_some(self.def)
     }
 
     /// The repetition levels, `None` if the leaf has none.
-    pub(crate) fn rep(&self) -> Option<&[u8]> {
-        (self.rep.len() == self.levels && self.levels > 0).then_some(self.rep.as_slice())
-    }
-
-    /// Frees the level buffers that hold room for more than `max_bytes`,
-    /// after a read of rows larger than the batches that usually follow.
-    pub(crate) fn release(&mut self, max_bytes: usize) {
-        for levels in [&mut self.def, &mut self.rep] {
-            if levels.capacity() > max_bytes {
-                *levels = Vec::new();
-            }
-        }
+    pub(crate) fn rep(&self) -> Option<&'a [u8]> {
+        (!self.rep.is_empty()).then_some(self.rep)
     }
 }
 
-/// What a plan found: how many of the rows asked for fit in the bytes it was
-/// given, and the estimated bytes of the first of them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct RowPlan {
-    /// The rows that fit, at least 1 (the first row always does, within
-    /// the limit of one row); 0 only without a row left.
-    pub(crate) rows: usize,
-    /// The estimated bytes of the first row; once past the limit of one
-    /// row, the plan stopped there and this is a part of them.
-    pub(crate) first_row_bytes: u64,
+/// A limit on the estimated bytes a leaf holds ahead, for
+/// [`LeafDecode::extend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limit {
+    pub(crate) bytes: u64,
+    /// Whether the estimate of value bytes counts ([`LevelCost::value`]).
+    pub(crate) values: bool,
+}
+
+impl Limit {
+    /// No limit.
+    pub(crate) const NONE: Self = Self {
+        bytes: u64::MAX,
+        values: false,
+    };
 }
 
 /// The operations of a leaf reader, whatever its family.
 pub(super) trait LeafDecode: Send {
-    /// How many of the next `n` rows (at most those left) fit in `share`
-    /// estimated bytes, at least one; the scan of the first row stops once
-    /// it is past `max_row` bytes. Decodes no value, and loads the pages it
-    /// reaches.
-    fn plan(&mut self, n: usize, share: u64, max_row: u64) -> Result<RowPlan>;
+    /// Decodes levels ahead until the next `rows` rows (at most those left)
+    /// are whole in the buffer, or the chunk ends: `true`; or until the
+    /// bytes held ([`Self::held`]) pass `limit`: `false`. Decodes no value,
+    /// and loads the pages it reaches. A leaf without lists holds every row
+    /// already.
+    fn extend(&mut self, rows: usize, limit: Limit) -> Result<bool>;
+    /// The rows whole in the buffer.
+    fn ready(&self) -> usize;
+    /// The estimated bytes held ahead: of the levels decoded ahead, and the
+    /// pages loaded; with the value bytes if `values`.
+    fn held(&self, values: bool) -> u64;
+    /// The estimated bytes of the next `rows` rows (at most
+    /// [`Self::ready`]), value bytes included, and the pages they need.
+    fn bytes(&self, rows: usize) -> u64;
     /// Reads the next `n` rows, at most those left, into `out`.
     fn read(&mut self, n: usize, out: &mut LeafBatch) -> Result<()>;
+    /// The levels of the last read.
+    fn levels(&self) -> LeafLevels<'_>;
     /// Skips the next `n` rows, at most those left, and returns how many.
     fn skip(&mut self, n: usize) -> Result<usize>;
     /// The rows of the row group not read or skipped yet.
     fn rows_left(&self) -> u64;
+    /// The levels decoded so far, to count the work.
+    #[cfg(test)]
+    fn decoded(&self) -> u64;
 }
 
 /// A data page loaded; see `chunk::DataPage` for why the decoders may
 /// borrow `buffer`, the last field, with the `'static` lifetime (the same
 /// conditions hold here: the decoders are dropped first, are only replaced
-/// by clones taken from this same page, and no slice leaves the struct; a
-/// plan clones them to scan the levels ahead, and drops the clones before
-/// it returns, with the page still loaded).
+/// by clones taken from this same page, and no slice leaves the struct).
 struct LeafPage<F: Family> {
     rep: RepDecoder<'static>,
     def: LevelDecoder<'static>,
     values: Values<'static, F::Encoded<'static>, F::Other<'static>>,
-    /// The levels of the page not read yet.
+    /// The levels of the page not decoded yet.
     levels_left: usize,
+    /// The levels of the page decoded ahead whose values are not read yet.
+    buffered: usize,
+    /// The position of the first level of the page in the chunk.
+    first: u64,
+    /// Once the levels before this position are consumed, the charge of
+    /// the page is no longer in the estimate of the levels ahead (it was
+    /// counted with rows consumed, or never): the page is carried.
+    carried_from: u64,
     values_start: usize,
     id: u64,
-    /// The bytes the page holds while it is loaded: the struct, and its
-    /// body if it was decompressed (else it is a slice of the chunk).
+    /// The bytes the page is charged while it is loaded: [`PAGE_BYTES`],
+    /// and its body if it was decompressed (else it is a slice of the
+    /// chunk).
     held: u64,
     buffer: Buffer,
+}
+
+/// Where a row whole in the buffer ends: the position of the level after
+/// it in the chunk, and the running estimates there.
+#[derive(Debug, Clone, Copy)]
+struct RowEnd {
+    at: u64,
+    bits: u64,
+    soft: u64,
+}
+
+/// The levels of a leaf decoded and not consumed yet; for a leaf without
+/// lists, the definition levels of the last read.
+#[derive(Debug, Default)]
+struct Ahead {
+    rep: Vec<u8>,
+    def: Vec<u8>,
+    /// The position of the first level of the buffers in the chunk.
+    offset: u64,
+    /// The first level not consumed.
+    head: usize,
+    /// The first level whose estimate is not counted yet: those after it
+    /// were decoded with a block, after the scan stopped.
+    scanned: usize,
+    /// The ends of the rows whole in the buffer, from `ends_head`.
+    ends: Vec<RowEnd>,
+    ends_head: usize,
+    /// The running estimates in bits at `scanned`, without and with the
+    /// value bytes, since the start of the chunk (or of the first batch
+    /// after a skip).
+    bits: u64,
+    soft: u64,
+    /// The estimates at `head`.
+    base_bits: u64,
+    base_soft: u64,
+    /// Whether a row starts before `scanned` and has not ended.
+    open: bool,
+    /// Whether the chunk ended: every level is decoded.
+    ended: bool,
+    /// The levels of the last read.
+    last: Range<usize>,
+}
+
+impl Ahead {
+    fn ready(&self) -> usize {
+        self.ends.len() - self.ends_head
+    }
+
+    /// The position of the first level not consumed in the chunk.
+    fn head_at(&self) -> u64 {
+        self.offset + self.head as u64
+    }
+
+    /// Drops the levels and row ends consumed once they are as many as
+    /// those left, and shrinks buffers that grew large for a row larger
+    /// than those that follow.
+    fn compact(&mut self) {
+        self.last = 0..0;
+        if self.head > 0 && self.head >= self.rep.len() - self.head {
+            self.rep.drain(..self.head);
+            self.def.drain(..self.head);
+            self.offset += self.head as u64;
+            self.scanned -= self.head;
+            self.head = 0;
+        }
+        if self.ends_head > 0 && self.ends_head >= self.ends.len() - self.ends_head {
+            self.ends.drain(..self.ends_head);
+            self.ends_head = 0;
+        }
+        let len = self.rep.len().max(self.def.len());
+        for levels in [&mut self.rep, &mut self.def] {
+            if levels.capacity() > KEEP_BYTES.max(len.saturating_mul(4)) {
+                levels.shrink_to(len.saturating_mul(2));
+            }
+        }
+    }
+
+    /// Ends the row being scanned, if any, at the end of the chunk.
+    fn end_chunk(&mut self) {
+        if self.open {
+            self.bits += ROW_END_BITS;
+            self.soft += ROW_END_BITS;
+            let at = self.offset + self.rep.len() as u64;
+            self.ends.push(RowEnd {
+                at,
+                bits: self.bits,
+                soft: self.soft,
+            });
+            self.open = false;
+        }
+        self.ended = true;
+    }
+}
+
+/// What a scan of decoded levels stopped at.
+enum Scanned {
+    /// The rows asked for are whole.
+    Rows,
+    /// The estimate passed the limit.
+    Limit,
+    /// The levels decoded were all scanned.
+    More,
 }
 
 /// The reader of a leaf column chunk of a nested field whose values `F`
@@ -187,129 +350,93 @@ pub(super) struct LeafChunk<F: Family> {
     pages: Pages,
     family: F,
     shape: LeafShape,
-    /// [`LeafShape::level_bytes`] by any level.
-    level_bytes: Box<[u64; 256]>,
+    /// [`LevelCost::by_def`], [`LevelCost::by_rep`] and the value bits by
+    /// any level, for a scan without bounds checks.
+    by_def: Box<[u64; 256]>,
+    by_rep: Box<[u64; 256]>,
+    value_bits: Box<[u64; 256]>,
+    /// The most estimated bits of a level at repetition level 0, with the
+    /// value bits: a row of a leaf without lists.
+    row_bits: u64,
     dictionary: Dictionary<F::Dict>,
-    /// The data pages loaded and not read to their end, the page being
-    /// read first: a plan loads the pages its rows reach.
+    /// The data pages loaded, in order: those whose levels are buffered
+    /// ahead, and the page being decoded last.
     loaded: VecDeque<LeafPage<F>>,
     next_id: u64,
+    ahead: Ahead,
     /// The validity of the slots being decoded, reused.
     scratch: BooleanBufferBuilder,
     batch: Batch,
-    /// The levels a plan scans, reused.
-    scan_rep: Vec<u8>,
-    scan_def: Vec<u8>,
+    /// The rows of the row group.
+    num_rows: u64,
     /// The rows of the row group not read or skipped yet.
     rows_left: u64,
-    /// Whether no level of the chunk was read or skipped yet: the first
+    /// The rows started so far, by levels decoded or skipped.
+    rows_begun: u64,
+    /// The position in the chunk of the next level not decoded or skipped.
+    stream: u64,
+    /// Whether no level of the chunk was decoded or skipped yet: the first
     /// must start a row.
     fresh: bool,
-    /// The definition level of the last level read, for
+    /// The definition level of the last level decoded, for
     /// [`check_nesting`] across blocks and pages.
     prev_def: u8,
-    /// The levels and rows passed so far, for the size of a block.
-    levels_seen: u64,
-    rows_seen: u64,
-}
-
-/// The rows a plan has scanned so far.
-#[derive(Debug, Default)]
-struct Scan {
-    /// The rows scanned to their end, and their estimated bytes.
-    rows: usize,
-    bytes: u64,
-    /// The estimated bytes of the row being scanned so far.
-    row: u64,
-    /// Those of the first row, once it ends.
-    first: u64,
-    /// Whether a level was scanned.
-    started: bool,
-}
-
-impl Scan {
-    /// Scans the levels `rep` and `def`; the plan once it is decided.
-    fn levels(
-        &mut self,
-        rep: &[u8],
-        def: &[u8],
-        level_bytes: &[u64; 256],
-        n: usize,
-        share: u64,
-        max_row: u64,
-    ) -> Option<RowPlan> {
-        for (&r, &d) in rep.iter().zip(def) {
-            if r == 0 && self.started && self.end_row(n) {
-                return Some(self.plan());
-            }
-            self.started = true;
-            self.row = self.row.saturating_add(level_bytes[usize::from(d)]);
-            let over = match self.rows {
-                0 => self.row > max_row,
-                _ => self.bytes.saturating_add(self.row) > share,
-            };
-            if over {
-                return Some(self.plan());
-            }
-        }
-        None
-    }
-
-    /// Ends the row being scanned, which fits: its levels were checked as
-    /// they came. Whether that makes the `n` rows asked for.
-    fn end_row(&mut self, n: usize) -> bool {
-        if self.rows == 0 {
-            self.first = self.row;
-        }
-        self.bytes = self.bytes.saturating_add(self.row);
-        self.rows += 1;
-        self.row = 0;
-        self.rows == n
-    }
-
-    fn plan(&self) -> RowPlan {
-        RowPlan {
-            rows: self.rows.max(1),
-            first_row_bytes: match self.rows {
-                0 => self.row,
-                _ => self.first,
-            },
-        }
-    }
-
-    /// The plan at the end of the chunk, which ends the row being scanned.
-    fn end(mut self, n: usize) -> RowPlan {
-        if self.started {
-            self.end_row(n);
-        }
-        self.plan()
-    }
+    /// The levels of the last read, and those at the maximum.
+    last_read: (usize, usize),
+    decoded: u64,
 }
 
 impl<F: Family> LeafChunk<F> {
     pub(super) fn new(pages: Pages, rows: u64, shape: LeafShape, family: F) -> Self {
-        let mut level_bytes = Box::new([0u64; 256]);
-        for (to, &from) in level_bytes.iter_mut().zip(&shape.level_bytes) {
-            *to = from;
-        }
+        const { assert!(size_of::<LeafPage<F>>() as u64 <= PAGE_BYTES) };
+        let table = |from: &[u64]| {
+            let mut to = Box::new([0u64; 256]);
+            for (to, &from) in to.iter_mut().zip(from) {
+                *to = from.min(MAX_LEVEL_BITS);
+            }
+            to
+        };
+        let by_def = table(&shape.cost.by_def);
+        let by_rep = table(&shape.cost.by_rep);
+        let value = shape.cost.value.min(MAX_LEVEL_BITS);
+        let mut value_bits = Box::new([0u64; 256]);
+        value_bits[usize::from(shape.max_def)] = value;
+        let base = shape.cost.base.min(MAX_LEVEL_BITS);
+        let row_bits = (0..=usize::from(shape.max_def))
+            .map(|d| base + by_def[d].saturating_sub(by_rep[0]) + value_bits[d])
+            .max()
+            .unwrap_or(base);
         Self {
             pages,
             family,
             shape,
-            level_bytes,
+            by_def,
+            by_rep,
+            value_bits,
+            row_bits,
             dictionary: Dictionary::new(),
             loaded: VecDeque::new(),
             next_id: 0,
+            ahead: Ahead::default(),
             scratch: BooleanBufferBuilder::new(0),
             batch: Batch::default(),
-            scan_rep: Vec::new(),
-            scan_def: Vec::new(),
+            num_rows: rows,
             rows_left: rows,
+            rows_begun: 0,
+            stream: 0,
             fresh: true,
             prev_def: 0,
-            levels_seen: 0,
-            rows_seen: 0,
+            last_read: (0, 0),
+            decoded: 0,
         }
+    }
+
+    fn repeated(&self) -> bool {
+        !self.shape.list_defs.is_empty()
+    }
+
+    fn left(&self, n: usize) -> usize {
+        n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX))
     }
 
     /// The data page `header`, loaded.
@@ -361,7 +488,7 @@ impl<F: Family> LeafChunk<F> {
         let id = self.next_id;
         self.next_id += 1;
         let body = match self.pages.decompresses(&header.body) {
-            true => buffer.len(),
+            true => buffer.capacity().max(buffer.len()),
             false => 0,
         };
         Ok(LeafPage {
@@ -369,25 +496,378 @@ impl<F: Family> LeafChunk<F> {
             def,
             values,
             levels_left: header.rows,
+            buffered: 0,
+            first: self.stream,
+            carried_from: 0,
             values_start,
             id,
-            held: (size_of::<LeafPage<F>>() + body) as u64,
+            held: PAGE_BYTES + body as u64,
             buffer,
         })
     }
 
-    /// Loads the next data page after those loaded; whether there was one.
+    /// Loads the next data page that has levels after those loaded, and
+    /// charges it to the estimate of the row being scanned; whether there
+    /// was one.
     fn load_next(&mut self) -> Result<bool> {
-        let Some(header) = next_data_page(&mut self.pages, &mut self.dictionary)? else {
-            return Ok(false);
+        loop {
+            let Some(header) = next_data_page(&mut self.pages, &mut self.dictionary)? else {
+                return Ok(false);
+            };
+            // A page without levels has nothing to read
+            if header.rows == 0 {
+                continue;
+            }
+            let mut page = self.load(&header)?;
+            // Charged to the row being scanned, or if none to the next
+            page.carried_from = page.first + u64::from(!self.ahead.open);
+            let charge = page.held.saturating_mul(8);
+            self.ahead.bits = self.ahead.bits.saturating_add(charge);
+            self.ahead.soft = self.ahead.soft.saturating_add(charge);
+            self.loaded.push_back(page);
+            return Ok(true);
+        }
+    }
+
+    /// The bits of the page being read, if the estimate of the levels
+    /// ahead does not count it: only the first page loaded can be such.
+    fn carry(&self) -> u64 {
+        let head = self.ahead.head_at();
+        self.loaded
+            .front()
+            .filter(|p| p.carried_from <= head)
+            .map_or(0, |p| p.held.saturating_mul(8))
+    }
+
+    /// The thresholds of the running estimates (without and with the value
+    /// bytes) past which the bytes held pass `limit`; `None` if they do
+    /// already.
+    fn stops(&self, limit: Limit) -> Option<(u64, u64)> {
+        let a = &self.ahead;
+        let (base, now) = match limit.values {
+            true => (a.base_soft, a.soft),
+            false => (a.base_bits, a.bits),
         };
-        let page = self.load(&header)?;
-        self.loaded.push_back(page);
+        let stop = limit
+            .bytes
+            .saturating_mul(8)
+            .saturating_add(base)
+            .checked_sub(self.carry())
+            .filter(|&stop| now <= stop)?;
+        Some(match limit.values {
+            true => (u64::MAX, stop),
+            false => (stop, u64::MAX),
+        })
+    }
+
+    /// Decodes the next block of levels of the page being decoded to the
+    /// buffer, or loads the next page if it has none left; whether either
+    /// was done (`false` at the end of the chunk).
+    fn decode_block(&mut self) -> Result<bool> {
+        let Self {
+            loaded,
+            ahead,
+            shape,
+            fresh,
+            prev_def,
+            stream,
+            decoded,
+            ..
+        } = self;
+        let Some(page) = loaded.back_mut().filter(|p| p.levels_left > 0) else {
+            return self.load_next();
+        };
+        let k = page.levels_left.min(SCAN_BLOCK);
+        let at = ahead.rep.len();
+        page.rep.decode(k, &mut ahead.rep)?;
+        page.def.decode(k, &mut ahead.def)?;
+        let rep = ahead.rep.get(at..).unwrap_or_default();
+        let def = ahead.def.get(at..).unwrap_or_default();
+        if *fresh && let Some(&first) = rep.first().filter(|&&r| r != 0) {
+            return Err(not_a_row_start(first));
+        }
+        *fresh = false;
+        check_nesting(def, rep, &shape.list_defs, *prev_def)?;
+        *prev_def = def.last().copied().unwrap_or(*prev_def);
+        page.levels_left -= k;
+        page.buffered += k;
+        *stream += k as u64;
+        *decoded += k as u64;
         Ok(true)
     }
 
-    /// The levels left in the page being read, loading the next data page
-    /// when it has none; `None` at the end of the chunk.
+    /// Counts the estimates of the levels decoded and not scanned, ending
+    /// the rows they end, until `want` rows are whole, or an estimate passes
+    /// its stop (`stop_hard` without the value bytes, `stop_soft` with).
+    fn scan(&mut self, want: usize, stop_hard: u64, stop_soft: u64) -> Result<Scanned> {
+        let Self {
+            ahead: a,
+            by_def,
+            by_rep,
+            value_bits,
+            shape,
+            rows_begun,
+            num_rows,
+            ..
+        } = self;
+        let base = shape.cost.base.min(MAX_LEVEL_BITS);
+        let (mut bits, mut soft) = (a.bits, a.soft);
+        let start = a.scanned;
+        let rep = a.rep.get(start..).unwrap_or_default();
+        let def = a.def.get(start..).unwrap_or_default();
+        let mut i = start;
+        let mut result = Scanned::More;
+        for (&r, &d) in rep.iter().zip(def) {
+            if r == 0 {
+                if *rows_begun >= *num_rows {
+                    return Err(too_many_rows(*num_rows));
+                }
+                if a.open {
+                    bits += ROW_END_BITS;
+                    soft += ROW_END_BITS;
+                    a.ends.push(RowEnd {
+                        at: a.offset + i as u64,
+                        bits,
+                        soft,
+                    });
+                    a.open = false;
+                    if a.ends.len() - a.ends_head >= want {
+                        result = Scanned::Rows;
+                        break;
+                    }
+                }
+                *rows_begun += 1;
+            }
+            let cost = base + by_def[usize::from(d)].saturating_sub(by_rep[usize::from(r)]);
+            bits += cost;
+            soft += cost + value_bits[usize::from(d)];
+            a.open = true;
+            i += 1;
+            if bits > stop_hard || soft > stop_soft {
+                result = Scanned::Limit;
+                break;
+            }
+        }
+        a.scanned = i;
+        (a.bits, a.soft) = (bits, soft);
+        if soft >= MAX_BITS {
+            return Err(ParquetError::General(
+                "the estimated bytes of the levels of a column chunk overflow".to_string(),
+            ));
+        }
+        Ok(result)
+    }
+
+    /// [`LeafDecode::extend`] of a leaf with lists.
+    fn extend_ahead(&mut self, rows: usize, limit: Limit) -> Result<bool> {
+        let rows = self.left(rows);
+        self.ahead.compact();
+        loop {
+            if self.ahead.ready() >= rows || self.ahead.ended {
+                return Ok(true);
+            }
+            let Some((stop_hard, stop_soft)) = self.stops(limit) else {
+                return Ok(false);
+            };
+            if self.ahead.scanned < self.ahead.rep.len() {
+                match self.scan(rows, stop_hard, stop_soft)? {
+                    Scanned::Rows => return Ok(true),
+                    Scanned::Limit => return Ok(false),
+                    Scanned::More => continue,
+                }
+            }
+            if !self.decode_block()? {
+                self.ahead.end_chunk();
+            }
+        }
+    }
+
+    /// Passes the next `levels` levels of the buffer: reads the values of
+    /// their slots into the batch if `read`, else skips them. Returns the
+    /// levels at the maximum.
+    fn consume(&mut self, levels: usize, read: bool) -> Result<usize> {
+        let mut at = self.ahead.head;
+        let end = at + levels;
+        let mut at_max = 0;
+        while at < end {
+            while self
+                .loaded
+                .front()
+                .is_some_and(|p| p.buffered == 0 && p.levels_left == 0)
+            {
+                self.loaded.pop_front();
+            }
+            let Some(page) = self.loaded.front_mut().filter(|p| p.buffered > 0) else {
+                return Err(ParquetError::General(
+                    "levels ahead of a leaf column without their page".to_string(),
+                ));
+            };
+            let t = page.buffered.min(end - at);
+            let def = self.ahead.def.get(at..at + t).unwrap_or_default();
+            at_max += match read {
+                true => take_values(
+                    page,
+                    t,
+                    def,
+                    &self.shape,
+                    &mut self.family,
+                    &mut self.batch,
+                    &mut self.scratch,
+                )?,
+                false => {
+                    let values = count_eq(def, self.shape.max_def);
+                    if values > 0 {
+                        self.family.skip(&mut page.values, values)?;
+                    }
+                    values
+                }
+            };
+            page.buffered -= t;
+            at += t;
+        }
+        while self
+            .loaded
+            .front()
+            .is_some_and(|p| p.buffered == 0 && p.levels_left == 0)
+        {
+            self.loaded.pop_front();
+        }
+        Ok(at_max)
+    }
+
+    /// Takes the next `rows` whole rows (at most those buffered) off the
+    /// front of the buffer, reading their values if `read`; returns their
+    /// levels and those at the maximum.
+    fn take_rows(&mut self, rows: usize, read: bool) -> Result<(usize, usize)> {
+        let rows = rows.min(self.ahead.ready());
+        let Some(end) = rows
+            .checked_sub(1)
+            .and_then(|r| self.ahead.ends.get(self.ahead.ends_head + r))
+            .copied()
+        else {
+            return Ok((0, 0));
+        };
+        let levels = usize::try_from(end.at - self.ahead.head_at()).unwrap_or(usize::MAX);
+        let at_max = self.consume(levels, read)?;
+        let a = &mut self.ahead;
+        a.last = a.head..a.head + levels;
+        a.head += levels;
+        a.ends_head += rows;
+        (a.base_bits, a.base_soft) = (end.bits, end.soft);
+        self.rows_left -= rows as u64;
+        Ok((levels, at_max))
+    }
+
+    /// Skips levels in the pages, after the buffer, up to the start of row
+    /// `rows` (from 0, the next level of repetition level 0 starting row
+    /// 0): returns the rows started, and whether it ended at such a start
+    /// rather than at the end of the chunk.
+    fn skip_stream(&mut self, rows: usize) -> Result<(usize, bool)> {
+        let mut starts = 0;
+        loop {
+            match self.loaded.front().map(|p| p.levels_left) {
+                Some(0) => {
+                    self.loaded.pop_front();
+                    continue;
+                }
+                Some(_) => {}
+                None => {
+                    let Some(header) = next_data_page(&mut self.pages, &mut self.dictionary)?
+                    else {
+                        return Ok((starts, false));
+                    };
+                    if header.rows == 0 {
+                        continue;
+                    }
+                    // A Data Page v2 of a column with repetition holds whole
+                    // rows: its last row ends with it
+                    if let DataKind::V2 { num_rows, .. } = header.kind
+                        && num_rows as usize <= rows - starts
+                    {
+                        starts += num_rows as usize;
+                        self.stream += header.rows as u64;
+                        self.fresh = false;
+                    } else {
+                        let page = self.load(&header)?;
+                        self.loaded.push_back(page);
+                    }
+                    continue;
+                }
+            }
+
+            let fresh = std::mem::replace(&mut self.fresh, false);
+            let Some(page) = self.loaded.front_mut() else {
+                return Ok((starts, false));
+            };
+            if fresh {
+                let mut first = Vec::new();
+                page.rep.clone().decode(1, &mut first)?;
+                if let Some(&r) = first.first().filter(|&&r| r != 0) {
+                    return Err(not_a_row_start(r));
+                }
+            }
+            let skip = page.rep.skip_rows(rows - starts, page.levels_left)?;
+            starts += skip.rows;
+            let values = page.def.count_max(skip.levels)?;
+            if values > 0 {
+                self.family.skip(&mut page.values, values)?;
+            }
+            page.levels_left -= skip.levels;
+            self.stream += skip.levels as u64;
+            if skip.at_row_start {
+                return Ok((starts, true));
+            }
+        }
+    }
+
+    /// [`LeafDecode::skip`] of a leaf with lists.
+    fn skip_ahead(&mut self, n: usize) -> Result<usize> {
+        let n = self.left(n);
+        if n == 0 {
+            return Ok(0);
+        }
+        self.ahead.compact();
+        if self.ahead.scanned < self.ahead.rep.len() {
+            self.scan(usize::MAX, u64::MAX, u64::MAX)?;
+        }
+        let ready = self.ahead.ready();
+        if n <= ready {
+            self.take_rows(n, false)?;
+            return Ok(n);
+        }
+
+        // The whole buffer, the row it ends in, and rows after it
+        let open = self.ahead.open;
+        let ended = self.ahead.ended;
+        let rest = self.ahead.rep.len() - self.ahead.head;
+        self.consume(rest, false)?;
+        let a = &mut self.ahead;
+        a.rep.clear();
+        a.def.clear();
+        a.ends.clear();
+        (a.head, a.scanned, a.ends_head, a.open) = (0, 0, 0, false);
+        let (mut passed, mut cut) = (ready + usize::from(open), false);
+        if !ended {
+            let (starts, at_start) = self.skip_stream(n - passed)?;
+            self.rows_begun += starts as u64;
+            passed += starts;
+            cut = at_start;
+            self.ahead.ended = !at_start;
+        }
+        let a = &mut self.ahead;
+        a.offset = self.stream;
+        (a.base_bits, a.base_soft) = (a.bits, a.soft);
+        if cut && self.rows_begun >= self.num_rows {
+            return Err(too_many_rows(self.num_rows));
+        }
+        let passed = passed.min(n);
+        self.rows_left -= passed as u64;
+        Ok(passed)
+    }
+
+    /// The levels left in the page being read of a leaf without lists,
+    /// loading the next data page when it has none; `None` at the end of
+    /// the chunk.
     fn page_levels(&mut self) -> Result<Option<usize>> {
         loop {
             match self.loaded.front().map(|p| p.levels_left) {
@@ -404,155 +884,159 @@ impl<F: Family> LeafChunk<F> {
         }
     }
 
-    /// How many repetition levels to decode ahead to find the start of row
-    /// `want` (from 0) after the current level, of the `left` of the page.
-    fn block_len(&self, want: usize, left: usize) -> usize {
-        let per_row = self.levels_seen.div_ceil(self.rows_seen.max(1)).max(1);
-        let guess = (want as u64 + 1).saturating_mul(per_row).saturating_add(8);
-        usize::try_from(guess)
-            .unwrap_or(MAX_BLOCK)
-            .clamp(MIN_BLOCK, MAX_BLOCK)
-            .min(left)
-    }
-
-    /// Decodes the next `block` repetition levels of the page to `rep`
-    /// (appended), and finds the start of row `want` (from 0) among them.
-    /// Returns the levels to take (those before that start, or all), the
-    /// row starts among them, and whether the start was found; the decoder
-    /// and `rep` then end at it.
-    fn scan_rows(
-        page: &mut LeafPage<F>,
-        block: usize,
-        want: usize,
-        rep: &mut Vec<u8>,
-        fresh: bool,
-    ) -> Result<(usize, usize, bool)> {
-        let saved = page.rep.clone();
-        let at = rep.len();
-        page.rep.decode(block, rep)?;
-        let new = rep.get(at..).unwrap_or_default();
-        if fresh && let Some(&first) = new.first().filter(|&&r| r != 0) {
-            return Err(not_a_row_start(first));
-        }
-        match find_row_start(new, want) {
-            Ok(pos) => {
-                rep.truncate(at + pos);
-                page.rep = saved;
-                page.rep.skip(pos)?;
-                Ok((pos, want, true))
-            }
-            Err(zeros) => Ok((block, zeros, false)),
-        }
-    }
-
-    /// Reads the next `take` levels of the current page, whose repetition
-    /// levels are the last `take` of `out.rep` (if the leaf has them): their
-    /// definition levels, and the values of their slots.
-    fn take_levels(&mut self, take: usize, out: &mut LeafBatch) -> Result<()> {
-        let Self {
-            loaded,
-            family,
-            shape,
-            scratch,
-            batch,
-            prev_def,
-            levels_seen,
-            ..
-        } = self;
-        let Some(page) = loaded.front_mut() else {
-            return Ok(());
-        };
-        if take == 0 {
-            return Ok(());
-        }
-
-        let max_def = shape.max_def;
-        let at = out.def.len();
-        if max_def > 0 {
-            page.def.decode(take, &mut out.def)?;
-        }
-        let def = out.def.get(at..).unwrap_or_default();
-        if !shape.list_defs.is_empty() {
-            let rep = out.rep.get(out.rep.len().saturating_sub(take)..);
-            check_nesting(def, rep.unwrap_or_default(), &shape.list_defs, *prev_def)?;
-            *prev_def = def.last().copied().unwrap_or(0);
-        }
-
-        let slot_def = shape.slot_def();
-        let (slots, valid) = match max_def {
-            0 => (take, take),
-            _ => {
-                let slots = match slot_def {
-                    0 => take,
-                    s => count_ge(def, s),
-                };
-                (slots, count_eq(def, max_def))
-            }
-        };
-        if slots > 0 {
-            let total = batch.len().saturating_add(slots);
-            if total > family.max_rows() {
-                return Err(too_large(total));
-            }
-            family.reserve(slots)?;
-            batch.reserve(slots)?;
-            let ctx = PageCtx {
-                buffer: &page.buffer,
-                values_start: page.values_start,
-                id: page.id,
-                rows_left: page.levels_left,
+    /// [`LeafDecode::read`] of a leaf without lists: a row per level.
+    fn read_flat(&mut self, n: usize) -> Result<(usize, usize)> {
+        let n = self.left(n);
+        let max_def = self.shape.max_def;
+        self.ahead.compact();
+        self.ahead.def.clear();
+        let (mut rows, mut at_max) = (0, 0);
+        while rows < n {
+            let Some(left) = self.page_levels()? else {
+                break;
             };
-            if valid == slots {
-                let t = family.dense(&mut page.values, &ctx, slots)?;
-                if t < slots {
-                    return Err(too_large(total));
-                }
-                batch.valid(slots);
-            } else if valid == 0 {
-                family.nulls(slots)?;
-                batch.null(slots);
-            } else {
-                scratch.truncate(0);
-                let levels = SlotLevels {
-                    len: take,
-                    def: Some(def),
-                    rep: None,
-                    slot_def,
-                    slot_rep: 0,
-                };
-                slot_bits(&levels, max_def, scratch)?;
-                let bits = Slots {
-                    bits: scratch.as_slice(),
-                    len: slots,
-                    valid,
-                };
-                let t = family.spaced(&mut page.values, &ctx, &bits)?;
-                if t < slots {
-                    return Err(too_large(total));
-                }
-                batch.bits(scratch.as_slice(), slots, valid);
+            let take = (n - rows).min(left);
+            let Self {
+                loaded,
+                ahead,
+                shape,
+                family,
+                batch,
+                scratch,
+                ..
+            } = self;
+            let Some(page) = loaded.front_mut() else {
+                break;
+            };
+            let at = ahead.def.len();
+            if max_def > 0 {
+                page.def.decode(take, &mut ahead.def)?;
             }
+            let def = ahead.def.get(at..).unwrap_or_default();
+            at_max += take_values(page, take, def, shape, family, batch, scratch)?;
+            page.levels_left -= take;
+            rows += take;
         }
-        page.levels_left -= take;
-        out.levels += take;
-        out.at_max += valid;
-        *levels_seen += take as u64;
-        Ok(())
+        self.ahead.last = 0..self.ahead.def.len();
+        self.rows_left -= rows as u64;
+        self.decoded += rows as u64;
+        Ok((rows, at_max))
     }
 
-    /// Counts `rows` passed by a read or skip, which ended at the start of a
-    /// row after them if `cut`.
-    fn finish_rows(&mut self, rows: usize, cut: bool) -> Result<()> {
-        if cut && rows as u64 == self.rows_left {
-            return Err(ParquetError::General(format!(
-                "a column chunk holds more rows than the {} its row group has left",
-                self.rows_left
-            )));
+    /// [`LeafDecode::skip`] of a leaf without lists.
+    fn skip_flat(&mut self, n: usize) -> Result<usize> {
+        let n = self.left(n);
+        let mut rows = 0;
+        while rows < n {
+            match self.loaded.front().map(|p| p.levels_left) {
+                Some(0) => {
+                    self.loaded.pop_front();
+                    continue;
+                }
+                Some(_) => {}
+                None => {
+                    let Some(header) = next_data_page(&mut self.pages, &mut self.dictionary)?
+                    else {
+                        break;
+                    };
+                    if header.rows <= n - rows {
+                        rows += header.rows;
+                    } else {
+                        let page = self.load(&header)?;
+                        self.loaded.push_back(page);
+                    }
+                    continue;
+                }
+            }
+            let Some(page) = self.loaded.front_mut() else {
+                break;
+            };
+            let take = (n - rows).min(page.levels_left);
+            let values = match self.shape.max_def {
+                0 => take,
+                _ => page.def.count_max(take)?,
+            };
+            if values > 0 {
+                self.family.skip(&mut page.values, values)?;
+            }
+            page.levels_left -= take;
+            rows += take;
         }
         self.rows_left -= rows as u64;
-        self.rows_seen += rows as u64;
-        Ok(())
+        Ok(rows)
     }
+}
+
+/// Decodes the values of the slots of the next `take` levels of `page`,
+/// whose definition levels are `def` (empty at a maximum of 0), into
+/// `family` and `batch`; returns the levels at the maximum.
+fn take_values<F: Family>(
+    page: &mut LeafPage<F>,
+    take: usize,
+    def: &[u8],
+    shape: &LeafShape,
+    family: &mut F,
+    batch: &mut Batch,
+    scratch: &mut BooleanBufferBuilder,
+) -> Result<usize> {
+    let max_def = shape.max_def;
+    let slot_def = shape.slot_def();
+    let (slots, valid) = match max_def {
+        0 => (take, take),
+        _ => {
+            let slots = match slot_def {
+                0 => take,
+                s => count_ge(def, s),
+            };
+            (slots, count_eq(def, max_def))
+        }
+    };
+    if slots == 0 {
+        return Ok(valid);
+    }
+    let total = batch.len().saturating_add(slots);
+    if total > family.max_rows() {
+        return Err(too_large(total));
+    }
+    family.reserve(slots)?;
+    batch.reserve(slots)?;
+    let ctx = PageCtx {
+        buffer: &page.buffer,
+        values_start: page.values_start,
+        id: page.id,
+        rows_left: page.buffered + page.levels_left,
+    };
+    if valid == slots {
+        let t = family.dense(&mut page.values, &ctx, slots)?;
+        if t < slots {
+            return Err(too_large(total));
+        }
+        batch.valid(slots);
+    } else if valid == 0 {
+        family.nulls(slots)?;
+        batch.null(slots);
+    } else {
+        scratch.truncate(0);
+        let levels = SlotLevels {
+            len: take,
+            def: Some(def),
+            rep: None,
+            slot_def,
+            slot_rep: 0,
+        };
+        slot_bits(&levels, max_def, scratch)?;
+        let bits = Slots {
+            bits: scratch.as_slice(),
+            len: slots,
+            valid,
+        };
+        let t = family.spaced(&mut page.values, &ctx, &bits)?;
+        if t < slots {
+            return Err(too_large(total));
+        }
+        batch.bits(scratch.as_slice(), slots, valid);
+    }
+    Ok(valid)
 }
 
 /// The error of a column chunk whose first level continues a row.
@@ -560,6 +1044,13 @@ impl<F: Family> LeafChunk<F> {
 fn not_a_row_start(rep: u8) -> ParquetError {
     ParquetError::General(format!(
         "the first level of a column chunk has repetition level {rep}, not 0: it starts no row"
+    ))
+}
+
+#[cold]
+fn too_many_rows(rows: u64) -> ParquetError {
+    ParquetError::General(format!(
+        "a column chunk holds more rows than the {rows} of its row group"
     ))
 }
 
@@ -572,114 +1063,101 @@ fn too_large(slots: usize) -> ParquetError {
 }
 
 impl<F: Family> LeafDecode for LeafChunk<F> {
-    /// The levels of the rows are scanned a block at a time from clones of
-    /// the decoders of the pages, loading the pages they reach: each level
-    /// costs its [`LeafShape::level_bytes`], and each page loaded beyond the
-    /// one after the page being read costs what it holds, so that the pages
-    /// a batch keeps loaded count too. A leaf without lists above has a row
-    /// per level, of [`LeafShape::slot_bytes`]: it scans nothing.
-    fn plan(&mut self, n: usize, share: u64, max_row: u64) -> Result<RowPlan> {
-        let n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
-        if n == 0 {
-            return Ok(RowPlan::default());
+    fn extend(&mut self, rows: usize, limit: Limit) -> Result<bool> {
+        match self.repeated() {
+            true => self.extend_ahead(rows, limit),
+            false => Ok(true),
         }
-        if self.shape.list_defs.is_empty() {
-            let row = self.shape.slot_bytes().max(1);
-            let rows = usize::try_from(share / row).unwrap_or(usize::MAX);
-            return Ok(RowPlan {
-                rows: rows.clamp(1, n),
-                first_row_bytes: row,
-            });
-        }
-
-        while self.loaded.front().is_some_and(|p| p.levels_left == 0) {
-            self.loaded.pop_front();
-        }
-        let mut scan = Scan::default();
-        for at in 0.. {
-            while self.loaded.len() <= at {
-                if !self.load_next()? {
-                    return Ok(scan.end(n));
-                }
-            }
-            let Self {
-                loaded,
-                level_bytes,
-                scan_rep,
-                scan_def,
-                ..
-            } = self;
-            let Some(page) = loaded.get(at) else {
-                break;
-            };
-            if at >= 2 {
-                scan.row = scan.row.saturating_add(page.held);
-            }
-            let (mut rep, mut def) = (page.rep.clone(), page.def.clone());
-            let mut left = page.levels_left;
-            while left > 0 {
-                let k = left.min(SCAN_BLOCK);
-                scan_rep.clear();
-                scan_def.clear();
-                rep.decode(k, scan_rep)?;
-                def.decode(k, scan_def)?;
-                if let Some(plan) = scan.levels(scan_rep, scan_def, level_bytes, n, share, max_row)
-                {
-                    return Ok(plan);
-                }
-                left -= k;
-            }
-        }
-        Ok(scan.end(n))
     }
 
-    fn read(&mut self, n: usize, out: &mut LeafBatch) -> Result<()> {
-        out.clear();
-        let n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
-        let repeated = !self.shape.list_defs.is_empty();
-        let mut rows = 0;
-        let mut cut = false;
-        while n > 0 && !cut && (repeated || rows < n) {
-            let Some(left) = self.page_levels()? else {
-                break;
-            };
-            let take = match repeated {
-                false => {
-                    let take = (n - rows).min(left);
-                    rows += take;
-                    take
-                }
-                true => {
-                    let block = self.block_len(n - rows, left);
-                    let fresh = std::mem::replace(&mut self.fresh, false);
-                    let Some(page) = self.loaded.front_mut() else {
-                        break;
-                    };
-                    let (take, starts, end) =
-                        Self::scan_rows(page, block, n - rows, &mut out.rep, fresh)?;
-                    rows += starts;
-                    cut = end;
-                    take
-                }
-            };
-            self.fresh = false;
-            self.take_levels(take, out)?;
+    fn ready(&self) -> usize {
+        match self.repeated() {
+            true => self.ahead.ready(),
+            false => usize::try_from(self.rows_left).unwrap_or(usize::MAX),
         }
+    }
 
-        self.finish_rows(rows, cut)?;
-        out.rows = rows;
+    fn held(&self, values: bool) -> u64 {
+        if !self.repeated() {
+            return 0;
+        }
+        let a = &self.ahead;
+        let ahead = match values {
+            true => a.soft - a.base_soft,
+            false => a.bits - a.base_bits,
+        };
+        ahead.saturating_add(self.carry()).div_ceil(8)
+    }
+
+    fn bytes(&self, rows: usize) -> u64 {
+        if !self.repeated() {
+            return (rows as u64).saturating_mul(self.row_bits).div_ceil(8);
+        }
+        let a = &self.ahead;
+        let Some(end) = rows
+            .min(a.ready())
+            .checked_sub(1)
+            .and_then(|r| a.ends.get(a.ends_head + r))
+        else {
+            return 0;
+        };
+        (end.soft - a.base_soft)
+            .saturating_add(self.carry())
+            .div_ceil(8)
+    }
+
+    /// A leaf with lists reads whole rows off the buffer of levels ahead,
+    /// decoding levels for the rows not in it first; one without decodes
+    /// the levels of its rows from the pages.
+    fn read(&mut self, n: usize, out: &mut LeafBatch) -> Result<()> {
+        let (levels, rows, at_max) = match self.repeated() {
+            true => {
+                let n = self.left(n);
+                self.extend_ahead(n, Limit::NONE)?;
+                let rows = n.min(self.ahead.ready());
+                let (levels, at_max) = self.take_rows(rows, true)?;
+                (levels, rows, at_max)
+            }
+            false => {
+                let (rows, at_max) = self.read_flat(n)?;
+                (rows, rows, at_max)
+            }
+        };
+        self.last_read = (levels, at_max);
         let (len, nulls) = self.batch.take();
         let nulls = nulls.filter(|_| self.shape.nullable);
-        out.values = Some(self.family.finish(len, nulls)?);
+        *out = LeafBatch {
+            rows,
+            values: Some(self.family.finish(len, nulls)?),
+        };
         Ok(())
     }
 
-    /// Repetition levels are skipped a run at a time
-    /// ([`RepDecoder::skip_rows`]), definition levels counted a run at a
-    /// time, and only the values of the slots skipped: a row of any number
-    /// of levels in a few bytes costs a few operations, and nothing is
-    /// allocated for it. A page not loaded yet that the skip passes whole is
-    /// not decompressed.
+    fn levels(&self) -> LeafLevels<'_> {
+        let a = &self.ahead;
+        let range = a.last.clone();
+        let def = match self.shape.max_def {
+            0 => &[][..],
+            _ => a.def.get(range.clone()).unwrap_or_default(),
+        };
+        let rep = match self.repeated() {
+            true => a.rep.get(range).unwrap_or_default(),
+            false => &[][..],
+        };
+        LeafLevels {
+            def,
+            rep,
+            len: self.last_read.0,
+            at_max: self.last_read.1,
+        }
+    }
+
+    /// Buffered rows are passed first; then repetition levels are skipped
+    /// a run at a time ([`RepDecoder::skip_rows`]), definition levels
+    /// counted a run at a time, and only the values of the slots skipped:
+    /// a row of any number of levels in a few bytes costs a few operations,
+    /// and nothing is allocated for it. A page not loaded yet that the skip
+    /// passes whole is not decompressed.
     ///
     /// # Known limit
     ///
@@ -692,88 +1170,19 @@ impl<F: Family> LeafDecode for LeafChunk<F> {
     /// read are misaligned, without an error, until the chunk ends with a
     /// number of rows that differs from its row group's.
     fn skip(&mut self, n: usize) -> Result<usize> {
-        let n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
-        let repeated = !self.shape.list_defs.is_empty();
-        let mut rows = 0;
-        let mut cut = false;
-        while n > 0 && !cut && (repeated || rows < n) {
-            match self.loaded.front().map(|p| p.levels_left) {
-                Some(0) => {
-                    self.loaded.pop_front();
-                    continue;
-                }
-                Some(_) => {}
-                None => {
-                    let Some(header) = next_data_page(&mut self.pages, &mut self.dictionary)?
-                    else {
-                        break;
-                    };
-                    // A Data Page v2 of a column with repetition holds whole
-                    // rows: its last row ends with it
-                    let whole = match (repeated, header.kind) {
-                        (false, _) => Some(header.rows).filter(|&r| r <= n - rows),
-                        (true, DataKind::V2 { num_rows, .. }) => {
-                            Some(num_rows as usize).filter(|&r| r <= n - rows)
-                        }
-                        (true, DataKind::V1 { .. }) => None,
-                    };
-                    match whole {
-                        Some(page_rows) => {
-                            rows += page_rows;
-                            self.levels_seen += header.rows as u64;
-                            self.fresh = false;
-                        }
-                        None => {
-                            let page = self.load(&header)?;
-                            self.loaded.push_back(page);
-                        }
-                    }
-                    continue;
-                }
-            }
-
-            let fresh = std::mem::replace(&mut self.fresh, false);
-            let Some(page) = self.loaded.front_mut() else {
-                break;
-            };
-            let left = page.levels_left;
-            let take = match repeated {
-                false => {
-                    let take = (n - rows).min(left);
-                    rows += take;
-                    take
-                }
-                true => {
-                    if fresh {
-                        let mut first = Vec::new();
-                        page.rep.clone().decode(1, &mut first)?;
-                        if let Some(&r) = first.first().filter(|&&r| r != 0) {
-                            return Err(not_a_row_start(r));
-                        }
-                    }
-                    let skip = page.rep.skip_rows(n - rows, left)?;
-                    rows += skip.rows;
-                    cut = skip.at_row_start;
-                    skip.levels
-                }
-            };
-            let values = match self.shape.max_def {
-                0 => take,
-                _ => page.def.count_max(take)?,
-            };
-            if values > 0 {
-                self.family.skip(&mut page.values, values)?;
-            }
-            page.levels_left -= take;
-            self.levels_seen += take as u64;
+        match self.repeated() {
+            true => self.skip_ahead(n),
+            false => self.skip_flat(n),
         }
-
-        self.finish_rows(rows, cut)?;
-        Ok(rows)
     }
 
     fn rows_left(&self) -> u64 {
         self.rows_left
+    }
+
+    #[cfg(test)]
+    fn decoded(&self) -> u64 {
+        self.decoded
     }
 }
 

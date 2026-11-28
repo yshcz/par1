@@ -162,13 +162,6 @@ impl Pages {
     /// `WriterVersion::marks_compressed_v2_pages_uncompressed` recognizes
     /// from `created_by`. Both choices are safe on any input: a body that is
     /// not a stream of the codec fails to decompress.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "set from `created_by` once `ChunkOptions` carries the flag"
-        )
-    )]
     pub(super) fn with_v2_always_compressed(mut self, always: bool) -> Self {
         self.v2_always_compressed = always;
         self

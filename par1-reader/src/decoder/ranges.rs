@@ -7,38 +7,10 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::ColumnChunkMetaData;
 
 /// The bytes Arrow C++ and ClickHouse add to the chunk of an old parquet-mr
-/// file for the dictionary page header its size leaves out (PARQUET-816):
-/// more than any dictionary page header takes.
+/// file for the dictionary page header its size leaves out (PARQUET-816,
+/// `WriterVersion::omits_dictionary_header_from_chunk_size`): more than any
+/// dictionary page header takes.
 const PARQUET_816_PADDING: u64 = 100;
-
-/// Whether the writer `created_by` is a parquet-mr before 1.2.9, whose
-/// chunk sizes leave out the dictionary page header (PARQUET-816,
-/// IMPALA-694).
-///
-/// `created_by` is `<application> version <major>.<minor>.<patch>[...]
-/// [(build <name>)]`; this parses it as Arrow C++'s `ApplicationVersion`
-/// does: a missing or unreadable version part counts as 0, so a bare
-/// `parquet-mr` is old.
-pub(crate) fn needs_parquet_816_padding(created_by: Option<&str>) -> bool {
-    let Some(created_by) = created_by else {
-        return false;
-    };
-    let (application, version) = match created_by.find(" version ") {
-        Some(at) => (&created_by[..at], &created_by[at + " version ".len()..]),
-        None => (created_by, ""),
-    };
-    if application.trim() != "parquet-mr" {
-        return false;
-    }
-    let version = version.trim_start();
-    let version = version.split(" (").next().unwrap_or_default();
-    let mut parts = version.split('.').map(|part| {
-        let digits = part.bytes().take_while(u8::is_ascii_digit).count();
-        part[..digits].parse::<u64>().unwrap_or(0)
-    });
-    let mut next = || parts.next().unwrap_or(0);
-    (next(), next(), next()) < (1, 2, 9)
-}
 
 /// The byte range of the column chunk `meta` in a file of `file_size`
 /// bytes, checked against it, before any [`pad_range`].
@@ -98,29 +70,6 @@ pub(crate) fn pad_range(range: Range<u64>, file_size: u64) -> Range<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parquet_816_writers() {
-        for (created_by, old) in [
-            (None, false),
-            (Some(""), false),
-            (Some("parquet-mr"), true),
-            (Some("parquet-mr version 1.2.8"), true),
-            (Some("parquet-mr version 1.2.8 (build abc)"), true),
-            (Some("  parquet-mr   version   1.1.0"), true),
-            (Some("parquet-mr version 1.2.9"), false),
-            (Some("parquet-mr version 1.2.10-SNAPSHOT"), false),
-            (Some("parquet-mr version 1.10.1 (build a89df8f)"), false),
-            (Some("parquet-mr version 2"), false),
-            (Some("parquet-mr version 1.2"), true),
-            (Some("parquet-mr version x.y"), true),
-            (Some("parquet-cpp version 1.0.0"), false),
-            (Some("parquet-rs version 1.0.0"), false),
-            (Some("impala version 1.2.0"), false),
-        ] {
-            assert_eq!(needs_parquet_816_padding(created_by), old, "{created_by:?}");
-        }
-    }
 
     fn chunk(data: i64, dictionary: Option<i64>, size: i64) -> ColumnChunkMetaData {
         let mut meta = ColumnChunkMetaData::default();

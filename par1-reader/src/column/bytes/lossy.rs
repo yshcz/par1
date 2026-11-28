@@ -1,139 +1,199 @@
 //! Strings read with invalid UTF-8 replaced (`Utf8Mode::Replace`): the
-//! families [`LossyOffsets`] and [`LossyViews`], around [`Offsets`] and
-//! [`Views`].
+//! families [`LossyOffsets`] and [`LossyViews`], around the string forms of
+//! [`Offsets`] and [`Views`].
 //!
 //! Every maximal invalid sequence of a value becomes U+FFFD, as
 //! `String::from_utf8_lossy` does. Valid values cost what they cost in
-//! strict mode: they are validated as there, and only a call whose values
-//! fail takes the slow path, which replaces in the values of that call the
-//! invalid ones alone. A `DELTA_BYTE_ARRAY` value is the bytes of its prefix
-//! and suffix as stored, replaced as a whole: the prefix is taken from the
-//! stored value before it, never from its replacement.
+//! strict mode: a call is decoded by the strict family first, and only a
+//! call that fails takes the slow path, which reads its values again from
+//! where the call started (the kernels leave a decoder as it was on an
+//! error) and writes each, replaced if it is invalid, straight to where it
+//! stays. A `DELTA_BYTE_ARRAY` value is the bytes of its prefix and suffix
+//! as stored, replaced as a whole: the prefix is taken from the stored value
+//! before it, never from its replacement.
 //!
 //! Replacement makes values longer (a byte of an invalid sequence of one
-//! byte takes the three of U+FFFD): a batch's values may then pass the byte
-//! budgets of its family, by at most three times, and a batch of 32-bit
-//! offsets whose values would pass 2 GiB is an error. A replaced value of
-//! more than 12 bytes of a view array is copied to the buffer of the batch
-//! that holds the values built from `DELTA_BYTE_ARRAY` pages.
-
-use std::borrow::Cow;
+//! byte takes the three of U+FFFD), so the slow path bounds the bytes of the
+//! values of a batch after replacement: at most those of the strict family
+//! (its byte budget, at most 2 GiB, and its offsets) for offsets, and the
+//! budget of built values for views, to which a replaced value of more than
+//! 12 bytes is copied. A flat batch ends early where the next value would
+//! pass it, as in strict mode; a batch takes at least one value, and one
+//! that passes the offsets alone is an error. Every buffer grows by a size
+//! known before it is reserved.
 
 use arrow_array::{ArrayRef, OffsetSizeTrait};
 use arrow_buffer::{Buffer, NullBuffer};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
-use par1_kernel::delta::DeltaLengthDecoder;
 use par1_kernel::dict::gather::{OffsetDictionary, ViewDictionary};
-use par1_kernel::plain::decode_bytes::decode_views;
+use par1_kernel::plain::decode_bytes::{Taken, each, view_of};
 
 use super::super::chunk::{
-    ByteValues, DictionaryCtx, Family, Indices, PageCtx, Slots, Values, indices,
+    ByteValues, DictionaryCtx, Family, Indices, PageCtx, Slots, Values, indices, reserve, rest,
 };
-use super::{Offsets, Views, any_long};
-
-/// Whether every value of `data`, the values from offset `base`, starts at
-/// a character boundary, given the offsets of the value starts.
-fn starts_at_boundaries<O: OffsetSizeTrait>(data: &[u8], base: usize, starts: &[O]) -> bool {
-    starts.iter().fold(true, |ok, &s| {
-        // A start at the end is that of an empty value
-        let b = data.get(s.as_usize().wrapping_sub(base)).copied();
-        ok & b.is_none_or(|b| (b as i8) >= -0x40)
-    })
-}
+use super::{MAX_BUILT_BYTES, Offsets, Views, takes_one};
 
 #[cold]
-fn overflow(bytes: usize) -> ParquetError {
+fn overflow(bytes: usize, of: &str) -> ParquetError {
     ParquetError::General(format!(
-        "replacing invalid UTF-8 makes {bytes} bytes of values, past the offsets of the batch; \
-         read with a smaller batch size"
+        "replacing invalid UTF-8 makes a value of {bytes} bytes, past the {of}"
     ))
 }
 
-/// The values of `offsets` into `values` from `first` on, each replaced if
-/// invalid: appended to `out_offsets` and `out_values`.
-fn replace_values<O: OffsetSizeTrait>(
-    offsets: &[O],
-    values: &[u8],
-    base: usize,
-    out_offsets: &mut Vec<O>,
-    out_values: &mut Vec<u8>,
-) -> Result<()> {
-    for w in offsets.windows(2) {
-        let (start, end) = (w[0].as_usize() - base, w[1].as_usize() - base);
-        let value = values.get(start..end).unwrap_or_default();
-        out_values.extend_from_slice(String::from_utf8_lossy(value).as_bytes());
-        let end = out_values.len();
-        out_offsets.push(O::from_usize(end).ok_or_else(|| overflow(end))?);
+/// The pieces of `value` with every maximal invalid sequence replaced by
+/// U+FFFD, given in order to `put`.
+fn replaced(value: &[u8], mut put: impl FnMut(&[u8])) {
+    for chunk in value.utf8_chunks() {
+        put(chunk.valid().as_bytes());
+        if !chunk.invalid().is_empty() {
+            put(char::REPLACEMENT_CHARACTER
+                .encode_utf8(&mut [0; 4])
+                .as_bytes());
+        }
     }
+}
+
+/// The length of `value` replaced.
+fn replaced_len(value: &[u8]) -> usize {
+    let mut len = 0;
+    replaced(value, |piece| len += piece.len());
+    len
+}
+
+/// Appends the `len` bytes of `value` replaced to `out`.
+fn write_replaced(value: &[u8], len: usize, out: &mut Vec<u8>) -> Result<()> {
+    reserve(out, len)?;
+    replaced(value, |piece| out.extend_from_slice(piece));
     Ok(())
+}
+
+/// The largest offset `O` holds.
+fn max_offset<O: OffsetSizeTrait>() -> usize {
+    match O::IS_LARGE {
+        true => usize::try_from(i64::MAX).unwrap_or(usize::MAX),
+        false => i32::MAX as usize,
+    }
+}
+
+/// Appends `value`, replaced, to the offsets and values of an array if its
+/// values then end within `limit` bytes, at most the largest offset of `O`;
+/// returns whether it did.
+pub(super) fn push_replaced<O: OffsetSizeTrait>(
+    offsets: &mut Vec<O>,
+    values: &mut Vec<u8>,
+    value: &[u8],
+    limit: usize,
+) -> Result<bool> {
+    let len = replaced_len(value);
+    if len > limit.saturating_sub(values.len()) {
+        return Ok(false);
+    }
+    reserve(offsets, 1)?;
+    write_replaced(value, len, values)?;
+    // At most `limit`, which `O` holds
+    offsets.push(O::usize_as(values.len()));
+    Ok(true)
+}
+
+/// Calls `f` with each of the next values of `values`, `n` of them or
+/// fewer, and for those of a page section (PLAIN, `DELTA_LENGTH_BYTE_ARRAY`)
+/// the offset of its bytes in the section, until `f` returns `false`;
+/// returns the number `f` took. `None` for dictionary indices.
+fn each_value<D>(
+    values: &mut Values<'_, Indices<'_, D>, ByteValues<'_>>,
+    n: usize,
+    mut f: impl FnMut(Option<usize>, &[u8]) -> Result<bool>,
+) -> Option<Result<usize>> {
+    Some(match values {
+        Values::Plain { data, pos } => {
+            let at = *pos;
+            each(rest(data, at), n, |start, v| f(Some(at + start), v)).map(|t| {
+                *pos += t.bytes;
+                t.values
+            })
+        }
+        Values::Other(ByteValues::Length(d)) => d.each(n, |at, v| f(Some(at), v)),
+        Values::Other(ByteValues::Bytes(d)) => d.each(n, |v| f(None, v)),
+        Values::Encoded(_) => return None,
+    })
 }
 
 /// Strings as offsets `O` into one values buffer, with invalid UTF-8
 /// replaced.
 pub(in crate::column) struct LossyOffsets<O: OffsetSizeTrait> {
-    /// The binary family: it decodes the values unchecked.
+    /// The string family, which reads a call of valid values.
     inner: Offsets<O>,
 }
 
 impl<O: OffsetSizeTrait> LossyOffsets<O> {
     pub(in crate::column) fn new() -> Self {
+        Self::with_max_bytes(usize::MAX)
+    }
+
+    /// The family whose batches hold at most `max_bytes` bytes of values,
+    /// replaced (and at least one value).
+    pub(in crate::column) fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
-            inner: Offsets::new(false),
+            inner: Offsets::with_max_bytes(true, max_bytes),
         }
     }
 
-    /// Checks the values appended from slot `first` on, as the strict
-    /// kernels check them, and replaces those that are not UTF-8.
-    fn check(&mut self, first: usize) -> Result<()> {
-        let offsets = &self.inner.offsets;
-        let (Some(start), Some(starts)) = (
-            offsets.get(first),
-            offsets.get(first..offsets.len().saturating_sub(1)),
-        ) else {
-            return Ok(());
-        };
-        let base = start.as_usize();
-        let data = self.inner.values.get(base..).unwrap_or_default();
-        if data.is_ascii()
-            || (std::str::from_utf8(data).is_ok() && starts_at_boundaries(data, base, starts))
-        {
-            return Ok(());
-        }
-        self.replace(first)
-    }
-
-    /// Replaces the values from slot `first` on.
+    /// Appends the next of the `n` values of `values`, each replaced if it
+    /// is invalid, as many as fit; for a call that the string family failed
+    /// on, with `error`.
     #[cold]
     #[inline(never)]
-    fn replace(&mut self, first: usize) -> Result<()> {
+    fn replace(
+        &mut self,
+        values: &mut Values<'_, Indices<'_, OffsetDictionary<i32>>, ByteValues<'_>>,
+        n: usize,
+        error: ParquetError,
+    ) -> Result<usize> {
         let Offsets {
-            offsets, values, ..
+            offsets,
+            values: bytes,
+            max_bytes,
+            ..
         } = &mut self.inner;
-        let old = offsets.split_off(first);
-        let Some(base) = old.first().map(|o| o.as_usize()) else {
-            return Ok(());
+        let slots = offsets.len() - 1;
+        let limit = (*max_bytes).min(MAX_BUILT_BYTES).min(max_offset::<O>());
+        let Some(taken) = each_value(values, n, |_, v| push_replaced(offsets, bytes, v, limit))
+        else {
+            // The values of the dictionary were replaced already
+            return Err(error);
         };
-        let raw = values.split_off(base);
-        offsets.push(O::usize_as(base));
-        replace_values(&old, &raw, base, offsets, values)
+        let taken = taken?;
+        if !takes_one(taken, n, slots) {
+            return Ok(taken);
+        }
+        let mut len = 0;
+        let one = each_value(values, 1, |_, v| {
+            len = replaced_len(v);
+            push_replaced(offsets, bytes, v, max_offset::<O>())
+        });
+        match one {
+            Some(Ok(0)) => Err(overflow(len, "offsets of the array")),
+            Some(r) => r,
+            None => Err(error),
+        }
     }
 
     /// The dictionary of the `n` PLAIN values of `page`, replaced.
     fn dictionary(&self, page: &Buffer, n: usize) -> Result<OffsetDictionary<i32>> {
-        let dict = self.inner.dictionary(page, n)?;
-        let (offsets, values) = (dict.offsets(), dict.values().as_slice());
-        let starts = offsets
-            .get(..offsets.len().saturating_sub(1))
-            .unwrap_or_default();
-        if values.is_ascii()
-            || (std::str::from_utf8(values).is_ok() && starts_at_boundaries(values, 0, starts))
-        {
+        if let Ok(dict) = self.inner.dictionary(page, n) {
             return Ok(dict);
         }
-        let (mut new_offsets, mut new_values) = (vec![0i32], Vec::new());
-        replace_values(offsets, values, 0, &mut new_offsets, &mut new_values)?;
-        OffsetDictionary::try_new(new_offsets, Buffer::from_vec(new_values))
+        let (mut offsets, mut values) = (vec![0i32], Vec::new());
+        let Taken { values: taken, .. } = each(page.as_slice(), n, |_, v| {
+            push_replaced(&mut offsets, &mut values, v, i32::MAX as usize)
+        })?;
+        if taken < n {
+            return Err(ParquetError::General(format!(
+                "dictionary of {n} values overflows 32-bit offsets once invalid UTF-8 is replaced"
+            )));
+        }
+        OffsetDictionary::try_new(offsets, Buffer::from_vec(values))
     }
 }
 
@@ -171,13 +231,10 @@ impl<O: OffsetSizeTrait> Family for LossyOffsets<O> {
         page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize> {
-        let first = self.inner.offsets.len() - 1;
-        let taken = self.inner.dense(values, page, n)?;
-        // The values of the dictionary were replaced already
-        if !matches!(values, Values::Encoded(_)) {
-            self.check(first)?;
+        match self.inner.dense(values, page, n) {
+            Ok(taken) => Ok(taken),
+            Err(e) => self.replace(values, n, e),
         }
-        Ok(taken)
     }
 
     fn spaced<'a>(
@@ -186,12 +243,9 @@ impl<O: OffsetSizeTrait> Family for LossyOffsets<O> {
         page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
-        let first = self.inner.offsets.len() - 1;
-        let taken = self.inner.spaced(values, page, slots)?;
-        if !matches!(values, Values::Encoded(_)) {
-            self.check(first)?;
-        }
-        Ok(taken)
+        let start = self.inner.offsets.len() - 1;
+        let taken = self.dense(values, page, slots.valid)?;
+        self.inner.spread(start, slots, taken)
     }
 
     fn nulls(&mut self, n: usize) -> Result<()> {
@@ -207,238 +261,205 @@ impl<O: OffsetSizeTrait> Family for LossyOffsets<O> {
     }
 
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        // Every value is UTF-8 now: the binary family makes a string array
-        self.inner.utf8 = true;
-        let array = self.inner.finish(len, nulls);
-        self.inner.utf8 = false;
-        array
+        self.inner.finish(len, nulls)
     }
 }
 
-/// The view of `value`, of at most 12 bytes.
-fn inline_view(value: &[u8]) -> u128 {
-    let mut b = [0u8; 16];
-    b[..4].copy_from_slice(&(value.len() as u32).to_le_bytes());
-    b[4..4 + value.len()].copy_from_slice(value);
-    u128::from_le_bytes(b)
-}
-
-/// The view of `value`, of more than 12 bytes, at `offset` of buffer
-/// `buffer`.
-fn long_view(value: &[u8], buffer: u32, offset: u32) -> u128 {
-    let head = value.first_chunk::<4>().copied().unwrap_or_default();
-    u128::from(value.len() as u32)
-        | (u128::from(u32::from_le_bytes(head)) << 32)
-        | (u128::from(buffer) << 64)
-        | (u128::from(offset) << 96)
-}
-
-/// The value of view `v`, whose buffers are `buffers` but for buffer
-/// `built.0`, which is `built.1`, and whose bytes, for a value of at most 12
-/// bytes, are `inline`; empty if it points nowhere.
-fn view_value<'v>(
-    v: u128,
-    inline: &'v [u8; 16],
-    buffers: &'v [Buffer],
-    built: (Option<u32>, &'v [u8]),
-) -> &'v [u8] {
-    let len = v as u32 as usize;
-    match len <= 12 {
-        true => &inline[4..4 + len],
-        false => long_value(v, buffers, built),
-    }
-}
-
-/// [`view_value`] of a view of a value of more than 12 bytes.
-fn long_value<'v>(v: u128, buffers: &'v [Buffer], built: (Option<u32>, &'v [u8])) -> &'v [u8] {
-    let len = v as u32 as usize;
-    let (index, offset) = ((v >> 64) as u32, (v >> 96) as u32 as usize);
-    let buffer = match built {
-        (Some(b), data) if b == index => data,
-        _ => buffers
-            .get(index as usize)
-            .map_or(&[][..], |b| b.as_slice()),
-    };
-    offset
-        .checked_add(len)
-        .and_then(|end| buffer.get(offset..end))
-        .unwrap_or_default()
-}
-
-/// How to put the values decoder of a call back where it was.
-enum Saved<'a> {
-    Pos(usize),
-    Length(DeltaLengthDecoder<'a>),
+/// The view of `value`, of at most 12 bytes, replaced to at most 12 bytes.
+fn inline_replaced(value: &[u8]) -> u128 {
+    let (mut b, mut len) = ([0u8; 12], 0);
+    replaced(value, |piece| {
+        b[len..len + piece.len()].copy_from_slice(piece);
+        len += piece.len();
+    });
+    view_of(&b[..len], 0, 0)
 }
 
 /// Strings as views (`Utf8View`), with invalid UTF-8 replaced.
 pub(in crate::column) struct LossyViews {
-    /// The string family, which checks the values as in strict mode; set to
-    /// binary for the calls that cannot be checked as they decode.
+    /// The string family, which reads a call of valid values.
     inner: Views,
 }
 
 impl LossyViews {
     pub(in crate::column) fn new() -> Self {
+        Self::with_max_built(MAX_BUILT_BYTES)
+    }
+
+    /// The family whose batches hold at most `max_built` bytes of built
+    /// values, replaced ones included (and at least one value).
+    pub(in crate::column) fn with_max_built(max_built: usize) -> Self {
         Self {
-            inner: Views::new(true),
+            inner: Views::with_max_built(true, max_built),
         }
     }
 
-    /// Replaces the values of the views from `start` on that are not
-    /// UTF-8; those of more than 12 bytes go to the built buffer.
+    /// Appends the views of the next of the `n` values of `values` of
+    /// `page`, each replaced if it is invalid, as many as fit; for a call
+    /// that the string family failed on, with `error`.
     ///
-    /// A value is checked whole, but for one that points at the start of
-    /// the long value before it, valid (a `DELTA_BYTE_ARRAY` value that is
-    /// a prefix of the one before), which is valid if it ends at a character
-    /// boundary of it: the checks of strict mode.
-    fn replace(&mut self, start: usize) -> Result<()> {
-        let inner = &self.inner;
-        let built = (inner.built_index, inner.built.as_slice());
-        let mut bad: Vec<(usize, String)> = Vec::new();
-        // The buffer and offset of the last long value, and the value, if
-        // it is valid
-        let mut prev: Option<(u64, &[u8])> = None;
-        let views = inner.views.get(start..).unwrap_or_default();
-        for (i, &v) in views.iter().enumerate() {
-            let len = v as u32 as usize;
-            let at = (v >> 64) as u64;
-            if len > 12
-                && let Some((p_at, p)) = prev
-                && p_at == at
-                && len <= p.len()
-                && p.get(len).is_none_or(|&b| (b as i8) >= -0x40)
-            {
-                continue;
-            }
-            let inline = v.to_le_bytes();
-            let replaced = match len > 12 {
-                true => {
-                    let value = long_value(v, &inner.buffers, built);
-                    let replaced = String::from_utf8_lossy(value);
-                    prev = matches!(replaced, Cow::Borrowed(_)).then_some((at, value));
-                    replaced
-                }
-                false => String::from_utf8_lossy(&inline[4..4 + len]),
-            };
-            if let Cow::Owned(s) = replaced {
-                bad.push((start + i, s));
-            }
-        }
-        if bad.is_empty() {
-            return Ok(());
-        }
-        self.replace_views(bad)
-    }
-
+    /// A valid value of more than 12 bytes of a page section points into the
+    /// page, as in strict mode; one of a `DELTA_BYTE_ARRAY` page and a
+    /// replaced one are copied to the built values.
     #[cold]
     #[inline(never)]
-    fn replace_views(&mut self, bad: Vec<(usize, String)>) -> Result<()> {
+    fn replace(
+        &mut self,
+        values: &mut Values<'_, Indices<'_, ViewDictionary>, ByteValues<'_>>,
+        page: &PageCtx<'_>,
+        n: usize,
+        error: ParquetError,
+    ) -> Result<usize> {
+        let slots = self.inner.views.len();
+        let room = self.inner.max_built;
+        let taken = self.replace_values(values, page, n, room);
+        let Some(taken) = taken else {
+            // The values of the dictionary were replaced already
+            return Err(error);
+        };
+        let taken = taken?;
+        if !takes_one(taken, n, slots) {
+            return Ok(taken);
+        }
+        match self.replace_values(values, page, 1, u32::MAX as usize) {
+            Some(Ok(0)) => Err(overflow(u32::MAX as usize, "offsets of views")),
+            Some(r) => r,
+            None => Err(error),
+        }
+    }
+
+    /// [`Self::replace`], with at most `max_built` bytes of built values.
+    fn replace_values(
+        &mut self,
+        values: &mut Values<'_, Indices<'_, ViewDictionary>, ByteValues<'_>>,
+        page: &PageCtx<'_>,
+        n: usize,
+        max_built: usize,
+    ) -> Option<Result<usize>> {
         let inner = &mut self.inner;
-        for (slot, value) in bad {
-            let view = match value.len() <= 12 {
-                true => inline_view(value.as_bytes()),
-                false => {
-                    let index = match inner.built_index {
+        let mut page_index = match inner.page {
+            Some((id, index)) if id == page.id => Some(index),
+            _ => None,
+        };
+        let had_page = page_index.is_some();
+        let mut built_index = inner.built_index;
+        let Views {
+            views,
+            buffers,
+            built,
+            ..
+        } = &mut *inner;
+        let next = |buffers: &Vec<Buffer>| {
+            u32::try_from(buffers.len())
+                .map_err(|_| ParquetError::General("too many view buffers".to_string()))
+        };
+        let taken = each_value(values, n, |at, v| {
+            reserve(views, 1)?;
+            let valid = std::str::from_utf8(v).is_ok();
+            let view = match (valid, at) {
+                (true, _) if v.len() <= 12 => view_of(v, 0, 0),
+                (true, Some(at)) => {
+                    let offset = page
+                        .values_start
+                        .checked_add(at)
+                        .and_then(|o| u32::try_from(o).ok())
+                        .ok_or_else(|| overflow(v.len(), "u32 offsets of views"))?;
+                    let index = match page_index {
                         Some(index) => index,
                         None => {
-                            let index = inner.next_buffer()?;
-                            inner.buffers.push(Buffer::from_vec(Vec::<u8>::new()));
-                            inner.built_index = Some(index);
+                            let index = next(buffers)?;
+                            buffers.push(page.buffer.clone());
+                            page_index = Some(index);
                             index
                         }
                     };
-                    let at = inner.built.len();
-                    let offset = u32::try_from(at)
+                    view_of(v, index, offset)
+                }
+                (false, _) if replaced_len(v) <= 12 => inline_replaced(v),
+                _ => {
+                    let len = match valid {
+                        true => v.len(),
+                        false => replaced_len(v),
+                    };
+                    if len > max_built.saturating_sub(built.len()) {
+                        return Ok(false);
+                    }
+                    let start = built.len();
+                    let offset = u32::try_from(start)
                         .ok()
-                        .filter(|_| u32::try_from(at + value.len()).is_ok())
-                        .ok_or_else(|| overflow(at + value.len()))?;
-                    inner.built.extend_from_slice(value.as_bytes());
-                    long_view(value.as_bytes(), index, offset)
+                        .filter(|_| u32::try_from(start + len).is_ok())
+                        .ok_or_else(|| overflow(len, "u32 offsets of views"))?;
+                    match valid {
+                        true => {
+                            reserve(built, len)?;
+                            built.extend_from_slice(v);
+                        }
+                        false => write_replaced(v, len, built)?,
+                    }
+                    let index = match built_index {
+                        Some(index) => index,
+                        None => {
+                            let index = next(buffers)?;
+                            buffers.push(Buffer::from_vec(Vec::<u8>::new()));
+                            built_index = Some(index);
+                            index
+                        }
+                    };
+                    view_of(&built[start..], index, offset)
                 }
             };
-            if let Some(v) = inner.views.get_mut(slot) {
-                *v = view;
-            }
+            views.push(view);
+            Ok(true)
+        });
+        if !had_page && let Some(index) = page_index {
+            inner.page = Some((page.id, index));
         }
-        Ok(())
+        inner.built_index = built_index;
+        taken
     }
 
-    /// Runs `f`, a call of the string family, on `values`; if it fails, runs
-    /// it again unchecked from where `values` were and replaces the invalid
-    /// values (the error is that of the first call if the second fails too).
-    fn call<'a>(
-        &mut self,
-        values: &mut Values<'a, Indices<'a, ViewDictionary>, ByteValues<'a>>,
-        f: impl Fn(
-            &mut Views,
-            &mut Values<'a, Indices<'a, ViewDictionary>, ByteValues<'a>>,
-        ) -> Result<usize>,
-    ) -> Result<usize> {
-        let start = self.inner.views.len();
-        let saved = match values {
-            // The dictionary was replaced already
-            Values::Encoded(_) => return f(&mut self.inner, values),
-            // Checked a value at a time, as strict mode does: unchecked, then
-            // replaced
-            Values::Other(ByteValues::Bytes(_)) => {
-                self.inner.utf8 = false;
-                let taken = f(&mut self.inner, values);
-                self.inner.utf8 = true;
-                let taken = taken?;
-                self.replace(start)?;
-                return Ok(taken);
-            }
-            Values::Plain { pos, .. } => Saved::Pos(*pos),
-            Values::Other(ByteValues::Length(d)) => Saved::Length(d.clone()),
-        };
-        let first = match f(&mut self.inner, values) {
-            Ok(taken) => return Ok(taken),
-            Err(e) => e,
-        };
-        match (saved, &mut *values) {
-            (Saved::Pos(at), Values::Plain { pos, .. }) => *pos = at,
-            (Saved::Length(d), Values::Other(ByteValues::Length(now))) => *now = d,
-            _ => return Err(first),
-        }
-        self.inner.views.truncate(start);
-        self.inner.utf8 = false;
-        let taken = f(&mut self.inner, values);
-        self.inner.utf8 = true;
-        let Ok(taken) = taken else {
-            return Err(first);
-        };
-        self.replace(start)?;
-        Ok(taken)
-    }
-
-    /// The dictionary of the `n` PLAIN values of `page`, replaced.
+    /// The dictionary of the `n` PLAIN values of `page`, replaced: valid
+    /// values point into the page, replaced ones of more than 12 bytes into
+    /// a buffer of the dictionary.
     fn dictionary(&self, page: &Buffer, n: usize) -> Result<ViewDictionary> {
-        let mut views = Vec::new();
-        decode_views(page.as_slice(), n, false, 0, 0, &mut views)?;
-        let mut buffers = match any_long(&views) {
-            true => vec![page.clone()],
-            false => Vec::new(),
-        };
-        let mut repaired = Vec::new();
-        let repaired_index = buffers.len() as u32;
-        for v in &mut views {
-            let inline = v.to_le_bytes();
-            let value = view_value(*v, &inline, &buffers, (None, &[]));
-            if let Cow::Owned(s) = String::from_utf8_lossy(value) {
-                *v = match s.len() <= 12 {
-                    true => inline_view(s.as_bytes()),
-                    false => {
-                        let offset =
-                            u32::try_from(repaired.len()).map_err(|_| overflow(repaired.len()))?;
-                        repaired.extend_from_slice(s.as_bytes());
-                        long_view(s.as_bytes(), repaired_index, offset)
-                    }
-                };
-            }
+        if let Ok(dict) = self.inner.dictionary(page, n) {
+            return Ok(dict);
         }
-        if !repaired.is_empty() {
-            buffers.push(Buffer::from_vec(repaired));
+        // Buffer 0 holds the replaced values, buffer 1 is the page
+        let (mut views, mut repaired, mut in_page) = (Vec::new(), Vec::new(), false);
+        let Taken { values: taken, .. } = each(page.as_slice(), n, |at, v| {
+            reserve(&mut views, 1)?;
+            let view = match std::str::from_utf8(v).is_ok() {
+                true if v.len() <= 12 => view_of(v, 0, 0),
+                true => {
+                    in_page = true;
+                    let offset =
+                        u32::try_from(at).map_err(|_| overflow(v.len(), "u32 offsets of views"))?;
+                    view_of(v, 1, offset)
+                }
+                false => {
+                    let len = replaced_len(v);
+                    match len <= 12 {
+                        true => inline_replaced(v),
+                        false => {
+                            let start = repaired.len();
+                            let offset = u32::try_from(start)
+                                .ok()
+                                .filter(|_| u32::try_from(start + len).is_ok())
+                                .ok_or_else(|| overflow(len, "u32 offsets of views"))?;
+                            write_replaced(v, len, &mut repaired)?;
+                            view_of(&repaired[start..], 0, offset)
+                        }
+                    }
+                }
+            };
+            views.push(view);
+            Ok(true)
+        })?;
+        debug_assert_eq!(taken, n);
+        let mut buffers = vec![Buffer::from_vec(repaired)];
+        if in_page {
+            buffers.push(page.clone());
         }
         ViewDictionary::try_new(views, buffers)
     }
@@ -478,7 +499,10 @@ impl Family for LossyViews {
         page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize> {
-        self.call(values, |inner, v| inner.dense(v, page, n))
+        match self.inner.dense(values, page, n) {
+            Ok(taken) => Ok(taken),
+            Err(e) => self.replace(values, page, n, e),
+        }
     }
 
     fn spaced<'a>(
@@ -487,7 +511,12 @@ impl Family for LossyViews {
         page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
-        self.call(values, |inner, v| inner.spaced(v, page, slots))
+        if let Values::Encoded(_) = values {
+            return self.inner.spaced(values, page, slots);
+        }
+        let start = self.inner.views.len();
+        let taken = self.dense(values, page, slots.valid)?;
+        self.inner.spread(start, slots, taken)
     }
 
     fn nulls(&mut self, n: usize) -> Result<()> {

@@ -877,7 +877,7 @@ fn split(plain: &[u8], width: usize) -> Vec<u8> {
 
 /// The values section of `values` in `encoding`: a DELTA encoding of byte
 /// arrays, or BYTE_STREAM_SPLIT of values of the length of the first.
-fn bytes_section(values: &[&[u8]], encoding: Encoding) -> Vec<u8> {
+pub(super) fn bytes_section(values: &[&[u8]], encoding: Encoding) -> Vec<u8> {
     use par1_kernel::delta::{DeltaByteArrayEncoder, DeltaLayout, DeltaLengthEncoder};
     let mut offsets = vec![0i32];
     let mut data = Vec::new();
@@ -1223,13 +1223,49 @@ fn delta_and_split_pages_by_hand() {
     }
 }
 
+/// What is known of a values section cut short.
+#[derive(Clone, Copy)]
+enum Cut {
+    /// Nothing: its values may change (BYTE_STREAM_SPLIT, whose streams
+    /// are a quarter of the bytes each).
+    Unknown,
+    /// It is decoded front to back: the rows read before an error are
+    /// those of the whole section, and a cut at or after this byte (into
+    /// the values of a byte array section) fails.
+    Forward(usize),
+}
+
+/// Reads all the rows of `r` with random reads and skips, comparing each
+/// read with the rows of `want`; returns the error that stopped it, if any.
+fn drain_against(r: &mut ColumnChunkReader, want: &ArrayRef, rng: &mut StdRng) -> Result<()> {
+    let mut row = 0;
+    while row < want.len() {
+        let n = rng.random_range(1..80);
+        if rng.random_bool(0.3) {
+            row += r.skip(n)?;
+            continue;
+        }
+        let got = r.read(n)?;
+        assert!(!got.is_empty());
+        let expect = want.slice(row, got.len());
+        assert_eq!(
+            got.as_ref(),
+            expect.as_ref(),
+            "rows {row}.. before an error"
+        );
+        row += got.len();
+    }
+    Ok(())
+}
+
 /// Reads pages of `valid` levels whose values section in `encoding` is
 /// `section` cut at every length, and with bits flipped: `Ok` or `Err`, no
-/// panic; whole, the values are those of `want`.
+/// panic; whole, the values are those of `want`, and cut, as `cut` says.
 fn mangle(
     valid: &[bool],
     encoding: Encoding,
     section: &[u8],
+    cut: Cut,
     column: &ColumnDescriptor,
     want: &ArrayRef,
     rng: &mut StdRng,
@@ -1239,10 +1275,18 @@ fn mangle(
     let page = optional_page(valid, encoding, section);
     let got = reader(page, column, &meta, target).unwrap().read(1000);
     assert_eq!(got.unwrap().as_ref(), want.as_ref(), "{target} {encoding}");
-    for cut in 0..section.len() {
-        let page = optional_page(valid, encoding, &section[..cut]);
+    for at in 0..section.len() {
+        let page = optional_page(valid, encoding, &section[..at]);
         let mut r = reader(page, column, &meta, target).unwrap();
-        let _ = drain(&mut r, rng);
+        match cut {
+            Cut::Unknown => {
+                let _ = drain(&mut r, rng);
+            }
+            Cut::Forward(values) => {
+                let r = drain_against(&mut r, want, rng);
+                assert!(at < values || r.is_err(), "{target} {encoding} cut at {at}");
+            }
+        }
     }
     for _ in 0..300 {
         let mut bad = section.to_vec();
@@ -1254,6 +1298,30 @@ fn mangle(
         let mut r = reader(page, column, &meta, target).unwrap();
         let _ = drain(&mut r, rng);
     }
+}
+
+/// Where the value bytes of the `DELTA_LENGTH_BYTE_ARRAY` or
+/// `DELTA_BYTE_ARRAY` section `section` of `values` start: the bytes of the
+/// values, or of their suffixes past the prefix they share with the value
+/// before, are its last.
+fn value_bytes_start(section: &[u8], values: &[&[u8]], encoding: Encoding) -> usize {
+    let mut prev: &[u8] = &[];
+    let bytes: usize = values
+        .iter()
+        .map(|v| {
+            let shared = match encoding {
+                Encoding::DELTA_BYTE_ARRAY => prev
+                    .iter()
+                    .zip(v.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count(),
+                _ => 0,
+            };
+            prev = v;
+            v.len() - shared
+        })
+        .sum();
+    section.len() - bytes
 }
 
 #[test]
@@ -1286,6 +1354,12 @@ fn truncated_and_corrupted_delta_and_split_sections() {
     let optional = |physical| column(physical, 1, 0);
     for encoding in [Encoding::DELTA_BINARY_PACKED, Encoding::BYTE_STREAM_SPLIT] {
         let section = int32_section(&ints, encoding);
+        // The last miniblock of a DELTA_BINARY_PACKED section may lack its
+        // padding: a cut there reads
+        let cut = match encoding {
+            Encoding::DELTA_BINARY_PACKED => Cut::Forward(section.len()),
+            _ => Cut::Unknown,
+        };
         let want: ArrayRef = Arc::new(Int32Array::from_iter(
             index.iter().map(|s| s.map(|i| ints[i])),
         ));
@@ -1293,6 +1367,7 @@ fn truncated_and_corrupted_delta_and_split_sections() {
             &valid,
             encoding,
             &section,
+            cut,
             &optional(PhysicalType::INT32),
             &want,
             &mut rng,
@@ -1304,6 +1379,7 @@ fn truncated_and_corrupted_delta_and_split_sections() {
             &valid,
             encoding,
             &section,
+            cut,
             &optional(PhysicalType::INT32),
             &want,
             &mut rng,
@@ -1321,6 +1397,7 @@ fn truncated_and_corrupted_delta_and_split_sections() {
         &valid,
         Encoding::BYTE_STREAM_SPLIT,
         &section,
+        Cut::Unknown,
         &optional(PhysicalType::FLOAT),
         &want,
         &mut rng,
@@ -1340,22 +1417,29 @@ fn truncated_and_corrupted_delta_and_split_sections() {
         Encoding::DELTA_BYTE_ARRAY,
     ] {
         let section = bytes_section(&refs, encoding);
+        let cut = Cut::Forward(value_bytes_start(&section, &refs, encoding));
         let values = || index.iter().map(|s| s.map(|i| strings[i].as_str()));
         let column = optional(PhysicalType::BYTE_ARRAY);
         let want: ArrayRef = Arc::new(StringArray::from_iter(values()));
-        mangle(&valid, encoding, &section, &column, &want, &mut rng);
+        mangle(&valid, encoding, &section, cut, &column, &want, &mut rng);
         let want: ArrayRef = Arc::new(StringViewArray::from_iter(values()));
-        mangle(&valid, encoding, &section, &column, &want, &mut rng);
+        mangle(&valid, encoding, &section, cut, &column, &want, &mut rng);
         let want: ArrayRef = Arc::new(LargeBinaryArray::from_iter(
             values().map(|v| v.map(str::as_bytes)),
         ));
-        mangle(&valid, encoding, &section, &column, &want, &mut rng);
+        mangle(&valid, encoding, &section, cut, &column, &want, &mut rng);
     }
 
     let fixed: Vec<[u8; 4]> = (0..n).map(|i| [0, (i / 7) as u8, 1, i as u8]).collect();
     let refs: Vec<&[u8]> = fixed.iter().map(|v| &v[..]).collect();
     for encoding in [Encoding::DELTA_BYTE_ARRAY, Encoding::BYTE_STREAM_SPLIT] {
         let section = bytes_section(&refs, encoding);
+        let cut = match encoding {
+            Encoding::DELTA_BYTE_ARRAY => {
+                Cut::Forward(value_bytes_start(&section, &refs, encoding))
+            }
+            _ => Cut::Unknown,
+        };
         let column = optional(PhysicalType::FIXED_LEN_BYTE_ARRAY);
         let want: ArrayRef = Arc::new(
             FixedSizeBinaryArray::try_from_sparse_iter_with_size(
@@ -1364,7 +1448,7 @@ fn truncated_and_corrupted_delta_and_split_sections() {
             )
             .unwrap(),
         );
-        mangle(&valid, encoding, &section, &column, &want, &mut rng);
+        mangle(&valid, encoding, &section, cut, &column, &want, &mut rng);
         let want: ArrayRef = Arc::new(
             Decimal128Array::from_iter(
                 index
@@ -1374,7 +1458,7 @@ fn truncated_and_corrupted_delta_and_split_sections() {
             .with_precision_and_scale(20, 0)
             .unwrap(),
         );
-        mangle(&valid, encoding, &section, &column, &want, &mut rng);
+        mangle(&valid, encoding, &section, cut, &column, &want, &mut rng);
     }
 }
 

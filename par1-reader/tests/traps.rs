@@ -378,6 +378,91 @@ fn v2_pages_stored_uncompressed_in_a_compressed_chunk() {
     assert_rows(&theirs(&file).unwrap(), &batch, "arrow-rs");
 }
 
+/// parquet-cpp before Arrow 3.0 marked every Data Page v2 it compressed as
+/// not compressed (ARROW-10353). In a file of such a writer every v2 page is
+/// decompressed with the chunk's codec, as Arrow C++ does; in a file of
+/// another writer the flag is read as it says, and the compressed bytes
+/// taken as values fail to decode.
+#[test]
+fn v2_pages_of_old_parquet_cpp_are_compressed_whatever_they_say() {
+    use par1_format::page_header::{DataPageV2Header, write_data_page_v2_header};
+    let values: ArrayRef = Arc::new(Int64Array::from_iter_values((0..20_000).map(|i| i % 7)));
+    let batch = RecordBatch::try_from_iter([("v", values)]).unwrap();
+    let props = plain_props()
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_compression(Compression::SNAPPY)
+        .set_dictionary_enabled(false)
+        .set_encoding(Encoding::PLAIN)
+        .set_data_page_row_count_limit(1000)
+        .set_write_batch_size(1000)
+        .build();
+    let file = arrow_rs_file(&batch, props);
+    let (start, metadata) = footer(&file);
+    let mut data = file[..start].to_vec();
+    let chunk = &metadata.row_groups[0].columns[0];
+    let (mut at, end) = (
+        chunk.data_page_offset as usize,
+        (chunk.data_page_offset + chunk.total_compressed_size) as usize,
+    );
+    let mut flipped = 0;
+    while at < end {
+        let (header, len) = read_page_header(&data[at..], &PageHeaderOptions::new()).unwrap();
+        let body = header.compressed_size;
+        let header = match header.kind {
+            PageKind::DataPageV2(v2) => {
+                assert!(v2.is_compressed && v2.statistics.is_none());
+                DataPageV2Header {
+                    uncompressed_size: header.uncompressed_size,
+                    compressed_size: header.compressed_size,
+                    crc: header.crc,
+                    num_values: v2.num_values,
+                    num_nulls: v2.num_nulls.unwrap_or(0),
+                    num_rows: v2.num_rows,
+                    encoding: v2.encoding.known().unwrap(),
+                    def_levels_byte_len: v2.def_levels_byte_len,
+                    rep_levels_byte_len: v2.rep_levels_byte_len,
+                    is_compressed: true,
+                    statistics: None,
+                }
+            }
+            _ => {
+                at += len + body;
+                continue;
+            }
+        };
+        let write = |is_compressed: bool| {
+            let mut out = Vec::new();
+            let h = DataPageV2Header {
+                is_compressed,
+                ..header
+            };
+            write_data_page_v2_header(&mut out, &h).unwrap();
+            out
+        };
+        // The header as written, but for the flag
+        assert_eq!(write(true), data[at..at + len]);
+        data[at..at + len].copy_from_slice(&write(false));
+        flipped += 1;
+        at += len + body;
+    }
+    assert!(flipped >= 20, "{flipped}");
+    let flipped = with_footer(&data, &metadata);
+    let by = |created_by: &str| {
+        edit_footer(&flipped, |m| {
+            m.file_metadata.created_by = Some(created_by.to_string());
+        })
+    };
+    let old = by("parquet-cpp version 1.5.1-SNAPSHOT");
+    assert_rows(&ours(&old).unwrap(), &batch, "parquet-cpp 1.5.1");
+    for modern in [
+        "parquet-cpp-arrow version 14.0.2",
+        "parquet-cpp version 2.0.0",
+        "parquet-rs version 57.0.0",
+    ] {
+        assert!(ours(&by(modern)).is_err(), "{modern}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Annotations
 

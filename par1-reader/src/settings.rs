@@ -590,8 +590,8 @@ impl ReadBuilder {
     ///
     /// Returns [`ParquetError::NYI`], naming it, for what is not built yet:
     /// a projected column that the reader cannot decode into its Arrow type
-    /// yet (an Arrow dictionary, invalid UTF-8 replaced, levels deeper than
-    /// 255), and any of these settings when it is not the default:
+    /// yet (levels deeper than 255), and any of these settings when it is
+    /// not the default:
     /// filters, a selection that selects some but not all rows of a row
     /// group, virtual columns, a batch byte limit, row windows,
     /// [`FetchPolicy::FilterFirst`], the prefetch byte limit. The filter

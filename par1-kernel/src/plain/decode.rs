@@ -21,7 +21,7 @@
 //! | INT64 | UInt64 (reinterpreted) | [`decode::<u64>`](decode) |
 //! | INT64 | Decimal128, Decimal256 (widened) | [`decode_map`] |
 //! | FLOAT, DOUBLE | Float32, Float64 | [`decode`] |
-//! | INT96 | Timestamp | [`decode_int96`], [`decode_int96_checked`] |
+//! | INT96 | Timestamp | [`decode_int96`] |
 //! | BOOLEAN | Boolean | [`decode_bool`] |
 //! | FIXED_LEN_BYTE_ARRAY | FixedSizeBinary | [`decode_fixed_binary`] |
 //! | FIXED_LEN_BYTE_ARRAY(2) | Float16, as its `u16` bits | [`decode::<u16>`](decode) |
@@ -212,11 +212,20 @@ mod private {
 /// The integer of an Arrow decimal type: `i32`, `i64`, `i128` or `i256`.
 pub trait DecimalNative: private::Decimal + Copy + Default + 'static {}
 
+/// The most bytes a decimal value may take, here and in the readers: twice
+/// the 32 of a `Decimal256`. No writer writes a longer one; refusing it
+/// bounds what a value costs to convert, a few bytes of a
+/// `DELTA_BYTE_ARRAY` page standing for a value of any length.
+pub const MAX_DECIMAL_LEN: usize = 64;
+
 /// The value of the big-endian two's complement bytes `b` as `T`, or `None`
-/// if they are longer than `T` and their extra leading bytes are not pure
-/// sign extension. An empty `b` is zero.
+/// if they are longer than [`MAX_DECIMAL_LEN`], or than `T` with extra
+/// leading bytes that are not pure sign extension. An empty `b` is zero.
 #[inline]
 pub(crate) fn decimal_from_be<T: DecimalNative>(b: &[u8]) -> Option<T> {
+    if b.len() > MAX_DECIMAL_LEN {
+        return None;
+    }
     if let Some(extra) = b.len().checked_sub(size_of::<T>()).filter(|&e| e > 0) {
         let (high, low) = b.split_at(extra);
         let sign = if low.first().is_some_and(|&x| x & 0x80 != 0) {
@@ -231,11 +240,18 @@ pub(crate) fn decimal_from_be<T: DecimalNative>(b: &[u8]) -> Option<T> {
     Some(T::from_be_tail(b))
 }
 
-fn decimal_overflow<T>(len: usize) -> ParquetError {
-    ParquetError::General(format!(
-        "decimal of {len} bytes overflows {} bytes",
-        size_of::<T>()
-    ))
+/// The error of a decimal of `len` bytes that [`decimal_from_be`] refused.
+#[cold]
+pub(crate) fn decimal_error<T>(len: usize) -> ParquetError {
+    match len > MAX_DECIMAL_LEN {
+        true => ParquetError::General(format!(
+            "decimal of {len} bytes, longer than the {MAX_DECIMAL_LEN} a decimal may take"
+        )),
+        false => ParquetError::General(format!(
+            "decimal of {len} bytes overflows {} bytes",
+            size_of::<T>()
+        )),
+    }
 }
 
 /// [`decode_decimal`] of decimals wider than `T`.
@@ -253,7 +269,7 @@ fn decode_wide<T: DecimalNative>(
     reserve(out, n)?;
     let dst = &mut out.spare_capacity_mut()[..n];
     for (d, b) in dst.iter_mut().zip(input[..bytes].chunks_exact(width)) {
-        d.write(decimal_from_be(b).ok_or_else(|| decimal_overflow::<T>(width))?);
+        d.write(decimal_from_be(b).ok_or_else(|| decimal_error::<T>(width))?);
     }
     // SAFETY: `input[..bytes]` has `n` chunks of `width > 0` bytes, so the loop
     // initialized `n` values after the length
@@ -370,8 +386,7 @@ fn int96_parts(b: [u8; 12]) -> (i64, i64) {
 /// its siblings): a timestamp outside the range of `i64` in `unit` (for
 /// nanoseconds, before 1677-09-21 or after 2262-04-11) wraps silently to a
 /// wrong value, and nanoseconds of day outside `0..86_400 * 10^9`, negative
-/// ones included, are added as they are. [`decode_int96_checked`] returns an
-/// error instead of wrapping.
+/// ones included, are added as they are.
 pub fn decode_int96(input: &[u8], n: usize, unit: Int96Unit, out: &mut Vec<i64>) -> Result<usize> {
     macro_rules! by_unit {
         ($($u:ident)*) => {
@@ -387,32 +402,6 @@ pub fn decode_int96(input: &[u8], n: usize, unit: Int96Unit, out: &mut Vec<i64>)
         };
     }
     by_unit!(Second Millisecond Microsecond Nanosecond)
-}
-
-/// [`decode_int96`] that returns an error if any value is outside the range of `i64` in `unit`, instead of wrapping it. Values in
-/// range are the same as those of [`decode_int96`].
-pub fn decode_int96_checked(
-    input: &[u8],
-    n: usize,
-    unit: Int96Unit,
-    out: &mut Vec<i64>,
-) -> Result<usize> {
-    let (per_day, per_unit) = unit.scale();
-    let start = out.len();
-    let mut ok = true;
-    let bytes = decode_fixed_map::<12, i64>(input, n, out, |b| {
-        let (day, nanos) = int96_parts(b);
-        let exact = day as i128 * per_day as i128 + (nanos / per_unit) as i128;
-        ok &= i64::try_from(exact).is_ok();
-        exact as i64
-    })?;
-    if !ok {
-        out.truncate(start);
-        return Err(ParquetError::General(format!(
-            "INT96 timestamp out of the range of {unit:?}s"
-        )));
-    }
-    Ok(bytes)
 }
 
 /// Appends the `n` PLAIN booleans from bit `bit_offset` of `input`, bit-packed
@@ -756,7 +745,7 @@ mod tests {
         assert_eq!(out, [7]);
     }
 
-    /// Contract A: on every error the outputs are as they were, and no count
+    /// The decoding contract: on every error the outputs are as they were, and no count
     /// panics.
     #[test]
     fn errors_leave_outputs_unchanged() {
@@ -768,7 +757,6 @@ mod tests {
             assert!(decode::<i64>(&page, n, &mut a).is_err());
             assert!(decode_map(&page, n, &mut a, |v: i64| v).is_err());
             assert!(decode_int96(&page, n, Int96Unit::Second, &mut a).is_err());
-            assert!(decode_int96_checked(&page, n, Int96Unit::Second, &mut a).is_err());
             assert_eq!(a, [1]);
             let mut b = vec![1u8];
             assert!(decode_fixed_binary(&page, n, 2, &mut b).is_err());
@@ -786,9 +774,6 @@ mod tests {
         let mut a = vec![1i64];
         assert!(decode_spaced::<i64>(&page, &validity, &mut a).is_err());
         assert!(decode_map_spaced(&page, &validity, &mut a, |v: i32| v.into()).is_err());
-        assert!(
-            decode_int96_checked(&int96(i32::MAX, 0), 1, Int96Unit::Nanosecond, &mut a).is_err()
-        );
         assert_eq!(a, [1]);
         // Empty values take no bytes, however many
         let mut b = Vec::new();
@@ -858,24 +843,6 @@ mod tests {
             let want: Vec<i64> = values.iter().map(|&b| arrow_int96(b, unit)).collect();
             assert_eq!(&out[1..], want);
 
-            for (b, &w) in values.iter().zip(&want) {
-                let mut checked = vec![5];
-                let r = decode_int96_checked(b, 1, unit, &mut checked);
-                let (day, nanos) = int96_parts(*b);
-                let (per_day, per_unit) = unit.scale();
-                let exact = day as i128 * per_day as i128 + (nanos / per_unit) as i128;
-                match i64::try_from(exact) {
-                    Ok(v) => {
-                        assert_eq!(v, w);
-                        assert_eq!(r.unwrap(), 12);
-                        assert_eq!(checked, [5, v]);
-                    }
-                    Err(_) => {
-                        assert!(r.is_err());
-                        assert_eq!(checked, [5]);
-                    }
-                }
-            }
             assert!(decode_int96(&page[..11], 1, unit, &mut out).is_err());
         }
         let mut out = Vec::new();
@@ -887,15 +854,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, [86_400_000_001]);
-        assert!(
-            decode_int96_checked(
-                &int96(2_440_588 + 106_752, 0),
-                1,
-                Int96Unit::Nanosecond,
-                &mut out
-            )
-            .is_err()
-        );
     }
 
     #[test]

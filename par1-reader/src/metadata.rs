@@ -59,10 +59,9 @@ pub enum Utf8Mode {
     /// replaced, the other ones are kept as they are. A value of a
     /// `DELTA_BYTE_ARRAY` page is checked and replaced whole, with the
     /// prefix it shares with the value before as stored. Replacement makes
-    /// values longer: a batch may hold more bytes of values than its usual
-    /// budgets (up to three times them), and a read whose values then pass
-    /// the 2 GiB of 32-bit offsets (`Utf8`) is an error that asks for a
-    /// smaller batch size.
+    /// values longer: they count against the byte budget of a batch (at
+    /// most 2 GiB of values) at their length once replaced, and a batch of
+    /// a flat column that reaches it ends early, as in [`Self::Strict`].
     Replace,
 }
 

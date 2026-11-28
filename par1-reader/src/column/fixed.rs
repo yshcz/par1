@@ -18,16 +18,17 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_kernel::bitpack::read_u64_le;
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
+use par1_kernel::delta::DeltaByteArrayDecoder;
 use par1_kernel::dict::gather::{decode_dict, decode_dict_fixed, decode_dict_spaced};
 use par1_kernel::plain::PlainValue;
-use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit};
+use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit, MAX_DECIMAL_LEN};
 use par1_kernel::plain::decode_bytes;
 use par1_kernel::rle::RleBoolDecoder;
 use par1_kernel::spread::{Validity, spread_in_place};
 
 use super::chunk::{
-    ByteValues, DictionaryCtx, Family, FlbaValues, Indices, IntValues, Never, PageCtx, Slots,
-    Values, indices, reserve, rest,
+    ByteValues, DictionaryCtx, Family, FlbaValues, Indices, IntValues, Lossy, Never, PageCtx,
+    Slots, Values, indices, reserve, rest,
 };
 
 fn eof(n: usize, width: usize, len: usize) -> ParquetError {
@@ -76,6 +77,20 @@ pub(super) trait Plain: Send + Sync + 'static {
     /// The bytes of the `n` values at the front of `input`.
     fn skip(&self, input: &[u8], n: usize) -> Result<usize>;
 
+    /// Appends the `n` PLAIN values of the dictionary page `page` to `out`,
+    /// as [`Self::decode`] does, but for the values its conversion refuses:
+    /// those are appended converted as they can be, and returned as the
+    /// entries a read must not return.
+    fn decode_dictionary(
+        &self,
+        page: &Buffer,
+        n: usize,
+        out: &mut Vec<Self::T>,
+    ) -> Result<Option<Lossy>> {
+        self.decode(page.as_slice(), n, out)?;
+        Ok(None)
+    }
+
     /// The decoder of the DELTA encodings and BYTE_STREAM_SPLIT that the
     /// physical type allows ([`Never`] for none).
     type Other<'a>: Send;
@@ -99,12 +114,45 @@ pub(super) trait Plain: Send + Sync + 'static {
     fn skip_other(&self, values: &mut Self::Other<'_>, n: usize) -> Result<()>;
 }
 
-/// The buffers of the decodings of [`Plain::decode_other`] that go through
-/// one, kept from page to page.
+/// The buffers of the decodings that go through one, kept from page to
+/// page: they hold a bounded part of a call, whatever its size.
 #[derive(Default)]
 pub(super) struct Scratch {
-    /// The PLAIN bytes of `FIXED_LEN_BYTE_ARRAY` values.
+    /// The PLAIN bytes of `FIXED_LEN_BYTE_ARRAY` values (see
+    /// [`through_plain`]).
     bytes: Vec<u8>,
+    /// The dictionary indices of a call, checked against the entries a read
+    /// must not return (see [`Lossy`]).
+    indices: Vec<u32>,
+}
+
+/// The most values [`through_plain`] holds in its buffer at a time: 64 KiB
+/// of values of the widest width that goes through it (a decimal of 64
+/// bytes).
+const THROUGH_PLAIN_VALUES: usize = 1024;
+
+/// Appends the next `n` `DELTA_BYTE_ARRAY` values of `d`, of `width` bytes,
+/// to `out` through their PLAIN bytes, which `plain` converts (the PLAIN
+/// kernel of the family): at most [`THROUGH_PLAIN_VALUES`] at a time in
+/// `scratch`.
+#[inline]
+fn through_plain<T>(
+    d: &mut DeltaByteArrayDecoder<'_>,
+    n: usize,
+    width: usize,
+    scratch: &mut Vec<u8>,
+    out: &mut Vec<T>,
+    mut plain: impl FnMut(&[u8], usize, &mut Vec<T>) -> Result<()>,
+) -> Result<()> {
+    let mut left = n;
+    while left > 0 {
+        let k = left.min(THROUGH_PLAIN_VALUES);
+        scratch.clear();
+        d.decode_fixed(k, width, scratch)?;
+        plain(scratch, k, out)?;
+        left -= k;
+    }
+    Ok(())
 }
 
 /// A physical type, in the type of its PLAIN values, and its decoding in the
@@ -251,11 +299,9 @@ impl Stored for u16 {
         scratch: &mut Vec<u8>,
     ) -> Result<()> {
         match values {
-            FlbaValues::Bytes(d) => {
-                scratch.clear();
-                d.decode_fixed(n, 2, scratch)?;
-                plain::decode(scratch, n, out).map(drop)
-            }
+            FlbaValues::Bytes(d) => through_plain(d, n, 2, scratch, out, |b, k, out| {
+                plain::decode(b, k, out).map(drop)
+            }),
             FlbaValues::Split(d) => d.decode(n, out),
         }
     }
@@ -268,11 +314,9 @@ impl Stored for u16 {
         scratch: &mut Vec<u8>,
     ) -> Result<()> {
         match values {
-            FlbaValues::Bytes(d) => {
-                scratch.clear();
-                d.decode_fixed(n, 2, scratch)?;
-                plain::decode_map(scratch, n, out, f).map(drop)
-            }
+            FlbaValues::Bytes(d) => through_plain(d, n, 2, scratch, out, |b, k, out| {
+                plain::decode_map(b, k, out, &f).map(drop)
+            }),
             FlbaValues::Split(d) => d.decode_map::<u16, T>(n, out, f),
         }
     }
@@ -404,7 +448,8 @@ where
 }
 
 /// INT64 values as `i32` (an INT64 decimal read as `Decimal32`): a value
-/// out of the range of `i32` is an error that names it.
+/// out of the range of `i32` is an error that names it, when a read returns
+/// it (see [`Lossy`] for the entries of a dictionary).
 ///
 /// The values a call takes are checked with one reduction over them and no
 /// branch per value: PLAIN values first, those of the other encodings as
@@ -438,16 +483,22 @@ impl NarrowI64 {
     #[cold]
     #[inline(never)]
     fn out_of_range(&self, values: &[[u8; 8]]) -> ParquetError {
-        let v = values
-            .iter()
-            .map(|&b| i64::from_le_bytes(b))
-            .find(|&v| i32::try_from(v).is_err())
-            .unwrap_or_default();
-        ParquetError::General(format!(
-            "{}: the INT64 value {v} does not fit a 32-bit decimal",
-            self.what
-        ))
+        out_of_range(&self.what, values)
     }
+}
+
+/// The error of the first of the INT64 `values` of `what` that does not fit
+/// `i32`.
+#[cold]
+fn out_of_range(what: &str, values: &[[u8; 8]]) -> ParquetError {
+    let v = values
+        .iter()
+        .map(|&b| i64::from_le_bytes(b))
+        .find(|&v| i32::try_from(v).is_err())
+        .unwrap_or_default();
+    ParquetError::General(format!(
+        "{what}: the INT64 value {v} does not fit a 32-bit decimal"
+    ))
 }
 
 impl Plain for NarrowI64 {
@@ -472,6 +523,29 @@ impl Plain for NarrowI64 {
 
     fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
         fixed_len(input, n, 8)
+    }
+
+    fn decode_dictionary(
+        &self,
+        page: &Buffer,
+        n: usize,
+        out: &mut Vec<i32>,
+    ) -> Result<Option<Lossy>> {
+        let bytes = plain::decode_map(page.as_slice(), n, out, |v: i64| v as i32)?;
+        let (entries, _) = page.as_slice()[..bytes].as_chunks::<8>();
+        let wide = |b: &[u8; 8]| i32::try_from(i64::from_le_bytes(*b)).is_err();
+        if !entries.iter().any(wide) {
+            return Ok(None);
+        }
+        let refused = entries.iter().map(wide).collect();
+        let (page, what) = (page.clone(), Arc::clone(&self.what));
+        Ok(Lossy::new(refused, move |i| {
+            let (entries, _) = page.as_slice().as_chunks::<8>();
+            out_of_range(
+                &what,
+                entries.get(i).map(std::slice::from_ref).unwrap_or_default(),
+            )
+        }))
     }
 
     type Other<'a> = IntValues<'a, i64>;
@@ -605,13 +679,15 @@ pub(super) trait IntervalParts: Send + Sync + 'static {
     fn dropped(b: [u8; 12]) -> u32;
 }
 
-/// The months and days and milliseconds of an `INTERVAL`.
-fn interval_parts(b: [u8; 12]) -> (u32, u32, u32) {
+/// The months, days and milliseconds of a Parquet `INTERVAL`, read as
+/// `i32` as arrow-rs reads them.
+#[inline(always)]
+pub(super) fn interval_parts(b: [u8; 12]) -> (i32, i32, i32) {
     let [m0, m1, m2, m3, d0, d1, d2, d3, s0, s1, s2, s3] = b;
     (
-        u32::from_le_bytes([m0, m1, m2, m3]),
-        u32::from_le_bytes([d0, d1, d2, d3]),
-        u32::from_le_bytes([s0, s1, s2, s3]),
+        i32::from_le_bytes([m0, m1, m2, m3]),
+        i32::from_le_bytes([d0, d1, d2, d3]),
+        i32::from_le_bytes([s0, s1, s2, s3]),
     )
 }
 
@@ -624,13 +700,13 @@ impl IntervalParts for YearMonth {
 
     #[inline(always)]
     fn keep(b: [u8; 12]) -> i32 {
-        interval_parts(b).0 as i32
+        interval_parts(b).0
     }
 
     #[inline(always)]
     fn dropped(b: [u8; 12]) -> u32 {
         let (_, days, millis) = interval_parts(b);
-        days | millis
+        (days | millis) as u32
     }
 }
 
@@ -644,20 +720,22 @@ impl IntervalParts for DayTime {
     #[inline(always)]
     fn keep(b: [u8; 12]) -> IntervalDayTime {
         let (_, days, millis) = interval_parts(b);
-        IntervalDayTime::new(days as i32, millis as i32)
+        IntervalDayTime::new(days, millis)
     }
 
     #[inline(always)]
     fn dropped(b: [u8; 12]) -> u32 {
-        interval_parts(b).0
+        interval_parts(b).0 as u32
     }
 }
 
 /// `INTERVAL` values (`FIXED_LEN_BYTE_ARRAY(12)`) as an Arrow interval that
 /// drops some of their parts (`par1_arrow`'s `LossyTarget`): a value whose
-/// dropped parts are not all zero is an error that names it. The values a
-/// call takes are checked with one reduction over them and no branch per
-/// value; a dictionary is checked whole, when its page is decoded.
+/// dropped parts are not all zero is an error that names it, when a read
+/// returns it. The values a call takes are checked with one reduction over
+/// them and no branch per value; the entries of a dictionary are checked
+/// when its page is decoded, and those that fail are refused to the reads
+/// that select them ([`Lossy`]).
 pub(super) struct NarrowInterval<U> {
     /// The column and the target, for errors.
     what: Arc<str>,
@@ -687,22 +765,21 @@ impl<U: IntervalParts> NarrowInterval<U> {
             return Ok(());
         }
         out.truncate(start);
-        Err(self.lost(find()))
+        Err(lost::<U>(&self.what, find()))
     }
+}
 
-    #[cold]
-    #[inline(never)]
-    fn lost(&self, value: Option<[u8; 12]>) -> ParquetError {
-        let (months, days, millis) = interval_parts(value.unwrap_or_default());
-        ParquetError::General(format!(
-            "{}: the INTERVAL of {} months, {} days and {} milliseconds would lose its {}",
-            self.what,
-            months as i32,
-            days as i32,
-            millis as i32,
-            U::DROPPED
-        ))
-    }
+/// The error of the `INTERVAL` `value` of `what`, whose parts that `U` drops
+/// are not zero.
+#[cold]
+#[inline(never)]
+fn lost<U: IntervalParts>(what: &str, value: Option<[u8; 12]>) -> ParquetError {
+    let (months, days, millis) = interval_parts(value.unwrap_or_default());
+    ParquetError::General(format!(
+        "{what}: the INTERVAL of {months} months, {days} days and {millis} milliseconds would \
+         lose its {}",
+        U::DROPPED
+    ))
 }
 
 /// The first value of the PLAIN `INTERVAL`s `values` whose parts that `U`
@@ -729,6 +806,29 @@ impl<U: IntervalParts> Plain for NarrowInterval<U> {
         fixed_len(input, n, 12)
     }
 
+    fn decode_dictionary(
+        &self,
+        page: &Buffer,
+        n: usize,
+        out: &mut Vec<U::T>,
+    ) -> Result<Option<Lossy>> {
+        let mut dropped = 0;
+        let bytes = plain::decode_fixed_map::<12, U::T>(page.as_slice(), n, out, |b| {
+            dropped |= U::dropped(b);
+            U::keep(b)
+        })?;
+        if dropped == 0 {
+            return Ok(None);
+        }
+        let (entries, _) = page.as_slice()[..bytes].as_chunks::<12>();
+        let refused = entries.iter().map(|&b| U::dropped(b) != 0).collect();
+        let (page, what) = (page.clone(), Arc::clone(&self.what));
+        Ok(Lossy::new(refused, move |i| {
+            let (entries, _) = page.as_slice().as_chunks::<12>();
+            lost::<U>(&what, entries.get(i).copied())
+        }))
+    }
+
     type Other<'a> = FlbaValues<'a>;
 
     fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FlbaValues<'a>>> {
@@ -744,9 +844,9 @@ impl<U: IntervalParts> Plain for NarrowInterval<U> {
     ) -> Result<()> {
         match values {
             FlbaValues::Bytes(d) => {
-                scratch.bytes.clear();
-                d.decode_fixed(n, 12, &mut scratch.bytes)?;
-                self.decode(&scratch.bytes, n, out).map(drop)
+                through_plain(d, n, 12, &mut scratch.bytes, out, |b, k, out| {
+                    self.decode(b, k, out).map(drop)
+                })
             }
             FlbaValues::Split(d) => {
                 let saved = d.clone();
@@ -773,9 +873,15 @@ impl<U: IntervalParts> Plain for NarrowInterval<U> {
 }
 
 /// The error of the decimal `value` (big-endian bytes) of `what`, wider
-/// than `T`.
+/// than `T`, or than any decimal.
 #[cold]
 fn decimal_overflow<T>(what: &str, value: &[u8]) -> ParquetError {
+    if value.len() > MAX_DECIMAL_LEN {
+        return ParquetError::General(format!(
+            "{what}: a decimal of {} bytes, more than the {MAX_DECIMAL_LEN} a decimal may take",
+            value.len()
+        ));
+    }
     let mut hex = String::with_capacity(2 * value.len().min(64));
     for b in value.iter().take(64) {
         let _ = write!(hex, "{b:02x}");
@@ -842,9 +948,10 @@ impl<T: DecimalNative + ArrowNativeType> Plain for FlbaDecimal<T> {
             // Through the PLAIN bytes, whose decoding names a decimal that
             // does not fit
             FlbaValues::Bytes(d) => {
-                scratch.bytes.clear();
-                d.decode_fixed(n, self.width, &mut scratch.bytes)?;
-                self.decode(&scratch.bytes, n, out).map(drop)
+                let width = self.width;
+                through_plain(d, n, width, &mut scratch.bytes, out, |b, k, out| {
+                    self.decode(b, k, out).map(drop)
+                })
             }
             FlbaValues::Split(d) => d
                 .decode_decimal(n, out)
@@ -889,11 +996,9 @@ where
         scratch: &mut Scratch,
     ) -> Result<()> {
         match values {
-            FlbaValues::Bytes(d) => {
-                scratch.bytes.clear();
-                d.decode_fixed(n, W, &mut scratch.bytes)?;
-                plain::decode_fixed_map::<W, T>(&scratch.bytes, n, out, self.0).map(drop)
-            }
+            FlbaValues::Bytes(d) => through_plain(d, n, W, &mut scratch.bytes, out, |b, k, out| {
+                plain::decode_fixed_map::<W, T>(b, k, out, self.0).map(drop)
+            }),
             FlbaValues::Split(d) => d.decode_fixed_map::<W, T>(n, out, self.0),
         }
     }
@@ -972,6 +1077,13 @@ impl<T: DecimalNative + ArrowNativeType> Plain for ByteDecimal<T> {
     }
 }
 
+/// The decoded dictionary page of a [`Fixed`] family: its values, and the
+/// entries a read must not return.
+pub(super) struct FixedDict<T> {
+    values: Vec<T>,
+    lossy: Option<Lossy>,
+}
+
 /// A primitive array of `A`, whose values `K` decodes: its `T` has the
 /// layout of `A::Native` (it is the same type, but for `Float16`, decoded
 /// as its `u16` bits).
@@ -1007,20 +1119,20 @@ impl<K: Plain, A: ArrowPrimitiveType> Fixed<K, A> {
 }
 
 impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
-    type Dict = Vec<K::T>;
-    type Encoded<'a> = Indices<'a, Vec<K::T>>;
+    type Dict = FixedDict<K::T>;
+    type Encoded<'a> = Indices<'a, FixedDict<K::T>>;
     type Other<'a> = K::Other<'a>;
 
     fn encoded<'a>(
         &self,
         encoding: Encoding,
         section: &'a [u8],
-        dictionary: DictionaryCtx<'_, Vec<K::T>>,
+        dictionary: DictionaryCtx<'_, FixedDict<K::T>>,
     ) -> Option<Result<Self::Encoded<'a>>> {
         indices(encoding, section, dictionary, |page, n| {
-            let mut dict = Vec::new();
-            self.kind.decode(page.as_slice(), n, &mut dict)?;
-            Ok(dict)
+            let mut values = Vec::new();
+            let lossy = self.kind.decode_dictionary(page, n, &mut values)?;
+            Ok(FixedDict { values, lossy })
         })
     }
 
@@ -1044,7 +1156,10 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
                 *pos += self.kind.decode(rest(data, *pos), n, &mut self.values)?;
             }
             Values::Encoded(Indices { indices, dict }) => {
-                decode_dict(indices, dict, n, &mut self.values)?;
+                if let Some(lossy) = &dict.lossy {
+                    lossy.check_next(indices, n, &mut self.scratch.indices)?;
+                }
+                decode_dict(indices, &dict.values, n, &mut self.values)?;
             }
             Values::Other(d) => {
                 self.kind
@@ -1069,7 +1184,10 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
                     .decode_spaced(rest(data, *pos), &validity, &mut self.values)?;
             }
             Values::Encoded(Indices { indices, dict }) => {
-                decode_dict_spaced(indices, dict, &validity, &mut self.values)?;
+                if let Some(lossy) = &dict.lossy {
+                    lossy.check_next(indices, validity.valid(), &mut self.scratch.indices)?;
+                }
+                decode_dict_spaced(indices, &dict.values, &validity, &mut self.values)?;
             }
             Values::Other(d) => {
                 let start = self.values.len();
@@ -1109,6 +1227,15 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
         let array = PrimitiveArray::<A>::try_new(values, nulls).map_err(arrow_error)?;
         // `try_new` checked that the type is one of `A`
         Ok(Arc::new(array.with_data_type(self.data_type.clone())))
+    }
+
+    fn dictionary_array(
+        &mut self,
+        body: &Buffer,
+        n: usize,
+    ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
+        let lossy = self.kind.decode_dictionary(body, n, &mut self.values)?;
+        Ok(Some((self.finish(n, None)?, lossy)))
     }
 }
 

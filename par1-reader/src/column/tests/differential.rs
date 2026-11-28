@@ -743,9 +743,12 @@ fn delta_batches_cut_by_their_bytes() {
     let mut rng = StdRng::seed_from_u64(17);
     for data_type in [
         DataType::Utf8,
+        DataType::LargeUtf8,
         DataType::Binary,
         DataType::LargeBinary,
         DataType::FixedSizeBinary(5),
+        DataType::Utf8View,
+        DataType::BinaryView,
     ] {
         for &encoding in other_encodings(physical_of(&data_type)) {
             for _ in 0..6 {
@@ -785,9 +788,12 @@ fn batches_cut_by_their_bytes() {
     let mut rng = StdRng::seed_from_u64(9);
     for data_type in [
         DataType::Utf8,
+        DataType::LargeUtf8,
         DataType::Binary,
         DataType::LargeBinary,
         DataType::FixedSizeBinary(5),
+        DataType::Utf8View,
+        DataType::BinaryView,
     ] {
         for _ in 0..12 {
             let array = random_array(&mut rng, &data_type);

@@ -23,7 +23,7 @@
 use arrow_array::OffsetSizeTrait;
 use par1_format::errors::{ParquetError, Result};
 
-use super::decode::{DecimalNative, decimal_from_be};
+use super::decode::{DecimalNative, decimal_error, decimal_from_be};
 use crate::buffers::{ByteOut, reserve};
 
 /// The values a call decoded, and the bytes of the input they took.
@@ -166,6 +166,61 @@ fn inline_view(input: &[u8], pos: usize, len: usize) -> u128 {
     }
 }
 
+/// The 16-byte Arrow view of a value of more than 12 bytes, `value`, at
+/// offset `at` of buffer `buffer`.
+#[inline(always)]
+pub(crate) fn long_view(value: &[u8], buffer: u32, at: u32) -> u128 {
+    let head = value.first_chunk::<4>().copied().unwrap_or_default();
+    (value.len() as u32 as u128)
+        | ((u32::from_le_bytes(head) as u128) << 32)
+        | ((buffer as u128) << 64)
+        | ((at as u128) << 96)
+}
+
+/// The Arrow view (`BinaryView`, `Utf8View`) of `value`: inline if it has
+/// at most 12 bytes, else pointing at offset `at` of buffer `buffer`, where
+/// the caller keeps its bytes. A value of more than `u32::MAX` bytes has no
+/// view: the caller checks the length.
+pub fn view_of(value: &[u8], buffer: u32, at: u32) -> u128 {
+    match value.len() {
+        0..=12 => {
+            let mut b = [0u8; 16];
+            b[..4].copy_from_slice(&(value.len() as u32).to_le_bytes());
+            b[4..4 + value.len()].copy_from_slice(value);
+            u128::from_le_bytes(b)
+        }
+        _ => long_view(value, buffer, at),
+    }
+}
+
+/// Calls `f` with each of the next PLAIN byte array values at the front of
+/// `input`, `n` of them or fewer, and the position of its bytes in `input`,
+/// until `f` returns `false`. Returns the number of values `f` took and the
+/// bytes of `input` they took, length prefixes included; an error if the
+/// input ends before the values `f` takes.
+pub fn each(
+    input: &[u8],
+    n: usize,
+    mut f: impl FnMut(usize, &[u8]) -> Result<bool>,
+) -> Result<Taken> {
+    let mut page = Values::new(input);
+    let mut taken = Taken {
+        values: 0,
+        bytes: 0,
+    };
+    while taken.values < n {
+        let (start, len) = page.next().ok_or_else(|| eof(n, input.len()))?;
+        if !f(start, &input[start..start + len])? {
+            break;
+        }
+        taken = Taken {
+            values: taken.values + 1,
+            bytes: page.pos,
+        };
+    }
+    Ok(taken)
+}
+
 /// Appends the Arrow views (`BinaryView`, `Utf8View`) of the `n` PLAIN byte
 /// array values at the front of `input` to `views`, and returns the number of
 /// bytes consumed. With `utf8`, returns an error unless every value is valid
@@ -203,12 +258,7 @@ pub fn decode_views(
                         "byte array value at {base} + {start} past the u32 offsets of views"
                     ))
                 })?;
-            let head = input[start..]
-                .first_chunk::<4>()
-                .copied()
-                .unwrap_or_default();
-            let head = u32::from_le_bytes(head);
-            (len as u128) | ((head as u128) << 32) | ((buffer as u128) << 64) | ((at as u128) << 96)
+            long_view(&input[start..start + len], buffer, at)
         };
         d.write(view);
         if utf8 && (len as u32) & 0x8080_8080 != 0 {
@@ -232,7 +282,8 @@ pub fn decode_views(
 ///
 /// An empty value is zero, as in the arrow-rs reader. A value longer than `T`
 /// is accepted when its extra leading bytes only repeat the sign, and is an
-/// error otherwise.
+/// error otherwise, and so is a value longer than
+/// [`super::decode::MAX_DECIMAL_LEN`] bytes.
 pub fn decode_decimals<T: DecimalNative>(
     input: &[u8],
     n: usize,
@@ -246,12 +297,8 @@ pub fn decode_decimals<T: DecimalNative>(
     let mut page = Values::new(input);
     for d in dst.iter_mut() {
         let (start, len) = page.next().ok_or_else(|| eof(n, input.len()))?;
-        let v = decimal_from_be(&input[start..start + len]).ok_or_else(|| {
-            ParquetError::General(format!(
-                "decimal of {len} bytes overflows {} bytes",
-                size_of::<T>()
-            ))
-        })?;
+        let v =
+            decimal_from_be(&input[start..start + len]).ok_or_else(|| decimal_error::<T>(len))?;
         d.write(v);
     }
     // SAFETY: the loop initialized `n` values after the length
@@ -815,7 +862,7 @@ mod tests {
         assert_eq!(out, [0, -128, -1, 127]);
     }
 
-    /// Contract A: on every error the outputs are as they were, and no count
+    /// The decoding contract: on every error the outputs are as they were, and no count
     /// panics.
     #[test]
     fn errors_leave_outputs_unchanged() {

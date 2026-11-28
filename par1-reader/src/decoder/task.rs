@@ -12,7 +12,7 @@ use par1_format::schema::ColumnDescriptor;
 
 use super::{DecodeMetrics, TaskReport};
 use crate::column::{ChunkMeta, ChunkOptions, ColumnChunkReader, LeafReader};
-use crate::nested::{BatchBudget, NestedField, NestedReader, row_too_large};
+use crate::nested::{BatchBudget, NestedField, NestedReader, plan_rows};
 
 /// A leaf column a projected column is read from.
 #[derive(Debug)]
@@ -327,13 +327,18 @@ impl DecodeTask {
         let mut leaves = Vec::with_capacity(column.leaves.len());
         for (leaf, plan) in column.leaves.iter().zip(&field.leaves) {
             let chunk = chunk()?;
+            let shape = plan.shape_for_chunk(
+                chunk.uncompressed_size,
+                chunk.meta.num_values,
+                self.options.max_page_size,
+            );
             leaves.push(LeafReader::try_new(
                 chunk.data,
                 &leaf.descriptor,
                 &chunk.meta,
                 &plan.data_type,
                 &self.options,
-                plan.shape.clone(),
+                shape,
             )?);
         }
         Ok(Reader::Nested(NestedReader::new(
@@ -401,25 +406,20 @@ impl DecodeTask {
             .flatten()
             .map(|a| a.len())
             .fold(want, usize::min);
-        // The nested columns to read say how many rows fit in the batch
-        // budget, before any value is decoded
-        let mut first_row = 0u64;
-        let mut max_row = None;
-        for (reader, held) in readers.iter_mut().zip(pending.iter()) {
-            if let (Reader::Nested(r), None) = (reader, held) {
-                let plan = r.plan(want)?;
-                want = want.min(plan.rows.max(1));
-                first_row = first_row.saturating_add(plan.first_row_bytes);
-                max_row = Some(r.max_row());
-            }
-        }
-        if let Some(max_row) = max_row.filter(|&m| first_row > m) {
-            let row = format!(
-                "Row {} of row group {}",
-                self.row_range.start + self.rows_emitted,
-                self.row_group
-            );
-            return Err(row_too_large(first_row, max_row, &row));
+        // The nested columns to read fix how many rows fit in the batch
+        // budget, together, before any value is decoded
+        let mut nested: Vec<&mut NestedReader> = readers
+            .iter_mut()
+            .zip(pending.iter())
+            .filter_map(|(reader, held)| match (reader, held) {
+                (Reader::Nested(r), None) => Some(r),
+                _ => None,
+            })
+            .collect();
+        if !nested.is_empty() {
+            let (row, group) = (self.row_range.start + self.rows_emitted, self.row_group);
+            let name = || format!("Row {row} of row group {group}");
+            want = want.min(plan_rows(&mut nested, want, &name)?);
         }
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(readers.len());
         let mut rows = want;

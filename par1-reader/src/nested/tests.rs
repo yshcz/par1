@@ -1,28 +1,40 @@
 //! Tests of the leaf reader and of the assembly: hand-made chunks whose rows
-//! span pages, planned and read in pieces at small budgets and skipped in
-//! pieces; hostile levels and claims; a field read at small budgets against
-//! the arrow-rs reader; and the limits of the batch budget on files whose
-//! rows are large, or whose fixed-size lists pad much.
+//! span pages, planned and read in pieces at small limits and skipped in
+//! pieces, with the estimates checked exactly; hostile levels and claims;
+//! pages without levels and large pages; a field read at small budgets
+//! against the arrow-rs reader; and the limits of the batch budget on files
+//! whose rows are large, deep, lopsided or of long strings, or whose
+//! fixed-size lists pad much.
 
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, Int32Array, ListArray, RecordBatch, StructArray};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, FixedSizeBinaryArray, Int32Array, LargeListArray, ListArray,
+    RecordBatch, StringArray, StructArray,
+};
 use arrow_buffer::{NullBuffer, OffsetBuffer};
-use arrow_schema::{DataType, Field, Fields};
+use arrow_data::ArrayData;
+use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
+use par1_compress::Compressor;
 use par1_format::errors::Result;
 use par1_format::metadata::{MetadataOptions, read_footer};
 use par1_format::page_header::{
     DataPageV1Header, DataPageV2Header, write_data_page_v1_header, write_data_page_v2_header,
 };
 use par1_format::schema::{ColumnDescriptor, ColumnPath, PrimitiveType};
-use par1_format::types::{CompressionCodec, Encoding, Repetition, Type as PhysicalType};
+use par1_format::types::{
+    Compression, CompressionCodec, Encoding, Repetition, Type as PhysicalType, ZstdLevel,
+};
 use par1_kernel::levels::count_eq;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rand::prelude::*;
 
-use super::{BatchBudget, NestedField, NestedReader};
-use crate::column::{ChunkMeta, ChunkOptions, LeafBatch, LeafReader, LeafShape, RowPlan};
+use super::{BatchBudget, NestedField, NestedReader, plan_rows};
+use crate::column::{
+    ChunkMeta, ChunkOptions, LeafBatch, LeafLevels, LeafReader, LeafShape, LevelCost, Limit,
+    PAGE_BYTES, ROW_END_BITS,
+};
 use crate::metadata::{OpenConfig, ReaderMetadata};
 use crate::{Projection, ReadBuilder};
 
@@ -37,17 +49,33 @@ fn column() -> ColumnDescriptor {
     ColumnDescriptor::new(Arc::new(t), 3, 1, ColumnPath::from("l"))
 }
 
-/// The estimated bytes of a level of [`column`] by definition level: a
-/// null or empty list, or a slot of 4 bytes.
-const LEVEL_BYTES: [u64; 4] = [2, 2, 6, 6];
+/// The estimate of the levels of [`column`] read as a nullable list of
+/// nullable `Int32`: 16 bits of levels and 2 validity bits a level, the
+/// offset of the list opened at repetition level 0, the 4 bytes of a slot.
+fn cost() -> LevelCost {
+    LevelCost {
+        base: 18,
+        by_def: vec![32, 32, 64, 64],
+        by_rep: vec![0, 32],
+        value: 0,
+        value_scale: 8,
+        weight: 6,
+    }
+}
 
 fn shape() -> LeafShape {
     LeafShape {
         max_def: 3,
         list_defs: vec![2],
         nullable: true,
-        level_bytes: LEVEL_BYTES.to_vec(),
+        cost: cost(),
     }
+}
+
+/// The estimated bits of a level of [`column`].
+fn level_bits(rep: u8, def: u8) -> u64 {
+    let c = cost();
+    c.base + c.by_def[usize::from(def)] - c.by_rep[usize::from(rep)]
 }
 
 /// The levels and values of random rows of the leaf of [`column`].
@@ -152,9 +180,11 @@ fn page(r: &Rows, range: std::ops::Range<usize>, v2: bool, out: &mut Vec<u8>) {
 }
 
 /// The chunk of `r` in pages that end at random levels (v1), or at row
-/// boundaries for v2 pages, with `v2` the chance of a page being v2.
-fn chunk(rng: &mut StdRng, r: &Rows, v2: f64) -> Vec<u8> {
+/// boundaries for v2 pages, with `v2` the chance of a page being v2; and
+/// the first level of each page.
+fn chunk(rng: &mut StdRng, r: &Rows, v2: f64) -> (Vec<u8>, Vec<usize>) {
     let mut out = Vec::new();
+    let mut firsts = Vec::new();
     let mut at = 0;
     let n = r.rep.len();
     while at < n {
@@ -167,15 +197,32 @@ fn chunk(rng: &mut StdRng, r: &Rows, v2: f64) -> Vec<u8> {
                 r.starts[(first + k - 1).min(r.starts.len() - 1)]
             }
         };
+        firsts.push(at);
         page(r, at..end, is_v2, &mut out);
         at = end;
     }
-    out
+    (out, firsts)
 }
 
 fn reader(data: Vec<u8>, num_values: u64, num_rows: u64, target: &DataType) -> Result<LeafReader> {
+    reader_of(
+        data,
+        num_values,
+        num_rows,
+        target,
+        CompressionCodec::UNCOMPRESSED,
+    )
+}
+
+fn reader_of(
+    data: Vec<u8>,
+    num_values: u64,
+    num_rows: u64,
+    target: &DataType,
+    codec: CompressionCodec,
+) -> Result<LeafReader> {
     let meta = ChunkMeta {
-        codec: CompressionCodec::UNCOMPRESSED,
+        codec,
         num_values,
         num_rows,
         file_offset: 0,
@@ -191,11 +238,12 @@ fn reader(data: Vec<u8>, num_values: u64, num_rows: u64, target: &DataType) -> R
 }
 
 /// Checks a read of the rows `row..row + batch.rows` of `r`.
-fn check_read(r: &Rows, row: usize, batch: &LeafBatch) {
+fn check_read(r: &Rows, row: usize, batch: &LeafBatch, levels: LeafLevels<'_>) {
     let (s, e) = (r.starts[row], r.starts[row + batch.rows]);
-    assert_eq!(batch.rep, r.rep[s..e]);
-    assert_eq!(batch.def, r.def[s..e]);
-    assert_eq!(batch.levels, e - s);
+    assert_eq!(levels.rep, &r.rep[s..e]);
+    assert_eq!(levels.def, &r.def[s..e]);
+    assert_eq!(levels.len, e - s);
+    assert_eq!(levels.at_max, count_eq(&r.def[s..e], 3));
     let mut value = count_eq(&r.def[..s], 3);
     let mut want = Vec::new();
     for &d in &r.def[s..e] {
@@ -209,11 +257,29 @@ fn check_read(r: &Rows, row: usize, batch: &LeafBatch) {
     assert_eq!(got.as_ref(), want.as_ref());
 }
 
-/// The estimated bytes of the rows `rows` of `r`.
-fn row_bytes(r: &Rows, rows: std::ops::Range<usize>) -> u64 {
-    let levels = r.starts[rows.start]..r.starts[rows.end];
-    r.def[levels].iter().map(|&d| LEVEL_BYTES[d as usize]).sum()
+/// The estimated bytes of the `k` rows of `r` from `row`, read after the
+/// rows before it, of the uncompressed pages starting at the levels
+/// `firsts`: their levels, each page charged to the row of the level before
+/// it (the row being scanned when it is loaded), the page `row` starts in
+/// if it was charged to a row before, and where each row ends.
+fn expected(r: &Rows, firsts: &[usize], row: usize, k: usize) -> u64 {
+    let (s, e) = (r.starts[row], r.starts[row + k]);
+    let levels: u64 = (s..e).map(|i| level_bits(r.rep[i], r.def[i])).sum();
+    let levels = levels + k as u64 * ROW_END_BITS;
+    let row_of = |level: usize| r.starts.partition_point(|&st| st <= level) - 1;
+    let charged_to = |first: usize| row_of(first.saturating_sub(1));
+    let pages = firsts
+        .iter()
+        .filter(|&&f| (row..row + k).contains(&charged_to(f)))
+        .count() as u64;
+    let front = firsts[firsts.partition_point(|&f| f <= s) - 1];
+    let carry = u64::from(charged_to(front) < row);
+    (levels + 8 * PAGE_BYTES * (pages + carry)).div_ceil(8)
 }
+
+/// The most estimated bytes of one level of [`column`], and the end of a
+/// row.
+const LEVEL_MAX: u64 = 11 + ROW_END_BITS / 8;
 
 #[test]
 fn plans_and_reads_end_at_row_starts_across_pages() {
@@ -223,65 +289,82 @@ fn plans_and_reads_end_at_row_starts_across_pages() {
         let long = *[1, 3, 30].choose(&mut rng).unwrap();
         let r = rows(&mut rng, n, long);
         let v2 = *[0.0, 0.5].choose(&mut rng).unwrap();
-        let one_page = rng.random_bool(0.3);
-        let data = match one_page {
+        let (data, firsts) = match rng.random_bool(0.3) {
             true => {
                 let mut out = Vec::new();
                 page(&r, 0..r.rep.len(), false, &mut out);
-                out
+                (out, vec![0])
             }
             false => chunk(&mut rng, &r, v2),
         };
         let mut leaf = reader(data, r.rep.len() as u64, n as u64, &DataType::Int32).unwrap();
         let mut batch = LeafBatch::default();
         let mut row = 0;
+        let mut skipped = false;
         while row < n {
             let want = rng.random_range(1..8);
+            let left = want.min(n - row);
             if rng.random_bool(0.3) {
-                let skipped = leaf.skip(want).unwrap();
-                assert_eq!(skipped, want.min(n - row), "{case}");
-                row += skipped;
+                let got = leaf.skip(want).unwrap();
+                assert_eq!(got, left, "{case}");
+                row += got;
+                skipped = true;
                 continue;
             }
-            let share = *[1, 7, 30, 200, u64::MAX].choose(&mut rng).unwrap();
-            let plan = leaf.plan(want, share, u64::MAX).unwrap();
-            let k = plan.rows;
-            assert!(k >= 1 && k <= want.min(n - row), "{case}: {k} of {want}");
-            // The pages a plan loads count too: the estimates are at least
-            // those of the levels, exact in a chunk of one page
-            assert!(
-                plan.first_row_bytes >= row_bytes(&r, row..row + 1),
-                "{case}"
-            );
-            if k > 1 {
-                assert!(row_bytes(&r, row..row + k) <= share, "{case}");
+            let share = *[1, 7, 30, 200, 2000, u64::MAX].choose(&mut rng).unwrap();
+            let limit = Limit {
+                bytes: share,
+                values: false,
+            };
+            let before = leaf.held(false);
+            let whole = leaf.extend(want, limit).unwrap();
+            let ready = leaf.ready();
+            assert!(ready <= n - row, "{case}");
+            match whole {
+                true => assert!(ready >= left, "{case}: {ready} of {left}"),
+                // Past the limit by a level or a page at most, if within
+                // it before
+                false => {
+                    let held = leaf.held(false);
+                    assert!(ready < left, "{case}");
+                    assert!(held > share, "{case}: {held} of {share}");
+                    let most = before.max(share) + PAGE_BYTES.max(LEVEL_MAX);
+                    assert!(held <= most, "{case}: {held} of {share}");
+                }
             }
-            if k < want.min(n - row) && one_page {
-                assert!(row_bytes(&r, row..row + k + 1) > share, "{case}");
+            for k in 1..=ready {
+                let bytes = leaf.bytes(k);
+                assert!(bytes <= leaf.held(false), "{case}");
+                // Every level and every page counted, the pages once
+                if !skipped {
+                    assert_eq!(bytes, expected(&r, &firsts, row, k), "{case}: {k} at {row}");
+                }
             }
-            if one_page {
-                assert_eq!(plan.first_row_bytes, row_bytes(&r, row..row + 1), "{case}");
-            }
-            // A plan does not move the reader: reading fewer rows than it
-            // planned, or planning again, is the same
-            if rng.random_bool(0.3) {
-                assert_eq!(leaf.plan(want, share, u64::MAX).unwrap(), plan, "{case}");
-            }
-            let k = rng.random_range(1..=k);
+            // A plan of what is buffered is free, and never undone
+            assert!(leaf.extend(ready, Limit::NONE).unwrap());
+            assert_eq!(leaf.ready(), ready);
+            let k = rng.random_range(1..=ready.clamp(1, left));
             leaf.read(k, &mut batch).unwrap();
             assert_eq!(batch.rows, k, "{case}");
-            check_read(&r, row, &batch);
+            check_read(&r, row, &batch, leaf.levels());
             row += k;
         }
         assert_eq!(leaf.rows_left(), 0);
-        assert_eq!(leaf.plan(5, 10, 10).unwrap(), RowPlan::default());
+        assert!(leaf.extend(5, Limit::NONE).unwrap());
+        assert_eq!(leaf.ready(), 0);
         leaf.read(5, &mut batch).unwrap();
         assert_eq!(batch.rows, 0);
+        // Every level is decoded once, whatever the plans and reads
+        let decoded = leaf.decoded();
+        match skipped {
+            true => assert!(decoded <= r.rep.len() as u64, "{case}"),
+            false => assert_eq!(decoded, r.rep.len() as u64, "{case}"),
+        }
     }
 }
 
-/// A plan stops scanning the first row once it is past the limit on one
-/// row; the read that follows the plan of a row within it reads that row.
+/// A plan stops in the first row once it is past the limit, and goes on
+/// from there; the read that follows reads that row.
 #[test]
 fn plans_stop_at_the_limit_on_one_row() {
     let mut rng = StdRng::seed_from_u64(25);
@@ -292,21 +375,26 @@ fn plans_stop_at_the_limit_on_one_row() {
     let mut data = Vec::new();
     page(&r, 0..r.rep.len(), false, &mut data);
     let mut leaf = reader(data, r.rep.len() as u64, 40, &DataType::Int32).unwrap();
-    let first = row_bytes(&r, 0..1);
-    let plan = leaf.plan(10, 0, first - 1).unwrap();
-    assert_eq!(plan.rows, 1);
-    assert!(plan.first_row_bytes > first - 1 && plan.first_row_bytes <= first);
-    let plan = leaf.plan(10, 0, first).unwrap();
-    assert_eq!(
-        plan,
-        RowPlan {
-            rows: 1,
-            first_row_bytes: first
-        }
-    );
+    let first = expected(&r, &[0], 0, 1);
+    let limit = |bytes| Limit {
+        bytes,
+        values: false,
+    };
+    // Its levels and page, before its end
+    let scanned = first - ROW_END_BITS / 8;
+    assert!(!leaf.extend(10, limit(scanned - 1)).unwrap());
+    assert_eq!(leaf.ready(), 0);
+    let held = leaf.held(false);
+    assert!(held > scanned - 1 && held <= scanned, "{held} {scanned}");
+    assert!(leaf.extend(1, limit(first)).unwrap());
+    assert_eq!((leaf.ready(), leaf.bytes(1)), (1, first));
+    assert!(!leaf.extend(10, limit(first)).unwrap());
     let mut batch = LeafBatch::default();
     leaf.read(1, &mut batch).unwrap();
-    check_read(&r, 0, &batch);
+    check_read(&r, 0, &batch, leaf.levels());
+    leaf.read(39, &mut batch).unwrap();
+    check_read(&r, 1, &batch, leaf.levels());
+    assert_eq!(leaf.decoded(), r.rep.len() as u64);
 }
 
 #[test]
@@ -334,13 +422,17 @@ fn hostile_levels_are_errors() {
         let mut batch = LeafBatch::default();
         assert!(leaf.read(10, &mut batch).is_err(), "{rep:?} {def:?}");
         assert!(leaf.read(10, &mut batch).is_err(), "spent");
-        assert!(leaf.plan(10, 100, 100).is_err(), "spent");
+        assert!(leaf.extend(10, Limit::NONE).is_err(), "spent");
+        // A plan finds them as a read does
+        let mut leaf = reader(data.clone(), rep.len() as u64, rows, &DataType::Int32).unwrap();
+        assert!(leaf.extend(10, Limit::NONE).is_err(), "{rep:?} {def:?}");
         // Skips do not check the nesting, but the first level
         let mut leaf = reader(data, rep.len() as u64, rows, &DataType::Int32).unwrap();
         let _ = leaf.skip(10);
     }
 
-    // Levels above the maximum (2 bits for repetition levels of at most 1)
+    // Levels above the maximum (2 bits for repetition levels of at most 1):
+    // read in 1 bit, a second row the row group does not have
     let mut body = Vec::new();
     for (levels, bits) in [(&[0u8, 2][..], 2), (&[3, 3][..], 2)] {
         let mut runs = Vec::new();
@@ -364,23 +456,29 @@ fn hostile_levels_are_errors() {
     data.extend(body);
     let mut leaf = reader(data.clone(), 2, 1, &DataType::Int32).unwrap();
     assert!(leaf.read(10, &mut LeafBatch::default()).is_err());
-    // A plan finds the start of the second row, and stops there
+    let mut leaf = reader(data.clone(), 2, 1, &DataType::Int32).unwrap();
+    assert!(leaf.extend(10, Limit::NONE).is_err());
     let mut leaf = reader(data, 2, 1, &DataType::Int32).unwrap();
-    assert_eq!(leaf.plan(10, 100, 100).unwrap().rows, 1);
-    assert!(leaf.read(10, &mut LeafBatch::default()).is_err());
+    assert!(leaf.skip(1).is_err());
 }
 
 #[test]
 fn row_counts_must_match_the_row_group() {
     let mut rng = StdRng::seed_from_u64(22);
     let r = rows(&mut rng, 30, 4);
-    let data = chunk(&mut rng, &r, 0.0);
+    let (data, _) = chunk(&mut rng, &r, 0.0);
     let levels = r.rep.len() as u64;
     let mut batch = LeafBatch::default();
     // More rows than the row group: found at the start of row 29
     let mut leaf = reader(data.clone(), levels, 29, &DataType::Int32).unwrap();
     assert!(leaf.read(100, &mut batch).is_err());
     let mut leaf = reader(data.clone(), levels, 29, &DataType::Int32).unwrap();
+    assert!(leaf.skip(100).is_err());
+    let mut leaf = reader(data.clone(), levels, 29, &DataType::Int32).unwrap();
+    assert!(leaf.extend(100, Limit::NONE).is_err());
+    // A skip from the buffer into the pages finds it too
+    let mut leaf = reader(data.clone(), levels, 29, &DataType::Int32).unwrap();
+    assert!(leaf.extend(3, Limit::NONE).unwrap());
     assert!(leaf.skip(100).is_err());
     // Fewer: the read ends with the chunk
     let mut leaf = reader(data, levels, 31, &DataType::Int32).unwrap();
@@ -394,7 +492,7 @@ fn corrupted_chunks_fail_without_panics() {
     for _ in 0..20 {
         let n = rng.random_range(1..30);
         let r = rows(&mut rng, n, 5);
-        let data = chunk(&mut rng, &r, 0.5);
+        let (data, _) = chunk(&mut rng, &r, 0.5);
         let read_all = |data: Vec<u8>, rng: &mut StdRng| {
             let Ok(mut leaf) = reader(data, r.rep.len() as u64, n as u64, &DataType::Int32) else {
                 return;
@@ -402,9 +500,13 @@ fn corrupted_chunks_fail_without_panics() {
             let mut batch = LeafBatch::default();
             for _ in 0..100 {
                 let step = rng.random_range(1..6);
+                let limit = Limit {
+                    bytes: 9,
+                    values: false,
+                };
                 let done = match rng.random_range(0..3) {
                     0 => leaf.skip(step),
-                    1 => leaf.plan(step, 9, 40).map(|p| p.rows),
+                    1 => leaf.extend(step, limit).map(|_| 1),
                     _ => leaf.read(step, &mut batch).map(|()| batch.rows),
                 };
                 if !matches!(done, Ok(1..)) {
@@ -424,38 +526,32 @@ fn corrupted_chunks_fail_without_panics() {
     }
 }
 
-/// A page that claims a row of `2^30` null elements in a few bytes: a plan
-/// stops once the row is past the limit on one row, and a skip passes it
-/// without allocating for it, in a few operations.
-#[test]
-fn giant_rows_are_bounded() {
-    let n = 1u32 << 30;
-    let mut rep = vec![0b10, 0]; // RLE run of one 0
-    let mut run = Vec::new();
-    let mut v = u64::from(n - 1) << 1;
-    loop {
-        let byte = (v & 0x7f) as u8;
-        v >>= 7;
-        if v == 0 {
-            run.push(byte);
-            break;
-        }
-        run.push(byte | 0x80);
-    }
-    rep.extend(&run);
-    rep.push(1);
-    let mut def = Vec::new();
+/// A RLE run of `n` levels of `value`, as a varint header and the value.
+fn run(n: u32, value: u8) -> Vec<u8> {
+    let mut out = Vec::new();
     let mut v = u64::from(n) << 1;
     loop {
         let byte = (v & 0x7f) as u8;
         v >>= 7;
         if v == 0 {
-            def.push(byte);
+            out.push(byte);
             break;
         }
-        def.push(byte | 0x80);
+        out.push(byte | 0x80);
     }
-    def.push(2);
+    out.push(value);
+    out
+}
+
+/// A page that claims a row of `2^30` null elements in a few bytes: a plan
+/// stops once the row is past the limit, and a skip passes it without
+/// allocating for it, in a few operations.
+#[test]
+fn giant_rows_are_bounded() {
+    let n = 1u32 << 30;
+    let mut rep = run(1, 0);
+    rep.extend(run(n - 1, 1));
+    let def = run(n, 2);
     let mut body = (rep.len() as u32).to_le_bytes().to_vec();
     body.extend(&rep);
     body.extend((def.len() as u32).to_le_bytes());
@@ -476,12 +572,98 @@ fn giant_rows_are_bounded() {
 
     let start = std::time::Instant::now();
     let mut leaf = reader(data.clone(), u64::from(n), 1, &DataType::Null).unwrap();
-    let plan = leaf.plan(1, 1 << 20, 1 << 20).unwrap();
-    assert!(plan.first_row_bytes > 1 << 20, "{plan:?}");
+    let limit = Limit {
+        bytes: 1 << 20,
+        values: false,
+    };
+    assert!(!leaf.extend(1, limit).unwrap());
+    let held = leaf.held(false);
+    assert!(held > 1 << 20 && held <= (1 << 20) + LEVEL_MAX, "{held}");
     let mut leaf = reader(data, u64::from(n), 1, &DataType::Null).unwrap();
     assert_eq!(leaf.skip(1).unwrap(), 1);
     assert_eq!(leaf.rows_left(), 0);
     assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
+}
+
+/// A ZSTD Data Page v1 of `rep` and `def` levels (RLE runs, behind their
+/// lengths) and `zeros` zero bytes after them, which compress to a few.
+fn zstd_page(rep: &[u8], def: &[u8], num_values: u32, zeros: usize) -> Vec<u8> {
+    let mut body = (rep.len() as u32).to_le_bytes().to_vec();
+    body.extend(rep);
+    body.extend((def.len() as u32).to_le_bytes());
+    body.extend(def);
+    body.resize(body.len() + zeros, 0);
+    let mut compressed = Vec::new();
+    Compressor::try_new(Compression::ZSTD(ZstdLevel::default()))
+        .unwrap()
+        .unwrap()
+        .compress(&body, &mut compressed)
+        .unwrap();
+    let header = DataPageV1Header {
+        uncompressed_size: body.len(),
+        compressed_size: compressed.len(),
+        crc: None,
+        num_values,
+        encoding: Encoding::PLAIN,
+        def_level_encoding: Encoding::RLE,
+        rep_level_encoding: Encoding::RLE,
+        statistics: None,
+    };
+    let mut out = Vec::new();
+    write_data_page_v1_header(&mut out, &header).unwrap();
+    out.extend(compressed);
+    out
+}
+
+/// A row that starts a page, continues `pages` pages later in a page of
+/// one level, with `between` pages of `levels` levels each in between, of
+/// `size` bytes decompressed each, in a few KB of ZSTD.
+fn padded_chunk(between: usize, levels: u32, size: usize) -> (Vec<u8>, u64) {
+    let mut data = zstd_page(&run(1, 0), &run(1, 2), 1, 0);
+    for _ in 0..between {
+        data.extend(zstd_page(&run(levels, 1), &run(levels, 2), levels, size));
+    }
+    data.extend(zstd_page(&run(1, 1), &run(1, 2), 1, 0));
+    (data, 2 + between as u64 * u64::from(levels))
+}
+
+/// Finding: a data page without levels was loaded and kept by a plan, and
+/// no limit was checked until a level came, so that a few KB of ZSTD held
+/// any number of pages of 1 MiB. Such pages are not loaded at all now, and
+/// every page that is loaded is charged when it is, the first ones too.
+#[test]
+fn pages_are_charged_when_loaded_and_pages_without_levels_never_are() {
+    let zstd = CompressionCodec::ZSTD;
+    let limit = |bytes| Limit {
+        bytes,
+        values: false,
+    };
+    // 100 pages without levels of 1 MiB each: a row of two levels
+    let (data, values) = padded_chunk(100, 0, 1 << 20);
+    assert!(data.len() < 16 << 10, "{}", data.len());
+    let mut leaf = reader_of(data, values, 1, &DataType::Int32, zstd).unwrap();
+    assert!(leaf.extend(1, limit(64 << 10)).unwrap());
+    assert_eq!(leaf.ready(), 1);
+    assert!(leaf.held(false) < 4 * PAGE_BYTES, "{}", leaf.held(false));
+    let mut batch = LeafBatch::default();
+    leaf.read(1, &mut batch).unwrap();
+    assert_eq!(leaf.levels().rep, [0, 1]);
+
+    // 20 pages of one level and 1 MiB each: the plan stops at the first
+    let (data, values) = padded_chunk(20, 1, 1 << 20);
+    let mut leaf = reader_of(data.clone(), values, 1, &DataType::Int32, zstd).unwrap();
+    assert!(!leaf.extend(1, limit(64 << 10)).unwrap());
+    let held = leaf.held(false);
+    assert!(
+        held > 1 << 20 && held < (1 << 20) + (64 << 10) + 2 * PAGE_BYTES,
+        "{held}"
+    );
+    // Within no limit, every page counts, those the read starts in too
+    let mut leaf = reader_of(data, values, 1, &DataType::Int32, zstd).unwrap();
+    assert!(leaf.extend(1, Limit::NONE).unwrap());
+    assert!(leaf.bytes(1) > 20 << 20, "{}", leaf.bytes(1));
+    leaf.read(1, &mut batch).unwrap();
+    assert_eq!(batch.rows, 1);
 }
 
 /// A field of two leaves of different repetition, read at small level
@@ -563,35 +745,9 @@ fn budgets_cut_reads_of_a_field_at_rows() {
         .clone();
 
     let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
-    let field = NestedField::new(&metadata.leaf_mapping().arrow_mapping().fields()[0]).unwrap();
-    let footer = read_footer(&file, &MetadataOptions::new()).unwrap();
-    let schema = footer.file_metadata.schema_descr.clone();
-    let rg = &footer.row_groups[0];
     for target in [1, 20, 90, 1000] {
-        let leaves = field
-            .leaves
-            .iter()
-            .map(|leaf| {
-                let c = rg.column(leaf.column);
-                let start = c.dictionary_page_offset.unwrap_or(c.data_page_offset) as usize;
-                let data = file.slice(start..start + c.total_compressed_size as usize);
-                let meta = ChunkMeta::from_metadata(c, start as u64)
-                    .unwrap()
-                    .with_rows(rg.num_rows)
-                    .unwrap();
-                LeafReader::try_new(
-                    data,
-                    schema.column(leaf.column),
-                    &meta,
-                    &leaf.data_type,
-                    &ChunkOptions::default(),
-                    leaf.shape.clone(),
-                )
-                .unwrap()
-            })
-            .collect();
-        let budget = BatchBudget::new(field.weight(), usize::MAX).with_target(target);
-        let mut reader = NestedReader::new(Arc::new(field.clone()), leaves, &budget);
+        let budget = BatchBudget::new(1, usize::MAX).with_target(target);
+        let mut reader = nested_reader(&metadata, &file, 0, &budget);
         let mut row = 0;
         let mut short = 0;
         while row < rows {
@@ -629,6 +785,52 @@ fn arrow_rs_file(batch: &RecordBatch) -> Bytes {
     Bytes::from(out)
 }
 
+/// The tree of field `index` of a read of `metadata`.
+fn nested_field(metadata: &ReaderMetadata, index: usize) -> NestedField {
+    let projected = crate::settings::resolve_projection(
+        metadata.leaf_mapping().arrow_mapping(),
+        &Projection::All,
+    )
+    .unwrap();
+    NestedField::new(&projected.fields()[index]).unwrap()
+}
+
+/// The reader of field `index` of `file`, row group 0, as the decoder
+/// makes it, with batches of `budget`.
+fn nested_reader(
+    metadata: &ReaderMetadata,
+    file: &Bytes,
+    index: usize,
+    budget: &BatchBudget,
+) -> NestedReader {
+    let field = nested_field(metadata, index);
+    let footer = read_footer(file, &MetadataOptions::new()).unwrap();
+    let schema = footer.file_metadata.schema_descr.clone();
+    let rg = &footer.row_groups[0];
+    let options = ChunkOptions::default();
+    let leaves = field
+        .leaves
+        .iter()
+        .map(|leaf| {
+            let c = rg.column(leaf.column);
+            let start = c.dictionary_page_offset.unwrap_or(c.data_page_offset) as usize;
+            let data = file.slice(start..start + c.total_compressed_size as usize);
+            let meta = ChunkMeta::from_metadata(c, start as u64)
+                .unwrap()
+                .with_rows(rg.num_rows)
+                .unwrap();
+            let shape = leaf.shape_for_chunk(
+                c.total_uncompressed_size as u64,
+                meta.num_values,
+                options.max_page_size,
+            );
+            let column = schema.column(leaf.column);
+            LeafReader::try_new(data, column, &meta, &leaf.data_type, &options, shape).unwrap()
+        })
+        .collect();
+    NestedReader::new(Arc::new(field), leaves, budget)
+}
+
 /// The batches of a read of `file` by par1, as `metadata` reads it.
 fn read_par1(
     metadata: ReaderMetadata,
@@ -658,6 +860,13 @@ fn assert_column(batches: &[RecordBatch], expected: &dyn Array) {
         at += n;
     }
     assert_eq!(at, expected.len());
+}
+
+/// The bytes of the buffers of `data` and of its children.
+fn array_bytes(data: &ArrayData) -> usize {
+    let own: usize = data.buffers().iter().map(|b| b.len()).sum();
+    let nulls = data.nulls().map_or(0, |n| n.buffer().len());
+    own + nulls + data.child_data().iter().map(array_bytes).sum::<usize>()
 }
 
 /// A row of `2^20` null `FixedSizeBinary(16)` elements, estimated at 18
@@ -696,8 +905,9 @@ fn a_row_past_the_limit_is_an_error_and_a_skip_passes_it() {
     }
     let ours = read_par1(metadata(), &file, 8192, 0, 32 << 20).unwrap();
     assert_column(&ours, expected.as_ref());
-    // Skipped: the limit does not apply
-    let ours = read_par1(metadata(), &file, 2, 1, 1 << 10).unwrap();
+    // Skipped: the limit does not apply, but to the page the rows after
+    // are in
+    let ours = read_par1(metadata(), &file, 2, 1, 2 << 10).unwrap();
     assert_column(&ours, expected.slice(1, 3).as_ref());
 }
 
@@ -750,24 +960,45 @@ fn fixed_size_list_padding_is_budgeted() {
     assert!(e.to_string().contains("limit of 1073741824 bytes"), "{e}");
 }
 
+/// Plans and reads all of `reader` (of a field of `rows` rows) in batches
+/// of at most 8192 rows, checking each against `expected`: the batches, and
+/// the estimates of each of them.
+fn read_all(reader: &mut NestedReader, expected: &dyn Array) -> Vec<(usize, u64)> {
+    let mut at = 0;
+    let mut batches = Vec::new();
+    loop {
+        let rows = reader.plan(8192).unwrap();
+        if rows == 0 {
+            break;
+        }
+        batches.push((rows, reader.bytes(rows)));
+        let got = reader.read(rows).unwrap();
+        assert_eq!(got.as_ref(), expected.slice(at, got.len()).as_ref(), "{at}");
+        at += got.len();
+    }
+    assert_eq!(at, expected.len());
+    batches
+}
+
 /// `struct { a: list<bool>, b: list<bool> }` with `a` empty and `b` of
 /// 1000 elements a row: every leaf plans, not the first with the most
-/// repetition, and the batches of a 64 KiB target hold about 21 rows.
+/// repetition, and the batches of a 64 KiB target come within it, at half
+/// of what it holds at least.
 #[test]
-fn every_leaf_plans_its_share() {
+fn every_leaf_plans() {
     let rows = 200;
     let item = Arc::new(Field::new("item", DataType::Boolean, true));
     let empty = ListArray::new(
         item.clone(),
         OffsetBuffer::new(vec![0i32; rows + 1].into()),
-        Arc::new(arrow_array::BooleanArray::from(Vec::<bool>::new())),
+        Arc::new(BooleanArray::from(Vec::<bool>::new())),
         None,
     );
     let offsets: Vec<i32> = (0..=rows).map(|r| (r * 1000) as i32).collect();
     let full = ListArray::new(
         item.clone(),
         OffsetBuffer::new(offsets.into()),
-        Arc::new(arrow_array::BooleanArray::from(vec![true; rows * 1000])),
+        Arc::new(BooleanArray::from(vec![true; rows * 1000])),
         None,
     );
     let list = DataType::List(item);
@@ -779,53 +1010,293 @@ fn every_leaf_plans_its_share() {
     let batch = RecordBatch::try_from_iter([("s", Arc::new(s) as ArrayRef)]).unwrap();
     let file = arrow_rs_file(&batch);
     let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
-    let projected = crate::settings::resolve_projection(
-        metadata.leaf_mapping().arrow_mapping(),
-        &Projection::All,
-    )
-    .unwrap();
-    let field = NestedField::new(&projected.fields()[0]).unwrap();
-    let footer = read_footer(&file, &MetadataOptions::new()).unwrap();
-    let schema = footer.file_metadata.schema_descr.clone();
-    let rg = &footer.row_groups[0];
-    let leaves = field
-        .leaves
-        .iter()
-        .map(|leaf| {
-            let c = rg.column(leaf.column);
-            let start = c.dictionary_page_offset.unwrap_or(c.data_page_offset) as usize;
-            let data = file.slice(start..start + c.total_compressed_size as usize);
-            let meta = ChunkMeta::from_metadata(c, start as u64)
-                .unwrap()
-                .with_rows(rg.num_rows)
-                .unwrap();
-            let options = ChunkOptions::default();
-            let column = schema.column(leaf.column);
-            LeafReader::try_new(
-                data,
-                column,
-                &meta,
-                &leaf.data_type,
-                &options,
-                leaf.shape.clone(),
-            )
-            .unwrap()
-        })
-        .collect();
-    // Shares of 32 KiB each; a row of `b` is estimated at 3000 bytes
-    let budget = BatchBudget::new(field.weight(), 1 << 30).with_target(64 << 10);
-    let mut reader = NestedReader::new(Arc::new(field), leaves, &budget);
-    let mut at = 0;
-    loop {
-        let plan = reader.plan(8192).unwrap();
-        if plan.rows == 0 {
-            break;
-        }
-        let left = rows - at;
-        assert_eq!(plan.rows, ((32 << 10) / 3002).min(left));
-        let got = reader.read(plan.rows).unwrap();
-        assert_eq!(got.as_ref(), batch.column(0).slice(at, got.len()).as_ref());
-        at += got.len();
+    let target = 64 << 10;
+    let budget = BatchBudget::new(1, 1 << 30).with_target(target);
+    let mut reader = nested_reader(&metadata, &file, 0, &budget);
+    assert_eq!(reader.plan(1).unwrap(), 1);
+    let row = reader.bytes(1);
+    let batches = read_all(&mut reader, batch.column(0).as_ref());
+    let (most, _) = batches[0];
+    for &(rows, bytes) in &batches {
+        assert!(bytes <= target, "{rows} rows of {bytes} bytes");
     }
-    assert_eq!(at, rows);
+    assert!(most as u64 * 2 * row >= target, "{most} rows");
+    assert_eq!(reader.decoded(), [rows as u64, rows as u64 * 1000]);
+}
+
+/// A list of lists, `depth` deep, of booleans, `large` lists or not: one row
+/// whose outer list holds `k` elements, each a list of one list of ... one
+/// null boolean. Each level opens `depth - 1` lists.
+fn deep_lists(depth: usize, k: usize, large: bool) -> ArrayRef {
+    let mut array: ArrayRef = Arc::new(BooleanArray::from(vec![None::<bool>; k]));
+    for level in 0..depth {
+        let field = Arc::new(Field::new("item", array.data_type().clone(), true));
+        let ends: Vec<usize> = match level + 1 == depth {
+            true => vec![0, k],
+            false => (0..=k).collect(),
+        };
+        array = match large {
+            false => {
+                let offsets: Vec<i32> = ends.iter().map(|&e| e as i32).collect();
+                Arc::new(ListArray::new(
+                    field,
+                    OffsetBuffer::new(offsets.into()),
+                    array,
+                    None,
+                ))
+            }
+            true => {
+                let offsets: Vec<i64> = ends.iter().map(|&e| e as i64).collect();
+                Arc::new(LargeListArray::new(
+                    field,
+                    OffsetBuffer::new(offsets.into()),
+                    array,
+                    None,
+                ))
+            }
+        };
+    }
+    array
+}
+
+/// Finding: the estimate counted 2 bytes and the slot a level, not the list
+/// offsets a level opens at every depth: at depth 40 an array was 52 times
+/// its estimate, at depth 120 of large lists 317 times. The estimate now
+/// bounds the arrays, within a few percent at any depth.
+#[test]
+fn estimates_bound_the_arrays_at_any_depth() {
+    for (depth, large) in [(1, false), (40, false), (120, true)] {
+        let k = 2000;
+        let column = deep_lists(depth, k, large);
+        let batch = RecordBatch::try_from_iter([("l", Arc::clone(&column))]).unwrap();
+        let file = arrow_rs_file(&batch);
+        assert!(file.len() < 64 << 10, "{}", file.len());
+        let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let budget = BatchBudget::new(1, 1 << 30);
+        let mut reader = nested_reader(&metadata, &file, 0, &budget);
+        assert_eq!(reader.plan(1).unwrap(), 1);
+        let estimate = reader.bytes(1);
+        let array = reader.read(1).unwrap();
+        assert_eq!(array.as_ref(), column.as_ref());
+        // The arrays and the levels, but the pages
+        let actual = array_bytes(&array.to_data()) + 2 * k;
+        assert!(
+            actual as u64 <= estimate,
+            "depth {depth}: {actual} of {estimate}"
+        );
+        assert!(
+            estimate - PAGE_BYTES <= actual as u64 * 21 / 20,
+            "depth {depth}: {actual} of {estimate}"
+        );
+    }
+}
+
+/// Finding: shares of the target in proportion to the width of a slot gave
+/// `a` nearly all of it and `b` nearly none, so that every batch was cut to
+/// one row by `b`, after `a` scanned ahead to its share again. The leaves
+/// now take the target together, and decode each level once.
+#[test]
+fn lopsided_leaves_share_the_target() {
+    let rows = 400;
+    let fsb = Arc::new(Field::new("item", DataType::FixedSizeBinary(1024), true));
+    let inner_type = DataType::List(fsb.clone());
+    let inner = ListArray::new(
+        fsb,
+        OffsetBuffer::new(vec![0i32; rows * 50 + 1].into()),
+        Arc::new(FixedSizeBinaryArray::new_null(1024, 0)),
+        Some(NullBuffer::new_null(rows * 50)),
+    );
+    let offsets: Vec<i32> = (0..=rows).map(|r| (r * 50) as i32).collect();
+    let inner_field = Arc::new(Field::new("item", inner_type, true));
+    let a = ListArray::new(
+        inner_field,
+        OffsetBuffer::new(offsets.into()),
+        Arc::new(inner),
+        None,
+    );
+    let item = Arc::new(Field::new("item", DataType::Boolean, true));
+    let offsets: Vec<i32> = (0..=rows).map(|r| (r * 200) as i32).collect();
+    let values: Vec<bool> = (0..rows * 200).map(|i| i % 3 == 0).collect();
+    let b = ListArray::new(
+        item,
+        OffsetBuffer::new(offsets.into()),
+        Arc::new(BooleanArray::from(values)),
+        None,
+    );
+    let fields = Fields::from(vec![
+        Field::new("a", a.data_type().clone(), true),
+        Field::new("b", b.data_type().clone(), true),
+    ]);
+    let s = StructArray::new(fields, vec![Arc::new(a), Arc::new(b)], None);
+    let batch = RecordBatch::try_from_iter([("s", Arc::new(s) as ArrayRef)]).unwrap();
+    let file = arrow_rs_file(&batch);
+    let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let field = nested_field(&metadata, 0);
+    let target = 32 << 10;
+    let budget = BatchBudget::new(field.weight(), 1 << 30).with_target(target);
+    let mut reader = nested_reader(&metadata, &file, 0, &budget);
+    let start = std::time::Instant::now();
+    let batches = read_all(&mut reader, batch.column(0).as_ref());
+    let total: u64 = batches.iter().map(|&(_, b)| b).sum();
+    for &(rows, bytes) in &batches {
+        assert!(rows == 1 || bytes <= target, "{rows} rows of {bytes} bytes");
+    }
+    // Within twice the fewest batches the target allows
+    let fewest = total.div_ceil(target) as usize;
+    assert!(
+        batches.len() <= 2 * fewest + 1,
+        "{} batches, {fewest}",
+        batches.len()
+    );
+    assert_eq!(reader.decoded(), [rows as u64 * 50, rows as u64 * 200]);
+    assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
+}
+
+/// `list<bool>` columns `l0`, `l1`, ... of `columns` columns, each of a row
+/// of `big` null elements and a row of one.
+fn big_rows(columns: usize, big: usize) -> RecordBatch {
+    let item = Arc::new(Field::new("item", DataType::Boolean, true));
+    let list = || -> ArrayRef {
+        Arc::new(ListArray::new(
+            item.clone(),
+            OffsetBuffer::new(vec![0i32, big as i32, big as i32 + 1].into()),
+            Arc::new(BooleanArray::from(vec![None::<bool>; big + 1])),
+            None,
+        ))
+    };
+    RecordBatch::try_from_iter((0..columns).map(|i| (format!("l{i}"), list()))).unwrap()
+}
+
+/// Finding: every nested column of a batch planned its first row against
+/// the whole limit on one row, so that K columns could hold K times it
+/// before the batch failed. The columns now plan against what the others
+/// left of it.
+#[test]
+fn the_limit_on_one_row_is_shared_by_the_columns() {
+    // A first row of about 0.7 MiB a column: 300K levels of 19 bits
+    let batch = big_rows(2, 300_000);
+    let file = arrow_rs_file(&batch);
+    assert!(file.len() < 64 << 10, "{}", file.len());
+    let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let max_row = 1 << 20;
+    let budget = BatchBudget::new(6, max_row);
+    let name = || "the row".to_string();
+    // Either column alone fits
+    let mut one = nested_reader(&metadata, &file, 1, &budget);
+    assert_eq!(plan_rows(&mut [&mut one], 8192, &name).unwrap(), 2);
+    let alone = one.bytes(1);
+    assert!(alone > 600 << 10 && alone < max_row as u64, "{alone}");
+    // Both do not, and hold no more than the limit when they fail
+    let mut first = nested_reader(&metadata, &file, 0, &budget);
+    let mut second = nested_reader(&metadata, &file, 1, &budget);
+    let e = plan_rows(&mut [&mut first, &mut second], 8192, &name).unwrap_err();
+    assert!(
+        e.to_string().contains("limit of 1048576 bytes on one row"),
+        "{e}"
+    );
+    let held = first.held(false) + second.held(false);
+    assert!(
+        held > max_row as u64 && held <= max_row as u64 + 16,
+        "{held}"
+    );
+    // As the decoder reads them
+    let e = read_par1(metadata.clone(), &file, 8192, 0, max_row).unwrap_err();
+    assert!(e.to_string().contains("Row 0 of row group 0"), "{e}");
+    let ours = read_par1(metadata, &file, 8192, 0, 2 * max_row).unwrap();
+    assert_column(&ours, batch.column(0).as_ref());
+}
+
+/// Finding: the value bytes of a byte array leaf were not estimated, only
+/// its offsets: lists of long strings made batches of many times the
+/// target. They are estimated from the chunk's metadata now.
+#[test]
+fn value_bytes_of_byte_arrays_shorten_batches() {
+    let rows = 200;
+    let item = Arc::new(Field::new("item", DataType::Utf8, true));
+    let long = "x".repeat(1000);
+    let values = StringArray::from(vec![long.as_str(); rows * 10]);
+    let offsets: Vec<i32> = (0..=rows).map(|r| (r * 10) as i32).collect();
+    let list = ListArray::new(
+        item,
+        OffsetBuffer::new(offsets.into()),
+        Arc::new(values),
+        None,
+    );
+    let batch = RecordBatch::try_from_iter([("l", Arc::new(list) as ArrayRef)]).unwrap();
+    // Without a dictionary, whose indices do not tell the bytes they select
+    let props = parquet::file::properties::WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .build();
+    let mut out = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let file = Bytes::from(out);
+    let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let target = 64 << 10;
+    let budget = BatchBudget::new(1, 1 << 30).with_target(target);
+    let mut reader = nested_reader(&metadata, &file, 0, &budget);
+    let mut at = 0;
+    while at < rows {
+        let n = reader.plan(8192).unwrap();
+        let got = reader.read(n).unwrap();
+        let list = got.as_any().downcast_ref::<ListArray>().unwrap();
+        let strings = list
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let bytes = strings.values().len();
+        assert!(bytes <= target as usize, "{n} rows of {bytes} bytes");
+        assert!(bytes * 4 >= target as usize, "{n} rows of {bytes} bytes");
+        at += n;
+    }
+    // Not against the limit on one row: a lying footer only shortens batches
+    let shape = nested_field(&metadata, 0).leaves[0].shape_for_chunk(u64::MAX, 1, 1 << 20);
+    assert_eq!(shape.cost.value, 8 << 20);
+}
+
+/// The estimates of a dictionary leaf (its key) and of a fixed-size list
+/// (padding, and twice what is below it, which padding copies).
+#[test]
+fn estimates_of_dictionaries_and_fixed_size_lists() {
+    let item = Arc::new(Field::new("item", DataType::Utf8, true));
+    let values = StringArray::from(vec![Some("a"), None, Some("b"), Some("c")]);
+    let list = ListArray::new(
+        item,
+        OffsetBuffer::new(vec![0i32, 4, 4].into()),
+        Arc::new(values),
+        Some(NullBuffer::from(vec![true, false])),
+    );
+    let batch = RecordBatch::try_from_iter([("l", Arc::new(list) as ArrayRef)]).unwrap();
+    let file = arrow_rs_file(&batch);
+    let open = |data_type: DataType| {
+        let schema = Arc::new(Schema::new(vec![Field::new("l", data_type, true)]));
+        let metadata = ReaderMetadata::open(&file, OpenConfig::default())
+            .unwrap()
+            .with_requested_schema(schema)
+            .unwrap();
+        nested_field(&metadata, 0).leaves[0].shape.clone()
+    };
+    // A nullable list (definition 1, elements at 2) of nullable values (3)
+    let key = DataType::Dictionary(Box::new(DataType::Int16), Box::new(DataType::Utf8));
+    let item = Arc::new(Field::new("item", key, true));
+    let shape = open(DataType::List(item));
+    assert_eq!(shape.cost.weight, 4);
+    let c = &shape.cost;
+    assert_eq!(
+        (c.base, &c.by_def[..], &c.by_rep[..]),
+        (18, &[32, 32, 48, 48][..], &[0, 32][..])
+    );
+
+    let item = Arc::new(Field::new("item", DataType::Utf8, true));
+    let shape = open(DataType::FixedSizeList(item, 3));
+    let c = &shape.cost;
+    // The leaf's validity, slot and value bytes twice; a null or empty list
+    // padded with 3 slots of 32 bits and a validity bit
+    assert_eq!(c.base, 16 + 1 + 2);
+    assert_eq!(c.by_def, [32 + 3 * 33, 32 + 3 * 33, 32 + 64, 32 + 64]);
+    assert_eq!(c.by_rep, [0, 32]);
+    assert_eq!(c.value_scale, 16);
 }

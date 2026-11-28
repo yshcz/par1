@@ -139,6 +139,11 @@ pub(super) fn compare_reader(
                 ),
             }
             assert_eq!(array.data_type(), target);
+            // Offsets, views and UTF-8 valid, and not only equal
+            array
+                .to_data()
+                .validate_full()
+                .unwrap_or_else(|e| panic!("read {n} at row {row} of {target}: {e}"));
             let want = expected.slice(at + row, array.len());
             if array.as_ref() != want.as_ref() {
                 panic!(
@@ -182,11 +187,26 @@ pub(super) fn compare_file(
     compared
 }
 
-/// A reader of `chunk` into `Utf8`, `Binary`, `LargeBinary` or
+/// The pages of `chunk`, whether its column is nullable, and its rows.
+fn test_pages(chunk: &TestChunk) -> (super::page::Pages, bool, u64) {
+    let pages = super::page::Pages::new(
+        chunk.data.clone(),
+        chunk.meta.file_offset,
+        chunk.meta.num_values,
+        par1_compress::Decompressor::try_new(chunk.meta.codec).unwrap(),
+        ChunkOptions::default().max_page_size,
+        false,
+    );
+    let nullable = chunk.column.max_def_level() == 1;
+    (pages, nullable, chunk.meta.num_values)
+}
+
+/// A reader of `chunk` into `Utf8`, `LargeUtf8`, `Binary`, `LargeBinary` or
 /// `FixedSizeBinary` arrays whose batches hold at most `max_bytes` bytes of
-/// values, or `Utf8View` arrays whose batches hold at most `max_bytes` bytes
-/// of built `DELTA_BYTE_ARRAY` values: the partial reads that a 32-bit
-/// offset overflow or the byte budgets cause, without gigabytes of values.
+/// values, or `Utf8View` or `BinaryView` arrays whose batches hold at most
+/// `max_bytes` bytes of built `DELTA_BYTE_ARRAY` values: the partial reads
+/// that a 32-bit offset overflow or the byte budgets cause, without
+/// gigabytes of values.
 pub(crate) fn byte_limited_reader(
     chunk: &TestChunk,
     target: &arrow_schema::DataType,
@@ -197,16 +217,7 @@ pub(crate) fn byte_limited_reader(
     use super::fixed::FixedBinary;
     use arrow_schema::DataType as D;
 
-    let pages = super::page::Pages::new(
-        chunk.data.clone(),
-        chunk.meta.file_offset,
-        chunk.meta.num_values,
-        par1_compress::Decompressor::try_new(chunk.meta.codec).unwrap(),
-        ChunkOptions::default().max_page_size,
-        false,
-    );
-    let nullable = chunk.column.max_def_level() == 1;
-    let rows = chunk.meta.num_values;
+    let (pages, nullable, rows) = test_pages(chunk);
     let inner: Box<dyn ChunkDecode> = match target {
         D::Utf8 => Box::new(Chunk::new(
             pages,
@@ -232,11 +243,59 @@ pub(crate) fn byte_limited_reader(
             nullable,
             FixedBinary::with_max_bytes(*w as usize, max_bytes),
         )),
+        D::LargeUtf8 => Box::new(Chunk::new(
+            pages,
+            rows,
+            nullable,
+            Offsets::<i64>::with_max_bytes(true, max_bytes),
+        )),
         D::Utf8View => Box::new(Chunk::new(
             pages,
             rows,
             nullable,
             Views::with_max_built(true, max_bytes),
+        )),
+        D::BinaryView => Box::new(Chunk::new(
+            pages,
+            rows,
+            nullable,
+            Views::with_max_built(false, max_bytes),
+        )),
+        other => panic!("{other}"),
+    };
+    ColumnChunkReader::from_inner(inner, target)
+}
+
+/// [`byte_limited_reader`] of strings with invalid UTF-8 replaced, into
+/// `Utf8`, `LargeUtf8` or `Utf8View`: the budget bounds the values replaced.
+pub(crate) fn lossy_limited_reader(
+    chunk: &TestChunk,
+    target: &arrow_schema::DataType,
+    max_bytes: usize,
+) -> ColumnChunkReader {
+    use super::bytes::{LossyOffsets, LossyViews};
+    use super::chunk::{Chunk, ChunkDecode};
+    use arrow_schema::DataType as D;
+
+    let (pages, nullable, rows) = test_pages(chunk);
+    let inner: Box<dyn ChunkDecode> = match target {
+        D::Utf8 => Box::new(Chunk::new(
+            pages,
+            rows,
+            nullable,
+            LossyOffsets::<i32>::with_max_bytes(max_bytes),
+        )),
+        D::LargeUtf8 => Box::new(Chunk::new(
+            pages,
+            rows,
+            nullable,
+            LossyOffsets::<i64>::with_max_bytes(max_bytes),
+        )),
+        D::Utf8View => Box::new(Chunk::new(
+            pages,
+            rows,
+            nullable,
+            LossyViews::with_max_built(max_bytes),
         )),
         other => panic!("{other}"),
     };

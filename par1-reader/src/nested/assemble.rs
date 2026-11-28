@@ -24,7 +24,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_kernel::levels::nested::{ListLevels, SlotLevels, list_offsets, slot_bits};
 
 use super::{ListLayout, NestedLeaf, Node, NodeKind};
-use crate::column::LeafBatch;
+use crate::column::{LeafBatch, LeafLevels};
 
 /// The buffers of the checks of the leaves after the first, reused from
 /// batch to batch, and the limit on the padding of fixed-size lists.
@@ -88,14 +88,17 @@ impl Offset for i64 {
     }
 }
 
-/// The levels of `batch` that make the slots of `node` (see [`SlotLevels`]).
-fn slot_levels<'a>(node: &Node, leaf: &NestedLeaf, batch: &'a LeafBatch) -> SlotLevels<'a> {
+/// The levels of `levels` that make the slots of `node` (see
+/// [`SlotLevels`]).
+fn slot_levels<'a>(node: &Node, leaf: &NestedLeaf, levels: &LeafLevels<'a>) -> SlotLevels<'a> {
     SlotLevels {
-        len: batch.levels,
-        def: batch.def(),
+        len: levels.len,
+        def: levels.def(),
         // Every level of a leaf without lists below the node is at most its
         // slot repetition level
-        rep: batch.rep().filter(|_| leaf.shape.max_rep() > node.slot_rep),
+        rep: levels
+            .rep()
+            .filter(|_| leaf.shape.max_rep() > node.slot_rep),
         slot_def: node.slot_def,
         slot_rep: node.slot_rep,
     }
@@ -130,21 +133,21 @@ fn nulls(bits: BooleanBufferBuilder) -> Option<NullBuffer> {
     Some(NullBuffer::new(bits.finish())).filter(|n| n.null_count() > 0)
 }
 
-/// The leaves of `node` and their batches: the first, and the others.
+/// The leaves of `node` and their levels: the first, and the others.
 #[expect(
     clippy::type_complexity,
     reason = "a pair and an iterator of the same pairs"
 )]
-fn leaves_of<'a>(
+fn leaves_of<'a, 'b>(
     node: &Node,
     leaves: &'a [NestedLeaf],
-    batches: &'a [LeafBatch],
+    levels: &'a [LeafLevels<'b>],
 ) -> Result<(
-    (&'a NestedLeaf, &'a LeafBatch),
-    impl Iterator<Item = (&'a NestedLeaf, &'a LeafBatch)>,
+    (&'a NestedLeaf, &'a LeafLevels<'b>),
+    impl Iterator<Item = (&'a NestedLeaf, &'a LeafLevels<'b>)>,
 )> {
     let range = node.leaves.clone();
-    match (leaves.get(range.clone()), batches.get(range)) {
+    match (leaves.get(range.clone()), levels.get(range)) {
         (Some([leaf, rest @ ..]), Some([batch, others @ ..])) => {
             Ok(((leaf, batch), rest.iter().zip(others)))
         }
@@ -155,11 +158,12 @@ fn leaves_of<'a>(
     }
 }
 
-/// The array of `node`, for the slots of the levels of `batches` (one per
-/// entry of `leaves`), taking the leaves' arrays.
+/// The array of `node`, for the slots of `levels` (one per entry of
+/// `leaves`), taking the leaves' arrays from `batches`.
 pub(super) fn assemble(
     node: &Node,
     leaves: &[NestedLeaf],
+    levels: &[LeafLevels<'_>],
     batches: &mut [LeafBatch],
     scratch: &mut Scratch,
 ) -> Result<ArrayRef> {
@@ -172,12 +176,12 @@ pub(super) fn assemble(
             }),
         NodeKind::Struct { fields, children } => {
             let nulls = match node.nullable {
-                true => struct_validity(node, leaves, batches, scratch)?,
+                true => struct_validity(node, leaves, levels, scratch)?,
                 false => None,
             };
             let children = children
                 .iter()
-                .map(|c| assemble(c, leaves, batches, scratch))
+                .map(|c| assemble(c, leaves, levels, batches, scratch))
                 .collect::<Result<Vec<_>>>()?;
             let array =
                 StructArray::try_new(fields.clone(), children, nulls).map_err(arrow_error(node))?;
@@ -187,16 +191,18 @@ pub(super) fn assemble(
             layout,
             element,
             pad,
-        } => list_array(node, layout, element, *pad, leaves, batches, scratch),
+        } => list_array(
+            node, layout, element, *pad, leaves, levels, batches, scratch,
+        ),
         NodeKind::Map {
             entries,
             sorted,
             key,
             value,
         } => {
-            let (offsets, validity) = lists::<i32>(node, leaves, batches, scratch)?;
-            let keys = assemble(key, leaves, batches, scratch)?;
-            let values = assemble(value, leaves, batches, scratch)?;
+            let (offsets, validity) = lists::<i32>(node, leaves, levels, scratch)?;
+            let keys = assemble(key, leaves, levels, batches, scratch)?;
+            let values = assemble(value, leaves, levels, batches, scratch)?;
             if keys.null_count() > 0 {
                 return Err(ParquetError::General(format!(
                     "The map {:?} has a null key",
@@ -223,10 +229,10 @@ pub(super) fn assemble(
 fn struct_validity(
     node: &Node,
     leaves: &[NestedLeaf],
-    batches: &[LeafBatch],
+    levels: &[LeafLevels<'_>],
     scratch: &mut Scratch,
 ) -> Result<Option<NullBuffer>> {
-    let ((leaf, batch), others) = leaves_of(node, leaves, batches)?;
+    let ((leaf, batch), others) = leaves_of(node, leaves, levels)?;
     let mut bits = BooleanBufferBuilder::new(0);
     let (slots, set) = slot_bits(&slot_levels(node, leaf, batch), node.def, &mut bits)?;
     for (leaf, batch) in others {
@@ -248,7 +254,7 @@ fn struct_validity(
 fn lists<O: Offset>(
     node: &Node,
     leaves: &[NestedLeaf],
-    batches: &[LeafBatch],
+    levels: &[LeafLevels<'_>],
     scratch: &mut Scratch,
 ) -> Result<(Vec<O>, Option<NullBuffer>)> {
     let list = ListLevels {
@@ -256,13 +262,13 @@ fn lists<O: Offset>(
         elem_def: node.def,
         rep: node.rep,
     };
-    let ((_, batch), others) = leaves_of(node, leaves, batches)?;
+    let ((_, batch), others) = leaves_of(node, leaves, levels)?;
     let mut offsets = vec![O::usize_as(0)];
     let mut validity = BooleanBufferBuilder::new(0);
     let nullable = node.nullable;
     let lists = list_offsets(
         batch.def(),
-        &batch.rep,
+        batch.rep,
         list,
         nullable.then_some(&mut validity),
         &mut offsets,
@@ -273,7 +279,7 @@ fn lists<O: Offset>(
         other.push(O::usize_as(0));
         list_offsets(
             batch.def(),
-            &batch.rep,
+            batch.rep,
             list,
             nullable.then_some(&mut *bits),
             other,
@@ -308,19 +314,24 @@ fn check_elements<O: OffsetSizeTrait>(
 /// The list array of `layout` of the list node `node` of `element`, whose
 /// null or empty lists `pad` estimated bytes each if it is a fixed-size
 /// list; the offsets come out of the levels in the width of the array.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the node, its levels and batches, and the scratch"
+)]
 fn list_array(
     node: &Node,
     layout: &ListLayout,
     element: &Node,
     pad: u64,
     leaves: &[NestedLeaf],
+    levels: &[LeafLevels<'_>],
     batches: &mut [LeafBatch],
     scratch: &mut Scratch,
 ) -> Result<ArrayRef> {
     macro_rules! build {
         ($o:ty, $make:ident, $field:expr) => {{
-            let (offsets, nulls) = lists::<$o>(node, leaves, batches, scratch)?;
-            let values = assemble(element, leaves, batches, scratch)?;
+            let (offsets, nulls) = lists::<$o>(node, leaves, levels, scratch)?;
+            let values = assemble(element, leaves, levels, batches, scratch)?;
             check_elements(node, &offsets, &values)?;
             Arc::new($make::<$o>(node, $field, offsets, nulls, values)?) as ArrayRef
         }};
@@ -331,8 +342,8 @@ fn list_array(
         ListLayout::ListView(f) => build!(i32, list_view, f),
         ListLayout::LargeListView(f) => build!(i64, list_view, f),
         ListLayout::FixedSizeList(f, size) => {
-            let (offsets, nulls) = lists::<i32>(node, leaves, batches, scratch)?;
-            let values = assemble(element, leaves, batches, scratch)?;
+            let (offsets, nulls) = lists::<i32>(node, leaves, levels, scratch)?;
+            let values = assemble(element, leaves, levels, batches, scratch)?;
             check_elements(node, &offsets, &values)?;
             let fixed = Fixed {
                 size: *size,

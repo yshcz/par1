@@ -180,6 +180,34 @@ impl ByteDictionary {
     /// Removes all values, keeping the allocations.
     pub fn clear(&mut self) {
         self.buckets.fill(Bucket::default());
+        self.clear_values();
+    }
+
+    /// Removes all values, as [`Self::clear`] does, at a cost that grows
+    /// with the values when they are few for the table: the buckets they
+    /// may be in are emptied, rather than all of them. For a caller that
+    /// reuses the dictionary for sets of values of any size, of which a
+    /// large one would otherwise make every later clear cost its table.
+    pub fn clear_sparse(&mut self) {
+        let slots = LANES << self.bits;
+        if self.buckets.is_empty() || self.len() * 8 >= slots || self.max_probe > 4 {
+            return self.clear();
+        }
+        // A value is in a bucket at most `max_probe` after its home
+        let mask = self.buckets.len() - 1;
+        for key in 0..self.len() as u32 {
+            let value = self.value(key);
+            let (h, _) = hash_bytes(value, &self.seed, self.full_hash);
+            let home = self.home(tag(h, value.len()));
+            for d in 0..=self.max_probe {
+                self.buckets[(home + d) & mask] = Bucket::default();
+            }
+        }
+        self.clear_values();
+    }
+
+    /// The part of [`Self::clear`] past the table.
+    fn clear_values(&mut self) {
         self.starts.clear();
         self.page.clear();
         self.max_probe = 0;
@@ -1493,6 +1521,44 @@ mod tests {
                 intern_all::<i64>(&mut dict, &mut model, &values, 3, call_len);
             }
         }
+    }
+
+    /// A sparse clear after sets of values of every size, a large one among
+    /// them, leaves a table as empty as a full clear, and as usable.
+    #[test]
+    fn sparse_clears_empty_the_table() {
+        let mut rng = StdRng::seed_from_u64(19);
+        let mut dict = ByteDictionary::new();
+        for (n, distinct, max_len) in [
+            (20_000, 20_000, 30),
+            (10, 5, 20),
+            (300, 300, 3),
+            (1, 1, 0),
+            (5000, 4000, 40),
+            (0, 1, 1),
+            (50, 50, 12),
+        ] {
+            let values = random_values(&mut rng, n, distinct, max_len);
+            let mut model = Model::new();
+            intern_all::<i32>(&mut dict, &mut model, &values, 0, 128);
+            assert_findable(&dict);
+            let buckets = dict.buckets.len();
+            dict.clear_sparse();
+            assert_eq!(dict.buckets.len(), buckets);
+            assert!(dict.buckets.iter().all(|b| b.tags == [0; LANES]));
+            assert!(dict.is_empty() && dict.page_bytes().is_empty());
+        }
+        // Full hashing, and the table cleared in full when the values fill it
+        let values = random_values(&mut rng, 2000, 2000, 40);
+        let mut model = Model::new();
+        force_full_hash(&mut dict);
+        intern_all::<i32>(&mut dict, &mut model, &values, 0, 128);
+        assert_findable(&dict);
+        dict.clear_sparse();
+        assert!(dict.buckets.iter().all(|b| b.tags == [0; LANES]));
+        let mut model = Model::new();
+        intern_all::<i64>(&mut dict, &mut model, &values, 2, 7);
+        assert_findable(&dict);
     }
 
     #[test]

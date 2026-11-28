@@ -220,7 +220,7 @@ impl FieldMatching {
 /// | --- | --- | --- | --- |
 /// | `INTERVAL` | `Interval(YearMonth)` | the days and milliseconds ([`LossyTarget::IntervalDaysAndMillis`]) | an error, naming the column, the value and the part |
 /// | `INTERVAL` | `Interval(DayTime)` | the months ([`LossyTarget::IntervalMonths`]) | an error, naming the column, the value and the part |
-/// | `INT96` | `Timestamp(Second \| Millisecond \| Microsecond, _)` | the nanoseconds below the unit ([`LossyTarget::Int96BelowUnit`]) | truncated toward negative infinity, silently: the instant read is never later than the one stored, as arrow-rs and Spark read it |
+/// | `INT96` | `Timestamp(Second \| Millisecond \| Microsecond, _)` | the nanoseconds below the unit ([`LossyTarget::Int96BelowUnit`]) | truncated toward negative infinity, silently: the instant read is never later than the one stored (arrow-rs and Spark truncate the nanoseconds of the day toward zero, which is the same for the non-negative ones a conforming file stores) |
 ///
 /// An `INT96` value outside the range of `i64` in the target unit is an
 /// error, whatever the unit.
@@ -251,10 +251,12 @@ pub enum LossyTarget {
     /// `INT96` read as a timestamp in seconds, milliseconds or
     /// microseconds: the nanoseconds below the unit, which are truncated
     /// toward negative infinity without an error (floor division: the
-    /// instant read is never later than the one stored), as arrow-rs and
-    /// Spark read them; files of Impala store nanoseconds and are read at
-    /// microseconds. A value outside the range of `i64` in the unit is an
-    /// error.
+    /// instant read is never later than the one stored); files of Impala
+    /// store nanoseconds and are read at microseconds. arrow-rs and Spark
+    /// truncate the nanoseconds of the day toward zero instead: they read
+    /// the same values when the nanoseconds of the day are not negative, as
+    /// in a conforming file, and for a negative one par1 reads the earlier
+    /// instant. A value outside the range of `i64` in the unit is an error.
     Int96BelowUnit,
 }
 

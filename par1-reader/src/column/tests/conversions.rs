@@ -11,7 +11,8 @@ use par1_format::errors::ParquetError;
 use par1_format::types::{CompressionCodec, Encoding, Type as PhysicalType};
 
 use super::hostile::{
-    column, column_of_length, dictionary, int32s, meta, plain_v1, reader, rle_run, v1_levels,
+    bytes_section, column, column_of_length, dictionary, int32s, meta, plain_v1, reader, rle_run,
+    v1_levels,
 };
 
 fn int64s(values: &[i64]) -> Vec<u8> {
@@ -77,10 +78,10 @@ fn int64_decimals_as_decimal32_are_checked() {
         let err = r.read(3).unwrap_err().to_string();
         assert!(err.contains(&bad.to_string()), "{err}");
 
-        // A dictionary entry
+        // A dictionary entry that a row selects
         let required = column(PhysicalType::INT64, 0, 0);
         let mut chunk = dictionary(2, &int64s(&[5, bad]));
-        chunk.extend(plain_v1(2, Encoding::RLE_DICTIONARY, &[1, 2, 0]));
+        chunk.extend(indices_page(&[(1, 0), (1, 1)]));
         let mut r = reader(
             chunk,
             &required,
@@ -225,6 +226,91 @@ fn widening_conversions_are_exact_at_their_bounds() {
 }
 
 /// The PLAIN `INTERVAL`s of `(months, days, millis)`.
+/// PLAIN byte arrays.
+fn byte_arrays(values: &[&[u8]]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|b| [(b.len() as u32).to_le_bytes().as_slice(), b].concat())
+        .collect()
+}
+
+/// A decimal of more than 64 bytes is an error, in every encoding: a
+/// `FIXED_LEN_BYTE_ARRAY` decimal column of such a length when the reader is
+/// made, a `BYTE_ARRAY` value when it is read (or its dictionary page is);
+/// one of 64 bytes reads.
+#[test]
+fn decimals_of_more_than_64_bytes_are_errors() {
+    let target = DataType::Decimal128(38, 0);
+    for length in [64usize, 65, 16384] {
+        let flba = column_of_length(PhysicalType::FIXED_LEN_BYTE_ARRAY, 0, 0, length as i32);
+        let r = reader(
+            plain_v1(1, Encoding::PLAIN, &vec![0xff; length]),
+            &flba,
+            &meta(1, CompressionCodec::UNCOMPRESSED),
+            &target,
+        );
+        match length {
+            64 => {
+                let a = r.unwrap().read(1).unwrap();
+                assert_eq!(a.as_primitive::<Decimal128Type>().values(), &[-1]);
+            }
+            _ => {
+                let e = r.unwrap_err().to_string();
+                assert!(
+                    e.contains("column c") && e.contains(&length.to_string()),
+                    "{e}"
+                );
+            }
+        }
+    }
+    // A FixedSizeBinary of any length reads
+    let flba = column_of_length(PhysicalType::FIXED_LEN_BYTE_ARRAY, 0, 0, 65);
+    let target_binary = DataType::FixedSizeBinary(65);
+    let r = reader(
+        plain_v1(1, Encoding::PLAIN, &[1; 65]),
+        &flba,
+        &meta(1, CompressionCodec::UNCOMPRESSED),
+        &target_binary,
+    );
+    assert_eq!(r.unwrap().read(1).unwrap().len(), 1);
+
+    let (fits, long) = (vec![0xffu8; 64], vec![0u8; 65]);
+    let required = column(PhysicalType::BYTE_ARRAY, 0, 0);
+    let read = |chunk: Vec<u8>| -> Result<ArrayRef, ParquetError> {
+        reader(
+            chunk,
+            &required,
+            &meta(2, CompressionCodec::UNCOMPRESSED),
+            &target,
+        )?
+        .read(2)
+    };
+    for encoding in [
+        Encoding::PLAIN,
+        Encoding::DELTA_LENGTH_BYTE_ARRAY,
+        Encoding::DELTA_BYTE_ARRAY,
+    ] {
+        let section = |values: &[&[u8]]| match encoding {
+            Encoding::PLAIN => byte_arrays(values),
+            e => bytes_section(values, e),
+        };
+        let a = read(plain_v1(2, encoding, &section(&[&fits, &[1]]))).unwrap();
+        assert_eq!(a.as_primitive::<Decimal128Type>().values(), &[-1, 1]);
+        let e = read(plain_v1(2, encoding, &section(&[&[1], &long])))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("column c") && e.contains("65 bytes"),
+            "{encoding} {e}"
+        );
+    }
+    // In a dictionary page
+    let mut chunk = dictionary(2, &byte_arrays(&[&[1], &long]));
+    chunk.extend(plain_v1(2, Encoding::RLE_DICTIONARY, &[1, 4, 0]));
+    let e = read(chunk).unwrap_err().to_string();
+    assert!(e.contains("column c") && e.contains("65 bytes"), "{e}");
+}
+
 fn intervals(values: &[(i32, i32, i32)]) -> Vec<u8> {
     values
         .iter()
@@ -285,13 +371,13 @@ fn intervals_that_would_lose_a_part_are_errors() {
             "{e}"
         );
 
-        // In a dictionary, whose values are checked when its page is
-        // decoded
+        // In a dictionary, when a row selects it
         let column = column_of_length(PhysicalType::FIXED_LEN_BYTE_ARRAY, 1, 0, 12);
         let mut chunk = dictionary(2, &intervals(&[(0, 0, 0), bad]));
         let mut page = v1_levels(&rle_run(2, 1));
         page.push(1);
-        page.extend(rle_run(2, 0));
+        page.extend(rle_run(1, 0));
+        page.extend(rle_run(1, 1));
         chunk.extend(plain_v1(2, Encoding::RLE_DICTIONARY, &page));
         let mut r = reader(
             chunk,
@@ -303,6 +389,107 @@ fn intervals_that_would_lose_a_part_are_errors() {
         let e = r.read(2).unwrap_err().to_string();
         assert!(e.contains(&value) && e.contains(part), "{e}");
     }
+}
+
+/// A dictionary-encoded page of a required column: indices of bit width 1,
+/// in runs of `(count, index)`.
+fn indices_page(runs: &[(u64, u8)]) -> Vec<u8> {
+    let mut body = vec![1u8];
+    for &(count, index) in runs {
+        body.extend(rle_run(count, index));
+    }
+    let n: u64 = runs.iter().map(|r| r.0).sum();
+    plain_v1(n as u32, Encoding::RLE_DICTIONARY, &body)
+}
+
+/// A value of a lossy conversion fails the read that returns it, never one
+/// that only skips it, nor a dictionary entry that no row read selects:
+/// whatever the page layout and the pattern of reads and skips, and read as
+/// an Arrow dictionary too.
+#[test]
+fn lossy_values_fail_only_the_reads_that_return_them() {
+    let year_month = DataType::Interval(IntervalUnit::YearMonth);
+    let flba = column_of_length(PhysicalType::FIXED_LEN_BYTE_ARRAY, 0, 0, 12);
+    let chunk = |entries: &[(i32, i32, i32)], pages: &[Vec<u8>]| {
+        let mut chunk = dictionary(entries.len() as u32, &intervals(entries));
+        pages.iter().for_each(|p| chunk.extend_from_slice(p));
+        chunk
+    };
+    let months = |a: &ArrayRef| a.as_primitive::<IntervalYearMonthType>().values().to_vec();
+    let open = |chunk: &[u8], target: &DataType| {
+        reader(
+            chunk.to_vec(),
+            &flba,
+            &meta(4, CompressionCodec::UNCOMPRESSED),
+            target,
+        )
+        .unwrap()
+    };
+    let entries = [(5, 0, 0), (1, 7, 0)];
+    let lost = "1 months, 7 days and 0 milliseconds";
+
+    // Entry 1 would lose its days; no row selects it
+    let unused = chunk(&entries, &[indices_page(&[(4, 0)])]);
+    assert_eq!(months(&open(&unused, &year_month).read(4).unwrap()), [5; 4]);
+    let mut r = open(&unused, &year_month);
+    assert_eq!(r.skip(1).unwrap(), 1);
+    assert_eq!(months(&r.read(4).unwrap()), [5; 3]);
+    assert_eq!(open(&unused, &year_month).skip(4).unwrap(), 4);
+    let as_dict = DataType::Dictionary(Box::new(DataType::Int8), Box::new(year_month.clone()));
+    let a = open(&unused, &as_dict).read(4).unwrap();
+    let d = a.as_dictionary::<Int8Type>();
+    assert_eq!(d.keys().values(), &[0; 4]);
+    assert_eq!(months(d.values()), [5]);
+
+    // Row 2 selects it: the reads that return row 2 fail, the others not
+    let pages = [indices_page(&[(2, 0)]), indices_page(&[(1, 1), (1, 0)])];
+    let used = chunk(&entries, &pages);
+    for target in [&year_month, &as_dict] {
+        let e = open(&used, target).read(4).unwrap_err().to_string();
+        assert!(e.contains("column c") && e.contains(lost), "{e}");
+        let mut r = open(&used, target);
+        assert_eq!(r.read(2).unwrap().len(), 2);
+        assert_eq!(r.skip(1).unwrap(), 1);
+        assert_eq!(r.read(1).unwrap().len(), 1);
+        let mut r = open(&used, target);
+        assert_eq!(r.skip(2).unwrap(), 2);
+        assert!(r.read(1).is_err());
+    }
+    let one_page = chunk(&entries, &[indices_page(&[(2, 0), (1, 1), (1, 0)])]);
+    let mut r = open(&one_page, &year_month);
+    assert_eq!(months(&r.read(2).unwrap()), [5, 5]);
+    assert_eq!(r.skip(1).unwrap(), 1);
+    assert_eq!(months(&r.read(1).unwrap()), [5]);
+    assert!(open(&one_page, &as_dict).read(3).is_err());
+
+    // PLAIN: a value skipped does not fail
+    let plain = plain_v1(
+        4,
+        Encoding::PLAIN,
+        &intervals(&[(5, 0, 0), (1, 7, 0), (6, 0, 0), (7, 0, 0)]),
+    );
+    let mut r = open(&plain, &year_month);
+    assert_eq!(months(&r.read(1).unwrap()), [5]);
+    assert_eq!(r.skip(1).unwrap(), 1);
+    assert_eq!(months(&r.read(2).unwrap()), [6, 7]);
+    let e = open(&plain, &year_month).read(2).unwrap_err().to_string();
+    assert!(e.contains(lost), "{e}");
+
+    // An INT64 decimal read as `Decimal32`: an entry out of range that no
+    // row selects
+    let int64 = column(PhysicalType::INT64, 0, 0);
+    let target = DataType::Decimal32(9, 0);
+    let mut chunk = dictionary(2, &int64s(&[5, 1 << 40]));
+    chunk.extend(indices_page(&[(4, 0)]));
+    let mut r = reader(
+        chunk,
+        &int64,
+        &meta(4, CompressionCodec::UNCOMPRESSED),
+        &target,
+    )
+    .unwrap();
+    let a = r.read(4).unwrap();
+    assert_eq!(a.as_primitive::<Decimal32Type>().values(), &[5; 4]);
 }
 
 /// The PLAIN INT96 of a Julian day and the nanoseconds of the day.

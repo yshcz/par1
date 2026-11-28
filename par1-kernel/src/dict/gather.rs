@@ -1514,7 +1514,7 @@ mod tests {
         );
     }
 
-    /// Contract A: on every error the outputs are as they were, and no count
+    /// The decoding contract: on every error the outputs are as they were, and no count
     /// panics.
     #[test]
     fn errors_leave_outputs_unchanged() {

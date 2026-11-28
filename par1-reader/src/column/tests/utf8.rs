@@ -116,6 +116,9 @@ fn compare_replaced(chunk: &TestChunk, target: &DataType, want: &ArrayRef, rng: 
             .read(n)
             .unwrap_or_else(|e| panic!("{target} at {row}: {e}"));
         assert!(!got.is_empty() || n == 0 || row == chunk.rows);
+        got.to_data()
+            .validate_full()
+            .unwrap_or_else(|e| panic!("{target} at {row}: {e}"));
         let expect = want.slice(row, got.len());
         match target {
             DataType::Dictionary(_, _) => assert_unpacks_to(&got, &expect, &(target, row)),
@@ -267,5 +270,92 @@ fn replaced_values_grow_past_views_and_prefixes() {
                 }
             }
         }
+    }
+}
+
+/// Replaced values count against the byte budget of a batch once replaced:
+/// a batch ends early where the next value would pass it, as in strict mode,
+/// and holds at least one value, whatever the encoding and the string type.
+#[test]
+fn replaced_values_end_a_batch_at_its_budget() {
+    use super::lossy_limited_reader;
+    const BUDGET: usize = 100;
+    // 10 invalid bytes make 30, 40 make 120 (past the budget alone)
+    let pool: [&[u8]; 5] = [&[0xFF; 10], b"a valid value", &[0xC3], &[0x80; 40], b"x"];
+    let array: ArrayRef = Arc::new(BinaryArray::from_iter_values(
+        (0..90).map(|i| pool[(i * 7 + i / 5) % pool.len()]),
+    ));
+    let mut rng = StdRng::seed_from_u64(42);
+    for encoding in [
+        Encoding::PLAIN,
+        Encoding::DELTA_LENGTH_BYTE_ARRAY,
+        Encoding::DELTA_BYTE_ARRAY,
+    ] {
+        let settings = Settings {
+            dictionary: false,
+            encoding: Some(encoding),
+            page_rows: 1000,
+            required: true,
+            ..Settings::random(&mut rng)
+        };
+        let file = write_arrow_rs(&array, &settings, &mut rng);
+        for chunk in chunks(&file) {
+            let raw = chunk
+                .reader(&DataType::Binary)
+                .unwrap()
+                .read(chunk.rows)
+                .unwrap();
+            let raw = raw.as_binary::<i32>();
+            for target in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+                let want = lossy(&(Arc::new(raw.clone()) as ArrayRef), &target);
+                // The bytes a value takes of the budget: all of them for
+                // offsets, those of a value copied to the built values for
+                // views (replaced, or built from a DELTA_BYTE_ARRAY page)
+                let cost = |i: usize| {
+                    let (stored, len) = (raw.value(i), want_len(&want, i));
+                    let copied = std::str::from_utf8(stored).is_err()
+                        || encoding == Encoding::DELTA_BYTE_ARRAY;
+                    match target {
+                        DataType::Utf8View if len <= 12 || !copied => 0,
+                        _ => len,
+                    }
+                };
+                let mut r = lossy_limited_reader(&chunk, &target, BUDGET);
+                let mut row = 0;
+                let mut short = 0;
+                while row < chunk.rows {
+                    let got = r.read(1000).unwrap();
+                    assert!(!got.is_empty());
+                    got.to_data().validate_full().unwrap();
+                    let expect = want.slice(row, got.len());
+                    assert_eq!(
+                        got.as_ref(),
+                        expect.as_ref(),
+                        "{target} {encoding} at {row}"
+                    );
+                    let used: usize = (row..row + got.len()).map(cost).sum();
+                    assert!(
+                        used <= BUDGET || got.len() == 1,
+                        "{target} {encoding}: {used}"
+                    );
+                    let end = row + got.len();
+                    if end < chunk.rows {
+                        assert!(used + cost(end) > BUDGET, "{target} {encoding} ends early");
+                        short += 1;
+                    }
+                    row = end;
+                }
+                assert!(short > 5, "{target} {encoding}: {short}");
+            }
+        }
+    }
+}
+
+/// The length of value `i` of the strings `a`.
+fn want_len(a: &ArrayRef, i: usize) -> usize {
+    match a.data_type() {
+        DataType::Utf8 => a.as_string::<i32>().value(i).len(),
+        DataType::LargeUtf8 => a.as_string::<i64>().value(i).len(),
+        _ => a.as_string_view().value(i).len(),
     }
 }
