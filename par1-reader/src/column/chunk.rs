@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, NullArray};
 use arrow_buffer::bit_chunk_iterator::{BitChunks, UnalignedBitChunk};
-use arrow_buffer::{BooleanBufferBuilder, Buffer, NullBuffer};
+use arrow_buffer::{BooleanBufferBuilder, Buffer, MutableBuffer, NullBuffer};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
@@ -262,6 +262,47 @@ pub(super) fn values_of<'a, F: Family>(
     }
 }
 
+/// The header of the next data page of `pages`, keeping a dictionary page
+/// before it in `dictionary` for later.
+#[inline]
+pub(super) fn next_data_page<D>(
+    pages: &mut Pages,
+    dictionary: &mut Dictionary<D>,
+) -> Result<Option<DataHeader>> {
+    while let Some(page) = pages.next()? {
+        match page {
+            Page::Dictionary(header) => dictionary.keep(header),
+            Page::Data(header) => return Ok(Some(header)),
+        }
+    }
+    Ok(None)
+}
+
+/// The level blocks at the front of the body `data` of a Data Page v2,
+/// whose header gives them `rep_len` and `def_len` bytes: the repetition
+/// levels, the definition levels, and where the values start.
+#[inline(always)]
+pub(super) fn v2_levels(
+    data: &[u8],
+    rep_len: usize,
+    def_len: usize,
+) -> Result<(&[u8], &[u8], usize)> {
+    let end = rep_len.checked_add(def_len);
+    // The definition levels first: once they are in `data`, so are the
+    // repetition levels before them, and a caller that does not use those
+    // checks nothing more
+    let levels = end.and_then(|end| {
+        let def = data.get(rep_len..end)?;
+        Some((data.get(..rep_len)?, def, end))
+    });
+    levels.ok_or_else(|| {
+        ParquetError::EOF(format!(
+            "levels of {rep_len} and {def_len} bytes overrun a page of {} bytes",
+            data.len()
+        ))
+    })
+}
+
 /// The dictionary of a chunk, for a family that builds the decoder of a
 /// dictionary-encoded page: see [`Self::get`].
 pub(super) struct DictionaryCtx<'c, D> {
@@ -417,8 +458,8 @@ pub(super) trait Family: Send + 'static {
     fn reserve(&mut self, rows: usize) -> Result<()>;
 
     /// Appends `n` slots of the next `n` values; returns how many it took,
-    /// fewer than `n` only if 32-bit offsets would overflow, with exactly
-    /// those values consumed.
+    /// fewer than `n` only if 32-bit offsets would overflow or the batch
+    /// reached its cap on value bytes, with exactly those values consumed.
     fn dense<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
@@ -428,7 +469,8 @@ pub(super) trait Family: Send + 'static {
 
     /// Appends one slot per slot of `slots`, with the next value at a valid
     /// slot; returns how many slots it took, fewer than `slots.len` only if
-    /// 32-bit offsets would overflow, with exactly their values consumed.
+    /// 32-bit offsets would overflow or the batch reached its cap on value
+    /// bytes, with exactly their values consumed.
     fn spaced<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
@@ -532,6 +574,32 @@ impl Batch {
         self.len += rows;
     }
 
+    /// Reserves room for the validity of `n` more slots, if the batch has
+    /// a validity yet, or an error.
+    pub(super) fn reserve(&mut self, n: usize) -> Result<()> {
+        let Some(b) = &mut self.validity else {
+            return Ok(());
+        };
+        let need = b.len().checked_add(n);
+        if need.is_some_and(|need| need <= b.capacity()) {
+            return Ok(());
+        }
+        // The builder has no fallible reserve: grow its buffer instead
+        let len = b.len();
+        let buffer = std::mem::replace(b, BooleanBufferBuilder::new(0)).finish();
+        let mut buffer = buffer
+            .into_inner()
+            .into_mutable()
+            .unwrap_or_else(|shared| MutableBuffer::from(shared.as_slice().to_vec()));
+        let bytes = need.map(|need| need.div_ceil(8).saturating_sub(buffer.len()));
+        let r = match bytes {
+            Some(bytes) => buffer.try_reserve(bytes).map_err(|e| e.to_string()),
+            None => Err("overflow".to_string()),
+        };
+        *b = BooleanBufferBuilder::new_from_buffer(buffer, len);
+        r.map_err(|e| ParquetError::General(format!("cannot allocate {n} validity bits: {e}")))
+    }
+
     pub(super) fn take(&mut self) -> (usize, Option<NullBuffer>) {
         let len = std::mem::take(&mut self.len);
         let nulls = std::mem::take(&mut self.nulls);
@@ -582,16 +650,9 @@ impl<F: Family> Chunk<F> {
         }
     }
 
-    /// The header of the next data page, keeping a dictionary page before it
-    /// for later.
+    /// The header of the next data page.
     fn next_data_page(&mut self) -> Result<Option<DataHeader>> {
-        while let Some(page) = self.pages.next()? {
-            match page {
-                Page::Dictionary(header) => self.dictionary.keep(header),
-                Page::Data(header) => return Ok(Some(header)),
-            }
-        }
-        Ok(None)
+        next_data_page(&mut self.pages, &mut self.dictionary)
     }
 
     /// Makes the data page `header` the current page.
@@ -622,15 +683,7 @@ impl<F: Family> Chunk<F> {
                 def_levels_len,
                 ..
             } => {
-                let end = rep_levels_len.checked_add(def_levels_len);
-                let Some((def, end)) =
-                    end.and_then(|end| Some((data.get(rep_levels_len..end)?, end)))
-                else {
-                    return Err(ParquetError::EOF(format!(
-                        "levels of {rep_levels_len} and {def_levels_len} bytes overrun a page of {} bytes",
-                        data.len()
-                    )));
-                };
+                let (_, def, end) = v2_levels(data, rep_levels_len, def_levels_len)?;
                 (LevelDecoder::rle(def, max_def)?, end)
             }
         };
@@ -658,7 +711,8 @@ impl<F: Family> Chunk<F> {
     }
 
     /// Reads `want` rows, at most those left in the current page, and
-    /// returns how many it read: fewer only if offsets would overflow.
+    /// returns how many it read: fewer only if offsets would overflow or
+    /// the batch reached its cap on value bytes.
     fn read_page(&mut self, want: usize) -> Result<usize> {
         let Self {
             page,

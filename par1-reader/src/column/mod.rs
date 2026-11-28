@@ -45,7 +45,7 @@ use fixed::{
     Bool, ByteDecimal, Cast, Fixed, FixedBinary, FixedMap, FlbaDecimal, Int96, NarrowI64, Native,
     Plain,
 };
-pub(crate) use leaf::{BATCH_LEVEL_BUDGET, LeafBatch, LeafShape};
+pub(crate) use leaf::{LeafBatch, LeafShape, RowPlan};
 use leaf::{LeafChunk, LeafDecode, NullValues};
 use page::Pages;
 
@@ -109,7 +109,16 @@ pub(crate) struct ChunkOptions {
     /// `par1-compress` reject a claim beyond what the compressed bytes can
     /// expand to.
     pub(crate) max_page_size: usize,
+    /// The most estimated bytes one row of the nested columns of a read may
+    /// take, across all their leaves (see `crate::nested` for the
+    /// estimate): a batch holds at least one row, whatever its size, and a
+    /// row past this is an error, before any of its values is decoded. The
+    /// default is [`DEFAULT_MAX_ROW_BYTES`].
+    pub(crate) max_row_bytes: usize,
 }
+
+/// The default of [`ChunkOptions::max_row_bytes`]: 1 GiB.
+pub(crate) const DEFAULT_MAX_ROW_BYTES: usize = 1 << 30;
 
 impl Default for ChunkOptions {
     fn default() -> Self {
@@ -117,6 +126,7 @@ impl Default for ChunkOptions {
             verify_checksums: false,
             utf8: Utf8Mode::default(),
             max_page_size: MAX_PAGE_LEN,
+            max_row_bytes: DEFAULT_MAX_ROW_BYTES,
         }
     }
 }
@@ -315,7 +325,9 @@ fn pages(data: ::bytes::Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Res
 /// levels and the array of its slots, for the assembly of the field.
 ///
 /// Reads are batches of rows ([`Self::read`]), mixed freely with skips
-/// ([`Self::skip`]); a row may span pages. The values are decoded as by
+/// ([`Self::skip`]); a row may span pages. Before a read, a plan
+/// ([`Self::plan`]) tells how many rows fit in a number of estimated bytes,
+/// from their levels alone. The values are decoded as by
 /// [`ColumnChunkReader`], with its conversions, for the slots of the leaf
 /// only (see [`LeafShape`]): the levels of null and empty lists above it
 /// have none.
@@ -325,9 +337,11 @@ fn pages(data: ::bytes::Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Res
 /// As [`ColumnChunkReader`], and: a level past the maximum, a first level
 /// that starts no row, a level that does not fit the lists above
 /// (`par1_kernel::levels::nested::check_nesting`), fewer or more rows than
-/// [`ChunkMeta::num_rows`], and a read whose rows hold more than
-/// [`MAX_BATCH_LEVELS`](leaf::MAX_BATCH_LEVELS) levels or overflow the array of the leaf (2 GiB of
-/// `Utf8` values) are errors. After an error the reader is spent.
+/// [`ChunkMeta::num_rows`], and a read whose values overflow the array of
+/// the leaf (2 GiB of `Utf8` values) are errors. A read holds the rows it
+/// is asked for: the caller bounds them by a plan first. A skip allocates
+/// nothing that grows with the rows or levels it passes. After an error the
+/// reader is spent.
 pub(crate) struct LeafReader {
     inner: Box<dyn LeafDecode>,
     spent: bool,
@@ -363,6 +377,7 @@ impl LeafReader {
         if levels != (i16::from(shape.max_def), shape.list_defs.len() as i16)
             || !list_defs_ascend
             || shape.slot_def() > shape.max_def
+            || shape.level_bytes.len() != usize::from(shape.max_def) + 1
         {
             return Err(ParquetError::General(format!(
                 "column {} has the levels {levels:?}, not those of its field",
@@ -396,11 +411,17 @@ impl LeafReader {
         Ok(r)
     }
 
+    /// How many of the next rows, at most `n`, fit in `share` estimated
+    /// bytes (at least one), and the estimated bytes of the first; the scan
+    /// of the first row stops past `max_row` bytes. Decodes levels only.
+    pub(crate) fn plan(&mut self, n: usize, share: u64, max_row: u64) -> Result<RowPlan> {
+        self.guard(|inner| inner.plan(n, share, max_row))
+    }
+
     /// Reads the next rows, at most `n`, into `out`: fewer at the end of
-    /// the chunk, or if they hold more than `budget` levels (at least one
-    /// row then).
-    pub(crate) fn read(&mut self, n: usize, budget: usize, out: &mut LeafBatch) -> Result<()> {
-        self.guard(|inner| inner.read(n, budget, out))
+    /// the chunk.
+    pub(crate) fn read(&mut self, n: usize, out: &mut LeafBatch) -> Result<()> {
+        self.guard(|inner| inner.read(n, out))
     }
 
     /// Skips the next rows, at most `n`, and returns how many it skipped:

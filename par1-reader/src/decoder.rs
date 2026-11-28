@@ -354,6 +354,7 @@ impl FileDecoder {
         let chunk_options = ChunkOptions {
             verify_checksums: settings.verify_checksums,
             utf8: metadata.schema_options().utf8_mode,
+            max_row_bytes: settings.max_row_bytes,
             ..ChunkOptions::default()
         };
         let pad_chunks = needs_parquet_816_padding(

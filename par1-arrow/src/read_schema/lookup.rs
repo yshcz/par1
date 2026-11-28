@@ -146,12 +146,33 @@ fn with_type(field: &Field, data_type: DataType) -> FieldRef {
 }
 
 /// `node` with the leaves `selected` and the groups above them; `None`
-/// when none is under it. A map is kept whole when any of its leaves is
-/// selected.
+/// when none is under it.
+///
+/// A map with a selected leaf keeps its key whole, and of its value the
+/// selected leaves (the whole value when only leaves of the key are
+/// selected): a map cannot be read without its keys.
 pub(super) fn project(node: &ParquetField, selected: &[bool]) -> Option<ParquetField> {
     let (field, kind) = match &node.kind {
-        ParquetFieldKind::Primitive { .. } | ParquetFieldKind::Map { .. } => {
+        ParquetFieldKind::Primitive { .. } => {
             return any_selected(node, selected).then(|| node.clone());
+        }
+        ParquetFieldKind::Map { key, value } => {
+            if !any_selected(node, selected) {
+                return None;
+            }
+            let value = project(value, selected).unwrap_or_else(|| value.as_ref().clone());
+            let DataType::Map(entries, sorted) = node.field.data_type() else {
+                return Some(node.clone());
+            };
+            let kv = Fields::from(vec![Arc::clone(&key.field), Arc::clone(&value.field)]);
+            let entries = with_type(entries, DataType::Struct(kv));
+            (
+                with_type(&node.field, DataType::Map(entries, *sorted)),
+                ParquetFieldKind::Map {
+                    key: key.clone(),
+                    value: Box::new(value),
+                },
+            )
         }
         ParquetFieldKind::Struct { children } => {
             let children: Vec<ParquetField> = children

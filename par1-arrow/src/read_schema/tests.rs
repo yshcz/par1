@@ -1402,6 +1402,66 @@ fn projections_keep_parents() {
     assert_eq!(roots.project_leaves(&[3]).unwrap().leaves(), [3]);
 }
 
+#[test]
+fn projections_of_maps_keep_the_key_and_prune_the_value() {
+    // Leaves: 0 a, 1 m.key.k1, 2 m.key.k2, 3 m.value.v1, 4 m.value.v2.w,
+    // 5 m.value.v3, 6 n.key, 7 n.value.e (a list)
+    let parquet = descriptor(
+        "message m {
+            required int32 a;
+            optional group m (MAP) { repeated group key_value {
+                required group key { required int32 k1; optional binary k2 (STRING); }
+                optional group value {
+                    optional int64 v1;
+                    optional group v2 { optional double w; }
+                    required boolean v3;
+                }
+            } }
+            optional group n (MAP) { repeated group key_value {
+                required binary key (STRING);
+                optional group value (LIST) { repeated group list { optional int32 e; } }
+            } }
+        }",
+    );
+    let mapping = convert(&parquet);
+    let pq = par1_compat::schema::schema_descriptor_to_parquet(&parquet).unwrap();
+    for (leaves, read) in [
+        (vec![3], vec![1, 2, 3]),
+        (vec![4, 1], vec![1, 2, 4]),
+        (vec![2], vec![1, 2, 3, 4, 5]),
+        (vec![5, 3], vec![1, 2, 3, 5]),
+        (vec![7, 0], vec![0, 6, 7]),
+        (vec![6], vec![6, 7]),
+    ] {
+        let projected = mapping.project_leaves(&leaves).unwrap();
+        assert_eq!(projected.leaves(), read, "{leaves:?}");
+        // arrow-rs prunes the value the same way when the key is selected
+        let mask = ProjectionMask::leaves(&pq, read.iter().copied());
+        let theirs = parquet::arrow::parquet_to_arrow_schema_by_columns(&pq, mask, None).unwrap();
+        assert_eq!(
+            projected.schema().as_ref(),
+            &expected_schema(&theirs, false),
+            "{leaves:?}"
+        );
+        for leaf in 0..8 {
+            assert_eq!(
+                projected.field_for_leaf(leaf).is_some(),
+                read.contains(&leaf),
+                "{leaves:?}"
+            );
+        }
+    }
+    // The pruned entries type is that of the map field
+    let projected = mapping.project_leaves(&[4]).unwrap();
+    let DataType::Map(entries, _) = projected.schema().field(0).data_type() else {
+        panic!("not a map")
+    };
+    let DataType::Struct(kv) = entries.data_type() else {
+        panic!("not a struct")
+    };
+    assert_eq!(kv[1].data_type().to_string().matches("Struct").count(), 2);
+}
+
 // ---------------------------------------------------------------------------
 // Hostile schemas
 

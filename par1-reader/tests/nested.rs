@@ -108,6 +108,46 @@ fn shapes() -> Vec<(DataType, bool)> {
             struct_of(vec![field("v", Utf8View, true), field("n", Int16, true)]),
             true,
         ),
+        // Required nodes under optional ones: their slots under a null
+        // ancestor
+        (
+            struct_of(vec![field(
+                "r",
+                struct_of(vec![field("x", Int32, false), field("y", Utf8, true)]),
+                false,
+            )]),
+            true,
+        ),
+        (
+            list_of(
+                struct_of(vec![
+                    field("x", Int64, false),
+                    field("l", list_of(Int32, false), false),
+                ]),
+                true,
+            ),
+            true,
+        ),
+        (
+            struct_of(vec![
+                field("l", list_of(Utf8, false), false),
+                field("m", map_of(Int32, Int32, false), false),
+            ]),
+            true,
+        ),
+        (FixedSizeList(field("item", Int32, false), 2), true),
+        (
+            map_of(
+                Utf8,
+                struct_of(vec![
+                    field("a", Int32, true),
+                    field("b", list_of(Utf8, true), true),
+                    field("c", struct_of(vec![field("d", Int64, false)]), true),
+                ]),
+                true,
+            ),
+            true,
+        ),
     ]
 }
 
@@ -369,6 +409,9 @@ fn write_arrow_rs(batch: &RecordBatch, s: &Settings, rng: &mut StdRng) -> Bytes 
 struct Read {
     batch_size: usize,
     roots: Option<Vec<usize>>,
+    /// Leaves to project, as par1 resolves them (a map keeps its key),
+    /// which arrow-rs is given resolved.
+    leaves: Option<Vec<usize>>,
     offset: Option<usize>,
     limit: Option<usize>,
     /// A schema to read the file as, the same for both readers.
@@ -380,13 +423,14 @@ impl Read {
         Self {
             batch_size,
             roots: None,
+            leaves: None,
             offset: None,
             limit: None,
             schema: None,
         }
     }
 
-    fn random(rng: &mut StdRng, fields: usize, rows: usize) -> Self {
+    fn random(rng: &mut StdRng, file: &Bytes, fields: usize, rows: usize) -> Self {
         let roots = rng
             .random_bool(0.3)
             .then(|| {
@@ -395,16 +439,41 @@ impl Read {
                     .collect::<Vec<_>>()
             })
             .filter(|roots| !roots.is_empty());
+        let leaves = match roots {
+            Some(_) => None,
+            None => random_leaves(rng, file, 0.3),
+        };
         let mut pick = |p| rng.random_bool(p).then(|| rng.random_range(0..=rows + 3));
         let (offset, limit) = (pick(0.5), pick(0.4));
         Self {
             batch_size: *[1, 2, 7, 64, 333, 8192].choose(rng).unwrap(),
             roots,
+            leaves,
             offset,
             limit,
             schema: None,
         }
     }
+}
+
+/// With probability `p`, some leaves of `file`, each with probability one
+/// half, resolved as par1 projects them.
+fn random_leaves(rng: &mut StdRng, file: &Bytes, p: f64) -> Option<Vec<usize>> {
+    if !rng.random_bool(p) {
+        return None;
+    }
+    let metadata = ReaderMetadata::open(file, OpenConfig::default()).unwrap();
+    let mapping = metadata.leaf_mapping();
+    let all = mapping.resolve_projection(&Projection::All).unwrap();
+    let picked: Vec<usize> = all.into_iter().filter(|_| rng.random_bool(0.5)).collect();
+    if picked.is_empty() {
+        return None;
+    }
+    Some(
+        mapping
+            .resolve_projection(&Projection::leaves(picked))
+            .unwrap(),
+    )
 }
 
 fn theirs(file: &Bytes, read: &Read) -> Vec<RecordBatch> {
@@ -417,6 +486,10 @@ fn theirs(file: &Bytes, read: &Read) -> Vec<RecordBatch> {
         .with_batch_size(read.batch_size);
     if let Some(roots) = &read.roots {
         let mask = ProjectionMask::roots(builder.parquet_schema(), roots.iter().copied());
+        builder = builder.with_projection(mask);
+    }
+    if let Some(leaves) = &read.leaves {
+        let mask = ProjectionMask::leaves(builder.parquet_schema(), leaves.iter().copied());
         builder = builder.with_projection(mask);
     }
     if let Some(offset) = read.offset {
@@ -436,6 +509,9 @@ fn ours(file: &Bytes, read: &Read) -> Result<Vec<RecordBatch>> {
     let mut builder = ReadBuilder::new(metadata).with_batch_size(read.batch_size);
     if let Some(roots) = &read.roots {
         builder = builder.with_projection(Projection::roots(roots.iter().copied()));
+    }
+    if let Some(leaves) = &read.leaves {
+        builder = builder.with_projection(Projection::leaves(leaves.iter().copied()));
     }
     if let Some(offset) = read.offset {
         builder = builder.with_offset(offset);
@@ -496,7 +572,7 @@ fn random_nested_files_match_arrow_rs() {
             &context,
         );
         for _ in 0..3 {
-            let read = Read::random(&mut rng, batch.num_columns(), rows);
+            let read = Read::random(&mut rng, &file, batch.num_columns(), rows);
             compare(&file, &read, &context);
         }
     }
@@ -542,7 +618,7 @@ fn delta_and_split_leaves_match_arrow_rs() {
             &context,
         );
         for _ in 0..3 {
-            let read = Read::random(&mut rng, batch.num_columns(), rows);
+            let read = Read::random(&mut rng, &file, batch.num_columns(), rows);
             compare(&file, &read, &context);
         }
     }
@@ -834,7 +910,7 @@ fn rows_spanning_pages_match_arrow_rs() {
             &case,
         );
         for _ in 0..4 {
-            let read = Read::random(&mut rng, shapes.len(), rows);
+            let read = Read::random(&mut rng, &file, shapes.len(), rows);
             compare(&file, &read, &case);
         }
     }
@@ -999,13 +1075,8 @@ fn leaves_that_disagree_are_an_error() {
             .collect::<Result<Vec<_>>>()
             .expect_err("swapped leaves read without an error");
         let message = error.to_string();
-        assert!(
-            message.contains("disagree") || message.contains("rows"),
-            "{data_type}: {message}"
-        );
-        if what == "validity" {
-            assert!(message.contains(what), "{message}");
-        }
+        let want = format!("The leaves of field \"x\" disagree on its {what}");
+        assert!(message.contains(&want), "{data_type}: {message}");
     }
 }
 
@@ -1054,4 +1125,194 @@ fn row_counts_of_leaves_are_checked() {
         let result = read.collect::<Result<Vec<_>>>();
         assert!(result.is_err(), "{rows} {offset:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Required nodes under optional ones, projections of leaves, and budgets
+
+/// A file of `batch`, as the arrow-rs writer writes it by default.
+fn write_default(batch: &RecordBatch) -> Bytes {
+    let mut out = Vec::new();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), None).unwrap();
+    writer.write(batch).unwrap();
+    writer.close().unwrap();
+    Bytes::from(out)
+}
+
+#[test]
+fn required_fields_under_optional_ones_match_arrow_rs() {
+    use DataType::*;
+    // optional group s { required group r { required int32 x } }, s null
+    // in row 1: x has a slot there, not null, and r no validity
+    let r = struct_of(vec![field("x", Int32, false)]);
+    let DataType::Struct(r_fields) = &r else {
+        unreachable!()
+    };
+    let s_fields = Fields::from(vec![field("r", r.clone(), false)]);
+    let x: ArrayRef = Arc::new(Int32Array::from(vec![1, 0, 3]));
+    let r_array: ArrayRef = Arc::new(StructArray::new(r_fields.clone(), vec![x], None));
+    let s = StructArray::new(
+        s_fields,
+        vec![r_array],
+        Some(NullBuffer::from(vec![true, false, true])),
+    );
+    let batch = RecordBatch::try_from_iter([("s", Arc::new(s) as ArrayRef)]).unwrap();
+    let file = write_default(&batch);
+    for batch_size in [1, 2, 1024] {
+        compare(&file, &Read::all(batch_size), &"s.r.x");
+    }
+    let ours = ours(&file, &Read::all(16)).unwrap();
+    let s = ours[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    let r = s.column(0).as_any().downcast_ref::<StructArray>().unwrap();
+    assert_eq!(r.nulls(), None);
+    assert_eq!(r.column(0).nulls(), None);
+    let x = r.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(x.values(), &[1, 0, 3]);
+
+    // The shapes of required nodes under optional ones, nulls everywhere
+    let mut rng = StdRng::seed_from_u64(0x5eed_0107);
+    let shapes = shapes();
+    for case in 0..30 {
+        let (data_type, nullable) = shapes[15 + case % 5].clone();
+        let rows = *[1, 50, 700].choose(&mut rng).unwrap();
+        let p = *[0.3, 0.9].choose(&mut rng).unwrap();
+        let column = array(&mut rng, &data_type, rows, nullable, p);
+        let batch = RecordBatch::try_from_iter_with_nullable([("c", column, nullable)]).unwrap();
+        let settings = Settings::random(&mut rng);
+        let file = write_arrow_rs(&batch, &settings, &mut rng);
+        for batch_size in [1, 7, 4096] {
+            compare(
+                &file,
+                &Read::all(batch_size),
+                &(case, &settings, &data_type),
+            );
+        }
+    }
+}
+
+#[test]
+fn leaf_projections_match_arrow_rs() {
+    let mut rng = StdRng::seed_from_u64(0x5eed_0108);
+    let shapes = shapes();
+    for case in 0..12 {
+        let rows = *[1, 40, 300].choose(&mut rng).unwrap();
+        let mut fields = Vec::new();
+        let mut arrays = Vec::new();
+        for c in 0..3 {
+            let (data_type, nullable) = shapes[(case * 3 + c) % shapes.len()].clone();
+            arrays.push(array(&mut rng, &data_type, rows, nullable, 0.3));
+            fields.push(Field::new(format!("c{c}"), data_type, nullable));
+        }
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap();
+        let settings = Settings::random(&mut rng);
+        let file = write_arrow_rs(&batch, &settings, &mut rng);
+        let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let mapping = metadata.leaf_mapping();
+        let all = mapping.resolve_projection(&Projection::All).unwrap();
+        // Every leaf alone, then random sets
+        let mut sets: Vec<Vec<usize>> = all.iter().map(|&l| vec![l]).collect();
+        for _ in 0..4 {
+            sets.extend(random_leaves(&mut rng, &file, 1.0));
+        }
+        for set in sets {
+            let leaves = mapping
+                .resolve_projection(&Projection::leaves(set))
+                .unwrap();
+            let read = Read {
+                leaves: Some(leaves),
+                ..Read::all(*[1, 9, 1000].choose(&mut rng).unwrap())
+            };
+            compare(&file, &read, &(case, &settings, batch.schema()));
+        }
+    }
+}
+
+#[test]
+fn partial_map_projections_match_arrow_rs() {
+    use DataType::*;
+    let mut rng = StdRng::seed_from_u64(0x5eed_0109);
+    let value = struct_of(vec![
+        field("a", Int32, true),
+        field("b", list_of(Utf8, true), true),
+        field("c", Int64, false),
+    ]);
+    let data_type = map_of(Utf8, value, true);
+    let column = array(&mut rng, &data_type, 500, true, 0.2);
+    let batch = RecordBatch::try_from_iter([("m", column)]).unwrap();
+    let file = write_default(&batch);
+    // Leaves: 0 key, 1 a, 2 b, 3 c. arrow-rs needs the key; par1 adds it
+    for (named, read) in [
+        (vec![0, 2], vec![0, 2]),
+        (vec![1], vec![0, 1]),
+        (vec![3, 1], vec![0, 1, 3]),
+        (vec![0], vec![0, 1, 2, 3]),
+    ] {
+        let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let leaves = metadata
+            .leaf_mapping()
+            .resolve_projection(&Projection::leaves(named.clone()))
+            .unwrap();
+        assert_eq!(leaves, read, "{named:?}");
+        let theirs = theirs(
+            &file,
+            &Read {
+                leaves: Some(read.clone()),
+                ..Read::all(100)
+            },
+        );
+        let ours: Vec<RecordBatch> = ReadBuilder::new(metadata)
+            .with_batch_size(100)
+            .with_projection(Projection::leaves(named.clone()))
+            .build_reader(file.clone())
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_same_rows(&ours, &theirs, &named);
+    }
+}
+
+/// `struct { a: list<bool>, b: list<bool> }` with `a` always empty and `b`
+/// holding many elements per row: the batches are cut so that the levels
+/// and values of every leaf stay within the batch budget, not paced by `a`.
+#[test]
+fn rows_of_many_elements_cut_batches() {
+    use DataType::*;
+    let (rows, per_row) = (680, 10_000);
+    let item = field("item", Boolean, true);
+    let empty = ListArray::new(
+        item.clone(),
+        OffsetBuffer::new(vec![0i32; rows + 1].into()),
+        Arc::new(BooleanArray::from(Vec::<bool>::new())),
+        None,
+    );
+    let offsets: Vec<i32> = (0..=rows).map(|r| (r * per_row) as i32).collect();
+    let values: Vec<bool> = (0..rows * per_row).map(|i| i % 3 == 0).collect();
+    let full = ListArray::new(
+        item.clone(),
+        OffsetBuffer::new(offsets.into()),
+        Arc::new(BooleanArray::from(values)),
+        None,
+    );
+    let list = list_of(Boolean, true);
+    let fields = Fields::from(vec![field("a", list.clone(), true), field("b", list, true)]);
+    let s = StructArray::new(fields, vec![Arc::new(empty), Arc::new(full)], None);
+    let batch = RecordBatch::try_from_iter([("s", Arc::new(s) as ArrayRef)]).unwrap();
+    let file = write_default(&batch);
+    let read = Read::all(8192);
+    let ours = ours(&file, &read).unwrap();
+    // A row of `b` is estimated at 3 bytes a level: the default soft target
+    // of 16 MiB holds fewer than 560 of them
+    assert!(ours.len() >= 2, "{} batches", ours.len());
+    for batch in &ours {
+        assert!(
+            batch.num_rows() * per_row * 3 <= 16 << 20,
+            "{}",
+            batch.num_rows()
+        );
+    }
+    assert_same_rows(&ours, &theirs(&file, &read), &"many elements");
 }

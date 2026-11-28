@@ -2,6 +2,12 @@
 //! leaves: each node reads its slots, validity and offsets from the levels
 //! of the first leaf below it, checks that every other leaf below it gives
 //! the same, and builds its array over its children's.
+//!
+//! Only a nullable node (an optional Parquet field) has a validity, from its
+//! own definition level. A node that is not nullable has none: its slots
+//! under a null struct above hold the default value (zero, empty) or an
+//! empty list, and those a null or empty fixed-size list above is padded
+//! with too. The arrays are valid for the checked constructors.
 
 use std::sync::Arc;
 
@@ -11,6 +17,7 @@ use arrow_array::{
 };
 use arrow_buffer::bit_chunk_iterator::BitChunks;
 use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow_data::ArrayData;
 use arrow_data::transform::MutableArrayData;
 use arrow_schema::{ArrowError, DataType, FieldRef};
 use par1_format::errors::{ParquetError, Result};
@@ -20,20 +27,64 @@ use super::{ListLayout, NestedLeaf, Node, NodeKind};
 use crate::column::LeafBatch;
 
 /// The buffers of the checks of the leaves after the first, reused from
-/// batch to batch.
-#[derive(Debug, Default)]
+/// batch to batch, and the limit on the padding of fixed-size lists.
+#[derive(Debug)]
 pub(super) struct Scratch {
-    bits: Option<BooleanBufferBuilder>,
+    bits: BooleanBufferBuilder,
     offsets: Vec<i32>,
+    large_offsets: Vec<i64>,
+    /// The most estimated bytes the null elements that pad the null and
+    /// empty lists of a fixed-size list may take: the limit on one row,
+    /// which bounds a planned batch.
+    max_padding: u64,
 }
 
 impl Scratch {
+    pub(super) fn new(max_padding: u64) -> Self {
+        Self {
+            bits: BooleanBufferBuilder::new(0),
+            offsets: Vec::new(),
+            large_offsets: Vec::new(),
+            max_padding,
+        }
+    }
+
     fn bits(&mut self) -> &mut BooleanBufferBuilder {
-        let bits = self
-            .bits
-            .get_or_insert_with(|| BooleanBufferBuilder::new(0));
-        bits.truncate(0);
-        bits
+        self.bits.truncate(0);
+        &mut self.bits
+    }
+
+    /// Frees the buffers that hold room for more than `max_bytes`.
+    pub(super) fn release(&mut self, max_bytes: usize) {
+        if self.bits.capacity() / 8 > max_bytes {
+            self.bits = BooleanBufferBuilder::new(0);
+        }
+        if self.offsets.capacity() * 4 > max_bytes {
+            self.offsets = Vec::new();
+        }
+        if self.large_offsets.capacity() * 8 > max_bytes {
+            self.large_offsets = Vec::new();
+        }
+    }
+}
+
+/// The offsets of a list array: `i32` or `i64`.
+trait Offset: OffsetSizeTrait {
+    /// The offsets and validity of the checks of `scratch`.
+    fn scratch(scratch: &mut Scratch) -> (&mut Vec<Self>, &mut BooleanBufferBuilder);
+}
+
+impl Offset for i32 {
+    fn scratch(scratch: &mut Scratch) -> (&mut Vec<Self>, &mut BooleanBufferBuilder) {
+        scratch.bits.truncate(0);
+        (&mut scratch.offsets, &mut scratch.bits)
+    }
+}
+
+impl Offset for i64 {
+    fn scratch(scratch: &mut Scratch) -> (&mut Vec<Self>, &mut BooleanBufferBuilder) {
+        scratch.bits.truncate(0);
+        (&mut scratch.large_offsets, &mut scratch.bits)
     }
 }
 
@@ -79,17 +130,24 @@ fn nulls(bits: BooleanBufferBuilder) -> Option<NullBuffer> {
     Some(NullBuffer::new(bits.finish())).filter(|n| n.null_count() > 0)
 }
 
-/// The leaves of `node` and their batches.
+/// The leaves of `node` and their batches: the first, and the others.
+#[expect(
+    clippy::type_complexity,
+    reason = "a pair and an iterator of the same pairs"
+)]
 fn leaves_of<'a>(
     node: &Node,
     leaves: &'a [NestedLeaf],
     batches: &'a [LeafBatch],
-) -> Result<impl Iterator<Item = (&'a NestedLeaf, &'a LeafBatch)>> {
-    match (
-        leaves.get(node.leaves.clone()),
-        batches.get(node.leaves.clone()),
-    ) {
-        (Some(l), Some(b)) if !l.is_empty() => Ok(l.iter().zip(b)),
+) -> Result<(
+    (&'a NestedLeaf, &'a LeafBatch),
+    impl Iterator<Item = (&'a NestedLeaf, &'a LeafBatch)>,
+)> {
+    let range = node.leaves.clone();
+    match (leaves.get(range.clone()), batches.get(range)) {
+        (Some([leaf, rest @ ..]), Some([batch, others @ ..])) => {
+            Ok(((leaf, batch), rest.iter().zip(others)))
+        }
         _ => Err(ParquetError::General(format!(
             "The field {:?} has no leaf",
             node.field.name()
@@ -125,19 +183,18 @@ pub(super) fn assemble(
                 StructArray::try_new(fields.clone(), children, nulls).map_err(arrow_error(node))?;
             Ok(Arc::new(array))
         }
-        NodeKind::List { layout, element } => {
-            let (offsets, validity) = lists(node, leaves, batches, scratch)?;
-            let values = assemble(element, leaves, batches, scratch)?;
-            check_elements(node, &offsets, &values)?;
-            list_array(node, layout, offsets, validity, values)
-        }
+        NodeKind::List {
+            layout,
+            element,
+            pad,
+        } => list_array(node, layout, element, *pad, leaves, batches, scratch),
         NodeKind::Map {
             entries,
             sorted,
             key,
             value,
         } => {
-            let (offsets, validity) = lists(node, leaves, batches, scratch)?;
+            let (offsets, validity) = lists::<i32>(node, leaves, batches, scratch)?;
             let keys = assemble(key, leaves, batches, scratch)?;
             let values = assemble(value, leaves, batches, scratch)?;
             if keys.null_count() > 0 {
@@ -153,14 +210,9 @@ pub(super) fn assemble(
                 .map_err(arrow_error(node))?;
             check_elements(node, &offsets, &entries_array)?;
             let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
-            let array = MapArray::try_new(
-                entries.clone(),
-                offsets,
-                entries_array,
-                nulls(validity),
-                *sorted,
-            )
-            .map_err(arrow_error(node))?;
+            let array =
+                MapArray::try_new(entries.clone(), offsets, entries_array, validity, *sorted)
+                    .map_err(arrow_error(node))?;
             Ok(Arc::new(array))
         }
     }
@@ -174,13 +226,10 @@ fn struct_validity(
     batches: &[LeafBatch],
     scratch: &mut Scratch,
 ) -> Result<Option<NullBuffer>> {
-    let mut iter = leaves_of(node, leaves, batches)?;
-    let Some((leaf, batch)) = iter.next() else {
-        return Ok(None);
-    };
+    let ((leaf, batch), others) = leaves_of(node, leaves, batches)?;
     let mut bits = BooleanBufferBuilder::new(0);
     let (slots, set) = slot_bits(&slot_levels(node, leaf, batch), node.def, &mut bits)?;
-    for (leaf, batch) in iter {
+    for (leaf, batch) in others {
         let other = scratch.bits();
         let (n, s) = slot_bits(&slot_levels(node, leaf, batch), node.def, other)?;
         if n != slots || s != set || !same_bits(bits.as_slice(), other.as_slice(), slots) {
@@ -193,64 +242,60 @@ fn struct_validity(
     })
 }
 
-/// The offsets (from 0) and validity of the lists (or maps) of `node` from
-/// its first leaf, after checking that the others give the same.
-fn lists(
+/// The offsets (from 0) and, if it is nullable, the validity of the lists
+/// (or maps) of `node` from its first leaf, after checking that the others
+/// give the same.
+fn lists<O: Offset>(
     node: &Node,
     leaves: &[NestedLeaf],
     batches: &[LeafBatch],
     scratch: &mut Scratch,
-) -> Result<(Vec<i32>, BooleanBufferBuilder)> {
+) -> Result<(Vec<O>, Option<NullBuffer>)> {
     let list = ListLevels {
         slot_def: node.slot_def,
         elem_def: node.def,
         rep: node.rep,
     };
-    let mut iter = leaves_of(node, leaves, batches)?;
-    let mut offsets = vec![0];
+    let ((_, batch), others) = leaves_of(node, leaves, batches)?;
+    let mut offsets = vec![O::usize_as(0)];
     let mut validity = BooleanBufferBuilder::new(0);
-    let Some((_, batch)) = iter.next() else {
-        return Ok((offsets, validity));
-    };
+    let nullable = node.nullable;
     let lists = list_offsets(
         batch.def(),
         &batch.rep,
         list,
-        node.nullable.then_some(&mut validity),
+        nullable.then_some(&mut validity),
         &mut offsets,
     )?;
-    if !node.nullable {
-        validity.append_n(lists, true);
-    }
-    for (_, batch) in iter {
-        let other = &mut scratch.offsets;
+    for (_, batch) in others {
+        let (other, bits) = O::scratch(scratch);
         other.clear();
-        other.push(0);
-        let bits = scratch
-            .bits
-            .get_or_insert_with(|| BooleanBufferBuilder::new(0));
-        bits.truncate(0);
+        other.push(O::usize_as(0));
         list_offsets(
             batch.def(),
             &batch.rep,
             list,
-            node.nullable.then_some(&mut *bits),
+            nullable.then_some(&mut *bits),
             other,
         )?;
         if *other != offsets {
             return Err(disagree(node, "list lengths"));
         }
-        if node.nullable && !same_bits(validity.as_slice(), bits.as_slice(), lists) {
+        if nullable && !same_bits(validity.as_slice(), bits.as_slice(), lists) {
             return Err(disagree(node, "validity"));
         }
     }
-    Ok((offsets, validity))
+    Ok((offsets, nulls(validity)))
 }
 
 /// Checks that the lists of `offsets` hold exactly the elements of `values`.
-fn check_elements(node: &Node, offsets: &[i32], values: &dyn Array) -> Result<()> {
-    let elements = offsets.last().copied().unwrap_or(0);
-    if usize::try_from(elements).ok() != Some(values.len()) {
+fn check_elements<O: OffsetSizeTrait>(
+    node: &Node,
+    offsets: &[O],
+    values: &dyn Array,
+) -> Result<()> {
+    let elements = offsets.last().and_then(|o| o.to_usize()).unwrap_or(0);
+    if elements != values.len() {
         return Err(ParquetError::General(format!(
             "The lists of field {:?} hold {elements} elements, their leaves {}",
             node.field.name(),
@@ -260,32 +305,43 @@ fn check_elements(node: &Node, offsets: &[i32], values: &dyn Array) -> Result<()
     Ok(())
 }
 
-/// The list array of `layout` of the lists `offsets` (from 0, ascending, as
-/// [`list_offsets`] makes them) of `values`.
+/// The list array of `layout` of the list node `node` of `element`, whose
+/// null or empty lists `pad` estimated bytes each if it is a fixed-size
+/// list; the offsets come out of the levels in the width of the array.
 fn list_array(
     node: &Node,
     layout: &ListLayout,
-    offsets: Vec<i32>,
-    validity: BooleanBufferBuilder,
-    values: ArrayRef,
+    element: &Node,
+    pad: u64,
+    leaves: &[NestedLeaf],
+    batches: &mut [LeafBatch],
+    scratch: &mut Scratch,
 ) -> Result<ArrayRef> {
-    let nulls = nulls(validity);
-    let widen = |offsets: Vec<i32>| offsets.into_iter().map(i64::from).collect::<Vec<_>>();
+    macro_rules! build {
+        ($o:ty, $make:ident, $field:expr) => {{
+            let (offsets, nulls) = lists::<$o>(node, leaves, batches, scratch)?;
+            let values = assemble(element, leaves, batches, scratch)?;
+            check_elements(node, &offsets, &values)?;
+            Arc::new($make::<$o>(node, $field, offsets, nulls, values)?) as ArrayRef
+        }};
+    }
     Ok(match layout {
-        ListLayout::List(f) => Arc::new(list::<i32>(node, f, offsets, nulls, values)?),
-        ListLayout::LargeList(f) => Arc::new(list::<i64>(node, f, widen(offsets), nulls, values)?),
-        ListLayout::ListView(f) => Arc::new(GenericListViewArray::from(list::<i32>(
-            node, f, offsets, nulls, values,
-        )?)),
-        ListLayout::LargeListView(f) => Arc::new(GenericListViewArray::from(list::<i64>(
-            node,
-            f,
-            widen(offsets),
-            nulls,
-            values,
-        )?)),
+        ListLayout::List(f) => build!(i32, list, f),
+        ListLayout::LargeList(f) => build!(i64, list, f),
+        ListLayout::ListView(f) => build!(i32, list_view, f),
+        ListLayout::LargeListView(f) => build!(i64, list_view, f),
         ListLayout::FixedSizeList(f, size) => {
-            Arc::new(fixed_size_list(node, f, *size, &offsets, nulls, values)?)
+            let (offsets, nulls) = lists::<i32>(node, leaves, batches, scratch)?;
+            let values = assemble(element, leaves, batches, scratch)?;
+            check_elements(node, &offsets, &values)?;
+            let fixed = Fixed {
+                size: *size,
+                pad,
+                max_padding: scratch.max_padding,
+            };
+            Arc::new(fixed_size_list(
+                node, element, f, fixed, &offsets, nulls, values,
+            )?)
         }
     })
 }
@@ -302,52 +358,142 @@ fn list<O: OffsetSizeTrait>(
     GenericListArray::try_new(field.clone(), offsets, values, nulls).map_err(arrow_error(node))
 }
 
-/// The fixed-size lists of `size` of the lists `offsets` of `values`, as
-/// arrow-rs reads them: a list with elements must have `size`, and a list
-/// without (null, or empty) gets `size` null elements.
-fn fixed_size_list(
+/// The list views of the lists `offsets` (from 0, ascending, as
+/// [`list_offsets`] makes them) of `values`: their offsets are all of
+/// `offsets` but the last, without a copy.
+fn list_view<O: OffsetSizeTrait>(
     node: &Node,
     field: &FieldRef,
+    offsets: Vec<O>,
+    nulls: Option<NullBuffer>,
+    values: ArrayRef,
+) -> Result<GenericListViewArray<O>> {
+    let lists = offsets.len().saturating_sub(1);
+    let mut sizes: Vec<O> = Vec::new();
+    sizes.try_reserve_exact(lists).map_err(|e| {
+        ParquetError::General(format!(
+            "cannot allocate the sizes of {lists} list views: {e}"
+        ))
+    })?;
+    sizes.extend(offsets.windows(2).map(|w| w[1] - w[0]));
+    let offsets = ScalarBuffer::from(offsets).slice(0, lists);
+    GenericListViewArray::try_new(field.clone(), offsets, sizes.into(), values, nulls)
+        .map_err(arrow_error(node))
+}
+
+/// The size of a fixed-size list, the estimated bytes each null or empty
+/// list of it is padded with, and the most all of those may take.
+struct Fixed {
     size: i32,
+    pad: u64,
+    max_padding: u64,
+}
+
+/// The fixed-size lists of `fixed.size` of the lists `offsets` of `values`
+/// (of the node `element`), as arrow-rs reads them: a list with elements
+/// must have `size`, and a list without (null, or empty) gets `size` null
+/// elements, or elements of the default value if the element is not
+/// nullable.
+///
+/// The padding is bounded before anything is allocated for it: its
+/// estimate must be within the limit on one row, which a planned batch,
+/// whose estimate counts it, never passes.
+fn fixed_size_list(
+    node: &Node,
+    element: &Node,
+    field: &FieldRef,
+    fixed: Fixed,
     offsets: &[i32],
     nulls: Option<NullBuffer>,
     values: ArrayRef,
 ) -> Result<FixedSizeListArray> {
+    let size = fixed.size;
     let misaligned = |len: i32| {
         ParquetError::General(format!(
             "A list of field {:?} has {len} elements, not {size}",
             node.field.name()
         ))
     };
-    let mut padded = false;
+    let mut padded = 0usize;
     for w in offsets.windows(2) {
-        let len = w[1] - w[0];
-        match len {
-            0 => padded |= size > 0,
+        // Ascending offsets: no overflow
+        match w[1] - w[0] {
+            0 => padded += usize::from(size > 0),
             l if l == size => {}
             l => return Err(misaligned(l)),
         }
     }
-    let values = match padded {
-        false => values,
-        true => {
-            let size = usize::try_from(size).map_err(|_| misaligned(0))?;
-            let lists = offsets.len() - 1;
-            let data = values.to_data();
-            let capacity = lists.checked_mul(size).ok_or_else(|| misaligned(0))?;
-            let mut out = MutableArrayData::try_new(vec![&data], true, capacity)
-                .map_err(arrow_error(node))?;
-            for w in offsets.windows(2) {
-                // Ascending offsets within `values` (checked by the caller)
-                let (start, end) = (w[0] as usize, w[1] as usize);
-                match start == end {
-                    true => out.try_extend_nulls(size),
-                    false => out.try_extend(0, start, end),
-                }
-                .map_err(arrow_error(node))?;
-            }
-            make_array(out.freeze())
+    if padded == 0 {
+        return FixedSizeListArray::try_new(field.clone(), size, values, nulls)
+            .map_err(arrow_error(node));
+    }
+
+    let size_len = usize::try_from(size).map_err(|_| misaligned(0))?;
+    let bytes = (padded as u64).checked_mul(fixed.pad);
+    if bytes.is_none_or(|b| b > fixed.max_padding) {
+        return Err(ParquetError::General(format!(
+            "The {padded} null or empty lists of the fixed-size list {:?} of size {size} are \
+             padded with an estimated {} bytes or more of null elements, past the limit of {} \
+             bytes on one row",
+            node.field.name(),
+            bytes.unwrap_or(u64::MAX),
+            fixed.max_padding
+        )));
+    }
+    let lists = offsets.len() - 1;
+    let capacity = lists.checked_mul(size_len).ok_or_else(|| misaligned(0))?;
+    let data = values.to_data();
+    let mut out =
+        MutableArrayData::try_new(vec![&data], true, capacity).map_err(arrow_error(node))?;
+    for w in offsets.windows(2) {
+        // Ascending offsets within `values` (checked by the caller)
+        let (start, end) = (w[0] as usize, w[1] as usize);
+        match start == end {
+            true => out.try_extend_nulls(size_len),
+            false => out.try_extend(0, start, end),
         }
+        .map_err(arrow_error(node))?;
+    }
+    let (padded, _) = strip_nulls(element, out.freeze())?;
+    FixedSizeListArray::try_new(field.clone(), size, make_array(padded), nulls)
+        .map_err(arrow_error(node))
+}
+
+/// `data`, the array of `node` padded with nulls, without the validity of
+/// the nodes in it that are not nullable (and whether it changed): their
+/// padded slots hold zeros, empty values or empty lists, as
+/// [`MutableArrayData`] pads them.
+///
+/// Padding gives slots to the fields of a struct and the elements of a
+/// fixed-size list; a list of offsets or a map gets empty lists, and no
+/// element.
+fn strip_nulls(node: &Node, data: ArrayData) -> Result<(ArrayData, bool)> {
+    let children: &[Node] = match &node.kind {
+        NodeKind::Struct { children, .. } => children,
+        NodeKind::List {
+            layout: ListLayout::FixedSizeList(..),
+            element,
+            ..
+        } => std::slice::from_ref(element.as_ref()),
+        _ => &[],
     };
-    FixedSizeListArray::try_new(field.clone(), size, values, nulls).map_err(arrow_error(node))
+    let drop = !node.nullable && data.nulls().is_some();
+    let mut changed = drop;
+    let mut child_data = Vec::with_capacity(children.len());
+    for (child, child_node) in data.child_data().iter().zip(children) {
+        let (stripped, child_changed) = strip_nulls(child_node, child.clone())?;
+        changed |= child_changed;
+        child_data.push(stripped);
+    }
+    if !changed {
+        return Ok((data, false));
+    }
+    let mut builder = data.into_builder();
+    if !children.is_empty() {
+        builder = builder.child_data(child_data);
+    }
+    if drop {
+        builder = builder.nulls(None);
+    }
+    Ok((builder.build().map_err(arrow_error(node))?, true))
 }

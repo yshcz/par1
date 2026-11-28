@@ -474,9 +474,11 @@ impl ArrowSchemaMapping {
 
     /// The mapping of the leaves `leaves` only, with the groups above them
     /// and in schema order (the order of `leaves` and repeats do not
-    /// matter). A map is kept whole when any of its leaves is in `leaves`;
-    /// a top-level field without a selected leaf is left out. The schema
-    /// keeps its metadata.
+    /// matter). A map with a leaf in `leaves` keeps all of its key, and of
+    /// its value the leaves in `leaves` (all of it when only leaves of the
+    /// key are): the leaves of the key become part of the mapping's
+    /// [`Self::leaves`]. A top-level field without a selected leaf is left
+    /// out. The schema keeps its metadata.
     ///
     /// Fails on a leaf this mapping does not read.
     pub fn project_leaves(&self, leaves: &[usize]) -> Result<Self> {

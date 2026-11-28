@@ -12,7 +12,7 @@ use par1_format::schema::ColumnDescriptor;
 
 use super::{DecodeMetrics, TaskReport};
 use crate::column::{ChunkMeta, ChunkOptions, ColumnChunkReader, LeafReader};
-use crate::nested::{NestedField, NestedReader};
+use crate::nested::{BatchBudget, NestedField, NestedReader, row_too_large};
 
 /// A leaf column a projected column is read from.
 #[derive(Debug)]
@@ -130,9 +130,10 @@ enum Columns {
 /// A batch is shorter than the batch size also when a column cannot hold
 /// more of the rows in one array (a `Utf8` or `Binary` column past the
 /// 2 GiB of its 32-bit offsets, a `FixedSizeBinary` column past 2 GiB of
-/// values), or when the rows of a nested column hold many values (see
-/// `NestedReader::read`): the batch is cut to the rows every column holds,
-/// and the next one starts after them.
+/// values), or when the rows of the nested columns hold more than the
+/// estimated bytes of a batch (see `crate::nested`): the batch is cut to
+/// the rows every column holds, and the next one starts after them. A row
+/// of nested columns past the limit on one row is an error.
 #[derive(Debug)]
 pub struct DecodeTask {
     row_group: usize,
@@ -293,11 +294,13 @@ impl DecodeTask {
         }
     }
 
-    /// Makes the reader of `column` from its chunks.
+    /// Makes the reader of `column` from its chunks, its batches of
+    /// `budget` if it is nested.
     fn reader(
         &self,
         column: &DecodeColumn,
         chunks: &mut impl Iterator<Item = TaskChunk>,
+        budget: &BatchBudget,
     ) -> Result<Reader> {
         let mut chunk = || {
             chunks.next().ok_or_else(|| {
@@ -333,7 +336,11 @@ impl DecodeTask {
                 plan.shape.clone(),
             )?);
         }
-        Ok(Reader::Nested(NestedReader::new(Arc::clone(field), leaves)))
+        Ok(Reader::Nested(NestedReader::new(
+            Arc::clone(field),
+            leaves,
+            budget,
+        )))
     }
 
     /// Makes the column readers and skips the rows before the range.
@@ -341,8 +348,14 @@ impl DecodeTask {
         let mut readers = Vec::with_capacity(self.columns.len());
         let mut chunks = chunks.into_iter();
         let columns = Arc::clone(&self.columns);
+        let weight = columns
+            .iter()
+            .filter_map(|c| c.nested.as_ref())
+            .map(|f| f.weight())
+            .fold(0, u64::saturating_add);
+        let budget = BatchBudget::new(weight, self.options.max_row_bytes);
         for column in columns.iter() {
-            let mut reader = self.reader(column, &mut chunks)?;
+            let mut reader = self.reader(column, &mut chunks, &budget)?;
             let skip = self.row_range.start;
             if skip > 0 {
                 let skipped = reader.skip(skip)?;
@@ -383,11 +396,31 @@ impl DecodeTask {
 
         // Rows a column holds already from the last read bound the batch,
         // so that each column contributes one array, without a copy.
-        let want = pending
+        let mut want = pending
             .iter()
             .flatten()
             .map(|a| a.len())
             .fold(want, usize::min);
+        // The nested columns to read say how many rows fit in the batch
+        // budget, before any value is decoded
+        let mut first_row = 0u64;
+        let mut max_row = None;
+        for (reader, held) in readers.iter_mut().zip(pending.iter()) {
+            if let (Reader::Nested(r), None) = (reader, held) {
+                let plan = r.plan(want)?;
+                want = want.min(plan.rows.max(1));
+                first_row = first_row.saturating_add(plan.first_row_bytes);
+                max_row = Some(r.max_row());
+            }
+        }
+        if let Some(max_row) = max_row.filter(|&m| first_row > m) {
+            let row = format!(
+                "Row {} of row group {}",
+                self.row_range.start + self.rows_emitted,
+                self.row_group
+            );
+            return Err(row_too_large(first_row, max_row, &row));
+        }
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(readers.len());
         let mut rows = want;
         for ((reader, held), column) in readers

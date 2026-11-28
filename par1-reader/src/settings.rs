@@ -35,9 +35,11 @@ use crate::selection::RowSelection;
 /// A projection is a set: the fields come out in the order of the schema,
 /// whatever the order they are named in, and a field named twice, or named
 /// whole and through a leaf under it, is read once. Naming some leaves of a
-/// struct reads the struct with those children only; naming any leaf of a
-/// map reads the whole map. A name, path, id or index that selects nothing
-/// the Arrow schema reads fails the build, naming it.
+/// struct reads the struct with those children only. Naming any leaf of a
+/// map reads all of its key, and of its value the leaves named (all of the
+/// value when only leaves of the key are named): a map is not read without
+/// its keys. A name, path, id or index that selects nothing the Arrow schema
+/// reads fails the build, naming it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Projection {
@@ -144,8 +146,9 @@ impl ResolvedProjection {
 /// the projection, and a field, path, id or leaf named twice, or a field
 /// named both whole and through a leaf under it, is read once: a
 /// projection is a set. A selection of some leaves of a group keeps the
-/// group with those leaves only, except a map, which is read whole once any
-/// of its leaves is selected.
+/// group with those leaves only, except the key of a map, which is read
+/// whole once any leaf of the map is selected (and the whole value when
+/// none of its leaves is).
 ///
 /// - [`Projection::Names`] are the names of top-level fields of the Arrow
 ///   schema (the Parquet names, unless a requested schema renamed them); a
@@ -385,6 +388,8 @@ pub(crate) struct ReadSettings {
     pub(crate) prefetch_bytes: u64,
     pub(crate) io_hints: Option<IoHints>,
     pub(crate) verify_checksums: bool,
+    /// [`ChunkOptions::max_row_bytes`]; not on the builder yet.
+    pub(crate) max_row_bytes: usize,
 }
 
 impl Default for ReadSettings {
@@ -405,6 +410,7 @@ impl Default for ReadSettings {
             prefetch_bytes: 64 * 1024 * 1024,
             io_hints: None,
             verify_checksums: false,
+            max_row_bytes: crate::column::DEFAULT_MAX_ROW_BYTES,
         }
     }
 }
@@ -563,6 +569,15 @@ impl ReadBuilder {
     /// mismatch is [`ParquetError::ChecksumMismatch`].
     pub fn with_verify_checksums(mut self, verify: bool) -> Self {
         self.settings.verify_checksums = verify;
+        self
+    }
+
+    /// The limit on the estimated bytes of one row of the nested columns
+    /// ([`ChunkOptions::max_row_bytes`]), for tests until the builder has
+    /// it.
+    #[cfg(test)]
+    pub(crate) fn with_max_row_bytes(mut self, max_bytes: usize) -> Self {
+        self.settings.max_row_bytes = max_bytes;
         self
     }
 

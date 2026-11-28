@@ -255,6 +255,12 @@ impl Pages {
         self.file_offset.saturating_add(at as u64)
     }
 
+    /// Whether [`Self::body`] decompresses `body` into a buffer of its own,
+    /// rather than slicing the chunk.
+    pub(super) fn decompresses(&self, body: &Body) -> bool {
+        self.decompressor.is_some() && body.compressed
+    }
+
     /// The body of the page `body` (read by [`Self::next`]), its checksum
     /// verified if that is asked for and the page has one, decompressed.
     ///

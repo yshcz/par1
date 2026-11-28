@@ -1,8 +1,9 @@
 //! Kernels of the levels of nested columns, under the
-//! [decoding contract](crate#decoding-contract): where rows start, whether
-//! the levels of a leaf fit the lists above it, which levels are slots of a
-//! node of the Arrow array being assembled and whether those are valid, and
-//! the offsets of lists.
+//! [decoding contract](crate#decoding-contract): the repetition levels of a
+//! page and where its rows start ([`RepDecoder`], [`find_row_start`]),
+//! whether the levels of a leaf fit the lists above it, which levels are
+//! slots of a node of the Arrow array being assembled and whether those are
+//! valid, and the offsets of lists.
 //!
 //! Levels arrive decoded to bytes ([`LevelDecoder::decode`](super::LevelDecoder::decode)),
 //! one definition level and (with repetition) one repetition level each. A
@@ -16,11 +17,171 @@
 //! A definition level of `None` stands for levels all at the maximum, at or
 //! above every level a kernel compares them with.
 
+use arrow_array::OffsetSizeTrait;
 use arrow_buffer::BooleanBufferBuilder;
 use par1_format::errors::{ParquetError, Result};
+use par1_format::types::Encoding;
 
 use crate::buffers::{reserve, reserve_bits};
-use crate::levels::count_eq;
+use crate::levels::{LevelDecoder, count_eq, level_bit_width};
+use crate::rle::{HybridDecoder, split_length_prefixed};
+
+/// Decoder of the repetition levels of a data page, which skips rows a run
+/// at a time ([`Self::skip_rows`]).
+///
+/// The levels are RLE / bit-packing hybrid encoded, but for the deprecated
+/// `BIT_PACKED` encoding of Data Page v1 (decoded by a [`LevelDecoder`]), in
+/// which every level takes its bits in the page.
+#[derive(Debug, Clone)]
+pub struct RepDecoder<'a> {
+    inner: RepInner<'a>,
+    max_level: u8,
+}
+
+#[derive(Debug, Clone)]
+enum RepInner<'a> {
+    Hybrid(HybridDecoder<'a>),
+    Levels(LevelDecoder<'a>),
+}
+
+/// What [`RepDecoder::skip_rows`] passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowSkip {
+    /// The levels skipped.
+    pub levels: usize,
+    /// The levels of repetition level 0 among them: the rows started.
+    pub rows: usize,
+    /// Whether the skip ended before a level of repetition level 0, rather
+    /// than at the end of the levels it was given.
+    pub at_row_start: bool,
+}
+
+/// Levels unpacked at a time by [`RepDecoder::skip_rows`] outside RLE runs.
+const SKIP_BLOCK: usize = 256;
+
+impl<'a> RepDecoder<'a> {
+    /// A decoder of levels up to `max_level` RLE / bit-packing hybrid
+    /// encoded in `data`, without length prefix: a Data Page v2 level block.
+    pub fn rle(data: &'a [u8], max_level: u8) -> Result<Self> {
+        let inner = match max_level {
+            0 => RepInner::Levels(LevelDecoder::rle(data, 0)?),
+            _ => RepInner::Hybrid(HybridDecoder::new(data, level_bit_width(max_level))?),
+        };
+        Ok(Self { inner, max_level })
+    }
+
+    /// A decoder of the `num_values` levels up to `max_level` at the start
+    /// of the data `data` of a Data Page v1, in `encoding` (`RLE` or
+    /// `BIT_PACKED`), and the bytes after them, as [`LevelDecoder::v1`].
+    pub fn v1(
+        encoding: Encoding,
+        data: &'a [u8],
+        max_level: u8,
+        num_values: usize,
+    ) -> Result<(Self, &'a [u8])> {
+        if max_level > 0 && encoding == Encoding::RLE {
+            let (block, rest) = split_length_prefixed(data, "levels")?;
+            return Ok((Self::rle(block, max_level)?, rest));
+        }
+        let (levels, rest) = LevelDecoder::v1(encoding, data, max_level, num_values)?;
+        let inner = RepInner::Levels(levels);
+        Ok((Self { inner, max_level }, rest))
+    }
+
+    /// Appends the next `n` levels to `out`; fails if fewer levels remain,
+    /// or a level exceeds the maximum.
+    pub fn decode(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()> {
+        let decoder = match &mut self.inner {
+            RepInner::Levels(levels) => return levels.decode(n, out),
+            RepInner::Hybrid(decoder) => decoder,
+        };
+        reserve(out, n)?;
+        let len = out.len();
+        let top = decoder.decode_to::<u8, true>(&mut out.spare_capacity_mut()[..n])?;
+        if top > u32::from(self.max_level) {
+            return Err(level_error(top, self.max_level));
+        }
+        // SAFETY: `decode_to` succeeded, so it wrote the `n` elements after
+        // the first `len`
+        unsafe { out.set_len(len + n) };
+        Ok(())
+    }
+
+    /// Skips the next `n` levels.
+    pub fn skip(&mut self, n: usize) -> Result<()> {
+        match &mut self.inner {
+            RepInner::Levels(levels) => levels.skip(n),
+            RepInner::Hybrid(decoder) => decoder.skip(n),
+        }
+    }
+
+    /// Skips levels, at most `max`, up to the level that starts row `rows`
+    /// (from 0, counting the next level of repetition level 0 as the start
+    /// of row 0): `rows` rows if the next level starts a row.
+    ///
+    /// Costs a few operations per RLE run, whatever its length, and unpacks
+    /// bit-packed levels in blocks of a fixed size: the work is bounded by
+    /// the bytes of the levels and by `rows`, not by the number of levels a
+    /// run stands for. Fails on a level above the maximum, or if fewer than
+    /// the levels to skip remain.
+    pub fn skip_rows(&mut self, rows: usize, max: usize) -> Result<RowSkip> {
+        let mut skip = RowSkip {
+            levels: 0,
+            rows: 0,
+            at_row_start: false,
+        };
+        let mut block = Vec::new();
+        while skip.levels < max {
+            if let RepInner::Hybrid(decoder) = &mut self.inner
+                && let Some((value, len)) = decoder.peek_rle()?
+            {
+                if value > u32::from(self.max_level) {
+                    return Err(level_error(value, self.max_level));
+                }
+                let len = len.min(max - skip.levels);
+                let k = match value {
+                    0 => len.min(rows - skip.rows),
+                    _ => len,
+                };
+                if k == 0 {
+                    skip.at_row_start = true;
+                    return Ok(skip);
+                }
+                decoder.skip(k)?;
+                skip.levels += k;
+                if value == 0 {
+                    skip.rows += k;
+                }
+                continue;
+            }
+
+            let k = (max - skip.levels).min(SKIP_BLOCK);
+            let saved = self.clone();
+            block.clear();
+            self.decode(k, &mut block)?;
+            match find_row_start(&block, rows - skip.rows) {
+                Ok(pos) => {
+                    *self = saved;
+                    self.skip(pos)?;
+                    skip.levels += pos;
+                    skip.rows = rows;
+                    skip.at_row_start = true;
+                    return Ok(skip);
+                }
+                Err(zeros) => {
+                    skip.levels += k;
+                    skip.rows += zeros;
+                }
+            }
+        }
+        Ok(skip)
+    }
+}
+
+#[cold]
+fn level_error(level: u32, max: u8) -> ParquetError {
+    ParquetError::General(format!("level {level} exceeds the maximum level {max}"))
+}
 
 /// The number of `levels` at or above `v`.
 #[inline]
@@ -273,14 +434,15 @@ pub struct ListLevels {
 /// list (they cannot occur in levels that [`check_nesting`] accepts and
 /// that start with a repetition level of 0).
 ///
-/// Fails if `def` and `rep` differ in length, if the last offset is
-/// negative, or if the offsets could pass `i32::MAX`.
-pub fn list_offsets(
+/// The offsets are of the width of `O`, that of the list array (`i32` or
+/// `i64`). Fails if `def` and `rep` differ in length, if the last offset is
+/// negative, or if the offsets could pass the largest `O`.
+pub fn list_offsets<O: OffsetSizeTrait>(
     def: Option<&[u8]>,
     rep: &[u8],
     list: ListLevels,
     mut validity: Option<&mut BooleanBufferBuilder>,
-    offsets: &mut Vec<i32>,
+    offsets: &mut Vec<O>,
 ) -> Result<usize> {
     if let Some(def) = def
         && def.len() != rep.len()
@@ -289,15 +451,17 @@ pub fn list_offsets(
     }
     let base = offsets
         .last()
-        .and_then(|&o| usize::try_from(o).ok())
+        .and_then(|o| o.to_usize())
         .ok_or_else(|| ParquetError::General("list offsets without a start".to_string()))?;
     if base
         .checked_add(rep.len())
-        .is_none_or(|end| end > i32::MAX as usize)
+        .and_then(O::from_usize)
+        .is_none()
     {
         return Err(ParquetError::General(format!(
-            "{} levels after offset {base} overflow 32-bit list offsets",
-            rep.len()
+            "{} levels after offset {base} overflow {}-bit list offsets",
+            rep.len(),
+            8 * size_of::<O>()
         )));
     }
 
@@ -327,8 +491,8 @@ pub fn list_offsets(
     let mut level = |d: u8, r: u8| {
         if (d >= slot_def) & (r < list_rep) {
             if open {
-                // At most `base + rep.len()`, checked above to fit `i32`
-                offsets.push(elems as i32);
+                // At most `base + rep.len()`, checked above to fit `O`
+                offsets.push(O::usize_as(elems));
             }
             open = true;
             acc |= u64::from(d >= present) << bits;
@@ -347,7 +511,7 @@ pub fn list_offsets(
         Some(def) => def.iter().zip(rep).for_each(|(&d, &r)| level(d, r)),
     }
     if open {
-        offsets.push(elems as i32);
+        offsets.push(O::usize_as(elems));
     }
     if let Some(v) = validity {
         push_word(v, acc, bits);
@@ -578,6 +742,13 @@ mod tests {
             assert_eq!(offsets, want_offsets);
             assert_eq!(bits(&validity), want_validity);
             assert_eq!(lists, want_validity.len());
+            let mut wide = vec![i64::from(base)];
+            list_offsets(def, &rep, list, None, &mut wide).unwrap();
+            assert!(
+                wide.iter()
+                    .map(|&o| o as i32)
+                    .eq(want_offsets.iter().copied())
+            );
             // The element count of the list is the slot count of its element
             let child = SlotLevels {
                 len: rep.len(),
@@ -591,6 +762,134 @@ mod tests {
         }
     }
 
+    /// Levels of `bits` bits packed MSB-first, as the deprecated
+    /// `BIT_PACKED` encoding stores them.
+    fn msb_packed(levels: &[u8], bits: u8) -> Vec<u8> {
+        let mut out = vec![0u8; (levels.len() * usize::from(bits)).div_ceil(8)];
+        for (i, &l) in levels.iter().enumerate() {
+            for b in 0..usize::from(bits) {
+                if (l >> (usize::from(bits) - 1 - b)) & 1 == 1 {
+                    let at = i * usize::from(bits) + b;
+                    out[at / 8] |= 0x80 >> (at % 8);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn rep_decoder_skips_rows_as_the_reference() {
+        let mut rng = StdRng::seed_from_u64(5);
+        for case in 0..400 {
+            let max = rng.random_range(1..4u8);
+            let n = rng.random_range(0..2000);
+            // Long runs of one level and stretches of random ones
+            let mut levels = Vec::new();
+            while levels.len() < n {
+                let v = rng.random_range(0..=max);
+                match rng.random_bool(0.5) {
+                    true => levels.extend(std::iter::repeat_n(v, rng.random_range(1..300))),
+                    false => levels
+                        .extend((0..rng.random_range(1..40)).map(|_| rng.random_range(0..=max))),
+                }
+            }
+            levels.truncate(n);
+            let bits = level_bit_width(max);
+            let data = match case % 3 {
+                2 => msb_packed(&levels, bits),
+                _ => {
+                    let mut data = Vec::new();
+                    crate::rle::encode_levels(&levels, bits, &mut data).unwrap();
+                    data
+                }
+            };
+            let mut prefixed = (data.len() as u32).to_le_bytes().to_vec();
+            prefixed.extend(&data);
+            prefixed.push(0xAB);
+            let mut decoder = match case % 3 {
+                0 => RepDecoder::rle(&data, max).unwrap(),
+                1 => {
+                    let (d, rest) = RepDecoder::v1(Encoding::RLE, &prefixed, max, n).unwrap();
+                    assert_eq!(rest, [0xAB]);
+                    d
+                }
+                _ => {
+                    #[expect(deprecated, reason = "BIT_PACKED levels are still read")]
+                    let encoding = Encoding::BIT_PACKED;
+                    RepDecoder::v1(encoding, &data, max, n).unwrap().0
+                }
+            };
+            let mut at = 0;
+            while at < n {
+                let max_levels = rng.random_range(1..=n - at);
+                if rng.random_bool(0.3) {
+                    let mut out = vec![9];
+                    decoder.decode(max_levels, &mut out).unwrap();
+                    assert_eq!(out[1..], levels[at..at + max_levels], "{case}");
+                    at += max_levels;
+                    continue;
+                }
+                let rows = rng.random_range(0..20);
+                let got = decoder.skip_rows(rows, max_levels).unwrap();
+                let window = &levels[at..at + max_levels];
+                let want = match find_row_start(window, rows) {
+                    Ok(pos) => RowSkip {
+                        levels: pos,
+                        rows,
+                        at_row_start: true,
+                    },
+                    Err(zeros) => RowSkip {
+                        levels: max_levels,
+                        rows: zeros,
+                        at_row_start: false,
+                    },
+                };
+                assert_eq!(got, want, "{case}");
+                at += got.levels;
+            }
+        }
+    }
+
+    #[test]
+    fn rep_decoder_skips_giant_runs_in_constant_time() {
+        // RLE runs of 2^31 - 1 levels of 1, then of 0
+        let mut data = Vec::new();
+        for value in [1u8, 1, 0] {
+            let mut v = ((1u64 << 31) - 1) << 1;
+            while v >= 0x80 {
+                data.push((v as u8) | 0x80);
+                v >>= 7;
+            }
+            data.push(v as u8);
+            data.push(value);
+        }
+        let mut d = RepDecoder::rle(&data, 1).unwrap();
+        let run = (1usize << 31) - 1;
+        let start = std::time::Instant::now();
+        let got = d.skip_rows(3, 2 * run).unwrap();
+        assert_eq!(
+            (got.levels, got.rows, got.at_row_start),
+            (2 * run, 0, false)
+        );
+        let got = d.skip_rows(1 << 30, run).unwrap();
+        assert_eq!(
+            (got.levels, got.rows, got.at_row_start),
+            (1 << 30, 1 << 30, true)
+        );
+        let got = d.skip_rows(5, run).unwrap();
+        assert_eq!((got.levels, got.rows, got.at_row_start), (5, 5, true));
+        assert!(start.elapsed().as_secs() < 1);
+        // A level above the maximum, and levels that end early
+        let mut d = RepDecoder::rle(&[0b10, 3], 1).unwrap();
+        assert!(d.skip_rows(1, 1).is_err());
+        let mut d = RepDecoder::rle(&[0b10, 3], 3).unwrap();
+        assert!(d.skip_rows(9, 2).is_err());
+        let mut out = vec![7];
+        let mut d = RepDecoder::rle(&[0b100, 3], 2).unwrap();
+        assert!(d.decode(2, &mut out).is_err());
+        assert_eq!(out, [7]);
+    }
+
     #[test]
     fn list_offsets_reject_bad_input() {
         let list = ListLevels {
@@ -598,11 +897,17 @@ mod tests {
             elem_def: 1,
             rep: 1,
         };
-        let mut offsets = Vec::new();
+        let mut offsets = Vec::<i32>::new();
         assert!(list_offsets(None, &[0], list, None, &mut offsets).is_err());
         let mut offsets = vec![-1];
         assert!(list_offsets(None, &[0], list, None, &mut offsets).is_err());
         let mut offsets = vec![i32::MAX];
+        assert!(list_offsets(None, &[0], list, None, &mut offsets).is_err());
+        // 64-bit offsets go past `i32::MAX`
+        let mut offsets = vec![i64::from(i32::MAX)];
+        list_offsets(None, &[0, 1], list, None, &mut offsets).unwrap();
+        assert_eq!(offsets, [i64::from(i32::MAX), i64::from(i32::MAX) + 2]);
+        let mut offsets = vec![i64::MAX];
         assert!(list_offsets(None, &[0], list, None, &mut offsets).is_err());
         let mut offsets = vec![0];
         assert!(list_offsets(Some(&[1, 1]), &[0], list, None, &mut offsets).is_err());

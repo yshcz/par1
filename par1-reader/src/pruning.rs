@@ -111,8 +111,9 @@ impl LeafMapping {
     /// [`Projection::Leaves`]. Fails if it names a field, a path, a field id
     /// or a leaf that does not exist or that the Arrow schema does not read.
     ///
-    /// The leaves are those the read decodes: a map is read whole, so
-    /// selecting one of its leaves selects all of them.
+    /// The leaves are those the read decodes: selecting a leaf of a map
+    /// also selects its whole key, and its whole value if no leaf of the
+    /// value is selected.
     pub fn resolve_projection(&self, projection: &Projection) -> Result<Vec<usize>> {
         Ok(resolve_projection(&self.mapping, projection)?.leaves)
     }
