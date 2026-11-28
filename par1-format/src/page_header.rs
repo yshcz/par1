@@ -1,4 +1,12 @@
-//! Thrift compact-protocol serialization of Parquet page headers.
+//! Thrift compact-protocol serialization of Parquet page headers, and
+//! [`read_page_header`] to decode them.
+
+mod read;
+
+pub use read::{
+    DataPageV1Fields, DataPageV2Fields, DictionaryPageFields, EncodingCode, PageHeader,
+    PageHeaderOptions, PageKind, read_page_header,
+};
 
 use crate::errors::{ParquetError, Result};
 use crate::statistics::Statistics;
@@ -6,19 +14,29 @@ use crate::thrift::{MAX_I32_LEN, MAX_VARINT_LEN, StructWriter};
 use crate::types::{Encoding, PageType};
 
 /// The thrift `Statistics` struct of a data page header. Each field is
-/// written only when it is `Some`.
+/// written only when it is `Some`, and reads as `Some` only when present.
+///
+/// The fields are the raw Thrift values: [`read_page_header`] does not
+/// interpret them (counts may be negative, values of any length).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PageStatistics<'a> {
     /// Deprecated `max`, field 1.
     pub max: Option<&'a [u8]>,
     /// Deprecated `min`, field 2.
     pub min: Option<&'a [u8]>,
+    /// `null_count`, field 3.
     pub null_count: Option<i64>,
+    /// `distinct_count`, field 4.
     pub distinct_count: Option<i64>,
+    /// `max_value`, field 5.
     pub max_value: Option<&'a [u8]>,
+    /// `min_value`, field 6.
     pub min_value: Option<&'a [u8]>,
+    /// `is_max_value_exact`, field 7.
     pub is_max_value_exact: Option<bool>,
+    /// `is_min_value_exact`, field 8.
     pub is_min_value_exact: Option<bool>,
+    /// `nan_count`, field 9.
     pub nan_count: Option<i64>,
 }
 
@@ -301,7 +319,7 @@ pub(crate) mod tests {
 
     use crate::statistics::{MinMaxEncoding, StatValue};
 
-    fn pq_encoding(e: Encoding) -> pq::Encoding {
+    pub(super) fn pq_encoding(e: Encoding) -> pq::Encoding {
         *pq::Encoding::VARIANTS
             .iter()
             .find(|o| **o as i32 == i32::from(e))
@@ -372,7 +390,7 @@ pub(crate) mod tests {
     }
 
     #[expect(deprecated, reason = "BIT_PACKED is still a valid header value")]
-    const ENCODINGS: [Encoding; 9] = [
+    pub(super) const ENCODINGS: [Encoding; 9] = [
         Encoding::PLAIN,
         Encoding::PLAIN_DICTIONARY,
         Encoding::RLE,
@@ -386,7 +404,7 @@ pub(crate) mod tests {
 
     /// Sizes around every varint length boundary of a zigzag i32, plus the
     /// largest allowed size.
-    const SIZES: [usize; 12] = [
+    pub(super) const SIZES: [usize; 12] = [
         0,
         1,
         63,
@@ -401,15 +419,15 @@ pub(crate) mod tests {
         i32::MAX as usize,
     ];
 
-    const COUNTS: [u32; 8] = [0, 1, 63, 64, 8192, 1 << 20, 1 << 27, i32::MAX as u32];
+    pub(super) const COUNTS: [u32; 8] = [0, 1, 63, 64, 8192, 1 << 20, 1 << 27, i32::MAX as u32];
 
     /// A zeroed body of `len` bytes; large ones are never touched, so the
     /// allocator can leave them unmapped.
-    fn body(len: usize) -> Bytes {
+    pub(super) fn body(len: usize) -> Bytes {
         Bytes::from(vec![0u8; len])
     }
 
-    fn statistics() -> Vec<PqStatistics> {
+    pub(super) fn statistics() -> Vec<PqStatistics> {
         let long = ByteArray::from(vec![b'x'; 300]);
         let mut v = vec![
             PqStatistics::int32(Some(1), Some(2), None, Some(0), false),
