@@ -1,5 +1,6 @@
 //! Definition levels of flat nullable columns, encoded straight from validity
-//! bitmaps.
+//! bitmaps, multi-bit levels of nested columns, and [`LevelDecoder`], which
+//! decodes levels of either kind back to levels, validity or counts.
 //!
 //! The levels are one bit wide, and both Arrow bitmaps and Parquet bit-packed
 //! runs are LSB-first, so a mixed 64-bit word of a bitmap is copied as eight
@@ -8,6 +9,10 @@
 use arrow_buffer::bit_chunk_iterator::BitChunks;
 
 use crate::bitpack::low_bits;
+
+mod decode;
+
+pub use decode::{LevelDecoder, split_v1_levels};
 
 /// Streaming RLE / bit-packed hybrid encoder of 1-bit definition levels.
 ///

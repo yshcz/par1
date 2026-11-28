@@ -1,12 +1,15 @@
-//! Parquet RLE / bit-packing hybrid encoder for `u32` values.
+//! Parquet RLE / bit-packing hybrid encoder for `u32` values, and its decoder
+//! [`HybridDecoder`].
 //!
 //! The input is split into groups of 8 values from the start of each bit-packed run. A
 //! group holding a single value starts an RLE run that extends over every following
 //! copy of the value; other groups are bit-packed.
 
 pub mod boolean;
+mod decode;
 
-pub use boolean::RleBoolEncoder;
+pub use boolean::{RleBoolDecoder, RleBoolEncoder};
+pub use decode::{HybridDecoder, Run};
 
 use crate::bitpack;
 use par1_format::errors::{ParquetError, Result};

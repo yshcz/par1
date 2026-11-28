@@ -1,6 +1,7 @@
 //! `RLE` encoding of `BOOLEAN` values: a 4-byte little-endian length, then
 //! the values RLE / bit-packing hybrid encoded with bit width 1, as in data
-//! pages of both versions.
+//! pages of both versions. [`RleBoolEncoder`] writes it, [`RleBoolDecoder`]
+//! reads it.
 //!
 //! Groups of 8 values start at the start of the
 //! page and after each RLE run. A group of 8 equal values starts an RLE run,
@@ -8,11 +9,14 @@
 //! bit-packed, at most 63 per run. At the end, fewer than 8 values join the
 //! open bit-packed run, padded, or else become an RLE run if they are equal.
 
+use arrow_buffer::BooleanBufferBuilder;
 use arrow_buffer::bit_chunk_iterator::BitChunks;
 
+use par1_format::errors::{ParquetError, Result};
 use par1_format::thrift::{varint_len, write_varint};
 
 use crate::bitpack::low_bits;
+use crate::rle::HybridDecoder;
 
 /// Maximum number of 8-value groups in a single bit-packed run.
 const MAX_GROUPS: usize = 63;
@@ -236,6 +240,50 @@ impl RleBoolEncoder {
     }
 }
 
+/// Decoder of the `RLE` encoded `BOOLEAN` values of a data page.
+#[derive(Debug, Clone)]
+pub struct RleBoolDecoder<'a> {
+    decoder: HybridDecoder<'a>,
+}
+
+impl<'a> RleBoolDecoder<'a> {
+    /// A decoder of the values section `data` of a page, which starts with the
+    /// 4-byte little-endian length of the encoded values. Bytes after them are
+    /// ignored.
+    pub fn new(data: &'a [u8]) -> Result<Self> {
+        let Some((len, rest)) = data.split_first_chunk::<4>() else {
+            return Err(ParquetError::EOF(
+                "RLE booleans end before their length".to_string(),
+            ));
+        };
+
+        let len = u32::from_le_bytes(*len);
+        let Some(values) = usize::try_from(len).ok().and_then(|len| rest.get(..len)) else {
+            return Err(ParquetError::EOF(format!(
+                "RLE booleans of {len} bytes overrun the {} bytes of the page",
+                rest.len()
+            )));
+        };
+
+        Ok(Self {
+            decoder: HybridDecoder::new(values, 1)?,
+        })
+    }
+
+    /// Appends the next `n` values to `out` and returns how many are true.
+    ///
+    /// Fails if the page holds fewer values; `out` then holds those that were
+    /// decoded.
+    pub fn decode(&mut self, n: usize, out: &mut BooleanBufferBuilder) -> Result<usize> {
+        self.decoder.decode_bits(n, out)
+    }
+
+    /// Skips the next `n` values.
+    pub fn skip(&mut self, n: usize) -> Result<()> {
+        self.decoder.skip(n)
+    }
+}
+
 /// Whether a byte of `x` is 0x00 or 0xFF.
 #[inline(always)]
 fn has_uniform_byte(x: u64) -> bool {
@@ -248,6 +296,119 @@ fn has_uniform_byte(x: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use rand::prelude::*;
+
+    fn encode_page(bits: &[bool]) -> Vec<u8> {
+        let mut enc = RleBoolEncoder::new();
+        let mut out = vec![0xAB];
+        enc.begin(&mut out);
+        let mut i = 0;
+        while i < bits.len() {
+            // Constant stretches, bitmaps and single values
+            let k = (bits.len() - i).min(1 + i % 97);
+            let chunk = &bits[i..i + k];
+
+            if chunk.iter().all(|&b| b == chunk[0]) {
+                enc.push_constant(&mut out, chunk[0], k);
+            } else {
+                let bitmap: Vec<u8> = chunk
+                    .chunks(8)
+                    .map(|c| {
+                        c.iter()
+                            .enumerate()
+                            .fold(0, |a, (j, &b)| a | (u8::from(b) << j))
+                    })
+                    .collect();
+                enc.push_bitmap(&mut out, &bitmap, 0, k);
+            }
+
+            i += k;
+        }
+
+        enc.finish(&mut out);
+        out.remove(0);
+        out
+    }
+
+    #[test]
+    fn round_trip() {
+        let mut rng = StdRng::seed_from_u64(1);
+        for _ in 0..400 {
+            let n = rng.random_range(0..3000);
+            let density = [0.0, 0.01, 0.5, 0.99, 1.0][rng.random_range(0..5)];
+            let run = rng.random_range(1..100);
+            let mut bits = Vec::with_capacity(n);
+            while bits.len() < n {
+                let b = rng.random_bool(density);
+                let k = rng.random_range(1..=run).min(n - bits.len());
+                bits.extend(std::iter::repeat_n(b, k));
+            }
+
+            let mut page = encode_page(&bits);
+            page.extend_from_slice(&[0xFF; 3]);
+            let mut dec = RleBoolDecoder::new(&page).unwrap();
+            let mut out = BooleanBufferBuilder::new(0);
+            let lead = rng.random_range(0..10);
+            out.append_n(lead, false);
+            let mut pos = 0;
+            while pos < n {
+                let k = rng.random_range(1..300).min(n - pos);
+
+                if rng.random_bool(0.2) {
+                    dec.skip(k).unwrap();
+                    out.append_slice(&bits[pos..pos + k]);
+                } else {
+                    let ones = dec.decode(k, &mut out).unwrap();
+                    assert_eq!(ones, bits[pos..pos + k].iter().filter(|&&b| b).count());
+                }
+
+                pos += k;
+            }
+
+            let got = out.finish();
+            assert!(got.iter().skip(lead).eq(bits.iter().copied()));
+
+            // At most the padding of the last group remains
+            assert!(dec.decode(8, &mut BooleanBufferBuilder::new(0)).is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_pages() {
+        let mut rng = StdRng::seed_from_u64(2);
+        assert!(RleBoolDecoder::new(&[]).is_err());
+        assert!(RleBoolDecoder::new(&[1, 0, 0]).is_err());
+        assert!(RleBoolDecoder::new(&[2, 0, 0, 0, 2]).is_err());
+        assert!(RleBoolDecoder::new(&[0xFF, 0xFF, 0xFF, 0xFF, 2]).is_err());
+        assert!(
+            RleBoolDecoder::new(&[0, 0, 0, 0])
+                .unwrap()
+                .decode(1, &mut BooleanBufferBuilder::new(0))
+                .is_err()
+        );
+
+        // An RLE value other than 0 and 1
+        let mut dec = RleBoolDecoder::new(&[2, 0, 0, 0, 2, 2]).unwrap();
+        assert!(dec.decode(1, &mut BooleanBufferBuilder::new(0)).is_err());
+
+        let bits: Vec<bool> = (0..500)
+            .map(|i| i % 3 == 0 || (100..300).contains(&i))
+            .collect();
+        let page = encode_page(&bits);
+        for len in 0..page.len() {
+            if let Ok(mut dec) = RleBoolDecoder::new(&page[..len]) {
+                let _ = dec.decode(500, &mut BooleanBufferBuilder::new(0));
+            }
+
+            let mut bad = page.clone();
+            bad[len] ^= 1 << rng.random_range(0..8);
+            if let Ok(mut dec) = RleBoolDecoder::new(&bad) {
+                let _ = dec.clone().skip(500);
+                let _ = dec.decode(500, &mut BooleanBufferBuilder::new(0));
+            }
+        }
+    }
 
     #[test]
     fn uniform_bytes() {
