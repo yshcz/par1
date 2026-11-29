@@ -478,21 +478,46 @@ pub fn encode_views<'a>(
 
     assert_eq!(view_bytes.len(), views.len() * 16);
 
+    let total: usize = views.iter().map(|&v| (v as u32 as usize) + 4).sum();
+    let first = views[0] as u32;
+    let uniform = || {
+        let same = |c: &[u128]| c.iter().fold(true, |ok, &v| ok & (v as u32 == first));
+        views.len() >= MIN_UNIFORM && views.chunks(256).all(same)
+    };
+    let width = match first {
+        17..=32 if uniform() => 2,
+        33..=64 if uniform() => 3,
+        _ => 0,
+    };
+
+    macro_rules! encode {
+        ($stats:literal, $acc:expr) => {
+            match width {
+                2 => encode_views_impl::<$stats, 2>(views, view_bytes, buffers, out, $acc, total),
+                3 => encode_views_impl::<$stats, 3>(views, view_bytes, buffers, out, $acc, total),
+                _ => encode_views_impl::<$stats, 0>(views, view_bytes, buffers, out, $acc, total),
+            }
+        };
+    }
+
     match acc {
-        Some(acc) => encode_views_impl::<true>(views, view_bytes, buffers, out, Some(acc)),
-        None => encode_views_impl::<false>(views, view_bytes, buffers, out, None),
+        Some(acc) => encode!(true, Some(acc)),
+        None => encode!(false, None),
     }
 }
 
+/// [`encode_views`] of `views` of `total` PLAIN bytes, of any lengths if `WIDTH` is 0,
+/// and else all of one length out of line: 17 to 32 bytes if `WIDTH` is 2, 33 to 64
+/// if 3.
 #[inline(never)]
-fn encode_views_impl<'a, const STATS: bool>(
+fn encode_views_impl<'a, const STATS: bool, const WIDTH: u8>(
     views: &[u128],
     view_bytes: &'a [u8],
     buffers: &'a [Buffer],
     out: &mut Vec<u8>,
     mut acc: Option<&mut Option<Extremes<'a>>>,
+    total: usize,
 ) {
-    let total: usize = views.iter().map(|&v| (v as u32 as usize) + 4).sum();
     out.reserve(total + PLAIN_SLACK);
     let start = out.len();
     let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
@@ -524,7 +549,7 @@ fn encode_views_impl<'a, const STATS: bool>(
         let len = view as u32 as usize;
         debug_assert!(o + 4 + len <= total);
 
-        if len <= 12 {
+        if WIDTH == 0 && len <= 12 {
             // SAFETY: `o <= total`, so `o + 16 <= total + PLAIN_SLACK` is within
             // `out`'s reserved spare capacity. Bytes `0..4 + len` of `view.to_le_bytes()`
             // are the exact 4-byte LE length prefix followed by the inline payload.
@@ -553,10 +578,17 @@ fn encode_views_impl<'a, const STATS: bool>(
                 d.cast::<u32>().write_unaligned((len as u32).to_le());
                 let d = d.add(4);
 
-                if !(16..=MEMCPY_LEN).contains(&len) {
-                    std::ptr::copy_nonoverlapping(slice.as_ptr(), d, len);
+                let p = slice.as_ptr();
+                if WIDTH == 2 {
+                    copy_n::<16>(p, d);
+                    copy_n::<16>(p.add(len - 16), d.add(len - 16));
+                } else if WIDTH == 3 {
+                    copy_n::<32>(p, d);
+                    copy_n::<32>(p.add(len - 32), d.add(len - 32));
+                } else if !(16..=MEMCPY_LEN).contains(&len) {
+                    std::ptr::copy_nonoverlapping(p, d, len);
                 } else {
-                    copy_words(slice.as_ptr(), d, len);
+                    copy_words(p, d, len);
                 }
             }
 
@@ -864,10 +896,14 @@ mod tests {
         use arrow_buffer::ToByteSlice;
 
         let mut rng = StdRng::seed_from_u64(17);
-        for max_len in [0, 4, 8, 12, 16, 32, 300] {
-            let values: Vec<Vec<u8>> = (0..400)
+        // Mixed lengths up to a maximum, then every single length, which takes the
+        // uniform loops from 17 bytes, with fewer and more values than they need
+        let mixed = [0, 4, 8, 12, 15, 16, 32, 300].map(|max| (0, max, 400));
+        let uniform = (0..=70).flat_map(|len| [(len, len, 63), (len, len, 64), (len, len, 200)]);
+        for (min_len, max_len, n) in mixed.into_iter().chain(uniform) {
+            let values: Vec<Vec<u8>> = (0..n)
                 .map(|_| {
-                    let len = rng.random_range(0..=max_len);
+                    let len = rng.random_range(min_len..=max_len);
                     (0..len).map(|_| rng.random_range(0..4u8)).collect()
                 })
                 .collect();
