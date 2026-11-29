@@ -371,7 +371,10 @@ impl Frontier {
                 Some(def) => {
                     let ends_def = [REACHED, null_def, empty_def];
 
-                    for_each_slot(validity.as_ref(), self.start, self.end, |s, valid| {
+                    // A plain loop: `for_each_slot` would call this body
+                    // as a closure that LLVM leaves out of line
+                    for s in self.start..self.end {
+                        let valid = validity.as_ref().is_none_or(|v| v.value(e));
                         let len =
                             (offsets.at(s + 1) - offsets.at(s)) & usize::from(valid).wrapping_neg();
                         let ends = usize::from(len == 0);
@@ -379,7 +382,7 @@ impl Frontier {
                         def[pos] = ends_def[ends << usize::from(valid)];
                         pos += len + ends;
                         e += 1;
-                    });
+                    }
                 }
             }
         } else {
@@ -573,8 +576,16 @@ impl Frontier {
                     }
                     Some(v) if this.aligned => fill_aligned(&mut def, v, level),
                     Some(v) => {
-                        let bits = reached_validity(this.reached_slots(), v, this.start);
-                        fill_reached(&mut def, &bits, level);
+                        match this.reached_slots() {
+                            // Each slot is reached, by the entries in order
+                            SlotIter::Range(r) if r.start == this.start && r.len() == v.len() => {
+                                fill_reached(&mut def, v, level);
+                            }
+                            slots => {
+                                let bits = reached_validity(slots, v, this.start);
+                                fill_reached_bytes(&mut def, &bits, level);
+                            }
+                        }
                     }
                 }
 
@@ -669,9 +680,60 @@ fn fill_aligned(def: &mut [u8], bits: &BooleanBuffer, level: u8) {
     }
 }
 
+/// Sets each [`REACHED`] level of `def` to `level` plus the next bit of
+/// `bits`, which has a bit per reaching entry, in order.
+fn fill_reached(def: &mut [u8], bits: &BooleanBuffer, level: u8) {
+    let (bytes, offset) = (bits.values(), bits.offset());
+    // The 8 bits from bit `k`, past the end as zeros
+    let next8 = |k: usize| {
+        let p = offset + k;
+        let at = |i: usize| bytes.get(i).copied().unwrap_or(0);
+        let pair = u16::from_le_bytes([at(p / 8), at(p / 8 + 1)]);
+        u64::from((pair >> (p % 8)) as u8)
+    };
+
+    let base = u64::from(level) * 0x0101_0101_0101_0101;
+    let (chunks, tail) = def.as_chunks_mut::<8>();
+    let mut k = 0;
+
+    // Most runs of 8 entries all reach the leaf, or none does
+    for d in chunks {
+        let reached = reached_bytes(u64::from_le_bytes(*d));
+
+        if reached == 0 {
+            continue;
+        }
+
+        let v = next8(k);
+
+        if reached == u64::MAX {
+            *d = (SPREAD[v as usize] + base).to_le_bytes();
+            k += 8;
+        } else {
+            let mut r = 0;
+            for x in d.iter_mut() {
+                let hit = *x == REACHED;
+                let to = level + ((v >> r) & 1) as u8;
+                *x = if hit { to } else { *x };
+                r += u32::from(hit);
+            }
+            k += r as usize;
+        }
+    }
+
+    for x in tail {
+        if *x == REACHED {
+            *x = level + (next8(k) & 1) as u8;
+            k += 1;
+        }
+    }
+
+    debug_assert!(k <= bits.len());
+}
+
 /// Sets each [`REACHED`] level of `def` to `level` plus the next of `bits`,
-/// a byte of 0 or 1 per reaching entry, in order.
-fn fill_reached(def: &mut [u8], bits: &[u8], level: u8) {
+/// a byte of 0 or 1 per reaching entry, in order, with a trailing 0.
+fn fill_reached_bytes(def: &mut [u8], bits: &[u8], level: u8) {
     // `bits` has a trailing 0, so that `k` stays in bounds
     let mut k = 0;
     let fill = |d: &mut u8, k: &mut usize| {
@@ -1391,7 +1453,7 @@ mod tests {
 
                 // The bits of the reaching entries only, in order
                 let reaching = def.iter().map(|&d| usize::from(d == REACHED)).sum();
-                let mut dense: Vec<u8> = (0..reaching).map(|_| (next() & 1) as u8).collect();
+                let dense: Vec<u8> = (0..reaching).map(|_| (next() & 1) as u8).collect();
                 let mut k = 0;
                 let expected: Vec<u8> = (def.iter())
                     .map(|&d| match d {
@@ -1402,7 +1464,13 @@ mod tests {
                         d => d,
                     })
                     .collect();
-                dense.push(0);
+                let mut got = def.clone();
+                let mut bytes = dense.clone();
+                bytes.push(0);
+                fill_reached_bytes(&mut got, &bytes, 5);
+                assert_eq!(got, expected, "{len} levels, compacted bytes");
+
+                let dense = BooleanBuffer::from_iter(dense.iter().map(|&b| b == 1));
                 let mut got = def.clone();
                 fill_reached(&mut got, &dense, 5);
                 assert_eq!(got, expected, "{len} levels, compacted");
