@@ -444,7 +444,9 @@ mod sse2 {
             // `16 * g + 16 <= n`; the loads and stores are unaligned; SSE2 is
             // part of the x86_64 baseline
             unsafe {
-                let [a, b, c, d] = s.map(|st| _mm_loadu_si128(st.as_ptr().add(16 * g).cast()));
+                // No `array::map`: it was not inlined
+                let at = |k: usize| _mm_loadu_si128(s[k].as_ptr().add(16 * g).cast());
+                let (a, b, c, d) = (at(0), at(1), at(2), at(3));
                 let (ab_lo, ab_hi) = (_mm_unpacklo_epi8(a, b), _mm_unpackhi_epi8(a, b));
                 let (cd_lo, cd_hi) = (_mm_unpacklo_epi8(c, d), _mm_unpackhi_epi8(c, d));
                 let o = out.add(64 * g);
@@ -467,9 +469,22 @@ mod sse2 {
             // SAFETY: as in `gather4`, with the 128 bytes from `128 * g`
             // within `dst`
             unsafe {
-                let v = s.map(|st| _mm_loadu_si128(st.as_ptr().add(16 * g).cast()));
-                let lo = [0, 2, 4, 6].map(|k| _mm_unpacklo_epi8(v[k], v[k + 1]));
-                let hi = [0, 2, 4, 6].map(|k| _mm_unpackhi_epi8(v[k], v[k + 1]));
+                // No `array::map`: it was not inlined
+                let at = |k: usize| _mm_loadu_si128(s[k].as_ptr().add(16 * g).cast());
+                let (v0, v1, v2, v3) = (at(0), at(1), at(2), at(3));
+                let (v4, v5, v6, v7) = (at(4), at(5), at(6), at(7));
+                let lo = [
+                    _mm_unpacklo_epi8(v0, v1),
+                    _mm_unpacklo_epi8(v2, v3),
+                    _mm_unpacklo_epi8(v4, v5),
+                    _mm_unpacklo_epi8(v6, v7),
+                ];
+                let hi = [
+                    _mm_unpackhi_epi8(v0, v1),
+                    _mm_unpackhi_epi8(v2, v3),
+                    _mm_unpackhi_epi8(v4, v5),
+                    _mm_unpackhi_epi8(v6, v7),
+                ];
                 // Values 0..8 from the low halves, 8..16 from the high ones
                 let o = out.add(128 * g);
                 store_values8(o, lo);
