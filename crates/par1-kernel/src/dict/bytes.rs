@@ -35,6 +35,9 @@ const MIN_FALSE_MATCHES: usize = 1024;
 /// [`ByteDictionary::mid_block`].
 const MID_PREFETCH_BYTES: usize = 256 << 10;
 
+/// Tables with at least this many buckets per value are [`ByteDictionary::sparse`].
+const SPARSE_RATIO: usize = 16;
+
 /// Values ahead whose bucket is prefetched.
 const PREFETCH_DISTANCE: usize = 8;
 
@@ -62,8 +65,12 @@ struct Bucket {
 
 impl Bucket {
     /// Key of the inline value with `tag` and `word` if it is in this bucket.
+    ///
+    /// With `SPARSE`, for tables most of whose values are alone in their bucket, x86_64
+    /// compares lane by lane: its branches predict well there and cost less than the
+    /// vector compare, which wins once the lane of a match varies.
     #[inline(always)]
-    fn find_inline(&self, tag: u32, word: u64) -> Option<u32> {
+    fn find_inline<const SPARSE: bool>(&self, tag: u32, word: u64) -> Option<u32> {
         // At most one lane matches and stored keys are offset by one, so the largest
         // masked key is the match
         #[cfg(target_arch = "aarch64")]
@@ -88,14 +95,50 @@ impl Bucket {
             }
         }
 
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
         {
-            let k = (0..LANES).fold(0, |a, l| {
-                let hit = (self.tags[l] == tag) & (self.words[l] == word);
-                if hit { self.keys[l] } else { a }
-            });
-            k.checked_sub(1)
+            use std::arch::x86_64::*;
+
+            if SPARSE {
+                return self.find_inline_lanes(tag, word);
+            }
+
+            // SAFETY: SSE2 is part of the x86_64 baseline, and each load reads 4 `u32` or
+            // 2 `u64` of a field array
+            let m = unsafe {
+                let t = _mm_loadu_si128(self.tags.as_ptr().cast());
+                let w0 = _mm_castsi128_ps(_mm_loadu_si128(self.words.as_ptr().cast()));
+                let w1 = _mm_castsi128_ps(_mm_loadu_si128(self.words.as_ptr().add(2).cast()));
+                // The low and the high halves of the words, lane by lane: a word is equal
+                // if both of its halves are
+                let lo = _mm_castps_si128(_mm_shuffle_ps::<0b10_00_10_00>(w0, w1));
+                let hi = _mm_castps_si128(_mm_shuffle_ps::<0b11_01_11_01>(w0, w1));
+                let eq = _mm_and_si128(
+                    _mm_and_si128(
+                        _mm_cmpeq_epi32(lo, _mm_set1_epi32(word as i32)),
+                        _mm_cmpeq_epi32(hi, _mm_set1_epi32((word >> 32) as i32)),
+                    ),
+                    _mm_cmpeq_epi32(t, _mm_set1_epi32(tag as i32)),
+                );
+                _mm_movemask_ps(_mm_castsi128_ps(eq)) as u32
+            };
+
+            (m != 0).then(|| self.keys[m.trailing_zeros() as usize & (LANES - 1)] - 1)
         }
+
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        self.find_inline_lanes(tag, word)
+    }
+
+    /// [`Self::find_inline`] lane by lane.
+    #[cfg(not(target_arch = "aarch64"))]
+    #[inline(always)]
+    fn find_inline_lanes(&self, tag: u32, word: u64) -> Option<u32> {
+        let k = (0..LANES).fold(0, |a, l| {
+            let hit = (self.tags[l] == tag) & (self.words[l] == word);
+            if hit { self.keys[l] } else { a }
+        });
+        k.checked_sub(1)
     }
 
     /// The highest lane with `tag`, plus one, or 0.
@@ -114,7 +157,23 @@ impl Bucket {
             }
         }
 
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::*;
+
+            // SAFETY: as in `find_inline`
+            let m = unsafe {
+                let t = _mm_loadu_si128(self.tags.as_ptr().cast());
+                _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
+                    t,
+                    _mm_set1_epi32(tag as i32),
+                )))
+            };
+
+            (m as u32).bit_width()
+        }
+
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             (0..LANES).fold(0, |a, l| if self.tags[l] == tag { l as u32 + 1 } else { a })
         }
@@ -310,7 +369,11 @@ impl ByteDictionary {
             let s = &mut scratch;
 
             if short && !runs && !prefetch {
-                self.fused_block(spans, data, out);
+                if self.sparse() {
+                    self.fused_block::<S, true>(spans, data, out);
+                } else {
+                    self.fused_block::<S, false>(spans, data, out);
+                }
                 prev = Prev::after(spans, data);
             } else if !runs && is_mid(spans, data_len) {
                 let far =
@@ -356,14 +419,19 @@ impl ByteDictionary {
     /// Writes the keys of the values of `spans` to `out`, hashing and looking up each
     /// value in one pass, for tables that stay in cache.
     #[inline(never)]
-    fn fused_block<S: Spans>(&mut self, spans: S, data: &[u8], out: &mut [u32]) {
+    fn fused_block<S: Spans, const SPARSE: bool>(
+        &mut self,
+        spans: S,
+        data: &[u8],
+        out: &mut [u32],
+    ) {
         let n = out.len();
 
         // As in `hash_block`
         let unchecked = spans.start_bound() + 16 <= data.len();
         let mut i = 0;
         while i < n {
-            i += self.fused_run(spans.sub(i, n), data, &mut out[i..], unchecked);
+            i += self.fused_run::<S, SPARSE>(spans.sub(i, n), data, &mut out[i..], unchecked);
 
             if i < n {
                 let (s, e) = spans.span(i);
@@ -377,7 +445,7 @@ impl ByteDictionary {
 
     /// Like [`Self::find_run`], hashing each value first.
     #[inline(always)]
-    fn fused_run<S: Spans>(
+    fn fused_run<S: Spans, const SPARSE: bool>(
         &self,
         spans: S,
         data: &[u8],
@@ -400,7 +468,7 @@ impl ByteDictionary {
                 let tag = tag(hash_short(a, b, len, &seed), len);
                 let b = &buckets[(tag >> shift) as usize];
                 if len <= INLINE_LEN {
-                    b.find_inline(tag, a)
+                    b.find_inline::<SPARSE>(tag, a)
                 } else {
                     self.find_long(b, tag, &data[s..e])
                 }
@@ -648,8 +716,10 @@ impl ByteDictionary {
             let res = if max_len <= INLINE_LEN {
                 if prefetch {
                     self.view_inline_block_prefetch(chunk, out, &mut scratch);
+                } else if self.sparse() {
+                    self.view_inline_block_fused::<true>(chunk, out);
                 } else {
-                    self.view_inline_block_fused(chunk, out);
+                    self.view_inline_block_fused::<false>(chunk, out);
                 }
                 Ok(())
             } else if MID_LENS.contains(&min_len) && MID_LENS.contains(&max_len) {
@@ -677,7 +747,7 @@ impl ByteDictionary {
     /// Interns a block of views that are all at most [`INLINE_LEN`] bytes in a
     /// single fused pass for tables that fit in cache.
     #[inline(never)]
-    fn view_inline_block_fused(&mut self, chunk: &[u128], out: &mut [u32]) {
+    fn view_inline_block_fused<const SPARSE: bool>(&mut self, chunk: &[u128], out: &mut [u32]) {
         let n = chunk.len();
         let mut i = 0;
         while i < n {
@@ -691,7 +761,7 @@ impl ByteDictionary {
                 let (a, _) = view_inline_words(view, len);
                 let t = tag(hash_short(a, 0, len, &seed), len);
 
-                if let Some(key) = buckets[(t >> shift) as usize].find_inline(t, a) {
+                if let Some(key) = buckets[(t >> shift) as usize].find_inline::<SPARSE>(t, a) {
                     out[i] = key;
                     i += 1;
                 } else {
@@ -732,7 +802,7 @@ impl ByteDictionary {
                 }
                 let t = tags[i];
                 let w = words[i];
-                if let Some(key) = buckets[(t >> shift) as usize].find_inline(t, w) {
+                if let Some(key) = buckets[(t >> shift) as usize].find_inline::<false>(t, w) {
                     out[i] = key;
                     i += 1;
                 } else {
@@ -1005,6 +1075,11 @@ impl ByteDictionary {
         }
     }
 
+    /// Whether most values are alone in their bucket, for [`Bucket::find_inline`].
+    fn sparse(&self) -> bool {
+        cfg!(target_arch = "x86_64") && self.len() * SPARSE_RATIO <= self.buckets.len()
+    }
+
     #[inline(always)]
     fn home(&self, tag: u32) -> usize {
         (tag >> (32 - self.bits)) as usize
@@ -1037,7 +1112,7 @@ impl ByteDictionary {
 
             let b = &buckets[(tag >> shift) as usize];
             let key = if tag & 0xF != LONG_CLASS {
-                b.find_inline(tag, word)
+                b.find_inline::<false>(tag, word)
             } else {
                 self.find_long(b, tag, &data[s..e])
             };
@@ -1499,6 +1574,42 @@ mod tests {
         (0..n)
             .map(|_| pool[rng.random_range(0..distinct)].clone())
             .collect()
+    }
+
+    /// The vector lane searches against scalar ones, on buckets of every fill with
+    /// repeated tags and words.
+    #[test]
+    fn bucket_lookups_match_scalar() {
+        let mut rng = StdRng::seed_from_u64(17);
+        for _ in 0..20_000 {
+            let fill = rng.random_range(0..=LANES);
+            let mut b = Bucket::default();
+            for l in 0..fill {
+                b.tags[l] = (rng.random_range(1..4) << 4) | rng.random_range(1..3);
+                b.keys[l] = rng.random_range(1..1000);
+                b.words[l] = [0, 1, 1 << 32, u64::MAX][rng.random_range(0..4)];
+            }
+
+            let tag = (rng.random_range(0..4) << 4) | rng.random_range(1..3);
+            let word = [0, 1, 1 << 32, u64::MAX][rng.random_range(0..4)];
+            let lanes = (0..LANES).filter(|&l| b.tags[l] == tag);
+            assert_eq!(b.find_tag(tag), lanes.max().map_or(0, |l| l as u32 + 1));
+
+            let hits: Vec<usize> = (0..LANES)
+                .filter(|&l| b.tags[l] == tag && b.words[l] == word)
+                .collect();
+
+            // Stored inline values are distinct, so at most one lane matches
+            if hits.len() <= 1 {
+                let want = hits.first().map(|&l| b.keys[l] - 1);
+                assert_eq!(
+                    b.find_inline::<false>(tag, word),
+                    want,
+                    "{b:?} {tag} {word}"
+                );
+                assert_eq!(b.find_inline::<true>(tag, word), want, "{b:?} {tag} {word}");
+            }
+        }
     }
 
     #[test]
