@@ -12,6 +12,7 @@ use arrow_schema::DataType;
 use par1_format::errors::{ParquetError, Result};
 
 use super::super::bloom::ChunkHashes;
+pub(crate) use super::super::dictionary::Limits;
 use par1_arrow::dict_input::Remap;
 use par1_kernel::dict::ByteDictionary;
 use par1_kernel::plain::bytes::{
@@ -778,29 +779,6 @@ impl<'a, S: ByteSource<'a>> ByteSource<'a> for Keyed<'a, S> {
     ) -> Result<()> {
         encode_each(self, nulls, start, len, out, acc);
         Ok(())
-    }
-}
-
-/// Bounds of one planning step.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Limits {
-    pub(crate) rows: usize,
-    pub(crate) values: usize,
-    /// PLAIN-encoded bytes of the step's values.
-    pub(crate) bytes: usize,
-    /// Admit one value even if it alone exceeds `bytes`.
-    pub(crate) force_first: bool,
-}
-
-impl Limits {
-    /// No limits on `rows` rows.
-    pub(crate) fn none(rows: usize) -> Self {
-        Self {
-            rows,
-            values: usize::MAX,
-            bytes: usize::MAX,
-            force_first: true,
-        }
     }
 }
 

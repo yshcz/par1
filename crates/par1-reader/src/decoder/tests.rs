@@ -1,4 +1,4 @@
-//! Tests of the decode task that the file-level tests cannot reach: batches
+//! Tests of [`RowGroupDecoder`] that the file-level tests cannot reach: batches
 //! cut short by a column whose 32-bit offsets would overflow.
 
 use std::sync::Arc;
@@ -10,9 +10,9 @@ use par1_format::metadata::{MetadataOptions, read_footer};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rand::prelude::*;
 
-use super::{DecodeColumn, DecodeTask};
+use super::{DecodeColumn, RowGroupDecoder};
 use crate::column::tests::{TestChunk, byte_limited_reader};
-use crate::column::{ChunkMeta, ChunkOptions, ColumnChunkReader};
+use crate::column::{ChunkMeta, ChunkOptions, ColumnChunkDecoder};
 
 /// A file of one row group of a `Utf8`, a `LargeBinary` and a `Utf8`
 /// column, with nulls, and the arrow-rs reader's batch of it.
@@ -112,12 +112,12 @@ fn a_batch_is_cut_to_its_shortest_column() {
                     DecodeColumn::flat(0, Arc::clone(&chunk.column), field.data_type().clone())
                 })
                 .collect();
-            let readers: Vec<ColumnChunkReader> = chunks
+            let readers: Vec<ColumnChunkDecoder> = chunks
                 .iter()
                 .zip(&columns)
                 .zip(limits)
                 .map(|((chunk, column), limit)| match limit {
-                    usize::MAX => ColumnChunkReader::try_new(
+                    usize::MAX => ColumnChunkDecoder::try_new(
                         chunk.data.clone(),
                         &chunk.column,
                         &chunk.meta,
@@ -128,7 +128,7 @@ fn a_batch_is_cut_to_its_shortest_column() {
                     limit => byte_limited_reader(chunk, &column.data_type, limit),
                 })
                 .collect();
-            let task = DecodeTask::with_readers(
+            let task = RowGroupDecoder::with_readers(
                 range.clone(),
                 Arc::clone(&schema),
                 columns.into(),

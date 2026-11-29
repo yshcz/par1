@@ -1,5 +1,14 @@
-//! The sync front end: [`ArrowReader`], an iterator of record batches that
-//! drives a [`FileDecoder`] over a [`ReadAt`] source.
+//! High-level read entry points: [`FileDecoderBuilder`] for configuring a read over
+//! [`ReaderMetadata`], and [`ParquetReader`] for iterating Arrow
+//! [`RecordBatch`]es synchronously from any [`ReadAt`] source.
+//!
+//! Together they sit at the top of the reader stack, driving a
+//! [`FileDecoder`] through [`IoScheduler`](crate::IoScheduler) over a
+//! [`ReadAt`] source.
+
+mod builder;
+
+pub use builder::FileDecoderBuilder;
 
 use std::io;
 
@@ -11,18 +20,17 @@ use par1_format::errors::Result;
 use crate::decoder::{DecodeMetrics, FileDecoder, PollDecode};
 use crate::io::{IoBudget, IoRequest, ReadAt, RequestId, Requester, SyncDispatcher};
 use crate::metadata::{OpenConfig, ReaderMetadata};
-use crate::settings::ReadBuilder;
 
 /// Reads record batches from a [`ReadAt`] source on the calling thread.
 ///
 /// The decoder's requests go through an [`IoScheduler`](crate::IoScheduler)
 /// with the source's [`ReadAt::hints`] (or those of
-/// [`ReadBuilder::with_io_hints`](crate::ReadBuilder::with_io_hints)), and
+/// [`FileDecoderBuilder::with_io_hints`](crate::FileDecoderBuilder::with_io_hints)), and
 /// each round of physical reads goes to [`ReadAt::read_ranges`]. A failed
 /// prefetch is declined and read again when needed; a failed required read
 /// ends the read with its error. After an error the iterator ends.
 #[derive(Debug)]
-pub struct ArrowReader<R> {
+pub struct ParquetReader<R> {
     source: R,
     decoder: FileDecoder,
     dispatcher: SyncDispatcher,
@@ -51,12 +59,12 @@ impl Requester for FileDecoder {
     }
 }
 
-impl<R: ReadAt> ArrowReader<R> {
+impl<R: ReadAt> ParquetReader<R> {
     /// Opens `source` and reads every column of every row with the default
     /// settings.
     pub fn open(source: R) -> Result<Self> {
         let metadata = ReaderMetadata::open(&source, OpenConfig::default())?;
-        ReadBuilder::new(metadata).build_reader(source)
+        FileDecoderBuilder::new(metadata).build_reader(source)
     }
 
     /// A reader that runs `decoder` over `source`.
@@ -110,7 +118,7 @@ impl<R: ReadAt> ArrowReader<R> {
     }
 }
 
-impl<R: ReadAt> Iterator for ArrowReader<R> {
+impl<R: ReadAt> Iterator for ParquetReader<R> {
     type Item = Result<RecordBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {

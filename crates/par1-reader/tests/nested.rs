@@ -506,7 +506,7 @@ fn ours(file: &Bytes, read: &Read) -> Result<Vec<RecordBatch>> {
     if let Some(schema) = &read.schema {
         metadata = metadata.with_requested_schema(Arc::clone(schema))?;
     }
-    let mut builder = ReadBuilder::new(metadata).with_batch_size(read.batch_size);
+    let mut builder = FileDecoderBuilder::new(metadata).with_batch_size(read.batch_size);
     if let Some(roots) = &read.roots {
         builder = builder.with_projection(Projection::roots(roots.iter().copied()));
     }
@@ -957,7 +957,7 @@ fn invalid_utf8_of_leaves_is_replaced() {
             })
             .collect();
         for batch_size in [1, 7, 4096] {
-            let got: Vec<RecordBatch> = ReadBuilder::new(metadata.clone())
+            let got: Vec<RecordBatch> = FileDecoderBuilder::new(metadata.clone())
                 .with_batch_size(batch_size)
                 .build_reader(file.clone())
                 .unwrap()
@@ -1229,7 +1229,7 @@ fn rows_spanning_pages_match_arrow_rs() {
 fn read_corrupt(file: Bytes, batch_size: usize, context: &dyn std::fmt::Debug) -> Result<()> {
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
         let metadata = ReaderMetadata::open(&file, OpenConfig::default())?;
-        let reader = ReadBuilder::new(metadata)
+        let reader = FileDecoderBuilder::new(metadata)
             .with_batch_size(batch_size)
             .build_reader(file.clone())?;
         for batch in reader {
@@ -1371,7 +1371,7 @@ fn leaves_that_disagree_are_an_error() {
         };
         let file = write_arrow_rs(&batch, &settings, &mut rng);
         let metadata = swapped(&file, leaves, 1);
-        let read = ReadBuilder::new(metadata)
+        let read = FileDecoderBuilder::new(metadata)
             .with_batch_size(64)
             .build_reader(file.clone())
             .unwrap();
@@ -1421,7 +1421,7 @@ fn row_counts_of_leaves_are_checked() {
             groups[0].num_rows = rows;
             p.row_groups = groups.into();
         });
-        let mut builder = ReadBuilder::new(metadata).with_batch_size(7);
+        let mut builder = FileDecoderBuilder::new(metadata).with_batch_size(7);
         if let Some(offset) = offset {
             builder = builder.with_offset(offset);
         }
@@ -1568,7 +1568,7 @@ fn partial_map_projections_match_arrow_rs() {
                 ..Read::all(100)
             },
         );
-        let ours: Vec<RecordBatch> = ReadBuilder::new(metadata)
+        let ours: Vec<RecordBatch> = FileDecoderBuilder::new(metadata)
             .with_batch_size(100)
             .with_projection(Projection::leaves(named.clone()))
             .build_reader(file.clone())

@@ -22,7 +22,7 @@ use crate::properties::writer_properties_from_parquet;
 use crate::schema::{schema_descriptor_from_parquet, schema_descriptor_to_parquet};
 
 /// Options for [`ArrowWriter`] and [`FileWriter`] beyond
-/// [`WriterProperties`]: [`par1_writer::ArrowWriterOptions`] with
+/// [`WriterProperties`]: [`par1_writer::ParquetWriterOptions`] with
 /// `parquet`'s properties and schema.
 #[derive(Debug, Clone, Default)]
 pub struct ArrowWriterOptions {
@@ -79,7 +79,7 @@ impl ArrowWriterOptions {
 fn native_options(
     schema: &SchemaRef,
     options: ArrowWriterOptions,
-) -> par1_format::errors::Result<(par1_writer::ArrowWriterOptions, SchemaDescPtr)> {
+) -> par1_format::errors::Result<(par1_writer::ParquetWriterOptions, SchemaDescPtr)> {
     let (native, parquet) = match options.schema_descr {
         Some(parquet) => (schema_descriptor_from_parquet(&parquet)?, Arc::new(parquet)),
         None => {
@@ -93,7 +93,7 @@ fn native_options(
         }
     };
     let props = writer_properties_from_parquet(&options.properties, &parquet)?;
-    let options = par1_writer::ArrowWriterOptions::new()
+    let options = par1_writer::ParquetWriterOptions::new()
         .with_properties(props)
         .with_skip_arrow_metadata(options.skip_arrow_metadata)
         .with_parquet_schema(native);
@@ -204,7 +204,7 @@ impl<W: Write> FileWriter<W> {
     }
 }
 
-/// [`par1_writer::ArrowWriter`] with `parquet`'s types: writes Arrow
+/// [`par1_writer::ParquetWriter`] with `parquet`'s types: writes Arrow
 /// [`RecordBatch`]es to a Parquet file, with the signatures of
 /// `parquet::arrow::ArrowWriter` (all its methods but
 /// `into_serialized_writer`, and no `RecordBatchWriter` impl; see the
@@ -212,7 +212,7 @@ impl<W: Write> FileWriter<W> {
 ///
 /// The file is the one the native writer writes with the converted
 /// properties (see [`writer_properties_from_parquet`]); see
-/// [`par1_writer::ArrowWriter`] for how it compares with the file of
+/// [`par1_writer::ParquetWriter`] for how it compares with the file of
 /// `parquet::arrow::ArrowWriter`. The properties and schema are converted on
 /// creation, each row group's metadata once when it is flushed, and the file
 /// metadata on [`Self::finish`] or [`Self::close`]; batches and values are
@@ -221,9 +221,9 @@ impl<W: Write> FileWriter<W> {
 /// Its states, and the two deliberate differences from `parquet`'s writer
 /// (after [`Self::finish`], [`Self::into_inner`] returns the sink and
 /// [`Self::flushed_row_groups`] still lists the row groups), are those of
-/// [`par1_writer::ArrowWriter`], which it calls.
+/// [`par1_writer::ParquetWriter`], which it calls.
 pub struct ArrowWriter<W: Write> {
-    inner: par1_writer::ArrowWriter<W>,
+    inner: par1_writer::ParquetWriter<W>,
     schema: SchemaDescPtr,
     /// `parquet`'s form of the row groups the native writer has flushed, or
     /// after a successful [`Self::finish`] those of the footer.
@@ -256,7 +256,7 @@ impl<W: Write> ArrowWriter<W> {
         options: ArrowWriterOptions,
     ) -> Result<Self> {
         let (options, parquet) = native_options(&schema, options).map_err(error_to_parquet)?;
-        let inner = par1_writer::ArrowWriter::try_new_with_options(sink, schema, options)
+        let inner = par1_writer::ParquetWriter::try_new_with_options(sink, schema, options)
             .map_err(error_to_parquet)?;
         Ok(Self {
             inner,
@@ -349,7 +349,7 @@ impl<W: Write> ArrowWriter<W> {
 
     /// [`Self::close`], without consuming the writer. Afterwards the writer
     /// is *Finished*, or *Failed* if this returns an error; see the states
-    /// of [`par1_writer::ArrowWriter`].
+    /// of [`par1_writer::ParquetWriter`].
     pub fn finish(&mut self) -> Result<ParquetMetaData> {
         let metadata = match self.inner.finish() {
             Ok(metadata) => metadata,

@@ -1,7 +1,7 @@
-//! The sync I/O dispatcher shared by [`ArrowReader`](crate::ArrowReader)
-//! and [`ReaderMetadata::open`](crate::ReaderMetadata::open): a decoder's
-//! requests through an [`IoScheduler`] to a [`ReadAt`] source, and the bytes
-//! or errors back.
+//! Synchronous I/O dispatcher ([`SyncDispatcher`]) used by
+//! [`ParquetReader`](crate::ParquetReader) and
+//! [`ReaderMetadata::open`](crate::ReaderMetadata::open) to run one I/O round
+//! between a [`Requester`], an [`IoScheduler`], and a [`ReadAt`] source.
 
 use std::io;
 

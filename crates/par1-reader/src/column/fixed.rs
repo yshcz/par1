@@ -387,7 +387,7 @@ impl<P: Stored + ArrowNativeType> Plain for Native<P> {
 
 /// A physical type whose values convert to those of the array with `f`,
 /// which must be exact for every value of a conforming file (see
-/// `ColumnChunkReader` for the conversions).
+/// `ColumnChunkDecoder` for the conversions).
 pub(super) struct Cast<P, F> {
     f: F,
     _p: PhantomData<fn(P)>,

@@ -1,16 +1,21 @@
-//! Opening a file: its metadata and Arrow schema ([`ReaderMetadata`]), how
-//! the schema is mapped ([`SchemaOptions`]), and the small decoders that
-//! read the footer, the page index and bloom filters with the same request
-//! protocol as [`FileDecoder`](crate::FileDecoder).
+//! File opening, schema mapping, and metadata loaders.
+//!
+//! [`ReaderMetadata`] holds the parsed Parquet footer, derived Arrow schema,
+//! [`LeafMapping`], and optional page indexes; it is cheap to clone and share
+//! across reads. [`MetadataDecoder`], [`PageIndexLoader`], and
+//! [`BloomFilterLoader`] fetch and decode footer/index structures incrementally
+//! using the same [`IoRequest`] protocol as [`FileDecoder`](crate::FileDecoder),
+//! while [`OpenConfig`] and [`SchemaOptions`] control how files and schemas are
+//! interpreted.
 
 use std::collections::HashMap;
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow_schema::{Schema, SchemaRef, TimeUnit};
+use arrow_schema::{FieldRef, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
-use par1_arrow::read_schema::{
+use par1_arrow::schema::{
     ArrowSchemaMapping, ArrowSchemaOptions, Int96Timestamp, ParquetField, ParquetFieldKind,
     parquet_to_arrow, parquet_to_arrow_requested,
 };
@@ -23,11 +28,115 @@ use par1_format::metadata::{
 };
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor, Type};
 
+pub use crate::column::Utf8Mode;
 use crate::io::{
     IoBudget, IoHints, IoIntent, IoRequest, RangeKind, ReadAt, RequestId, Requester, SyncDispatcher,
 };
-use crate::pruning::LeafMapping;
+use crate::settings::{Projection, resolve_projection};
 use crate::{nyi, nyi_value};
+
+/// Maps names, paths and Parquet `field_id`s to Parquet leaf column
+/// indices, and leaves to their Arrow fields, for one file.
+///
+/// The words mean what they mean everywhere in this crate
+/// ([`Projection`], [`ColumnTarget`](crate::ColumnTarget)):
+///
+/// - a *name* is the name of a top-level field of the Arrow schema of the
+///   metadata ([`ReaderMetadata::arrow_schema`]), which is the Parquet name
+///   unless a requested schema
+///   ([`ReaderMetadata::with_requested_schema`]) renamed it. With
+///   [`FieldMatching::Position`] and a requested schema that calls column
+///   `c0` `a`, the name is `a`, and `c0` names nothing;
+/// - a *path* is a Parquet column path, one Parquet name per level, the
+///   `list` and `element` levels of a list included;
+/// - a *field id* is a Parquet `field_id`.
+///
+/// A leaf the Arrow schema does not read (one a requested schema left out)
+/// has no name and no Arrow field, but is still found by path and field
+/// id.
+#[derive(Debug, Clone)]
+pub struct LeafMapping {
+    mapping: ArrowSchemaMapping,
+    /// The top-level fields of the Arrow schema that are flat columns, by
+    /// index, sorted by name and then index.
+    by_name: Vec<usize>,
+}
+
+impl LeafMapping {
+    /// The mapping of the Arrow schema of `mapping`.
+    pub(crate) fn new(mapping: ArrowSchemaMapping) -> Self {
+        let fields = mapping.fields();
+        let mut by_name: Vec<usize> = fields
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| matches!(field.kind(), ParquetFieldKind::Primitive { .. }))
+            .map(|(root, _)| root)
+            .collect();
+        // Stable: the roots of one name stay in schema order.
+        by_name.sort_by(|&a, &b| fields[a].field().name().cmp(fields[b].field().name()));
+        Self { mapping, by_name }
+    }
+
+    /// The Arrow schema and the assembly trees.
+    pub(crate) fn arrow_mapping(&self) -> &ArrowSchemaMapping {
+        &self.mapping
+    }
+
+    /// The heap bytes of the name lookup.
+    pub(crate) fn lookup_heap_size(&self) -> usize {
+        size_of_val(self.by_name.as_slice())
+    }
+
+    /// The leaf of the top-level field `name` of the Arrow schema, if it is
+    /// a flat (primitive) column; the first in schema order if a corrupt
+    /// schema has several. `name` is the Arrow name: the one a requested
+    /// schema gave, not the Parquet name it renamed.
+    pub fn leaf_for_name(&self, name: &str) -> Option<usize> {
+        let fields = self.mapping.fields();
+        let name_of = |root: usize| fields.get(root).map(|f| f.field().name().as_str());
+        let at = self
+            .by_name
+            .partition_point(|&root| name_of(root).is_some_and(|n| n < name));
+        let root = *self.by_name.get(at)?;
+        if name_of(root) != Some(name) {
+            return None;
+        }
+        match fields.get(root)?.kind() {
+            ParquetFieldKind::Primitive { leaf } => Some(*leaf),
+            _ => None,
+        }
+    }
+
+    /// The leaf at `path`, one name per level; the first in schema order if
+    /// a corrupt schema has several.
+    pub fn leaf_for_path(&self, path: &[&str]) -> Option<usize> {
+        self.mapping.leaf_for_path(path)
+    }
+
+    /// The leaf with Parquet `field_id`; the first in schema order if
+    /// several have it.
+    pub fn leaf_for_field_id(&self, field_id: i32) -> Option<usize> {
+        self.mapping.leaf_for_field_id(field_id)
+    }
+
+    /// The Arrow field leaf `leaf` is read as (for a list of integers, its
+    /// element field); `None` for a leaf that does not exist or that the
+    /// Arrow schema does not read.
+    pub fn arrow_field_for_leaf(&self, leaf: usize) -> Option<&FieldRef> {
+        self.mapping.field_for_leaf(leaf)
+    }
+
+    /// The leaves `projection` selects, sorted and without repeats, for
+    /// [`Projection::Leaves`]. Fails if it names a field, a path, a field id
+    /// or a leaf that does not exist or that the Arrow schema does not read.
+    ///
+    /// The leaves are those the read decodes: selecting a leaf of a map
+    /// also selects its whole key, and its whole value if no leaf of the
+    /// value is selected.
+    pub fn resolve_projection(&self, projection: &Projection) -> Result<Vec<usize>> {
+        Ok(resolve_projection(&self.mapping, projection)?.leaves)
+    }
+}
 
 /// Whether opening a file loads its page index.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -43,27 +152,6 @@ pub enum PageIndexPolicy {
     /// As [`Self::Optional`], but the open fails if no column chunk records
     /// an index, or a recorded one is invalid or its read fails.
     Required,
-}
-
-/// How strings are checked: the values of a column read as `Utf8`,
-/// `LargeUtf8`, `Utf8View` or a dictionary of them, in every encoding. An
-/// Arrow string array never holds invalid UTF-8.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Utf8Mode {
-    /// Invalid UTF-8 is an error.
-    #[default]
-    Strict,
-    /// Every maximal invalid sequence of a value becomes U+FFFD, as
-    /// `String::from_utf8_lossy` does. Valid values cost what they cost in
-    /// [`Self::Strict`]: only the values of a read that fails the check are
-    /// replaced, the other ones are kept as they are. A value of a
-    /// `DELTA_BYTE_ARRAY` page is checked and replaced whole, with the
-    /// prefix it shares with the value before as stored. Replacement makes
-    /// values longer: they count against the byte budget of a batch (at
-    /// most 2 GiB of values) at their length once replaced, and a batch of
-    /// a flat column that reaches it ends early, as in [`Self::Strict`].
-    Replace,
 }
 
 /// How the fields of a requested schema find their Parquet columns.
@@ -160,12 +248,23 @@ pub struct OpenConfig {
     pub schema: SchemaOptions,
 }
 
-/// Page indexes for `(row group, leaf column)` pairs, attached to a
-/// [`ReaderMetadata`] without copying its [`ParquetMetaData`].
+/// Lookup interface for Parquet page indexes (`ColumnIndex` and `OffsetIndex`)
+/// keyed by `(row_group, leaf_column)`.
 ///
-/// Dyn-compatible, so that a caller can attach a sparse or shared cache of
-/// its own. The indexes are handed out as [`Arc`]s, so that a provider can
-/// keep them behind a lock and evict them while a read still uses one.
+/// # Design
+///
+/// - **Decoupled from the footer**: [`ReaderMetadata`] stores the page index
+///   separately from [`ParquetMetaData`], so callers can cache a parsed footer
+///   and attach lazily loaded page indexes via
+///   [`ReaderMetadata::with_page_index`] without copying the footer.
+/// - **Pluggable storage (dyn-compatible trait)**: [`ParquetPageIndex`] is the
+///   built-in sparse in-memory implementation, while the trait allows engines to
+///   adapt their own shared cache (such as a global LRU cache) directly without
+///   repacking entries into a separate map per read.
+/// - **Lock- and eviction-friendly lookup**: Lookups return [`Arc`] handles
+///   rather than borrowed references, so implementations can hold entries
+///   behind a lock, release the lock immediately, and evict cached entries
+///   safely while an active read still uses them.
 pub trait PageIndexProvider: std::fmt::Debug + Send + Sync {
     /// Whether any column index is present.
     fn has_column_indexes(&self) -> bool;
@@ -357,9 +456,9 @@ impl ReaderMetadata {
     /// `schema` does not name are not read. The page index is kept.
     pub fn with_requested_schema(&self, schema: SchemaRef) -> Result<Self> {
         let matching = match self.schema_options.field_matching {
-            FieldMatching::Name => par1_arrow::read_schema::FieldMatching::Name,
-            FieldMatching::FieldId => par1_arrow::read_schema::FieldMatching::FieldId,
-            FieldMatching::Position => par1_arrow::read_schema::FieldMatching::Position,
+            FieldMatching::Name => par1_arrow::schema::FieldMatching::Name,
+            FieldMatching::FieldId => par1_arrow::schema::FieldMatching::FieldId,
+            FieldMatching::Position => par1_arrow::schema::FieldMatching::Position,
         };
         let mapping = parquet_to_arrow_requested(self.parquet_schema(), &schema, matching)?;
         Ok(Self::from_mapping(

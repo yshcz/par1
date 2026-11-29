@@ -1,7 +1,7 @@
 //! The native API of the writer, without `par1_compat`: the metadata that
-//! [`ArrowWriter`] and [`FileWriter`] return against what the footer decoder
+//! [`ParquetWriter`] and [`FileWriter`] return against what the footer decoder
 //! of `par1_format` reads from the file, and the options of
-//! [`ArrowWriterOptions`] and the files of [`FileWriter`] as `parquet` reads
+//! [`ParquetWriterOptions`] and the files of [`FileWriter`] as `parquet` reads
 //! them.
 
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use par1_format::metadata::{MetadataOptions, read_footer, read_page_indexes};
 use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, Type};
 use par1_format::types::{LogicalType, Repetition, Type as PhysicalType};
 use par1_writer::{
-    ArrowWriter, ArrowWriterOptions, BloomFilterPosition, ColumnPath, Compression,
+    ParquetWriter, ParquetWriterOptions, BloomFilterPosition, ColumnPath, Compression,
     EnabledStatistics, FileWriter, KeyValue, LeafColumn, ParquetMetaData, RowGroupMetaData,
     SortingColumn, WriterProperties, WriterVersion, ZstdLevel,
 };
@@ -161,14 +161,14 @@ fn assert_reads_back(file: Vec<u8>, batches: &[RecordBatch]) {
     assert_eq!(read, expected);
 }
 
-/// Writes `batches` with the native [`ArrowWriter`] and checks its metadata:
-/// [`ArrowWriter::flushed_row_groups`] while writing and after finishing, and
-/// what [`ArrowWriter::finish`] or (with `close`) [`ArrowWriter::close`]
+/// Writes `batches` with the native [`ParquetWriter`] and checks its metadata:
+/// [`ParquetWriter::flushed_row_groups`] while writing and after finishing, and
+/// what [`ParquetWriter::finish`] or (with `close`) [`ParquetWriter::close`]
 /// returns, against the file. Returns the file.
 fn write_and_check(batches: &[RecordBatch], props: &WriterProperties, close: bool) -> Vec<u8> {
     let mut file = Vec::new();
     let mut writer =
-        ArrowWriter::try_new(&mut file, batches[0].schema(), Some(props.clone())).unwrap();
+        ParquetWriter::try_new(&mut file, batches[0].schema(), Some(props.clone())).unwrap();
     let mut flushed = Vec::new();
     for batch in batches {
         writer.write(batch).unwrap();
@@ -285,9 +285,9 @@ fn parquet_metadata(file: Vec<u8>) -> Arc<parquet::file::metadata::ParquetMetaDa
     Arc::clone(builder.metadata())
 }
 
-fn write_with_options(batch: &RecordBatch, options: ArrowWriterOptions) -> Vec<u8> {
+fn write_with_options(batch: &RecordBatch, options: ParquetWriterOptions) -> Vec<u8> {
     let mut writer =
-        ArrowWriter::try_new_with_options(Vec::new(), batch.schema(), options).unwrap();
+        ParquetWriter::try_new_with_options(Vec::new(), batch.schema(), options).unwrap();
     writer.write(batch).unwrap();
     writer.into_inner().unwrap()
 }
@@ -304,7 +304,7 @@ fn options_schema_root() {
     let batch = flat_batch(0, 100);
     let file = write_with_options(
         &batch,
-        ArrowWriterOptions::new().with_schema_root("custom_root".to_string()),
+        ParquetWriterOptions::new().with_schema_root("custom_root".to_string()),
     );
     let metadata = parquet_metadata(file.clone());
     let root = metadata.file_metadata().schema_descr().root_schema();
@@ -315,12 +315,12 @@ fn options_schema_root() {
 #[test]
 fn options_skip_arrow_metadata() {
     let batch = nested_batch(0, 100);
-    let with = write_with_options(&batch, ArrowWriterOptions::new());
+    let with = write_with_options(&batch, ParquetWriterOptions::new());
     assert!(has_arrow_schema(&parquet_metadata(with)));
 
     let without = write_with_options(
         &batch,
-        ArrowWriterOptions::new().with_skip_arrow_metadata(true),
+        ParquetWriterOptions::new().with_skip_arrow_metadata(true),
     );
     assert!(!has_arrow_schema(&parquet_metadata(without.clone())));
     assert_reads_back(without, &[batch]);
@@ -358,7 +358,7 @@ fn options_parquet_schema() {
 
     let file = write_with_options(
         &batch,
-        ArrowWriterOptions::new()
+        ParquetWriterOptions::new()
             .with_parquet_schema(schema.clone())
             .with_skip_arrow_metadata(true),
     );

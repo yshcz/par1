@@ -1,16 +1,21 @@
-//! The decoder that does no I/O ([`FileDecoder`]), the decode tasks it hands
-//! out ([`DecodeTask`]), and how it speaks the request protocol
-//! ([`IoRequest`]) with whoever does its I/O.
+//! Core read execution engine: [`FileDecoder`] orchestrates row-group plans
+//! and emits logical byte-range requests ([`IoRequest`]), while
+//! [`RowGroupDecoder`] decodes one row group from owned column-chunk bytes into
+//! Arrow [`RecordBatch`]es.
 //!
-//! The protocol: the decoder names the byte ranges it needs as requests with
-//! an id ([`FileDecoder::drain_requests`]); its driver reads them in any
-//! grouping and order (typically through an [`IoScheduler`](crate::IoScheduler))
-//! and answers by id ([`FileDecoder::complete`], [`FileDecoder::decline`],
-//! [`FileDecoder::fail`]). The decoder's polls do CPU work only and never
-//! block.
+//! # Execution model
+//!
+//! 1. Call [`FileDecoder::poll_batch`] to decode batches directly, or
+//!    [`FileDecoder::poll_row_group`] to take each [`RowGroupDecoder`] as its
+//!    row group's bytes become ready.
+//! 2. When [`PollDecode::NeedIo`] is returned, drain pending requests with
+//!    [`FileDecoder::drain_requests`] and schedule them through an
+//!    [`IoScheduler`](crate::IoScheduler) or custom I/O driver.
+//! 3. Deliver results back by [`RequestId`] via [`FileDecoder::complete`],
+//!    [`FileDecoder::decline`], or [`FileDecoder::fail`].
 
 mod ranges;
-mod task;
+mod row_group;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -23,13 +28,61 @@ use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 
 use crate::column::{ChunkMeta, ChunkOptions};
-use crate::io::{IoIntent, IoRequest, RangeKind, RequestId};
+use crate::filter::{Filter, FilterOrder};
+use crate::io::{IoHints, IoIntent, IoRequest, RangeKind, RequestId};
 use crate::metadata::ReaderMetadata;
-use crate::settings::{ReadBuilder, ReadSettings};
+use crate::settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
 use ranges::{chunk_range, pad_range};
-pub use task::DecodeTask;
-use task::TaskChunk;
-pub(crate) use task::{DecodeColumn, DecodeLeaf};
+pub use row_group::RowGroupDecoder;
+use row_group::RowGroupChunk;
+pub(crate) use row_group::{DecodeColumn, DecodeLeaf};
+
+/// The settings a [`FileDecoderBuilder`](crate::FileDecoderBuilder) gathers, read by the
+/// [`FileDecoder`].
+#[derive(Debug, Clone)]
+pub(crate) struct ReadSettings {
+    pub(crate) projection: Projection,
+    pub(crate) virtual_columns: Vec<VirtualColumn>,
+    /// `None` reads every row group in file order.
+    pub(crate) row_groups: Option<Vec<RowGroupSpec>>,
+    pub(crate) filters: Vec<Filter>,
+    pub(crate) filter_order: FilterOrder,
+    pub(crate) pruning: PruningOptions,
+    pub(crate) limit: Option<usize>,
+    pub(crate) offset: usize,
+    pub(crate) batch_size: usize,
+    pub(crate) batch_bytes: usize,
+    pub(crate) window_bytes: usize,
+    pub(crate) fetch_policy: FetchPolicy,
+    pub(crate) prefetch_bytes: u64,
+    pub(crate) io_hints: Option<IoHints>,
+    pub(crate) verify_checksums: bool,
+    /// [`ChunkOptions::max_row_bytes`]; not on the builder yet.
+    pub(crate) max_row_bytes: usize,
+}
+
+impl Default for ReadSettings {
+    fn default() -> Self {
+        Self {
+            projection: Projection::All,
+            virtual_columns: Vec::new(),
+            row_groups: None,
+            filters: Vec::new(),
+            filter_order: FilterOrder::default(),
+            pruning: PruningOptions::default(),
+            limit: None,
+            offset: 0,
+            batch_size: 8192,
+            batch_bytes: 16 * 1024 * 1024,
+            window_bytes: 16 * 1024 * 1024,
+            fetch_policy: FetchPolicy::default(),
+            prefetch_bytes: 64 * 1024 * 1024,
+            io_hints: None,
+            verify_checksums: false,
+            max_row_bytes: crate::column::DEFAULT_MAX_ROW_BYTES,
+        }
+    }
+}
 
 /// Why a row group produced no rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,14 +106,14 @@ pub enum SkipReason {
     FilteredOut,
     /// The limit was reached before it.
     LimitReached,
-    /// The offset ([`ReadBuilder::with_offset`]) skips every row of it.
+    /// The offset ([`FileDecoderBuilder::with_offset`](crate::FileDecoderBuilder::with_offset)) skips every row of it.
     OffsetSkipped,
 }
 
 /// The outcome of one CPU-only step of a [`FileDecoder`].
 #[derive(Debug)]
 pub enum PollDecode<T> {
-    /// The next task or batch.
+    /// The next row group decoder or record batch.
     Ready(T),
     /// A row group of the plan produces nothing. Every such row group is
     /// reported, in plan order, so that a caller tracking row groups stays
@@ -130,18 +183,19 @@ impl DecodeMetrics {
     }
 }
 
-/// What a finished [`DecodeTask`] tells its decoder
-/// ([`FileDecoder::report_task`]): rows emitted for the limit, counters, and
+/// What a finished [`RowGroupDecoder`] tells its [`FileDecoder`]
+/// ([`FileDecoder::report_row_group`]): rows emitted for the limit, counters, and
 /// the filter measurements for adaptive ordering.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub struct TaskReport {
-    /// The row group of the task.
+pub struct RowGroupReport {
+    /// The row group index.
     pub row_group: usize,
-    /// Rows in the batches the task returned (since it was handed out: not
-    /// those [`FileDecoder::poll_batch`] returned of its row group before).
+    /// Rows in the batches the row group decoder returned (since it was handed
+    /// out: not those [`FileDecoder::poll_batch`] returned of its row group
+    /// before).
     pub rows_emitted: usize,
-    /// The task's counters.
+    /// The row group decoder's counters.
     pub metrics: DecodeMetrics,
 }
 
@@ -180,26 +234,27 @@ struct Fetch {
     buffered: u64,
 }
 
-/// The state machine that executes one read: it does no I/O, owns no thread
-/// and never blocks.
+/// File-level read state machine: coordinates row-group plans, `offset` and
+/// `limit`, and logical byte-range requests.
 ///
-/// Built by [`ReadBuilder::build_decoder`]. It asks for bytes through
-/// [`Self::drain_requests`] and is answered by id. It runs either by
-/// [`Self::poll_batch`] (decode in place) or by [`Self::poll_task`] (hand
-/// the decoding to the caller's threads); calling `poll_task` while a
-/// `poll_batch` row group is partly decoded hands out the rest of it.
+/// Built by [`FileDecoderBuilder::build`](crate::FileDecoderBuilder::build).
+/// It emits byte-range requests through [`Self::drain_requests`] and receives
+/// answers by [`RequestId`]. It runs either via [`Self::poll_batch`] (decoding
+/// batches in place) or via [`Self::poll_row_group`] (handing out a
+/// self-contained [`RowGroupDecoder`] per row group); calling `poll_row_group`
+/// while a `poll_batch` row group is partly decoded hands out the rest of it.
 /// The plan can change mid-read without rebuilding the decoder.
 ///
 /// # The plan
 ///
 /// The row groups are read in the order of the plan
-/// ([`ReadBuilder::with_row_groups`]), one decode task per row group. The
-/// offset and the limit are applied from the row counts of the footer as
-/// each row group comes up: a row group that the offset skips entirely, or
-/// that the limit does not reach, is not requested, and is reported as
-/// [`PollDecode::RowGroupSkipped`]. A task's rows are therefore fixed when
-/// it is handed out, and the tasks of a read can run in any order, or at
-/// the same time.
+/// ([`FileDecoderBuilder::with_row_groups`](crate::FileDecoderBuilder::with_row_groups)),
+/// one [`RowGroupDecoder`] per row group. The offset and limit are applied from
+/// the row counts of the footer as each row group comes up: a row group that
+/// the offset skips entirely, or that the limit does not reach, is not
+/// requested, and is reported as [`PollDecode::RowGroupSkipped`]. Each handed-out
+/// [`RowGroupDecoder`] has a fixed row range and is independent of later plan
+/// changes.
 ///
 /// The decoder requests one row group at a time, when it needs it: one
 /// required [`RangeKind::ColumnChunk`] request per projected column chunk,
@@ -214,7 +269,7 @@ struct Fetch {
 /// padded by 100 bytes, within the file. A chunk must hold as many values
 /// as its row group has rows, or more for a column with repetition.
 ///
-/// A read that projects no column ([`Projection::None`](crate::Projection::None))
+/// A read that projects no column ([`Projection::None`])
 /// requests nothing and yields one batch of no columns per row group, of
 /// the row group's rows (after the offset and the limit): the batch size
 /// does not apply, as such a batch costs the same whatever its row count.
@@ -246,8 +301,8 @@ pub struct FileDecoder {
     /// and the head.
     offset_left: usize,
     limit_left: Option<usize>,
-    /// The task [`Self::poll_batch`] decodes.
-    current: Option<DecodeTask>,
+    /// The row group decoder [`Self::poll_batch`] decodes in place.
+    current: Option<RowGroupDecoder>,
     /// The requests made and not drained yet.
     requests: Vec<IoRequest>,
     outstanding: HashMap<RequestId, Outstanding>,
@@ -259,7 +314,7 @@ pub struct FileDecoder {
     /// The error that ended the read, until a poll returns it.
     error: Option<ParquetError>,
     failed: bool,
-    /// The counters of finished and reported tasks, and of skips.
+    /// The counters of finished and reported row group decoders, and of skips.
     metrics: DecodeMetrics,
 }
 
@@ -312,11 +367,6 @@ impl FileDecoder {
             failed: false,
             metrics: DecodeMetrics::default(),
         }
-    }
-
-    /// A builder of a read over `metadata`; the same as [`ReadBuilder::new`].
-    pub fn builder(metadata: ReaderMetadata) -> ReadBuilder {
-        ReadBuilder::new(metadata)
     }
 
     /// The schema of the batches the read returns.
@@ -430,26 +480,26 @@ impl FileDecoder {
         }
     }
 
-    /// Advances the read and returns the next decode task, a skipped row
+    /// Advances the read and returns the next [`RowGroupDecoder`], a skipped row
     /// group, [`PollDecode::NeedIo`], or [`PollDecode::Finished`].
     ///
-    /// Rows of the tasks handed out are the tasks': the decoder does not
-    /// count them again (see [`Self::tighten_limit`]).
+    /// Rows of the row group decoders handed out belong to those decoders: the
+    /// file decoder does not count them again (see [`Self::tighten_limit`]).
     ///
     /// Called while [`Self::poll_batch`] has returned some of the batches of
-    /// a row group, it returns a task of the rest: its
-    /// [`DecodeTask::row_range`] and its report cover only the rows it
-    /// yields itself; the decoder keeps the counters of the rows
+    /// a row group, it returns a decoder for the rest: its
+    /// [`RowGroupDecoder::row_range`] and its report cover only the rows it
+    /// yields itself; the file decoder keeps the counters of the rows
     /// `poll_batch` returned.
-    pub fn poll_task(&mut self) -> Result<PollDecode<DecodeTask>> {
+    pub fn poll_row_group(&mut self) -> Result<PollDecode<RowGroupDecoder>> {
         self.check_failed()?;
-        if let Some(mut task) = self.current.take() {
-            if !task.is_done() {
-                let done = task.hand_off();
+        if let Some(mut rg) = self.current.take() {
+            if !rg.is_done() {
+                let done = rg.hand_off();
                 self.metrics.add(&done);
-                return Ok(PollDecode::Ready(task));
+                return Ok(PollDecode::Ready(rg));
             }
-            self.metrics.add(&task.metrics());
+            self.metrics.add(&rg.metrics());
         }
         let step = self.advance();
         self.guard(step)
@@ -459,8 +509,8 @@ impl FileDecoder {
     pub fn poll_batch(&mut self) -> Result<PollDecode<RecordBatch>> {
         loop {
             self.check_failed()?;
-            if let Some(task) = &mut self.current {
-                match task.next() {
+            if let Some(rg) = &mut self.current {
+                match rg.next() {
                     Some(Ok(batch)) => return Ok(PollDecode::Ready(batch)),
                     Some(Err(e)) => {
                         self.finish_current();
@@ -471,7 +521,7 @@ impl FileDecoder {
             }
             let step = self.advance();
             match self.guard(step)? {
-                PollDecode::Ready(task) => self.current = Some(task),
+                PollDecode::Ready(rg) => self.current = Some(rg),
                 PollDecode::RowGroupSkipped { row_group, reason } => {
                     return Ok(PollDecode::RowGroupSkipped { row_group, reason });
                 }
@@ -481,10 +531,11 @@ impl FileDecoder {
         }
     }
 
-    /// Takes the report of a task from [`Self::poll_task`]: its counters
-    /// join the decoder's [`Self::metrics`]. The rows of a task are fixed
-    /// when it is handed out, so the report does not change the plan.
-    pub fn report_task(&mut self, report: TaskReport) {
+    /// Takes the report of a [`RowGroupDecoder`] from [`Self::poll_row_group`]:
+    /// its counters join the decoder's [`Self::metrics`]. The rows of a
+    /// [`RowGroupDecoder`] are fixed when it is handed out, so the report does
+    /// not change the plan.
+    pub fn report_row_group(&mut self, report: RowGroupReport) {
         self.metrics.add(&report.metrics);
     }
 
@@ -499,7 +550,7 @@ impl FileDecoder {
     /// applies from the next row group on: [`Self::poll_batch`] has not
     /// returned some, but not all, of the batches of a row group.
     pub fn is_at_row_group_boundary(&self) -> bool {
-        self.current.as_ref().is_none_or(DecodeTask::is_done)
+        self.current.as_ref().is_none_or(RowGroupDecoder::is_done)
     }
 
     /// Skips `row_group` if it is still to come (every time the plan has
@@ -509,7 +560,7 @@ impl FileDecoder {
     /// offset and the limit, which go on to the next row groups. Returns
     /// whether it was skipped. Constant time.
     ///
-    /// The tasks of it handed out already, and the rest of it
+    /// Row group decoders handed out already, and the rest of the row group
     /// [`Self::poll_batch`] decodes, are not affected.
     pub fn skip_row_group(&mut self, row_group: usize) -> bool {
         let (Some(skipped), Some(&to_come)) = (
@@ -549,15 +600,15 @@ impl FileDecoder {
     /// never grows.
     ///
     /// The rows count from the next one [`Self::poll_batch`] returns, the
-    /// rest of a row group it decodes included; the rows of tasks
-    /// [`Self::poll_task`] handed out already are not counted (each such
-    /// task returns the rows it was handed out with). Row groups the new
+    /// rest of a row group it decodes included; the rows of row group decoders
+    /// [`Self::poll_row_group`] handed out already are not counted (each such
+    /// decoder returns the rows it was handed out with). Row groups the new
     /// limit does not reach are reported as [`SkipReason::LimitReached`].
     pub fn tighten_limit(&mut self, remaining_rows: usize) {
         let mut budget = remaining_rows;
-        if let Some(task) = &mut self.current {
-            let keep = task.rows_left().min(budget);
-            task.tighten(keep);
+        if let Some(rg) = &mut self.current {
+            let keep = rg.rows_left().min(budget);
+            rg.tighten(keep);
             budget -= keep;
         }
         if let Some(fetch) = &mut self.head {
@@ -586,7 +637,7 @@ impl FileDecoder {
         let head = self.head.as_ref().map_or(0, |fetch| fetch.buffered);
         let current = self.current.as_ref();
         MemoryUsage {
-            buffered_compressed_bytes: head + current.map_or(0, DecodeTask::buffered_bytes),
+            buffered_compressed_bytes: head + current.map_or(0, RowGroupDecoder::buffered_bytes),
             in_flight_request_bytes: self.in_flight_bytes,
             decode_state_bytes: current.filter(|task| !task.is_done()).map_or(0, |task| {
                 let chunks = usize::try_from(task.buffered_bytes()).unwrap_or(usize::MAX);
@@ -596,12 +647,12 @@ impl FileDecoder {
     }
 
     /// The counters of the read so far: those of the row groups decoded in
-    /// place and of the reported tasks, and the skips. Pages are not
-    /// counted yet.
+    /// place and of the reported row group decoders, and the skips. Pages are
+    /// not counted yet.
     pub fn metrics(&self) -> DecodeMetrics {
         let mut metrics = self.metrics;
-        if let Some(task) = &self.current {
-            metrics.add(&task.metrics());
+        if let Some(rg) = &self.current {
+            metrics.add(&rg.metrics());
         }
         metrics
     }
@@ -681,10 +732,10 @@ impl FileDecoder {
         })
     }
 
-    /// Adds the counters of the in-place task to the decoder's, and drops it.
+    /// Adds the counters of the in-place row group decoder to the file decoder's, and drops it.
     fn finish_current(&mut self) {
-        if let Some(task) = self.current.take() {
-            self.metrics.add(&task.metrics());
+        if let Some(rg) = self.current.take() {
+            self.metrics.add(&rg.metrics());
         }
     }
 
@@ -694,8 +745,8 @@ impl FileDecoder {
         PollDecode::RowGroupSkipped { row_group, reason }
     }
 
-    /// The next step of the plan: a task, a skip, a wait or the end.
-    fn advance(&mut self) -> Result<PollDecode<DecodeTask>> {
+    /// The next step of the plan: a row group decoder, a skip, a wait or the end.
+    fn advance(&mut self) -> Result<PollDecode<RowGroupDecoder>> {
         if let Some(fetch) = &self.head {
             if fetch.missing > 0 {
                 return Ok(PollDecode::NeedIo);
@@ -709,13 +760,13 @@ impl FileDecoder {
                 .metas
                 .into_iter()
                 .zip(fetch.data)
-                .map(|((meta, uncompressed_size), data)| TaskChunk {
+                .map(|((meta, uncompressed_size), data)| RowGroupChunk {
                     data: data.unwrap_or_default(),
                     meta,
                     uncompressed_size,
                 })
                 .collect();
-            return Ok(PollDecode::Ready(self.task(
+            return Ok(PollDecode::Ready(self.row_group_decoder(
                 entry.row_group,
                 fetch.rows,
                 chunks,
@@ -742,19 +793,28 @@ impl FileDecoder {
         };
         if self.columns.is_empty() {
             self.pop_entry();
-            return Ok(PollDecode::Ready(self.task(row_group, rows, Vec::new())));
+            return Ok(PollDecode::Ready(self.row_group_decoder(
+                row_group,
+                rows,
+                Vec::new(),
+            )));
         }
         self.request(row_group, rows, offset_taken)?;
         Ok(PollDecode::NeedIo)
     }
 
-    /// A task of `rows` of `row_group`: of no columns, one batch of them.
-    fn task(&self, row_group: usize, rows: Range<usize>, chunks: Vec<TaskChunk>) -> DecodeTask {
+    /// A [`RowGroupDecoder`] for `rows` of `row_group`: of no columns, one batch of them.
+    fn row_group_decoder(
+        &self,
+        row_group: usize,
+        rows: Range<usize>,
+        chunks: Vec<RowGroupChunk>,
+    ) -> RowGroupDecoder {
         let batch_size = match self.columns.is_empty() {
             true => usize::MAX,
             false => self.settings.batch_size,
         };
-        DecodeTask::new(
+        RowGroupDecoder::new(
             row_group,
             rows,
             Arc::clone(&self.schema),

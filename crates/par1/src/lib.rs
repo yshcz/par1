@@ -29,7 +29,7 @@
 //!
 //! # Writing record batches
 //!
-//! [`ArrowWriter`] mirrors `parquet::arrow::ArrowWriter`: it writes each
+//! [`ParquetWriter`] mirrors `parquet::arrow::ArrowWriter`: it writes each
 //! [`RecordBatch`] to a [`std::io::Write`] sink and starts a new row group
 //! when the limits of the properties are reached.
 //!
@@ -40,7 +40,7 @@
 //!
 //! use arrow_array::{Int64Array, RecordBatch, StringArray};
 //! use arrow_schema::{DataType, Field, Schema};
-//! use par1::{ArrowWriter, Compression, WriterProperties};
+//! use par1::{Compression, ParquetWriter, WriterProperties};
 //!
 //! let schema = Arc::new(Schema::new(vec![
 //!     Field::new("id", DataType::Int64, false),
@@ -60,7 +60,7 @@
 //!     .build();
 //!
 //! let mut file = Vec::new();
-//! let mut writer = ArrowWriter::try_new(&mut file, schema, Some(props))?;
+//! let mut writer = ParquetWriter::try_new(&mut file, schema, Some(props))?;
 //! writer.write(&batch)?;
 //! let metadata = writer.close()?;
 //!
@@ -73,7 +73,7 @@
 //!
 //! # Encoding columns in parallel
 //!
-//! [`ArrowWriter`] encodes one column after another. To encode columns on
+//! [`ParquetWriter`] encodes one column after another. To encode columns on
 //! several threads, use [`FileWriter`], which only assembles the file and
 //! leaves the encoding to the caller:
 //!
@@ -158,14 +158,14 @@
 //!
 //! # Reading record batches
 //!
-//! [`ArrowReader`] (with the `reader` feature) reads a file from a
+//! [`ParquetReader`] (with the `reader` feature) reads a file from a
 //! [`ReadAt`] source (a [`std::fs::File`], `bytes::Bytes`, ...) as an
 //! iterator of [`RecordBatch`]es:
 //!
 //! ```no_run
 //! # #[cfg(feature = "reader")]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! for batch in par1::ArrowReader::open(std::fs::File::open("data.parquet")?)? {
+//! for batch in par1::ParquetReader::open(std::fs::File::open("data.parquet")?)? {
 //!     let batch = batch?;
 //!     println!("{} rows", batch.num_rows());
 //! }
@@ -176,21 +176,22 @@
 //! ```
 //!
 //! Opening a file ([`ReaderMetadata`]) is separate from configuring a read
-//! ([`ReadBuilder`]: columns, row groups, offset and limit, batch size), so
-//! that metadata read once serves many reads. [`FileDecoder`], which the
-//! reader drives, does no I/O: an engine with its own I/O and threads drives
-//! it directly, and runs its [`DecodeTask`]s where it likes.
+//! ([`FileDecoderBuilder`]: columns, row groups, offset and limit, batch size), so
+//! that metadata read once serves many reads. [`FileDecoder`], which
+//! [`ParquetReader`] drives, decouples I/O scheduling from decoding so callers
+//! with their own I/O loop can drive it directly and decode each
+//! [`RowGroupDecoder`] on demand.
 //!
-//! The reader reads flat columns so far: a nested column, a filter, or a
-//! setting not built yet is [`ParquetError::NYI`] when the read is built,
-//! and an encoding or a codec not built yet when it is decoded. The
-//! statistics converter and the bloom filter loader and probe are not built
-//! yet either: they are in the `reader` module only, not at the root.
+//! Filters, virtual columns, and settings not built yet return
+//! [`ParquetError::NYI`] when the read is built, and unsupported encodings
+//! (such as `ALP`) when decoded. The statistics converter and the bloom filter
+//! loader and probe are not built yet either: they are in the `reader` module
+//! only, not at the root.
 //!
 //! # Unsupported input
 //!
 //! A column type or a writer property that is not implemented yet makes
-//! [`ArrowWriter::try_new`] and [`FileWriter::column_encoders`] return
+//! [`ParquetWriter::try_new`] and [`FileWriter::column_encoders`] return
 //! [`ParquetError::NYI`].
 //!
 //! # Modules
@@ -217,8 +218,8 @@
 //!
 //! | Feature | Default | Enables |
 //! |---|---|---|
-//! | `writer` | yes | The writer: `ArrowWriter`, `FileWriter`, `ColumnEncoder`, `EncodedChunk`, `WriterProperties` |
-//! | `reader` | yes | The reader: `ArrowReader`, `ReaderMetadata`, `ReadBuilder`, `FileDecoder`, `DecodeTask` |
+//! | `writer` | yes | The writer: `ParquetWriter`, `FileWriter`, `ColumnEncoder`, `EncodedChunk`, `WriterProperties` |
+//! | `reader` | yes | The reader: `ParquetReader`, `ReaderMetadata`, `FileDecoderBuilder`, `FileDecoder`, `RowGroupDecoder` |
 //! | `snap` | yes | `SNAPPY` |
 //! | `zstd` | yes | `ZSTD` |
 //! | `lz4` | yes | `LZ4_RAW` and `LZ4` |
@@ -262,10 +263,10 @@ pub use par1_format::errors::{ParquetError, Result};
 // The writer and the types of the format that its API takes and returns.
 #[cfg(feature = "writer")]
 pub use par1_writer::{
-    ArrowWriter, ArrowWriterOptions, BloomFilterPosition, BloomFilterProperties,
-    BloomFilterPropertiesBuilder, BrotliLevel, ColumnCloseResult, ColumnDescriptor, ColumnEncoder,
-    ColumnPath, Compression, CompressionCodec, DeltaBinaryPackedEncoderOptions, EnabledStatistics,
-    EncodedChunk, Encoding, FileWriter, GzipLevel, KeyValue, ParquetMetaData, RowGroupMetaData,
+    BloomFilterPosition, BloomFilterProperties, BloomFilterPropertiesBuilder, BrotliLevel,
+    ColumnCloseResult, ColumnDescriptor, ColumnEncoder, ColumnPath, Compression, CompressionCodec,
+    DeltaBinaryPackedEncoderOptions, EnabledStatistics, EncodedChunk, Encoding, FileWriter,
+    GzipLevel, KeyValue, ParquetMetaData, ParquetWriter, ParquetWriterOptions, RowGroupMetaData,
     SchemaDescriptor, SortingColumn, WriterProperties, WriterPropertiesBuilder, WriterVersion,
     ZstdLevel,
 };
@@ -274,14 +275,14 @@ pub use par1_writer::{
 // `StatisticsConverter`, `BloomFilterLoader` and `check_bloom_filter` are
 // not built yet: they are in the `reader` module only.
 pub use par1_reader::{
-    ArrayEvaluator, ArrowReader, AsyncReadAt, BatchEvaluator, ColumnPredicate, ColumnTarget,
-    DecodeMetrics, DecodeTask, DynamicColumnFilter, FetchPolicy, FieldMatching, FileDecoder,
-    Filter, FilterOrder, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,
-    LeafMapping, MemoryUsage, MetadataDecoder, OpenConfig, PageIndexLoader, PageIndexPolicy,
-    PageIndexProvider, ParquetPageIndex, PhysicalRead, PhysicalReadId, PollDecode, Projection,
-    PruningOptions, RangeKind, ReadAt, ReadBuilder, ReaderMetadata, RequestId, RowGroupSpec,
-    RowSelection, RowSelector, ScalarValue, SchemaOptions, SkipReason, StatisticsTrustPolicy,
-    TaskReport, Utf8Mode, VirtualColumn,
+    ArrayEvaluator, AsyncReadAt, BatchEvaluator, ColumnPredicate, ColumnTarget, DecodeMetrics,
+    DynamicColumnFilter, FetchPolicy, FieldMatching, FileDecoder, FileDecoderBuilder, Filter,
+    FilterOrder, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler, LeafMapping,
+    MemoryUsage, MetadataDecoder, OpenConfig, PageIndexLoader, PageIndexPolicy, PageIndexProvider,
+    ParquetPageIndex, ParquetReader, PhysicalRead, PhysicalReadId, PollDecode, Projection,
+    PruningOptions, RangeKind, ReadAt, ReaderMetadata, RequestId, RowGroupDecoder, RowGroupReport,
+    RowGroupSpec, RowSelection, RowSelector, ScalarValue, SchemaOptions, SkipReason,
+    StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -347,27 +348,28 @@ mod tests {
         let _ = Compression::GZIP(GzipLevel::default());
         let _ = Compression::BROTLI(BrotliLevel::default());
 
-        // `ArrowWriterOptions`
-        let _: fn() -> ArrowWriterOptions = ArrowWriterOptions::new;
-        let _: fn(ArrowWriterOptions, Props) -> ArrowWriterOptions =
-            ArrowWriterOptions::with_properties;
-        let _: fn(ArrowWriterOptions, SchemaDescriptor) -> ArrowWriterOptions =
-            ArrowWriterOptions::with_parquet_schema;
+        // `ParquetWriterOptions`
+        let _: fn() -> ParquetWriterOptions = ParquetWriterOptions::new;
+        let _: fn(ParquetWriterOptions, Props) -> ParquetWriterOptions =
+            ParquetWriterOptions::with_properties;
+        let _: fn(ParquetWriterOptions, SchemaDescriptor) -> ParquetWriterOptions =
+            ParquetWriterOptions::with_parquet_schema;
 
-        // `ArrowWriter`
-        let _: fn(Sink, _, Option<Props>) -> Result<ArrowWriter<Sink>> = ArrowWriter::try_new;
-        let _: fn(Sink, _, ArrowWriterOptions) -> Result<ArrowWriter<Sink>> =
-            ArrowWriter::try_new_with_options;
-        let _: fn(&ArrowWriter<Sink>) -> &[RowGroupMetaData] = ArrowWriter::flushed_row_groups;
-        let _: fn(&mut ArrowWriter<Sink>, KeyValue) = ArrowWriter::append_key_value_metadata;
-        let _: fn(&mut ArrowWriter<Sink>, &_) -> Result<()> = ArrowWriter::write;
-        let _: fn(&mut ArrowWriter<Sink>) -> Result<ParquetMetaData> = ArrowWriter::finish;
-        let _: fn(ArrowWriter<Sink>) -> Result<ParquetMetaData> = ArrowWriter::close;
-        let _: fn(ArrowWriter<Sink>) -> Result<Sink> = ArrowWriter::into_inner;
+        // `ParquetWriter`
+        let _: fn(Sink, _, Option<Props>) -> Result<ParquetWriter<Sink>> = ParquetWriter::try_new;
+        let _: fn(Sink, _, ParquetWriterOptions) -> Result<ParquetWriter<Sink>> =
+            ParquetWriter::try_new_with_options;
+        let _: fn(&ParquetWriter<Sink>) -> &[RowGroupMetaData] =
+            ParquetWriter::flushed_row_groups;
+        let _: fn(&mut ParquetWriter<Sink>, KeyValue) = ParquetWriter::append_key_value_metadata;
+        let _: fn(&mut ParquetWriter<Sink>, &_) -> Result<()> = ParquetWriter::write;
+        let _: fn(&mut ParquetWriter<Sink>) -> Result<ParquetMetaData> = ParquetWriter::finish;
+        let _: fn(ParquetWriter<Sink>) -> Result<ParquetMetaData> = ParquetWriter::close;
+        let _: fn(ParquetWriter<Sink>) -> Result<Sink> = ParquetWriter::into_inner;
 
         // `FileWriter`
         let _: fn(Sink, _, Option<Props>) -> Result<FileWriter<Sink>> = FileWriter::try_new;
-        let _: fn(Sink, _, ArrowWriterOptions) -> Result<FileWriter<Sink>> =
+        let _: fn(Sink, _, ParquetWriterOptions) -> Result<FileWriter<Sink>> =
             FileWriter::try_new_with_options;
         let _: fn(&FileWriter<Sink>) -> Result<Vec<ColumnEncoder>> = FileWriter::column_encoders;
         let _: fn(&mut FileWriter<Sink>, &mut EncodedChunk) -> Result<()> =
@@ -409,14 +411,14 @@ mod reader_tests {
     /// the root, as in `root_names_the_writer_api`.
     #[test]
     fn root_names_the_reader_api() {
-        type Reader = ArrowReader<File>;
+        type Reader = ParquetReader<File>;
 
-        // `ArrowReader`
-        let _: fn(File) -> Result<Reader> = ArrowReader::open;
-        let _: fn(File, FileDecoder) -> Reader = ArrowReader::from_decoder;
-        let _: fn(&Reader) -> &ReaderMetadata = ArrowReader::metadata;
-        let _: fn(&Reader) -> DecodeMetrics = ArrowReader::metrics;
-        let _: fn(Reader) -> File = ArrowReader::into_inner;
+        // `ParquetReader`
+        let _: fn(File) -> Result<Reader> = ParquetReader::open;
+        let _: fn(File, FileDecoder) -> Reader = ParquetReader::from_decoder;
+        let _: fn(&Reader) -> &ReaderMetadata = ParquetReader::metadata;
+        let _: fn(&Reader) -> DecodeMetrics = ParquetReader::metrics;
+        let _: fn(Reader) -> File = ParquetReader::into_inner;
 
         // `ReaderMetadata`
         let _: fn(&File, OpenConfig) -> Result<ReaderMetadata> = ReaderMetadata::open::<File>;
@@ -434,8 +436,8 @@ mod reader_tests {
             IoBudget::default(),
         );
 
-        // `ReadBuilder`
-        type B = ReadBuilder;
+        // `FileDecoderBuilder`
+        type B = FileDecoderBuilder;
         let _: fn(ReaderMetadata) -> B = B::new;
         let _: fn(B, Projection) -> B = B::with_projection;
         let _: fn(B, Vec<VirtualColumn>) -> B = B::with_virtual_columns;
@@ -445,19 +447,19 @@ mod reader_tests {
         let _: fn(B, PruningOptions) -> B = B::with_pruning;
         let _: fn(B, FetchPolicy) -> B = B::with_fetch_policy;
         let _: fn(B, IoHints) -> B = B::with_io_hints;
-        let _: fn(B) -> Result<FileDecoder> = B::build_decoder;
+        let _: fn(B) -> Result<FileDecoder> = B::build;
         let _: fn(B, File) -> Result<Reader> = B::build_reader::<File>;
         let _: fn(usize) -> RowSelection = RowSelection::all;
         let _: fn(Vec<RowSelector>) -> RowSelection = RowSelection::from_selectors;
 
-        // `FileDecoder` and `DecodeTask`
+        // `FileDecoder` and `RowGroupDecoder`
         type D = FileDecoder;
         let _: fn(&mut D, &mut Vec<IoRequest>) = D::drain_requests;
         let _: fn(&mut D, RequestId, _) -> Result<()> = D::complete;
-        let _: fn(&mut D) -> Result<PollDecode<DecodeTask>> = D::poll_task;
-        let _: fn(&mut D, TaskReport) = D::report_task;
+        let _: fn(&mut D) -> Result<PollDecode<RowGroupDecoder>> = D::poll_row_group;
+        let _: fn(&mut D, RowGroupReport) = D::report_row_group;
         let _: fn(&D) -> MemoryUsage = D::memory_usage;
-        let _: fn(DecodeTask) -> TaskReport = DecodeTask::into_report;
+        let _: fn(RowGroupDecoder) -> RowGroupReport = RowGroupDecoder::into_report;
         let _: fn() -> RequestId = RequestId::fresh;
         let _ = (
             IoIntent::Required,

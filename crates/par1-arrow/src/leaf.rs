@@ -4,7 +4,8 @@ use arrow_array::ArrayRef;
 use arrow_schema::{DataType, Field};
 use par1_format::errors::{ParquetError, Result};
 
-use crate::dict_input::normalize;
+pub use crate::dict_input::{check_flat, encoded_values_nullable};
+use crate::dict_input::{logical_type, normalize};
 use crate::nested::{self, Levels};
 
 /// The input for one Parquet leaf column.
@@ -104,35 +105,6 @@ pub fn incompatible(field: &Field, array: &DataType) -> ParquetError {
     ))
 }
 
-/// The type of the values of `data_type`, through dictionaries and run-end
-/// encoding.
-fn logical_type(mut data_type: &DataType) -> &DataType {
-    loop {
-        match data_type {
-            DataType::Dictionary(_, values) => data_type = values,
-            DataType::RunEndEncoded(_, values) => data_type = values.data_type(),
-            d => return d,
-        }
-    }
-}
-
-/// Whether the values of `data_type`, through dictionaries and run-end
-/// encoding, may be null although its field is not: a run-end encoded field
-/// with a nullable values field maps to an optional Parquet column.
-pub fn encoded_values_nullable(mut data_type: &DataType) -> bool {
-    let mut nullable = false;
-    loop {
-        match data_type {
-            DataType::Dictionary(_, values) => data_type = values,
-            DataType::RunEndEncoded(_, values) => {
-                nullable |= values.is_nullable();
-                data_type = values.data_type();
-            }
-            _ => return nullable,
-        }
-    }
-}
-
 /// Whether arrays of type `array` can be written to a field of type `field`:
 /// their values have equal types, whether as dictionaries, run-end encoded or
 /// neither, with any offset width or view layout of strings and of binaries;
@@ -174,18 +146,6 @@ pub fn is_nested(data_type: &DataType) -> bool {
             | DataType::FixedSizeList(..)
             | DataType::Map(..)
     )
-}
-
-/// Returns an error unless `data_type` is a non-nested type, or a
-/// dictionary or run-end encoded array of one, through any layers of them.
-pub fn check_flat(data_type: &DataType) -> Result<()> {
-    if logical_type(data_type).is_nested() {
-        return Err(ParquetError::NYI(format!(
-            "par1 cannot write {data_type} columns yet"
-        )));
-    }
-
-    Ok(())
 }
 
 /// Returns an error unless every type within `data_type` is supported:

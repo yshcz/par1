@@ -2,7 +2,7 @@
 //! under the directory named by `PAR1_PARQUET_CORPUS` (recursively, the
 //! files ending in `.parquet`, any case) has its footer read by
 //! `par1_format` and by arrow-rs, and its schema converted by
-//! `par1_arrow::read_schema` and by arrow-rs, with the file's key-value
+//! `par1_arrow::schema` and by arrow-rs, with the file's key-value
 //! metadata (and so its embedded Arrow schema) and without. Both must fail,
 //! or give the same Arrow schemas, except for the files in
 //! [`DIFFERENT_ON_PURPOSE`].
@@ -16,7 +16,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 use arrow_schema::Schema;
-use par1_arrow::read_schema::{ArrowSchemaOptions, parquet_to_arrow};
+use par1_arrow::schema::{ArrowSchemaOptions, parquet_to_arrow};
 use par1_format::metadata::{MetadataOptions, read_footer};
 
 /// The environment variable naming the corpus directory.

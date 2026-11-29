@@ -1,11 +1,16 @@
-//! The I/O traits the reader reads through, the request protocol, and the
-//! sans-I/O scheduler that coalesces, splits and budgets its requests.
+//! Storage I/O abstractions, the logical request protocol, and read scheduling.
 //!
-//! A source only hands out the bytes of a range: [`ReadAt`] (sync) and
-//! [`AsyncReadAt`] (async) both take `&self`, so many requests can be in
-//! flight at once. Coalescing, priorities, the memory budget and caching
-//! belong to the reader ([`IoScheduler`]); the source only describes itself
-//! through [`IoHints`].
+//! This module separates storage access from request optimization:
+//!
+//! - **Sources** ([`ReadAt`] for sync, [`AsyncReadAt`] for async) provide
+//!   positioned range reads over `&self` and describe their performance
+//!   characteristics through [`IoHints`].
+//! - **Requests** ([`IoRequest`], [`RequestId`], [`IoIntent`], [`RangeKind`])
+//!   represent logical Parquet byte ranges emitted by decoders and metadata
+//!   loaders.
+//! - **Scheduling** ([`IoScheduler`], [`IoBudget`]) turns logical requests into
+//!   coalesced, split, and memory-budgeted [`PhysicalRead`]s and delivers the
+//!   resulting bytes back to each [`RequestId`].
 
 use std::fs::File;
 use std::future::Future;

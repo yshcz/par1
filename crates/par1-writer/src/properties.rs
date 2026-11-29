@@ -1,12 +1,11 @@
-//! Configuration of the writer: [`WriterProperties`] and its builder.
+//! Writer configuration: [`WriterProperties`], [`WriterPropertiesBuilder`],
+//! [`WriterVersion`], [`EnabledStatistics`], [`BloomFilterProperties`], and
+//! [`DeltaBinaryPackedEncoderOptions`].
 //!
-//! Names, argument types, defaults, validation and the precedence of a
-//! column's setting over the file-wide one are those of
-//! `parquet::file::properties` (60.2.0), so that code written against it
-//! ports by changing import paths. Settings that this writer does not
-//! implement (encryption, content-defined chunking, the write batch size) do
-//! not exist here. One setting is this writer's own:
-//! [`WriterPropertiesBuilder::set_page_checksum_enabled`].
+//! File-wide defaults and per-column overrides follow the naming, precedence,
+//! and validation rules of `parquet::file::properties` (60.2.0), plus
+//! [`WriterPropertiesBuilder::set_page_checksum_enabled`] for writing page
+//! CRC-32 checksums.
 
 use std::collections::HashMap;
 use std::str::FromStr;

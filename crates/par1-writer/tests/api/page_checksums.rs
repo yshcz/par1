@@ -15,7 +15,7 @@ use helpers::*;
 use invariants::raw::{self, RawPage};
 use par1_writer::Encoding as NativeEncoding;
 use par1_writer::{
-    ArrowWriter, ColumnPath, Compression, GzipLevel, WriterProperties, WriterVersion, ZstdLevel,
+    ParquetWriter, ColumnPath, Compression, GzipLevel, WriterProperties, WriterVersion, ZstdLevel,
 };
 use parquet::basic::{Encoding, PageType};
 use parquet::file::reader::SerializedFileReader;
@@ -128,7 +128,7 @@ fn props(codec: Compression, version: WriterVersion, checksum: bool) -> WriterPr
 
 fn write(batches: &[RecordBatch], props: WriterProperties) -> Bytes {
     let mut out = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut out, schema(), Some(props)).unwrap();
+    let mut writer = ParquetWriter::try_new(&mut out, schema(), Some(props)).unwrap();
     for batch in batches {
         writer.write(batch).unwrap();
     }

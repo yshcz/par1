@@ -1,3 +1,8 @@
+//! Top-level file writers: [`ParquetWriter`] for sequential [`RecordBatch`]
+//! writing with automatic row-group splitting, [`FileWriter`] for assembling a
+//! file from independently encoded [`EncodedChunk`]s, and
+//! [`ParquetWriterOptions`] for schema and metadata configuration.
+
 use std::io::Write;
 use std::sync::Arc;
 
@@ -20,7 +25,7 @@ use crate::properties::WriterProperties;
 /// [`Self::column_encoders`], and for each row group call
 /// [`Self::start_row_group`], [`Self::append_chunk`] with the chunk of every
 /// column in order, and [`Self::close_row_group`]. The file has the schema,
-/// embedded Arrow schema and footer of one written by [`ArrowWriter`].
+/// embedded Arrow schema and footer of one written by [`ParquetWriter`].
 ///
 /// Chunks reach the sink without further copies; short writes are gathered,
 /// so an unbuffered sink such as a `File` is fine.
@@ -58,16 +63,16 @@ impl<W: Write> std::fmt::Debug for FileWriter<W> {
     }
 }
 
-/// Options for [`ArrowWriter`] and [`FileWriter`] beyond [`WriterProperties`].
+/// Options for [`ParquetWriter`] and [`FileWriter`] beyond [`WriterProperties`].
 #[derive(Debug, Clone, Default)]
-pub struct ArrowWriterOptions {
+pub struct ParquetWriterOptions {
     properties: WriterProperties,
     skip_arrow_metadata: bool,
     schema_root: Option<String>,
     schema_descr: Option<SchemaDescriptor>,
 }
 
-impl ArrowWriterOptions {
+impl ParquetWriterOptions {
     /// Default options: default properties, with the embedded Arrow schema.
     pub fn new() -> Self {
         Self::default()
@@ -108,7 +113,7 @@ impl ArrowWriterOptions {
 /// Resolves the Parquet schema and embeds the Arrow schema in `props` when enabled.
 fn file_schema(
     schema: &SchemaRef,
-    options: ArrowWriterOptions,
+    options: ParquetWriterOptions,
 ) -> Result<(SchemaDescriptor, WriterProperties)> {
     let mut props = options.properties;
     let parquet = match options.schema_descr {
@@ -125,8 +130,8 @@ fn file_schema(
     Ok((parquet, props))
 }
 
-fn options(props: Option<WriterProperties>) -> ArrowWriterOptions {
-    ArrowWriterOptions::new().with_properties(props.unwrap_or_default())
+fn options(props: Option<WriterProperties>) -> ParquetWriterOptions {
+    ParquetWriterOptions::new().with_properties(props.unwrap_or_default())
 }
 
 impl<W: Write> FileWriter<W> {
@@ -139,11 +144,11 @@ impl<W: Write> FileWriter<W> {
         Self::try_new_with_options(sink, schema, options(props))
     }
 
-    /// [`Self::try_new`] with [`ArrowWriterOptions`].
+    /// [`Self::try_new`] with [`ParquetWriterOptions`].
     pub fn try_new_with_options(
         sink: W,
         schema: SchemaRef,
-        options: ArrowWriterOptions,
+        options: ParquetWriterOptions,
     ) -> Result<Self> {
         let (parquet, props) = file_schema(&schema, options)?;
         Self::from_parts(sink, schema, parquet, props)
@@ -306,7 +311,7 @@ impl<W: Write> FileWriter<W> {
 /// rather than an error, so that a caller can take both the metadata and
 /// the file; and [`Self::flushed_row_groups`] still lists the row groups,
 /// where `parquet`'s writer has moved them into the footer and lists none.
-pub struct ArrowWriter<W: Write> {
+pub struct ParquetWriter<W: Write> {
     writer: FileWriter<W>,
     schema: SchemaRef,
     encoders: Vec<ColumnEncoder>,
@@ -318,16 +323,16 @@ pub struct ArrowWriter<W: Write> {
     state: State,
 }
 
-impl<W: Write> std::fmt::Debug for ArrowWriter<W> {
+impl<W: Write> std::fmt::Debug for ParquetWriter<W> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ArrowWriter")
+        f.debug_struct("ParquetWriter")
             .field("schema", &self.schema)
             .field("buffered_rows", &self.buffered_rows)
             .finish_non_exhaustive()
     }
 }
 
-impl<W: Write> ArrowWriter<W> {
+impl<W: Write> ParquetWriter<W> {
     /// Creates a writer of `schema` to `sink`, with default properties if
     /// `props` is `None`.
     ///
@@ -337,11 +342,11 @@ impl<W: Write> ArrowWriter<W> {
         Self::try_new_with_options(sink, schema, options(props))
     }
 
-    /// [`Self::try_new`] with [`ArrowWriterOptions`].
+    /// [`Self::try_new`] with [`ParquetWriterOptions`].
     pub fn try_new_with_options(
         sink: W,
         schema: SchemaRef,
-        options: ArrowWriterOptions,
+        options: ParquetWriterOptions,
     ) -> Result<Self> {
         let (parquet, props) = file_schema(&schema, options)?;
 

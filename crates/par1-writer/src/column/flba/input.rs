@@ -14,8 +14,7 @@ use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, IntervalUnit};
 use par1_format::errors::Result;
 
-use super::super::primitive::AppendFn;
-use super::super::values::downcast;
+use super::super::values::{AppendFn, downcast};
 use par1_kernel::plain::encode_mapped;
 use par1_kernel::validity::valid_runs;
 

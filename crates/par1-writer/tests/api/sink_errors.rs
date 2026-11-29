@@ -730,7 +730,7 @@ fn failed_finish_leaves_the_flushed_row_groups() {
                 ..Default::default()
             };
             let mut w =
-                par1_writer::ArrowWriter::try_new(sink, Arc::clone(&schema), Some(props)).unwrap();
+                par1_writer::ParquetWriter::try_new(sink, Arc::clone(&schema), Some(props)).unwrap();
             for b in &batches {
                 w.write(b).unwrap();
             }

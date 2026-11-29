@@ -30,13 +30,13 @@ use par1_kernel::levels::count_eq;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rand::prelude::*;
 
-use super::{BatchBudget, NestedField, NestedReader, plan_rows};
+use super::{BatchBudget, NestedField, NestedDecoder, plan_rows};
 use crate::column::{
-    ChunkMeta, ChunkOptions, LeafBatch, LeafLevels, LeafReader, LeafShape, LevelCost, Limit,
+    ChunkMeta, ChunkOptions, LeafBatch, LeafLevels, LeafDecoder, LeafShape, LevelCost, Limit,
     PAGE_BYTES, ROW_END_BITS,
 };
 use crate::metadata::{OpenConfig, ReaderMetadata};
-use crate::{Projection, ReadBuilder};
+use crate::{Projection, FileDecoderBuilder};
 
 /// The leaf of `optional group l (LIST) { repeated group list { optional
 /// int32 element; } }`: definition level 3, repetition level 1, elements
@@ -204,7 +204,7 @@ fn chunk(rng: &mut StdRng, r: &Rows, v2: f64) -> (Vec<u8>, Vec<usize>) {
     (out, firsts)
 }
 
-fn reader(data: Vec<u8>, num_values: u64, num_rows: u64, target: &DataType) -> Result<LeafReader> {
+fn reader(data: Vec<u8>, num_values: u64, num_rows: u64, target: &DataType) -> Result<LeafDecoder> {
     reader_of(
         data,
         num_values,
@@ -220,14 +220,14 @@ fn reader_of(
     num_rows: u64,
     target: &DataType,
     codec: CompressionCodec,
-) -> Result<LeafReader> {
+) -> Result<LeafDecoder> {
     let meta = ChunkMeta {
         codec,
         num_values,
         num_rows,
         file_offset: 0,
     };
-    LeafReader::try_new(
+    LeafDecoder::try_new(
         Bytes::from(data),
         &column(),
         &meta,
@@ -802,7 +802,7 @@ fn nested_reader(
     file: &Bytes,
     index: usize,
     budget: &BatchBudget,
-) -> NestedReader {
+) -> NestedDecoder {
     let field = nested_field(metadata, index);
     let footer = read_footer(file, &MetadataOptions::new()).unwrap();
     let schema = footer.file_metadata.schema_descr.clone();
@@ -825,10 +825,10 @@ fn nested_reader(
                 options.max_page_size,
             );
             let column = schema.column(leaf.column);
-            LeafReader::try_new(data, column, &meta, &leaf.data_type, &options, shape).unwrap()
+            LeafDecoder::try_new(data, column, &meta, &leaf.data_type, &options, shape).unwrap()
         })
         .collect();
-    NestedReader::new(Arc::new(field), leaves, budget)
+    NestedDecoder::new(Arc::new(field), leaves, budget)
 }
 
 /// The batches of a read of `file` by par1, as `metadata` reads it.
@@ -839,7 +839,7 @@ fn read_par1(
     offset: usize,
     max_row_bytes: usize,
 ) -> Result<Vec<RecordBatch>> {
-    ReadBuilder::new(metadata)
+    FileDecoderBuilder::new(metadata)
         .with_batch_size(batch_size)
         .with_offset(offset)
         .with_max_row_bytes(max_row_bytes)
@@ -963,7 +963,7 @@ fn fixed_size_list_padding_is_budgeted() {
 /// Plans and reads all of `reader` (of a field of `rows` rows) in batches
 /// of at most 8192 rows, checking each against `expected`: the batches, and
 /// the estimates of each of them.
-fn read_all(reader: &mut NestedReader, expected: &dyn Array) -> Vec<(usize, u64)> {
+fn read_all(reader: &mut NestedDecoder, expected: &dyn Array) -> Vec<(usize, u64)> {
     let mut at = 0;
     let mut batches = Vec::new();
     loop {

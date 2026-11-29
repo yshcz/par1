@@ -1,5 +1,6 @@
-//! The logical I/O request protocol shared by decoders, loaders, the
-//! [`IoScheduler`](super::IoScheduler), and callers driving I/O.
+//! Logical byte-range request protocol ([`IoRequest`], [`RequestId`],
+//! [`IoIntent`], [`RangeKind`]) shared by metadata loaders,
+//! [`FileDecoder`](crate::FileDecoder), and [`IoScheduler`](super::IoScheduler).
 
 use std::ops::Range;
 

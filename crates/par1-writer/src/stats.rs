@@ -1,7 +1,10 @@
-//! Min / max statistics: integers compare signed or unsigned according to the
-//! column's sort order, floats compare by IEEE 754 total order (so
-//! `-0.0 < +0.0`) skipping NaN, and a slice of only NaN yields the extreme
-//! NaNs by total order.
+//! Physical value statistics and sort-order comparisons ([`StatsValue`],
+//! [`MinMax`], [`IndexOrder`]) used across column encoders to compute page and
+//! chunk min/max bounds and column-index boundary order.
+//!
+//! Integers compare signed or unsigned according to the column's sort order;
+//! floats compare by IEEE 754 total order (`-0.0 < +0.0`) while skipping NaN
+//! (falling back to extreme NaNs only when every value is NaN).
 
 use std::fmt::Debug;
 

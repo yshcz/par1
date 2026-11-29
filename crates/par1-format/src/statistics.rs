@@ -343,7 +343,20 @@ impl Statistics {
     /// counts that do not fit an `i64` are left out, and the exactness flags
     /// are always written.
     pub fn write_thrift(&self, w: &mut StructWriter<'_>) {
-        crate::page_header::PageStatistics::from_statistics(self).write(w);
+        let min = self.min_bytes();
+        let max = self.max_bytes();
+        let encoding = self.min_max_encoding();
+
+        w.opt_binary(1, max.filter(|_| encoding.writes_deprecated()));
+        w.opt_binary(2, min.filter(|_| encoding.writes_deprecated()));
+        w.opt_i64(3, self.null_count().and_then(|v| i64::try_from(v).ok()));
+        w.opt_i64(4, self.distinct_count().and_then(|v| i64::try_from(v).ok()));
+        w.opt_binary(5, max.filter(|_| encoding.writes_current()));
+        w.opt_binary(6, min.filter(|_| encoding.writes_current()));
+        w.opt_bool(7, Some(self.max_is_exact()));
+        w.opt_bool(8, Some(self.min_is_exact()));
+        w.opt_i64(9, self.nan_count().and_then(|v| i64::try_from(v).ok()));
+        w.end();
     }
 }
 

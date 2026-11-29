@@ -1,26 +1,69 @@
-//! High-performance [Apache Parquet] reader into [Apache Arrow] record
+//! A high-performance [Apache Parquet] reader producing [Apache Arrow] record
 //! batches.
 //!
-//! One decoder that does no I/O ([`FileDecoder`]) executes a read; the sync
-//! [`ArrowReader`] is a thin loop over it that reads through a [`ReadAt`]
-//! source. Opening a file ([`ReaderMetadata`]) is separate from configuring
-//! a read ([`ReadBuilder`]), so that metadata read once serves many reads.
+//! ```text
+//! Driver                                        Source
+//! ───────────────────────────────────────────   ─────────────────────
+//! ParquetReader (par1-reader's sync iterator)   ReadAt
+//! Caller's async or custom loop                 AsyncReadAt or ReadAt
+//!
+//! FileDecoderBuilder ◀── ReaderMetadata ◀── Parquet footer
+//!        │ build()
+//!        ▼
+//! ┌─────────────┐              ┌─────────────┐              ┌─────────────┐
+//! │ FileDecoder │              │ IoScheduler │              │   Source    │
+//! └──────┬──────┘              └──────┬──────┘              └──────┬──────┘
+//!        ├─ IoRequest (chunk range) ─▶│                            │
+//!        │                            ├─ PhysicalRead.range ──────▶│
+//!        │                            │◀───────── Bytes per range ─┘
+//!        │◀────── (RequestId, Bytes) ─┘
+//!        │
+//!        └── owned chunk Bytes ──▶ RowGroupDecoder ──▶ Arrow RecordBatch
+//! ```
+//!
+//! # Key Features
+//!
+//! - **Decoupled I/O and decoding**: [`FileDecoder`] and [`IoScheduler`]
+//!   separate request scheduling from storage I/O, and [`RowGroupDecoder`]
+//!   decodes a single row group from owned bytes (`Send + 'static`).
+//! - **Reusable metadata**: Opening a file ([`ReaderMetadata`]) is separate
+//!   from configuring a read ([`FileDecoderBuilder`]), so metadata parsed once
+//!   serves many reads (`Clone + Send + Sync`).
+//! - **Flat and nested Arrow types**: Decodes primitives, decimals, temporals,
+//!   strings/binaries/views, Arrow `Dictionary` targets, and arbitrarily nested
+//!   `Struct`, `List*`, `FixedSizeList`, and `Map` columns.
+//! - **Encodings and codecs**: Data Page v1 & v2, `PLAIN`, `RLE_DICTIONARY`,
+//!   `RLE`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`,
+//!   `DELTA_BYTE_ARRAY`, and `BYTE_STREAM_SPLIT` (all standard encodings except
+//!   `ALP`), all six compression codecs (`SNAPPY`, `ZSTD`, `LZ4_RAW`, `LZ4`,
+//!   `GZIP`, `BROTLI`), plus optional page CRC-32 verification.
+//! - **Projection and slicing**: Supports column projection ([`Projection`])
+//!   including nested sub-fields, row-group selection, `offset`, and `limit`.
+//! - **Bounded memory on untrusted files**: Validates chunk ranges against the
+//!   file size, checks codec size claims before allocating, caps per-row nested
+//!   memory, and enforces strict or lossy UTF-8 checks ([`Utf8Mode`]).
+//! - **Not implemented yet**: Row filters, virtual columns, and some
+//!   [`FileDecoderBuilder`] settings return [`ParquetError::NYI`] when configured, as
+//!   do [`StatisticsConverter`], [`BloomFilterLoader`], and
+//!   [`check_bloom_filter`].
+//!
+//! # Example
 //!
 //! ```no_run
 //! use arrow_array::RecordBatch;
-//! use par1_reader::{ArrowReader, OpenConfig, Projection, ReadBuilder, ReaderMetadata, Result};
+//! use par1_reader::{FileDecoderBuilder, OpenConfig, ParquetReader, Projection, ReaderMetadata, Result};
 //!
 //! # fn main() -> Result<()> {
 //! # let path = "data.parquet";
-//! // Every column of every row.
-//! for batch in ArrowReader::open(std::fs::File::open(path)?)? {
+//! // Read every column of every row.
+//! for batch in ParquetReader::open(std::fs::File::open(path)?)? {
 //!     let batch: RecordBatch = batch?;
 //! }
 //!
-//! // Two columns, from row 100 on, at most 1000 rows.
+//! // Open metadata once, then project two columns with offset and limit.
 //! let file = std::fs::File::open(path)?;
 //! let meta = ReaderMetadata::open(&file, OpenConfig::default())?;
-//! let reader = ReadBuilder::new(meta)
+//! let reader = FileDecoderBuilder::new(meta)
 //!     .with_projection(Projection::names(["id", "name"]))
 //!     .with_offset(100)
 //!     .with_limit(1000)
@@ -31,12 +74,6 @@
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! The reader reads flat columns so far. Row filters, virtual columns and
-//! some settings of [`ReadBuilder`] are not built yet: setting them makes
-//! the build of the read return [`ParquetError::NYI`] (each setter says
-//! so), as do [`StatisticsConverter`], [`BloomFilterLoader`] and
-//! [`check_bloom_filter`].
 //!
 //! [Apache Parquet]: https://parquet.apache.org/
 //! [Apache Arrow]: https://arrow.apache.org/
@@ -52,8 +89,9 @@ pub mod reader;
 pub mod selection;
 pub mod settings;
 
+pub use column::Utf8Mode;
 pub use decoder::{
-    DecodeMetrics, DecodeTask, FileDecoder, MemoryUsage, PollDecode, SkipReason, TaskReport,
+    DecodeMetrics, RowGroupDecoder, FileDecoder, MemoryUsage, PollDecode, SkipReason, RowGroupReport,
 };
 pub use filter::{
     ArrayEvaluator, BatchEvaluator, ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter,
@@ -64,26 +102,19 @@ pub use io::{
     PhysicalReadId, RangeKind, ReadAt, RequestId,
 };
 pub use metadata::{
-    BloomFilterLoader, FieldMatching, MetadataDecoder, OpenConfig, PageIndexLoader,
-    PageIndexPolicy, PageIndexProvider, ParquetPageIndex, ReaderMetadata, SchemaOptions, Utf8Mode,
+    BloomFilterLoader, FieldMatching, LeafMapping, MetadataDecoder, OpenConfig, PageIndexLoader,
+    PageIndexPolicy, PageIndexProvider, ParquetPageIndex, ReaderMetadata, SchemaOptions,
 };
-pub use pruning::{LeafMapping, StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};
-pub use reader::ArrowReader;
+pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};
+pub use reader::{FileDecoderBuilder, ParquetReader};
 pub use selection::{RowSelection, RowSelector};
-pub use settings::{
-    FetchPolicy, Projection, PruningOptions, ReadBuilder, RowGroupSpec, VirtualColumn,
-};
+pub use settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
 
 // The types of the format that the reader's API takes and returns, so that a
 // user need not name `par1_format`.
 pub use par1_format::errors::{ParquetError, Result};
 
 use std::fmt::Display;
-
-// nyi: the decode paths, not built yet, use these (page decompression, the
-// Parquet to Arrow schema mapping).
-use par1_arrow as _;
-use par1_compress as _;
 
 /// The error of a body that is not built yet. Every such body calls this or
 /// [`nyi_value`], so that `grep nyi` finds the remaining work.
@@ -97,8 +128,7 @@ fn nyi_value<T>(_what: &'static str, value: T) -> T {
     value
 }
 
-/// The guarantees later work builds on (parallel decode, engines that move
-/// tasks and filters between threads), checked at compile time.
+/// Compile-time `Send` / `Sync` / `Clone` trait assertions for the public API.
 const _: () = {
     const fn send<T: Send + ?Sized>() {}
     const fn sync<T: Sync + ?Sized>() {}
@@ -106,7 +136,7 @@ const _: () = {
     const fn send_sync_static<T: Send + Sync + 'static + ?Sized>() {}
     const fn send_static<T: Send + 'static>() {}
 
-    send_static::<DecodeTask>();
+    send_static::<RowGroupDecoder>();
     send::<FileDecoder>();
     clone::<ReaderMetadata>();
     send::<ReaderMetadata>();
@@ -119,6 +149,6 @@ const _: () = {
     send_sync_static::<dyn ReadAt>();
     send_sync_static::<dyn AsyncReadAt>();
     send_static::<IoFuture<bytes::Bytes>>();
-    send::<ArrowReader<std::fs::File>>();
+    send::<ParquetReader<std::fs::File>>();
     send::<IoScheduler>();
 };

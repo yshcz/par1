@@ -1,4 +1,4 @@
-//! [`DecodeTask`]: the decoding of the rows of one row group from bytes it
+//! [`RowGroupDecoder`]: the decoding of the rows of one row group from bytes it
 //! owns.
 
 use std::ops::Range;
@@ -10,9 +10,9 @@ use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 
-use super::{DecodeMetrics, TaskReport};
-use crate::column::{ChunkMeta, ChunkOptions, ColumnChunkReader, LeafReader};
-use crate::nested::{BatchBudget, NestedField, NestedReader, plan_rows};
+use super::{DecodeMetrics, RowGroupReport};
+use crate::column::{ChunkMeta, ChunkOptions, ColumnChunkDecoder, LeafDecoder};
+use crate::nested::{BatchBudget, NestedField, NestedDecoder, plan_rows};
 
 /// A leaf column a projected column is read from.
 #[derive(Debug)]
@@ -23,8 +23,8 @@ pub(crate) struct DecodeLeaf {
 }
 
 /// A projected column of a read: the leaves it decodes, the type of its
-/// arrays, and for a nested field how they make them. Shared by the decoder
-/// and its tasks.
+/// arrays, and for a nested field how they make them. Shared by the
+/// [`FileDecoder`](crate::FileDecoder) and its [`RowGroupDecoder`]s.
 #[derive(Debug)]
 pub(crate) struct DecodeColumn {
     /// The leaves, in schema order: one for a flat column, those of
@@ -64,12 +64,12 @@ impl DecodeColumn {
 
 /// The reader of a projected column.
 #[derive(Debug)]
-enum Reader {
-    Flat(ColumnChunkReader),
-    Nested(NestedReader),
+enum ColumnDecoder {
+    Flat(ColumnChunkDecoder),
+    Nested(NestedDecoder),
 }
 
-impl Reader {
+impl ColumnDecoder {
     fn read(&mut self, n: usize) -> Result<ArrayRef> {
         match self {
             Self::Flat(r) => r.read(n),
@@ -94,38 +94,37 @@ impl Reader {
 
 /// The bytes of one column chunk and what the footer says about it.
 #[derive(Debug)]
-pub(crate) struct TaskChunk {
+pub(crate) struct RowGroupChunk {
     pub(crate) data: Bytes,
     pub(crate) meta: ChunkMeta,
     /// The footer's `total_uncompressed_size` of the chunk, for estimates.
     pub(crate) uncompressed_size: u64,
 }
 
-/// What a task holds of its columns.
+/// What a [`RowGroupDecoder`] holds of its columns.
 #[derive(Debug)]
 enum Columns {
     /// The chunks, one per leaf of each column in order, before the first
-    /// batch: the readers are made on the thread that runs the task.
-    Chunks(Vec<TaskChunk>),
-    /// One reader per column, and the rows a reader returned beyond the
-    /// last batch (when another column of it returned fewer).
+    /// batch: column decoders are initialized lazily on the first batch.
+    Chunks(Vec<RowGroupChunk>),
+    /// One decoder per projected column, and any trailing rows beyond the
+    /// last batch (when another column returned fewer).
     Open {
-        readers: Vec<Reader>,
+        readers: Vec<ColumnDecoder>,
         pending: Vec<Option<ArrayRef>>,
     },
-    /// The task failed.
+    /// Decoding failed.
     Failed,
 }
 
-/// A decode job that owns every byte it needs: CPU work only, no I/O.
+/// Decodes a row range of one row group from owned column-chunk bytes into
+/// Arrow [`RecordBatch`]es.
 ///
-/// It is `Send + 'static`, so it can run on any thread. It yields the
-/// batches of a row-group-local row range, of the read's batch size (the
-/// last one shorter), fixed when the decoder handed it out: tasks of one
-/// read can run in any order, or at the same time, and together return the
-/// rows of the read once each. Once done (or dropped early),
-/// [`Self::into_report`] gives the report for
-/// [`FileDecoder::report_task`](crate::FileDecoder::report_task).
+/// A [`RowGroupDecoder`] is `Send + 'static` and self-contained: it owns every
+/// compressed column chunk it needs and yields batches of up to the configured
+/// batch size over a fixed row-group-local row range. Once finished (or dropped
+/// early), [`Self::into_report`] produces a [`RowGroupReport`](super::RowGroupReport)
+/// for [`FileDecoder::report_row_group`](crate::FileDecoder::report_row_group).
 ///
 /// A batch is shorter than the batch size also when a column cannot hold
 /// more of the rows in one array (a `Utf8` or `Binary` column past the
@@ -135,7 +134,7 @@ enum Columns {
 /// the rows every column holds, and the next one starts after them. A row
 /// of nested columns past the limit on one row is an error.
 #[derive(Debug)]
-pub struct DecodeTask {
+pub struct RowGroupDecoder {
     row_group: usize,
     row_range: Range<usize>,
     schema: SchemaRef,
@@ -150,16 +149,16 @@ pub struct DecodeTask {
     chunk_bytes: u64,
 }
 
-impl DecodeTask {
-    /// A task that decodes `row_range` of `row_group` from `chunks`, one per
-    /// leaf of each column of `columns` in order, in batches of `batch_size`
-    /// rows.
+impl RowGroupDecoder {
+    /// A row group decoder that decodes `row_range` of `row_group` from `chunks`,
+    /// one per leaf of each column of `columns` in order, in batches of
+    /// `batch_size` rows.
     pub(crate) fn new(
         row_group: usize,
         row_range: Range<usize>,
         schema: SchemaRef,
         columns: Arc<[DecodeColumn]>,
-        chunks: Vec<TaskChunk>,
+        chunks: Vec<RowGroupChunk>,
         batch_size: usize,
         options: ChunkOptions,
     ) -> Self {
@@ -193,16 +192,16 @@ impl DecodeTask {
         }
     }
 
-    /// A task over readers made already, at the start of `row_range`.
+    /// A row group decoder over column decoders made already, at the start of `row_range`.
     #[cfg(test)]
     pub(crate) fn with_readers(
         row_range: Range<usize>,
         schema: SchemaRef,
         columns: Arc<[DecodeColumn]>,
-        readers: Vec<ColumnChunkReader>,
+        readers: Vec<ColumnChunkDecoder>,
         batch_size: usize,
     ) -> Self {
-        let mut task = Self::new(
+        let mut decoder = Self::new(
             0,
             row_range,
             schema,
@@ -211,41 +210,41 @@ impl DecodeTask {
             batch_size,
             ChunkOptions::default(),
         );
-        task.state = Columns::Open {
+        decoder.state = Columns::Open {
             pending: vec![None; readers.len()],
-            readers: readers.into_iter().map(Reader::Flat).collect(),
+            readers: readers.into_iter().map(ColumnDecoder::Flat).collect(),
         };
-        task
+        decoder
     }
 
-    /// The row group the task decodes.
+    /// The row group this decoder decodes.
     pub fn row_group(&self) -> usize {
         self.row_group
     }
 
-    /// The rows of the row group the task yields, in row-group-local
-    /// coordinates, from when it was handed out: for a task of the rest of
-    /// a row group ([`FileDecoder::poll_task`](crate::FileDecoder::poll_task)
+    /// The rows of the row group this decoder yields, in row-group-local
+    /// coordinates, from when it was handed out: for a decoder of the rest of
+    /// a row group ([`FileDecoder::poll_row_group`](crate::FileDecoder::poll_row_group)
     /// after [`poll_batch`](crate::FileDecoder::poll_batch)), the rest only.
     pub fn row_range(&self) -> Range<usize> {
         self.row_range.clone()
     }
 
-    /// The schema of the batches the task yields.
+    /// The schema of the batches this decoder yields.
     pub fn schema(&self) -> &SchemaRef {
         &self.schema
     }
 
-    /// An estimate of the task's peak working memory in bytes: its chunks,
+    /// An estimate of this decoder's peak working memory in bytes: its chunks,
     /// and a batch of every column at the chunk's average decoded row size.
     pub fn estimated_memory_bytes(&self) -> usize {
         self.estimated_memory_bytes
     }
 
-    /// Consumes the task, finished or not, and returns its report: the rows
+    /// Consumes this decoder, finished or not, and returns its report: the rows
     /// and counters of the batches it yielded since it was handed out.
-    pub fn into_report(self) -> TaskReport {
-        TaskReport {
+    pub fn into_report(self) -> RowGroupReport {
+        RowGroupReport {
             row_group: self.row_group,
             rows_emitted: self.rows_emitted,
             metrics: self.metrics,
@@ -260,14 +259,14 @@ impl DecodeTask {
         }
     }
 
-    /// Whether the task returns nothing more.
+    /// Whether this decoder returns nothing more.
     pub(crate) fn is_done(&self) -> bool {
         self.rows_left() == 0
     }
 
-    /// Makes the rows returned so far the decoder's, for a task handed out
-    /// mid row group: the range starts after them, and their counters are
-    /// returned and no longer the task's.
+    /// Makes the rows returned so far the file decoder's, for a row group
+    /// decoder handed out mid row group: the range starts after them, and
+    /// their counters are returned and no longer this decoder's.
     pub(crate) fn hand_off(&mut self) -> DecodeMetrics {
         // `rows_emitted` never exceeds the range's length.
         self.row_range.start += self.rows_emitted;
@@ -286,7 +285,7 @@ impl DecodeTask {
         self.metrics
     }
 
-    /// The compressed bytes the task holds, until it is done.
+    /// The compressed bytes this decoder holds, until it is done.
     pub(crate) fn buffered_bytes(&self) -> u64 {
         match (&self.state, self.is_done()) {
             (Columns::Failed, _) | (_, true) => 0,
@@ -294,17 +293,20 @@ impl DecodeTask {
         }
     }
 
-    /// Makes the reader of `column` from its chunks, its batches of
+    /// Makes the column decoder of `column` from its chunks, its batches of
     /// `budget` if it is nested.
     fn reader(
         &self,
         column: &DecodeColumn,
-        chunks: &mut impl Iterator<Item = TaskChunk>,
+        chunks: &mut impl Iterator<Item = RowGroupChunk>,
         budget: &BatchBudget,
-    ) -> Result<Reader> {
+    ) -> Result<ColumnDecoder> {
         let mut chunk = || {
             chunks.next().ok_or_else(|| {
-                ParquetError::General(format!("The task has no chunk of {}", column.name()))
+                ParquetError::General(format!(
+                    "The row group decoder has no chunk of {}",
+                    column.name()
+                ))
             })
         };
         let Some(field) = &column.nested else {
@@ -314,7 +316,7 @@ impl DecodeTask {
                     column.name()
                 )));
             };
-            let reader = ColumnChunkReader::try_new(
+            let reader = ColumnChunkDecoder::try_new(
                 chunk.data,
                 &leaf.descriptor,
                 &chunk.meta,
@@ -322,7 +324,7 @@ impl DecodeTask {
                 &self.options,
             )?;
             debug_assert_eq!(reader.data_type(), &column.data_type);
-            return Ok(Reader::Flat(reader));
+            return Ok(ColumnDecoder::Flat(reader));
         };
         let mut leaves = Vec::with_capacity(column.leaves.len());
         for (leaf, plan) in column.leaves.iter().zip(&field.leaves) {
@@ -332,7 +334,7 @@ impl DecodeTask {
                 chunk.meta.num_values,
                 self.options.max_page_size,
             );
-            leaves.push(LeafReader::try_new(
+            leaves.push(LeafDecoder::try_new(
                 chunk.data,
                 &leaf.descriptor,
                 &chunk.meta,
@@ -341,7 +343,7 @@ impl DecodeTask {
                 shape,
             )?);
         }
-        Ok(Reader::Nested(NestedReader::new(
+        Ok(ColumnDecoder::Nested(NestedDecoder::new(
             Arc::clone(field),
             leaves,
             budget,
@@ -349,7 +351,7 @@ impl DecodeTask {
     }
 
     /// Makes the column readers and skips the rows before the range.
-    fn open(&mut self, chunks: Vec<TaskChunk>) -> Result<()> {
+    fn open(&mut self, chunks: Vec<RowGroupChunk>) -> Result<()> {
         let mut readers = Vec::with_capacity(self.columns.len());
         let mut chunks = chunks.into_iter();
         let columns = Arc::clone(&self.columns);
@@ -386,7 +388,7 @@ impl DecodeTask {
     fn batch(&mut self, want: usize) -> Result<RecordBatch> {
         let Columns::Open { readers, pending } = &mut self.state else {
             return Err(ParquetError::General(
-                "The decode task has no open columns".to_string(),
+                "The row group decoder has no open columns".to_string(),
             ));
         };
         if readers.is_empty() {
@@ -408,11 +410,11 @@ impl DecodeTask {
             .fold(want, usize::min);
         // The nested columns to read fix how many rows fit in the batch
         // budget, together, before any value is decoded
-        let mut nested: Vec<&mut NestedReader> = readers
+        let mut nested: Vec<&mut NestedDecoder> = readers
             .iter_mut()
             .zip(pending.iter())
             .filter_map(|(reader, held)| match (reader, held) {
-                (Reader::Nested(r), None) => Some(r),
+                (ColumnDecoder::Nested(r), None) => Some(r),
                 _ => None,
             })
             .collect();
@@ -464,9 +466,9 @@ fn chunk_ended(column: &DecodeColumn, row_group: usize) -> ParquetError {
     ))
 }
 
-/// Yields the task's batches, in row order. After an error it yields
+/// Yields the row group's batches, in row order. After an error it yields
 /// nothing more.
-impl Iterator for DecodeTask {
+impl Iterator for RowGroupDecoder {
     type Item = Result<RecordBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {

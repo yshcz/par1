@@ -37,6 +37,47 @@ const UNMAPPED: u32 = u32::MAX;
 /// A table entry of an Arrow dictionary entry being interned.
 const PENDING: u32 = u32::MAX - 1;
 
+/// The type of the values of `data_type`, through dictionaries and run-end
+/// encoding.
+pub(crate) fn logical_type(mut data_type: &DataType) -> &DataType {
+    loop {
+        match data_type {
+            DataType::Dictionary(_, values) => data_type = values,
+            DataType::RunEndEncoded(_, values) => data_type = values.data_type(),
+            d => return d,
+        }
+    }
+}
+
+/// Whether the values of `data_type`, through dictionaries and run-end
+/// encoding, may be null although its field is not: a run-end encoded field
+/// with a nullable values field maps to an optional Parquet column.
+pub fn encoded_values_nullable(mut data_type: &DataType) -> bool {
+    let mut nullable = false;
+    loop {
+        match data_type {
+            DataType::Dictionary(_, values) => data_type = values,
+            DataType::RunEndEncoded(_, values) => {
+                nullable |= values.is_nullable();
+                data_type = values.data_type();
+            }
+            _ => return nullable,
+        }
+    }
+}
+
+/// Returns an error unless `data_type` is a non-nested type, or a
+/// dictionary or run-end encoded array of one, through any layers of them.
+pub fn check_flat(data_type: &DataType) -> Result<()> {
+    if logical_type(data_type).is_nested() {
+        return Err(ParquetError::NYI(format!(
+            "par1 cannot write {data_type} columns yet"
+        )));
+    }
+
+    Ok(())
+}
+
 /// The type of the values of arrays of `data_type`, and whether [`normalize`]
 /// makes them dictionary arrays of them.
 pub fn keyed_values(data_type: &DataType) -> (&DataType, bool) {

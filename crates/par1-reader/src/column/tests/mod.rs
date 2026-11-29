@@ -20,7 +20,7 @@ use par1_format::schema::ColumnDescriptor;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rand::prelude::*;
 
-use super::{ChunkMeta, ChunkOptions, ColumnChunkReader};
+use super::{ChunkMeta, ChunkOptions, ColumnChunkDecoder};
 
 /// The first column chunk of a row group of a file.
 pub(crate) struct TestChunk {
@@ -31,7 +31,7 @@ pub(crate) struct TestChunk {
 }
 
 impl TestChunk {
-    pub(super) fn reader(&self, target: &arrow_schema::DataType) -> Result<ColumnChunkReader> {
+    pub(super) fn reader(&self, target: &arrow_schema::DataType) -> Result<ColumnChunkDecoder> {
         self.reader_with(self.data.clone(), target, &ChunkOptions::default())
     }
 
@@ -40,8 +40,8 @@ impl TestChunk {
         data: Bytes,
         target: &arrow_schema::DataType,
         options: &ChunkOptions,
-    ) -> Result<ColumnChunkReader> {
-        ColumnChunkReader::try_new(data, &self.column, &self.meta, target, options)
+    ) -> Result<ColumnChunkDecoder> {
+        ColumnChunkDecoder::try_new(data, &self.column, &self.meta, target, options)
     }
 }
 
@@ -106,7 +106,7 @@ pub(super) fn compare_chunk(
 /// returns as many rows as asked for while there are rows left; without, at
 /// least one.
 pub(super) fn compare_reader(
-    mut reader: ColumnChunkReader,
+    mut reader: ColumnChunkDecoder,
     rows: usize,
     expected: &ArrayRef,
     at: usize,
@@ -211,7 +211,7 @@ pub(crate) fn byte_limited_reader(
     chunk: &TestChunk,
     target: &arrow_schema::DataType,
     max_bytes: usize,
-) -> ColumnChunkReader {
+) -> ColumnChunkDecoder {
     use super::bytes::{Offsets, Views};
     use super::chunk::{Chunk, ChunkDecode};
     use super::fixed::FixedBinary;
@@ -263,7 +263,7 @@ pub(crate) fn byte_limited_reader(
         )),
         other => panic!("{other}"),
     };
-    ColumnChunkReader::from_inner(inner, target)
+    ColumnChunkDecoder::from_inner(inner, target)
 }
 
 /// [`byte_limited_reader`] of strings with invalid UTF-8 replaced, into
@@ -272,7 +272,7 @@ pub(crate) fn lossy_limited_reader(
     chunk: &TestChunk,
     target: &arrow_schema::DataType,
     max_bytes: usize,
-) -> ColumnChunkReader {
+) -> ColumnChunkDecoder {
     use super::bytes::{LossyOffsets, LossyViews};
     use super::chunk::{Chunk, ChunkDecode};
     use arrow_schema::DataType as D;
@@ -299,12 +299,12 @@ pub(crate) fn lossy_limited_reader(
         )),
         other => panic!("{other}"),
     };
-    ColumnChunkReader::from_inner(inner, target)
+    ColumnChunkDecoder::from_inner(inner, target)
 }
 
 /// Reads the whole chunk with random batches, for malformed input: returns
 /// the error that stopped it, if any. Must not panic.
-pub(super) fn drain(reader: &mut ColumnChunkReader, rng: &mut StdRng) -> Result<usize> {
+pub(super) fn drain(reader: &mut ColumnChunkDecoder, rng: &mut StdRng) -> Result<usize> {
     let mut rows = 0;
     for _ in 0..10_000 {
         let n = rng.random_range(1..500);

@@ -25,7 +25,8 @@ use super::bloom::{ChunkHashes, ChunkSummary};
 use super::dictionary::{AbandonPolicy, Dictionary};
 use super::encoding::{PageCut, delta_layout, fallback_encoding};
 use super::values::{
-    Decision, PageStats, Step, ValueEncoder, ValuesPage, downcast, page_row_limit, plain_page_rows,
+    AppendFn, Decision, PageStats, Step, ValueEncoder, ValuesPage, downcast, page_row_limit,
+    plain_page_rows,
 };
 use crate::properties::{EnabledStatistics, WriterProperties};
 use crate::stats::{IndexOrder, MinMax, StatsValue, le_order};
@@ -39,10 +40,6 @@ use par1_kernel::validity::{compact_into, prefix_with_values, valid_runs};
 /// Probe length, in buckets, that signals colliding input, abandoning the
 /// dictionary. The table picks new hash multipliers first.
 const MAX_PROBE_LEN: usize = 32;
-
-/// Appends the valid values of `array[offset..offset + len]` to the page
-/// buffer. The `bool` says whether that range has any nulls.
-pub(crate) type AppendFn = fn(&dyn Array, usize, usize, bool, &mut Vec<u8>) -> Result<()>;
 
 /// Returns the valid physical values of `array[offset..offset + len]`: the
 /// array's own values if they need no conversion and the range has no nulls,

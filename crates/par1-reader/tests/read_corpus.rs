@@ -1,7 +1,7 @@
 //! Reading a corpus of real Parquet files: every file under the directory
 //! named by `PAR1_PARQUET_CORPUS` (recursively, the files ending in
 //! `.parquet`, any case) of at most 32 MB is read whole, batch by batch, by
-//! [`ArrowReader`] and by arrow-rs's `ParquetRecordBatchReader`, both from a
+//! [`ParquetReader`] and by arrow-rs's `ParquetRecordBatchReader`, both from a
 //! `File` with the same batch size, and the rows compared as they come.
 //!
 //! Each file is classified: equal, both failed, par1 NYI (grouped by the
@@ -18,7 +18,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 use arrow_array::{RecordBatch, RecordBatchReader};
-use par1_reader::{ArrowReader, ParquetError};
+use par1_reader::{ParquetError, ParquetReader};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 /// The environment variable naming the corpus directory.
@@ -214,10 +214,10 @@ fn ours(path: &Path) -> (Option<arrow_schema::SchemaRef>, Stream) {
         Ok(metadata) => metadata,
         Err(e) => return (None, Stream::ended(ours_end(e))),
     };
-    let reader = par1_reader::ReadBuilder::new(metadata)
+    let reader = par1_reader::FileDecoderBuilder::new(metadata)
         .with_batch_size(BATCH_SIZE)
         .build_reader(file);
-    let mut reader: ArrowReader<File> = match reader {
+    let mut reader: ParquetReader<File> = match reader {
         Ok(reader) => reader,
         Err(e) => return (None, Stream::ended(ours_end(e))),
     };

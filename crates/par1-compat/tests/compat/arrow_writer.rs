@@ -50,7 +50,7 @@ fn write_native(props: &WriterProperties, batches: &[RecordBatch]) -> Vec<u8> {
         .unwrap();
     let native = writer_properties_from_parquet(props, &descr).unwrap();
     let mut out = Vec::new();
-    let mut w = par1_writer::ArrowWriter::try_new(&mut out, schema, Some(native)).unwrap();
+    let mut w = par1_writer::ParquetWriter::try_new(&mut out, schema, Some(native)).unwrap();
     for b in batches {
         w.write(b).unwrap();
     }

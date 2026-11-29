@@ -18,7 +18,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use super::page::{REFER_VALUES, REFERRED_PAGES};
 use crate::properties::{WriterProperties, WriterVersion};
-use crate::{ArrowWriter, Encoding, FileWriter, LeafColumn};
+use crate::{Encoding, FileWriter, LeafColumn, ParquetWriter};
 
 struct Rng(u64);
 
@@ -157,7 +157,7 @@ fn write(
     REFER_VALUES.set(refer);
     REFERRED_PAGES.set(0);
     let schema = batches[0].schema();
-    let mut writer = ArrowWriter::try_new(Vec::new(), schema, Some(props.clone())).unwrap();
+    let mut writer = ParquetWriter::try_new(Vec::new(), schema, Some(props.clone())).unwrap();
     let mut observed = vec![];
 
     for batch in batches {
@@ -257,7 +257,7 @@ fn input_is_released_when_its_row_group_is_written() {
     let array = Int64Array::from_iter_values((0..100_000).map(|i| i * 7919));
     let buffer = array.values().inner().clone();
     let batch = int64_batch(array);
-    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(plain_props())).unwrap();
+    let mut writer = ParquetWriter::try_new(Vec::new(), batch.schema(), Some(plain_props())).unwrap();
     assert_eq!(buffer.strong_count(), 2);
 
     // Rows 0..60,000 were written as the first row group; the second holds
@@ -314,7 +314,7 @@ fn small_slices_of_large_arrays_are_copied() {
         let props = WriterProperties::builder()
             .set_dictionary_enabled(false)
             .build();
-        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        let mut writer = ParquetWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
         writer.write(&batch).unwrap();
         drop(batch);
         let pages = len / 20_000;
@@ -342,7 +342,7 @@ fn boolean_pages_are_referred_from_byte_boundaries() {
         let column = Arc::new(array.slice(offset, len));
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column]).unwrap();
         let mut writer =
-            ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), Some(props.clone())).unwrap();
+            ParquetWriter::try_new(Vec::new(), Arc::clone(&schema), Some(props.clone())).unwrap();
         writer.write(&batch).unwrap();
         drop(batch);
         assert_eq!(buffer.strong_count(), 2 + referred, "{offset} {len}");
@@ -379,7 +379,7 @@ impl Write for Limited {
 fn fail_after(batches: &[RecordBatch], limit: usize, refer: bool) -> (Vec<bool>, usize, Vec<u8>) {
     REFER_VALUES.set(refer);
     let sink = Limited { out: vec![], limit };
-    let mut writer = ArrowWriter::try_new(sink, batches[0].schema(), Some(plain_props())).unwrap();
+    let mut writer = ParquetWriter::try_new(sink, batches[0].schema(), Some(plain_props())).unwrap();
     let mut results: Vec<bool> = batches.iter().map(|b| writer.write(b).is_ok()).collect();
     results.push(writer.flush().is_ok());
     results.push(writer.finish().is_ok());

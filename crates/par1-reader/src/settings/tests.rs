@@ -7,7 +7,7 @@ use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema_by_columns};
 
 use super::*;
-use crate::metadata::OpenConfig;
+use crate::metadata::{OpenConfig, ReaderMetadata};
 
 /// A nested schema: the leaves are `a`, `s.x`, `s.y.z`,
 /// `s.y.w.list.item`, `l.list.item.p`, `l.list.item.q`,

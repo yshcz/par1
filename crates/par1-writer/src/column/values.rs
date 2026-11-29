@@ -6,22 +6,19 @@
 //! never per value, so a trait object costs nothing measurable here.
 
 use arrow_array::Array;
-use arrow_schema::{DataType, Field};
 use par1_format::errors::{ParquetError, Result};
-use par1_format::schema::{ColumnDescriptor, ColumnPath};
+use par1_format::schema::ColumnPath;
 use par1_format::statistics::Statistics;
-use par1_format::types::{Encoding, Type as PhysicalType};
+use par1_format::types::Encoding;
 
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
-use super::boolean::BoolEncoder;
-use super::byte::ByteArrayEncoder;
-use super::byte::input::ByteKind;
-use super::flba::FlbaEncoder;
-use super::primitive;
 use crate::properties::WriterProperties;
 use crate::stats::IndexOrder;
-use par1_arrow::dict_input::keyed_values;
+
+/// Appends the valid values of `array[offset..offset + len]` to the page
+/// buffer. The `bool` says whether that range has any nulls.
+pub(crate) type AppendFn = fn(&dyn Array, usize, usize, bool, &mut Vec<u8>) -> Result<()>;
 
 /// What a value encoder did with the rows it was offered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,42 +182,6 @@ pub(crate) trait ValueEncoder: Send + std::fmt::Debug {
     /// distinct count, if it counts them, of every value of the chunk. The
     /// pages must have been encoded.
     fn take_summary(&mut self, bloom: bool) -> Result<ChunkSummary>;
-}
-
-/// The value encoder of `field` stored in the leaf column `descr`.
-///
-/// Returns [`ParquetError::NYI`] for combinations this writer cannot encode.
-pub(crate) fn value_encoder(
-    field: &Field,
-    descr: &ColumnDescriptor,
-    props: &WriterProperties,
-) -> Result<Box<dyn ValueEncoder>> {
-    let data_type = field.data_type();
-    let nyi = || {
-        ParquetError::NYI(format!(
-            "par1 cannot write {data_type} as {} yet",
-            descr.physical_type()
-        ))
-    };
-
-    let (values, _) = keyed_values(data_type);
-    let mut encoder: Box<dyn ValueEncoder> = match (ByteKind::of(values), descr.physical_type()) {
-        (Some(_), PhysicalType::BYTE_ARRAY) => Box::new(ByteArrayEncoder::try_new(descr, props)?),
-        (Some(_), _) => return Err(nyi()),
-        (None, PhysicalType::BOOLEAN) if *values == DataType::Boolean => {
-            Box::new(BoolEncoder::try_new(descr, props)?)
-        }
-        (None, PhysicalType::FIXED_LEN_BYTE_ARRAY) => {
-            Box::new(FlbaEncoder::try_new(data_type, descr, props).ok_or_else(nyi)?)
-        }
-        (None, _) => primitive::try_new(data_type, descr, props).ok_or_else(nyi)?,
-    };
-
-    if let Some(hashes) = ChunkHashes::try_new(props, descr.path())? {
-        encoder.set_hashes(hashes);
-    }
-
-    Ok(encoder)
 }
 
 /// Downcasts `array`, or returns the error for a column that expects

@@ -16,7 +16,7 @@ An `arrow-rs`-compatible, alternative Apache Parquet implementation in Rust.
                              │      └───┬─────────────────┬──────────────────┘
                              │          │                 │
                ┌─────────────▼──────────▼──┐  ┌───────────▼─────────────┐
-               │        par1-writer        │  │   par1-reader (next)    │
+               │        par1-writer        │  │       par1-reader       │
                │   RecordBatch → Parquet   │  │   Parquet → RecordBatch │
                └────┬────────┬────────┬────┘  └────┬────────┬───────┬───┘
                     │        │        │            │        │       │
@@ -36,26 +36,28 @@ An `arrow-rs`-compatible, alternative Apache Parquet implementation in Rust.
 
 ### Crates
 
-- **`par1`**: Top-level facade re-exporting `format`, `kernel`, `compress`, `arrow`, `writer`, and (with the opt-in `compat` feature) `compat` under a single set of feature flags.
-- **`par1-format`**: Parquet wire format: native types (`types`, `schema`, `statistics`, `metadata`, `errors`), the Thrift Compact Protocol (`thrift`) with page header serialization (`page_header`) and footer and page index serialization and decoding (`metadata`), Split Block Bloom Filters (`bloom_filter`), and file framing (`FileFramer`).
-- **`par1-kernel`**: Bit-packing, RLE, PLAIN, delta, byte-stream-split, level, validity/compaction, dictionary interning, and byte statistics kernels (`bitpack`, `rle`, `plain`, `validity`, `stats`, `dict`, `delta`, `byte_stream_split`, `levels`).
-- **`par1-compress`**: Page compression (`Compressor`), `SegmentBuf`, and optional codec crates (`snap`, `zstd`, `lz4_flex`, `flate2`, `brotli`).
-- **`par1-arrow`**: Arrow-to-Parquet schema conversion, nested definition and repetition level computation (`Levels`), leaf splitting (`LeafColumn`), and dictionary/REE normalization.
-- **`par1-writer`**: Arrow `RecordBatch` to Parquet writer (`ArrowWriter`, `FileWriter`, `ColumnEncoder`, `EncodedChunk`).
-- **`par1-compat`** (opt-in): The only crate that depends on `arrow-rs` `parquet`: conversions in both directions between its types and the native ones (metadata, schema, statistics, bloom filters, writer properties), and `ArrowWriter` / `FileWriter` wrappers with `parquet`'s types.
-- **`par1-bench`** (`publish = false`): Writer, compression, encoding, and dictionary benchmarks (`criterion`).
+- **`par1`** (`crates/par1`): Top-level facade re-exporting `format`, `kernel`, `compress`, `arrow`, `writer`, `reader`, and (with the opt-in `compat` feature) `compat` under a single set of feature flags.
+- **`par1-format`** (`crates/par1-format`): Parquet wire format: native types (`types`, `schema`, `statistics`, `metadata`, `errors`), the Thrift Compact Protocol (`thrift`) with page header serialization and decoding (`page_header`), footer and page index serialization and decoding (`metadata`), Split Block Bloom Filters (`bloom_filter`), and file framing (`FileFramer`).
+- **`par1-kernel`** (`crates/par1-kernel`): Bit-packing, RLE, PLAIN, delta, byte-stream-split, level, validity/compaction, dictionary interning, and byte statistics kernels (`bitpack`, `rle`, `plain`, `validity`, `stats`, `dict`, `delta`, `byte_stream_split`, `levels`, `spread`).
+- **`par1-compress`** (`crates/par1-compress`): Page compression (`Compressor`), decompression (`Decompressor`), `SegmentBuf`, and optional codec crates (`snap`, `zstd`, `lz4_flex`, `flate2`, `brotli`).
+- **`par1-arrow`** (`crates/par1-arrow`): Bidirectional Arrow ↔ Parquet schema conversion (`schema`), nested definition and repetition level computation (`Levels`), leaf splitting (`LeafColumn`), and dictionary/REE normalization.
+- **`par1-writer`** (`crates/par1-writer`): Arrow `RecordBatch` to Parquet writer (`ParquetWriter`, `FileWriter`, `ColumnEncoder`, `EncodedChunk`).
+- **`par1-reader`** (`crates/par1-reader`): Runtime-agnostic Parquet-to-Arrow decoder (`FileDecoder`, `RowGroupDecoder`, `IoScheduler`) and sync front end (`ParquetReader`, `FileDecoderBuilder`).
+- **`par1-compat`** (`crates/par1-compat`, opt-in): The only crate that depends on `arrow-rs` `parquet`: conversions in both directions between its types and the native ones (metadata, schema, statistics, bloom filters, writer properties), and `ArrowWriter` / `FileWriter` wrappers with `parquet`'s types.
+- **`par1-bench`** (`bench/`, `publish = false`): Writer, reader, compression, encoding, and dictionary benchmarks (`criterion`).
 
 ## Features
 
 | Feature | Status | Details |
 |---|---|---|
-| Synchronous writer | Implemented | `ArrowWriter`, `FileWriter`, and `ColumnEncoder` (`Send` per-column encoding for caller-managed / `rayon` parallelism) |
+| Synchronous writer | Implemented | `ParquetWriter`, `FileWriter`, and `ColumnEncoder` (`Send` per-column encoding for caller-managed / `rayon` parallelism) |
+| Parquet reader | Implemented | Runtime-agnostic `FileDecoder` / `RowGroupDecoder` / `IoScheduler` and sync `ParquetReader` / `FileDecoderBuilder` for flat and nested columns, projection, offset/limit, Arrow dictionary output, all encodings except `ALP`, all six codecs, and optional CRC verification |
+| Filtering & pruning | Planned | Row filters, statistics / Page Index / Bloom Filter pruning, and `RowSelection` |
 | Arrow types | Implemented | Primitives, decimals (`Decimal32`–`Decimal256`), temporal, strings/binaries/views, `Dictionary`, `RunEndEncoded`, and nested (`Struct`, `List*`, `FixedSizeList`, `Map`) |
 | Data pages and encodings | Implemented | Data Page v1 & v2; `PLAIN`, `RLE_DICTIONARY`, `RLE`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT`; optional page CRC-32 |
 | Compression | Implemented | `UNCOMPRESSED`, `SNAPPY`, `ZSTD`, `LZ4_RAW`, `LZ4`, `GZIP`, `BROTLI` |
 | Metadata and indexes | Implemented | Column/page statistics, Column & Offset Index, Split Block Bloom Filters, embedded Arrow schema |
-| Parquet reader | Planned | Parquet-to-Arrow reader with projection and statistics / Page Index / Bloom Filter pruning (`par1-reader`) |
-| Standalone Thrift metadata | Partial | Native Thrift Compact Protocol (`par1-format`): writing of `FileMetaData` (with `RowGroup`, `ColumnChunk`, and `SchemaDescriptor`), `PageIndex`, and `BloomFilterHeader`; decoding of the footer, `PageIndex`, and `BloomFilterHeader`. Page header decoding is planned with the reader |
+| Standalone Thrift metadata | Implemented | Native Thrift Compact Protocol (`par1-format`): reading and writing of `FileMetaData`, `PageHeader`, `PageIndex`, and `BloomFilterHeader` |
 | Async I/O | Planned | Runtime-agnostic opt-in `async` feature for asynchronous reading and writing |
 | Modular encryption | Planned | Parquet Modular Encryption (PME) for footers, pages, and column chunks |
 | Upstream `parquet` compat | Partial | Opt-in conversions in both directions for `ParquetMetaData` (with statistics and `PageIndex`), `SchemaDescriptor`, and `WriterProperties`, and `ArrowWriter` / `FileWriter` with `parquet`'s types (`par1-compat`, or the `compat` feature of `par1`). `RowSelection` conversion is planned with the reader |
@@ -75,7 +77,7 @@ use std::sync::Arc;
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
-use par1::ArrowWriter;
+use par1::ParquetWriter;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let schema = Arc::new(Schema::new(vec![
@@ -92,7 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     let file = File::create("example.parquet")?;
-    let mut writer = ArrowWriter::try_new(file, schema, None)?;
+    let mut writer = ParquetWriter::try_new(file, schema, None)?;
     writer.write(&batch)?;
     writer.close()?;
     Ok(())
@@ -101,7 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Benchmarks
 
-Measured on Apple M1 (8 cores, 16 GB RAM, macOS arm64) with `rustc 1.100.0`, comparing `parquet` `60.2.0` (`parquet::arrow::ArrowWriter`) and `par1` (`par1::ArrowWriter`) single-threaded on synthetic `RecordBatch` inputs of 4,194,304 rows per case (4 row groups), using default `WriterProperties` (Data Page v1, dictionary and statistics enabled) into a pre-reserved in-memory `Vec<u8>`. Timings are alternating best-of-7 runs (`PAR1_BENCH_ROWS=4194304 PAR1_BEST=7`).
+Measured on Apple M1 (8 cores, 16 GB RAM, macOS arm64) with `rustc 1.100.0`, comparing `parquet` `60.2.0` (`parquet::arrow::ArrowWriter`) and `par1` (`par1::ParquetWriter`) single-threaded on synthetic `RecordBatch` inputs of 4,194,304 rows per case (4 row groups), using default `WriterProperties` (Data Page v1, dictionary and statistics enabled) into a pre-reserved in-memory `Vec<u8>`. Timings are alternating best-of-7 runs (`PAR1_BENCH_ROWS=4194304 PAR1_BEST=7`).
 
 ### Uncompressed (4,194,304 rows)
 

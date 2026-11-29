@@ -1,6 +1,7 @@
-//! [`IoScheduler`]: a sans-I/O scheduler that turns logical requests into
-//! coalesced and split physical reads, and delivers each logical request's
-//! bytes back.
+//! Request scheduling ([`IoScheduler`], [`IoBudget`], [`PhysicalRead`]):
+//! orders logical [`IoRequest`]s by intent and priority, coalesces nearby
+//! ranges, splits oversized ranges, enforces concurrency and memory budgets,
+//! and maps completed physical reads back to each [`RequestId`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound::{Excluded, Unbounded};
@@ -74,11 +75,12 @@ impl Default for IoBudget {
     }
 }
 
-/// A sans-I/O scheduler that turns the logical [`IoRequest`]s of a decoder
-/// into physical reads, and the bytes of those reads back into the bytes of
-/// each logical request.
+/// Turns the logical [`IoRequest`]s of a decoder into coalesced and split
+/// physical reads, and delivers the completed bytes back to each logical
+/// request.
 ///
-/// The scheduler does no I/O itself. Its caller loops:
+/// The scheduler handles planning and budgeting only, leaving actual storage
+/// I/O to the caller. A driver loops:
 ///
 /// 1. [`enqueue`](Self::enqueue) the requests a decoder drained;
 /// 2. [`next_reads`](Self::next_reads) to get the reads to perform now;

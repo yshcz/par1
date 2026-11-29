@@ -1,4 +1,4 @@
-//! Decoding of one column chunk into Arrow arrays: [`ColumnChunkReader`].
+//! Decoding of one column chunk into Arrow arrays: [`ColumnChunkDecoder`].
 //!
 //! The reader walks the pages of a chunk held in memory ([`page`]), decodes
 //! the definition levels and the values of each data page straight into the
@@ -8,8 +8,8 @@
 //! hands out the batch as an array.
 //!
 //! A flat column (no repetition, a maximum definition level of 0 or 1) is
-//! read by a [`ColumnChunkReader`] into its arrays; a leaf of a nested field
-//! by a [`LeafReader`] into its levels and the array of its slots, from which
+//! read by a [`ColumnChunkDecoder`] into its arrays; a leaf of a nested field
+//! by a [`LeafDecoder`] into its levels and the array of its slots, from which
 //! `crate::nested` assembles the field ([`leaf`]). Both read every encoding
 //! of values the format defines for the physical type of the column but
 //! ALP: PLAIN, dictionary (`PLAIN_DICTIONARY`, `RLE_DICTIONARY`), boolean
@@ -41,7 +41,6 @@ use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{CompressionCodec, Type as PhysicalType};
 use par1_kernel::plain::decode::{Int96Unit, MAX_DECIMAL_LEN};
 
-use crate::metadata::Utf8Mode;
 use bytes::{LossyOffsets, LossyViews, Offsets, Views};
 use chunk::{Chunk, ChunkDecode, Family, NullChunk};
 use dict::{DictFamily, KeyBuf};
@@ -54,6 +53,27 @@ use leaf::{LeafChunk, LeafDecode, NullValues};
 #[cfg(test)]
 pub(crate) use leaf::{PAGE_BYTES, ROW_END_BITS};
 use page::Pages;
+
+/// How strings are checked: the values of a column read as `Utf8`,
+/// `LargeUtf8`, `Utf8View` or a dictionary of them, in every encoding. An
+/// Arrow string array never holds invalid UTF-8.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Utf8Mode {
+    /// Invalid UTF-8 is an error.
+    #[default]
+    Strict,
+    /// Every maximal invalid sequence of a value becomes U+FFFD, as
+    /// `String::from_utf8_lossy` does. Valid values cost what they cost in
+    /// [`Self::Strict`]: only the values of a read that fails the check are
+    /// replaced, the other ones are kept as they are. A value of a
+    /// `DELTA_BYTE_ARRAY` page is checked and replaced whole, with the
+    /// prefix it shares with the value before as stored. Replacement makes
+    /// values longer: they count against the byte budget of a batch (at
+    /// most 2 GiB of values) at their length once replaced, and a batch of
+    /// a flat column that reaches it ends early, as in [`Self::Strict`].
+    Replace,
+}
 
 /// What the footer says about a column chunk, as the reader uses it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,29 +238,29 @@ impl Default for ChunkOptions {
 /// past them are ignored, the end of the bytes before them is an error.
 /// After an error, or a panic of a call caught by the caller, the reader is
 /// spent: any further call fails.
-pub(crate) struct ColumnChunkReader {
+pub(crate) struct ColumnChunkDecoder {
     inner: Box<dyn ChunkDecode>,
     data_type: DataType,
     /// Set during a call, cleared when it succeeds.
     spent: bool,
 }
 
-impl std::fmt::Debug for ColumnChunkReader {
+impl std::fmt::Debug for ColumnChunkDecoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ColumnChunkReader")
+        f.debug_struct("ColumnChunkDecoder")
             .field("data_type", &self.data_type)
             .field("rows_left", &self.inner.rows_left())
             .finish_non_exhaustive()
     }
 }
 
-impl ColumnChunkReader {
+impl ColumnChunkDecoder {
     /// The reader of the chunk whose bytes are `data`, from its first page
     /// (the dictionary page, if any) to at least the end of its last data
     /// page, of the leaf `column`, into arrays of `data_type`.
     ///
     /// `data_type` is one the Parquet type of `column` reads as (see
-    /// [`par1_arrow::read_schema::ParquetField`] for the table of accepted
+    /// [`par1_arrow::schema::ParquetField`] for the table of accepted
     /// targets). The reader takes ownership of a decompressor for the
     /// chunk's codec.
     ///
@@ -370,7 +390,7 @@ fn pages(data: ::bytes::Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Res
 /// ([`Self::extend`]) decodes the levels of the rows to come into a buffer
 /// the reads then take them from, and tells their estimated bytes
 /// ([`Self::bytes`]), without decoding a value. The values are decoded as by
-/// [`ColumnChunkReader`], with its conversions, for the slots of the leaf
+/// [`ColumnChunkDecoder`], with its conversions, for the slots of the leaf
 /// only (see [`LeafShape`]): the levels of null and empty lists above it
 /// have none. Read as an Arrow dictionary, a batch holds its rows across a
 /// change from dictionary-encoded pages to others: it then makes a
@@ -378,7 +398,7 @@ fn pages(data: ::bytes::Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Res
 ///
 /// # Untrusted input
 ///
-/// As [`ColumnChunkReader`], and: a level past the maximum, a first level
+/// As [`ColumnChunkDecoder`], and: a level past the maximum, a first level
 /// that starts no row, a level that does not fit the lists above
 /// (`par1_kernel::levels::nested::check_nesting`), fewer or more rows than
 /// [`ChunkMeta::num_rows`], and a read whose values overflow the array of
@@ -386,26 +406,26 @@ fn pages(data: ::bytes::Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Res
 /// is asked for: the caller bounds them by a plan first. A skip allocates
 /// nothing that grows with the rows or levels it passes. After an error the
 /// reader is spent.
-pub(crate) struct LeafReader {
+pub(crate) struct LeafDecoder {
     inner: Box<dyn LeafDecode>,
     spent: bool,
 }
 
-impl std::fmt::Debug for LeafReader {
+impl std::fmt::Debug for LeafDecoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LeafReader")
+        f.debug_struct("LeafDecoder")
             .field("rows_left", &self.inner.rows_left())
             .finish_non_exhaustive()
     }
 }
 
-impl LeafReader {
+impl LeafDecoder {
     /// The reader of the chunk whose bytes are `data` of the leaf `column`,
     /// of the levels `shape`, into arrays of `data_type`.
     ///
     /// # Errors
     ///
-    /// As [`ColumnChunkReader::try_new`], but for a column with repetition
+    /// As [`ColumnChunkDecoder::try_new`], but for a column with repetition
     /// or a definition level above 1; [`ParquetError::General`] for a
     /// `shape` whose levels are not those of `column`.
     pub(crate) fn try_new(

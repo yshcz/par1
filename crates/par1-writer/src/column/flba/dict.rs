@@ -13,6 +13,7 @@ use std::hash::BuildHasher;
 
 use par1_format::errors::{ParquetError, Result};
 
+use super::super::dictionary::Interner;
 use super::input::by_width;
 use par1_kernel::dict::hash::fold;
 use par1_kernel::dict::{Bits, FixedDictionary, FixedValue};
@@ -382,6 +383,24 @@ impl FlbaDictionary {
             Kernel::U128(k) => k.dict.reserve(additional),
             Kernel::Wide(_) => {}
         }
+    }
+}
+
+impl Interner for FlbaDictionary {
+    fn len(&self) -> usize {
+        self.len()
+    }
+    fn page_bytes(&self) -> &[u8] {
+        self.page_bytes()
+    }
+    fn max_probe_len(&self) -> usize {
+        self.max_probe_len()
+    }
+    fn clear(&mut self) {
+        self.clear();
+    }
+    fn reserve(&mut self, additional: usize) {
+        self.reserve(additional);
     }
 }
 

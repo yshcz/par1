@@ -19,7 +19,7 @@ use parquet::file::properties::{WriterProperties, WriterVersion};
 use rand::prelude::*;
 
 use super::generate::{CODECS, array};
-use super::{ChunkMeta, ChunkOptions, ColumnChunkReader, chunks, drain};
+use super::{ChunkMeta, ChunkOptions, ColumnChunkDecoder, chunks, drain};
 
 pub(super) fn column(physical: PhysicalType, max_def: i16, max_rep: i16) -> ColumnDescriptor {
     column_of_length(physical, max_def, max_rep, 4)
@@ -62,8 +62,8 @@ pub(super) fn reader(
     column: &ColumnDescriptor,
     meta: &ChunkMeta,
     target: &DataType,
-) -> Result<ColumnChunkReader> {
-    ColumnChunkReader::try_new(
+) -> Result<ColumnChunkDecoder> {
+    ColumnChunkDecoder::try_new(
         Bytes::from(chunk),
         column,
         meta,
@@ -317,7 +317,7 @@ fn huge_claims_allocate_nothing() {
             &[0x80, 0x80, 0x80, 0x04, 0, 0, 0, 0],
             size,
         );
-        let mut r = ColumnChunkReader::try_new(
+        let mut r = ColumnChunkDecoder::try_new(
             Bytes::from(chunk),
             &required,
             &meta(10, snappy),
@@ -686,7 +686,7 @@ impl super::super::chunk::ChunkDecode for Panics {
 
 #[test]
 fn a_reader_is_spent_after_a_panic() {
-    let mut r = ColumnChunkReader::from_inner(Box::new(Panics), &DataType::Int32);
+    let mut r = ColumnChunkDecoder::from_inner(Box::new(Panics), &DataType::Int32);
     assert_eq!(r.skip(1).unwrap(), 0);
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.read(1)));
     assert!(caught.is_err());
@@ -1237,7 +1237,7 @@ enum Cut {
 
 /// Reads all the rows of `r` with random reads and skips, comparing each
 /// read with the rows of `want`; returns the error that stopped it, if any.
-fn drain_against(r: &mut ColumnChunkReader, want: &ArrayRef, rng: &mut StdRng) -> Result<()> {
+fn drain_against(r: &mut ColumnChunkDecoder, want: &ArrayRef, rng: &mut StdRng) -> Result<()> {
     let mut row = 0;
     while row < want.len() {
         let n = rng.random_range(1..80);

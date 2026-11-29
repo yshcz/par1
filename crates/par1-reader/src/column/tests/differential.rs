@@ -113,7 +113,7 @@ fn write_par1(array: &ArrayRef, s: &Settings) -> Bytes {
         .build();
     let batch = batch(Arc::clone(array), s.required);
     let mut out = Vec::new();
-    let mut writer = par1_writer::ArrowWriter::try_new(&mut out, batch.schema(), Some(props))
+    let mut writer = par1_writer::ParquetWriter::try_new(&mut out, batch.schema(), Some(props))
         .unwrap_or_else(|e| panic!("{}: {e}", array.data_type()));
     writer.write(&batch).unwrap();
     writer.close().unwrap();

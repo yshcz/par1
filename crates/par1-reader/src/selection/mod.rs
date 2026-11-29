@@ -1,4 +1,5 @@
-//! [`RowSelection`]: which rows of a row group to read, as runs.
+//! Row-level selection masks ([`RowSelection`], [`RowSelector`]) representing
+//! runs of selected and skipped rows within a row group.
 
 use std::ops::Range;
 

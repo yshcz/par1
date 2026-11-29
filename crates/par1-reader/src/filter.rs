@@ -1,12 +1,18 @@
-//! Row filters, in three tiers the reader can do increasingly little with:
-//! a closed set of single-column predicates ([`ColumnPredicate`]), opaque
-//! single-column predicates ([`ArrayEvaluator`]), and opaque multi-column
-//! predicates ([`BatchEvaluator`]); plus single-column predicates that
-//! change during the read ([`DynamicColumnFilter`]).
+//! Pushdown row filter primitives, organized in three tiers by how early the
+//! reader can evaluate them:
 //!
-//! There is no expression language: an engine translates its own
-//! expressions into these. Every evaluator takes `&self` and is
-//! `Send + Sync`, so that one instance serves decode tasks on many threads.
+//! 1. **Structured single-column predicates** ([`ColumnPredicate`]) —
+//!    inspected for statistics, page-index, bloom-filter, and dictionary
+//!    pruning as well as decode-time filtering.
+//! 2. **Opaque single-column evaluators** ([`ArrayEvaluator`]) — evaluated per
+//!    decoded column array.
+//! 3. **Multi-column evaluators** ([`BatchEvaluator`]) — evaluated over
+//!    assembled record batches.
+//!
+//! [`DynamicColumnFilter`] adds single-column predicates that tighten during a
+//! read (for example, top-K or hash-join pushdown). Query engines translate
+//! their own expressions into these `Send + Sync` evaluators so one filter
+//! instance can be shared across [`RowGroupDecoder`](crate::RowGroupDecoder)s.
 
 use std::fmt;
 use std::sync::Arc;

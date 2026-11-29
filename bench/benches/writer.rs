@@ -1,5 +1,5 @@
 //! Writes one `RecordBatch` per case with `parquet::arrow::ArrowWriter`
-//! (`<case>/old`) and `par1_writer::ArrowWriter` (`<case>/new`), with
+//! (`<case>/old`) and `par1_writer::ParquetWriter` (`<case>/new`), with
 //! default `WriterProperties` (see below), into a pre-reserved `Vec<u8>`.
 //! Each writer is given its own crate's `WriterProperties`, built once from
 //! the same settings; the files differ in `created_by` (`parquet-rs version
@@ -47,7 +47,7 @@ fn write_new(
 ) -> Result<(), ParquetError> {
     out.clear();
     let props = Some(props.clone());
-    let mut writer = par1_writer::ArrowWriter::try_new(&mut *out, batch.schema(), props)?;
+    let mut writer = par1_writer::ParquetWriter::try_new(&mut *out, batch.schema(), props)?;
     writer.write(batch)?;
     black_box(writer.close()?);
     Ok(())

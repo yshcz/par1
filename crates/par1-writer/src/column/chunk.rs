@@ -1,3 +1,8 @@
+//! [`EncodedChunk`]: an encoded column chunk holding its dictionary page,
+//! segmented data pages, and [`ColumnCloseResult`] ready to append to a
+//! [`FileWriter`](crate::FileWriter) and recycle back into its
+//! [`ColumnEncoder`](crate::ColumnEncoder).
+
 use par1_format::errors::{ParquetError, Result};
 use par1_format::file::ColumnCloseResult;
 

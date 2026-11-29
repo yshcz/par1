@@ -13,7 +13,7 @@ use par1_reader::*;
 /// Every column of every row.
 fn read_all(path: &Path) -> Result<usize> {
     let mut rows = 0;
-    for batch in ArrowReader::open(std::fs::File::open(path)?)? {
+    for batch in ParquetReader::open(std::fs::File::open(path)?)? {
         let batch: RecordBatch = batch?;
         rows += batch.num_rows();
     }
@@ -24,7 +24,7 @@ fn read_all(path: &Path) -> Result<usize> {
 fn read_some(path: &Path) -> Result<usize> {
     let file = std::fs::File::open(path)?;
     let meta = ReaderMetadata::open(&file, OpenConfig::default())?; // reads the footer; cacheable
-    let reader = ReadBuilder::new(meta)
+    let reader = FileDecoderBuilder::new(meta)
         .with_projection(Projection::names(["id", "name"]))
         .with_offset(1)
         .with_limit(1000)
@@ -40,7 +40,7 @@ fn read_some(path: &Path) -> Result<usize> {
 fn read_filtered(path: &Path) -> Result<usize> {
     let file = std::fs::File::open(path)?;
     let meta = ReaderMetadata::open(&file, OpenConfig::default())?;
-    let reader = ReadBuilder::new(meta)
+    let reader = FileDecoderBuilder::new(meta)
         .with_filter(Filter::Column {
             target: ColumnTarget::Name("id".into()),
             predicate: ColumnPredicate::Range {

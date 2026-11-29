@@ -197,7 +197,7 @@ fn arrow_rs_file(
 /// `batch` written by the par1 writer.
 fn par1_file(batch: &RecordBatch) -> Bytes {
     let mut out = Vec::new();
-    let mut writer = par1_writer::ArrowWriter::try_new(&mut out, batch.schema(), None).unwrap();
+    let mut writer = par1_writer::ParquetWriter::try_new(&mut out, batch.schema(), None).unwrap();
     writer.write(batch).unwrap();
     writer.close().unwrap();
     Bytes::from(out)
@@ -1103,15 +1103,15 @@ fn projections_resolve_like_projection_masks() {
         assert!(matches!(e, ParquetError::InvalidInput(_)), "{e}");
         assert!(e.to_string().contains(named), "{projection:?}: {e}");
         // The builder checks the projection before anything else.
-        let e = ReadBuilder::new(meta.clone())
+        let e = FileDecoderBuilder::new(meta.clone())
             .with_projection(projection)
-            .build_decoder()
+            .build()
             .unwrap_err();
         assert!(matches!(e, ParquetError::InvalidInput(_)), "{e}");
     }
     // A nested projection builds.
-    ReadBuilder::new(meta.clone())
+    FileDecoderBuilder::new(meta.clone())
         .with_projection(Projection::paths([["s", "x"]]))
-        .build_decoder()
+        .build()
         .unwrap();
 }

@@ -771,7 +771,7 @@ fn keys_then_values_in_a_leaf_copy_no_value_per_slot() {
                 .with_requested_schema(schema)
                 .unwrap();
             let _ = crate::column::dict::most_built();
-            let batches: Vec<_> = crate::ReadBuilder::new(metadata)
+            let batches: Vec<_> = crate::FileDecoderBuilder::new(metadata)
                 .with_batch_size(8192)
                 .build_reader(file.clone())
                 .unwrap()

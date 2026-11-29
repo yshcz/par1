@@ -11,9 +11,7 @@ use par1_format::errors::Result;
 use par1_format::schema::{ColumnDescriptor, ColumnPath};
 use par1_format::types::{Encoding, Type as PhysicalType};
 
-use super::byte::input::Limits;
 use super::encoding::fallback_encoding;
-use super::flba::dict::FlbaDictionary;
 use super::values::{Decision, Step, page_row_limit};
 use crate::properties::WriterProperties;
 use par1_kernel::dict::{Bits, ByteDictionary, FixedDictionary};
@@ -188,21 +186,26 @@ impl<K: Bits> Interner for FixedDictionary<K> {
     }
 }
 
-impl Interner for FlbaDictionary {
-    fn len(&self) -> usize {
-        self.len()
-    }
-    fn page_bytes(&self) -> &[u8] {
-        self.page_bytes()
-    }
-    fn max_probe_len(&self) -> usize {
-        self.max_probe_len()
-    }
-    fn clear(&mut self) {
-        self.clear();
-    }
-    fn reserve(&mut self, additional: usize) {
-        self.reserve(additional);
+/// Bounds of one planning step.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    pub(crate) rows: usize,
+    pub(crate) values: usize,
+    /// PLAIN-encoded bytes of the step's values.
+    pub(crate) bytes: usize,
+    /// Admit one value even if it alone exceeds `bytes`.
+    pub(crate) force_first: bool,
+}
+
+impl Limits {
+    /// No limits on `rows` rows.
+    pub(crate) fn none(rows: usize) -> Self {
+        Self {
+            rows,
+            values: usize::MAX,
+            bytes: usize::MAX,
+            force_first: true,
+        }
     }
 }
 

@@ -1,4 +1,6 @@
-//! Encoding of one leaf column into column chunks.
+//! Per-leaf column encoding: [`ColumnEncoder`] drives level encoding, page
+//! sizing, value/dictionary encoding, compression, bloom filtering, and
+//! statistics collection to produce reusable [`EncodedChunk`]s.
 
 mod bloom;
 mod boolean;
@@ -34,12 +36,16 @@ use crate::properties::WriterProperties;
 pub use chunk::EncodedChunk;
 
 use bloom::ChunkHashes;
+use boolean::BoolEncoder;
+use byte::ByteArrayEncoder;
+use byte::input::ByteKind;
 use encoding::check_encoding;
+use flba::FlbaEncoder;
 use metadata::{ChunkMetrics, MetadataSettings, PageCounts};
 use nested_write::NestedConfig;
 use page::PageWriter;
 use store::ChunkStore;
-use values::{Decision, Step, ValueEncoder, value_encoder};
+use values::{Decision, Step, ValueEncoder};
 
 /// Encodes the [`LeafColumn`]s of one Parquet leaf column into
 /// [`EncodedChunk`]s, one per row group.
@@ -510,6 +516,42 @@ fn check_supported(
     }
 
     Ok(())
+}
+
+/// The value encoder of `field` stored in the leaf column `descr`.
+///
+/// Returns [`ParquetError::NYI`] for combinations this writer cannot encode.
+fn value_encoder(
+    field: &Field,
+    descr: &ColumnDescriptor,
+    props: &WriterProperties,
+) -> Result<Box<dyn ValueEncoder>> {
+    let data_type = field.data_type();
+    let nyi = || {
+        ParquetError::NYI(format!(
+            "par1 cannot write {data_type} as {} yet",
+            descr.physical_type()
+        ))
+    };
+
+    let (values, _) = keyed_values(data_type);
+    let mut encoder: Box<dyn ValueEncoder> = match (ByteKind::of(values), descr.physical_type()) {
+        (Some(_), PhysicalType::BYTE_ARRAY) => Box::new(ByteArrayEncoder::try_new(descr, props)?),
+        (Some(_), _) => return Err(nyi()),
+        (None, PhysicalType::BOOLEAN) if *values == DataType::Boolean => {
+            Box::new(BoolEncoder::try_new(descr, props)?)
+        }
+        (None, PhysicalType::FIXED_LEN_BYTE_ARRAY) => {
+            Box::new(FlbaEncoder::try_new(data_type, descr, props).ok_or_else(nyi)?)
+        }
+        (None, _) => primitive::try_new(data_type, descr, props).ok_or_else(nyi)?,
+    };
+
+    if let Some(hashes) = ChunkHashes::try_new(props, descr.path())? {
+        encoder.set_hashes(hashes);
+    }
+
+    Ok(encoder)
 }
 
 #[cfg(test)]

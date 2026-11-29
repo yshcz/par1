@@ -227,7 +227,7 @@ fn page_sizes_of_the_footer_are_not_trusted() {
     let mut c = footer.row_groups[0].column(0).clone();
     c.total_uncompressed_size = -1;
     let meta = ChunkMeta::from_metadata(&c, chunk.meta.file_offset).unwrap();
-    let mut r = super::ColumnChunkReader::try_new(
+    let mut r = super::ColumnChunkDecoder::try_new(
         chunk.data.clone(),
         &chunk.column,
         &meta,

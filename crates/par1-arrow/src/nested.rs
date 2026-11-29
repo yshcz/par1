@@ -1271,13 +1271,13 @@ fn visit(
             "par1 cannot write {d} columns yet"
         ))),
         d => {
-            crate::leaf::check_flat(d)?;
+            crate::dict_input::check_flat(d)?;
 
             // Only the slots the entries reach: slices of a list keep its whole child
             let window = array.slice(frontier.start, frontier.len());
             let normalized = crate::dict_input::normalize(&window)?;
             let data_type = array.data_type().clone();
-            let nullable = nullable || crate::leaf::encoded_values_nullable(d);
+            let nullable = nullable || crate::dict_input::encoded_values_nullable(d);
             out.push(frontier.leaf(normalized, data_type, nullable, field.name())?);
             Ok(())
         }

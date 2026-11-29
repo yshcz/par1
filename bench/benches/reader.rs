@@ -1,5 +1,5 @@
 //! Reads one file per case with `parquet`'s
-//! `ParquetRecordBatchReader` (`<case>/old`) and `par1::ArrowReader`
+//! `ParquetRecordBatchReader` (`<case>/old`) and `par1::ParquetReader`
 //! (`<case>/new`), the mirror of the `writer` benchmark: the same cases,
 //! data and environment variables, plus the cases of `common/encoded.rs`
 //! (DELTA and BYTE_STREAM_SPLIT pages, which `parquet`'s writer writes only
@@ -37,7 +37,7 @@ use std::sync::{Mutex, PoisonError};
 use arrow_array::RecordBatch;
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group};
-use par1::{ArrowReader, OpenConfig, ReadBuilder, ReaderMetadata};
+use par1::{FileDecoderBuilder, OpenConfig, ParquetReader, ReaderMetadata};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Encoding;
 use parquet::file::properties::WriterProperties as OldProperties;
@@ -74,9 +74,9 @@ fn read_old(file: &Bytes) -> usize {
 }
 
 /// The new reader of `file`.
-fn new_reader(file: &Bytes) -> Result<ArrowReader<Bytes>, par1::ParquetError> {
+fn new_reader(file: &Bytes) -> Result<ParquetReader<Bytes>, par1::ParquetError> {
     let metadata = ReaderMetadata::open(file, OpenConfig::default())?;
-    ReadBuilder::new(metadata)
+    FileDecoderBuilder::new(metadata)
         .with_batch_size(BATCH_SIZE)
         .build_reader(file.clone())
 }

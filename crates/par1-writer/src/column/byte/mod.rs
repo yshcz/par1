@@ -675,7 +675,7 @@ mod tests {
                 .build();
 
             let mut file = Vec::new();
-            let mut writer = crate::ArrowWriter::try_new(&mut file, schema, Some(props)).unwrap();
+            let mut writer = crate::ParquetWriter::try_new(&mut file, schema, Some(props)).unwrap();
             writer.write(&batch).unwrap();
             writer.close().unwrap();
 

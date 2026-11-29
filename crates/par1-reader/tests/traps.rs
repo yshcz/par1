@@ -15,7 +15,7 @@ use par1_format::page_header::{
     DataPageV1Header, PageHeaderOptions, PageKind, read_page_header, write_data_page_v1_header,
 };
 use par1_format::types::{Encoding as ParEncoding, LogicalType, SortOrder};
-use par1_reader::{OpenConfig, ParquetError, ReadBuilder, ReaderMetadata, SchemaOptions};
+use par1_reader::{OpenConfig, ParquetError, FileDecoderBuilder, ReaderMetadata, SchemaOptions};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
@@ -78,7 +78,7 @@ fn edit_footer(file: &Bytes, edit: impl FnOnce(&mut ParquetMetaData)) -> Bytes {
 /// Every batch of `file` by par1.
 fn ours(file: &Bytes) -> Result<Vec<RecordBatch>, ParquetError> {
     let metadata = ReaderMetadata::open(file, OpenConfig::default())?;
-    ReadBuilder::new(metadata)
+    FileDecoderBuilder::new(metadata)
         .build_reader(file.clone())?
         .collect()
 }
