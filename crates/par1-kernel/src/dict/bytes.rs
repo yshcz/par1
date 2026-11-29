@@ -43,6 +43,13 @@ const MID_PREFETCH_BYTES: usize = 256 << 10;
 /// Tables with at least this many buckets per value are [`ByteDictionary::sparse`].
 const SPARSE_RATIO: usize = 16;
 
+/// Whether input is prefetched ahead of hashing: x86_64's hardware prefetchers do
+/// not keep up with input read between the random accesses of the lookups.
+const INPUT_PREFETCH: bool = cfg!(target_arch = "x86_64");
+
+/// Bytes of input ahead of the value being hashed that are prefetched.
+const INPUT_AHEAD: usize = 2048;
+
 /// Values ahead whose bucket is prefetched.
 const PREFETCH_DISTANCE: usize = 8;
 
@@ -510,6 +517,9 @@ impl ByteDictionary {
         let (tags, words) = (&mut tags[..n], &mut words[..n]);
         let seed = self.seed;
         for ((s, e), t) in spans.iter().zip(tags.iter_mut()) {
+            if INPUT_PREFETCH && let Some(p) = data.get(s + INPUT_AHEAD) {
+                prefetch(p);
+            }
             let len = e - s;
             debug_assert!(MID_LENS.contains(&len) && e <= data.len());
             // SAFETY: `s + 16 <= e <= data.len()`, as the spans were checked against
