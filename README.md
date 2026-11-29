@@ -101,46 +101,93 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## Benchmarks
+## Single-Threaded Micro Benchmarks
 
-Measured on AWS EC2 `c6a.2xlarge` (AMD EPYC 7R13, 8 vCPU, 16 GiB RAM, Ubuntu 24.04 x86_64, glibc 2.39) with `rustc 1.100.0` (default `x86-64` target, single-core pinned via `taskset -c 0`), comparing `parquet` `60.2.0` (`parquet::arrow::ArrowWriter`) and `par1` (`par1::ParquetWriter`) single-threaded on synthetic `RecordBatch` inputs of 4,194,304 rows per case (4 row groups), using default `WriterProperties` (Data Page v1, dictionary and statistics enabled) into a pre-reserved in-memory `Vec<u8>`. Timings are alternating best-of-7 runs (`PAR1_BENCH_ROWS=4194304 PAR1_BEST=7`).
+`par1` against `parquet` `60.2.0` (arrow-rs) on synthetic `RecordBatch` data. Each ratio is `parquet`'s time over `par1`'s.
 
-### Uncompressed (4,194,304 rows)
+- Data: 4,194,304 rows per case, in memory.
+- Settings: default `WriterProperties` (Data Page v1, dictionary and statistics enabled).
+- Timing: one pinned core, the fastest of 7 runs that alternate between the two (`PAR1_BENCH_ROWS=4194304 PAR1_BEST=7`).
+- Host: AWS EC2 `c6a.2xlarge` (AMD EPYC 7R13), Ubuntu 24.04 x86_64.
+- Build: `rustc 1.100.0`, Cargo's default bench profile and `x86-64` target, glibc allocator.
+
+### Writer
+
+`parquet::arrow::ArrowWriter` and `par1::ParquetWriter` each write one batch, as 4 row groups, into a pre-reserved `Vec<u8>`.
 
 | Case | Description | `parquet` 60.2.0 | `par1` | Ratio |
 |---|---|---:|---:|---:|
-| `i64_random` | Non-null random `Int64` | 29.78 ms | 5.63 ms | 5.29x |
-| `i64_random_null10` | Random `Int64`, 10% null | 49.35 ms | 7.00 ms | 7.05x |
-| `i64_card100` | `Int64`, 100 distinct values | 30.00 ms | 37.73 ms | 0.80x |
-| `i64_c64k_sparse` | Sparse `Int64`, 65,536 distinct values | 71.24 ms | 48.39 ms | 1.47x |
-| `f64_random_null10` | Random `Float64`, 10% null | 53.71 ms | 7.89 ms | 6.81x |
-| `primitive` | Multi-column nullable primitives | 455.63 ms | 41.62 ms | 10.95x |
-| `bool_random` | Non-null random `Boolean` | 13.76 ms | 0.16 ms | 86.22x |
-| `decimal128_random_null10` | Random `Decimal128`, 10% null | 149.34 ms | 15.81 ms | 9.44x |
-| `str_c4k_l32` | `Utf8`, 4,096 distinct 32B strings | 130.70 ms | 64.22 ms | 2.04x |
-| `str_uniq_l32` | `Utf8`, unique 32B strings | 85.49 ms | 31.33 ms | 2.73x |
-| `strview_c4k_l8` | `Utf8View`, 4,096 distinct 8B inline strings | 114.16 ms | 57.70 ms | 1.98x |
-| `strview_uniq_l32` | `Utf8View`, unique 32B strings | 91.62 ms | 41.79 ms | 2.19x |
-| `list_i64` | `List<Int64>`, 10% null lists and elements | 288.38 ms | 74.20 ms | 3.89x |
-| `struct_nullable` | Nullable `Struct<Int32, Int64, Float64>` | 253.84 ms | 47.21 ms | 5.38x |
-| `map_str_i64` | `Map<Utf8, Int64>`, 10% null maps and values | 968.44 ms | 299.52 ms | 3.23x |
+| `i64_random` | Non-null random `Int64` | 29.61 ms | 4.96 ms | 5.97x |
+| `i64_random_null10` | Random `Int64`, 10% null | 49.96 ms | 5.58 ms | 8.95x |
+| `i64_card100` | `Int64`, 100 distinct values | 29.98 ms | 10.49 ms | 2.86x |
+| `i64_c64k_sparse` | Sparse `Int64`, 65,536 distinct values | 71.18 ms | 23.46 ms | 3.03x |
+| `f64_random_null10` | Random `Float64`, 10% null | 53.76 ms | 5.73 ms | 9.38x |
+| `primitive` | Multi-column nullable primitives | 461.34 ms | 32.36 ms | 14.26x |
+| `bool_random` | Non-null random `Boolean` | 14.05 ms | 0.16 ms | 87.81x |
+| `decimal128_random_null10` | Random `Decimal128`, 10% null | 152.05 ms | 15.01 ms | 10.13x |
+| `str_c4k_l32` | `Utf8`, 4,096 distinct 32B strings | 129.32 ms | 45.66 ms | 2.83x |
+| `str_uniq_l32` | `Utf8`, unique 32B strings | 87.57 ms | 29.11 ms | 3.01x |
+| `strview_c4k_l8` | `Utf8View`, 4,096 distinct 8B inline strings | 115.11 ms | 32.54 ms | 3.54x |
+| `strview_uniq_l32` | `Utf8View`, unique 32B strings | 91.76 ms | 36.79 ms | 2.49x |
+| `list_i64` | `List<Int64>`, 10% null lists and elements | 280.08 ms | 69.05 ms | 4.06x |
+| `struct_nullable` | Nullable `Struct<Int32, Int64, Float64>` | 249.30 ms | 27.67 ms | 9.01x |
+| `map_str_i64` | `Map<Utf8, Int64>`, 10% null maps and values | 930.18 ms | 226.75 ms | 4.10x |
 
-### Compressed (4,194,304 rows)
+With compression:
 
 | Case | Codec | `parquet` 60.2.0 | `par1` | Ratio |
 |---|---|---:|---:|---:|
-| `primitive` | Snappy | 502.12 ms | 67.58 ms | 7.43x |
-| `primitive` | ZSTD (default) | 577.22 ms | 142.82 ms | 4.04x |
-| `str_c4k_l32` | Snappy | 133.93 ms | 65.46 ms | 2.05x |
-| `str_c4k_l32` | ZSTD (default) | 135.73 ms | 69.26 ms | 1.96x |
-| `str_uniq_l32` | Snappy | 306.37 ms | 238.85 ms | 1.28x |
-| `str_uniq_l32` | ZSTD (default) | 351.04 ms | 279.33 ms | 1.26x |
+| `primitive` | Snappy | 498.94 ms | 56.11 ms | 8.89x |
+| `primitive` | ZSTD (default) | 578.39 ms | 133.17 ms | 4.34x |
+| `str_c4k_l32` | Snappy | 134.14 ms | 47.32 ms | 2.83x |
+| `str_c4k_l32` | ZSTD (default) | 134.42 ms | 50.77 ms | 2.65x |
+| `str_uniq_l32` | Snappy | 311.62 ms | 240.15 ms | 1.30x |
+| `str_uniq_l32` | ZSTD (default) | 348.13 ms | 274.36 ms | 1.27x |
+
+### Reader
+
+`ParquetRecordBatchReader` and `par1::ParquetReader` each read a file written by `parquet`'s writer, in batches of 8,192 rows, parsing the footer in every run. The last four cases are written with dictionaries disabled and the named encoding.
+
+| Case | Description | `parquet` 60.2.0 | `par1` | Ratio |
+|---|---|---:|---:|---:|
+| `i64_random` | Non-null random `Int64` | 2.57 ms | 1.82 ms | 1.41x |
+| `i64_random_null10` | Random `Int64`, 10% null | 12.54 ms | 4.13 ms | 3.04x |
+| `i64_card100` | `Int64`, 100 distinct values | 7.11 ms | 2.14 ms | 3.32x |
+| `i64_c64k_sparse` | Sparse `Int64`, 65,536 distinct values | 7.83 ms | 3.79 ms | 2.07x |
+| `f64_random_null10` | Random `Float64`, 10% null | 12.64 ms | 4.22 ms | 3.00x |
+| `primitive` | Multi-column nullable primitives | 64.20 ms | 25.39 ms | 2.53x |
+| `bool_random` | Non-null random `Boolean` | 1.28 ms | 0.17 ms | 7.53x |
+| `decimal128_random_null10` | Random `Decimal128`, 10% null | 27.07 ms | 9.49 ms | 2.85x |
+| `str_c4k_l32` | `Utf8`, 4,096 distinct 32B strings | 29.20 ms | 7.25 ms | 4.03x |
+| `str_uniq_l32` | `Utf8`, unique 32B strings | 23.77 ms | 12.58 ms | 1.89x |
+| `strview_c4k_l8` | `Utf8View`, 4,096 distinct 8B inline strings | 6.18 ms | 3.65 ms | 1.69x |
+| `strview_uniq_l32` | `Utf8View`, unique 32B strings | 15.32 ms | 15.33 ms | 1.00x |
+| `list_i64` | `List<Int64>`, 10% null lists and elements | 116.95 ms | 44.88 ms | 2.61x |
+| `struct_nullable` | Nullable `Struct<Int32, Int64, Float64>` | 44.86 ms | 21.72 ms | 2.07x |
+| `map_str_i64` | `Map<Utf8, Int64>`, 10% null maps and values | 242.38 ms | 89.94 ms | 2.69x |
+| `dbp_i64_sorted` | `DELTA_BINARY_PACKED` sorted `Int64` | 4.37 ms | 3.15 ms | 1.39x |
+| `dlba_str_varlen` | `DELTA_LENGTH_BYTE_ARRAY` variable-length `Utf8` | 16.77 ms | 14.85 ms | 1.13x |
+| `dba_str_urls_sorted` | `DELTA_BYTE_ARRAY` sorted URLs | 81.90 ms | 61.49 ms | 1.33x |
+| `bss_f64_random` | `BYTE_STREAM_SPLIT` random `Float64` | 4.58 ms | 1.61 ms | 2.84x |
+
+### Other Build Settings
+
+The tables above use Cargo's defaults. Under other build settings, applied to both libraries, the geometric mean of the ratios over the 15 writer cases and the 19 reader cases is:
+
+| Build | Writer | Reader |
+|---|---:|---:|
+| Default (tables above) | 6.11x | 2.26x |
+| Fat LTO, `codegen-units=1`, mimalloc | 6.16x | 2.25x |
+| `-C target-cpu=native` | 6.47x | 1.98x |
+
+mimalloc is the distribution's 2.1.2, preloaded with `LD_PRELOAD`. `native` enables AVX2 and BMI2 on this host: `par1` already selects those paths at run time in a default build, so in the reader `parquet` gains more from the flag (1.18x) than `par1` does (1.03x).
 
 ### Running Benchmarks
 
 ```bash
 # Criterion benchmarks
 cargo bench -p par1-bench --bench writer
+cargo bench -p par1-bench --bench reader
 cargo bench -p par1-bench --bench compress
 cargo bench -p par1-bench --bench encodings
 cargo bench -p par1-bench --bench kernels
@@ -148,16 +195,23 @@ cargo bench -p par1-bench --bench fixed_dict
 
 # Alternating best-of-N mode used for the tables above
 PAR1_BENCH_ROWS=4194304 PAR1_BEST=7 cargo bench -p par1-bench --bench writer
+PAR1_BENCH_ROWS=4194304 PAR1_BEST=7 cargo bench -p par1-bench --bench reader
 PAR1_BENCH_ROWS=4194304 PAR1_BEST=7 PAR1_BENCH_COMPRESSION=zstd cargo bench -p par1-bench --bench writer
+
+# Other build settings
+CARGO_PROFILE_BENCH_LTO=fat CARGO_PROFILE_BENCH_CODEGEN_UNITS=1 PAR1_BENCH_ROWS=4194304 PAR1_BEST=7 cargo bench -p par1-bench --bench reader
+RUSTFLAGS='-C target-cpu=native' PAR1_BENCH_ROWS=4194304 PAR1_BEST=7 cargo bench -p par1-bench --bench reader
 ```
 
-The `writer` benchmark accepts the following environment variables:
+The `writer` and `reader` benchmarks accept the following environment variables:
 
 - `PAR1_BENCH_ROWS`: rows per case (default `1048576`).
 - `PAR1_BENCH_CASES`: comma-separated list of case names to run.
 - `PAR1_BENCH_COMPRESSION`: `uncompressed` (default), `snappy`, `zstd`, `lz4_raw`, `lz4`, `gzip`, or `brotli`.
 - `PAR1_BENCH_WRITER_VERSION`: `1` (default) or `2` (Data Page v2).
 - `PAR1_BEST`: bypasses Criterion and runs `parquet` and `par1` alternately `N` times, reporting the fastest run of each.
+
+`scripts/ec2-bench` runs them on the x86_64 host, pinned to one core: `./scripts/ec2-bench run -- 'taskset -c 0 env PAR1_BENCH_ROWS=4194304 PAR1_BEST=7 cargo bench -p par1-bench --bench reader'`.
 
 ## License
 
