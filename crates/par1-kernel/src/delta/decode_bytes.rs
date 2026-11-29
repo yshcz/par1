@@ -405,6 +405,52 @@ impl<'a> DeltaLengthDecoder<'a> {
         Ok((taken, bytes))
     }
 
+    /// Takes the next of `n` values a block of lengths at a time, as long as
+    /// all the values of a block fit `room` bytes and the data: appends the
+    /// offsets of their ends, from `base`, to `offsets`, without a check per
+    /// value. Returns the values and the bytes taken; the block that does
+    /// not fit, and the rest, are left to [`Self::walk`], as is an error.
+    #[inline(always)]
+    fn offset_blocks<O: OffsetSizeTrait>(
+        &mut self,
+        n: usize,
+        room: usize,
+        base: usize,
+        offsets: &mut Vec<O>,
+    ) -> (usize, usize) {
+        let avail = self.data.len() - self.pos;
+        let mut buf = length_buf();
+        let (mut taken, mut bytes) = (0, 0);
+        while taken < n {
+            let saved = self.lengths.clone();
+            let Ok(lens) = self.lengths.next(&mut buf, n - taken) else {
+                self.lengths = saved;
+                break;
+            };
+            // At most 256 lengths of at most `i32::MAX`
+            let sum = lens.iter().map(|&l| u64::from(l)).sum::<u64>();
+            let sum = usize::try_from(sum).unwrap_or(usize::MAX);
+            let left = (room - bytes).min(avail - bytes);
+            if lens.is_empty() || sum > left || reserve(offsets, lens.len()).is_err() {
+                self.lengths = saved;
+                break;
+            }
+            let mut end = base + bytes;
+            let dst = &mut offsets.spare_capacity_mut()[..lens.len()];
+            for (d, &l) in dst.iter_mut().zip(lens) {
+                end += l as usize;
+                // At most `base + room`, which fits `O`
+                d.write(O::usize_as(end));
+            }
+            // SAFETY: the loop initialized `lens.len()` offsets after the length
+            unsafe { offsets.set_len(offsets.len() + lens.len()) };
+            taken += lens.len();
+            bytes += sum;
+        }
+        self.pos += bytes;
+        (taken, bytes)
+    }
+
     /// Runs `f`, a call that changes nothing on an error but the decoder,
     /// and puts the decoder back where it was if it fails.
     #[inline(always)]
@@ -449,14 +495,17 @@ impl<'a> DeltaLengthDecoder<'a> {
         let first = offsets.len();
         let room = offset_room::<O>(base, max_bytes);
         let run = self.pos;
+        // Whole blocks of lengths first, then the values left one at a time
+        let (fast, fast_bytes) = self.offset_blocks(n, room, base, offsets);
         // Offsets up to `base + room` fit `O`
-        let r = self.walk(n, room, |at, v| {
+        let r = self.walk(n - fast, room - fast_bytes, |at, v| {
             offsets.push(O::usize_as(base + (at - run) + v.len()));
             Ok(true)
         });
         let (taken, bytes) = match r {
-            Ok(t) => t,
+            Ok((t, b)) => (fast + t, fast_bytes + b),
             Err(e) => {
+                self.pos = run;
                 offsets.truncate(had);
                 return Err(e);
             }
