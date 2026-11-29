@@ -795,25 +795,17 @@ fn nyi_message(builder: FileDecoderBuilder) -> String {
 fn settings_not_built_yet_are_nyi() {
     let meta = ReaderMetadata::open(&simple_file(10, 4), OpenConfig::default()).unwrap();
     let b = || FileDecoderBuilder::new(meta.clone());
-    let cases = [
-        (
-            b().with_virtual_columns(vec![VirtualColumn::row_number("rn")]),
-            "with_virtual_columns",
-        ),
-        (b().with_batch_bytes(1000), "with_batch_bytes"),
-        (b().with_window_bytes(1000), "with_window_bytes"),
-        (
-            b().with_fetch_policy(FetchPolicy::FilterFirst),
-            "FilterFirst",
-        ),
-        (b().with_prefetch_bytes(10), "with_prefetch_bytes"),
-    ];
+    let cases = [(
+        b().with_virtual_columns(vec![VirtualColumn::row_number("rn")]),
+        "with_virtual_columns",
+    )];
     for (builder, named) in cases {
         let m = nyi_message(builder);
         assert!(m.contains(named), "{m}");
     }
 
-    // Supported settings, including filters and partial row selections, build.
+    // Supported settings, including filters, partial row selections,
+    // FilterFirst, and byte budgets, build.
     let filter = Filter::Column {
         target: ColumnTarget::Name("id".into()),
         predicate: ColumnPredicate::IsNotNull,
@@ -825,11 +817,12 @@ fn settings_not_built_yet_are_nyi() {
         .with_row_group_specs(vec![
             RowGroupSpec::all(0).with_selection(RowSelection::from_ranges(4, [1..2, 3..4])),
         ])
-        .with_fetch_policy(FetchPolicy::RowGroup)
+        .with_fetch_policy(FetchPolicy::FilterFirst)
         .with_filter_order(FilterOrder::Fixed)
         .with_pruning(PruningOptions::DECODE_ONLY)
-        .with_batch_bytes(16 * 1024 * 1024)
-        .with_prefetch_bytes(64 * 1024 * 1024)
+        .with_batch_bytes(1024)
+        .with_window_bytes(1024)
+        .with_prefetch_bytes(4096)
         .with_io_hints(IoHints::REMOTE)
         .with_verify_checksums(true)
         .build();
@@ -838,6 +831,8 @@ fn settings_not_built_yet_are_nyi() {
     // Wrong settings.
     for builder in [
         b().with_batch_size(0),
+        b().with_batch_bytes(0),
+        b().with_window_bytes(0),
         b().with_row_groups([3]),
         b().with_row_group_specs(vec![
             RowGroupSpec::all(0).with_selection(RowSelection::all(5)),

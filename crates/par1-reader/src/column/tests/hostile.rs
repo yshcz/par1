@@ -682,6 +682,8 @@ impl super::super::chunk::ChunkDecode for Panics {
     fn take_page_metrics(&mut self) -> super::super::page::PageMetrics {
         super::super::page::PageMetrics::default()
     }
+    fn push_sparse_pages(&mut self, _: Vec<super::super::page::SparsePage>) {}
+    fn record_pages_skipped(&mut self, _: u64) {}
     fn page_address(&self) -> Option<usize> {
         None
     }

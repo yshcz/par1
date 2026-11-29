@@ -121,41 +121,29 @@ impl FileDecoderBuilder {
         self
     }
 
-    /// A soft limit on the bytes of a batch: wide rows get fewer rows per
-    /// batch.
-    ///
-    /// Not built yet: a value other than 16 MiB makes the build return
-    /// [`ParquetError::NYI`], and no byte limit is applied (batches are cut
-    /// by [`Self::with_batch_size`] only).
+    /// A soft limit on the bytes of a batch (default: 16 MiB): wide rows and
+    /// nested columns get fewer rows per batch while still allowing at least
+    /// one row up to `max_row_bytes`.
     pub fn with_batch_bytes(mut self, max_bytes: usize) -> Self {
         self.settings.batch_bytes = max_bytes;
         self
     }
 
-    /// The bytes of the row windows the filters run on.
-    ///
-    /// Not built yet: a value other than 16 MiB makes the build return
-    /// [`ParquetError::NYI`].
+    /// The target byte budget of each filter evaluation row window (default:
+    /// 16 MiB).
     pub fn with_window_bytes(mut self, max_bytes: usize) -> Self {
         self.settings.window_bytes = max_bytes;
         self
     }
 
     /// When row group bytes are fetched (default: [`FetchPolicy::Adaptive`]).
-    ///
-    /// Every row group is fetched whole for now:
-    /// [`FetchPolicy::FilterFirst`] is not built yet and makes the build
-    /// return [`ParquetError::NYI`].
     pub fn with_fetch_policy(mut self, policy: FetchPolicy) -> Self {
         self.settings.fetch_policy = policy;
         self
     }
 
-    /// The bytes the reader may hold ahead of the decoding, buffered or in
-    /// flight, before it declines prefetches.
-    ///
-    /// Not built yet (the decoder makes no prefetches): a value other than
-    /// 64 MiB makes the build return [`ParquetError::NYI`].
+    /// The bytes the reader may hold ahead of decoding, buffered or in flight,
+    /// before declining prefetches (default: 64 MiB).
     pub fn with_prefetch_bytes(mut self, max_bytes: u64) -> Self {
         self.settings.prefetch_bytes = max_bytes;
         self
@@ -187,20 +175,29 @@ impl FileDecoderBuilder {
     ///
     /// Fails on a setting that does not fit the file: a column that does
     /// not exist, a row group that does not exist, a selection whose length
-    /// is not its row group's, an invalid filter target or scalar, or a batch
-    /// size of 0 ([`ParquetError::InvalidInput`]).
+    /// is not its row group's, an invalid filter target or scalar, or a zero
+    /// `batch_size`, `batch_bytes`, or `window_bytes`
+    /// ([`ParquetError::InvalidInput`]).
     ///
     /// Returns [`ParquetError::NYI`], naming it, for what is not built yet:
-    /// a projected or filter column that the reader cannot decode into its
-    /// Arrow type yet (levels deeper than 255), and any of these settings when
-    /// it is not the default: virtual columns, a batch byte limit, row
-    /// windows, [`FetchPolicy::FilterFirst`], the prefetch byte limit.
+    /// a projected or filter column with levels deeper than 255, or virtual
+    /// columns.
     pub fn build(self) -> Result<FileDecoder> {
         let projection = self.resolve_projection()?;
         self.check_supported()?;
         if self.settings.batch_size == 0 {
             return Err(ParquetError::InvalidInput(
                 "The batch size must be at least 1 row".to_string(),
+            ));
+        }
+        if self.settings.batch_bytes == 0 {
+            return Err(ParquetError::InvalidInput(
+                "The batch byte limit must be at least 1 byte".to_string(),
+            ));
+        }
+        if self.settings.window_bytes == 0 {
+            return Err(ParquetError::InvalidInput(
+                "The window byte limit must be at least 1 byte".to_string(),
             ));
         }
 
@@ -236,22 +233,8 @@ impl FileDecoderBuilder {
 
     /// Fails with [`ParquetError::NYI`] on a setting not built yet.
     fn check_supported(&self) -> Result<()> {
-        let s = &self.settings;
-        let default = ReadSettings::default();
-        if !s.virtual_columns.is_empty() {
+        if !self.settings.virtual_columns.is_empty() {
             return nyi("Virtual columns (FileDecoderBuilder::with_virtual_columns)");
-        }
-        if s.batch_bytes != default.batch_bytes {
-            return nyi("A batch byte limit (FileDecoderBuilder::with_batch_bytes)");
-        }
-        if s.window_bytes != default.window_bytes {
-            return nyi("Row windows (FileDecoderBuilder::with_window_bytes)");
-        }
-        if s.fetch_policy == FetchPolicy::FilterFirst {
-            return nyi("FetchPolicy::FilterFirst (FileDecoderBuilder::with_fetch_policy)");
-        }
-        if s.prefetch_bytes != default.prefetch_bytes {
-            return nyi("Prefetching (FileDecoderBuilder::with_prefetch_bytes)");
         }
         Ok(())
     }

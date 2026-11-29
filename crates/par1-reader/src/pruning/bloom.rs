@@ -25,26 +25,12 @@ use crate::filter::compile::{
 use crate::pruning::trust::is_decimal_column;
 
 /// Maximum `IN (...)` set cardinality probed against a bloom filter.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by FileDecoder bloom pruning in the follow-up I/O wiring commit"
-    )
-)]
 pub(crate) const MAX_BLOOM_IN_VALUES: usize = 100;
 
 /// Outcome of evaluating bloom filters for one row group.
 ///
 /// A bloom filter hit never proves `AllMatched` (false positives are possible
 /// and bloom filters only represent a subset of predicates).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by FileDecoder bloom pruning in the follow-up I/O wiring commit"
-    )
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BloomPruningResult {
     /// No bloom filter ruled the row group out.
@@ -290,13 +276,6 @@ fn active_static_column_predicates(
 
 /// Returns sorted, deduplicated Parquet leaf indices in `rg_meta` that have a
 /// bloom filter recorded and at least one Bloom-eligible active predicate.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by FileDecoder bloom pruning in the follow-up I/O wiring commit"
-    )
-)]
 pub(crate) fn bloom_probe_targets(
     rg_meta: &RowGroupMetaData,
     compiled_filters: &CompiledFilters,
@@ -343,13 +322,6 @@ pub(crate) fn bloom_probe_targets(
 /// Uses AND-conjunct short-circuiting across filters: an `In(S)` predicate
 /// excludes the row group only when ALL candidates (and equivalent `±0.0`
 /// encodings) miss.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by FileDecoder bloom pruning in the follow-up I/O wiring commit"
-    )
-)]
 pub(crate) fn eval_bloom_filters(
     rg_meta: &RowGroupMetaData,
     schema: &SchemaDescriptor,

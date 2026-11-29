@@ -9,20 +9,13 @@
 use std::collections::BTreeMap;
 
 use crate::filter::compile::{CompiledColumnPredicate, CompiledFilter, CompiledFilters};
-use crate::metadata::ReaderMetadata;
 use crate::metadata::validate::{chunk_byte_range, validate_column_index, validate_offset_index};
+use crate::metadata::{PageIndexProvider, ReaderMetadata};
 use crate::pruning::stats::{PruningResult, eval_stats_predicate};
 use crate::pruning::trust::resolve_page_stats;
 use crate::selection::RowSelection;
 
 /// Outcome of evaluating active filters against a row group's page indexes.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by FileDecoder page-index pruning in the follow-up I/O wiring commit"
-    )
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PageIndexPruning {
     /// No filter column had a usable validated page index; keep the caller's
@@ -41,17 +34,8 @@ pub(crate) enum PageIndexPruning {
 }
 
 /// Evaluates active single-column static and dynamic filters against
-/// `row_group`'s page index (when present and structurally valid).
-///
-/// Missing or invalid page indexes on one column are gracefully ignored so
-/// other columns continue pruning.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by FileDecoder page-index pruning in the follow-up I/O wiring commit"
-    )
-)]
+/// `row_group`'s page index attached to `metadata`.
+#[cfg(test)]
 pub(crate) fn eval_page_index(
     metadata: &ReaderMetadata,
     row_group: usize,
@@ -63,6 +47,32 @@ pub(crate) fn eval_page_index(
     let Some(provider) = metadata.page_index() else {
         return PageIndexPruning::Unchanged;
     };
+    eval_page_index_with_provider(
+        metadata,
+        provider.as_ref(),
+        row_group,
+        compiled_filters,
+        skip_filter,
+        initial_selection,
+        pad_parquet_816,
+    )
+}
+
+/// Evaluates active single-column static and dynamic filters against
+/// `row_group`'s page index supplied by `provider` (either attached to
+/// `ReaderMetadata` or lazily loaded by `PageIndexLoader`).
+///
+/// Missing or invalid page indexes on one column are gracefully ignored so
+/// other columns continue pruning.
+pub(crate) fn eval_page_index_with_provider(
+    metadata: &ReaderMetadata,
+    provider: &dyn PageIndexProvider,
+    row_group: usize,
+    compiled_filters: &CompiledFilters,
+    skip_filter: &[bool],
+    initial_selection: Option<&RowSelection>,
+    pad_parquet_816: bool,
+) -> PageIndexPruning {
     let parquet = metadata.parquet_metadata();
     let Some(rg_meta) = parquet.row_groups.get(row_group) else {
         return PageIndexPruning::Unchanged;

@@ -472,7 +472,7 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
         .build()
         .unwrap();
     decoder.start_head_with_prefetch(&[0]).unwrap();
-    assert_eq!(decoder.head.as_ref().unwrap().plan_idx, 0);
+    assert_eq!(decoder.head.as_ref().unwrap().plan_idx(), 0);
     let mut rg0_reqs = Vec::new();
     decoder.drain_requests(&mut rg0_reqs);
     assert!(decoder.skip_row_group(0));
@@ -486,7 +486,7 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
 
     // Occurrence 1 (plan_idx = 1, row_group = 1): Prefetch slot 0 declined.
     decoder.start_head_with_prefetch(&[0]).unwrap();
-    assert_eq!(decoder.head.as_ref().unwrap().plan_idx, 1);
+    assert_eq!(decoder.head.as_ref().unwrap().plan_idx(), 1);
     let mut occ1_reqs = Vec::new();
     decoder.drain_requests(&mut occ1_reqs);
     assert!(
@@ -497,14 +497,22 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
 
     // Late answer to abandoned plan_idx=0 arrives while plan_idx=1 is in flight:
     // must NOT touch plan_idx=1's Fetch.
-    let occ1_missing_before = decoder.head.as_ref().unwrap().missing;
+    let occ1_missing_before = match decoder.head.as_ref().unwrap() {
+        super::plan::HeadState::FetchAll(f) => f.missing,
+        other => panic!("expected FetchAll, got {other:?}"),
+    };
     decoder
         .complete(rg0_reqs[0].id, slice_for(&file, &rg0_reqs[0].range))
         .unwrap();
     decoder.decline(rg0_reqs[1].id).unwrap();
     decoder.fail(rg0_reqs[2].id, io::Error::other("stale"));
-    assert_eq!(decoder.head.as_ref().unwrap().missing, occ1_missing_before);
-    assert_eq!(decoder.head.as_ref().unwrap().buffered, 0);
+    match decoder.head.as_ref().unwrap() {
+        super::plan::HeadState::FetchAll(f) => {
+            assert_eq!(f.missing, occ1_missing_before);
+            assert_eq!(f.buffered, 0);
+        }
+        other => panic!("expected FetchAll, got {other:?}"),
+    }
 
     // Decline slot 0 (Prefetch), complete slots 1 & 2, upgrade slot 0.
     decoder.decline(occ1_reqs[0].id).unwrap();
@@ -532,7 +540,7 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     // Occurrence 2 (plan_idx = 2, row_group = 1): independent plan_idx=2, fail
     // slot 1 (Prefetch), upgrade and complete.
     decoder.start_head_with_prefetch(&[1]).unwrap();
-    assert_eq!(decoder.head.as_ref().unwrap().plan_idx, 2);
+    assert_eq!(decoder.head.as_ref().unwrap().plan_idx(), 2);
     let mut occ2_reqs = Vec::new();
     decoder.drain_requests(&mut occ2_reqs);
     assert!(
