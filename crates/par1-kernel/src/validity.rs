@@ -428,8 +428,15 @@ mod avx2 {
     unsafe fn compact_word<T: Copy>(w: u64, rows: &[T; 64], dst: *mut T) -> usize {
         if w == u64::MAX {
             // SAFETY: `dst` is writable for the 64 values, which `rows` is
-            // not part of, as it is borrowed
-            unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr(), dst, 64) };
+            // not part of, as it is borrowed. Copied as bytes, since `dst`
+            // need not be aligned for `T`
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    rows.as_ptr().cast::<u8>(),
+                    dst.cast::<u8>(),
+                    size_of::<[T; 64]>(),
+                );
+            }
             return 64;
         }
 

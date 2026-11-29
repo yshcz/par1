@@ -33,8 +33,8 @@ use crate::io::{IoHints, IoIntent, IoRequest, RangeKind, RequestId};
 use crate::metadata::ReaderMetadata;
 use crate::settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
 use ranges::{chunk_range, pad_range};
-pub use row_group::RowGroupDecoder;
 use row_group::RowGroupChunk;
+pub use row_group::RowGroupDecoder;
 pub(crate) use row_group::{DecodeColumn, DecodeLeaf};
 
 /// The settings a [`FileDecoderBuilder`](crate::FileDecoderBuilder) gathers, read by the

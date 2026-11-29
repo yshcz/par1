@@ -30,13 +30,13 @@ use par1_kernel::levels::count_eq;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rand::prelude::*;
 
-use super::{BatchBudget, NestedField, NestedDecoder, plan_rows};
+use super::{BatchBudget, NestedDecoder, NestedField, plan_rows};
 use crate::column::{
-    ChunkMeta, ChunkOptions, LeafBatch, LeafLevels, LeafDecoder, LeafShape, LevelCost, Limit,
+    ChunkMeta, ChunkOptions, LeafBatch, LeafDecoder, LeafLevels, LeafShape, LevelCost, Limit,
     PAGE_BYTES, ROW_END_BITS,
 };
 use crate::metadata::{OpenConfig, ReaderMetadata};
-use crate::{Projection, FileDecoderBuilder};
+use crate::{FileDecoderBuilder, Projection};
 
 /// The leaf of `optional group l (LIST) { repeated group list { optional
 /// int32 element; } }`: definition level 3, repetition level 1, elements

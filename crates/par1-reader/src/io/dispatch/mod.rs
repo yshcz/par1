@@ -8,9 +8,7 @@ use std::io;
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 
-use super::{
-    IoBudget, IoHints, IoIntent, IoRequest, IoScheduler, PhysicalRead, ReadAt, RequestId,
-};
+use super::{IoBudget, IoHints, IoIntent, IoRequest, IoScheduler, PhysicalRead, ReadAt, RequestId};
 
 /// The side of the request protocol a sync loop answers: a decoder or a
 /// loader.

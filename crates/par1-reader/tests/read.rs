@@ -1352,7 +1352,10 @@ fn skip_row_group_and_tighten_limit() {
         .build()
         .unwrap();
     assert_eq!(decoder.next_row_group(), Some(3));
-    assert!(matches!(decoder.poll_row_group().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(
+        decoder.poll_row_group().unwrap(),
+        PollDecode::NeedIo
+    ));
     let mut requests = Vec::new();
     decoder.drain_requests(&mut requests);
     assert_eq!(requests.len(), 2);
@@ -1421,7 +1424,10 @@ fn skip_row_group_and_tighten_limit() {
 
     // Tightening to 0 while a row group is fetched.
     let mut decoder = FileDecoderBuilder::new(meta).build().unwrap();
-    assert!(matches!(decoder.poll_row_group().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(
+        decoder.poll_row_group().unwrap(),
+        PollDecode::NeedIo
+    ));
     decoder.tighten_limit(0);
     let (tasks, skips) = all_tasks(&mut decoder, &file, &mut rng);
     assert!(tasks.is_empty());
@@ -1460,7 +1466,10 @@ fn duplicate_row_groups_in_a_plan() {
         .with_limit(15)
         .build()
         .unwrap();
-    assert!(matches!(decoder.poll_row_group().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(
+        decoder.poll_row_group().unwrap(),
+        PollDecode::NeedIo
+    ));
     assert!(decoder.skip_row_group(1));
     assert!(!decoder.skip_row_group(1));
     let (tasks, skips) = all_tasks(&mut decoder, &file, &mut rng);
@@ -1536,7 +1545,10 @@ fn plan_changes_leave_tasks_handed_out_alone() {
     assert!(!decoder.skip_row_group(0));
     assert!(!decoder.skip_row_group(1));
     // Row group 2 is being fetched: skipping it drops its requests.
-    assert!(matches!(decoder.poll_row_group().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(
+        decoder.poll_row_group().unwrap(),
+        PollDecode::NeedIo
+    ));
     let mut unanswered = Vec::new();
     decoder.drain_requests(&mut unanswered);
     assert!(decoder.skip_row_group(2));
@@ -1561,7 +1573,10 @@ fn plan_changes_leave_tasks_handed_out_alone() {
 
     // The requests of row group 2 were never answered: the finished read
     // forgets them, and an answer to one is then unknown.
-    assert!(matches!(decoder.poll_row_group().unwrap(), PollDecode::Finished));
+    assert!(matches!(
+        decoder.poll_row_group().unwrap(),
+        PollDecode::Finished
+    ));
     assert_eq!(decoder.memory_usage(), MemoryUsage::default());
     let r = &unanswered[0];
     let data = file.slice(r.range.start as usize..r.range.end as usize);
@@ -1599,7 +1614,10 @@ fn failed_and_declined_requests_end_the_read() {
 
     // Answers that do not fit.
     let mut decoder = FileDecoderBuilder::new(meta).build().unwrap();
-    assert!(matches!(decoder.poll_row_group().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(
+        decoder.poll_row_group().unwrap(),
+        PollDecode::NeedIo
+    ));
     let mut requests = Vec::new();
     decoder.drain_requests(&mut requests);
     let r = &requests[0];
@@ -1915,7 +1933,10 @@ fn overlapping_chunk_claims_are_rejected() {
         .with_projection(Projection::roots([3]))
         .build()
         .unwrap();
-    assert!(matches!(decoder.poll_row_group().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(
+        decoder.poll_row_group().unwrap(),
+        PollDecode::NeedIo
+    ));
     decoder.drain_requests(&mut requests);
     assert_eq!(requests.len(), 1);
     assert!(requests[0].range.end <= file.len() as u64);
@@ -1948,7 +1969,10 @@ fn old_parquet_mr_chunks_are_padded() {
     .unwrap();
     let ranges = |metadata: ReaderMetadata| {
         let mut decoder = FileDecoderBuilder::new(metadata).build().unwrap();
-        assert!(matches!(decoder.poll_row_group().unwrap(), PollDecode::NeedIo));
+        assert!(matches!(
+            decoder.poll_row_group().unwrap(),
+            PollDecode::NeedIo
+        ));
         let mut requests = Vec::new();
         decoder.drain_requests(&mut requests);
         requests.into_iter().map(|r| r.range).collect::<Vec<_>>()

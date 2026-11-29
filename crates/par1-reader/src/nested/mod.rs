@@ -85,7 +85,7 @@ use arrow_schema::{DataType, FieldRef, Fields};
 use par1_arrow::schema::{ParquetField, ParquetFieldKind};
 use par1_format::errors::{ParquetError, Result};
 
-use crate::column::{LeafBatch, LeafLevels, LeafDecoder, LeafShape, LevelCost, Limit};
+use crate::column::{LeafBatch, LeafDecoder, LeafLevels, LeafShape, LevelCost, Limit};
 use assemble::Scratch;
 
 /// The rows of a batch of flat columns that the soft target of a batch

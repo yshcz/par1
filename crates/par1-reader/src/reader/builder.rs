@@ -387,7 +387,6 @@ impl FileDecoderBuilder {
     }
 }
 
-
 impl FileDecoder {
     /// A builder of a read over `metadata`; the same as [`FileDecoderBuilder::new`].
     pub fn builder(metadata: ReaderMetadata) -> FileDecoderBuilder {

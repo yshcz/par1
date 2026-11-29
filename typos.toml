@@ -4,6 +4,10 @@ fo = "fo"
 tru = "tru"
 fals = "fals"
 flate = "flate"
+caf = "caf"
+
+[default.extend-identifiers]
+NDVs = "NDVs"
 
 [files]
 extend-exclude = [
