@@ -87,8 +87,8 @@ fn page_supply(rest: usize, n: usize, rows: usize) -> usize {
 const MAX_GUESS_BYTES: usize = 1 << 24;
 
 /// The bytes past the values that the kernels may write to when they copy
-/// a short value (16 bytes at a time), and keep room for.
-const COPY_SLACK: usize = 16;
+/// a short value (16 or 64 bytes at a time), and keep room for.
+const COPY_SLACK: usize = 64;
 
 /// The room past its length that a buffer handed out in an array may keep:
 /// more, beyond its length again, and it is shrunk to its length.

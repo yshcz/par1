@@ -9,8 +9,8 @@ use arrow_buffer::{BooleanBufferBuilder, MutableBuffer};
 use par1_format::errors::{ParquetError, Result};
 
 /// Bytes past the values that [`ByteOut`] keeps reserved and may write, to
-/// copy a short value in one 16-byte move.
-const SLACK: usize = 16;
+/// copy a value of up to 64 bytes in one move of 16 or 64.
+const SLACK: usize = 64;
 
 /// Writes the `N` bytes of `block` at `dst + at`, and returns them folded
 /// into 16 by `|`, as [`copy_value`] does.
@@ -394,12 +394,17 @@ impl<'a, O: OffsetSizeTrait> ByteOut<'a, O> {
         }
 
         // SAFETY: `dst + fast + SLACK` is within the capacity of `values`,
-        // and `used + len <= fast` (or the growth above made it so), so the
-        // copy below of `len` bytes, or 16 if `len <= 16`, writes within it
+        // and `used + len <= fast` (or the growth above made it so), so a
+        // copy of `len` bytes, or of up to `SLACK` bytes more, writes within
+        // it
         let dst = unsafe { self.dst.add(self.used) };
-        let seen = match src.first_chunk::<16>() {
+        let seen = match (src.first_chunk::<16>(), src.first_chunk::<64>()) {
             // SAFETY: as above
-            Some(block) if len <= 16 => unsafe { put(dst, 0, block) },
+            (Some(block), _) if len <= 16 => unsafe { put(dst, 0, block) },
+            // One move of 64 bytes for any length up to 64: lengths that vary
+            // there take no branch on a size class
+            // SAFETY: as above
+            (_, Some(block)) if len <= 64 => unsafe { put(dst, 0, block) },
             _ => {
                 let value = src.get(..len).ok_or_else(|| past_source(len))?;
                 // SAFETY: as above

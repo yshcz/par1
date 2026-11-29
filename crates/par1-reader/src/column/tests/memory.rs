@@ -211,7 +211,7 @@ fn byte_arrays_reserve_the_bytes_of_the_page() {
         assert_eq!(got.as_ref(), array.as_ref());
         // The values of the page, and the slack of the copies: no doubling
         let bytes = got.as_string::<i32>().values();
-        assert_eq!(bytes.capacity(), bytes.len() + 16, "{codec}");
+        assert_eq!(bytes.capacity(), bytes.len() + 64, "{codec}");
     }
 }
 
