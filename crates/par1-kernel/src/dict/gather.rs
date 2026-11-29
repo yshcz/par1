@@ -31,7 +31,7 @@ use par1_format::errors::{ParquetError, Result};
 #[cfg(target_arch = "x86_64")]
 use crate::bitpack::avx2::{self, MAX_WIDTH};
 use crate::bitpack::{Lanes, Whole32, unpack_into, unpack32, unpack32_with, with_bit_width};
-use crate::buffers::{ByteOut, as_uninit, reserve};
+use crate::buffers::{ByteOut, as_uninit, offset_room, reserve};
 use crate::rle::{HybridDecoder, Run};
 use crate::spread::{Validity, scatter};
 
@@ -705,6 +705,9 @@ pub fn decode_dict_views_spaced(
 pub struct OffsetDictionary<O: OffsetSizeTrait> {
     offsets: OffsetBuffer<O>,
     values: Buffer,
+    /// The length of every value, if they all have the same, of at least
+    /// one byte.
+    width: Option<usize>,
 }
 
 impl<O: OffsetSizeTrait> OffsetDictionary<O> {
@@ -716,9 +719,14 @@ impl<O: OffsetSizeTrait> OffsetDictionary<O> {
         let offsets = offsets.into();
         let values = values.into();
         // A negative offset is above any length as a `usize`
-        let ascending = offsets
-            .windows(2)
-            .fold(true, |ok, w| ok & (w[0].as_usize() <= w[1].as_usize()));
+        let first = match &*offsets {
+            [a, b, ..] => b.as_usize().wrapping_sub(a.as_usize()),
+            _ => 0,
+        };
+        let (ascending, equal) = offsets.windows(2).fold((true, true), |(ok, eq), w| {
+            let (a, b) = (w[0].as_usize(), w[1].as_usize());
+            (ok & (a <= b), eq & (b.wrapping_sub(a) == first))
+        });
         if !ascending || offsets.last().is_none_or(|o| o.as_usize() > values.len()) {
             return Err(ParquetError::InvalidInput(
                 "dictionary offsets out of its values".to_string(),
@@ -728,6 +736,7 @@ impl<O: OffsetSizeTrait> OffsetDictionary<O> {
             // SAFETY: the offsets are not empty, ascend and are not negative
             offsets: unsafe { OffsetBuffer::new_unchecked(offsets) },
             values,
+            width: (equal && first > 0).then_some(first),
         })
     }
 
@@ -856,6 +865,42 @@ pub fn gather_bytes<D: OffsetSizeTrait, O: OffsetSizeTrait>(
     Ok(out.finish())
 }
 
+/// [`decode_dict_bytes`] of a dictionary whose values all have `width`
+/// bytes, when the `n` values fit: their bytes gathered as those of a
+/// `FIXED_LEN_BYTE_ARRAY` dictionary ([`decode_dict_fixed`], for the widths
+/// it gathers as arrays) and offsets a multiple of `width` apart. `None`
+/// when it does not apply, and nothing changed.
+fn decode_equal_width<D: OffsetSizeTrait, O: OffsetSizeTrait>(
+    indices: &mut HybridDecoder<'_>,
+    dict: &OffsetDictionary<D>,
+    width: usize,
+    n: usize,
+    max_bytes: usize,
+    offsets: &mut Vec<O>,
+    values: &mut Vec<u8>,
+) -> Result<Option<usize>> {
+    let base = values.len();
+    let fits = n
+        .checked_mul(width)
+        .is_some_and(|bytes| bytes <= offset_room::<O>(base, max_bytes));
+    let stale = offsets.last().is_some_and(|o| o.as_usize() != base);
+    if !matches!(width, 2 | 4 | 8 | 12 | 16 | 32) || !fits || stale || n == 0 {
+        return Ok(None);
+    }
+    let had = offsets.len();
+    reserve(offsets, n.saturating_add(usize::from(had == 0)))?;
+    // The values of the dictionary back to back, from its first offset
+    let start = dict.offsets[0].as_usize();
+    let bytes = &dict.values[start..start + dict.len() * width];
+    decode_dict_fixed(indices, bytes, width, n, values)?;
+    if had == 0 {
+        offsets.push(O::usize_as(base));
+    }
+    // Within `O`, as `base + n * width` fits it
+    offsets.extend((1..=n).map(|k| O::usize_as(base + k * width)));
+    Ok(Some(n))
+}
+
 /// Appends the values of `dict` that the next `n` indices of `indices` select
 /// to an offsets buffer and a values buffer, as many as fit, as
 /// [`gather_bytes`] does, and returns their number. The indices not taken are
@@ -868,6 +913,12 @@ pub fn decode_dict_bytes<D: OffsetSizeTrait, O: OffsetSizeTrait>(
     offsets: &mut Vec<O>,
     values: &mut Vec<u8>,
 ) -> Result<usize> {
+    if let Some(width) = dict.width
+        && let Some(taken) =
+            decode_equal_width(indices, dict, width, n, max_bytes, offsets, values)?
+    {
+        return Ok(taken);
+    }
     let dict = dict.parts();
     let mut out = ByteOut::new(offsets, values, n, max_bytes)?;
     let bit_width = indices.bit_width();
@@ -1087,6 +1138,90 @@ mod tests {
             offsets.push(values.len() as i64);
         }
         OffsetDictionary::try_new(offsets, values).unwrap()
+    }
+
+    /// Dictionaries whose values all have the same length, gathered with
+    /// the fixed-width arrays or not, against the model: limits that stop
+    /// the batch, offsets that start past values already there, and a bad
+    /// index at any position, which changes nothing.
+    #[test]
+    fn equal_width_bytes_match_model() {
+        let mut rng = StdRng::seed_from_u64(31);
+        for width in (1..=40).chain([64]) {
+            for _ in 0..12 {
+                let entries = rng.random_range(1..70);
+                let dict: Vec<Vec<u8>> = (0..entries)
+                    .map(|_| (0..width).map(|_| rng.random()).collect())
+                    .collect();
+                let offsets_dict = offset_dict(&dict, rng.random_range(0..3));
+                assert_eq!(offsets_dict.width, Some(width));
+                let n = rng.random_range(0..500);
+                let indices = random_indices(&mut rng, n, dict.len());
+                let want: Vec<Vec<u8>> =
+                    indices.iter().map(|&i| dict[i as usize].clone()).collect();
+                let (stream, bit_width) = encoded(&indices, dict.len());
+
+                let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
+                let split = rng.random_range(0..=n);
+                let (mut offsets, mut values) = (vec![0i32, 3], vec![1u8, 2, 3]);
+                for k in [split, n - split] {
+                    let taken = decode_dict_bytes(
+                        &mut dec,
+                        &offsets_dict,
+                        k,
+                        usize::MAX,
+                        &mut offsets,
+                        &mut values,
+                    )
+                    .unwrap();
+                    assert_eq!(taken, k);
+                }
+                assert_eq!(offset_values(&offsets[1..], &values), want);
+
+                // A limit takes the values that fit, and leaves the rest
+                let limit = rng.random_range(0..=n * width + 1);
+                let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
+                let (mut offsets, mut values) = (Vec::<i64>::new(), Vec::new());
+                let taken =
+                    decode_dict_bytes(&mut dec, &offsets_dict, n, limit, &mut offsets, &mut values)
+                        .unwrap();
+                assert_eq!(taken, n.min(limit / width));
+                let rest = decode_dict_bytes(
+                    &mut dec,
+                    &offsets_dict,
+                    n - taken,
+                    usize::MAX,
+                    &mut offsets,
+                    &mut values,
+                )
+                .unwrap();
+                assert_eq!(rest, n - taken);
+                assert_eq!(offset_values(&offsets, &values), want);
+
+                if n > 0 {
+                    let mut bad = indices.clone();
+                    bad[rng.random_range(0..n)] = entries as u32;
+                    let (stream, bit_width) = encoded(&bad, entries + 1);
+                    let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
+                    let (mut offsets, mut values) = (vec![0i32, 3], vec![1u8, 2, 3]);
+                    let r = decode_dict_bytes(
+                        &mut dec,
+                        &offsets_dict,
+                        n,
+                        usize::MAX,
+                        &mut offsets,
+                        &mut values,
+                    );
+                    assert!(r.is_err());
+                    assert_eq!((offsets, values), (vec![0, 3], vec![1, 2, 3]));
+                }
+            }
+        }
+        // Not of one width: empty values, or values of two lengths
+        let dict = offset_dict(&[vec![], vec![]], 0);
+        assert_eq!(dict.width, None);
+        let dict = offset_dict(&[vec![1], vec![2, 3]], 1);
+        assert_eq!(dict.width, None);
     }
 
     #[test]
