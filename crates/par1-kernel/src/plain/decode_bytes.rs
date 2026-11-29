@@ -7,11 +7,13 @@
 //!
 //! UTF-8 is validated per call, never per value, in one of two ways:
 //!
-//! - [`decode_offsets`] copies the values into one contiguous buffer, then
-//!   checks it with an ASCII fast path (`is_ascii`), falling back to one
-//!   `std::str::from_utf8` over the whole buffer and a pass over the offsets
-//!   that checks each value starts at a character boundary. A valid buffer
-//!   cut at character boundaries is a sequence of valid strings.
+//! - [`decode_offsets`] copies the values into one contiguous buffer, and
+//!   folds the bytes its copies move into an ASCII check of them (which
+//!   bytes read past a value can only fail), falling back to a pass of
+//!   `is_ascii`, then one `std::str::from_utf8`, over the whole buffer and a
+//!   pass over the offsets that checks each value starts at a character
+//!   boundary. A valid buffer cut at character boundaries is a sequence of
+//!   valid strings.
 //! - [`decode_views`] does not copy, so it validates the page itself: the
 //!   values with the length prefixes between them, as long as every byte of
 //!   a prefix is ASCII (a length below 128, for short strings). A valid run
@@ -115,7 +117,8 @@ pub fn decode_offsets<O: OffsetSizeTrait>(
         bytes = page.pos;
     }
 
-    if utf8 {
+    // The copies read every byte of the values: no pass of its own for ASCII
+    if utf8 && !out.surely_ascii() {
         let (base, data, starts) = out.appended();
         if !data.is_ascii()
             && (std::str::from_utf8(data).is_err() || !starts_at_boundaries(data, base, starts))

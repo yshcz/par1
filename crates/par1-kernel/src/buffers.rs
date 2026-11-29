@@ -12,6 +12,23 @@ use par1_format::errors::{ParquetError, Result};
 /// copy a short value in one 16-byte move.
 const SLACK: usize = 16;
 
+/// Writes the `N` bytes of `block` at `dst + at`, and returns them folded
+/// into 16 by `|`, as [`copy_value`] does.
+///
+/// # Safety
+///
+/// `dst + at` is writable for `N` bytes.
+#[inline(always)]
+unsafe fn put<const N: usize>(dst: *mut u8, at: usize, block: &[u8; N]) -> u128 {
+    // SAFETY: as the caller guarantees
+    unsafe { dst.add(at).cast::<[u8; N]>().write_unaligned(*block) };
+    block
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .fold(0, |acc, c| acc | u128::from_le_bytes(*c))
+}
+
 /// Copies `value` to `dst`: from 16 to 128 bytes in two moves of 16, 32 or
 /// 64 bytes, its head and its tail, which may overlap, rather than with a
 /// call to `memcpy`, which costs more than the copy of a value this short.
@@ -20,22 +37,16 @@ const SLACK: usize = 16;
 /// bound these copies more than the loads: a shape chosen by measurement,
 /// which a change of the classes should be measured against.
 ///
+/// Returns the bytes it moved folded into 16 by `|`, for an ASCII check
+/// that needs no pass of its own (a byte of 128 or more sets a high bit of
+/// a byte of the result exactly if the value has one), and which costs
+/// nothing to a caller that drops it.
+///
 /// # Safety
 ///
 /// `dst` is writable for `value.len()` bytes and does not overlap `value`.
 #[inline(always)]
-unsafe fn copy_value(value: &[u8], dst: *mut u8) {
-    /// Writes the `N` bytes of `block` at `dst + at`.
-    ///
-    /// # Safety
-    ///
-    /// `dst + at` is writable for `N` bytes.
-    #[inline(always)]
-    unsafe fn put<const N: usize>(dst: *mut u8, at: usize, block: &[u8; N]) {
-        // SAFETY: as the caller guarantees
-        unsafe { dst.add(at).cast::<[u8; N]>().write_unaligned(*block) };
-    }
-
+unsafe fn copy_value(value: &[u8], dst: *mut u8) -> u128 {
     let len = value.len();
     // The first and the last `N` bytes, which together cover a value of
     // `N..=2 * N` bytes: each write ends at most at `dst + len`
@@ -44,50 +55,38 @@ unsafe fn copy_value(value: &[u8], dst: *mut u8) {
             if let (Some(head), Some(tail)) = (value.first_chunk::<16>(), value.last_chunk::<16>())
             {
                 // SAFETY: as the caller guarantees, and above
-                unsafe {
-                    put(dst, 0, head);
-                    put(dst, len - 16, tail);
-                }
-                return;
+                return unsafe { put(dst, 0, head) | put(dst, len - 16, tail) };
             }
         }
         33..=64 => {
             if let (Some(head), Some(tail)) = (value.first_chunk::<32>(), value.last_chunk::<32>())
             {
                 // SAFETY: as the caller guarantees, and above
-                unsafe {
-                    put(dst, 0, head);
-                    put(dst, len - 32, tail);
-                }
-                return;
+                return unsafe { put(dst, 0, head) | put(dst, len - 32, tail) };
             }
         }
         65..=96 => {
             if let (Some(head), Some(tail)) = (value.first_chunk::<64>(), value.last_chunk::<32>())
             {
                 // SAFETY: as the caller guarantees, and above
-                unsafe {
-                    put(dst, 0, head);
-                    put(dst, len - 32, tail);
-                }
-                return;
+                return unsafe { put(dst, 0, head) | put(dst, len - 32, tail) };
             }
         }
         97..=128 => {
             if let (Some(head), Some(tail)) = (value.first_chunk::<64>(), value.last_chunk::<64>())
             {
                 // SAFETY: as the caller guarantees, and above
-                unsafe {
-                    put(dst, 0, head);
-                    put(dst, len - 64, tail);
-                }
-                return;
+                return unsafe { put(dst, 0, head) | put(dst, len - 64, tail) };
             }
         }
         _ => {}
     }
     // SAFETY: as the caller guarantees
     unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), dst, len) };
+    match value.is_ascii() {
+        true => 0,
+        false => 0x80,
+    }
 }
 
 /// Appends the `p` bytes of `values` from `from`, then `suffix`, to
@@ -289,7 +288,17 @@ pub(crate) struct ByteOut<'a, O: OffsetSizeTrait> {
     len: usize,
     off: *mut O,
     cap: usize,
+    /// The bytes that the copies of the values read, folded by `|`: they
+    /// cover every value, and may be past one too.
+    seen: u64,
     done: bool,
+}
+
+/// The bytes of `x` folded into 8 by `|`: one register, where the 16 of an
+/// ASCII check across a loop take two.
+#[inline(always)]
+fn fold(x: u128) -> u64 {
+    x as u64 | (x >> 64) as u64
 }
 
 /// Grows `values`, whose first `keep` bytes are initialized, to have room
@@ -356,6 +365,7 @@ impl<'a, O: OffsetSizeTrait> ByteOut<'a, O> {
             room,
             used: 0,
             fast,
+            seen: 0,
             done: false,
         })
     }
@@ -387,15 +397,16 @@ impl<'a, O: OffsetSizeTrait> ByteOut<'a, O> {
         // and `used + len <= fast` (or the growth above made it so), so the
         // copy below of `len` bytes, or 16 if `len <= 16`, writes within it
         let dst = unsafe { self.dst.add(self.used) };
-        match src.first_chunk::<16>() {
+        let seen = match src.first_chunk::<16>() {
             // SAFETY: as above
-            Some(block) if len <= 16 => unsafe { dst.cast::<[u8; 16]>().write_unaligned(*block) },
+            Some(block) if len <= 16 => unsafe { put(dst, 0, block) },
             _ => {
                 let value = src.get(..len).ok_or_else(|| past_source(len))?;
                 // SAFETY: as above
-                unsafe { copy_value(value, dst) };
+                unsafe { copy_value(value, dst) }
             }
-        }
+        };
+        self.seen |= fold(seen);
 
         self.used += len;
         // SAFETY: `len < cap`, checked above, and `off` points to the
@@ -423,6 +434,13 @@ impl<'a, O: OffsetSizeTrait> ByteOut<'a, O> {
     /// The number of values appended.
     pub(crate) fn len(&self) -> usize {
         self.len - 1 - self.first
+    }
+
+    /// Whether the values appended are ASCII, as far as their copies tell:
+    /// `false` may be for bytes read past a value.
+    #[inline(always)]
+    pub(crate) fn surely_ascii(&self) -> bool {
+        self.seen & u64::from_ne_bytes([0x80; 8]) == 0
     }
 
     /// The length of the values buffer on entry, the bytes of the values
