@@ -1358,6 +1358,52 @@ impl Family for Bool {
 /// Appends one bit per slot of `slots` to `out`: the next bit of `dense`
 /// (from bit 0) at a valid slot, unset at a null one.
 fn deposit_bits(dense: &[u8], slots: &Slots<'_>, out: &mut BooleanBufferBuilder) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("bmi2") {
+        // SAFETY: BMI2 is available
+        unsafe { deposit_bits_bmi2(dense, slots, out) };
+        return;
+    }
+    deposit_bits_with(dense, slots, out, deposit_nibbles);
+}
+
+/// [`deposit_bits`] with one `pdep` per mixed word.
+///
+/// # Safety
+///
+/// BMI2 is available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+unsafe fn deposit_bits_bmi2(dense: &[u8], slots: &Slots<'_>, out: &mut BooleanBufferBuilder) {
+    deposit_bits_with(dense, slots, out, |src, word| {
+        std::arch::x86_64::_pdep_u64(src, word)
+    });
+}
+
+/// The low bits of `src` deposited at the set bits of `word`, in order, a
+/// nibble at a time.
+#[inline(always)]
+fn deposit_nibbles(src: u64, word: u64) -> u64 {
+    let (mut bits, mut taken) = (0u64, 0);
+    for n in 0..16 {
+        let m = (word >> (4 * n)) & 0xF;
+        // `taken` is at most the 60 set bits before the last nibble
+        let s = (src >> taken) & 0xF;
+        bits |= u64::from(EXPAND4[((m << 4) | s) as usize]) << (4 * n);
+        taken += m.count_ones();
+    }
+    bits
+}
+
+/// [`deposit_bits`] with `deposit(src, word)` for a mixed word: the low bits
+/// of `src` at the set bits of `word`, in order.
+#[inline(always)]
+fn deposit_bits_with(
+    dense: &[u8],
+    slots: &Slots<'_>,
+    out: &mut BooleanBufferBuilder,
+    deposit: impl Fn(u64, u64) -> u64,
+) {
     let chunks = BitChunks::new(slots.bits, 0, slots.len);
     let words = chunks.iter().map(|w| (w, 64)).chain(std::iter::once((
         chunks.remainder_bits(),
@@ -1372,17 +1418,8 @@ fn deposit_bits(dense: &[u8], slots: &Slots<'_>, out: &mut BooleanBufferBuilder)
             out.append_word(0, width);
         } else {
             // The next `ones` bits of `dense`, deposited at the set bits of
-            // the word a nibble at a time
-            let src = bits_at(dense, k);
-            let (mut bits, mut taken) = (0u64, 0);
-            for n in 0..16 {
-                let m = (word >> (4 * n)) & 0xF;
-                // `taken` is at most the 60 set bits before the last nibble
-                let s = (src >> taken) & 0xF;
-                bits |= u64::from(EXPAND4[((m << 4) | s) as usize]) << (4 * n);
-                taken += m.count_ones();
-            }
-            out.append_word(bits, width);
+            // the word
+            out.append_word(deposit(bits_at(dense, k), word), width);
         }
         k += ones;
     }
@@ -1628,6 +1665,15 @@ mod tests {
                 got.iter().skip(lead).eq(want),
                 "len {len} density {density}"
             );
+        }
+        // The portable deposit, which x86_64 with BMI2 does not run above
+        for _ in 0..2000 {
+            let (src, word) = (next(), next() & next());
+            let want = (0..64)
+                .filter(|j| (word >> j) & 1 != 0)
+                .enumerate()
+                .fold(0, |w, (r, j)| w | (((src >> r) & 1) << j));
+            assert_eq!(deposit_nibbles(src, word), want);
         }
         assert_eq!(bits_at(&[0xAB], 0), 0xAB);
         assert_eq!(bits_at(&[0xAB, 0xCD], 4), 0xCDA);
