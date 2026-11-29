@@ -22,6 +22,8 @@
 //!   that spans it, so no boundary checks are needed. A prefix with a byte of
 //!   128 or more ends the run; such a value is long anyway.
 
+use std::mem::MaybeUninit;
+
 use arrow_array::OffsetSizeTrait;
 use par1_format::errors::{ParquetError, Result};
 
@@ -108,14 +110,31 @@ pub fn decode_offsets<O: OffsetSizeTrait>(
 ) -> Result<Taken> {
     let mut out = ByteOut::new(offsets, values, n.min(input.len() / 4), max_bytes)?;
     let mut page = Values::new(input);
-    let mut bytes = 0;
-    for _ in 0..n {
-        let (start, len) = page.next().ok_or_else(|| eof(n, input.len()))?;
-        if !out.push(&input[start..], len)? {
-            break;
+    // The position of the value that does not fit, if one does not
+    let mut stop = None;
+    let mut left = n;
+    'values: while left > 0 {
+        // A block of values of one length at a fixed stride, if the next
+        // are, else a block one at a time
+        if left >= EQUAL_BLOCK
+            && let Some(w) = equal_lengths(input, page.pos, EQUAL_BLOCK, MAX_STRIDED)
+            && out.push_strided(&input[page.pos + 4..], EQUAL_BLOCK, w, w + 4)
+        {
+            page.pos += EQUAL_BLOCK * (w + 4);
+            left -= EQUAL_BLOCK;
+            continue;
         }
-        bytes = page.pos;
+        let k = left.min(EQUAL_BLOCK);
+        for _ in 0..k {
+            let (start, len) = page.next().ok_or_else(|| eof(n, input.len()))?;
+            if !out.push(&input[start..], len)? {
+                stop = Some(start - 4);
+                break 'values;
+            }
+        }
+        left -= k;
     }
+    let bytes = stop.unwrap_or(page.pos);
 
     // The copies read every byte of the values: no pass of its own for ASCII
     if utf8 && !out.surely_ascii() {
@@ -129,6 +148,38 @@ pub fn decode_offsets<O: OffsetSizeTrait>(
 
     let values = out.finish();
     Ok(Taken { values, bytes })
+}
+
+/// The values [`decode_offsets`] and [`decode_views`] try to take at a
+/// fixed stride at once.
+const EQUAL_BLOCK: usize = 32;
+
+/// The longest values [`decode_offsets`] takes at a fixed stride: the check
+/// of a block of longer ones, which reads ahead of the copies, cost more
+/// than it saved when measured.
+const MAX_STRIDED: usize = 40;
+
+/// The length of each of the `k` PLAIN byte array values from `pos` of
+/// `input`, if they all have the same, of at most `max` bytes, and are in
+/// `input`.
+#[inline(always)]
+fn equal_lengths(input: &[u8], pos: usize, k: usize, max: usize) -> Option<usize> {
+    let prefix = |at: usize| {
+        input
+            .get(at..)
+            .and_then(|b| b.first_chunk::<4>())
+            .map(|p| u32::from_le_bytes(*p) as usize)
+    };
+    let w = prefix(pos).filter(|&w| w <= max)?;
+    let stride = w.checked_add(4)?;
+    let end = stride.checked_mul(k).and_then(|b| b.checked_add(pos))?;
+    if end > input.len() {
+        return None;
+    }
+    // Within `input`, as `end` is
+    (1..k)
+        .all(|j| prefix(pos + j * stride) == Some(w))
+        .then_some(w)
 }
 
 /// Whether every value of `data`, the values from offset `base`, starts at a
@@ -261,7 +312,11 @@ pub fn decode_views_long(
     let mut page = Values::new(input);
     let mut run = 0;
     let mut long = false;
-    for d in dst.iter_mut() {
+    // Blocks of short values of one length first, then the rest one at a
+    // time
+    let (k, pos) = inline_blocks(input, page.pos, dst);
+    page.pos = pos;
+    for d in &mut dst[k..] {
         let pos = page.pos;
         let (start, len) = page.next().ok_or_else(|| eof(n, input.len()))?;
         long |= len > 12;
@@ -292,6 +347,36 @@ pub fn decode_views_long(
     // SAFETY: the loop initialized `n` views after the length
     unsafe { views.set_len(views.len() + n) };
     Ok((page.pos, long))
+}
+
+/// Writes the inline views of the values from `pos` of `input` to `dst`,
+/// blocks of [`EQUAL_BLOCK`] values of one length of at most 12 bytes at a
+/// fixed stride (whose prefixes are ASCII, for UTF-8) as long as the next
+/// are. Returns the number of views written and the position after them.
+///
+/// Kept out of the loop of [`decode_views_long`], which was slower for
+/// values of more than 12 bytes with the blocks inlined into it.
+#[inline(never)]
+fn inline_blocks(input: &[u8], mut pos: usize, dst: &mut [MaybeUninit<u128>]) -> (usize, usize) {
+    let mut k = 0;
+    while dst.len() - k >= EQUAL_BLOCK
+        && let Some(w) = equal_lengths(input, pos, EQUAL_BLOCK, 12)
+        && pos + EQUAL_BLOCK * (w + 4) + 12 <= input.len()
+    {
+        let (stride, mask) = (w + 4, u128::MAX >> (128 - 8 * (4 + w)));
+        let block = &input[pos..pos + EQUAL_BLOCK * stride + 12];
+        for (j, d) in dst[k..k + EQUAL_BLOCK].iter_mut().enumerate() {
+            // Within `block`: `31 * stride + 16 <= 32 * stride + 12`
+            let at = j * stride;
+            let v = block[at..at + 16]
+                .first_chunk::<16>()
+                .map_or(0, |b| u128::from_le_bytes(*b));
+            d.write(v & mask);
+        }
+        pos += EQUAL_BLOCK * stride;
+        k += EQUAL_BLOCK;
+    }
+    (k, pos)
 }
 
 /// Appends the `n` PLAIN `BYTE_ARRAY` decimals at the front of `input`,
@@ -547,6 +632,61 @@ mod tests {
                 })
                 .collect();
             check(&values, &mut rng);
+        }
+    }
+
+    /// Runs of values of one length, which [`decode_offsets`] takes a block
+    /// at a time: of every short length and a few long ones, valid or not,
+    /// broken by a value of another length, and stopped by a limit.
+    #[test]
+    fn equal_length_blocks() {
+        let mut rng = StdRng::seed_from_u64(11);
+        for w in (0..=40).chain([64, 67, 96, 129, 300]) {
+            for _ in 0..6 {
+                let n = rng.random_range(0..150);
+                let ascii = rng.random_bool(0.5);
+                let mut values: Vec<Vec<u8>> = (0..n)
+                    .map(|_| match ascii {
+                        true => (0..w).map(|_| rng.random_range(0..128)).collect(),
+                        false => "é"
+                            .repeat(w / 2)
+                            .into_bytes()
+                            .into_iter()
+                            .chain([b'x'; 1])
+                            .take(w)
+                            .collect(),
+                    })
+                    .collect();
+                if n > 0 && rng.random_bool(0.3) {
+                    let at = rng.random_range(0..n);
+                    values[at] = vec![b'q'; w + 1];
+                }
+                if n > 0 && rng.random_bool(0.3) {
+                    let at = rng.random_range(0..n);
+                    if let Some(b) = values[at].first_mut() {
+                        *b = 0xff;
+                    }
+                }
+                check(&values, &mut rng);
+
+                let page = page_of(&values);
+                let limit = rng.random_range(0..=n * w + 2);
+                let (mut offsets, mut bytes) = (Vec::<i32>::new(), Vec::new());
+                let taken = decode_offsets(&page, n, false, limit, &mut offsets, &mut bytes);
+                let mut fit = 0;
+                let mut sum = 0;
+                for v in &values {
+                    if sum + v.len() > limit {
+                        break;
+                    }
+                    sum += v.len();
+                    fit += 1;
+                }
+                let taken = taken.unwrap();
+                assert_eq!(taken.values, fit, "{w} {limit}");
+                assert_eq!(taken.bytes, skip(&page, fit).unwrap());
+                assert_eq!(bytes.len(), sum);
+            }
         }
     }
 

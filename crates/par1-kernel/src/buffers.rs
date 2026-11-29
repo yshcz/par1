@@ -420,6 +420,49 @@ impl<'a, O: OffsetSizeTrait> ByteOut<'a, O> {
         Ok(true)
     }
 
+    /// Appends `k` values of `w` bytes, value `j` the bytes of `src` from
+    /// `j * stride`, if they fit without growing either buffer and `src`
+    /// has 16 bytes past the last; returns whether it did. The values may
+    /// be at most `stride` apart, at least `w`.
+    #[inline(always)]
+    pub(crate) fn push_strided(&mut self, src: &[u8], k: usize, w: usize, stride: usize) -> bool {
+        debug_assert!(stride >= w);
+        let fits = k.checked_mul(w).is_some_and(|b| b <= self.fast - self.used)
+            && k <= self.cap - self.len
+            && k.checked_mul(stride)
+                .and_then(|b| b.checked_add(w.max(16)))
+                .is_some_and(|end| end <= src.len());
+        if !fits || k == 0 {
+            return false;
+        }
+        let mut seen = 0u128;
+        for j in 0..k {
+            // SAFETY: `j * stride + max(w, 16) <= src.len()`, checked above;
+            // `dst` is writable for the `k * w <= fast - used` bytes after
+            // `used`, and 16 more (`SLACK`), so each copy of `w` bytes, or 16
+            // if `w <= 16`, writes within the capacity
+            unsafe {
+                let from = src.as_ptr().add(j * stride);
+                let dst = self.dst.add(self.used);
+                seen |= if w <= 16 {
+                    let block = from.cast::<[u8; 16]>().read_unaligned();
+                    dst.cast::<[u8; 16]>().write_unaligned(block);
+                    u128::from_le_bytes(block)
+                } else {
+                    copy_value(std::slice::from_raw_parts(from, w), dst)
+                };
+                self.used += w;
+                // `len + j < cap`, checked above
+                self.off
+                    .add(self.len)
+                    .write(O::usize_as(self.base + self.used));
+                self.len += 1;
+            }
+        }
+        self.seen |= fold(seen);
+        true
+    }
+
     /// Sets the lengths of both buffers to what was appended.
     #[inline(always)]
     fn set_lens(&mut self) {
