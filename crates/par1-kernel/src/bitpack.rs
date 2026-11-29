@@ -299,6 +299,16 @@ impl Lane for u8 {
         offset: usize,
         out: &mut [MaybeUninit<Self>],
     ) -> u32 {
+        #[cfg(target_arch = "x86_64")]
+        if (1..=4).contains(&bit_width) {
+            return with_bit_width!(
+                bit_width,
+                [1 2 3 4],
+                W => unpack_bytes_w::<W, MAX>(data, offset, out),
+                _ => 0
+            );
+        }
+
         with_bit_width!(
             bit_width,
             [0 1 2 3 4 5 6 7 8],
@@ -309,6 +319,69 @@ impl Lane for u8 {
             }
         )
     }
+}
+
+/// The 8 values of `W` (1 to 4) bits of the low `8 * W` bits of `x`, one
+/// per byte, the first the lowest: each step halves the groups of values
+/// and moves the upper half up.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn spread8<const W: usize>(x: u64) -> u64 {
+    let mut x = x;
+    x = (x | (x << (32 - 4 * W))) & (0x0000_0001_0000_0001 * low_bits(4 * W as u32));
+    x = (x | (x << (16 - 2 * W))) & (0x0001_0001_0001_0001 * low_bits(2 * W as u32));
+    (x | (x << (8 - W))) & (0x0101_0101_0101_0101 * low_bits(W as u32))
+}
+
+/// [`unpack_uninit_w`] of `u8` values of `W` (1 to 4) bits, 8 at a time:
+/// each group of 8 values, the `W` bytes from a multiple of 8 on, is spread
+/// to the bytes of a word with shifts and masks ([`spread8`]), which on
+/// x86_64 costs a fraction of unpacking them one by one. Short runs of
+/// levels are common, so the groups the values start and end within go
+/// through it too.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn unpack_bytes_w<const W: usize, const MAX: bool>(
+    data: &[u8],
+    offset: usize,
+    out: &mut [MaybeUninit<u8>],
+) -> u32 {
+    // The values of group `g`, zeros past the end of `data`
+    let group = |g: usize| {
+        let x = read_u64_le(data, g.saturating_mul(W)) & low_bits(8 * W as u32);
+        spread8::<W>(x).to_le_bytes()
+    };
+    let skip = offset % 8;
+    let head = ((8 - skip) % 8).min(out.len());
+    let (head_out, rest) = out.split_at_mut(head);
+    let mut g = offset / 8;
+    if head > 0 {
+        for (d, &v) in head_out.iter_mut().zip(&group(g)[skip..]) {
+            d.write(v);
+        }
+        g += 1;
+    }
+    let (body, tail) = rest.as_chunks_mut::<8>();
+    for dst in body {
+        for (d, v) in dst.iter_mut().zip(group(g)) {
+            d.write(v);
+        }
+        g += 1;
+    }
+    if !tail.is_empty() {
+        for (d, v) in tail.iter_mut().zip(group(g)) {
+            d.write(v);
+        }
+    }
+    if !MAX {
+        return 0;
+    }
+    let mut top = 0u8;
+    for d in &*out {
+        // SAFETY: every element of `out` was written above
+        top = top.max(unsafe { d.assume_init() });
+    }
+    top.into()
 }
 
 /// [`Lane::unpack_uninit`] at a bit width known at compile time.
