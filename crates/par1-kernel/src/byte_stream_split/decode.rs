@@ -321,6 +321,11 @@ fn gather2(page: &[u8], count: usize, at: usize, dst: &mut [MaybeUninit<u8>]) {
 fn gather4(page: &[u8], count: usize, at: usize, dst: &mut [MaybeUninit<u8>]) {
     let n = dst.len() / 4;
     let s: [&[u8]; 4] = std::array::from_fn(|k| stream(page, count, k, at, n));
+    #[cfg(target_arch = "x86_64")]
+    let (s, dst) = {
+        let done = sse2::gather4(&s, dst);
+        (s.map(|st| &st[done..]), &mut dst[4 * done..])
+    };
     let values = dst.as_chunks_mut::<4>().0.iter_mut();
     // Four stores of a byte each, not one of the 4 bytes as an array: the
     // first is the shape that vectorized into interleaving stores when
@@ -344,6 +349,11 @@ fn gather4(page: &[u8], count: usize, at: usize, dst: &mut [MaybeUninit<u8>]) {
 fn gather8(page: &[u8], count: usize, at: usize, dst: &mut [MaybeUninit<u8>]) {
     let n = dst.len() / 8;
     let s: [&[u8]; 8] = std::array::from_fn(|k| stream(page, count, k, at, n));
+    #[cfg(target_arch = "x86_64")]
+    let (s, dst) = {
+        let done = sse2::gather8(&s, dst);
+        (s.map(|st| &st[done..]), &mut dst[8 * done..])
+    };
     let mut pairs = [[0u8; 2 * BLOCK]; 4];
     for (b, block) in dst.chunks_mut(8 * BLOCK).enumerate() {
         let len = block.len() / 8;
@@ -404,6 +414,93 @@ fn gather_any(page: &[u8], width: usize, count: usize, at: usize, dst: &mut [May
             for (v, &byte) in block.chunks_exact_mut(width).zip(src) {
                 v[k].write(byte);
             }
+        }
+    }
+}
+
+/// SSE2 interleaving of 16 values of every stream at a time, for widths 4
+/// and 8: the unpacks of bytes, then of pairs (then of 4-byte halves) of
+/// two streams, as Arrow C++ does. The x86_64 baseline has SSE2, and the
+/// compiler does not vectorize the portable loops into these.
+#[cfg(target_arch = "x86_64")]
+mod sse2 {
+    use std::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm_storeu_si128, _mm_unpackhi_epi8, _mm_unpackhi_epi16,
+        _mm_unpackhi_epi32, _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32,
+    };
+    use std::mem::MaybeUninit;
+
+    /// Writes the first `16 * (n / 16)` of the `n = s[0].len()` values of
+    /// the 4 streams `s`, all of length `n`, to `dst`, of `4 * n` bytes, and
+    /// returns their number.
+    pub(super) fn gather4(s: &[&[u8]; 4], dst: &mut [MaybeUninit<u8>]) -> usize {
+        let n = s[0].len();
+        assert!(s.iter().all(|st| st.len() == n) && dst.len() == 4 * n);
+        let groups = n / 16;
+        let out = dst.as_mut_ptr();
+        for g in 0..groups {
+            // SAFETY: the 16 bytes from `16 * g` are within every stream of
+            // `n` values, and the 64 bytes from `64 * g` within `dst`, as
+            // `16 * g + 16 <= n`; the loads and stores are unaligned; SSE2 is
+            // part of the x86_64 baseline
+            unsafe {
+                let [a, b, c, d] = s.map(|st| _mm_loadu_si128(st.as_ptr().add(16 * g).cast()));
+                let (ab_lo, ab_hi) = (_mm_unpacklo_epi8(a, b), _mm_unpackhi_epi8(a, b));
+                let (cd_lo, cd_hi) = (_mm_unpacklo_epi8(c, d), _mm_unpackhi_epi8(c, d));
+                let o = out.add(64 * g);
+                _mm_storeu_si128(o.cast(), _mm_unpacklo_epi16(ab_lo, cd_lo));
+                _mm_storeu_si128(o.add(16).cast(), _mm_unpackhi_epi16(ab_lo, cd_lo));
+                _mm_storeu_si128(o.add(32).cast(), _mm_unpacklo_epi16(ab_hi, cd_hi));
+                _mm_storeu_si128(o.add(48).cast(), _mm_unpackhi_epi16(ab_hi, cd_hi));
+            }
+        }
+        16 * groups
+    }
+
+    /// [`gather4`] for the 8 streams `s` and `dst` of `8 * n` bytes.
+    pub(super) fn gather8(s: &[&[u8]; 8], dst: &mut [MaybeUninit<u8>]) -> usize {
+        let n = s[0].len();
+        assert!(s.iter().all(|st| st.len() == n) && dst.len() == 8 * n);
+        let groups = n / 16;
+        let out = dst.as_mut_ptr();
+        for g in 0..groups {
+            // SAFETY: as in `gather4`, with the 128 bytes from `128 * g`
+            // within `dst`
+            unsafe {
+                let v = s.map(|st| _mm_loadu_si128(st.as_ptr().add(16 * g).cast()));
+                let lo = [0, 2, 4, 6].map(|k| _mm_unpacklo_epi8(v[k], v[k + 1]));
+                let hi = [0, 2, 4, 6].map(|k| _mm_unpackhi_epi8(v[k], v[k + 1]));
+                // Values 0..8 from the low halves, 8..16 from the high ones
+                let o = out.add(128 * g);
+                store_values8(o, lo);
+                store_values8(o.add(64), hi);
+            }
+        }
+        16 * groups
+    }
+
+    /// Stores the 8 values of 8 bytes whose byte pairs `2k, 2k + 1` are
+    /// `p[k]` to the 64 bytes at `o`.
+    ///
+    /// # Safety
+    ///
+    /// `o` is writable for 64 bytes.
+    #[inline(always)]
+    unsafe fn store_values8(o: *mut MaybeUninit<u8>, p: [__m128i; 4]) {
+        // SAFETY: the caller's; SSE2 is part of the x86_64 baseline
+        unsafe {
+            let (q0, q1) = (
+                _mm_unpacklo_epi16(p[0], p[1]),
+                _mm_unpackhi_epi16(p[0], p[1]),
+            );
+            let (r0, r1) = (
+                _mm_unpacklo_epi16(p[2], p[3]),
+                _mm_unpackhi_epi16(p[2], p[3]),
+            );
+            _mm_storeu_si128(o.cast(), _mm_unpacklo_epi32(q0, r0));
+            _mm_storeu_si128(o.add(16).cast(), _mm_unpackhi_epi32(q0, r0));
+            _mm_storeu_si128(o.add(32).cast(), _mm_unpacklo_epi32(q1, r1));
+            _mm_storeu_si128(o.add(48).cast(), _mm_unpackhi_epi32(q1, r1));
         }
     }
 }
