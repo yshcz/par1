@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::*;
-use crate::decoder::RangeKind;
+use crate::io::RangeKind;
 
 fn request(id: u64, range: Range<u64>, intent: IoIntent, priority: u64) -> IoRequest {
     IoRequest {
@@ -53,7 +53,7 @@ fn ranges(reads: &[PhysicalRead]) -> Vec<Range<u64>> {
 }
 
 /// Completes `read` with the bytes of `data`.
-fn complete(p: &mut IoPlanner, read: &PhysicalRead, data: &Bytes) -> Vec<(RequestId, Bytes)> {
+fn complete(p: &mut IoScheduler, read: &PhysicalRead, data: &Bytes) -> Vec<(RequestId, Bytes)> {
     let mut out = Vec::new();
     let bytes = data.slice(read.range.start as usize..read.range.end as usize);
     p.complete(read.id, bytes, &mut out).unwrap();
@@ -63,7 +63,7 @@ fn complete(p: &mut IoPlanner, read: &PhysicalRead, data: &Bytes) -> Vec<(Reques
 #[test]
 fn neighbours_coalesce_within_the_gap() {
     let data = file(1000);
-    let mut p = IoPlanner::new(hints(10, 1000, 8), unlimited());
+    let mut p = IoScheduler::new(hints(10, 1000, 8), unlimited());
     p.enqueue([
         required(0, 0..100),
         required(1, 110..200), // a gap of 10: joins
@@ -104,7 +104,7 @@ fn neighbours_coalesce_within_the_gap() {
 #[test]
 fn slices_share_the_read_buffer() {
     let data = file(100);
-    let mut p = IoPlanner::new(hints(0, 100, 1), unlimited());
+    let mut p = IoScheduler::new(hints(0, 100, 1), unlimited());
     p.enqueue([required(0, 10..20), required(1, 20..50)])
         .unwrap();
     let mut reads = Vec::new();
@@ -121,7 +121,7 @@ fn slices_share_the_read_buffer() {
 #[test]
 fn large_requests_are_split() {
     let data = file(1000);
-    let mut p = IoPlanner::new(hints(0, 300, 2), unlimited());
+    let mut p = IoScheduler::new(hints(0, 300, 2), unlimited());
     p.enqueue([
         required(0, 0..1000),
         required(1, 290..310),
@@ -156,7 +156,7 @@ fn large_requests_are_split() {
 
 #[test]
 fn coalescing_stops_at_the_request_limit() {
-    let mut p = IoPlanner::new(hints(100, 250, 8), unlimited());
+    let mut p = IoScheduler::new(hints(100, 250, 8), unlimited());
     p.enqueue((0..5).map(|i| required(i, i * 100..i * 100 + 50)))
         .unwrap();
     let mut reads = Vec::new();
@@ -166,7 +166,7 @@ fn coalescing_stops_at_the_request_limit() {
 
 #[test]
 fn required_goes_before_prefetch_and_priority_orders() {
-    let mut p = IoPlanner::new(hints(0, 1000, 1), unlimited());
+    let mut p = IoScheduler::new(hints(0, 1000, 1), unlimited());
     p.enqueue([
         request(0, 0..10, IoIntent::Prefetch, 0),
         request(1, 500..510, IoIntent::Required, 9),
@@ -194,7 +194,7 @@ fn the_byte_budget_holds_reads_back() {
         max_in_flight_bytes: 150,
         ..unlimited()
     };
-    let mut p = IoPlanner::new(hints(0, 1000, 8), budget);
+    let mut p = IoScheduler::new(hints(0, 1000, 8), budget);
     p.enqueue([
         required(0, 0..100),
         required(1, 200..300),
@@ -224,7 +224,7 @@ fn a_later_read_never_overtakes_the_rest_of_a_split_request() {
         max_in_flight_bytes: 250,
         ..unlimited()
     };
-    let mut p = IoPlanner::new(hints(0, 100, 8), budget);
+    let mut p = IoScheduler::new(hints(0, 100, 8), budget);
     p.enqueue([
         required(0, 0..300),
         request(1, 1000..1010, IoIntent::Required, 5),
@@ -254,7 +254,7 @@ fn prefetch_is_declined_under_memory_pressure() {
         max_buffered_bytes: 500,
         max_concurrency: 8,
     };
-    let mut p = IoPlanner::new(hints(0, 1000, 8), budget);
+    let mut p = IoScheduler::new(hints(0, 1000, 8), budget);
     p.enqueue([
         request(0, 0..100, IoIntent::Prefetch, 0),
         request(1, 200..300, IoIntent::Prefetch, 1),
@@ -276,7 +276,7 @@ fn prefetch_is_declined_under_memory_pressure() {
 
 #[test]
 fn invalid_input_is_an_error_and_changes_nothing() {
-    let mut p = IoPlanner::new(hints(0, 1000, 8), unlimited());
+    let mut p = IoScheduler::new(hints(0, 1000, 8), unlimited());
     p.enqueue([required(0, 0..10)]).unwrap();
     assert!(p.enqueue([required(1, 0..10), required(0, 5..6)]).is_err());
     assert!(p.enqueue([required(1, 0..10), required(1, 5..6)]).is_err());
@@ -316,7 +316,7 @@ fn in_memory_reads_each_request_at_once() {
         max_buffered_bytes: 0,
         max_concurrency: 1,
     };
-    let mut p = IoPlanner::new(IoHints::IN_MEMORY, budget);
+    let mut p = IoScheduler::new(IoHints::IN_MEMORY, budget);
     p.enqueue([
         request(0, 0..10, IoIntent::Prefetch, 0),
         required(1, 10..20),
@@ -343,15 +343,15 @@ fn budget(max_in_flight_bytes: u64, max_buffered_bytes: u64) -> IoBudget {
     }
 }
 
-fn drain(p: &mut IoPlanner) -> Vec<RequestId> {
+fn drain(p: &mut IoScheduler) -> Vec<RequestId> {
     let mut out = Vec::new();
     p.drain_declined(&mut out);
     out.sort();
     out
 }
 
-/// The counters of the planner against its structures.
-fn check_invariants(p: &IoPlanner) {
+/// The counters of the scheduler against its structures.
+fn check_invariants(p: &IoScheduler) {
     let in_flight: u64 = p.in_flight.values().map(|piece| piece.len).sum();
     assert_eq!(p.in_flight_bytes, in_flight);
     let mut held = 0;
@@ -399,7 +399,7 @@ fn check_invariants(p: &IoPlanner) {
 #[test]
 fn zero_hints_mean_no_limit_or_one() {
     // `max_request == 0`: no split.
-    let mut p = IoPlanner::new(hints(0, 0, 0), unlimited());
+    let mut p = IoScheduler::new(hints(0, 0, 0), unlimited());
     p.enqueue([required(0, 0..10_000), required(1, 20_000..30_000)])
         .unwrap();
     let mut reads = Vec::new();
@@ -412,7 +412,7 @@ fn zero_hints_mean_no_limit_or_one() {
 
 /// Hands out, and completes (or fails, if longer than 1000 bytes), every
 /// read of `p`; returns the requests delivered.
-fn run_to_end(p: &mut IoPlanner) -> usize {
+fn run_to_end(p: &mut IoScheduler) -> usize {
     let mut reads = Vec::new();
     let mut out = Vec::new();
     loop {
@@ -436,7 +436,7 @@ fn run_to_end(p: &mut IoPlanner) -> usize {
 fn planning_is_incremental() {
     // `n` separate required requests at once, 8 at a time.
     let at_once = |n: u64| -> u64 {
-        let mut p = IoPlanner::new(hints(0, 0, 8), unlimited());
+        let mut p = IoScheduler::new(hints(0, 0, 8), unlimited());
         p.enqueue((0..n).map(|i| required(i, i * 100..i * 100 + 10)))
             .unwrap();
         assert_eq!(run_to_end(&mut p) as u64, n);
@@ -446,7 +446,7 @@ fn planning_is_incremental() {
     // `n` long prefetches that no required read can take: each read looks
     // at a bounded number of them.
     let past_prefetches = |n: u64| -> u64 {
-        let mut p = IoPlanner::new(hints(0, 0, 1), unlimited());
+        let mut p = IoScheduler::new(hints(0, 0, 1), unlimited());
         p.enqueue((0..n).map(|i| prefetch(n + i, 50..u64::MAX / 2)))
             .unwrap();
         for i in 0..n {
@@ -478,7 +478,7 @@ fn planning_is_incremental() {
 fn the_prefetch_budget_counts_committed_bytes() {
     let data = file(1000);
     // Request A is 90 bytes in 10-byte pieces, one complete and held.
-    let mut p = IoPlanner::new(hints(0, 10, 1), budget(1000, 100));
+    let mut p = IoScheduler::new(hints(0, 10, 1), budget(1000, 100));
     p.enqueue([request(0, 0..90, IoIntent::Prefetch, 5)])
         .unwrap();
     let mut reads = Vec::new();
@@ -498,7 +498,7 @@ fn the_prefetch_budget_counts_committed_bytes() {
 
 #[test]
 fn a_required_request_never_makes_a_large_prefetch_required() {
-    let mut p = IoPlanner::new(hints(100, 0, 8), budget(u64::MAX, 0));
+    let mut p = IoScheduler::new(hints(100, 0, 8), budget(u64::MAX, 0));
     p.enqueue([prefetch(0, 0..1_000_000), required(1, 5..15)])
         .unwrap();
     let mut reads = Vec::new();
@@ -509,7 +509,7 @@ fn a_required_request_never_makes_a_large_prefetch_required() {
     // Prefetches inside a required read, or past it by at most the gap,
     // are served by it; others are not.
     let data = file(1000);
-    let mut p = IoPlanner::new(hints(100, 0, 8), budget(u64::MAX, 0));
+    let mut p = IoScheduler::new(hints(100, 0, 8), budget(u64::MAX, 0));
     p.enqueue([
         required(0, 100..200),
         prefetch(1, 120..130),
@@ -536,7 +536,7 @@ fn a_required_request_never_makes_a_large_prefetch_required() {
 
 #[test]
 fn coalesced_prefetches_fit_the_budget() {
-    let mut p = IoPlanner::new(hints(0, 0, 8), budget(250, u64::MAX));
+    let mut p = IoScheduler::new(hints(0, 0, 8), budget(250, u64::MAX));
     p.enqueue((0..4).map(|i| prefetch(i, i * 100..i * 100 + 100)))
         .unwrap();
     let data = file(400);
@@ -550,7 +550,7 @@ fn coalesced_prefetches_fit_the_budget() {
     assert_eq!(ranges(&reads), [200..400]);
 
     // The memory budget caps coalescing too.
-    let mut p = IoPlanner::new(hints(0, 0, 8), budget(u64::MAX, 250));
+    let mut p = IoScheduler::new(hints(0, 0, 8), budget(u64::MAX, 250));
     p.enqueue((0..4).map(|i| prefetch(i, i * 100..i * 100 + 100)))
         .unwrap();
     reads.clear();
@@ -562,7 +562,7 @@ fn coalesced_prefetches_fit_the_budget() {
 #[test]
 fn a_failed_read_frees_its_slot_and_reports_its_requests() {
     let data = file(1000);
-    let mut p = IoPlanner::new(hints(0, 100, 2), unlimited());
+    let mut p = IoScheduler::new(hints(0, 100, 2), unlimited());
     p.enqueue([
         required(0, 0..300),
         request(1, 50..60, IoIntent::Prefetch, 0),
@@ -594,7 +594,7 @@ fn a_failed_read_frees_its_slot_and_reports_its_requests() {
     reads.clear();
     p.next_reads(0, &mut reads);
     assert_eq!(ranges(&reads), [500..510, 600..610]);
-    // Failing every read in flight does not stall the planner.
+    // Failing every read in flight does not stall the scheduler.
     failed.clear();
     for r in &reads {
         p.fail(r.id, &mut failed).unwrap();
@@ -611,7 +611,7 @@ fn a_failed_read_frees_its_slot_and_reports_its_requests() {
 
 #[test]
 fn a_huge_request_creates_its_pieces_as_they_go_out() {
-    let mut p = IoPlanner::new(hints(0, 1 << 20, 4), unlimited());
+    let mut p = IoScheduler::new(hints(0, 1 << 20, 4), unlimited());
     p.enqueue([required(0, 0..1 << 62), required(1, 10..20)])
         .unwrap();
     let mut reads = Vec::new();
@@ -649,8 +649,8 @@ fn fresh_request_ids_are_unique_across_threads() {
     });
     let unique: HashSet<RequestId> = ids.iter().copied().collect();
     assert_eq!(unique.len(), ids.len());
-    // Requests of several decoders share one planner.
-    let mut p = IoPlanner::new(hints(0, 0, 8), unlimited());
+    // Requests of several decoders share one scheduler.
+    let mut p = IoScheduler::new(hints(0, 0, 8), unlimited());
     for chunk in ids.chunks(100) {
         p.enqueue(chunk.iter().enumerate().map(|(i, &id)| IoRequest {
             id,
@@ -696,7 +696,7 @@ struct Seen {
 /// is declined (only a prefetch) or failed once; the limits hold, the
 /// committed bytes stay within the prefetch budget when a prefetch is
 /// accepted, a required read takes prefetch bytes only within a gap; the
-/// planner never stalls.
+/// scheduler never stalls.
 #[test]
 fn model_check() {
     let mut seen = Seen::default();
@@ -731,7 +731,7 @@ fn model_check_seed(seed: u64, seen: &mut Seen) {
     };
     let concurrency = budget.max_concurrency.min(h.concurrency).max(1);
     let fail_percent = rng.below(30);
-    let mut p = IoPlanner::new(h, budget);
+    let mut p = IoScheduler::new(h, budget);
 
     let n = rng.below(40);
     let mut requests: Vec<IoRequest> = Vec::new();
@@ -887,7 +887,7 @@ fn model_check_seed(seed: u64, seen: &mut Seen) {
 /// prefetch budget with every committed byte counted, and a required group
 /// takes prefetch bytes only within a gap of its required bytes.
 fn check_new_groups(
-    p: &IoPlanner,
+    p: &IoScheduler,
     groups_before: u64,
     buffered: u64,
     budget: IoBudget,

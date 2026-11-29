@@ -1,10 +1,10 @@
-//! The I/O traits the reader reads through, and the planner that coalesces,
-//! splits and budgets its requests.
+//! The I/O traits the reader reads through, the request protocol, and the
+//! sans-I/O scheduler that coalesces, splits and budgets its requests.
 //!
 //! A source only hands out the bytes of a range: [`ReadAt`] (sync) and
 //! [`AsyncReadAt`] (async) both take `&self`, so many requests can be in
 //! flight at once. Coalescing, priorities, the memory budget and caching
-//! belong to the reader ([`IoPlanner`]); the source only describes itself
+//! belong to the reader ([`IoScheduler`]); the source only describes itself
 //! through [`IoHints`].
 
 use std::fs::File;
@@ -16,11 +16,13 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-mod planner;
-mod pump;
+mod dispatch;
+mod request;
+mod scheduler;
 
-pub use planner::{IoBudget, IoPlanner, PhysicalRead, PhysicalReadId};
-pub(crate) use pump::{Requester, SyncPump};
+pub(crate) use dispatch::{Requester, SyncDispatcher};
+pub use request::{IoIntent, IoRequest, RangeKind, RequestId};
+pub use scheduler::{IoBudget, IoScheduler, PhysicalRead, PhysicalReadId};
 
 /// The future of an [`AsyncReadAt`] request: boxed, `Send` and `'static`, so
 /// that the trait stays dyn-compatible and a caller can spawn the future on

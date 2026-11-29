@@ -1,5 +1,6 @@
-//! [`IoPlanner`]: logical requests in, coalesced and split physical reads
-//! out, and the bytes of each logical request back.
+//! [`IoScheduler`]: a sans-I/O scheduler that turns logical requests into
+//! coalesced and split physical reads, and delivers each logical request's
+//! bytes back.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound::{Excluded, Unbounded};
@@ -8,36 +9,35 @@ use std::ops::{Range, RangeInclusive};
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 
-use super::IoHints;
-use crate::decoder::{IoIntent, IoRequest, RequestId};
+use super::{IoHints, IoIntent, IoRequest, RequestId};
 
 /// The most prefetches that one required read looks at and leaves out
 /// while it gathers the prefetches it can serve, so that a long prefetch is
 /// not looked at again by every required read near its start.
 const MAX_PREFETCH_SKIPS: usize = 16;
 
-/// The identifier of one physical read handed out by an [`IoPlanner`].
+/// The identifier of one physical read handed out by an [`IoScheduler`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PhysicalReadId(pub u64);
 
 /// One read for the source to perform: a coalesced or split byte range.
 ///
-/// Only an [`IoPlanner`] makes them.
+/// Only an [`IoScheduler`] makes them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PhysicalRead {
-    /// The identifier to pass to [`IoPlanner::complete`] with the bytes, or
-    /// to [`IoPlanner::fail`].
+    /// The identifier to pass to [`IoScheduler::complete`] with the bytes, or
+    /// to [`IoScheduler::fail`].
     pub id: PhysicalReadId,
     /// The byte range to read.
     pub range: Range<u64>,
-    /// The priority of the request the read was planned around: the
+    /// The priority of the request the read was scheduled around: the
     /// smallest of the requests of its intent that it serves (lower is
     /// needed sooner).
     pub priority: u64,
 }
 
-/// The memory and concurrency limits of an [`IoPlanner`].
+/// The memory and concurrency limits of an [`IoScheduler`].
 ///
 /// Start from the default and change fields:
 ///
@@ -54,11 +54,11 @@ pub struct IoBudget {
     /// the read cannot stall; 0 thus means one read at a time. Coalescing
     /// never builds a read larger than this.
     pub max_in_flight_bytes: u64,
-    /// The bytes the decoder holds plus the bytes the planner has committed
-    /// to (see [`IoPlanner::committed_bytes`]) before a prefetch is declined
+    /// The bytes the decoder holds plus the bytes the scheduler has committed
+    /// to (see [`IoScheduler::committed_bytes`]) before a prefetch is declined
     /// instead of read; 0 declines every prefetch.
     pub max_buffered_bytes: u64,
-    /// The physical reads in flight at once. The planner uses the smaller of
+    /// The physical reads in flight at once. The scheduler uses the smaller of
     /// this and [`IoHints::concurrency`]; 0 counts as 1.
     pub max_concurrency: usize,
 }
@@ -74,20 +74,21 @@ impl Default for IoBudget {
     }
 }
 
-/// Turns the logical [`IoRequest`]s of a decoder into physical reads, and
-/// the bytes of those reads back into the bytes of each logical request.
+/// A sans-I/O scheduler that turns the logical [`IoRequest`]s of a decoder
+/// into physical reads, and the bytes of those reads back into the bytes of
+/// each logical request.
 ///
-/// The planner does no I/O. Its caller loops:
+/// The scheduler does no I/O itself. Its caller loops:
 ///
 /// 1. [`enqueue`](Self::enqueue) the requests a decoder drained;
 /// 2. [`next_reads`](Self::next_reads) to get the reads to perform now;
 /// 3. [`complete`](Self::complete) each read with its bytes, which yields
 ///    `(RequestId, Bytes)` pairs for the decoder, or [`fail`](Self::fail) it,
 ///    which yields the requests it served;
-/// 4. [`drain_declined`](Self::drain_declined) the prefetches the planner
+/// 4. [`drain_declined`](Self::drain_declined) the prefetches the scheduler
 ///    will not read, for the decoder's `decline`.
 ///
-/// Reads are planned one at a time, in order of intent (a
+/// Reads are scheduled one at a time, in order of intent (a
 /// [`Required`](IoIntent::Required) request first), then priority, then
 /// offset: the next request in that order is read together with its
 /// neighbours of the same intent at most [`IoHints::coalesce_gap`] bytes
@@ -103,7 +104,7 @@ impl Default for IoBudget {
 /// that a later read never overtakes an earlier one. With
 /// [`IoHints::in_memory`] every request is one read, handed out at once.
 ///
-/// Planning is incremental: each request is planned once, so `N` requests
+/// Scheduling is incremental: each request is scheduled once, so `N` requests
 /// cost about `N log N` in all, however many calls they take.
 ///
 /// Overlapping and identical ranges are fine: each request gets exactly its
@@ -112,7 +113,7 @@ impl Default for IoBudget {
 /// cache should copy it, or it keeps the whole read alive. A request split
 /// over several reads gets a new buffer, a copy of its pieces.
 #[derive(Debug)]
-pub struct IoPlanner {
+pub struct IoScheduler {
     in_memory: bool,
     coalesce_gap: u64,
     /// The length of the pieces of a split read; `u64::MAX` for no limit.
@@ -314,8 +315,8 @@ struct Piece {
     len: u64,
 }
 
-impl IoPlanner {
-    /// A planner for a source with `hints`, within `budget`.
+impl IoScheduler {
+    /// A scheduler for a source with `hints`, within `budget`.
     pub fn new(hints: IoHints, budget: IoBudget) -> Self {
         let piece_len = match hints.max_request {
             0 => u64::MAX,
@@ -763,7 +764,7 @@ impl IoPlanner {
     /// Reports that the physical read `id` failed, and appends to `out`
     /// every logical request it served, with its intent; the read's
     /// concurrency slot and bytes are free again. Those requests are done
-    /// for the planner (their ids may be enqueued again); the caller answers
+    /// for the scheduler (their ids may be enqueued again); the caller answers
     /// each one with its decoder's `fail` (or `decline`, for a prefetch).
     /// Requests of the same coalesced read that other reads serve are not
     /// affected.
@@ -821,7 +822,7 @@ impl IoPlanner {
         }
     }
 
-    /// Appends to `out` the prefetch requests the planner declined since the
+    /// Appends to `out` the prefetch requests the scheduler declined since the
     /// last call; the decoder learns of them through its `decline`. Their
     /// ids may be enqueued again.
     pub fn drain_declined(&mut self, out: &mut Vec<RequestId>) {
@@ -838,7 +839,7 @@ impl IoPlanner {
         self.in_flight.len()
     }
 
-    /// The bytes the planner has committed to: the reads in flight, the
+    /// The bytes the scheduler has committed to: the reads in flight, the
     /// pieces of planned reads not yet handed out, and the completed pieces
     /// it holds for a request split over several reads.
     pub fn committed_bytes(&self) -> u64 {

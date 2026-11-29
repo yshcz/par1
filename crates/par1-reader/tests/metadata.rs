@@ -454,7 +454,7 @@ fn schema_options_map_to_the_arrow_types() {
 // ---------------------------------------------------------------------------
 // The footer decoder
 
-/// Drives `decoder` over `file` without a planner, checking each range
+/// Drives `decoder` over `file` without a scheduler, checking each range
 /// against the file.
 fn drive(decoder: &mut MetadataDecoder, file: &[u8]) -> Result<ReaderMetadata> {
     for _ in 0..100 {

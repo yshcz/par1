@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::*;
-use crate::decoder::RangeKind;
+use crate::io::RangeKind;
 
 /// A requester that asks for what it is given and records the answers.
 #[derive(Default)]
@@ -105,11 +105,11 @@ fn a_failed_prefetch_fails_only_itself() {
         to_request: vec![required, prefetch],
         ..Fake::default()
     };
-    let mut pump = SyncPump::new(local(8), IoBudget::default());
-    pump.round(&source, &mut fake).unwrap();
+    let mut dispatcher = SyncDispatcher::new(local(8), IoBudget::default());
+    dispatcher.round(&source, &mut fake).unwrap();
     assert_eq!(fake.completed[&r], data().slice(0..100));
     assert_eq!(fake.failed, [(p, io::ErrorKind::ConnectionReset)]);
-    assert_eq!(pump.planner.committed_bytes(), 0);
+    assert_eq!(dispatcher.scheduler.committed_bytes(), 0);
 }
 
 #[test]
@@ -127,8 +127,8 @@ fn a_short_buffer_fails_its_requests() {
         to_request: vec![a, b, c],
         ..Fake::default()
     };
-    let mut pump = SyncPump::new(local(8), IoBudget::default());
-    pump.round(&source, &mut fake).unwrap();
+    let mut dispatcher = SyncDispatcher::new(local(8), IoBudget::default());
+    dispatcher.round(&source, &mut fake).unwrap();
     // `b` lies inside the required read of `a`, which serves it.
     let mut failed = fake.failed.clone();
     failed.sort();
@@ -145,19 +145,19 @@ fn a_short_buffer_fails_its_requests() {
 fn a_round_without_reads_is_an_error_the_second_time() {
     let source = data();
     let mut fake = Fake::default();
-    let mut pump = SyncPump::new(local(8), IoBudget::default());
-    pump.round(&source, &mut fake).unwrap();
-    assert!(pump.round(&source, &mut fake).is_err());
+    let mut dispatcher = SyncDispatcher::new(local(8), IoBudget::default());
+    dispatcher.round(&source, &mut fake).unwrap();
+    assert!(dispatcher.round(&source, &mut fake).is_err());
 
     // Progress in between resets the count.
-    let mut pump = SyncPump::new(local(8), IoBudget::default());
-    pump.round(&source, &mut fake).unwrap();
-    pump.progressed();
-    pump.round(&source, &mut fake).unwrap();
+    let mut dispatcher = SyncDispatcher::new(local(8), IoBudget::default());
+    dispatcher.round(&source, &mut fake).unwrap();
+    dispatcher.progressed();
+    dispatcher.round(&source, &mut fake).unwrap();
     fake.to_request.push(request(0..10, IoIntent::Required));
-    pump.round(&source, &mut fake).unwrap();
-    pump.round(&source, &mut fake).unwrap();
-    assert!(pump.round(&source, &mut fake).is_err());
+    dispatcher.round(&source, &mut fake).unwrap();
+    dispatcher.round(&source, &mut fake).unwrap();
+    assert!(dispatcher.round(&source, &mut fake).is_err());
 }
 
 #[test]
@@ -172,9 +172,9 @@ fn reissued_declined_prefetches_do_not_spin() {
         reissue_declined: Some(0..100),
         ..Fake::default()
     };
-    let mut pump = SyncPump::new(local(8), budget);
-    pump.round(&source, &mut fake).unwrap();
+    let mut dispatcher = SyncDispatcher::new(local(8), budget);
+    dispatcher.round(&source, &mut fake).unwrap();
     assert_eq!(fake.declined.len(), 1);
-    assert!(pump.round(&source, &mut fake).is_err());
+    assert!(dispatcher.round(&source, &mut fake).is_err());
     assert_eq!(fake.declined.len(), 2);
 }

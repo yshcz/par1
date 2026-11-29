@@ -23,8 +23,9 @@ use par1_format::metadata::{
 };
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor, Type};
 
-use crate::decoder::{IoIntent, IoRequest, RangeKind, RequestId};
-use crate::io::{IoBudget, IoHints, ReadAt, Requester, SyncPump};
+use crate::io::{
+    IoBudget, IoHints, IoIntent, IoRequest, RangeKind, ReadAt, RequestId, Requester, SyncDispatcher,
+};
 use crate::pruning::LeafMapping;
 use crate::{nyi, nyi_value};
 
@@ -286,7 +287,7 @@ impl ReaderMetadata {
     /// [`OpenConfig::footer_size_hint`] bytes, or else the source's
     /// [`IoHints::footer_prefetch`](crate::IoHints::footer_prefetch). The
     /// reads go through an
-    /// [`IoPlanner`](crate::IoPlanner) with the source's hints.
+    /// [`IoScheduler`](crate::IoScheduler) with the source's hints.
     pub fn open<R: ReadAt + ?Sized>(source: &R, options: OpenConfig) -> Result<Self> {
         let file_size = match options.file_size {
             Some(size) => size,
@@ -301,12 +302,12 @@ impl ReaderMetadata {
                 ..options
             },
         );
-        let mut pump = SyncPump::new(hints, IoBudget::default());
+        let mut dispatcher = SyncDispatcher::new(hints, IoBudget::default());
         loop {
             if let Some(metadata) = decoder.poll_metadata()? {
                 return Ok(metadata);
             }
-            pump.round(source, &mut decoder)?;
+            dispatcher.round(source, &mut decoder)?;
         }
     }
 
@@ -1052,7 +1053,7 @@ impl ParquetPageIndex {
 /// to [`ReaderMetadata::with_page_index`].
 ///
 /// It requests one range per index, the range its column chunk records;
-/// coalescing them is the driver's (an [`IoPlanner`](crate::IoPlanner)'s).
+/// coalescing them is the driver's (an [`IoScheduler`](crate::IoScheduler)'s).
 /// A target whose chunk records no index of a kind has none. An index whose
 /// recorded range is negative, empty, ends past the end of the file
 /// ([`ReaderMetadata::file_size`]), or overlaps another requested one is

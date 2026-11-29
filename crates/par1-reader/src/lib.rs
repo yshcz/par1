@@ -53,15 +53,15 @@ pub mod selection;
 pub mod settings;
 
 pub use decoder::{
-    DecodeMetrics, DecodeTask, FileDecoder, IoIntent, IoRequest, MemoryUsage, PollDecode,
-    RangeKind, RequestId, SkipReason, TaskReport,
+    DecodeMetrics, DecodeTask, FileDecoder, MemoryUsage, PollDecode, SkipReason, TaskReport,
 };
 pub use filter::{
     ArrayEvaluator, BatchEvaluator, ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter,
     FilterOrder, ScalarValue,
 };
 pub use io::{
-    AsyncReadAt, IoBudget, IoFuture, IoHints, IoPlanner, PhysicalRead, PhysicalReadId, ReadAt,
+    AsyncReadAt, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler, PhysicalRead,
+    PhysicalReadId, RangeKind, ReadAt, RequestId,
 };
 pub use metadata::{
     BloomFilterLoader, FieldMatching, MetadataDecoder, OpenConfig, PageIndexLoader,
@@ -120,5 +120,5 @@ const _: () = {
     send_sync_static::<dyn AsyncReadAt>();
     send_static::<IoFuture<bytes::Bytes>>();
     send::<ArrowReader<std::fs::File>>();
-    send::<IoPlanner>();
+    send::<IoScheduler>();
 };

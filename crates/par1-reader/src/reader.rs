@@ -8,14 +8,14 @@ use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use par1_format::errors::Result;
 
-use crate::decoder::{DecodeMetrics, FileDecoder, IoRequest, PollDecode, RequestId};
-use crate::io::{IoBudget, ReadAt, Requester, SyncPump};
+use crate::decoder::{DecodeMetrics, FileDecoder, PollDecode};
+use crate::io::{IoBudget, IoRequest, ReadAt, RequestId, Requester, SyncDispatcher};
 use crate::metadata::{OpenConfig, ReaderMetadata};
 use crate::settings::ReadBuilder;
 
 /// Reads record batches from a [`ReadAt`] source on the calling thread.
 ///
-/// The decoder's requests go through an [`IoPlanner`](crate::IoPlanner)
+/// The decoder's requests go through an [`IoScheduler`](crate::IoScheduler)
 /// with the source's [`ReadAt::hints`] (or those of
 /// [`ReadBuilder::with_io_hints`](crate::ReadBuilder::with_io_hints)), and
 /// each round of physical reads goes to [`ReadAt::read_ranges`]. A failed
@@ -25,7 +25,7 @@ use crate::settings::ReadBuilder;
 pub struct ArrowReader<R> {
     source: R,
     decoder: FileDecoder,
-    pump: SyncPump,
+    dispatcher: SyncDispatcher,
     done: bool,
 }
 
@@ -70,7 +70,7 @@ impl<R: ReadAt> ArrowReader<R> {
         Self {
             source,
             decoder,
-            pump: SyncPump::new(hints, budget),
+            dispatcher: SyncDispatcher::new(hints, budget),
             done: false,
         }
     }
@@ -99,11 +99,11 @@ impl<R: ReadAt> ArrowReader<R> {
         loop {
             match self.decoder.poll_batch()? {
                 PollDecode::Ready(batch) => {
-                    self.pump.progressed();
+                    self.dispatcher.progressed();
                     return Ok(Some(batch));
                 }
-                PollDecode::RowGroupSkipped { .. } => self.pump.progressed(),
-                PollDecode::NeedIo => self.pump.round(&self.source, &mut self.decoder)?,
+                PollDecode::RowGroupSkipped { .. } => self.dispatcher.progressed(),
+                PollDecode::NeedIo => self.dispatcher.round(&self.source, &mut self.decoder)?,
                 PollDecode::Finished => return Ok(None),
             }
         }

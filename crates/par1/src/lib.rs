@@ -276,12 +276,12 @@ pub use par1_writer::{
 pub use par1_reader::{
     ArrayEvaluator, ArrowReader, AsyncReadAt, BatchEvaluator, ColumnPredicate, ColumnTarget,
     DecodeMetrics, DecodeTask, DynamicColumnFilter, FetchPolicy, FieldMatching, FileDecoder,
-    Filter, FilterOrder, IoBudget, IoFuture, IoHints, IoIntent, IoPlanner, IoRequest, LeafMapping,
-    MemoryUsage, MetadataDecoder, OpenConfig, PageIndexLoader, PageIndexPolicy, PageIndexProvider,
-    ParquetPageIndex, PhysicalRead, PhysicalReadId, PollDecode, Projection, PruningOptions,
-    RangeKind, ReadAt, ReadBuilder, ReaderMetadata, RequestId, RowGroupSpec, RowSelection,
-    RowSelector, ScalarValue, SchemaOptions, SkipReason, StatisticsTrustPolicy, TaskReport,
-    Utf8Mode, VirtualColumn,
+    Filter, FilterOrder, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,
+    LeafMapping, MemoryUsage, MetadataDecoder, OpenConfig, PageIndexLoader, PageIndexPolicy,
+    PageIndexProvider, ParquetPageIndex, PhysicalRead, PhysicalReadId, PollDecode, Projection,
+    PruningOptions, RangeKind, ReadAt, ReadBuilder, ReaderMetadata, RequestId, RowGroupSpec,
+    RowSelection, RowSelector, ScalarValue, SchemaOptions, SkipReason, StatisticsTrustPolicy,
+    TaskReport, Utf8Mode, VirtualColumn,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -465,7 +465,7 @@ mod reader_tests {
             SkipReason::OffsetSkipped,
         );
         let _: Option<(PhysicalRead, PhysicalReadId, &dyn ReadAt, &dyn AsyncReadAt)> = None;
-        let _: fn(IoHints, IoBudget) -> IoPlanner = IoPlanner::new;
+        let _: fn(IoHints, IoBudget) -> IoScheduler = IoScheduler::new;
         let _: Option<IoFuture<u64>> = None;
 
         // Filters and pruning.

@@ -1,6 +1,6 @@
-//! The sync I/O loop shared by [`ArrowReader`](crate::ArrowReader) and
-//! [`ReaderMetadata::open`](crate::ReaderMetadata::open): a decoder's
-//! requests through an [`IoPlanner`] to a [`ReadAt`] source, and the bytes
+//! The sync I/O dispatcher shared by [`ArrowReader`](crate::ArrowReader)
+//! and [`ReaderMetadata::open`](crate::ReaderMetadata::open): a decoder's
+//! requests through an [`IoScheduler`] to a [`ReadAt`] source, and the bytes
 //! or errors back.
 
 use std::io;
@@ -8,8 +8,9 @@ use std::io;
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 
-use super::{IoBudget, IoHints, IoPlanner, PhysicalRead, ReadAt};
-use crate::decoder::{IoIntent, IoRequest, RequestId};
+use super::{
+    IoBudget, IoHints, IoIntent, IoRequest, IoScheduler, PhysicalRead, ReadAt, RequestId,
+};
 
 /// The side of the request protocol a sync loop answers: a decoder or a
 /// loader.
@@ -26,10 +27,10 @@ pub(crate) trait Requester {
     fn buffered_bytes(&self) -> u64;
 }
 
-/// The state of a sync loop between rounds.
+/// The state of a sync I/O dispatcher between rounds.
 #[derive(Debug)]
-pub(crate) struct SyncPump {
-    planner: IoPlanner,
+pub(crate) struct SyncDispatcher {
+    scheduler: IoScheduler,
     requests: Vec<IoRequest>,
     reads: Vec<PhysicalRead>,
     completed: Vec<(RequestId, Bytes)>,
@@ -39,10 +40,10 @@ pub(crate) struct SyncPump {
     idle_rounds: u32,
 }
 
-impl SyncPump {
+impl SyncDispatcher {
     pub(crate) fn new(hints: IoHints, budget: IoBudget) -> Self {
         Self {
-            planner: IoPlanner::new(hints, budget),
+            scheduler: IoScheduler::new(hints, budget),
             requests: Vec::new(),
             reads: Vec::new(),
             completed: Vec::new(),
@@ -52,22 +53,22 @@ impl SyncPump {
         }
     }
 
-    /// Tells the loop that the decoder made progress without I/O (it
+    /// Tells the dispatcher that the decoder made progress without I/O (it
     /// returned a batch or skipped a row group).
     pub(crate) fn progressed(&mut self) {
         self.idle_rounds = 0;
     }
 
     /// One round of I/O, for a decoder that says it needs I/O: hands its
-    /// requests to the planner, reads what the planner hands out, and
+    /// requests to the scheduler, reads what the scheduler hands out, and
     /// answers the decoder.
     ///
     /// Every read of a round completes within it, so nothing is in flight
-    /// when a round starts. A round that reads nothing (the planner declined
+    /// when a round starts. A round that reads nothing (the scheduler declined
     /// what it had, or there was nothing) is allowed once, so that the
     /// decoder can ask again as required; a second one in a row is an error,
     /// so that a decoder that waits for nothing, or keeps asking for
-    /// prefetches the planner declines, cannot spin forever.
+    /// prefetches the scheduler declines, cannot spin forever.
     ///
     /// A failed read fails only the requests it served, through the
     /// decoder's `fail`: a failed prefetch does not end the read.
@@ -79,10 +80,10 @@ impl SyncPump {
         D: Requester,
     {
         decoder.drain_requests(&mut self.requests);
-        self.planner.enqueue(self.requests.drain(..))?;
-        self.planner
+        self.scheduler.enqueue(self.requests.drain(..))?;
+        self.scheduler
             .next_reads(decoder.buffered_bytes(), &mut self.reads);
-        self.planner.drain_declined(&mut self.declined);
+        self.scheduler.drain_declined(&mut self.declined);
         for id in self.declined.drain(..) {
             decoder.decline(id)?;
         }
@@ -113,9 +114,9 @@ impl SyncPump {
         for (read, bytes) in self.reads.drain(..).zip(data) {
             let result = bytes
                 .map_err(ParquetError::Io)
-                .and_then(|bytes| self.planner.complete(read.id, bytes, &mut self.completed));
+                .and_then(|bytes| self.scheduler.complete(read.id, bytes, &mut self.completed));
             if let Err(e) = result {
-                self.planner.fail(read.id, &mut self.failed)?;
+                self.scheduler.fail(read.id, &mut self.failed)?;
                 fail_all(decoder, &mut self.failed, read_error(e));
             }
         }
