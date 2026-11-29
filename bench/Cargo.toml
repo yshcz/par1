@@ -3,14 +3,13 @@ name = "par1-bench"
 version = { workspace = true }
 license = { workspace = true }
 description = "Benchmarks and cross-implementation performance suites for par1"
-authors = { workspace = true }
 keywords = { workspace = true }
 edition = { workspace = true }
 rust-version = { workspace = true }
 publish = false
 
 [dev-dependencies]
-par1 = { version = "0.1.0", path = "../crates/par1", features = ["reader"] }
+par1 = { version = "0.0.1", path = "../crates/par1", features = ["reader"] }
 par1-compress = { workspace = true, features = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
 par1-kernel = { workspace = true }
 par1-format = { workspace = true }

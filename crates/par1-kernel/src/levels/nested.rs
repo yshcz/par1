@@ -362,7 +362,9 @@ pub struct SlotLevels<'a> {
     /// The repetition levels, `len` of them; `None` if the column has none
     /// or no level can be above `slot_rep`.
     pub rep: Option<&'a [u8]>,
+    /// Definition level at which a slot of this node is present.
     pub slot_def: u8,
+    /// Repetition level at which a new slot of this node starts.
     pub slot_rep: u8,
 }
 

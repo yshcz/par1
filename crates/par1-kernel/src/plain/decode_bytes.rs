@@ -33,6 +33,7 @@ use crate::buffers::{ByteOut, reserve};
 /// The values a call decoded, and the bytes of the input they took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Taken {
+    /// Number of values decoded.
     pub values: usize,
     /// The bytes of the input, length prefixes included.
     pub bytes: usize,

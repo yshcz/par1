@@ -97,6 +97,7 @@ pub trait Spans: Copy {
     /// The values `start..end`.
     fn sub(&self, start: usize, end: usize) -> Self;
 
+    /// Iterates over `(start, end)` byte ranges for each value.
     fn iter(&self) -> impl Iterator<Item = (usize, usize)>;
 
     /// Sum of the value lengths.

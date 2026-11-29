@@ -361,9 +361,13 @@ pub fn decode_decimal<T: DecimalNative>(
 /// The unit of the timestamps decoded from INT96.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Int96Unit {
+    /// Seconds since the Unix epoch.
     Second,
+    /// Milliseconds since the Unix epoch.
     Millisecond,
+    /// Microseconds since the Unix epoch.
     Microsecond,
+    /// Nanoseconds since the Unix epoch.
     Nanosecond,
 }
 

@@ -8,13 +8,21 @@ use crate::types::{Encoding, PageType};
 /// Header of a Data Page v1. Sizes exclude the header itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataPageV1Header<'a> {
+    /// Uncompressed page payload size in bytes.
     pub uncompressed_size: usize,
+    /// Compressed page payload size in bytes.
     pub compressed_size: usize,
+    /// Optional CRC-32 checksum of the compressed page payload.
     pub crc: Option<u32>,
+    /// Number of values in this page, including nulls.
     pub num_values: u32,
+    /// Encoding of the values section.
     pub encoding: Encoding,
+    /// Encoding of the definition levels section.
     pub def_level_encoding: Encoding,
+    /// Encoding of the repetition levels section.
     pub rep_level_encoding: Encoding,
+    /// Optional per-page statistics.
     pub statistics: Option<PageStatistics<'a>>,
 }
 
@@ -40,12 +48,17 @@ impl DataPageV1Header<'_> {
 /// Header of a dictionary page. Sizes exclude the header itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DictionaryPageHeader {
+    /// Uncompressed dictionary payload size in bytes.
     pub uncompressed_size: usize,
+    /// Compressed dictionary payload size in bytes.
     pub compressed_size: usize,
+    /// Optional CRC-32 checksum of the compressed dictionary payload.
     pub crc: Option<u32>,
+    /// Number of distinct entries in the dictionary.
     pub num_values: u32,
+    /// Encoding of the dictionary entries.
     pub encoding: Encoding,
-    /// Always written.
+    /// Whether the dictionary entries are sorted. Always written.
     pub is_sorted: bool,
 }
 
@@ -58,17 +71,27 @@ impl DictionaryPageHeader {
 /// the level bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataPageV2Header<'a> {
+    /// Uncompressed page payload size in bytes, including levels.
     pub uncompressed_size: usize,
+    /// Compressed page payload size in bytes, including uncompressed levels.
     pub compressed_size: usize,
+    /// Optional CRC-32 checksum of the page payload.
     pub crc: Option<u32>,
+    /// Number of values in this page, including nulls.
     pub num_values: u32,
+    /// Number of null values in this page.
     pub num_nulls: u32,
+    /// Number of top-level rows in this page.
     pub num_rows: u32,
+    /// Encoding of the values section.
     pub encoding: Encoding,
+    /// Byte length of the uncompressed definition levels section.
     pub def_levels_byte_len: u32,
+    /// Byte length of the uncompressed repetition levels section.
     pub rep_levels_byte_len: u32,
-    /// Always written.
+    /// Whether the values section is compressed. Always written.
     pub is_compressed: bool,
+    /// Optional per-page statistics.
     pub statistics: Option<PageStatistics<'a>>,
 }
 

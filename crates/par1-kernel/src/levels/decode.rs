@@ -137,6 +137,7 @@ impl<'a> LevelDecoder<'a> {
         }
     }
 
+    /// Maximum level value accepted by this decoder.
     pub fn max_level(&self) -> u8 {
         self.max_level
     }

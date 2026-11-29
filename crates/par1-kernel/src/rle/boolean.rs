@@ -46,6 +46,7 @@ pub struct RleBoolEncoder {
 }
 
 impl RleBoolEncoder {
+    /// Creates an empty boolean RLE encoder.
     pub fn new() -> Self {
         Self::default()
     }
@@ -70,6 +71,7 @@ impl RleBoolEncoder {
         self.values
     }
 
+    /// Whether no values have been pushed to the page yet.
     pub fn is_empty(&self) -> bool {
         self.values == 0
     }

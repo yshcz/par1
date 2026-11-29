@@ -36,6 +36,7 @@ pub struct DeltaByteArrayEncoder {
 }
 
 impl DeltaByteArrayEncoder {
+    /// Creates an encoder with the given block layout for prefix and suffix lengths.
     pub fn new(layout: DeltaLayout) -> Self {
         Self {
             prefixes: DeltaBitPackEncoder::new(layout),

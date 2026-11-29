@@ -3,7 +3,6 @@ name = "par1-compress"
 version = { workspace = true }
 license = { workspace = true }
 description = "Page compression codecs and reusable segment buffers for par1"
-authors = { workspace = true }
 repository = { workspace = true }
 documentation = "https://docs.rs/par1-compress"
 categories = { workspace = true }

@@ -37,6 +37,7 @@ pub struct DefLevelEncoder {
 }
 
 impl DefLevelEncoder {
+    /// Resets the encoder for a new page, retaining allocated buffers.
     pub fn clear(&mut self) {
         self.out.clear();
         self.packed.clear();
@@ -287,7 +288,9 @@ pub fn skip_rows(rep: &[u8], from: usize, k: usize) -> usize {
 /// What may still be added to the open page of a nested column.
 #[derive(Debug, Clone, Copy)]
 pub struct PageBudget {
+    /// Maximum top-level rows remaining in the page.
     pub rows: usize,
+    /// Maximum level slots remaining in the page.
     pub levels: usize,
     /// Estimated encoded bits of levels and fixed-width values.
     pub bits: u64,
@@ -309,7 +312,9 @@ impl PageBudget {
 /// A run of whole rows of a nested column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Planned {
+    /// Top-level rows in the run.
     pub rows: usize,
+    /// Level slots in the run.
     pub levels: usize,
     /// Levels at the maximum definition level, which have a value.
     pub values: usize,

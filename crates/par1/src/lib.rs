@@ -1,37 +1,21 @@
-//! An alternative [Apache Parquet] implementation for [Apache Arrow] arrays,
-//! compatible with the [`parquet`] crate of `arrow-rs`.
+//! An [Apache Parquet] implementation in Rust for [Apache Arrow] arrays.
 //!
-//! It has a writer and a reader. The writer writes files that `parquet`
-//! reads back as the same data. Page boundaries, dictionary order and encodings can
-//! differ from the ones `parquet`'s writer chooses, so the files are not
-//! byte-identical.
+//! `par1` provides a Parquet writer ([`ParquetWriter`], [`FileWriter`],
+//! [`ColumnEncoder`]) and a runtime-agnostic Parquet reader ([`ParquetReader`],
+//! [`FileDecoder`], [`RowGroupDecoder`]), built on its own Thrift wire format,
+//! encoding kernels, and page compression layer.
 //!
-//! The writer has its own types and does not depend on `parquet`. It takes
-//! [`WriterProperties`], whose builder has the method names and defaults of
-//! `parquet` 60.2's, and returns [`ParquetMetaData`] and [`ParquetError`];
-//! this crate re-exports them at its root. The builder lacks what the writer
-//! does not implement: `set_write_batch_size`, content-defined chunking and
-//! the encryption setters (and `parquet`'s deprecated `*_bloom_filter_ndv`
-//! setters). It has one setting of its own,
-//! [`WriterPropertiesBuilder::set_page_checksum_enabled`], which writes the
-//! CRC-32 of every page into its header. The default `created_by` is
-//! `par1 version <version>` instead of `parquet-rs version 60.2.0`.
-//! Code that holds
-//! `parquet`'s `WriterProperties` or wants `parquet`'s `ParquetMetaData` can
-//! enable the `compat` feature: the `compat` module converts between the two
-//! sets of types and has writers with `parquet`'s types in their signatures.
-//! Those writers encode with the native ones and write the same bytes given
-//! the converted properties; they convert at creation, per flushed row group
-//! and at close, never per batch or per value. `parquet`'s default properties
-//! carry `parquet`'s `created_by`, so a file written with the default native
-//! properties differs in that string from one written through `compat` with
-//! `parquet`'s defaults, or by `parquet`.
+//! For codebases interoperating with the arrow-rs [`parquet`] crate, the opt-in
+//! `compat` feature provides low-overhead metadata and property conversions,
+//! along with writer wrappers using `parquet`'s types (converting only at file
+//! and row-group boundaries, never per batch or value).
 //!
 //! # Writing record batches
 //!
-//! [`ParquetWriter`] mirrors `parquet::arrow::ArrowWriter`: it writes each
-//! [`RecordBatch`] to a [`std::io::Write`] sink and starts a new row group
-//! when the limits of the properties are reached.
+//! [`ParquetWriter`] writes [`RecordBatch`]es sequentially to any
+//! [`std::io::Write`] sink and splits row groups according to
+//! [`WriterProperties`] (compression, encodings, Data Page v1/v2, statistics,
+//! Page Indexes, Bloom Filters, and optional per-page CRC-32 checksums).
 //!
 //! ```
 //! # #[cfg(all(feature = "writer", feature = "snap"))]
@@ -196,23 +180,21 @@
 //!
 //! # Modules
 //!
-//! The writer is built from lower-level crates, which this crate re-exports
-//! as modules for callers that need a single layer:
-//!
-//! - [`arrow`]: Arrow to Parquet schema conversion, leaf columns and their
-//!   definition and repetition levels.
-//! - [`kernel`]: low-level encoding, compaction, dictionary interning, and
-//!   statistics kernels (PLAIN, RLE, bit packing, the DELTA encodings,
-//!   BYTE_STREAM_SPLIT).
-//! - [`compress`]: page compression.
-//! - [`format`](mod@format): the native types of the format (schema,
-//!   statistics, file metadata and page index, errors), their Thrift Compact
-//!   Protocol encoding and the decoding of a footer and page index, page
-//!   headers, bloom filters and file framing.
-//! - `writer`: the writer types, also re-exported at the root.
-//! - `reader`: the reader types, also re-exported at the root.
-//! - `compat`, with the `compat` feature: conversions between the native
-//!   types and `parquet`'s, and writers with `parquet`'s types.
+//! - [`writer`]: sequential and column-parallel Parquet writer
+//!   ([`ParquetWriter`], [`FileWriter`], [`ColumnEncoder`]).
+//! - [`reader`]: runtime-agnostic Parquet decoder and synchronous reader
+//!   ([`ParquetReader`], [`FileDecoder`], [`RowGroupDecoder`]).
+//! - [`arrow`]: bidirectional Arrow ↔ Parquet schema conversion, nested level
+//!   computation, and leaf column splitting.
+//! - [`kernel`]: encoding, decoding, compaction, dictionary, and byte
+//!   statistics kernels (`PLAIN`, `RLE`, bit packing, `DELTA_*`,
+//!   `BYTE_STREAM_SPLIT`).
+//! - [`compress`]: page compression, decompression, and reusable segment
+//!   buffers.
+//! - [`format`](mod@format): Parquet wire types, Thrift Compact Protocol
+//!   serialization/decoding, page headers, bloom filters, and file framing.
+//! - `compat` (feature `compat`): conversions and writer wrappers for
+//!   interoperating with the arrow-rs [`parquet`] crate.
 //!
 //! # Feature flags
 //!
@@ -229,12 +211,7 @@
 //! | `compat` | no | The `compat` module and a dependency on `parquet`; implies `writer` |
 //!
 //! Writing or reading with a codec whose feature is disabled returns an
-//! error.
-//!
-//! This crate does not encrypt, and [`WriterProperties`] have no encryption
-//! settings. `parquet`'s do: `compat` builds `parquet` with its `encryption`
-//! feature, and converting `parquet`'s properties returns
-//! [`ParquetError::NYI`] for properties that ask for encryption.
+//! error. Encryption is not implemented yet.
 //!
 //! [Apache Parquet]: https://parquet.apache.org/
 //! [Apache Arrow]: https://arrow.apache.org/
@@ -272,8 +249,8 @@ pub use par1_writer::{
 };
 // The reader.
 #[cfg(feature = "reader")]
-// `StatisticsConverter`, `BloomFilterLoader` and `check_bloom_filter` are
-// not built yet: they are in the `reader` module only.
+// `StatisticsConverter`, `StatisticsTrustPolicy`, `BloomFilterLoader`, and
+// `check_bloom_filter` are not built yet: they are in the `reader` module only.
 pub use par1_reader::{
     ArrayEvaluator, AsyncReadAt, BatchEvaluator, ColumnPredicate, ColumnTarget, DecodeMetrics,
     DynamicColumnFilter, FetchPolicy, FieldMatching, FileDecoder, FileDecoderBuilder, Filter,
@@ -281,8 +258,8 @@ pub use par1_reader::{
     MemoryUsage, MetadataDecoder, OpenConfig, PageIndexLoader, PageIndexPolicy, PageIndexProvider,
     ParquetPageIndex, ParquetReader, PhysicalRead, PhysicalReadId, PollDecode, Projection,
     PruningOptions, RangeKind, ReadAt, ReaderMetadata, RequestId, RowGroupDecoder, RowGroupReport,
-    RowGroupSpec, RowSelection, RowSelector, ScalarValue, SchemaOptions, SkipReason,
-    StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
+    RowGroupSpec, RowSelection, RowSelector, ScalarValue, SchemaOptions, SkipReason, Utf8Mode,
+    VirtualColumn,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -359,8 +336,7 @@ mod tests {
         let _: fn(Sink, _, Option<Props>) -> Result<ParquetWriter<Sink>> = ParquetWriter::try_new;
         let _: fn(Sink, _, ParquetWriterOptions) -> Result<ParquetWriter<Sink>> =
             ParquetWriter::try_new_with_options;
-        let _: fn(&ParquetWriter<Sink>) -> &[RowGroupMetaData] =
-            ParquetWriter::flushed_row_groups;
+        let _: fn(&ParquetWriter<Sink>) -> &[RowGroupMetaData] = ParquetWriter::flushed_row_groups;
         let _: fn(&mut ParquetWriter<Sink>, KeyValue) = ParquetWriter::append_key_value_metadata;
         let _: fn(&mut ParquetWriter<Sink>, &_) -> Result<()> = ParquetWriter::write;
         let _: fn(&mut ParquetWriter<Sink>) -> Result<ParquetMetaData> = ParquetWriter::finish;
@@ -477,9 +453,12 @@ mod reader_tests {
         type Targets<'a> = &'a [(usize, usize)];
         let _: fn(&ReaderMetadata, Targets, bool, bool) -> Result<PageIndexLoader> =
             PageIndexLoader::new;
-        let _ = StatisticsTrustPolicy::SpecCompliant;
         // Not built yet, and only in the `reader` module.
-        let _: Option<(reader::BloomFilterLoader, reader::StatisticsConverter)> = None;
+        let _: Option<(
+            reader::BloomFilterLoader,
+            reader::StatisticsConverter,
+            reader::StatisticsTrustPolicy,
+        )> = None;
         let _ = reader::check_bloom_filter;
     }
 }

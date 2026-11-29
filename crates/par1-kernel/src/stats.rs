@@ -3,7 +3,9 @@
 /// The ranges of the smallest and the largest of some values in their data buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MinMax {
+    /// `(start, end)` byte range of the smallest value.
     pub min: (usize, usize),
+    /// `(start, end)` byte range of the largest value.
     pub max: (usize, usize),
 }
 
@@ -53,7 +55,9 @@ pub(crate) fn prefix_of_head(head: u64, len: usize) -> u64 {
 /// shortens, `depth` stays within 8 bytes of it.
 #[derive(Debug, Clone, Copy)]
 pub struct Extremes<'a> {
+    /// Smallest byte string seen so far.
     pub min: &'a [u8],
+    /// Largest byte string seen so far.
     pub max: &'a [u8],
     /// [`prefix_key`]s of `min` and `max`.
     min_head: u64,
@@ -65,6 +69,7 @@ pub struct Extremes<'a> {
 }
 
 impl<'a> Extremes<'a> {
+    /// Initializes min and max tracking with the first observed `value`.
     pub fn new(value: &'a [u8]) -> Self {
         let mut e = Self {
             min: value,

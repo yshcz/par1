@@ -227,6 +227,10 @@ fn read_leaves(mapping: &ArrowSchemaMapping, found: Vec<usize>, out: &mut Vec<us
 
 /// A column the reader makes up instead of reading it, appended after the
 /// file's columns.
+///
+/// Not implemented yet: configuring virtual columns on
+/// [`FileDecoderBuilder`](crate::FileDecoderBuilder) currently returns
+/// [`ParquetError::NYI`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VirtualColumn {
@@ -313,7 +317,8 @@ pub enum FetchPolicy {
 /// Which pruning steps the reader runs on [`Filter::Column`](crate::Filter::Column) filters, in
 /// this order: statistics, bloom filters, dictionaries, page index.
 ///
-/// Start from a constant and change fields:
+/// Start from a constant and change fields (currently a no-op until row
+/// filters are implemented):
 ///
 /// ```
 /// # use par1_reader::PruningOptions;

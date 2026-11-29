@@ -485,6 +485,7 @@ impl Cached {
         false
     }
 
+    /// Drops the cached dictionary reference.
     pub fn clear(&mut self) {
         self.of = None;
     }

@@ -251,20 +251,12 @@ pub struct OpenConfig {
 /// Lookup interface for Parquet page indexes (`ColumnIndex` and `OffsetIndex`)
 /// keyed by `(row_group, leaf_column)`.
 ///
-/// # Design
-///
-/// - **Decoupled from the footer**: [`ReaderMetadata`] stores the page index
-///   separately from [`ParquetMetaData`], so callers can cache a parsed footer
-///   and attach lazily loaded page indexes via
-///   [`ReaderMetadata::with_page_index`] without copying the footer.
-/// - **Pluggable storage (dyn-compatible trait)**: [`ParquetPageIndex`] is the
-///   built-in sparse in-memory implementation, while the trait allows engines to
-///   adapt their own shared cache (such as a global LRU cache) directly without
-///   repacking entries into a separate map per read.
-/// - **Lock- and eviction-friendly lookup**: Lookups return [`Arc`] handles
-///   rather than borrowed references, so implementations can hold entries
-///   behind a lock, release the lock immediately, and evict cached entries
-///   safely while an active read still uses them.
+/// [`ReaderMetadata`] keeps the page index separate from [`ParquetMetaData`] so
+/// a cached footer can be paired with lazily loaded indexes via
+/// [`ReaderMetadata::with_page_index`] without copying the footer. Lookups
+/// return [`Arc`] handles so implementations backed by a shared or locked cache
+/// can release locks and evict entries while a read is still in flight.
+/// [`ParquetPageIndex`] is the built-in sparse in-memory implementation.
 pub trait PageIndexProvider: std::fmt::Debug + Send + Sync {
     /// Whether any column index is present.
     fn has_column_indexes(&self) -> bool;

@@ -6,7 +6,9 @@ use arrow_buffer::bit_iterator::BitSliceIterator;
 
 /// The runs of valid rows of `offset..offset + len`, relative to `offset`.
 pub enum Runs<'a> {
+    /// All rows are valid; yields a single `(0, len)` run when non-empty.
     All(Option<(usize, usize)>),
+    /// Validity comes from a bitmap, yielded as contiguous valid ranges.
     Some(BitSliceIterator<'a>),
 }
 

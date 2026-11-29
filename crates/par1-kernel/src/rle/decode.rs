@@ -41,6 +41,7 @@ pub enum Run<'a> {
     /// `len` copies of `value`. A bit-packed run of bit width 0 is one of these,
     /// of zeros.
     Rle {
+        /// Repeated value of the run.
         value: u32,
         /// The number of copies, at least 1.
         len: usize,
@@ -63,6 +64,7 @@ pub enum Run<'a> {
 }
 
 impl Run<'_> {
+    /// Number of values in this run.
     pub fn len(&self) -> usize {
         match *self {
             Self::Rle { len, .. } | Self::BitPacked { len, .. } => len,
@@ -187,6 +189,7 @@ impl<'a> HybridDecoder<'a> {
         }
     }
 
+    /// Bit width of each encoded value in this stream.
     pub fn bit_width(&self) -> u8 {
         self.bit_width
     }

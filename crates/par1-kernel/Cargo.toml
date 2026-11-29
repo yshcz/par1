@@ -3,7 +3,6 @@ name = "par1-kernel"
 version = { workspace = true }
 license = { workspace = true }
 description = "Low-level Apache Parquet encoding, compaction, dictionary, and statistics kernels for par1"
-authors = { workspace = true }
 repository = { workspace = true }
 documentation = "https://docs.rs/par1-kernel"
 categories = { workspace = true }

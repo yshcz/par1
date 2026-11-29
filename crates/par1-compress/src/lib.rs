@@ -1,29 +1,10 @@
-//! Page compression that appends straight to a destination buffer, and
-//! [`Decompressor`], page decompression that writes straight into one (its
-//! documentation has the table for decompression).
+//! Page compression ([`Compressor`]), page decompression ([`Decompressor`]),
+//! and reusable byte buffers ([`SegmentBuf`]) for Parquet pages.
 //!
-//! Per codec, [`Compressor::compress`]:
-//!
-//! | codec     | writes into the spare capacity of `out`        | allocates per call            |
-//! |-----------|------------------------------------------------|-------------------------------|
-//! | `SNAPPY`  | after zero-filling the bound                   | nothing after warm-up         |
-//! | `ZSTD`    | uninitialised, no zero-fill                    | nothing after warm-up [^zstd] |
-//! | `LZ4_RAW` | after zero-filling the bound                   | nothing after warm-up         |
-//! | `LZ4`     | after zero-filling the bound + 8               | nothing after warm-up         |
-//! | `GZIP`    | after zero-filling each window of at most 32 KiB, about the output size | nothing |
-//! | `BROTLI`  | after zero-filling the bound                   | a new encoder [^brotli]       |
-//!
-//! The zero-fills are unavoidable in safe code: `snap`, `lz4_flex` and
-//! `brotli` only write into `&mut [u8]`, and `flate2` writes into spare
-//! capacity only through `compress_vec`, which cannot limit the output space
-//! of a call as `GZIP` must.
-//!
-//! [^zstd]: The context's workspace grows when a page needs larger tables
-//! than any before it, and zstd shrinks it again after 128 consecutive pages
-//! that use less than a third of it.
-//!
-//! [^brotli]: `brotli` cannot reset a finished encoder, so every page
-//! allocates and frees the window, hash tables and output storage.
+//! Each codec is gated behind its Cargo feature (`snap`, `zstd`, `lz4`,
+//! `flate2-zlib-rs`, `flate2-rust_backend`, `brotli`). See [`Compressor`] and
+//! [`Decompressor`] for per-codec allocation, zero-fill, and untrusted-input
+//! behavior.
 
 #![cfg_attr(
     not(any(

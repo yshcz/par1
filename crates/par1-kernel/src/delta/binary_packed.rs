@@ -92,14 +92,17 @@ impl DeltaLayout {
         })
     }
 
+    /// Number of values per delta block.
     pub fn block_size(&self) -> usize {
         self.block_size
     }
 
+    /// Number of miniblocks per delta block.
     pub fn miniblocks(&self) -> usize {
         self.miniblocks
     }
 
+    /// Number of values per miniblock (`block_size / miniblocks`).
     pub fn miniblock_len(&self) -> usize {
         self.block_size / self.miniblocks
     }
@@ -182,6 +185,7 @@ pub struct DeltaBitPackEncoder<T: DeltaInt> {
 }
 
 impl<T: DeltaInt> DeltaBitPackEncoder<T> {
+    /// Creates an encoder with the given block layout.
     pub fn new(layout: DeltaLayout) -> Self {
         Self {
             layout,
@@ -197,6 +201,7 @@ impl<T: DeltaInt> DeltaBitPackEncoder<T> {
         }
     }
 
+    /// Block layout used by this encoder.
     pub fn layout(&self) -> DeltaLayout {
         self.layout
     }
@@ -250,6 +255,7 @@ impl<T: DeltaInt> DeltaBitPackEncoder<T> {
         self.seen
     }
 
+    /// Whether no values have been appended to the page yet.
     pub fn is_empty(&self) -> bool {
         self.seen == 0
     }

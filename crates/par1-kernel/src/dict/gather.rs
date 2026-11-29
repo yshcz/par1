@@ -643,14 +643,17 @@ impl ViewDictionary {
         Ok(Self { views, buffers })
     }
 
+    /// Number of entries in the dictionary.
     pub fn len(&self) -> usize {
         self.views.len()
     }
 
+    /// Whether the dictionary has no entries.
     pub fn is_empty(&self) -> bool {
         self.views.is_empty()
     }
 
+    /// Arrow view descriptors for each dictionary entry.
     pub fn views(&self) -> &ScalarBuffer<u128> {
         &self.views
     }
@@ -756,18 +759,22 @@ impl<O: OffsetSizeTrait> OffsetDictionary<O> {
         })
     }
 
+    /// Number of entries in the dictionary.
     pub fn len(&self) -> usize {
         self.offsets.len() - 1
     }
 
+    /// Whether the dictionary has no entries.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// Offset buffer delimiting each dictionary entry in [`Self::values`].
     pub fn offsets(&self) -> &OffsetBuffer<O> {
         &self.offsets
     }
 
+    /// Concatenated raw bytes of all dictionary entries.
     pub fn values(&self) -> &Buffer {
         &self.values
     }

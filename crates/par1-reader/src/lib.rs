@@ -1,51 +1,28 @@
-//! A high-performance [Apache Parquet] reader producing [Apache Arrow] record
-//! batches.
+//! An [Apache Parquet] reader producing [Apache Arrow] record batches.
 //!
-//! ```text
-//! Driver                                        Source
-//! ───────────────────────────────────────────   ─────────────────────
-//! ParquetReader (par1-reader's sync iterator)   ReadAt
-//! Caller's async or custom loop                 AsyncReadAt or ReadAt
+//! Opening a file ([`ReaderMetadata`]) is separate from configuring a read
+//! ([`FileDecoderBuilder`]: column [`Projection`] including nested sub-fields,
+//! row-group selection, `offset`, `limit`, and batch size), so metadata parsed
+//! once can be shared across reads (`Clone + Send + Sync`). [`ParquetReader`]
+//! drives a read synchronously over any [`ReadAt`] source; callers with an
+//! async or custom I/O loop can drive [`FileDecoder`] and [`IoScheduler`]
+//! directly and decode each [`RowGroupDecoder`] from owned bytes
+//! (`Send + 'static`).
 //!
-//! FileDecoderBuilder ◀── ReaderMetadata ◀── Parquet footer
-//!        │ build()
-//!        ▼
-//! ┌─────────────┐              ┌─────────────┐              ┌─────────────┐
-//! │ FileDecoder │              │ IoScheduler │              │   Source    │
-//! └──────┬──────┘              └──────┬──────┘              └──────┬──────┘
-//!        ├─ IoRequest (chunk range) ─▶│                            │
-//!        │                            ├─ PhysicalRead.range ──────▶│
-//!        │                            │◀───────── Bytes per range ─┘
-//!        │◀────── (RequestId, Bytes) ─┘
-//!        │
-//!        └── owned chunk Bytes ──▶ RowGroupDecoder ──▶ Arrow RecordBatch
-//! ```
+//! Supports Data Page v1 and v2; flat primitives, decimals, temporals,
+//! strings/binaries/views, Arrow `Dictionary` targets, and nested `Struct`,
+//! `List*`, `FixedSizeList`, and `Map` columns; `PLAIN`, `RLE_DICTIONARY`,
+//! `RLE`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`,
+//! `DELTA_BYTE_ARRAY`, and `BYTE_STREAM_SPLIT`; all six Parquet compression
+//! codecs (`SNAPPY`, `ZSTD`, `LZ4_RAW`, `LZ4`, `GZIP`, `BROTLI`), optional
+//! page CRC-32 verification, and strict or lossy UTF-8 validation
+//! ([`Utf8Mode`]). Untrusted inputs are bounded against file size, codec
+//! expansion claims, and per-row nested memory limits.
 //!
-//! # Key Features
-//!
-//! - **Decoupled I/O and decoding**: [`FileDecoder`] and [`IoScheduler`]
-//!   separate request scheduling from storage I/O, and [`RowGroupDecoder`]
-//!   decodes a single row group from owned bytes (`Send + 'static`).
-//! - **Reusable metadata**: Opening a file ([`ReaderMetadata`]) is separate
-//!   from configuring a read ([`FileDecoderBuilder`]), so metadata parsed once
-//!   serves many reads (`Clone + Send + Sync`).
-//! - **Flat and nested Arrow types**: Decodes primitives, decimals, temporals,
-//!   strings/binaries/views, Arrow `Dictionary` targets, and arbitrarily nested
-//!   `Struct`, `List*`, `FixedSizeList`, and `Map` columns.
-//! - **Encodings and codecs**: Data Page v1 & v2, `PLAIN`, `RLE_DICTIONARY`,
-//!   `RLE`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`,
-//!   `DELTA_BYTE_ARRAY`, and `BYTE_STREAM_SPLIT` (all standard encodings except
-//!   `ALP`), all six compression codecs (`SNAPPY`, `ZSTD`, `LZ4_RAW`, `LZ4`,
-//!   `GZIP`, `BROTLI`), plus optional page CRC-32 verification.
-//! - **Projection and slicing**: Supports column projection ([`Projection`])
-//!   including nested sub-fields, row-group selection, `offset`, and `limit`.
-//! - **Bounded memory on untrusted files**: Validates chunk ranges against the
-//!   file size, checks codec size claims before allocating, caps per-row nested
-//!   memory, and enforces strict or lossy UTF-8 checks ([`Utf8Mode`]).
-//! - **Not implemented yet**: Row filters, virtual columns, and some
-//!   [`FileDecoderBuilder`] settings return [`ParquetError::NYI`] when configured, as
-//!   do [`StatisticsConverter`], [`BloomFilterLoader`], and
-//!   [`check_bloom_filter`].
+//! Row filters, virtual columns, and some [`FileDecoderBuilder`] settings
+//! return [`ParquetError::NYI`] when configured, as do [`StatisticsConverter`],
+//! [`BloomFilterLoader`], and [`check_bloom_filter`]; `ALP` returns
+//! [`ParquetError::NYI`] when decoded.
 //!
 //! # Example
 //!

@@ -1,3 +1,5 @@
+//! Leaf column splitting and normalization for Arrow input arrays.
+
 use std::sync::Arc;
 
 use arrow_array::ArrayRef;

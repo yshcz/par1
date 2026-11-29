@@ -29,6 +29,7 @@ pub struct DeltaLengthEncoder {
 }
 
 impl DeltaLengthEncoder {
+    /// Creates an encoder with the given block layout for value lengths.
     pub fn new(layout: DeltaLayout) -> Self {
         Self {
             lengths: DeltaBitPackEncoder::new(layout),

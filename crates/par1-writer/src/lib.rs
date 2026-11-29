@@ -1,57 +1,23 @@
-//! A high-performance [Apache Parquet] writer for [Apache Arrow] record
-//! batches.
+//! An [Apache Parquet] writer for [Apache Arrow] record batches.
 //!
-//! ```text
-//! ParquetWriter (sequential)         FileWriter + ColumnEncoder
-//! ───────────────────────────────    ──────────────────────────────────────
-//! Splits batches into row groups     Caller groups rows and computes leaves
-//! Owns one ColumnEncoder per leaf    Caller owns each ColumnEncoder (Send)
+//! [`ParquetWriter`] writes [`RecordBatch`](arrow_array::RecordBatch)es
+//! sequentially to any [`std::io::Write`] sink and splits row groups according
+//! to [`WriterProperties`]. To encode columns on separate threads, use
+//! [`FileWriter`] together with one `Send` [`ColumnEncoder`] per leaf column;
+//! each encoder reuses its buffers across row groups via
+//! [`ColumnEncoder::recycle`] and remembers whether dictionary encoding paid
+//! off for its column.
 //!
-//!    LeafColumn ◀── LeafColumn::compute(field, array) ◀── Arrow RecordBatch
-//!         │
-//!         │ write(&leaf)  (encode data pages, intern dictionary)
-//!         │
-//!         ▼
-//! ┌───────────────┐
-//! │ ColumnEncoder │◀───────────────────────────────────────────────┐
-//! └───────┬───────┘                                                │
-//!         │                                                        │
-//!         │ finish_chunk()                                         │
-//!         │ (flush tail page, emit dictionary page & bloom filter) │
-//!         │                                                        │
-//!         ▼                                                        │
-//!    EncodedChunk (owned segments + close result)                  │
-//!         │                                                        │
-//!         │ in column order within each row group                  │
-//!         │                                                        │
-//!         ▼                                                        │
-//!    FileWriter::append_chunk(&mut chunk) ── then recycle(chunk) ──┘
-//!         │
-//!         └──▶ FileFramer ──▶ Parquet file bytes (W: Write)
-//! ```
-//!
-//! # Key Features
-//!
-//! - **Sequential and caller-scheduled encoding**: [`ParquetWriter`] writes
-//!   [`RecordBatch`](arrow_array::RecordBatch)es directly to any
-//!   [`std::io::Write`] sink with automatic row-group splitting; [`FileWriter`]
-//!   and `Send` [`ColumnEncoder`]s separate per-column encoding from file
-//!   assembly, with buffer recycling via [`ColumnEncoder::recycle`].
-//! - **Flat and nested Arrow types**: Writes primitives, decimals
-//!   (`Decimal32`–`Decimal256`), temporals, strings/binaries/views, Arrow
-//!   `Dictionary` and `RunEndEncoded` arrays, and nested `Struct`, `List*`,
-//!   `FixedSizeList`, and `Map` columns.
-//! - **Encodings and codecs**: Data Page v1 & v2, adaptive `RLE_DICTIONARY`
-//!   with early abandonment and fallback to `PLAIN`, `RLE`,
-//!   `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, and
-//!   `BYTE_STREAM_SPLIT`; all six compression codecs (`SNAPPY`, `ZSTD`,
-//!   `LZ4_RAW`, `LZ4`, `GZIP`, `BROTLI`) plus optional page CRC-32 checksums.
-//! - **Metadata and indexes**: Column and page statistics, Column & Offset
-//!   Index, Split Block Bloom Filters, embedded Arrow schema metadata, and
-//!   explicit Parquet schema overrides ([`ParquetWriterOptions`]).
-//! - **Zero-copy uncompressed fast path**: Encodes data pages into fixed
-//!   segments without reallocation, and borrows contiguous non-null `PLAIN`
-//!   page payloads directly from input Arrow buffers when uncompressed.
+//! Supports Data Page v1 and v2; flat primitives, decimals (`Decimal32` through
+//! `Decimal256`), temporals, strings/binaries/views, Arrow `Dictionary` and
+//! `RunEndEncoded` inputs, and nested `Struct`, `List*`, `FixedSizeList`, and
+//! `Map` columns; `PLAIN`, `RLE_DICTIONARY`, `RLE`, `DELTA_BINARY_PACKED`,
+//! `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, and `BYTE_STREAM_SPLIT`; all
+//! six Parquet compression codecs (`SNAPPY`, `ZSTD`, `LZ4_RAW`, `LZ4`, `GZIP`,
+//! `BROTLI`), optional page CRC-32 checksums, column and page statistics,
+//! Column and Offset Indexes, Split Block Bloom Filters, embedded Arrow schema
+//! metadata, and explicit Parquet schema overrides ([`ParquetWriterOptions`]).
+//! Content-defined chunking, `ALP`, and encryption are not implemented yet.
 //!
 //! # Example
 //!

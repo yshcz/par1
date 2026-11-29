@@ -85,14 +85,21 @@ closed_enum!(
     /// converted and logical types describe how to interpret it.
     #[expect(non_camel_case_types, reason = "spec names of the Parquet format")]
     enum Type {
+        /// 1-bit boolean.
         BOOLEAN = 0,
+        /// 32-bit signed integer.
         INT32 = 1,
+        /// 64-bit signed integer.
         INT64 = 2,
-        /// Deprecated, only written by legacy implementations.
+        /// 96-bit integer (deprecated; only written by legacy implementations).
         INT96 = 3,
+        /// 32-bit IEEE 754 floating-point value.
         FLOAT = 4,
+        /// 64-bit IEEE 754 floating-point value.
         DOUBLE = 5,
+        /// Variable-length byte array.
         BYTE_ARRAY = 6,
+        /// Fixed-length byte array whose width is given by the schema node.
         FIXED_LEN_BYTE_ARRAY = 7,
     }
 );
@@ -463,9 +470,13 @@ closed_enum!(
     /// Types of pages.
     #[expect(non_camel_case_types, reason = "spec names of the Parquet format")]
     enum PageType {
+        /// Data Page v1.
         DATA_PAGE = 0,
+        /// Index page (unused in the current Parquet format).
         INDEX_PAGE = 1,
+        /// Dictionary page.
         DICTIONARY_PAGE = 2,
+        /// Data Page v2.
         DATA_PAGE_V2 = 3,
     }
 );
@@ -474,8 +485,11 @@ closed_enum!(
     /// Whether the page minima and maxima of a column index are ordered, and
     /// in which direction.
     enum BoundaryOrder {
+        /// Page boundaries are not known to be ordered.
         UNORDERED = 0,
+        /// Page minima and maxima are in ascending order.
         ASCENDING = 1,
+        /// Page minima and maxima are in descending order.
         DESCENDING = 2,
     }
 );

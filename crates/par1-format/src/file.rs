@@ -145,6 +145,7 @@ pub struct FileFramer<W: Write> {
 /// tracked apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
+    /// Accepting row groups and column chunks.
     Open,
     /// The footer was written.
     Finished,

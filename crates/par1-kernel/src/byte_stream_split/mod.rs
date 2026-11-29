@@ -44,6 +44,7 @@ impl ByteStreamSplitEncoder {
         })
     }
 
+    /// Width of each encoded value in bytes.
     pub fn width(&self) -> usize {
         self.width
     }

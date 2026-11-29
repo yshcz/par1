@@ -3,7 +3,6 @@ name = "par1-arrow"
 version = { workspace = true }
 license = { workspace = true }
 description = "Shared Arrow <-> Parquet schema mapping, nested level computation, and leaf normalization for par1"
-authors = { workspace = true }
 repository = { workspace = true }
 documentation = "https://docs.rs/par1-arrow"
 categories = { workspace = true }

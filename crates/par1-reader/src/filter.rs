@@ -1,5 +1,9 @@
 //! Pushdown row filter primitives, organized in three tiers by how early the
-//! reader can evaluate them:
+//! reader can evaluate them.
+//!
+//! Row filter evaluation is not implemented yet: configuring a [`Filter`] on
+//! [`FileDecoderBuilder`](crate::FileDecoderBuilder) currently returns
+//! [`ParquetError::NYI`](par1_format::errors::ParquetError::NYI).
 //!
 //! 1. **Structured single-column predicates** ([`ColumnPredicate`]) —
 //!    inspected for statistics, page-index, bloom-filter, and dictionary

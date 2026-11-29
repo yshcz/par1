@@ -65,10 +65,13 @@ impl Layer {
 /// leaf array.
 #[derive(Debug)]
 pub struct Levels {
+    /// Definition level per value slot.
     pub def: Vec<u8>,
     /// `None` without repetition levels; shared by the leaves of a list.
     rep: Option<Arc<Vec<u8>>>,
+    /// Maximum definition level of this leaf.
     pub max_def: u8,
+    /// Maximum repetition level of this leaf.
     pub max_rep: u8,
     /// Top-level rows.
     pub rows: usize,
@@ -80,6 +83,7 @@ pub struct Levels {
 }
 
 impl Levels {
+    /// Repetition level per value slot, or `None` when `max_rep == 0`.
     pub fn rep(&self) -> Option<&[u8]> {
         self.rep.as_deref().map(Vec::as_slice)
     }
@@ -143,6 +147,7 @@ impl Levels {
 /// validity, and its levels.
 #[derive(Debug)]
 pub struct NestedLeaf {
+    /// Leaf values array with the write mask applied as its validity.
     pub array: ArrayRef,
     /// `None` for a leaf without repetition levels and with definition
     /// levels of at most 1, which is written like a flat column: its array's

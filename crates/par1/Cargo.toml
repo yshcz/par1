@@ -2,8 +2,7 @@
 name = "par1"
 version = { workspace = true }
 license = { workspace = true }
-description = "Arrow-rs compatible, alternative Apache Parquet implementation"
-authors = { workspace = true }
+description = "An alternative Apache Parquet implementation in Rust, compatible with arrow-rs"
 repository = { workspace = true }
 documentation = "https://docs.rs/par1"
 readme = "../../README.md"

@@ -115,8 +115,11 @@ pub enum BloomFilterCompression {
 pub struct BloomFilterHeader {
     /// The length of the bitset in bytes.
     pub num_bytes: i32,
+    /// The bloom filter algorithm.
     pub algorithm: BloomFilterAlgorithm,
+    /// The hash function used to map values to blocks and bits.
     pub hash: BloomFilterHash,
+    /// The compression applied to the bitset.
     pub compression: BloomFilterCompression,
 }
 

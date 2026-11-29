@@ -2,8 +2,7 @@
 name = "par1-writer"
 version = { workspace = true }
 license = { workspace = true }
-description = "High-performance Apache Parquet writer for Apache Arrow arrays"
-authors = { workspace = true }
+description = "Apache Parquet writer for Apache Arrow record batches"
 repository = { workspace = true }
 documentation = "https://docs.rs/par1-writer"
 categories = { workspace = true }

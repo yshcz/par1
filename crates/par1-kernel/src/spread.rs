@@ -65,10 +65,12 @@ impl<'a> Validity<'a> {
         })
     }
 
+    /// Total number of slots (valid and null).
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Whether there are no slots.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }

@@ -1,44 +1,43 @@
 # par1
 
-An `arrow-rs`-compatible, alternative Apache Parquet implementation in Rust.
+An alternative Apache Parquet implementation in Rust, compatible with `arrow-rs`.
 
 ## Workspace Structure
 
 ```text
                       ┌──────────────────────────────────────────┐
                       │                   par1                   │  Top-level facade
-                      └──────┬────────────────────────────┬──────┘
-                             │                            │
-                             │                (opt-in)    │
-                             │      ┌─────────────────────▼──────────────────┐
-                             │      │              par1-compat               │
-                             │      │  `arrow-rs` `parquet` metadata/props   │
-                             │      └───┬─────────────────┬──────────────────┘
-                             │          │                 │
-               ┌─────────────▼──────────▼──┐  ┌───────────▼─────────────┐
-               │        par1-writer        │  │       par1-reader       │
-               │   RecordBatch → Parquet   │  │   Parquet → RecordBatch │
-               └────┬────────┬────────┬────┘  └────┬────────┬───────┬───┘
-                    │        │        │            │        │       │
-                    │        │   ┌────▼────────────▼────┐   │       │
-                    │        │   │      par1-arrow      │   │       │
-                    │        │   │ Arrow ↔ Parquet map  │   │       │
-                    │        │   └──────────┬───────────┘   │       │
-                    │        │              │               │       │
-         ┌──────────▼──┐  ┌──▼──────────────▼──┐  ┌─────────▼───────▼──┐
-         │ par1-kernel │  │    par1-format     │  │   par1-compress    │
-         │             │  │                    │  │                    │
-         │ Encoding,   │  │ Schema, metadata,  │  │ SegmentBuf and     │
-         │ dict, stats │  │ Thrift R/W,        │  │ page compression   │
-         │ & levels    │  │ file framing       │  │ codecs             │
-         └─────────────┘  └────────────────────┘  └────────────────────┘
+                      └────┬────────────────┬───────────────┬────┘
+                           │                │ (opt-in)      │
+                           │    ┌───────────▼───────────┐   │
+                           │    │      par1-compat      │   │
+                           │    │  arrow-rs `parquet`   │   │
+                           │    └───────────┬───────────┘   │
+                           │                │               │
+                ┌──────────▼────────────────▼──┐     ┌──────▼──────────────────┐
+                │         par1-writer          │     │       par1-reader       │
+                │    RecordBatch → Parquet     │     │   Parquet → RecordBatch │
+                └────┬────────┬────────┬───────┘     └────┬────────┬───────┬───┘
+                     │        │        │                  │        │       │
+                     │        │   ┌────▼──────────────────▼────┐   │       │
+                     │        │   │         par1-arrow         │   │       │
+                     │        │   │    Arrow ↔ Parquet map     │   │       │
+                     │        │   └─────────────┬──────────────┘   │       │
+                     │        │                 │                  │       │
+          ┌──────────▼──┐  ┌──▼─────────────────▼──┐  ┌────────────▼───────▼──┐
+          │ par1-kernel │  │      par1-format      │  │     par1-compress     │
+          │             │  │                       │  │                       │
+          │ Encoding,   │  │ Schema, metadata,     │  │ SegmentBuf and page   │
+          │ dict, stats │  │ Thrift R/W, framing   │  │ compression codecs    │
+          │ & levels    │  │                       │  │                       │
+          └─────────────┘  └───────────────────────┘  └───────────────────────┘
 ```
 
 ### Crates
 
 - **`par1`** (`crates/par1`): Top-level facade re-exporting `format`, `kernel`, `compress`, `arrow`, `writer`, `reader`, and (with the opt-in `compat` feature) `compat` under a single set of feature flags.
 - **`par1-format`** (`crates/par1-format`): Parquet wire format: native types (`types`, `schema`, `statistics`, `metadata`, `errors`), the Thrift Compact Protocol (`thrift`) with page header serialization and decoding (`page_header`), footer and page index serialization and decoding (`metadata`), Split Block Bloom Filters (`bloom_filter`), and file framing (`FileFramer`).
-- **`par1-kernel`** (`crates/par1-kernel`): Bit-packing, RLE, PLAIN, delta, byte-stream-split, level, validity/compaction, dictionary interning, and byte statistics kernels (`bitpack`, `rle`, `plain`, `validity`, `stats`, `dict`, `delta`, `byte_stream_split`, `levels`, `spread`).
+- **`par1-kernel`** (`crates/par1-kernel`): Bit-packing, RLE, PLAIN, delta, byte-stream-split, level, validity/compaction, dictionary interning, and byte statistics kernels (`bitpack`, `rle`, `plain`, `validity`, `stats`, `dict`, `delta`, `byte_stream_split`, `levels`, `spread`, `cpu`).
 - **`par1-compress`** (`crates/par1-compress`): Page compression (`Compressor`), decompression (`Decompressor`), `SegmentBuf`, and optional codec crates (`snap`, `zstd`, `lz4_flex`, `flate2`, `brotli`).
 - **`par1-arrow`** (`crates/par1-arrow`): Bidirectional Arrow ↔ Parquet schema conversion (`schema`), nested definition and repetition level computation (`Levels`), leaf splitting (`LeafColumn`), and dictionary/REE normalization.
 - **`par1-writer`** (`crates/par1-writer`): Arrow `RecordBatch` to Parquet writer (`ParquetWriter`, `FileWriter`, `ColumnEncoder`, `EncodedChunk`).
@@ -60,7 +59,7 @@ An `arrow-rs`-compatible, alternative Apache Parquet implementation in Rust.
 | Standalone Thrift metadata | Implemented | Native Thrift Compact Protocol (`par1-format`): reading and writing of `FileMetaData`, `PageHeader`, `PageIndex`, and `BloomFilterHeader` |
 | Async I/O | Planned | Runtime-agnostic opt-in `async` feature for asynchronous reading and writing |
 | Modular encryption | Planned | Parquet Modular Encryption (PME) for footers, pages, and column chunks |
-| Upstream `parquet` compat | Partial | Opt-in conversions in both directions for `ParquetMetaData` (with statistics and `PageIndex`), `SchemaDescriptor`, and `WriterProperties`, and `ArrowWriter` / `FileWriter` with `parquet`'s types (`par1-compat`, or the `compat` feature of `par1`). `RowSelection` conversion is planned with the reader |
+| Upstream `parquet` compat | Partial | Opt-in conversions in both directions for `ParquetMetaData` (with statistics and `PageIndex`), `SchemaDescriptor`, and `WriterProperties`, and `ArrowWriter` / `FileWriter` with `parquet`'s types (`par1-compat`, or the `compat` feature of `par1`). `RowSelection` conversion is planned with filtering & pruning |
 
 ## Usage
 
@@ -211,8 +210,8 @@ The `writer` and `reader` benchmarks accept the following environment variables:
 - `PAR1_BENCH_WRITER_VERSION`: `1` (default) or `2` (Data Page v2).
 - `PAR1_BEST`: bypasses Criterion and runs `parquet` and `par1` alternately `N` times, reporting the fastest run of each.
 
-`scripts/ec2-bench` runs them on the x86_64 host, pinned to one core: `./scripts/ec2-bench run -- 'taskset -c 0 env PAR1_BENCH_ROWS=4194304 PAR1_BEST=7 cargo bench -p par1-bench --bench reader'`.
+`scripts/ec2-bench` provisions an on-demand x86_64 EC2 host in your AWS account (via SSM) and runs them pinned to one core: `./scripts/ec2-bench run -- 'taskset -c 0 env PAR1_BENCH_ROWS=4194304 PAR1_BEST=7 cargo bench -p par1-bench --bench reader'`.
 
 ## License
 
-Licensed under the Apache License, Version 2.0 ([LICENSE.txt](LICENSE.txt)).
+Licensed under the Apache License, Version 2.0 ([LICENSE.txt](https://github.com/yshcz/par1/blob/main/LICENSE.txt)).
