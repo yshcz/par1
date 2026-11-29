@@ -108,10 +108,28 @@ fn min_max_keys<const W: usize, const SIGNED: bool>(values: &[u8], acc: &mut Byt
         acc.merge(&back(min)[..W], &back(max)[..W], order);
     } else if W <= 16 {
         let flip = u128::from(SIGNED) << 127;
-        let (min, max) = values.iter().fold((u128::MAX, 0), |(lo, hi), v| {
-            let k = key16::<W>(v, flip);
-            (lo.min(k), hi.max(k))
-        });
+        let (mut min, mut max) = (u128::MAX, 0);
+        // The high 8 bytes of the keys of `min` and `max`: a value whose
+        // high bytes lie strictly between them changes neither, which is the
+        // common case, so only the others are compared in full
+        let (mut min_head, mut max_head) = (u64::MAX, 0);
+        let head_flip = u64::from(SIGNED) << 63;
+
+        for v in values {
+            let head = key8::<8>(v[..8].try_into().expect("W > 8"), head_flip);
+
+            if head <= min_head || head >= max_head {
+                let k = key16::<W>(v, flip);
+                if k < min {
+                    min = k;
+                    min_head = (k >> 64) as u64;
+                }
+                if k > max {
+                    max = k;
+                    max_head = (k >> 64) as u64;
+                }
+            }
+        }
 
         let back = |k: u128| (k ^ flip).to_be_bytes();
         acc.merge(&back(min)[..W], &back(max)[..W], order);
@@ -246,7 +264,7 @@ mod tests {
             for order in [Order::Unsigned, Order::Signed] {
                 let kernel = order.kernel(width);
 
-                for n in [0, 1, 2, 7, 100] {
+                for n in [0, 1, 2, 7, 100, 1000] {
                     for gen_ in 0..4 {
                         let values: Vec<u8> = (0..n * width)
                             .map(|i| match gen_ {
