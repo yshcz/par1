@@ -56,15 +56,12 @@ pub(crate) struct ByteArrayEncoder {
     page_values: usize,
     /// PLAIN-encoded bytes of the page's values.
     page_bytes: usize,
-    /// [`prefix_key`] of each dictionary value, with page statistics.
-    prefixes: Vec<u64>,
+    /// What page statistics of dictionary-encoded pages keep between pages.
+    extrema: KeyExtrema,
     chunk_min_max: ByteMinMax,
     gather: Gather,
     /// The Arrow dictionary whose entries [`ValueEncoder::check_array`] checked last.
     checked_entries: Cached,
-    /// Whether each key is in the page, and the keys that are, for page statistics.
-    seen: Vec<bool>,
-    page_keys: Vec<u32>,
     hashes: Option<Box<ChunkHashes>>,
 }
 
@@ -94,12 +91,10 @@ impl ByteArrayEncoder {
             fallback: Fallback::try_new(descr, props)?,
             page_values: 0,
             page_bytes: 0,
-            prefixes: Vec::new(),
+            extrema: KeyExtrema::default(),
             chunk_min_max: ByteMinMax::default(),
             gather: Gather::default(),
             checked_entries: Cached::default(),
-            seen: Vec::new(),
-            page_keys: Vec::new(),
             hashes: None,
         })
     }
@@ -344,7 +339,7 @@ impl ValueEncoder for ByteArrayEncoder {
     fn discard_dictionary(&mut self) {
         self.dict.discard();
         self.gather.remap.clear();
-        self.prefixes.clear();
+        self.extrema.clear();
         self.page_values = 0;
         self.page_bytes = 0;
     }
@@ -413,13 +408,7 @@ impl ValueEncoder for ByteArrayEncoder {
 
             // Chunk-only statistics come from the dictionary in `take_chunk_statistics`
             let min_max = if want_stats && self.config.statistics == EnabledStatistics::Page {
-                key_min_max(
-                    &self.dict.values,
-                    &self.dict.keys,
-                    &mut self.prefixes,
-                    &mut self.seen,
-                    &mut self.page_keys,
-                )
+                key_min_max(&self.dict.values, &self.dict.keys, &mut self.extrema)
             } else {
                 None
             };
@@ -503,41 +492,101 @@ impl ValueEncoder for ByteArrayEncoder {
         self.fallback.clear();
         self.page_values = 0;
         self.page_bytes = 0;
-        self.prefixes.clear();
+        self.extrema.clear();
         self.chunk_min_max.clear();
     }
 }
 
-/// The smallest and largest of the values of `keys` in `dict`, marking them in
-/// `seen` and collecting them in `page_keys` when that is cheaper than comparing
-/// every key. `prefixes` caches the [`prefix_key`] of every value, which decides most
-/// comparisons without reading the value.
+/// Pages without new values that lack the dictionary's smallest or largest value,
+/// beyond the pages that have both, after which they are no longer looked for.
+const MAX_EXTREMA_MISSES: usize = 4;
+
+/// What [`key_min_max`] keeps between the pages of a dictionary.
+#[derive(Debug, Default)]
+struct KeyExtrema {
+    /// [`prefix_key`] of each dictionary value.
+    prefixes: Vec<u64>,
+    /// Whether each key is in the page, and the keys that are.
+    seen: Vec<bool>,
+    page_keys: Vec<u32>,
+    /// Keys of the smallest and largest dictionary value, which every page so far
+    /// held between them.
+    ids: Option<(u32, u32)>,
+    hits: usize,
+    misses: usize,
+}
+
+impl KeyExtrema {
+    fn clear(&mut self) {
+        self.prefixes.clear();
+        self.ids = None;
+        self.hits = 0;
+        self.misses = 0;
+    }
+}
+
+/// Whether `keys` has both `a` and `b`, looked for in chunks that vectorize.
+fn has_both(keys: &[u32], a: u32, b: u32) -> bool {
+    let (mut has_a, mut has_b) = (false, false);
+    for chunk in keys.chunks(256) {
+        let (x, y) = chunk.iter().fold((0u32, 0u32), |(x, y), &k| {
+            (x | u32::from(k == a), y | u32::from(k == b))
+        });
+        (has_a, has_b) = (has_a | (x != 0), has_b | (y != 0));
+        if has_a && has_b {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// The smallest and largest of the values of `keys` in `dict`.
+///
+/// A page without new values that has the dictionary's smallest and largest value has
+/// them as its own, found by a search for their keys. Otherwise the page's keys are
+/// marked in `seen` and collected in `page_keys` when that is cheaper than comparing
+/// every key; [`KeyExtrema::prefixes`] decides most comparisons without reading the
+/// value.
 fn key_min_max<'d>(
     dict: &'d ByteDictionary,
     keys: &[u32],
-    prefixes: &mut Vec<u64>,
-    seen: &mut Vec<bool>,
-    page_keys: &mut Vec<u32>,
+    ex: &mut KeyExtrema,
 ) -> Option<(&'d [u8], &'d [u8])> {
     let distinct = dict.len();
+    let (first_page, fresh) = (ex.prefixes.is_empty(), ex.prefixes.len() < distinct);
 
-    for k in prefixes.len()..distinct {
-        prefixes.push(prefix_key(dict.value(k as u32)));
+    if !fresh
+        && let Some((lo, hi)) = ex.ids
+        && ex.misses <= ex.hits + MAX_EXTREMA_MISSES
+    {
+        if has_both(keys, lo, hi) {
+            ex.hits += 1;
+            return Some((dict.value(lo), dict.value(hi)));
+        }
+
+        ex.misses += 1;
+    }
+
+    for k in ex.prefixes.len()..distinct {
+        ex.prefixes.push(prefix_key(dict.value(k as u32)));
     }
 
     let candidates = if 2 * distinct < keys.len() {
         // Marking the page's keys takes one store per value, after which each
         // distinct key is compared once
-        seen.clear();
-        seen.resize(distinct, false);
+        ex.seen.clear();
+        ex.seen.resize(distinct, false);
 
         for &k in keys {
-            seen[k as usize] = true;
+            ex.seen[k as usize] = true;
         }
 
-        page_keys.clear();
-        page_keys.extend((0..distinct as u32).filter(|&k| seen[k as usize]));
-        page_keys.as_slice()
+        let seen = &ex.seen;
+        ex.page_keys.clear();
+        ex.page_keys
+            .extend((0..distinct as u32).filter(|&k| seen[k as usize]));
+        ex.page_keys.as_slice()
     } else {
         keys
     };
@@ -545,6 +594,7 @@ fn key_min_max<'d>(
     let (&first, rest) = candidates.split_first()?;
     let mut acc = Extremes::new(dict.value(first));
     let (mut lo, mut hi) = acc.heads();
+    let (mut min_id, mut max_id) = (first, first);
     let mut prev = first;
     for &k in rest {
         // Runs of a key, as in sorted columns, are compared once
@@ -553,13 +603,32 @@ fn key_min_max<'d>(
         }
 
         prev = k;
-        let p = prefixes[k as usize];
+        let p = ex.prefixes[k as usize];
 
         if p <= lo || p >= hi {
-            acc.push_with_head(dict.value(k), p);
+            let v = dict.value(k);
+            acc.push_with_head(v, p);
             (lo, hi) = acc.heads();
+            // Dictionary values are distinct slices of its page
+            if std::ptr::eq(acc.min, v) {
+                min_id = k;
+            }
+            if std::ptr::eq(acc.max, v) {
+                max_id = k;
+            }
         }
     }
+
+    // The page has every new value, so its extrema and those of the earlier pages are
+    // the dictionary's
+    ex.ids = match ex.ids {
+        None if first_page => Some((min_id, max_id)),
+        None => None,
+        Some((l, h)) => Some((
+            if dict.value(l) <= acc.min { l } else { min_id },
+            if dict.value(h) >= acc.max { h } else { max_id },
+        )),
+    };
 
     Some((acc.min, acc.max))
 }
@@ -712,6 +781,63 @@ mod tests {
         }
 
         assert!(checked > 100);
+    }
+
+    /// Page extrema from the dictionary's extrema, or from the page's keys, against
+    /// those of the page's values, over pages with and without new values.
+    #[test]
+    fn key_min_max_matches_page_values() {
+        use par1_kernel::dict::ByteDictionary;
+
+        let mut rng = StdRng::seed_from_u64(7);
+        let (mut hits, mut misses) = (0, 0);
+        for round in 0..200 {
+            let distinct = rng.random_range(1..40);
+            let pool: Vec<Vec<u8>> = (0..distinct)
+                .map(|_| {
+                    let len = rng.random_range(0..12);
+                    (0..len).map(|_| rng.random_range(b'a'..b'e')).collect()
+                })
+                .collect();
+
+            let mut dict = ByteDictionary::new();
+            let mut ex = super::KeyExtrema::default();
+            let mut known = 1 + rng.random_range(0..distinct);
+            for _ in 0..rng.random_range(1..12) {
+                // Later pages may draw from more of the pool, adding new values
+                if rng.random_bool(0.3) {
+                    known = (known + rng.random_range(1..4)).min(distinct);
+                }
+                let n = rng.random_range(1..60);
+                let page: Vec<&[u8]> = match round % 3 {
+                    0 => (0..n)
+                        .map(|_| pool[rng.random_range(0..known)].as_slice())
+                        .collect(),
+                    _ => {
+                        let s = rng.random_range(0..known);
+                        let e = rng.random_range(s..known) + 1;
+                        (0..n).map(|i| pool[s + i % (e - s)].as_slice()).collect()
+                    }
+                };
+
+                let mut data = Vec::new();
+                let mut offsets = vec![0i32];
+                for v in &page {
+                    data.extend_from_slice(v);
+                    offsets.push(data.len() as i32);
+                }
+
+                let mut keys = Vec::new();
+                dict.intern_offsets(&offsets, &data, &mut keys).unwrap();
+                let got = super::key_min_max(&dict, &keys, &mut ex).unwrap();
+                let want = (*page.iter().min().unwrap(), *page.iter().max().unwrap());
+                assert_eq!(got, want, "round {round}");
+            }
+
+            (hits, misses) = (hits + ex.hits, misses + ex.misses);
+        }
+
+        assert!(hits > 100 && misses > 10, "{hits} {misses}");
     }
 
     /// The bound reserved for a page holds every write of its encoding,
