@@ -10,8 +10,10 @@
 //!
 //! [`ByteStreamSplitDecoder`] gathers the values `pos..pos + n` back from the
 //! streams, from any position of the page: widths 2 and 4 in one loop over
-//! the streams zipped, which LLVM turns into interleaving stores; width 8 in
-//! two such passes per block (pairs of streams, then 4 streams of pairs);
+//! the streams zipped, a byte stored at a time, with no bounds check or
+//! branch in it, the shape the compiler vectorizes into interleaving
+//! stores; width 8 in two such passes per block (pairs of streams, then 4
+//! streams of pairs);
 //! widths 3, 5, 6, 7, 12, 16 and 32 a group of 16 values at a time with the
 //! width known at compile time; and any other width a stream at a time over
 //! blocks of values.
@@ -320,8 +322,10 @@ fn gather4(page: &[u8], count: usize, at: usize, dst: &mut [MaybeUninit<u8>]) {
     let n = dst.len() / 4;
     let s: [&[u8]; 4] = std::array::from_fn(|k| stream(page, count, k, at, n));
     let values = dst.as_chunks_mut::<4>().0.iter_mut();
-    // Four stores of a byte each, which LLVM turns into an interleaving
-    // store; a store of the 4 bytes as one array it builds out of shifts
+    // Four stores of a byte each, not one of the 4 bytes as an array: the
+    // first is the shape that vectorized into interleaving stores when
+    // measured, the second was built out of shifts. The zips bound the
+    // loop: no index may be added to it
     for ((((v, &a), &b), &c), &d) in values.zip(s[0]).zip(s[1]).zip(s[2]).zip(s[3]) {
         v[0].write(a);
         v[1].write(b);
@@ -330,10 +334,12 @@ fn gather4(page: &[u8], count: usize, at: usize, dst: &mut [MaybeUninit<u8>]) {
     }
 }
 
-/// [`gather_w`] for 8-byte values in two passes per block, which LLVM turns
-/// into 2-way and 4-way interleaving stores: streams `k` and `k + 4` into
-/// pairs, then the 4 streams of pairs into the values, whose 4-byte halves
-/// are byte `j` of each of them in turn.
+/// [`gather_w`] for 8-byte values in two passes per block, each of the
+/// shape of [`gather4`] (zipped streams, a byte or a pair stored at a time,
+/// no bounds check in the loop), which vectorizes into 2-way and 4-way
+/// interleaving stores: streams `k` and `k + 4` into pairs, then the 4
+/// streams of pairs into the values, whose 4-byte halves are byte `j` of
+/// each of them in turn.
 #[inline(never)]
 fn gather8(page: &[u8], count: usize, at: usize, dst: &mut [MaybeUninit<u8>]) {
     let n = dst.len() / 8;

@@ -327,30 +327,57 @@ impl Pages {
             )));
         };
 
+        // Before anything is allocated or filled for it, a claim the codec
+        // cannot make of the values is an error
+        decompressor.check_claim(values, values_len)?;
+
         let len = body.uncompressed_size;
         let mut out = match self.last.take().map(Buffer::into_vec::<u8>) {
             Some(Ok(out)) => out,
             _ => Vec::new(),
         };
-        if len <= out.capacity() {
+        let decompressed = if !decompressor.bounds_claims() {
+            // A claim the codec does not bound is not allocated: the page
+            // grows as the stream fills it
+            out.clear();
+            reserve_page(&mut out, levels).and_then(|()| {
+                out.extend_from_slice(level_bytes);
+                decompressor.decompress_checked(values, values_len, &mut out)
+            })
+        } else if len <= out.capacity() {
             // The bytes of the last page are initialized: the codec writes
             // over them, and only those past them are zero-filled
             out.resize(len, 0);
             let (front, rest) = out.split_at_mut(levels);
             front.copy_from_slice(level_bytes);
-            decompressor.decompress_into(values, rest)?;
+            decompressor.decompress_checked_into(values, rest)
         } else {
             out.clear();
-            out.try_reserve_exact(len)
-                .map_err(|e| general(format!("cannot allocate a page of {len} bytes: {e}")))?;
-            out.extend_from_slice(level_bytes);
-            decompressor.decompress(values, values_len, &mut out)?;
-        }
+            reserve_page(&mut out, len).and_then(|()| {
+                out.extend_from_slice(level_bytes);
+                decompressor.decompress_checked(values, values_len, &mut out)
+            })
+        };
 
+        // Kept for the next page even on an error, which may not end the
+        // read
         let buffer = Buffer::from_vec(out);
         self.last = Some(buffer.clone());
-        Ok(buffer)
+        decompressed.map(|()| buffer)
     }
+
+    /// The capacity of the buffer the next page decompresses into, for
+    /// tests.
+    #[cfg(test)]
+    fn kept_capacity(&self) -> usize {
+        self.last.as_ref().map_or(0, Buffer::capacity)
+    }
+}
+
+/// Reserves exactly `len` more bytes of `out`, for a page.
+fn reserve_page(out: &mut Vec<u8>, len: usize) -> Result<()> {
+    out.try_reserve_exact(len)
+        .map_err(|e| general(format!("cannot allocate a page of {len} bytes: {e}")))
 }
 
 #[cfg(test)]
@@ -395,6 +422,13 @@ mod tests {
         out
     }
 
+    /// The pages of `chunk`, of `num_values` values in `codec`, of at most
+    /// `max_page_size` bytes.
+    fn pages(chunk: Vec<u8>, num_values: u64, codec: CompressionCodec, max: usize) -> Pages {
+        let decompressor = Decompressor::try_new(codec).unwrap();
+        Pages::new(Bytes::from(chunk), 4, num_values, decompressor, max, false)
+    }
+
     /// The bodies of the data pages of `chunk`, of `num_values` values in
     /// `codec`.
     fn bodies(
@@ -403,16 +437,7 @@ mod tests {
         codec: CompressionCodec,
         always: bool,
     ) -> Result<Vec<Vec<u8>>> {
-        let decompressor = Decompressor::try_new(codec)?;
-        let mut pages = Pages::new(
-            Bytes::from(chunk),
-            4,
-            num_values,
-            decompressor,
-            1 << 20,
-            false,
-        )
-        .with_v2_always_compressed(always);
+        let mut pages = pages(chunk, num_values, codec, 1 << 20).with_v2_always_compressed(always);
         let mut out = Vec::new();
         while let Some(page) = pages.next()? {
             if let Page::Data(header) = page {
@@ -420,6 +445,103 @@ mod tests {
             }
         }
         Ok(out)
+    }
+
+    /// The codecs the crate is built with, as the writer takes them.
+    fn codecs() -> Vec<Compression> {
+        [
+            Compression::SNAPPY,
+            Compression::GZIP(Default::default()),
+            Compression::BROTLI(Default::default()),
+            Compression::LZ4,
+            Compression::ZSTD(Default::default()),
+            Compression::LZ4_RAW,
+        ]
+        .into_iter()
+        .filter(|&c| Decompressor::try_new(c).is_ok())
+        .collect()
+    }
+
+    /// `plain` compressed with `codec`.
+    fn compressed(codec: Compression, plain: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        Compressor::try_new(codec)
+            .unwrap()
+            .unwrap()
+            .compress(plain, &mut out)
+            .unwrap();
+        out
+    }
+
+    /// A Data Page v1 of `num_values` values, of the body `body` that claims
+    /// `uncompressed` bytes.
+    fn v1_page(num_values: u32, body: &[u8], uncompressed: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_data_page_v1_header(
+            &mut out,
+            &DataPageV1Header {
+                uncompressed_size: uncompressed,
+                compressed_size: body.len(),
+                crc: None,
+                num_values,
+                encoding: Encoding::PLAIN,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            },
+        )
+        .unwrap();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// Finding: a page whose 6 bytes claimed 64 MiB uncompressed was
+    /// allocated at 64 MiB before the codec's check of the claim rejected
+    /// it; and a page claiming less than the buffer of the pages before it
+    /// was zero-filled first. The claim is now checked first, for every
+    /// codec, and the codec without a bound on its expansion (Brotli) grows
+    /// the page as its stream fills it.
+    #[test]
+    fn claims_are_checked_before_pages_are_allocated_or_filled() {
+        let claim = 64 << 20;
+        let hostile = [0x1b, 0xff, 0xff, 0x7f, 0x40, 0x02];
+        for codec in codecs() {
+            let id = CompressionCodec::from(codec);
+            // The page alone: no buffer to reuse
+            let mut p = pages(v1_page(1, &hostile, claim), 1, id, 1 << 30);
+            let Some(Page::Data(header)) = p.next().unwrap() else {
+                panic!("{codec:?}: not a data page");
+            };
+            assert!(p.body(&header.body).is_err(), "{codec:?}");
+            assert!(
+                p.kept_capacity() <= 64 << 10,
+                "{codec:?}: {}",
+                p.kept_capacity()
+            );
+
+            // After a page of 1 MiB and one of 4 bytes, whose buffer is
+            // reused: a claim within it is not zero-filled
+            let big = vec![7u8; 1 << 20];
+            let chunk = [
+                v1_page(1, &compressed(codec, &big), big.len()),
+                v1_page(1, &compressed(codec, &[1, 2, 3, 4]), 4),
+                v1_page(1, &hostile, 1 << 20),
+            ]
+            .concat();
+            let mut p = pages(chunk, 3, id, 1 << 30);
+            for want in [big.len(), 4] {
+                let Some(Page::Data(header)) = p.next().unwrap() else {
+                    panic!("{codec:?}: not a data page");
+                };
+                assert_eq!(p.body(&header.body).unwrap().len(), want, "{codec:?}");
+            }
+            let Some(Page::Data(header)) = p.next().unwrap() else {
+                panic!("{codec:?}: not a data page");
+            };
+            assert!(p.body(&header.body).is_err(), "{codec:?}");
+            let kept = p.last.as_ref().map_or(0, Buffer::len);
+            assert!(kept <= 64 << 10, "{codec:?}: {kept} bytes filled");
+        }
     }
 
     fn plain(values: &[i32]) -> Vec<u8> {
@@ -457,22 +579,21 @@ mod tests {
 
     /// The bodies of pages of every size in turn, each decompressed into the
     /// buffer of the page before it once that is free (larger, smaller, or
-    /// with levels in front), are those written; and so on every prefix of
-    /// the chunk, until it errs.
-    #[cfg(feature = "snap")]
+    /// with levels in front), are those written, in every codec; and so on
+    /// every prefix of the chunk, until it errs.
     #[test]
     fn reused_page_buffers_hold_each_page_exactly() {
+        for codec in codecs() {
+            reused_page_buffers_of(codec);
+        }
+    }
+
+    fn reused_page_buffers_of(codec: Compression) {
         let page = |n: u32, levels: &[u8]| {
             let values: Vec<i32> = (0..n).map(|i| i32::try_from(i * 31 + n).unwrap()).collect();
             let plain = plain(&values);
             let mut body = levels.to_vec();
-            let mut compressed = Vec::new();
-            Compressor::try_new(Compression::SNAPPY)
-                .unwrap()
-                .unwrap()
-                .compress(&plain, &mut compressed)
-                .unwrap();
-            body.extend_from_slice(&compressed);
+            body.extend_from_slice(&compressed(codec, &plain));
             let mut out = Vec::new();
             write_data_page_v2_header(
                 &mut out,
@@ -507,10 +628,17 @@ mod tests {
         let (pages, want): (Vec<_>, Vec<_>) = shapes.iter().map(|&(n, l)| page(n, l)).unzip();
         let rows: u64 = shapes.iter().map(|&(n, _)| u64::from(n)).sum();
         let chunk = pages.concat();
-        let snappy = CompressionCodec::SNAPPY;
-        assert_eq!(bodies(chunk.clone(), rows, snappy, false).unwrap(), want);
+        let id = CompressionCodec::from(codec);
+        assert_eq!(
+            bodies(chunk.clone(), rows, id, false).unwrap(),
+            want,
+            "{codec:?}"
+        );
         for len in 0..chunk.len() {
-            assert!(bodies(chunk[..len].to_vec(), rows, snappy, false).is_err());
+            assert!(
+                bodies(chunk[..len].to_vec(), rows, id, false).is_err(),
+                "{codec:?} {len}"
+            );
         }
     }
 

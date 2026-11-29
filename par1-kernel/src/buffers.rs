@@ -14,9 +14,11 @@ const SLACK: usize = 16;
 
 /// Copies `value` to `dst`: from 16 to 128 bytes in two moves of 16, 32 or
 /// 64 bytes, its head and its tail, which may overlap, rather than with a
-/// call to `memcpy`, whose cost dominates the copy of a value this short.
-/// The size classes keep the bytes stored close to the length of the value:
-/// the stores, more than the loads, bound these copies (measured).
+/// call to `memcpy`, which costs more than the copy of a value this short.
+/// Each move ends within the `value.len()` bytes of `dst`. The size classes
+/// keep the bytes stored close to the length of the value, as the stores
+/// bound these copies more than the loads: a shape chosen by measurement,
+/// which a change of the classes should be measured against.
 ///
 /// # Safety
 ///
@@ -90,8 +92,8 @@ unsafe fn copy_value(value: &[u8], dst: *mut u8) {
 
 /// Appends the `p` bytes of `values` from `from`, then `suffix`, to
 /// `values`: a value that shares a prefix with one before it. Copies with
-/// [`copy_any`] rather than two calls to `memcpy`, whose cost dominates
-/// the copy of values this short (measured).
+/// [`copy_any`] rather than two calls to `memcpy`, which cost more than the
+/// copies of values this short: both copies must stay inline.
 ///
 /// Fails if those `p` bytes are not all in `values`, or the allocation
 /// fails; then `values` is unchanged.
@@ -149,8 +151,9 @@ pub(crate) fn append_two(values: &mut Vec<u8>, prefix: &[u8], suffix: &[u8]) -> 
 }
 
 /// [`copy_value`], with values below 16 bytes in two moves of 4 or 8
-/// bytes (a byte at a time below 4) too: kept apart, as the arms ahead of
-/// the others slow the copies of [`ByteOut::push`] down (measured).
+/// bytes (a byte at a time below 4) too. Kept apart from [`copy_value`],
+/// which [`ByteOut::push`] calls only for values past 16 bytes: arms for
+/// shorter values ahead of its own slowed those copies when measured.
 ///
 /// # Safety
 ///

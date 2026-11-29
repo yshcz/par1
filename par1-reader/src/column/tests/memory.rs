@@ -247,3 +247,71 @@ fn page_sizes_of_the_footer_are_not_trusted() {
     let err = r.read(1000).unwrap_err().to_string();
     assert!(err.contains("limit of 1000 bytes"), "{err}");
 }
+
+/// Finding: a read of dictionary-encoded byte arrays reserved the mean
+/// length of the dictionary's values times the values of the call (up to
+/// 16 MiB), and the array kept that capacity: a chunk of empty strings and
+/// one of 2 MiB returned batches of no value bytes that held 16 MiB each.
+/// An array now holds at most about twice its bytes, for every byte-array
+/// family.
+#[test]
+fn arrays_keep_no_reservation_they_do_not_use() {
+    let mut rng = StdRng::seed_from_u64(33);
+    let rows = 3 * 8192;
+    let long = "x".repeat(2 << 20);
+    let values: Vec<&str> = (0..rows)
+        .map(|r| if r + 1 == rows { long.as_str() } else { "" })
+        .collect();
+    let array: ArrayRef = Arc::new(StringArray::from(values));
+    let settings = Settings {
+        v2: false,
+        dictionary: true,
+        dictionary_page_size: 4 << 20,
+        data_page_size: 1 << 20,
+        page_rows: 20_000,
+        write_batch: 1024,
+        codec: "zstd",
+        row_group_rows: 1 << 20,
+        required: true,
+        encoding: None,
+        ..Settings::random(&mut rng)
+    };
+    let file = write_arrow_rs(&array, &settings, &mut rng);
+    assert!(file.len() < 1 << 20, "{}", file.len());
+    let chunk = &chunks(&file)[0];
+    for target in [DataType::Utf8, DataType::LargeUtf8, DataType::Binary] {
+        let mut reader = chunk.reader(&target).unwrap();
+        let mut at = 0;
+        while at < rows {
+            let got = reader.read(8192).unwrap();
+            assert_eq!(
+                got.as_ref(),
+                arrow_cast_like(&array.slice(at, got.len()), &target).as_ref()
+            );
+            let data = got.to_data();
+            let bytes = &data.buffers()[1];
+            assert!(
+                bytes.capacity() <= 2 * bytes.len() + (64 << 10),
+                "{target} at {at}: {} bytes held for {}",
+                bytes.capacity(),
+                bytes.len()
+            );
+            let offsets = &data.buffers()[0];
+            assert!(offsets.capacity() <= 2 * offsets.len() + (64 << 10));
+            at += got.len();
+        }
+    }
+}
+
+/// The strings `a` as an array of `target`, `Utf8`, `LargeUtf8` or
+/// `Binary`.
+fn arrow_cast_like(a: &ArrayRef, target: &DataType) -> ArrayRef {
+    let strings = a.as_string::<i32>();
+    match target {
+        DataType::LargeUtf8 => Arc::new(arrow_array::LargeStringArray::from_iter(strings)),
+        DataType::Binary => Arc::new(arrow_array::BinaryArray::from_iter(
+            strings.iter().map(|s| s.map(str::as_bytes)),
+        )),
+        _ => Arc::clone(a),
+    }
+}

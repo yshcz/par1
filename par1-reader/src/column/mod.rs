@@ -469,6 +469,19 @@ impl LeafReader {
         self.inner.held(values)
     }
 
+    /// The levels in the buffer of levels ahead, and the room it holds,
+    /// for tests.
+    #[cfg(test)]
+    pub(crate) fn ahead_buffer(&self) -> (usize, usize) {
+        self.inner.ahead_buffer()
+    }
+
+    /// The estimated bytes of the next row, whole or not, without the
+    /// value bytes and the rows after it.
+    pub(crate) fn first_row(&self) -> u64 {
+        self.inner.first_row()
+    }
+
     /// The estimated bytes of the next `rows` rows, at most those ready.
     pub(crate) fn bytes(&self, rows: usize) -> u64 {
         self.inner.bytes(rows)

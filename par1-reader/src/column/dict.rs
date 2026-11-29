@@ -36,22 +36,35 @@
 //! A batch holds the slots of one kind of page: keys of one dictionary, or
 //! values. A flat column ends the batch where the kind changes (a read may
 //! return fewer rows than asked for); a leaf of a nested field, whose reads
-//! hold the rows they are asked for, keeps the slots before the change as
-//! values and builds the batch's dictionary from all of them. The slots of
-//! a required leaf under a null struct, valid in its array but without a
-//! value, take key 0 and add no value to that dictionary, but the default
-//! of the value type when it would be empty.
+//! hold the rows they are asked for, ends a segment of slots there instead
+//! and builds the batch's dictionary as segments end ([`Segments`]). A
+//! segment of keys or indices is never expanded to a value per slot: its
+//! indices are renumbered and each entry of the dictionary they select is
+//! interned once into the batch's dictionary, as are the values of a
+//! segment of other pages; the batch's slots hold ids of that dictionary.
+//! The slots of a required leaf under a null struct, valid in its array but
+//! without a value, take key 0 and add no value to that dictionary, but the
+//! default of the value type when it would be empty.
+//!
+//! # Memory
+//!
+//! What a slot holds while its batch is built is a few integers (its key,
+//! its index or id, the id it is renumbered to) and, for a slot of other
+//! pages, its value: never a copy of a dictionary's value. A distinct value
+//! adds its copy in the batch's dictionary and its share of the interner.
+//! `crate::nested` estimates a slot of a dictionary leaf at all of it.
+//! Every buffer whose length a count of the file chooses is reserved
+//! fallibly, and the arrays of values built here are sized before they are
+//! filled.
 
 use std::sync::{Arc, OnceLock};
 
 use arrow_array::types::*;
-use arrow_array::{
-    Array, ArrayRef, DictionaryArray, PrimitiveArray, make_array, new_empty_array, new_null_array,
-};
+use arrow_array::{Array, ArrayRef, DictionaryArray, PrimitiveArray, make_array, new_empty_array};
 use arrow_buffer::bit_chunk_iterator::UnalignedBitChunk;
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, Buffer, NullBuffer, ScalarBuffer};
 use arrow_data::ArrayData;
-use arrow_data::transform::MutableArrayData;
+use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_schema::DataType;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
@@ -216,17 +229,35 @@ impl KeyBuf {
         })
     }
 
-    /// The keys, as positions in the dictionary, and clears them.
-    fn take_positions(&mut self) -> Vec<usize> {
-        with_keys!(self, v: _K => std::mem::take(v).into_iter().map(|k| k as usize).collect())
+    /// Interns the keys into `local`, a dictionary of indices of values in
+    /// `range`, appending an id per key to `ids`.
+    fn intern(
+        &self,
+        local: &mut FixedDictionary<u32>,
+        range: Option<(u32, u32)>,
+        ids: &mut Vec<u32>,
+    ) -> Result<()> {
+        let mut block = [0u32; BLOCK];
+        with_keys!(self, v: _K => {
+            for keys in v.chunks(BLOCK) {
+                for (b, &k) in block.iter_mut().zip(keys) {
+                    // Keys are indices of a dictionary page, of `u32`
+                    *b = k as usize as u32;
+                }
+                local.intern(block.get(..keys.len()).unwrap_or_default(), range, ids)?;
+            }
+        });
+        Ok(())
     }
 
     /// Replaces the keys with `ids`, of at most [`Self::entries`] values.
-    fn set(&mut self, ids: &[u32]) {
+    fn set(&mut self, ids: &[u32]) -> Result<()> {
         with_keys!(self, v: K => {
             v.clear();
+            super::chunk::reserve(v, ids.len())?;
             v.extend(ids.iter().map(|&i| <K as Key>::from_index(i)));
         });
+        Ok(())
     }
 
     /// The dictionary array of the keys and `values`, with the validity
@@ -287,8 +318,8 @@ pub(super) struct DictFamily<F: Family> {
     start: usize,
     /// The null slots while the batch has no kind.
     nulls: usize,
-    /// The values of the slots before the current kind, for a leaf.
-    segments: Vec<ArrayRef>,
+    /// The dictionary of the slots before the current kind, for a leaf.
+    segments: Segments,
     /// Whether a batch ends where the kind of page changes: a flat column.
     short_reads: bool,
     /// For a leaf, once a slot of the batch is null, which slots are: the
@@ -345,7 +376,7 @@ impl<F: Family> DictFamily<F> {
             len: 0,
             start: 0,
             nulls: 0,
-            segments: Vec::new(),
+            segments: Segments::default(),
             short_reads,
             slots: None,
             reserve: 0,
@@ -470,38 +501,84 @@ impl<F: Family> DictFamily<F> {
         }
     }
 
-    /// Takes the slots of the current kind as values, into `segments`.
+    /// Ends the segment of the slots of the current kind: interns their
+    /// values into the batch's dictionary (see [`Segments`]).
     fn close_segment(&mut self) -> Result<()> {
-        let n = self.len - self.start;
-        let values = match self.kind {
-            None => return Ok(()),
-            Some(Kind::Values) => self.inner.finish(n, None)?,
-            Some(Kind::Keys) => {
-                let positions = self.keys.take_positions();
-                self.select(&positions)?
-            }
-            Some(Kind::Indices) => {
-                let positions: Vec<usize> = std::mem::take(&mut self.indices)
-                    .into_iter()
-                    .map(|i| i as usize)
-                    .collect();
-                self.select(&positions)?
-            }
+        let Some(kind) = self.kind else {
+            return Ok(());
         };
-        self.segments.push(values);
+        let n = self.len - self.start;
+        if !self.segments.open {
+            self.segments.open = true;
+            self.interner.clear();
+        }
+        super::chunk::reserve(&mut self.segments.ids, n)?;
+        match kind {
+            Kind::Values => {
+                // Sized for the batch, not the segment: copied if kept
+                let values = self.inner.finish(n, None)?;
+                let mut ids = std::mem::take(&mut self.segments.ids);
+                let added = self
+                    .segments
+                    .add(&mut self.interner, values, false, &mut ids);
+                self.segments.ids = ids;
+                added?;
+            }
+            Kind::Keys | Kind::Indices => self.close_keys(kind, n)?,
+        }
         self.kind = None;
         self.start = self.len;
         self.dict = None;
         Ok(())
     }
 
-    /// The values of the dictionary of the batch at `positions`, valid
-    /// unless the dictionary is empty: then they are of null slots only.
-    fn select(&self, positions: &[usize]) -> Result<ArrayRef> {
-        match &self.dict {
-            Some((_, values)) if !values.is_empty() => take(values, positions),
-            _ => Ok(new_null_array(&self.value_type, positions.len())),
+    /// [`Self::close_segment`] of `n` keys or indices of the dictionary of
+    /// the batch: each entry they select is interned once, and the slots
+    /// take its id.
+    fn close_keys(&mut self, kind: Kind, n: usize) -> Result<()> {
+        let values = match &self.dict {
+            Some((_, values)) => Arc::clone(values),
+            None => new_empty_array(&self.value_type),
+        };
+        let local = self.interner.local.get_or_insert_with(FixedDictionary::new);
+        local.clear();
+        let mut ids = Vec::new();
+        super::chunk::reserve(&mut ids, n)?;
+        let range = values
+            .len()
+            .checked_sub(1)
+            .map(|last| (0, u32::try_from(last).unwrap_or(u32::MAX)));
+        match kind {
+            Kind::Keys => self.keys.intern(local, range, &mut ids)?,
+            _ => local.intern(&self.indices, range, &mut ids)?,
         }
+        self.keys.clear();
+        self.indices.clear();
+        if ids.len() != n {
+            return Err(lost_slots(&self.what, ids.len(), n));
+        }
+        let segment_ids = &mut self.segments.ids;
+        if values.is_empty() {
+            // The slots of an empty dictionary are null: they hold no value
+            segment_ids.resize(segment_ids.len() + n, 0);
+            return Ok(());
+        }
+        // The entries the slots select, each once, in the order they first
+        // occur
+        let mut entries = Vec::new();
+        super::chunk::reserve(&mut entries, local.len())?;
+        entries.extend((0..local.len()).map(|k| local.value(k as u32) as usize));
+        let used = take(&values, &entries)?;
+        let mut entry_ids = Vec::new();
+        super::chunk::reserve(&mut entry_ids, entries.len())?;
+        self.segments
+            .add(&mut self.interner, used, true, &mut entry_ids)?;
+        let segment_ids = &mut self.segments.ids;
+        for &id in &ids {
+            let id = entry_ids.get(id as usize).copied();
+            segment_ids.push(id.ok_or_else(|| lost_slots(&self.what, 0, n))?);
+        }
+        Ok(())
     }
 
     /// Appends `n` slots with a value to the record of [`Self::slots`].
@@ -535,28 +612,25 @@ impl<F: Family> DictFamily<F> {
         }
     }
 
-    /// The keys of the batch from `ids` (see [`renumber`]) and the values
-    /// at the slots where they first occur in `source`.
+    /// Sets the keys of the batch from `ids` (see [`renumber`]); the ids
+    /// of the values they select, in key order.
     fn keys_of(
         &mut self,
-        ids: &[u32],
+        ids: Vec<u32>,
         distinct: usize,
         held: Option<&NullBuffer>,
-        source: &ArrayRef,
-        at: impl Fn(usize) -> usize,
-    ) -> Result<ArrayRef> {
-        let (ids, firsts) = renumber(ids, distinct, held);
-        if firsts.len() as u64 > self.keys.entries() {
+    ) -> Result<Vec<u32>> {
+        let (keys, olds) = renumber(ids, distinct, held, &self.what)?;
+        if olds.len() as u64 > self.keys.entries() {
             return Err(ParquetError::General(format!(
                 "{}: {} distinct values in a batch overflow the keys; read with a wider key \
                  type or a smaller batch size",
                 self.what,
-                firsts.len()
+                olds.len()
             )));
         }
-        self.keys.set(&ids);
-        let positions: Vec<usize> = firsts.into_iter().map(at).collect();
-        take(source, &positions)
+        self.keys.set(&keys)?;
+        Ok(olds)
     }
 
     /// The dictionary array of the batch of `len` slots: see
@@ -569,7 +643,7 @@ impl<F: Family> DictFamily<F> {
         let held = nulls
             .clone()
             .or_else(|| record.map(|mut b| NullBuffer::new(b.finish())));
-        let values = if self.segments.is_empty() {
+        let values = if !self.segments.open {
             match self.kind {
                 None => {
                     self.keys.nulls(len)?;
@@ -582,13 +656,16 @@ impl<F: Family> DictFamily<F> {
                 Some(Kind::Indices) => {
                     let indices = std::mem::take(&mut self.indices);
                     let (ids, distinct) = self.interner.indices(&indices, self.dict_len())?;
-                    let source = match &self.dict {
-                        Some((_, values)) => Arc::clone(values),
+                    let olds = self.keys_of(ids, distinct, held.as_ref())?;
+                    let mut entries = Vec::new();
+                    super::chunk::reserve(&mut entries, olds.len())?;
+                    entries.extend(olds.iter().map(|&o| self.interner.index(o)));
+                    self.indices = indices;
+                    self.indices.clear();
+                    match &self.dict {
+                        Some((_, values)) => take(values, &entries)?,
                         None => new_empty_array(&self.value_type),
-                    };
-                    self.keys_of(&ids, distinct, held.as_ref(), &source, |slot| {
-                        indices[slot] as usize
-                    })?
+                    }
                 }
                 Some(Kind::Values) => {
                     let values = self.inner.finish(len, None)?;
@@ -597,8 +674,23 @@ impl<F: Family> DictFamily<F> {
             }
         } else {
             self.close_segment()?;
-            let values = concat(&std::mem::take(&mut self.segments))?;
-            self.pack(&values, held.as_ref())?
+            // Null slots while the batch had no kind, which only its first
+            // slots can be
+            let nulls = std::mem::take(&mut self.nulls);
+            super::chunk::reserve(&mut self.segments.ids, nulls)?;
+            let ids = &mut self.segments.ids;
+            ids.resize(ids.len() + nulls, 0);
+            let Segments {
+                ids,
+                values,
+                distinct,
+                ..
+            } = std::mem::take(&mut self.segments);
+            if ids.len() != len {
+                return Err(lost_slots(&self.what, ids.len(), len));
+            }
+            let olds = self.keys_of(ids, distinct, held.as_ref())?;
+            gather(&values, &olds, distinct, &self.value_type)?
         };
         self.kind = None;
         self.dict = None;
@@ -628,9 +720,11 @@ impl<F: Family> DictFamily<F> {
         // SAFETY: the keys of valid slots are below the length of the
         // values: `decode_keys` checked those of the dictionary pages
         // against the length of the dictionary, whose values are `values`;
-        // `keys_of` gives the batch's own keys, below the number of values
-        // it takes, and 0 to the slots that hold no value; the other slots
-        // hold 0, and are null or (above) select a value
+        // `keys_of` gives the batch's own keys, below the number of ids it
+        // returns, which is that of the values taken or gathered for them
+        // (`renumber` checks the ids against the values), and 0 to the
+        // slots that hold no value; the other slots hold 0, and are null or
+        // (above) select a value
         Ok(unsafe { self.keys.finish(nulls, values) })
     }
 
@@ -642,79 +736,288 @@ impl<F: Family> DictFamily<F> {
     /// The keys of `values`, one per slot, and the dictionary of the
     /// distinct values of the slots `held` says hold one.
     fn pack(&mut self, values: &ArrayRef, held: Option<&NullBuffer>) -> Result<ArrayRef> {
-        let (ids, distinct) = self.interner.values(&values.to_data())?;
-        self.keys_of(&ids, distinct, held, values, |slot| slot)
+        self.interner.clear();
+        let mut ids = Vec::new();
+        let distinct = self.interner.values(&values.to_data(), &mut ids)?;
+        // The slot where each id first occurs: ids are numbered in the
+        // order they first occur
+        let mut firsts = Vec::new();
+        super::chunk::reserve(&mut firsts, distinct)?;
+        for (slot, &id) in ids.iter().enumerate() {
+            if id as usize == firsts.len() {
+                firsts.push(slot);
+            }
+        }
+        if firsts.len() != distinct {
+            return Err(lost_slots(&self.what, firsts.len(), distinct));
+        }
+        let olds = self.keys_of(ids, distinct, held)?;
+        let mut positions = Vec::new();
+        super::chunk::reserve(&mut positions, olds.len())?;
+        for &o in &olds {
+            let slot = firsts.get(o as usize).copied();
+            positions.push(slot.ok_or_else(|| lost_slots(&self.what, olds.len(), distinct))?);
+        }
+        take(values, &positions)
     }
 }
 
-/// The batch's keys of `ids`, the ids of the values of its slots in the
-/// order they first occur (of `distinct` ids): those of the valid slots of
-/// `nulls`, renumbered in the order they first occur at a valid slot (0 at
-/// a null slot), and the slot where each first occurs.
-fn renumber(ids: &[u32], distinct: usize, nulls: Option<&NullBuffer>) -> (Vec<u32>, Vec<usize>) {
-    let mut firsts = Vec::new();
-    match nulls.filter(|n| n.null_count() > 0) {
-        None => {
-            for (slot, &id) in ids.iter().enumerate() {
-                if id as usize == firsts.len() {
-                    firsts.push(slot);
-                }
+/// The dictionary of a batch of a leaf while its slots change kind, built
+/// as each segment of slots of one kind ends ([`DictFamily::close_segment`]):
+/// an id per slot, of the values the batch's interner gives ids in the
+/// order it first sees them.
+///
+/// A segment of keys or indices adds the entries of its dictionary that its
+/// slots select, each once (and copies them once, to intern them); a
+/// segment of values adds its values, and keeps those the dictionary did not
+/// hold yet. What a segment of `n` slots holds past its end is then `n` ids
+/// and, at most, the entries of the dictionary or the values of the slots
+/// it adds; while it ends, the indices (or keys) and ids of its slots, and
+/// a copy of the entries they select.
+#[derive(Default)]
+struct Segments {
+    /// Whether a segment ended in the batch, and the interner holds its
+    /// values.
+    open: bool,
+    /// The id of each slot of the segments ended.
+    ids: Vec<u32>,
+    /// The distinct values, in id order: those of these arrays one after
+    /// the other.
+    values: Vec<ArrayRef>,
+    /// The distinct values.
+    distinct: usize,
+}
+
+impl Segments {
+    /// Interns `values`, appending an id per value to `ids`, and keeps
+    /// those that are new: in `values` itself if they all are and it is
+    /// `exact` (its buffers no larger than its values), else copied.
+    fn add(
+        &mut self,
+        interner: &mut Interner,
+        values: ArrayRef,
+        exact: bool,
+        ids: &mut Vec<u32>,
+    ) -> Result<()> {
+        let start = ids.len();
+        let before = self.distinct;
+        self.distinct = interner.values(&values.to_data(), ids)?;
+        // The new ids are numbered from `before` in the order they first
+        // occur
+        let mut rows = Vec::new();
+        super::chunk::reserve(&mut rows, self.distinct - before)?;
+        let mut next = before;
+        for (row, &id) in ids.get(start..).unwrap_or_default().iter().enumerate() {
+            if id as usize == next {
+                rows.push(row);
+                next += 1;
             }
-            (ids.to_vec(), firsts)
         }
-        Some(nulls) => {
-            let mut new = vec![u32::MAX; distinct];
-            let mut keys = vec![0u32; ids.len()];
-            for slot in nulls.valid_indices() {
-                let (Some(&id), Some(key)) = (ids.get(slot), keys.get_mut(slot)) else {
-                    continue;
-                };
-                let Some(n) = new.get_mut(id as usize) else {
-                    continue;
-                };
-                if *n == u32::MAX {
-                    *n = firsts.len() as u32;
-                    firsts.push(slot);
-                }
-                *key = *n;
+        if next != self.distinct {
+            return Err(ParquetError::General(format!(
+                "{} values of {} interned in a batch's dictionary",
+                next - before,
+                self.distinct - before
+            )));
+        }
+        match rows.len() {
+            0 => {}
+            n if exact && n == values.len() => self.values.push(values),
+            _ => self.values.push(take(&values, &rows)?),
+        }
+        Ok(())
+    }
+}
+
+/// The values of ids `olds`, of the `distinct` values of the arrays
+/// `values` one after the other, in that order.
+fn gather(
+    values: &[ArrayRef],
+    olds: &[u32],
+    distinct: usize,
+    data_type: &DataType,
+) -> Result<ArrayRef> {
+    let identity = olds.len() == distinct && olds.iter().enumerate().all(|(i, &o)| o as usize == i);
+    if identity && let [one] = values {
+        return Ok(Arc::clone(one));
+    }
+    // The first id of each array
+    let mut starts = Vec::new();
+    super::chunk::reserve(&mut starts, values.len())?;
+    let mut at = 0usize;
+    for v in values {
+        starts.push(at);
+        at = at.saturating_add(v.len());
+    }
+    let mut picks = Vec::new();
+    super::chunk::reserve(&mut picks, olds.len())?;
+    for &o in olds {
+        let o = o as usize;
+        let i = starts.partition_point(|&s| s <= o).saturating_sub(1);
+        match (starts.get(i), values.get(i)) {
+            (Some(&s), Some(v)) if o - s < v.len() => picks.push((i, o - s)),
+            _ => {
+                return Err(ParquetError::General(format!(
+                    "id {o} past the {at} values of a batch's dictionary"
+                )));
             }
-            (keys, firsts)
         }
     }
+    take_from(values, &picks, data_type)
+}
+
+/// The error of a batch of the column `what` whose slots and ids disagree,
+/// which the code prevents.
+fn lost_slots(what: &str, ids: usize, slots: usize) -> ParquetError {
+    ParquetError::General(format!(
+        "{what}: {ids} ids of a batch's dictionary for {slots} slots"
+    ))
+}
+
+/// The batch's keys of `ids`, the ids of the values of its slots (of
+/// `distinct` ids, numbered in the order they first occur), and the ids
+/// they select in key order: with the validity `nulls`, the ids of the
+/// valid slots renumbered in the order they first occur at a valid slot,
+/// and 0 at a null slot. Ids are renumbered in place.
+fn renumber(
+    mut ids: Vec<u32>,
+    distinct: usize,
+    nulls: Option<&NullBuffer>,
+    what: &str,
+) -> Result<(Vec<u32>, Vec<u32>)> {
+    let past = |id: u32| {
+        ParquetError::General(format!(
+            "{what}: id {id} past the {distinct} values of a batch's dictionary"
+        ))
+    };
+    let mut olds = Vec::new();
+    match nulls.filter(|n| n.null_count() > 0) {
+        None => {
+            if let Some(&id) = ids.iter().max()
+                && id as usize >= distinct
+            {
+                return Err(past(id));
+            }
+            super::chunk::reserve(&mut olds, distinct)?;
+            olds.extend(0..distinct as u32);
+        }
+        Some(nulls) => {
+            if nulls.len() != ids.len() {
+                return Err(lost_slots(what, ids.len(), nulls.len()));
+            }
+            let mut new = Vec::new();
+            super::chunk::reserve(&mut new, distinct)?;
+            new.resize(distinct, u32::MAX);
+            let mut at = 0;
+            for (start, end) in nulls.inner().set_slices() {
+                ids.get_mut(at..start).unwrap_or_default().fill(0);
+                for id in ids.get_mut(start..end).unwrap_or_default() {
+                    let n = new.get_mut(*id as usize).ok_or_else(|| past(*id))?;
+                    if *n == u32::MAX {
+                        *n = olds.len() as u32;
+                        super::chunk::reserve(&mut olds, 1)?;
+                        olds.push(*id);
+                    }
+                    *id = *n;
+                }
+                at = end;
+            }
+            ids.get_mut(at..).unwrap_or_default().fill(0);
+        }
+    }
+    Ok((ids, olds))
+}
+
+#[cfg(test)]
+thread_local! {
+    static MOST_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The most bytes of one array of values that the dictionary families of
+/// this thread built since the last call, which resets it; for tests.
+#[cfg(test)]
+pub(super) fn most_built() -> usize {
+    MOST_BUILT.replace(0)
+}
+
+/// Records `array` for [`most_built`].
+fn built(array: ArrayRef) -> ArrayRef {
+    #[cfg(test)]
+    MOST_BUILT.with(|m| m.set(m.get().max(array.get_buffer_memory_size())));
+    array
 }
 
 /// The values of `array` at `positions`, in that order.
 fn take(array: &ArrayRef, positions: &[usize]) -> Result<ArrayRef> {
-    let data = array.to_data();
-    let mut out =
-        MutableArrayData::try_new(vec![&data], false, positions.len()).map_err(arrow_error)?;
-    let mut run: Option<(usize, usize)> = None;
-    for &p in positions {
-        run = match run {
-            Some((s, e)) if e == p => Some((s, e + 1)),
-            Some((s, e)) => {
-                out.try_extend(0, s, e).map_err(arrow_error)?;
-                Some((p, p + 1))
-            }
-            None => Some((p, p + 1)),
-        };
-    }
-    if let Some((s, e)) = run {
-        out.try_extend(0, s, e).map_err(arrow_error)?;
-    }
-    Ok(make_array(out.freeze()))
+    let mut picks = Vec::new();
+    super::chunk::reserve(&mut picks, positions.len())?;
+    picks.extend(positions.iter().map(|&p| (0, p)));
+    take_from(std::slice::from_ref(array), &picks, array.data_type())
 }
 
-/// The arrays one after the other.
-fn concat(arrays: &[ArrayRef]) -> Result<ArrayRef> {
-    let data: Vec<ArrayData> = arrays.iter().map(|a| a.to_data()).collect();
-    let len = arrays.iter().map(|a| a.len()).sum();
-    let mut out =
-        MutableArrayData::try_new(data.iter().collect(), false, len).map_err(arrow_error)?;
-    for (i, a) in arrays.iter().enumerate() {
-        out.try_extend(i, 0, a.len()).map_err(arrow_error)?;
+/// The values of `arrays` (of `data_type`) at `picks`, each an array and
+/// a position in it, in that order. The buffers of the result are
+/// allocated, fallibly, at their final sizes before they are filled.
+fn take_from(
+    arrays: &[ArrayRef],
+    picks: &[(usize, usize)],
+    data_type: &DataType,
+) -> Result<ArrayRef> {
+    if arrays.is_empty() || picks.is_empty() {
+        return match picks.is_empty() {
+            true => Ok(new_empty_array(data_type)),
+            false => Err(ParquetError::General(
+                "values taken from no array".to_string(),
+            )),
+        };
     }
-    Ok(make_array(out.freeze()))
+    let data: Vec<ArrayData> = arrays.iter().map(|a| a.to_data()).collect();
+    let capacities = match data_type {
+        DataType::Utf8 | DataType::Binary => {
+            Capacities::Binary(picks.len(), Some(value_bytes::<i32>(&data, picks)?))
+        }
+        DataType::LargeUtf8 | DataType::LargeBinary => {
+            Capacities::Binary(picks.len(), Some(value_bytes::<i64>(&data, picks)?))
+        }
+        _ => Capacities::Array(picks.len()),
+    };
+    let mut out = MutableArrayData::try_with_capacities(data.iter().collect(), false, capacities)
+        .map_err(arrow_error)?;
+    let mut run: Option<(usize, usize, usize)> = None;
+    for &(a, p) in picks {
+        run = match run {
+            Some((r, s, e)) if r == a && e == p => Some((r, s, e + 1)),
+            Some((r, s, e)) => {
+                out.try_extend(r, s, e).map_err(arrow_error)?;
+                Some((a, p, p + 1))
+            }
+            None => Some((a, p, p + 1)),
+        };
+    }
+    if let Some((r, s, e)) = run {
+        out.try_extend(r, s, e).map_err(arrow_error)?;
+    }
+    Ok(built(make_array(out.freeze())))
+}
+
+/// The bytes of the values of the byte arrays `data`, of offsets `O`, at
+/// `picks`.
+fn value_bytes<O: arrow_array::OffsetSizeTrait>(
+    data: &[ArrayData],
+    picks: &[(usize, usize)],
+) -> Result<usize> {
+    let mut bytes = 0usize;
+    for &(a, p) in picks {
+        let offsets = data.get(a).map(|d| d.buffer::<O>(0));
+        let range = offsets.and_then(|o| o.get(p).zip(o.get(p + 1)));
+        let Some((start, end)) = range else {
+            return Err(ParquetError::General(format!(
+                "value {p} of an array taken past its end"
+            )));
+        };
+        bytes = bytes.saturating_add(end.as_usize().saturating_sub(start.as_usize()));
+    }
+    Ok(bytes)
 }
 
 /// The interners of the dictionaries that batches of values build, kept
@@ -725,6 +1028,14 @@ struct Interner {
     w8: Option<FixedDictionary<u64>>,
     w16: Option<FixedDictionary<u128>>,
     bytes: Option<ByteDictionary>,
+    /// The ids of `false` and `true`, once seen.
+    bools: [Option<u32>; 2],
+    /// The distinct values of the types without an interner: booleans and
+    /// nulls.
+    count: usize,
+    /// The interner of the indices of a dictionary page, apart from those
+    /// of values.
+    local: Option<FixedDictionary<u32>>,
 }
 
 /// The values of `width` bytes of `data`, a buffer of an array of `len`
@@ -737,21 +1048,50 @@ fn fixed_bytes(data: &[u8], offset: usize, len: usize, width: usize) -> Result<&
         .ok_or_else(|| ParquetError::General("an array shorter than its length".to_string()))
 }
 
+/// The values interned at a time from a temporary block.
+const BLOCK: usize = 1024;
+
 impl Interner {
+    /// Forgets the values interned, keeping the allocations.
+    fn clear(&mut self) {
+        if let Some(d) = &mut self.w4 {
+            d.clear();
+        }
+        if let Some(d) = &mut self.w8 {
+            d.clear();
+        }
+        if let Some(d) = &mut self.w16 {
+            d.clear();
+        }
+        if let Some(d) = &mut self.bytes {
+            d.clear_sparse();
+        }
+        self.bools = [None; 2];
+        self.count = 0;
+    }
+
     /// An id per index of `indices`, of a dictionary of `len` values, in the
-    /// order they first occur, and the number of ids.
+    /// order they first occur, and the number of ids; see [`Self::index`].
     fn indices(&mut self, indices: &[u32], len: usize) -> Result<(Vec<u32>, usize)> {
-        let d = self.w4.get_or_insert_with(FixedDictionary::new);
+        let d = self.local.get_or_insert_with(FixedDictionary::new);
         d.clear();
         let mut ids = Vec::new();
+        super::chunk::reserve(&mut ids, indices.len())?;
         let range = (len > 0).then(|| (0u32, (len - 1) as u32));
         d.intern(indices, range, &mut ids)?;
         Ok((ids, d.len()))
     }
 
-    /// An id per slot of the array `data`, valid or not, equal for equal
-    /// values, in the order they first occur; and the number of ids.
-    fn values(&mut self, data: &ArrayData) -> Result<(Vec<u32>, usize)> {
+    /// The index of id `id` of the last [`Self::indices`], below the
+    /// number of ids it returned.
+    fn index(&self, id: u32) -> usize {
+        self.local.as_ref().map_or(0, |d| d.value(id) as usize)
+    }
+
+    /// Interns the values of the array `data`, valid or not, appending an
+    /// id per slot to `ids`: equal for equal values, numbered in the order
+    /// they first occur since [`Self::clear`]. Returns the number of ids.
+    fn values(&mut self, data: &ArrayData, ids: &mut Vec<u32>) -> Result<usize> {
         use DataType as D;
         let (len, offset) = (data.len(), data.offset());
         let buffer = |i: usize| {
@@ -759,36 +1099,43 @@ impl Interner {
                 .get(i)
                 .ok_or_else(|| ParquetError::General("an array without its buffers".to_string()))
         };
-        let mut ids = Vec::with_capacity(len);
-        let distinct = match data.data_type() {
+        super::chunk::reserve(ids, len)?;
+        match data.data_type() {
             D::Null => {
-                ids.resize(len, 0);
-                usize::from(len > 0)
+                ids.resize(ids.len() + len, 0);
+                self.count = self.count.max(usize::from(len > 0));
+                Ok(self.count)
             }
             D::Boolean => {
                 let bits = BooleanBuffer::new(buffer(0)?.clone(), offset, len);
-                let first = bits.iter().next().unwrap_or(false);
-                ids.extend(bits.iter().map(|b| u32::from(b != first)));
-                1 + usize::from(bits.iter().any(|b| b != first))
+                for b in &bits {
+                    let id = match &mut self.bools[usize::from(b)] {
+                        Some(id) => *id,
+                        slot @ None => {
+                            let id = self.count as u32;
+                            self.count += 1;
+                            *slot.insert(id)
+                        }
+                    };
+                    ids.push(id);
+                }
+                Ok(self.count)
             }
             D::Utf8 | D::Binary => {
                 let d = self.bytes.get_or_insert_with(ByteDictionary::new);
-                d.clear_sparse();
-                d.intern_offsets(data.buffer::<i32>(0), buffer(1)?, &mut ids)?;
-                d.len()
+                d.intern_offsets(data.buffer::<i32>(0), buffer(1)?, ids)?;
+                Ok(d.len())
             }
             D::LargeUtf8 | D::LargeBinary => {
                 let d = self.bytes.get_or_insert_with(ByteDictionary::new);
-                d.clear_sparse();
-                d.intern_offsets(data.buffer::<i64>(0), buffer(1)?, &mut ids)?;
-                d.len()
+                d.intern_offsets(data.buffer::<i64>(0), buffer(1)?, ids)?;
+                Ok(d.len())
             }
             D::Utf8View | D::BinaryView => {
                 let d = self.bytes.get_or_insert_with(ByteDictionary::new);
-                d.clear_sparse();
                 let buffers = data.buffers().get(1..).unwrap_or_default();
-                d.intern_views(data.buffer::<u128>(0), buffers, &mut ids)?;
-                d.len()
+                d.intern_views(data.buffer::<u128>(0), buffers, ids)?;
+                Ok(d.len())
             }
             t => {
                 let width = match t {
@@ -801,60 +1148,65 @@ impl Interner {
                     )));
                 }
                 let bytes = fixed_bytes(buffer(0)?, offset, len, width)?;
-                self.fixed(bytes, width, &mut ids)?
+                self.fixed(bytes, width, ids)
             }
-        };
-        Ok((ids, distinct))
+        }
     }
 
-    /// Interns the values of `width` bytes of `bytes` to `ids`; the number
-    /// of distinct values.
+    /// Interns the values of `width` bytes of `bytes` to `ids`, a block at
+    /// a time; the number of distinct values.
     fn fixed(&mut self, bytes: &[u8], width: usize, ids: &mut Vec<u32>) -> Result<usize> {
+        let blocks = bytes.chunks(BLOCK.saturating_mul(width));
         match width {
             1 | 2 | 4 => {
-                let values: Vec<u32> = bytes
-                    .chunks_exact(width)
-                    .map(|b| {
+                let d = self.w4.get_or_insert_with(FixedDictionary::new);
+                let mut block = [0u32; BLOCK];
+                for chunk in blocks {
+                    let mut n = 0;
+                    for (v, b) in block.iter_mut().zip(chunk.chunks_exact(width)) {
                         let mut w = [0u8; 4];
                         w[..b.len()].copy_from_slice(b);
-                        u32::from_le_bytes(w)
-                    })
-                    .collect();
-                let d = self.w4.get_or_insert_with(FixedDictionary::new);
-                d.clear();
-                d.intern(&values, None, ids)?;
+                        *v = u32::from_le_bytes(w);
+                        n += 1;
+                    }
+                    d.intern(&block[..n], None, ids)?;
+                }
                 Ok(d.len())
             }
             8 => {
-                let values: Vec<u64> = bytes
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|&b| u64::from_le_bytes(b))
-                    .collect();
                 let d = self.w8.get_or_insert_with(FixedDictionary::new);
-                d.clear();
-                d.intern(&values, None, ids)?;
+                let mut block = [0u64; BLOCK];
+                for chunk in blocks {
+                    let values = chunk.as_chunks::<8>().0;
+                    for (v, &b) in block.iter_mut().zip(values) {
+                        *v = u64::from_le_bytes(b);
+                    }
+                    d.intern(&block[..values.len()], None, ids)?;
+                }
                 Ok(d.len())
             }
             16 => {
-                let values: Vec<u128> = bytes
-                    .as_chunks::<16>()
-                    .0
-                    .iter()
-                    .map(|&b| u128::from_le_bytes(b))
-                    .collect();
                 let d = self.w16.get_or_insert_with(FixedDictionary::new);
-                d.clear();
-                d.intern(&values, None, ids)?;
+                let mut block = vec![0u128; BLOCK];
+                for chunk in blocks {
+                    let values = chunk.as_chunks::<16>().0;
+                    for (v, &b) in block.iter_mut().zip(values) {
+                        *v = u128::from_le_bytes(b);
+                    }
+                    d.intern(&block[..values.len()], None, ids)?;
+                }
                 Ok(d.len())
             }
             w => {
-                let n = bytes.len() / w;
-                let offsets: Vec<i64> = (0..=n).map(|i| (i * w) as i64).collect();
                 let d = self.bytes.get_or_insert_with(ByteDictionary::new);
-                d.clear_sparse();
-                d.intern_offsets(&offsets, bytes, ids)?;
+                let mut offsets = vec![0i64; BLOCK + 1];
+                for chunk in blocks {
+                    let n = chunk.len() / w;
+                    for (i, o) in offsets.iter_mut().enumerate().take(n + 1) {
+                        *o = (i * w) as i64;
+                    }
+                    d.intern_offsets(&offsets[..=n], chunk, ids)?;
+                }
                 Ok(d.len())
             }
         }

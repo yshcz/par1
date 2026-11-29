@@ -90,6 +90,23 @@ const MAX_GUESS_BYTES: usize = 1 << 24;
 /// a short value (16 bytes at a time), and keep room for.
 const COPY_SLACK: usize = 16;
 
+/// The room past its length that a buffer handed out in an array may keep:
+/// more, beyond its length again, and it is shrunk to its length.
+const KEPT_ROOM: usize = 64 << 10;
+
+/// `v`, shrunk to its length if its room passes its length and
+/// [`KEPT_ROOM`] bytes, for an array: a batch reserves from guesses (the
+/// mean length of a dictionary's values, a share of a page, the rows asked
+/// for), which an array must not keep, while growth by doubling stays
+/// within it and is not copied again.
+fn fit<T>(mut v: Vec<T>) -> Vec<T> {
+    let room = (v.capacity() - v.len()).saturating_mul(size_of::<T>());
+    if room > (v.len() * size_of::<T>()).saturating_add(KEPT_ROOM) {
+        v.shrink_to_fit();
+    }
+    v
+}
+
 /// Whether a view of `views` is of a value of more than 12 bytes, which
 /// points into a buffer.
 fn any_long(views: &[u128]) -> bool {
@@ -284,8 +301,8 @@ impl<O: OffsetSizeTrait> Family for Offsets<O> {
     }
 
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        let offsets = std::mem::replace(&mut self.offsets, vec![O::zero()]);
-        let values = Buffer::from_vec(std::mem::take(&mut self.values));
+        let offsets = fit(std::mem::replace(&mut self.offsets, vec![O::zero()]));
+        let values = Buffer::from_vec(fit(std::mem::take(&mut self.values)));
         debug_assert_eq!(offsets.len(), len + 1);
         // SAFETY: the offsets start at 0 and ascend within the values: each
         // kernel that appends a value (the `decode_offsets` of PLAIN and the
@@ -542,9 +559,9 @@ impl Family for Views {
     }
 
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        let views = ScalarBuffer::from(std::mem::take(&mut self.views));
+        let views = ScalarBuffer::from(fit(std::mem::take(&mut self.views)));
         if let Some(index) = self.built_index.take() {
-            let built = Buffer::from_vec(std::mem::take(&mut self.built));
+            let built = Buffer::from_vec(fit(std::mem::take(&mut self.built)));
             if let Some(slot) = self.buffers.get_mut(index as usize) {
                 *slot = built;
             }

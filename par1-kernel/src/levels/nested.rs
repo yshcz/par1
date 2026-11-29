@@ -594,16 +594,21 @@ pub fn list_offsets<O: OffsetSizeTrait>(
     // level. The window's first slot, the elements before the first start,
     // is then given back the base
     let len = offsets.len();
+    let bits = validity.as_deref().map(BooleanBufferBuilder::len);
     offsets.truncate(len - 1);
     let window = offsets.spare_capacity_mut();
-    let lists = match validity {
+    let lists = match validity.as_deref_mut() {
         Some(v) => offset_window::<O, true>(def, rep, list, base, window, v),
         None => offset_window::<O, false>(def, rep, list, base, window, &mut DummyBits),
     };
     if lists != starts {
         // Unreachable: the levels counted as starts above are the starts
-        // taken. The window's slots are not all written
+        // taken. The window's slots are not all written: the offsets and
+        // the validity are left as they were
         offsets.push(O::usize_as(base));
+        if let (Some(v), Some(bits)) = (validity, bits) {
+            v.truncate(bits);
+        }
         return Err(ParquetError::General("list starts miscounted".to_string()));
     }
     if let Some(first) = window.first_mut() {

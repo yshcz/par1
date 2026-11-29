@@ -27,8 +27,11 @@
 //! - each node from the top down whose slot the level is, and that it does
 //!   not continue (a node of slot repetition level below the level's): a
 //!   list or map opened costs its offset (and size, for a list view), the
-//!   leaf its slot (a bit for a boolean, the key for a dictionary, the
-//!   offset or view of a byte array, the value otherwise);
+//!   leaf its slot (a bit for a boolean, the offset or view of a byte
+//!   array, the value otherwise; for a dictionary, all that a slot holds
+//!   while the batch's dictionary is built, its key and a few integers and,
+//!   of a page that is not dictionary-encoded, its value and its distinct
+//!   value's share: see `dictionary_slot_bytes`);
 //! - a null or empty fixed-size list, the elements it is padded with, each
 //!   a slot of every node below it on the way to the leaf;
 //! - everything below a fixed-size list twice: padding copies its elements;
@@ -57,11 +60,13 @@
 //!   of the target: no leaf looks ahead much further than the rows the
 //!   batch takes, and none is starved by one that looked first.
 //! - One row always fits, up to the limit on one row,
-//!   `ChunkOptions::max_row_bytes` (1 GiB by default), for everything the
-//!   leaves of the batch hold: they decode the first row one after another
-//!   against what the others left of it, and past it the read is an error
-//!   naming the limit and the row. What they hold never passes it by more
-//!   than a level or a page.
+//!   `ChunkOptions::max_row_bytes` (1 GiB by default), for what the row
+//!   costs in all the leaves of the batch (its levels, slots and the pages
+//!   charged to it), the same at any batch size: they decode the first row
+//!   one after another against what the others' first rows left of it, and
+//!   past it the read is an error naming the limit and the row. What a row
+//!   holds never passes it by more than a level or a page; the rows after
+//!   it that leaves hold are bounded by the soft target.
 //!
 //! Skips are not budgeted: they pass buffered levels, then allocate nothing
 //! that grows with the rows they pass.
@@ -309,9 +314,18 @@ impl PathNode {
     }
 }
 
+/// The most bytes besides its value that a distinct value of the
+/// dictionary of a batch of a dictionary leaf costs while the batch is
+/// built (see `crate::column::dict`): its share of the interner's hash
+/// table, at most a quarter full once it grows, of lanes of at most 64/3
+/// bytes (86), its copy in the interner's page beyond the value (16), and
+/// the positions and ids that renumbering keeps of it (16).
+const DISTINCT_BYTES: u64 = 120;
+
 /// The estimated width of a slot of an array of `data_type`, a leaf type,
-/// in bytes: the value of a fixed-width type, the key of a dictionary, the
-/// offset or view of a byte array; at least 1.
+/// in bytes: the value of a fixed-width type, the offset or view of a byte
+/// array, and for a dictionary all that a slot can hold at once while its
+/// batch is built; at least 1.
 fn slot_bytes(data_type: &DataType) -> u64 {
     use DataType as D;
     let width = match data_type {
@@ -319,10 +333,25 @@ fn slot_bytes(data_type: &DataType) -> u64 {
         D::LargeUtf8 | D::LargeBinary => 8,
         D::Utf8View | D::BinaryView => 16,
         D::FixedSizeBinary(w) => usize::try_from(*w).unwrap_or(0),
-        D::Dictionary(key, _) => key.primitive_width().unwrap_or(8),
+        D::Dictionary(key, value) => return dictionary_slot_bytes(key, value),
         t => t.primitive_width().unwrap_or(1),
     };
     (width as u64).max(1)
+}
+
+/// The most bytes a slot of a leaf of `Dictionary(key, value)` holds at
+/// once while its batch is built: its key, the index of a dictionary page
+/// (or a key read as one), the id of its segment and that of the batch's
+/// dictionary (4 bytes each); for a slot of pages that are not
+/// dictionary-encoded, its value twice (the slots' values, and their
+/// distinct values kept or gathered) and, a distinct value at most a slot,
+/// [`DISTINCT_BYTES`]. A slot of keys alone holds its key: this bounds
+/// every mix of pages a batch can have.
+fn dictionary_slot_bytes(key: &DataType, value: &DataType) -> u64 {
+    let key = key.primitive_width().unwrap_or(8) as u64;
+    key.saturating_add(12)
+        .saturating_add(slot_bytes(value).saturating_mul(2))
+        .saturating_add(DISTINCT_BYTES)
 }
 
 /// The bits of a slot of an array of `data_type`, a leaf type, in its
@@ -635,23 +664,25 @@ fn plan_leaves(
     budget: &BatchBudget,
     row: &dyn Fn() -> String,
 ) -> Result<usize> {
-    // Everything held counts against the limit on one row: the leaves
-    // decode the first row one after another against what is left of it
+    // The first row is judged by what it costs in every leaf, not by the
+    // rows after it a leaf holds: the leaves decode it one after another
+    // against what the others left of the limit
     let max_row = budget.max_row;
-    let mut held = leaves
+    let mut cost = leaves
         .iter()
-        .map(|l| l.held(false))
+        .map(|l| l.first_row())
         .fold(0, u64::saturating_add);
     for leaf in leaves.iter_mut() {
-        let others = held.saturating_sub(leaf.held(false));
+        let others = cost.saturating_sub(leaf.first_row());
         let limit = Limit {
             bytes: max_row.saturating_sub(others),
             values: false,
         };
+        // A leaf whose first row is not whole holds that row only
         let whole = leaf.extend(1, limit)?;
-        held = others.saturating_add(leaf.held(false));
-        if !whole {
-            return Err(row_too_large(held, max_row, &row()));
+        cost = others.saturating_add(leaf.first_row());
+        if !whole || cost > max_row {
+            return Err(row_too_large(cost, max_row, &row()));
         }
     }
 
@@ -835,6 +866,13 @@ impl NestedReader {
     #[cfg(test)]
     pub(crate) fn bytes(&self, rows: usize) -> u64 {
         self.leaves.iter().map(|l| l.bytes(rows)).sum()
+    }
+
+    /// The levels in the buffer of levels ahead of each leaf, and the room
+    /// it holds, for tests.
+    #[cfg(test)]
+    pub(crate) fn ahead_buffers(&self) -> Vec<(usize, usize)> {
+        self.leaves.iter().map(LeafReader::ahead_buffer).collect()
     }
 
     /// The levels the leaves decoded so far, for tests.

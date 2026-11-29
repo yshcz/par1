@@ -101,8 +101,9 @@ pub fn unpack32<const W: usize>(input: &[u8]) -> [u32; 32] {
 
 /// [`unpack32`] handing value `i` to `put(i, value)`, `i` a constant once
 /// unrolled: a caller that writes the values to their destination keeps
-/// them out of a copy through the stack, which costs as much as the
-/// unpacking (measured).
+/// them out of the array of [`unpack32`] and its copy through the stack,
+/// which costs about as much as the unpacking. That holds only while this
+/// and `put` are inlined into the caller.
 ///
 /// # Panics
 ///

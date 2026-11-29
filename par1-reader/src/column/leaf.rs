@@ -57,9 +57,19 @@ pub(crate) const PAGE_BYTES: u64 = 1024;
 /// limit a read can have.
 pub(crate) const MAX_LEVEL_BITS: u64 = 1 << 50;
 
-/// The running estimate of a chunk, in bits, past which it is an error: a
-/// block of levels of [`MAX_LEVEL_BITS`] at most each cannot overflow it.
-const MAX_BITS: u64 = 1 << 62;
+/// The running estimate of a chunk, in bits, past which it is an error.
+///
+/// A level adds at most three terms of [`MAX_LEVEL_BITS`] (its base, the
+/// slots of its definition level, its value bits) and a row end; a scan
+/// starts below this and counts at most [`SCAN_BLOCK`] levels, so its sums,
+/// in plain arithmetic, cannot overflow (checked below). The charges of
+/// pages, added between scans, saturate, and the next scan checks them.
+const MAX_BITS: u64 = 1 << 61;
+
+const _: () = assert!(
+    MAX_BITS as u128 + SCAN_BLOCK as u128 * (3 * MAX_LEVEL_BITS as u128 + ROW_END_BITS as u128)
+        <= u64::MAX as u128
+);
 
 /// The buffers of levels ahead that hold room for more than this and for
 /// four times their levels are shrunk.
@@ -199,6 +209,10 @@ pub(super) trait LeafDecode: Send {
     /// The estimated bytes held ahead: of the levels decoded ahead, and the
     /// pages loaded; with the value bytes if `values`.
     fn held(&self, values: bool) -> u64;
+    /// The estimated bytes, without the value bytes, of the next row: of
+    /// its levels decoded ahead and the pages charged to it (whole or not),
+    /// and the page being read; not of the rows after it.
+    fn first_row(&self) -> u64;
     /// The estimated bytes of the next `rows` rows (at most
     /// [`Self::ready`]), value bytes included, and the pages they need.
     fn bytes(&self, rows: usize) -> u64;
@@ -213,6 +227,9 @@ pub(super) trait LeafDecode: Send {
     /// The levels decoded so far, to count the work.
     #[cfg(test)]
     fn decoded(&self) -> u64;
+    /// The levels in the buffer of levels ahead, and the room it holds.
+    #[cfg(test)]
+    fn ahead_buffer(&self) -> (usize, usize);
 }
 
 /// A data page loaded; see `chunk::DataPage` for why the decoders may
@@ -424,6 +441,64 @@ impl Costs<'_> {
             bits + own,
             soft + own + self.value * u64::from(at_max.count_ones()),
         )
+    }
+}
+
+impl Costs<'_> {
+    /// The loop of [`LeafChunk::scan`], a level at a time: counts the
+    /// estimates of the levels `rep` and `def`, the first at position `at`,
+    /// from the running estimates `start`, a row open before them if
+    /// `*open`, and appends the end of every row they end to `ends`; until
+    /// `want` rows are whole in `ends` after `ends_head` (the level that
+    /// starts the next is not counted), or an estimate passes its stop.
+    /// `rows.0` counts the rows started, of at most `rows.1`. Returns the
+    /// levels counted, the estimates after them, and why it stopped.
+    #[expect(clippy::too_many_arguments, reason = "the state of a scan")]
+    fn levels(
+        &self,
+        rep: &[u8],
+        def: &[u8],
+        start: (u64, u64),
+        open: &mut bool,
+        at: u64,
+        ends: &mut Vec<RowEnd>,
+        (ends_head, want): (usize, usize),
+        (stop_hard, stop_soft): (u64, u64),
+        rows: (&mut u64, u64),
+    ) -> Result<(usize, (u64, u64), Scanned)> {
+        let (mut bits, mut soft) = start;
+        let mut i = 0;
+        for (&r, &d) in rep.iter().zip(def) {
+            if r == 0 {
+                if *rows.0 >= rows.1 {
+                    return Err(too_many_rows(rows.1));
+                }
+                if *open {
+                    bits += ROW_END_BITS;
+                    soft += ROW_END_BITS;
+                    ends.push(RowEnd {
+                        at: at + i as u64,
+                        bits,
+                        soft,
+                    });
+                    *open = false;
+                    if ends.len() - ends_head >= want {
+                        return Ok((i, (bits, soft), Scanned::Rows));
+                    }
+                }
+                *rows.0 += 1;
+            }
+            let cost =
+                self.base + self.by_def[usize::from(d)].saturating_sub(self.by_rep[usize::from(r)]);
+            bits += cost;
+            soft += cost + self.value * u64::from(d == self.max_def);
+            *open = true;
+            i += 1;
+            if bits > stop_hard || soft > stop_soft {
+                return Ok((i, (bits, soft), Scanned::Limit));
+            }
+        }
+        Ok((i, (bits, soft), Scanned::More))
     }
 }
 
@@ -702,9 +777,10 @@ impl<F: Family> LeafChunk<F> {
         Ok(true)
     }
 
-    /// Counts the estimates of the levels decoded and not scanned, ending
-    /// the rows they end, until `want` rows are whole, or an estimate passes
-    /// its stop (`stop_hard` without the value bytes, `stop_soft` with).
+    /// Counts the estimates of the next levels decoded and not scanned, at
+    /// most [`SCAN_BLOCK`] of them, ending the rows they end, until `want`
+    /// rows are whole, or an estimate passes its stop (`stop_hard` without
+    /// the value bytes, `stop_soft` with).
     fn scan(&mut self, want: usize, stop_hard: u64, stop_soft: u64) -> Result<Scanned> {
         let Self {
             ahead: a,
@@ -717,11 +793,16 @@ impl<F: Family> LeafChunk<F> {
             num_rows,
             ..
         } = self;
+        // Page charges since the last scan included
+        if a.soft >= MAX_BITS {
+            return Err(estimate_overflow());
+        }
         let base = shape.cost.base.min(MAX_LEVEL_BITS);
         let (mut bits, mut soft) = (a.bits, a.soft);
         let start = a.scanned;
-        let rep = a.rep.get(start..).unwrap_or_default();
-        let def = a.def.get(start..).unwrap_or_default();
+        let end = a.rep.len().min(start.saturating_add(SCAN_BLOCK));
+        let rep = a.rep.get(start..end).unwrap_or_default();
+        let def = a.def.get(start..end).unwrap_or_default();
         let mut i = start;
 
         // Whole chunks that start no row past the row group's, end fewer
@@ -756,47 +837,23 @@ impl<F: Family> LeafChunk<F> {
             *rows_begun += starts as u64;
             i += SCAN_CHUNK;
         }
-        let rep = a.rep.get(i..).unwrap_or_default();
-        let def = a.def.get(i..).unwrap_or_default();
-
-        let mut result = Scanned::More;
-        for (&r, &d) in rep.iter().zip(def) {
-            if r == 0 {
-                if *rows_begun >= *num_rows {
-                    return Err(too_many_rows(*num_rows));
-                }
-                if a.open {
-                    bits += ROW_END_BITS;
-                    soft += ROW_END_BITS;
-                    a.ends.push(RowEnd {
-                        at: a.offset + i as u64,
-                        bits,
-                        soft,
-                    });
-                    a.open = false;
-                    if a.ends.len() - a.ends_head >= want {
-                        result = Scanned::Rows;
-                        break;
-                    }
-                }
-                *rows_begun += 1;
-            }
-            let cost = base + by_def[usize::from(d)].saturating_sub(by_rep[usize::from(r)]);
-            bits += cost;
-            soft += cost + value_bits[usize::from(d)];
-            a.open = true;
-            i += 1;
-            if bits > stop_hard || soft > stop_soft {
-                result = Scanned::Limit;
-                break;
-            }
-        }
-        a.scanned = i;
+        let rep = a.rep.get(i..end).unwrap_or_default();
+        let def = a.def.get(i..end).unwrap_or_default();
+        let (n, (bits, soft), result) = costs.levels(
+            rep,
+            def,
+            (bits, soft),
+            &mut a.open,
+            a.offset + i as u64,
+            &mut a.ends,
+            (a.ends_head, want),
+            (stop_hard, stop_soft),
+            (rows_begun, *num_rows),
+        )?;
+        a.scanned = i + n;
         (a.bits, a.soft) = (bits, soft);
         if soft >= MAX_BITS {
-            return Err(ParquetError::General(
-                "the estimated bytes of the levels of a column chunk overflow".to_string(),
-            ));
+            return Err(estimate_overflow());
         }
         Ok(result)
     }
@@ -970,7 +1027,7 @@ impl<F: Family> LeafChunk<F> {
             return Ok(0);
         }
         self.ahead.compact();
-        if self.ahead.scanned < self.ahead.rep.len() {
+        while self.ahead.scanned < self.ahead.rep.len() {
             self.scan(usize::MAX, u64::MAX, u64::MAX)?;
         }
         let ready = self.ahead.ready();
@@ -1191,6 +1248,13 @@ fn not_a_row_start(rep: u8) -> ParquetError {
 }
 
 #[cold]
+fn estimate_overflow() -> ParquetError {
+    ParquetError::General(
+        "the estimated bytes of the levels of a column chunk overflow".to_string(),
+    )
+}
+
+#[cold]
 fn too_many_rows(rows: u64) -> ParquetError {
     ParquetError::General(format!(
         "a column chunk holds more rows than the {rows} of its row group"
@@ -1230,6 +1294,15 @@ impl<F: Family> LeafDecode for LeafChunk<F> {
             false => a.bits - a.base_bits,
         };
         ahead.saturating_add(self.carry()).div_ceil(8)
+    }
+
+    fn first_row(&self) -> u64 {
+        if !self.repeated() {
+            return 0;
+        }
+        let a = &self.ahead;
+        let end = a.ends.get(a.ends_head).map_or(a.bits, |e| e.bits);
+        (end - a.base_bits).saturating_add(self.carry()).div_ceil(8)
     }
 
     fn bytes(&self, rows: usize) -> u64 {
@@ -1327,6 +1400,15 @@ impl<F: Family> LeafDecode for LeafChunk<F> {
     fn decoded(&self) -> u64 {
         self.decoded
     }
+
+    #[cfg(test)]
+    fn ahead_buffer(&self) -> (usize, usize) {
+        let a = &self.ahead;
+        (
+            a.rep.len().max(a.def.len()),
+            a.rep.capacity().max(a.def.capacity()),
+        )
+    }
 }
 
 /// The family of a leaf read as `Null`: its levels count, its values are
@@ -1392,7 +1474,8 @@ mod tests {
     use rand::prelude::*;
 
     /// [`Costs::chunk`], with and without the table by both levels, gives
-    /// the row ends and estimates of the scan's loop, a level at a time.
+    /// the row ends and estimates of the scan's loop, a level at a time
+    /// ([`Costs::levels`]).
     #[test]
     fn chunks_count_as_the_level_loop() {
         let mut rng = StdRng::seed_from_u64(7);
@@ -1429,20 +1512,6 @@ mod tests {
             let start = (bits, bits + rng.random_range(0..1u64 << 30));
             let at = rng.random_range(0..1u64 << 40);
 
-            let (mut b, mut s, mut o) = (start.0, start.1, open);
-            let mut want = Vec::new();
-            for (j, (&r, &d)) in rep.iter().zip(&def).enumerate() {
-                if r == 0 && o {
-                    b += ROW_END_BITS;
-                    s += ROW_END_BITS;
-                    want.push((at + j as u64, b, s));
-                }
-                let cost = base + by_def[usize::from(d)].saturating_sub(by_rep[usize::from(r)]);
-                b += cost;
-                s += cost + if d == max_def { value } else { 0 };
-                o = true;
-            }
-
             let fits = max_def < 16 && max_rep < 16;
             for pair in [fits.then_some(&*pair), None] {
                 let costs = Costs {
@@ -1453,10 +1522,27 @@ mod tests {
                     value,
                     max_def,
                 };
+                // The scan's own loop, which nothing stops
+                let (mut want, mut o, mut begun) = (Vec::new(), open, 0);
+                let (n, (b, s), _) = costs
+                    .levels(
+                        &rep,
+                        &def,
+                        start,
+                        &mut o,
+                        at,
+                        &mut want,
+                        (0, usize::MAX),
+                        (u64::MAX, u64::MAX),
+                        (&mut begun, u64::MAX),
+                    )
+                    .unwrap();
+                assert_eq!(n, SCAN_CHUNK);
                 let mut ends = Vec::new();
                 let got = costs.chunk(&rep, &def, start, open, at, &mut ends);
                 assert_eq!(got, (b, s));
                 let ends: Vec<_> = ends.iter().map(|e| (e.at, e.bits, e.soft)).collect();
+                let want: Vec<_> = want.iter().map(|e| (e.at, e.bits, e.soft)).collect();
                 assert_eq!(ends, want);
             }
         }

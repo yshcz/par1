@@ -62,7 +62,9 @@ mod tests;
 /// decode to, read from their sequences) and stay within the codec's largest
 /// expansion of the input (Snappy 22, LZ4 255, deflate 1032 and ZSTD 32768
 /// times; Brotli has no useful bound). Within that, the destination is
-/// reserved up front at the claimed length, at most [`MAX_PAGE_LEN`]:
+/// reserved up front at the claimed length, at most [`MAX_PAGE_LEN`] (but
+/// by [`Decompressor::decompress`] for Brotli, which grows a `Vec` as the
+/// stream fills it, doubling):
 /// bounding the claim further, for example by the column chunk's total
 /// uncompressed size and the reader's memory limit, is the caller's job.
 ///
@@ -147,7 +149,10 @@ impl Decompressor {
     ///
     /// An empty `out` grows to exactly `uncompressed_len` bytes; one that
     /// already holds pages grows as `Vec::reserve` does (amortized, at least
-    /// doubling). On an error the length of `out` is as it was.
+    /// doubling). For a codec that does not [bound
+    /// claims](Self::bounds_claims), `out` grows as the stream fills it
+    /// instead, by doubling up to the claim. On an error the length of
+    /// `out` is as it was.
     pub fn decompress(
         &mut self,
         input: &[u8],
@@ -155,6 +160,31 @@ impl Decompressor {
         out: &mut Vec<u8>,
     ) -> Result<()> {
         self.check_claim(input, uncompressed_len)?;
+        self.decompress_checked(input, uncompressed_len, out)
+    }
+
+    /// [`Self::decompress`] of a claim that [`Self::check_claim`] accepted:
+    /// it is not checked again.
+    pub fn decompress_checked(
+        &mut self,
+        input: &[u8],
+        uncompressed_len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        // As `decompress_dst`: a values section may be absent
+        #[cfg(feature = "brotli")]
+        if matches!(self.inner, Codec::Brotli) && !(input.is_empty() && uncompressed_len == 0) {
+            let start = out.len();
+            let result = decompress_brotli_vec(input, uncompressed_len, out);
+            if result.is_err() {
+                out.truncate(start);
+            }
+            return result.map_err(|message| match message {
+                Grow::Reserve(len, e) => reserve_failed(len, &e),
+                Grow::Stream(message) => corrupt(self.codec, message),
+            });
+        }
+
         if out.is_empty() {
             out.try_reserve_exact(uncompressed_len)
         } else {
@@ -201,6 +231,12 @@ impl Decompressor {
     /// unspecified.
     pub fn decompress_into(&mut self, input: &[u8], out: &mut [u8]) -> Result<()> {
         self.check_claim(input, out.len())?;
+        self.decompress_checked_into(input, out)
+    }
+
+    /// [`Self::decompress_into`] of a claim that [`Self::check_claim`]
+    /// accepted: it is not checked again.
+    pub fn decompress_checked_into(&mut self, input: &[u8], out: &mut [u8]) -> Result<()> {
         self.decompress_dst(input, &mut Dst::init(out))
     }
 
@@ -217,10 +253,16 @@ impl Decompressor {
         Ok(dst.into_init())
     }
 
-    /// Rejects, before anything is allocated, a claimed length beyond
-    /// [`MAX_PAGE_LEN`], beyond what the codec can expand `input` to, or
-    /// other than the size the stream records.
-    fn check_claim(&self, input: &[u8], len: usize) -> Result<()> {
+    /// Rejects a claimed length beyond [`MAX_PAGE_LEN`], beyond what the
+    /// codec can expand `input` to, or other than the size the stream
+    /// records (for `LZ4`, the sizes of each variant: some must hold
+    /// `len`): the check every decompression runs before it allocates or
+    /// fills anything. A caller that allocates or fills the destination
+    /// itself runs it first, then decompresses with a `_checked` method.
+    ///
+    /// A claim this accepts is bounded by the input unless the codec does
+    /// not [bound claims](Self::bounds_claims).
+    pub fn check_claim(&self, input: &[u8], len: usize) -> Result<()> {
         if len > MAX_PAGE_LEN {
             return Err(ParquetError::General(format!(
                 "Cannot decompress a page of {len} bytes, more than the maximum of {MAX_PAGE_LEN}"
@@ -245,13 +287,21 @@ impl Decompressor {
             Codec::Snappy(_) => check_snappy_len(input, len),
             #[cfg(feature = "zstd")]
             Codec::Zstd(_) => check_zstd_len(input, len),
-            // The sizes LZ4 records are checked in `decompress_lz4`, per
-            // variant, before it zero-fills the page.
+            #[cfg(feature = "lz4")]
+            Codec::Lz4Hadoop => check_lz4_len(input, len),
             #[cfg(any(feature = "lz4", feature = "flate2", feature = "brotli"))]
             _ => Ok(()),
         };
 
         recorded.map_err(|message| corrupt(self.codec, message))
+    }
+
+    /// Whether [`Self::check_claim`] bounds a claim by the length of the
+    /// input: for every codec but `BROTLI`, whose expansion has no useful
+    /// bound. A caller must then not allocate a claim up front: the
+    /// decompression into a `Vec` grows it as the stream fills it.
+    pub fn bounds_claims(&self) -> bool {
+        self.max_expansion().is_some()
     }
 
     /// The largest ratio of output to input length the codec's format
@@ -637,6 +687,33 @@ fn decompress_lz4(input: &[u8], dst: &mut Dst<'_>) -> std::result::Result<(), St
     lz4_block_len(input)
         .and_then(|n| holds(n, len, "the block"))
         .and_then(|()| decompress_lz4_raw(input, dst.init_to(len)))
+        .map_err(|raw| {
+            format!(
+                "not Hadoop-framed ({hadoop}), not LZ4 frames ({frame}), not a raw LZ4 block ({raw})"
+            )
+        })
+}
+
+/// Checks that some variant of the deprecated `LZ4` codec that
+/// [`decompress_lz4`] tries records sizes that hold `len` bytes.
+#[cfg(feature = "lz4")]
+fn check_lz4_len(input: &[u8], len: usize) -> std::result::Result<(), String> {
+    let hadoop = match check_lz4_hadoop(input, len) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+
+    let frame = if is_lz4_frame(input) {
+        match lz4_frames_len(input).and_then(|n| holds(n, len, "the frames")) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        }
+    } else {
+        "no frame magic".to_string()
+    };
+
+    lz4_block_len(input)
+        .and_then(|n| holds(n, len, "the block"))
         .map_err(|raw| {
             format!(
                 "not Hadoop-framed ({hadoop}), not LZ4 frames ({frame}), not a raw LZ4 block ({raw})"
@@ -1285,6 +1362,93 @@ fn brotli() -> Result<Codec> {
 /// The output space zero-filled before the Brotli decoder first needs more.
 #[cfg(feature = "brotli")]
 const BROTLI_FIRST_WINDOW: usize = 64 << 10;
+
+/// Why a decompression into a growing `Vec` failed.
+#[cfg(feature = "brotli")]
+enum Grow {
+    /// The `Vec` could not grow by this many bytes.
+    Reserve(usize, std::collections::TryReserveError),
+    /// The stream is corrupt.
+    Stream(String),
+}
+
+/// [`decompress_brotli`] appending to `out`, which grows as the decoder
+/// fills it, doubling up to `len`: a claim the stream does not back is not
+/// allocated. On an error `out` may hold more bytes than it did.
+#[cfg(feature = "brotli")]
+fn decompress_brotli_vec(
+    input: &[u8],
+    len: usize,
+    out: &mut Vec<u8>,
+) -> std::result::Result<(), Grow> {
+    use brotli::enc::StandardAlloc;
+    use brotli::{BrotliDecompressStream, BrotliResult, BrotliState};
+
+    let start = out.len();
+    let mut state = BrotliState::new_strict(
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+    );
+
+    let mut window = len.min(input.len().saturating_mul(4).max(BROTLI_FIRST_WINDOW));
+    let mut available_in = input.len();
+    let mut input_offset = 0;
+    let mut output_offset = 0;
+    let mut total_out = 0;
+    loop {
+        let more = (start + window).saturating_sub(out.len());
+        out.try_reserve_exact(more)
+            .map_err(|e| Grow::Reserve(more, e))?;
+        #[cfg(test)]
+        tests::count_zeroed(more);
+        out.resize(start + window, 0);
+        let dst = &mut out[start..];
+        let mut available_out = dst.len() - output_offset;
+        match BrotliDecompressStream(
+            &mut available_in,
+            &mut input_offset,
+            input,
+            &mut available_out,
+            &mut output_offset,
+            dst,
+            &mut total_out,
+            &mut state,
+        ) {
+            BrotliResult::ResultSuccess => break,
+            BrotliResult::NeedsMoreOutput if window < len => {
+                window = window.saturating_mul(2).min(len);
+            }
+            BrotliResult::NeedsMoreOutput => {
+                return Err(Grow::Stream(
+                    "decompresses to more than the page".to_string(),
+                ));
+            }
+            BrotliResult::NeedsMoreInput => {
+                return Err(Grow::Stream(format!(
+                    "truncated brotli stream after {output_offset} bytes"
+                )));
+            }
+            BrotliResult::ResultFailure => {
+                return Err(Grow::Stream("invalid brotli stream".to_string()));
+            }
+        }
+    }
+
+    if available_in != 0 {
+        return Err(Grow::Stream(format!(
+            "{available_in} bytes follow the end of the brotli stream"
+        )));
+    }
+
+    if output_offset != len {
+        return Err(Grow::Stream(format!(
+            "decompresses to {output_offset} bytes"
+        )));
+    }
+
+    Ok(())
+}
 
 #[cfg(feature = "brotli")]
 fn decompress_brotli(input: &[u8], dst: &mut Dst<'_>) -> std::result::Result<(), String> {

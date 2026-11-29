@@ -722,6 +722,122 @@ fn dictionary_leaves_match_arrow_rs() {
     }
 }
 
+/// Strings of nested leaves that change from dictionary-encoded pages to
+/// PLAIN (DELTA_BYTE_ARRAY in v2) ones within a batch, with null lists, empty lists, null elements
+/// and a required leaf under null structs: read as dictionaries, the batch
+/// interns the entries the keys select with the values after them, and
+/// holds the values arrow-rs reads.
+#[test]
+fn dictionary_leaves_falling_back_within_a_batch_match_arrow_rs() {
+    let mut rng = StdRng::seed_from_u64(0x5eed_0105);
+    let rows = 600;
+    // The first rows of few values (the dictionary), the others distinct
+    let value = |rng: &mut StdRng, row: usize| match row < 150 {
+        true => format!("few {}", rng.random_range(0..5)),
+        false => format!("distinct {row} {}", rng.random_range(0..1000)),
+    };
+    let (mut offsets, mut list_valid, mut strings) = (vec![0i32], Vec::new(), Vec::new());
+    let mut struct_valid = Vec::new();
+    let mut required = Vec::new();
+    for row in 0..rows {
+        let valid = rng.random_bool(0.85);
+        let n = match valid {
+            true => rng.random_range(0..4),
+            false => 0,
+        };
+        for _ in 0..n {
+            strings.push(rng.random_bool(0.8).then(|| value(&mut rng, row)));
+            let s = rng.random_bool(0.8);
+            struct_valid.push(s);
+            required.push(match s {
+                true => value(&mut rng, row),
+                false => String::new(),
+            });
+        }
+        list_valid.push(valid);
+        offsets.push(strings.len() as i32);
+    }
+    let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
+    let lists = Some(NullBuffer::from(list_valid));
+    let item = field("item", DataType::Utf8, true);
+    let a = ListArray::new(
+        item,
+        offsets.clone(),
+        Arc::new(StringArray::from(strings)),
+        lists.clone(),
+    );
+    let v = field("v", DataType::Utf8, false);
+    let structs = StructArray::new(
+        Fields::from(vec![v]),
+        vec![Arc::new(StringArray::from(required))],
+        Some(NullBuffer::from(struct_valid)),
+    );
+    let element = field("item", structs.data_type().clone(), true);
+    let b = ListArray::new(element, offsets, Arc::new(structs), lists);
+    let batch = RecordBatch::try_from_iter([
+        ("a", Arc::new(a) as ArrayRef),
+        ("b", Arc::new(b) as ArrayRef),
+    ])
+    .unwrap();
+
+    for v2 in [false, true] {
+        let props = WriterProperties::builder()
+            .set_writer_version(match v2 {
+                true => WriterVersion::PARQUET_2_0,
+                false => WriterVersion::PARQUET_1_0,
+            })
+            .set_dictionary_page_size_limit(512)
+            .set_data_page_row_count_limit(40)
+            .set_write_batch_size(16)
+            .build();
+        let mut out = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let file = Bytes::from(out);
+
+        // Each leaf has pages of both kinds
+        let reader = SerializedFileReader::new(file.clone()).unwrap();
+        let rg = reader.get_row_group(0).unwrap();
+        for leaf in 0..2 {
+            let encodings: Vec<Encoding> = rg
+                .get_column_page_reader(leaf)
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|p| !matches!(p, parquet::column::page::Page::DictionaryPage { .. }))
+                .map(|p| p.encoding())
+                .collect();
+            assert!(
+                encodings.contains(&Encoding::RLE_DICTIONARY),
+                "{encodings:?}"
+            );
+            let fallback = match v2 {
+                true => Encoding::DELTA_BYTE_ARRAY,
+                false => Encoding::PLAIN,
+            };
+            assert!(encodings.contains(&fallback), "{encodings:?}");
+        }
+
+        for key in [DataType::Int32, DataType::Int16, DataType::UInt64] {
+            let dict = DataType::Dictionary(Box::new(key.clone()), Box::new(DataType::Utf8));
+            let a = list_of(dict.clone(), true);
+            let b = list_of(struct_of(vec![field("v", dict, false)]), true);
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("a", a, true),
+                Field::new("b", b, true),
+            ]));
+            for batch_size in [1, 7, 64, 8192] {
+                let read = Read {
+                    schema: Some(Arc::clone(&schema)),
+                    ..Read::all(batch_size)
+                };
+                compare(&file, &read, &(v2, &key));
+            }
+        }
+    }
+}
+
 /// `a`, of binaries in lists and structs, with its binaries as the strings
 /// of `target` (`Utf8` or `Utf8View` for each), invalid UTF-8 replaced as
 /// `String::from_utf8_lossy` does.

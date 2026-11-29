@@ -11,11 +11,13 @@
 //! benchmark). Each run then opens that file from the same `Bytes` (the
 //! footer is parsed in each run) and reads every batch, of 8192 rows for
 //! both readers. Before a case is measured, outside the timed runs, both
-//! readers read it once and must return the same number of rows. A reader
-//! that fails or panics on a case does not end the run: the case is timed
-//! with the other reader alone and printed as `only <case> <reader> <ms>
-//! <other> failed bytes <n> (<reason>)`; a case both readers fail, or on
-//! which they disagree about the rows, prints `skip <case> <reason>`.
+//! readers read it once and must return the same number of rows. A case
+//! that `parquet` fails or panics on (as it does on some) is timed with
+//! par1 alone and printed as `only <case> new <ms> old failed bytes <n>
+//! (<reason>)`. A case par1 fails or panics on, or on which the two
+//! disagree about the rows, prints `FAIL <case> <reason>` and is not timed;
+//! the run goes on, ends with a `FAIL` line naming every such case, and
+//! exits with a failure.
 //!
 //! `PAR1_BENCH_ROWS` sets the number of rows (default 1,048,576),
 //! `PAR1_BENCH_CASES` a comma-separated list of the cases to run.
@@ -29,6 +31,8 @@ mod encoded;
 
 use std::hint::black_box;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::process::ExitCode;
+use std::sync::{Mutex, PoisonError};
 
 use arrow_array::RecordBatch;
 use bytes::Bytes;
@@ -98,21 +102,31 @@ fn attempt(read: fn(&Bytes) -> usize, file: &Bytes) -> Result<usize, String> {
     })
 }
 
-/// A case's file and which readers can read it.
+/// A case's file and whether the old reader can read it.
 struct Prepared {
     file: Bytes,
     /// Whether the old reader read the file.
     old: bool,
-    /// Whether the new reader read the file.
-    new: bool,
-    /// Why the one reader that could not read the file failed.
+    /// Why the old reader failed, if it did.
     failure: String,
+}
+
+/// The cases par1 failed on, or on which the readers disagreed.
+static FAILED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Prints the `FAIL` line of case `name` and records it.
+fn fail(name: &str, reason: &str) {
+    println!("FAIL {name:<24} {reason}");
+    FAILED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(name.to_owned());
 }
 
 /// The file of a case, written once from `make` with `props` (and
 /// `encoding`, with dictionaries disabled, if set), read once by each
-/// reader. `None` after printing a `skip` line if neither reader can be
-/// timed on it.
+/// reader. `None` after printing a `FAIL` line if par1 cannot read it as
+/// `parquet` does.
 fn prepare(
     name: &str,
     make: &MakeBatch,
@@ -142,26 +156,24 @@ fn prepare(
         );
     }
 
-    let (old, new, failure) = match (attempt(read_old, &file), attempt(read_new, &file)) {
-        (Ok(old_rows), Ok(new_rows)) if old_rows == new_rows => (true, true, String::new()),
+    let (old, failure) = match (attempt(read_old, &file), attempt(read_new, &file)) {
+        (Ok(old_rows), Ok(new_rows)) if old_rows == new_rows => (true, String::new()),
         (Ok(old_rows), Ok(new_rows)) => {
-            println!("skip {name:<24} rows read: old {old_rows} new {new_rows}");
+            fail(name, &format!("rows read: old {old_rows} new {new_rows}"));
             return None;
         }
-        (Err(old), Err(new)) => {
-            println!("skip {name:<24} old failed ({old}); new failed ({new})");
+        (old, Err(new)) => {
+            let old = match old {
+                Ok(rows) => format!("old read {rows} rows"),
+                Err(e) => format!("old failed too ({e})"),
+            };
+            fail(name, &format!("new failed ({new}); {old}"));
             return None;
         }
-        (Ok(_), Err(reason)) => (true, false, reason),
-        (Err(reason), Ok(_)) => (false, true, reason),
+        (Err(reason), Ok(_)) => (false, reason),
     };
 
-    Some(Prepared {
-        file,
-        old,
-        new,
-        failure,
-    })
+    Some(Prepared { file, old, failure })
 }
 
 /// Every selected case: the common ones, then the encoded ones.
@@ -193,9 +205,7 @@ fn bench(c: &mut Criterion) {
         if case.old {
             group.bench_function("old", |b| b.iter(|| read_old(file)));
         }
-        if case.new {
-            group.bench_function("new", |b| b.iter(|| read_new(file)));
-        }
+        group.bench_function("new", |b| b.iter(|| read_new(file)));
         group.finish();
     }
 }
@@ -221,30 +231,23 @@ fn best_of(reps: usize) {
                 t_old = t_old.min(t.elapsed().as_secs_f64());
             }
 
-            if case.new {
-                let t = std::time::Instant::now();
-                read_new(file);
-                t_new = t_new.min(t.elapsed().as_secs_f64());
-            }
+            let t = std::time::Instant::now();
+            read_new(file);
+            t_new = t_new.min(t.elapsed().as_secs_f64());
         }
 
         let ms = |t: f64| if t == f64::MAX { f64::NAN } else { t * 1e3 };
         let bytes = file.len();
-        match (case.old, case.new) {
-            (true, true) => println!(
+        match case.old {
+            true => println!(
                 "best {name:<24} old {:8.2} new {:8.2} old/new {:5.2} bytes {bytes}",
                 ms(t_old),
                 ms(t_new),
                 t_old / t_new,
             ),
-            (false, _) => println!(
+            false => println!(
                 "only {name:<24} new {:8.2} old failed bytes {bytes} ({})",
                 ms(t_new),
-                case.failure
-            ),
-            (_, false) => println!(
-                "only {name:<24} old {:8.2} new failed bytes {bytes} ({})",
-                ms(t_old),
                 case.failure
             ),
         }
@@ -253,12 +256,18 @@ fn best_of(reps: usize) {
 
 criterion_group!(benches, bench);
 
-fn main() {
+fn main() -> ExitCode {
     if let Some(reps) = std::env::var("PAR1_BEST").ok().and_then(|v| v.parse().ok()) {
         best_of(reps);
-        return;
+    } else {
+        benches();
+        Criterion::default().configure_from_args().final_summary();
     }
 
-    benches();
-    Criterion::default().configure_from_args().final_summary();
+    let failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
+    if failed.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+    println!("FAIL {} cases: {}", failed.len(), failed.join(", "));
+    ExitCode::FAILURE
 }

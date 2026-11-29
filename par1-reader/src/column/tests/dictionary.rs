@@ -675,3 +675,135 @@ fn views_of_a_dictionary_point_into_its_page() {
             .all(|b| range.contains(&b.as_ptr()))
     );
 }
+
+// ---------------------------------------------------------------------------
+// Dictionary leaves of nested fields
+
+/// A file of one column `l`, `list<binary>` (of `len` bytes each if
+/// `fixed`, as `fixed_size_binary(len)`): a row of `copies` copies of one
+/// value of `len` bytes, in a dictionary-encoded page, then `rows` rows of
+/// one distinct value each, in PLAIN pages (the chunk falls back).
+fn keys_then_values(len: usize, copies: usize, rows: usize, fixed: bool) -> Bytes {
+    use arrow_array::{FixedSizeBinaryArray, ListArray, RecordBatch};
+    use arrow_buffer::OffsetBuffer;
+    let value = |i: usize| -> Vec<u8> {
+        match (i, fixed) {
+            (0, _) => vec![b'x'; len],
+            (i, true) => {
+                let mut v = vec![0u8; len];
+                v[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                v
+            }
+            (i, false) => format!("value {i}").into_bytes(),
+        }
+    };
+    let values: Vec<Vec<u8>> = std::iter::repeat_n(value(0), copies)
+        .chain((1..=rows).map(value))
+        .collect();
+    let values: ArrayRef = match fixed {
+        true => Arc::new(FixedSizeBinaryArray::try_from_iter(values.iter()).unwrap()),
+        false => Arc::new(arrow_array::BinaryArray::from_iter_values(values.iter())),
+    };
+    let item = Arc::new(arrow_schema::Field::new(
+        "item",
+        values.data_type().clone(),
+        true,
+    ));
+    let offsets: Vec<i32> = std::iter::once(0)
+        .chain((0..=rows).map(|r| (copies + r) as i32))
+        .collect();
+    let list = ListArray::new(item, OffsetBuffer::new(offsets.into()), values, None);
+    let batch = RecordBatch::try_from_iter([("l", Arc::new(list) as ArrayRef)]).unwrap();
+    let props = parquet::file::properties::WriterProperties::builder()
+        .set_dictionary_page_size_limit(len / 2)
+        .set_write_batch_size(copies)
+        .build();
+    let mut out = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let file = Bytes::from(out);
+
+    let data = &chunks(&file)[0].data;
+    let encodings: Vec<_> = super::differential::page_bodies(data)
+        .iter()
+        .filter_map(|&(at, _, _)| {
+            let options = par1_format::page_header::PageHeaderOptions::new();
+            let (header, _) =
+                par1_format::page_header::read_page_header(&data[at..], &options).unwrap();
+            match header.kind {
+                par1_format::page_header::PageKind::DataPage(h) => h.encoding.known(),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(encodings.first(), Some(&Encoding::RLE_DICTIONARY));
+    assert_eq!(encodings.last(), Some(&Encoding::PLAIN));
+    file
+}
+
+/// Finding: a batch of a nested leaf read as a dictionary that went on from
+/// dictionary-encoded pages to PLAIN ones copied the dictionary's value of
+/// every slot before it (and again to join them with the values after), so
+/// that a few bytes of indices could claim millions of copies of one large
+/// value. A batch's dictionary now takes each value of a dictionary at most
+/// once a segment of keys.
+#[test]
+fn keys_then_values_in_a_leaf_copy_no_value_per_slot() {
+    use crate::metadata::{OpenConfig, ReaderMetadata};
+    for (fixed, len, copies, rows) in [(false, 4096, 1000, 400), (true, 1024, 1000, 50)] {
+        let file = keys_then_values(len, copies, rows, fixed);
+        let value = match fixed {
+            true => DataType::FixedSizeBinary(len as i32),
+            false => DataType::LargeBinary,
+        };
+        let want = reference(&file);
+        for key in [DataType::Int32, DataType::UInt16] {
+            let item = arrow_schema::Field::new("item", dict_type(&key, &value), true);
+            let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                "l",
+                DataType::List(Arc::new(item)),
+                true,
+            )]));
+            let metadata = ReaderMetadata::open(&file, OpenConfig::default())
+                .unwrap()
+                .with_requested_schema(schema)
+                .unwrap();
+            let _ = crate::column::dict::most_built();
+            let batches: Vec<_> = crate::ReadBuilder::new(metadata)
+                .with_batch_size(8192)
+                .build_reader(file.clone())
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let most = crate::column::dict::most_built();
+            assert_eq!(batches.len(), 1);
+            // The values of the list: the dictionary's value once, and those
+            // of the PLAIN pages
+            let list = batches[0].column(0).as_list::<i32>();
+            assert_eq!(list.len(), rows + 1);
+            let elements = list.values();
+            assert_eq!(elements.len(), copies + rows);
+            let plain = unpack(elements);
+            let expect = want.as_list::<i32>().values();
+            match fixed {
+                true => assert_eq!(plain.as_fixed_size_binary(), expect.as_fixed_size_binary()),
+                false => assert!(
+                    plain
+                        .as_binary::<i64>()
+                        .iter()
+                        .eq(expect.as_binary::<i32>().iter())
+                ),
+            }
+            let fallback = match fixed {
+                true => rows * len,
+                false => rows * 16,
+            };
+            assert!(
+                most <= 2 * (len + fallback) + (16 << 10),
+                "{value} keys {key}: {most} bytes built for {copies} copies of {len} bytes"
+            );
+        }
+    }
+}

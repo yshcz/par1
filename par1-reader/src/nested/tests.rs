@@ -1257,8 +1257,10 @@ fn value_bytes_of_byte_arrays_shorten_batches() {
     assert_eq!(shape.cost.value, 8 << 20);
 }
 
-/// The estimates of a dictionary leaf (its key) and of a fixed-size list
-/// (padding, and twice what is below it, which padding copies).
+/// The estimates of a dictionary leaf (its key, the integers of building a
+/// batch's dictionary, its value twice and a distinct value's share) and of
+/// a fixed-size list (padding, and twice what is below it, which padding
+/// copies).
 #[test]
 fn estimates_of_dictionaries_and_fixed_size_lists() {
     let item = Arc::new(Field::new("item", DataType::Utf8, true));
@@ -1283,11 +1285,13 @@ fn estimates_of_dictionaries_and_fixed_size_lists() {
     let key = DataType::Dictionary(Box::new(DataType::Int16), Box::new(DataType::Utf8));
     let item = Arc::new(Field::new("item", key, true));
     let shape = open(DataType::List(item));
-    assert_eq!(shape.cost.weight, 4);
+    let slot = 2 + 12 + 2 * 4 + super::DISTINCT_BYTES;
+    assert_eq!(shape.cost.weight, slot + 2);
     let c = &shape.cost;
+    let leaf = 32 + slot * 8;
     assert_eq!(
         (c.base, &c.by_def[..], &c.by_rep[..]),
-        (18, &[32, 32, 48, 48][..], &[0, 32][..])
+        (18, &[32, 32, leaf, leaf][..], &[0, 32][..])
     );
 
     let item = Arc::new(Field::new("item", DataType::Utf8, true));
@@ -1299,4 +1303,135 @@ fn estimates_of_dictionaries_and_fixed_size_lists() {
     assert_eq!(c.by_def, [32 + 3 * 33, 32 + 3 * 33, 32 + 64, 32 + 64]);
     assert_eq!(c.by_rep, [0, 32]);
     assert_eq!(c.value_scale, 16);
+}
+
+/// `struct { a: list<bool>, b: list<bool> }` of `rows` rows, of `a_len`
+/// elements in `a` a row and `b_lens[r % b_lens.len()]` in `b` at row `r`.
+fn two_lists(rows: usize, a_len: usize, b_lens: &[usize]) -> RecordBatch {
+    let item = Arc::new(Field::new("item", DataType::Boolean, true));
+    let list = |lens: &dyn Fn(usize) -> usize| -> ArrayRef {
+        let mut offsets = vec![0i32];
+        for r in 0..rows {
+            offsets.push(offsets[r] + lens(r) as i32);
+        }
+        let n = offsets[rows] as usize;
+        Arc::new(ListArray::new(
+            item.clone(),
+            OffsetBuffer::new(offsets.into()),
+            Arc::new(BooleanArray::from(vec![true; n])),
+            None,
+        ))
+    };
+    let a = list(&|_| a_len);
+    let b = list(&|r| b_lens[r % b_lens.len()]);
+    let fields = Fields::from(vec![
+        Field::new("a", a.data_type().clone(), true),
+        Field::new("b", b.data_type().clone(), true),
+    ]);
+    let s = StructArray::new(fields, vec![a, b], None);
+    RecordBatch::try_from_iter([("s", Arc::new(s) as ArrayRef)]).unwrap()
+}
+
+/// The elements of a row of a `list<bool>` leaf of `shape` estimated at
+/// about `bytes` bytes.
+fn elements_for(shape: &LeafShape, bytes: u64) -> usize {
+    let c = &shape.cost;
+    let max = usize::from(shape.max_def);
+    let level = c.base + c.by_def[max] - c.by_rep[1];
+    (bytes * 8 / level) as usize
+}
+
+/// Finding: the first row of a batch was judged against the limit on one
+/// row less what the other leaves held, rows they had decoded ahead for
+/// later batches included: a file read at batch size 1 failed at batch
+/// size 7. A row is now judged by what it costs, at any batch size.
+#[test]
+fn the_limit_on_one_row_does_not_depend_on_the_batch_size() {
+    let cap: u64 = 1 << 20;
+    let probe = arrow_rs_file(&two_lists(1, 1, &[1]));
+    let metadata = ReaderMetadata::open(&probe, OpenConfig::default()).unwrap();
+    let field = nested_field(&metadata, 0);
+    let elements = |leaf: usize, share: f64| {
+        elements_for(&field.leaves[leaf].shape, (cap as f64 * share) as u64)
+    };
+    let rows = 12;
+    // Rows of 0.2 of the limit in `a`, of 0.1, 0.1 and 0.75 in `b`: each
+    // row fits
+    let fits = two_lists(
+        rows,
+        elements(0, 0.2),
+        &[elements(1, 0.1), elements(1, 0.1), elements(1, 0.75)],
+    );
+    let file = arrow_rs_file(&fits);
+    let open = || ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    for batch_size in 1..=rows {
+        let ours = read_par1(open(), &file, batch_size, 0, cap as usize)
+            .unwrap_or_else(|e| panic!("batch size {batch_size}: {e}"));
+        assert_column(&ours, fits.column(0).as_ref());
+    }
+    // A row of 0.2 and 0.85: past it, at any batch size
+    let past = two_lists(
+        rows,
+        elements(0, 0.2),
+        &[elements(1, 0.1), elements(1, 0.1), elements(1, 0.85)],
+    );
+    let file = arrow_rs_file(&past);
+    let open = || ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    for batch_size in 1..=rows {
+        let e = read_par1(open(), &file, batch_size, 0, cap as usize).unwrap_err();
+        let message = e.to_string();
+        assert!(
+            message.contains("Row 2 of row group 0"),
+            "{batch_size}: {message}"
+        );
+    }
+}
+
+/// The buffer of levels ahead drops the levels read once they are as many
+/// as those left, and shrinks once a row much larger than those after it
+/// is read: across many small batches after a row of 2M levels, it holds a
+/// few batches of levels and room for a few times them.
+#[test]
+fn the_buffer_of_levels_ahead_is_drained_and_shrunk() {
+    let big = 2 << 20;
+    let rows = 2000;
+    let item = Arc::new(Field::new("item", DataType::Boolean, true));
+    let mut offsets = vec![0i32, big];
+    for r in 1..rows {
+        offsets.push(offsets[r] + 3);
+    }
+    let n = offsets[rows] as usize;
+    let list = ListArray::new(
+        item,
+        OffsetBuffer::new(offsets.into()),
+        Arc::new(BooleanArray::from(vec![None::<bool>; n])),
+        None,
+    );
+    let batch = RecordBatch::try_from_iter([("l", Arc::new(list) as ArrayRef)]).unwrap();
+    let file = arrow_rs_file(&batch);
+    let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let budget = BatchBudget::new(1, 1 << 30);
+    let mut reader = nested_reader(&metadata, &file, 0, &budget);
+    let expected = batch.column(0);
+    let mut at = 0;
+    let mut most = 0;
+    while at < rows {
+        let want = if at == 0 { 1 } else { 10 };
+        let n = reader.plan(want).unwrap();
+        let got = reader.read(n).unwrap();
+        assert_eq!(got.as_ref(), expected.slice(at, n).as_ref(), "{at}");
+        at += n;
+        let [(len, room)] = reader.ahead_buffers()[..] else {
+            panic!("one leaf");
+        };
+        if at > 100 {
+            most = most.max(len);
+            assert!(
+                room <= (1 << 20).max(4 * len),
+                "{at}: room for {room} of {len}"
+            );
+        }
+    }
+    // A few batches of 30 levels, and the block decoded ahead
+    assert!(most <= 4 * 4096, "{most}");
 }
