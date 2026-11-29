@@ -19,9 +19,8 @@
 //! ([`Utf8Mode`]). Untrusted inputs are bounded against file size, codec
 //! expansion claims, and per-row nested memory limits.
 //!
-//! Virtual columns and some [`FileDecoderBuilder`] settings return
-//! [`ParquetError::NYI`] when configured; `ALP` returns [`ParquetError::NYI`]
-//! when decoded.
+//! Virtual columns return [`ParquetError::NYI`] when configured; `ALP` returns
+//! [`ParquetError::NYI`] when decoded.
 //!
 //! # Example
 //!

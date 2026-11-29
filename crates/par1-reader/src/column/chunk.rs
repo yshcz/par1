@@ -17,7 +17,7 @@ use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::Validity;
 
-use super::page::{DataHeader, DataKind, DictionaryHeader, Page, PageMetrics, Pages};
+use super::page::{DataHeader, DataKind, DictionaryHeader, Page, PageMetrics, Pages, SparsePage};
 
 /// The values section of a data page, with the position of the next value:
 /// PLAIN, in the dictionary (or boolean `RLE`) encoding of its [`Family`],
@@ -591,6 +591,10 @@ pub(super) trait ChunkDecode: Send {
     fn rows_left(&self) -> u64;
     /// Returns and resets page-level counters accumulated since the last call.
     fn take_page_metrics(&mut self) -> PageMetrics;
+    /// Appends additional sparse data pages to an open [`Pages::new_sparse`] reader.
+    fn push_sparse_pages(&mut self, pages: Vec<SparsePage>);
+    /// Records pages omitted before reaching this reader.
+    fn record_pages_skipped(&mut self, count: u64);
     /// The address of the body of the data page being read, if any.
     #[cfg(test)]
     fn page_address(&self) -> Option<usize>;
@@ -727,6 +731,12 @@ pub(super) struct Chunk<F: Family> {
     batch: Batch,
     /// The rows of the chunk not read or skipped yet, per the footer.
     rows_left: u64,
+    /// Current row-group-local row cursor (`0..num_rows`), used to jump over
+    /// omitted pages when reading from an indexed or sparse [`Pages`] source.
+    cursor_row: u64,
+    /// Next data page peeked during a sparse gap skip whose `first_row_index`
+    /// lies past the skip target.
+    stashed: Option<DataHeader>,
 }
 
 impl<F: Family> Chunk<F> {
@@ -741,11 +751,16 @@ impl<F: Family> Chunk<F> {
             scratch: BooleanBufferBuilder::new(0),
             batch: Batch::default(),
             rows_left: rows,
+            cursor_row: 0,
+            stashed: None,
         }
     }
 
-    /// The header of the next data page.
+    /// The header of the next data page (returning any stashed header first).
     fn next_data_page(&mut self) -> Result<Option<DataHeader>> {
+        if let Some(header) = self.stashed.take() {
+            return Ok(Some(header));
+        }
         next_data_page(&mut self.pages, &mut self.dictionary)
     }
 
@@ -909,7 +924,17 @@ impl<F: Family> Chunk<F> {
             if page_rows == 0 {
                 self.page = None;
                 match self.next_data_page()? {
-                    Some(header) => self.load(&header)?,
+                    Some(header) => {
+                        if let Some(loc) = header.location
+                            && loc.first_row_index != self.cursor_row
+                        {
+                            return Err(ParquetError::General(format!(
+                                "sparse page {} starts at row {}, expected row {}",
+                                loc.page_ordinal, loc.first_row_index, self.cursor_row
+                            )));
+                        }
+                        self.load(&header)?;
+                    }
                     None => break,
                 }
                 continue;
@@ -918,6 +943,7 @@ impl<F: Family> Chunk<F> {
             let want = (n - done).min(page_rows);
             let got = self.read_page(want)?;
             done += got;
+            self.cursor_row += got as u64;
             if got < want {
                 break;
             }
@@ -943,11 +969,32 @@ impl<F: Family> Chunk<F> {
             if page_rows == 0 {
                 self.page = None;
                 let Some(header) = self.next_data_page()? else {
+                    if self.pages.is_sparse() {
+                        let rem = n - done;
+                        done += rem;
+                        self.cursor_row += rem as u64;
+                    }
                     break;
                 };
+                if let Some(loc) = header.location
+                    && loc.first_row_index > self.cursor_row
+                {
+                    let gap = usize::try_from(loc.first_row_index - self.cursor_row)
+                        .unwrap_or(usize::MAX);
+                    let rem = n - done;
+                    if gap >= rem {
+                        self.stashed = Some(header);
+                        done += rem;
+                        self.cursor_row += rem as u64;
+                        break;
+                    }
+                    done += gap;
+                    self.cursor_row = loc.first_row_index;
+                }
                 // A page entirely skipped is not decompressed
                 if header.rows <= n - done {
                     done += header.rows;
+                    self.cursor_row += header.rows as u64;
                     self.pages.record_page_skipped();
                 } else {
                     self.load(&header)?;
@@ -968,6 +1015,7 @@ impl<F: Family> Chunk<F> {
             }
             page.rows_left -= k;
             done += k;
+            self.cursor_row += k as u64;
         }
 
         self.rows_left -= done as u64;
@@ -992,6 +1040,14 @@ impl<F: Family> ChunkDecode for Chunk<F> {
         self.pages.take_metrics()
     }
 
+    fn push_sparse_pages(&mut self, pages: Vec<SparsePage>) {
+        self.pages.extend_pages(pages);
+    }
+
+    fn record_pages_skipped(&mut self, count: u64) {
+        self.pages.record_pages_skipped(count);
+    }
+
     #[cfg(test)]
     fn page_address(&self) -> Option<usize> {
         self.page.as_ref().map(|p| p.buffer.as_ptr() as usize)
@@ -1004,6 +1060,8 @@ pub(super) struct NullChunk {
     pages: Pages,
     page_rows: usize,
     rows_left: u64,
+    cursor_row: u64,
+    stashed: Option<DataHeader>,
 }
 
 impl NullChunk {
@@ -1012,7 +1070,21 @@ impl NullChunk {
             pages,
             page_rows: 0,
             rows_left: rows,
+            cursor_row: 0,
+            stashed: None,
         }
+    }
+
+    fn next_data_page(&mut self) -> Result<Option<DataHeader>> {
+        if let Some(header) = self.stashed.take() {
+            return Ok(Some(header));
+        }
+        while let Some(page) = self.pages.next()? {
+            if let Page::Data(header) = page {
+                return Ok(Some(header));
+            }
+        }
+        Ok(None)
     }
 
     /// Advances by at most `n` rows. When `skipping` is true, data pages
@@ -1023,23 +1095,52 @@ impl NullChunk {
         let mut done = 0;
         while done < n {
             if self.page_rows == 0 {
-                match self.pages.next()? {
-                    Some(Page::Dictionary(_)) => {}
-                    Some(Page::Data(header)) => {
+                match self.next_data_page()? {
+                    Some(header) => {
+                        if let Some(loc) = header.location
+                            && loc.first_row_index > self.cursor_row
+                        {
+                            if !skipping {
+                                return Err(ParquetError::General(format!(
+                                    "sparse page {} starts at row {}, expected row {}",
+                                    loc.page_ordinal, loc.first_row_index, self.cursor_row
+                                )));
+                            }
+                            let gap = usize::try_from(loc.first_row_index - self.cursor_row)
+                                .unwrap_or(usize::MAX);
+                            let rem = n - done;
+                            if gap >= rem {
+                                self.stashed = Some(header);
+                                done += rem;
+                                self.cursor_row += rem as u64;
+                                break;
+                            }
+                            done += gap;
+                            self.cursor_row = loc.first_row_index;
+                        }
                         if skipping && header.rows <= n - done {
                             done += header.rows;
+                            self.cursor_row += header.rows as u64;
                             self.pages.record_page_skipped();
                         } else {
                             self.page_rows = header.rows;
                         }
                     }
-                    None => break,
+                    None => {
+                        if skipping && self.pages.is_sparse() {
+                            let rem = n - done;
+                            done += rem;
+                            self.cursor_row += rem as u64;
+                        }
+                        break;
+                    }
                 }
                 continue;
             }
             let k = (n - done).min(self.page_rows);
             self.page_rows -= k;
             done += k;
+            self.cursor_row += k as u64;
         }
         self.rows_left -= done as u64;
         Ok(done)
@@ -1062,6 +1163,14 @@ impl ChunkDecode for NullChunk {
 
     fn take_page_metrics(&mut self) -> PageMetrics {
         self.pages.take_metrics()
+    }
+
+    fn push_sparse_pages(&mut self, pages: Vec<SparsePage>) {
+        self.pages.extend_pages(pages);
+    }
+
+    fn record_pages_skipped(&mut self, count: u64) {
+        self.pages.record_pages_skipped(count);
     }
 
     #[cfg(test)]

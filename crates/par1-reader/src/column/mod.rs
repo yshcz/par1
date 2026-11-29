@@ -52,8 +52,8 @@ pub(crate) use leaf::{LeafBatch, LeafLevels, LeafShape, LevelCost, Limit};
 use leaf::{LeafChunk, LeafDecode, NullValues};
 #[cfg(test)]
 pub(crate) use leaf::{PAGE_BYTES, ROW_END_BITS};
-pub(crate) use page::PageMetrics;
 use page::Pages;
+pub(crate) use page::{PageMetrics, SparsePage};
 
 /// How strings are checked: the values of a column read as `Utf8`,
 /// `LargeUtf8`, `Utf8View` or a dictionary of them, in every encoding. An
@@ -301,6 +301,44 @@ impl ColumnChunkDecoder {
         Ok(Self::from_inner(inner, data_type))
     }
 
+    /// Creates a flat column reader backed by [`Pages::new_sparse`]. Additional
+    /// pages can be pushed across windows via [`Self::push_sparse_pages`]
+    /// without recreating the decoder or dropping boundary page state.
+    pub(crate) fn try_new_sparse(
+        dict_prefix: Option<(::bytes::Bytes, u64)>,
+        sparse_pages: std::collections::VecDeque<SparsePage>,
+        column: &ColumnDescriptor,
+        chunk: &ChunkMeta,
+        data_type: &DataType,
+        options: &ChunkOptions,
+    ) -> Result<Self> {
+        let nullable = match (column.max_rep_level(), column.max_def_level()) {
+            (0, 0) => false,
+            (0, 1) => true,
+            (rep, def) => {
+                return crate::nyi(format_args!(
+                    "Reading column {} with maximum repetition level {rep} and definition level {def}",
+                    column.path().parts().join(".")
+                ));
+            }
+        };
+        let pages = Pages::new_sparse(
+            dict_prefix,
+            sparse_pages,
+            Decompressor::try_new(chunk.codec)?,
+            options.max_page_size,
+            options.verify_checksums,
+        )
+        .with_v2_always_compressed(options.v2_always_compressed);
+        let make = Flat {
+            pages,
+            rows: chunk.num_rows,
+            nullable,
+        };
+        let inner = select(make, column, data_type, options.utf8)?;
+        Ok(Self::from_inner(inner, data_type))
+    }
+
     /// The reader of `inner`, into arrays of `data_type`.
     fn from_inner(inner: Box<dyn ChunkDecode>, data_type: &DataType) -> Self {
         Self {
@@ -372,6 +410,16 @@ impl ColumnChunkDecoder {
     /// Returns and resets page-level counters accumulated since the last call.
     pub(crate) fn take_page_metrics(&mut self) -> PageMetrics {
         self.inner.take_page_metrics()
+    }
+
+    /// Appends additional sparse data pages to an open sparse reader.
+    pub(crate) fn push_sparse_pages(&mut self, pages: Vec<SparsePage>) {
+        self.inner.push_sparse_pages(pages);
+    }
+
+    /// Records pages omitted before reaching this reader.
+    pub(crate) fn record_pages_skipped(&mut self, count: u64) {
+        self.inner.record_pages_skipped(count);
     }
 }
 
@@ -465,6 +513,47 @@ impl LeafDecoder {
         })
     }
 
+    /// Creates a nested leaf reader backed by [`Pages::new_sparse`].
+    pub(crate) fn try_new_sparse(
+        dict_prefix: Option<(::bytes::Bytes, u64)>,
+        sparse_pages: std::collections::VecDeque<SparsePage>,
+        column: &ColumnDescriptor,
+        chunk: &ChunkMeta,
+        data_type: &DataType,
+        options: &ChunkOptions,
+        shape: LeafShape,
+    ) -> Result<Self> {
+        let levels = (column.max_def_level(), column.max_rep_level());
+        let list_defs_ascend = shape.list_defs.windows(2).all(|w| w[0] < w[1]);
+        if levels != (i16::from(shape.max_def), shape.list_defs.len() as i16)
+            || !list_defs_ascend
+            || shape.slot_def() > shape.max_def
+            || !shape.costs_fit()
+        {
+            return Err(ParquetError::General(format!(
+                "column {} has the levels {levels:?}, not those of its field",
+                column.path().parts().join(".")
+            )));
+        }
+        let pages = Pages::new_sparse(
+            dict_prefix,
+            sparse_pages,
+            Decompressor::try_new(chunk.codec)?,
+            options.max_page_size,
+            options.verify_checksums,
+        )
+        .with_v2_always_compressed(options.v2_always_compressed);
+        let make = Leaf {
+            pages,
+            rows: chunk.num_rows,
+            shape,
+        };
+        Ok(Self {
+            inner: select(make, column, data_type, options.utf8)?,
+            spent: false,
+        })
+    }
+
     /// Runs `f` on the inner reader, unless the reader is spent.
     fn guard<T>(&mut self, f: impl FnOnce(&mut dyn LeafDecode) -> Result<T>) -> Result<T> {
         if self.spent {
@@ -544,6 +633,16 @@ impl LeafDecoder {
     /// Returns and resets page-level counters accumulated since the last call.
     pub(crate) fn take_page_metrics(&mut self) -> PageMetrics {
         self.inner.take_page_metrics()
+    }
+
+    /// Appends additional sparse data pages to an open sparse reader.
+    pub(crate) fn push_sparse_pages(&mut self, pages: Vec<SparsePage>) {
+        self.inner.push_sparse_pages(pages);
+    }
+
+    /// Records pages omitted before reaching this reader.
+    pub(crate) fn record_pages_skipped(&mut self, count: u64) {
+        self.inner.record_pages_skipped(count);
     }
 }
 

@@ -128,10 +128,6 @@ pub(super) struct DataHeader {
     pub(super) kind: DataKind,
     /// `OffsetIndex` coordinates when the page comes from an indexed or sparse
     /// source; `None` for unindexed contiguous scans.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by page-index and window decoders")
-    )]
     pub(super) location: Option<PageLocationMeta>,
 }
 
@@ -173,10 +169,6 @@ enum PageSource {
     /// Selected dictionary prefix (if any) plus queued [`SparsePage`]s;
     /// terminates when `pages` empties and supports incremental pushes across
     /// windows without recreating [`Pages`].
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired when sparse page fetching lands")
-    )]
     Sparse {
         /// `(bytes, pos, file_offset)` of the unscanned dictionary prefix.
         dict_prefix: Option<(Bytes, usize, u64)>,
@@ -456,10 +448,6 @@ impl Pages {
     /// file_offset)` and an initial queue of [`SparsePage`]s. Additional
     /// pages may be appended across windows with [`Self::push_page`] and
     /// [`Self::extend_pages`], preserving [`Self::last`] buffer reuse.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired when sparse page fetching lands")
-    )]
     pub(crate) fn new_sparse(
         dict_prefix: Option<(Bytes, u64)>,
         pages: VecDeque<SparsePage>,
@@ -498,11 +486,20 @@ impl Pages {
         }
     }
 
+    /// Whether this source is backed by [`PageSource::Sparse`].
+    #[inline]
+    pub(super) fn is_sparse(&self) -> bool {
+        matches!(self.source, PageSource::Sparse { .. })
+    }
+
     /// Appends one data page to a [`PageSource::Sparse`] reader, keeping the
     /// reader and its reusable decompression buffer alive across windows.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "wired when sparse page fetching lands")
+        expect(
+            dead_code,
+            reason = "used by single-page sparse tests; multi-page uses extend_pages"
+        )
     )]
     pub(crate) fn push_page(&mut self, page: SparsePage) {
         match &mut self.source {
@@ -512,10 +509,6 @@ impl Pages {
     }
 
     /// Appends multiple data pages to a [`PageSource::Sparse`] reader.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired when sparse page fetching lands")
-    )]
     pub(crate) fn extend_pages(&mut self, more: impl IntoIterator<Item = SparsePage>) {
         match &mut self.source {
             PageSource::Sparse { pages, .. } => pages.extend(more),
@@ -533,7 +526,6 @@ impl Pages {
     /// Records `count` data pages completely skipped without reading or
     /// decompressing their bodies.
     #[inline]
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by sparse page skipping"))]
     pub(crate) fn record_pages_skipped(&mut self, count: u64) {
         self.pages_skipped = self.pages_skipped.saturating_add(count);
     }

@@ -44,7 +44,7 @@ use super::chunk::{
     Batch, Dictionary, DictionaryCtx, Family, PageCtx, Slots, Values, known, next_data_page, rest,
     v2_levels, values_of,
 };
-use super::page::{DataHeader, DataKind, PageMetrics, Pages};
+use super::page::{DataHeader, DataKind, PageMetrics, Pages, SparsePage};
 
 /// The levels decoded at a time.
 const SCAN_BLOCK: usize = 4096;
@@ -226,6 +226,10 @@ pub(super) trait LeafDecode: Send {
     fn rows_left(&self) -> u64;
     /// Returns and resets page-level counters accumulated since the last call.
     fn take_page_metrics(&mut self) -> PageMetrics;
+    /// Appends additional sparse data pages to an open [`Pages::new_sparse`] reader.
+    fn push_sparse_pages(&mut self, pages: Vec<SparsePage>);
+    /// Records pages omitted before reaching this reader.
+    fn record_pages_skipped(&mut self, count: u64);
     /// The levels decoded so far, to count the work.
     #[cfg(test)]
     fn decoded(&self) -> u64;
@@ -258,6 +262,9 @@ struct LeafPage<F: Family> {
     /// and its body if it was decompressed (else it is a slice of the
     /// chunk).
     held: u64,
+    /// Whether this page carries validated `OffsetIndex` bounds, so its final
+    /// row can close at the end of the page without reading the next page.
+    row_bounded: bool,
     buffer: Buffer,
 }
 
@@ -438,8 +445,9 @@ impl Ahead {
         }
     }
 
-    /// Ends the row being scanned, if any, at the end of the chunk.
-    fn end_chunk(&mut self) {
+    /// Closes the row being scanned at a guaranteed indexed page boundary
+    /// without marking the chunk ended.
+    fn close_open_row(&mut self) {
         if self.open {
             let at = self.offset + self.rep.len() as u64;
             self.ends.push(at, 1, self.bits, self.soft);
@@ -447,6 +455,11 @@ impl Ahead {
             self.soft += ROW_END_BITS;
             self.open = false;
         }
+    }
+
+    /// Ends the row being scanned, if any, at the end of the chunk.
+    fn end_chunk(&mut self) {
+        self.close_open_row();
         self.ended = true;
     }
 }
@@ -638,6 +651,11 @@ pub(super) struct LeafChunk<F: Family> {
     num_rows: u64,
     /// The rows of the row group not read or skipped yet.
     rows_left: u64,
+    /// Current RG-local row cursor for non-repeated leaves (used for sparse jumps).
+    cursor_row: u64,
+    /// Next data page peeked during a sparse gap skip whose `first_row_index`
+    /// lies past the skip target.
+    stashed: Option<DataHeader>,
     /// The rows started so far, by levels decoded or skipped.
     rows_begun: u64,
     /// The position in the chunk of the next level not decoded or skipped.
@@ -699,6 +717,8 @@ impl<F: Family> LeafChunk<F> {
             batch: Batch::default(),
             num_rows: rows,
             rows_left: rows,
+            cursor_row: 0,
+            stashed: None,
             rows_begun: 0,
             stream: 0,
             fresh: true,
@@ -706,6 +726,13 @@ impl<F: Family> LeafChunk<F> {
             last_read: (0, 0),
             decoded: 0,
         }
+    }
+
+    fn pop_data_page(&mut self) -> Result<Option<DataHeader>> {
+        if let Some(header) = self.stashed.take() {
+            return Ok(Some(header));
+        }
+        next_data_page(&mut self.pages, &mut self.dictionary)
     }
 
     fn repeated(&self) -> bool {
@@ -777,6 +804,17 @@ impl<F: Family> LeafChunk<F> {
             }
         };
 
+        // Every indexed/sparse page of a repeated column must begin at a row
+        // boundary (`rep[0] == 0`); reject broken writers (e.g. mid-list
+        // continuation pages) before corrupting list offsets.
+        if max_rep > 0 && header.location.is_some() && header.rows > 0 {
+            let mut first = Vec::with_capacity(1);
+            rep.clone().decode(1, &mut first)?;
+            if let Some(&r) = first.first().filter(|&&r| r != 0) {
+                return Err(not_a_row_start(r));
+            }
+        }
+
         let values = values_of(
             &self.family,
             header.encoding,
@@ -790,6 +828,7 @@ impl<F: Family> LeafChunk<F> {
             true => buffer.capacity().max(buffer.len()),
             false => 0,
         };
+        let row_bounded = header.location.is_some();
         Ok(LeafPage {
             rep,
             def,
@@ -801,6 +840,7 @@ impl<F: Family> LeafChunk<F> {
             values_start,
             id,
             held: PAGE_BYTES + body as u64,
+            row_bounded,
             buffer,
         })
     }
@@ -810,12 +850,25 @@ impl<F: Family> LeafChunk<F> {
     /// was one.
     fn load_next(&mut self) -> Result<bool> {
         loop {
-            let Some(header) = next_data_page(&mut self.pages, &mut self.dictionary)? else {
+            let Some(header) = self.pop_data_page()? else {
                 return Ok(false);
             };
             // A page without levels has nothing to read
             if header.rows == 0 {
                 continue;
+            }
+            if let Some(loc) = header.location {
+                let expected = if self.repeated() {
+                    self.rows_begun
+                } else {
+                    self.cursor_row
+                };
+                if loc.first_row_index != expected {
+                    return Err(ParquetError::General(format!(
+                        "sparse page {} starts at row {}, expected row {expected}",
+                        loc.page_ordinal, loc.first_row_index
+                    )));
+                }
             }
             let mut page = self.load(&header)?;
             // Charged to the row being scanned, or if none to the next
@@ -991,10 +1044,24 @@ impl<F: Family> LeafChunk<F> {
                 match self.scan(rows, stop_hard, stop_soft)? {
                     Scanned::Rows => return Ok(true),
                     Scanned::Limit => return Ok(false),
-                    Scanned::More => continue,
+                    Scanned::More => {
+                        if self.ahead.open
+                            && self
+                                .loaded
+                                .back()
+                                .is_some_and(|p| p.row_bounded && p.levels_left == 0)
+                        {
+                            self.ahead.close_open_row();
+                        }
+                        continue;
+                    }
                 }
             }
             if !self.decode_block()? {
+                if self.pages.is_sparse() {
+                    self.ahead.close_open_row();
+                    return Ok(true);
+                }
                 self.ahead.end_chunk();
             }
         }
@@ -1089,12 +1156,41 @@ impl<F: Family> LeafChunk<F> {
                 }
                 Some(_) => {}
                 None => {
-                    let Some(header) = next_data_page(&mut self.pages, &mut self.dictionary)?
-                    else {
+                    let Some(header) = self.pop_data_page()? else {
+                        if self.pages.is_sparse() {
+                            let rem = rows - starts;
+                            starts += rem;
+                            let at_start = self.rows_begun + (starts as u64) < self.num_rows;
+                            return Ok((starts, at_start));
+                        }
                         return Ok((starts, false));
                     };
                     if header.rows == 0 {
                         continue;
+                    }
+                    if let Some(loc) = header.location {
+                        let current_row = self.rows_begun + starts as u64;
+                        if loc.first_row_index > current_row {
+                            let gap = usize::try_from(loc.first_row_index - current_row)
+                                .unwrap_or(usize::MAX);
+                            let rem = rows - starts;
+                            if gap >= rem {
+                                self.stashed = Some(header);
+                                starts += rem;
+                                self.fresh = true;
+                                let at_start = self.rows_begun + (starts as u64) < self.num_rows;
+                                return Ok((starts, at_start));
+                            }
+                            starts += gap;
+                            self.fresh = true;
+                        }
+                        if (loc.row_count as usize) <= rows - starts {
+                            starts += loc.row_count as usize;
+                            self.stream += header.rows as u64;
+                            self.fresh = true;
+                            self.pages.record_page_skipped();
+                            continue;
+                        }
                     }
                     // A Data Page v2 of a column with repetition holds whole
                     // rows: its last row ends with it
@@ -1234,6 +1330,7 @@ impl<F: Family> LeafChunk<F> {
             at_max += take_values(page, take, def, shape, family, batch, scratch)?;
             page.levels_left -= take;
             rows += take;
+            self.cursor_row += take as u64;
         }
         self.ahead.last = 0..self.ahead.def.len();
         self.rows_left -= rows as u64;
@@ -1253,12 +1350,32 @@ impl<F: Family> LeafChunk<F> {
                 }
                 Some(_) => {}
                 None => {
-                    let Some(header) = next_data_page(&mut self.pages, &mut self.dictionary)?
-                    else {
+                    let Some(header) = self.pop_data_page()? else {
+                        if self.pages.is_sparse() {
+                            let rem = n - rows;
+                            rows += rem;
+                            self.cursor_row += rem as u64;
+                        }
                         break;
                     };
+                    if let Some(loc) = header.location
+                        && loc.first_row_index > self.cursor_row
+                    {
+                        let gap = usize::try_from(loc.first_row_index - self.cursor_row)
+                            .unwrap_or(usize::MAX);
+                        let rem = n - rows;
+                        if gap >= rem {
+                            self.stashed = Some(header);
+                            rows += rem;
+                            self.cursor_row += rem as u64;
+                            break;
+                        }
+                        rows += gap;
+                        self.cursor_row = loc.first_row_index;
+                    }
                     if header.rows <= n - rows {
                         rows += header.rows;
+                        self.cursor_row += header.rows as u64;
                         self.pages.record_page_skipped();
                     } else {
                         let page = self.load(&header)?;
@@ -1280,6 +1397,7 @@ impl<F: Family> LeafChunk<F> {
             }
             page.levels_left -= take;
             rows += take;
+            self.cursor_row += take as u64;
         }
         self.rows_left -= rows as u64;
         Ok(rows)
@@ -1518,6 +1636,14 @@ impl<F: Family> LeafDecode for LeafChunk<F> {
 
     fn take_page_metrics(&mut self) -> PageMetrics {
         self.pages.take_metrics()
+    }
+
+    fn push_sparse_pages(&mut self, pages: Vec<SparsePage>) {
+        self.pages.extend_pages(pages);
+    }
+
+    fn record_pages_skipped(&mut self, count: u64) {
+        self.pages.record_pages_skipped(count);
     }
 
     #[cfg(test)]

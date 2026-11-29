@@ -293,6 +293,41 @@ impl WindowSelection {
         }
     }
 
+    /// Returns the tightest window-local range `first..last + 1` enclosing all
+    /// selected rows, or `None` when empty.
+    pub(crate) fn selected_bounds(&self) -> Option<Range<usize>> {
+        match self {
+            Self::All(0) | Self::None(_) => None,
+            Self::All(n) => Some(0..*n),
+            Self::Mask { words, .. } => {
+                let first_w = words.iter().position(|&w| w != 0)?;
+                let last_w = words.iter().rposition(|&w| w != 0)?;
+                let start = first_w * 64 + words[first_w].trailing_zeros() as usize;
+                let end = last_w * 64 + (64 - words[last_w].leading_zeros() as usize);
+                Some(start..end)
+            }
+        }
+    }
+
+    /// If two selected runs are separated by an unselected gap covering at
+    /// least one full span tested by `gap_skips_page(gap_start..gap_end)`,
+    /// returns `Some(gap_start)` so the caller can split the window before the
+    /// gap and skip intermediate payload pages completely.
+    pub(crate) fn find_page_skipping_gap(
+        &self,
+        mut gap_skips_page: impl FnMut(Range<usize>) -> bool,
+    ) -> Option<usize> {
+        let mut runs = self.iter_runs();
+        let mut prev_end = runs.next()?.end;
+        for run in runs {
+            if run.start > prev_end && gap_skips_page(prev_end..run.start) {
+                return Some(prev_end);
+            }
+            prev_end = run.end;
+        }
+        None
+    }
+
     /// Iterates maximal contiguous runs `start..end` of selected rows in
     /// window-local coordinates.
     pub(crate) fn iter_runs(&self) -> WindowRuns<'_> {
@@ -738,6 +773,88 @@ impl OwnedSelectionCursor {
         self.orig_row_cursor += len;
         self.selected_ordinal += selected;
         WindowSelection::from_words(words, len, selected)
+    }
+
+    /// Consumes up to `max_len` row-group-local rows, stopping before any
+    /// internal skipped run `gap_start..gap_end` for which `stop_at_skip`
+    /// returns `true` (provided at least one row precedes that skip run).
+    pub(crate) fn take_window_stopping_at(
+        &mut self,
+        max_len: usize,
+        mut stop_at_skip: impl FnMut(Range<usize>) -> bool,
+    ) -> WindowSelection {
+        let mut cap = max_len.min(self.remaining_rows());
+        if cap == 0 {
+            return WindowSelection::None(0);
+        }
+        let mut idx = self.run_idx;
+        let mut taken = self.taken;
+        let mut pos = 0usize;
+        while pos < cap
+            && let Some(run) = self.selectors.get(idx)
+        {
+            let avail = run.count - taken;
+            let rg_run_start = self.orig_row_cursor + pos;
+            if run.skip && pos > 0 && stop_at_skip(rg_run_start..rg_run_start + avail) {
+                cap = pos;
+                break;
+            }
+            pos = pos.saturating_add(avail).min(cap);
+            idx += 1;
+            taken = 0;
+        }
+        self.take_window(cap)
+    }
+
+    /// Peeks the row-group-local bounding span of the next selected window of
+    /// at most `max_len` rows without mutating cursor state, skipping leading
+    /// unselected runs and stopping before any internal skipped run where
+    /// `stop_at_skip` returns `true`.
+    pub(crate) fn peek_next_selected_range(
+        &self,
+        max_len: usize,
+        mut stop_at_skip: impl FnMut(Range<usize>) -> bool,
+    ) -> Option<Range<usize>> {
+        if max_len == 0 || self.is_finished() {
+            return None;
+        }
+        let mut idx = self.run_idx;
+        let mut taken = self.taken;
+        let mut rg_pos = self.orig_row_cursor;
+
+        // Skip leading unselected runs without mutating `self`.
+        while let Some(run) = self.selectors.get(idx) {
+            if !run.skip {
+                break;
+            }
+            rg_pos += run.count - taken;
+            idx += 1;
+            taken = 0;
+        }
+        if idx >= self.selectors.len() {
+            return None;
+        }
+
+        let start = rg_pos;
+        let mut last_selected_end = start;
+        let mut pos = 0usize;
+        while pos < max_len
+            && let Some(run) = self.selectors.get(idx)
+        {
+            let avail = run.count - taken;
+            let rg_run_start = start + pos;
+            if run.skip && pos > 0 && stop_at_skip(rg_run_start..rg_run_start + avail) {
+                break;
+            }
+            let take = avail.min(max_len - pos);
+            if !run.skip && take > 0 {
+                last_selected_end = rg_run_start + take;
+            }
+            pos += take;
+            idx += 1;
+            taken = 0;
+        }
+        (last_selected_end > start).then_some(start..last_selected_end)
     }
 
     /// Advances the cursor past any leading skipped runs without allocating a

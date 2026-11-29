@@ -204,11 +204,27 @@ pub(crate) struct BatchBudget {
 impl BatchBudget {
     /// The budget of batches of leaves whose rows of one slot are estimated
     /// at `weight` bytes together, with rows of at most `max_row_bytes`.
+    #[cfg(test)]
     pub(crate) fn new(weight: u64, max_row_bytes: usize) -> Self {
         let max_row = u64::try_from(max_row_bytes).unwrap_or(u64::MAX);
         let target = weight
             .saturating_mul(TARGET_ROWS)
             .max(TARGET_FLOOR)
+            .min(max_row);
+        Self { target, max_row }
+    }
+
+    /// The budget of batches capped by `batch_bytes` (capping both the floor
+    /// and the `weight * TARGET_ROWS` soft target) while still allowing one
+    /// row up to `max_row_bytes`.
+    pub(crate) fn with_batch_bytes(weight: u64, batch_bytes: usize, max_row_bytes: usize) -> Self {
+        let max_row = u64::try_from(max_row_bytes).unwrap_or(u64::MAX);
+        let soft_cap = u64::try_from(batch_bytes).unwrap_or(u64::MAX).max(1);
+        let floor = TARGET_FLOOR.min(soft_cap);
+        let target = weight
+            .saturating_mul(TARGET_ROWS)
+            .max(floor)
+            .min(soft_cap)
             .min(max_row);
         Self { target, max_row }
     }
@@ -863,6 +879,21 @@ impl NestedDecoder {
             metrics.add(leaf.take_page_metrics());
         }
         metrics
+    }
+
+    /// Appends additional sparse data pages to the leaf whose Parquet column
+    /// index is `leaf_col`.
+    pub(crate) fn push_sparse_pages(
+        &mut self,
+        leaf_col: usize,
+        pages: Vec<crate::column::SparsePage>,
+    ) {
+        for (nested_leaf, decoder) in self.field.leaves.iter().zip(&mut self.leaves) {
+            if nested_leaf.column == leaf_col {
+                decoder.push_sparse_pages(pages);
+                return;
+            }
+        }
     }
 
     /// The estimated bytes the leaves hold ahead, with the value bytes if

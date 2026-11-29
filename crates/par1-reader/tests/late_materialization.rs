@@ -1,0 +1,1633 @@
+//! End-to-end tests for bloom-filter I/O pruning, page-index I/O pruning,
+//! sparse per-leaf `OffsetIndex` page fetching, `FetchPolicy::FilterFirst`
+//! late materialization, `FetchPolicy::Adaptive`, repeated `List` sparse page
+//! skipping + `rep[0] == 0` enforcement, and `batch_bytes` / `window_bytes`
+//! memory budgets, diffed against `common::reference_eval`.
+
+mod common;
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use arrow_array::builder::{Int32Builder, ListBuilder};
+use arrow_array::*;
+use arrow_buffer::NullBuffer;
+use arrow_schema::{DataType, Field, Fields, Schema};
+use bytes::Bytes;
+use common::reference_eval::{ReferenceQuery, assert_batches_eq_exact, evaluate_file};
+use par1_format::metadata::{
+    ColumnIndex, FileMetaData, MetadataOptions, OffsetIndex, PageLocation, RowGroupMetaData,
+    read_footer, write_footer,
+};
+use par1_format::page_header::{
+    DataPageV1Header, PageHeaderOptions, read_page_header, write_data_page_v1_header,
+};
+use par1_format::schema::ColumnPath;
+use par1_format::types::{CompressionCodec, Encoding};
+use par1_reader::io::IoHints;
+use par1_reader::*;
+use par1_writer::{
+    BloomFilterPosition, BloomFilterProperties, EnabledStatistics, ParquetWriter, WriterProperties,
+    WriterVersion,
+};
+
+// ---------------------------------------------------------------------------
+// Recording ReadAt source and helper drivers
+
+struct RecordingSource {
+    bytes: Bytes,
+    hints: IoHints,
+    ranges: Mutex<Vec<Range<u64>>>,
+}
+
+impl RecordingSource {
+    fn new(bytes: Bytes, hints: IoHints) -> Self {
+        Self {
+            bytes,
+            hints,
+            ranges: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn clear(&self) {
+        self.ranges.lock().unwrap().clear();
+    }
+
+    fn bytes_overlapping(&self, target: Range<u64>) -> u64 {
+        self.ranges
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let s = r.start.max(target.start);
+                let e = r.end.min(target.end);
+                e.saturating_sub(s)
+            })
+            .sum()
+    }
+}
+
+impl ReadAt for RecordingSource {
+    fn size(&self) -> std::io::Result<u64> {
+        Ok(self.bytes.len() as u64)
+    }
+
+    fn read_at(&self, range: Range<u64>) -> std::io::Result<Bytes> {
+        self.ranges.lock().unwrap().push(range.clone());
+        Ok(self.bytes.slice(range.start as usize..range.end as usize))
+    }
+
+    fn hints(&self) -> IoHints {
+        self.hints
+    }
+}
+
+fn chunk_span(chunk: &par1_format::metadata::ColumnChunkMetaData) -> Range<u64> {
+    let start = match chunk.dictionary_page_offset {
+        Some(d) if d > 0 && d < chunk.data_page_offset => d as u64,
+        _ => chunk.data_page_offset as u64,
+    };
+    start..(start + chunk.total_compressed_size as u64)
+}
+
+fn write_par1_rgs(batches: &[RecordBatch], props: WriterProperties) -> Bytes {
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new(&mut out, batches[0].schema(), Some(props)).unwrap();
+    for batch in batches {
+        writer.write(batch).unwrap();
+    }
+    writer.close().unwrap();
+    Bytes::from(out)
+}
+
+fn rewrite_footer(
+    bytes: &Bytes,
+    mutate: impl FnOnce(&mut FileMetaData, &mut [RowGroupMetaData]),
+) -> Bytes {
+    let meta = read_footer(bytes, &MetadataOptions::new()).unwrap();
+    let mut file_meta = meta.file_metadata.clone();
+    let mut row_groups = meta.row_groups.to_vec();
+    mutate(&mut file_meta, &mut row_groups);
+    let mut out = bytes.to_vec();
+    write_footer(&mut out, &file_meta, &row_groups, false).unwrap();
+    Bytes::from(out)
+}
+
+fn answer_all(decoder: &mut FileDecoder, source: &dyn ReadAt) -> Vec<IoRequest> {
+    let mut reqs = Vec::new();
+    decoder.drain_requests(&mut reqs);
+    assert!(!reqs.is_empty(), "NeedIo with no drained requests");
+    for req in &reqs {
+        let data = source.read_at(req.range.clone()).unwrap();
+        decoder.complete(req.id, data).unwrap();
+    }
+    reqs
+}
+
+fn drive_batches(
+    decoder: &mut FileDecoder,
+    source: &dyn ReadAt,
+) -> (Vec<RecordBatch>, Vec<(usize, SkipReason)>) {
+    let mut batches = Vec::new();
+    let mut skips = Vec::new();
+    loop {
+        match decoder.poll_batch().unwrap() {
+            PollDecode::Ready(b) => batches.push(b),
+            PollDecode::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
+            PollDecode::NeedIo => {
+                answer_all(decoder, source);
+            }
+            PollDecode::Finished => break,
+        }
+    }
+    (batches, skips)
+}
+
+struct ModArrayEval(i32);
+
+impl ArrayEvaluator for ModArrayEval {
+    fn evaluate(&self, array: &dyn Array) -> Result<BooleanArray> {
+        let a = array.as_any().downcast_ref::<Int32Array>().unwrap();
+        Ok(BooleanArray::from_iter(
+            a.iter().map(|v| Some(v.is_some_and(|x| x % self.0 == 0))),
+        ))
+    }
+}
+
+struct DynamicSwitch {
+    generation: AtomicU64,
+    pred: Mutex<Option<ColumnPredicate>>,
+}
+
+impl DynamicSwitch {
+    fn new(initial: Option<ColumnPredicate>) -> Arc<Self> {
+        Arc::new(Self {
+            generation: AtomicU64::new(0),
+            pred: Mutex::new(initial),
+        })
+    }
+
+    fn set(&self, pred: ColumnPredicate) {
+        *self.pred.lock().unwrap() = Some(pred);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl DynamicColumnFilter for DynamicSwitch {
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn current(&self) -> Option<ColumnPredicate> {
+        self.pred.lock().unwrap().clone()
+    }
+}
+
+#[derive(Debug)]
+struct OverridePageIndex {
+    inner: Arc<dyn PageIndexProvider>,
+    override_offset: HashMap<(usize, usize), Arc<OffsetIndex>>,
+}
+
+impl PageIndexProvider for OverridePageIndex {
+    fn column_index(&self, row_group: usize, leaf: usize) -> Option<Arc<ColumnIndex>> {
+        self.inner.column_index(row_group, leaf)
+    }
+
+    fn offset_index(&self, row_group: usize, leaf: usize) -> Option<Arc<OffsetIndex>> {
+        if let Some(oi) = self.override_offset.get(&(row_group, leaf)) {
+            return Some(Arc::clone(oi));
+        }
+        self.inner.offset_index(row_group, leaf)
+    }
+
+    fn has_column_indexes(&self) -> bool {
+        self.inner.has_column_indexes()
+    }
+
+    fn has_offset_indexes(&self) -> bool {
+        self.inner.has_offset_indexes() || !self.override_offset.is_empty()
+    }
+
+    fn memory_size(&self) -> usize {
+        self.inner.memory_size()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Misaligned OffsetIndex boundaries, 0 boundary re-decompressions, 0 payload I/O
+
+#[test]
+fn misaligned_offset_index_filter_first_zero_redecompression_and_zero_payload_io() {
+    let n = 360usize;
+    let struct_fields = Fields::from(vec![Field::new("inner", DataType::Int32, false)]);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, true),
+        Field::new("s", DataType::Struct(struct_fields.clone()), true),
+    ]));
+
+    let k: Int32Array = (0..n as i32).collect();
+    // Large strings force many smaller pages on `payload` (~30 rows/page) while
+    // `k` uses larger row-count pages (~100 rows/page), guaranteeing misaligned
+    // page boundaries between filter and payload leaves.
+    let payload: StringArray = (0..n)
+        .map(|i| {
+            if i % 17 == 0 {
+                None
+            } else {
+                Some(format!("row-{i:04}-{}", "x".repeat(120)))
+            }
+        })
+        .collect();
+    let inner: Int32Array = (0..n as i32).map(|i| i * 10).collect();
+    let struct_nulls = NullBuffer::from((0..n).map(|i| i % 5 != 0).collect::<Vec<_>>());
+    let s = StructArray::new(struct_fields, vec![Arc::new(inner)], Some(struct_nulls));
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(k), Arc::new(payload), Arc::new(s)],
+    )
+    .unwrap();
+
+    let props = WriterProperties::builder()
+        .set_compression(CompressionCodec::ZSTD.into())
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_data_page_row_count_limit(100)
+        .set_data_page_size_limit(4 * 1024)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let file = write_par1_rgs(&[batch], props);
+
+    let mut open = OpenConfig::default();
+    open.page_index = PageIndexPolicy::Required;
+    let meta = ReaderMetadata::open(&file, open).unwrap();
+    let pi = meta.page_index().expect("page index loaded");
+    let oi_k = pi.offset_index(0, 0).expect("k offset index");
+    let oi_payload = pi.offset_index(0, 1).expect("payload offset index");
+    let oi_s = pi.offset_index(0, 2).expect("s offset index");
+    let k_starts: Vec<i64> = oi_k
+        .page_locations
+        .iter()
+        .map(|l| l.first_row_index)
+        .collect();
+    let p_starts: Vec<i64> = oi_payload
+        .page_locations
+        .iter()
+        .map(|l| l.first_row_index)
+        .collect();
+    assert!(k_starts.len() >= 3, "k pages: {k_starts:?}");
+    assert!(
+        p_starts.len() > k_starts.len(),
+        "payload pages: {p_starts:?}"
+    );
+    assert_ne!(k_starts, p_starts, "boundaries must be misaligned");
+
+    let total_pages = (oi_k.page_locations.len()
+        + oi_payload.page_locations.len()
+        + oi_s.page_locations.len()) as u64;
+
+    // A) Straddling window size (batch_size = 50) across misaligned pages under
+    //    FilterFirst: exact parity AND 0 boundary page re-decompressions!
+    let filter_every_third = Filter::ColumnEval {
+        target: ColumnTarget::Name("k".into()),
+        evaluator: Arc::new(ModArrayEval(3)),
+    };
+    let expected = evaluate_file(
+        &file,
+        &meta,
+        &ReferenceQuery {
+            filters: vec![filter_every_third.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let source = RecordingSource::new(file.clone(), IoHints::LOCAL);
+    let mut decoder = FileDecoderBuilder::new(meta.clone())
+        .with_filter(filter_every_third)
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_batch_size(50)
+        .with_io_hints(IoHints::LOCAL)
+        .build()
+        .unwrap();
+    let (got, skips) = drive_batches(&mut decoder, &source);
+    assert!(skips.is_empty(), "{skips:?}");
+    assert_batches_eq_exact(&got, &expected.batches, "misaligned FilterFirst mod3");
+    // Every page in the RG is decompressed AT MOST ONCE (0 re-decompressions).
+    let metrics = decoder.metrics();
+    assert!(
+        metrics.pages_decompressed <= total_pages,
+        "boundary re-decompression detected: decompressed={} > total_pages={}",
+        metrics.pages_decompressed,
+        total_pages
+    );
+    assert!(metrics.pages_decompressed > 0);
+
+    // B) 0-survivor filter under FilterFirst -> ZERO payload bytes read!
+    let payload_span = chunk_span(&meta.parquet_metadata().row_groups[0].columns[1]);
+    let s_span = chunk_span(&meta.parquet_metadata().row_groups[0].columns[2]);
+    let zero_filter = Filter::Column {
+        target: ColumnTarget::Name("k".into()),
+        predicate: ColumnPredicate::Eq(ScalarValue::Int32(999_999)),
+        null_allowed: false,
+    };
+    source.clear();
+    let mut decoder_zero = FileDecoderBuilder::new(meta.clone())
+        .with_filter(zero_filter)
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_batch_size(50)
+        .with_io_hints(IoHints::LOCAL)
+        .build()
+        .unwrap();
+    let (got_zero, skips_zero) = drive_batches(&mut decoder_zero, &source);
+    assert!(got_zero.is_empty());
+    assert_eq!(skips_zero, vec![(0, SkipReason::FilteredOut)]);
+    assert_eq!(source.bytes_overlapping(payload_span), 0);
+    assert_eq!(source.bytes_overlapping(s_span), 0);
+
+    // C) Single surviving row near the end (row 350) under FilterFirst ->
+    //    only the trailing payload page is read, NOT early payload pages!
+    let single_filter = Filter::Column {
+        target: ColumnTarget::Name("k".into()),
+        predicate: ColumnPredicate::Eq(ScalarValue::Int32(350)),
+        null_allowed: false,
+    };
+    let expected_single = evaluate_file(
+        &file,
+        &meta,
+        &ReferenceQuery {
+            filters: vec![single_filter.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    source.clear();
+    let mut decoder_single = FileDecoderBuilder::new(meta)
+        .with_filter(single_filter)
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_batch_size(50)
+        .with_io_hints(IoHints::LOCAL)
+        .build()
+        .unwrap();
+    let (got_single, _) = drive_batches(&mut decoder_single, &source);
+    assert_batches_eq_exact(
+        &got_single,
+        &expected_single.batches,
+        "FilterFirst single trailing survivor",
+    );
+    let first_payload_page = &oi_payload.page_locations[0];
+    let first_payload_range = first_payload_page.offset as u64
+        ..(first_payload_page.offset as u64 + first_payload_page.compressed_page_size as u64);
+    assert_eq!(
+        source.bytes_overlapping(first_payload_range),
+        0,
+        "early payload page must not be read when only row 350 survives"
+    );
+    assert!(decoder_single.metrics().pages_skipped > 0);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Skipped page with intentionally corrupted CRC bytes succeeds
+
+#[test]
+fn skipped_page_corrupted_crc_succeeds_for_page_index_and_filter_first() {
+    let n = 300usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v", DataType::Utf8, false),
+    ]));
+    let k: Int32Array = (0..n as i32).collect();
+    let v: StringArray = (0..n)
+        .map(|i| Some(format!("val-{i:04}-{}", "z".repeat(80))))
+        .collect();
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(k), Arc::new(v)]).unwrap();
+
+    let props = WriterProperties::builder()
+        .set_compression(CompressionCodec::SNAPPY.into())
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_page_checksum_enabled(true)
+        .set_data_page_row_count_limit(50)
+        .set_data_page_size_limit(2 * 1024)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let clean_file = write_par1_rgs(&[batch], props);
+
+    let mut open = OpenConfig::default();
+    open.page_index = PageIndexPolicy::Required;
+    let clean_meta = ReaderMetadata::open(&clean_file, open.clone()).unwrap();
+    let pi = clean_meta.page_index().unwrap();
+    let oi_k = pi.offset_index(0, 0).unwrap();
+    let oi_v = pi.offset_index(0, 1).unwrap();
+    assert!(oi_k.page_locations.len() >= 3);
+    assert!(oi_v.page_locations.len() >= 3);
+
+    // Flip the last byte of a data page body (triggers ChecksumMismatch if read).
+    let corrupt_page = |base: &Bytes, loc: &PageLocation| -> Bytes {
+        let mut raw = base.to_vec();
+        let start = loc.offset as usize;
+        let end = start + loc.compressed_page_size as usize;
+        let (_, header_len) =
+            read_page_header(&raw[start..end], &PageHeaderOptions::new()).unwrap();
+        let body_last = end - 1;
+        assert!(body_last >= start + header_len);
+        raw[body_last] ^= 0xFF;
+        Bytes::from(raw)
+    };
+
+    // Case A: Corrupt middle page of `k` (page 1) and prune it via Page Index.
+    let k_p1 = &oi_k.page_locations[1];
+    let k_p1_end = oi_k.page_locations[2].first_row_index as i32;
+    let corrupt_k_file = corrupt_page(&clean_file, k_p1);
+
+    // Unfiltered read with verify_checksums(true) MUST fail with ChecksumMismatch.
+    let err = ParquetReader::from_decoder(
+        corrupt_k_file.clone(),
+        FileDecoderBuilder::new(ReaderMetadata::open(&corrupt_k_file, open.clone()).unwrap())
+            .with_verify_checksums(true)
+            .build()
+            .unwrap(),
+    )
+    .collect::<Result<Vec<_>>>()
+    .unwrap_err();
+    assert!(
+        matches!(err, ParquetError::ChecksumMismatch { .. }),
+        "expected ChecksumMismatch, got {err:?}"
+    );
+
+    // Filter selecting only rows >= k_p1_end prunes page 1 via Page Index -> succeeds!
+    let filter_after_p1 = Filter::Column {
+        target: ColumnTarget::Name("k".into()),
+        predicate: ColumnPredicate::Range {
+            lower: Some((ScalarValue::Int32(k_p1_end), true)),
+            upper: None,
+        },
+        null_allowed: false,
+    };
+    let expected_a = evaluate_file(
+        &clean_file,
+        &clean_meta,
+        &ReferenceQuery {
+            filters: vec![filter_after_p1.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let got_a: Vec<RecordBatch> = ParquetReader::from_decoder(
+        corrupt_k_file.clone(),
+        FileDecoderBuilder::new(ReaderMetadata::open(&corrupt_k_file, open.clone()).unwrap())
+            .with_filter(filter_after_p1)
+            .with_fetch_policy(FetchPolicy::RowGroup)
+            .with_verify_checksums(true)
+            .build()
+            .unwrap(),
+    )
+    .collect::<Result<_>>()
+    .unwrap();
+    assert_batches_eq_exact(
+        &got_a,
+        &expected_a.batches,
+        "corrupt page skipped via PageIndex",
+    );
+
+    // Case B: Corrupt middle page of payload `v` (page 1), disable Page Index
+    // pruning, and skip payload page 1 via FilterFirst (survivors in page 0 and
+    // page 2 only within a single wide window)!
+    let v_p1 = &oi_v.page_locations[1];
+    let v_p1_start = v_p1.first_row_index as i32;
+    let v_p1_end = oi_v.page_locations[2].first_row_index as i32;
+    assert!(v_p1_start > 0 && v_p1_end < n as i32);
+    let corrupt_v_file = corrupt_page(&clean_file, v_p1);
+
+    let filter_skip_v_p1 = Filter::Column {
+        target: ColumnTarget::Name("k".into()),
+        predicate: ColumnPredicate::In(Arc::from([
+            ScalarValue::Int32(0),
+            ScalarValue::Int32(v_p1_end + 1),
+        ])),
+        null_allowed: false,
+    };
+    let expected_b = evaluate_file(
+        &clean_file,
+        &clean_meta,
+        &ReferenceQuery {
+            filters: vec![filter_skip_v_p1.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let got_b: Vec<RecordBatch> = ParquetReader::from_decoder(
+        corrupt_v_file.clone(),
+        FileDecoderBuilder::new(ReaderMetadata::open(&corrupt_v_file, open).unwrap())
+            .with_filter(filter_skip_v_p1)
+            .with_fetch_policy(FetchPolicy::FilterFirst)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_verify_checksums(true)
+            .with_batch_size(300)
+            .build()
+            .unwrap(),
+    )
+    .collect::<Result<_>>()
+    .unwrap();
+    assert_batches_eq_exact(
+        &got_b,
+        &expected_b.batches,
+        "corrupt payload page skipped via FilterFirst",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Partial corrupt OffsetIndex graceful degradation
+
+#[test]
+fn partial_corrupt_offset_index_degrades_gracefully_per_column() {
+    let n = 200usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Utf8, false),
+    ]));
+    let a: Int32Array = (0..n as i32).collect();
+    let b: StringArray = (0..n).map(|i| Some(format!("b-{i:04}"))).collect();
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(a), Arc::new(b)]).unwrap();
+
+    let props = WriterProperties::builder()
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_data_page_row_count_limit(50)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let file = write_par1_rgs(&[batch], props);
+
+    let mut open = OpenConfig::default();
+    open.page_index = PageIndexPolicy::Required;
+    let base_meta = ReaderMetadata::open(&file, open).unwrap();
+    let orig_pi = base_meta.page_index().unwrap().clone();
+
+    // Corrupt OffsetIndex on column 1 (`b`): duplicate first_row_index = 0 (0-row continuation).
+    let mut bad_oi = OffsetIndex::default();
+    let mut l0 = PageLocation::default();
+    l0.offset = base_meta.parquet_metadata().row_groups[0].columns[1].data_page_offset;
+    l0.compressed_page_size = 16;
+    l0.first_row_index = 0;
+    let mut l1 = l0;
+    l1.offset += 16;
+    l1.first_row_index = 0;
+    bad_oi.page_locations = vec![l0, l1];
+
+    let mut override_offset = HashMap::new();
+    override_offset.insert((0, 1), Arc::new(bad_oi));
+    let meta = base_meta.with_page_index(Arc::new(OverridePageIndex {
+        inner: orig_pi,
+        override_offset,
+    }));
+
+    let filter = Filter::Column {
+        target: ColumnTarget::Name("a".into()),
+        predicate: ColumnPredicate::Range {
+            lower: Some((ScalarValue::Int32(120), true)),
+            upper: Some((ScalarValue::Int32(160), false)),
+        },
+        null_allowed: false,
+    };
+    let expected = evaluate_file(
+        &file,
+        &base_meta,
+        &ReferenceQuery {
+            filters: vec![filter.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
+        let got: Vec<RecordBatch> = ParquetReader::from_decoder(
+            file.clone(),
+            FileDecoderBuilder::new(meta.clone())
+                .with_filter(filter.clone())
+                .with_fetch_policy(policy)
+                .with_batch_size(32)
+                .build()
+                .unwrap(),
+        )
+        .collect::<Result<_>>()
+        .unwrap();
+        assert_batches_eq_exact(
+            &got,
+            &expected.batches,
+            &format!("partial corrupt OffsetIndex ({policy:?})"),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Repeated List V1 & V2 sparse page skipping + synthetic rep[0] != 0 error
+
+#[test]
+fn repeated_list_v1_and_v2_sparse_page_skipping_and_rep_nonzero_rejection() {
+    let n = 240usize;
+    let mut list_builder = ListBuilder::new(Int32Builder::new());
+    for i in 0..n as i32 {
+        if i % 11 == 0 {
+            list_builder.append_null();
+        } else if i % 7 == 0 {
+            list_builder.append(true); // empty list
+        } else {
+            for j in 0..(i % 5 + 1) {
+                if (i + j) % 6 == 0 {
+                    list_builder.values().append_null();
+                } else {
+                    list_builder.values().append_value(i * 100 + j);
+                }
+            }
+            list_builder.append(true);
+        }
+    }
+    let lists = list_builder.finish();
+    let k: Int32Array = (0..n as i32).collect();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("items", lists.data_type().clone(), true),
+    ]));
+    let batch =
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(k), Arc::new(lists)]).unwrap();
+
+    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        let props = WriterProperties::builder()
+            .set_writer_version(version)
+            .set_compression(CompressionCodec::SNAPPY.into())
+            .set_dictionary_enabled(false)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_data_page_row_count_limit(40)
+            .set_max_row_group_row_count(Some(n))
+            .build();
+        let file = write_par1_rgs(std::slice::from_ref(&batch), props);
+
+        let mut open = OpenConfig::default();
+        open.page_index = PageIndexPolicy::Required;
+        let meta = ReaderMetadata::open(&file, open).unwrap();
+        let oi_items = meta.page_index().unwrap().offset_index(0, 1).unwrap();
+        assert!(oi_items.page_locations.len() >= 4);
+
+        // Select rows in page 0 and page 4+, skipping middle pages of `items`.
+        let filter = Filter::Column {
+            target: ColumnTarget::Name("k".into()),
+            predicate: ColumnPredicate::In(Arc::from([
+                ScalarValue::Int32(5),
+                ScalarValue::Int32(195),
+                ScalarValue::Int32(235),
+            ])),
+            null_allowed: false,
+        };
+        let expected = evaluate_file(
+            &file,
+            &meta,
+            &ReferenceQuery {
+                filters: vec![filter.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
+            let got: Vec<RecordBatch> = ParquetReader::from_decoder(
+                file.clone(),
+                FileDecoderBuilder::new(meta.clone())
+                    .with_filter(filter.clone())
+                    .with_fetch_policy(policy)
+                    .with_batch_size(30)
+                    .build()
+                    .unwrap(),
+            )
+            .collect::<Result<_>>()
+            .unwrap();
+            assert_batches_eq_exact(
+                &got,
+                &expected.batches,
+                &format!("repeated list {version:?} {policy:?}"),
+            );
+        }
+
+        // Nested batch_bytes cap splits repeated List batches while preserving exact parity.
+        let expected_full = evaluate_file(&file, &meta, &ReferenceQuery::default()).unwrap();
+        let got_nested_budget: Vec<RecordBatch> = ParquetReader::from_decoder(
+            file.clone(),
+            FileDecoderBuilder::new(meta.clone())
+                .with_batch_size(8192)
+                .with_batch_bytes(512)
+                .build()
+                .unwrap(),
+        )
+        .collect::<Result<_>>()
+        .unwrap();
+        assert_batches_eq_exact(
+            &got_nested_budget,
+            &expected_full.batches,
+            &format!("nested list batch_bytes {version:?}"),
+        );
+        assert!(
+            got_nested_budget.len() > 2,
+            "small batch_bytes must split repeated List batches ({version:?}): got {}",
+            got_nested_budget.len()
+        );
+    }
+
+    // Synthetic rep[0] != 0 rejection when jumping into an indexed repeated page.
+    let props_uncomp = WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_1_0)
+        .set_compression(CompressionCodec::UNCOMPRESSED.into())
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_data_page_row_count_limit(40)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let v1_file = write_par1_rgs(&[batch], props_uncomp);
+    let mut open = OpenConfig::default();
+    open.page_index = PageIndexPolicy::Required;
+    let v1_meta = ReaderMetadata::open(&v1_file, open).unwrap();
+    let orig_oi = v1_meta.page_index().unwrap().offset_index(0, 1).unwrap();
+    assert!(orig_oi.page_locations.len() >= 2);
+    let p1 = &orig_oi.page_locations[1];
+
+    // Syntactically valid V1 page whose first repetition level is 1 (not 0).
+    let mut fake_body = Vec::new();
+    fake_body.extend_from_slice(&2u32.to_le_bytes());
+    fake_body.extend_from_slice(&[8u8, 1u8]); // RLE run of 4 rep levels = 1
+    fake_body.extend_from_slice(&2u32.to_le_bytes());
+    fake_body.extend_from_slice(&[8u8, 3u8]); // RLE run of 4 def levels = 3
+    for v in 0..4i32 {
+        fake_body.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut fake_page = Vec::new();
+    write_data_page_v1_header(
+        &mut fake_page,
+        &DataPageV1Header {
+            uncompressed_size: fake_body.len(),
+            compressed_size: fake_body.len(),
+            crc: None,
+            num_values: 4,
+            encoding: Encoding::PLAIN,
+            def_level_encoding: Encoding::RLE,
+            rep_level_encoding: Encoding::RLE,
+            statistics: None,
+        },
+    )
+    .unwrap();
+    fake_page.extend_from_slice(&fake_body);
+    assert!(
+        fake_page.len() <= p1.compressed_page_size as usize,
+        "fake page must fit in original slot"
+    );
+
+    let mut bad_bytes = v1_file.to_vec();
+    let p1_off = p1.offset as usize;
+    bad_bytes[p1_off..p1_off + fake_page.len()].copy_from_slice(&fake_page);
+    let bad_file = Bytes::from(bad_bytes);
+
+    let mut patched_oi = (*orig_oi).clone();
+    patched_oi.page_locations[1].compressed_page_size = fake_page.len() as i32;
+    let mut override_offset = HashMap::new();
+    override_offset.insert((0, 1), Arc::new(patched_oi));
+    let bad_meta = v1_meta.with_page_index(Arc::new(OverridePageIndex {
+        inner: v1_meta.page_index().unwrap().clone(),
+        override_offset,
+    }));
+
+    let target_row = p1.first_row_index as i32;
+    let res: Result<Vec<RecordBatch>> = ParquetReader::from_decoder(
+        bad_file,
+        FileDecoderBuilder::new(bad_meta)
+            .with_filter(Filter::Column {
+                target: ColumnTarget::Name("k".into()),
+                predicate: ColumnPredicate::Eq(ScalarValue::Int32(target_row)),
+                null_allowed: false,
+            })
+            .with_fetch_policy(FetchPolicy::FilterFirst)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .build()
+            .unwrap(),
+    )
+    .collect();
+    assert!(
+        res.is_err(),
+        "jumping into a page with rep[0] != 0 must fail"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. Whole-SBBF Bloom pruning end-to-end (1-RTT & 2-RTT, -0.0, IN, PLAIN)
+
+#[test]
+fn bloom_filter_pruning_one_rtt_two_rtt_signed_zero_in_partial_and_plain_fallback() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("f", DataType::Float32, false),
+        Field::new("plain_tag", DataType::Utf8, false),
+    ]));
+    let rg0 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(1..=100)),
+            Arc::new(Float32Array::from_iter_values(
+                (0..100).map(|i| if i == 10 { -0.0_f32 } else { 1.5_f32 }),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..100).map(|i| format!("rg0-plain-{i}")),
+            )),
+        ],
+    )
+    .unwrap();
+    let rg1 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(1001..=1100)),
+            Arc::new(Float32Array::from_iter_values((0..100).map(|_| 10.0_f32))),
+            Arc::new(StringArray::from_iter_values(
+                (0..100).map(|i| format!("rg1-plain-{i}")),
+            )),
+        ],
+    )
+    .unwrap();
+
+    let bf = BloomFilterProperties::builder()
+        .with_fpp(0.001)
+        .with_max_ndv(128)
+        .try_build()
+        .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(100))
+        .set_bloom_filter_position(BloomFilterPosition::End)
+        .set_column_bloom_filter_properties(ColumnPath::from("id"), bf.clone())
+        .set_column_bloom_filter_properties(ColumnPath::from("f"), bf.clone())
+        .set_column_bloom_filter_properties(ColumnPath::from("plain_tag"), bf)
+        .set_column_dictionary_enabled(ColumnPath::from("plain_tag"), false)
+        .build();
+    let file_1rtt = write_par1_rgs(&[rg0, rg1], props);
+    let file_2rtt = rewrite_footer(&file_1rtt, |_, rgs| {
+        for rg in rgs {
+            for col in &mut rg.columns {
+                col.bloom_filter_length = None;
+            }
+        }
+    });
+
+    let mut bloom_only = PruningOptions::DECODE_ONLY;
+    bloom_only.bloom_filters = true;
+
+    for (label, file) in [("1-RTT", file_1rtt), ("2-RTT", file_2rtt)] {
+        let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let rg0_data_span = chunk_span(&meta.parquet_metadata().row_groups[0].columns[0]);
+        let rg1_data_span = chunk_span(&meta.parquet_metadata().row_groups[1].columns[0]);
+        let source = RecordingSource::new(file.clone(), IoHints::LOCAL);
+
+        // A) Missing value prunes BOTH RGs with SkipReason::BloomPruned & 0 data chunk I/O.
+        source.clear();
+        let mut dec_miss = FileDecoderBuilder::new(meta.clone())
+            .with_filter(Filter::Column {
+                target: ColumnTarget::Name("id".into()),
+                predicate: ColumnPredicate::Eq(ScalarValue::Int64(500)),
+                null_allowed: false,
+            })
+            .with_pruning(bloom_only)
+            .build()
+            .unwrap();
+        let (got_miss, skips_miss) = drive_batches(&mut dec_miss, &source);
+        assert!(got_miss.is_empty(), "{label}");
+        assert_eq!(
+            skips_miss,
+            vec![(0, SkipReason::BloomPruned), (1, SkipReason::BloomPruned)],
+            "{label}"
+        );
+        assert_eq!(source.bytes_overlapping(rg0_data_span), 0, "{label}");
+        assert_eq!(
+            source.bytes_overlapping(rg1_data_span.clone()),
+            0,
+            "{label}"
+        );
+
+        // B) Eq(+0.0) keeps RG 0 (which stored -0.0!), prunes RG 1 via Bloom!
+        let f_zero = Filter::Column {
+            target: ColumnTarget::Name("f".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Float32(0.0)),
+            null_allowed: false,
+        };
+        let expected_zero = evaluate_file(
+            &file,
+            &meta,
+            &ReferenceQuery {
+                filters: vec![f_zero.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        source.clear();
+        let mut dec_zero = FileDecoderBuilder::new(meta.clone())
+            .with_filter(f_zero)
+            .with_pruning(bloom_only)
+            .build()
+            .unwrap();
+        let (got_zero, skips_zero) = drive_batches(&mut dec_zero, &source);
+        assert_batches_eq_exact(&got_zero, &expected_zero.batches, &format!("{label} +0.0"));
+        assert_eq!(skips_zero, vec![(1, SkipReason::BloomPruned)], "{label}");
+        assert_eq!(source.bytes_overlapping(rg1_data_span), 0, "{label}");
+
+        // C) IN(999, 50) partial miss keeps RG 0, prunes RG 1!
+        let f_in = Filter::Column {
+            target: ColumnTarget::Name("id".into()),
+            predicate: ColumnPredicate::In(Arc::from([
+                ScalarValue::Int64(999),
+                ScalarValue::Int64(50),
+            ])),
+            null_allowed: false,
+        };
+        let expected_in = evaluate_file(
+            &file,
+            &meta,
+            &ReferenceQuery {
+                filters: vec![f_in.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        source.clear();
+        let mut dec_in = FileDecoderBuilder::new(meta.clone())
+            .with_filter(f_in)
+            .with_pruning(bloom_only)
+            .build()
+            .unwrap();
+        let (got_in, skips_in) = drive_batches(&mut dec_in, &source);
+        assert_batches_eq_exact(&got_in, &expected_in.batches, &format!("{label} IN"));
+        assert_eq!(skips_in, vec![(1, SkipReason::BloomPruned)], "{label}");
+
+        // D) PLAIN-encoded chunk hit is NOT falsely dropped, and miss prunes RG 1.
+        let f_plain = Filter::Column {
+            target: ColumnTarget::Name("plain_tag".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"rg0-plain-42"))),
+            null_allowed: false,
+        };
+        let expected_plain = evaluate_file(
+            &file,
+            &meta,
+            &ReferenceQuery {
+                filters: vec![f_plain.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut dec_plain = FileDecoderBuilder::new(meta)
+            .with_filter(f_plain)
+            .with_pruning(bloom_only)
+            .build()
+            .unwrap();
+        let (got_plain, skips_plain) = drive_batches(&mut dec_plain, &source);
+        assert_batches_eq_exact(
+            &got_plain,
+            &expected_plain.batches,
+            &format!("{label} PLAIN"),
+        );
+        assert_eq!(skips_plain, vec![(1, SkipReason::BloomPruned)], "{label}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Mixed poll_batch -> poll_row_group under FilterFirst, DynamicColumnFilter,
+//    Projection::None, FetchPolicy::Adaptive, and batch_bytes / window_bytes
+
+#[test]
+fn mixed_handoff_dynamic_filter_projection_none_adaptive_and_budgets() {
+    let n = 200usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let make_rg = |base: i32| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from_iter_values(base..base + n as i32)),
+                Arc::new(StringArray::from_iter_values(
+                    (0..n).map(|i| format!("rg{base}-{i:04}-{}", "p".repeat(160))),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_data_page_row_count_limit(40)
+        .set_data_page_size_limit(4 * 1024)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let file = write_par1_rgs(&[make_rg(0), make_rg(1000)], props);
+    let mut open = OpenConfig::default();
+    open.page_index = PageIndexPolicy::Required;
+    let meta = ReaderMetadata::open(&file, open).unwrap();
+
+    // A) Mixed poll_batch() -> poll_row_group() mid-RG under FilterFirst!
+    let filter_even = Filter::ColumnEval {
+        target: ColumnTarget::Name("k".into()),
+        evaluator: Arc::new(ModArrayEval(2)),
+    };
+    let expected_mixed = evaluate_file(
+        &file,
+        &meta,
+        &ReferenceQuery {
+            filters: vec![filter_even.clone()],
+            offset: 5,
+            limit: Some(120),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut dec_mixed = FileDecoderBuilder::new(meta.clone())
+        .with_filter(filter_even)
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_batch_size(30)
+        .with_offset(5)
+        .with_limit(120)
+        .build()
+        .unwrap();
+    let mut got_mixed = Vec::new();
+    loop {
+        match dec_mixed.poll_batch().unwrap() {
+            PollDecode::Ready(b) => {
+                got_mixed.push(b);
+                break;
+            }
+            PollDecode::NeedIo => {
+                answer_all(&mut dec_mixed, &file);
+            }
+            other => panic!("unexpected before first batch: {other:?}"),
+        }
+    }
+    assert!(!dec_mixed.is_at_row_group_boundary());
+    loop {
+        match dec_mixed.poll_row_group().unwrap() {
+            PollDecode::Ready(rg) => {
+                let mut rg_batches: Vec<RecordBatch> = rg.map(Result::unwrap).collect();
+                got_mixed.append(&mut rg_batches);
+            }
+            PollDecode::RowGroupSkipped { .. } => {}
+            PollDecode::NeedIo => {
+                answer_all(&mut dec_mixed, &file);
+            }
+            PollDecode::Finished => break,
+        }
+    }
+    assert_batches_eq_exact(
+        &got_mixed,
+        &expected_mixed.batches,
+        "mixed poll_batch -> poll_row_group FilterFirst",
+    );
+
+    // B) DynamicColumnFilter tightening mid-RG (None -> k < 10) under FilterFirst.
+    let dyn_filter = DynamicSwitch::new(None);
+    let mut dec_dyn = FileDecoderBuilder::new(meta.clone())
+        .with_filter(Filter::DynamicColumn {
+            target: ColumnTarget::Name("k".into()),
+            source: Arc::clone(&dyn_filter) as Arc<dyn DynamicColumnFilter>,
+        })
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_batch_size(50)
+        .build()
+        .unwrap();
+    let mut dyn_rows = 0usize;
+    let mut dyn_skips = Vec::new();
+    let mut tightened = false;
+    loop {
+        match dec_dyn.poll_batch().unwrap() {
+            PollDecode::Ready(b) => {
+                dyn_rows += b.num_rows();
+                if !tightened {
+                    tightened = true;
+                    dyn_filter.set(ColumnPredicate::Range {
+                        lower: None,
+                        upper: Some((ScalarValue::Int32(10), false)),
+                    });
+                }
+            }
+            PollDecode::RowGroupSkipped { row_group, reason } => {
+                dyn_skips.push((row_group, reason));
+            }
+            PollDecode::NeedIo => {
+                answer_all(&mut dec_dyn, &file);
+            }
+            PollDecode::Finished => break,
+        }
+    }
+    assert_eq!(
+        dyn_rows, 50,
+        "only window 0 (50 rows) should pass before tightening to k < 10"
+    );
+    assert_eq!(dyn_skips, vec![(1, SkipReason::DynamicFilterPruned)]);
+
+    // C) Projection::None + FilterFirst -> 0 payload I/O and exact count!
+    let filter_range = Filter::Column {
+        target: ColumnTarget::Name("k".into()),
+        predicate: ColumnPredicate::Range {
+            lower: Some((ScalarValue::Int32(25), true)),
+            upper: Some((ScalarValue::Int32(1025), false)),
+        },
+        null_allowed: false,
+    };
+    let expected_none = evaluate_file(
+        &file,
+        &meta,
+        &ReferenceQuery {
+            projection: Projection::None,
+            filters: vec![filter_range.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let src_none = RecordingSource::new(file.clone(), IoHints::LOCAL);
+    let mut dec_none = FileDecoderBuilder::new(meta.clone())
+        .with_projection(Projection::None)
+        .with_filter(filter_range)
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_batch_size(40)
+        .build()
+        .unwrap();
+    let (got_none, _) = drive_batches(&mut dec_none, &src_none);
+    assert_batches_eq_exact(
+        &got_none,
+        &expected_none.batches,
+        "Projection::None + FilterFirst",
+    );
+    assert_eq!(
+        got_none.len(),
+        2,
+        "one coalesced 0-column batch per surviving RG"
+    );
+    assert_eq!(
+        src_none.bytes_overlapping(chunk_span(
+            &meta.parquet_metadata().row_groups[0].columns[1]
+        )),
+        0
+    );
+
+    // D) FetchPolicy::Adaptive: IN_MEMORY uses 1-RTT RowGroup (reads payload),
+    //    whereas REMOTE with small coalesce_gap and <= 25% filter share uses
+    //    FilterFirst (0 payload bytes read on 0-survivor RG!).
+    let payload_rg0 = chunk_span(&meta.parquet_metadata().row_groups[0].columns[1]);
+    let zero_filter = Filter::Column {
+        target: ColumnTarget::Name("k".into()),
+        predicate: ColumnPredicate::Eq(ScalarValue::Int32(-1)),
+        null_allowed: false,
+    };
+    let src_mem = RecordingSource::new(file.clone(), IoHints::IN_MEMORY);
+    let mut dec_mem = FileDecoderBuilder::new(meta.clone())
+        .with_filter(zero_filter.clone())
+        .with_fetch_policy(FetchPolicy::Adaptive)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_io_hints(IoHints::IN_MEMORY)
+        .build()
+        .unwrap();
+    let (b_mem, _) = drive_batches(&mut dec_mem, &src_mem);
+    assert!(b_mem.is_empty());
+    assert!(src_mem.bytes_overlapping(payload_rg0.clone()) > 0);
+
+    let mut remote_hints = IoHints::REMOTE;
+    remote_hints.coalesce_gap = 1024;
+    let src_remote = RecordingSource::new(file.clone(), remote_hints);
+    let mut dec_remote = FileDecoderBuilder::new(meta.clone())
+        .with_filter(zero_filter)
+        .with_fetch_policy(FetchPolicy::Adaptive)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_io_hints(remote_hints)
+        .build()
+        .unwrap();
+    let (b_remote, _) = drive_batches(&mut dec_remote, &src_remote);
+    assert!(b_remote.is_empty());
+    assert_eq!(
+        src_remote.bytes_overlapping(payload_rg0),
+        0,
+        "Adaptive should pick FilterFirst when filter share <= 25% and payload > coalesce_gap"
+    );
+
+    // E) batch_bytes and window_bytes budgets cut batches smaller while preserving exact parity.
+    let expected_all = evaluate_file(&file, &meta, &ReferenceQuery::default()).unwrap();
+    let got_budgeted: Vec<RecordBatch> = ParquetReader::from_decoder(
+        file.clone(),
+        FileDecoderBuilder::new(meta.clone())
+            .with_batch_size(8192)
+            .with_batch_bytes(2 * 1024)
+            .with_window_bytes(2 * 1024)
+            .build()
+            .unwrap(),
+    )
+    .collect::<Result<_>>()
+    .unwrap();
+    assert_batches_eq_exact(&got_budgeted, &expected_all.batches, "batch_bytes budget");
+    assert!(
+        got_budgeted.len() > 2,
+        "small batch_bytes must split wide batches: got {} batches",
+        got_budgeted.len()
+    );
+    assert!(
+        got_budgeted.iter().all(|b| b.num_rows() < n),
+        "each batch must be capped below full RG rows"
+    );
+
+    // F) FilterFirst recovers without error when every IoIntent::Prefetch request is declined.
+    let mut dec_decline = FileDecoderBuilder::new(meta.clone())
+        .with_filter(Filter::Column {
+            target: ColumnTarget::Name("k".into()),
+            predicate: ColumnPredicate::Range {
+                lower: Some((ScalarValue::Int32(25), true)),
+                upper: Some((ScalarValue::Int32(1025), false)),
+            },
+            null_allowed: false,
+        })
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_batch_size(40)
+        .with_prefetch_bytes(64 * 1024)
+        .build()
+        .unwrap();
+    let expected_decline = evaluate_file(
+        &file,
+        &meta,
+        &ReferenceQuery {
+            filters: vec![Filter::Column {
+                target: ColumnTarget::Name("k".into()),
+                predicate: ColumnPredicate::Range {
+                    lower: Some((ScalarValue::Int32(25), true)),
+                    upper: Some((ScalarValue::Int32(1025), false)),
+                },
+                null_allowed: false,
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut got_decline = Vec::new();
+    let mut declined_prefetches = 0usize;
+    loop {
+        match dec_decline.poll_batch().unwrap() {
+            PollDecode::Ready(b) => got_decline.push(b),
+            PollDecode::RowGroupSkipped { .. } => {}
+            PollDecode::NeedIo => {
+                let mut reqs = Vec::new();
+                dec_decline.drain_requests(&mut reqs);
+                for req in reqs {
+                    if req.intent == IoIntent::Prefetch {
+                        declined_prefetches += 1;
+                        dec_decline.decline(req.id).unwrap();
+                    } else {
+                        let bytes = file.read_at(req.range.clone()).unwrap();
+                        dec_decline.complete(req.id, bytes).unwrap();
+                    }
+                }
+            }
+            PollDecode::Finished => break,
+        }
+    }
+    assert!(
+        declined_prefetches > 0,
+        "FilterFirst with prefetch_bytes should issue at least one next-window Prefetch"
+    );
+    assert_batches_eq_exact(
+        &got_decline,
+        &expected_decline.batches,
+        "FilterFirst prefetch decline recovery",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. Lazy PageIndexLoader pruning (OpenConfig::default() without preloaded index)
+
+#[test]
+fn lazy_page_index_pruning_skips_rg_and_pages_with_zero_chunk_io() {
+    let n = 200usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v", DataType::Int32, false),
+    ]));
+    // Page 0: 0..49, Page 1: 100..149, Page 2: 200..249, Page 3: 300..349
+    // RG stats span [0, 349] so `k == 75` passes RG stats, but Page Index
+    // proves zero pages contain 75 -> PageIndexPruned with 0 data chunk I/O!
+    let k: Int32Array = (0..n as i32).map(|i| (i / 50) * 100 + (i % 50)).collect();
+    let v: Int32Array = (0..n as i32).collect();
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(k), Arc::new(v)]).unwrap();
+
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_data_page_row_count_limit(50)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let file = write_par1_rgs(&[batch], props);
+
+    // Default OpenConfig has PageIndexPolicy::Skip -> FileDecoder lazily loads PageIndex!
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    assert!(meta.page_index().is_none());
+
+    let k_span = chunk_span(&meta.parquet_metadata().row_groups[0].columns[0]);
+    let v_span = chunk_span(&meta.parquet_metadata().row_groups[0].columns[1]);
+    let source = RecordingSource::new(file.clone(), IoHints::LOCAL);
+
+    let mut dec = FileDecoderBuilder::new(meta.clone())
+        .with_filter(Filter::Column {
+            target: ColumnTarget::Name("k".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Int32(75)),
+            null_allowed: false,
+        })
+        .build()
+        .unwrap();
+    let (got, skips) = drive_batches(&mut dec, &source);
+    assert!(got.is_empty());
+    assert_eq!(skips, vec![(0, SkipReason::PageIndexPruned)]);
+    assert_eq!(source.bytes_overlapping(k_span), 0);
+    assert_eq!(source.bytes_overlapping(v_span), 0);
+
+    // Matching only page 2 (200..249) lazily loads PageIndex and fetches ONLY page 2!
+    let f_page2 = Filter::Column {
+        target: ColumnTarget::Name("k".into()),
+        predicate: ColumnPredicate::Eq(ScalarValue::Int32(210)),
+        null_allowed: false,
+    };
+    let expected = evaluate_file(
+        &file,
+        &meta,
+        &ReferenceQuery {
+            filters: vec![f_page2.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    source.clear();
+    let mut dec2 = FileDecoderBuilder::new(meta)
+        .with_filter(f_page2)
+        .build()
+        .unwrap();
+    let (got2, skips2) = drive_batches(&mut dec2, &source);
+    assert!(skips2.is_empty());
+    assert_batches_eq_exact(&got2, &expected.batches, "lazy PageIndex single page");
+    assert!(dec2.metrics().pages_skipped >= 6);
+}
+
+// ---------------------------------------------------------------------------
+// 8. FilterFirst Projection::None handoff, tighten_limit, cancel restoration,
+//    and Page-Index-aware next-window filter prefetching
+
+#[test]
+fn filter_first_projection_none_handoff_tighten_cancel_and_prefetch_gaps() {
+    let n = 200usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v", DataType::Utf8, false),
+    ]));
+    let make_rg = |base: i32| {
+        let k: Int32Array = (0..n as i32).map(|i| base + i).collect();
+        let v: StringArray = (0..n).map(|i| Some(format!("val-{base}-{i:04}"))).collect();
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(k), Arc::new(v)]).unwrap()
+    };
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_data_page_row_count_limit(50)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let file = write_par1_rgs(&[make_rg(0), make_rg(1000)], props);
+    let mut open = OpenConfig::default();
+    open.page_index = PageIndexPolicy::Required;
+    let meta = ReaderMetadata::open(&file, open.clone()).unwrap();
+
+    // Helper: drive `dec` through `poll_batch()` until at least `need_io_steps`
+    // rounds of filter I/O have been answered and the decoder pauses at NeedIo
+    // mid-RG (with window 0 already evaluated and page 1+ still pending).
+    let step_until_mid_rg = |dec: &mut FileDecoder, need_io_steps: usize| {
+        for _ in 0..need_io_steps {
+            match dec.poll_batch().unwrap() {
+                PollDecode::NeedIo => {
+                    answer_all(dec, &file);
+                }
+                other => panic!("expected NeedIo while advancing mid-RG, got {other:?}"),
+            }
+        }
+        assert!(
+            matches!(dec.poll_batch().unwrap(), PollDecode::NeedIo),
+            "decoder should pause at NeedIo mid-RG waiting for next window's filter page"
+        );
+    };
+
+    // A) Projection::None + FilterFirst mid-RG handoff to poll_row_group()
+    //    when window 0 matched rows (k < 30) and later windows match 0 rows:
+    //    carried proj_none_rows must be emitted (never dropped or OffsetSkipped).
+    let filter_first_30 = Filter::Column {
+        target: ColumnTarget::Name("k".into()),
+        predicate: ColumnPredicate::Range {
+            lower: None,
+            upper: Some((ScalarValue::Int32(30), false)),
+        },
+        null_allowed: false,
+    };
+    let mut dec_handoff = FileDecoderBuilder::new(meta.clone())
+        .with_projection(Projection::None)
+        .with_filter(filter_first_30)
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_window_bytes(64)
+        .with_prefetch_bytes(0)
+        .with_offset(5)
+        .with_limit(100)
+        .build()
+        .unwrap();
+    step_until_mid_rg(&mut dec_handoff, 1);
+
+    let mut handoff_rows = 0usize;
+    let mut handoff_skips = Vec::new();
+    loop {
+        match dec_handoff.poll_row_group().unwrap() {
+            PollDecode::Ready(mut rg) => {
+                for b in &mut rg {
+                    handoff_rows += b.unwrap().num_rows();
+                }
+                dec_handoff.report_row_group(rg.into_report());
+            }
+            PollDecode::RowGroupSkipped { row_group, reason } => {
+                handoff_skips.push((row_group, reason));
+            }
+            PollDecode::NeedIo => {
+                answer_all(&mut dec_handoff, &file);
+            }
+            PollDecode::Finished => break,
+        }
+    }
+    assert_eq!(
+        handoff_rows, 25,
+        "carried Projection::None rows (30 - offset 5 = 25) must survive mid-RG handoff"
+    );
+    assert_eq!(handoff_skips, vec![(1, SkipReason::FilteredOut)]);
+
+    // B) Projection::None + FilterFirst mid-RG tighten_limit:
+    //    (i) tighten below accumulated proj_none_rows -> exact tightened count,
+    //    (ii) tighten above accumulated proj_none_rows -> total capped at tighten arg,
+    //    (iii) tighten to 0 -> 0 rows and LimitReached.
+    let filter_all_rg0 = Filter::Column {
+        target: ColumnTarget::Name("k".into()),
+        predicate: ColumnPredicate::Range {
+            lower: None,
+            upper: Some((ScalarValue::Int32(500), false)),
+        },
+        null_allowed: false,
+    };
+    for (tighten_to, expected_rows, expect_limit_skip) in
+        [(10, 10, false), (65, 65, false), (0, 0, true)]
+    {
+        let mut dec = FileDecoderBuilder::new(meta.clone())
+            .with_projection(Projection::None)
+            .with_filter(filter_all_rg0.clone())
+            .with_fetch_policy(FetchPolicy::FilterFirst)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_window_bytes(64)
+            .with_prefetch_bytes(0)
+            .build()
+            .unwrap();
+        step_until_mid_rg(&mut dec, 1);
+        dec.tighten_limit(tighten_to);
+        let (batches, skips) = drive_batches(&mut dec, &file);
+        let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(
+            total, expected_rows,
+            "Projection::None tighten_limit({tighten_to}) must cap total emitted rows"
+        );
+        if expect_limit_skip {
+            assert_eq!(
+                skips,
+                vec![(0, SkipReason::LimitReached), (1, SkipReason::LimitReached)]
+            );
+        }
+    }
+
+    // C1) Mid-RG skip_row_group(0) after FilterFirst consumed part of offset_left:
+    //     offset_left must be restored so RG 1 skips the full offset (80).
+    let filter_all = Filter::Column {
+        target: ColumnTarget::Name("k".into()),
+        predicate: ColumnPredicate::Range {
+            lower: Some((ScalarValue::Int32(0), true)),
+            upper: None,
+        },
+        null_allowed: false,
+    };
+    let mut dec_skip = FileDecoderBuilder::new(meta.clone())
+        .with_filter(filter_all.clone())
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_window_bytes(64)
+        .with_prefetch_bytes(0)
+        .with_offset(80)
+        .with_limit(20)
+        .build()
+        .unwrap();
+    step_until_mid_rg(&mut dec_skip, 1);
+    assert!(dec_skip.skip_row_group(0));
+    let (got_skip, skips_skip) = drive_batches(&mut dec_skip, &file);
+    let expected_rg1_offset = evaluate_file(
+        &file,
+        &meta,
+        &ReferenceQuery {
+            row_groups: Some(vec![RowGroupSpec::all(1)]),
+            filters: vec![filter_all.clone()],
+            offset: 80,
+            limit: Some(20),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(skips_skip, vec![(0, SkipReason::CallerSkipped)]);
+    assert_batches_eq_exact(
+        &got_skip,
+        &expected_rg1_offset.batches,
+        "skip_row_group restores FilterFirst offset_left",
+    );
+
+    // C2) Mid-RG set_row_group_filter_enabled(0, false) on Projection::None + FilterFirst
+    //     after window 0 deducted both offset_left and limit_left: both must be restored!
+    let mut dec_toggle = FileDecoderBuilder::new(meta.clone())
+        .with_projection(Projection::None)
+        .with_filter(filter_all)
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_window_bytes(64)
+        .with_prefetch_bytes(0)
+        .with_offset(10)
+        .with_limit(50)
+        .build()
+        .unwrap();
+    step_until_mid_rg(&mut dec_toggle, 1);
+    assert!(dec_toggle.set_row_group_filter_enabled(0, false));
+    let (got_toggle, _) = drive_batches(&mut dec_toggle, &file);
+    let total_toggle: usize = got_toggle.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(
+        total_toggle, 50,
+        "set_row_group_filter_enabled must restore FilterFirst offset_left and limit_left"
+    );
+
+    // D) FilterFirst next-window prefetch skips Page-Index-pruned filter pages:
+    //    5 pages of 50 rows with disjoint key ranges; filter matches page 0 and page 4.
+    //    Pages 1, 2, 3 of `k` must receive 0 bytes of I/O (including Prefetch).
+    let n5 = 250usize;
+    let k5: Int32Array = (0..n5 as i32).map(|i| (i / 50) * 100 + (i % 50)).collect();
+    let v5: StringArray = (0..n5).map(|i| Some(format!("p-{i:04}"))).collect();
+    let b5 = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(k5), Arc::new(v5)]).unwrap();
+    let props5 = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_data_page_row_count_limit(50)
+        .set_max_row_group_row_count(Some(n5))
+        .build();
+    let file5 = write_par1_rgs(&[b5], props5);
+    let meta5 = ReaderMetadata::open(&file5, open).unwrap();
+    let oi_k5 = meta5.page_index().unwrap().offset_index(0, 0).unwrap();
+    assert_eq!(oi_k5.page_locations.len(), 5);
+
+    let filter_p0_p4 = Filter::Column {
+        target: ColumnTarget::Name("k".into()),
+        predicate: ColumnPredicate::In(Arc::from([
+            ScalarValue::Int32(10),
+            ScalarValue::Int32(410),
+        ])),
+        null_allowed: false,
+    };
+    let expected_p0_p4 = evaluate_file(
+        &file5,
+        &meta5,
+        &ReferenceQuery {
+            filters: vec![filter_p0_p4.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let src5 = RecordingSource::new(file5.clone(), IoHints::LOCAL);
+    let mut dec5 = FileDecoderBuilder::new(meta5)
+        .with_filter(filter_p0_p4)
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_window_bytes(64)
+        .with_prefetch_bytes(256 * 1024)
+        .build()
+        .unwrap();
+    let (got5, skips5) = drive_batches(&mut dec5, &src5);
+    assert!(skips5.is_empty());
+    assert_batches_eq_exact(
+        &got5,
+        &expected_p0_p4.batches,
+        "FilterFirst prefetch skips Page-Index-pruned filter pages",
+    );
+    for (idx, loc) in oi_k5.page_locations[1..=3].iter().enumerate() {
+        let skipped_ord = idx + 1;
+        let span = loc.offset as u64..(loc.offset as u64 + loc.compressed_page_size as u64);
+        assert_eq!(
+            src5.bytes_overlapping(span),
+            0,
+            "pruned filter page {skipped_ord} must never be fetched or prefetched"
+        );
+    }
+}

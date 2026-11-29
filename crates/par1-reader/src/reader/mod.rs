@@ -68,9 +68,11 @@ impl<R: ReadAt> ParquetReader<R> {
     }
 
     /// A reader that runs `decoder` over `source`.
-    pub fn from_decoder(source: R, decoder: FileDecoder) -> Self {
+    pub fn from_decoder(source: R, mut decoder: FileDecoder) -> Self {
+        let source_hints = source.hints();
+        decoder.set_default_io_hints(source_hints);
         let settings = decoder.settings();
-        let hints = settings.io_hints.unwrap_or_else(|| source.hints());
+        let hints = settings.io_hints.unwrap_or(source_hints);
         let budget = IoBudget {
             max_buffered_bytes: settings.prefetch_bytes,
             ..IoBudget::default()

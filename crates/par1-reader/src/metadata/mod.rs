@@ -1185,6 +1185,106 @@ impl PageIndexLoader {
         ))
     }
 
+    /// A loader for one row group that loads `ColumnIndex` for `ci_leaves` and
+    /// `OffsetIndex` for `oi_leaves`, avoiding unnecessary `ColumnIndex` reads
+    /// on output-only columns.
+    pub(crate) fn for_rg_leaves(
+        reader_metadata: &ReaderMetadata,
+        row_group: usize,
+        ci_leaves: &[usize],
+        oi_leaves: &[usize],
+    ) -> Self {
+        let mut all: Vec<usize> = ci_leaves.iter().chain(oi_leaves.iter()).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        let metadata = reader_metadata.parquet.as_ref();
+        let file_size = reader_metadata.file_size;
+        let leaves = metadata.file_metadata.schema_descr.columns();
+        let mut entries = Vec::new();
+        for column in all {
+            let chunk = metadata
+                .row_groups
+                .get(row_group)
+                .and_then(|rg| rg.columns.get(column));
+            let (Some(chunk), Some(leaf)) = (chunk, leaves.get(column)) else {
+                continue;
+            };
+            let mut push = |kind, range: Result<Option<Range<u64>>>| {
+                let (range, problem) = match range {
+                    Ok(None) => return,
+                    Ok(Some(range)) if range.is_empty() => (range, Some("is empty".to_string())),
+                    Ok(Some(range)) if range.end > file_size => (
+                        range,
+                        Some(format!("ends past the end of the {file_size}-byte file")),
+                    ),
+                    Ok(Some(range)) => (range, None),
+                    Err(e) => {
+                        entries.push(IndexEntry {
+                            row_group,
+                            column,
+                            kind,
+                            range: 0..0,
+                            state: IndexState::Failed(e),
+                        });
+                        return;
+                    }
+                };
+                let mut entry = IndexEntry {
+                    row_group,
+                    column,
+                    kind,
+                    range,
+                    state: IndexState::Waiting,
+                };
+                if let Some(problem) = problem {
+                    entry.state = IndexState::Failed(ParquetError::General(format!(
+                        "{} {problem}",
+                        entry.describe()
+                    )));
+                }
+                entries.push(entry);
+            };
+            if ci_leaves.contains(&column) {
+                push(
+                    IndexKind::Column(Arc::clone(leaf)),
+                    column_index_range(chunk),
+                );
+            }
+            if oi_leaves.contains(&column) {
+                push(IndexKind::Offset, offset_index_range(chunk));
+            }
+        }
+        fail_overlapping(&mut entries);
+
+        let mut requests = Vec::new();
+        let mut awaiting = HashMap::new();
+        for (i, entry) in entries.iter().enumerate() {
+            if matches!(entry.state, IndexState::Waiting) {
+                let kind = match entry.kind {
+                    IndexKind::Column(_) => RangeKind::ColumnIndex,
+                    IndexKind::Offset => RangeKind::OffsetIndex,
+                };
+                let request = new_request(
+                    entry.range.clone(),
+                    kind,
+                    Some((entry.row_group, entry.column)),
+                );
+                awaiting.insert(request.id, i);
+                requests.push(request);
+            }
+        }
+        Self {
+            entries,
+            requests,
+            awaiting,
+        }
+    }
+
+    /// Whether any page index requests are pending or waiting.
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.requests.is_empty() || !self.awaiting.is_empty()
+    }
+
     /// A loader of every index of `metadata`.
     fn for_all(metadata: &ReaderMetadata) -> Self {
         let num_columns = metadata.parquet_schema().num_columns();
