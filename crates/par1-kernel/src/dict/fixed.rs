@@ -314,7 +314,7 @@ mod bucket {
             }
 
             impl Bucket<$v, $l> {
-                #[cfg(any(test, not(target_arch = "aarch64")))]
+                #[cfg(any(test, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
                 #[inline(always)]
                 fn find_portable(&self, v: $v) -> u32 {
                     (0..$l).fold(0, |a, l| {
@@ -332,7 +332,11 @@ mod bucket {
                     {
                         self.find_neon(v)
                     }
-                    #[cfg(not(target_arch = "aarch64"))]
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        self.find_sse2(v)
+                    }
+                    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                     {
                         self.find_portable(v)
                     }
@@ -480,6 +484,68 @@ mod bucket {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    impl Bucket<u32, 8> {
+        #[inline(always)]
+        fn find_sse2(&self, v: u32) -> u32 {
+            use std::arch::x86_64::*;
+
+            // SAFETY: SSE2 is part of the x86_64 baseline, the bucket is 64-byte aligned,
+            // and each load reads 4 of the 8 elements of an array at a 16-byte offset
+            unsafe {
+                let d = _mm_set1_epi32(v.cast_signed());
+                let (values, keys) = (self.values.as_ptr().cast(), self.keys.as_ptr().cast());
+                let m0 = _mm_and_si128(
+                    _mm_cmpeq_epi32(_mm_load_si128(values), d),
+                    _mm_load_si128(keys),
+                );
+                let m1 = _mm_and_si128(
+                    _mm_cmpeq_epi32(_mm_load_si128(values.add(1)), d),
+                    _mm_load_si128(keys.add(1)),
+                );
+                or_lanes(_mm_or_si128(m0, m1))
+            }
+        }
+    }
+
+    // SSE2 has no 64-bit compare: two 32-bit halves are equal when both are
+    #[cfg(target_arch = "x86_64")]
+    impl Bucket<u64, 4> {
+        #[inline(always)]
+        fn find_sse2(&self, v: u64) -> u32 {
+            use std::arch::x86_64::*;
+
+            // SAFETY: SSE2 is part of the x86_64 baseline, the bucket is 64-byte aligned,
+            // and the loads read the values as two halves and the four keys
+            unsafe {
+                let d = _mm_set1_epi64x(v.cast_signed());
+                let values = self.values.as_ptr().cast::<__m128i>();
+                let e0 = _mm_castsi128_ps(_mm_cmpeq_epi32(_mm_load_si128(values), d));
+                let e1 = _mm_castsi128_ps(_mm_cmpeq_epi32(_mm_load_si128(values.add(1)), d));
+
+                // The low and the high halves of the four 64-bit lane masks
+                let lo = _mm_shuffle_ps::<0b10_00_10_00>(e0, e1);
+                let hi = _mm_shuffle_ps::<0b11_01_11_01>(e0, e1);
+                let m = _mm_castps_si128(_mm_and_ps(lo, hi));
+                or_lanes(_mm_and_si128(m, _mm_load_si128(self.keys.as_ptr().cast())))
+            }
+        }
+    }
+
+    /// The OR of the four 32-bit lanes of `x`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn or_lanes(x: std::arch::x86_64::__m128i) -> u32 {
+        use std::arch::x86_64::*;
+
+        // SAFETY: SSE2 is part of the x86_64 baseline
+        unsafe {
+            let x = _mm_or_si128(x, _mm_shuffle_epi32::<0b01_00_11_10>(x));
+            let x = _mm_or_si128(x, _mm_shuffle_epi32::<0b10_11_00_01>(x));
+            _mm_cvtsi128_si32(x).cast_unsigned()
+        }
+    }
+
     #[cfg(target_arch = "aarch64")]
     impl Bucket<u128, 3> {
         #[inline(always)]
@@ -524,15 +590,18 @@ mod bucket {
                     let v = pool[l % pool.len()] + l as u64 * 4;
                     let key = rng.random_range(1..=u32::MAX);
 
+                    // 64-bit values that also differ only in their high half
                     if l < 4 {
-                        b4.set(l, v, key);
+                        b4.set(l, v | (rng.random_range(0..2) << 32), key);
                     }
 
                     b8.set(l, v as u32, key);
                 }
 
                 for v in 0..40 {
-                    assert_eq!(b4.find(v), b4.find_portable(v));
+                    for high in [0, 1 << 32, 1 << 63] {
+                        assert_eq!(b4.find(v | high), b4.find_portable(v | high));
+                    }
                     assert_eq!(b8.find(v as u32), b8.find_portable(v as u32));
                 }
             }
