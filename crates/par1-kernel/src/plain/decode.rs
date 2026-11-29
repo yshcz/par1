@@ -37,7 +37,7 @@ use par1_format::errors::{ParquetError, Result};
 
 use super::PlainValue;
 use crate::buffers::{reserve, reserve_bits};
-use crate::spread::{Validity, scatter};
+use crate::spread::{Validity, scatter, scatter_dense};
 
 /// The number of bytes of `n` values of `width` bytes, or an error if
 /// `input` is shorter.
@@ -150,6 +150,23 @@ pub fn decode_spaced<T: PlainValue + Default>(
     validity: &Validity<'_>,
     out: &mut Vec<T>,
 ) -> Result<usize> {
+    #[cfg(target_endian = "little")]
+    {
+        const { assert!(size_of::<T>() == size_of::<T::PlainBytes>()) };
+        let bytes = bytes_of(input, validity.valid(), size_of::<T>())?;
+        let len = validity.len();
+        reserve(out, len)?;
+        let dst = out.spare_capacity_mut().as_mut_ptr().cast::<T>();
+        // SAFETY: the reserve makes `dst` writable for `len` values, and
+        // `input` has `valid` values, whose little-endian bytes are their
+        // values, as any bytes are of the sealed `T`
+        unsafe { scatter_dense(validity, dst, input.as_ptr().cast::<T>()) };
+        // SAFETY: `scatter_dense` initialized `len` values after the length
+        unsafe { out.set_len(out.len() + len) };
+        Ok(bytes)
+    }
+
+    #[cfg(not(target_endian = "little"))]
     decode_map_spaced(input, validity, out, |v: T| v)
 }
 

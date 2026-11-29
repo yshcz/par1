@@ -227,6 +227,331 @@ unsafe fn scatter_word<T: Copy + Default>(
     k + ones
 }
 
+/// [`scatter`] of the dense values at `src`, read unaligned: on x86_64 with
+/// AVX2, values of 4 and 8 bytes whose default is zero spread a vector at a
+/// time ([`avx2`]).
+///
+/// # Safety
+///
+/// `dst` is writable for `validity.len()` values, and `src` is readable,
+/// unaligned, for `validity.valid()`.
+#[inline]
+pub(crate) unsafe fn scatter_dense<T: Copy + Default>(
+    validity: &Validity<'_>,
+    dst: *mut T,
+    src: *const T,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2::applies::<T>() {
+        // SAFETY: the caller's; `applies` checked the features, the width,
+        // and that the default is zero
+        unsafe {
+            match size_of::<T>() {
+                4 => avx2::scatter4(validity, dst.cast(), src.cast()),
+                _ => avx2::scatter8(validity, dst.cast(), src.cast()),
+            }
+        }
+        return;
+    }
+    // SAFETY: the caller's
+    unsafe { scatter(validity, dst, |k| src.add(k).read_unaligned()) };
+}
+
+/// AVX2 spreading of values of 4 and 8 bytes: a mixed word spreads a group
+/// of 8 (or 4) slots at a time with one load of the dense values that follow
+/// and a permutation of them to the valid slots, whose indices and null
+/// lanes come from tables indexed by the group's bits.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use std::arch::x86_64::{
+        _mm_cvtsi64_si128, _mm256_and_si256, _mm256_cvtepi8_epi32, _mm256_cvtepu8_epi32,
+        _mm256_loadu_si256, _mm256_permutevar8x32_epi32, _mm256_storeu_si256,
+    };
+
+    use super::{Validity, scatter_word, spread_word_back};
+
+    /// For each 8-bit group, byte `j` is the number of set bits below bit `j`:
+    /// the dense value of slot `j` if it is valid.
+    static BELOW: [u64; 256] = {
+        let mut table = [0u64; 256];
+        let mut b = 0;
+        while b < 256 {
+            let (mut packed, mut ones, mut j) = (0u64, 0u64, 0);
+            while j < 8 {
+                packed |= ones << (8 * j);
+                ones += (b >> j) as u64 & 1;
+                j += 1;
+            }
+            table[b] = packed;
+            b += 1;
+        }
+        table
+    };
+
+    /// For each 8-bit group, byte `j` is `0xff` if bit `j` is set.
+    static LANES: [u64; 256] = {
+        let mut table = [0u64; 256];
+        let mut b = 0;
+        while b < 256 {
+            let (mut packed, mut j) = (0u64, 0);
+            while j < 8 {
+                if b & (1 << j) != 0 {
+                    packed |= 0xff << (8 * j);
+                }
+                j += 1;
+            }
+            table[b] = packed;
+            b += 1;
+        }
+        table
+    };
+
+    /// For each 4-bit group: the 4-byte lanes `2i, 2i + 1` of the dense
+    /// value of slot `i` if it is valid, from 4 dense values that start with
+    /// the group's; a mask of the valid slots; and the lanes from 4 dense
+    /// values that end with the group's.
+    #[repr(C, align(32))]
+    struct Wide([[u32; 8]; 16], [[u32; 8]; 16], [[u32; 8]; 16]);
+
+    static WIDE: Wide = {
+        let (mut perm, mut mask, mut back) = ([[0u32; 8]; 16], [[0u32; 8]; 16], [[0u32; 8]; 16]);
+        let mut m = 0;
+        while m < 16 {
+            let skip = 4 - (m as u32).count_ones();
+            let (mut k, mut i) = (0, 0);
+            while i < 4 {
+                if m & (1 << i) != 0 {
+                    perm[m][2 * i] = 2 * k;
+                    perm[m][2 * i + 1] = 2 * k + 1;
+                    back[m][2 * i] = 2 * (k + skip);
+                    back[m][2 * i + 1] = 2 * (k + skip) + 1;
+                    mask[m][2 * i] = u32::MAX;
+                    mask[m][2 * i + 1] = u32::MAX;
+                    k += 1;
+                }
+                i += 1;
+            }
+            m += 1;
+        }
+        Wide(perm, mask, back)
+    };
+
+    /// Whether `T` spreads here: AVX2 and POPCNT are available, `T` is of 4
+    /// or 8 bytes, and its default is all zero bytes.
+    #[inline]
+    pub(super) fn applies<T: Copy + Default>() -> bool {
+        let zero = match size_of::<T>() {
+            // SAFETY: `T` is `Copy` and of 4 (or 8) bytes, read as bytes
+            4 => unsafe { std::mem::transmute_copy::<T, u32>(&T::default()) == 0 },
+            8 => unsafe { std::mem::transmute_copy::<T, u64>(&T::default()) == 0 },
+            _ => false,
+        };
+        zero && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt")
+    }
+
+    /// [`super::scatter_dense`] of 4-byte values.
+    ///
+    /// # Safety
+    ///
+    /// That of `scatter_dense`, and AVX2 and POPCNT are available.
+    #[target_feature(enable = "avx2,popcnt")]
+    pub(super) unsafe fn scatter4(validity: &Validity<'_>, dst: *mut u32, src: *const u32) {
+        // SAFETY: the caller's, as in `scatter8`, with groups of 8 slots
+        // reading 8 dense values
+        unsafe {
+            words(validity, dst, src, |word, dst, src| {
+                let mut k = 0;
+                for (c, b) in word.to_le_bytes().into_iter().enumerate() {
+                    let b = usize::from(b);
+                    let idx = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(BELOW[b] as i64));
+                    let lanes = _mm256_cvtepi8_epi32(_mm_cvtsi64_si128(LANES[b] as i64));
+                    let v = _mm256_loadu_si256(src.add(k).cast());
+                    let v = _mm256_and_si256(_mm256_permutevar8x32_epi32(v, idx), lanes);
+                    _mm256_storeu_si256(dst.add(8 * c).cast(), v);
+                    k += b.count_ones() as usize;
+                }
+            });
+        }
+    }
+
+    /// [`super::scatter_dense`] of 8-byte values.
+    ///
+    /// # Safety
+    ///
+    /// That of `scatter_dense`, and AVX2 and POPCNT are available.
+    #[target_feature(enable = "avx2,popcnt")]
+    pub(super) unsafe fn scatter8(validity: &Validity<'_>, dst: *mut u64, src: *const u64) {
+        // SAFETY: the caller's; `words` hands out the words with at least
+        // 8 dense values after their own, so each group of 4 slots reads its
+        // 4 dense values from `src` within them, and writes its 4 slots of
+        // the 64 at `dst`
+        unsafe {
+            words(validity, dst, src, |word, dst, src| {
+                let mut k = 0;
+                for q in 0..16 {
+                    let m = (word >> (4 * q)) as usize & 15;
+                    let perm = _mm256_loadu_si256(WIDE.0[m].as_ptr().cast());
+                    let mask = _mm256_loadu_si256(WIDE.1[m].as_ptr().cast());
+                    let v = _mm256_loadu_si256(src.add(k).cast());
+                    let v = _mm256_and_si256(_mm256_permutevar8x32_epi32(v, perm), mask);
+                    _mm256_storeu_si256(dst.add(4 * q).cast(), v);
+                    k += m.count_ones() as usize;
+                }
+            });
+        }
+    }
+
+    /// Spreads the words of `validity`: whole and empty words, those near the
+    /// end of the dense values and the last partial word as [`scatter`]
+    /// does, the others with `mixed(word, dst, src)`, given the 64 slots of
+    /// the word and its first dense value, which has 8 more after the
+    /// word's.
+    ///
+    /// # Safety
+    ///
+    /// That of `scatter_dense`.
+    #[inline(always)]
+    unsafe fn words<T: Copy + Default>(
+        validity: &Validity<'_>,
+        dst: *mut T,
+        src: *const T,
+        mixed: impl Fn(u64, *mut T, *const T),
+    ) {
+        let chunks = validity.chunks();
+        let valid = validity.valid;
+        let read = |k: usize| {
+            // SAFETY: `scatter_word` reads below `valid`
+            unsafe { src.add(k).read_unaligned() }
+        };
+        let mut k = 0;
+        for (w, word) in chunks.iter().enumerate() {
+            let ones = word.count_ones() as usize;
+            // SAFETY: the word's 64 slots are within the `len` of `dst`, and
+            // `k` plus its set bits is at most `valid`
+            unsafe {
+                if ones != 64 && ones != 0 && k + ones + 8 <= valid {
+                    mixed(word, dst.add(64 * w), src.add(k));
+                    k += ones;
+                } else {
+                    k = scatter_word(word, 64, dst.add(64 * w), k, valid, &read);
+                }
+            }
+        }
+        let rem = chunks.remainder_len();
+        // SAFETY: as above, for the last `rem` slots
+        k = unsafe {
+            scatter_word(
+                chunks.remainder_bits(),
+                rem,
+                dst.add(64 * chunks.chunk_len()),
+                k,
+                valid,
+                &read,
+            )
+        };
+        debug_assert_eq!(k, valid);
+    }
+
+    /// [`super::spread_in_place`] of 4-byte values, the dense ones at `p`.
+    ///
+    /// # Safety
+    ///
+    /// `p` is writable for `validity.len()` values, of which the first
+    /// `validity.valid()` are initialized, and AVX2 and POPCNT are available.
+    #[target_feature(enable = "avx2,popcnt")]
+    pub(super) unsafe fn in_place4(validity: &Validity<'_>, p: *mut u32) {
+        // SAFETY: the caller's, as in `in_place8`, with groups of 8 slots
+        // reading the 8 dense values that end at theirs
+        unsafe {
+            words_back(validity, p, |word, base, mut k| {
+                for c in (0..8).rev() {
+                    let b = (word >> (8 * c)) as usize & 255;
+                    let ones = b.count_ones() as usize;
+                    // The group's dense values are the last `ones` of the 8
+                    // loaded, so lane `j` takes the one of rank `BELOW[b][j]`
+                    // plus `8 - ones`
+                    let below = BELOW[b] + (8 - ones) as u64 * 0x0101_0101_0101_0101;
+                    let idx = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(below as i64));
+                    let lanes = _mm256_cvtepi8_epi32(_mm_cvtsi64_si128(LANES[b] as i64));
+                    let v = _mm256_loadu_si256(p.add(k - 8).cast());
+                    let v = _mm256_and_si256(_mm256_permutevar8x32_epi32(v, idx), lanes);
+                    _mm256_storeu_si256(p.add(base + 8 * c).cast(), v);
+                    k -= ones;
+                }
+            });
+        }
+    }
+
+    /// [`super::spread_in_place`] of 8-byte values, the dense ones at `p`.
+    ///
+    /// # Safety
+    ///
+    /// That of [`in_place4`].
+    #[target_feature(enable = "avx2,popcnt")]
+    pub(super) unsafe fn in_place8(validity: &Validity<'_>, p: *mut u64) {
+        // SAFETY: the caller's; `words_back` hands out the words with at
+        // least 8 dense values before their own, and each group of 4 slots,
+        // from the last, loads the 4 dense values that end at its own (none
+        // of a slot written yet: `k <= base + 4 * q + 4`) before writing
+        // its slots, at or above every dense value a group before it reads
+        unsafe {
+            words_back(validity, p, |word, base, mut k| {
+                for q in (0..16).rev() {
+                    let m = (word >> (4 * q)) as usize & 15;
+                    let perm = _mm256_loadu_si256(WIDE.2[m].as_ptr().cast());
+                    let mask = _mm256_loadu_si256(WIDE.1[m].as_ptr().cast());
+                    let v = _mm256_loadu_si256(p.add(k - 4).cast());
+                    let v = _mm256_and_si256(_mm256_permutevar8x32_epi32(v, perm), mask);
+                    _mm256_storeu_si256(p.add(base + 4 * q).cast(), v);
+                    k -= m.count_ones() as usize;
+                }
+            });
+        }
+    }
+
+    /// Spreads the words of `validity` in place from the last, as
+    /// [`super::spread_in_place`] does: whole and empty words and those with
+    /// fewer than 8 dense values before them as it does, the others with
+    /// `mixed(word, base, k)`, given the first slot of the word and the
+    /// number of dense values before its end.
+    ///
+    /// # Safety
+    ///
+    /// That of [`in_place4`].
+    #[inline(always)]
+    unsafe fn words_back<T: Copy + Default>(
+        validity: &Validity<'_>,
+        p: *mut T,
+        mixed: impl Fn(u64, usize, usize),
+    ) {
+        let chunks = validity.chunks();
+        let words = chunks.chunk_len();
+        // SAFETY: as in `spread_in_place`
+        unsafe {
+            let mut k = spread_word_back(
+                chunks.remainder_bits(),
+                chunks.remainder_len(),
+                p,
+                64 * words,
+                validity.valid,
+            );
+            let mut w = words;
+            while w > 0 && k < 64 * w {
+                w -= 1;
+                let word = chunks.chunk(w);
+                let ones = word.count_ones() as usize;
+                if ones != 64 && ones != 0 && k - ones >= 8 {
+                    mixed(word, 64 * w, k);
+                    k -= ones;
+                } else {
+                    k = spread_word_back(word, 64, p, 64 * w, k);
+                }
+            }
+            debug_assert_eq!(k, 64 * w);
+        }
+    }
+}
+
 /// Appends `validity.len()` values to `out`: the values of `dense` in order
 /// at the valid slots and `T::default()` at the null ones.
 ///
@@ -240,10 +565,9 @@ pub fn spread<T: Copy + Default>(
     let len = validity.len;
     reserve(out, len)?;
     let dst = out.spare_capacity_mut().as_mut_ptr().cast::<T>();
-    let src = dense.as_ptr();
     // SAFETY: the reserve makes `dst` writable for `len` values, and `dense`
     // has `valid` values
-    unsafe { scatter(validity, dst, |k| *src.add(k)) };
+    unsafe { scatter_dense(validity, dst, dense.as_ptr()) };
     // SAFETY: `scatter` initialized `len` values after the length
     unsafe { out.set_len(out.len() + len) };
     Ok(())
@@ -273,6 +597,20 @@ pub fn spread_in_place<T: Copy + Default>(
     let p = unsafe { values.as_mut_ptr().add(start) };
     let chunks = validity.chunks();
     let words = chunks.chunk_len();
+
+    #[cfg(target_arch = "x86_64")]
+    if avx2::applies::<T>() {
+        // SAFETY: as below; `applies` checked the features, the width, and
+        // that the default is zero
+        unsafe {
+            match size_of::<T>() {
+                4 => avx2::in_place4(validity, p.cast()),
+                _ => avx2::in_place8(validity, p.cast()),
+            }
+            values.set_len(start + len);
+        }
+        return Ok(());
+    }
 
     // SAFETY: `p` is writable for `len` values after the reserve, of which
     // the first `valid` are the dense values; each word reads dense values
