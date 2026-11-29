@@ -795,14 +795,7 @@ fn nyi_message(builder: FileDecoderBuilder) -> String {
 fn settings_not_built_yet_are_nyi() {
     let meta = ReaderMetadata::open(&simple_file(10, 4), OpenConfig::default()).unwrap();
     let b = || FileDecoderBuilder::new(meta.clone());
-    let filter = Filter::Column {
-        target: ColumnTarget::Name("id".into()),
-        predicate: ColumnPredicate::IsNotNull,
-        null_allowed: false,
-    };
     let cases = [
-        (b().with_filter(filter.clone()), "with_filter"),
-        (b().with_filters([filter]), "with_filter"),
         (
             b().with_virtual_columns(vec![VirtualColumn::row_number("rn")]),
             "with_virtual_columns",
@@ -814,20 +807,24 @@ fn settings_not_built_yet_are_nyi() {
             "FilterFirst",
         ),
         (b().with_prefetch_bytes(10), "with_prefetch_bytes"),
-        (
-            b().with_row_group_specs(vec![
-                RowGroupSpec::all(0).with_selection(RowSelection::from_ranges(4, [1..2, 3..4])),
-            ]),
-            "RowGroupSpec::selection",
-        ),
     ];
     for (builder, named) in cases {
         let m = nyi_message(builder);
         assert!(m.contains(named), "{m}");
     }
 
-    // The defaults, and settings that only act on filters, are accepted.
+    // Supported settings, including filters and partial row selections, build.
+    let filter = Filter::Column {
+        target: ColumnTarget::Name("id".into()),
+        predicate: ColumnPredicate::IsNotNull,
+        null_allowed: false,
+    };
     let decoder = b()
+        .with_filter(filter.clone())
+        .with_filters([filter])
+        .with_row_group_specs(vec![
+            RowGroupSpec::all(0).with_selection(RowSelection::from_ranges(4, [1..2, 3..4])),
+        ])
         .with_fetch_policy(FetchPolicy::RowGroup)
         .with_filter_order(FilterOrder::Fixed)
         .with_pruning(PruningOptions::DECODE_ONLY)

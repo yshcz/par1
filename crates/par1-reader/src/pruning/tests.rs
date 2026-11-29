@@ -1707,7 +1707,10 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         &compiled_dyn,
         StatisticsTrustPolicy::SpecCompliant,
     );
-    assert_eq!(eval_dyn_excluded.outcome, RowGroupStatsOutcome::Excluded);
+    assert_eq!(
+        eval_dyn_excluded.outcome,
+        RowGroupStatsOutcome::DynamicExcluded
+    );
 
     // 4) Opaque Batch filter blocks AllMatched.
     let opaque_filters = vec![

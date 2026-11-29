@@ -1,10 +1,6 @@
 //! Pushdown row filter primitives, organized in three tiers by how early the
 //! reader can evaluate them.
 //!
-//! Row filter evaluation is not implemented yet: configuring a [`Filter`] on
-//! [`FileDecoderBuilder`](crate::FileDecoderBuilder) currently returns
-//! [`ParquetError::NYI`](par1_format::errors::ParquetError::NYI).
-//!
 //! 1. **Structured single-column predicates** ([`ColumnPredicate`]) —
 //!    inspected for statistics, page-index, bloom-filter, and dictionary
 //!    pruning as well as decode-time filtering.
@@ -151,7 +147,9 @@ where
 /// For metadata pruning to be sound, each snapshot from [`Self::current`]
 /// during a read must accept the same rows as, or a subset of, every earlier
 /// snapshot, including rows with null values. `None` accepts all rows.
-/// Dyn-compatible.
+///
+/// Residual evaluation may sample a fresh [`Self::current`] snapshot for each
+/// row window. Dyn-compatible.
 pub trait DynamicColumnFilter: Send + Sync {
     /// A version that grows whenever the predicate changes.
     fn generation(&self) -> u64;

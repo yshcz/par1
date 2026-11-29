@@ -317,8 +317,7 @@ pub enum FetchPolicy {
 /// Which pruning steps the reader runs on [`Filter::Column`](crate::Filter::Column) filters, in
 /// this order: statistics, bloom filters, dictionaries, page index.
 ///
-/// Start from a constant and change fields (currently a no-op until row
-/// filters are implemented):
+/// Start from a constant and change fields:
 ///
 /// ```
 /// # use par1_reader::PruningOptions;

@@ -36,7 +36,7 @@ fn read_some(path: &Path) -> Result<usize> {
     Ok(rows)
 }
 
-/// The rows with `id > 100`: filters are not built yet.
+/// The rows with `id > 100`.
 fn read_filtered(path: &Path) -> Result<usize> {
     let file = std::fs::File::open(path)?;
     let meta = ReaderMetadata::open(&file, OpenConfig::default())?;
@@ -50,7 +50,11 @@ fn read_filtered(path: &Path) -> Result<usize> {
             null_allowed: false,
         })
         .build_reader(file)?;
-    Ok(reader.count())
+    let mut rows = 0;
+    for batch in reader {
+        rows += batch?.num_rows();
+    }
+    Ok(rows)
 }
 
 fn temp_file(data: &[u8]) -> PathBuf {
@@ -91,10 +95,7 @@ fn the_usage_example_runs() {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(all.unwrap(), 2);
     assert_eq!(some.unwrap(), 1);
-    assert!(
-        matches!(&filtered, Err(ParquetError::NYI(m)) if m.contains("with_filter")),
-        "{filtered:?}"
-    );
+    assert_eq!(filtered.unwrap(), 1);
 
     let missing = read_all(Path::new("/nonexistent/par1-reader"));
     assert!(

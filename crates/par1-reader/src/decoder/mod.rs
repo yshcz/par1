@@ -14,10 +14,11 @@
 //! 3. Deliver results back by [`RequestId`] via [`FileDecoder::complete`],
 //!    [`FileDecoder::decline`], or [`FileDecoder::fail`].
 
+mod compact;
 mod ranges;
 mod row_group;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
@@ -28,14 +29,18 @@ use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 
 use crate::column::{ChunkMeta, ChunkOptions};
+use crate::filter::compile::CompiledFilters;
 use crate::filter::{Filter, FilterOrder};
 use crate::io::{IoHints, IoIntent, IoRequest, RangeKind, RequestId};
 use crate::metadata::ReaderMetadata;
+use crate::pruning::StatisticsTrustPolicy;
+use crate::pruning::stats::{RowGroupStatsOutcome, eval_row_group_stats};
+use crate::selection::RowSelection;
 use crate::settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
 use ranges::{chunk_range, pad_range};
-use row_group::RowGroupChunk;
 pub use row_group::RowGroupDecoder;
-pub(crate) use row_group::{DecodeColumn, DecodeLeaf};
+use row_group::{ActiveFilters, RowGroupChunk, RowGroupPlan};
+pub(crate) use row_group::{ColumnRole, DecodeColumn, DecodeLeaf, FilterBinding};
 
 /// The settings a [`FileDecoderBuilder`](crate::FileDecoderBuilder) gathers, read by the
 /// [`FileDecoder`].
@@ -203,12 +208,16 @@ pub struct RowGroupReport {
 /// yet. Each occurrence gets a stable [`plan_idx`](Self::plan_idx) so
 /// duplicate or reordered plans (such as `[1, 1, 2, 1, 0]`) identify
 /// ownership unambiguously.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct PlanEntry {
     /// Stable occurrence index in the original plan.
     pub(crate) plan_idx: usize,
     /// File row group index.
     pub(crate) row_group: usize,
+    /// Optional RG-local row selection from [`RowGroupSpec::selection`].
+    pub(crate) selection: Option<RowSelection>,
+    /// Whether the read's row filters apply to this occurrence.
+    pub(crate) apply_filters: bool,
     /// Why it produces nothing, if that is known already.
     pub(crate) skip: Option<SkipReason>,
 }
@@ -248,7 +257,7 @@ enum SlotState {
     Ready(Bytes),
 }
 
-/// One projected leaf chunk tracked by a [`Fetch`].
+/// One unique leaf chunk tracked by a [`Fetch`].
 #[derive(Debug)]
 struct ChunkSlot {
     /// Leaf index in the Parquet schema (for [`IoRequest::column`]).
@@ -262,19 +271,24 @@ struct ChunkSlot {
     state: SlotState,
 }
 
-/// The row group at the front of the plan, once its rows are reserved and
-/// its chunks requested.
+/// The row group at the front of the plan, once its chunks are requested.
 #[derive(Debug)]
 struct Fetch {
     /// Stable occurrence index of the owning [`PlanEntry`].
     plan_idx: usize,
     /// File row group index.
     row_group: usize,
-    /// Its rows to return, row-group-local.
-    rows: Range<usize>,
-    /// The rows of the offset it took (the first ones).
+    /// Initial RG-local selection (already offset/limit-sliced for static RGs).
+    selection: RowSelection,
+    /// Whether filters run dynamically on this row group.
+    dynamic: bool,
+    /// Active filters attached to the row group decoder once ready.
+    active_filters: Option<ActiveFilters>,
+    /// Rows reserved from `offset_left` (static RGs only; 0 for dynamic).
     offset_taken: usize,
-    /// One slot per projected leaf, in projection order.
+    /// Rows reserved from `limit_left` (static RGs only; 0 for dynamic).
+    limit_taken: usize,
+    /// One slot per unique leaf fetched for this row group.
     slots: Vec<ChunkSlot>,
     /// Slots not yet in [`SlotState::Ready`].
     missing: usize,
@@ -282,8 +296,8 @@ struct Fetch {
     buffered: u64,
 }
 
-/// File-level read state machine: coordinates row-group plans, `offset` and
-/// `limit`, and logical byte-range requests.
+/// File-level read state machine: coordinates row-group plans, row filters,
+/// `offset` and `limit`, and logical byte-range requests.
 ///
 /// Built by [`FileDecoderBuilder::build`](crate::FileDecoderBuilder::build).
 /// It emits byte-range requests through [`Self::drain_requests`] and receives
@@ -297,30 +311,30 @@ struct Fetch {
 ///
 /// The row groups are read in the order of the plan
 /// ([`FileDecoderBuilder::with_row_groups`](crate::FileDecoderBuilder::with_row_groups)),
-/// one [`RowGroupDecoder`] per row group. The offset and limit are applied from
-/// the row counts of the footer as each row group comes up: a row group that
-/// the offset skips entirely, or that the limit does not reach, is not
-/// requested, and is reported as [`PollDecode::RowGroupSkipped`]. Each handed-out
-/// [`RowGroupDecoder`] has a fixed row range and is independent of later plan
+/// one [`RowGroupDecoder`] per row group. For unfiltered or statically proven
+/// row groups, offset and limit are applied directly from footer counts and
+/// selections without I/O; for dynamically filtered row groups, surviving rows
+/// are counted after filtering and global offset/limit advance strictly in plan
+/// order. Each handed-out [`RowGroupDecoder`] is independent of later plan
 /// changes.
 ///
 /// The decoder requests one row group at a time, when it needs it: one
-/// required [`RangeKind::ColumnChunk`] request per projected column chunk,
+/// required [`RangeKind::ColumnChunk`] request per needed leaf column chunk,
 /// with priorities in read order. Each chunk's range is computed from its
 /// page offsets and compressed size (never from `file_offset`) and checked
 /// against the file's size ([`ReaderMetadata::file_size`]): it must be
-/// non-empty and end within the file, and the projected chunks of a row
-/// group must not claim more bytes together than the file has (chunks are
-/// disjoint), so that the bytes requested and held for a row group are
-/// bounded by the file's size. For an old parquet-mr file, whose sizes
-/// leave out the dictionary page header (PARQUET-816), each range is then
-/// padded by 100 bytes, within the file. A chunk must hold as many values
-/// as its row group has rows, or more for a column with repetition.
+/// non-empty and end within the file, and the fetched chunks of a row group
+/// must not claim more bytes together than the file has (chunks are disjoint),
+/// so that the bytes requested and held for a row group are bounded by the
+/// file's size. For an old parquet-mr file, whose sizes leave out the
+/// dictionary page header (PARQUET-816), each range is then padded by 100
+/// bytes, within the file. A chunk must hold as many values as its row group
+/// has rows, or more for a column with repetition.
 ///
-/// A read that projects no column ([`Projection::None`])
-/// requests nothing and yields one batch of no columns per row group, of
-/// the row group's rows (after the offset and the limit): the batch size
-/// does not apply, as such a batch costs the same whatever its row count.
+/// A read that projects no column ([`Projection::None`]) yields one batch of
+/// no columns per surviving row group (decoding only filter-referenced columns
+/// when filters are active): the batch size does not apply, as such a batch
+/// costs the same whatever its row count.
 ///
 /// # Errors
 ///
@@ -331,7 +345,12 @@ pub struct FileDecoder {
     metadata: ReaderMetadata,
     schema: SchemaRef,
     settings: ReadSettings,
+    /// Unified column table: `0..output_columns` are output columns;
+    /// `output_columns..` are `FilterOnly` columns.
     columns: Arc<[DecodeColumn]>,
+    output_columns: usize,
+    compiled_filters: Option<Arc<CompiledFilters>>,
+    filter_bindings: Arc<[FilterBinding]>,
     chunk_options: ChunkOptions,
     /// Whether chunk ranges get the PARQUET-816 padding.
     pad_chunks: bool,
@@ -345,8 +364,8 @@ pub struct FileDecoder {
     /// The fetch of the front of `plan`, once it is planned.
     head: Option<Fetch>,
     /// The rows the offset still skips, and the rows the limit still
-    /// allows (`None` without a limit), beyond the row groups handed out
-    /// and the head.
+    /// allows (`None` without a limit), beyond the static row groups handed
+    /// out and static `head`.
     offset_left: usize,
     limit_left: Option<usize>,
     /// The row group decoder [`Self::poll_batch`] decodes in place.
@@ -367,13 +386,20 @@ pub struct FileDecoder {
 }
 
 impl FileDecoder {
-    /// The decoder of a read of `columns` (the fields of `schema`, in
-    /// order, with their leaves) over the row groups of `plan`.
+    /// The decoder of a read of `columns` (`0..output_columns` output,
+    /// `output_columns..` filter-only) over the row groups of `plan`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor receiving builder-resolved plan and filter bindings"
+    )]
     pub(crate) fn new(
         metadata: ReaderMetadata,
         schema: SchemaRef,
         settings: ReadSettings,
         columns: Arc<[DecodeColumn]>,
+        output_columns: usize,
+        compiled_filters: Option<Arc<CompiledFilters>>,
+        filter_bindings: Arc<[FilterBinding]>,
         plan: Vec<PlanEntry>,
     ) -> Self {
         let writer = metadata.parquet_metadata().file_metadata.writer_version();
@@ -401,6 +427,9 @@ impl FileDecoder {
             schema,
             settings,
             columns,
+            output_columns,
+            compiled_filters,
+            filter_bindings,
             chunk_options,
             pad_chunks,
             plan: plan.into(),
@@ -553,17 +582,54 @@ impl FileDecoder {
     /// yields itself; the file decoder keeps the counters of the rows
     /// `poll_batch` returned.
     pub fn poll_row_group(&mut self) -> Result<PollDecode<RowGroupDecoder>> {
-        self.check_failed()?;
-        if let Some(mut rg) = self.current.take() {
-            if !rg.is_done() {
-                let done = rg.hand_off();
-                self.metrics.add(&done);
-                return Ok(PollDecode::Ready(rg));
+        loop {
+            self.check_failed()?;
+            if let Some(mut rg) = self.current.take() {
+                if !rg.is_done() {
+                    let done = rg.hand_off();
+                    self.metrics.add(&done);
+                    if rg.is_dynamic() && (self.offset_left > 0 || self.limit_left.is_some()) {
+                        rg.sync_budget(self.offset_left, self.limit_left);
+                        if let Err(e) = rg.resolve_remaining_for_handoff() {
+                            return self.guard(Err(e));
+                        }
+                        self.offset_left = rg.offset_remaining();
+                        self.limit_left = rg.limit_remaining();
+                        if rg.is_done() {
+                            self.metrics.add(&rg.metrics());
+                            continue;
+                        }
+                    }
+                    return Ok(PollDecode::Ready(rg));
+                }
+                self.metrics.add(&rg.metrics());
             }
-            self.metrics.add(&rg.metrics());
+            let step = self.advance();
+            match self.guard(step)? {
+                PollDecode::Ready(mut rg) => {
+                    if rg.is_dynamic() && (self.offset_left > 0 || self.limit_left.is_some()) {
+                        rg.sync_budget(self.offset_left, self.limit_left);
+                        if let Err(e) = rg.resolve_remaining_for_handoff() {
+                            return self.guard(Err(e));
+                        }
+                        self.offset_left = rg.offset_remaining();
+                        self.limit_left = rg.limit_remaining();
+                        if rg.is_done() {
+                            let row_group = rg.row_group();
+                            let reason = if rg.total_survivors() > 0 {
+                                SkipReason::OffsetSkipped
+                            } else {
+                                SkipReason::FilteredOut
+                            };
+                            self.metrics.add(&rg.metrics());
+                            return Ok(PollDecode::RowGroupSkipped { row_group, reason });
+                        }
+                    }
+                    return Ok(PollDecode::Ready(rg));
+                }
+                other => return Ok(other),
+            }
         }
-        let step = self.advance();
-        self.guard(step)
     }
 
     /// Advances the read and decodes the next batch in place.
@@ -571,13 +637,36 @@ impl FileDecoder {
         loop {
             self.check_failed()?;
             if let Some(rg) = &mut self.current {
-                match rg.next() {
+                if rg.is_dynamic() {
+                    rg.sync_budget(self.offset_left, self.limit_left);
+                }
+                let next = rg.next();
+                if rg.is_dynamic() {
+                    self.offset_left = rg.offset_remaining();
+                    self.limit_left = rg.limit_remaining();
+                }
+                match next {
                     Some(Ok(batch)) => return Ok(PollDecode::Ready(batch)),
                     Some(Err(e)) => {
                         self.finish_current();
                         return self.guard(Err(e));
                     }
-                    None => self.finish_current(),
+                    None => {
+                        let finished = self.current.take().expect("current is Some");
+                        let dynamic = finished.is_dynamic();
+                        let emitted_ever = finished.total_emitted_ever();
+                        let survivors = finished.total_survivors();
+                        let row_group = finished.row_group();
+                        self.metrics.add(&finished.metrics());
+                        if dynamic && emitted_ever == 0 {
+                            let reason = if survivors > 0 {
+                                SkipReason::OffsetSkipped
+                            } else {
+                                SkipReason::FilteredOut
+                            };
+                            return Ok(PollDecode::RowGroupSkipped { row_group, reason });
+                        }
+                    }
                 }
             }
             let step = self.advance();
@@ -640,21 +729,45 @@ impl FileDecoder {
             .is_some_and(|entry| entry.row_group == row_group && entry.skip.is_none())
             && let Some(fetch) = self.head.take()
         {
-            self.offset_left += fetch.offset_taken;
-            if let Some(limit) = &mut self.limit_left {
-                *limit = limit.saturating_add(fetch.rows.len());
-            }
+            self.restore_head_reservation(&fetch);
             self.abandon_plan_requests(fetch.plan_idx);
         }
         true
     }
 
-    /// Turns the row filters on or off for `row_group` if it is still to
-    /// come. Returns whether the change applies: never yet, as the reads
-    /// built so far have no filters.
+    /// Turns the row filters on or off for upcoming unhanded-off occurrences
+    /// of `row_group` in the plan. Leaves any in-progress row group in
+    /// [`Self::poll_batch`] untouched. Returns whether at least one upcoming
+    /// occurrence changed.
     pub fn set_row_group_filter_enabled(&mut self, row_group: usize, enabled: bool) -> bool {
-        let _ = (row_group, enabled);
-        false
+        if self.compiled_filters.is_none() {
+            return false;
+        }
+        if self.caller_skipped.get(row_group).copied().unwrap_or(true) {
+            return false;
+        }
+        // If `head` is fetching the front occurrence of `row_group` and its
+        // filter switch changes, drop `head` and restore its reservation so it
+        // is re-evaluated on the next `advance()`.
+        if self.plan.front().is_some_and(|entry| {
+            entry.row_group == row_group && entry.skip.is_none() && entry.apply_filters != enabled
+        }) && let Some(fetch) = self.head.take()
+        {
+            self.restore_head_reservation(&fetch);
+            self.abandon_plan_requests(fetch.plan_idx);
+        }
+
+        let mut changed = false;
+        for entry in &mut self.plan {
+            if entry.row_group == row_group
+                && entry.skip.is_none()
+                && entry.apply_filters != enabled
+            {
+                entry.apply_filters = enabled;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Limits the rows still to be returned to `remaining_rows`; a limit
@@ -668,25 +781,36 @@ impl FileDecoder {
     pub fn tighten_limit(&mut self, remaining_rows: usize) {
         let mut budget = remaining_rows;
         if let Some(rg) = &mut self.current {
+            if rg.is_dynamic() {
+                let ready = rg.ready_rows();
+                let total_cap = self.limit_left.map_or(remaining_rows, |limit| {
+                    ready.saturating_add(limit).min(remaining_rows)
+                });
+                rg.tighten(total_cap);
+                self.limit_left = rg.limit_remaining();
+                if self.limit_left == Some(0) {
+                    self.abandon_head_limit_reached();
+                }
+                return;
+            }
             let keep = rg.rows_left().min(budget);
             rg.tighten(keep);
             budget -= keep;
         }
         if let Some(fetch) = &mut self.head {
-            let keep = fetch.rows.len().min(budget);
-            fetch.rows.end = fetch.rows.start + keep;
-            budget -= keep;
-            if keep == 0 {
-                let plan_idx = fetch.plan_idx;
-                self.head = None;
-                self.abandon_plan_requests(plan_idx);
-                if let Some(entry) = self.plan.front_mut()
-                    && entry.skip.is_none()
-                {
-                    entry.skip = Some(SkipReason::LimitReached);
-                    if let Some(count) = self.to_come.get_mut(entry.row_group) {
-                        *count = count.saturating_sub(1);
-                    }
+            if fetch.dynamic {
+                if budget == 0 {
+                    self.abandon_head_limit_reached();
+                }
+            } else {
+                let keep = fetch.limit_taken.min(budget);
+                if keep < fetch.limit_taken {
+                    fetch.selection = fetch.selection.slice_selected(0, keep);
+                    fetch.limit_taken = keep;
+                }
+                budget -= keep;
+                if keep == 0 {
+                    self.abandon_head_limit_reached();
                 }
             }
         }
@@ -716,6 +840,33 @@ impl FileDecoder {
             metrics.add(&rg.metrics());
         }
         metrics
+    }
+
+    /// Restores any statically reserved offset/limit held by `fetch`.
+    fn restore_head_reservation(&mut self, fetch: &Fetch) {
+        if !fetch.dynamic {
+            self.offset_left += fetch.offset_taken;
+            if let Some(limit) = &mut self.limit_left {
+                *limit = limit.saturating_add(fetch.limit_taken);
+            }
+        }
+    }
+
+    /// Abandons `self.head` (if present) and marks the front plan entry as
+    /// [`SkipReason::LimitReached`].
+    fn abandon_head_limit_reached(&mut self) {
+        if let Some(fetch) = self.head.take() {
+            let plan_idx = fetch.plan_idx;
+            self.abandon_plan_requests(plan_idx);
+            if let Some(entry) = self.plan.front_mut()
+                && entry.skip.is_none()
+            {
+                entry.skip = Some(SkipReason::LimitReached);
+                if let Some(count) = self.to_come.get_mut(entry.row_group) {
+                    *count = count.saturating_sub(1);
+                }
+            }
+        }
     }
 
     /// Fails if the read failed: the error first, then a generic one.
@@ -887,7 +1038,7 @@ impl FileDecoder {
         }
     }
 
-    /// Reports `row_group` as skipped.
+    /// Reports `row_group` as skipped (without decoding any page).
     fn skipped<T>(&mut self, row_group: usize, reason: SkipReason) -> PollDecode<T> {
         self.metrics.row_groups_pruned += 1;
         PollDecode::RowGroupSkipped { row_group, reason }
@@ -906,29 +1057,30 @@ impl FileDecoder {
                 ));
             };
             debug_assert_eq!(fetch.plan_idx, entry.plan_idx);
-            let chunks = fetch
-                .slots
-                .into_iter()
-                .map(|slot| {
-                    let data = match slot.state {
-                        SlotState::Ready(bytes) => bytes,
-                        _ => Bytes::new(),
-                    };
+            let mut chunks = HashMap::with_capacity(fetch.slots.len());
+            for slot in fetch.slots {
+                let data = match slot.state {
+                    SlotState::Ready(bytes) => bytes,
+                    _ => Bytes::new(),
+                };
+                chunks.insert(
+                    slot.leaf,
                     RowGroupChunk {
                         data,
                         meta: slot.meta,
                         uncompressed_size: slot.uncompressed_size,
-                    }
-                })
-                .collect();
+                    },
+                );
+            }
             return Ok(PollDecode::Ready(self.row_group_decoder(
                 entry.row_group,
-                fetch.rows,
+                fetch.selection,
                 chunks,
+                fetch.active_filters,
             )));
         }
 
-        let Some(&entry) = self.plan.front() else {
+        let Some(entry) = self.plan.front().cloned() else {
             // Every request still unanswered is abandoned: forget them.
             self.abandoned.clear();
             self.in_flight_bytes = 0;
@@ -939,45 +1091,166 @@ impl FileDecoder {
             self.pop_entry();
             return Ok(self.skipped(row_group, reason));
         }
-        let (rows, offset_taken) = match self.reserve(row_group)? {
-            Ok(reserved) => reserved,
+
+        let rg_rows = self.row_count(row_group)?;
+        if rg_rows == 0 {
+            self.pop_entry();
+            return Ok(self.skipped(row_group, SkipReason::Empty));
+        }
+        if let Some(sel) = &entry.selection
+            && sel.selected_rows() == 0
+        {
+            self.pop_entry();
+            return Ok(self.skipped(row_group, SkipReason::Empty));
+        }
+        if self.limit_left == Some(0) {
+            self.pop_entry();
+            return Ok(self.skipped(row_group, SkipReason::LimitReached));
+        }
+
+        // Evaluate row-group statistics pruning when filters are active on this
+        // occurrence.
+        let active_filters = match self.evaluate_rg_filters(&entry) {
+            Ok(af) => af,
             Err(reason) => {
                 self.pop_entry();
                 return Ok(self.skipped(row_group, reason));
             }
         };
-        if self.columns.is_empty() {
-            self.pop_entry();
-            return Ok(PollDecode::Ready(self.row_group_decoder(
+
+        let base_selection = entry
+            .selection
+            .unwrap_or_else(|| RowSelection::all(rg_rows));
+
+        if active_filters.is_none() {
+            // Static path: unfiltered, `!apply_filters`, or statically proven
+            // `AllMatched` (`fully_matched`). Reserve offset & limit in O(1).
+            let (sliced, offset_taken, limit_taken) = match self.reserve_static(base_selection) {
+                Ok(reserved) => reserved,
+                Err(reason) => {
+                    self.pop_entry();
+                    return Ok(self.skipped(row_group, reason));
+                }
+            };
+            if self.output_columns == 0 {
+                self.pop_entry();
+                return Ok(PollDecode::Ready(self.row_group_decoder(
+                    row_group,
+                    sliced,
+                    HashMap::new(),
+                    None,
+                )));
+            }
+            self.request(
+                entry.plan_idx,
                 row_group,
-                rows,
-                Vec::new(),
-            )));
+                sliced,
+                false,
+                None,
+                offset_taken,
+                limit_taken,
+            )?;
+        } else {
+            // Dynamic path: do NOT touch `offset_left`/`limit_left` here; they
+            // are updated only as surviving rows are resolved in plan order.
+            let needed_cols = &self.columns[..];
+            let has_any_leaf = needed_cols.iter().any(|c| !c.leaves.is_empty());
+            if !has_any_leaf {
+                self.pop_entry();
+                return Ok(PollDecode::Ready(self.row_group_decoder(
+                    row_group,
+                    base_selection,
+                    HashMap::new(),
+                    active_filters,
+                )));
+            }
+            self.request(
+                entry.plan_idx,
+                row_group,
+                base_selection,
+                true,
+                active_filters,
+                0,
+                0,
+            )?;
         }
-        self.request(entry.plan_idx, row_group, rows, offset_taken)?;
         Ok(PollDecode::NeedIo)
     }
 
-    /// A [`RowGroupDecoder`] for `rows` of `row_group`: of no columns, one batch of them.
+    /// Evaluates row-group statistics pruning for `entry`: returns
+    /// `Ok(None)` when no filters run (unfiltered, `!apply_filters`, or
+    /// statically proven `AllMatched`), `Ok(Some(ActiveFilters))` when residual
+    /// filtering is needed, or `Err(SkipReason)` when the row group is pruned.
+    fn evaluate_rg_filters(
+        &self,
+        entry: &PlanEntry,
+    ) -> std::result::Result<Option<ActiveFilters>, SkipReason> {
+        if !entry.apply_filters {
+            return Ok(None);
+        }
+        let Some(compiled) = &self.compiled_filters else {
+            return Ok(None);
+        };
+        if compiled.is_statically_false() {
+            return Err(SkipReason::StatsPruned);
+        }
+        if !self.settings.pruning.row_group_stats {
+            return Ok(Some(ActiveFilters::new(
+                Arc::clone(compiled),
+                vec![false; compiled.filters().len()],
+                Arc::clone(&self.filter_bindings),
+            )));
+        }
+        let parquet = self.metadata.parquet_metadata();
+        let rg_meta = &parquet.row_groups[entry.row_group];
+        let eval = eval_row_group_stats(
+            &parquet.file_metadata,
+            rg_meta,
+            compiled,
+            StatisticsTrustPolicy::SpecCompliant,
+        );
+        match eval.outcome {
+            RowGroupStatsOutcome::Excluded => Err(SkipReason::StatsPruned),
+            RowGroupStatsOutcome::DynamicExcluded => Err(SkipReason::DynamicFilterPruned),
+            RowGroupStatsOutcome::AllMatched => Ok(None),
+            RowGroupStatsOutcome::Partial => Ok(Some(ActiveFilters::new(
+                Arc::clone(compiled),
+                eval.matched_filters,
+                Arc::clone(&self.filter_bindings),
+            ))),
+        }
+    }
+
+    /// A [`RowGroupDecoder`] for `selection` of `row_group`.
     fn row_group_decoder(
         &self,
         row_group: usize,
-        rows: Range<usize>,
-        chunks: Vec<RowGroupChunk>,
+        selection: RowSelection,
+        chunks: HashMap<usize, RowGroupChunk>,
+        active_filters: Option<ActiveFilters>,
     ) -> RowGroupDecoder {
-        let batch_size = match self.columns.is_empty() {
+        let batch_size = match self.output_columns == 0 {
             true => usize::MAX,
             false => self.settings.batch_size,
         };
-        RowGroupDecoder::new(
+        let (offset_remaining, limit_remaining) = if active_filters.is_some() {
+            (self.offset_left, self.limit_left)
+        } else {
+            (0, None)
+        };
+        RowGroupDecoder::new_plan(RowGroupPlan {
             row_group,
-            rows,
-            Arc::clone(&self.schema),
-            Arc::clone(&self.columns),
+            selection,
+            schema: Arc::clone(&self.schema),
+            columns: Arc::clone(&self.columns),
+            output_columns: self.output_columns,
             chunks,
             batch_size,
-            self.chunk_options,
-        )
+            options: self.chunk_options,
+            active_filters,
+            offset_remaining,
+            limit_remaining,
+        })
     }
 
     /// The number of rows of `row_group`, per the footer.
@@ -995,33 +1268,38 @@ impl FileDecoder {
             .map_err(|_| ParquetError::General(format!("Row group {row_group} has {rows} rows")))
     }
 
-    /// Takes the rows of `row_group` from the offset and the limit: the rows
-    /// to return and the offset's share, or why there are none.
-    fn reserve(
+    /// Applies static `offset_left` and `limit_left` to `selection`, returning
+    /// `(sliced_selection, offset_taken, limit_taken)` or a [`SkipReason`].
+    fn reserve_static(
         &mut self,
-        row_group: usize,
-    ) -> Result<std::result::Result<(Range<usize>, usize), SkipReason>> {
-        let rows = self.row_count(row_group)?;
-        if rows == 0 {
-            return Ok(Err(SkipReason::Empty));
+        selection: RowSelection,
+    ) -> std::result::Result<(RowSelection, usize, usize), SkipReason> {
+        let available = selection.selected_rows();
+        if available == 0 {
+            return Err(SkipReason::Empty);
         }
         if self.limit_left == Some(0) {
-            return Ok(Err(SkipReason::LimitReached));
+            return Err(SkipReason::LimitReached);
         }
-        let taken = self.offset_left.min(rows);
+        let taken = self.offset_left.min(available);
         self.offset_left -= taken;
-        if taken == rows {
-            return Ok(Err(SkipReason::OffsetSkipped));
+        if taken == available {
+            return Err(SkipReason::OffsetSkipped);
         }
         let len = match &mut self.limit_left {
             Some(limit) => {
-                let len = (rows - taken).min(*limit);
+                let len = (available - taken).min(*limit);
                 *limit -= len;
                 len
             }
-            None => rows - taken,
+            None => available - taken,
         };
-        Ok(Ok((taken..taken + len, taken)))
+        let sliced = if taken == 0 && len == available {
+            selection
+        } else {
+            selection.slice_selected(taken, len)
+        };
+        Ok((sliced, taken, len))
     }
 
     /// Emits one [`RangeKind::ColumnChunk`] request and registers its
@@ -1062,28 +1340,49 @@ impl FileDecoder {
         id
     }
 
-    /// Requests the chunks of the projected columns of `row_group`, of which
-    /// `rows` are to be returned, and makes it the head.
+    /// Requests unique chunks of the needed columns of `row_group`, making it
+    /// `self.head`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper populating Fetch state for a row group"
+    )]
     fn request(
         &mut self,
         plan_idx: usize,
         row_group: usize,
-        rows: Range<usize>,
+        selection: RowSelection,
+        dynamic: bool,
+        active_filters: Option<ActiveFilters>,
         offset_taken: usize,
+        limit_taken: usize,
     ) -> Result<()> {
-        self.request_with_intent(plan_idx, row_group, rows, offset_taken, |_| {
-            IoIntent::Required
-        })
+        self.request_with_intent(
+            plan_idx,
+            row_group,
+            selection,
+            dynamic,
+            active_filters,
+            offset_taken,
+            limit_taken,
+            |_| IoIntent::Required,
+        )
     }
 
     /// Same as [`Self::request`], choosing each slot's [`IoIntent`] via
-    /// `intent_for_slot`.
+    /// `intent_for_slot`. Deduplicates leaf fetches across columns.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper populating Fetch state with custom slot intents"
+    )]
     fn request_with_intent(
         &mut self,
         plan_idx: usize,
         row_group: usize,
-        rows: Range<usize>,
+        selection: RowSelection,
+        dynamic: bool,
+        active_filters: Option<ActiveFilters>,
         offset_taken: usize,
+        limit_taken: usize,
         intent_for_slot: impl Fn(usize) -> IoIntent,
     ) -> Result<()> {
         let parquet = self.metadata.parquet_metadata();
@@ -1093,12 +1392,22 @@ impl FileDecoder {
             )));
         };
         let file_size = self.metadata.file_size();
-        let mut prepared = Vec::with_capacity(self.columns.len());
+        let active_cols = if dynamic {
+            &self.columns[..]
+        } else {
+            &self.columns[..self.output_columns]
+        };
+        let mut seen_leaves = HashSet::new();
+        let mut prepared = Vec::with_capacity(active_cols.len());
         // The chunks of a row group are disjoint: together they fit in the
-        // file. Each range is checked on its own below; their sum bounds
-        // the bytes requested and held for the row group by the file's size.
+        // file. Each unique leaf range is checked on its own below; their sum
+        // bounds the bytes requested and held for the row group by the file's
+        // size.
         let mut total: u64 = 0;
-        for column in self.columns.iter().flat_map(|c| &c.leaves) {
+        for column in active_cols.iter().flat_map(|c| &c.leaves) {
+            if !seen_leaves.insert(column.leaf) {
+                continue;
+            }
             let Some(chunk) = rg.columns.get(column.leaf) else {
                 return Err(ParquetError::General(format!(
                     "Row group {row_group} has {} column chunks, the schema {} leaves",
@@ -1107,7 +1416,7 @@ impl FileDecoder {
                 )));
             };
             let name = || column.descriptor.path().parts().join(".");
-            // A column with repetition has at least one value per row
+            // A column with repetition has at least one value per row.
             let repeated = column.descriptor.max_rep_level() > 0;
             if chunk.num_values != rg.num_rows && !(repeated && chunk.num_values > rg.num_rows) {
                 return Err(ParquetError::General(format!(
@@ -1165,8 +1474,11 @@ impl FileDecoder {
         self.head = Some(Fetch {
             plan_idx,
             row_group,
-            rows,
+            selection,
+            dynamic,
+            active_filters,
             offset_taken,
+            limit_taken,
             missing: slots.len(),
             slots,
             buffered: 0,
@@ -1179,20 +1491,34 @@ impl FileDecoder {
     /// [`IoIntent::Required`] for the remaining slots.
     #[cfg(test)]
     fn start_head_with_prefetch(&mut self, prefetch_slots: &[usize]) -> Result<()> {
-        let entry = *self
+        let entry = self
             .plan
             .front()
+            .cloned()
             .ok_or_else(|| ParquetError::General("empty plan".to_string()))?;
-        let (rows, offset_taken) = self
-            .reserve(entry.row_group)?
+        let rg_rows = self.row_count(entry.row_group)?;
+        let base_sel = entry
+            .selection
+            .unwrap_or_else(|| RowSelection::all(rg_rows));
+        let (sliced, offset_taken, limit_taken) = self
+            .reserve_static(base_sel)
             .map_err(|reason| ParquetError::General(format!("row group skipped: {reason:?}")))?;
-        self.request_with_intent(entry.plan_idx, entry.row_group, rows, offset_taken, |s| {
-            if prefetch_slots.contains(&s) {
-                IoIntent::Prefetch
-            } else {
-                IoIntent::Required
-            }
-        })
+        self.request_with_intent(
+            entry.plan_idx,
+            entry.row_group,
+            sliced,
+            false,
+            None,
+            offset_taken,
+            limit_taken,
+            |s| {
+                if prefetch_slots.contains(&s) {
+                    IoIntent::Prefetch
+                } else {
+                    IoIntent::Required
+                }
+            },
+        )
     }
 }
 
