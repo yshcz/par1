@@ -385,7 +385,7 @@ mod bucket {
     }
 
     impl Bucket<u128, 3> {
-        #[cfg(any(test, not(target_arch = "aarch64")))]
+        #[cfg(any(test, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
         #[inline(always)]
         fn find_portable(&self, v: u128) -> u32 {
             (0..3).fold(0, |a, l| {
@@ -403,7 +403,11 @@ mod bucket {
             {
                 self.find_neon(v)
             }
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(target_arch = "x86_64")]
+            {
+                self.find_sse2(v)
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
             {
                 self.find_portable(v)
             }
@@ -485,23 +489,32 @@ mod bucket {
     }
 
     #[cfg(target_arch = "x86_64")]
+    impl<V, const L: usize> Bucket<V, L> {
+        /// The bucket as four 16-byte lines, of the values and then the keys.
+        #[inline(always)]
+        fn lines(&self) -> *const std::arch::x86_64::__m128i {
+            std::ptr::from_ref(self).cast()
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
     impl Bucket<u32, 8> {
         #[inline(always)]
         fn find_sse2(&self, v: u32) -> u32 {
             use std::arch::x86_64::*;
 
-            // SAFETY: SSE2 is part of the x86_64 baseline, the bucket is 64-byte aligned,
-            // and each load reads 4 of the 8 elements of an array at a 16-byte offset
+            // SAFETY: SSE2 is part of the x86_64 baseline, and the loads read the 64-byte
+            // aligned bucket's lines: the values, then the keys
             unsafe {
                 let d = _mm_set1_epi32(v.cast_signed());
-                let (values, keys) = (self.values.as_ptr().cast(), self.keys.as_ptr().cast());
+                let lines = self.lines();
                 let m0 = _mm_and_si128(
-                    _mm_cmpeq_epi32(_mm_load_si128(values), d),
-                    _mm_load_si128(keys),
+                    _mm_cmpeq_epi32(_mm_load_si128(lines), d),
+                    _mm_load_si128(lines.add(2)),
                 );
                 let m1 = _mm_and_si128(
-                    _mm_cmpeq_epi32(_mm_load_si128(values.add(1)), d),
-                    _mm_load_si128(keys.add(1)),
+                    _mm_cmpeq_epi32(_mm_load_si128(lines.add(1)), d),
+                    _mm_load_si128(lines.add(3)),
                 );
                 or_lanes(_mm_or_si128(m0, m1))
             }
@@ -515,19 +528,51 @@ mod bucket {
         fn find_sse2(&self, v: u64) -> u32 {
             use std::arch::x86_64::*;
 
-            // SAFETY: SSE2 is part of the x86_64 baseline, the bucket is 64-byte aligned,
-            // and the loads read the values as two halves and the four keys
+            // SAFETY: SSE2 is part of the x86_64 baseline, and the loads read the 64-byte
+            // aligned bucket's first three lines: the values, then the keys
             unsafe {
                 let d = _mm_set1_epi64x(v.cast_signed());
-                let values = self.values.as_ptr().cast::<__m128i>();
-                let e0 = _mm_castsi128_ps(_mm_cmpeq_epi32(_mm_load_si128(values), d));
-                let e1 = _mm_castsi128_ps(_mm_cmpeq_epi32(_mm_load_si128(values.add(1)), d));
+                let lines = self.lines();
+                let e0 = _mm_castsi128_ps(_mm_cmpeq_epi32(_mm_load_si128(lines), d));
+                let e1 = _mm_castsi128_ps(_mm_cmpeq_epi32(_mm_load_si128(lines.add(1)), d));
 
                 // The low and the high halves of the four 64-bit lane masks
                 let lo = _mm_shuffle_ps::<0b10_00_10_00>(e0, e1);
                 let hi = _mm_shuffle_ps::<0b11_01_11_01>(e0, e1);
                 let m = _mm_castps_si128(_mm_and_ps(lo, hi));
-                or_lanes(_mm_and_si128(m, _mm_load_si128(self.keys.as_ptr().cast())))
+                or_lanes(_mm_and_si128(m, _mm_load_si128(lines.add(2))))
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    impl Bucket<u128, 3> {
+        #[inline(always)]
+        fn find_sse2(&self, v: u128) -> u32 {
+            use std::arch::x86_64::*;
+
+            let keys = self.keys.map(u32::cast_signed);
+
+            // SAFETY: SSE2 is part of the x86_64 baseline, and the loads read the 64-byte
+            // aligned bucket's first three lines, which are the values
+            unsafe {
+                let d = _mm_set_epi64x((v >> 64) as i64, v as i64);
+                let lines = self.lines();
+                let e0 = _mm_cmpeq_epi32(_mm_load_si128(lines), d);
+                let e1 = _mm_cmpeq_epi32(_mm_load_si128(lines.add(1)), d);
+                let e2 = _mm_cmpeq_epi32(_mm_load_si128(lines.add(2)), d);
+
+                // Byte `4 * l + w` is all ones if word `w` of value `l` is equal, and the
+                // four bytes of lane 3 are zero
+                let packed = _mm_packs_epi16(
+                    _mm_packs_epi32(e0, e1),
+                    _mm_packs_epi32(e2, _mm_setzero_si128()),
+                );
+                let m = _mm_cmpeq_epi32(packed, _mm_set1_epi32(-1));
+                or_lanes(_mm_and_si128(
+                    m,
+                    _mm_set_epi32(0, keys[2], keys[1], keys[0]),
+                ))
             }
         }
     }
