@@ -931,6 +931,7 @@ dependencies = [
  "arrow-buffer",
  "par1-format",
  "rand",
+ "twox-hash",
 ]
 
 [[package]]
@@ -970,7 +971,6 @@ dependencies = [
  "par1-kernel",
  "parquet",
  "rand",
- "twox-hash",
 ]
 
 [[package]]

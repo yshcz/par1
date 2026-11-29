@@ -5,6 +5,7 @@
 //!
 //! - [`validity`]: validity bitmap run iteration and branchless compaction.
 //! - [`bitpack`]: LSB-first bit packing and unpacking of `u32` values.
+//! - [`bloom`]: xxHash64 (seed 0) hashing for Parquet split block bloom filters.
 //! - [`rle`]: Parquet RLE / bit-packing hybrid encoding and decoding
 //!   ([`rle::HybridDecoder`]) for keys, levels, and booleans
 //!   ([`rle::boolean`]).
@@ -48,6 +49,7 @@
 //!   and every validity it spreads, by its batch size.
 
 pub mod bitpack;
+pub mod bloom;
 mod buffers;
 pub mod byte_stream_split;
 pub mod cpu;

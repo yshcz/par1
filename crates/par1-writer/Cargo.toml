@@ -22,8 +22,6 @@ par1-format = { workspace = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
-# xxHash64 for Parquet bloom filters.
-twox-hash = { version = "2.0", default-features = false, features = ["xxhash64"] }
 # CRC-32 of the page checksums; `std` detects the CRC instructions at run time.
 crc32fast = { workspace = true, features = ["std"] }
 

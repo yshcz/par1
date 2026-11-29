@@ -20,9 +20,9 @@
 //! expansion claims, and per-row nested memory limits.
 //!
 //! Row filters, virtual columns, and some [`FileDecoderBuilder`] settings
-//! return [`ParquetError::NYI`] when configured, as do [`StatisticsConverter`],
-//! [`BloomFilterLoader`], and [`check_bloom_filter`]; `ALP` returns
-//! [`ParquetError::NYI`] when decoded.
+//! return [`ParquetError::NYI`] when configured, as do [`StatisticsConverter`]
+//! and [`check_bloom_filter`]; `ALP` returns [`ParquetError::NYI`] when
+//! decoded.
 //!
 //! # Example
 //!

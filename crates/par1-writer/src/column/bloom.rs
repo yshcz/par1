@@ -15,8 +15,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnPath;
+use par1_kernel::bloom::hash_bytes;
 use par1_kernel::plain::{PlainValue, encode_mapped};
-use twox_hash::XxHash64;
 
 use crate::properties::WriterProperties;
 
@@ -26,7 +26,7 @@ const BLOCK: usize = 256;
 /// The xxHash64 of the Parquet specification for bloom filters.
 #[inline(always)]
 fn hash(bytes: &[u8]) -> u64 {
-    XxHash64::oneshot(0, bytes)
+    hash_bytes(bytes)
 }
 
 /// Hashes a `u64` that is already a hash as itself.
