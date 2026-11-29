@@ -333,14 +333,16 @@ impl FileDecoderBuilder {
         let row_groups = &self.metadata.parquet_metadata().row_groups;
         let Some(specs) = &self.settings.row_groups else {
             return Ok((0..row_groups.len())
-                .map(|row_group| PlanEntry {
+                .enumerate()
+                .map(|(plan_idx, row_group)| PlanEntry {
+                    plan_idx,
                     row_group,
                     skip: None,
                 })
                 .collect());
         };
         let mut plan = Vec::with_capacity(specs.len());
-        for spec in specs {
+        for (plan_idx, spec) in specs.iter().enumerate() {
             let row_group = spec.row_group;
             let Some(rg) = row_groups.get(row_group) else {
                 return Err(ParquetError::InvalidInput(format!(
@@ -366,7 +368,11 @@ impl FileDecoderBuilder {
                     return nyi("Selecting rows inside a row group (RowGroupSpec::selection)");
                 }
             }
-            plan.push(PlanEntry { row_group, skip });
+            plan.push(PlanEntry {
+                plan_idx,
+                row_group,
+                skip,
+            });
         }
         Ok(plan)
     }

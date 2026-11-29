@@ -199,36 +199,84 @@ pub struct RowGroupReport {
     pub metrics: DecodeMetrics,
 }
 
-/// One row group of the plan of a read, not handed out or reported yet.
+/// One row group occurrence of the plan of a read, not handed out or reported
+/// yet. Each occurrence gets a stable [`plan_idx`](Self::plan_idx) so
+/// duplicate or reordered plans (such as `[1, 1, 2, 1, 0]`) identify
+/// ownership unambiguously.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PlanEntry {
+    /// Stable occurrence index in the original plan.
+    pub(crate) plan_idx: usize,
+    /// File row group index.
     pub(crate) row_group: usize,
     /// Why it produces nothing, if that is known already.
     pub(crate) skip: Option<SkipReason>,
 }
 
-/// A request awaiting its answer.
+/// Which pipeline stage owns an in-flight [`IoRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestStage {
+    /// Full column chunk fetch (`RangeKind::ColumnChunk`).
+    Chunk,
+}
+
+/// A request awaiting its answer, owned by one plan occurrence (`plan_idx`).
 #[derive(Debug, Clone, Copy)]
 struct Outstanding {
-    /// The column of the request, in the projection.
+    /// Stable occurrence index of the owning [`PlanEntry`].
+    plan_idx: usize,
+    /// Pipeline stage that issued this request.
+    stage: RequestStage,
+    /// Whether this request is required or a declinable prefetch.
+    intent: IoIntent,
+    /// The column slot of the request within its stage.
     slot: usize,
     len: u64,
     /// Whether [`FileDecoder::drain_requests`] handed it out.
     drained: bool,
 }
 
+/// Lifecycle state of one projected leaf chunk slot within a [`Fetch`].
+#[derive(Debug)]
+enum SlotState {
+    /// Request issued and awaiting an answer.
+    InFlight { id: RequestId, intent: IoIntent },
+    /// A prefetch was declined or failed; upgraded once to a fresh
+    /// [`IoIntent::Required`] request when this fetch needs it to make progress.
+    Declined,
+    /// Chunk bytes received.
+    Ready(Bytes),
+}
+
+/// One projected leaf chunk tracked by a [`Fetch`].
+#[derive(Debug)]
+struct ChunkSlot {
+    /// Leaf index in the Parquet schema (for [`IoRequest::column`]).
+    leaf: usize,
+    /// Byte range of the chunk in the file (padded if PARQUET-816 applies).
+    range: Range<u64>,
+    /// Footer chunk metadata and uncompressed size estimate.
+    meta: ChunkMeta,
+    uncompressed_size: u64,
+    /// Current fetch state.
+    state: SlotState,
+}
+
 /// The row group at the front of the plan, once its rows are reserved and
 /// its chunks requested.
 #[derive(Debug)]
 struct Fetch {
+    /// Stable occurrence index of the owning [`PlanEntry`].
+    plan_idx: usize,
+    /// File row group index.
+    row_group: usize,
     /// Its rows to return, row-group-local.
     rows: Range<usize>,
     /// The rows of the offset it took (the first ones).
     offset_taken: usize,
-    /// What the footer says about each chunk, and its uncompressed size.
-    metas: Vec<(ChunkMeta, u64)>,
-    /// The bytes of each chunk, once completed.
-    data: Vec<Option<Bytes>>,
+    /// One slot per projected leaf, in projection order.
+    slots: Vec<ChunkSlot>,
+    /// Slots not yet in [`SlotState::Ready`].
     missing: usize,
     /// The bytes completed.
     buffered: u64,
@@ -424,40 +472,50 @@ impl FileDecoder {
             )));
         }
         self.answered(id);
-        let Some(fetch) = &mut self.head else {
-            return Err(ParquetError::General(format!(
-                "I/O request {id:?} has no row group to go to"
-            )));
-        };
-        if let Some(slot) = fetch.data.get_mut(request.slot) {
-            if slot.is_none() {
-                fetch.missing -= 1;
-                fetch.buffered += request.len;
+        match request.stage {
+            RequestStage::Chunk => {
+                let Some(fetch) = self.fetch_for_mut(request.plan_idx) else {
+                    return Err(ParquetError::General(format!(
+                        "I/O request {id:?} has no row group to go to"
+                    )));
+                };
+                if let Some(slot) = fetch.slots.get_mut(request.slot)
+                    && matches!(slot.state, SlotState::InFlight { id: active, .. } if active == id)
+                {
+                    fetch.missing -= 1;
+                    fetch.buffered += request.len;
+                    slot.state = SlotState::Ready(data);
+                }
             }
-            *slot = Some(data);
         }
         Ok(())
     }
 
-    /// Declines prefetch `id`; the decoder asks for its range again, as
-    /// required, if it comes to need it. Fails if `id` is required (which
-    /// also fails the read: the next poll returns the error) or not a
-    /// request awaiting an answer.
-    ///
-    /// The decoder makes no prefetches yet: every request it makes is
-    /// required.
+    /// Declines prefetch `id`; the decoder does not immediately re-issue it as
+    /// a prefetch, and instead asks for its range once as [`IoIntent::Required`]
+    /// if it comes to need it. Fails if `id` is required (which also fails the
+    /// read: the next poll returns the error) or not a request awaiting an
+    /// answer.
     pub fn decline(&mut self, id: RequestId) -> Result<()> {
         if let Some(len) = self.abandoned.remove(&id) {
             self.in_flight_bytes -= len;
             return Ok(());
         }
-        if !self.outstanding.contains_key(&id) {
+        let Some(&request) = self.outstanding.get(&id) else {
             return Err(unknown_request(id));
-        }
+        };
         self.answered(id);
-        let message = format!("I/O request {id:?} is required and cannot be declined");
-        self.set_error(ParquetError::InvalidInput(message.clone()));
-        Err(ParquetError::InvalidInput(message))
+        match request.intent {
+            IoIntent::Prefetch => {
+                self.mark_prefetch_declined(request, id);
+                Ok(())
+            }
+            IoIntent::Required => {
+                let message = format!("I/O request {id:?} is required and cannot be declined");
+                self.set_error(ParquetError::InvalidInput(message.clone()));
+                Err(ParquetError::InvalidInput(message))
+            }
+        }
     }
 
     /// Reports that request `id` failed. A failed prefetch counts as
@@ -474,9 +532,12 @@ impl FileDecoder {
     pub fn fail(&mut self, id: RequestId, error: io::Error) {
         if let Some(len) = self.abandoned.remove(&id) {
             self.in_flight_bytes -= len;
-        } else if self.outstanding.contains_key(&id) {
+        } else if let Some(&request) = self.outstanding.get(&id) {
             self.answered(id);
-            self.set_error(ParquetError::Io(error));
+            match request.intent {
+                IoIntent::Prefetch => self.mark_prefetch_declined(request, id),
+                IoIntent::Required => self.set_error(ParquetError::Io(error)),
+            }
         }
     }
 
@@ -583,7 +644,7 @@ impl FileDecoder {
             if let Some(limit) = &mut self.limit_left {
                 *limit = limit.saturating_add(fetch.rows.len());
             }
-            self.abandon_requests();
+            self.abandon_plan_requests(fetch.plan_idx);
         }
         true
     }
@@ -616,8 +677,9 @@ impl FileDecoder {
             fetch.rows.end = fetch.rows.start + keep;
             budget -= keep;
             if keep == 0 {
+                let plan_idx = fetch.plan_idx;
                 self.head = None;
-                self.abandon_requests();
+                self.abandon_plan_requests(plan_idx);
                 if let Some(entry) = self.plan.front_mut()
                     && entry.skip.is_none()
                 {
@@ -687,21 +749,108 @@ impl FileDecoder {
         self.error = Some(error);
         self.head = None;
         self.current = None;
-        self.abandon_requests();
+        self.abandon_all_requests();
+    }
+
+    /// Returns the active [`Fetch`] owned by `plan_idx`, if any.
+    fn fetch_for_mut(&mut self, plan_idx: usize) -> Option<&mut Fetch> {
+        self.head.as_mut().filter(|f| f.plan_idx == plan_idx)
+    }
+
+    /// Marks the slot owned by a declined or failed prefetch as
+    /// [`SlotState::Declined`] without re-issuing a replacement prefetch.
+    fn mark_prefetch_declined(&mut self, request: Outstanding, id: RequestId) {
+        match request.stage {
+            RequestStage::Chunk => {
+                if let Some(fetch) = self.fetch_for_mut(request.plan_idx)
+                    && let Some(slot) = fetch.slots.get_mut(request.slot)
+                    && matches!(
+                        slot.state,
+                        SlotState::InFlight {
+                            id: active,
+                            intent: IoIntent::Prefetch,
+                        } if active == id
+                    )
+                {
+                    slot.state = SlotState::Declined;
+                }
+            }
+        }
+    }
+
+    /// Upgrades any [`SlotState::Declined`] slots of the current `head` fetch
+    /// to fresh [`IoIntent::Required`] requests so the decoder can make
+    /// progress without spinning on declined prefetches.
+    fn upgrade_declined_head_slots(&mut self) {
+        let Some(fetch) = &mut self.head else {
+            return;
+        };
+        let (plan_idx, row_group) = (fetch.plan_idx, fetch.row_group);
+        let mut to_upgrade = Vec::new();
+        for (slot_idx, slot) in fetch.slots.iter().enumerate() {
+            if matches!(slot.state, SlotState::Declined) {
+                to_upgrade.push((slot_idx, slot.leaf, slot.range.clone()));
+            }
+        }
+        for (slot_idx, leaf, range) in to_upgrade {
+            let id = self.issue_chunk_request(
+                plan_idx,
+                row_group,
+                slot_idx,
+                leaf,
+                range,
+                IoIntent::Required,
+            );
+            if let Some(fetch) = self.fetch_for_mut(plan_idx)
+                && let Some(slot) = fetch.slots.get_mut(slot_idx)
+            {
+                slot.state = SlotState::InFlight {
+                    id,
+                    intent: IoIntent::Required,
+                };
+            }
+        }
     }
 
     /// Drops the answered request `id` from those awaiting an answer.
     fn answered(&mut self, id: RequestId) {
-        if let Some(request) = self.outstanding.remove(&id)
-            && request.drained
-        {
-            self.in_flight_bytes -= request.len;
+        if let Some(request) = self.outstanding.remove(&id) {
+            if request.drained {
+                self.in_flight_bytes -= request.len;
+            } else {
+                self.requests.retain(|r| r.id != id);
+            }
+        }
+    }
+
+    /// Abandons every request owned by `plan_idx`: undrained ones are
+    /// forgotten, drained in-flight ones are moved to `abandoned` so
+    /// [`MemoryUsage::in_flight_request_bytes`] stays exact until answered.
+    fn abandon_plan_requests(&mut self, plan_idx: usize) {
+        self.requests.retain(|r| {
+            self.outstanding
+                .get(&r.id)
+                .is_none_or(|o| o.plan_idx != plan_idx)
+        });
+        let mut drained_ids = Vec::new();
+        self.outstanding.retain(|&id, request| {
+            if request.plan_idx == plan_idx {
+                if request.drained {
+                    drained_ids.push((id, request.len));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        for (id, len) in drained_ids {
+            self.abandoned.insert(id, len);
         }
     }
 
     /// Drops every request awaiting an answer: those not drained are
     /// forgotten, those in flight are answered into the void.
-    fn abandon_requests(&mut self) {
+    fn abandon_all_requests(&mut self) {
         self.requests.clear();
         for (id, request) in self.outstanding.drain() {
             if request.drained {
@@ -748,6 +897,7 @@ impl FileDecoder {
     fn advance(&mut self) -> Result<PollDecode<RowGroupDecoder>> {
         if let Some(fetch) = &self.head {
             if fetch.missing > 0 {
+                self.upgrade_declined_head_slots();
                 return Ok(PollDecode::NeedIo);
             }
             let (Some(fetch), Some(entry)) = (self.head.take(), self.pop_entry()) else {
@@ -755,14 +905,20 @@ impl FileDecoder {
                     "The decoder fetched a row group not in its plan".to_string(),
                 ));
             };
+            debug_assert_eq!(fetch.plan_idx, entry.plan_idx);
             let chunks = fetch
-                .metas
+                .slots
                 .into_iter()
-                .zip(fetch.data)
-                .map(|((meta, uncompressed_size), data)| RowGroupChunk {
-                    data: data.unwrap_or_default(),
-                    meta,
-                    uncompressed_size,
+                .map(|slot| {
+                    let data = match slot.state {
+                        SlotState::Ready(bytes) => bytes,
+                        _ => Bytes::new(),
+                    };
+                    RowGroupChunk {
+                        data,
+                        meta: slot.meta,
+                        uncompressed_size: slot.uncompressed_size,
+                    }
                 })
                 .collect();
             return Ok(PollDecode::Ready(self.row_group_decoder(
@@ -798,7 +954,7 @@ impl FileDecoder {
                 Vec::new(),
             )));
         }
-        self.request(row_group, rows, offset_taken)?;
+        self.request(entry.plan_idx, row_group, rows, offset_taken)?;
         Ok(PollDecode::NeedIo)
     }
 
@@ -868,9 +1024,68 @@ impl FileDecoder {
         Ok(Ok((taken..taken + len, taken)))
     }
 
+    /// Emits one [`RangeKind::ColumnChunk`] request and registers its
+    /// [`Outstanding`] ownership under `plan_idx`.
+    fn issue_chunk_request(
+        &mut self,
+        plan_idx: usize,
+        row_group: usize,
+        slot: usize,
+        leaf: usize,
+        range: Range<u64>,
+        intent: IoIntent,
+    ) -> RequestId {
+        let id = RequestId::fresh();
+        let len = range.end - range.start;
+        self.outstanding.insert(
+            id,
+            Outstanding {
+                plan_idx,
+                stage: RequestStage::Chunk,
+                intent,
+                slot,
+                len,
+                drained: false,
+            },
+        );
+        self.requests.push(IoRequest {
+            id,
+            range,
+            intent,
+            priority: self.next_priority,
+            kind: RangeKind::ColumnChunk,
+            row_group: u32::try_from(row_group).ok(),
+            column: u32::try_from(leaf).ok(),
+            page: None,
+        });
+        self.next_priority += 1;
+        id
+    }
+
     /// Requests the chunks of the projected columns of `row_group`, of which
     /// `rows` are to be returned, and makes it the head.
-    fn request(&mut self, row_group: usize, rows: Range<usize>, offset_taken: usize) -> Result<()> {
+    fn request(
+        &mut self,
+        plan_idx: usize,
+        row_group: usize,
+        rows: Range<usize>,
+        offset_taken: usize,
+    ) -> Result<()> {
+        self.request_with_intent(plan_idx, row_group, rows, offset_taken, |_| {
+            IoIntent::Required
+        })
+    }
+
+    /// Same as [`Self::request`], choosing each slot's [`IoIntent`] via
+    /// `intent_for_slot`.
+    fn request_with_intent(
+        &mut self,
+        plan_idx: usize,
+        row_group: usize,
+        rows: Range<usize>,
+        offset_taken: usize,
+        intent_for_slot: impl Fn(usize) -> IoIntent,
+    ) -> Result<()> {
         let parquet = self.metadata.parquet_metadata();
         let Some(rg) = parquet.row_groups.get(row_group) else {
             return Err(ParquetError::General(format!(
@@ -878,8 +1093,7 @@ impl FileDecoder {
             )));
         };
         let file_size = self.metadata.file_size();
-        let mut metas = Vec::with_capacity(self.columns.len());
-        let mut ranges = Vec::with_capacity(self.columns.len());
+        let mut prepared = Vec::with_capacity(self.columns.len());
         // The chunks of a row group are disjoint: together they fit in the
         // file. Each range is checked on its own below; their sum bounds
         // the bytes requested and held for the row group by the file's size.
@@ -922,46 +1136,63 @@ impl FileDecoder {
                 })?;
             let uncompressed = u64::try_from(chunk.total_uncompressed_size).unwrap_or(0);
             let meta = ChunkMeta::from_metadata(chunk, range.start)?.with_rows(rg.num_rows)?;
-            metas.push((meta, uncompressed));
-            ranges.push(match self.pad_chunks {
+            let range = match self.pad_chunks {
                 true => pad_range(range, file_size),
                 false => range,
-            });
+            };
+            prepared.push((column.leaf, range, meta, uncompressed));
         }
 
-        let row_group_id = u32::try_from(row_group).ok();
-        let leaves = self.columns.iter().flat_map(|c| &c.leaves);
-        for (slot, (range, column)) in ranges.into_iter().zip(leaves).enumerate() {
-            let id = RequestId::fresh();
-            self.outstanding.insert(
-                id,
-                Outstanding {
-                    slot,
-                    len: range.end - range.start,
-                    drained: false,
-                },
+        let mut slots = Vec::with_capacity(prepared.len());
+        for (slot_idx, (leaf, range, meta, uncompressed_size)) in prepared.into_iter().enumerate() {
+            let intent = intent_for_slot(slot_idx);
+            let id = self.issue_chunk_request(
+                plan_idx,
+                row_group,
+                slot_idx,
+                leaf,
+                range.clone(),
+                intent,
             );
-            self.requests.push(IoRequest {
-                id,
+            slots.push(ChunkSlot {
+                leaf,
                 range,
-                intent: IoIntent::Required,
-                priority: self.next_priority,
-                kind: RangeKind::ColumnChunk,
-                row_group: row_group_id,
-                column: u32::try_from(column.leaf).ok(),
-                page: None,
+                meta,
+                uncompressed_size,
+                state: SlotState::InFlight { id, intent },
             });
-            self.next_priority += 1;
         }
         self.head = Some(Fetch {
+            plan_idx,
+            row_group,
             rows,
             offset_taken,
-            missing: metas.len(),
-            data: vec![None; metas.len()],
-            metas,
+            missing: slots.len(),
+            slots,
             buffered: 0,
         });
         Ok(())
+    }
+
+    /// Test helper: reserves the front plan entry and issues its chunk slots
+    /// with [`IoIntent::Prefetch`] for indices in `prefetch_slots` and
+    /// [`IoIntent::Required`] for the remaining slots.
+    #[cfg(test)]
+    fn start_head_with_prefetch(&mut self, prefetch_slots: &[usize]) -> Result<()> {
+        let entry = *self
+            .plan
+            .front()
+            .ok_or_else(|| ParquetError::General("empty plan".to_string()))?;
+        let (rows, offset_taken) = self
+            .reserve(entry.row_group)?
+            .map_err(|reason| ParquetError::General(format!("row group skipped: {reason:?}")))?;
+        self.request_with_intent(entry.plan_idx, entry.row_group, rows, offset_taken, |s| {
+            if prefetch_slots.contains(&s) {
+                IoIntent::Prefetch
+            } else {
+                IoIntent::Required
+            }
+        })
     }
 }
 
