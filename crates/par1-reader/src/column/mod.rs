@@ -52,6 +52,7 @@ pub(crate) use leaf::{LeafBatch, LeafLevels, LeafShape, LevelCost, Limit};
 use leaf::{LeafChunk, LeafDecode, NullValues};
 #[cfg(test)]
 pub(crate) use leaf::{PAGE_BYTES, ROW_END_BITS};
+pub(crate) use page::PageMetrics;
 use page::Pages;
 
 /// How strings are checked: the values of a column read as `Utf8`,
@@ -367,6 +368,11 @@ impl ColumnChunkDecoder {
     pub(crate) fn data_type(&self) -> &DataType {
         &self.data_type
     }
+
+    /// Returns and resets page-level counters accumulated since the last call.
+    pub(crate) fn take_page_metrics(&mut self) -> PageMetrics {
+        self.inner.take_page_metrics()
+    }
 }
 
 /// The pages of the chunk `data`.
@@ -533,6 +539,11 @@ impl LeafDecoder {
     /// The rows of the row group not read or skipped yet.
     pub(crate) fn rows_left(&self) -> u64 {
         self.inner.rows_left()
+    }
+
+    /// Returns and resets page-level counters accumulated since the last call.
+    pub(crate) fn take_page_metrics(&mut self) -> PageMetrics {
+        self.inner.take_page_metrics()
     }
 }
 

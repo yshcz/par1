@@ -2011,3 +2011,165 @@ fn old_parquet_mr_chunks_are_padded() {
     decoder.drain_requests(&mut requests);
     assert!(requests.is_empty());
 }
+
+/// `DecodeMetrics::{pages_decompressed, pages_skipped}` accurately distinguish
+/// compressed vs uncompressed pages, whole-page skips, and mid-row-group hand-off.
+#[cfg(feature = "snap")]
+#[test]
+fn decode_metrics_count_decompressed_and_skipped_pages() {
+    use arrow_array::builder::{Int32Builder, ListBuilder};
+    use par1_writer::{
+        Compression as WCompression, ParquetWriter, WriterProperties as WProps,
+        WriterVersion as WVer,
+    };
+
+    // Flat Int64 + nested List<Int32> with small page size limit so each column
+    // spans several data pages inside one row group.
+    let n = 400usize;
+    let ids: Int64Array = (0..n as i64).map(|i| i * 17 + 3).collect();
+    let mut list_builder = ListBuilder::new(Int32Builder::new());
+    for i in 0..n {
+        for j in 0..((i % 4) + 1) {
+            list_builder.values().append_value((i * 10 + j) as i32);
+        }
+        list_builder.append(true);
+    }
+    let lists = list_builder.finish();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+            false,
+        ),
+    ]));
+    let batch =
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(lists)]).unwrap();
+
+    let write_file = |codec: WCompression, version: WVer| -> Bytes {
+        let props = WProps::builder()
+            .set_writer_version(version)
+            .set_compression(codec)
+            .set_dictionary_enabled(false)
+            .set_data_page_size_limit(256)
+            .set_data_page_row_count_limit(40)
+            .build();
+        let mut out = Vec::new();
+        let mut w = ParquetWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        Bytes::from(out)
+    };
+
+    // 1. Uncompressed V2 file: never increments `pages_decompressed`; offset
+    //    skipping whole pages increments `pages_skipped`.
+    let uncompressed = write_file(WCompression::UNCOMPRESSED, WVer::PARQUET_2_0);
+    let mut reader = ParquetReader::open(uncompressed.clone()).unwrap();
+    let rows: usize = (&mut reader).map(|b| b.unwrap().num_rows()).sum();
+    assert_eq!(rows, n);
+    let m = reader.metrics();
+    assert_eq!((m.pages_decompressed, m.pages_skipped), (0, 0));
+
+    let meta_uncomp = ReaderMetadata::open(&uncompressed, OpenConfig::default()).unwrap();
+    let mut skipped_reader = FileDecoderBuilder::new(meta_uncomp)
+        .with_offset(300)
+        .build_reader(uncompressed)
+        .unwrap();
+    let rows: usize = (&mut skipped_reader).map(|b| b.unwrap().num_rows()).sum();
+    assert_eq!(rows, n - 300);
+    let m_skip = skipped_reader.metrics();
+    assert_eq!(m_skip.pages_decompressed, 0);
+    assert!(
+        m_skip.pages_skipped > 0,
+        "expected whole-page skips: {m_skip:?}"
+    );
+
+    // 2. Snappy-compressed V1 and V2 files: full read counts decompressed pages
+    //    (> 0, 0 skipped), offset skip counts skipped pages and decompresses fewer,
+    //    and `poll_batch` -> `poll_row_group` hand-off matches without double counting.
+    for version in [WVer::PARQUET_1_0, WVer::PARQUET_2_0] {
+        let compressed = write_file(WCompression::SNAPPY, version);
+        let meta = ReaderMetadata::open(&compressed, OpenConfig::default()).unwrap();
+
+        // Full read
+        let mut full_reader = FileDecoderBuilder::new(meta.clone())
+            .with_batch_size(50)
+            .build_reader(compressed.clone())
+            .unwrap();
+        let full_rows: usize = (&mut full_reader).map(|b| b.unwrap().num_rows()).sum();
+        assert_eq!(full_rows, n);
+        let full_m = full_reader.metrics();
+        assert!(
+            full_m.pages_decompressed >= 10,
+            "{version:?}: expected many decompressed pages, got {full_m:?}"
+        );
+        assert_eq!(full_m.pages_skipped, 0, "{version:?}: {full_m:?}");
+
+        // Offset skip over multiple whole pages (on flat column only for V1, and
+        // both flat + nested V2 pages on V2)
+        let mut off_reader = FileDecoderBuilder::new(meta.clone())
+            .with_offset(300)
+            .with_batch_size(50)
+            .build_reader(compressed.clone())
+            .unwrap();
+        let off_rows: usize = (&mut off_reader).map(|b| b.unwrap().num_rows()).sum();
+        assert_eq!(off_rows, n - 300);
+        let off_m = off_reader.metrics();
+        assert!(
+            off_m.pages_skipped > 0,
+            "{version:?}: expected skipped pages, got {off_m:?}"
+        );
+        assert!(
+            off_m.pages_decompressed < full_m.pages_decompressed,
+            "{version:?}: expected fewer decompressed pages ({}) than full ({})",
+            off_m.pages_decompressed,
+            full_m.pages_decompressed
+        );
+
+        // Mid-row-group hand-off: take one batch via `poll_batch`, hand off the
+        // rest via `poll_row_group`, report it back, and verify identical totals.
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut decoder = FileDecoderBuilder::new(meta)
+            .with_batch_size(50)
+            .build()
+            .unwrap();
+        let mut handed_off = false;
+        let mut handoff_rows = 0usize;
+        loop {
+            if !handed_off {
+                match decoder.poll_batch().unwrap() {
+                    PollDecode::Ready(b) => {
+                        handoff_rows += b.num_rows();
+                        handed_off = true;
+                    }
+                    PollDecode::NeedIo => {
+                        answer_all(&mut decoder, &compressed, &mut rng);
+                    }
+                    PollDecode::RowGroupSkipped { .. } => {}
+                    PollDecode::Finished => break,
+                }
+            } else {
+                match decoder.poll_row_group().unwrap() {
+                    PollDecode::Ready(mut rg) => {
+                        for b in &mut rg {
+                            handoff_rows += b.unwrap().num_rows();
+                        }
+                        decoder.report_row_group(rg.into_report());
+                    }
+                    PollDecode::NeedIo => {
+                        answer_all(&mut decoder, &compressed, &mut rng);
+                    }
+                    PollDecode::RowGroupSkipped { .. } => {}
+                    PollDecode::Finished => break,
+                }
+            }
+        }
+        assert_eq!(handoff_rows, n);
+        let handoff_m = decoder.metrics();
+        assert_eq!(
+            (handoff_m.pages_decompressed, handoff_m.pages_skipped),
+            (full_m.pages_decompressed, full_m.pages_skipped),
+            "{version:?}: hand-off metrics must match without double counting"
+        );
+    }
+}

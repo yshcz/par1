@@ -44,7 +44,7 @@ use super::chunk::{
     Batch, Dictionary, DictionaryCtx, Family, PageCtx, Slots, Values, known, next_data_page, rest,
     v2_levels, values_of,
 };
-use super::page::{DataHeader, DataKind, Pages};
+use super::page::{DataHeader, DataKind, PageMetrics, Pages};
 
 /// The levels decoded at a time.
 const SCAN_BLOCK: usize = 4096;
@@ -224,6 +224,8 @@ pub(super) trait LeafDecode: Send {
     fn skip(&mut self, n: usize) -> Result<usize>;
     /// The rows of the row group not read or skipped yet.
     fn rows_left(&self) -> u64;
+    /// Returns and resets page-level counters accumulated since the last call.
+    fn take_page_metrics(&mut self) -> PageMetrics;
     /// The levels decoded so far, to count the work.
     #[cfg(test)]
     fn decoded(&self) -> u64;
@@ -1102,6 +1104,7 @@ impl<F: Family> LeafChunk<F> {
                         starts += num_rows as usize;
                         self.stream += header.rows as u64;
                         self.fresh = false;
+                        self.pages.record_page_skipped();
                     } else {
                         let page = self.load(&header)?;
                         self.loaded.push_back(page);
@@ -1256,6 +1259,7 @@ impl<F: Family> LeafChunk<F> {
                     };
                     if header.rows <= n - rows {
                         rows += header.rows;
+                        self.pages.record_page_skipped();
                     } else {
                         let page = self.load(&header)?;
                         self.loaded.push_back(page);
@@ -1510,6 +1514,10 @@ impl<F: Family> LeafDecode for LeafChunk<F> {
 
     fn rows_left(&self) -> u64 {
         self.rows_left
+    }
+
+    fn take_page_metrics(&mut self) -> PageMetrics {
+        self.pages.take_metrics()
     }
 
     #[cfg(test)]

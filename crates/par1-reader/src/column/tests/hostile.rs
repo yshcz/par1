@@ -679,6 +679,9 @@ impl super::super::chunk::ChunkDecode for Panics {
     fn rows_left(&self) -> u64 {
         1
     }
+    fn take_page_metrics(&mut self) -> super::super::page::PageMetrics {
+        super::super::page::PageMetrics::default()
+    }
     fn page_address(&self) -> Option<usize> {
         None
     }
