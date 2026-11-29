@@ -611,17 +611,67 @@ mod bucket {
 
                 // Lane `l < 3` is all ones if all four words of value `l` are equal,
                 // and lane 3 repeats lane 2
+                #[cfg(not(miri))]
                 let m = vpminq_u32(vpminq_u32(e0, e1), vpminq_u32(e2, e2));
+                // Miri does not implement `vpminq_u32`
+                #[cfg(miri)]
+                let m = {
+                    let pmin = min_masks_pairwise;
+                    pmin(pmin(e0, e1), pmin(e2, e2))
+                };
                 let k = vcombine_u32(vld1_u32(keys), vld1_dup_u32(keys.add(2)));
                 vmaxvq_u32(vandq_u32(m, k))
             }
         }
     }
 
+    /// `vpminq_u32(a, b)` where every lane of `a` and `b` is 0 or all ones: the
+    /// stand-in for it under Miri, which does not implement it. The unzips pair the
+    /// lanes as `vpminq_u32` does, and the minimum of two such lanes is their AND.
+    #[cfg(all(target_arch = "aarch64", any(miri, test)))]
+    #[inline(always)]
+    fn min_masks_pairwise(
+        a: std::arch::aarch64::uint32x4_t,
+        b: std::arch::aarch64::uint32x4_t,
+    ) -> std::arch::aarch64::uint32x4_t {
+        use std::arch::aarch64::{vandq_u32, vuzp1q_u32, vuzp2q_u32};
+
+        // SAFETY: NEON is part of the aarch64 baseline
+        unsafe { vandq_u32(vuzp1q_u32(a, b), vuzp2q_u32(a, b)) }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
         use rand::prelude::*;
+
+        /// The stand-in Miri runs for `vpminq_u32` agrees with it on every pair of
+        /// vectors of 0 and all-ones lanes.
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        #[test]
+        fn min_masks_pairwise_matches_vpminq_u32() {
+            use std::arch::aarch64::{uint32x4_t, vld1q_u32, vpminq_u32, vst1q_u32};
+
+            let mask = |bits: u32| -> uint32x4_t {
+                let lanes: [u32; 4] =
+                    std::array::from_fn(|l| if bits & (1 << l) != 0 { u32::MAX } else { 0 });
+                // SAFETY: `lanes` is four `u32`
+                unsafe { vld1q_u32(lanes.as_ptr()) }
+            };
+            let lanes = |x: uint32x4_t| {
+                let mut lanes = [0u32; 4];
+                // SAFETY: `lanes` is four `u32`
+                unsafe { vst1q_u32(lanes.as_mut_ptr(), x) };
+                lanes
+            };
+
+            for bits in 0..1 << 8 {
+                let (a, b) = (mask(bits & 0xf), mask(bits >> 4));
+                // SAFETY: NEON is part of the aarch64 baseline
+                let native = unsafe { vpminq_u32(a, b) };
+                assert_eq!(lanes(min_masks_pairwise(a, b)), lanes(native), "{bits:08b}");
+            }
+        }
 
         #[test]
         fn find_matches_portable() {

@@ -19,6 +19,12 @@ pub fn has_fast_bmi2() -> bool {
             return false;
         }
 
+        // Miri cannot interpret `__cpuid` (inline assembly). It reports BMI2 only when the
+        // build enables it, and then the `pext` paths are what it should check
+        if cfg!(miri) {
+            return true;
+        }
+
         let (id, version) = (__cpuid(0), __cpuid(1));
         let mut vendor = [0; 12];
         vendor[..4].copy_from_slice(&id.ebx.to_le_bytes());
