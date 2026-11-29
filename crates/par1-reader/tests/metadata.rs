@@ -1624,3 +1624,132 @@ fn bloom_loader_rejects_protocol_errors_and_handles_empty_targets() {
     assert_eq!(filters.len(), 1);
     assert_eq!(filters[0].0, (0, 1));
 }
+
+#[test]
+fn check_bloom_filter_matches_par1_writer_across_types_and_signed_zero() {
+    use arrow_array::types::{ArrowPrimitiveType, Float16Type};
+    use arrow_array::{FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array};
+    use par1_format::schema::ColumnPath;
+    use par1_writer::{
+        BloomFilterPosition, BloomFilterProperties, ParquetWriter, WriterProperties,
+    };
+    type F16 = <Float16Type as ArrowPrimitiveType>::Native;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("i32", DataType::Int32, false),
+        Field::new("i64", DataType::Int64, false),
+        Field::new("f32", DataType::Float32, false),
+        Field::new("f64", DataType::Float64, false),
+        Field::new("f16", DataType::Float16, false),
+        Field::new("s", DataType::Utf8, false),
+        Field::new("flba", DataType::FixedSizeBinary(4), false),
+    ]));
+    let bf = BloomFilterProperties::builder()
+        .with_fpp(0.001)
+        .with_max_ndv(16)
+        .try_build()
+        .unwrap();
+    let props = WriterProperties::builder()
+        .set_bloom_filter_position(BloomFilterPosition::End)
+        .set_column_bloom_filter_properties(ColumnPath::from("i32"), bf.clone())
+        .set_column_bloom_filter_properties(ColumnPath::from("i64"), bf.clone())
+        .set_column_bloom_filter_properties(ColumnPath::from("f32"), bf.clone())
+        .set_column_bloom_filter_properties(ColumnPath::from("f64"), bf.clone())
+        .set_column_bloom_filter_properties(ColumnPath::from("f16"), bf.clone())
+        .set_column_bloom_filter_properties(ColumnPath::from("s"), bf.clone())
+        .set_column_bloom_filter_properties(ColumnPath::from("flba"), bf)
+        .build();
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![10, 20])),
+            Arc::new(Int64Array::from(vec![100, 200])),
+            Arc::new(Float32Array::from(vec![-0.0_f32, 1.5_f32])),
+            Arc::new(Float64Array::from(vec![-0.0_f64, 2.5_f64])),
+            Arc::new(Float16Array::from(vec![F16::NEG_ZERO, F16::from_f32(3.5)])),
+            Arc::new(StringArray::from(vec!["alpha", "beta"])),
+            Arc::new(
+                FixedSizeBinaryArray::try_from_iter(
+                    [b"abcd".as_slice(), b"efgh".as_slice()].into_iter(),
+                )
+                .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let file = Bytes::from(out);
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let targets: Vec<(usize, usize)> = (0..7).map(|c| (0, c)).collect();
+    let mut loader = BloomFilterLoader::new(&meta, &targets).unwrap();
+    let (_, loaded) = drive_bloom_loader(&mut loader, &file);
+    assert_eq!(loaded.len(), 7);
+    let by_col: HashMap<usize, par1_format::bloom_filter::Sbbf> =
+        loaded.into_iter().map(|((_, c), f)| (c, f)).collect();
+    let ps = meta.parquet_schema();
+
+    assert!(check_bloom_filter(&by_col[&0], &ScalarValue::Int32(20), ps.column(0)).unwrap());
+    assert!(!check_bloom_filter(&by_col[&0], &ScalarValue::Int32(99), ps.column(0)).unwrap());
+
+    assert!(check_bloom_filter(&by_col[&1], &ScalarValue::Int64(200), ps.column(1)).unwrap());
+    assert!(!check_bloom_filter(&by_col[&1], &ScalarValue::Int64(999), ps.column(1)).unwrap());
+
+    // Writer inserted -0.0; probing +0.0 hits via dual-probe and NaN returns Ok(true).
+    assert!(check_bloom_filter(&by_col[&2], &ScalarValue::Float32(0.0), ps.column(2)).unwrap());
+    assert!(
+        check_bloom_filter(&by_col[&2], &ScalarValue::Float32(f32::NAN), ps.column(2)).unwrap()
+    );
+    assert!(!check_bloom_filter(&by_col[&2], &ScalarValue::Float32(9.25), ps.column(2)).unwrap());
+
+    assert!(check_bloom_filter(&by_col[&3], &ScalarValue::Float64(0.0), ps.column(3)).unwrap());
+    assert!(
+        check_bloom_filter(&by_col[&3], &ScalarValue::Float64(f64::NAN), ps.column(3)).unwrap()
+    );
+    assert!(!check_bloom_filter(&by_col[&3], &ScalarValue::Float64(9.25), ps.column(3)).unwrap());
+
+    assert!(check_bloom_filter(&by_col[&4], &ScalarValue::Float32(0.0), ps.column(4)).unwrap());
+    assert!(
+        check_bloom_filter(&by_col[&4], &ScalarValue::Float32(f32::NAN), ps.column(4)).unwrap()
+    );
+    assert!(!check_bloom_filter(&by_col[&4], &ScalarValue::Float32(9.25), ps.column(4)).unwrap());
+
+    assert!(
+        check_bloom_filter(
+            &by_col[&5],
+            &ScalarValue::Bytes(Bytes::from_static(b"alpha")),
+            ps.column(5)
+        )
+        .unwrap()
+    );
+    assert!(
+        !check_bloom_filter(
+            &by_col[&5],
+            &ScalarValue::Bytes(Bytes::from_static(b"gamma")),
+            ps.column(5)
+        )
+        .unwrap()
+    );
+
+    assert!(
+        check_bloom_filter(
+            &by_col[&6],
+            &ScalarValue::Bytes(Bytes::from_static(b"abcd")),
+            ps.column(6)
+        )
+        .unwrap()
+    );
+    assert!(
+        !check_bloom_filter(
+            &by_col[&6],
+            &ScalarValue::Bytes(Bytes::from_static(b"zzzz")),
+            ps.column(6)
+        )
+        .unwrap()
+    );
+}

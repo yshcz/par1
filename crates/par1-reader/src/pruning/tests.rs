@@ -1760,3 +1760,983 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     );
     assert_eq!(eval_contradictory.outcome, RowGroupStatsOutcome::Excluded);
 }
+
+// ---------------------------------------------------------------------------
+// 7. Linear Page Index pruning (`pruning/page_index.rs`)
+
+fn chunk_with_range(
+    num_values: i64,
+    data_offset: i64,
+    compressed_size: i64,
+    stats: Option<Statistics>,
+) -> ColumnChunkMetaData {
+    let mut c = ColumnChunkMetaData::default();
+    c.num_values = num_values;
+    c.data_page_offset = data_offset;
+    c.total_compressed_size = compressed_size;
+    c.statistics = stats;
+    c
+}
+
+#[test]
+fn page_index_null_allowed_retains_null_and_mixed_pages() {
+    let schema = schema_with_fields(vec![prim_field(
+        "x",
+        PhysicalType::INT32,
+        None,
+        None,
+        None,
+        None,
+    )]);
+    let orders = FileMetaData::column_orders_for(&schema);
+
+    // 4 pages of 5 rows each (20 rows total):
+    // Page 0: all-null (`null_pages[0] = true`, `null_count = 5`)
+    // Page 1: [1..5] with `null_count = 1` (mixed, out of `Eq(50)` range!)
+    // Page 2: [1..5] with `null_count = 0` (no nulls, out of `Eq(50)` range!)
+    // Page 3: [40..60] with `null_count = 0` (in `Eq(50)` range!)
+    let mut cib = ColumnIndexBuilder::new(PhysicalType::INT32);
+    cib.append(true, &[], &[], Some(5), None);
+    cib.append(
+        false,
+        &1i32.to_le_bytes(),
+        &5i32.to_le_bytes(),
+        Some(1),
+        None,
+    );
+    cib.append(
+        false,
+        &1i32.to_le_bytes(),
+        &5i32.to_le_bytes(),
+        Some(0),
+        None,
+    );
+    cib.append(
+        false,
+        &40i32.to_le_bytes(),
+        &60i32.to_le_bytes(),
+        Some(0),
+        None,
+    );
+    let mut oib = OffsetIndexBuilder::new();
+    oib.append(100, 50, 5, None);
+    oib.append(150, 50, 5, None);
+    oib.append(200, 50, 5, None);
+    oib.append(250, 50, 5, None);
+
+    let mut pi = TestPageIndex::default();
+    pi.col.insert((0, 0), Arc::new(cib.build().unwrap()));
+    pi.off.insert((0, 0), Arc::new(oib.build()));
+
+    let mut rg = RowGroupMetaData::default();
+    rg.num_rows = 20;
+    rg.columns = vec![chunk_with_range(20, 100, 250, None)];
+
+    let meta = make_reader_metadata(
+        Arc::clone(&schema),
+        Some("par1"),
+        Some(orders.clone()),
+        vec![rg.clone()],
+        SchemaOptions::default(),
+    )
+    .with_page_index(Arc::new(pi));
+
+    // Eq(50) with null_allowed = true: retains page 0 (all-null), page 1 (mixed, null_count=1),
+    // and page 3 (in range); skips ONLY page 2 (out of range AND null_count == 0).
+    let f_null_allowed = vec![Filter::Column {
+        target: ColumnTarget::Name("x".into()),
+        predicate: ColumnPredicate::Eq(ScalarValue::Int32(50)),
+        null_allowed: true,
+    }];
+    let compiled = compile_for_meta(&meta, &f_null_allowed, false);
+    let res = super::page_index::eval_page_index(&meta, 0, &compiled, &[false], None, false);
+    assert_eq!(
+        res,
+        super::page_index::PageIndexPruning::Selection {
+            selection: crate::selection::RowSelection::from_ranges(20, [0..10, 15..20]),
+            pages_skipped: 1,
+        }
+    );
+
+    // Same predicate when `null_counts` is ABSENT on ColumnIndex:
+    // MUST retain ALL pages (pages 1 & 2 have unknown null_count, so cannot prune under null_allowed!).
+    let mut cib_no_nc = ColumnIndexBuilder::new(PhysicalType::INT32);
+    cib_no_nc.append(true, &[], &[], None, None);
+    cib_no_nc.append(false, &1i32.to_le_bytes(), &5i32.to_le_bytes(), None, None);
+    cib_no_nc.append(false, &1i32.to_le_bytes(), &5i32.to_le_bytes(), None, None);
+    cib_no_nc.append(
+        false,
+        &40i32.to_le_bytes(),
+        &60i32.to_le_bytes(),
+        None,
+        None,
+    );
+    let mut oib2 = OffsetIndexBuilder::new();
+    oib2.append(100, 50, 5, None);
+    oib2.append(150, 50, 5, None);
+    oib2.append(200, 50, 5, None);
+    oib2.append(250, 50, 5, None);
+    let mut pi2 = TestPageIndex::default();
+    pi2.col.insert((0, 0), Arc::new(cib_no_nc.build().unwrap()));
+    pi2.off.insert((0, 0), Arc::new(oib2.build()));
+    let meta_no_nc = make_reader_metadata(
+        schema,
+        Some("par1"),
+        Some(orders),
+        vec![rg],
+        SchemaOptions::default(),
+    )
+    .with_page_index(Arc::new(pi2));
+    let res2 = super::page_index::eval_page_index(&meta_no_nc, 0, &compiled, &[false], None, false);
+    assert_eq!(
+        res2,
+        super::page_index::PageIndexPruning::Selection {
+            selection: crate::selection::RowSelection::all(20),
+            pages_skipped: 0,
+        }
+    );
+}
+
+#[test]
+fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
+    // A) Float NotEq(5.0) on [5.0, 5.0] page + IEEE_754_TOTAL_ORDER -0.0-only page + Eq(+0.0).
+    let f_schema = schema_with_fields(vec![prim_field(
+        "f",
+        PhysicalType::FLOAT,
+        None,
+        None,
+        None,
+        None,
+    )]);
+    let mut cib = ColumnIndexBuilder::new(PhysicalType::FLOAT);
+    // Page 0: [5.0, 5.0], null_count = 0, nan_count = None
+    cib.append(
+        false,
+        &5.0f32.to_le_bytes(),
+        &5.0f32.to_le_bytes(),
+        Some(0),
+        None,
+    );
+    // Page 1: [-0.0, -0.0], null_count = 0, nan_count = None
+    cib.append(
+        false,
+        &(-0.0f32).to_le_bytes(),
+        &(-0.0f32).to_le_bytes(),
+        Some(0),
+        None,
+    );
+    let ci = Arc::new(cib.build().unwrap());
+    let mut oib = OffsetIndexBuilder::new();
+    oib.append(100, 50, 4, None);
+    oib.append(150, 50, 4, None);
+    let oi = Arc::new(oib.build());
+    let mut pi = TestPageIndex::default();
+    pi.col.insert((0, 0), ci);
+    pi.off.insert((0, 0), oi);
+    let pi: Arc<dyn PageIndexProvider> = Arc::new(pi);
+
+    let mut rg = RowGroupMetaData::default();
+    rg.num_rows = 8;
+    rg.columns = vec![chunk_with_range(8, 100, 150, None)];
+
+    // Under TYPE_DEFINED_ORDER (no per-page nan_count): NotEq(5.0) MUST NOT prune page 0!
+    let td_meta = make_reader_metadata(
+        Arc::clone(&f_schema),
+        Some("par1"),
+        Some(vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)]),
+        vec![rg.clone()],
+        SchemaOptions::default(),
+    )
+    .with_page_index(Arc::clone(&pi));
+    let not_eq_5 = vec![Filter::Column {
+        target: ColumnTarget::Name("f".into()),
+        predicate: ColumnPredicate::NotEq(ScalarValue::Float32(5.0)),
+        null_allowed: false,
+    }];
+    let compiled_td = compile_for_meta(&td_meta, &not_eq_5, false);
+    assert_eq!(
+        super::page_index::eval_page_index(&td_meta, 0, &compiled_td, &[false], None, false),
+        super::page_index::PageIndexPruning::Selection {
+            selection: crate::selection::RowSelection::all(8),
+            pages_skipped: 0,
+        }
+    );
+
+    // Under IEEE_754_TOTAL_ORDER:
+    // 1) Non-NaN [5.0, 5.0] proves 0 NaNs -> NotEq(5.0) DOES prune page 0 (keeps page 1)!
+    // 2) -0.0-only page 1 + Eq(+0.0) MUST NOT prune page 1 (prunes page 0 only)!
+    let ieee_meta = make_reader_metadata(
+        f_schema,
+        Some("par1"),
+        Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]),
+        vec![rg],
+        SchemaOptions::default(),
+    )
+    .with_page_index(pi);
+    let compiled_ieee_neq = compile_for_meta(&ieee_meta, &not_eq_5, false);
+    assert_eq!(
+        super::page_index::eval_page_index(
+            &ieee_meta,
+            0,
+            &compiled_ieee_neq,
+            &[false],
+            None,
+            false
+        ),
+        super::page_index::PageIndexPruning::Selection {
+            selection: crate::selection::RowSelection::from_ranges(8, std::iter::once(4..8)),
+            pages_skipped: 1,
+        }
+    );
+    let eq_pos_zero = vec![Filter::Column {
+        target: ColumnTarget::Name("f".into()),
+        predicate: ColumnPredicate::Eq(ScalarValue::Float32(0.0)),
+        null_allowed: false,
+    }];
+    let compiled_ieee_eq = compile_for_meta(&ieee_meta, &eq_pos_zero, false);
+    assert_eq!(
+        super::page_index::eval_page_index(&ieee_meta, 0, &compiled_ieee_eq, &[false], None, false),
+        super::page_index::PageIndexPruning::Selection {
+            selection: crate::selection::RowSelection::from_ranges(8, std::iter::once(4..8)),
+            pages_skipped: 1,
+        }
+    );
+
+    // B) Utf8Mode::Replace on [F0 90 80 80 .. F2 80 80 80] + x < U+10000 MUST NOT prune!
+    let s_schema = schema_with_fields(vec![prim_field(
+        "s",
+        PhysicalType::BYTE_ARRAY,
+        Some(LogicalType::String),
+        Some(ConvertedType::UTF8),
+        None,
+        None,
+    )]);
+    let s_orders = FileMetaData::column_orders_for(&s_schema);
+    let mut cib_s = ColumnIndexBuilder::new(PhysicalType::BYTE_ARRAY);
+    cib_s.append(
+        false,
+        &[0xF0, 0x90, 0x80, 0x80],
+        &[0xF2, 0x80, 0x80, 0x80],
+        Some(0),
+        None,
+    );
+    let mut oib_s = OffsetIndexBuilder::new();
+    oib_s.append(100, 60, 3, None);
+    let mut pi_s = TestPageIndex::default();
+    pi_s.col.insert((0, 0), Arc::new(cib_s.build().unwrap()));
+    pi_s.off.insert((0, 0), Arc::new(oib_s.build()));
+    let mut rg_s = RowGroupMetaData::default();
+    rg_s.num_rows = 3;
+    rg_s.columns = vec![chunk_with_range(3, 100, 60, None)];
+    let s_meta = make_reader_metadata(
+        s_schema,
+        Some("par1"),
+        Some(s_orders),
+        vec![rg_s],
+        SchemaOptions {
+            utf8_mode: Utf8Mode::Replace,
+            ..Default::default()
+        },
+    )
+    .with_page_index(Arc::new(pi_s));
+    let lt_u10000 = vec![Filter::Column {
+        target: ColumnTarget::Name("s".into()),
+        predicate: ColumnPredicate::Range {
+            lower: None,
+            upper: Some((
+                ScalarValue::Bytes(Bytes::from("\u{10000}".as_bytes().to_vec())),
+                false,
+            )),
+        },
+        null_allowed: false,
+    }];
+    let compiled_s = compile_for_meta(&s_meta, &lt_u10000, true);
+    assert_eq!(
+        super::page_index::eval_page_index(&s_meta, 0, &compiled_s, &[false], None, false),
+        super::page_index::PageIndexPruning::Selection {
+            selection: crate::selection::RowSelection::all(3),
+            pages_skipped: 0,
+        }
+    );
+
+    // C) Partial / corrupt OffsetIndex graceful degradation:
+    // Col 0 (`a`) has a valid 2-page index pruning page 0;
+    // Col 1 (`b`) has a corrupt 0-row repeated continuation OffsetIndex -> ignored.
+    let two_schema = schema_with_fields(vec![
+        prim_field("a", PhysicalType::INT32, None, None, None, None),
+        prim_field("b", PhysicalType::INT32, None, None, None, None),
+    ]);
+    let two_orders = FileMetaData::column_orders_for(&two_schema);
+    let mut cib_a = ColumnIndexBuilder::new(PhysicalType::INT32);
+    cib_a.append(
+        false,
+        &1i32.to_le_bytes(),
+        &5i32.to_le_bytes(),
+        Some(0),
+        None,
+    );
+    cib_a.append(
+        false,
+        &10i32.to_le_bytes(),
+        &20i32.to_le_bytes(),
+        Some(0),
+        None,
+    );
+    let mut oib_a = OffsetIndexBuilder::new();
+    oib_a.append(100, 40, 5, None);
+    oib_a.append(140, 40, 5, None);
+
+    // Corrupt OffsetIndex on col 1 (`b`): duplicate first_row_index = 0.
+    let mut cib_b = ColumnIndexBuilder::new(PhysicalType::INT32);
+    cib_b.append(
+        false,
+        &1i32.to_le_bytes(),
+        &2i32.to_le_bytes(),
+        Some(0),
+        None,
+    );
+    cib_b.append(
+        false,
+        &1i32.to_le_bytes(),
+        &2i32.to_le_bytes(),
+        Some(0),
+        None,
+    );
+    let mut bad_oi_b = OffsetIndex::default();
+    let mut l0 = par1_format::metadata::PageLocation::default();
+    l0.offset = 200;
+    l0.compressed_page_size = 40;
+    l0.first_row_index = 0;
+    let mut l1 = par1_format::metadata::PageLocation::default();
+    l1.offset = 240;
+    l1.compressed_page_size = 40;
+    l1.first_row_index = 0; // invalid 0-row continuation
+    bad_oi_b.page_locations = vec![l0, l1];
+
+    let mut pi_two = TestPageIndex::default();
+    pi_two.col.insert((0, 0), Arc::new(cib_a.build().unwrap()));
+    pi_two.off.insert((0, 0), Arc::new(oib_a.build()));
+    pi_two.col.insert((0, 1), Arc::new(cib_b.build().unwrap()));
+    pi_two.off.insert((0, 1), Arc::new(bad_oi_b));
+
+    let mut rg_two = RowGroupMetaData::default();
+    rg_two.num_rows = 10;
+    rg_two.columns = vec![
+        chunk_with_range(10, 100, 100, None),
+        chunk_with_range(10, 200, 100, None),
+    ];
+    let two_meta = make_reader_metadata(
+        two_schema,
+        Some("par1"),
+        Some(two_orders),
+        vec![rg_two],
+        SchemaOptions::default(),
+    )
+    .with_page_index(Arc::new(pi_two));
+
+    let filters_two = vec![
+        Filter::Column {
+            target: ColumnTarget::Name("a".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Int32(15)),
+            null_allowed: false,
+        },
+        Filter::Column {
+            target: ColumnTarget::Name("b".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Int32(999)), // would exclude all if bad_oi_b were trusted!
+            null_allowed: false,
+        },
+    ];
+    let compiled_two = compile_for_meta(&two_meta, &filters_two, false);
+    assert_eq!(
+        super::page_index::eval_page_index(
+            &two_meta,
+            0,
+            &compiled_two,
+            &[false, false],
+            None,
+            false
+        ),
+        super::page_index::PageIndexPruning::Selection {
+            selection: crate::selection::RowSelection::from_ranges(10, std::iter::once(5..10)),
+            pages_skipped: 1,
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Whole-SBBF Bloom filter probing (`check_bloom_filter` & `eval_bloom_filters`)
+
+#[test]
+fn check_bloom_filter_plain_types_signed_zero_dual_probe_nan_and_errors() {
+    use par1_format::bloom_filter::Sbbf;
+    use par1_kernel::bloom::hash_bytes;
+
+    let schema = schema_with_fields(vec![
+        prim_field("i32", PhysicalType::INT32, None, None, None, None),
+        prim_field("i64", PhysicalType::INT64, None, None, None, None),
+        prim_field("f32", PhysicalType::FLOAT, None, None, None, None),
+        prim_field("f64", PhysicalType::DOUBLE, None, None, None, None),
+        prim_field(
+            "f16",
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            Some(LogicalType::Float16),
+            None,
+            Some(2),
+            None,
+        ),
+        prim_field("ba", PhysicalType::BYTE_ARRAY, None, None, None, None),
+        prim_field(
+            "flba4",
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            None,
+            None,
+            Some(4),
+            None,
+        ),
+        prim_field("i96", PhysicalType::INT96, None, None, None, None),
+        prim_field("b", PhysicalType::BOOLEAN, None, None, None, None),
+        prim_field(
+            "dec_flba8",
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            Some(LogicalType::Decimal(DecimalType {
+                precision: 10,
+                scale: 2,
+            })),
+            Some(ConvertedType::DECIMAL),
+            Some(8),
+            Some((10, 2)),
+        ),
+    ]);
+
+    let make_sbbf = |items: &[&[u8]]| {
+        let mut f = Sbbf::new_with_ndv_fpp(100, 0.001).unwrap();
+        for item in items {
+            f.insert_hash(hash_bytes(item));
+        }
+        f
+    };
+
+    // INT32 & INT64
+    let f_i32 = make_sbbf(&[&42i32.to_le_bytes()]);
+    assert!(super::check_bloom_filter(&f_i32, &ScalarValue::Int32(42), schema.column(0)).unwrap());
+    assert!(!super::check_bloom_filter(&f_i32, &ScalarValue::Int32(7), schema.column(0)).unwrap());
+    assert!(
+        super::check_bloom_filter(&f_i32, &ScalarValue::Float32(42.0), schema.column(0)).is_err()
+    );
+
+    let f_i64 = make_sbbf(&[&99i64.to_le_bytes()]);
+    assert!(super::check_bloom_filter(&f_i64, &ScalarValue::Int64(99), schema.column(1)).unwrap());
+    assert!(!super::check_bloom_filter(&f_i64, &ScalarValue::Int64(1), schema.column(1)).unwrap());
+
+    // FLOAT, DOUBLE, FLOAT16: insert ONLY -0.0, probe +0.0 (MUST hit via dual-probe!) & NaN (Ok(true))!
+    let f_f32 = make_sbbf(&[&(-0.0f32).to_le_bytes()]);
+    assert!(
+        super::check_bloom_filter(&f_f32, &ScalarValue::Float32(0.0), schema.column(2)).unwrap()
+    );
+    assert!(
+        super::check_bloom_filter(&f_f32, &ScalarValue::Float32(f32::NAN), schema.column(2))
+            .unwrap()
+    );
+    assert!(
+        !super::check_bloom_filter(&f_f32, &ScalarValue::Float32(3.5), schema.column(2)).unwrap()
+    );
+
+    let f_f64 = make_sbbf(&[&(-0.0f64).to_le_bytes()]);
+    assert!(
+        super::check_bloom_filter(&f_f64, &ScalarValue::Float64(0.0), schema.column(3)).unwrap()
+    );
+    assert!(
+        super::check_bloom_filter(&f_f64, &ScalarValue::Float64(f64::NAN), schema.column(3))
+            .unwrap()
+    );
+    assert!(
+        !super::check_bloom_filter(&f_f64, &ScalarValue::Float64(3.5), schema.column(3)).unwrap()
+    );
+
+    let f_f16 = make_sbbf(&[
+        &F16::NEG_ZERO.to_le_bytes(),
+        &F16::from_f32(1.5).to_le_bytes(),
+    ]);
+    assert!(
+        super::check_bloom_filter(&f_f16, &ScalarValue::Float32(0.0), schema.column(4)).unwrap()
+    );
+    assert!(
+        super::check_bloom_filter(&f_f16, &ScalarValue::Float32(f32::NAN), schema.column(4))
+            .unwrap()
+    );
+    assert!(
+        !super::check_bloom_filter(&f_f16, &ScalarValue::Float32(1.0001), schema.column(4))
+            .unwrap()
+    );
+    // Float64 scalar acceptance on FLOAT16: dual-probe 0.0, NaN -> true, exact hit, non-representable -> false.
+    assert!(
+        super::check_bloom_filter(&f_f16, &ScalarValue::Float64(0.0), schema.column(4)).unwrap()
+    );
+    assert!(
+        super::check_bloom_filter(&f_f16, &ScalarValue::Float64(f64::NAN), schema.column(4))
+            .unwrap()
+    );
+    assert!(
+        super::check_bloom_filter(&f_f16, &ScalarValue::Float64(1.5), schema.column(4)).unwrap()
+    );
+    assert!(
+        !super::check_bloom_filter(&f_f16, &ScalarValue::Float64(1.0001), schema.column(4))
+            .unwrap()
+    );
+
+    // BYTE_ARRAY (raw bytes, no length prefix) & FLBA(4) & INT96 (12 raw bytes)
+    let f_ba = make_sbbf(&[b"hello"]);
+    assert!(
+        super::check_bloom_filter(
+            &f_ba,
+            &ScalarValue::Bytes(Bytes::from_static(b"hello")),
+            schema.column(5)
+        )
+        .unwrap()
+    );
+    assert!(
+        !super::check_bloom_filter(
+            &f_ba,
+            &ScalarValue::Bytes(Bytes::from_static(b"world")),
+            schema.column(5)
+        )
+        .unwrap()
+    );
+
+    let f_flba = make_sbbf(&[b"abcd"]);
+    assert!(
+        super::check_bloom_filter(
+            &f_flba,
+            &ScalarValue::Bytes(Bytes::from_static(b"abcd")),
+            schema.column(6)
+        )
+        .unwrap()
+    );
+    assert!(
+        super::check_bloom_filter(
+            &f_flba,
+            &ScalarValue::Bytes(Bytes::from_static(b"ab")),
+            schema.column(6)
+        )
+        .is_err()
+    );
+
+    let i96_val = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let f_i96 = make_sbbf(&[&i96_val]);
+    assert!(
+        super::check_bloom_filter(
+            &f_i96,
+            &ScalarValue::Bytes(Bytes::copy_from_slice(&i96_val)),
+            schema.column(7)
+        )
+        .unwrap()
+    );
+    assert!(
+        super::check_bloom_filter(
+            &f_i96,
+            &ScalarValue::Bytes(Bytes::from_static(b"short")),
+            schema.column(7)
+        )
+        .is_err()
+    );
+
+    // BOOLEAN rejected with InvalidInput.
+    let f_bool = Sbbf::new_with_ndv_fpp(10, 0.01).unwrap();
+    assert!(matches!(
+        super::check_bloom_filter(&f_bool, &ScalarValue::Bool(true), schema.column(8)),
+        Err(par1_format::errors::ParquetError::InvalidInput(_))
+    ));
+
+    // FLBA DECIMAL accepts Int32, Int64, and Int128 scalars encoded as signed big-endian.
+    let f_dec_flba = make_sbbf(&[&12345i64.to_be_bytes(), &(-50i64).to_be_bytes()]);
+    assert!(
+        super::check_bloom_filter(&f_dec_flba, &ScalarValue::Int32(12345), schema.column(9))
+            .unwrap()
+    );
+    assert!(
+        super::check_bloom_filter(&f_dec_flba, &ScalarValue::Int64(-50), schema.column(9)).unwrap()
+    );
+    assert!(
+        super::check_bloom_filter(&f_dec_flba, &ScalarValue::Int128(12345), schema.column(9))
+            .unwrap()
+    );
+    assert!(
+        !super::check_bloom_filter(&f_dec_flba, &ScalarValue::Int64(999), schema.column(9))
+            .unwrap()
+    );
+}
+
+#[test]
+fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
+    use par1_format::bloom_filter::Sbbf;
+    use par1_kernel::bloom::hash_bytes;
+
+    let schema = schema_with_fields(vec![
+        prim_field("x", PhysicalType::INT32, None, None, None, None),
+        prim_field(
+            "u8",
+            PhysicalType::INT32,
+            Some(LogicalType::Integer(IntType {
+                bit_width: 8,
+                is_signed: false,
+            })),
+            Some(ConvertedType::UINT_8),
+            None,
+            None,
+        ),
+        prim_field(
+            "dec_ba",
+            PhysicalType::BYTE_ARRAY,
+            Some(LogicalType::Decimal(DecimalType {
+                precision: 10,
+                scale: 2,
+            })),
+            Some(ConvertedType::DECIMAL),
+            None,
+            Some((10, 2)),
+        ),
+        prim_field("flag", PhysicalType::BOOLEAN, None, None, None, None),
+    ]);
+    let orders = FileMetaData::column_orders_for(&schema);
+
+    let mut sbbf_x = Sbbf::new_with_ndv_fpp(100, 0.001).unwrap();
+    sbbf_x.insert_hash(hash_bytes(&2i32.to_le_bytes()));
+    let empty_sbbf = Sbbf::new_with_ndv_fpp(100, 0.001).unwrap();
+
+    let mut rg0 = RowGroupMetaData::default();
+    rg0.num_rows = 10;
+    let mut c0 = chunk_with_stats(
+        10,
+        Some(Statistics::new(None, None).with_null_count(Some(0))),
+    );
+    c0.bloom_filter_offset = Some(64);
+    let mut c1 = chunk_with_stats(
+        10,
+        Some(Statistics::new(None, None).with_null_count(Some(0))),
+    );
+    c1.bloom_filter_offset = Some(128);
+    let mut c2 = chunk_with_stats(
+        10,
+        Some(Statistics::new(None, None).with_null_count(Some(0))),
+    );
+    c2.bloom_filter_offset = Some(192);
+    let mut c3 = chunk_with_stats(
+        10,
+        Some(Statistics::new(None, None).with_null_count(Some(0))),
+    );
+    c3.bloom_filter_offset = Some(256);
+    rg0.columns = vec![c0, c1, c2, c3];
+
+    let mut rg1 = rg0.clone();
+    rg1.columns[0].statistics = Some(Statistics::new(None, None).with_null_count(Some(1)));
+
+    let meta = make_reader_metadata(
+        Arc::clone(&schema),
+        Some("par1"),
+        Some(orders),
+        vec![rg0, rg1],
+        SchemaOptions::default(),
+    );
+    let parquet = meta.parquet_metadata();
+
+    let mut by_leaf = HashMap::new();
+    by_leaf.insert(0, sbbf_x);
+    by_leaf.insert(1, empty_sbbf.clone());
+    by_leaf.insert(2, empty_sbbf.clone());
+    by_leaf.insert(3, empty_sbbf);
+
+    // 1) IN(1, 2) with 1 miss and 2 hit -> MUST NOT prune (Keep)!
+    let in_partial = compile_for_meta(
+        &meta,
+        &[Filter::Column {
+            target: ColumnTarget::Name("x".into()),
+            predicate: ColumnPredicate::In(Arc::from([
+                ScalarValue::Int32(1),
+                ScalarValue::Int32(2),
+            ])),
+            null_allowed: false,
+        }],
+        false,
+    );
+    assert_eq!(
+        super::bloom::bloom_probe_targets(&parquet.row_groups[0], &in_partial, &[false]),
+        vec![0]
+    );
+    assert_eq!(
+        super::bloom::eval_bloom_filters(
+            &parquet.row_groups[0],
+            &schema,
+            &in_partial,
+            &[false],
+            &by_leaf,
+        ),
+        super::bloom::BloomPruningResult::Keep
+    );
+
+    // 2) IN(1, 99) with ALL missing -> Excluded!
+    let in_all_miss = compile_for_meta(
+        &meta,
+        &[Filter::Column {
+            target: ColumnTarget::Name("x".into()),
+            predicate: ColumnPredicate::In(Arc::from([
+                ScalarValue::Int32(1),
+                ScalarValue::Int32(99),
+            ])),
+            null_allowed: false,
+        }],
+        false,
+    );
+    assert_eq!(
+        super::bloom::eval_bloom_filters(
+            &parquet.row_groups[0],
+            &schema,
+            &in_all_miss,
+            &[false],
+            &by_leaf,
+        ),
+        super::bloom::BloomPruningResult::Excluded
+    );
+    // Skipped (AllMatched) filter neither requests a Bloom probe nor excludes.
+    assert!(
+        super::bloom::bloom_probe_targets(&parquet.row_groups[0], &in_all_miss, &[true]).is_empty()
+    );
+    assert_eq!(
+        super::bloom::eval_bloom_filters(
+            &parquet.row_groups[0],
+            &schema,
+            &in_all_miss,
+            &[true],
+            &by_leaf,
+        ),
+        super::bloom::BloomPruningResult::Keep
+    );
+
+    // 3) null_allowed = true: excluded on RG 0 (null_count == Some(0)), kept on RG 1 (null_count == Some(1)).
+    let eq_null_allowed = compile_for_meta(
+        &meta,
+        &[Filter::Column {
+            target: ColumnTarget::Name("x".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Int32(99)),
+            null_allowed: true,
+        }],
+        false,
+    );
+    assert_eq!(
+        super::bloom::eval_bloom_filters(
+            &parquet.row_groups[0],
+            &schema,
+            &eq_null_allowed,
+            &[false],
+            &by_leaf,
+        ),
+        super::bloom::BloomPruningResult::Excluded
+    );
+    assert!(
+        super::bloom::bloom_probe_targets(&parquet.row_groups[1], &eq_null_allowed, &[false])
+            .is_empty()
+    );
+    assert_eq!(
+        super::bloom::eval_bloom_filters(
+            &parquet.row_groups[1],
+            &schema,
+            &eq_null_allowed,
+            &[false],
+            &by_leaf,
+        ),
+        super::bloom::BloomPruningResult::Keep
+    );
+
+    // 4) Excluded types (wrapping UINT_8, variable BYTE_ARRAY DECIMAL, BOOLEAN) -> NEVER probed or excluded!
+    let excluded_filters = compile_for_meta(
+        &meta,
+        &[
+            Filter::Column {
+                target: ColumnTarget::Name("u8".into()),
+                predicate: ColumnPredicate::Eq(ScalarValue::Int32(5)),
+                null_allowed: false,
+            },
+            Filter::Column {
+                target: ColumnTarget::Name("dec_ba".into()),
+                predicate: ColumnPredicate::Eq(ScalarValue::Int128(50)),
+                null_allowed: false,
+            },
+            Filter::Column {
+                target: ColumnTarget::Name("flag".into()),
+                predicate: ColumnPredicate::Eq(ScalarValue::Bool(true)),
+                null_allowed: false,
+            },
+        ],
+        false,
+    );
+    assert!(
+        super::bloom::bloom_probe_targets(
+            &parquet.row_groups[0],
+            &excluded_filters,
+            &[false, false, false]
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        super::bloom::eval_bloom_filters(
+            &parquet.row_groups[0],
+            &schema,
+            &excluded_filters,
+            &[false, false, false],
+            &by_leaf,
+        ),
+        super::bloom::BloomPruningResult::Keep
+    );
+
+    // 5) IN list larger than 100 entries is skipped by Bloom probing.
+    let large_in: Arc<[ScalarValue]> = (1000..1101).map(ScalarValue::Int32).collect();
+    let large_in_compiled = compile_for_meta(
+        &meta,
+        &[Filter::Column {
+            target: ColumnTarget::Name("x".into()),
+            predicate: ColumnPredicate::In(large_in),
+            null_allowed: false,
+        }],
+        false,
+    );
+    assert!(
+        super::bloom::bloom_probe_targets(&parquet.row_groups[0], &large_in_compiled, &[false])
+            .is_empty()
+    );
+    assert_eq!(
+        super::bloom::eval_bloom_filters(
+            &parquet.row_groups[0],
+            &schema,
+            &large_in_compiled,
+            &[false],
+            &by_leaf,
+        ),
+        super::bloom::BloomPruningResult::Keep
+    );
+
+    // 6) DynamicColumn bloom miss -> DynamicExcluded!
+    let dyn_src = TestDynamicFilter::new();
+    dyn_src.update(ColumnPredicate::Eq(ScalarValue::Int32(777)));
+    let dyn_compiled = compile_for_meta(
+        &meta,
+        &[Filter::DynamicColumn {
+            target: ColumnTarget::Name("x".into()),
+            source: dyn_src,
+        }],
+        false,
+    );
+    assert_eq!(
+        super::bloom::eval_bloom_filters(
+            &parquet.row_groups[0],
+            &schema,
+            &dyn_compiled,
+            &[false],
+            &by_leaf,
+        ),
+        super::bloom::BloomPruningResult::DynamicExcluded
+    );
+
+    // 7) PhysicalType::INT32 retargeted to DataType::Timestamp(Second, None) compiles to
+    //    TypedPredicate::Int64, and MUST hash 4-byte INT32 PLAIN bytes (not 8-byte INT64).
+    let ts_schema = schema_with_fields(vec![prim_field(
+        "ts",
+        PhysicalType::INT32,
+        None,
+        None,
+        None,
+        None,
+    )]);
+    let ts_orders = FileMetaData::column_orders_for(&ts_schema);
+    let mut ts_rg = RowGroupMetaData::default();
+    ts_rg.num_rows = 4;
+    let mut ts_chunk = chunk_with_stats(
+        4,
+        Some(Statistics::new(None, None).with_null_count(Some(0))),
+    );
+    ts_chunk.bloom_filter_offset = Some(64);
+    ts_rg.columns = vec![ts_chunk];
+    let ts_meta = make_reader_metadata(
+        Arc::clone(&ts_schema),
+        Some("par1"),
+        Some(ts_orders),
+        vec![ts_rg],
+        SchemaOptions::default(),
+    );
+    let requested_ts_schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "ts",
+        arrow_schema::DataType::Timestamp(arrow_schema::TimeUnit::Second, None),
+        true,
+    )]));
+    let ts_meta = ts_meta.with_requested_schema(requested_ts_schema).unwrap();
+    let ts_parquet = ts_meta.parquet_metadata();
+
+    let mut ts_sbbf = Sbbf::new_with_ndv_fpp(100, 0.001).unwrap();
+    ts_sbbf.insert_hash(hash_bytes(&42i32.to_le_bytes()));
+    let mut ts_by_leaf = HashMap::new();
+    ts_by_leaf.insert(0, ts_sbbf);
+
+    // Value 42 exists in 4B INT32 bloom -> MUST Keep (no false pruning!).
+    let ts_hit = compile_for_meta(
+        &ts_meta,
+        &[Filter::Column {
+            target: ColumnTarget::Name("ts".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Int64(42)),
+            null_allowed: false,
+        }],
+        false,
+    );
+    assert_eq!(
+        super::bloom::eval_bloom_filters(
+            &ts_parquet.row_groups[0],
+            &ts_schema,
+            &ts_hit,
+            &[false],
+            &ts_by_leaf,
+        ),
+        super::bloom::BloomPruningResult::Keep
+    );
+
+    // Value 99 (in i32 range, absent) -> Excluded.
+    let ts_miss = compile_for_meta(
+        &ts_meta,
+        &[Filter::Column {
+            target: ColumnTarget::Name("ts".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Int64(99)),
+            null_allowed: false,
+        }],
+        false,
+    );
+    assert_eq!(
+        super::bloom::eval_bloom_filters(
+            &ts_parquet.row_groups[0],
+            &ts_schema,
+            &ts_miss,
+            &[false],
+            &ts_by_leaf,
+        ),
+        super::bloom::BloomPruningResult::Excluded
+    );
+
+    // Value outside i32 range (cannot equal any widened INT32 value) -> Excluded.
+    let ts_oob = compile_for_meta(
+        &ts_meta,
+        &[Filter::Column {
+            target: ColumnTarget::Name("ts".into()),
+            predicate: ColumnPredicate::In(Arc::from([
+                ScalarValue::Int64(i64::from(i32::MAX) + 1),
+                ScalarValue::Int64(i64::from(i32::MIN) - 1),
+            ])),
+            null_allowed: false,
+        }],
+        false,
+    );
+    assert_eq!(
+        super::bloom::eval_bloom_filters(
+            &ts_parquet.row_groups[0],
+            &ts_schema,
+            &ts_oob,
+            &[false],
+            &ts_by_leaf,
+        ),
+        super::bloom::BloomPruningResult::Excluded
+    );
+}
