@@ -346,9 +346,18 @@ fn unpack_bytes_w<const W: usize, const MAX: bool>(
     offset: usize,
     out: &mut [MaybeUninit<u8>],
 ) -> u32 {
-    // The values of group `g`, zeros past the end of `data`
+    // The values of group `g`, its `W` bytes read as they are but at the
+    // end of `data`, past which they are zeros
     let group = |g: usize| {
-        let x = read_u64_le(data, g.saturating_mul(W)) & low_bits(8 * W as u32);
+        let at = g.saturating_mul(W);
+        let x = match data.get(at..at.saturating_add(W)) {
+            Some(b) => {
+                let mut x = [0u8; 8];
+                x[..W].copy_from_slice(b);
+                u64::from_le_bytes(x)
+            }
+            None => read_u64_le(data, at) & low_bits(8 * W as u32),
+        };
         spread8::<W>(x).to_le_bytes()
     };
     let skip = offset % 8;
@@ -363,9 +372,8 @@ fn unpack_bytes_w<const W: usize, const MAX: bool>(
     }
     let (body, tail) = rest.as_chunks_mut::<8>();
     for dst in body {
-        for (d, v) in dst.iter_mut().zip(group(g)) {
-            d.write(v);
-        }
+        // One store of the 8 bytes
+        *dst = group(g).map(MaybeUninit::new);
         g += 1;
     }
     if !tail.is_empty() {
