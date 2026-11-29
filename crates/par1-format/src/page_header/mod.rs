@@ -58,8 +58,8 @@ impl<'a> PageStatistics<'a> {
             distinct_count: stats.distinct_count().and_then(|v| i64::try_from(v).ok()),
             max_value: max.filter(|_| encoding.writes_current()),
             min_value: min.filter(|_| encoding.writes_current()),
-            is_max_value_exact: Some(stats.max_is_exact()),
-            is_min_value_exact: Some(stats.min_is_exact()),
+            is_max_value_exact: stats.max_is_exact_field(),
+            is_min_value_exact: stats.min_is_exact_field(),
             nan_count: stats.nan_count().and_then(|v| i64::try_from(v).ok()),
         }
     }

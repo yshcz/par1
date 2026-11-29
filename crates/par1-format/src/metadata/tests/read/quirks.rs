@@ -244,6 +244,54 @@ fn statistics_as_other_writers_write_them() {
 }
 
 #[test]
+fn statistics_exactness_flags_read_and_write_as_they_are() {
+    // Columns `a` (BYTE_ARRAY), `b` (INT64) and `c` (INT32).
+    let values: [(&[u8], &[u8]); 3] = [
+        (b"aa", b"zz"),
+        (&(-5i64).to_le_bytes(), &7i64.to_le_bytes()),
+        (&(-3i32).to_le_bytes(), &9i32.to_le_bytes()),
+    ];
+    let flags = [None, Some(false), Some(true)];
+    for (col, (min, max)) in values.into_iter().enumerate() {
+        let assumed = col != 0;
+        for (min_flag, max_flag) in flags.iter().flat_map(|&a| flags.map(|b| (a, b))) {
+            let mut fields = vec![(5, V::Binary(max.to_vec())), (6, V::Binary(min.to_vec()))];
+            fields.extend(max_flag.map(|b| (7, V::Bool(b))));
+            fields.extend(min_flag.map(|b| (8, V::Bool(b))));
+            let (_, mut tree) = small_tree();
+            *get(column_meta_data(&mut tree, 0, col), 12) = V::Struct(fields.clone());
+            let md = decode_tree(&tree).unwrap();
+            let s = md.row_groups[0].columns[col].statistics.clone().unwrap();
+            let what = format!("column {col}, flags {min_flag:?} {max_flag:?}");
+            assert_eq!(
+                (s.raw_min_is_exact(), s.raw_max_is_exact()),
+                (min_flag, max_flag),
+                "{what}"
+            );
+            assert_eq!(
+                (s.min_is_exact(), s.max_is_exact()),
+                (min_flag.unwrap_or(assumed), max_flag.unwrap_or(assumed)),
+                "{what}"
+            );
+
+            // Written back as read: absent flags stay absent.
+            let mut out = Vec::new();
+            s.write_thrift(&mut crate::thrift::StructWriter::new(&mut out));
+            assert_eq!(
+                format!("{:?}", parse(&out)),
+                format!("{fields:?}"),
+                "{what}"
+            );
+            let mut bytes = Vec::new();
+            write_file_metadata(&mut bytes, &md.file_metadata, &md.row_groups, true).unwrap();
+            let again = read_file_metadata(&bytes, &MetadataOptions::new()).unwrap();
+            let t = again.row_groups[0].columns[col].statistics.as_ref();
+            assert_eq!(t, Some(&s), "{what}");
+        }
+    }
+}
+
+#[test]
 fn malformed_structure_is_an_error() {
     let message = |tree: &[(i16, V)]| decode_tree(tree).unwrap_err().to_string();
 

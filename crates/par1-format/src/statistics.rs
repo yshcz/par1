@@ -203,17 +203,57 @@ impl MinMaxEncoding {
 /// The statistics of a column chunk or a page.
 ///
 /// Which Thrift fields carry `min` and `max` is controlled by
-/// [`MinMaxEncoding`]. The exactness flags are always written.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+/// [`MinMaxEncoding`].
+///
+/// Each exactness flag has two layers: the Thrift field as written or read
+/// ([`Self::raw_min_is_exact`], `None` when the field is absent) and the
+/// exactness a reader goes by ([`Self::min_is_exact`]), which for an absent
+/// field is the one assumed for the column's type. The flags are written
+/// unless absent.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Statistics {
     min: Option<StatValue>,
     max: Option<StatValue>,
     distinct_count: Option<u64>,
     null_count: Option<u64>,
     nan_count: Option<u64>,
-    is_min_value_exact: bool,
-    is_max_value_exact: bool,
+    min_exact: Exactness,
+    max_exact: Exactness,
     min_max_encoding: MinMaxEncoding,
+}
+
+/// An `is_min_value_exact` or `is_max_value_exact` flag.
+///
+/// Invariant: `raw == Some(b)` implies `exact == b`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Exactness {
+    /// The Thrift field, `None` when absent.
+    raw: Option<bool>,
+    /// Whether the value is exact: `raw` if set, else what is assumed.
+    exact: bool,
+}
+
+impl Exactness {
+    const fn explicit(exact: bool) -> Self {
+        Self {
+            raw: Some(exact),
+            exact,
+        }
+    }
+
+    const fn with_raw(self, raw: Option<bool>) -> Self {
+        match raw {
+            Some(exact) => Self::explicit(exact),
+            None => Self { raw: None, ..self },
+        }
+    }
+}
+
+impl Default for Statistics {
+    /// The same as `Statistics::new(None, None)`.
+    fn default() -> Self {
+        Self::new(None, None)
+    }
 }
 
 impl Statistics {
@@ -221,8 +261,8 @@ impl Statistics {
     /// [`MinMaxEncoding::Current`] and no counts.
     pub fn new(min: Option<StatValue>, max: Option<StatValue>) -> Self {
         Self {
-            is_min_value_exact: min.is_some(),
-            is_max_value_exact: max.is_some(),
+            min_exact: Exactness::explicit(min.is_some()),
+            max_exact: Exactness::explicit(max.is_some()),
             min,
             max,
             distinct_count: None,
@@ -245,18 +285,49 @@ impl Statistics {
         }
     }
 
-    /// Sets whether the min is the exact minimum rather than a lower bound.
+    /// Sets whether the min is the exact minimum rather than a lower bound,
+    /// as an explicit `is_min_value_exact` flag.
     pub fn with_min_is_exact(self, is_min_value_exact: bool) -> Self {
         Self {
-            is_min_value_exact,
+            min_exact: Exactness::explicit(is_min_value_exact),
             ..self
         }
     }
 
-    /// Sets whether the max is the exact maximum rather than an upper bound.
+    /// Sets whether the max is the exact maximum rather than an upper bound,
+    /// as an explicit `is_max_value_exact` flag.
     pub fn with_max_is_exact(self, is_max_value_exact: bool) -> Self {
         Self {
-            is_max_value_exact,
+            max_exact: Exactness::explicit(is_max_value_exact),
+            ..self
+        }
+    }
+
+    /// Sets the `is_min_value_exact` Thrift field itself. `Some(exact)` is
+    /// [`Self::with_min_is_exact`]; `None` marks the field absent and keeps
+    /// the exactness [`Self::min_is_exact`] reports, which is then the one
+    /// assumed without the flag. To read an absent flag the way a footer
+    /// does, set the assumed exactness first:
+    ///
+    /// ```
+    /// # use par1_format::statistics::{StatValue, Statistics};
+    /// let s = Statistics::new(Some(StatValue::from(1i32)), None)
+    ///     .with_min_is_exact(true)
+    ///     .with_raw_min_is_exact(None);
+    /// assert_eq!((s.min_is_exact(), s.raw_min_is_exact()), (true, None));
+    /// ```
+    pub fn with_raw_min_is_exact(self, raw: Option<bool>) -> Self {
+        Self {
+            min_exact: self.min_exact.with_raw(raw),
+            ..self
+        }
+    }
+
+    /// Sets the `is_max_value_exact` Thrift field itself, as
+    /// [`Self::with_raw_min_is_exact`] does for the min.
+    pub fn with_raw_max_is_exact(self, raw: Option<bool>) -> Self {
+        Self {
+            max_exact: self.max_exact.with_raw(raw),
             ..self
         }
     }
@@ -321,16 +392,50 @@ impl Statistics {
         self.nan_count
     }
 
-    /// Whether the min is set and exact.
+    /// Whether the min is set and exact. Without an `is_min_value_exact`
+    /// flag, a footer's min counts as exact for fixed-width types and as a
+    /// (possibly truncated) lower bound for byte arrays.
     #[inline]
     pub fn min_is_exact(&self) -> bool {
-        self.min.is_some() && self.is_min_value_exact
+        self.min.is_some() && self.min_exact.exact
     }
 
-    /// Whether the max is set and exact.
+    /// Whether the max is set and exact. Without an `is_max_value_exact`
+    /// flag, a footer's max counts as exact for fixed-width types and as a
+    /// (possibly truncated) upper bound for byte arrays.
     #[inline]
     pub fn max_is_exact(&self) -> bool {
-        self.max.is_some() && self.is_max_value_exact
+        self.max.is_some() && self.max_exact.exact
+    }
+
+    /// The `is_min_value_exact` Thrift field (8) as read or set, `None` when
+    /// absent: whether the min is exact is then unknown (an assumption
+    /// [`Self::min_is_exact`] makes). Independent of whether a min is set.
+    #[inline]
+    pub fn raw_min_is_exact(&self) -> Option<bool> {
+        self.min_exact.raw
+    }
+
+    /// The `is_max_value_exact` Thrift field (7) as read or set, `None` when
+    /// absent: whether the max is exact is then unknown (an assumption
+    /// [`Self::max_is_exact`] makes). Independent of whether a max is set.
+    #[inline]
+    pub fn raw_max_is_exact(&self) -> Option<bool> {
+        self.max_exact.raw
+    }
+
+    /// The `is_min_value_exact` flag to write: absent if absent, else
+    /// [`Self::min_is_exact`] (false without a min).
+    #[inline]
+    pub(crate) fn min_is_exact_field(&self) -> Option<bool> {
+        self.min_exact.raw.map(|_| self.min_is_exact())
+    }
+
+    /// The `is_max_value_exact` flag to write: absent if absent, else
+    /// [`Self::max_is_exact`] (false without a max).
+    #[inline]
+    pub(crate) fn max_is_exact_field(&self) -> Option<bool> {
+        self.max_exact.raw.map(|_| self.max_is_exact())
     }
 
     /// Which Thrift fields carry min and max.
@@ -340,8 +445,10 @@ impl Statistics {
     }
 
     /// Writes the fields of the Thrift `Statistics` struct and its stop byte:
-    /// counts that do not fit an `i64` are left out, and the exactness flags
-    /// are always written.
+    /// counts that do not fit an `i64` are left out, and so are the
+    /// exactness flags that are absent ([`Self::raw_min_is_exact`]); a
+    /// present flag is written as [`Self::min_is_exact`] (false without a
+    /// min).
     pub fn write_thrift(&self, w: &mut StructWriter<'_>) {
         let min = self.min_bytes();
         let max = self.max_bytes();
@@ -353,8 +460,8 @@ impl Statistics {
         w.opt_i64(4, self.distinct_count().and_then(|v| i64::try_from(v).ok()));
         w.opt_binary(5, max.filter(|_| encoding.writes_current()));
         w.opt_binary(6, min.filter(|_| encoding.writes_current()));
-        w.opt_bool(7, Some(self.max_is_exact()));
-        w.opt_bool(8, Some(self.min_is_exact()));
+        w.opt_bool(7, self.max_is_exact_field());
+        w.opt_bool(8, self.min_is_exact_field());
         w.opt_i64(9, self.nan_count().and_then(|v| i64::try_from(v).ok()));
         w.end();
     }
@@ -362,6 +469,8 @@ impl Statistics {
 
 #[cfg(test)]
 mod tests {
+    use std::hash::BuildHasher;
+
     use super::*;
 
     #[test]
@@ -377,5 +486,93 @@ mod tests {
         assert_eq!(StatValue::from(true).as_bytes(), [1]);
         assert_eq!(StatValue::from(1.5f64).as_bytes(), 1.5f64.to_le_bytes());
         assert!(std::mem::size_of::<StatValue>() <= 24);
+    }
+
+    /// Fields 7 and 8 (`is_max_value_exact`, `is_min_value_exact`) as
+    /// `write_thrift` and `PageStatistics` write them.
+    fn written_flags(s: &Statistics) -> (Option<bool>, Option<bool>) {
+        let mut out = Vec::new();
+        s.write_thrift(&mut StructWriter::new(&mut out));
+        let mut r = crate::thrift::Reader::new(&out);
+        let (mut last, mut flags) = (0, (None, None));
+        while let Some(f) = r.next_field(&mut last).unwrap() {
+            match f.id {
+                7 => flags.0 = Some(f.bool().unwrap()),
+                8 => flags.1 = Some(f.bool().unwrap()),
+                _ => r.skip(f.ty).unwrap(),
+            }
+        }
+        assert_eq!(r.remaining(), 0);
+        let page = crate::page_header::PageStatistics::from_statistics(s);
+        assert_eq!((page.is_max_value_exact, page.is_min_value_exact), flags);
+        flags
+    }
+
+    #[test]
+    fn exactness_flags_keep_their_raw_state() {
+        let v = || Some(StatValue::from(7i32));
+        let s = Statistics::new(v(), None);
+        assert_eq!((s.min_is_exact(), s.raw_min_is_exact()), (true, Some(true)));
+        assert_eq!(
+            (s.max_is_exact(), s.raw_max_is_exact()),
+            (false, Some(false))
+        );
+        assert_eq!(written_flags(&s), (Some(false), Some(true)));
+        assert_eq!(Statistics::default(), Statistics::new(None, None));
+        assert_eq!(
+            written_flags(&Statistics::default()),
+            (Some(false), Some(false))
+        );
+
+        // Explicit flags.
+        for exact in [false, true] {
+            let s = Statistics::new(v(), v())
+                .with_min_is_exact(exact)
+                .with_max_is_exact(!exact);
+            assert_eq!((s.min_is_exact(), s.max_is_exact()), (exact, !exact));
+            assert_eq!(
+                (s.raw_min_is_exact(), s.raw_max_is_exact()),
+                (Some(exact), Some(!exact))
+            );
+            assert_eq!(written_flags(&s), (Some(!exact), Some(exact)));
+            let raw = Statistics::new(v(), v())
+                .with_raw_min_is_exact(Some(exact))
+                .with_raw_max_is_exact(Some(!exact));
+            assert_eq!(raw, s);
+        }
+
+        // Absent flags keep the assumed exactness and are not written.
+        for assumed in [false, true] {
+            let s = Statistics::new(v(), v())
+                .with_min_is_exact(assumed)
+                .with_raw_min_is_exact(None)
+                .with_max_is_exact(assumed)
+                .with_raw_max_is_exact(None);
+            assert_eq!((s.min_is_exact(), s.max_is_exact()), (assumed, assumed));
+            assert_eq!((s.raw_min_is_exact(), s.raw_max_is_exact()), (None, None));
+            assert_eq!(written_flags(&s), (None, None));
+            // Not equal to the same statistics with explicit flags.
+            let explicit = s.clone().with_min_is_exact(assumed);
+            assert_ne!(s, explicit);
+            assert_eq!(explicit.min_is_exact(), s.min_is_exact());
+            // Absent stays absent when min and max change.
+            let s = s.with_min_max(None, v());
+            assert_eq!((s.raw_min_is_exact(), s.min_is_exact()), (None, false));
+        }
+
+        // A flag without a value: kept raw, written as false.
+        let s = Statistics::new(None, None).with_min_is_exact(true);
+        assert_eq!(
+            (s.min_is_exact(), s.raw_min_is_exact()),
+            (false, Some(true))
+        );
+        assert_eq!(written_flags(&s).1, Some(false));
+
+        // Equal statistics hash the same.
+        let state = std::collections::hash_map::RandomState::new();
+        let a = Statistics::new(v(), v()).with_raw_min_is_exact(None);
+        let b = Statistics::new(v(), v()).with_raw_min_is_exact(None);
+        assert_eq!(a, b);
+        assert_eq!(state.hash_one(&a), state.hash_one(&b));
     }
 }
