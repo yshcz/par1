@@ -22,8 +22,13 @@ const LONG_CLASS: u32 = 15;
 
 const LANES: usize = 4;
 
-/// Tables larger than this are prefetched from, as they likely miss the cache.
-const PREFETCH_TABLE_BYTES: usize = 1 << 20;
+/// Tables larger than this are prefetched from, as they likely miss the cache: on
+/// x86_64, whose L2 holds less and streamed input evicts it, from a smaller size.
+const PREFETCH_TABLE_BYTES: usize = if cfg!(target_arch = "x86_64") {
+    128 << 10
+} else {
+    1 << 20
+};
 
 /// Long values are hashed in full once more than this many lookups, plus one in eight
 /// slow-path lookups, matched a tag but not the value. Tags of distinct values match
