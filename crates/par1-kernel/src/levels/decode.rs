@@ -18,7 +18,7 @@ use par1_format::types::Encoding;
 
 use crate::bitpack::{low_bits, packed_len, read_u64_le, unpack_into};
 use crate::buffers::{as_uninit, reserve, reserve_bits};
-use crate::levels::level_bit_width;
+use crate::levels::{level_bit_width, mask};
 use crate::rle::{BitRuns, HybridDecoder, Run, split_length_prefixed};
 
 /// Levels unpacked at a time to compute validity or counts.
@@ -214,7 +214,7 @@ impl<'a> LevelDecoder<'a> {
                 let k = left.min(BLOCK);
                 // SAFETY: `levels_to` writes only initialized values
                 self.levels_to(unsafe { as_uninit(&mut block[..k]) })?;
-                f(Piece::Word(validity_word(&block[..k], max), k));
+                f(Piece::Word(validity_word(&block, k, max), k));
                 left -= k;
             }
 
@@ -255,7 +255,7 @@ impl<'a> LevelDecoder<'a> {
                             return Err(level_error(top, max));
                         }
 
-                        f(Piece::Word(validity_word(levels, max), k));
+                        f(Piece::Word(validity_word(&block, k, max), k));
                         done += k;
                     }
                 }
@@ -411,7 +411,7 @@ impl BitRuns for ValidityOut<'_> {
 
 /// A writer of bits into a bitmap from a bit position on, a word at a time:
 /// the bits pushed are gathered in a word, written whole once it fills.
-struct BitSink<'a> {
+pub(super) struct BitSink<'a> {
     out: &'a mut [u8],
     /// The byte of `out` where `acc` goes.
     byte: usize,
@@ -424,7 +424,7 @@ impl<'a> BitSink<'a> {
     /// The writer of the bits of `out` from bit `start` on, which keeps those
     /// before it. The caller pushes no bit past the end of `out` (checked in
     /// debug builds; a release build drops such bits).
-    fn new(out: &'a mut [u8], start: usize) -> Self {
+    pub(super) fn new(out: &'a mut [u8], start: usize) -> Self {
         let (byte, bits) = (start / 8, start % 8);
         let acc = out
             .get(byte)
@@ -440,7 +440,7 @@ impl<'a> BitSink<'a> {
     /// Appends the low `k` (at most 64) bits of `word`, which has no bits at
     /// or above `k`.
     #[inline(always)]
-    fn push(&mut self, word: u64, k: usize) {
+    pub(super) fn push(&mut self, word: u64, k: usize) {
         debug_assert!(k <= 64 && (k == 64 || word >> k == 0));
         let total = self.bits + k;
         debug_assert!(
@@ -495,7 +495,7 @@ impl<'a> BitSink<'a> {
     }
 
     /// Writes the bits not written yet.
-    fn finish(self) {
+    pub(super) fn finish(self) {
         let bytes = self.bits.div_ceil(8);
         if let Some(dst) = self.out.get_mut(self.byte..self.byte + bytes) {
             dst.copy_from_slice(&self.acc.to_le_bytes()[..bytes]);
@@ -522,13 +522,10 @@ fn unpack_msb(data: &[u8], bit_width: u8, pos: usize, dst: &mut [MaybeUninit<u8>
     max
 }
 
-/// The bits of `levels` (at most 64) equal to `max`.
+/// The bits of the first `k` (at most 64) levels of `block` equal to `max`.
 #[inline]
-fn validity_word(levels: &[u8], max: u8) -> u64 {
-    levels
-        .iter()
-        .enumerate()
-        .fold(0, |w, (i, &l)| w | (u64::from(l == max) << i))
+fn validity_word(block: &[u8; BLOCK], k: usize, max: u8) -> u64 {
+    mask::eq(block, max) & low_bits(k as u32)
 }
 
 #[cfg(test)]

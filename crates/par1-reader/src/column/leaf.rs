@@ -1181,14 +1181,24 @@ fn take_values<F: Family>(
 ) -> Result<usize> {
     let max_def = shape.max_def;
     let slot_def = shape.slot_def();
+    // The validity of the slots, in `scratch`, comes with their counts but
+    // when every slot is valid
     let (slots, valid) = match max_def {
         0 => (take, take),
+        m if m == slot_def => {
+            let slots = count_ge(def, slot_def);
+            (slots, slots)
+        }
         _ => {
-            let slots = match slot_def {
-                0 => take,
-                s => count_ge(def, s),
+            scratch.truncate(0);
+            let levels = SlotLevels {
+                len: take,
+                def: Some(def),
+                rep: None,
+                slot_def,
+                slot_rep: 0,
             };
-            (slots, count_eq(def, max_def))
+            slot_bits(&levels, max_def, scratch)?
         }
     };
     if slots == 0 {
@@ -1216,15 +1226,6 @@ fn take_values<F: Family>(
         family.nulls(slots)?;
         batch.null(slots);
     } else {
-        scratch.truncate(0);
-        let levels = SlotLevels {
-            len: take,
-            def: Some(def),
-            rep: None,
-            slot_def,
-            slot_rep: 0,
-        };
-        slot_bits(&levels, max_def, scratch)?;
         let bits = Slots {
             bits: scratch.as_slice(),
             len: slots,

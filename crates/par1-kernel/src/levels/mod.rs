@@ -11,6 +11,7 @@ use arrow_buffer::bit_chunk_iterator::BitChunks;
 use crate::bitpack::low_bits;
 
 mod decode;
+pub mod mask;
 pub mod nested;
 
 pub use decode::LevelDecoder;

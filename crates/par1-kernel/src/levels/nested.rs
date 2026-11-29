@@ -23,7 +23,8 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 
 use crate::buffers::{reserve, reserve_bits};
-use crate::levels::{LevelDecoder, count_eq, level_bit_width};
+use crate::levels::decode::BitSink;
+use crate::levels::{LevelDecoder, count_eq, level_bit_width, mask};
 use crate::rle::{HybridDecoder, split_length_prefixed};
 
 /// Decoder of the repetition levels of a data page, which skips rows a run
@@ -382,10 +383,23 @@ impl SlotLevels<'_> {
     }
 }
 
-/// Appends a word of `k` bits (at most 64; none above them set) to `out`.
+/// Appends at most `n` bits to `out` through the writer `f` is given, a
+/// word at a time, and returns what `f` does with the number of bits it
+/// wrote: room for `n` bits is made first, and cut to those written after.
 #[inline(always)]
-fn push_word(out: &mut BooleanBufferBuilder, word: u64, k: usize) {
-    out.append_packed_range(0..k, &word.to_le_bytes());
+fn append_words<R>(
+    out: &mut BooleanBufferBuilder,
+    n: usize,
+    f: impl FnOnce(&mut BitSink<'_>) -> (R, usize),
+) -> R {
+    let start = out.len();
+    out.append_n(n, false);
+    let mut sink = BitSink::new(out.as_slice_mut(), start);
+    let (r, written) = f(&mut sink);
+    sink.finish();
+    debug_assert!(written <= n);
+    out.truncate(start + written);
+    r
 }
 
 /// Appends to `out` one bit per slot of `levels` (see [`SlotLevels`]), set
@@ -415,31 +429,54 @@ pub fn slot_bits(
     let slot_def = levels.slot_def;
     if slot_def == 0 && levels.rep.is_none() {
         // Every level is a slot: whole words of comparisons
-        let (chunks, rest) = def.as_chunks::<64>();
-        let mut set = 0;
-        for c in chunks {
-            let word = c
-                .iter()
-                .enumerate()
-                .fold(0u64, |w, (i, &d)| w | (u64::from(d >= level) << i));
+        return Ok(append_words(out, n, |out| {
+            let (chunks, rest) = def.as_chunks::<64>();
+            let mut set = 0;
+            for c in chunks {
+                let word = mask::ge(c, level);
+                set += word.count_ones() as usize;
+                out.push(word, 64);
+            }
+            let (c, bits) = mask::pad(rest);
+            let word = mask::ge(&c, level) & bits;
             set += word.count_ones() as usize;
-            push_word(out, word, 64);
-        }
-        let word = rest
-            .iter()
-            .enumerate()
-            .fold(0u64, |w, (i, &d)| w | (u64::from(d >= level) << i));
-        set += word.count_ones() as usize;
-        push_word(out, word, rest.len());
-        return Ok((n, set));
+            out.push(word, rest.len());
+            ((n, set), n)
+        }));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("bmi2") && std::is_x86_feature_detected!("popcnt") {
+        let slot_rep = levels.slot_rep;
+        return Ok(append_words(out, n, |out| {
+            // SAFETY: BMI2 and POPCNT are available
+            let r = unsafe { slot_bits_pext(def, levels.rep, slot_def, slot_rep, level, out) };
+            (r, r.0)
+        }));
     }
 
     // Compaction, a chunk of levels at a time: the definition levels of the
     // slots are gathered into a buffer, each written to the next free
     // position, which only a slot advances; then their bits are compared
     // as one word
+    Ok(append_words(out, n, |out| {
+        let acc = compact(def, levels.rep, slot_def, levels.slot_rep, level, out);
+        ((acc.slots, acc.set), acc.slots)
+    }))
+}
+
+/// The compaction of [`slot_bits`], without `pext`.
+#[inline(always)]
+fn compact(
+    def: &[u8],
+    rep: Option<&[u8]>,
+    slot_def: u8,
+    slot_rep: u8,
+    level: u8,
+    out: &mut BitSink<'_>,
+) -> Compacted {
     let mut acc = Compacted::default();
-    match levels.rep {
+    match rep {
         None => {
             let (chunks, rest) = def.as_chunks::<64>();
             for d in chunks {
@@ -448,7 +485,6 @@ pub fn slot_bits(
             acc.chunk(rest.iter().map(|&d| (d, d >= slot_def)), level, out);
         }
         Some(rep) => {
-            let slot_rep = levels.slot_rep;
             let slot = |(&d, &r): (&u8, &u8)| (d, (d >= slot_def) & (r <= slot_rep));
             let (chunks, rest) = def.as_chunks::<64>();
             let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
@@ -458,7 +494,64 @@ pub fn slot_bits(
             acc.chunk(rest.iter().zip(rep_rest).map(slot), level, out);
         }
     }
-    Ok((acc.slots, acc.set))
+    acc
+}
+
+/// The compaction of [`slot_bits`] with `pext`, a chunk of 64 levels at a
+/// time: the bits of the levels at or above `level` gathered at the slots'.
+/// `rep`, if given, has the length of `def`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2,popcnt")]
+fn slot_bits_pext(
+    def: &[u8],
+    rep: Option<&[u8]>,
+    slot_def: u8,
+    slot_rep: u8,
+    level: u8,
+    out: &mut BitSink<'_>,
+) -> (usize, usize) {
+    let mut acc = (0, 0);
+    let (chunks, rest) = def.as_chunks::<64>();
+    let (d, bits) = mask::pad(rest);
+    match rep {
+        None => {
+            for d in chunks {
+                let is_slot = mask::ge(d, slot_def);
+                pext_chunk(d, is_slot, level, &mut acc, out);
+            }
+            pext_chunk(&d, mask::ge(&d, slot_def) & bits, level, &mut acc, out);
+        }
+        Some(rep) => {
+            let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
+            for (d, r) in chunks.iter().zip(rep_chunks) {
+                let is_slot = mask::ge(d, slot_def) & mask::le(r, slot_rep);
+                pext_chunk(d, is_slot, level, &mut acc, out);
+            }
+            let r = mask::pad(rep_rest).0;
+            let is_slot = mask::ge(&d, slot_def) & mask::le(&r, slot_rep) & bits;
+            pext_chunk(&d, is_slot, level, &mut acc, out);
+        }
+    }
+    acc
+}
+
+/// A chunk of [`slot_bits_pext`], its slots `is_slot`: adds its slots and
+/// bits set to `acc`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2,popcnt")]
+#[inline]
+fn pext_chunk(
+    d: &[u8; 64],
+    is_slot: u64,
+    level: u8,
+    acc: &mut (usize, usize),
+    out: &mut BitSink<'_>,
+) {
+    let word = std::arch::x86_64::_pext_u64(mask::ge(d, level), is_slot);
+    let k = is_slot.count_ones() as usize;
+    acc.0 += k;
+    acc.1 += word.count_ones() as usize;
+    out.push(word, k);
 }
 
 /// The slots and bits set that [`slot_bits`] appended so far.
@@ -477,7 +570,7 @@ impl Compacted {
         &mut self,
         levels: impl Iterator<Item = (u8, bool)>,
         level: u8,
-        out: &mut BooleanBufferBuilder,
+        out: &mut BitSink<'_>,
     ) {
         let mut buf = [0u8; 64];
         let mut k = 0usize;
@@ -486,17 +579,13 @@ impl Compacted {
             buf[k % 64] = d;
             k += usize::from(slot);
         }
-        let word = buf
-            .iter()
-            .enumerate()
-            .fold(0u64, |w, (i, &d)| w | (u64::from(d >= level) << i));
         let word = match k {
-            64 => word,
-            k => word & ((1u64 << k) - 1),
+            64 => mask::ge(&buf, level),
+            k => mask::ge(&buf, level) & ((1u64 << k) - 1),
         };
         self.set += word.count_ones() as usize;
         self.slots += k;
-        push_word(out, word, k);
+        out.push(word, k);
     }
 }
 
@@ -598,8 +687,8 @@ pub fn list_offsets<O: OffsetSizeTrait>(
     offsets.truncate(len - 1);
     let window = offsets.spare_capacity_mut();
     let lists = match validity.as_deref_mut() {
-        Some(v) => offset_window::<O, true>(def, rep, list, base, window, v),
-        None => offset_window::<O, false>(def, rep, list, base, window, &mut DummyBits),
+        Some(v) => offset_window_for::<O, true>(def, rep, list, base, window, v),
+        None => offset_window_for::<O, false>(def, rep, list, base, window, &mut DummyBits),
     };
     if lists != starts {
         // Unreachable: the levels counted as starts above are the starts
@@ -630,7 +719,7 @@ trait Bits {
 impl Bits for BooleanBufferBuilder {
     #[inline(always)]
     fn word(&mut self, word: u64, k: usize) {
-        push_word(self, word, k);
+        self.append_packed_range(0..k, &word.to_le_bytes());
     }
 }
 
@@ -639,6 +728,36 @@ struct DummyBits;
 impl Bits for DummyBits {
     #[inline(always)]
     fn word(&mut self, _word: u64, _k: usize) {}
+}
+
+/// [`offset_window`], with POPCNT on x86_64 if it is available: a count of
+/// the elements before each list start.
+#[inline(always)]
+fn offset_window_for<O: OffsetSizeTrait, const VALID: bool>(
+    def: Option<&[u8]>,
+    rep: &[u8],
+    list: ListLevels,
+    base: usize,
+    window: &mut [std::mem::MaybeUninit<O>],
+    bits_out: &mut impl Bits,
+) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("popcnt") {
+        #[target_feature(enable = "popcnt")]
+        fn popcnt<O: OffsetSizeTrait, const VALID: bool>(
+            def: Option<&[u8]>,
+            rep: &[u8],
+            list: ListLevels,
+            base: usize,
+            window: &mut [std::mem::MaybeUninit<O>],
+            bits_out: &mut impl Bits,
+        ) -> usize {
+            offset_window::<O, VALID>(def, rep, list, base, window, bits_out)
+        }
+        // SAFETY: POPCNT is available
+        return unsafe { popcnt::<O, VALID>(def, rep, list, base, window, bits_out) };
+    }
+    offset_window::<O, VALID>(def, rep, list, base, window, bits_out)
 }
 
 /// The loop of [`list_offsets`]: writes the elements before each list start
@@ -676,23 +795,23 @@ fn offset_window<O: OffsetSizeTrait, const VALID: bool>(
         // its repetition level is at most the elements'
         None => {
             let (chunks, rest) = rep.as_chunks::<64>();
-            let masks = |r: &[u8]| {
-                let start = mask(r.iter().map(|&r| r < list_rep));
-                let elem = mask(r.iter().map(|&r| r <= list_rep));
+            let masks = |r: &[u8; 64], bits: u64| {
+                let start = !mask::ge(r, list_rep) & bits;
+                let elem = mask::le(r, list_rep) & bits;
                 (start, elem, u64::MAX)
             };
             for r in chunks {
-                w.chunk::<O, VALID>(masks(r), window, bits_out);
+                w.chunk::<O, VALID>(masks(r, u64::MAX), window, bits_out);
             }
-            w.chunk::<O, VALID>(masks(rest), window, bits_out);
+            let (r, bits) = mask::pad(rest);
+            w.chunk::<O, VALID>(masks(&r, bits), window, bits_out);
         }
         Some(def) => {
-            let masks = |d: &[u8], r: &[u8]| {
-                let pairs = || d.iter().zip(r);
-                let start = mask(pairs().map(|(&d, &r)| (d >= slot_def) & (r < list_rep)));
-                let elem = mask(pairs().map(|(&d, &r)| (d >= elem_def) & (r <= list_rep)));
+            let masks = |d: &[u8; 64], r: &[u8; 64], bits: u64| {
+                let start = mask::ge(d, slot_def) & !mask::ge(r, list_rep) & bits;
+                let elem = mask::ge(d, elem_def) & mask::le(r, list_rep) & bits;
                 let present = match VALID {
-                    true => mask(d.iter().map(|&d| d >= present)),
+                    true => mask::ge(d, present),
                     false => 0,
                 };
                 (start, elem, present)
@@ -700,9 +819,10 @@ fn offset_window<O: OffsetSizeTrait, const VALID: bool>(
             let (chunks, rest) = def.as_chunks::<64>();
             let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
             for (d, r) in chunks.iter().zip(rep_chunks) {
-                w.chunk::<O, VALID>(masks(d, r), window, bits_out);
+                w.chunk::<O, VALID>(masks(d, r, u64::MAX), window, bits_out);
             }
-            w.chunk::<O, VALID>(masks(rest, rep_rest), window, bits_out);
+            let (d, bits) = mask::pad(rest);
+            w.chunk::<O, VALID>(masks(&d, &mask::pad(rep_rest).0, bits), window, bits_out);
         }
     }
     if let Some(slot) = window.get_mut(w.k) {
@@ -712,14 +832,6 @@ fn offset_window<O: OffsetSizeTrait, const VALID: bool>(
         bits_out.word(w.acc, w.bits);
     }
     w.k
-}
-
-/// The bits of at most 64 conditions, the first the lowest.
-#[inline(always)]
-fn mask(bits: impl Iterator<Item = bool>) -> u64 {
-    bits.take(64)
-        .enumerate()
-        .fold(0u64, |w, (i, b)| w | (u64::from(b) << i))
 }
 
 /// The state of [`offset_window`] between chunks.
