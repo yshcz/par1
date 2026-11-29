@@ -1359,7 +1359,7 @@ impl Family for Bool {
 /// (from bit 0) at a valid slot, unset at a null one.
 fn deposit_bits(dense: &[u8], slots: &Slots<'_>, out: &mut BooleanBufferBuilder) {
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("bmi2") {
+    if par1_kernel::cpu::has_fast_bmi2() {
         // SAFETY: BMI2 is available
         unsafe { deposit_bits_bmi2(dense, slots, out) };
         return;

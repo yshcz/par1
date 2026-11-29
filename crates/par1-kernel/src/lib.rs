@@ -21,6 +21,7 @@
 //!   [`delta::DeltaByteArrayDecoder`]).
 //! - [`byte_stream_split`]: `BYTE_STREAM_SPLIT` encoder and decoder
 //!   ([`byte_stream_split::ByteStreamSplitDecoder`]).
+//! - [`cpu`]: run-time facts about the CPU that pick code paths.
 //! - [`levels`]: definition and repetition level encoding and row planning,
 //!   level decoding to levels, validity and counts
 //!   ([`levels::LevelDecoder`]), and the kernels that assemble nested
@@ -49,6 +50,7 @@
 pub mod bitpack;
 mod buffers;
 pub mod byte_stream_split;
+pub mod cpu;
 pub mod delta;
 pub mod dict;
 pub mod levels;

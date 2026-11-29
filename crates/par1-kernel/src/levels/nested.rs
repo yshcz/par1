@@ -446,7 +446,7 @@ pub fn slot_bits(
     }
 
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("bmi2") && std::is_x86_feature_detected!("popcnt") {
+    if crate::cpu::has_fast_bmi2() && std::is_x86_feature_detected!("popcnt") {
         let slot_rep = levels.slot_rep;
         return Ok(append_words(out, n, |out| {
             // SAFETY: BMI2 and POPCNT are available
@@ -766,7 +766,7 @@ fn offset_window_for<O: OffsetSizeTrait, const VALID: bool>(
             offset_window::<O, VALID, false>(def, rep, list, base, window, bits_out)
         }
         if std::is_x86_feature_detected!("popcnt") {
-            if VALID && std::is_x86_feature_detected!("bmi2") {
+            if VALID && crate::cpu::has_fast_bmi2() {
                 // SAFETY: BMI2 and POPCNT are available
                 return unsafe { bmi2::<O, VALID>(def, rep, list, base, window, bits_out) };
             }
