@@ -65,6 +65,8 @@ use par1_format::errors::{ParquetError, Result};
 
 use super::binary_packed::DeltaInt;
 use crate::bitpack::unpack32_with;
+#[cfg(target_arch = "x86_64")]
+use crate::bitpack::{avx2, with_bit_width};
 use crate::buffers::reserve;
 
 /// Deltas unpacked per call of the unpack kernel: 4 groups of 32.
@@ -231,6 +233,15 @@ impl DeltaValue for i32 {
 
     #[inline]
     fn unpack(width: u8, src: &[u8], out: &mut [u32]) {
+        #[cfg(target_arch = "x86_64")]
+        if avx2_unpacks(width, src, out.len()) {
+            with_bit_width!(width, [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25],
+                // SAFETY: `avx2_unpacks` checked the features and the bytes
+                W => unsafe { avx2::unpack_u32::<W>(src.as_ptr(), out) },
+                _ => unreachable!()
+            );
+            return;
+        }
         by_width!(width, src, out, |v| v, |v: u64| v as u32);
     }
 }
@@ -260,8 +271,27 @@ impl DeltaValue for i64 {
 
     #[inline]
     fn unpack(width: u8, src: &[u8], out: &mut [u64]) {
+        #[cfg(target_arch = "x86_64")]
+        if avx2_unpacks(width, src, out.len()) {
+            with_bit_width!(width, [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25],
+                // SAFETY: `avx2_unpacks` checked the features and the bytes
+                W => unsafe { avx2::unpack_u64::<W>(src.as_ptr(), out) },
+                _ => unreachable!()
+            );
+            return;
+        }
         by_width!(width, src, out, u64::from, |v| v);
     }
+}
+
+/// Whether [`DeltaValue::unpack`] unpacks the `n` (a multiple of 32) values
+/// of `width` bits from `src` with AVX2: at 1 to 25 bits, when `src` has
+/// the 16 bytes past them that its loads read.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn avx2_unpacks(width: u8, src: &[u8], n: usize) -> bool {
+    let width = usize::from(width);
+    (1..=avx2::MAX_WIDTH).contains(&width) && avx2::unpacks(src, 0, width, n)
 }
 
 #[cold]

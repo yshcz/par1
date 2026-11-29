@@ -568,6 +568,161 @@ pub fn unpack(
     Ok(())
 }
 
+/// AVX2 unpacking of values of up to 25 bits, 8 at a time: the 4 bytes
+/// that hold each of 4 values gathered into its 32-bit lane of a 128-bit
+/// half by a byte shuffle, shifted right by its bit offset in them and
+/// masked.
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod avx2 {
+    use std::arch::x86_64::{
+        __m256i, _mm_loadu_si128, _mm256_and_si256, _mm256_castsi256_si128, _mm256_cvtepu32_epi64,
+        _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_max_epu32, _mm256_set_m128i,
+        _mm256_set1_epi32, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srlv_epi32,
+        _mm256_storeu_si256,
+    };
+
+    /// The widest values unpacked here, whose 4 bytes are within the 16
+    /// loaded for their half.
+    pub(crate) const MAX_WIDTH: usize = 25;
+
+    /// The byte shuffle and the shifts that unpack 8 values of `W` bits from
+    /// the bytes from a group of 8 on, the second half from byte
+    /// `4 * W / 8`.
+    #[repr(C, align(32))]
+    struct Consts {
+        shuffle: [u8; 32],
+        shifts: [u32; 8],
+    }
+
+    struct Width<const W: usize>;
+
+    impl<const W: usize> Width<W> {
+        /// Instantiated at every width the callers match on, but used at
+        /// [`MAX_WIDTH`] at most.
+        const CONSTS: Consts = {
+            let w = if W <= MAX_WIDTH { W } else { 1 };
+            let (mut shuffle, mut shifts) = ([0u8; 32], [0u32; 8]);
+            let mut i = 0;
+            while i < 8 {
+                let half = i / 4;
+                let bit = i * w - 8 * (half * (4 * w / 8));
+                let mut b = 0;
+                while b < 4 {
+                    shuffle[16 * half + 4 * (i % 4) + b] = (bit / 8 + b) as u8;
+                    b += 1;
+                }
+                shifts[i] = (bit % 8) as u32;
+                i += 1;
+            }
+            Consts { shuffle, shifts }
+        };
+    }
+
+    /// Whether `n` (a multiple of 8) values of `width` bits packed from
+    /// byte `start` of `data` unpack here: AVX2 is available, and `data` has
+    /// the 16 bytes past them that the loads read.
+    #[inline]
+    pub(crate) fn unpacks(data: &[u8], start: usize, width: usize, n: usize) -> bool {
+        n > 0 && start + n / 8 * width + 16 <= data.len() && std::is_x86_feature_detected!("avx2")
+    }
+
+    /// Calls `put(k, values)` with the `k`-th 8 of the `8 * groups` values of
+    /// `W` bits packed from `src` on, in 32-bit lanes.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 is available, and `src` is readable for the `groups * W` bytes
+    /// of the values and 16 more.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn for_each8<const W: usize>(
+        src: *const u8,
+        groups: usize,
+        mut put: impl FnMut(usize, __m256i),
+    ) {
+        debug_assert!(W <= MAX_WIDTH);
+        let c = &Width::<W>::CONSTS;
+        // SAFETY: the constants are of 32 bytes each; group `k` of 8 values
+        // reads 16 bytes from byte `k * W` and from `4 * W / 8` bytes past
+        // it, within the bytes of the values and the 16 after them
+        unsafe {
+            let shuffle = _mm256_loadu_si256(c.shuffle.as_ptr().cast());
+            let shifts = _mm256_loadu_si256(c.shifts.as_ptr().cast());
+            let mask = _mm256_set1_epi32(super::low_bits(W as u32) as i32);
+            for k in 0..groups {
+                let p = src.add(k * W);
+                let lo = _mm_loadu_si128(p.cast());
+                let hi = _mm_loadu_si128(p.add(4 * W / 8).cast());
+                let v = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuffle);
+                put(k, _mm256_and_si256(_mm256_srlv_epi32(v, shifts), mask));
+            }
+        }
+    }
+
+    /// Writes the `block.len()` (a multiple of 8) values of `W` bits packed
+    /// from `src` on to `block`, and returns their maximum.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 is available, and `src` is readable for the `block.len() * W / 8`
+    /// bytes of the values and 16 more.
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn unpack_max<const W: usize>(src: *const u8, block: &mut [u32]) -> u32 {
+        debug_assert!(block.len().is_multiple_of(8));
+        let out = block.as_mut_ptr();
+        let mut max = _mm256_setzero_si256();
+        // SAFETY: the caller's; value group `k` is `block[8 * k..8 * k + 8]`
+        unsafe {
+            for_each8::<W>(src, block.len() / 8, |k, v| {
+                max = _mm256_max_epu32(max, v);
+                _mm256_storeu_si256(out.add(8 * k).cast(), v);
+            });
+        }
+        let mut lanes = [0u32; 8];
+        // SAFETY: `lanes` is of 32 bytes
+        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), max) };
+        lanes.iter().fold(0, |m, &l| m.max(l))
+    }
+
+    /// Writes the `out.len()` (a multiple of 8) values of `W` bits packed
+    /// from `src` on to `out`.
+    ///
+    /// # Safety
+    ///
+    /// That of [`unpack_max`].
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn unpack_u32<const W: usize>(src: *const u8, out: &mut [u32]) {
+        debug_assert!(out.len().is_multiple_of(8));
+        let dst = out.as_mut_ptr();
+        // SAFETY: the caller's; value group `k` is `out[8 * k..8 * k + 8]`
+        unsafe {
+            for_each8::<W>(src, out.len() / 8, |k, v| {
+                _mm256_storeu_si256(dst.add(8 * k).cast(), v);
+            });
+        }
+    }
+
+    /// [`unpack_u32`] to 64-bit lanes.
+    ///
+    /// # Safety
+    ///
+    /// That of [`unpack_max`].
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn unpack_u64<const W: usize>(src: *const u8, out: &mut [u64]) {
+        debug_assert!(out.len().is_multiple_of(8));
+        let dst = out.as_mut_ptr();
+        // SAFETY: the caller's; value group `k` is `out[8 * k..8 * k + 8]`
+        unsafe {
+            for_each8::<W>(src, out.len() / 8, |k, v| {
+                let lo = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(v));
+                let hi = _mm256_cvtepu32_epi64(_mm256_extracti128_si256::<1>(v));
+                _mm256_storeu_si256(dst.add(8 * k).cast(), lo);
+                _mm256_storeu_si256(dst.add(8 * k + 4).cast(), hi);
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
