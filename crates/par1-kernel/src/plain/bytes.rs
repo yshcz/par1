@@ -301,6 +301,9 @@ unsafe fn copy_words(src: *const u8, dst: *mut u8, len: usize) {
 /// Values longer than this are copied with `memcpy`.
 const MEMCPY_LEN: usize = 256;
 
+/// The longest value stored in a byte view.
+const MAX_INLINE_VIEW: u32 = 12;
+
 /// Spans of fewer values are not checked for a uniform length.
 const MIN_UNIFORM: usize = 64;
 
@@ -478,13 +481,19 @@ pub fn encode_views<'a>(
 
     assert_eq!(view_bytes.len(), views.len() * 16);
 
-    let total: usize = views.iter().map(|&v| (v as u32 as usize) + 4).sum();
+    // A bit set in any length is set in `bits`, so `bits <= 12` means every view is
+    // inline
+    let (data_len, bits) = views.iter().fold((0, 0), |(n, bits), &v| {
+        (n + (v as u32 as usize), bits | v as u32)
+    });
+    let total = data_len + 4 * views.len();
     let first = views[0] as u32;
     let uniform = || {
         let same = |c: &[u128]| c.iter().fold(true, |ok, &v| ok & (v as u32 == first));
         views.len() >= MIN_UNIFORM && views.chunks(256).all(same)
     };
     let width = match first {
+        _ if bits <= MAX_INLINE_VIEW => 1,
         17..=32 if uniform() => 2,
         33..=64 if uniform() => 3,
         _ => 0,
@@ -493,6 +502,7 @@ pub fn encode_views<'a>(
     macro_rules! encode {
         ($stats:literal, $acc:expr) => {
             match width {
+                1 => encode_views_impl::<$stats, 1>(views, view_bytes, buffers, out, $acc, total),
                 2 => encode_views_impl::<$stats, 2>(views, view_bytes, buffers, out, $acc, total),
                 3 => encode_views_impl::<$stats, 3>(views, view_bytes, buffers, out, $acc, total),
                 _ => encode_views_impl::<$stats, 0>(views, view_bytes, buffers, out, $acc, total),
@@ -507,8 +517,9 @@ pub fn encode_views<'a>(
 }
 
 /// [`encode_views`] of `views` of `total` PLAIN bytes, of any lengths if `WIDTH` is 0,
-/// and else all of one length out of line: 17 to 32 bytes if `WIDTH` is 2, 33 to 64
-/// if 3.
+/// all inline if 1, which keeps that loop free of the out-of-line path and its
+/// registers, and else all of one length out of line: 17 to 32 bytes if `WIDTH` is 2,
+/// 33 to 64 if 3.
 #[inline(never)]
 fn encode_views_impl<'a, const STATS: bool, const WIDTH: u8>(
     views: &[u128],
@@ -549,7 +560,7 @@ fn encode_views_impl<'a, const STATS: bool, const WIDTH: u8>(
         let len = view as u32 as usize;
         debug_assert!(o + 4 + len <= total);
 
-        if WIDTH == 0 && len <= 12 {
+        if WIDTH == 1 || (WIDTH == 0 && len <= MAX_INLINE_VIEW as usize) {
             // SAFETY: `o <= total`, so `o + 16 <= total + PLAIN_SLACK` is within
             // `out`'s reserved spare capacity. Bytes `0..4 + len` of `view.to_le_bytes()`
             // are the exact 4-byte LE length prefix followed by the inline payload.
