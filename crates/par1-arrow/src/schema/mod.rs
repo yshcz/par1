@@ -10,8 +10,8 @@ pub use read::{
     parquet_to_arrow_requested,
 };
 pub use write::{
-    ARROW_SCHEMA_META_KEY, DEFAULT_SCHEMA_ROOT, PARQUET_FIELD_ID_META_KEY,
-    arrow_to_parquet_schema, embed_arrow_schema,
+    ARROW_SCHEMA_META_KEY, DEFAULT_SCHEMA_ROOT, PARQUET_FIELD_ID_META_KEY, arrow_to_parquet_schema,
+    embed_arrow_schema,
 };
 #[cfg(test)]
 pub(crate) use write::{base64_encode, tests};

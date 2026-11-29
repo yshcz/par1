@@ -102,7 +102,9 @@ fn pages_of_100(values: ArrayRef, codec: &'static str) -> Bytes {
 fn strings(n: usize, long_rows: std::ops::Range<usize>) -> Vec<String> {
     (0..n)
         .map(|i| match long_rows.contains(&i) {
-            true => format!("a value longer than twelve bytes {i}"),
+            // Of one length, so that pages of the same number of long values
+            // decompress to the same number of bytes
+            true => format!("a value longer than twelve bytes {i:04}"),
             false => format!("{:02}", i % 100),
         })
         .collect()

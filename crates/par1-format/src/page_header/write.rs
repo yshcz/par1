@@ -355,7 +355,8 @@ pub(crate) mod tests {
         i32::MAX as usize,
     ];
 
-    pub(in crate::page_header) const COUNTS: [u32; 8] = [0, 1, 63, 64, 8192, 1 << 20, 1 << 27, i32::MAX as u32];
+    pub(in crate::page_header) const COUNTS: [u32; 8] =
+        [0, 1, 63, 64, 8192, 1 << 20, 1 << 27, i32::MAX as u32];
 
     /// A zeroed body of `len` bytes; large ones are never touched, so the
     /// allocator can leave them unmapped.

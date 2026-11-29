@@ -68,7 +68,8 @@ pub mod settings;
 
 pub use column::Utf8Mode;
 pub use decoder::{
-    DecodeMetrics, RowGroupDecoder, FileDecoder, MemoryUsage, PollDecode, SkipReason, RowGroupReport,
+    DecodeMetrics, FileDecoder, MemoryUsage, PollDecode, RowGroupDecoder, RowGroupReport,
+    SkipReason,
 };
 pub use filter::{
     ArrayEvaluator, BatchEvaluator, ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter,

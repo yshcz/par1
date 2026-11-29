@@ -15,7 +15,7 @@ use helpers::*;
 use invariants::raw::{self, RawPage};
 use par1_writer::Encoding as NativeEncoding;
 use par1_writer::{
-    ParquetWriter, ColumnPath, Compression, GzipLevel, WriterProperties, WriterVersion, ZstdLevel,
+    ColumnPath, Compression, GzipLevel, ParquetWriter, WriterProperties, WriterVersion, ZstdLevel,
 };
 use parquet::basic::{Encoding, PageType};
 use parquet::file::reader::SerializedFileReader;

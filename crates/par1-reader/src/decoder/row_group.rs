@@ -12,7 +12,7 @@ use par1_format::schema::ColumnDescriptor;
 
 use super::{DecodeMetrics, RowGroupReport};
 use crate::column::{ChunkMeta, ChunkOptions, ColumnChunkDecoder, LeafDecoder};
-use crate::nested::{BatchBudget, NestedField, NestedDecoder, plan_rows};
+use crate::nested::{BatchBudget, NestedDecoder, NestedField, plan_rows};
 
 /// A leaf column a projected column is read from.
 #[derive(Debug)]

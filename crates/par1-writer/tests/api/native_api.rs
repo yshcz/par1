@@ -13,8 +13,8 @@ use par1_format::metadata::{MetadataOptions, read_footer, read_page_indexes};
 use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, Type};
 use par1_format::types::{LogicalType, Repetition, Type as PhysicalType};
 use par1_writer::{
-    ParquetWriter, ParquetWriterOptions, BloomFilterPosition, ColumnPath, Compression,
-    EnabledStatistics, FileWriter, KeyValue, LeafColumn, ParquetMetaData, RowGroupMetaData,
+    BloomFilterPosition, ColumnPath, Compression, EnabledStatistics, FileWriter, KeyValue,
+    LeafColumn, ParquetMetaData, ParquetWriter, ParquetWriterOptions, RowGroupMetaData,
     SortingColumn, WriterProperties, WriterVersion, ZstdLevel,
 };
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;

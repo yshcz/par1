@@ -364,6 +364,5 @@ impl Default for PruningOptions {
     }
 }
 
-
 #[cfg(test)]
 mod tests;

@@ -7,12 +7,12 @@ pub use read::{
     DataPageV1Fields, DataPageV2Fields, DictionaryPageFields, EncodingCode, PageHeader,
     PageHeaderOptions, PageKind, read_page_header,
 };
+#[cfg(test)]
+pub(crate) use write::tests;
 pub use write::{
     DataPageV1Header, DataPageV2Header, DictionaryPageHeader, write_data_page_v1_header,
     write_data_page_v2_header, write_dictionary_page_header,
 };
-#[cfg(test)]
-pub(crate) use write::tests;
 
 use crate::statistics::Statistics;
 use crate::thrift::{MAX_VARINT_LEN, StructWriter};
