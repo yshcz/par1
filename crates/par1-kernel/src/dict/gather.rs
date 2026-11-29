@@ -747,29 +747,14 @@ impl<O: OffsetSizeTrait> OffsetDictionary<O> {
         &self.values
     }
 
-    /// The bytes of `values` from the start of value `i`, and its length.
-    ///
-    /// # Safety
-    ///
-    /// `i` is below `self.len()`.
+    /// The offsets and the values, as slices that a loop keeps in registers
+    /// while it stores bytes, which may alias the fields of `self`.
     #[inline(always)]
-    unsafe fn value_unchecked(&self, i: u32) -> (&[u8], usize) {
-        let i = i as usize;
-        // SAFETY: `i + 1` is an offset, as the caller guarantees, and the
-        // offsets ascend within `values`, as `try_new` checked
-        unsafe {
-            let start = self.offsets.get_unchecked(i).as_usize();
-            let end = self.offsets.get_unchecked(i + 1).as_usize();
-            (self.values.get_unchecked(start..), end - start)
+    fn parts(&self) -> Parts<'_, O> {
+        Parts {
+            offsets: &self.offsets,
+            values: &self.values,
         }
-    }
-
-    /// [`Self::value_unchecked`], or an error if `i` is out of range.
-    #[inline(always)]
-    fn value(&self, i: u32) -> Result<(&[u8], usize)> {
-        check_max(i, self.len())?;
-        // SAFETY: `i < self.len()`
-        Ok(unsafe { self.value_unchecked(i) })
     }
 
     /// The same dictionary as views into its values buffer, the only buffer
@@ -804,6 +789,45 @@ impl<O: OffsetSizeTrait> OffsetDictionary<O> {
     }
 }
 
+/// The offsets and values of an [`OffsetDictionary`].
+#[derive(Clone, Copy)]
+struct Parts<'a, O> {
+    offsets: &'a [O],
+    values: &'a [u8],
+}
+
+impl<O: OffsetSizeTrait> Parts<'_, O> {
+    fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    /// The bytes of `values` from the start of value `i`, and its length.
+    ///
+    /// # Safety
+    ///
+    /// `i` is below `self.len()`.
+    #[inline(always)]
+    unsafe fn value_unchecked(&self, i: u32) -> (&[u8], usize) {
+        let i = i as usize;
+        // SAFETY: `i + 1` is an offset, as the caller guarantees, and the
+        // offsets ascend within `values`, as `OffsetDictionary::try_new`
+        // checked
+        unsafe {
+            let start = self.offsets.get_unchecked(i).as_usize();
+            let end = self.offsets.get_unchecked(i + 1).as_usize();
+            (self.values.get_unchecked(start..), end - start)
+        }
+    }
+
+    /// [`Self::value_unchecked`], or an error if `i` is out of range.
+    #[inline(always)]
+    fn value(&self, i: u32) -> Result<(&[u8], usize)> {
+        check_max(i, self.len())?;
+        // SAFETY: `i < self.len()`
+        Ok(unsafe { self.value_unchecked(i) })
+    }
+}
+
 /// Appends the values of `dict` that the indices of `indices` select to an
 /// offsets buffer and a values buffer, copying their bytes, as many as fit: at
 /// most `max_bytes` bytes of values in all, and offsets that fit `O`. Returns
@@ -820,6 +844,7 @@ pub fn gather_bytes<D: OffsetSizeTrait, O: OffsetSizeTrait>(
     values: &mut Vec<u8>,
 ) -> Result<usize> {
     check_indices(indices, dict.len())?;
+    let dict = dict.parts();
     let mut out = ByteOut::new(offsets, values, indices.len(), max_bytes)?;
     for &i in indices {
         // SAFETY: every index is below `dict.len()`
@@ -843,6 +868,7 @@ pub fn decode_dict_bytes<D: OffsetSizeTrait, O: OffsetSizeTrait>(
     offsets: &mut Vec<O>,
     values: &mut Vec<u8>,
 ) -> Result<usize> {
+    let dict = dict.parts();
     let mut out = ByteOut::new(offsets, values, n, max_bytes)?;
     let bit_width = indices.bit_width();
     let mut block = [0u32; BLOCK];

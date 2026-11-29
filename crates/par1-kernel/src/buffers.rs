@@ -261,6 +261,12 @@ pub(crate) fn offset_room<O: OffsetSizeTrait>(base: usize, max_bytes: usize) -> 
 /// Dropping it without [`Self::finish`] restores both buffers to their
 /// lengths on entry, so that every early return of an error leaves them as
 /// they were.
+///
+/// The state that [`Self::push`] changes is kept in its own fields, with
+/// raw pointers into the buffers, rather than in the `Vec`s, and its slow
+/// paths take the `Vec`s alone: then nothing takes the address of a
+/// `ByteOut`, its fields stay in registers, and no store of a value's bytes
+/// (which may alias anything) makes them be read again from memory.
 pub(crate) struct ByteOut<'a, O: OffsetSizeTrait> {
     offsets: &'a mut Vec<O>,
     values: &'a mut Vec<u8>,
@@ -276,13 +282,41 @@ pub(crate) struct ByteOut<'a, O: OffsetSizeTrait> {
     /// The bytes that may be appended without growing `values`:
     /// `min(room, capacity - base - SLACK)`, at least `used`.
     fast: usize,
+    /// `values.as_mut_ptr() + base`, until `values` grows.
+    dst: *mut u8,
+    /// The offsets written, past the length of `offsets` (which is set when
+    /// done) from `had`, and its pointer and capacity until it grows.
+    len: usize,
+    off: *mut O,
+    cap: usize,
     done: bool,
+}
+
+/// Grows `values`, whose first `keep` bytes are initialized, to have room
+/// for `len` bytes and [`SLACK`] after them.
+#[cold]
+#[inline(never)]
+fn grow_values(values: &mut Vec<u8>, keep: usize, len: usize) -> Result<()> {
+    // SAFETY: the `keep` bytes are initialized, and within the capacity;
+    // they are kept by a reallocation as part of the length
+    unsafe { values.set_len(keep) };
+    reserve(values, len.saturating_add(SLACK))
+}
+
+/// Grows `offsets`, whose first `len` offsets are initialized, by one.
+#[cold]
+#[inline(never)]
+fn grow_offsets<O>(offsets: &mut Vec<O>, len: usize) -> Result<()> {
+    // SAFETY: as in `grow_values`
+    unsafe { offsets.set_len(len) };
+    reserve(offsets, 1)
 }
 
 impl<'a, O: OffsetSizeTrait> ByteOut<'a, O> {
     /// Starts appending values of at most `max_bytes` bytes in all to
     /// `offsets`, which ends with `values.len()` or is empty and then gets
     /// that offset first, reserving for `n` of them.
+    #[inline(always)]
     pub(crate) fn new(
         offsets: &'a mut Vec<O>,
         values: &'a mut Vec<u8>,
@@ -290,17 +324,11 @@ impl<'a, O: OffsetSizeTrait> ByteOut<'a, O> {
         max_bytes: usize,
     ) -> Result<Self> {
         let base = values.len();
-        if offsets.last().is_some_and(|o| o.as_usize() != base) {
-            return Err(ParquetError::InvalidInput(format!(
-                "offsets end at {:?}, not at the {base} bytes of values",
-                offsets.last()
-            )));
-        }
-        if base > max_offset::<O>() {
-            return Err(ParquetError::InvalidInput(format!(
-                "{base} bytes of values overflow {}-bit offsets",
-                8 * size_of::<O>()
-            )));
+        if offsets.last().is_some_and(|o| o.as_usize() != base) || base > max_offset::<O>() {
+            return Err(stale_offsets::<O>(
+                offsets.last().map(|o| o.as_usize()),
+                base,
+            ));
         }
 
         let had = offsets.len();
@@ -314,6 +342,11 @@ impl<'a, O: OffsetSizeTrait> ByteOut<'a, O> {
         let fast = room.min((values.capacity() - base).saturating_sub(SLACK));
         Ok(Self {
             first: offsets.len() - 1,
+            len: offsets.len(),
+            off: offsets.as_mut_ptr(),
+            cap: offsets.capacity(),
+            // SAFETY: `base` is the length of `values`, within its capacity
+            dst: unsafe { values.as_mut_ptr().add(base) },
             offsets,
             values,
             had,
@@ -331,80 +364,110 @@ impl<'a, O: OffsetSizeTrait> ByteOut<'a, O> {
     /// Bytes of `src` after the value make the copy of a short one cheaper.
     #[inline(always)]
     pub(crate) fn push(&mut self, src: &[u8], len: usize) -> Result<bool> {
-        if len > self.fast - self.used && !self.grow(len)? {
-            return Ok(false);
+        if len > self.fast - self.used {
+            if len > self.room - self.used {
+                return Ok(false);
+            }
+            grow_values(self.values, self.base + self.used, len)?;
+            // SAFETY: `base` is within the capacity of `values`
+            self.dst = unsafe { self.values.as_mut_ptr().add(self.base) };
+            self.fast = self
+                .room
+                .min((self.values.capacity() - self.base).saturating_sub(SLACK));
+        }
+        if self.len == self.cap {
+            grow_offsets(self.offsets, self.len)?;
+            self.off = self.offsets.as_mut_ptr();
+            self.cap = self.offsets.capacity();
         }
 
-        // SAFETY: `base + fast + SLACK` is within the capacity of `values`,
-        // and `used + len <= fast` (or `grow` made it so), so the copy below
-        // of `len` bytes, or 16 if `len <= 16`, writes within it
-        let dst = unsafe { self.values.as_mut_ptr().add(self.base + self.used) };
+        // SAFETY: `dst + fast + SLACK` is within the capacity of `values`,
+        // and `used + len <= fast` (or the growth above made it so), so the
+        // copy below of `len` bytes, or 16 if `len <= 16`, writes within it
+        let dst = unsafe { self.dst.add(self.used) };
         match src.first_chunk::<16>() {
             // SAFETY: as above
             Some(block) if len <= 16 => unsafe { dst.cast::<[u8; 16]>().write_unaligned(*block) },
             _ => {
-                let value = src.get(..len).ok_or_else(|| {
-                    ParquetError::General(format!("value of {len} bytes past its source"))
-                })?;
+                let value = src.get(..len).ok_or_else(|| past_source(len))?;
                 // SAFETY: as above
                 unsafe { copy_value(value, dst) };
             }
         }
 
         self.used += len;
-        self.offsets.push(O::usize_as(self.base + self.used));
+        // SAFETY: `len < cap`, checked above, and `off` points to the
+        // `cap` offsets of `offsets`
+        unsafe {
+            self.off
+                .add(self.len)
+                .write(O::usize_as(self.base + self.used))
+        };
+        self.len += 1;
         Ok(true)
     }
 
-    /// Makes room for a value of `len` bytes, or returns `false` if it does
-    /// not fit the room left.
-    #[cold]
-    #[inline(never)]
-    fn grow(&mut self, len: usize) -> Result<bool> {
-        if len > self.room - self.used {
-            return Ok(false);
+    /// Sets the lengths of both buffers to what was appended.
+    #[inline(always)]
+    fn set_lens(&mut self) {
+        // SAFETY: the `used` bytes after `base` and the `len` offsets are
+        // initialized, and within the capacities
+        unsafe {
+            self.values.set_len(self.base + self.used);
+            self.offsets.set_len(self.len);
         }
-
-        // SAFETY: the `used` bytes after `base` are initialized, and within
-        // the capacity; they are kept by a reallocation as part of the length
-        unsafe { self.values.set_len(self.base + self.used) };
-        reserve(self.values, len.saturating_add(SLACK))?;
-        self.fast = self
-            .room
-            .min((self.values.capacity() - self.base).saturating_sub(SLACK));
-        Ok(true)
     }
 
     /// The number of values appended.
     pub(crate) fn len(&self) -> usize {
-        self.offsets.len() - 1 - self.first
+        self.len - 1 - self.first
     }
 
     /// The length of the values buffer on entry, the bytes of the values
     /// appended, and the offsets of their starts.
     pub(crate) fn appended(&mut self) -> (usize, &[u8], &[O]) {
-        // SAFETY: as in `grow`
-        unsafe { self.values.set_len(self.base + self.used) };
-        let starts = &self.offsets[self.first..self.offsets.len() - 1];
+        self.set_lens();
+        let starts = &self.offsets[self.first..self.len - 1];
         (self.base, &self.values[self.base..], starts)
     }
 
     /// Keeps the values appended, and returns their number.
+    #[inline(always)]
     pub(crate) fn finish(mut self) -> usize {
-        // SAFETY: as in `grow`
-        unsafe { self.values.set_len(self.base + self.used) };
+        self.set_lens();
         self.done = true;
         self.len()
     }
 }
 
 impl<O: OffsetSizeTrait> Drop for ByteOut<'_, O> {
+    #[inline(always)]
     fn drop(&mut self) {
         if !self.done {
+            // The lengths are at least those on entry
             self.offsets.truncate(self.had);
             self.values.truncate(self.base);
         }
     }
+}
+
+#[cold]
+fn stale_offsets<O>(last: Option<usize>, base: usize) -> ParquetError {
+    match last {
+        Some(last) if last != base => ParquetError::InvalidInput(format!(
+            "offsets end at {:?}, not at the {base} bytes of values",
+            Some(last)
+        )),
+        _ => ParquetError::InvalidInput(format!(
+            "{base} bytes of values overflow {}-bit offsets",
+            8 * size_of::<O>()
+        )),
+    }
+}
+
+#[cold]
+fn past_source(len: usize) -> ParquetError {
+    ParquetError::General(format!("value of {len} bytes past its source"))
 }
 
 #[cfg(test)]
