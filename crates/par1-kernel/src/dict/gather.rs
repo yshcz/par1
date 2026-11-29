@@ -406,6 +406,14 @@ where
     reserve(out, len)?;
     let start = out.len();
     let dst = out.spare_capacity_mut().as_mut_ptr().cast::<S::Out>();
+    #[cfg(target_arch = "x86_64")]
+    if crate::spread::spreads_vectors::<S::Out>() {
+        // SAFETY: `dst` is writable for the `len` slots after the reserve
+        unsafe { decode_dense_spaced(indices, dict, validity, dst)? };
+        // SAFETY: the decode initialized the `len` slots after the length
+        unsafe { out.set_len(start + len) };
+        return Ok(());
+    }
     let mut block = [0u32; SPACED_BLOCK];
     let mut at = 0;
     while at < len {
@@ -425,6 +433,41 @@ where
 
     // SAFETY: the loop initialized the `len` slots after the length
     unsafe { out.set_len(start + len) };
+    Ok(())
+}
+
+/// [`decode_spaced_with`] a block of slots at a time: the values of its
+/// valid slots decoded to a buffer as [`decode_to`] does (an RLE run of
+/// indices a fill), then spread to `dst`, which beats gathering at each
+/// valid slot where [`crate::spread::scatter_dense`] spreads a vector at a time.
+///
+/// # Safety
+///
+/// `dst` is writable for `validity.len()` values; on success every one is
+/// written.
+#[cfg(target_arch = "x86_64")]
+unsafe fn decode_dense_spaced<S: Source + ?Sized>(
+    indices: &mut HybridDecoder<'_>,
+    dict: &S,
+    validity: &Validity<'_>,
+    dst: *mut S::Out,
+) -> Result<()>
+where
+    S::Out: Default,
+{
+    let len = validity.len();
+    let mut buf = [MaybeUninit::<S::Out>::uninit(); SPACED_BLOCK];
+    let mut at = 0;
+    while at < len {
+        let part = validity.slice(at, (len - at).min(SPACED_BLOCK));
+        let dense = &mut buf[..part.valid()];
+        decode_to(indices, dict, dense)?;
+        // SAFETY: `dst` is writable for the `len` slots, of which `part`
+        // covers `at..at + part.len()`; `decode_to` wrote the
+        // `part.valid()` dense values
+        unsafe { crate::spread::scatter_dense(&part, dst.add(at), dense.as_ptr().cast()) };
+        at += part.len();
+    }
     Ok(())
 }
 

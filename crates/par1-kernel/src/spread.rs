@@ -257,6 +257,13 @@ pub(crate) unsafe fn scatter_dense<T: Copy + Default>(
     unsafe { scatter(validity, dst, |k| src.add(k).read_unaligned()) };
 }
 
+/// Whether [`scatter_dense`] spreads values of `T` a vector at a time.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn spreads_vectors<T: Copy + Default>() -> bool {
+    avx2::applies::<T>()
+}
+
 /// AVX2 spreading of values of 4 and 8 bytes: a mixed word spreads a group
 /// of 8 (or 4) slots at a time with one load of the dense values that follow
 /// and a permutation of them to the valid slots, whose indices and null
