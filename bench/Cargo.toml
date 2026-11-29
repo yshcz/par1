@@ -10,7 +10,7 @@ rust-version = { workspace = true }
 publish = false
 
 [dev-dependencies]
-par1 = { version = "0.1.0", path = "../par1", features = ["reader"] }
+par1 = { version = "0.1.0", path = "../crates/par1", features = ["reader"] }
 par1-compress = { workspace = true, features = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
 par1-kernel = { workspace = true }
 par1-format = { workspace = true }

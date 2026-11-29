@@ -64,7 +64,7 @@ An `arrow-rs`-compatible, alternative Apache Parquet implementation in Rust.
 
 ```toml
 [dependencies]
-par1 = { path = "par1" }
+par1 = { path = "crates/par1" }
 arrow-array = "60.2"
 arrow-schema = "60.2"
 ```

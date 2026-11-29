@@ -6,7 +6,7 @@ description = "Arrow-rs compatible, alternative Apache Parquet implementation"
 authors = { workspace = true }
 repository = { workspace = true }
 documentation = "https://docs.rs/par1"
-readme = "../README.md"
+readme = "../../README.md"
 categories = { workspace = true }
 keywords = { workspace = true }
 edition = { workspace = true }

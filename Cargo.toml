@@ -1,14 +1,14 @@
 [workspace]
 members = [
-    "par1",
-    "par1-format",
-    "par1-kernel",
-    "par1-compress",
-    "par1-arrow",
-    "par1-writer",
-    "par1-reader",
-    "par1-compat",
-    "par1-bench",
+    "crates/par1",
+    "crates/par1-format",
+    "crates/par1-kernel",
+    "crates/par1-compress",
+    "crates/par1-arrow",
+    "crates/par1-writer",
+    "crates/par1-reader",
+    "crates/par1-compat",
+    "bench",
 ]
 resolver = "3"
 
@@ -23,13 +23,13 @@ edition = "2024"
 rust-version = "1.97"
 
 [workspace.dependencies]
-par1-format = { version = "0.1.0", path = "./par1-format" }
-par1-kernel = { version = "0.1.0", path = "./par1-kernel" }
-par1-compress = { version = "0.1.0", path = "./par1-compress", default-features = false }
-par1-arrow = { version = "0.1.0", path = "./par1-arrow" }
-par1-writer = { version = "0.1.0", path = "./par1-writer", default-features = false }
-par1-reader = { version = "0.1.0", path = "./par1-reader", default-features = false }
-par1-compat = { version = "0.1.0", path = "./par1-compat", default-features = false }
+par1-format = { version = "0.1.0", path = "./crates/par1-format" }
+par1-kernel = { version = "0.1.0", path = "./crates/par1-kernel" }
+par1-compress = { version = "0.1.0", path = "./crates/par1-compress", default-features = false }
+par1-arrow = { version = "0.1.0", path = "./crates/par1-arrow" }
+par1-writer = { version = "0.1.0", path = "./crates/par1-writer", default-features = false }
+par1-reader = { version = "0.1.0", path = "./crates/par1-reader", default-features = false }
+par1-compat = { version = "0.1.0", path = "./crates/par1-compat", default-features = false }
 arrow = { version = "60.2.0", default-features = false }
 arrow-array = "60.2.0"
 arrow-buffer = "60.2.0"
