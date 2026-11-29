@@ -18,6 +18,12 @@
 //! their own expressions into these `Send + Sync` evaluators so one filter
 //! instance can be shared across [`RowGroupDecoder`](crate::RowGroupDecoder)s.
 
+pub(crate) mod compile;
+pub(crate) mod eval;
+
+#[cfg(test)]
+mod tests;
+
 use std::fmt;
 use std::sync::Arc;
 
