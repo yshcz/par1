@@ -565,22 +565,13 @@ impl Frontier {
                     None => {
                         let to = if nullable { level + 1 } else { level };
 
+                        // A select rather than a store under a branch, which
+                        // vectorizes
                         for d in &mut def {
-                            if *d == REACHED {
-                                *d = to;
-                            }
+                            *d = if *d == REACHED { to } else { *d };
                         }
                     }
-                    Some(v) if this.aligned => {
-                        let mut bytes = vec![0; v.len()];
-                        spread_bits(v, level, &mut bytes);
-
-                        for (d, b) in def.iter_mut().zip(bytes) {
-                            if *d == REACHED {
-                                *d = b;
-                            }
-                        }
-                    }
+                    Some(v) if this.aligned => fill_aligned(&mut def, v, level),
                     Some(v) => {
                         let bits = reached_validity(this.reached_slots(), v, this.start);
                         fill_reached(&mut def, &bits, level);
@@ -643,17 +634,71 @@ fn for_each_slot(
     }
 }
 
+/// The bytes of `levels` that are [`REACHED`] (0xFF) as 0xFF, the others as 0.
+#[inline(always)]
+fn reached_bytes(levels: u64) -> u64 {
+    const LOW: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    // The high bit of each byte of `!levels` that is zero, exactly
+    let x = !levels;
+    let high = !(((x & LOW) + LOW) | x | LOW);
+    (high >> 7) * 0xFF
+}
+
+/// Sets each [`REACHED`] level `def[i]` to `level` plus bit `i` of `bits`,
+/// eight levels at a time.
+fn fill_aligned(def: &mut [u8], bits: &BooleanBuffer, level: u8) {
+    debug_assert_eq!(def.len(), bits.len());
+    let base = u64::from(level) * 0x0101_0101_0101_0101;
+    let chunks = BitChunks::new(bits.values(), bits.offset(), bits.len());
+    let (words, tail) = def.as_chunks_mut::<64>();
+
+    for (dst, word) in words.iter_mut().zip(chunks.iter()) {
+        for (k, d) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let levels = u64::from_le_bytes(*d);
+            let reached = reached_bytes(levels);
+            let to = SPREAD[(word >> (8 * k)) as u8 as usize] + base;
+            *d = ((levels & !reached) | (to & reached)).to_le_bytes();
+        }
+    }
+
+    let rem = chunks.remainder_bits();
+
+    for (i, d) in tail.iter_mut().enumerate() {
+        let to = level + ((rem >> i) & 1) as u8;
+        *d = if *d == REACHED { to } else { *d };
+    }
+}
+
 /// Sets each [`REACHED`] level of `def` to `level` plus the next of `bits`,
 /// a byte of 0 or 1 per reaching entry, in order.
 fn fill_reached(def: &mut [u8], bits: &[u8], level: u8) {
     // `bits` has a trailing 0, so that `k` stays in bounds
     let mut k = 0;
-    for d in def.iter_mut() {
+    let fill = |d: &mut u8, k: &mut usize| {
         let reached = *d == REACHED;
-        let to = level + bits[k];
+        let to = level + bits[*k];
         *d = if reached { to } else { *d };
-        k += usize::from(reached);
+        *k += usize::from(reached);
+    };
+
+    let base = u64::from(level) * 0x0101_0101_0101_0101;
+    let (chunks, tail) = def.as_chunks_mut::<8>();
+
+    // Most runs of 8 entries all reach the leaf, or none does
+    for d in chunks {
+        match reached_bytes(u64::from_le_bytes(*d)) {
+            0 => {}
+            u64::MAX => {
+                // The 8 entries reach, so `bits` has 8 bytes from `k`
+                let b = bits[k..k + 8].first_chunk().expect("8 bytes");
+                *d = (u64::from_le_bytes(*b) + base).to_le_bytes();
+                k += 8;
+            }
+            _ => d.iter_mut().for_each(|d| fill(d, &mut k)),
+        }
     }
+
+    tail.iter_mut().for_each(|d| fill(d, &mut k));
 }
 
 /// What the entry of a list node is.
@@ -1304,4 +1349,64 @@ fn list_node<O: Offsets + ?Sized>(
     let validity = validity.filter(|_| nullable);
     let child_frontier = frontier.list(offsets, validity, nullable, layer)?;
     visit(child, values, child_frontier, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fills_match_a_scan() {
+        // A small xorshift, as this crate has no `rand`
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for len in (0..=70).chain([127, 128, 129, 1000]) {
+            for (offset, ended) in [(0, 4), (3, 4), (64, 4), (0, 32), (5, 32)] {
+                let bits: Vec<bool> = (0..offset + len).map(|_| next() & 1 == 1).collect();
+                let bits = BooleanBuffer::from(bits).slice(offset, len);
+                let def: Vec<u8> = (0..len)
+                    .map(|_| match next() % ended {
+                        0 => [0, 1, 0x7F, 0x80, MAX_LEVEL][(next() % 5) as usize],
+                        _ => REACHED,
+                    })
+                    .collect();
+                let expected: Vec<u8> = (def.iter().enumerate())
+                    .map(|(i, &d)| {
+                        if d == REACHED {
+                            5 + u8::from(bits.value(i))
+                        } else {
+                            d
+                        }
+                    })
+                    .collect();
+                let mut got = def.clone();
+                fill_aligned(&mut got, &bits, 5);
+                assert_eq!(got, expected, "{len} levels from bit {offset}");
+
+                // The bits of the reaching entries only, in order
+                let reaching = def.iter().map(|&d| usize::from(d == REACHED)).sum();
+                let mut dense: Vec<u8> = (0..reaching).map(|_| (next() & 1) as u8).collect();
+                let mut k = 0;
+                let expected: Vec<u8> = (def.iter())
+                    .map(|&d| match d {
+                        REACHED => {
+                            k += 1;
+                            5 + dense[k - 1]
+                        }
+                        d => d,
+                    })
+                    .collect();
+                dense.push(0);
+                let mut got = def.clone();
+                fill_reached(&mut got, &dense, 5);
+                assert_eq!(got, expected, "{len} levels, compacted");
+            }
+        }
+    }
 }
