@@ -31,23 +31,59 @@ use rand::{RngExt, SeedableRng};
 unsafe extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
     fn getpagesize() -> i32;
 }
 
-/// `bytes` copied so that its last byte is the last before an inaccessible page. The
-/// mapping is leaked.
-fn guarded(bytes: &[u8]) -> &'static [u8] {
-    // SAFETY: libc calls on a fresh anonymous mapping, which is never unmapped
+#[cfg(target_os = "macos")]
+const MAP_ANON: i32 = 0x1000;
+#[cfg(not(target_os = "macos"))]
+const MAP_ANON: i32 = 0x20;
+const MAP_PRIVATE: i32 = 0x02;
+
+/// A copy of bytes whose last byte is the last before an inaccessible page, unmapped
+/// when dropped: the cases map more buffers than a process may keep on Linux.
+struct Guarded {
+    base: *mut u8,
+    len: usize,
+    start: *const u8,
+    bytes: usize,
+}
+
+impl std::ops::Deref for Guarded {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: the mapping holds `bytes` initialized bytes from `start` until dropped
+        unsafe { std::slice::from_raw_parts(self.start, self.bytes) }
+    }
+}
+
+impl Drop for Guarded {
+    fn drop(&mut self) {
+        // SAFETY: `base` and `len` are a mapping of `mmap` that nothing refers to now
+        assert_eq!(unsafe { munmap(self.base, self.len) }, 0);
+    }
+}
+
+/// `bytes` copied so that its last byte is the last before an inaccessible page.
+fn guarded(bytes: &[u8]) -> Guarded {
+    // SAFETY: libc calls on a fresh anonymous mapping
     unsafe {
         let page = getpagesize() as usize;
         let data_pages = bytes.len().div_ceil(page).max(1);
         let len = (data_pages + 1) * page;
-        let base = mmap(std::ptr::null_mut(), len, 3, 0x02 | 0x1000, -1, 0);
+        let base = mmap(std::ptr::null_mut(), len, 3, MAP_PRIVATE | MAP_ANON, -1, 0);
         assert!(!base.is_null() && base as isize != -1);
         assert_eq!(mprotect(base.add(len - page), page, 0), 0);
         let start = base.add(len - page - bytes.len());
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), start, bytes.len());
-        std::slice::from_raw_parts(start, bytes.len())
+        Guarded {
+            base,
+            len,
+            start,
+            bytes: bytes.len(),
+        }
     }
 }
 
@@ -124,6 +160,7 @@ fn run(
 
         bytes.extend(std::iter::repeat_n(0x55, tail));
         let data = guarded(&bytes);
+        let data: &[u8] = &data;
         let mut keys = vec![];
 
         match mode {

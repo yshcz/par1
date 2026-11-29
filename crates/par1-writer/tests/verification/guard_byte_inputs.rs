@@ -23,6 +23,12 @@ unsafe extern "C" {
     fn getpagesize() -> i32;
 }
 
+#[cfg(target_os = "macos")]
+const MAP_ANON: i32 = 0x1000;
+#[cfg(not(target_os = "macos"))]
+const MAP_ANON: i32 = 0x20;
+const MAP_PRIVATE: i32 = 0x02;
+
 /// A buffer of `bytes` whose last byte is the last before an inaccessible page; the
 /// mapping is leaked.
 fn guarded(bytes: &[u8]) -> Buffer {
@@ -30,7 +36,7 @@ fn guarded(bytes: &[u8]) -> Buffer {
     unsafe {
         let page = getpagesize() as usize;
         let len = (bytes.len().div_ceil(page).max(1) + 1) * page;
-        let base = mmap(std::ptr::null_mut(), len, 3, 0x02 | 0x1000, -1, 0);
+        let base = mmap(std::ptr::null_mut(), len, 3, MAP_PRIVATE | MAP_ANON, -1, 0);
         assert!(!base.is_null() && base as isize != -1);
         assert_eq!(mprotect(base.add(len - page), page, 0), 0);
 
