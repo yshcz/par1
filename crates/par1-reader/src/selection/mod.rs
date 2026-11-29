@@ -1,6 +1,17 @@
 //! Row-level selection masks ([`RowSelection`], [`RowSelector`]) representing
 //! runs of selected and skipped rows within a row group.
 
+mod window;
+
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_imports,
+        reason = "micro-window selection foundation; wired into RowGroupDecoder by follow-up pruning commits"
+    )
+)]
+pub(crate) use window::{SelectionCursor, WindowSelection};
+
 use std::ops::Range;
 
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
@@ -194,6 +205,96 @@ impl RowSelection {
         b.finish()
     }
 
+    /// Keeps at most `take_selected` selected rows after skipping the first
+    /// `skip_selected` selected rows, preserving [`Self::total_rows`] in
+    /// row-group-local coordinates (dropped selected rows become skipped runs).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "macro selection helper; wired by offset/limit pushdown"
+        )
+    )]
+    pub(crate) fn slice_selected(&self, skip_selected: usize, take_selected: usize) -> Self {
+        if take_selected == 0 || skip_selected >= self.selected {
+            return Self::none(self.total);
+        }
+        if skip_selected == 0 && take_selected >= self.selected {
+            return self.clone();
+        }
+        let mut out = Self::default();
+        let mut skip_left = skip_selected;
+        let mut take_left = take_selected;
+        for r in &self.selectors {
+            if r.skip {
+                out.push(r.count, true);
+                continue;
+            }
+            let mut rem = r.count;
+            if skip_left > 0 {
+                let s = rem.min(skip_left);
+                out.push(s, true);
+                skip_left -= s;
+                rem -= s;
+            }
+            if rem > 0 && take_left > 0 {
+                let t = rem.min(take_left);
+                out.push(t, false);
+                take_left -= t;
+                rem -= t;
+            }
+            if rem > 0 {
+                out.push(rem, true);
+            }
+        }
+        out
+    }
+
+    /// Maps page row ranges `(first_row_index, row_count)` and a parallel
+    /// `keep` mask into a normalized `RowSelection` of length `total_rows`.
+    ///
+    /// Runs in O(pages) without sorting when `page_ranges` are ordered and
+    /// non-overlapping (the standard `OffsetIndex` layout), and falls back to
+    /// [`Self::from_ranges`] for unsorted or overlapping inputs.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "macro selection helper; wired by page-index pruning"
+        )
+    )]
+    pub(crate) fn from_page_mask(
+        total_rows: usize,
+        page_ranges: &[(usize, usize)],
+        keep: &[bool],
+    ) -> Self {
+        debug_assert_eq!(page_ranges.len(), keep.len());
+        let mut out = Self::default();
+        let mut at = 0usize;
+        for (&(first, count), &kept) in page_ranges.iter().zip(keep) {
+            if !kept || count == 0 || first >= total_rows {
+                continue;
+            }
+            let end = first.saturating_add(count).min(total_rows);
+            if first < at {
+                // Out-of-order or overlapping pages: normalize via `from_ranges`.
+                return Self::from_ranges(
+                    total_rows,
+                    page_ranges
+                        .iter()
+                        .zip(keep)
+                        .filter(|&(_, &k)| k)
+                        .map(|(&(f, c), _)| f..f.saturating_add(c)),
+                );
+            }
+            out.push(first - at, true);
+            out.push(end - first, false);
+            at = end;
+        }
+        out.push(total_rows - at, true);
+        out
+    }
+
     /// Appends `count` rows, merged into the last run if of the same kind.
     fn push(&mut self, count: usize, skip: bool) {
         let count = count.min(usize::MAX - self.total);
@@ -230,6 +331,7 @@ impl RowSelection {
 }
 
 /// A cursor over runs that takes rows from them in any amounts.
+#[derive(Debug, Clone)]
 struct Runs<'a> {
     rest: &'a [RowSelector],
     /// The rows of `rest[0]` taken already.
