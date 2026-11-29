@@ -53,10 +53,50 @@ fn min_max_by_key<T: Copy, K: Copy + Ord>(
         return None;
     }
 
-    Some(values.iter().fold((highest, lowest), |(min, max), v| {
+    Some(fold_min_max(values, key, lowest, highest))
+}
+
+/// The min and max of `key(v)` over `values`, and of `highest` and `lowest`.
+#[inline(always)]
+fn fold_min_max<T: Copy, K: Copy + Ord>(
+    values: &[T],
+    key: impl Fn(T) -> K,
+    lowest: K,
+    highest: K,
+) -> (K, K) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU supports AVX2
+        return unsafe { fold_min_max_avx2(values, key, lowest, highest) };
+    }
+
+    fold_min_max_portable(values, key, lowest, highest)
+}
+
+#[inline(always)]
+fn fold_min_max_portable<T: Copy, K: Copy + Ord>(
+    values: &[T],
+    key: impl Fn(T) -> K,
+    lowest: K,
+    highest: K,
+) -> (K, K) {
+    values.iter().fold((highest, lowest), |(min, max), v| {
         let k = key(*v);
         (min.min(k), max.max(k))
-    }))
+    })
+}
+
+/// [`fold_min_max_portable`] with AVX2, whose 64-bit compares and 32-bit min and
+/// max the x86-64 baseline lacks.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn fold_min_max_avx2<T: Copy, K: Copy + Ord>(
+    values: &[T],
+    key: impl Fn(T) -> K,
+    lowest: K,
+    highest: K,
+) -> (K, K) {
+    fold_min_max_portable(values, key, lowest, highest)
 }
 
 /// Min and max of PLAIN-encoded `INT32` values.
@@ -134,10 +174,8 @@ macro_rules! float_min_max {
         let is_nan = |v: $uint| v & ABS_MASK > INF_BITS;
         let fold = |(min, max): ($int, $int), k: $int| (min.min(k), max.max(k));
         let identity = (<$int>::MAX, <$int>::MIN);
-        let (mut min, mut max) = $values
-            .iter()
-            .map(|v| key(bits(*v) as $int))
-            .fold(identity, fold);
+        let (mut min, mut max) =
+            fold_min_max($values, |v| key(bits(v) as $int), <$int>::MIN, <$int>::MAX);
         // A NaN's key is below that of -inf (negative NaN) or above that of
         // +inf, and every other key is between them, so the fold over all
         // values is final without NaN. With only NaN, every value counts too.
@@ -403,6 +441,35 @@ mod tests {
 
     fn lengths() -> impl Iterator<Item = usize> {
         (0..=40).chain([63, 64, 65, 127, 128, 129, 1000, 4097])
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_fold_matches_portable() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+
+        fn check<T: Copy, K: Copy + Ord + Debug>(
+            values: &[T],
+            key: impl Fn(T) -> K + Copy,
+            lo: K,
+            hi: K,
+        ) {
+            // SAFETY: the CPU supports AVX2
+            let avx2 = unsafe { fold_min_max_avx2(values, key, lo, hi) };
+            assert_eq!(avx2, fold_min_max_portable(values, key, lo, hi));
+        }
+
+        let mut rng = StdRng::seed_from_u64(9);
+        for n in lengths() {
+            let v64: Vec<i64> = (0..n).map(|_| rng.random()).collect();
+            check(&v64, |v| v, i64::MIN, i64::MAX);
+            check(&v64, i64::cast_unsigned, u64::MIN, u64::MAX);
+            let v32: Vec<i32> = (0..n).map(|_| rng.random()).collect();
+            check(&v32, |v| v, i32::MIN, i32::MAX);
+            check(&v32, i32::cast_unsigned, u32::MIN, u32::MAX);
+        }
     }
 
     #[test]
