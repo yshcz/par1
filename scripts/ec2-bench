@@ -696,7 +696,7 @@ cmd_clean() {
 
     log "Cleaning remote target dir (${REMOTE_TARGET_DIR}) on ${id} (keeping cargo/sccache/datasets)..."
     ssm_shell "${id}" "
-        set -euo pipefail
+        set -eu
         sudo shutdown -c >/dev/null 2>&1 || true
         sudo shutdown -h +${IDLE_MINS} 'par1-bench idle auto-shutdown' >/dev/null 2>&1 || true
         rm -rf '${REMOTE_TARGET_DIR}'
