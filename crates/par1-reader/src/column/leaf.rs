@@ -38,7 +38,7 @@ use arrow_buffer::{BooleanBufferBuilder, Buffer, NullBuffer};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_kernel::levels::nested::{RepDecoder, SlotLevels, check_nesting, count_ge, slot_bits};
-use par1_kernel::levels::{LevelDecoder, count_eq};
+use par1_kernel::levels::{LevelDecoder, count_eq, mask};
 
 use super::chunk::{
     Batch, Dictionary, DictionaryCtx, Family, PageCtx, Slots, Values, known, next_data_page, rest,
@@ -76,8 +76,8 @@ const _: () = assert!(
 const KEEP_BYTES: usize = 1 << 20;
 
 /// The estimated bits of a row whole ahead besides its levels: where it
-/// ends.
-pub(crate) const ROW_END_BITS: u64 = 8 * size_of::<RowEnd>() as u64;
+/// ends, at most a block of row ends of its own.
+pub(crate) const ROW_END_BITS: u64 = 8 * size_of::<EndBlock>() as u64;
 
 /// The levels of a leaf and of the lists above it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,11 +261,107 @@ struct LeafPage<F: Family> {
 
 /// Where a row whole in the buffer ends: the position of the level after
 /// it in the chunk, and the running estimates there.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RowEnd {
     at: u64,
     bits: u64,
     soft: u64,
+}
+
+/// The ends of the rows that start in a run of at most 64 levels from
+/// position `at`: a row ends before level `at + j` for each bit `j` set in
+/// `starts`. The estimates of each come from the running estimates before
+/// level `at`, `bits` and `soft`, and the levels before it in the run
+/// ([`Costs::row_end`]), which stay in the buffer as long as the block.
+#[derive(Debug, Clone, Copy)]
+struct EndBlock {
+    at: u64,
+    starts: u64,
+    bits: u64,
+    soft: u64,
+    /// The row ends before the block's.
+    first: usize,
+}
+
+impl EndBlock {
+    fn ends(&self) -> usize {
+        self.starts.count_ones() as usize
+    }
+}
+
+/// The ends of the rows whole in the buffer, a block of at most 64 levels
+/// at a time, rather than a record per row: scanning a level costs a few
+/// operations and no write, and the estimates at a row end, which batches
+/// look up a few times each, are counted again from its block.
+#[derive(Debug, Default)]
+struct Ends {
+    blocks: Vec<EndBlock>,
+    len: usize,
+}
+
+impl Ends {
+    /// The number of row ends.
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Appends the block of the run from `at`, of row starts `starts` (at
+    /// least one) after running estimates `bits` and `soft`.
+    fn push(&mut self, at: u64, starts: u64, bits: u64, soft: u64) {
+        debug_assert!(starts != 0);
+        let first = self.len;
+        self.blocks.push(EndBlock {
+            at,
+            starts,
+            bits,
+            soft,
+            first,
+        });
+        self.len += starts.count_ones() as usize;
+    }
+
+    /// Drops the row ends from `len` on, which start a block.
+    fn truncate(&mut self, len: usize) {
+        while self.blocks.last().is_some_and(|b| b.first >= len) {
+            self.blocks.pop();
+        }
+        debug_assert!(self.blocks.last().is_none_or(|b| b.first + b.ends() == len));
+        self.len = self.len.min(len);
+    }
+
+    fn clear(&mut self) {
+        self.blocks.clear();
+        self.len = 0;
+    }
+
+    /// The block of row end `i`, and the row ends before it in the block.
+    fn find(&self, i: usize) -> Option<(&EndBlock, usize)> {
+        if i >= self.len {
+            return None;
+        }
+        let b = self
+            .blocks
+            .partition_point(|b| b.first <= i)
+            .checked_sub(1)?;
+        let block = self.blocks.get(b)?;
+        Some((block, i - block.first))
+    }
+
+    /// Drops the blocks whose row ends are all before row end `i`, and
+    /// returns the row ends dropped.
+    fn drain_before(&mut self, i: usize) -> usize {
+        let n = self.blocks.partition_point(|b| b.first + b.ends() <= i);
+        let removed = match self.blocks.get(n) {
+            Some(b) => b.first,
+            None => self.len,
+        };
+        self.blocks.drain(..n);
+        for b in &mut self.blocks {
+            b.first -= removed;
+        }
+        self.len -= removed;
+        removed
+    }
 }
 
 /// The levels of a leaf decoded and not consumed yet; for a leaf without
@@ -282,7 +378,7 @@ struct Ahead {
     /// were decoded with a block, after the scan stopped.
     scanned: usize,
     /// The ends of the rows whole in the buffer, from `ends_head`.
-    ends: Vec<RowEnd>,
+    ends: Ends,
     ends_head: usize,
     /// The running estimates in bits at `scanned`, without and with the
     /// value bytes, since the start of the chunk (or of the first batch
@@ -315,16 +411,22 @@ impl Ahead {
     /// than those that follow.
     fn compact(&mut self) {
         self.last = 0..0;
-        if self.head > 0 && self.head >= self.rep.len() - self.head {
-            self.rep.drain(..self.head);
-            self.def.drain(..self.head);
-            self.offset += self.head as u64;
-            self.scanned -= self.head;
-            self.head = 0;
-        }
         if self.ends_head > 0 && self.ends_head >= self.ends.len() - self.ends_head {
-            self.ends.drain(..self.ends_head);
-            self.ends_head = 0;
+            self.ends_head -= self.ends.drain_before(self.ends_head);
+        }
+        // The levels of the block of the next row end stay: its estimates
+        // are counted from them
+        let keep = match self.ends.find(self.ends_head) {
+            Some((b, _)) => usize::try_from(b.at.saturating_sub(self.offset)).unwrap_or(usize::MAX),
+            None => usize::MAX,
+        };
+        let drop = self.head.min(keep);
+        if drop > 0 && drop >= self.rep.len() - drop {
+            self.rep.drain(..drop);
+            self.def.drain(..drop);
+            self.offset += drop as u64;
+            self.scanned -= drop;
+            self.head -= drop;
         }
         let len = self.rep.len().max(self.def.len());
         for levels in [&mut self.rep, &mut self.def] {
@@ -337,14 +439,10 @@ impl Ahead {
     /// Ends the row being scanned, if any, at the end of the chunk.
     fn end_chunk(&mut self) {
         if self.open {
+            let at = self.offset + self.rep.len() as u64;
+            self.ends.push(at, 1, self.bits, self.soft);
             self.bits += ROW_END_BITS;
             self.soft += ROW_END_BITS;
-            let at = self.offset + self.rep.len() as u64;
-            self.ends.push(RowEnd {
-                at,
-                bits: self.bits,
-                soft: self.soft,
-            });
             self.open = false;
         }
         self.ended = true;
@@ -369,17 +467,25 @@ struct Costs<'a> {
 }
 
 impl Costs<'_> {
+    /// The estimate of a level of repetition level `r` and definition
+    /// level `d`, without its value bytes.
+    #[inline(always)]
+    fn level(&self, r: u8, d: u8) -> u64 {
+        match self.pair {
+            Some(pair) => pair[usize::from((r << 4) | (d & 15))],
+            None => {
+                self.base + self.by_def[usize::from(d)].saturating_sub(self.by_rep[usize::from(r)])
+            }
+        }
+    }
+
     /// Counts the estimates of the levels `rep` and `def` of a chunk, the
     /// first at position `at`, from the running estimates `start` (without
     /// and with the value bytes), a row open before them if `open`: appends
-    /// the end of every row they end to `ends`, and returns the estimates
+    /// the block of the rows they end to `ends`, and returns the estimates
     /// after them. The same sums as the loop of [`LeafChunk::scan`], which
     /// has no row end before a level of repetition level 0 that starts the
     /// chunk without a row open.
-    ///
-    /// The running sums of the levels' own estimates come first, a level at
-    /// a time without a branch; then a step per row end, which adds the
-    /// estimates of the row ends before it.
     #[inline]
     fn chunk(
         &self,
@@ -388,59 +494,51 @@ impl Costs<'_> {
         start: (u64, u64),
         open: bool,
         at: u64,
-        ends: &mut Vec<RowEnd>,
+        ends: &mut Ends,
     ) -> (u64, u64) {
-        // Before each level: the estimates of the levels before it in the
-        // chunk, without the row ends and the value bytes
-        let mut before = [0u64; SCAN_CHUNK];
-        let mut sum = 0u64;
-        match self.pair {
-            Some(pair) => {
-                for (j, (&r, &d)) in rep.iter().zip(def).enumerate() {
-                    before[j] = sum;
-                    sum += pair[usize::from((r << 4) | (d & 15))];
-                }
-            }
-            None => {
-                for (j, (&r, &d)) in rep.iter().zip(def).enumerate() {
-                    before[j] = sum;
-                    sum += self.base
-                        + self.by_def[usize::from(d)].saturating_sub(self.by_rep[usize::from(r)]);
-                }
+        // Four sums, which do not wait on each other
+        let mut sums = [0u64; 4];
+        for (r, d) in rep.as_chunks::<4>().0.iter().zip(def.as_chunks::<4>().0) {
+            for (s, (&r, &d)) in sums.iter_mut().zip(r.iter().zip(d)) {
+                *s += self.level(r, d);
             }
         }
-        let at_max = match self.value {
-            0 => 0,
-            _ => def
-                .iter()
-                .enumerate()
-                .fold(0u64, |w, (j, &d)| w | (u64::from(d == self.max_def) << j)),
-        };
-        let mut row_ends = rep
-            .iter()
-            .enumerate()
-            .fold(0u64, |w, (j, &r)| w | (u64::from(r == 0) << j));
+        let sum: u64 = sums.iter().sum();
+        let mut row_ends = mask::eq(rep, 0);
         if !open {
             row_ends &= !1;
         }
         let (bits, soft) = start;
-        let mut k = 0;
-        while row_ends != 0 {
-            let j = row_ends.trailing_zeros() as usize;
-            k += 1;
-            let own = before[j % SCAN_CHUNK] + k * ROW_END_BITS;
-            ends.push(RowEnd {
-                at: at + j as u64,
-                bits: bits + own,
-                soft: soft + own + self.value * u64::from((at_max & ((1 << j) - 1)).count_ones()),
-            });
-            row_ends &= row_ends - 1;
+        if row_ends != 0 {
+            ends.push(at, row_ends, bits, soft);
         }
-        let own = sum + k * ROW_END_BITS;
-        (
-            bits + own,
-            soft + own + self.value * u64::from(at_max.count_ones()),
-        )
+        let own = sum + u64::from(row_ends.count_ones()) * ROW_END_BITS;
+        let values = match self.value {
+            0 => 0,
+            v => v * u64::from(mask::eq(def, self.max_def).count_ones()),
+        };
+        (bits + own, soft + own + values)
+    }
+
+    /// The end of row `rank` (from 0) of the block `block`, whose levels
+    /// from its first on are `rep` and `def` (at least up to the row end).
+    fn row_end(&self, block: &EndBlock, rank: usize, rep: &[u8], def: &[u8]) -> RowEnd {
+        let mut starts = block.starts;
+        for _ in 0..rank {
+            starts &= starts.wrapping_sub(1);
+        }
+        let j = starts.trailing_zeros() as usize;
+        let (mut sum, mut values) = (0u64, 0u64);
+        for (&r, &d) in rep.iter().zip(def).take(j) {
+            sum += self.level(r, d);
+            values += u64::from(d == self.max_def);
+        }
+        let own = sum + (rank as u64 + 1) * ROW_END_BITS;
+        RowEnd {
+            at: block.at + j as u64,
+            bits: block.bits + own,
+            soft: block.soft + own + self.value * values,
+        }
     }
 }
 
@@ -461,7 +559,7 @@ impl Costs<'_> {
         start: (u64, u64),
         open: &mut bool,
         at: u64,
-        ends: &mut Vec<RowEnd>,
+        ends: &mut Ends,
         (ends_head, want): (usize, usize),
         (stop_hard, stop_soft): (u64, u64),
         rows: (&mut u64, u64),
@@ -474,13 +572,9 @@ impl Costs<'_> {
                     return Err(too_many_rows(rows.1));
                 }
                 if *open {
+                    ends.push(at + i as u64, 1, bits, soft);
                     bits += ROW_END_BITS;
                     soft += ROW_END_BITS;
-                    ends.push(RowEnd {
-                        at: at + i as u64,
-                        bits,
-                        soft,
-                    });
                     *open = false;
                     if ends.len() - ends_head >= want {
                         return Ok((i, (bits, soft), Scanned::Rows));
@@ -614,6 +708,28 @@ impl<F: Family> LeafChunk<F> {
 
     fn repeated(&self) -> bool {
         !self.shape.list_defs.is_empty()
+    }
+
+    /// The tables of the estimate of a level.
+    fn costs(&self) -> Costs<'_> {
+        Costs {
+            base: self.shape.cost.base.min(MAX_LEVEL_BITS),
+            by_def: &self.by_def,
+            by_rep: &self.by_rep,
+            pair: self.pair.as_deref(),
+            value: self.value_bits[usize::from(self.shape.max_def)],
+            max_def: self.shape.max_def,
+        }
+    }
+
+    /// Row end `i` of the buffer (from its first, consumed or not).
+    fn row_end(&self, i: usize) -> Option<RowEnd> {
+        let a = &self.ahead;
+        let (block, rank) = a.ends.find(i)?;
+        let from = usize::try_from(block.at.checked_sub(a.offset)?).ok()?;
+        let rep = a.rep.get(from..).unwrap_or_default();
+        let def = a.def.get(from..).unwrap_or_default();
+        Some(self.costs().row_end(block, rank, rep, def))
     }
 
     fn left(&self, n: usize) -> usize {
@@ -942,8 +1058,7 @@ impl<F: Family> LeafChunk<F> {
         let rows = rows.min(self.ahead.ready());
         let Some(end) = rows
             .checked_sub(1)
-            .and_then(|r| self.ahead.ends.get(self.ahead.ends_head + r))
-            .copied()
+            .and_then(|r| self.row_end(self.ahead.ends_head + r))
         else {
             return Ok((0, 0));
         };
@@ -1302,7 +1417,7 @@ impl<F: Family> LeafDecode for LeafChunk<F> {
             return 0;
         }
         let a = &self.ahead;
-        let end = a.ends.get(a.ends_head).map_or(a.bits, |e| e.bits);
+        let end = self.row_end(a.ends_head).map_or(a.bits, |e| e.bits);
         (end - a.base_bits).saturating_add(self.carry()).div_ceil(8)
     }
 
@@ -1314,7 +1429,7 @@ impl<F: Family> LeafDecode for LeafChunk<F> {
         let Some(end) = rows
             .min(a.ready())
             .checked_sub(1)
-            .and_then(|r| a.ends.get(a.ends_head + r))
+            .and_then(|r| self.row_end(a.ends_head + r))
         else {
             return 0;
         };
@@ -1524,7 +1639,7 @@ mod tests {
                     max_def,
                 };
                 // The scan's own loop, which nothing stops
-                let (mut want, mut o, mut begun) = (Vec::new(), open, 0);
+                let (mut want, mut o, mut begun) = (Ends::default(), open, 0);
                 let (n, (b, s), _) = costs
                     .levels(
                         &rep,
@@ -1539,12 +1654,24 @@ mod tests {
                     )
                     .unwrap();
                 assert_eq!(n, SCAN_CHUNK);
-                let mut ends = Vec::new();
+                let mut ends = Ends::default();
                 let got = costs.chunk(&rep, &def, start, open, at, &mut ends);
                 assert_eq!(got, (b, s));
-                let ends: Vec<_> = ends.iter().map(|e| (e.at, e.bits, e.soft)).collect();
-                let want: Vec<_> = want.iter().map(|e| (e.at, e.bits, e.soft)).collect();
-                assert_eq!(ends, want);
+                // Every row end, counted again from its block
+                let all = |ends: &Ends| -> Vec<RowEnd> {
+                    (0..ends.len())
+                        .map(|i| {
+                            let (block, rank) = ends.find(i).unwrap();
+                            let from = usize::try_from(block.at - at).unwrap();
+                            costs.row_end(block, rank, &rep[from..], &def[from..])
+                        })
+                        .collect()
+                };
+                assert_eq!(all(&ends), all(&want));
+                assert_eq!(
+                    ends.len(),
+                    usize::from(open) * usize::from(rep[0] == 0) + count_eq(&rep[1..], 0)
+                );
             }
         }
     }

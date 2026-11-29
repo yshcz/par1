@@ -41,7 +41,8 @@
 //! - a data page loaded, its decompressed body and
 //!   [`PAGE_BYTES`](crate::column::PAGE_BYTES), charged to the row being
 //!   scanned when it is loaded, as soon as it is;
-//! - a row, where it ends in the buffer of levels ahead (24 bytes).
+//! - a row, where it ends in the buffer of levels ahead (40 bytes, a block
+//!   of row ends of its own at most).
 //!
 //! The arrays of a batch, the levels it reads and the pages it holds are
 //! within its estimate, but for the value bytes of byte arrays, the slack
