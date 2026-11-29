@@ -936,6 +936,43 @@ pub fn decode_dict_bytes<D: OffsetSizeTrait, O: OffsetSizeTrait>(
         return Ok(taken);
     }
     let dict = dict.parts();
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2
+        return unsafe { gather_dict_bytes_avx2(indices, dict, n, max_bytes, offsets, values) };
+    }
+    gather_dict_bytes(indices, dict, n, max_bytes, offsets, values)
+}
+
+/// [`gather_dict_bytes`] compiled for AVX2, whose 32-byte moves copy a
+/// value of more than 16 bytes in half the moves of SSE2.
+///
+/// # Safety
+///
+/// The CPU has AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gather_dict_bytes_avx2<D: OffsetSizeTrait, O: OffsetSizeTrait>(
+    indices: &mut HybridDecoder<'_>,
+    dict: Parts<'_, D>,
+    n: usize,
+    max_bytes: usize,
+    offsets: &mut Vec<O>,
+    values: &mut Vec<u8>,
+) -> Result<usize> {
+    gather_dict_bytes(indices, dict, n, max_bytes, offsets, values)
+}
+
+/// [`decode_dict_bytes`] a value at a time, for any dictionary.
+#[inline(always)]
+fn gather_dict_bytes<D: OffsetSizeTrait, O: OffsetSizeTrait>(
+    indices: &mut HybridDecoder<'_>,
+    dict: Parts<'_, D>,
+    n: usize,
+    max_bytes: usize,
+    offsets: &mut Vec<O>,
+    values: &mut Vec<u8>,
+) -> Result<usize> {
     let mut out = ByteOut::new(offsets, values, n, max_bytes)?;
     let bit_width = indices.bit_width();
     let mut block = [0u32; BLOCK];
@@ -1154,6 +1191,38 @@ mod tests {
             offsets.push(values.len() as i64);
         }
         OffsetDictionary::try_new(offsets, values).unwrap()
+    }
+
+    /// The AVX2 build of the byte gather and the portable one agree, limits
+    /// and bad indices alike.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_bytes_match_portable() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(17);
+        for _ in 0..300 {
+            let dict = random_dict(&mut rng);
+            let offsets_dict = offset_dict(&dict, rng.random_range(0..3));
+            let n = rng.random_range(0..400);
+            let mut indices = random_indices(&mut rng, n, dict.len());
+            if n > 0 && rng.random_bool(0.2) {
+                indices[rng.random_range(0..n)] = dict.len() as u32;
+            }
+            let (stream, bit_width) = encoded(&indices, dict.len() + 1);
+            let limit = rng.random_range(0..2000);
+            let (mut o1, mut v1) = (vec![0i32], Vec::new());
+            let (mut o2, mut v2) = (vec![0i32], Vec::new());
+            let mut d1 = HybridDecoder::new(&stream, bit_width).unwrap();
+            let mut d2 = HybridDecoder::new(&stream, bit_width).unwrap();
+            let parts = offsets_dict.parts();
+            let a = gather_dict_bytes(&mut d1, parts, n, limit, &mut o1, &mut v1);
+            // SAFETY: the CPU has AVX2, checked above
+            let b = unsafe { gather_dict_bytes_avx2(&mut d2, parts, n, limit, &mut o2, &mut v2) };
+            assert_eq!(a.ok(), b.ok());
+            assert_eq!((o1, v1), (o2, v2));
+        }
     }
 
     /// Dictionaries whose values all have the same length, gathered with

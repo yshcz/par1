@@ -108,6 +108,43 @@ pub fn decode_offsets<O: OffsetSizeTrait>(
     offsets: &mut Vec<O>,
     values: &mut Vec<u8>,
 ) -> Result<Taken> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2
+        return unsafe { decode_offsets_avx2(input, n, utf8, max_bytes, offsets, values) };
+    }
+    decode_offsets_with(input, n, utf8, max_bytes, offsets, values)
+}
+
+/// [`decode_offsets_with`] compiled for AVX2, whose 32-byte moves copy a
+/// value of more than 16 bytes in half the moves of SSE2.
+///
+/// # Safety
+///
+/// The CPU has AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_offsets_avx2<O: OffsetSizeTrait>(
+    input: &[u8],
+    n: usize,
+    utf8: bool,
+    max_bytes: usize,
+    offsets: &mut Vec<O>,
+    values: &mut Vec<u8>,
+) -> Result<Taken> {
+    decode_offsets_with(input, n, utf8, max_bytes, offsets, values)
+}
+
+/// [`decode_offsets`], for any target features.
+#[inline(always)]
+fn decode_offsets_with<O: OffsetSizeTrait>(
+    input: &[u8],
+    n: usize,
+    utf8: bool,
+    max_bytes: usize,
+    offsets: &mut Vec<O>,
+    values: &mut Vec<u8>,
+) -> Result<Taken> {
     let mut out = ByteOut::new(offsets, values, n.min(input.len() / 4), max_bytes)?;
     let mut page = Values::new(input);
     // The position of the value that does not fit, if one does not
@@ -686,6 +723,40 @@ mod tests {
                 assert_eq!(taken.values, fit, "{w} {limit}");
                 assert_eq!(taken.bytes, skip(&page, fit).unwrap());
                 assert_eq!(bytes.len(), sum);
+            }
+        }
+    }
+
+    /// The AVX2 build of [`decode_offsets`] and the portable one agree,
+    /// values, limits and UTF-8 errors alike.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_offsets_match_portable() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(13);
+        for _ in 0..2000 {
+            let n = rng.random_range(0..120);
+            let values: Vec<Vec<u8>> = (0..n)
+                .map(|_| match rng.random_range(0..3) {
+                    0 => hostile_value(&mut rng),
+                    _ => {
+                        let ascii = rng.random_bool(0.5);
+                        random_value(&mut rng, ascii)
+                    }
+                })
+                .collect();
+            let page = page_of(&values);
+            let limit = rng.random_range(0..page.len() + 2);
+            for utf8 in [false, true] {
+                let (mut o1, mut v1) = (vec![0i32], Vec::new());
+                let (mut o2, mut v2) = (vec![0i32], Vec::new());
+                let a = decode_offsets_with(&page, n, utf8, limit, &mut o1, &mut v1);
+                // SAFETY: the CPU has AVX2, checked above
+                let b = unsafe { decode_offsets_avx2(&page, n, utf8, limit, &mut o2, &mut v2) };
+                assert_eq!(a.ok(), b.ok());
+                assert_eq!((o1, v1), (o2, v2));
             }
         }
     }
