@@ -332,7 +332,9 @@ impl<'a, O: OffsetSizeTrait> ByteOut<'a, O> {
         }
 
         let had = offsets.len();
-        reserve(offsets, n.saturating_add(1))?;
+        // The first offset only for an empty `offsets`: a batch that holds
+        // its first offset and reserved its rows has room for them
+        reserve(offsets, n.saturating_add(usize::from(had == 0)))?;
         reserve(values, SLACK)?;
         if had == 0 {
             offsets.push(O::usize_as(base));

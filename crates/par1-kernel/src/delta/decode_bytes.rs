@@ -197,8 +197,9 @@ fn start_offsets<O: OffsetSizeTrait>(
             8 * size_of::<O>()
         )));
     };
-    reserve(offsets, n.saturating_add(1))?;
     let had = offsets.len();
+    // The first offset only for an empty `offsets`, as for PLAIN
+    reserve(offsets, n.saturating_add(usize::from(had == 0)))?;
     if had == 0 {
         offsets.push(first);
     }
