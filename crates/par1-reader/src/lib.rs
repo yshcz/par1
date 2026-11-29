@@ -20,9 +20,8 @@
 //! expansion claims, and per-row nested memory limits.
 //!
 //! Row filters, virtual columns, and some [`FileDecoderBuilder`] settings
-//! return [`ParquetError::NYI`] when configured, as do [`StatisticsConverter`]
-//! and [`check_bloom_filter`]; `ALP` returns [`ParquetError::NYI`] when
-//! decoded.
+//! return [`ParquetError::NYI`] when configured, as does
+//! [`check_bloom_filter`]; `ALP` returns [`ParquetError::NYI`] when decoded.
 //!
 //! # Example
 //!
@@ -94,16 +93,10 @@ pub use par1_format::errors::{ParquetError, Result};
 
 use std::fmt::Display;
 
-/// The error of a body that is not built yet. Every such body calls this or
-/// [`nyi_value`], so that `grep nyi` finds the remaining work.
+/// The error of a body that is not built yet. Every such body calls this,
+/// so that `grep nyi` finds the remaining work.
 fn nyi<T>(what: impl Display) -> Result<T> {
     Err(ParquetError::NYI(format!("{what} is not implemented yet")))
-}
-
-/// Marks a body that is not built yet and whose signature cannot return an
-/// error: it returns `value`, the harmless answer.
-fn nyi_value<T>(_what: &'static str, value: T) -> T {
-    value
 }
 
 /// Compile-time `Send` / `Sync` / `Clone` trait assertions for the public API.
