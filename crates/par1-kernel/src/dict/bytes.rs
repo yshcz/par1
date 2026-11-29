@@ -1353,6 +1353,10 @@ fn hash_block<S: Spans, const RUNS: bool>(
             *t = tag(hash_short(a, b, len, &seed), len);
             *word = a;
         } else {
+            // As in `mid_block`, for the values that span cache lines
+            if INPUT_PREFETCH && let Some(p) = data.get(s + INPUT_AHEAD) {
+                prefetch(p);
+            }
             let value = &data[s..e];
             if RUNS {
                 if len == p.len && bytes_eq(value, &data[p.start..p.start + len]) {
