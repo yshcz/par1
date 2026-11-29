@@ -661,6 +661,13 @@ impl ViewDictionary {
     }
 }
 
+/// The views of `dict` as they are, if shifting them by `shift` changes
+/// none: by 0, or when no view points into a buffer.
+#[inline]
+fn unshifted(dict: &ViewDictionary, shift: u32) -> Option<&[u128]> {
+    (shift == 0 || dict.buffers.is_empty()).then_some(&dict.views[..])
+}
+
 /// Appends the views `dict[i]` for each index `i` of `indices` to `out`,
 /// adding `shift` to the buffer index of each view that is not inline: the
 /// position of the first dictionary buffer among the buffers of the output
@@ -671,7 +678,10 @@ pub fn gather_views(
     shift: u32,
     out: &mut Vec<u128>,
 ) -> Result<()> {
-    gather_with(&Shifted::new(dict, shift)?, indices, out)
+    match unshifted(dict, shift) {
+        Some(views) => gather_with(views, indices, out),
+        None => gather_with(&Shifted::new(dict, shift)?, indices, out),
+    }
 }
 
 /// Appends the views of `dict` that the next `n` indices of `indices` select
@@ -683,7 +693,10 @@ pub fn decode_dict_views(
     n: usize,
     out: &mut Vec<u128>,
 ) -> Result<()> {
-    decode_with(indices, &Shifted::new(dict, shift)?, n, out)
+    match unshifted(dict, shift) {
+        Some(views) => decode_with(indices, views, n, out),
+        None => decode_with(indices, &Shifted::new(dict, shift)?, n, out),
+    }
 }
 
 /// Appends one view per slot of `validity` to `out`: the view of `dict` that
@@ -696,7 +709,10 @@ pub fn decode_dict_views_spaced(
     validity: &Validity<'_>,
     out: &mut Vec<u128>,
 ) -> Result<()> {
-    decode_spaced_with(indices, &Shifted::new(dict, shift)?, validity, out)
+    match unshifted(dict, shift) {
+        Some(views) => decode_spaced_with(indices, views, validity, out),
+        None => decode_spaced_with(indices, &Shifted::new(dict, shift)?, validity, out),
+    }
 }
 
 /// A dictionary of byte array values, `values[offsets[i]..offsets[i + 1]]`,
