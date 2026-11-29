@@ -301,13 +301,72 @@ unsafe fn copy_words(src: *const u8, dst: *mut u8, len: usize) {
 /// Values longer than this are copied with `memcpy`.
 const MEMCPY_LEN: usize = 256;
 
+/// Spans of fewer values are not checked for a uniform length.
+const MIN_UNIFORM: usize = 64;
+
+/// The length of every value of `spans` if they have one of at most 64 bytes, found in
+/// chunks that stop at the first that has another.
+fn uniform_len<S: Spans>(spans: S) -> Option<usize> {
+    const CHUNK: usize = 256;
+    let n = spans.count();
+    let (s, e) = spans.span(0);
+    let len = e - s;
+    if len > 64 {
+        return None;
+    }
+
+    let mut at = 0;
+    while at < n {
+        let end = (at + CHUNK).min(n);
+        if !spans
+            .sub(at, end)
+            .iter()
+            .fold(true, |ok, (s, e)| ok & (e - s == len))
+        {
+            return None;
+        }
+        at = end;
+    }
+
+    Some(len)
+}
+
 /// Appends the PLAIN encoding of `spans` to `out` and, with `STATS`, returns the ranges
 /// of their smallest and largest value, in one pass over the source bytes.
+///
+/// Values of one length, as fixed-width strings, are copied by a loop of their own
+/// without per-value length dispatch.
 #[inline(never)]
 fn encode_spans<S: Spans, const STATS: bool>(
     spans: S,
     data: &[u8],
     out: &mut Vec<u8>,
+) -> Option<MinMax> {
+    if spans.count() >= MIN_UNIFORM
+        && let Some(len) = uniform_len(spans)
+    {
+        match len {
+            ..=16 if spans.start_bound() + 16 <= data.len() => {
+                return encode_spans_as::<S, STATS, 1>(spans, data, out, len);
+            }
+            17..=32 => return encode_spans_as::<S, STATS, 2>(spans, data, out, len),
+            33..=64 => return encode_spans_as::<S, STATS, 3>(spans, data, out, len),
+            _ => {}
+        }
+    }
+
+    encode_spans_as::<S, STATS, 0>(spans, data, out, 0)
+}
+
+/// [`encode_spans`] of values of any length if `WIDTH` is 0, and else of values that
+/// all have `width` bytes: up to 16, with 16 bytes of `data` after every start, if
+/// `WIDTH` is 1, 17 to 32 if 2, and 33 to 64 if 3.
+#[inline(always)]
+fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8>(
+    spans: S,
+    data: &[u8],
+    out: &mut Vec<u8>,
+    width: usize,
 ) -> Option<MinMax> {
     let n = spans.count();
     let total = spans.data_len() + 4 * n;
@@ -325,23 +384,32 @@ fn encode_spans<S: Spans, const STATS: bool>(
     let (mut lo, mut hi) = acc.heads();
     let mut o = 0;
     for (s, e) in spans.iter() {
-        let len = e - s;
-        debug_assert!(s <= e && e <= dlen);
+        let len = if WIDTH == 0 { e - s } else { width };
+        debug_assert!(s <= e && e <= dlen && e - s == len);
         debug_assert!(o + 4 + len <= total);
 
         // SAFETY: `o + 4 + len <= total`, as `total` sums the lengths and prefixes, so
         // every write ends within the `total + PLAIN_SLACK` reserved bytes, and the one
         // word written past a value of up to 16 bytes ends within the slack. The checks
-        // of the spans put `s..e` in `data`; reads past `e` are checked against `dlen`.
+        // of the spans put `s..e` in `data`; reads past `e` are checked against `dlen`,
+        // or, with `WIDTH` 1, were by the caller.
         let head = unsafe {
             let d = dst.add(o);
             d.cast::<u32>().write_unaligned((len as u32).to_le());
             let d = d.add(4);
 
-            if len <= 16 && s + 16 <= dlen {
+            if WIDTH == 1 || (WIDTH == 0 && len <= 16 && s + 16 <= dlen) {
                 let w = src.add(s).cast::<[u8; 16]>().read_unaligned();
                 d.cast::<[u8; 16]>().write_unaligned(w);
                 u64::from_le_bytes(w[..8].try_into().unwrap())
+            } else if WIDTH == 2 {
+                copy_n::<16>(src.add(s), d);
+                copy_n::<16>(src.add(s + len - 16), d.add(len - 16));
+                u64::from_le(src.add(s).cast::<u64>().read_unaligned())
+            } else if WIDTH == 3 {
+                copy_n::<32>(src.add(s), d);
+                copy_n::<32>(src.add(s + len - 32), d.add(len - 32));
+                u64::from_le(src.add(s).cast::<u64>().read_unaligned())
             } else if (16..=MEMCPY_LEN).contains(&len) {
                 copy_words(src.add(s), d, len);
                 u64::from_le(src.add(s).cast::<u64>().read_unaligned())
@@ -623,6 +691,24 @@ mod tests {
                 values.push(vec![b'b'; len]);
                 check::<i32>(&values, 0);
                 check::<i64>(&values[2..], 3);
+            }
+        }
+    }
+
+    /// Values of one length take the uniform loops, which must agree with the general
+    /// one, up to the end of the buffer and with a last value of another length.
+    #[test]
+    fn uniform_lengths() {
+        let mut rng = StdRng::seed_from_u64(3);
+        for len in 0..=70usize {
+            for n in [63, 64, 65, 300] {
+                let mut values: Vec<Vec<u8>> = (0..n)
+                    .map(|_| (0..len).map(|_| rng.random_range(b'a'..b'e')).collect())
+                    .collect();
+                check::<i32>(&values, 0);
+                check::<i64>(&values, 5);
+                values.push(vec![b'c'; len + 1]);
+                check::<i32>(&values, 0);
             }
         }
     }
