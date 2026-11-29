@@ -153,6 +153,17 @@ pub(crate) unsafe fn compact<T: Copy, O: Copy, const COPY: bool>(
     dst: *mut O,
     f: impl Fn(T) -> O,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if COPY
+        && size_of::<T>() == size_of::<O>()
+        && matches!(size_of::<T>(), 4 | 8)
+        && avx2::available()
+    {
+        // SAFETY: the CPU has the features, `size_of::<T>()` is 4 or 8, and
+        // with `COPY` the bytes of `f(v)`, of the size of `T`, are those of `v`
+        return unsafe { avx2::compact(chunks, valid, src, dst.cast::<T>()) };
+    }
+
     let (words, tail) = src.as_chunks::<64>();
     let mut k = 0;
 
@@ -311,6 +322,149 @@ mod neon {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use std::arch::x86_64::{__m256i, _mm256_permutevar8x32_epi32};
+
+    use arrow_buffer::bit_chunk_iterator::BitChunks;
+
+    use super::{SPARSE_WORD, compact_exact};
+
+    /// A `vpermd` index vector.
+    #[repr(C, align(32))]
+    struct Lane([u32; 8]);
+
+    /// One index vector per row of a table.
+    struct Lanes<const N: usize>([Lane; N]);
+
+    /// For each mask of `values` values of `4 * width` bytes, the 4-byte
+    /// lanes that move the values it selects to the front, in order.
+    const fn lanes<const N: usize>(width: usize) -> Lanes<N> {
+        let mut table = [const { Lane([0; 8]) }; N];
+        let mut m = 0;
+        while m < N {
+            let (mut k, mut value) = (0, 0);
+            while value < 8 / width {
+                if m & (1 << value) != 0 {
+                    let mut j = 0;
+                    while j < width {
+                        table[m].0[width * k + j] = (width * value + j) as u32;
+                        j += 1;
+                    }
+                    k += 1;
+                }
+                value += 1;
+            }
+            m += 1;
+        }
+        Lanes(table)
+    }
+
+    static LANES_4: Lanes<256> = lanes(1);
+    static LANES_8: Lanes<16> = lanes(2);
+
+    #[cfg(test)]
+    thread_local! {
+        /// Whether to use the portable kernels; tests compare them with these.
+        pub(crate) static PORTABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Whether the CPU has the features of [`compact`].
+    #[inline]
+    pub(super) fn available() -> bool {
+        #[cfg(test)]
+        if PORTABLE.get() {
+            return false;
+        }
+
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("popcnt")
+    }
+
+    /// [`super::compact`] of 4- or 8-byte values that are copied as they are,
+    /// a shuffle per 32 bytes of a mixed word.
+    ///
+    /// # Safety
+    ///
+    /// As for [`super::compact`], `size_of::<T>()` is 4 or 8, and the CPU has
+    /// the features [`available`] checks.
+    #[target_feature(enable = "avx2,popcnt")]
+    pub(super) unsafe fn compact<T: Copy>(
+        chunks: &BitChunks<'_>,
+        valid: usize,
+        src: &[T],
+        dst: *mut T,
+    ) {
+        let (words, tail) = src.as_chunks::<64>();
+        let mut k = 0;
+
+        for (w, rows) in chunks.iter().zip(words) {
+            k += if k + 64 <= valid {
+                // SAFETY: `dst` is writable for `valid >= k + 64` values
+                unsafe { compact_word(w, rows, dst.add(k)) }
+            } else {
+                // SAFETY: `k` counts the set bits before `w`, so `k` plus
+                // those of `w` is at most `valid`
+                unsafe { compact_exact(w, rows, dst.add(k), &|v| v) }
+            };
+        }
+
+        // SAFETY: as above, for the last bits
+        k += unsafe { compact_exact(chunks.remainder_bits(), tail, dst.add(k), &|v| v) };
+        debug_assert_eq!(k, valid);
+    }
+
+    /// Writes the values of `rows` whose bit is set in `w` to `dst` in order,
+    /// and returns how many it wrote. It may also write values past those,
+    /// but no more than 64 values in all.
+    ///
+    /// # Safety
+    ///
+    /// `dst` is writable, unaligned, for 64 values, `size_of::<T>()` is 4 or
+    /// 8, and the CPU has the features [`available`] checks.
+    #[target_feature(enable = "avx2,popcnt")]
+    #[inline]
+    unsafe fn compact_word<T: Copy>(w: u64, rows: &[T; 64], dst: *mut T) -> usize {
+        if w == u64::MAX {
+            // SAFETY: `dst` is writable for the 64 values, which `rows` is
+            // not part of, as it is borrowed
+            unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr(), dst, 64) };
+            return 64;
+        }
+
+        let n = w.count_ones();
+        if n <= SPARSE_WORD {
+            // SAFETY: `n <= 64`
+            return unsafe { compact_exact(w, rows, dst, &|v| v) };
+        }
+
+        let (src, dst) = (rows.as_ptr().cast::<u8>(), dst.cast::<u8>());
+        let (bits, table) = match size_of::<T>() {
+            4 => (8, &LANES_4.0[..]),
+            _ => (4, &LANES_8.0[..]),
+        };
+
+        // Each 32 bytes write their selected values first, which the next
+        // 32 bytes overwrite from the end of the selected ones on.
+        let mut at = 0;
+        for i in 0..64 / bits {
+            let m = (w >> (bits * i)) as usize & ((1 << bits) - 1);
+            // SAFETY: the 32 bytes read are within the 64 values of `rows`;
+            // the 32 written start at byte `at`, at most `32 * i`, so lie
+            // within the 64 values at `dst`; `table` has `1 << bits` aligned
+            // rows
+            unsafe {
+                let v = src.add(32 * i).cast::<__m256i>().read_unaligned();
+                let lanes = std::ptr::from_ref(&table[m]).cast::<__m256i>().read();
+                let packed = _mm256_permutevar8x32_epi32(v, lanes);
+                dst.add(at).cast::<__m256i>().write_unaligned(packed);
+            }
+            at += m.count_ones() as usize * size_of::<T>();
+        }
+
+        n as usize
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -424,6 +578,13 @@ pub(crate) mod tests {
 
     #[test]
     fn compaction_matches_reference() {
+        #[cfg(target_arch = "x86_64")]
+        for portable in [true, false] {
+            avx2::PORTABLE.set(portable);
+            check_compaction::<4>(4);
+            check_compaction::<8>(8);
+        }
+
         check_compaction::<1>(1);
         check_compaction::<2>(2);
         check_compaction::<4>(4);
