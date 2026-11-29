@@ -103,38 +103,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Benchmarks
 
-Measured on Apple M1 (8 cores, 16 GB RAM, macOS arm64) with `rustc 1.100.0`, comparing `parquet` `60.2.0` (`parquet::arrow::ArrowWriter`) and `par1` (`par1::ParquetWriter`) single-threaded on synthetic `RecordBatch` inputs of 4,194,304 rows per case (4 row groups), using default `WriterProperties` (Data Page v1, dictionary and statistics enabled) into a pre-reserved in-memory `Vec<u8>`. Timings are alternating best-of-7 runs (`PAR1_BENCH_ROWS=4194304 PAR1_BEST=7`).
+Measured on AWS EC2 `c6a.2xlarge` (AMD EPYC 7R13, 8 vCPU, 16 GiB RAM, Ubuntu 24.04 x86_64, glibc 2.39) with `rustc 1.100.0` (default `x86-64` target, single-core pinned via `taskset -c 0`), comparing `parquet` `60.2.0` (`parquet::arrow::ArrowWriter`) and `par1` (`par1::ParquetWriter`) single-threaded on synthetic `RecordBatch` inputs of 4,194,304 rows per case (4 row groups), using default `WriterProperties` (Data Page v1, dictionary and statistics enabled) into a pre-reserved in-memory `Vec<u8>`. Timings are alternating best-of-7 runs (`PAR1_BENCH_ROWS=4194304 PAR1_BEST=7`).
 
 ### Uncompressed (4,194,304 rows)
 
 | Case | Description | `parquet` 60.2.0 | `par1` | Ratio |
 |---|---|---:|---:|---:|
-| `i64_random` | Non-null random `Int64` | 20.34 ms | 1.88 ms | 10.81x |
-| `i64_random_null10` | Random `Int64`, 10% null | 36.36 ms | 3.49 ms | 10.43x |
-| `i64_card100` | `Int64`, 100 distinct values | 20.85 ms | 6.89 ms | 3.02x |
-| `i64_c64k_sparse` | Sparse `Int64`, 65,536 distinct values | 37.02 ms | 13.67 ms | 2.71x |
-| `f64_random_null10` | Random `Float64`, 10% null | 38.20 ms | 3.80 ms | 10.05x |
-| `primitive` | Multi-column nullable primitives | 313.45 ms | 20.09 ms | 15.60x |
-| `bool_random` | Non-null random `Boolean` | 17.94 ms | 0.11 ms | 164.92x |
-| `decimal128_random_null10` | Random `Decimal128`, 10% null | 128.41 ms | 9.18 ms | 13.99x |
-| `str_c4k_l32` | `Utf8`, 4,096 distinct 32B strings | 91.72 ms | 29.93 ms | 3.06x |
-| `str_uniq_l32` | `Utf8`, unique 32B strings | 73.06 ms | 16.83 ms | 4.34x |
-| `strview_c4k_l8` | `Utf8View`, 4,096 distinct 8B inline strings | 63.70 ms | 19.90 ms | 3.20x |
-| `strview_uniq_l32` | `Utf8View`, unique 32B strings | 80.71 ms | 21.35 ms | 3.78x |
-| `list_i64` | `List<Int64>`, 10% null lists and elements | 200.91 ms | 47.43 ms | 4.24x |
-| `struct_nullable` | Nullable `Struct<Int32, Int64, Float64>` | 172.32 ms | 33.73 ms | 5.11x |
-| `map_str_i64` | `Map<Utf8, Int64>`, 10% null maps and values | 548.09 ms | 154.75 ms | 3.54x |
+| `i64_random` | Non-null random `Int64` | 29.78 ms | 5.63 ms | 5.29x |
+| `i64_random_null10` | Random `Int64`, 10% null | 49.35 ms | 7.00 ms | 7.05x |
+| `i64_card100` | `Int64`, 100 distinct values | 30.00 ms | 37.73 ms | 0.80x |
+| `i64_c64k_sparse` | Sparse `Int64`, 65,536 distinct values | 71.24 ms | 48.39 ms | 1.47x |
+| `f64_random_null10` | Random `Float64`, 10% null | 53.71 ms | 7.89 ms | 6.81x |
+| `primitive` | Multi-column nullable primitives | 455.63 ms | 41.62 ms | 10.95x |
+| `bool_random` | Non-null random `Boolean` | 13.76 ms | 0.16 ms | 86.22x |
+| `decimal128_random_null10` | Random `Decimal128`, 10% null | 149.34 ms | 15.81 ms | 9.44x |
+| `str_c4k_l32` | `Utf8`, 4,096 distinct 32B strings | 130.70 ms | 64.22 ms | 2.04x |
+| `str_uniq_l32` | `Utf8`, unique 32B strings | 85.49 ms | 31.33 ms | 2.73x |
+| `strview_c4k_l8` | `Utf8View`, 4,096 distinct 8B inline strings | 114.16 ms | 57.70 ms | 1.98x |
+| `strview_uniq_l32` | `Utf8View`, unique 32B strings | 91.62 ms | 41.79 ms | 2.19x |
+| `list_i64` | `List<Int64>`, 10% null lists and elements | 288.38 ms | 74.20 ms | 3.89x |
+| `struct_nullable` | Nullable `Struct<Int32, Int64, Float64>` | 253.84 ms | 47.21 ms | 5.38x |
+| `map_str_i64` | `Map<Utf8, Int64>`, 10% null maps and values | 968.44 ms | 299.52 ms | 3.23x |
 
 ### Compressed (4,194,304 rows)
 
 | Case | Codec | `parquet` 60.2.0 | `par1` | Ratio |
 |---|---|---:|---:|---:|
-| `primitive` | Snappy | 329.43 ms | 34.11 ms | 9.66x |
-| `primitive` | ZSTD (default) | 398.20 ms | 102.61 ms | 3.88x |
-| `str_c4k_l32` | Snappy | 90.93 ms | 30.21 ms | 3.01x |
-| `str_c4k_l32` | ZSTD (default) | 92.83 ms | 32.14 ms | 2.89x |
-| `str_uniq_l32` | Snappy | 219.22 ms | 159.31 ms | 1.38x |
-| `str_uniq_l32` | ZSTD (default) | 251.26 ms | 189.06 ms | 1.33x |
+| `primitive` | Snappy | 502.12 ms | 67.58 ms | 7.43x |
+| `primitive` | ZSTD (default) | 577.22 ms | 142.82 ms | 4.04x |
+| `str_c4k_l32` | Snappy | 133.93 ms | 65.46 ms | 2.05x |
+| `str_c4k_l32` | ZSTD (default) | 135.73 ms | 69.26 ms | 1.96x |
+| `str_uniq_l32` | Snappy | 306.37 ms | 238.85 ms | 1.28x |
+| `str_uniq_l32` | ZSTD (default) | 351.04 ms | 279.33 ms | 1.26x |
 
 ### Running Benchmarks
 
