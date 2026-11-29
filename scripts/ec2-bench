@@ -1,0 +1,814 @@
+#!/usr/bin/env bash
+# Manage an x86_64 EC2 host for par1 benchmarks and profiling.
+#
+# Prerequisites:
+#   - Authenticated AWS CLI (`aws login` / `aws sso login` / `aws configure`)
+#   - `session-manager-plugin` for `sync`, `run`, `ssh`
+#     (macOS: `brew install --cask session-manager-plugin`)
+#
+# Host layout & behavior:
+#   - Finds or creates a single tagged instance (`PAR1_EC2_TAG_KEY=PAR1_EC2_TAG_VALUE`);
+#     `up` and `down` are idempotent
+#   - Uses an encrypted gp3 root volume (persists ~/.cargo, sccache, ~/datasets across stops)
+#   - Connects via SSM Session Manager and SSH-over-SSM (no inbound ports, IMDSv2)
+#   - Schedules OS shutdown after PAR1_EC2_IDLE_MINS of inactivity (stops instance)
+#   - Syncs the current git worktree (or PAR1_EC2_LOCAL_DIR, or the repo root)
+#
+# Workflow:
+#   1. First-time check (optional, no resources created):
+#        ./scripts/ec2-bench up --dry-run
+#   2. Start or reuse the host (first boot installs rustup/toolchain/perf/sccache):
+#        ./scripts/ec2-bench up
+#   3. Iterate locally, then sync & run benchmarks/profiling on the same running host
+#      (pin single-thread runs with `taskset -c 0`; compare before/after in one session):
+#        ./scripts/ec2-bench run --meta -- \
+#          'taskset -c 0 env PAR1_BEST=5 PAR1_BENCH_CASES=str_c4k_l32 cargo bench --bench reader'
+#      Repeat step 3 as needed; each `run` resets the idle shutdown timer.
+#      Use `run --no-sync -- <cmd>` to re-run without syncing, or `ssh` for an interactive shell.
+#   4. Clean remote target/ (keeps ~/.cargo, sccache, ~/datasets) and stop the host:
+#        ./scripts/ec2-bench down --clean
+#   5. Change instance type (e.g. c6a.2xlarge -> c7a.2xlarge for AVX-512):
+#        ./scripts/ec2-bench down
+#        PAR1_EC2_TYPE=c7a.2xlarge ./scripts/ec2-bench up
+#   6. Permanently delete the instance and its EBS volume when no longer needed:
+#        ./scripts/ec2-bench destroy --yes
+#
+# Usage:
+#   ./scripts/ec2-bench up [--dry-run]
+#   ./scripts/ec2-bench status
+#   ./scripts/ec2-bench sync
+#   ./scripts/ec2-bench run [--no-sync] [--meta] -- <command...>
+#   ./scripts/ec2-bench ssh
+#   ./scripts/ec2-bench clean
+#   ./scripts/ec2-bench down [--clean]
+#   ./scripts/ec2-bench destroy --yes [--purge-iam]
+#
+# Environment overrides:
+#   PAR1_EC2_LOCAL_DIR   Local worktree to sync (default: current git toplevel or repo root)
+#   PAR1_EC2_REGION      AWS region (default: us-east-1)
+#   PAR1_EC2_TYPE        EC2 instance type (default: c6a.2xlarge)
+#   PAR1_EC2_VOLUME_GB   Root gp3 EBS size in GiB (default: 50)
+#   PAR1_EC2_TAG_KEY     Discovery tag key (default: par1-bench)
+#   PAR1_EC2_TAG_VALUE   Discovery tag value (default: x86_64)
+#   PAR1_EC2_IDLE_MINS   Auto-shutdown idle timeout in minutes (default: 180)
+#   PAR1_EC2_REMOTE_DIR  Remote workspace dir (default: /home/ubuntu/par1)
+#   PAR1_EC2_TARGET_DIR  Remote cargo target dir (default: /home/ubuntu/par1-target)
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+resolve_repo_root() {
+    if [[ -n "${PAR1_EC2_LOCAL_DIR:-}" ]]; then
+        cd "${PAR1_EC2_LOCAL_DIR}" && pwd
+        return 0
+    fi
+    local top
+    if top="$(git rev-parse --show-toplevel 2>/dev/null)" && [[ -f "${top}/Cargo.toml" ]]; then
+        printf '%s\n' "${top}"
+        return 0
+    fi
+    if [[ -f "${WORKSPACE_ROOT}/par1/main/Cargo.toml" ]]; then
+        printf '%s\n' "${WORKSPACE_ROOT}/par1/main"
+        return 0
+    fi
+    if [[ -f "${WORKSPACE_ROOT}/Cargo.toml" ]]; then
+        printf '%s\n' "${WORKSPACE_ROOT}"
+        return 0
+    fi
+    printf '%s\n' "${PWD}"
+}
+
+REPO_ROOT="$(resolve_repo_root)"
+
+AWS_BIN="${AWS_BIN:-aws}"
+REGION="${PAR1_EC2_REGION:-us-east-1}"
+INSTANCE_TYPE="${PAR1_EC2_TYPE:-c6a.2xlarge}"
+VOLUME_GB="${PAR1_EC2_VOLUME_GB:-50}"
+TAG_KEY="${PAR1_EC2_TAG_KEY:-par1-bench}"
+TAG_VALUE="${PAR1_EC2_TAG_VALUE:-x86_64}"
+IDLE_MINS="${PAR1_EC2_IDLE_MINS:-180}"
+REMOTE_USER="${PAR1_EC2_USER:-ubuntu}"
+REMOTE_DIR="${PAR1_EC2_REMOTE_DIR:-/home/ubuntu/par1}"
+REMOTE_TARGET_DIR="${PAR1_EC2_TARGET_DIR:-/home/ubuntu/par1-target}"
+
+ROLE_NAME="${PAR1_EC2_ROLE:-par1-bench-ssm-role}"
+PROFILE_NAME="${PAR1_EC2_PROFILE:-par1-bench-ssm-profile}"
+SG_NAME="${PAR1_EC2_SG:-par1-bench-ssm-sg}"
+AMI_SSM_PARAM="/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
+SSM_MANAGED_POLICY_ARN="arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+
+KEY_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/par1-ec2"
+KEY_PATH="${KEY_DIR}/id_ed25519"
+
+log() {
+    printf '[ec2-bench] %s\n' "$*" >&2
+}
+
+die() {
+    printf '[ec2-bench] ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+aws_ec2() {
+    "${AWS_BIN}" --region "${REGION}" "$@"
+}
+
+require_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+}
+
+require_ssm_plugin() {
+    if ! command -v session-manager-plugin >/dev/null 2>&1; then
+        die "session-manager-plugin not found. Install it with: brew install --cask session-manager-plugin"
+    fi
+}
+
+rust_channel() {
+    local tc="${REPO_ROOT}/rust-toolchain.toml"
+    if [[ -f "${tc}" ]]; then
+        sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "${tc}" | head -n 1
+    else
+        echo "stable"
+    fi
+}
+
+# Prints "<instance_id>\t<state>\t<instance_type>\t<az>" or empty if none.
+# Exits with error if more than one active instance matches the tag.
+find_instance() {
+    local out
+    out="$(aws_ec2 ec2 describe-instances \
+        --filters \
+            "Name=tag:${TAG_KEY},Values=${TAG_VALUE}" \
+            "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+        --query 'Reservations[].Instances[].[InstanceId,State.Name,InstanceType,Placement.AvailabilityZone]' \
+        --output text)"
+
+    out="$(printf '%s\n' "${out}" | sed '/^[[:space:]]*$/d; /^None$/d')"
+    if [[ -z "${out}" ]]; then
+        return 0
+    fi
+
+    local count
+    count="$(printf '%s\n' "${out}" | wc -l | tr -d ' ')"
+    if [[ "${count}" -gt 1 ]]; then
+        die "multiple instances match tag ${TAG_KEY}=${TAG_VALUE} in ${REGION}:\n${out}"
+    fi
+    printf '%s\n' "${out}"
+}
+
+ensure_iam_profile() {
+    local created_profile=0
+
+    if ! "${AWS_BIN}" iam get-role --role-name "${ROLE_NAME}" >/dev/null 2>&1; then
+        log "Creating IAM role ${ROLE_NAME} (EC2 -> SSM least-privilege)..."
+        local trust_doc='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+        "${AWS_BIN}" iam create-role \
+            --role-name "${ROLE_NAME}" \
+            --assume-role-policy-document "${trust_doc}" \
+            --description "Minimal SSM Session Manager role for par1 EC2 benchmarks" \
+            --tags "Key=${TAG_KEY},Value=shared" >/dev/null
+    fi
+
+    "${AWS_BIN}" iam attach-role-policy \
+        --role-name "${ROLE_NAME}" \
+        --policy-arn "${SSM_MANAGED_POLICY_ARN}" >/dev/null
+
+    if ! "${AWS_BIN}" iam get-instance-profile --instance-profile-name "${PROFILE_NAME}" >/dev/null 2>&1; then
+        log "Creating IAM instance profile ${PROFILE_NAME}..."
+        "${AWS_BIN}" iam create-instance-profile \
+            --instance-profile-name "${PROFILE_NAME}" \
+            --tags "Key=${TAG_KEY},Value=shared" >/dev/null
+        created_profile=1
+    fi
+
+    local attached_roles
+    attached_roles="$("${AWS_BIN}" iam get-instance-profile \
+        --instance-profile-name "${PROFILE_NAME}" \
+        --query 'InstanceProfile.Roles[].RoleName' \
+        --output text 2>/dev/null || true)"
+    if [[ "${attached_roles}" != *"${ROLE_NAME}"* ]]; then
+        "${AWS_BIN}" iam add-role-to-instance-profile \
+            --instance-profile-name "${PROFILE_NAME}" \
+            --role-name "${ROLE_NAME}" >/dev/null
+        created_profile=1
+    fi
+
+    if [[ "${created_profile}" -eq 1 ]]; then
+        log "Waiting for IAM instance profile propagation..."
+        "${AWS_BIN}" iam wait instance-profile-exists --instance-profile-name "${PROFILE_NAME}"
+        sleep "${PAR1_EC2_IAM_WAIT_SECS:-10}"
+    fi
+}
+
+ensure_security_group() {
+    local vpc_id sg_id
+    vpc_id="$(aws_ec2 ec2 describe-vpcs \
+        --filters "Name=is-default,Values=true" \
+        --query 'Vpcs[0].VpcId' \
+        --output text)"
+    if [[ -z "${vpc_id}" || "${vpc_id}" == "None" ]]; then
+        die "no default VPC found in ${REGION}. Specify a region with a default VPC."
+    fi
+
+    sg_id="$(aws_ec2 ec2 describe-security-groups \
+        --filters "Name=vpc-id,Values=${vpc_id}" "Name=group-name,Values=${SG_NAME}" \
+        --query 'SecurityGroups[0].GroupId' \
+        --output text)"
+
+    if [[ -z "${sg_id}" || "${sg_id}" == "None" ]]; then
+        log "Creating zero-ingress security group ${SG_NAME} in ${vpc_id}..."
+        sg_id="$(aws_ec2 ec2 create-security-group \
+            --vpc-id "${vpc_id}" \
+            --group-name "${SG_NAME}" \
+            --description "par1 benchmark host (no inbound ports; SSM Session Manager only)" \
+            --tag-specifications "ResourceType=security-group,Tags=[{Key=${TAG_KEY},Value=shared},{Key=Name,Value=${SG_NAME}}]" \
+            --query 'GroupId' \
+            --output text)"
+    fi
+    printf '%s\n' "${sg_id}"
+}
+
+resolve_ami() {
+    local ami_id
+    ami_id="$(aws_ec2 ssm get-parameter \
+        --name "${AMI_SSM_PARAM}" \
+        --query 'Parameter.Value' \
+        --output text)"
+    if [[ -z "${ami_id}" || "${ami_id}" == "None" ]]; then
+        die "failed to resolve Ubuntu 24.04 AMI via SSM parameter ${AMI_SSM_PARAM}"
+    fi
+    printf '%s\n' "${ami_id}"
+}
+
+render_user_data() {
+    local channel="$1"
+    cat <<EOF
+#!/usr/bin/env bash
+set -euxo pipefail
+
+# Arm initial idle shutdown immediately so a failed bootstrap still stops cleanly.
+shutdown -h +${IDLE_MINS} "par1-bench idle auto-shutdown" || true
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    clang \
+    cmake \
+    curl \
+    git \
+    lld \
+    pkg-config \
+    rsync
+
+# Best-effort perf installation (AWS kernels use linux-tools-aws)
+apt-get install -y --no-install-recommends \
+    linux-tools-common \
+    linux-tools-aws \
+    "linux-tools-\$(uname -r)" || true
+
+# Allow perf without root for profiling
+sysctl -w kernel.perf_event_paranoid=-1 || true
+sysctl -w kernel.kptr_restrict=0 || true
+printf 'kernel.perf_event_paranoid=-1\nkernel.kptr_restrict=0\n' > /etc/sysctl.d/99-par1-perf.conf
+
+# Prepare workspace, target, cache, and datasets directories
+install -d -o ${REMOTE_USER} -g ${REMOTE_USER} \
+    "${REMOTE_DIR}" \
+    "${REMOTE_TARGET_DIR}" \
+    "/home/${REMOTE_USER}/.cache/sccache" \
+    "/home/${REMOTE_USER}/datasets"
+
+# Install rustup + repo toolchain as ${REMOTE_USER}
+su - "${REMOTE_USER}" -c '
+    set -euxo pipefail
+    if ! command -v rustup >/dev/null 2>&1; then
+        curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${channel}"
+    fi
+    source "\$HOME/.cargo/env"
+    rustup toolchain install "${channel}" --component rustfmt --component clippy
+    rustup default "${channel}"
+'
+
+# Best-effort sccache prebuilt binary (fast, avoids compiling sccache)
+su - "${REMOTE_USER}" -c '
+    set -euo pipefail
+    source "\$HOME/.cargo/env"
+    if ! command -v sccache >/dev/null 2>&1; then
+        SCCACHE_VER="v0.10.0"
+        curl -fsSL "https://github.com/mozilla/sccache/releases/download/\${SCCACHE_VER}/sccache-\${SCCACHE_VER}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C /tmp
+        install -m 0755 "/tmp/sccache-\${SCCACHE_VER}-x86_64-unknown-linux-musl/sccache" "\$HOME/.cargo/bin/sccache"
+        rm -rf "/tmp/sccache-\${SCCACHE_VER}-x86_64-unknown-linux-musl"
+    fi
+' || true
+
+cat > /etc/profile.d/par1-bench.sh <<'PROFILE'
+export PATH="\$HOME/.cargo/bin:\$PATH"
+export CARGO_TARGET_DIR="${REMOTE_TARGET_DIR}"
+export SCCACHE_DIR="\$HOME/.cache/sccache"
+export SCCACHE_CACHE_SIZE="10G"
+if command -v sccache >/dev/null 2>&1; then
+    export RUSTC_WRAPPER="sccache"
+fi
+PROFILE
+
+touch /var/lib/par1-bench-ready
+EOF
+}
+
+wait_ssm_online() {
+    local instance_id="$1"
+    local attempts="${PAR1_EC2_SSM_WAIT_ATTEMPTS:-60}"
+    local sleep_secs="${PAR1_EC2_SSM_WAIT_SECS:-5}"
+    local i status
+
+    log "Waiting for SSM agent on ${instance_id} to come Online..."
+    for ((i = 1; i <= attempts; i++)); do
+        status="$(aws_ec2 ssm describe-instance-information \
+            --filters "Key=InstanceIds,Values=${instance_id}" \
+            --query 'InstanceInformationList[0].PingStatus' \
+            --output text 2>/dev/null || true)"
+        if [[ "${status}" == "Online" ]]; then
+            log "SSM agent Online on ${instance_id}."
+            return 0
+        fi
+        sleep "${sleep_secs}"
+    done
+    die "timed out waiting for SSM Online on ${instance_id} (last status: ${status:-none})"
+}
+
+ssm_shell() {
+    local instance_id="$1"
+    local script="$2"
+    local cmd_id status
+
+    cmd_id="$(aws_ec2 ssm send-command \
+        --instance-ids "${instance_id}" \
+        --document-name "AWS-RunShellScript" \
+        --parameters "$(python3 -c 'import json,sys; print(json.dumps({"commands":[sys.argv[1]]}))' "${script}")" \
+        --query 'Command.CommandId' \
+        --output text)"
+
+    local attempts="${PAR1_EC2_CMD_WAIT_ATTEMPTS:-120}"
+    local sleep_secs="${PAR1_EC2_CMD_WAIT_SECS:-3}"
+    local i
+    for ((i = 1; i <= attempts; i++)); do
+        status="$(aws_ec2 ssm get-command-invocation \
+            --command-id "${cmd_id}" \
+            --instance-id "${instance_id}" \
+            --query 'Status' \
+            --output text 2>/dev/null || echo "Pending")"
+        case "${status}" in
+            Success)
+                aws_ec2 ssm get-command-invocation \
+                    --command-id "${cmd_id}" \
+                    --instance-id "${instance_id}" \
+                    --query 'StandardOutputContent' \
+                    --output text
+                return 0
+                ;;
+            Failed|Cancelled|TimedOut|Cancelling)
+                aws_ec2 ssm get-command-invocation \
+                    --command-id "${cmd_id}" \
+                    --instance-id "${instance_id}" \
+                    --query 'StandardErrorContent' \
+                    --output text >&2
+                die "SSM command ${cmd_id} ended with status: ${status}"
+                ;;
+            *)
+                sleep "${sleep_secs}"
+                ;;
+        esac
+    done
+    die "timed out waiting for SSM command ${cmd_id}"
+}
+
+arm_idle_shutdown_ssm() {
+    local instance_id="$1"
+    log "Arming auto-shutdown in ${IDLE_MINS} minutes on ${instance_id}..."
+    ssm_shell "${instance_id}" \
+        "sudo shutdown -c >/dev/null 2>&1 || true; sudo shutdown -h +${IDLE_MINS} 'par1-bench idle auto-shutdown'" >/dev/null
+}
+
+wait_bootstrap_ready() {
+    local instance_id="$1"
+    log "Waiting for first-boot toolchain setup (/var/lib/par1-bench-ready)..."
+    ssm_shell "${instance_id}" '
+        for i in $(seq 1 120); do
+            if [ -f /var/lib/par1-bench-ready ]; then
+                echo "ready"
+                exit 0
+            fi
+            sleep 5
+        done
+        tail -n 50 /var/log/cloud-init-output.log >&2 || true
+        exit 1
+    ' >/dev/null
+    log "Bootstrap complete."
+}
+
+ensure_ephemeral_key() {
+    mkdir -p "${KEY_DIR}"
+    chmod 700 "${KEY_DIR}"
+    if [[ ! -f "${KEY_PATH}" ]]; then
+        ssh-keygen -t ed25519 -N "" -f "${KEY_PATH}" -C "par1-ec2-ephemeral" >/dev/null
+        chmod 600 "${KEY_PATH}"
+    fi
+}
+
+push_ssh_key() {
+    local instance_id="$1"
+    local az="$2"
+    ensure_ephemeral_key
+    aws_ec2 ec2-instance-connect send-ssh-public-key \
+        --instance-id "${instance_id}" \
+        --availability-zone "${az}" \
+        --instance-os-user "${REMOTE_USER}" \
+        --ssh-public-key "file://${KEY_PATH}.pub" >/dev/null
+}
+
+write_ssh_config() {
+    local cfg="${KEY_DIR}/ssh_config.${REGION}"
+    mkdir -p "${KEY_DIR}"
+    chmod 700 "${KEY_DIR}"
+    cat > "${cfg}" <<EOF
+Host i-*
+    User ${REMOTE_USER}
+    IdentityFile ${KEY_PATH}
+    IdentitiesOnly yes
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR
+    ServerAliveInterval 30
+    ProxyCommand ${AWS_BIN} --region ${REGION} ssm start-session --target %h --document-name AWS-StartSSHSession --parameters portNumber=%p
+EOF
+    chmod 600 "${cfg}"
+    printf '%s\n' "${cfg}"
+}
+
+require_running_instance() {
+    local info id state itype az
+    info="$(find_instance)"
+    if [[ -z "${info}" ]]; then
+        die "no instance found for ${TAG_KEY}=${TAG_VALUE} in ${REGION}. Run: $0 up"
+    fi
+    IFS=$'\t' read -r id state itype az <<< "${info}"
+    if [[ "${state}" != "running" ]]; then
+        die "instance ${id} is '${state}' (not running). Run: $0 up"
+    fi
+    printf '%s\t%s\t%s\t%s\n' "${id}" "${state}" "${itype}" "${az}"
+}
+
+cmd_up() {
+    local dry_run=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --dry-run) dry_run=1; shift ;;
+            *) die "unknown option for up: $1" ;;
+        esac
+    done
+
+    local info id state itype az newly_created=0
+    info="$(find_instance)"
+
+    if [[ -n "${info}" ]]; then
+        IFS=$'\t' read -r id state itype az <<< "${info}"
+        if [[ "${dry_run}" -eq 1 ]]; then
+            log "[dry-run] Existing instance found: ${id} (state=${state}, type=${itype}, az=${az})"
+            return 0
+        fi
+        case "${state}" in
+            running)
+                log "Instance ${id} (${itype}, ${az}) is already running."
+                if [[ "${itype}" != "${INSTANCE_TYPE}" ]]; then
+                    log "Note: running type is ${itype}, requested ${INSTANCE_TYPE}. Run 'down' then 'up' to resize."
+                fi
+                ;;
+            pending)
+                log "Instance ${id} is pending; waiting for running..."
+                aws_ec2 ec2 wait instance-running --instance-ids "${id}"
+                ;;
+            stopping)
+                log "Instance ${id} is stopping; waiting for stopped..."
+                aws_ec2 ec2 wait instance-stopped --instance-ids "${id}"
+                state="stopped"
+                ;;
+        esac
+        if [[ "${state}" == "stopped" ]]; then
+            if [[ "${itype}" != "${INSTANCE_TYPE}" ]]; then
+                log "Changing stopped instance ${id} type: ${itype} -> ${INSTANCE_TYPE}..."
+                aws_ec2 ec2 modify-instance-attribute \
+                    --instance-id "${id}" \
+                    --instance-type "{\"Value\":\"${INSTANCE_TYPE}\"}"
+                itype="${INSTANCE_TYPE}"
+            fi
+            log "Starting stopped instance ${id} (${itype})..."
+            aws_ec2 ec2 start-instances --instance-ids "${id}" >/dev/null
+            aws_ec2 ec2 wait instance-running --instance-ids "${id}"
+        fi
+    else
+        local sg_id ami_id channel ud_file
+        if [[ "${dry_run}" -eq 1 ]]; then
+            log "[dry-run] Checking AMI & run-instances permissions in ${REGION} (${INSTANCE_TYPE}, ${VOLUME_GB} GiB gp3)..."
+            ami_id="$(resolve_ami)"
+            log "[dry-run] Resolved Ubuntu 24.04 AMI: ${ami_id}"
+            set +e
+            local out
+            out="$(aws_ec2 ec2 run-instances \
+                --dry-run \
+                --image-id "${ami_id}" \
+                --instance-type "${INSTANCE_TYPE}" \
+                --metadata-options "HttpTokens=required,HttpPutResponseHopLimit=2,HttpEndpoint=enabled" \
+                --instance-initiated-shutdown-behavior stop \
+                --block-device-mappings "[{\"DeviceName\":\"/dev/sda1\",\"Ebs\":{\"VolumeSize\":${VOLUME_GB},\"VolumeType\":\"gp3\",\"Encrypted\":true,\"DeleteOnTermination\":true}}]" \
+                2>&1)"
+            local rc=$?
+            set -e
+            if [[ "${out}" == *"DryRunOperation"* ]]; then
+                log "[dry-run] SUCCESS: EC2 run-instances dry-run passed."
+                return 0
+            fi
+            die "[dry-run] failed (rc=${rc}): ${out}"
+        fi
+
+        ensure_iam_profile
+        sg_id="$(ensure_security_group)"
+        ami_id="$(resolve_ami)"
+        channel="$(rust_channel)"
+
+        ud_file="$(mktemp)"
+        trap 'rm -f "${ud_file:-}"' EXIT
+        render_user_data "${channel}" > "${ud_file}"
+
+        log "Launching ${INSTANCE_TYPE} in ${REGION} (AMI=${ami_id}, ${VOLUME_GB} GiB encrypted gp3, Rust ${channel})..."
+        id="$(aws_ec2 ec2 run-instances \
+            --image-id "${ami_id}" \
+            --instance-type "${INSTANCE_TYPE}" \
+            --iam-instance-profile "Name=${PROFILE_NAME}" \
+            --security-group-ids "${sg_id}" \
+            --metadata-options "HttpTokens=required,HttpPutResponseHopLimit=2,HttpEndpoint=enabled" \
+            --instance-initiated-shutdown-behavior stop \
+            --block-device-mappings "[{\"DeviceName\":\"/dev/sda1\",\"Ebs\":{\"VolumeSize\":${VOLUME_GB},\"VolumeType\":\"gp3\",\"Encrypted\":true,\"DeleteOnTermination\":true}}]" \
+            --tag-specifications \
+                "ResourceType=instance,Tags=[{Key=Name,Value=${TAG_KEY}-${TAG_VALUE}},{Key=${TAG_KEY},Value=${TAG_VALUE}}]" \
+                "ResourceType=volume,Tags=[{Key=Name,Value=${TAG_KEY}-${TAG_VALUE}},{Key=${TAG_KEY},Value=${TAG_VALUE}}]" \
+            --user-data "file://${ud_file}" \
+            --query 'Instances[0].InstanceId' \
+            --output text)"
+        rm -f "${ud_file}"
+        trap - EXIT
+
+        newly_created=1
+        log "Created instance ${id}; waiting for running..."
+        aws_ec2 ec2 wait instance-running --instance-ids "${id}"
+    fi
+
+    wait_ssm_online "${id}"
+    if [[ "${newly_created}" -eq 1 ]]; then
+        wait_bootstrap_ready "${id}"
+    fi
+    arm_idle_shutdown_ssm "${id}"
+
+    log "Ready: ${id} (${REGION}, ${INSTANCE_TYPE}, auto-shutdown in ${IDLE_MINS}m)"
+}
+
+cmd_status() {
+    local info id state itype az ssm_status
+    info="$(find_instance)"
+    if [[ -z "${info}" ]]; then
+        printf 'state=none region=%s tag=%s=%s local=%s\n' "${REGION}" "${TAG_KEY}" "${TAG_VALUE}" "${REPO_ROOT}"
+        return 0
+    fi
+    IFS=$'\t' read -r id state itype az <<< "${info}"
+    ssm_status="$(aws_ec2 ssm describe-instance-information \
+        --filters "Key=InstanceIds,Values=${id}" \
+        --query 'InstanceInformationList[0].PingStatus' \
+        --output text 2>/dev/null || echo "Unknown")"
+    [[ -z "${ssm_status}" || "${ssm_status}" == "None" ]] && ssm_status="Offline"
+    printf 'id=%s state=%s type=%s az=%s region=%s ssm=%s tag=%s=%s local=%s\n' \
+        "${id}" "${state}" "${itype}" "${az}" "${REGION}" "${ssm_status}" "${TAG_KEY}" "${TAG_VALUE}" "${REPO_ROOT}"
+}
+
+cmd_sync() {
+    require_cmd rsync
+    require_cmd ssh
+    require_ssm_plugin
+
+    local info id state itype az ssh_cfg
+    info="$(require_running_instance)"
+    IFS=$'\t' read -r id state itype az <<< "${info}"
+
+    push_ssh_key "${id}" "${az}"
+    ssh_cfg="$(write_ssh_config)"
+
+    log "Syncing ${REPO_ROOT} -> ${id}:${REMOTE_DIR}..."
+    rsync -az --delete \
+        --exclude '/target/' \
+        --exclude '/.git' \
+        --exclude '/.git/' \
+        --exclude '.DS_Store' \
+        --exclude '.claude/' \
+        -e "ssh -F ${ssh_cfg}" \
+        "${REPO_ROOT}/" \
+        "${id}:${REMOTE_DIR}/"
+}
+
+cmd_run() {
+    require_cmd ssh
+    require_ssm_plugin
+
+    local do_sync=1
+    local print_meta=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --no-sync) do_sync=0; shift ;;
+            --meta) print_meta=1; shift ;;
+            --) shift; break ;;
+            *) break ;;
+        esac
+    done
+    [[ $# -gt 0 ]] || die "usage: $0 run [--no-sync] [--meta] -- <command...>"
+
+    local info id state itype az ssh_cfg
+    info="$(require_running_instance)"
+    IFS=$'\t' read -r id state itype az <<< "${info}"
+
+    if [[ "${do_sync}" -eq 1 ]]; then
+        cmd_sync
+    fi
+
+    push_ssh_key "${id}" "${az}"
+    ssh_cfg="$(write_ssh_config)"
+
+    local remote_cmd="$*"
+    local remote_b64
+    remote_b64="$(printf '%s' "${remote_cmd}" | base64 | tr -d '\r\n')"
+
+    ssh -F "${ssh_cfg}" "${id}" bash -s -- "${IDLE_MINS}" "${REMOTE_DIR}" "${print_meta}" "${itype}" "${REGION}" "${remote_b64}" <<'REMOTE_EOF'
+set -euo pipefail
+idle_mins="$1"
+remote_dir="$2"
+print_meta="$3"
+itype="$4"
+region="$5"
+remote_b64="$6"
+
+[ -f /etc/profile.d/par1-bench.sh ] && source /etc/profile.d/par1-bench.sh
+sudo shutdown -c >/dev/null 2>&1 || true
+sudo shutdown -h +"${idle_mins}" "par1-bench idle auto-shutdown" >/dev/null 2>&1 || true
+
+cd "${remote_dir}"
+if [ "${print_meta}" -eq 1 ]; then
+    echo "=== HOST META ==="
+    echo "instance_type=${itype} region=${region} kernel=$(uname -r) glibc=$(ldd --version | head -n1)"
+    lscpu | grep -E "Model name|Architecture|CPU\(s\)|Thread\(s\) per core" | head -n 4 || true
+    rustc --version
+    echo "================="
+fi
+
+cmd="$(printf '%s' "${remote_b64}" | base64 -d)"
+eval "${cmd}"
+REMOTE_EOF
+}
+
+cmd_ssh() {
+    require_cmd ssh
+    require_ssm_plugin
+
+    local info id state itype az ssh_cfg
+    info="$(require_running_instance)"
+    IFS=$'\t' read -r id state itype az <<< "${info}"
+
+    push_ssh_key "${id}" "${az}"
+    ssh_cfg="$(write_ssh_config)"
+    exec ssh -F "${ssh_cfg}" -t "${id}" \
+        "sudo shutdown -c >/dev/null 2>&1 || true; sudo shutdown -h +${IDLE_MINS} 'par1-bench idle auto-shutdown' >/dev/null 2>&1 || true; cd '${REMOTE_DIR}' && exec bash -l"
+}
+
+cmd_clean() {
+    local info id state itype az
+    info="$(require_running_instance)"
+    IFS=$'\t' read -r id state itype az <<< "${info}"
+
+    log "Cleaning remote target dir (${REMOTE_TARGET_DIR}) on ${id} (keeping cargo/sccache/datasets)..."
+    ssm_shell "${id}" "
+        set -euo pipefail
+        sudo shutdown -c >/dev/null 2>&1 || true
+        sudo shutdown -h +${IDLE_MINS} 'par1-bench idle auto-shutdown' >/dev/null 2>&1 || true
+        rm -rf '${REMOTE_TARGET_DIR}'
+        mkdir -p '${REMOTE_TARGET_DIR}'
+        chown '${REMOTE_USER}:${REMOTE_USER}' '${REMOTE_TARGET_DIR}'
+        df -h / | tail -n 1
+    "
+}
+
+cmd_down() {
+    local do_clean=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --clean) do_clean=1; shift ;;
+            *) die "unknown option for down: $1" ;;
+        esac
+    done
+
+    local info id state itype az
+    info="$(find_instance)"
+    if [[ -z "${info}" ]]; then
+        log "No instance found for ${TAG_KEY}=${TAG_VALUE} in ${REGION} (already absent)."
+        return 0
+    fi
+    IFS=$'\t' read -r id state itype az <<< "${info}"
+
+    case "${state}" in
+        stopped)
+            log "Instance ${id} is already stopped."
+            return 0
+            ;;
+        stopping)
+            log "Instance ${id} is already stopping; waiting..."
+            aws_ec2 ec2 wait instance-stopped --instance-ids "${id}"
+            log "Stopped: ${id}"
+            return 0
+            ;;
+        pending)
+            log "Instance ${id} is pending; waiting before stopping..."
+            aws_ec2 ec2 wait instance-running --instance-ids "${id}"
+            ;;
+    esac
+
+    if [[ "${do_clean}" -eq 1 ]]; then
+        cmd_clean
+    fi
+
+    log "Stopping instance ${id} (EBS preserved, compute billing -> \$0)..."
+    aws_ec2 ec2 stop-instances --instance-ids "${id}" >/dev/null
+    aws_ec2 ec2 wait instance-stopped --instance-ids "${id}"
+    log "Stopped: ${id}"
+}
+
+cmd_destroy() {
+    local confirmed=0
+    local purge_iam=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --yes) confirmed=1; shift ;;
+            --purge-iam) purge_iam=1; shift ;;
+            *) die "unknown option for destroy: $1" ;;
+        esac
+    done
+    [[ "${confirmed}" -eq 1 ]] || die "refusing to terminate instance + EBS without --yes"
+
+    local info id state itype az
+    info="$(find_instance)"
+    if [[ -n "${info}" ]]; then
+        IFS=$'\t' read -r id state itype az <<< "${info}"
+        log "Terminating instance ${id} and deleting its root EBS volume..."
+        aws_ec2 ec2 terminate-instances --instance-ids "${id}" >/dev/null
+        aws_ec2 ec2 wait instance-terminated --instance-ids "${id}"
+        log "Terminated: ${id}"
+    else
+        log "No active instance found for ${TAG_KEY}=${TAG_VALUE} in ${REGION}."
+    fi
+
+    if [[ "${purge_iam}" -eq 1 ]]; then
+        log "Cleaning up shared SG (${SG_NAME}) and IAM role/profile (${ROLE_NAME}/${PROFILE_NAME})..."
+        local sg_id
+        sg_id="$(aws_ec2 ec2 describe-security-groups \
+            --filters "Name=group-name,Values=${SG_NAME}" \
+            --query 'SecurityGroups[0].GroupId' --output text 2>/dev/null || true)"
+        if [[ -n "${sg_id}" && "${sg_id}" != "None" ]]; then
+            aws_ec2 ec2 delete-security-group --group-id "${sg_id}" >/dev/null 2>&1 || log "Note: SG ${sg_id} still in use; kept."
+        fi
+        "${AWS_BIN}" iam remove-role-from-instance-profile --instance-profile-name "${PROFILE_NAME}" --role-name "${ROLE_NAME}" >/dev/null 2>&1 || true
+        "${AWS_BIN}" iam delete-instance-profile --instance-profile-name "${PROFILE_NAME}" >/dev/null 2>&1 || true
+        "${AWS_BIN}" iam detach-role-policy --role-name "${ROLE_NAME}" --policy-arn "${SSM_MANAGED_POLICY_ARN}" >/dev/null 2>&1 || true
+        "${AWS_BIN}" iam delete-role --role-name "${ROLE_NAME}" >/dev/null 2>&1 || true
+    fi
+}
+
+usage() {
+    awk 'NR > 1 { if (/^#/) { sub(/^# ?/, ""); print } else exit }' "$0"
+}
+
+main() {
+    local sub="${1:-help}"
+    shift || true
+    case "${sub}" in
+        up)      cmd_up "$@" ;;
+        status)  cmd_status "$@" ;;
+        sync)    cmd_sync "$@" ;;
+        run)     cmd_run "$@" ;;
+        ssh)     cmd_ssh "$@" ;;
+        clean)   cmd_clean "$@" ;;
+        down)    cmd_down "$@" ;;
+        destroy) cmd_destroy "$@" ;;
+        -h|--help|help) usage ;;
+        *) die "unknown subcommand '${sub}'. Run '$0 --help'." ;;
+    esac
+}
+
+main "$@"
