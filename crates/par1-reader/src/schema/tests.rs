@@ -112,3 +112,32 @@ fn hints_change_native_types_but_keep_levels() {
     assert_eq!(fields[1].field().data_type(), &DataType::Utf8View);
     assert_eq!(fields[0].def_level(), roots[0].def_level());
 }
+
+#[test]
+fn requested_fields_match_by_id_or_position_across_names() {
+    use super::{
+        SchemaOptions,
+        retarget::{Context, retarget_fields},
+        visitor::Visitor,
+    };
+    use par1_ir::schema::{Field, FieldMatching, PARQUET_FIELD_ID_META_KEY};
+
+    let schema = nested_schema();
+    let roots = Visitor::visit_schema(&schema).unwrap();
+    let item = Field::new("renamed_item", DataType::Int32, true);
+    let requested = [
+        Field::new("renamed_list", DataType::List(Box::new(item)), true)
+            .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_owned(), "3".to_owned())]),
+    ];
+    let options = SchemaOptions::default();
+    let context = Context {
+        columns: schema.columns(),
+        options: &options,
+    };
+    assert!(retarget_fields(&roots, &requested, FieldMatching::Name, &context, "").is_err());
+    for matching in [FieldMatching::Position, FieldMatching::FieldId] {
+        let fields = retarget_fields(&roots, &requested, matching, &context, "").unwrap();
+        assert_eq!(fields[0].field().name(), "renamed_list");
+        assert_eq!(fields[0].field().data_type(), requested[0].data_type());
+    }
+}

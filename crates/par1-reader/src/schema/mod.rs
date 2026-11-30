@@ -5,7 +5,7 @@ mod retarget;
 mod tests;
 mod visitor;
 
-use par1_ir::schema::{ParquetField, ParquetFieldKind};
+use par1_ir::schema::{FieldMatching, ParquetField, ParquetFieldKind};
 
 const MAX_NESTING_DEPTH: usize = 256;
 
