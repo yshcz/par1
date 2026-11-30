@@ -579,3 +579,252 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     assert_eq!(decoder.memory_usage().in_flight_request_bytes, 0);
     assert_eq!(decoder.memory_usage().buffered_compressed_bytes, 0);
 }
+
+#[test]
+fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use arrow_array::{BooleanArray, Int32Array, Int64Array};
+    use par1_format::metadata::{ColumnChunkMetaData, PageEncodingStats, RowGroupMetaData};
+    use par1_format::types::{Encoding, PageType};
+    use par1_writer::{ParquetWriter, WriterProperties};
+
+    use super::FilterMetrics;
+    use super::adaptive::{AdaptiveFeedback, cold_filter_keys, rank_adaptive_filters};
+    use crate::filter::compile::{CompileContext, CompiledFilters};
+    use crate::filter::{
+        ArrayEvaluator, ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter, FilterOrder,
+        ScalarValue,
+    };
+    use crate::metadata::{OpenConfig, ReaderMetadata};
+    use crate::settings::Projection;
+
+    struct DummyArrayEval;
+    impl ArrayEvaluator for DummyArrayEval {
+        fn evaluate(
+            &self,
+            values: &dyn arrow_array::Array,
+        ) -> par1_format::errors::Result<BooleanArray> {
+            Ok(BooleanArray::from(vec![true; values.len()]))
+        }
+    }
+
+    struct StubDyn(AtomicU64);
+    impl DynamicColumnFilter for StubDyn {
+        fn generation(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn current(&self) -> Option<ColumnPredicate> {
+            None
+        }
+    }
+
+    // Build a 6-column file covering dictionary, fixed-width, and variable-width columns.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("null_col", DataType::Int32, true),
+        Field::new("dict_small", DataType::Utf8, false),
+        Field::new("dict_large", DataType::Utf8, false),
+        Field::new("fixed_small", DataType::Int32, false),
+        Field::new("fixed_large", DataType::Int64, false),
+        Field::new("varlen_plain", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![Some(1), None, Some(3), Some(4)])),
+            Arc::new(StringArray::from(vec!["a", "a", "b", "b"])),
+            Arc::new(StringArray::from(vec!["x", "y", "x", "y"])),
+            Arc::new(Int32Array::from(vec![10, 20, 30, 40])),
+            Arc::new(Int64Array::from(vec![100, 200, 300, 400])),
+            Arc::new(StringArray::from(vec!["s0", "s1", "s2", "s3"])),
+        ],
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let mut writer =
+        ParquetWriter::try_new(&mut out, schema, Some(WriterProperties::builder().build()))
+            .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let bytes = Bytes::from(out);
+    let meta = ReaderMetadata::open(&bytes, OpenConfig::default()).unwrap();
+
+    // Synthesize controlled RowGroupMetaData sizes & encoding_stats to verify
+    // every cold-start tier, compressed-size tie-break, and registration tie-break.
+    let make_chunk = |size: i64, dict: bool| -> ColumnChunkMetaData {
+        let mut c = ColumnChunkMetaData::default();
+        c.total_compressed_size = size;
+        if dict {
+            c.dictionary_page_offset = Some(4);
+            c.encoding_stats = Some(vec![
+                PageEncodingStats::new(PageType::DICTIONARY_PAGE, Encoding::PLAIN, 1),
+                PageEncodingStats::new(PageType::DATA_PAGE, Encoding::RLE_DICTIONARY, 1),
+            ]);
+        } else {
+            c.encoding_stats = Some(vec![PageEncodingStats::new(
+                PageType::DATA_PAGE,
+                Encoding::PLAIN,
+                1,
+            )]);
+        }
+        c
+    };
+    let mut rg_meta = RowGroupMetaData::default();
+    rg_meta.columns = vec![
+        make_chunk(9000, false), // 0: null_col
+        make_chunk(200, true),   // 1: dict_small
+        make_chunk(800, true),   // 2: dict_large
+        make_chunk(300, false),  // 3: fixed_small
+        make_chunk(300, false),  // 4: fixed_large (same compressed size as fixed_small)
+        make_chunk(150, false),  // 5: varlen_plain (smaller size, but BYTE_ARRAY tier 3)
+    ];
+
+    let dyn_src = Arc::new(StubDyn(AtomicU64::new(0)));
+    // Register in mixed order to verify complete cold-start sorting.
+    let filters = vec![
+        // id 0: Batch (tier 5)
+        Filter::Batch {
+            projection: Projection::names(["fixed_small", "varlen_plain"]),
+            evaluator: Arc::new(|b: &RecordBatch| Ok(BooleanArray::from(vec![true; b.num_rows()]))),
+        },
+        // id 1: ColumnEval (tier 4)
+        Filter::ColumnEval {
+            target: ColumnTarget::Name("fixed_small".into()),
+            evaluator: Arc::new(DummyArrayEval),
+        },
+        // id 2: Variable-width PLAIN BYTE_ARRAY (tier 3, size 150)
+        Filter::Column {
+            target: ColumnTarget::Name("varlen_plain".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"s1"))),
+            null_allowed: false,
+        },
+        // id 3: Fixed-width PLAIN (tier 2, size 300, id 3)
+        Filter::Column {
+            target: ColumnTarget::Name("fixed_large".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Int64(200)),
+            null_allowed: false,
+        },
+        // id 4: Fixed-width PLAIN (tier 2, size 300, id 4 -> tie-breaks after id 3)
+        Filter::Column {
+            target: ColumnTarget::Name("fixed_small".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Int32(20)),
+            null_allowed: false,
+        },
+        // id 5: Dict-encoded (tier 1, size 800)
+        Filter::Column {
+            target: ColumnTarget::Name("dict_large".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"x"))),
+            null_allowed: false,
+        },
+        // id 6: Dict-encoded (tier 1, size 200 -> before id 5)
+        Filter::Column {
+            target: ColumnTarget::Name("dict_small".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"a"))),
+            null_allowed: false,
+        },
+        // id 7: IsNull (tier 0, even though compressed size is 9000)
+        Filter::Column {
+            target: ColumnTarget::Name("null_col".into()),
+            predicate: ColumnPredicate::IsNull,
+            null_allowed: false,
+        },
+        // id 8: DynamicColumn on dict_small (tier 1, size 200, id 8 -> after id 6)
+        Filter::DynamicColumn {
+            target: ColumnTarget::Name("dict_small".into()),
+            source: Arc::clone(&dyn_src) as Arc<dyn DynamicColumnFilter>,
+        },
+    ];
+
+    let ctx = CompileContext {
+        parquet_schema: meta.parquet_schema(),
+        arrow_mapping: meta.leaf_mapping().arrow_mapping(),
+        utf8_replace: false,
+    };
+    let compiled = CompiledFilters::compile(&ctx, &filters, FilterOrder::Adaptive).unwrap();
+    let keys = cold_filter_keys(&compiled, &rg_meta, meta.parquet_schema());
+
+    // Expected cold-start order:
+    // tier 0: id 7 (IsNull)
+    // tier 1 (dict): id 6 (200B), id 8 (200B, reg tiebreak), id 5 (800B)
+    // tier 2 (fixed): id 3 (300B, id 3), id 4 (300B, id 4)
+    // tier 3 (varlen): id 2 (150B)
+    // tier 4 (ColumnEval): id 1
+    // tier 5 (Batch): id 0
+    let cold_order = rank_adaptive_filters(&keys, &[]);
+    assert_eq!(cold_order, vec![7, 6, 8, 5, 3, 4, 2, 1, 0]);
+
+    // Runtime feedback ranking:
+    // - Filter 2 (varlen) drops 95% of rows fast -> moves to #1 (Bucket 0)
+    // - Filter 3 (fixed) drops 50% of rows at same per-row cost -> #2 (Bucket 0)
+    // - Filter 7 (IsNull) drops 0% of rows -> pushed to end (Bucket 2)
+    // - Filter 8 (DynamicColumn) drops 0% of rows -> Bucket 2, until generation increments
+    let mut fb = AdaptiveFeedback::default();
+    let mut metrics = vec![FilterMetrics::default(); filters.len()];
+    let mut eval_rows = vec![0u64; filters.len()];
+    metrics[7] = FilterMetrics {
+        rows_in: 1000,
+        rows_out: 1000,
+        eval_nanos: 1000,
+    };
+    eval_rows[7] = 1000;
+    metrics[8] = FilterMetrics {
+        rows_in: 1000,
+        rows_out: 1000,
+        eval_nanos: 500,
+    };
+    eval_rows[8] = 1000;
+    metrics[3] = FilterMetrics {
+        rows_in: 1000,
+        rows_out: 500,
+        eval_nanos: 2000,
+    };
+    eval_rows[3] = 1000;
+    // Filter 2 ran second after Filter 3 cut rows_in to 500, scanned full 1000-row
+    // window in 2000 ns (same 2 ns/row), and dropped 475/500 (95% drop rate).
+    metrics[2] = FilterMetrics {
+        rows_in: 500,
+        rows_out: 25,
+        eval_nanos: 2000,
+    };
+    eval_rows[2] = 1000;
+
+    fb.sync_dynamic_generations(&compiled);
+    fb.record_filter_metrics(&metrics, &eval_rows);
+
+    let learned = fb.rank_filters(&keys);
+    // Bucket 0: 2 (cost/drop = 2.0 / 0.95 = 2.105) before 3 (2.0 / 0.50 = 4.0)
+    // Bucket 1 (unobserved): cold order [6, 5, 4, 1, 0]
+    // Bucket 2 (0-drop): 8 (0.5 ns/row) before 7 (1.0 ns/row)
+    assert_eq!(learned, vec![2, 3, 6, 5, 4, 1, 0, 8, 7]);
+
+    // Advancing dynamic filter generation resets its stale 0-drop bucket back to Bucket 1.
+    dyn_src.0.store(1, Ordering::SeqCst);
+    fb.sync_dynamic_generations(&compiled);
+    let after_gen = fb.rank_filters(&keys);
+    assert_eq!(after_gen, vec![2, 3, 6, 8, 5, 4, 1, 0, 7]);
+
+    // Coarse timer (eval_nanos == 0) still ranks higher drop rate first, and
+    // repeating record_filter_metrics / record_survival_ratio stays bounded and finite.
+    let mut coarse = AdaptiveFeedback::default();
+    let coarse_m = vec![
+        FilterMetrics {
+            rows_in: 500,
+            rows_out: 450,
+            eval_nanos: 0,
+        },
+        FilterMetrics {
+            rows_in: 500,
+            rows_out: 10,
+            eval_nanos: 0,
+        },
+    ];
+    for _ in 0..500 {
+        coarse.record_filter_metrics(&coarse_m, &[500, 500]);
+        coarse.record_survival_ratio(0.25);
+    }
+    coarse.record_survival_ratio(f64::NAN);
+    coarse.record_survival_ratio(f64::INFINITY);
+    assert!((coarse.survival_ratio().unwrap() - 0.25).abs() < 1e-9);
+    let two_keys = &keys[..2];
+    assert_eq!(coarse.rank_filters(two_keys), vec![1, 0]);
+}
