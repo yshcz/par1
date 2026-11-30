@@ -51,7 +51,7 @@ use page::PageWriter;
 use store::ChunkStore;
 use values::{Decision, Step, ValueEncoder};
 
-/// Encodes the `IrLeaf`s of one Parquet leaf column into
+/// Encodes the [`IrLeaf`]s of one Parquet leaf column into
 /// [`EncodedChunk`]s, one per row group.
 ///
 /// An encoder is reused across row groups: [`Self::finish_chunk`] resets it
