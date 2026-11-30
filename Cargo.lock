@@ -928,6 +928,7 @@ name = "par1-ir"
 version = "0.0.1"
 dependencies = [
  "par1-format",
+ "rand",
 ]
 
 [[package]]
