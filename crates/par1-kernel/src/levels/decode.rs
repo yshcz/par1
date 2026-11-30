@@ -534,6 +534,7 @@ mod tests {
     use super::*;
     use crate::levels::{DefLevelEncoder, NestedLevelEncoder, count_eq};
     use crate::rle::encode_levels;
+    use crate::test_sizes::{StdRng, lengths, or_miri};
     use rand::prelude::*;
 
     fn gen_levels(rng: &mut StdRng, n: usize, max: u8) -> Vec<u8> {
@@ -640,7 +641,8 @@ mod tests {
     fn rle_levels_round_trip() {
         let mut rng = StdRng::seed_from_u64(1);
         for max in [1u8, 2, 3, 4, 7, 8, 15, 16, 100, 127, 128, 255] {
-            for n in (0..=20).chain([63, 64, 65, 511, 512, 513, 3000]) {
+            let long = or_miri(vec![63, 64, 65, 511, 512, 513, 3000], vec![65]);
+            for n in lengths(0..=20).into_iter().chain(long) {
                 let levels = gen_levels(&mut rng, n, max);
                 let mut block = Vec::new();
                 encode_levels(&levels, level_bit_width(max), &mut block).unwrap();
@@ -672,7 +674,10 @@ mod tests {
 
         let mut rng = StdRng::seed_from_u64(2);
         for max in [1u8, 2, 3, 5, 7, 8, 100, 255] {
-            for n in [0, 1, 7, 8, 9, 63, 64, 65, 200, 1000] {
+            for n in or_miri(
+                vec![0, 1, 7, 8, 9, 63, 64, 65, 200, 1000],
+                vec![0, 1, 7, 8, 9, 63, 64, 65, 200],
+            ) {
                 let levels = gen_levels(&mut rng, n, max);
                 let mut page = bit_packed(&levels, level_bit_width(max));
                 check_decoder(
@@ -823,8 +828,8 @@ mod tests {
     fn def_level_encoder_round_trip() {
         let mut rng = StdRng::seed_from_u64(3);
         let mut enc = DefLevelEncoder::default();
-        for _ in 0..300 {
-            let n = rng.random_range(0..5000);
+        for _ in 0..or_miri(300, 8) {
+            let n = rng.random_range(0..or_miri(5000, 1200));
             let density = [0.0, 0.01, 0.5, 0.99, 1.0][rng.random_range(0..5)];
             let run = [1, 10, 100, 1000][rng.random_range(0..4)];
             let mut levels = Vec::with_capacity(n);
@@ -863,10 +868,10 @@ mod tests {
     fn nested_level_encoder_round_trip() {
         let mut rng = StdRng::seed_from_u64(4);
         let mut enc = NestedLevelEncoder::default();
-        for _ in 0..200 {
+        for _ in 0..or_miri(200, 5) {
             let max_def = rng.random_range(1..=9u8);
             let max_rep = rng.random_range(1..=4u8);
-            let n = rng.random_range(0..2000);
+            let n = rng.random_range(0..or_miri(2000, 600));
             let def = gen_levels(&mut rng, n, max_def);
             let rep = gen_levels(&mut rng, n, max_rep);
             let split = rng.random_range(0..=n);
@@ -919,9 +924,9 @@ mod tests {
     #[test]
     fn validity_of_foreign_streams() {
         let mut rng = StdRng::seed_from_u64(9);
-        for _ in 0..300 {
+        for _ in 0..or_miri(300, 10) {
             let max = [1u8, 1, 1, 2, 3][rng.random_range(0..5)];
-            let n = rng.random_range(0..3000);
+            let n = rng.random_range(0..or_miri(3000, 1000));
             let (stream, values) =
                 crate::rle::foreign_stream(&mut rng, n, level_bit_width(max), u32::from(max));
             let mut dec = LevelDecoder::rle(&stream, max).unwrap();
@@ -979,7 +984,7 @@ mod tests {
     #[test]
     fn bit_runs_agree_with_the_run_path() {
         let mut rng = StdRng::seed_from_u64(10);
-        for _ in 0..1500 {
+        for _ in 0..or_miri(1500, 6) {
             let data = crate::rle::hostile_bit_stream(&mut rng);
             let mut a = LevelDecoder::rle(&data, 1).unwrap();
             let mut b = a.clone();
@@ -1098,25 +1103,26 @@ mod tests {
         assert!(LevelDecoder::v1(Encoding::BIT_PACKED, &[0; 8], 1, 65).is_err());
 
         let mut rng = StdRng::seed_from_u64(7);
+        let n = or_miri(700, 300);
         for max in [1u8, 3, 200] {
-            let levels = gen_levels(&mut rng, 700, max);
+            let levels = gen_levels(&mut rng, n, max);
             let mut block = Vec::new();
             encode_levels(&levels, level_bit_width(max), &mut block).unwrap();
-            for len in 0..block.len() {
+            for len in lengths(0..block.len()) {
                 let short = &block[..len];
                 let mut out = Vec::new();
-                let r = LevelDecoder::rle(short, max).unwrap().decode(700, &mut out);
+                let r = LevelDecoder::rle(short, max).unwrap().decode(n, &mut out);
                 assert_eq!(out[..], levels[..out.len()]);
                 assert!(r.is_err() || out == levels);
-                let _ = LevelDecoder::rle(short, max).unwrap().count_max(700);
+                let _ = LevelDecoder::rle(short, max).unwrap().count_max(n);
                 let _ = LevelDecoder::rle(short, max)
                     .unwrap()
-                    .decode_validity(700, &mut BooleanBufferBuilder::new(0));
-                let _ = LevelDecoder::rle(short, max).unwrap().skip(700);
-                let _ = LevelDecoder::rle(short, max).unwrap().skip_max_runs(700);
+                    .decode_validity(n, &mut BooleanBufferBuilder::new(0));
+                let _ = LevelDecoder::rle(short, max).unwrap().skip(n);
+                let _ = LevelDecoder::rle(short, max).unwrap().skip_max_runs(n);
             }
 
-            for _ in 0..300 {
+            for _ in 0..or_miri(300, 5) {
                 let mut bad = block.clone();
                 for _ in 0..rng.random_range(1..4) {
                     let i = rng.random_range(0..bad.len());
@@ -1124,13 +1130,13 @@ mod tests {
                 }
 
                 let mut dec = LevelDecoder::rle(&bad, max).unwrap();
-                let _ = dec.clone().decode(700, &mut Vec::new());
-                let _ = dec.clone().count_max(700);
+                let _ = dec.clone().decode(n, &mut Vec::new());
+                let _ = dec.clone().count_max(n);
                 let _ = dec
                     .clone()
-                    .decode_validity(700, &mut BooleanBufferBuilder::new(0));
-                let _ = dec.skip_max_runs(700);
-                let _ = dec.skip(700);
+                    .decode_validity(n, &mut BooleanBufferBuilder::new(0));
+                let _ = dec.skip_max_runs(n);
+                let _ = dec.skip(n);
             }
         }
     }

@@ -477,11 +477,12 @@ mod avx2 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::test_sizes::{StdRng, or_miri};
     use rand::prelude::*;
 
     /// Validity bits whose 64-row words, from bit `shift` on, have random
     /// numbers of valid rows around the boundaries between the kernels.
-    pub(crate) fn mixed_validity(rng: &mut StdRng, n: usize, shift: usize) -> Vec<bool> {
+    pub(crate) fn mixed_validity(rng: &mut impl Rng, n: usize, shift: usize) -> Vec<bool> {
         let mut valid = vec![false; n];
         for word in valid[shift.min(n)..].chunks_mut(64) {
             let len = word.len();
@@ -519,7 +520,7 @@ pub(crate) mod tests {
     #[test]
     fn plan_matches_reference() {
         let mut rng = StdRng::seed_from_u64(1);
-        for _ in 0..3000 {
+        for _ in 0..or_miri(3000, 60) {
             let n = rng.random_range(0..80);
             let density = [0.0, 0.3, 0.9, 1.0][rng.random_range(0..4)];
             let valid: Vec<bool> = (0..n).map(|_| !rng.random_bool(density)).collect();
@@ -553,8 +554,9 @@ pub(crate) mod tests {
 
     fn check_compaction<const N: usize>(seed: u64) {
         let mut rng = StdRng::seed_from_u64(seed);
-        for _ in 0..400 {
-            let n = rng.random_range(0..400);
+        for _ in 0..or_miri(400, 2) {
+            // Under Miri words enough to reach those compacted whole
+            let n = rng.random_range(or_miri(0..400, 256..400));
             let shift = rng.random_range(0..64);
             let valid = mixed_validity(&mut rng, n, shift);
             let values: Vec<[u8; N]> = (0..n).map(|_| rng.random()).collect();

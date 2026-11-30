@@ -104,6 +104,7 @@ mod sse2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_sizes::{StdRng, or_miri};
     use rand::prelude::*;
 
     fn reference(levels: &[u8], f: impl Fn(u8) -> bool) -> u64 {
@@ -116,7 +117,7 @@ mod tests {
     #[test]
     fn masks_match_the_comparisons() {
         let mut rng = StdRng::seed_from_u64(5);
-        for _ in 0..2000 {
+        for _ in 0..or_miri(2000, 50) {
             let top = [1u8, 3, 7, 255][rng.random_range(0..4)];
             let len = rng.random_range(0..=64);
             let levels: Vec<u8> = (0..len).map(|_| rng.random_range(0..=top)).collect();

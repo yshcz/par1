@@ -295,6 +295,7 @@ fn encode_u8<const W: usize>(values: &[u8], out: &mut [u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_sizes::{StdRng, lengths, or_miri};
     use rand::prelude::*;
 
     #[test]
@@ -303,7 +304,10 @@ mod tests {
         for bit_width in 1..=8u8 {
             let max = max_value(bit_width);
 
-            for n in (0..=70).chain([511, 512, 513, 4096, 10_000]) {
+            // Under Miri runs of a few groups: `long_bit_packed_runs_are_split`
+            // has the longest
+            let long = or_miri(vec![511, 512, 513, 4096, 10_000], vec![]);
+            for n in lengths(0..=or_miri(70, 17)).into_iter().chain(long) {
                 let gens: [Vec<u32>; 4] = [
                     gen_random(&mut rng, n, bit_width),
                     gen_runs(&mut rng, n, bit_width),
@@ -445,7 +449,8 @@ mod tests {
     fn round_trip_all_widths() {
         let mut rng = StdRng::seed_from_u64(42);
         for bit_width in 0..=32u8 {
-            for n in (0..=100).chain([511, 512, 513, 4096, 10_000]) {
+            let long = or_miri(vec![511, 512, 513, 4096, 10_000], vec![]);
+            for n in lengths(0..=or_miri(100, 9)).into_iter().chain(long) {
                 check(&gen_random(&mut rng, n, bit_width), bit_width);
                 check(&gen_runs(&mut rng, n, bit_width), bit_width);
                 check(&gen_mixed(&mut rng, n, bit_width), bit_width);
@@ -461,7 +466,7 @@ mod tests {
 
             // Alternating uniform and mixed groups
             let mut v = Vec::new();
-            for k in 0..200u32 {
+            for k in 0..or_miri(200u32, 3) {
                 v.extend([k & m; 8]);
                 v.extend((0..8).map(|j| (k + j) & m));
             }
@@ -472,7 +477,7 @@ mod tests {
 
             // Runs of 8 shifted off the group grid
             let mut v = vec![m];
-            for k in 0..300u32 {
+            for k in 0..or_miri(300u32, 3) {
                 v.extend([k & m; 9]);
             }
 
@@ -483,12 +488,11 @@ mod tests {
     #[test]
     fn long_bit_packed_runs_are_split() {
         let mut rng = StdRng::seed_from_u64(7);
-        let values: Vec<u32> = (0..100_000)
-            .map(|i| (i as u32) ^ rng.random::<u32>())
-            .collect();
+        let n = or_miri(100_000, 1000);
+        let values: Vec<u32> = (0..n).map(|i| (i as u32) ^ rng.random::<u32>()).collect();
 
         check(&values, 32);
-        let values: Vec<u32> = (0..100_000).map(|i| (i % 2) as u32).collect();
+        let values: Vec<u32> = (0..n).map(|i| (i % 2) as u32).collect();
         check(&values, 1);
     }
 

@@ -451,6 +451,7 @@ pub fn decode_decimals<T: DecimalNative>(
 mod tests {
     use super::*;
     use crate::plain::bytes::encode;
+    use crate::test_sizes::{StdRng, lengths, or_miri, random_bytes};
     use arrow_array::{StringArray, StringViewArray};
     use arrow_buffer::{Buffer, OffsetBuffer, ScalarBuffer, i256};
     use rand::prelude::*;
@@ -492,7 +493,7 @@ mod tests {
         };
         match (ascii, rng.random_range(0..3)) {
             (true, _) => (0..len).map(|_| rng.random_range(0..128)).collect(),
-            (false, 0) => (0..len).map(|_| rng.random()).collect(),
+            (false, 0) => random_bytes(rng, len),
             _ => {
                 let s: String = (0..len / 2)
                     .map(|_| char::from_u32(rng.random_range(0..0x11_0000)).unwrap_or('é'))
@@ -587,7 +588,7 @@ mod tests {
     #[test]
     fn views_tell_a_long_value() {
         let mut rng = StdRng::seed_from_u64(9);
-        for _ in 0..300 {
+        for _ in 0..or_miri(300, 12) {
             let n = rng.random_range(0..40);
             let values: Vec<Vec<u8>> = (0..n).map(|_| random_value(&mut rng, true)).collect();
             let page = page_of(&values);
@@ -603,7 +604,7 @@ mod tests {
     #[test]
     fn round_trips() {
         let mut rng = StdRng::seed_from_u64(1);
-        for _ in 0..400 {
+        for _ in 0..or_miri(400, 8) {
             let n = rng.random_range(0..60);
             let ascii = rng.random_bool(0.4);
             let values: Vec<Vec<u8>> = (0..n).map(|_| random_value(&mut rng, ascii)).collect();
@@ -661,7 +662,7 @@ mod tests {
     #[test]
     fn hostile_utf8() {
         let mut rng = StdRng::seed_from_u64(7);
-        for _ in 0..1500 {
+        for _ in 0..or_miri(1500, 30) {
             let n = rng.random_range(1..12);
             let values: Vec<Vec<u8>> = (0..n)
                 .map(|_| match rng.random_range(0..3) {
@@ -679,9 +680,19 @@ mod tests {
     #[test]
     fn equal_length_blocks() {
         let mut rng = StdRng::seed_from_u64(11);
-        for w in (0..=40).chain([64, 67, 96, 129, 300]) {
-            for _ in 0..6 {
-                let n = rng.random_range(0..150);
+        // Under Miri the lengths around powers of two, of inline views (12) and
+        // of strided copies (40)
+        let short = or_miri(
+            (0..=40).collect(),
+            [lengths(0..=40), vec![12, 13, 39]].concat(),
+        );
+        for w in short.into_iter().chain([64, 67, 96, 129, 300]) {
+            for _ in 0..or_miri(6, 1) {
+                // Under Miri three blocks or nearly for the lengths that are
+                // strided: a call strides a block once the values have grown
+                // for one, and reads past it
+                let miri = if w <= MAX_STRIDED { 100..108 } else { 32..36 };
+                let n = rng.random_range(or_miri(0..150, miri));
                 let ascii = rng.random_bool(0.5);
                 let mut values: Vec<Vec<u8>> = (0..n)
                     .map(|_| match ascii {
@@ -737,7 +748,7 @@ mod tests {
             return;
         }
         let mut rng = StdRng::seed_from_u64(13);
-        for _ in 0..2000 {
+        for _ in 0..or_miri(2000, 15) {
             let n = rng.random_range(0..120);
             let values: Vec<Vec<u8>> = (0..n)
                 .map(|_| match rng.random_range(0..3) {
@@ -836,7 +847,7 @@ mod tests {
     #[test]
     fn byte_limits() {
         let mut rng = StdRng::seed_from_u64(8);
-        for _ in 0..300 {
+        for _ in 0..or_miri(300, 12) {
             let n = rng.random_range(0..40);
             let values: Vec<Vec<u8>> = (0..n).map(|_| random_value(&mut rng, true)).collect();
             let page = page_of(&values);
@@ -922,7 +933,7 @@ mod tests {
         for v in &values {
             ends.push(ends.last().unwrap() + 4 + v.len());
         }
-        for cut in 0..page.len() {
+        for cut in lengths(0..page.len()) {
             let input = &page[..cut];
             let whole = ends.iter().rposition(|&e| e <= cut).unwrap();
             assert_eq!(skip(input, whole).unwrap(), ends[whole]);
@@ -954,9 +965,9 @@ mod tests {
     #[test]
     fn random_bytes_do_not_panic() {
         let mut rng = StdRng::seed_from_u64(4);
-        for _ in 0..2000 {
+        for _ in 0..or_miri(2000, 60) {
             let len = rng.random_range(0..64);
-            let mut page: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+            let mut page = random_bytes(&mut rng, len);
             // Mostly small lengths, so that some values decode
             for chunk in page.chunks_mut(7) {
                 if rng.random_bool(0.7) {
@@ -986,7 +997,7 @@ mod tests {
     #[test]
     fn bit_flips() {
         let mut rng = StdRng::seed_from_u64(6);
-        for _ in 0..1000 {
+        for _ in 0..or_miri(1000, 20) {
             let n = rng.random_range(1..20);
             let values: Vec<Vec<u8>> = (0..n).map(|_| random_value(&mut rng, false)).collect();
             let mut page = page_of(&values);
@@ -1016,7 +1027,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(5);
         let mut values = Vec::new();
         let mut want128: Vec<Option<i128>> = Vec::new();
-        for _ in 0..300 {
+        for _ in 0..or_miri(300, 60) {
             let w = rng.random_range(0..40usize);
             let v: i128 = match w {
                 0 => 0,

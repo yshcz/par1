@@ -931,6 +931,7 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_sizes::{StdRng, or_miri};
     use rand::prelude::*;
 
     /// Random well-formed levels of a leaf under lists whose element levels
@@ -990,7 +991,7 @@ mod tests {
     #[test]
     fn counts_and_row_starts() {
         let mut rng = StdRng::seed_from_u64(1);
-        for _ in 0..500 {
+        for _ in 0..or_miri(500, 12) {
             let n = rng.random_range(0..700);
             let levels: Vec<u8> = (0..n).map(|_| rng.random_range(0..4)).collect();
             let v = rng.random_range(0..5);
@@ -1009,7 +1010,7 @@ mod tests {
     #[test]
     fn nesting_accepts_well_formed_levels_and_rejects_others() {
         let mut rng = StdRng::seed_from_u64(2);
-        for _ in 0..300 {
+        for _ in 0..or_miri(300, 20) {
             let depth = rng.random_range(1..4);
             let mut list_defs = Vec::new();
             let mut d = 0u8;
@@ -1056,7 +1057,7 @@ mod tests {
             })
         }
         let mut rng = StdRng::seed_from_u64(6);
-        for _ in 0..3000 {
+        for _ in 0..or_miri(3000, 12) {
             let depth = rng.random_range(1..11);
             let mut list_defs = Vec::new();
             let mut d = 0u8;
@@ -1111,7 +1112,7 @@ mod tests {
     #[test]
     fn slot_bits_match_the_reference() {
         let mut rng = StdRng::seed_from_u64(3);
-        for _ in 0..2000 {
+        for _ in 0..or_miri(2000, 25) {
             let n = rng.random_range(0..300);
             let def: Vec<u8> = (0..n).map(|_| rng.random_range(0..5)).collect();
             let rep: Vec<u8> = (0..n).map(|_| rng.random_range(0..3)).collect();
@@ -1179,7 +1180,7 @@ mod tests {
     #[test]
     fn list_offsets_match_the_reference() {
         let mut rng = StdRng::seed_from_u64(4);
-        for _ in 0..2000 {
+        for _ in 0..or_miri(2000, 30) {
             let depth = rng.random_range(1..4);
             let mut list_defs = Vec::new();
             let mut d = 0u8;
@@ -1246,9 +1247,9 @@ mod tests {
     #[test]
     fn rep_decoder_skips_rows_as_the_reference() {
         let mut rng = StdRng::seed_from_u64(5);
-        for case in 0..400 {
+        for case in 0..or_miri(400, 9) {
             let max = rng.random_range(1..4u8);
-            let n = rng.random_range(0..2000);
+            let n = rng.random_range(0..or_miri(2000, 600));
             // Long runs of one level and stretches of random ones
             let mut levels = Vec::new();
             while levels.len() < n {

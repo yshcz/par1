@@ -525,6 +525,7 @@ mod tests {
     use super::*;
     use crate::byte_stream_split::ByteStreamSplitEncoder;
     use crate::plain::decode as plain;
+    use crate::test_sizes::{StdRng, or_miri, random_bytes};
     use arrow_buffer::i256;
     use rand::prelude::*;
 
@@ -541,12 +542,12 @@ mod tests {
     fn round_trips_of_every_width() {
         let mut rng = StdRng::seed_from_u64(1);
         for width in (1..=17).chain([24, 31, 32, 33, 100]) {
-            for _ in 0..20 {
+            for _ in 0..or_miri(20, 2) {
                 let n = match rng.random_range(0..3) {
                     0 => rng.random_range(0..20),
-                    _ => rng.random_range(0..1200),
+                    _ => rng.random_range(0..or_miri(1200, 100)),
                 };
-                let flat: Vec<u8> = (0..n * width).map(|_| rng.random()).collect();
+                let flat = random_bytes(&mut rng, n * width);
                 let page = encode(&flat, width);
                 let mut d = ByteStreamSplitDecoder::try_new(&page, width).unwrap();
                 assert_eq!((d.len(), d.width()), (n, width));
@@ -578,12 +579,12 @@ mod tests {
     /// position of a page.
     fn check_typed<T: PlainValue + PartialEq + std::fmt::Debug>(rng: &mut StdRng) {
         let w = T::WIDTH;
-        let n = rng.random_range(0..2000);
-        let flat: Vec<u8> = (0..n * w).map(|_| rng.random()).collect();
+        let n = rng.random_range(0..or_miri(2000, 600));
+        let flat = random_bytes(rng, n * w);
         let mut want: Vec<T> = Vec::new();
         plain::decode(&flat, n, &mut want).unwrap();
         let page = encode(&flat, w);
-        for _ in 0..20 {
+        for _ in 0..or_miri(20, 4) {
             let start = rng.random_range(0..=n);
             let k = rng.random_range(0..=n - start);
             let mut d = ByteStreamSplitDecoder::try_new(&page, w).unwrap();
@@ -669,7 +670,7 @@ mod tests {
     fn decimals_of_every_width() {
         let mut rng = StdRng::seed_from_u64(3);
         for width in 1..=40 {
-            let n = rng.random_range(0..3000);
+            let n = rng.random_range(0..or_miri(3000, 24));
             let flat: Vec<u8> = (0..n * width)
                 .map(|i| match (i % width, width > 16) {
                     // Sign extension beyond 16 bytes, so that i128 fits

@@ -637,6 +637,7 @@ impl<'a> HybridDecoder<'a> {
 pub(crate) mod tests {
     use super::*;
     use crate::rle::encode_hybrid;
+    use crate::test_sizes::{StdRng, lengths, or_miri};
     use rand::prelude::*;
 
     fn max_value(bit_width: u8) -> u32 {
@@ -714,7 +715,12 @@ pub(crate) mod tests {
     fn round_trip_all_widths() {
         let mut rng = StdRng::seed_from_u64(1);
         for bit_width in 0..=32u8 {
-            for n in (0..=40).chain([63, 64, 65, 503, 504, 505, 511, 512, 513, 3000]) {
+            // Under Miri up to a group of 8 and around one of 32
+            let long = or_miri(
+                vec![63, 64, 65, 503, 504, 505, 511, 512, 513, 3000],
+                vec![31, 32, 33],
+            );
+            for n in lengths(0..=or_miri(40, 9)).into_iter().chain(long) {
                 let values = gen_values(&mut rng, n, bit_width);
                 let data = encoded(&values, bit_width);
                 assert_eq!(
@@ -757,9 +763,9 @@ pub(crate) mod tests {
     #[test]
     fn split_reads_and_skips() {
         let mut rng = StdRng::seed_from_u64(2);
-        for _ in 0..600 {
+        for _ in 0..or_miri(600, 10) {
             let bit_width = rng.random_range(0..=32u8);
-            let n = rng.random_range(0..2000);
+            let n = rng.random_range(0..or_miri(2000, 800));
             let values = gen_values(&mut rng, n, bit_width);
             let data = encoded(&values, bit_width);
             let mut dec = HybridDecoder::new(&data, bit_width).unwrap();
@@ -850,7 +856,7 @@ pub(crate) mod tests {
             // runs, zero-length runs, a long RLE run with a multi-byte header
             let mut data = Vec::new();
             let mut expected = Vec::new();
-            for _ in 0..30 {
+            for _ in 0..or_miri(30, 6) {
                 match rng.random_range(0..5) {
                     0 | 1 => {
                         let len = rng.random_range(1..20);
@@ -868,8 +874,9 @@ pub(crate) mod tests {
                 }
             }
 
-            rle(&mut data, 100_000, max, bit_width);
-            expected.extend(std::iter::repeat_n(max, 100_000));
+            let long = or_miri(100_000, 130);
+            rle(&mut data, long, max, bit_width);
+            expected.extend(std::iter::repeat_n(max, long as usize));
             assert_eq!(
                 decode_all(&data, bit_width, expected.len()).unwrap(),
                 expected
@@ -926,7 +933,7 @@ pub(crate) mod tests {
     #[test]
     fn decode_bits_matches_values() {
         let mut rng = StdRng::seed_from_u64(4);
-        for _ in 0..300 {
+        for _ in 0..or_miri(300, 8) {
             let n = rng.random_range(0..1500);
             let values = gen_values(&mut rng, n, 1);
             let data = encoded(&values, 1);
@@ -1060,11 +1067,11 @@ pub(crate) mod tests {
     fn truncated_and_flipped_streams() {
         let mut rng = StdRng::seed_from_u64(5);
         for bit_width in [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32] {
-            let n = 300;
+            let n = or_miri(300, 150);
             let values = gen_values(&mut rng, n, bit_width);
             let data = encoded(&values, bit_width);
 
-            for len in 0..data.len() {
+            for len in lengths(0..data.len()) {
                 let short = &data[..len];
                 let mut dec = HybridDecoder::new(short, bit_width).unwrap();
                 let mut out = Vec::new();
@@ -1077,7 +1084,7 @@ pub(crate) mod tests {
                 let _ = by_runs_checked(short, bit_width);
             }
 
-            for _ in 0..300 {
+            for _ in 0..or_miri(300, 10) {
                 let mut bad = data.clone();
                 for _ in 0..rng.random_range(1..4) {
                     if bad.is_empty() {
@@ -1143,15 +1150,15 @@ pub(crate) mod tests {
     /// of any length, bit-packed runs of 0 groups, headers of redundant bytes, and
     /// a last bit-packed group cut after the bytes of the last value. Returns the
     /// stream and its values, the padding of bit-packed runs included.
-    pub(crate) fn foreign_stream(
-        rng: &mut StdRng,
+    pub(crate) fn foreign_stream<R: Rng>(
+        rng: &mut R,
         n: usize,
         bit_width: u8,
         max: u32,
     ) -> (Vec<u8>, Vec<u32>) {
         let max = max.min(max_value(bit_width));
         let (mut data, mut values) = (Vec::new(), Vec::new());
-        let header = |rng: &mut StdRng, v: u64, data: &mut Vec<u8>| match rng.random_range(0..4) {
+        let header = |rng: &mut R, v: u64, data: &mut Vec<u8>| match rng.random_range(0..4) {
             0 => padded_varint(v, rng.random_range(1..4), data),
             _ => varint(v, data),
         };
@@ -1206,9 +1213,9 @@ pub(crate) mod tests {
     /// bit-packed runs, RLE values above 1 and cut before their byte, a
     /// header of 0 with bytes after it, and headers that do not end or
     /// overflow; then a few bits flipped, at times.
-    pub(crate) fn hostile_bit_stream(rng: &mut StdRng) -> Vec<u8> {
+    pub(crate) fn hostile_bit_stream<R: Rng>(rng: &mut R) -> Vec<u8> {
         let mut data = Vec::new();
-        let header = |rng: &mut StdRng, v: u64, data: &mut Vec<u8>| match rng.random_range(0..4) {
+        let header = |rng: &mut R, v: u64, data: &mut Vec<u8>| match rng.random_range(0..4) {
             0 => padded_varint(v, rng.random_range(1..9), data),
             _ => varint(v, data),
         };
@@ -1297,7 +1304,7 @@ pub(crate) mod tests {
     #[test]
     fn bit_runs_agree_with_load_run() {
         let mut rng = StdRng::seed_from_u64(10);
-        for _ in 0..1500 {
+        for _ in 0..or_miri(1500, 30) {
             let data = hostile_bit_stream(&mut rng);
             let mut a = HybridDecoder::new(&data, 1).unwrap();
             let mut b = a.clone();
@@ -1362,9 +1369,9 @@ pub(crate) mod tests {
     #[test]
     fn foreign_streams_against_reference() {
         let mut rng = StdRng::seed_from_u64(6);
-        for _ in 0..300 {
+        for _ in 0..or_miri(300, 8) {
             let bit_width = rng.random_range(0..=32u8);
-            let n = rng.random_range(0..3000);
+            let n = rng.random_range(0..or_miri(3000, 1000));
             let (data, values) = foreign_stream(&mut rng, n, bit_width, u32::MAX);
             let mut dec = HybridDecoder::new(&data, bit_width).unwrap();
             let mut pos = 0;

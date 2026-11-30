@@ -764,6 +764,7 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
 pub(crate) mod tests {
     use super::*;
     use crate::delta::{DeltaBitPackEncoder, DeltaLayout};
+    use crate::test_sizes::{StdRng, lengths, or_miri, random_bytes};
     use rand::prelude::*;
 
     pub(crate) fn encode<T: DeltaInt>(values: &[T], layout: DeltaLayout) -> Vec<u8> {
@@ -883,11 +884,11 @@ pub(crate) mod tests {
     fn check_round_trips<T: FromBits>(seed: u64) {
         let mut rng = StdRng::seed_from_u64(seed);
         for layout in layouts::<T>() {
-            for _ in 0..40 {
+            for _ in 0..or_miri(40, 1) {
                 let n = match rng.random_range(0..4) {
                     0 => rng.random_range(0..4),
                     1 => layout.block_size() + rng.random_range(0..3),
-                    _ => rng.random_range(0..1500),
+                    _ => rng.random_range(0..or_miri(1500, 300)),
                 };
                 let values = random_values::<T>(&mut rng, n);
                 let page = encode(&values, layout);
@@ -914,10 +915,10 @@ pub(crate) mod tests {
     #[test]
     fn every_piece_size() {
         let mut rng = StdRng::seed_from_u64(3);
-        let values = random_values::<i64>(&mut rng, 700);
+        let values = random_values::<i64>(&mut rng, or_miri(700, 300));
         let layout = DeltaLayout::try_new(256, 4).unwrap();
         let page = encode(&values, layout);
-        for piece in 1..=150 {
+        for piece in lengths(1..=150) {
             let mut d = DeltaBitPackDecoder::<i64>::try_new(&page).unwrap();
             let mut out = Vec::new();
             let (mut at, mut turn) = (0, 0);
@@ -943,7 +944,7 @@ pub(crate) mod tests {
     fn every_bit_width() {
         fn check<T: FromBits>(rng: &mut StdRng) {
             for width in 0..=T::BITS as u32 {
-                let n = rng.random_range(100..400);
+                let n = rng.random_range(or_miri(100..400, 66..80));
                 let min: u64 = rng.random();
                 let mut v = T::from_bits(rng.random());
                 let mut values = vec![v];
@@ -957,7 +958,10 @@ pub(crate) mod tests {
                     v = v.wrapping_add_bits(min).wrapping_add_bits(r);
                     values.push(v);
                 }
-                for layout in layouts::<T>() {
+                let all = layouts::<T>();
+                // Under Miri one layout per width, each in turn
+                let k = width as usize % all.len();
+                for layout in or_miri(all.clone(), all[k..=k].to_vec()) {
                     let page = encode(&values, layout);
                     check_pieces(&page, &values, rng);
                 }
@@ -1059,7 +1063,7 @@ pub(crate) mod tests {
     #[test]
     fn unpadded_last_miniblock() {
         let mut rng = StdRng::seed_from_u64(6);
-        for _ in 0..200 {
+        for _ in 0..or_miri(200, 5) {
             let width = rng.random_range(1..=64u8);
             let n = rng.random_range(1..300);
             let residuals: Vec<u64> = (0..n)
@@ -1124,7 +1128,7 @@ pub(crate) mod tests {
     fn unusual_layouts() {
         let mut rng = StdRng::seed_from_u64(7);
         for (block, miniblocks) in [(32u64, 1u64), (96, 3), (64, 2), (4096, 1), (8192, 256)] {
-            let n = rng.random_range(1..3 * block as usize);
+            let n = rng.random_range(1..(3 * block as usize).min(or_miri(usize::MAX, 300)));
             let residuals: Vec<u64> = (0..n).map(|_| rng.random_range(0..1000)).collect();
             let blocks: Vec<(i64, Vec<u8>, Vec<u64>)> = residuals
                 .chunks(block as usize)
@@ -1245,9 +1249,9 @@ pub(crate) mod tests {
     fn truncation_at_every_prefix() {
         let mut rng = StdRng::seed_from_u64(8);
         for layout in layouts::<i64>() {
-            let values = random_values::<i64>(&mut rng, 300);
+            let values = random_values::<i64>(&mut rng, or_miri(300, 150));
             let page = encode(&values, layout);
-            for cut in 0..page.len() {
+            for cut in lengths(0..page.len()) {
                 match DeltaBitPackDecoder::<i64>::try_new(&page[..cut]) {
                     // The empty page has no values
                     Ok(d) if cut == 0 => assert!(d.is_empty()),
@@ -1264,7 +1268,7 @@ pub(crate) mod tests {
     #[test]
     fn bit_flips_do_not_panic() {
         let mut rng = StdRng::seed_from_u64(9);
-        for _ in 0..1500 {
+        for _ in 0..or_miri(1500, 15) {
             let n = rng.random_range(1..400);
             let values = random_values::<i32>(&mut rng, n);
             let layouts = layouts::<i32>();
@@ -1300,9 +1304,9 @@ pub(crate) mod tests {
     #[test]
     fn random_bytes_do_not_panic() {
         let mut rng = StdRng::seed_from_u64(10);
-        for _ in 0..3000 {
+        for _ in 0..or_miri(3000, 60) {
             let len = rng.random_range(0..80);
-            let mut page: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+            let mut page = random_bytes(&mut rng, len);
             // A plausible layout, so that some streams open
             if len > 4 && rng.random_bool(0.7) {
                 page[..3].copy_from_slice(&[128, 1, 4]);

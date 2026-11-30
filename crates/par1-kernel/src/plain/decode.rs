@@ -453,6 +453,7 @@ mod tests {
     use super::*;
     use crate::plain::encode;
     use crate::spread::tests::random_validity;
+    use crate::test_sizes::{StdRng, or_miri, random_bytes};
     use rand::prelude::*;
 
     fn encoded<T: PlainValue + arrow_buffer::ArrowNativeType>(values: &[T]) -> Vec<u8> {
@@ -466,7 +467,7 @@ mod tests {
         T: PlainValue + arrow_buffer::ArrowNativeType + PartialEq + std::fmt::Debug,
     {
         let mut rng = StdRng::seed_from_u64(seed);
-        for _ in 0..200 {
+        for _ in 0..or_miri(200, 8) {
             let n = rng.random_range(0..300);
             let values: Vec<T> = (0..n).map(|_| value(&mut rng)).collect();
             let mut page = vec![0xa5; rng.random_range(0..3)];
@@ -586,7 +587,7 @@ mod tests {
     #[test]
     fn spaced_matches_spread() {
         let mut rng = StdRng::seed_from_u64(7);
-        for _ in 0..300 {
+        for _ in 0..or_miri(300, 12) {
             let n = rng.random_range(0..400);
             let (bits, shift, valid) = random_validity(&mut rng, n);
             let validity = Validity::new(&bits, shift, n).unwrap();
@@ -617,7 +618,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(8);
         for width in [0usize, 1, 3, 16, 33] {
             let n = rng.random_range(0..50);
-            let page: Vec<u8> = (0..n * width + 5).map(|_| rng.random()).collect();
+            let page = random_bytes(&mut rng, n * width + 5);
             let mut out = vec![1u8];
             assert_eq!(
                 decode_fixed_binary(&page, n, width, &mut out).unwrap(),
@@ -671,7 +672,7 @@ mod tests {
     fn decimals_of_every_width() {
         let mut rng = StdRng::seed_from_u64(9);
         for w in 1..=32 {
-            let n = rng.random_range(0..40);
+            let n = rng.random_range(0..or_miri(40, 12));
             let mut values: Vec<i256> = (0..n).map(|_| random_decimal(&mut rng, w)).collect();
             if n >= 2 {
                 let top = i256::ONE << (8 * w - 1) as u8;
@@ -880,7 +881,7 @@ mod tests {
     #[test]
     fn booleans() {
         let mut rng = StdRng::seed_from_u64(11);
-        for _ in 0..500 {
+        for _ in 0..or_miri(500, 20) {
             let n = rng.random_range(0..300);
             let bools: Vec<bool> = (0..n).map(|_| rng.random()).collect();
             let lead = rng.random_range(0..20);

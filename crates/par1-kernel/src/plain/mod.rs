@@ -162,6 +162,7 @@ fn encode_compacted<T: Copy, O: Bytes, const COPY: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_sizes::{StdRng, or_miri};
     use crate::validity::tests::mixed_validity;
     use rand::prelude::*;
 
@@ -178,8 +179,9 @@ mod tests {
 
     fn check_mapped_compaction<const N: usize>(seed: u64) {
         let mut rng = StdRng::seed_from_u64(seed);
-        for _ in 0..400 {
-            let n = rng.random_range(0..400);
+        for _ in 0..or_miri(400, 2) {
+            // Under Miri words enough to reach those compacted whole
+            let n = rng.random_range(or_miri(0..400, 256..400));
             let shift = rng.random_range(0..64);
             let valid = mixed_validity(&mut rng, n, shift);
             let values: Vec<[u8; N]> = (0..n).map(|_| rng.random()).collect();
@@ -225,8 +227,8 @@ mod tests {
     /// aarch64, against the portable kernel and the reference.
     fn check_plain<T: PlainValue + ArrowNativeType>(seed: u64, value: impl Fn(&mut StdRng) -> T) {
         let mut rng = StdRng::seed_from_u64(seed);
-        for _ in 0..400 {
-            let n = rng.random_range(0..400);
+        for _ in 0..or_miri(400, 3) {
+            let n = rng.random_range(or_miri(0..400, 256..400));
             let shift = rng.random_range(0..64);
             let valid = mixed_validity(&mut rng, n, shift);
             let values: Vec<T> = (0..n).map(|_| value(&mut rng)).collect();

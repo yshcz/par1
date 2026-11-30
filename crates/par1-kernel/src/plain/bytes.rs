@@ -658,6 +658,7 @@ fn encode_views_impl<'a, const STATS: bool, const WIDTH: u8>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_sizes::{StdRng, lengths, or_miri};
     use rand::prelude::*;
 
     /// Exact size of the PLAIN encoding of the values of an offsets window.
@@ -762,7 +763,7 @@ mod tests {
     #[test]
     fn round_trip() {
         let mut rng = StdRng::seed_from_u64(1);
-        for n in [0, 1, 2, 3, 10, 100, 1000] {
+        for n in or_miri(vec![0, 1, 2, 3, 10, 100, 1000], vec![0, 1, 33]) {
             for max_len in [0, 1, 8, 15, 16, 17, 31, 32, 33, 40, 64, 300] {
                 let values: Vec<Vec<u8>> = (0..n)
                     .map(|_| {
@@ -779,8 +780,8 @@ mod tests {
 
     #[test]
     fn every_length_at_the_end_of_the_buffer() {
-        for len in 0..=300usize {
-            for tail in [0, 1, 7, 16] {
+        for len in lengths(0..=300) {
+            for tail in or_miri(vec![0, 1, 7, 16], vec![0, 16]) {
                 let mut values: Vec<Vec<u8>> = (0..3).map(|k| vec![b'a' + k as u8; len]).collect();
                 values.push(vec![b'q'; tail]);
                 values.push(vec![b'b'; len]);
@@ -795,8 +796,11 @@ mod tests {
     #[test]
     fn uniform_lengths() {
         let mut rng = StdRng::seed_from_u64(3);
-        for len in 0..=70usize {
-            for n in [63, 64, 65, 300] {
+        // Under Miri the edges of the arms of `encode_spans`, at the least
+        // count that takes them
+        let lens = or_miri((0..=70).collect(), vec![0, 16, 17, 32, 33, 64, 65]);
+        for len in lens {
+            for n in or_miri(vec![63, 64, 65, 300], vec![64]) {
                 let mut values: Vec<Vec<u8>> = (0..n)
                     .map(|_| (0..len).map(|_| rng.random_range(b'a'..b'e')).collect())
                     .collect();
@@ -853,8 +857,10 @@ mod tests {
                 assert_eq!((e.min, e.max), (&min[..], &max[..]), "{order:?}");
             }
 
-            check::<i32>(order, 0);
-            check::<i32>(order, 3);
+            // Under Miri only from an unaligned start
+            for skip in or_miri(vec![0, 3], vec![3]) {
+                check::<i32>(order, skip);
+            }
         }
     }
 
@@ -867,10 +873,10 @@ mod tests {
             vec![v(b"")],
             vec![v(b"single value of some length")],
             vec![v(b""), v(b""), v(b"")],
-            vec![p40.clone(); 50],
-            (0..=48).map(|n| vec![b'a'; n]).collect(),
-            (0..=48).map(|n| vec![0u8; n]).collect(),
-            (0..=48).map(|n| vec![0xFF; n]).collect(),
+            vec![p40.clone(); or_miri(50, 20)],
+            lengths(0..=48).into_iter().map(|n| vec![b'a'; n]).collect(),
+            lengths(0..=48).into_iter().map(|n| vec![0u8; n]).collect(),
+            lengths(0..=48).into_iter().map(|n| vec![0xFF; n]).collect(),
             vec![
                 v(b"ab"),
                 v(b"a"),
@@ -893,15 +899,15 @@ mod tests {
                 with(&p40, b"\0"),
             ],
             // A new extreme in the last position, after values sharing a prefix
-            (0..100u32)
+            (0..or_miri(100u32, 20))
                 .map(|i| with(&p40, format!("{i:05}").as_bytes()))
                 .chain([v(b"o")])
                 .collect(),
-            (0..100u32)
+            (0..or_miri(100u32, 20))
                 .map(|i| with(&p40, format!("{i:05}").as_bytes()))
                 .chain([v(b"q")])
                 .collect(),
-            (0..100u32)
+            (0..or_miri(100u32, 20))
                 .map(|i| with(&p40, format!("{i:05}").as_bytes()))
                 .chain([with(&p40[..17], b"\xff")])
                 .collect(),
@@ -917,7 +923,7 @@ mod tests {
         }
 
         let mut rng = StdRng::seed_from_u64(7);
-        for _ in 0..3000 {
+        for _ in 0..or_miri(3000, 2) {
             let prefix: Vec<u8> = (0..rng.random_range(0..40))
                 .map(|_| [0u8, 1, b'a', 0xFF][rng.random_range(0..4)])
                 .collect();
@@ -961,8 +967,17 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(17);
         // Mixed lengths up to a maximum, then every single length, which takes the
         // uniform loops from 17 bytes, with fewer and more values than they need
-        let mixed = [0, 4, 8, 12, 15, 16, 32, 300].map(|max| (0, max, 400));
-        let uniform = (0..=70).flat_map(|len| [(len, len, 63), (len, len, 64), (len, len, 200)]);
+        let mixed = [0, 4, 8, 12, 15, 16, 32, 300].map(|max| (0, max, or_miri(400, 64)));
+        // Under Miri the edges of the widths of `encode_views`, at the counts
+        // around the least that takes them
+        let lens = or_miri(
+            (0..=70).collect(),
+            vec![0, 1, 12, 13, 16, 17, 32, 33, 64, 65],
+        );
+        let counts = or_miri(vec![63, 64, 200], vec![64]);
+        let uniform = lens
+            .into_iter()
+            .flat_map(|len| counts.iter().map(move |&n| (len, len, n)));
         for (min_len, max_len, n) in mixed.into_iter().chain(uniform) {
             let values: Vec<Vec<u8>> = (0..n)
                 .map(|_| {
