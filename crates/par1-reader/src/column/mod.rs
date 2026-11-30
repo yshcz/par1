@@ -56,6 +56,8 @@ pub(crate) use leaf::{PAGE_BYTES, ROW_END_BITS};
 use page::Pages;
 pub(crate) use page::{PageMetrics, SparsePage};
 
+use crate::selection::WindowSelection;
+
 /// How strings are checked: the values of a column read as `Utf8`,
 /// `LargeUtf8`, `Utf8View` or a dictionary of them, in every encoding. An
 /// Arrow string array never holds invalid UTF-8.
@@ -151,6 +153,9 @@ pub(crate) struct ChunkOptions {
     /// recognizes). Both settings are safe on any input. The default is
     /// false.
     pub(crate) v2_always_compressed: bool,
+    /// Optional per-batch value byte limit for flat variable-length / fixed-size
+    /// binary columns (`None` uses the format/array maximum).
+    pub(crate) max_batch_bytes: Option<usize>,
 }
 
 /// The default of [`ChunkOptions::max_row_bytes`]: 1 GiB.
@@ -164,6 +169,7 @@ impl Default for ChunkOptions {
             max_page_size: MAX_PAGE_LEN,
             max_row_bytes: DEFAULT_MAX_ROW_BYTES,
             v2_always_compressed: false,
+            max_batch_bytes: None,
         }
     }
 }
@@ -298,7 +304,13 @@ impl ColumnChunkDecoder {
             rows: chunk.num_values,
             nullable,
         };
-        let inner = select(make, column, data_type, options.utf8)?;
+        let inner = select(
+            make,
+            column,
+            data_type,
+            options.utf8,
+            options.max_batch_bytes,
+        )?;
         Ok(Self::from_inner(inner, data_type))
     }
 
@@ -336,7 +348,13 @@ impl ColumnChunkDecoder {
             rows: chunk.num_rows,
             nullable,
         };
-        let inner = select(make, column, data_type, options.utf8)?;
+        let inner = select(
+            make,
+            column,
+            data_type,
+            options.utf8,
+            options.max_batch_bytes,
+        )?;
         Ok(Self::from_inner(inner, data_type))
     }
 
@@ -384,6 +402,12 @@ impl ColumnChunkDecoder {
     /// from there.
     pub(crate) fn read(&mut self, n: usize) -> Result<ArrayRef> {
         self.guard(|inner| inner.read(n))
+    }
+
+    /// Selectively reads `sel`, returning
+    /// `(array_of_selected_rows_in_consumed_prefix, consumed_window_rows)`.
+    pub(crate) fn read_selected(&mut self, sel: &WindowSelection) -> Result<(ArrayRef, usize)> {
+        self.guard(|inner| inner.read_selected(sel))
     }
 
     /// Skips the next rows, at most `n`, and returns how many it skipped:
@@ -544,7 +568,7 @@ impl LeafDecoder {
             shape,
         };
         Ok(Self {
-            inner: select(make, column, data_type, options.utf8)?,
+            inner: select(make, column, data_type, options.utf8, None)?,
             spent: false,
         })
     }
@@ -585,7 +609,7 @@ impl LeafDecoder {
             shape,
         };
         Ok(Self {
-            inner: select(make, column, data_type, options.utf8)?,
+            inner: select(make, column, data_type, options.utf8, None)?,
             spent: false,
         })
     }
@@ -714,7 +738,7 @@ trait Make: Sized {
             value: value.clone(),
             what: what.into(),
         };
-        select(make, column, value, utf8)
+        select(make, column, value, utf8, None)
     }
 }
 
@@ -803,6 +827,7 @@ fn select<M: Make>(
     column: &ColumnDescriptor,
     target: &DataType,
     utf8: Utf8Mode,
+    max_batch_bytes: Option<usize>,
 ) -> Result<M::Out> {
     use DataType as D;
     use PhysicalType as P;
@@ -930,20 +955,47 @@ fn select<M: Make>(
         (P::DOUBLE, D::Float64) => fixed!(Native::<f64>::new(), Float64Type),
 
         (P::BYTE_ARRAY, D::Utf8) => Ok(match utf8 {
-            Utf8Mode::Strict => make.family(Offsets::<i32>::new(true)),
-            Utf8Mode::Replace => make.family(LossyOffsets::<i32>::new()),
+            Utf8Mode::Strict => make.family(match max_batch_bytes {
+                Some(limit) => Offsets::<i32>::with_max_bytes(true, limit),
+                None => Offsets::<i32>::new(true),
+            }),
+            Utf8Mode::Replace => make.family(match max_batch_bytes {
+                Some(limit) => LossyOffsets::<i32>::with_max_bytes(limit),
+                None => LossyOffsets::<i32>::new(),
+            }),
         }),
         (P::BYTE_ARRAY, D::LargeUtf8) => Ok(match utf8 {
-            Utf8Mode::Strict => make.family(Offsets::<i64>::new(true)),
-            Utf8Mode::Replace => make.family(LossyOffsets::<i64>::new()),
+            Utf8Mode::Strict => make.family(match max_batch_bytes {
+                Some(limit) => Offsets::<i64>::with_max_bytes(true, limit),
+                None => Offsets::<i64>::new(true),
+            }),
+            Utf8Mode::Replace => make.family(match max_batch_bytes {
+                Some(limit) => LossyOffsets::<i64>::with_max_bytes(limit),
+                None => LossyOffsets::<i64>::new(),
+            }),
         }),
-        (P::BYTE_ARRAY, D::Binary) => Ok(make.family(Offsets::<i32>::new(false))),
-        (P::BYTE_ARRAY, D::LargeBinary) => Ok(make.family(Offsets::<i64>::new(false))),
+        (P::BYTE_ARRAY, D::Binary) => Ok(make.family(match max_batch_bytes {
+            Some(limit) => Offsets::<i32>::with_max_bytes(false, limit),
+            None => Offsets::<i32>::new(false),
+        })),
+        (P::BYTE_ARRAY, D::LargeBinary) => Ok(make.family(match max_batch_bytes {
+            Some(limit) => Offsets::<i64>::with_max_bytes(false, limit),
+            None => Offsets::<i64>::new(false),
+        })),
         (P::BYTE_ARRAY, D::Utf8View) => Ok(match utf8 {
-            Utf8Mode::Strict => make.family(Views::new(true)),
-            Utf8Mode::Replace => make.family(LossyViews::new()),
+            Utf8Mode::Strict => make.family(match max_batch_bytes {
+                Some(limit) => Views::with_max_built(true, limit.min(MAX_PAGE_LEN)),
+                None => Views::new(true),
+            }),
+            Utf8Mode::Replace => make.family(match max_batch_bytes {
+                Some(limit) => LossyViews::with_max_built(limit.min(MAX_PAGE_LEN)),
+                None => LossyViews::new(),
+            }),
         }),
-        (P::BYTE_ARRAY, D::BinaryView) => Ok(make.family(Views::new(false))),
+        (P::BYTE_ARRAY, D::BinaryView) => Ok(make.family(match max_batch_bytes {
+            Some(limit) => Views::with_max_built(false, limit.min(MAX_PAGE_LEN)),
+            None => Views::new(false),
+        })),
         (P::BYTE_ARRAY, D::Decimal32(_, _)) => {
             fixed!(ByteDecimal::<i32>::new(what()), Decimal32Type)
         }
@@ -960,7 +1012,10 @@ fn select<M: Make>(
         (P::FIXED_LEN_BYTE_ARRAY, D::FixedSizeBinary(w))
             if usize::try_from(*w).ok() == width().ok() =>
         {
-            Ok(make.family(FixedBinary::new(width()?)))
+            Ok(make.family(match max_batch_bytes {
+                Some(limit) => FixedBinary::with_max_bytes(width()?, limit),
+                None => FixedBinary::new(width()?),
+            }))
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Float16) if width()? == 2 => {
             fixed!(Native::<u16>::new(), Float16Type)
