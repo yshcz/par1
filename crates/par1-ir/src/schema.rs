@@ -71,7 +71,7 @@ impl fmt::Display for IntervalUnit {
 /// The type of a field.
 ///
 /// The variants mirror `arrow_schema::DataType`. The physical storage of a
-/// column is in physical column storage; this type is the logical type of the
+/// column is in [`crate::column`]; this type is the logical type of the
 /// schema.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]

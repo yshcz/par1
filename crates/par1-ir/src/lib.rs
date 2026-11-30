@@ -8,6 +8,7 @@
 //! - [`bitmap`]: a fallible validity bitmap builder with eight scratch bytes
 //!   of headroom for 64-bit stores.
 //! - [`buffer`]: refcounted byte buffers with a stable allocation identity.
+//! - [`mod@column`]: physical value buffers and validity.
 //! - [`error`]: [`IrError`], the error of every fallible operation here.
 //! - [`mask`]: a borrowed validity window with an optional known count.
 //! - [`offset`]: the sealed `i32` / `i64` offset trait.
@@ -18,11 +19,13 @@
 pub mod bit;
 pub mod bitmap;
 pub mod buffer;
+pub mod column;
 pub mod error;
 pub mod mask;
 pub mod offset;
 pub mod schema;
 
+pub use column::IrNulls;
 pub use error::{IrError, Result};
 pub use mask::Mask;
 pub use offset::Offset;
