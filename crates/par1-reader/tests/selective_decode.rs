@@ -576,6 +576,119 @@ fn selective_decode_small_batch_bytes_mid_window_short_reads() {
 }
 
 #[test]
+fn native_delta_and_split_selections_span_pages() {
+    const ROWS: usize = 4096;
+    const PAGE: usize = 127;
+    const BATCH: usize = 768;
+    let floats = [
+        -0.0,
+        0.0,
+        f64::from_bits(0x7ff8_0123_4567_89ab),
+        f64::from_bits(0xfff8_0000_0000_1234),
+        -7.5,
+    ];
+    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        for nullable in [false, true] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("delta", DataType::Int64, nullable),
+                Field::new("split", DataType::Float64, nullable),
+                Field::new("key", DataType::Int32, false),
+            ]));
+            let present = |i: usize| !nullable || (i / PAGE % 5 != 1 && i % 11 != 1);
+            let batch = RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int64Array::from_iter(
+                        (0..ROWS).map(|i| present(i).then_some(3 * i as i64 - 4000)),
+                    )),
+                    Arc::new(Float64Array::from_iter(
+                        (0..ROWS).map(|i| present(i).then_some(floats[i % floats.len()])),
+                    )),
+                    Arc::new(Int32Array::from_iter_values(
+                        (0..ROWS).map(|i| ((i * 37 + 71) % 100) as i32),
+                    )),
+                ],
+            )
+            .unwrap();
+            let props = WriterProperties::builder()
+                .set_writer_version(version)
+                .set_dictionary_enabled(false)
+                .set_column_encoding(ColumnPath::from("delta"), Encoding::DELTA_BINARY_PACKED)
+                .set_column_encoding(ColumnPath::from("split"), Encoding::BYTE_STREAM_SPLIT)
+                .set_data_page_row_count_limit(PAGE)
+                .set_max_row_group_row_count(Some(ROWS))
+                .build();
+            let file = write_par1(&[batch], props);
+            let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+            let columns = &meta.parquet_metadata().row_groups[0].columns;
+            assert!(columns[0].encodings.is_set(Encoding::DELTA_BINARY_PACKED));
+            assert!(columns[1].encodings.is_set(Encoding::BYTE_STREAM_SPLIT));
+            let proj = Projection::names(["delta", "split"]);
+            let filter = Filter::Column {
+                target: ColumnTarget::Name("key".into()),
+                predicate: ColumnPredicate::Range {
+                    lower: None,
+                    upper: Some((ScalarValue::Int32(10), false)),
+                },
+                null_allowed: false,
+            };
+            for (offset, limit) in [(0, ROWS), (13, 173)] {
+                let expected = evaluate_file(
+                    &file,
+                    &meta,
+                    &ReferenceQuery::new()
+                        .with_projection(proj.clone())
+                        .with_filter(filter.clone())
+                        .with_offset(offset)
+                        .with_limit(limit),
+                )
+                .unwrap();
+                for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
+                    let dec = FileDecoderBuilder::new(meta.clone())
+                        .with_projection(proj.clone())
+                        .with_filter(filter.clone())
+                        .with_fetch_policy(policy)
+                        .with_pruning(PruningOptions::DECODE_ONLY)
+                        .with_batch_size(BATCH)
+                        .with_offset(offset)
+                        .with_limit(limit)
+                        .build()
+                        .unwrap();
+                    let got = drive_decoder(dec, &file);
+                    let label =
+                        format!("{version:?} {policy:?} nullable={nullable} offset={offset}");
+                    assert_batches_eq_exact(&got, &expected.batches, &label);
+                    assert!(
+                        got.len() <= ROWS.div_ceil(BATCH),
+                        "{label}: produced {} batches for {} pages",
+                        got.len(),
+                        ROWS.div_ceil(PAGE)
+                    );
+                    let seen = got
+                        .iter()
+                        .flat_map(|b| {
+                            b.column(1)
+                                .as_any()
+                                .downcast_ref::<Float64Array>()
+                                .unwrap()
+                                .iter()
+                        })
+                        .flatten()
+                        .map(f64::to_bits)
+                        .collect::<Vec<_>>();
+                    for special in [floats[0], floats[2], floats[3]] {
+                        assert!(
+                            seen.contains(&special.to_bits()),
+                            "{label}: lost float bits"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn selective_decode_float_signed_zero_and_nan_bits() {
     let n = 512usize;
     let schema = Arc::new(Schema::new(vec![
