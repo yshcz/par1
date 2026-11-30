@@ -1148,7 +1148,9 @@ pub(crate) mod tests {
         assert!((0..1000).all(|i| out[i] == 5 + 3 * i as i64));
         assert_eq!(out[1000], 5 + 3 * (1000 + (1 << 59)));
         // A count the memory cannot hold fails instead of aborting
-        assert!(d.decode(1 << 58, &mut out).is_err());
+        if crate::buffers::HUGE_RESERVATIONS_FAIL {
+            assert!(d.decode(1 << 58, &mut out).is_err());
+        }
         assert!(d.decode(usize::MAX, &mut out).is_err());
         assert_eq!(out.len(), 1002);
     }

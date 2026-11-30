@@ -1462,7 +1462,10 @@ pub(crate) mod tests {
             assert!(ok.clone().decode_checked(n, 8, &mut out).is_err());
             assert_eq!(out, [9, 8]);
             let mut bytes = vec![3u8];
-            assert!(ok.clone().decode_u8(n, &mut bytes).is_err());
+            // 2^61 bytes
+            if crate::buffers::HUGE_RESERVATIONS_FAIL || n != usize::MAX / 8 {
+                assert!(ok.clone().decode_u8(n, &mut bytes).is_err());
+            }
             assert_eq!(bytes, [3]);
             assert!(ok.clone().skip(n).is_err());
         }
@@ -1480,12 +1483,15 @@ pub(crate) mod tests {
         for n in [17, 1000, usize::MAX / 2, usize::MAX] {
             let mut out = BooleanBufferBuilder::new(0);
             out.append_slice(&[true, false, true]);
-            assert!(
-                HybridDecoder::new(&bits, 1)
-                    .unwrap()
-                    .decode_bits(n, &mut out)
-                    .is_err()
-            );
+            // Bits in 2^60 bytes
+            if crate::buffers::HUGE_RESERVATIONS_FAIL || n != usize::MAX / 2 {
+                assert!(
+                    HybridDecoder::new(&bits, 1)
+                        .unwrap()
+                        .decode_bits(n, &mut out)
+                        .is_err()
+                );
+            }
             assert!(wide.clone().decode_bits(1, &mut out).is_err());
             assert_eq!(out.len(), 3);
             assert_eq!(out.as_slice(), [0b101]);

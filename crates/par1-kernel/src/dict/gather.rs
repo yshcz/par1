@@ -1851,9 +1851,13 @@ mod tests {
         let validity_bits = [0xffu8; 300];
         let fresh = || HybridDecoder::new(&stream, 2).unwrap();
         for n in [6, 19, 100, usize::MAX / 32, usize::MAX] {
+            // 2^62 bytes of `u64` values or `i64` offsets
+            let huge_fails = crate::buffers::HUGE_RESERVATIONS_FAIL || n != usize::MAX / 32;
             let validity = Validity::new(&validity_bits, 0, n.min(2000)).unwrap();
             let mut a = vec![1u64];
-            assert!(decode_dict(&mut fresh(), &fixed, n, &mut a).is_err());
+            if huge_fails {
+                assert!(decode_dict(&mut fresh(), &fixed, n, &mut a).is_err());
+            }
             assert!(decode_dict_spaced(&mut fresh(), &fixed, &validity, &mut a).is_err());
             assert_eq!(a, [1]);
             let mut v = vec![1u128];
@@ -1861,8 +1865,10 @@ mod tests {
             assert!(decode_dict_views_spaced(&mut fresh(), &views, 0, &validity, &mut v).is_err());
             assert_eq!(v, [1]);
             let (mut o, mut b) = (vec![0i64, 1], vec![9u8]);
-            let r = decode_dict_bytes(&mut fresh(), &bytes, n, usize::MAX, &mut o, &mut b);
-            assert!(r.is_err());
+            if huge_fails {
+                let r = decode_dict_bytes(&mut fresh(), &bytes, n, usize::MAX, &mut o, &mut b);
+                assert!(r.is_err());
+            }
             assert_eq!((o, b), (vec![0, 1], vec![9]));
         }
         let bad = [0u32, 2, 3];
