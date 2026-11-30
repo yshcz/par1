@@ -121,6 +121,13 @@ pub(super) trait Plain: Send + Sync + 'static {
         None
     }
 
+    /// Whether dense scattered PLAIN slices can use the fixed-width gather.
+    /// Native values do not need a per-value conversion; keep the existing
+    /// bulk path for types with conversion or validation costs.
+    fn gather_dense_plain(&self) -> bool {
+        false
+    }
+
     /// Decodes a single PLAIN value from `bytes` (length == `fixed_width()`),
     /// appending it to `out`.
     #[inline]
@@ -402,6 +409,11 @@ impl<P: Stored + ArrowNativeType> Plain for Native<P> {
     #[inline]
     fn fixed_width(&self) -> Option<usize> {
         Some(P::WIDTH)
+    }
+
+    #[inline]
+    fn gather_dense_plain(&self) -> bool {
+        true
     }
 }
 
@@ -1310,9 +1322,10 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
     ) -> Result<SelectPage> {
         match values {
             Values::Plain { data, pos } => {
-                // Use sparse trailing_zeros gather when < 25% of the page slice
-                // is selected; denser masks fall back to bulk decode + compact.
-                if sel.selected().saturating_mul(4) >= sel.len() {
+                // Native PLAIN gathers across page boundaries even for dense
+                // masks: the bulk fallback ends the output batch at one page.
+                if !self.kind.gather_dense_plain() && sel.selected().saturating_mul(4) >= sel.len()
+                {
                     return Ok(SelectPage::Fallback);
                 }
                 let Some(width) = self.kind.fixed_width() else {
@@ -1375,8 +1388,7 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
     }
 }
 
-/// Sparse (`selected * 4 < len`) 64-bit word `trailing_zeros` gather over
-/// fixed-width `PLAIN` bytes of width `width`.
+/// 64-bit word `trailing_zeros` gather over fixed-width `PLAIN` bytes.
 #[expect(
     clippy::too_many_arguments,
     reason = "shared sparse PLAIN gather reusing chunk scratch buffers"

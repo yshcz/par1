@@ -16,7 +16,7 @@ use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use common::reference_eval::{ReferenceQuery, assert_batches_eq_exact, evaluate_file};
 use par1_format::schema::ColumnPath;
-use par1_format::types::Encoding;
+use par1_format::types::{Encoding, Type as PhysicalType};
 use par1_reader::*;
 use par1_writer::{EnabledStatistics, ParquetWriter, WriterProperties, WriterVersion};
 
@@ -386,6 +386,124 @@ fn selective_decode_all_encodings_selectivities_clustered_and_scattered_v1_and_v
                 &expected.batches,
                 &format!("{version:?} arrow-dict {filter_col}"),
             );
+        }
+    }
+}
+
+#[test]
+fn dense_scattered_plain_values_span_page_boundaries() {
+    const PAGE: usize = 512;
+    const BATCH: usize = 8192;
+    const ROWS: usize = 2 * BATCH;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("plain", DataType::Int64, false),
+        Field::new("nullable", DataType::Int64, true),
+        Field::new("strings", DataType::Utf8, true),
+        Field::new("d32", DataType::Decimal32(9, 2), true),
+        Field::new("d64", DataType::Decimal64(18, 3), false),
+        Field::new("key", DataType::Int32, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from_iter_values((0..ROWS).map(|i| i as i64))),
+            Arc::new(Int64Array::from_iter(
+                (0..ROWS).map(|i| (i % 11 != 0).then_some(!(i as i64))),
+            )),
+            Arc::new(StringArray::from_iter((0..ROWS).map(|i| {
+                (i % 13 != 0).then_some(["", "日本語", "hello", "🦀"][i % 4])
+            }))),
+            Arc::new(
+                Decimal32Array::from_iter(
+                    (0..ROWS).map(|i| (i % 7 != 0).then_some((i as i32 - BATCH as i32) * 127)),
+                )
+                .with_precision_and_scale(9, 2)
+                .unwrap(),
+            ),
+            Arc::new(
+                Decimal64Array::from_iter_values(
+                    (0..ROWS).map(|i| (i as i64 - BATCH as i64) * 1_000_000_007),
+                )
+                .with_precision_and_scale(18, 3)
+                .unwrap(),
+            ),
+            Arc::new(Int32Array::from_iter_values(
+                (0..ROWS).map(|i| ((i * 37) % 100) as i32),
+            )),
+        ],
+    )
+    .unwrap();
+    let file = write_par1(
+        &[batch],
+        WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::PLAIN)
+            .set_data_page_row_count_limit(PAGE)
+            .set_max_row_group_row_count(Some(ROWS))
+            .build(),
+    );
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let parquet_schema = &meta.parquet_metadata().file_metadata.schema_descr;
+    assert_eq!(
+        parquet_schema.column(3).physical_type(),
+        PhysicalType::INT32
+    );
+    assert_eq!(
+        parquet_schema.column(4).physical_type(),
+        PhysicalType::INT64
+    );
+    for cols in [
+        &["plain"][..],
+        &["plain", "nullable", "strings", "d32", "d64"][..],
+        &["d32", "d64"][..],
+    ] {
+        let projection = Projection::Names(cols.iter().map(|&c| c.to_owned()).collect());
+        for threshold in [0, 1, 10, 25, 50, 90, 100] {
+            let filter = Filter::Column {
+                target: ColumnTarget::Name("key".into()),
+                predicate: ColumnPredicate::Range {
+                    lower: None,
+                    upper: Some((ScalarValue::Int32(threshold), false)),
+                },
+                null_allowed: false,
+            };
+            let expected = evaluate_file(
+                &file,
+                &meta,
+                &ReferenceQuery::new()
+                    .with_projection(projection.clone())
+                    .with_filter(filter.clone()),
+            )
+            .unwrap();
+            let builder = || {
+                FileDecoderBuilder::new(meta.clone())
+                    .with_projection(projection.clone())
+                    .with_filter(filter.clone())
+                    .with_pruning(PruningOptions::DECODE_ONLY)
+                    .with_fetch_policy(FetchPolicy::RowGroup)
+                    .with_batch_size(BATCH)
+            };
+            let got = drive_decoder(builder().build().unwrap(), &file);
+            assert_batches_eq_exact(&got, &expected.batches, &format!("{cols:?}, {threshold}%"));
+            assert!(got.iter().all(|b| b.num_rows() <= BATCH));
+            if threshold == 50 {
+                assert!(
+                    got.len() <= ROWS / BATCH,
+                    "{cols:?}: scattered selection split into {} batches",
+                    got.len()
+                );
+                let limited =
+                    drive_decoder(builder().with_batch_bytes(4096).build().unwrap(), &file);
+                assert!(
+                    limited.len() > got.len(),
+                    "{cols:?}: byte budget did not split the output"
+                );
+                assert_batches_eq_exact(
+                    &limited,
+                    &expected.batches,
+                    &format!("{cols:?}, byte budget"),
+                );
+            }
         }
     }
 }
