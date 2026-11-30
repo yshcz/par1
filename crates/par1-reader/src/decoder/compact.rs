@@ -1,6 +1,4 @@
-//! Arrow array compaction (`WindowSelection` -> dense surviving rows) and
-//! small-batch coalescing using `arrow-array` and `arrow-data` without extra
-//! crate dependencies.
+//! Small-batch coalescing using Arrow arrays and buffers.
 
 use std::sync::Arc;
 
@@ -8,128 +6,12 @@ use arrow_array::types::*;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, DictionaryArray, FixedSizeListArray, LargeListArray, ListArray,
     MapArray, NullArray, PrimitiveArray, RecordBatch, RecordBatchOptions, StringArray, StructArray,
-    make_array, new_empty_array,
+    make_array,
 };
 use arrow_buffer::{ArrowNativeType, BooleanBufferBuilder, NullBuffer};
 use arrow_data::transform::MutableArrayData;
 use arrow_schema::{DataType, SchemaRef};
 use par1_format::errors::{ParquetError, Result};
-
-use crate::selection::WindowSelection;
-
-/// Compacts `array` (length `sel.len()`) down to the `sel.selected_count()`
-/// rows marked selected in `sel`, preserving original value bit patterns
-/// (including float `-0.0` sign bits) and nested `Struct` parent/child null
-/// buffers.
-///
-/// Zero-copy when `sel` selects every row or a single contiguous run.
-pub(crate) fn compact_array(array: &ArrayRef, sel: &WindowSelection) -> Result<ArrayRef> {
-    debug_assert_eq!(array.len(), sel.len());
-    if sel.is_all() {
-        return Ok(Arc::clone(array));
-    }
-    if sel.is_empty() {
-        return Ok(new_empty_array(array.data_type()));
-    }
-    // Single contiguous run -> zero-copy slice.
-    let mut runs = sel.iter_runs();
-    if let Some(first) = runs.next()
-        && runs.next().is_none()
-    {
-        return Ok(array.slice(first.start, first.len()));
-    }
-
-    match array.data_type() {
-        DataType::Null => Ok(Arc::new(NullArray::new(sel.selected_count()))),
-        DataType::Struct(fields) => {
-            let s = array
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .expect("StructArray downcast");
-            let nulls = s.nulls().and_then(|n| compact_null_buffer(n, sel));
-            let mut children = Vec::with_capacity(fields.len());
-            for child in s.columns() {
-                children.push(compact_array(child, sel)?);
-            }
-            let out = StructArray::try_new(fields.clone(), children, nulls)
-                .map_err(|e| ParquetError::General(format!("Cannot compact StructArray: {e}")))?;
-            Ok(Arc::new(out))
-        }
-        DataType::Dictionary(key_type, _) => match key_type.as_ref() {
-            DataType::Int8 => compact_dict::<Int8Type>(array, sel),
-            DataType::Int16 => compact_dict::<Int16Type>(array, sel),
-            DataType::Int32 => compact_dict::<Int32Type>(array, sel),
-            DataType::Int64 => compact_dict::<Int64Type>(array, sel),
-            DataType::UInt8 => compact_dict::<UInt8Type>(array, sel),
-            DataType::UInt16 => compact_dict::<UInt16Type>(array, sel),
-            DataType::UInt32 => compact_dict::<UInt32Type>(array, sel),
-            DataType::UInt64 => compact_dict::<UInt64Type>(array, sel),
-            other => Err(ParquetError::General(format!(
-                "Unsupported Dictionary key type {other:?}"
-            ))),
-        },
-        _ => {
-            let data = array.to_data();
-            let mut mutable =
-                MutableArrayData::try_new(vec![&data], false, sel.selected_count())
-                    .map_err(|e| ParquetError::General(format!("Cannot compact array: {e}")))?;
-            for run in sel.iter_runs() {
-                mutable
-                    .try_extend(0, run.start, run.end)
-                    .map_err(|e| ParquetError::General(format!("Cannot compact array: {e}")))?;
-            }
-            Ok(make_array(mutable.freeze()))
-        }
-    }
-}
-
-fn compact_dict<K: ArrowDictionaryKeyType>(
-    array: &ArrayRef,
-    sel: &WindowSelection,
-) -> Result<ArrayRef> {
-    let dict = array
-        .as_any()
-        .downcast_ref::<DictionaryArray<K>>()
-        .expect("DictionaryArray downcast");
-    let keys_ref: ArrayRef = Arc::new(dict.keys().clone());
-    let compacted_keys_ref = compact_array(&keys_ref, sel)?;
-    let compacted_keys = compacted_keys_ref
-        .as_any()
-        .downcast_ref::<PrimitiveArray<K>>()
-        .expect("PrimitiveArray downcast")
-        .clone();
-    let out = DictionaryArray::<K>::try_new(compacted_keys, Arc::clone(dict.values()))
-        .map_err(|e| ParquetError::General(format!("Cannot compact DictionaryArray: {e}")))?;
-    Ok(Arc::new(out))
-}
-
-/// Compacts a [`NullBuffer`] (length `sel.len()`) to the `sel.selected_count()`
-/// selected positions of `sel`. Returns `None` if all compacted entries are
-/// valid.
-pub(crate) fn compact_null_buffer(nulls: &NullBuffer, sel: &WindowSelection) -> Option<NullBuffer> {
-    debug_assert_eq!(nulls.len(), sel.len());
-    if sel.is_all() {
-        return Some(nulls.clone());
-    }
-    if sel.is_empty() {
-        return None;
-    }
-    let mut runs = sel.iter_runs();
-    if let Some(first) = runs.next()
-        && runs.next().is_none()
-    {
-        let sliced = nulls.slice(first.start, first.len());
-        return (sliced.null_count() > 0).then_some(sliced);
-    }
-    let mut b = BooleanBufferBuilder::new(sel.selected_count());
-    let mut any_null = false;
-    for idx in sel.selected_indices() {
-        let valid = nulls.is_valid(idx);
-        any_null |= !valid;
-        b.append(valid);
-    }
-    any_null.then(|| NullBuffer::new(b.finish()))
-}
 
 /// Checks whether appending `next` to `accum` can be coalesced without
 /// overflowing 32-bit offsets (`Utf8`/`Binary`/`List`/`Map`) or any
