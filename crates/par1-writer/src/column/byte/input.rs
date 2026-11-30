@@ -12,7 +12,7 @@ use super::super::bloom::ChunkHashes;
 use super::super::dict_input::{KeyedInput, Remap};
 pub(crate) use super::super::dictionary::Limits;
 use super::super::input::validity;
-use crate::column::input::mask_window;
+use crate::column::mask_window;
 use par1_kernel::dict::ByteDictionary;
 use par1_kernel::plain::bytes::{
     self, check_array_offsets, encode_min_max, encode_pairs, encode_pairs_min_max, encode_views,

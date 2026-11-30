@@ -58,7 +58,6 @@
 //! [Apache Arrow]: https://arrow.apache.org/
 
 mod column;
-#[cfg(test)]
 mod leaf;
 pub mod properties;
 #[cfg(test)]

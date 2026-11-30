@@ -236,7 +236,7 @@ impl ByteArrayEncoder {
                 out.reserve(self.page_bytes + PLAIN_SLACK);
 
                 for seg in segments {
-                    let nulls = validity(seg.array.as_ref()).filter(|_| seg.nulls > 0);
+                    let nulls = validity(&seg.array).filter(|_| seg.nulls > 0);
                     with_source!(seg.array.as_ref(), src => {
                         let acc = want_stats.then_some(&mut acc);
                         src.encode_valid(nulls, seg.offset, seg.len, out, acc, &mut self.gather)?;
@@ -251,7 +251,7 @@ impl ByteArrayEncoder {
 
                 for bytes in [false, true] {
                     for seg in segments {
-                        let nulls = validity(seg.array.as_ref()).filter(|_| seg.nulls > 0);
+                        let nulls = validity(&seg.array).filter(|_| seg.nulls > 0);
 
                         with_source!(seg.array.as_ref(), src => {
                             let (o, l) = (seg.offset, seg.len);
@@ -865,12 +865,8 @@ mod tests {
             .map(|i| (i % 3 != 0).then(|| format!("v{i:02}-{}", "x".repeat(i % 13))))
             .collect();
 
-        let arrow: ArrayRef = Arc::new(StringArray::from(values));
-        let array = Arc::new(
-            par1_arrow::InputAdapter::default()
-                .column(arrow.as_ref())
-                .unwrap(),
-        );
+        let array = StringArray::from(values);
+        let array = Arc::new(par1_arrow::InputAdapter::default().column(&array).unwrap());
 
         for encoding in [
             Encoding::PLAIN,
@@ -899,7 +895,7 @@ mod tests {
                 let nulls = len - values;
 
                 let segment = Segment {
-                    array: array.clone(),
+                    array: Arc::clone(&array),
                     offset,
                     len,
                     nulls,
