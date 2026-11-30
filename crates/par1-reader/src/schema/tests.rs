@@ -141,3 +141,32 @@ fn requested_fields_match_by_id_or_position_across_names() {
         assert_eq!(fields[0].field().data_type(), requested[0].data_type());
     }
 }
+
+#[test]
+fn projection_retains_physical_lookup_and_remaps_roots() {
+    use super::{SchemaOptions, parquet_to_requested, parquet_to_schema};
+    use par1_ir::schema::FieldMatching;
+
+    let parquet = nested_schema();
+    let mapping = parquet_to_schema(&parquet, None, &SchemaOptions::default(), None).unwrap();
+    assert_eq!(mapping.fields().len(), 2);
+    assert_eq!(
+        mapping.leaf_for_path(&["items", "list", "element"]),
+        Some(0)
+    );
+    assert_eq!(mapping.leaves_for_path(&["items"]), [0]);
+    assert_eq!(mapping.leaf_for_field_id(4), Some(0));
+    assert_eq!(mapping.leaves_for_field_id(4), [0]);
+    assert_eq!(mapping.field_for_leaf(0).unwrap().name(), "element");
+
+    let subset = mapping.project_leaves(&[1]).unwrap();
+    assert_eq!(subset.leaves(), [1]);
+    assert_eq!(subset.root_for_leaf(1), Some(0));
+    assert_eq!(subset.leaf_for_field_id(4), Some(0));
+    assert!(subset.field_for_leaf(0).is_none());
+    assert!(subset.project_leaves(&[0]).is_err());
+    assert_eq!(mapping.project_roots(&[1]).unwrap().leaves(), [1]);
+
+    let requested = parquet_to_requested(&parquet, subset.schema(), FieldMatching::Name).unwrap();
+    assert_eq!(requested.leaves(), [1]);
+}
