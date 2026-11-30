@@ -16,7 +16,8 @@
 //! Every type reports positions relative to the first bit of the range it was
 //! given, not relative to the start of the bitmap. A constructor panics if the
 //! range does not fit its bitmap; callers that read untrusted lengths use
-//! [`try_count_set_bits`].
+//! [`try_count_set_bits`] or build the range from an [`crate::mask::Mask`],
+//! which validates it.
 
 /// The low `n` bits of a 64-bit word; `n` must be at most 64.
 #[inline(always)]
