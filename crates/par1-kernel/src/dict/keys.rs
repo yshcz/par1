@@ -164,6 +164,7 @@ pub fn decode_keys<K: Key>(
 mod tests {
     use super::*;
     use crate::rle::encode_hybrid;
+    use crate::test_sizes::{StdRng, or_miri};
     use rand::prelude::*;
 
     /// The keys of `stream` (indices of `bit_width` bits), `n` at a time,
@@ -205,14 +206,16 @@ mod tests {
     #[test]
     fn keys_match_the_checked_indices() {
         let mut rng = StdRng::seed_from_u64(1);
-        for round in 0..400 {
+        // Under Miri one round of each bit width
+        for round in 0..or_miri(400, 11) {
             let bit_width = [0, 1, 3, 7, 8, 9, 12, 16, 17, 31, 32][round % 11];
             let max = match bit_width {
                 0 => 0,
                 32 => u32::MAX,
                 w => (1u32 << w) - 1,
             };
-            let count = rng.random_range(0..700);
+            // Under Miri a short and a long stream in turn
+            let count = or_miri(rng.random_range(0..700), [40, 300][round % 2]);
             let runs = rng.random_bool(0.5);
             let values: Vec<u32> = (0..count)
                 .map(|i| match runs {
@@ -224,7 +227,9 @@ mod tests {
             encode_hybrid(&values, bit_width, &mut stream).unwrap();
             let largest = values.iter().copied().max().unwrap_or(0) as usize;
             let len = [largest + 1, largest, 0, 127, 128, 300][rng.random_range(0..6)];
-            let n = [1, 7, 64, 256, 1000][rng.random_range(0..5)];
+            // Under Miri each call length in turn, so that round 9 takes 300
+            // indices of 31 bits in one call, two blocks of `unpack_wide`
+            let n = [1, 7, 64, 256, 1000][or_miri(rng.random_range(0..5), round % 5)];
             check::<u8>(&stream, bit_width, &values, len, n);
             check::<i8>(&stream, bit_width, &values, len, n);
             check::<u16>(&stream, bit_width, &values, len, n);
@@ -239,14 +244,14 @@ mod tests {
     #[test]
     fn hostile_streams_do_not_panic() {
         let mut rng = StdRng::seed_from_u64(2);
-        for _ in 0..300 {
+        for _ in 0..or_miri(300, 30) {
             let stream = crate::rle::hostile_bit_stream(&mut rng);
             let bit_width = rng.random_range(0..=40);
             let Ok(mut d) = HybridDecoder::new(&stream, bit_width) else {
                 continue;
             };
             let mut keys: Vec<i16> = Vec::new();
-            let n = rng.random_range(0..5000);
+            let n = rng.random_range(0..or_miri(5000, 1000));
             let len = rng.random_range(0..40_000);
             if decode_keys(&mut d, len, n, &mut keys).is_err() {
                 assert!(keys.is_empty());

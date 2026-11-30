@@ -18,6 +18,13 @@ mod env {
     pub(super) fn num_cases(default: u64) -> u64 {
         parse("PAR1_CASES", default)
     }
+
+    /// `native`, or `miri` under Miri, which interprets the code two to three
+    /// orders of magnitude slower: it checks the unsafe code on fewer and
+    /// smaller cases.
+    pub(super) fn or_miri<T>(native: T, miri: T) -> T {
+        if cfg!(miri) { miri } else { native }
+    }
 }
 
 use std::collections::HashMap;
@@ -28,6 +35,7 @@ use par1_kernel::dict::ByteDictionary;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
+use env::or_miri;
 use guard::guarded;
 
 /// Copies of bytes whose last byte is the last of readable memory.
@@ -138,14 +146,16 @@ impl Model {
 }
 
 /// Families of values colliding under the head-and-tail hash: one base per length,
-/// with one byte changed at each position, or at the middle positions only.
+/// with one byte changed at each position (under Miri at every 16th and the last),
+/// or at the middle positions only.
 fn colliding(rng: &mut StdRng, lens: &[usize]) -> Vec<Vec<u8>> {
     let mut out = vec![];
     for &len in lens {
         let base: Vec<u8> = (0..len).map(|_| rng.random_range(b'a'..=b'c')).collect();
         out.push(base.clone());
 
-        for at in 0..len {
+        let positions = (0..len).filter(|at| or_miri(true, at % 16 == 0 || at + 1 == len));
+        for at in positions {
             for b in [0u8, 0xFF] {
                 let mut v = base.clone();
                 v[at] = b;
@@ -238,13 +248,20 @@ fn run(
 fn wide_blocks_of_colliding_values() {
     let start = env::seed(0);
 
-    for seed in start..start + env::num_cases(40) {
+    // Under Miri the first two kinds of lengths, fewer of them, the first around
+    // the word sizes as the third is
+    for seed in start..start + env::num_cases(or_miri(40, 2)) {
         let mut rng = StdRng::seed_from_u64(seed);
         let lens: Vec<usize> = match seed % 4 {
-            0 => (9..=64).collect(),
-            1 => (65..=130).step_by(3).collect(),
+            0 => or_miri(
+                (9..=64).collect(),
+                vec![8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65],
+            ),
+            1 => or_miri((65..=130).step_by(3).collect(), vec![65, 128]),
             2 => vec![8, 9, 15, 16, 17, 32, 33, 63, 64, 65],
-            _ => (1..=8).map(|_| rng.random_range(9..=70)).collect(),
+            _ => (1..=or_miri(8, 3))
+                .map(|_| rng.random_range(9..=70))
+                .collect(),
         };
 
         let mut values = colliding(&mut rng, &lens);
@@ -267,8 +284,11 @@ fn wide_blocks_of_colliding_values() {
             values.swap(i, rng.random_range(0..=i));
         }
 
-        for mode in 0..4u8 {
-            for &call in &[256usize, 1000, 7, 300] {
+        // Under Miri two of the four modes per seed, the other two in the next
+        let half = 2 * (seed as u8 % 2);
+        let modes = or_miri(vec![0, 1, 2, 3], vec![half, half + 1]);
+        for mode in modes {
+            for &call in or_miri(&[256usize, 1000, 7, 300][..], &[256]) {
                 for &tail in &[0usize, 64] {
                     let mut dict = ByteDictionary::new();
                     let mut model = Model::new();
@@ -302,10 +322,13 @@ fn wide_blocks_of_colliding_values() {
 fn wide_blocks_last_byte_differs() {
     let mut rng = StdRng::seed_from_u64(99);
     let mut values = vec![];
-    for len in 9..=64usize {
+    // Under Miri the lengths around the word sizes and one byte in 64: too few
+    // values for tags to collide by chance
+    let lens = or_miri((9..=64).collect(), vec![9, 15, 16, 17, 31, 32, 33, 63, 64]);
+    for len in lens {
         let base: Vec<u8> = (0..len).map(|_| rng.random_range(0..=255u8)).collect();
 
-        for b in 0..=255u8 {
+        for b in (0..=255u8).step_by(or_miri(1, 64)) {
             let mut v = base.clone();
             *v.last_mut().unwrap() = b;
             values.push(v);

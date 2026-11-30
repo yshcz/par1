@@ -1034,6 +1034,7 @@ mod tests {
     use crate::plain::decode_bytes::decode_views;
     use crate::rle::{encode_hybrid, foreign_stream, key_bit_width};
     use crate::spread::tests::random_validity;
+    use crate::test_sizes::{StdRng, lengths, or_miri, random_bytes};
     use arrow_array::{Array, BinaryArray, BinaryViewArray};
     use rand::prelude::*;
 
@@ -1085,7 +1086,7 @@ mod tests {
     #[test]
     fn fixed_matches_model() {
         let mut rng = StdRng::seed_from_u64(1);
-        for _ in 0..400 {
+        for _ in 0..or_miri(400, 10) {
             let dict_len = rng.random_range(1..300);
             let dict: Vec<i64> = (0..dict_len).map(|_| rng.random()).collect();
             let n = rng.random_range(0..700);
@@ -1126,7 +1127,7 @@ mod tests {
     #[test]
     fn spaced_matches_model() {
         let mut rng = StdRng::seed_from_u64(2);
-        for _ in 0..400 {
+        for _ in 0..or_miri(400, 6) {
             let n = rng.random_range(0..1500);
             let (bits, shift, valid) = random_validity(&mut rng, n);
             let validity = Validity::new(&bits, shift, n).unwrap();
@@ -1209,7 +1210,7 @@ mod tests {
             return;
         }
         let mut rng = StdRng::seed_from_u64(17);
-        for _ in 0..300 {
+        for _ in 0..or_miri(300, 20) {
             let dict = random_dict(&mut rng);
             let offsets_dict = offset_dict(&dict, rng.random_range(0..3));
             let n = rng.random_range(0..400);
@@ -1239,15 +1240,20 @@ mod tests {
     #[test]
     fn equal_width_bytes_match_model() {
         let mut rng = StdRng::seed_from_u64(31);
-        for width in (1..=40).chain([64]) {
-            for _ in 0..12 {
+        // Under Miri the widths of the arrays and their neighbours
+        let widths = or_miri(
+            (1..=40).chain([64]).collect(),
+            vec![1, 2, 3, 4, 5, 8, 9, 12, 13, 16, 17, 31, 32, 33, 40, 64],
+        );
+        for width in widths {
+            for _ in 0..or_miri(12, 1) {
                 let entries = rng.random_range(1..70);
                 let dict: Vec<Vec<u8>> = (0..entries)
                     .map(|_| (0..width).map(|_| rng.random()).collect())
                     .collect();
                 let offsets_dict = offset_dict(&dict, rng.random_range(0..3));
                 assert_eq!(offsets_dict.width, Some(width));
-                let n = rng.random_range(0..500);
+                let n = rng.random_range(0..or_miri(500, 200));
                 let indices = random_indices(&mut rng, n, dict.len());
                 let want: Vec<Vec<u8>> =
                     indices.iter().map(|&i| dict[i as usize].clone()).collect();
@@ -1319,7 +1325,7 @@ mod tests {
     #[test]
     fn bytes_match_model() {
         let mut rng = StdRng::seed_from_u64(3);
-        for _ in 0..300 {
+        for _ in 0..or_miri(300, 4) {
             let dict = random_dict(&mut rng);
             let offsets_dict = offset_dict(&dict, rng.random_range(0..3));
             let views_dict = offsets_dict.to_views().unwrap();
@@ -1417,7 +1423,7 @@ mod tests {
     #[test]
     fn byte_limits() {
         let mut rng = StdRng::seed_from_u64(4);
-        for _ in 0..300 {
+        for _ in 0..or_miri(300, 6) {
             let dict = random_dict(&mut rng);
             let offsets_dict = offset_dict(&dict, 0);
             let n = rng.random_range(0..300);
@@ -1477,9 +1483,9 @@ mod tests {
     #[test]
     fn foreign_streams_interleaved() {
         let mut rng = StdRng::seed_from_u64(5);
-        for _ in 0..300 {
+        for _ in 0..or_miri(300, 4) {
             let bit_width = rng.random_range(0..=32u8);
-            let n = rng.random_range(0..2500);
+            let n = rng.random_range(0..or_miri(2500, 400));
             let top = match rng.random_range(0..3) {
                 0 => u32::MAX,
                 _ => rng.random_range(0..2000),
@@ -1603,10 +1609,11 @@ mod tests {
     fn every_bit_width_and_bad_index_position() {
         let mut rng = StdRng::seed_from_u64(6);
         for bit_width in 1..=32u8 {
-            for _ in 0..12 {
+            // Under Miri one run of each width, of a few blocks
+            for _ in 0..or_miri(12, 1) {
                 let dict_len = rng.random_range(1..=(1usize << bit_width.min(13)));
                 let dict: Vec<u64> = (0..dict_len as u64).map(|i| i * 3 + 1).collect();
-                let n = rng.random_range(1..1500);
+                let n = rng.random_range(or_miri(1, 300)..or_miri(1500, 400));
                 // No runs of equal indices, so that the stream is bit-packed
                 let mut indices: Vec<u32> = (0..n)
                     .map(|i| (i as u32 ^ rng.random_range(0..4)) % dict_len as u32)
@@ -1642,11 +1649,16 @@ mod tests {
     #[test]
     fn fixed_size_binaries() {
         let mut rng = StdRng::seed_from_u64(7);
-        for width in (1..=40).chain([64, 100]) {
-            for _ in 0..8 {
-                let dict_len = rng.random_range(1..300);
-                let dict: Vec<u8> = (0..dict_len * width).map(|_| rng.random()).collect();
-                let n = rng.random_range(0..900);
+        // Under Miri the widths of the arrays and their neighbours
+        let widths = or_miri(
+            (1..=40).chain([64, 100]).collect(),
+            vec![1, 2, 3, 4, 8, 12, 16, 17, 32, 33, 64, 100],
+        );
+        for width in widths {
+            for _ in 0..or_miri(8, 1) {
+                let dict_len = rng.random_range(1..or_miri(300, 100));
+                let dict = random_bytes(&mut rng, dict_len * width);
+                let n = rng.random_range(0..or_miri(900, 300));
                 let indices = random_indices(&mut rng, n, dict_len);
                 let want: Vec<u8> = indices
                     .iter()
@@ -1696,21 +1708,21 @@ mod tests {
     #[test]
     fn fixed_size_binaries_from_hostile_streams() {
         let mut rng = StdRng::seed_from_u64(8);
-        for _ in 0..40 {
-            let width = [3, 12, 16, 17][rng.random_range(0..4)];
+        for round in 0..or_miri(40, 4) {
+            // Under Miri each width in turn
+            let width = [3, 12, 16, 17][or_miri(rng.random_range(0..4), round % 4)];
             let bit_width = rng.random_range(0..=32u8);
             let n = rng.random_range(0..400);
             let (stream, _) = foreign_stream(&mut rng, n, bit_width, 3000);
-            let dict: Vec<u8> = (0..rng.random_range(0..2000) * width)
-                .map(|_| rng.random())
-                .collect();
+            let dict_len = rng.random_range(0..2000) * width;
+            let dict = random_bytes(&mut rng, dict_len);
             let mut flipped = stream.clone();
             if !flipped.is_empty() {
                 let at = rng.random_range(0..flipped.len());
                 flipped[at] ^= 1 << rng.random_range(0..8);
             }
             let entries = dict.len() / width;
-            for cut in 0..=stream.len() {
+            for cut in lengths(0..=stream.len()) {
                 for s in [&stream[..cut], &flipped[..cut]] {
                     let Ok(mut dec) = HybridDecoder::new(s, bit_width) else {
                         continue;

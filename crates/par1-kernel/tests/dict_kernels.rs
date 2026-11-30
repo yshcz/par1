@@ -13,7 +13,16 @@ mod env {
             .ok()
             .map_or(default, |s| s.parse().expect("PAR1_CASES"))
     }
+
+    /// `native`, or `miri` under Miri, which interprets the code two to three
+    /// orders of magnitude slower: it checks the unsafe code on fewer and
+    /// smaller cases.
+    pub(super) fn or_miri<T>(native: T, miri: T) -> T {
+        if cfg!(miri) { miri } else { native }
+    }
 }
+
+use env::or_miri;
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -109,8 +118,10 @@ fn min_max<T: Copy + PartialOrd>(values: &[T]) -> Option<(T, T)> {
 #[test]
 fn hash_tables_under_new_multipliers_and_growth() {
     let mut rng = StdRng::seed_from_u64(21);
-    for round in 0..100u64 {
-        let n = [70, 500, 5000, 12_000][round as usize % 4];
+    // Under Miri each size once, of a few blocks at most
+    let sizes = or_miri([70, 500, 5000, 12_000], [30, 60, 257, 100]);
+    for round in 0..or_miri(100u64, 4) {
+        let n = sizes[round as usize % 4];
         let stride = [1i64, 4096, 1 << 32, 0x9e37_79b9][rng.random_range(0..4)];
         let values: Vec<i64> = (0..n).map(|i| i * stride).collect();
         let call_len = [1, 255, 256, 4096][rng.random_range(0..4)];
@@ -144,15 +155,19 @@ fn hash_tables_under_new_multipliers_and_growth() {
 fn direct_tables_widen_and_switch_to_hashing() {
     let span = DIRECT_MAX_SPAN as i64;
     let mut rng = StdRng::seed_from_u64(22);
-    for round in 0..40 {
+    // Under Miri each base once, calls of fewer values, and direct tables of at
+    // most 2^16 values before the switch
+    let (rounds, call_len, dense_len) = or_miri((40, 300, 2000), (5, 40, 100));
+    let reaches = or_miri(vec![10, 1000, span / 4, span / 2], vec![10, 1000, span / 8]);
+    for round in 0..rounds {
         let mut dict = FixedDictionary::new();
         let mut model = Model::new();
         let base = [0i64, -1, i64::MIN, i64::MAX - span, 1 << 40][round % 5];
         let mut values = Vec::new();
 
         // Each call reaches a little further from `base` on both sides
-        for reach in [10, 1000, span / 4, span / 2] {
-            let call: Vec<i64> = (0..300)
+        for &reach in &reaches {
+            let call: Vec<i64> = (0..call_len)
                 .map(|_| base.wrapping_add(rng.random_range(-reach..=reach)))
                 .collect();
 
@@ -162,7 +177,7 @@ fn direct_tables_widen_and_switch_to_hashing() {
         }
 
         // Past any direct table: the keys of the direct ones must survive
-        let far: Vec<i64> = (0..300)
+        let far: Vec<i64> = (0..call_len)
             .map(|i| {
                 if i % 2 == 0 {
                     base.wrapping_add(span * 4 + i)
@@ -180,11 +195,17 @@ fn direct_tables_widen_and_switch_to_hashing() {
         // Reuse: the other strategy first
         dict.clear();
         let mut model = Model::new();
-        intern(&mut dict, &mut model, &values[..500], 64, min_max);
+        intern(
+            &mut dict,
+            &mut model,
+            &values[..or_miri(500, 100)],
+            64,
+            min_max,
+        );
         dict.clear();
         let mut model = Model::new();
-        let dense: Vec<i64> = (0..2000).map(|i| base.wrapping_add(i % 300)).collect();
-        intern(&mut dict, &mut model, &dense, 2000, min_max);
+        let dense: Vec<i64> = (0..dense_len).map(|i| base.wrapping_add(i % 300)).collect();
+        intern(&mut dict, &mut model, &dense, dense.len(), min_max);
         assert!(!dict.is_hashed());
         look_up_all(&mut dict, &mut model, &dense);
     }
@@ -195,12 +216,13 @@ fn direct_tables_widen_and_switch_to_hashing() {
 #[test]
 fn float_bits_across_growth_and_reuse() {
     let mut rng = StdRng::seed_from_u64(23);
-    let mut values: Vec<f64> = (0..3000u64)
+    let n = or_miri(3000, 100);
+    let mut values: Vec<f64> = (0..n as u64)
         .map(|i| f64::from_bits(0x7ff8_0000_0000_0000 | i))
         .chain([0.0, -0.0, f64::INFINITY, -f64::NAN])
         .collect();
 
-    values.extend((0..3000).map(|_| rng.random_range(0..500) as f64 / 4.0));
+    values.extend((0..n).map(|_| rng.random_range(0..500) as f64 / 4.0));
     let mut dict = FixedDictionary::new();
     for _ in 0..3 {
         let mut model = Model::new();
@@ -237,7 +259,7 @@ macro_rules! fixed_case {
                 3 => (<$u>::MAX / 2) as $t,
                 _ => rng.random(),
             };
-            let ops = rng.random_range(1..60);
+            let ops = rng.random_range(1..or_miri(60, 6));
             for op in 0..ops {
                 let ctx = format!("seed {seed} op {op}");
                 match rng.random_range(0..20) {
@@ -248,15 +270,16 @@ macro_rules! fixed_case {
                         continue;
                     }
                     1 => {
-                        dict.reserve(rng.random_range(0..100_000));
+                        dict.reserve(rng.random_range(0..or_miri(100_000, 5000)));
                         model.check(&dict, &ctx);
                         continue;
                     }
                     2 => base = rng.random(),
                     _ => {}
                 }
-                let n =
-                    [0usize, 1, 2, 15, 16, 17, 255, 256, 257, 1000, 4096][rng.random_range(0..11)];
+                // Under Miri at most 257 values
+                let n = [0usize, 1, 2, 15, 16, 17, 255, 256, 257, 1000, 4096]
+                    [rng.random_range(0..or_miri(11, 9))];
                 let span: u64 = [
                     1u64,
                     2,
@@ -346,7 +369,7 @@ fn case_u128(seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut dict = FixedDictionary::<u128>::new();
     let mut model = Model::new();
-    for op in 0..rng.random_range(1..40) {
+    for op in 0..rng.random_range(1..or_miri(40, 6)) {
         let ctx = format!("seed {seed} op {op}");
 
         match rng.random_range(0..12) {
@@ -356,13 +379,13 @@ fn case_u128(seed: u64) {
                 continue;
             }
             1 => {
-                dict.reserve(rng.random_range(0..50_000));
+                dict.reserve(rng.random_range(0..or_miri(50_000, 2000)));
                 continue;
             }
             _ => {}
         }
 
-        let n = rng.random_range(0..3000);
+        let n = rng.random_range(0..or_miri(3000, 300));
         let shift = rng.random_range(0..120);
         let values: Vec<u128> = (0..n)
             .map(|i| match rng.random_range(0..3) {
@@ -383,9 +406,10 @@ fn case_u128(seed: u64) {
     }
 }
 
-/// Sequences per test: `PAR1_CASES`, default 40, or 300 with `PAR1_FULL_TESTS`.
+/// Sequences per test: `PAR1_CASES`, default 40 (1 under Miri), or 300 with
+/// `PAR1_FULL_TESTS`.
 fn cases() -> u64 {
-    env::num_cases(if env::full() { 300 } else { 40 })
+    env::num_cases(if env::full() { 300 } else { or_miri(40, 1) })
 }
 
 #[test]
@@ -431,7 +455,7 @@ fn byte_dictionary_random_sequences_match_a_model() {
         let mut order: Vec<Vec<u8>> = vec![];
         let pool: Vec<Vec<u8>> = {
             let mut p = vec![];
-            for _ in 0..rng.random_range(0..400) {
+            for _ in 0..rng.random_range(0..or_miri(400, 100)) {
                 let v = byte_value(&mut rng, &[]);
                 p.push(v);
             }
@@ -439,7 +463,7 @@ fn byte_dictionary_random_sequences_match_a_model() {
             p
         };
 
-        for op in 0..rng.random_range(1..30) {
+        for op in 0..rng.random_range(1..or_miri(30, 10)) {
             let ctx = format!("seed {seed} op {op}");
 
             match rng.random_range(0..10) {
@@ -456,7 +480,8 @@ fn byte_dictionary_random_sequences_match_a_model() {
                 _ => {}
             }
 
-            let n = [1usize, 2, 16, 255, 256, 257, 600, 3000][rng.random_range(0..8)];
+            // Under Miri at most 600 values
+            let n = [1usize, 2, 16, 255, 256, 257, 600, 3000][rng.random_range(0..or_miri(8, 7))];
             let vals: Vec<Vec<u8>> = (0..n).map(|_| byte_value(&mut rng, &pool)).collect();
             let mut keys = vec![];
 
