@@ -228,6 +228,13 @@ pub(crate) fn reserve_bits(b: &mut BooleanBufferBuilder, additional: usize) -> R
     r.map_err(|e| alloc_error(format_args!("{additional} more bits: {e}")))
 }
 
+/// Whether a test can expect [`reserve`] and [`reserve_bits`] to fail for a size that
+/// fits `isize::MAX` bytes but no memory. Natively the allocator refuses it; Miri stops
+/// with "resource exhaustion" instead. Sizes past `isize::MAX` fail before allocating,
+/// under Miri too.
+#[cfg(test)]
+pub(crate) const HUGE_RESERVATIONS_FAIL: bool = !cfg!(miri);
+
 /// `s` as a slice of possibly uninitialized elements, for a writer.
 ///
 /// # Safety
@@ -585,8 +592,11 @@ mod tests {
             b.finish().iter().collect::<Vec<_>>(),
             [true, false, true, true]
         );
-        assert!(reserve_bits(&mut b, usize::MAX).is_err());
-        assert!(reserve_bits(&mut b, usize::MAX / 2).is_err());
+        // Bits in 2^61 and 2^60 bytes
+        if HUGE_RESERVATIONS_FAIL {
+            assert!(reserve_bits(&mut b, usize::MAX).is_err());
+            assert!(reserve_bits(&mut b, usize::MAX / 2).is_err());
+        }
         assert!(b.is_empty());
         assert!(reserve(&mut Vec::<u64>::new(), usize::MAX / 4).is_err());
     }

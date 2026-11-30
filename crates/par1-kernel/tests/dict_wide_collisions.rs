@@ -28,62 +28,80 @@ use par1_kernel::dict::ByteDictionary;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
-unsafe extern "C" {
-    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
-    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
-    fn munmap(addr: *mut u8, len: usize) -> i32;
-    fn getpagesize() -> i32;
-}
+use guard::guarded;
 
-#[cfg(target_os = "macos")]
-const MAP_ANON: i32 = 0x1000;
-#[cfg(not(target_os = "macos"))]
-const MAP_ANON: i32 = 0x20;
-const MAP_PRIVATE: i32 = 0x02;
-
-/// A copy of bytes whose last byte is the last before an inaccessible page, unmapped
-/// when dropped: the cases map more buffers than a process may keep on Linux.
-struct Guarded {
-    base: *mut u8,
-    len: usize,
-    start: *const u8,
-    bytes: usize,
-}
-
-impl std::ops::Deref for Guarded {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        // SAFETY: the mapping holds `bytes` initialized bytes from `start` until dropped
-        unsafe { std::slice::from_raw_parts(self.start, self.bytes) }
+/// Copies of bytes whose last byte is the last of readable memory.
+#[cfg(not(miri))]
+mod guard {
+    unsafe extern "C" {
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+        fn munmap(addr: *mut u8, len: usize) -> i32;
+        fn getpagesize() -> i32;
     }
-}
 
-impl Drop for Guarded {
-    fn drop(&mut self) {
-        // SAFETY: `base` and `len` are a mapping of `mmap` that nothing refers to now
-        assert_eq!(unsafe { munmap(self.base, self.len) }, 0);
+    #[cfg(target_os = "macos")]
+    const MAP_ANON: i32 = 0x1000;
+    #[cfg(not(target_os = "macos"))]
+    const MAP_ANON: i32 = 0x20;
+    const MAP_PRIVATE: i32 = 0x02;
+
+    /// A copy of bytes whose last byte is the last before an inaccessible page, unmapped
+    /// when dropped: the cases map more buffers than a process may keep on Linux.
+    pub(super) struct Guarded {
+        base: *mut u8,
+        len: usize,
+        start: *const u8,
+        bytes: usize,
     }
-}
 
-/// `bytes` copied so that its last byte is the last before an inaccessible page.
-fn guarded(bytes: &[u8]) -> Guarded {
-    // SAFETY: libc calls on a fresh anonymous mapping
-    unsafe {
-        let page = getpagesize() as usize;
-        let data_pages = bytes.len().div_ceil(page).max(1);
-        let len = (data_pages + 1) * page;
-        let base = mmap(std::ptr::null_mut(), len, 3, MAP_PRIVATE | MAP_ANON, -1, 0);
-        assert!(!base.is_null() && base as isize != -1);
-        assert_eq!(mprotect(base.add(len - page), page, 0), 0);
-        let start = base.add(len - page - bytes.len());
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), start, bytes.len());
-        Guarded {
-            base,
-            len,
-            start,
-            bytes: bytes.len(),
+    impl std::ops::Deref for Guarded {
+        type Target = [u8];
+
+        fn deref(&self) -> &[u8] {
+            // SAFETY: the mapping holds `bytes` initialized bytes from `start` until dropped
+            unsafe { std::slice::from_raw_parts(self.start, self.bytes) }
         }
+    }
+
+    impl Drop for Guarded {
+        fn drop(&mut self) {
+            // SAFETY: `base` and `len` are a mapping of `mmap` that nothing refers to now
+            assert_eq!(unsafe { munmap(self.base, self.len) }, 0);
+        }
+    }
+
+    /// `bytes` copied so that its last byte is the last before an inaccessible page.
+    pub(super) fn guarded(bytes: &[u8]) -> Guarded {
+        // SAFETY: libc calls on a fresh anonymous mapping
+        unsafe {
+            let page = getpagesize() as usize;
+            let data_pages = bytes.len().div_ceil(page).max(1);
+            let len = (data_pages + 1) * page;
+            let base = mmap(std::ptr::null_mut(), len, 3, MAP_PRIVATE | MAP_ANON, -1, 0);
+            assert!(!base.is_null() && base as isize != -1);
+            assert_eq!(mprotect(base.add(len - page), page, 0), 0);
+            let start = base.add(len - page - bytes.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), start, bytes.len());
+            Guarded {
+                base,
+                len,
+                start,
+                bytes: bytes.len(),
+            }
+        }
+    }
+}
+
+/// Miri has neither `getpagesize` nor `mprotect`, but reports any access outside an
+/// allocation: a copy of exactly the bytes ends where readable memory ends, and starts
+/// where it starts. Its alignment is 1, so under `-Zmiri-symbolic-alignment-check` an
+/// access that needs more is reported at every length, where natively the start is as
+/// aligned as the length leaves it before the page boundary.
+#[cfg(miri)]
+mod guard {
+    pub(super) fn guarded(bytes: &[u8]) -> Box<[u8]> {
+        bytes.into()
     }
 }
 

@@ -777,7 +777,9 @@ mod tests {
                 }
                 let mut bits = BooleanBufferBuilder::new(0);
                 bits.append_slice(&[true, false, true]);
-                if dec.clone().decode_validity(n, &mut bits).is_err() {
+                // Bits in 2^60 bytes
+                let huge_fails = crate::buffers::HUGE_RESERVATIONS_FAIL || n != usize::MAX / 2;
+                if huge_fails && dec.clone().decode_validity(n, &mut bits).is_err() {
                     assert_eq!(bits.len(), 3);
                     assert_eq!(bits.as_slice(), [0b101]);
                 }
