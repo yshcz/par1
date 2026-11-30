@@ -25,7 +25,7 @@ use par1_format::page_header::{
     DataPageV1Header, PageHeaderOptions, read_page_header, write_data_page_v1_header,
 };
 use par1_format::schema::ColumnPath;
-use par1_format::types::{CompressionCodec, Encoding};
+use par1_format::types::{BoundaryOrder, CompressionCodec, Encoding};
 use par1_reader::io::IoHints;
 use par1_reader::*;
 use par1_writer::{
@@ -1628,6 +1628,243 @@ fn filter_first_projection_none_handoff_tighten_cancel_and_prefetch_gaps() {
             src5.bytes_overlapping(span),
             0,
             "pruned filter page {skipped_ord} must never be fetched or prefetched"
+        );
+    }
+}
+
+#[test]
+fn boundary_order_ascending_and_descending_page_index_pruning() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("asc_i", DataType::Int32, true),
+        Field::new("desc_i", DataType::Int32, true),
+        Field::new("asc_f", DataType::Float64, true),
+        Field::new("desc_s", DataType::Utf8, true),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+
+    let num_pages = 10usize;
+    let rows_per_page = 50usize;
+    let total_rows = num_pages * rows_per_page;
+
+    let mut asc_i = Vec::with_capacity(total_rows);
+    let mut desc_i = Vec::with_capacity(total_rows);
+    let mut asc_f = Vec::with_capacity(total_rows);
+    let mut desc_s = Vec::with_capacity(total_rows);
+    let mut payload = Vec::with_capacity(total_rows);
+
+    for p in 0..num_pages {
+        for r in 0..rows_per_page {
+            let row_idx = p * rows_per_page + r;
+            // Overlapping ASCENDING Int32 with an all-null page (p == 4) and mixed nulls on p == 2.
+            let ai = if p == 4 || (p == 2 && r % 10 == 0) {
+                None
+            } else {
+                let base = (p as i32) * 100;
+                // Spans [base, base + 130], overlapping next page by 30.
+                Some(base + ((r as i32) * 130) / ((rows_per_page - 1) as i32))
+            };
+            asc_i.push(ai);
+
+            // Overlapping DESCENDING Int32 with an all-null page (p == 5) and mixed nulls on p == 7.
+            let di = if p == 5 || (p == 7 && r % 10 == 0) {
+                None
+            } else {
+                let rev = (num_pages - 1 - p) as i32;
+                let base = rev * 100;
+                Some(base + ((r as i32) * 130) / ((rows_per_page - 1) as i32))
+            };
+            desc_i.push(di);
+
+            // ASCENDING Float64 with -0.0-only page (p == 3) and +0.0..1.0 page (p == 4).
+            let af = match p {
+                0..=2 => Some(-10.0 + (p as f64) * 3.0 + (r as f64) * 0.02),
+                3 => Some(-0.0_f64),
+                4 => Some(0.0_f64 + (r as f64) * 0.02),
+                _ => Some((p as f64) * 2.0 + (r as f64) * 0.05),
+            };
+            asc_f.push(af);
+
+            // DESCENDING Utf8 with overlapping bounds and an all-null page (p == 2).
+            let ds = if p == 2 {
+                None
+            } else {
+                let rev = num_pages - 1 - p;
+                let bucket = if r == rows_per_page - 1 { rev + 1 } else { rev };
+                Some(format!("p{bucket:02}-{r:03}"))
+            };
+            desc_s.push(ds);
+            payload.push(format!("row-{row_idx:04}"));
+        }
+    }
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(asc_i)),
+            Arc::new(Int32Array::from(desc_i)),
+            Arc::new(Float64Array::from(asc_f)),
+            Arc::new(StringArray::from(desc_s)),
+            Arc::new(StringArray::from(payload)),
+        ],
+    )
+    .unwrap();
+
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_data_page_row_count_limit(rows_per_page)
+        .set_max_row_group_row_count(Some(total_rows))
+        .build();
+    let file = write_par1_rgs(&[batch], props);
+    let mut open = OpenConfig::default();
+    open.page_index = PageIndexPolicy::Required;
+    let meta = ReaderMetadata::open(&file, open).unwrap();
+    let pi = meta.page_index().expect("page index present");
+
+    assert_eq!(
+        pi.column_index(0, 0).unwrap().boundary_order(),
+        BoundaryOrder::ASCENDING
+    );
+    assert_eq!(
+        pi.column_index(0, 1).unwrap().boundary_order(),
+        BoundaryOrder::DESCENDING
+    );
+    assert_eq!(
+        pi.column_index(0, 2).unwrap().boundary_order(),
+        BoundaryOrder::ASCENDING
+    );
+    assert_eq!(
+        pi.column_index(0, 3).unwrap().boundary_order(),
+        BoundaryOrder::DESCENDING
+    );
+
+    let queries: Vec<(&str, Vec<Filter>)> = vec![
+        (
+            "asc_i overlap eq false",
+            vec![Filter::Column {
+                target: ColumnTarget::Name("asc_i".into()),
+                predicate: ColumnPredicate::Eq(ScalarValue::Int32(215)),
+                null_allowed: false,
+            }],
+        ),
+        (
+            "asc_i overlap eq true",
+            vec![Filter::Column {
+                target: ColumnTarget::Name("asc_i".into()),
+                predicate: ColumnPredicate::Eq(ScalarValue::Int32(215)),
+                null_allowed: true,
+            }],
+        ),
+        (
+            "asc_i multi-in",
+            vec![Filter::Column {
+                target: ColumnTarget::Name("asc_i".into()),
+                predicate: ColumnPredicate::In(Arc::from([
+                    ScalarValue::Int32(50),
+                    ScalarValue::Int32(710),
+                ])),
+                null_allowed: false,
+            }],
+        ),
+        (
+            "desc_i range false",
+            vec![Filter::Column {
+                target: ColumnTarget::Name("desc_i".into()),
+                predicate: ColumnPredicate::Range {
+                    lower: Some((ScalarValue::Int32(150), false)),
+                    upper: Some((ScalarValue::Int32(350), true)),
+                },
+                null_allowed: false,
+            }],
+        ),
+        (
+            "desc_i range true",
+            vec![Filter::Column {
+                target: ColumnTarget::Name("desc_i".into()),
+                predicate: ColumnPredicate::Range {
+                    lower: Some((ScalarValue::Int32(150), false)),
+                    upper: Some((ScalarValue::Int32(350), true)),
+                },
+                null_allowed: true,
+            }],
+        ),
+        (
+            "asc_f eq +0.0 retains -0.0 page",
+            vec![Filter::Column {
+                target: ColumnTarget::Name("asc_f".into()),
+                predicate: ColumnPredicate::Eq(ScalarValue::Float64(0.0)),
+                null_allowed: false,
+            }],
+        ),
+        (
+            "desc_s starts_with false",
+            vec![Filter::Column {
+                target: ColumnTarget::Name("desc_s".into()),
+                predicate: ColumnPredicate::StartsWith(Bytes::from_static(b"p03")),
+                null_allowed: false,
+            }],
+        ),
+        (
+            "desc_s starts_with true",
+            vec![Filter::Column {
+                target: ColumnTarget::Name("desc_s".into()),
+                predicate: ColumnPredicate::StartsWith(Bytes::from_static(b"p03")),
+                null_allowed: true,
+            }],
+        ),
+    ];
+
+    for (label, filters) in &queries {
+        let expected = evaluate_file(
+            &file,
+            &meta,
+            &ReferenceQuery {
+                filters: filters.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
+            let src = RecordingSource::new(file.clone(), IoHints::LOCAL);
+            let mut b = FileDecoderBuilder::new(meta.clone())
+                .with_fetch_policy(policy)
+                .with_prefetch_bytes(0);
+            for f in filters {
+                b = b.with_filter(f.clone());
+            }
+            let mut dec = b.build().unwrap();
+            let (got, _) = drive_batches(&mut dec, &src);
+            assert_batches_eq_exact(&got, &expected.batches, &format!("{label} ({policy:?})"));
+        }
+    }
+
+    // Verify pruned middle pages of `asc_i` receive 0 bytes of I/O on a selective IN query.
+    let oi_asc = pi.offset_index(0, 0).unwrap();
+    assert_eq!(oi_asc.page_locations.len(), num_pages);
+    let src = RecordingSource::new(file.clone(), IoHints::LOCAL);
+    let mut dec = FileDecoderBuilder::new(meta)
+        .with_filter(Filter::Column {
+            target: ColumnTarget::Name("asc_i".into()),
+            predicate: ColumnPredicate::In(Arc::from([
+                ScalarValue::Int32(50),
+                ScalarValue::Int32(815),
+            ])),
+            null_allowed: false,
+        })
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_prefetch_bytes(0)
+        .build()
+        .unwrap();
+    let _ = drive_batches(&mut dec, &src);
+    // Pages 2..=6 cannot contain 50 (<= 130) or 815 (>= 700), and page 4 is all-null.
+    for (offset_idx, loc) in oi_asc.page_locations[2..=6].iter().enumerate() {
+        let page_idx = offset_idx + 2;
+        let span = loc.offset as u64..(loc.offset as u64 + loc.compressed_page_size as u64);
+        assert_eq!(
+            src.bytes_overlapping(span),
+            0,
+            "pruned asc_i page {page_idx} must receive 0 bytes of I/O"
         );
     }
 }
