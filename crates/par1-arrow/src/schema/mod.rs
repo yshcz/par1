@@ -1,8 +1,13 @@
 //! Bidirectional Arrow ↔ Parquet schema conversion: [`mod@write`] (Arrow → Parquet)
 //! and [`read`] (Parquet → Arrow).
 
+pub(crate) mod depth;
 pub mod read;
 pub mod write;
+
+#[cfg(test)]
+#[path = "../reader/schema.rs"]
+mod native_schema;
 
 pub use read::{
     ArrowSchemaMapping, ArrowSchemaOptions, FieldMatching, Int96Timestamp, LossyTarget,

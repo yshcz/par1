@@ -15,6 +15,8 @@ use par1_format::metadata::KeyValue;
 use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, Type};
 use par1_format::types::{ConvertedType, LogicalType, Repetition, TimeUnit, Type as PhysicalType};
 
+use super::depth::check_depth;
+
 /// The key of the key-value pair that holds the embedded Arrow schema.
 pub const ARROW_SCHEMA_META_KEY: &str = "ARROW:schema";
 
@@ -46,12 +48,14 @@ fn invalid_input(message: String) -> ParquetError {
 /// fields, a nullable map key (including nullable run-end encoded key
 /// values), a decimal that Parquet cannot annotate (precision 0, negative
 /// scale, scale above precision), a negative `FixedSizeBinary` length, a
-/// union, and a `Time32`/`Time64` of a unit Arrow does not allow for it.
+/// union, and a `Time32`/`Time64` of an invalid unit. Rejects over-deep
+/// Arrow type trees before traversing them recursively.
 pub fn arrow_to_parquet_schema(
     schema: &Schema,
     coerce_types: bool,
     schema_root: Option<&str>,
 ) -> Result<SchemaDescriptor> {
+    check_depth(schema.fields().iter().map(|f| f.data_type()))?;
     for field in schema.fields() {
         validate_map_key_type(field.data_type())?;
     }
@@ -1130,6 +1134,22 @@ pub(crate) mod tests {
             Field::new("bad", map(DataType::Int32), true),
         ]);
         assert!(!check(&schema));
+    }
+
+    #[test]
+    fn rejects_over_depth_schema_before_recursive_validation() {
+        let mut ty = DataType::Int32;
+        for _ in 0..super::super::depth::MAX_TYPE_DEPTH {
+            ty = DataType::List(Arc::new(Field::new("item", ty, false)));
+        }
+        let invalid_map = DataType::Map(Arc::new(Field::new("kv", DataType::Int32, false)), false);
+        let schema = Schema::new(vec![
+            Field::new("bad_map", invalid_map, true),
+            Field::new("deep", ty, true),
+        ]);
+        let error = arrow_to_parquet_schema(&schema, false, None).unwrap_err();
+        assert!(matches!(error, ParquetError::InvalidInput(_)), "{error}");
+        assert!(error.to_string().contains("nested deeper"), "{error}");
     }
 
     #[test]
