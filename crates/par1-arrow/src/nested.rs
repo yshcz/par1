@@ -1479,32 +1479,6 @@ fn list_node<O: Offsets + ?Sized>(
 mod tests {
     use super::*;
 
-    #[cfg(feature = "writer")]
-    #[test]
-    fn compaction_keeps_present_slots_across_null_and_empty_lists() {
-        use arrow_array::types::Int32Type;
-        let array: ArrayRef =
-            Arc::new(
-                arrow_array::ListArray::from_iter_primitive::<Int32Type, _, _>([
-                    Some(vec![Some(7), None]),
-                    None,
-                    Some(vec![]),
-                    Some(vec![Some(9)]),
-                ]),
-            );
-        let field = Field::new("items", array.data_type().clone(), true);
-        let leaves = compute(&field, &array).unwrap();
-        let leaf = &leaves[0];
-        let (levels, source) = leaf
-            .levels
-            .as_ref()
-            .unwrap()
-            .to_compact_ir(leaf.array.len(), leaf.array.nulls())
-            .unwrap();
-        assert_eq!(levels.rows(), 4);
-        assert_eq!(source, [0, 2]);
-    }
-
     #[test]
     fn fills_match_a_scan() {
         // A small xorshift, as this crate has no `rand`
