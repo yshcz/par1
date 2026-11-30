@@ -83,6 +83,63 @@ pub struct Levels {
 }
 
 impl Levels {
+    /// Converts these levels to a mapping over only the present leaf values,
+    /// returning their indices in the source leaf of `slots` physical rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the levels or validity do not match the slot ranges.
+    #[cfg(test)]
+    pub fn to_compact_ir(
+        &self,
+        slots: usize,
+        nulls: Option<&NullBuffer>,
+    ) -> Result<(par1_ir::levels::Levels, Vec<usize>)> {
+        use par1_ir::column::{Offsets, Values};
+        use par1_ir::levels::{Layer as IrLayer, Levels as IrLevels};
+        let mut starts = Vec::with_capacity(self.rows + 1);
+        let mut present = 0_i64;
+        let rep = self.rep();
+        for (i, &def) in self.def.iter().enumerate() {
+            if rep.is_none_or(|rep| rep.get(i) == Some(&0)) {
+                starts.push(present);
+            }
+            present += i64::from(def == self.max_def);
+        }
+        starts.push(present);
+        let invalid = || {
+            ParquetError::InvalidInput("Nested levels do not match the Arrow leaf's slots".into())
+        };
+        if starts.len() != self.rows + 1
+            || self.slot(self.rows) != slots
+            || nulls.is_some_and(|nulls| nulls.len() != slots)
+        {
+            return Err(invalid());
+        }
+        let mut selected = Vec::new();
+        for (row, bounds) in starts.windows(2).enumerate() {
+            let from = selected.len();
+            selected.extend(
+                (self.slot(row)..self.slot(row + 1))
+                    .filter(|&slot| nulls.is_none_or(|nulls| nulls.is_valid(slot))),
+            );
+            if i64::try_from(selected.len() - from) != Ok(bounds[1] - bounds[0]) {
+                return Err(invalid());
+            }
+        }
+        let slots = IrLayer::List(Arc::new(Offsets::I64(Values::Owned(starts))));
+        let levels = IrLevels::new(
+            self.def.clone(),
+            self.rep.clone(),
+            self.max_def,
+            self.max_rep,
+            self.rows,
+            vec![slots],
+            0,
+        )?;
+        Ok((levels, selected))
+    }
+
     /// Repetition level per value slot, or `None` when `max_rep == 0`.
     pub fn rep(&self) -> Option<&[u8]> {
         self.rep.as_deref().map(Vec::as_slice)
@@ -1421,6 +1478,31 @@ fn list_node<O: Offsets + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compaction_keeps_present_slots_across_null_and_empty_lists() {
+        use arrow_array::types::Int32Type;
+        let array: ArrayRef =
+            Arc::new(
+                arrow_array::ListArray::from_iter_primitive::<Int32Type, _, _>([
+                    Some(vec![Some(7), None]),
+                    None,
+                    Some(vec![]),
+                    Some(vec![Some(9)]),
+                ]),
+            );
+        let field = Field::new("items", array.data_type().clone(), true);
+        let leaves = compute(&field, &array).unwrap();
+        let leaf = &leaves[0];
+        let (levels, source) = leaf
+            .levels
+            .as_ref()
+            .unwrap()
+            .to_compact_ir(leaf.array.len(), leaf.array.nulls())
+            .unwrap();
+        assert_eq!(levels.rows(), 4);
+        assert_eq!(source, [0, 2]);
+    }
 
     #[test]
     fn fills_match_a_scan() {

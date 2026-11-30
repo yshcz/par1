@@ -63,6 +63,18 @@ pub trait BufferOwner: Send + Sync + 'static {
     /// for the lifetime of the owner, including through concurrent calls.
     fn bytes(&self) -> &[u8];
 
+    /// The starting coordinate of the byte view in its backing allocation.
+    /// This is metadata only and does not expose bytes before the view.
+    fn allocation_offset(&self) -> usize {
+        0
+    }
+
+    /// The number of bytes kept alive by this owner, for retention estimates.
+    /// This does not guarantee those bytes are initialized or accessible.
+    fn allocation_size(&self) -> usize {
+        self.bytes().len()
+    }
+
     /// The same byte view as [`Self::bytes`], without a copy, if available.
     ///
     /// A returned `Bytes` must have the same start address, length, and
@@ -134,9 +146,10 @@ impl SharedBuffer {
     /// allocation. The owner keeps the bytes alive.
     ///
     /// Reuse an `alloc_id` only for the same backing allocation and the
-    /// same coordinate origin (the address of the first byte returned by
-    /// [`BufferOwner::bytes`]). Passing an identity does not validate that
-    /// relationship or grant access beyond this buffer's validated window.
+    /// same coordinate origin, which owners describe with
+    /// [`BufferOwner::allocation_offset`]. Passing an identity does not
+    /// validate that relationship or grant access beyond this buffer's
+    /// validated window.
     pub fn from_owner(
         ptr: *const u8,
         len: usize,
@@ -200,11 +213,25 @@ impl SharedBuffer {
         self.alloc_id
     }
 
-    /// The byte of the allocation that the range starts at.
+    /// The byte of the owner's view that this range starts at.
     #[inline]
     #[must_use]
     pub const fn offset(&self) -> usize {
         self.offset
+    }
+
+    /// Coordinates of this window relative to the backing allocation, or
+    /// `None` if the owner's reported coordinates would overflow.
+    #[must_use]
+    pub fn allocation_range(&self) -> Option<Range<usize>> {
+        let start = self.owner.allocation_offset().checked_add(self.offset)?;
+        Some(start..start.checked_add(self.len)?)
+    }
+
+    /// Estimated bytes retained by the owner of this window.
+    #[must_use]
+    pub fn allocation_size(&self) -> usize {
+        self.owner.allocation_size()
     }
 
     /// The bytes `range` of this buffer, in O(1).
