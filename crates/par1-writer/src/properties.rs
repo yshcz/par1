@@ -532,6 +532,13 @@ impl WriterProperties {
         self.key_value_metadata.as_ref()
     }
 
+    /// Replaces the footer metadata without rebuilding other properties.
+    #[must_use]
+    pub fn with_key_value_metadata(mut self, metadata: Option<Vec<KeyValue>>) -> Self {
+        self.key_value_metadata = metadata;
+        self
+    }
+
     /// The columns every row group is sorted by.
     pub fn sorting_columns(&self) -> Option<&Vec<SortingColumn>> {
         self.sorting_columns.as_ref()

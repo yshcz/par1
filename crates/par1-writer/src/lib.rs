@@ -59,6 +59,8 @@
 
 mod column;
 pub mod properties;
+#[cfg(test)]
+mod schema;
 mod stats;
 mod writer;
 
