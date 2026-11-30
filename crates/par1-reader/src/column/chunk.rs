@@ -17,7 +17,7 @@ use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::Validity;
 
-use super::page::{DataHeader, DataKind, DictionaryHeader, Page, Pages};
+use super::page::{DataHeader, DataKind, DictionaryHeader, Page, PageMetrics, Pages};
 
 /// The values section of a data page, with the position of the next value:
 /// PLAIN, in the dictionary (or boolean `RLE`) encoding of its [`Family`],
@@ -589,6 +589,8 @@ pub(super) trait ChunkDecode: Send {
     fn read(&mut self, n: usize) -> Result<ArrayRef>;
     fn skip(&mut self, n: usize) -> Result<usize>;
     fn rows_left(&self) -> u64;
+    /// Returns and resets page-level counters accumulated since the last call.
+    fn take_page_metrics(&mut self) -> PageMetrics;
     /// The address of the body of the data page being read, if any.
     #[cfg(test)]
     fn page_address(&self) -> Option<usize>;
@@ -946,6 +948,7 @@ impl<F: Family> Chunk<F> {
                 // A page entirely skipped is not decompressed
                 if header.rows <= n - done {
                     done += header.rows;
+                    self.pages.record_page_skipped();
                 } else {
                     self.load(&header)?;
                 }
@@ -985,6 +988,10 @@ impl<F: Family> ChunkDecode for Chunk<F> {
         self.rows_left
     }
 
+    fn take_page_metrics(&mut self) -> PageMetrics {
+        self.pages.take_metrics()
+    }
+
     #[cfg(test)]
     fn page_address(&self) -> Option<usize> {
         self.page.as_ref().map(|p| p.buffer.as_ptr() as usize)
@@ -1007,22 +1014,25 @@ impl NullChunk {
             rows_left: rows,
         }
     }
-}
 
-impl ChunkDecode for NullChunk {
-    fn read(&mut self, n: usize) -> Result<ArrayRef> {
-        let rows = self.skip(n)?;
-        Ok(Arc::new(NullArray::new(rows)))
-    }
-
-    fn skip(&mut self, n: usize) -> Result<usize> {
+    /// Advances by at most `n` rows. When `skipping` is true, data pages
+    /// skipped whole without reading any of their rows are recorded in
+    /// `pages_skipped`; normal reads and partial skips are not.
+    fn advance(&mut self, n: usize, skipping: bool) -> Result<usize> {
         let n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
         let mut done = 0;
         while done < n {
             if self.page_rows == 0 {
                 match self.pages.next()? {
                     Some(Page::Dictionary(_)) => {}
-                    Some(Page::Data(header)) => self.page_rows = header.rows,
+                    Some(Page::Data(header)) => {
+                        if skipping && header.rows <= n - done {
+                            done += header.rows;
+                            self.pages.record_page_skipped();
+                        } else {
+                            self.page_rows = header.rows;
+                        }
+                    }
                     None => break,
                 }
                 continue;
@@ -1034,9 +1044,24 @@ impl ChunkDecode for NullChunk {
         self.rows_left -= done as u64;
         Ok(done)
     }
+}
+
+impl ChunkDecode for NullChunk {
+    fn read(&mut self, n: usize) -> Result<ArrayRef> {
+        let rows = self.advance(n, false)?;
+        Ok(Arc::new(NullArray::new(rows)))
+    }
+
+    fn skip(&mut self, n: usize) -> Result<usize> {
+        self.advance(n, true)
+    }
 
     fn rows_left(&self) -> u64 {
         self.rows_left
+    }
+
+    fn take_page_metrics(&mut self) -> PageMetrics {
+        self.pages.take_metrics()
     }
 
     #[cfg(test)]
@@ -1065,5 +1090,60 @@ mod tests {
         assert_eq!(rows_for(&wide, 320, 0), 162);
         assert_eq!(rows_for(&wide, 320, 1), 264);
         assert_eq!(rows_for(&wide, 320, 2), 320);
+    }
+
+    #[test]
+    fn null_chunk_counts_only_whole_page_skips() {
+        use bytes::Bytes;
+        use par1_format::page_header::{DataPageV1Header, write_data_page_v1_header};
+
+        let mut chunk_bytes = Vec::new();
+        for _ in 0..3 {
+            write_data_page_v1_header(
+                &mut chunk_bytes,
+                &DataPageV1Header {
+                    uncompressed_size: 4,
+                    compressed_size: 4,
+                    crc: None,
+                    num_values: 10,
+                    encoding: Encoding::PLAIN,
+                    def_level_encoding: Encoding::RLE,
+                    rep_level_encoding: Encoding::RLE,
+                    statistics: None,
+                },
+            )
+            .unwrap();
+            chunk_bytes.extend_from_slice(&[0u8; 4]);
+        }
+        let make = || {
+            let pages = Pages::new(
+                Bytes::from(chunk_bytes.clone()),
+                4,
+                30,
+                None,
+                1 << 20,
+                false,
+            );
+            NullChunk::new(pages, 30)
+        };
+
+        // Full read: never increments `pages_skipped`.
+        let mut full = make();
+        assert_eq!(full.read(30).unwrap().len(), 30);
+        assert_eq!(full.take_page_metrics(), PageMetrics::default());
+
+        // Partial skip of first page (< 10 rows) then read: still 0 skipped pages.
+        let mut partial = make();
+        assert_eq!(partial.skip(5).unwrap(), 5);
+        assert_eq!(partial.read(25).unwrap().len(), 25);
+        assert_eq!(partial.take_page_metrics(), PageMetrics::default());
+
+        // Skip 23 rows: skips pages 0 and 1 whole (2 skipped), partially skips page 2.
+        let mut whole = make();
+        assert_eq!(whole.skip(23).unwrap(), 23);
+        let m = whole.take_page_metrics();
+        assert_eq!((m.pages_decompressed, m.pages_skipped), (0, 2));
+        assert_eq!(whole.read(7).unwrap().len(), 7);
+        assert_eq!(whole.take_page_metrics(), PageMetrics::default());
     }
 }

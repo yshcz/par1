@@ -856,6 +856,15 @@ impl NestedDecoder {
             .unwrap_or(0)
     }
 
+    /// Returns and resets page-level counters across all leaves since the last call.
+    pub(crate) fn take_page_metrics(&mut self) -> crate::column::PageMetrics {
+        let mut metrics = crate::column::PageMetrics::default();
+        for leaf in &mut self.leaves {
+            metrics.add(leaf.take_page_metrics());
+        }
+        metrics
+    }
+
     /// The estimated bytes the leaves hold ahead, with the value bytes if
     /// `values`, for tests.
     #[cfg(test)]

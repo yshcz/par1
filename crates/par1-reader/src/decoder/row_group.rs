@@ -11,7 +11,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 
 use super::{DecodeMetrics, RowGroupReport};
-use crate::column::{ChunkMeta, ChunkOptions, ColumnChunkDecoder, LeafDecoder};
+use crate::column::{ChunkMeta, ChunkOptions, ColumnChunkDecoder, LeafDecoder, PageMetrics};
 use crate::nested::{BatchBudget, NestedDecoder, NestedField, plan_rows};
 
 /// A leaf column a projected column is read from.
@@ -88,6 +88,13 @@ impl ColumnDecoder {
         match self {
             Self::Flat(r) => r.rows_left(),
             Self::Nested(r) => r.rows_left(),
+        }
+    }
+
+    fn take_page_metrics(&mut self) -> PageMetrics {
+        match self {
+            Self::Flat(r) => r.take_page_metrics(),
+            Self::Nested(r) => r.take_page_metrics(),
         }
     }
 }
@@ -350,6 +357,22 @@ impl RowGroupDecoder {
         )))
     }
 
+    /// Drains page-level counters from every open column decoder into
+    /// `self.metrics` without double counting.
+    fn drain_page_metrics(&mut self) {
+        if let Columns::Open { readers, .. } = &mut self.state {
+            for reader in readers {
+                let m = reader.take_page_metrics();
+                self.metrics.pages_decompressed = self
+                    .metrics
+                    .pages_decompressed
+                    .saturating_add(m.pages_decompressed);
+                self.metrics.pages_skipped =
+                    self.metrics.pages_skipped.saturating_add(m.pages_skipped);
+            }
+        }
+    }
+
     /// Makes the column readers and skips the rows before the range.
     fn open(&mut self, chunks: Vec<RowGroupChunk>) -> Result<()> {
         let mut readers = Vec::with_capacity(self.columns.len());
@@ -486,6 +509,7 @@ impl Iterator for RowGroupDecoder {
             }
         }
         .and_then(|()| self.batch(left.min(self.batch_size)));
+        self.drain_page_metrics();
         match result {
             Ok(batch) => {
                 let rows = batch.num_rows();

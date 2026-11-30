@@ -647,8 +647,7 @@ impl FileDecoder {
     }
 
     /// The counters of the read so far: those of the row groups decoded in
-    /// place and of the reported row group decoders, and the skips. Pages are
-    /// not counted yet.
+    /// place and of the reported row group decoders, and the skips.
     pub fn metrics(&self) -> DecodeMetrics {
         let mut metrics = self.metrics;
         if let Some(rg) = &self.current {
