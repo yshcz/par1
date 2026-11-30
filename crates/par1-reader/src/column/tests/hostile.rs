@@ -18,6 +18,8 @@ use par1_format::types::{CompressionCodec, Encoding, Repetition, Type as Physica
 use parquet::file::properties::{WriterProperties, WriterVersion};
 use rand::prelude::*;
 
+use crate::column::DictFilterKey;
+
 use super::generate::{CODECS, array};
 use super::{ChunkMeta, ChunkOptions, ColumnChunkDecoder, chunks, drain};
 
@@ -675,6 +677,21 @@ impl super::super::chunk::ChunkDecode for Panics {
     }
     fn skip(&mut self, _: usize) -> Result<usize> {
         Ok(0)
+    }
+    fn eval_nulls(&mut self, _: usize, _: bool) -> Result<arrow_buffer::BooleanBuffer> {
+        Ok(arrow_buffer::BooleanBuffer::new_unset(0))
+    }
+    fn eval_dict_filter(
+        &mut self,
+        _: usize,
+        _: super::super::chunk::DictEvalMode,
+        _: &DictFilterKey,
+        _: bool,
+        _: usize,
+        _: usize,
+        _: &mut dyn FnMut(&ArrayRef) -> Result<arrow_buffer::BooleanBuffer>,
+    ) -> Result<super::super::chunk::DictFilterOutcome> {
+        Ok(super::super::chunk::DictFilterOutcome::Fallback)
     }
     fn rows_left(&self) -> u64 {
         1

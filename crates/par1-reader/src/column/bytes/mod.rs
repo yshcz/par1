@@ -22,6 +22,7 @@ use par1_kernel::dict::gather::{
     decode_dict_views_spaced,
 };
 use par1_kernel::plain::decode_bytes::{decode_offsets, decode_views_long, skip};
+use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::{spread_in_place, spread_offsets_in_place};
 
 use super::chunk::{
@@ -334,6 +335,15 @@ impl<O: OffsetSizeTrait> Family for Offsets<O> {
         let array = unsafe { GenericStringArray::<O>::new_unchecked(offsets, values, nulls) };
         Ok(Arc::new(array))
     }
+
+    fn dictionary_indices_mut<'a, 'b>(
+        values: &'b mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+    ) -> Option<&'b mut HybridDecoder<'a>> {
+        match values {
+            Values::Encoded(Indices { indices, .. }) => Some(indices),
+            _ => None,
+        }
+    }
 }
 
 /// Byte arrays as views (`Utf8View` with `utf8`, `BinaryView`): values of
@@ -613,5 +623,14 @@ impl Family for Views {
         let array =
             unsafe { GenericByteViewArray::<StringViewType>::new_unchecked(views, buffers, nulls) };
         Ok(Arc::new(array))
+    }
+
+    fn dictionary_indices_mut<'a, 'b>(
+        values: &'b mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+    ) -> Option<&'b mut HybridDecoder<'a>> {
+        match values {
+            Values::Encoded(Indices { indices, .. }) => Some(indices),
+            _ => None,
+        }
     }
 }

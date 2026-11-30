@@ -1902,6 +1902,7 @@ fn adaptive_reorders_within_rg_and_across_rgs_via_report_row_group() {
         .unwrap()
     };
     let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
         .set_max_row_group_row_count(Some(512))
         .set_data_page_row_count_limit(64)
         .set_write_batch_size(64)
@@ -2413,4 +2414,1273 @@ fn post_handoff_dynamic_filter_generation_bump_invalidates_stale_adaptive_prior(
     assert_eq!(rep1.filter_metrics[1].rows_in, 256);
     assert_eq!(rep1.filter_metrics[1].rows_out, 0);
     assert_eq!(rep1.filter_metrics[0].rows_in, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Dictionary filter pre-evaluation, whole-page skip, and nulls-only tests
+
+fn write_par1_rgs_with_props(
+    batches: &[RecordBatch],
+    props: par1_writer::WriterProperties,
+) -> Bytes {
+    let mut out = Vec::new();
+    let mut writer =
+        par1_writer::ParquetWriter::try_new(&mut out, batches[0].schema(), Some(props)).unwrap();
+    for batch in batches {
+        writer.write(batch).unwrap();
+    }
+    writer.close().unwrap();
+    Bytes::from(out)
+}
+
+/// Corrupts the last byte of every data page (by 0-based data-page ordinal)
+/// matching `corrupt_predicate` inside `col_idx` of row group 0.
+fn corrupt_column_data_pages(
+    base: &Bytes,
+    col_idx: usize,
+    mut corrupt_predicate: impl FnMut(usize, &par1_format::page_header::PageHeader) -> bool,
+) -> (Bytes, usize) {
+    use par1_format::page_header::{PageHeaderOptions, PageKind, read_page_header};
+
+    let meta = read_footer(base, &MetadataOptions::new()).unwrap();
+    let cc = &meta.row_groups[0].columns[col_idx];
+    let chunk_start = cc
+        .dictionary_page_offset
+        .map_or(cc.data_page_offset, |d| d.min(cc.data_page_offset)) as usize;
+    let chunk_end = chunk_start + cc.total_compressed_size as usize;
+
+    let mut raw = base.to_vec();
+    let mut pos = chunk_start;
+    let mut data_ord = 0usize;
+    let mut corrupted = 0usize;
+    while pos < chunk_end {
+        let (hdr, hdr_len) =
+            read_page_header(&raw[pos..chunk_end], &PageHeaderOptions::new()).unwrap();
+        let body_start = pos + hdr_len;
+        let body_end = body_start + hdr.compressed_size;
+        if matches!(hdr.kind, PageKind::DataPage(_) | PageKind::DataPageV2(_)) {
+            if corrupt_predicate(data_ord, &hdr) {
+                assert!(body_end > body_start);
+                raw[body_end - 1] ^= 0xFF;
+                corrupted += 1;
+            }
+            data_ord += 1;
+        }
+        pos = body_end;
+    }
+    (Bytes::from(raw), corrupted)
+}
+
+fn sv_str(s: &str) -> ScalarValue {
+    ScalarValue::Bytes(Bytes::copy_from_slice(s.as_bytes()))
+}
+
+#[cfg(feature = "snap")]
+#[test]
+fn dict_zero_match_skips_whole_pages_without_decompression_or_crc() {
+    use par1_writer::{
+        Compression as WCompression, EnabledStatistics as WStats, WriterProperties as WProps,
+    };
+
+    let n = 1024usize;
+    let schema = schema_of(vec![
+        Field::new("cat", DataType::Utf8, true),
+        Field::new("payload", DataType::Int32, false),
+    ]);
+    let cats: StringArray = (0..n)
+        .map(|i| {
+            if i % 7 == 0 {
+                None
+            } else {
+                Some(format!("category-{:02}", i % 8))
+            }
+        })
+        .collect();
+    let payload: Int32Array = (0..n as i32).collect();
+    let batch =
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(cats), Arc::new(payload)]).unwrap();
+
+    let props = WProps::builder()
+        .set_compression(WCompression::SNAPPY)
+        .set_dictionary_enabled(true)
+        .set_page_checksum_enabled(true)
+        .set_data_page_row_count_limit(128)
+        .set_data_page_size_limit(512)
+        .set_statistics_enabled(WStats::None)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let clean = write_par1_rgs_with_props(&[batch], props);
+
+    // Corrupt ALL data pages of `cat` (leaving its dictionary page intact).
+    let (corrupt, num_data_pages) = corrupt_column_data_pages(&clean, 0, |_, _| true);
+    assert!(
+        num_data_pages >= 4,
+        "expected multiple RLE_DICTIONARY data pages, got {num_data_pages}"
+    );
+
+    let filter = Filter::Column {
+        target: ColumnTarget::Name("cat".into()),
+        predicate: ColumnPredicate::Eq(sv_str("never-present")),
+        null_allowed: false,
+    };
+
+    // Both FilterOnly (`payload` only) and FilterAndOutput (`All`) skip every
+    // RLE_DICTIONARY data page with 0 matches, bypassing decompression & CRC!
+    for projection in [Projection::names(["payload"]), Projection::All] {
+        let meta = ReaderMetadata::open(&corrupt, OpenConfig::default()).unwrap();
+        let dec = FileDecoderBuilder::new(meta)
+            .with_projection(projection.clone())
+            .with_batch_size(200)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_verify_checksums(true)
+            .with_filter(filter.clone())
+            .build()
+            .unwrap();
+        let (batches, _, metrics) = run_poll_batch(dec, &corrupt);
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 0, "projection {projection:?}");
+        assert!(
+            metrics.pages_skipped >= num_data_pages as u64,
+            "projection {projection:?}: expected >= {num_data_pages} skipped pages, got {metrics:?}"
+        );
+        // Only the dictionary page of `cat` is decompressed (<= 1); skipped data
+        // pages and output payload pages are never decompressed.
+        assert!(
+            metrics.pages_decompressed <= 1,
+            "projection {projection:?}: skipped data pages must not decompress: {metrics:?}"
+        );
+    }
+
+    // Disabling `dictionary_pages` forces row-level decode, hitting ChecksumMismatch.
+    let mut no_dict_pruning = PruningOptions::DECODE_ONLY;
+    no_dict_pruning.dictionary_pages = false;
+    let meta = ReaderMetadata::open(&corrupt, OpenConfig::default()).unwrap();
+    let err = FileDecoderBuilder::new(meta)
+        .with_projection(Projection::names(["payload"]))
+        .with_pruning(no_dict_pruning)
+        .with_verify_checksums(true)
+        .with_filter(filter)
+        .build_reader(corrupt)
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
+        .unwrap_err();
+    assert!(
+        matches!(err, ParquetError::ChecksumMismatch { .. }),
+        "expected ChecksumMismatch when dictionary_pages=false, got {err:?}"
+    );
+
+    // Data Page V2 optional column with num_nulls == 0 still skips whole pages
+    // even when `null_allowed == true` (because header proves zero nulls exist).
+    let v2_cats: StringArray = (0..n)
+        .map(|i| Some(format!("v2-cat-{:02}", i % 6)))
+        .collect();
+    let v2_payload: Int32Array = (0..n as i32).collect();
+    let v2_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(v2_cats), Arc::new(v2_payload)],
+    )
+    .unwrap();
+    let v2_props = WProps::builder()
+        .set_writer_version(par1_writer::WriterVersion::PARQUET_2_0)
+        .set_compression(WCompression::SNAPPY)
+        .set_dictionary_enabled(true)
+        .set_page_checksum_enabled(true)
+        .set_data_page_row_count_limit(128)
+        .set_data_page_size_limit(512)
+        .set_statistics_enabled(WStats::None)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let v2_clean = write_par1_rgs_with_props(&[v2_batch], v2_props);
+    let (v2_corrupt, v2_pages) = corrupt_column_data_pages(&v2_clean, 0, |_, _| true);
+    assert!(v2_pages >= 4);
+    let v2_meta = ReaderMetadata::open(&v2_corrupt, OpenConfig::default()).unwrap();
+    let v2_dec = FileDecoderBuilder::new(v2_meta)
+        .with_projection(Projection::names(["payload"]))
+        .with_batch_size(200)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_verify_checksums(true)
+        .with_filter(Filter::Column {
+            target: ColumnTarget::Name("cat".into()),
+            predicate: ColumnPredicate::Eq(sv_str("absent")),
+            null_allowed: true,
+        })
+        .build()
+        .unwrap();
+    let (v2_batches, _, v2_metrics) = run_poll_batch(v2_dec, &v2_corrupt);
+    assert_eq!(
+        v2_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        0
+    );
+    assert!(v2_metrics.pages_skipped >= v2_pages as u64);
+    assert!(v2_metrics.pages_decompressed <= 1);
+}
+
+#[test]
+fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
+    use par1_format::schema::{GroupType, PrimitiveType};
+    use parquet::basic::Compression;
+
+    // 1. Int32 (RLE + bitpacked runs), Float64 (-0.0, +0.0, NaN, NULL), Utf8.
+    let n = 1024usize;
+    let schema = schema_of(vec![
+        Field::new("k_rle", DataType::Int32, true),
+        Field::new("k_bp", DataType::Int32, false),
+        Field::new("f", DataType::Float64, true),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("payload", DataType::Int32, false),
+    ]);
+    // Long runs for RLE + alternating values for bit-packed runs.
+    let k_rle: Int32Array = (0..n)
+        .map(|i| {
+            if i % 53 == 0 {
+                None
+            } else if i < 512 {
+                Some((i / 64) as i32)
+            } else {
+                Some((i % 9) as i32)
+            }
+        })
+        .collect();
+    let k_bp: Int32Array = (0..n).map(|i| ((i * 7 + 3) % 13) as i32).collect();
+    let f_vals = [-0.0_f64, 0.0_f64, f64::NAN, 1.5_f64, -2.5_f64];
+    let f: Float64Array = (0..n)
+        .map(|i| {
+            if i % 11 == 0 {
+                None
+            } else {
+                Some(f_vals[i % f_vals.len()])
+            }
+        })
+        .collect();
+    let s: StringArray = (0..n)
+        .map(|i| {
+            if i % 17 == 0 {
+                None
+            } else {
+                Some(format!("tag-{:02}", i % 10))
+            }
+        })
+        .collect();
+    let payload: Int32Array = (0..n as i32).collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(k_rle),
+            Arc::new(k_bp),
+            Arc::new(f),
+            Arc::new(s),
+            Arc::new(payload),
+        ],
+    )
+    .unwrap();
+
+    let props = WriterProperties::builder()
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_dictionary_enabled(true)
+        .set_data_page_row_count_limit(128)
+        .set_statistics_enabled(EnabledStatistics::None)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let bytes = write_parquet_rgs_with_props(&[batch], props);
+    let meta = ReaderMetadata::open(&bytes, OpenConfig::default()).unwrap();
+
+    // Test single_hit (Eq), multi_hit (In / Range), NotEq with NULL/NaN, and
+    // float ±0.0 preserving exact sign bits in output!
+    let cases: Vec<(&str, Projection, Vec<Filter>)> = vec![
+        (
+            "single_hit_rle_filter_only",
+            Projection::names(["payload"]),
+            vec![Filter::Column {
+                target: ColumnTarget::Name("k_rle".into()),
+                predicate: ColumnPredicate::Eq(ScalarValue::Int32(3)),
+                null_allowed: false,
+            }],
+        ),
+        (
+            "single_hit_bp_filter_and_output",
+            Projection::All,
+            vec![Filter::Column {
+                target: ColumnTarget::Name("k_bp".into()),
+                predicate: ColumnPredicate::Eq(ScalarValue::Int32(5)),
+                null_allowed: false,
+            }],
+        ),
+        (
+            "multi_hit_in_utf8_filter_only",
+            Projection::names(["payload"]),
+            vec![Filter::Column {
+                target: ColumnTarget::Name("s".into()),
+                predicate: ColumnPredicate::In(Arc::from([
+                    sv_str("tag-01"),
+                    sv_str("tag-05"),
+                    sv_str("tag-09"),
+                ])),
+                null_allowed: false,
+            }],
+        ),
+        (
+            "float_eq_zero_preserves_neg_zero_and_excludes_nan",
+            Projection::names(["f", "payload"]),
+            vec![Filter::Column {
+                target: ColumnTarget::Name("f".into()),
+                predicate: ColumnPredicate::Eq(ScalarValue::Float64(0.0)),
+                null_allowed: false,
+            }],
+        ),
+        (
+            "float_not_eq_zero_keeps_nan_filter_only",
+            Projection::names(["payload"]),
+            vec![Filter::Column {
+                target: ColumnTarget::Name("f".into()),
+                predicate: ColumnPredicate::NotEq(ScalarValue::Float64(0.0)),
+                null_allowed: false,
+            }],
+        ),
+        (
+            "dict_zero_match_with_null_allowed_true",
+            Projection::names(["payload"]),
+            vec![Filter::Column {
+                target: ColumnTarget::Name("s".into()),
+                predicate: ColumnPredicate::Eq(sv_str("not-in-dict")),
+                null_allowed: true,
+            }],
+        ),
+    ];
+
+    for (label, proj, filters) in cases {
+        let query = ReferenceQuery {
+            projection: proj,
+            filters,
+            ..Default::default()
+        };
+        assert_matches_reference(&bytes, &meta, &query, &[64, 199, 512], label);
+    }
+
+    // Explicitly verify `-0.0` sign bit preservation in output for `f == 0.0`.
+    let zero_batches: Vec<RecordBatch> = FileDecoderBuilder::new(meta.clone())
+        .with_projection(Projection::names(["f"]))
+        .with_batch_size(97)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_filter(Filter::Column {
+            target: ColumnTarget::Name("f".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Float64(0.0)),
+            null_allowed: false,
+        })
+        .build_reader(bytes.clone())
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut neg_zeros = 0usize;
+    let mut pos_zeros = 0usize;
+    for b in &zero_batches {
+        let arr = b.column(0).as_any().downcast_ref::<Float64Array>().unwrap();
+        for i in 0..arr.len() {
+            let bits = arr.value(i).to_bits();
+            if bits == (-0.0_f64).to_bits() {
+                neg_zeros += 1;
+            } else if bits == (0.0_f64).to_bits() {
+                pos_zeros += 1;
+            } else {
+                panic!("unexpected float value {}", arr.value(i));
+            }
+        }
+    }
+    assert!(neg_zeros > 0 && pos_zeros > 0);
+
+    // 2. ArrayEvaluator evaluated ONCE on dictionary across 16 windows (64 rows
+    //    each) for BOTH FilterOnly and FilterAndOutput!
+    struct CountingStringEval {
+        calls: Arc<AtomicU64>,
+        null_matches: bool,
+    }
+    impl ArrayEvaluator for CountingStringEval {
+        fn null_matches(&self) -> bool {
+            self.null_matches
+        }
+        fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let s = values.as_any().downcast_ref::<StringArray>().unwrap();
+            Ok((0..s.len())
+                .map(|i| Some(!s.is_null(i) && (s.value(i) == "tag-02" || s.value(i) == "tag-07")))
+                .collect())
+        }
+    }
+
+    for (label, proj, null_matches) in [
+        (
+            "col_eval_filter_only",
+            Projection::names(["payload"]),
+            false,
+        ),
+        ("col_eval_filter_and_output", Projection::All, true),
+    ] {
+        let calls = Arc::new(AtomicU64::new(0));
+        let filter = Filter::ColumnEval {
+            target: ColumnTarget::Name("s".into()),
+            evaluator: Arc::new(CountingStringEval {
+                calls: Arc::clone(&calls),
+                null_matches,
+            }),
+        };
+        let expected = evaluate_file(
+            &bytes,
+            &meta,
+            &ReferenceQuery {
+                projection: proj.clone(),
+                filters: vec![filter.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        calls.store(0, Ordering::SeqCst);
+
+        let actual: Vec<RecordBatch> = FileDecoderBuilder::new(meta.clone())
+            .with_projection(proj)
+            .with_batch_size(64)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_filter(filter)
+            .build_reader(bytes.clone())
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_batches_eq_exact(&actual, &expected.batches, label);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "{label}: ArrayEvaluator must run once on the dictionary, not per window"
+        );
+    }
+
+    // 3. ArrayEvaluator on Arrow DataType::Dictionary(Int32, Utf8) target falls
+    //    back so evaluators downcasting to DictionaryArray<Int32Type> work.
+    struct DictArrayExpectingEval;
+    impl ArrayEvaluator for DictArrayExpectingEval {
+        fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray> {
+            let dict = values
+                .as_any()
+                .downcast_ref::<DictionaryArray<arrow_array::types::Int32Type>>()
+                .expect("evaluator must receive DictionaryArray<Int32Type>");
+            let vals = dict
+                .values()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            Ok((0..dict.len())
+                .map(|i| {
+                    if dict.is_null(i) {
+                        Some(false)
+                    } else {
+                        Some(vals.value(dict.keys().value(i) as usize) == "tag-03")
+                    }
+                })
+                .collect())
+        }
+    }
+    let req_schema = schema_of(vec![
+        Field::new(
+            "s",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            true,
+        ),
+        Field::new("payload", DataType::Int32, false),
+    ]);
+    let dict_meta = meta.with_requested_schema(req_schema).unwrap();
+    let dict_eval_batches: Vec<RecordBatch> = FileDecoderBuilder::new(dict_meta)
+        .with_projection(Projection::names(["payload"]))
+        .with_batch_size(128)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_filter(Filter::ColumnEval {
+            target: ColumnTarget::Name("s".into()),
+            evaluator: Arc::new(DictArrayExpectingEval),
+        })
+        .build_reader(bytes.clone())
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let expected_tag3 = evaluate_file(
+        &bytes,
+        &meta,
+        &ReferenceQuery {
+            projection: Projection::names(["payload"]),
+            filters: vec![Filter::Column {
+                target: ColumnTarget::Name("s".into()),
+                predicate: ColumnPredicate::Eq(sv_str("tag-03")),
+                null_allowed: false,
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_batches_eq_exact(
+        &dict_eval_batches,
+        &expected_tag3.batches,
+        "array_evaluator_on_arrow_dictionary_target",
+    );
+
+    // 4. Utf8Mode::Replace reflects post-replacement UTF-8 dictionary values.
+    let bin_schema = schema_of(vec![
+        Field::new("txt", DataType::Binary, true),
+        Field::new("id", DataType::Int32, false),
+    ]);
+    let mut bin_builder = arrow_array::builder::BinaryBuilder::new();
+    for i in 0..256usize {
+        match i % 4 {
+            0 => bin_builder.append_null(),
+            1 => bin_builder.append_value(b"good"),
+            2 => bin_builder.append_value(b"bad\xffval"),
+            _ => bin_builder.append_value(b"other"),
+        }
+    }
+    let bin_batch = RecordBatch::try_new(
+        Arc::clone(&bin_schema),
+        vec![
+            Arc::new(bin_builder.finish()),
+            Arc::new((0..256i32).collect::<Int32Array>()),
+        ],
+    )
+    .unwrap();
+    let bin_props = WriterProperties::builder()
+        .set_dictionary_enabled(true)
+        .set_data_page_row_count_limit(64)
+        .set_statistics_enabled(EnabledStatistics::None)
+        .build();
+    let bin_bytes = write_parquet_rgs_with_props(&[bin_batch], bin_props);
+    // Mark `txt` as LogicalType::String in the footer so Utf8Mode::Replace runs.
+    let utf8_bad_bytes = rewrite_footer(&bin_bytes, |file_meta, _| {
+        let mut fields = file_meta.schema_descr.root().fields().to_vec();
+        fields[0] = SchemaType::Primitive(Arc::new(
+            PrimitiveType::builder("txt", PhysicalType::BYTE_ARRAY)
+                .with_repetition(Repetition::OPTIONAL)
+                .with_logical_type(LogicalType::String)
+                .with_converted_type(ConvertedType::UTF8)
+                .build()
+                .unwrap(),
+        ));
+        let root = GroupType::builder(file_meta.schema_descr.root().name())
+            .with_fields(fields)
+            .build()
+            .unwrap();
+        file_meta.schema_descr = Arc::new(SchemaDescriptor::new(root));
+    });
+    let mut replace_cfg = OpenConfig::default();
+    replace_cfg.schema.utf8_mode = Utf8Mode::Replace;
+    let replace_meta = ReaderMetadata::open(&utf8_bad_bytes, replace_cfg).unwrap();
+    let replace_filter = Filter::Column {
+        target: ColumnTarget::Name("txt".into()),
+        predicate: ColumnPredicate::Eq(sv_str("bad\u{FFFD}val")),
+        null_allowed: false,
+    };
+    for proj in [Projection::names(["id"]), Projection::All] {
+        let query = ReferenceQuery {
+            projection: proj,
+            filters: vec![replace_filter.clone()],
+            ..Default::default()
+        };
+        assert_matches_reference(
+            &utf8_bad_bytes,
+            &replace_meta,
+            &query,
+            &[32, 100],
+            "utf8_replace_dict_filter",
+        );
+    }
+}
+
+#[test]
+fn dict_mixed_rle_dictionary_and_plain_fallback_chunk() {
+    use par1_format::page_header::{PageHeaderOptions, PageKind, read_page_header};
+    use par1_format::types::Encoding as FmtEncoding;
+
+    // Small dictionary page size limit forces early pages in RLE_DICTIONARY and
+    // later pages in the same column chunk to fall back to PLAIN.
+    let n = 1024usize;
+    let schema = schema_of(vec![
+        Field::new("s", DataType::Utf8, true),
+        Field::new("id", DataType::Int32, false),
+    ]);
+    let s: StringArray = (0..n)
+        .map(|i| {
+            if i % 19 == 0 {
+                None
+            } else if i < 256 {
+                // Low cardinality -> stays in dictionary for initial pages.
+                Some(format!("small-{}", i % 4))
+            } else {
+                // High cardinality -> overflows tiny dictionary limit -> PLAIN pages.
+                Some(format!("unique-value-{i:06}-{}", "x".repeat(24)))
+            }
+        })
+        .collect();
+    let id: Int32Array = (0..n as i32).collect();
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(s), Arc::new(id)]).unwrap();
+
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(true)
+        .set_dictionary_page_size_limit(256)
+        .set_data_page_row_count_limit(64)
+        .set_data_page_size_limit(1024)
+        .set_statistics_enabled(EnabledStatistics::None)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let bytes = write_parquet_rgs_with_props(&[batch], props);
+
+    // Verify the chunk actually contains BOTH dictionary-encoded and PLAIN data pages!
+    let meta = ReaderMetadata::open(&bytes, OpenConfig::default()).unwrap();
+    let cc = &meta.parquet_metadata().row_groups[0].columns[0];
+    let start = cc
+        .dictionary_page_offset
+        .map_or(cc.data_page_offset, |d| d.min(cc.data_page_offset)) as usize;
+    let end = start + cc.total_compressed_size as usize;
+    let mut pos = start;
+    let mut dict_pages = 0usize;
+    let mut plain_pages = 0usize;
+    while pos < end {
+        let (hdr, hdr_len) = read_page_header(&bytes[pos..end], &PageHeaderOptions::new()).unwrap();
+        match hdr.kind {
+            PageKind::DataPage(v1) => match v1.encoding.known() {
+                Some(FmtEncoding::RLE_DICTIONARY | FmtEncoding::PLAIN_DICTIONARY) => {
+                    dict_pages += 1
+                }
+                Some(FmtEncoding::PLAIN) => plain_pages += 1,
+                _ => {}
+            },
+            PageKind::DataPageV2(v2) => match v2.encoding.known() {
+                Some(FmtEncoding::RLE_DICTIONARY | FmtEncoding::PLAIN_DICTIONARY) => {
+                    dict_pages += 1
+                }
+                Some(FmtEncoding::PLAIN) => plain_pages += 1,
+                _ => {}
+            },
+            _ => {}
+        }
+        pos += hdr_len + hdr.compressed_size;
+    }
+    assert!(
+        dict_pages > 0 && plain_pages > 0,
+        "expected mixed dict + plain chunk, got dict={dict_pages}, plain={plain_pages}"
+    );
+
+    // Test predicates hitting dict pages only, plain pages only, and both,
+    // with window sizes straddling the dict -> plain page boundary.
+    let filters = vec![
+        Filter::Column {
+            target: ColumnTarget::Name("s".into()),
+            predicate: ColumnPredicate::In(Arc::from([
+                sv_str("small-2"),
+                sv_str(&format!("unique-value-000500-{}", "x".repeat(24))),
+            ])),
+            null_allowed: false,
+        },
+        Filter::Column {
+            target: ColumnTarget::Name("s".into()),
+            predicate: ColumnPredicate::Eq(sv_str(&format!(
+                "unique-value-000777-{}",
+                "x".repeat(24)
+            ))),
+            null_allowed: false,
+        },
+        Filter::ColumnEval {
+            target: ColumnTarget::Name("s".into()),
+            evaluator: Arc::new(TracingArrayEvaluator {
+                tag: "mixed",
+                trace: Arc::new(Mutex::new(Vec::new())),
+                null_matches: true,
+                predicate: |arr| {
+                    let s = arr.as_any().downcast_ref::<StringArray>().unwrap();
+                    (0..s.len())
+                        .map(|i| {
+                            Some(
+                                !s.is_null(i)
+                                    && (s.value(i) == "small-1" || s.value(i).contains("000600")),
+                            )
+                        })
+                        .collect()
+                },
+            }),
+        },
+    ];
+
+    for (idx, filter) in filters.into_iter().enumerate() {
+        for proj in [Projection::names(["id"]), Projection::All] {
+            let query = ReferenceQuery {
+                projection: proj,
+                filters: vec![filter.clone()],
+                ..Default::default()
+            };
+            assert_matches_reference(
+                &bytes,
+                &meta,
+                &query,
+                &[100, 300, 1024],
+                &format!("mixed_dict_plain_{idx}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn dict_lossy_unused_entry_falls_back_without_error() {
+    use par1_format::schema::{GroupType, PrimitiveType};
+
+    // Physical INT64 annotated as DECIMAL(9, 2), requested as Decimal32(9, 2).
+    // Rows 0..128 hold in-range values (100, 200); rows 128..256 hold an
+    // overflowing i64 value (i32::MAX + 500) that lives in the dictionary page.
+    // Reading only rows 0..128 via RowSelection must NOT fail on the unused
+    // overflowing dictionary entry!
+    let n = 256usize;
+    let schema = schema_of(vec![
+        Field::new("dec", DataType::Int64, true),
+        Field::new("id", DataType::Int32, false),
+    ]);
+    let dec: Int64Array = (0..n)
+        .map(|i| {
+            if i % 13 == 0 {
+                None
+            } else if i < 128 {
+                Some(if i % 2 == 0 { 100 } else { 200 })
+            } else {
+                Some(i64::from(i32::MAX) + 500)
+            }
+        })
+        .collect();
+    let id: Int32Array = (0..n as i32).collect();
+    let batch =
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(dec), Arc::new(id)]).unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(true)
+        .set_data_page_row_count_limit(64)
+        .set_statistics_enabled(EnabledStatistics::None)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let raw_bytes = write_parquet_rgs_with_props(&[batch], props);
+
+    // Annotate physical INT64 column `dec` as DECIMAL(9, 2).
+    let dec_bytes = rewrite_footer(&raw_bytes, |file_meta, _| {
+        let mut fields = file_meta.schema_descr.root().fields().to_vec();
+        fields[0] = SchemaType::Primitive(Arc::new(
+            PrimitiveType::builder("dec", PhysicalType::INT64)
+                .with_repetition(Repetition::OPTIONAL)
+                .with_logical_type(LogicalType::Decimal(DecimalType {
+                    precision: 9,
+                    scale: 2,
+                }))
+                .with_converted_type(ConvertedType::DECIMAL)
+                .with_precision(9)
+                .with_scale(2)
+                .build()
+                .unwrap(),
+        ));
+        let root = GroupType::builder(file_meta.schema_descr.root().name())
+            .with_fields(fields)
+            .build()
+            .unwrap();
+        file_meta.schema_descr = Arc::new(SchemaDescriptor::new(root));
+    });
+
+    let base_meta = ReaderMetadata::open(&dec_bytes, OpenConfig::default()).unwrap();
+    let req_schema = schema_of(vec![
+        Field::new("dec", DataType::Decimal32(9, 2), true),
+        Field::new("id", DataType::Int32, false),
+    ]);
+    let meta = base_meta.with_requested_schema(req_schema).unwrap();
+
+    // Selecting only rows 0..128 (none of which select the overflowing dict entry)
+    // with a filter on `dec == 100` succeeds without failing on the unused
+    // overflowing entry, and matches exact expected rows (and matches reading
+    // with dictionary_pages disabled).
+    let sel = RowSelection::from_ranges(n, std::iter::once(0..128));
+    let filter = Filter::Column {
+        target: ColumnTarget::Name("dec".into()),
+        predicate: ColumnPredicate::Eq(ScalarValue::Int128(100)),
+        null_allowed: false,
+    };
+    let expected_ids: Vec<i32> = (0..128i32).filter(|&i| i % 13 != 0 && i % 2 == 0).collect();
+    let expected_dec: Decimal32Array = expected_ids
+        .iter()
+        .map(|_| Some(100i32))
+        .collect::<Decimal32Array>()
+        .with_precision_and_scale(9, 2)
+        .unwrap();
+    let expected_all = RecordBatch::try_new(
+        schema_of(vec![
+            Field::new("dec", DataType::Decimal32(9, 2), true),
+            Field::new("id", DataType::Int32, false),
+        ]),
+        vec![
+            Arc::new(expected_dec),
+            Arc::new(Int32Array::from(expected_ids.clone())),
+        ],
+    )
+    .unwrap();
+    let expected_id_only = RecordBatch::try_new(
+        schema_of(vec![Field::new("id", DataType::Int32, false)]),
+        vec![Arc::new(Int32Array::from(expected_ids))],
+    )
+    .unwrap();
+
+    for (label, proj, expected_batch) in [
+        (
+            "lossy_filter_only",
+            Projection::names(["id"]),
+            &expected_id_only,
+        ),
+        ("lossy_filter_and_output", Projection::All, &expected_all),
+    ] {
+        for bs in [32usize, 128] {
+            let actual: Vec<RecordBatch> = FileDecoderBuilder::new(meta.clone())
+                .with_projection(proj.clone())
+                .with_row_group_specs(vec![RowGroupSpec::all(0).with_selection(sel.clone())])
+                .with_batch_size(bs)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_filter(filter.clone())
+                .build_reader(dec_bytes.clone())
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert_batches_eq_exact(
+                &actual,
+                std::slice::from_ref(expected_batch),
+                &format!("{label}_bs{bs}"),
+            );
+        }
+    }
+
+    // Reading rows that DO reference the overflowing entry (128..256) still fails.
+    let err = FileDecoderBuilder::new(meta)
+        .with_projection(Projection::All)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_filter(filter)
+        .build_reader(dec_bytes)
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("does not fit a 32-bit decimal"),
+        "expected overflow error when reading overflowing rows, got {err:?}"
+    );
+}
+
+#[test]
+fn dictionary_dynamic_filter_observes_tightening_during_snapshot() {
+    #[derive(Default)]
+    struct TightenDuringSnapshot {
+        reads_until_tightening: AtomicU64,
+        generation: AtomicU64,
+    }
+
+    impl DynamicColumnFilter for TightenDuringSnapshot {
+        fn generation(&self) -> u64 {
+            let previous = self.generation.load(Ordering::SeqCst);
+            let countdown = self.reads_until_tightening.load(Ordering::SeqCst);
+            if countdown != 0 && self.reads_until_tightening.fetch_sub(1, Ordering::SeqCst) == 1 {
+                // The generation sample is already taken. Publish the tighter
+                // predicate before the decoder can ask for current().
+                self.generation.store(previous + 1, Ordering::SeqCst);
+            }
+            previous
+        }
+
+        fn current(&self) -> Option<ColumnPredicate> {
+            Some(if self.generation.load(Ordering::SeqCst) == 0 {
+                ColumnPredicate::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(2)]))
+            } else {
+                ColumnPredicate::Eq(ScalarValue::Int32(2))
+            })
+        }
+    }
+
+    let schema = schema_of(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("payload", DataType::Int32, false),
+    ]);
+    let payload: Int32Array = (0..384).collect();
+    let keys: Int32Array = (0..384).map(|i| if i < 128 { 1 } else { i % 4 }).collect();
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(keys), Arc::new(payload)]).unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(true)
+        .set_data_page_row_count_limit(128)
+        .set_statistics_enabled(EnabledStatistics::None)
+        .build();
+    let bytes = write_parquet_rgs_with_props(&[batch], props);
+    let meta = ReaderMetadata::open(&bytes, OpenConfig::default()).unwrap();
+
+    let run = |dictionary_pages| {
+        let source = Arc::new(TightenDuringSnapshot::default());
+        let mut pruning = PruningOptions::DECODE_ONLY;
+        pruning.dictionary_pages = dictionary_pages;
+        let mut dec = FileDecoderBuilder::new(meta.clone())
+            .with_projection(Projection::names(["payload"]))
+            .with_batch_size(128)
+            .with_fetch_policy(FetchPolicy::RowGroup)
+            .with_filter_order(FilterOrder::Fixed)
+            .with_pruning(pruning)
+            .with_filter(Filter::DynamicColumn {
+                target: ColumnTarget::Name("k".into()),
+                source: Arc::clone(&source) as Arc<dyn DynamicColumnFilter>,
+            })
+            .build()
+            .unwrap();
+        let mut rg = loop {
+            match dec.poll_row_group().unwrap() {
+                PollDecode::Ready(rg) => break rg,
+                PollDecode::NeedIo => answer_io(&mut dec, &bytes),
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        let payloads = |batch: &RecordBatch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        };
+        let first = payloads(&rg.next().unwrap().unwrap());
+        assert_eq!(first, (0..128).collect::<Vec<_>>());
+        // With dictionary evaluation, this first window used to prime the old
+        // mask. Tighten on the next window's second generation read (after
+        // the pre-window adaptive check, just before reading the predicate).
+        source.reads_until_tightening.store(2, Ordering::SeqCst);
+        let remaining: Vec<_> = rg.flat_map(|batch| payloads(&batch.unwrap())).collect();
+        assert_eq!(source.generation.load(Ordering::SeqCst), 1);
+        remaining
+    };
+    let expected: Vec<_> = (128..384).filter(|i| i % 4 == 2).collect();
+    let enabled = run(true);
+    assert_eq!(enabled, expected);
+    assert_eq!(enabled, run(false));
+}
+
+#[test]
+fn dynamic_filter_generation_bump_and_dictionary_budget_fail_open() {
+    let n = 512usize;
+    let schema = schema_of(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("payload", DataType::Int32, false),
+    ]);
+    let k: Int32Array = (0..n).map(|i| (i % 4) as i32).collect();
+    let payload: Int32Array = (0..n as i32).collect();
+    let batch =
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(k), Arc::new(payload)]).unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(true)
+        .set_data_page_row_count_limit(128)
+        .set_statistics_enabled(EnabledStatistics::None)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let bytes = write_parquet_rgs_with_props(&[batch], props);
+    let meta = ReaderMetadata::open(&bytes, OpenConfig::default()).unwrap();
+
+    // A) DynamicColumnFilter uses the current predicate on each window.
+    let dyn_src = MutableDynamicFilter::new(Some(ColumnPredicate::Eq(ScalarValue::Int32(1))));
+    let mut dec = FileDecoderBuilder::new(meta.clone())
+        .with_projection(Projection::All)
+        .with_batch_size(32)
+        .with_window_bytes(512)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_filter(Filter::DynamicColumn {
+            target: ColumnTarget::Name("k".into()),
+            source: Arc::clone(&dyn_src) as Arc<dyn DynamicColumnFilter>,
+        })
+        .build()
+        .unwrap();
+    let mut rg = loop {
+        match dec.poll_row_group().unwrap() {
+            PollDecode::Ready(rg) => break rg,
+            PollDecode::NeedIo => answer_io(&mut dec, &bytes),
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    let b0 = rg.next().unwrap().unwrap();
+    let k0 = b0.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert!(!k0.is_empty());
+    assert!(k0.values().iter().all(|&v| v == 1));
+
+    // Bump generation 0 -> 1 to `k == 2`: the next window uses the new input.
+    dyn_src.set(Some(ColumnPredicate::Eq(ScalarValue::Int32(2))));
+    let b1 = rg.next().unwrap().unwrap();
+    let k1 = b1.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert!(!k1.is_empty());
+    assert!(k1.values().iter().all(|&v| v == 2));
+
+    // Bump generation 1 -> 2 to `k == 999` (0 matches): remaining pages yield 0 rows.
+    dyn_src.set(Some(ColumnPredicate::Eq(ScalarValue::Int32(999))));
+    let rem_rows: usize = rg.map(|b| b.unwrap().num_rows()).sum();
+    assert_eq!(rem_rows, 0);
+
+    // B) DictionaryMemoryBudget fail-open when prefetch_bytes == 0: falls back
+    //    to row-level evaluation and matches reference_eval.
+    struct CountingIntEval(Arc<AtomicU64>);
+    impl ArrayEvaluator for CountingIntEval {
+        fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let ints = values.as_any().downcast_ref::<Int32Array>().unwrap();
+            Ok((0..ints.len()).map(|i| Some(ints.value(i) == 3)).collect())
+        }
+    }
+    let calls = Arc::new(AtomicU64::new(0));
+    let filter = Filter::ColumnEval {
+        target: ColumnTarget::Name("k".into()),
+        evaluator: Arc::new(CountingIntEval(Arc::clone(&calls))),
+    };
+    let expected = evaluate_file(
+        &bytes,
+        &meta,
+        &ReferenceQuery {
+            projection: Projection::names(["payload"]),
+            filters: vec![filter.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    calls.store(0, Ordering::SeqCst);
+
+    let actual: Vec<RecordBatch> = FileDecoderBuilder::new(meta)
+        .with_projection(Projection::names(["payload"]))
+        .with_batch_size(64)
+        .with_prefetch_bytes(0)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_filter(filter)
+        .build_reader(bytes)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_batches_eq_exact(&actual, &expected.batches, "dict_budget_zero_fail_open");
+    assert!(
+        calls.load(Ordering::SeqCst) > 1,
+        "prefetch_bytes=0 must disable dictionary caching and fall back to per-window eval"
+    );
+}
+
+#[cfg(feature = "snap")]
+#[test]
+fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
+    use par1_writer::{
+        Compression as WCompression, EnabledStatistics as WStats, WriterProperties as WProps,
+        WriterVersion as WVer,
+    };
+
+    // 1. Required column (max_def == 0) with SNAPPY + CRC: corrupt EVERY data
+    //    page body of `req_col` and run FilterOnly IsNull & IsNotNull with
+    //    verify_checksums(true). Both must succeed with 0 decompression and
+    //    pages_skipped == num_data_pages!
+    let n = 512usize;
+    let req_schema = schema_of(vec![
+        Field::new("req_col", DataType::Utf8, false),
+        Field::new("payload", DataType::Int32, false),
+    ]);
+    let req_col: StringArray = (0..n).map(|i| Some(format!("req-val-{i:04}"))).collect();
+    let payload: Int32Array = (0..n as i32).collect();
+    let req_batch = RecordBatch::try_new(
+        Arc::clone(&req_schema),
+        vec![Arc::new(req_col), Arc::new(payload)],
+    )
+    .unwrap();
+    let req_props = WProps::builder()
+        .set_compression(WCompression::SNAPPY)
+        .set_dictionary_enabled(false)
+        .set_page_checksum_enabled(true)
+        .set_data_page_row_count_limit(128)
+        .set_statistics_enabled(WStats::None)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let req_clean = write_par1_rgs_with_props(&[req_batch], req_props);
+    let (req_corrupt, req_pages) = corrupt_column_data_pages(&req_clean, 0, |_, _| true);
+    assert!(req_pages >= 4);
+
+    let req_clean_meta = ReaderMetadata::open(&req_clean, OpenConfig::default()).unwrap();
+    let req_corrupt_meta = ReaderMetadata::open(&req_corrupt, OpenConfig::default()).unwrap();
+    for (pred, expect_rows) in [
+        (ColumnPredicate::IsNull, 0usize),
+        (ColumnPredicate::IsNotNull, n),
+    ] {
+        let filter = Filter::Column {
+            target: ColumnTarget::Name("req_col".into()),
+            predicate: pred.clone(),
+            null_allowed: false,
+        };
+        let expected = evaluate_file(
+            &req_clean,
+            &req_clean_meta,
+            &ReferenceQuery {
+                projection: Projection::names(["payload"]),
+                filters: vec![filter.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dec = FileDecoderBuilder::new(req_corrupt_meta.clone())
+            .with_projection(Projection::names(["payload"]))
+            .with_batch_size(97)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_verify_checksums(true)
+            .with_filter(filter)
+            .build()
+            .unwrap();
+        let (batches, _, metrics) = run_poll_batch(dec, &req_corrupt);
+        assert_batches_eq_exact(&batches, &expected.batches, "reads_nulls_only_required");
+        let got_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(got_rows, expect_rows);
+        assert!(
+            metrics.pages_skipped >= req_pages as u64,
+            "required nulls-only fast path must skip all {req_pages} pages: {metrics:?}"
+        );
+        if expect_rows == 0 {
+            assert_eq!(metrics.pages_decompressed, 0);
+        }
+    }
+
+    // 2. Data Page V2 optional column with 3 distinct page patterns:
+    //    - Page 0 (rows 0..128): 0 nulls (num_nulls == 0) -> bypassed without decompression/CRC!
+    //    - Page 1 (rows 128..256): all nulls (num_nulls == 128) -> bypassed without decompression/CRC!
+    //    - Page 2 (rows 256..384): mixed nulls -> V2LevelsOnly (0 value decompression!)
+    let v2_n = 384usize;
+    let opt_schema = schema_of(vec![
+        Field::new("opt_col", DataType::Utf8, true),
+        Field::new("payload", DataType::Int32, false),
+    ]);
+    let opt_col: StringArray = (0..v2_n)
+        .map(|i| {
+            if i < 128 {
+                Some(format!("nonnull-p0-{i:04}-{}", "a".repeat(32)))
+            } else if i < 256 || i % 3 == 0 {
+                None
+            } else {
+                Some(format!("mixed-p2-{i:04}-{}", "b".repeat(32)))
+            }
+        })
+        .collect();
+    let v2_payload: Int32Array = (0..v2_n as i32).collect();
+    let v2_batch = RecordBatch::try_new(
+        Arc::clone(&opt_schema),
+        vec![Arc::new(opt_col), Arc::new(v2_payload)],
+    )
+    .unwrap();
+    let v2_props = WProps::builder()
+        .set_writer_version(WVer::PARQUET_2_0)
+        .set_compression(WCompression::SNAPPY)
+        .set_dictionary_enabled(false)
+        .set_page_checksum_enabled(true)
+        .set_data_page_row_count_limit(128)
+        .set_statistics_enabled(WStats::None)
+        .set_max_row_group_row_count(Some(v2_n))
+        .build();
+    let v2_clean = write_par1_rgs_with_props(std::slice::from_ref(&v2_batch), v2_props);
+
+    // Corrupt pages 0 (num_nulls == 0) and 1 (num_nulls == 128) of `opt_col`,
+    // leaving page 2 (mixed) intact.
+    let (v2_corrupt, v2_corrupted_count) = corrupt_column_data_pages(&v2_clean, 0, |ord, hdr| {
+        if let par1_format::page_header::PageKind::DataPageV2(v2) = hdr.kind {
+            if ord == 0 {
+                assert_eq!(v2.num_nulls, Some(0));
+                return true;
+            }
+            if ord == 1 {
+                assert_eq!(v2.num_nulls, Some(v2.num_values));
+                return true;
+            }
+        }
+        false
+    });
+    assert_eq!(v2_corrupted_count, 2);
+
+    let v2_clean_meta = ReaderMetadata::open(&v2_clean, OpenConfig::default()).unwrap();
+    let v2_corrupt_meta = ReaderMetadata::open(&v2_corrupt, OpenConfig::default()).unwrap();
+    for (label, pred) in [
+        ("v2_is_null", ColumnPredicate::IsNull),
+        ("v2_is_not_null", ColumnPredicate::IsNotNull),
+    ] {
+        let filter = Filter::Column {
+            target: ColumnTarget::Name("opt_col".into()),
+            predicate: pred,
+            null_allowed: false,
+        };
+        let expected = evaluate_file(
+            &v2_clean,
+            &v2_clean_meta,
+            &ReferenceQuery {
+                projection: Projection::None,
+                filters: vec![filter.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Projection::None with opt_col as FilterOnly: opt_col MUST decompress 0
+        // pages (pages 0 & 1 skipped whole, page 2 reads V2 uncompressed levels only)!
+        let dec = FileDecoderBuilder::new(v2_corrupt_meta.clone())
+            .with_projection(Projection::None)
+            .with_batch_size(70)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_verify_checksums(true)
+            .with_filter(filter.clone())
+            .build()
+            .unwrap();
+        let (batches, _, metrics) = run_poll_batch(dec, &v2_corrupt);
+        assert_batches_eq_exact(&batches, &expected.batches, label);
+        assert_eq!(
+            metrics.pages_decompressed, 0,
+            "{label}: V2 nulls-only fast path must decompress 0 pages (got {metrics:?})"
+        );
+        assert_eq!(
+            metrics.pages_skipped, 2,
+            "{label}: V2 pages 0 and 1 must be counted in pages_skipped (got {metrics:?})"
+        );
+
+        // Also check with Projection::names(["payload"]) across straddling windows.
+        let expected_payload = evaluate_file(
+            &v2_clean,
+            &v2_clean_meta,
+            &ReferenceQuery {
+                projection: Projection::names(["payload"]),
+                filters: vec![filter.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for bs in [50usize, 128, 200] {
+            let dec = FileDecoderBuilder::new(v2_corrupt_meta.clone())
+                .with_projection(Projection::names(["payload"]))
+                .with_batch_size(bs)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_verify_checksums(true)
+                .with_filter(filter.clone())
+                .build()
+                .unwrap();
+            let (batches, _, _) = run_poll_batch(dec, &v2_corrupt);
+            assert_batches_eq_exact(
+                &batches,
+                &expected_payload.batches,
+                &format!("{label}_payload_bs{bs}"),
+            );
+        }
+    }
+
+    // 3. Data Page V1 optional column with mixed nulls: deferred value skips
+    //    match reference_eval across page-straddling windows.
+    let v1_props = WProps::builder()
+        .set_writer_version(WVer::PARQUET_1_0)
+        .set_compression(WCompression::SNAPPY)
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(128)
+        .set_statistics_enabled(WStats::None)
+        .set_max_row_group_row_count(Some(v2_n))
+        .build();
+    let v1_bytes = write_par1_rgs_with_props(&[v2_batch], v1_props);
+    let v1_meta = ReaderMetadata::open(&v1_bytes, OpenConfig::default()).unwrap();
+    for (label, pred) in [
+        ("v1_is_null", ColumnPredicate::IsNull),
+        ("v1_is_not_null", ColumnPredicate::IsNotNull),
+    ] {
+        let query = ReferenceQuery {
+            projection: Projection::names(["payload"]),
+            filters: vec![Filter::Column {
+                target: ColumnTarget::Name("opt_col".into()),
+                predicate: pred,
+                null_allowed: false,
+            }],
+            ..Default::default()
+        };
+        assert_matches_reference(&v1_bytes, &v1_meta, &query, &[47, 128, 300], label);
+    }
 }
