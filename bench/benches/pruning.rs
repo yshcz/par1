@@ -47,7 +47,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use arrow_array::builder::{Int64Builder, ListBuilder};
-use arrow_array::{BooleanArray, Int32Array, Int64Array, RecordBatch, StringArray, StructArray};
+use arrow_array::{
+    BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray, StructArray,
+};
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
@@ -700,12 +702,66 @@ fn build_fixture_batch(rows: usize) -> RecordBatch {
     .expect("valid benchmark batch")
 }
 
+// Leave the original wide fixture unchanged; only new encoding cases use
+// the extra columns, so baseline_full and the selectivity sweep still read
+// the same data as before.
+const EXTRA_PAYLOAD_ROOT: usize = 9;
+const EXTRA_PAYLOADS: [(&str, Encoding); 3] = [
+    ("payload_delta_i64", Encoding::DELTA_BINARY_PACKED),
+    ("payload_split_f64", Encoding::BYTE_STREAM_SPLIT),
+    ("plain_ascii", Encoding::PLAIN),
+];
+
+fn with_extra_payloads(batch: RecordBatch) -> RecordBatch {
+    let mut rng = StdRng::seed_from_u64(FIXTURE_SEED ^ 1);
+    let mut value = 0i64;
+    let delta = Int64Array::from_iter((0..batch.num_rows()).map(|_| {
+        value += rng.random_range(-32..=32);
+        (!rng.random_bool(0.05)).then_some(value)
+    }));
+    let split = Float64Array::from_iter(
+        (0..batch.num_rows()).map(|_| (!rng.random_bool(0.05)).then(|| rng.random::<f64>())),
+    );
+    let mixed = batch
+        .column(4)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    // Keep the byte length and null positions identical to the mixed column.
+    let ascii = StringArray::from_iter(mixed.iter().map(|value| {
+        value.map(|s| {
+            s.bytes()
+                .map(|b| if b.is_ascii() { char::from(b) } else { 'x' })
+                .collect::<String>()
+        })
+    }));
+    let mut fields = batch.schema().fields().to_vec();
+    let mut columns = batch.columns().to_vec();
+    for ((name, _), ty) in
+        EXTRA_PAYLOADS
+            .into_iter()
+            .zip([DataType::Int64, DataType::Float64, DataType::Utf8])
+    {
+        fields.push(Arc::new(Field::new(name, ty, true)));
+    }
+    columns.extend([
+        Arc::new(delta) as _,
+        Arc::new(split) as _,
+        Arc::new(ascii) as _,
+    ]);
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+        .expect("valid extended benchmark batch")
+}
+
 /// Writes the fixture using [`ParquetWriter`] with explicit per-column
 /// encodings, page statistics, and bloom filters, then validates written
 /// encodings and pre-opens metadata.
-fn build_fixture(rows: usize) -> Fixture {
+fn build_fixture(rows: usize, extra_payloads: bool) -> Fixture {
     let (compression_name, compression) = bench_compression();
-    let batch = build_fixture_batch(rows);
+    let mut batch = build_fixture_batch(rows);
+    if extra_payloads {
+        batch = with_extra_payloads(batch);
+    }
     let rg_rows = (rows / TARGET_ROW_GROUPS).max(PAGE_ROW_LIMIT);
 
     let bloom = BloomFilterProperties::builder()
@@ -714,7 +770,7 @@ fn build_fixture(rows: usize) -> Fixture {
         .build();
 
     let col = |name: &str| ColumnPath::from(vec![name.to_owned()]);
-    let props = WriterProperties::builder()
+    let mut props = WriterProperties::builder()
         .set_compression(compression)
         .set_max_row_group_row_count(Some(rg_rows))
         .set_data_page_row_count_limit(PAGE_ROW_LIMIT)
@@ -733,12 +789,18 @@ fn build_fixture(rows: usize) -> Fixture {
         .set_column_dictionary_enabled(col("delta_str"), false)
         .set_column_encoding(col("delta_str"), Encoding::DELTA_BYTE_ARRAY)
         .set_column_dictionary_enabled(col("payload_i64"), false)
-        .set_column_encoding(col("payload_i64"), Encoding::PLAIN)
-        .build();
+        .set_column_encoding(col("payload_i64"), Encoding::PLAIN);
+    if extra_payloads {
+        for (name, encoding) in EXTRA_PAYLOADS {
+            props = props
+                .set_column_dictionary_enabled(col(name), false)
+                .set_column_encoding(col(name), encoding);
+        }
+    }
 
     let mut out = Vec::with_capacity(rows * 160);
-    let mut writer =
-        ParquetWriter::try_new(&mut out, batch.schema(), Some(props)).expect("create writer");
+    let mut writer = ParquetWriter::try_new(&mut out, batch.schema(), Some(props.build()))
+        .expect("create writer");
     writer.write(&batch).expect("write fixture");
     let written_meta = writer.close().expect("close writer");
 
@@ -759,6 +821,18 @@ fn build_fixture(rows: usize) -> Fixture {
         has_encoding(5, Encoding::DELTA_BYTE_ARRAY),
         "delta_str was not written with DELTA_BYTE_ARRAY"
     );
+
+    assert!(has_encoding(6, Encoding::PLAIN) && !has_encoding(6, Encoding::RLE_DICTIONARY));
+    if extra_payloads {
+        let first_extra_leaf = rg0.columns.len() - EXTRA_PAYLOADS.len();
+        for (i, (name, encoding)) in EXTRA_PAYLOADS.into_iter().enumerate() {
+            let leaf = first_extra_leaf + i;
+            assert!(
+                has_encoding(leaf, encoding) && !has_encoding(leaf, Encoding::RLE_DICTIONARY),
+                "{name} was not written with {encoding:?}"
+            );
+        }
+    }
 
     let file_bytes = Bytes::from(out);
     let remote = CountingRemoteSource::new(file_bytes.clone());
@@ -944,6 +1018,20 @@ fn encoding_cases(rows: usize) -> Vec<EncodingCase> {
         ("delta_bytes", "delta_str", 5, false),
         ("nested_struct", "payload_struct", 7, false),
         ("nested_list", "payload_list", 8, false),
+        ("plain_i64", "payload_i64", 6, false),
+        ("delta_i64", EXTRA_PAYLOADS[0].0, EXTRA_PAYLOAD_ROOT, false),
+        (
+            "split_f64",
+            EXTRA_PAYLOADS[1].0,
+            EXTRA_PAYLOAD_ROOT + 1,
+            false,
+        ),
+        (
+            "plain_ascii",
+            EXTRA_PAYLOADS[2].0,
+            EXTRA_PAYLOAD_ROOT + 2,
+            false,
+        ),
     ];
 
     let mut out = Vec::new();
@@ -971,7 +1059,7 @@ fn encoding_cases(rows: usize) -> Vec<EncodingCase> {
 /// `FetchPolicy` telemetry.
 fn run_best_of(reps: usize) {
     let rows = bench_rows();
-    let fixture = build_fixture(rows);
+    let fixture = build_fixture(rows, false);
     let num_rgs = fixture.par1_meta.parquet_metadata().row_groups.len();
     println!(
         "# pruning bench rows={rows} rgs={num_rgs} page_rows={PAGE_ROW_LIMIT} compression={} file_bytes={} meta_bytes={} meta_rounds={} reps={reps}",
@@ -1144,38 +1232,34 @@ fn run_best_of(reps: usize) {
             "pg_skp"
         );
 
+        let mut extra = None;
         for case in &encodings {
+            let fixture: &Fixture = if case.payload_root >= EXTRA_PAYLOAD_ROOT {
+                extra.get_or_insert_with(|| build_fixture(rows, true))
+            } else {
+                &fixture
+            };
             let filter_col = case.pattern.column_name();
             let proj = Projection::names([filter_col, case.payload_col]);
             let roots = [case.pattern.root_index(), case.payload_root];
             let filter = case.pred.to_par1_filter(filter_col);
 
             let old_rows = run_parquet(
-                &fixture,
+                fixture,
                 Some(&roots),
                 Some((case.pattern.root_index(), case.pred)),
             );
-            let par1_check = run_par1(
-                &fixture,
+            // Preserve the same warm-up as the original encoding cases.
+            run_par1(
+                fixture,
                 case.use_view_schema,
                 proj.clone(),
                 Some(filter.clone()),
                 FetchPolicy::FilterFirst,
             );
-            if par1_check.rows != old_rows {
-                record_failure(
-                    &case.name,
-                    &format!(
-                        "row mismatch: par1 {} vs parquet {old_rows}",
-                        par1_check.rows
-                    ),
-                );
-                continue;
-            }
-
-            let (full_ms, _) = best_ms(reps, || {
+            let (full_ms, full_tel) = best_ms(reps, || {
                 run_par1(
-                    &fixture,
+                    fixture,
                     case.use_view_schema,
                     proj.clone(),
                     None,
@@ -1184,7 +1268,7 @@ fn run_best_of(reps: usize) {
             });
             let (rg_ms, rg_tel) = best_ms(reps, || {
                 run_par1(
-                    &fixture,
+                    fixture,
                     case.use_view_schema,
                     proj.clone(),
                     Some(filter.clone()),
@@ -1193,7 +1277,7 @@ fn run_best_of(reps: usize) {
             });
             let (ff_ms, ff_tel) = best_ms(reps, || {
                 run_par1(
-                    &fixture,
+                    fixture,
                     case.use_view_schema,
                     proj.clone(),
                     Some(filter.clone()),
@@ -1202,11 +1286,21 @@ fn run_best_of(reps: usize) {
             });
             let (pq_ms, _) = best_ms(reps, || {
                 run_parquet(
-                    &fixture,
+                    fixture,
                     Some(&roots),
                     Some((case.pattern.root_index(), case.pred)),
                 )
             });
+            if full_tel.rows != rows || rg_tel.rows != old_rows || ff_tel.rows != old_rows {
+                record_failure(
+                    &case.name,
+                    &format!(
+                        "row mismatch: full {} vs {rows}, RowGroup {}, FilterFirst {}, parquet {old_rows}",
+                        full_tel.rows, rg_tel.rows, ff_tel.rows
+                    ),
+                );
+                continue;
+            }
             let speedup = if ff_ms > 0.0 {
                 full_ms / ff_ms
             } else {
@@ -1233,7 +1327,7 @@ fn run_best_of(reps: usize) {
 /// Criterion benchmark group entry point (used when `PAR1_BEST` is unset).
 fn bench_criterion(c: &mut Criterion) {
     let rows = bench_rows();
-    let fixture = build_fixture(rows);
+    let fixture = build_fixture(rows, false);
 
     if case_selected("baseline_full") {
         let mut group = c.benchmark_group("baseline_full");
@@ -1292,19 +1386,25 @@ fn bench_criterion(c: &mut Criterion) {
         group.finish();
     }
 
+    let mut extra = None;
     for case in encoding_cases(rows) {
+        let fixture: &Fixture = if case.payload_root >= EXTRA_PAYLOAD_ROOT {
+            extra.get_or_insert_with(|| build_fixture(rows, true))
+        } else {
+            &fixture
+        };
         let filter_col = case.pattern.column_name();
         let proj = Projection::names([filter_col, case.payload_col]);
         let roots = [case.pattern.root_index(), case.payload_root];
         let filter = case.pred.to_par1_filter(filter_col);
 
         let old_rows = run_parquet(
-            &fixture,
+            fixture,
             Some(&roots),
             Some((case.pattern.root_index(), case.pred)),
         );
         let par1_rows = run_par1(
-            &fixture,
+            fixture,
             case.use_view_schema,
             proj.clone(),
             Some(filter.clone()),
@@ -1324,7 +1424,7 @@ fn bench_criterion(c: &mut Criterion) {
         group.bench_function("par1_unfiltered", |b| {
             b.iter(|| {
                 run_par1(
-                    &fixture,
+                    fixture,
                     case.use_view_schema,
                     proj.clone(),
                     None,
@@ -1335,7 +1435,7 @@ fn bench_criterion(c: &mut Criterion) {
         group.bench_function("par1_filter_first", |b| {
             b.iter(|| {
                 run_par1(
-                    &fixture,
+                    fixture,
                     case.use_view_schema,
                     proj.clone(),
                     Some(filter.clone()),
@@ -1346,7 +1446,7 @@ fn bench_criterion(c: &mut Criterion) {
         group.bench_function("parquet_row_filter", |b| {
             b.iter(|| {
                 run_parquet(
-                    &fixture,
+                    fixture,
                     Some(&roots),
                     Some((case.pattern.root_index(), case.pred)),
                 )
