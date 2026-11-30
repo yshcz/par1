@@ -1,8 +1,16 @@
-//! Read LSB-first packed bitmaps and iterate their word-sized windows.
+//! Read LSB-first packed bitmaps and count set bits in their windows.
 //!
 //! Arrow and Parquet store bits LSB-first: bit `i` of a bitmap is bit
 //! `i % 8` of byte `i / 8`, counted from the least significant bit. The types
-//! here read such bitmaps without requiring aligned input or allocating.
+//! here read and count such bitmaps without the alignment requirements of
+//! `arrow_buffer::bit_chunk_iterator`, and they never allocate.
+//!
+//! - [`BitChunks`] yields whole 64-bit chunks from an arbitrary bit offset,
+//!   then the bits of the remainder.
+//! - [`UnalignedBitChunk`] yields aligned 64-bit words plus the unaligned
+//!   prefix and suffix, in the order of the logical bits.
+//!
+//! [`try_count_set_bits`] checks a window before reading it.
 
 /// The low `n` bits of a 64-bit word; `n` must be at most 64.
 #[inline(always)]
@@ -51,6 +59,34 @@ pub(crate) fn read_u64_le(bytes: &[u8], at: usize) -> u64 {
         buf[..available].copy_from_slice(src);
     }
     u64::from_le_bytes(buf)
+}
+
+/// The number of set bits in bits `offset..offset + len` of `bytes`.
+///
+/// # Panics
+///
+/// Panics if the range is past the end of `bytes`.
+#[must_use]
+pub fn count_set_bits(bytes: &[u8], offset: usize, len: usize) -> usize {
+    UnalignedBitChunk::new(bytes, offset, len).count_ones()
+}
+
+/// [`count_set_bits`] that returns an error instead of panicking on a range
+/// past the end of `bytes`.
+pub fn try_count_set_bits(
+    bytes: &[u8],
+    offset: usize,
+    len: usize,
+) -> Result<usize, crate::error::IrError> {
+    match offset.checked_add(len) {
+        Some(end) if end <= bytes.len().saturating_mul(8) => Ok(count_set_bits(bytes, offset, len)),
+        _ => Err(crate::error::IrError::bit_range(
+            "count_set_bits",
+            offset,
+            len,
+            bytes.len().saturating_mul(8),
+        )),
+    }
 }
 
 /// Whole 64-bit chunks of a bitmap that starts at an arbitrary bit offset,
@@ -256,6 +292,207 @@ impl<'a> IntoIterator for &BitChunks<'a> {
     }
 }
 
+/// Aligned 64-bit words of a bitmap that starts at an arbitrary bit offset,
+/// with the unaligned prefix and suffix around them.
+///
+/// The logical bits are the low bits of the prefix from
+/// [`Self::lead_padding`] on, then every bit of [`Self::chunks`], then the low
+/// bits of the suffix before [`Self::trailing_padding`]. Padding bits are
+/// zero. This is the layout of
+/// `arrow_buffer::bit_chunk_iterator::UnalignedBitChunk`, so code that counts
+/// or scans words can move between the two without changing its arithmetic.
+#[derive(Debug, Clone, Copy)]
+pub struct UnalignedBitChunk<'a> {
+    lead_padding: usize,
+    trailing_padding: usize,
+    prefix: Option<u64>,
+    chunks: &'a [u64],
+    suffix: Option<u64>,
+}
+
+impl<'a> UnalignedBitChunk<'a> {
+    /// The words of bits `offset..offset + len` of `buffer`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the range is past the end of `buffer`.
+    pub fn new(buffer: &'a [u8], offset: usize, len: usize) -> Self {
+        assert!(
+            offset
+                .checked_add(len)
+                .is_some_and(|end| end.div_ceil(8) <= buffer.len()),
+            "bitmap window out of bounds"
+        );
+        if len == 0 {
+            return Self {
+                lead_padding: 0,
+                trailing_padding: 0,
+                prefix: None,
+                chunks: &[],
+                suffix: None,
+            };
+        }
+
+        let skip = offset % 8;
+        let bytes = &buffer[offset / 8..(offset + len).div_ceil(8)];
+        // SAFETY: every bit pattern is a valid u64. align_to separates the
+        // bytes at either end that cannot be borrowed as aligned words.
+        let (head, mut chunks, tail) = unsafe { bytes.align_to::<u64>() };
+
+        // If the entire window is shorter than one word and none of it was
+        // aligned, just keep it in a single word starting at its first byte.
+        if chunks.is_empty() {
+            let first = read_u64_le(bytes, 0);
+            let lanes = skip + len;
+            let trailing_padding = (64 - lanes % 64) % 64;
+            return if lanes <= 64 {
+                Self {
+                    lead_padding: skip,
+                    trailing_padding,
+                    prefix: Some(first & !low_bits(skip as u32) & low_bits(lanes as u32)),
+                    chunks: &[],
+                    suffix: None,
+                }
+            } else {
+                Self {
+                    lead_padding: skip,
+                    trailing_padding,
+                    prefix: Some(first & !low_bits(skip as u32)),
+                    chunks: &[],
+                    suffix: Some(read_u64_le(bytes, 8) & low_bits((lanes - 64) as u32)),
+                }
+            };
+        }
+
+        let head_padding = if head.is_empty() {
+            0
+        } else {
+            64 - head.len() * 8
+        };
+        let lead_padding = head_padding + skip;
+        let trailing_padding = (64 - (len % 64 + lead_padding) % 64) % 64;
+        let last_mask = u64::MAX >> trailing_padding;
+
+        let prefix = if !head.is_empty() {
+            Some((read_u64_le(head, 0) << head_padding) & !low_bits(lead_padding as u32))
+        } else if skip != 0 {
+            let (first, rest) = chunks.split_first().expect("at least one word");
+            chunks = rest;
+            let mut first = u64::from_le(*first) & !low_bits(skip as u32);
+            if chunks.is_empty() && tail.is_empty() {
+                first &= last_mask;
+            }
+            Some(first)
+        } else {
+            None
+        };
+
+        let suffix = if !tail.is_empty() {
+            Some(read_u64_le(tail, 0) & last_mask)
+        } else if trailing_padding != 0 {
+            chunks.split_last().map(|(last, rest)| {
+                chunks = rest;
+                u64::from_le(*last) & last_mask
+            })
+        } else {
+            None
+        };
+
+        Self {
+            lead_padding,
+            trailing_padding,
+            prefix,
+            chunks,
+            suffix,
+        }
+    }
+
+    /// The number of padding bits at the low end of [`Self::prefix`].
+    #[inline]
+    #[must_use]
+    pub const fn lead_padding(&self) -> usize {
+        self.lead_padding
+    }
+
+    /// The number of padding bits at the high end of [`Self::suffix`].
+    #[inline]
+    #[must_use]
+    pub const fn trailing_padding(&self) -> usize {
+        self.trailing_padding
+    }
+
+    /// The first word when it must be assembled or masked.
+    #[inline]
+    #[must_use]
+    pub const fn prefix(&self) -> Option<u64> {
+        self.prefix
+    }
+
+    /// Aligned full words in native byte order. Use [`Self::iter`] for
+    /// words in logical LSB-first order on every platform.
+    #[inline]
+    #[must_use]
+    pub const fn chunks(&self) -> &'a [u64] {
+        self.chunks
+    }
+
+    /// A separate last word when it must be assembled or masked.
+    #[inline]
+    #[must_use]
+    pub const fn suffix(&self) -> Option<u64> {
+        self.suffix
+    }
+
+    /// Iterates over the prefix, the chunks, and the suffix, in order.
+    #[inline]
+    pub fn iter(&self) -> UnalignedBitChunkIterator<'a> {
+        self.prefix
+            .into_iter()
+            .chain(self.chunks.iter().map(le_word as fn(&u64) -> u64))
+            .chain(self.suffix)
+    }
+
+    /// The number of set bits.
+    #[must_use]
+    pub fn count_ones(&self) -> usize {
+        self.prefix
+            .into_iter()
+            .chain(self.suffix)
+            .map(|w| w.count_ones() as usize)
+            .sum::<usize>()
+            + self
+                .chunks
+                .iter()
+                .map(|w| w.count_ones() as usize)
+                .sum::<usize>()
+    }
+}
+
+#[inline]
+fn le_word(word: &u64) -> u64 {
+    u64::from_le(*word)
+}
+
+/// Iterates over the words of an [`UnalignedBitChunk`]: its prefix, its
+/// aligned chunks, and its suffix.
+pub type UnalignedBitChunkIterator<'a> = std::iter::Chain<
+    std::iter::Chain<
+        std::option::IntoIter<u64>,
+        std::iter::Map<std::slice::Iter<'a, u64>, fn(&u64) -> u64>,
+    >,
+    std::option::IntoIter<u64>,
+>;
+
+impl<'a> IntoIterator for &UnalignedBitChunk<'a> {
+    type Item = u64;
+    type IntoIter = UnalignedBitChunkIterator<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,6 +551,62 @@ mod tests {
                 len % 64,
                 "offset {offset} len {len}"
             );
+        }
+    }
+
+    #[test]
+    fn unaligned_chunks_match_the_reference() {
+        let mut rng = StdRng::seed_from_u64(12);
+        let bytes = random_bitmap(&mut rng, 64);
+        for (offset, len) in sweep_cases() {
+            if offset + len > bytes.len() * 8 {
+                continue;
+            }
+            let expected = reference_bits(&bytes, offset, len);
+            let chunk = UnalignedBitChunk::new(&bytes, offset, len);
+
+            // The words carry the padding, then the logical bits, then the
+            // trailing padding, all LSB-first.
+            let mut got = Vec::with_capacity(chunk.iter().count() * 64);
+            for word in &chunk {
+                for bit in 0..64 {
+                    got.push(word & (1u64 << bit) != 0);
+                }
+            }
+            let lead = chunk.lead_padding();
+            let trailing = chunk.trailing_padding();
+            let end = got.len() - trailing;
+            assert_eq!(lead + expected.len() + trailing, got.len());
+            assert_eq!(&got[lead..end], &expected[..], "offset {offset} len {len}");
+            assert!(got[..lead].iter().all(|&b| !b), "offset {offset} len {len}");
+            assert!(got[end..].iter().all(|&b| !b), "offset {offset} len {len}");
+            assert_eq!(
+                chunk.count_ones(),
+                expected.iter().filter(|&&b| b).count(),
+                "offset {offset} len {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn all_byte_offsets_and_distinct_bit_windows() {
+        let bytes = random_bitmap(&mut StdRng::seed_from_u64(14), 185);
+        for byte_offset in 0..=130 {
+            for (offset, len) in sweep_cases() {
+                let end = (offset + len).div_ceil(8);
+                let src = &bytes[byte_offset..byte_offset + end];
+                let chunks = BitChunks::new(src, offset, len);
+                // Reference one bit at a time, reused across the chunk APIs.
+                let mut expected = [0u64; 5];
+                for k in 0..len {
+                    let bit = offset + k;
+                    expected[k / 64] |= u64::from((src[bit / 8] >> (bit % 8)) & 1) << (k % 64);
+                }
+                assert!(chunks.iter().eq(expected[..len / 64].iter().copied()));
+                assert_eq!(chunks.remainder_bits(), expected[len / 64]);
+                let valid: usize = expected.iter().map(|w| w.count_ones() as usize).sum();
+                assert_eq!(count_set_bits(src, offset, len), valid);
+            }
         }
     }
 
