@@ -1,0 +1,21 @@
+[package]
+name = "par1-ir"
+version = { workspace = true }
+license = { workspace = true }
+description = "Arrow-free columnar representation shared by the par1 reader and writer"
+repository = { workspace = true }
+documentation = "https://docs.rs/par1-ir"
+categories = { workspace = true }
+keywords = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+
+[dependencies]
+par1-format = { workspace = true }
+
+[lib]
+name = "par1_ir"
+bench = false
+
+[lints]
+workspace = true
