@@ -255,17 +255,44 @@ unsafe fn copy_n<const N: usize>(src: *const u8, dst: *mut u8) {
 /// `src` is readable and `dst` writable for 64 bytes.
 #[inline(always)]
 unsafe fn copy_64(src: *const u8, dst: *mut u8) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     // SAFETY: NEON is part of the aarch64 baseline; the caller guarantees the bytes
     unsafe {
         use std::arch::aarch64::{vld1q_u8_x4, vst1q_u8_x4};
         vst1q_u8_x4(dst, vld1q_u8_x4(src));
     }
 
+    // Miri does not implement `vst1q_u8_x4`
+    #[cfg(all(target_arch = "aarch64", miri))]
+    // SAFETY: as above
+    unsafe {
+        store_x4(dst, std::arch::aarch64::vld1q_u8_x4(src));
+    }
+
     #[cfg(not(target_arch = "aarch64"))]
     // SAFETY: as the caller guarantees
     unsafe {
         copy_n::<64>(src, dst)
+    }
+}
+
+/// Stores `v` as `vst1q_u8_x4` does, with four `vst1q_u8`: the stand-in for it under
+/// Miri, which does not implement it.
+///
+/// # Safety
+///
+/// `dst` is writable for 64 bytes.
+#[cfg(all(target_arch = "aarch64", any(miri, test)))]
+#[inline(always)]
+unsafe fn store_x4(dst: *mut u8, v: std::arch::aarch64::uint8x16x4_t) {
+    use std::arch::aarch64::vst1q_u8;
+
+    // SAFETY: the four stores cover the 64 bytes the caller guarantees
+    unsafe {
+        vst1q_u8(dst, v.0);
+        vst1q_u8(dst.add(16), v.1);
+        vst1q_u8(dst.add(32), v.2);
+        vst1q_u8(dst.add(48), v.3);
     }
 }
 
@@ -704,6 +731,30 @@ mod tests {
 
             if mode >= 2 {
                 assert_eq!(as_values(stats), expected);
+            }
+        }
+    }
+
+    /// The stand-in Miri runs for `vst1q_u8_x4` writes the same bytes, and no others,
+    /// at every alignment of source and destination.
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[test]
+    fn four_stores_match_vst1q_u8_x4() {
+        use std::arch::aarch64::{vld1q_u8_x4, vst1q_u8_x4};
+
+        let src: Vec<u8> = (0..80u8).map(|i| i ^ 0xa5).collect();
+        for from in 0..16 {
+            for to in 0..16 {
+                let (mut native, mut stand_in) = ([0u8; 96], [0u8; 96]);
+                // SAFETY: 64 bytes from `from < 16` lie within the 80 of `src`, and 64
+                // from `to < 16` within the 96 of each output
+                unsafe {
+                    let v = vld1q_u8_x4(src.as_ptr().add(from));
+                    vst1q_u8_x4(native.as_mut_ptr().add(to), v);
+                    store_x4(stand_in.as_mut_ptr().add(to), v);
+                }
+                assert_eq!(native, stand_in, "{from} {to}");
+                assert_eq!(native[to..to + 64], src[from..from + 64]);
             }
         }
     }

@@ -14,7 +14,9 @@ pub use fixed::{Bits, FixedDictionary, FixedValue};
 #[inline(always)]
 fn prefetch<T>(p: &T) {
     let p = std::ptr::from_ref(p);
-    #[cfg(target_arch = "aarch64")]
+    // Not under Miri, which cannot interpret inline assembly; the hint changes nothing
+    // it could observe
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     // SAFETY: `prfm` is a hint that cannot fault, and `p` is a valid reference anyway
     unsafe {
         std::arch::asm!(
@@ -30,6 +32,6 @@ fn prefetch<T>(p: &T) {
         std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(p.cast());
     }
 
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(not(any(all(target_arch = "aarch64", not(miri)), target_arch = "x86_64")))]
     let _ = p;
 }
