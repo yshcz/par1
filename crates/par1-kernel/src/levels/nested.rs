@@ -17,12 +17,12 @@
 //! A definition level of `None` stands for levels all at the maximum, at or
 //! above every level a kernel compares them with.
 
-use arrow_array::OffsetSizeTrait;
-use arrow_buffer::BooleanBufferBuilder;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
+use par1_ir::Offset;
+use par1_ir::bitmap::BitBufferBuilder;
 
-use crate::buffers::{reserve, reserve_bits};
+use crate::buffers::reserve;
 use crate::levels::decode::BitSink;
 use crate::levels::{LevelDecoder, count_eq, level_bit_width, mask};
 use crate::rle::{HybridDecoder, split_length_prefixed};
@@ -390,7 +390,7 @@ impl SlotLevels<'_> {
 /// wrote: room for `n` bits is made first, and cut to those written after.
 #[inline(always)]
 fn append_words<R>(
-    out: &mut BooleanBufferBuilder,
+    out: &mut BitBufferBuilder,
     n: usize,
     f: impl FnOnce(&mut BitSink<'_>) -> (R, usize),
 ) -> R {
@@ -417,16 +417,16 @@ fn append_words<R>(
 pub fn slot_bits(
     levels: &SlotLevels<'_>,
     level: u8,
-    out: &mut BooleanBufferBuilder,
+    out: &mut BitBufferBuilder,
 ) -> Result<(usize, usize)> {
     let n = levels.len()?;
     let Some(def) = levels.def else {
         let slots = count_slots(levels)?;
-        reserve_bits(out, slots)?;
+        out.try_reserve(slots)?;
         out.append_n(slots, true);
         return Ok((slots, slots));
     };
-    reserve_bits(out, n)?;
+    out.try_reserve(n)?;
 
     let slot_def = levels.slot_def;
     if slot_def == 0 && levels.rep.is_none() {
@@ -637,11 +637,11 @@ pub struct ListLevels {
 /// The offsets are of the width of `O`, that of the list array (`i32` or
 /// `i64`). Fails if `def` and `rep` differ in length, if the last offset is
 /// negative, or if the offsets could pass the largest `O`.
-pub fn list_offsets<O: OffsetSizeTrait>(
+pub fn list_offsets<O: Offset>(
     def: Option<&[u8]>,
     rep: &[u8],
     list: ListLevels,
-    mut validity: Option<&mut BooleanBufferBuilder>,
+    mut validity: Option<&mut BitBufferBuilder>,
     offsets: &mut Vec<O>,
 ) -> Result<usize> {
     if let Some(def) = def
@@ -651,7 +651,8 @@ pub fn list_offsets<O: OffsetSizeTrait>(
     }
     let base = offsets
         .last()
-        .and_then(|o| o.to_usize())
+        .filter(|&&o| O::from_usize(o.as_usize()) == Some(o))
+        .map(|o| o.as_usize())
         .ok_or_else(|| ParquetError::General("list offsets without a start".to_string()))?;
     if base
         .checked_add(rep.len())
@@ -676,7 +677,7 @@ pub fn list_offsets<O: OffsetSizeTrait>(
     }
     reserve(offsets, starts)?;
     if let Some(v) = validity.as_deref_mut() {
-        reserve_bits(v, starts)?;
+        v.try_reserve(starts)?;
     }
 
     // The offset at each list start is written to the next free slot of a
@@ -685,7 +686,7 @@ pub fn list_offsets<O: OffsetSizeTrait>(
     // level. The window's first slot, the elements before the first start,
     // is then given back the base
     let len = offsets.len();
-    let bits = validity.as_deref().map(BooleanBufferBuilder::len);
+    let bits = validity.as_deref().map(BitBufferBuilder::len);
     offsets.truncate(len - 1);
     let window = offsets.spare_capacity_mut();
     let lists = match validity.as_deref_mut() {
@@ -718,7 +719,7 @@ trait Bits {
     fn word(&mut self, word: u64, k: usize);
 }
 
-impl Bits for BooleanBufferBuilder {
+impl Bits for BitBufferBuilder {
     #[inline(always)]
     fn word(&mut self, word: u64, k: usize) {
         self.append_packed_range(0..k, &word.to_le_bytes());
@@ -735,7 +736,7 @@ impl Bits for DummyBits {
 /// [`offset_window`], with POPCNT (a count per list start), and BMI2 if
 /// available (`pext` for the validity of a chunk's lists), on x86_64.
 #[inline(always)]
-fn offset_window_for<O: OffsetSizeTrait, const VALID: bool>(
+fn offset_window_for<O: Offset, const VALID: bool>(
     def: Option<&[u8]>,
     rep: &[u8],
     list: ListLevels,
@@ -746,7 +747,7 @@ fn offset_window_for<O: OffsetSizeTrait, const VALID: bool>(
     #[cfg(target_arch = "x86_64")]
     {
         #[target_feature(enable = "bmi2,popcnt")]
-        fn bmi2<O: OffsetSizeTrait, const VALID: bool>(
+        fn bmi2<O: Offset, const VALID: bool>(
             def: Option<&[u8]>,
             rep: &[u8],
             list: ListLevels,
@@ -757,7 +758,7 @@ fn offset_window_for<O: OffsetSizeTrait, const VALID: bool>(
             offset_window::<O, VALID, true>(def, rep, list, base, window, bits_out)
         }
         #[target_feature(enable = "popcnt")]
-        fn popcnt<O: OffsetSizeTrait, const VALID: bool>(
+        fn popcnt<O: Offset, const VALID: bool>(
             def: Option<&[u8]>,
             rep: &[u8],
             list: ListLevels,
@@ -789,7 +790,7 @@ fn offset_window_for<O: OffsetSizeTrait, const VALID: bool>(
 /// which vectorizes), then a step per list start, its offset the elements
 /// before it.
 #[inline(always)]
-fn offset_window<O: OffsetSizeTrait, const VALID: bool, const PEXT: bool>(
+fn offset_window<O: Offset, const VALID: bool, const PEXT: bool>(
     def: Option<&[u8]>,
     rep: &[u8],
     list: ListLevels,
@@ -869,7 +870,7 @@ impl Window {
     /// present)`; with `PEXT`, gathers their validity with `pext` (which
     /// the caller has).
     #[inline(always)]
-    fn chunk<O: OffsetSizeTrait, const VALID: bool, const PEXT: bool>(
+    fn chunk<O: Offset, const VALID: bool, const PEXT: bool>(
         &mut self,
         (start, elem, present): (u64, u64, u64),
         window: &mut [std::mem::MaybeUninit<O>],
@@ -984,7 +985,7 @@ mod tests {
         out
     }
 
-    fn bits(b: &BooleanBufferBuilder) -> Vec<bool> {
+    fn bits(b: &BitBufferBuilder) -> Vec<bool> {
         (0..b.len()).map(|i| b.get_bit(i)).collect()
     }
 
@@ -1125,7 +1126,7 @@ mod tests {
             };
             let level = rng.random_range(0..6);
             let want = slot_bits_reference(&levels, level, n);
-            let mut out = BooleanBufferBuilder::new(0);
+            let mut out = BitBufferBuilder::new(0);
             let lead = rng.random_range(0..70);
             out.append_n(lead, true);
             let (slots, set) = slot_bits(&levels, level, &mut out).unwrap();
@@ -1141,7 +1142,7 @@ mod tests {
             slot_def: 0,
             slot_rep: 0,
         };
-        let mut out = BooleanBufferBuilder::new(0);
+        let mut out = BitBufferBuilder::new(0);
         assert!(slot_bits(&levels, 1, &mut out).is_err());
         assert!(count_slots(&levels).is_err());
         assert_eq!(out.len(), 0);
@@ -1204,7 +1205,7 @@ mod tests {
             let (want_offsets, want_validity) =
                 list_reference(def.or_else(|| all_max.then_some(&max)), &rep, list, base);
             let mut offsets = vec![base];
-            let mut validity = BooleanBufferBuilder::new(0);
+            let mut validity = BitBufferBuilder::new(0);
             let lists = list_offsets(def, &rep, list, Some(&mut validity), &mut offsets).unwrap();
             assert_eq!(offsets, want_offsets);
             assert_eq!(bits(&validity), want_validity);
@@ -1383,7 +1384,7 @@ mod tests {
         let rep: Vec<u8> = (0..=255).collect();
         let def: Vec<u8> = (0..=255).rev().collect();
         let mut offsets = vec![0];
-        let mut validity = BooleanBufferBuilder::new(0);
+        let mut validity = BitBufferBuilder::new(0);
         list_offsets(Some(&def), &rep, list, Some(&mut validity), &mut offsets).unwrap();
         assert!(check_nesting(&def, &rep, &[1, 2, 3], 0).is_err());
     }

@@ -9,13 +9,12 @@ use std::sync::Arc;
 use arrow_array::types::ArrowPrimitiveType;
 use arrow_array::{ArrayRef, BooleanArray, FixedSizeBinaryArray, PrimitiveArray};
 use arrow_buffer::bit_chunk_iterator::BitChunks;
-use arrow_buffer::{
-    ArrowNativeType, BooleanBufferBuilder, Buffer, IntervalDayTime, NullBuffer, ScalarBuffer,
-};
+use arrow_buffer::{ArrowNativeType, Buffer, IntervalDayTime, NullBuffer, ScalarBuffer};
 use arrow_schema::DataType;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
+use par1_ir::bitmap::BitBufferBuilder;
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
 use par1_kernel::delta::DeltaByteArrayDecoder;
@@ -1537,7 +1536,7 @@ impl<K: Plain, A: ArrowPrimitiveType> Fixed<K, A> {
         levels: &mut LevelDecoder<'_>,
         values: &mut K::Other<'_>,
         sel: &MaskSlice<'_>,
-        scratch: &mut BooleanBufferBuilder,
+        scratch: &mut BitBufferBuilder,
         batch: &mut Batch,
     ) -> Result<()> {
         let bounds = sel.selected_bounds().expect("nonempty page selection");
@@ -1631,7 +1630,7 @@ fn select_plain_fixed<O>(
     pos: &mut usize,
     width: usize,
     sel: &MaskSlice<'_>,
-    scratch: &mut BooleanBufferBuilder,
+    scratch: &mut BitBufferBuilder,
     batch: &mut Batch,
     out: &mut O,
     compact: impl Fn(&mut O, &[u8], &BitChunks<'_>) -> Result<Option<usize>>,
@@ -1734,16 +1733,16 @@ fn select_plain_fixed<O>(
 
 /// Booleans, PLAIN (bit-packed) or `RLE`.
 pub(super) struct Bool {
-    values: BooleanBufferBuilder,
+    values: BitBufferBuilder,
     /// The valid values of a page with nulls, before they are spread.
-    dense: BooleanBufferBuilder,
+    dense: BitBufferBuilder,
 }
 
 impl Bool {
     pub(super) fn new() -> Self {
         Self {
-            values: BooleanBufferBuilder::new(0),
-            dense: BooleanBufferBuilder::new(0),
+            values: BitBufferBuilder::new(0),
+            dense: BitBufferBuilder::new(0),
         }
     }
 }
@@ -1752,7 +1751,7 @@ impl Bool {
 fn decode_bools(
     values: &mut Values<'_, RleBoolDecoder<'_>, Never>,
     n: usize,
-    out: &mut BooleanBufferBuilder,
+    out: &mut BitBufferBuilder,
 ) -> Result<()> {
     match values {
         Values::Plain { data, pos } => *pos = plain::decode_bool(data, *pos, n, out)?,
@@ -1842,7 +1841,7 @@ impl ValueDecoder for Bool {
     }
 
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        let values = self.values.finish();
+        let values = super::value::finish_bits(std::mem::take(&mut self.values));
         debug_assert_eq!(values.len(), len);
         Ok(Arc::new(BooleanArray::new(values, nulls)))
     }
@@ -1850,7 +1849,7 @@ impl ValueDecoder for Bool {
 
 /// Appends one bit per slot of `slots` to `out`: the next bit of `dense`
 /// (from bit 0) at a valid slot, unset at a null one.
-fn deposit_bits(dense: &[u8], slots: &Slots<'_>, out: &mut BooleanBufferBuilder) {
+fn deposit_bits(dense: &[u8], slots: &Slots<'_>, out: &mut BitBufferBuilder) {
     #[cfg(target_arch = "x86_64")]
     if par1_kernel::cpu::has_fast_bmi2() {
         // SAFETY: BMI2 is available
@@ -1867,7 +1866,7 @@ fn deposit_bits(dense: &[u8], slots: &Slots<'_>, out: &mut BooleanBufferBuilder)
 /// BMI2 is available.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2")]
-unsafe fn deposit_bits_bmi2(dense: &[u8], slots: &Slots<'_>, out: &mut BooleanBufferBuilder) {
+unsafe fn deposit_bits_bmi2(dense: &[u8], slots: &Slots<'_>, out: &mut BitBufferBuilder) {
     deposit_bits_with(dense, slots, out, |src, word| {
         std::arch::x86_64::_pdep_u64(src, word)
     });
@@ -1894,7 +1893,7 @@ fn deposit_nibbles(src: u64, word: u64) -> u64 {
 fn deposit_bits_with(
     dense: &[u8],
     slots: &Slots<'_>,
-    out: &mut BooleanBufferBuilder,
+    out: &mut BitBufferBuilder,
     deposit: impl Fn(u64, u64) -> u64,
 ) {
     let chunks = BitChunks::new(slots.bits, 0, slots.len);
@@ -2249,7 +2248,7 @@ mod tests {
             let mut fixed = Fixed::<Native<P>, A>::try_new(Native::new(), &A::DATA_TYPE).unwrap();
             fixed.reserve(mask.selected()).unwrap();
             let mut batch = Batch::default();
-            let mut scratch = BooleanBufferBuilder::new(0);
+            let mut scratch = BitBufferBuilder::new(0);
             for start in (0..ROWS).step_by(PAGE_ROWS) {
                 let rows = start..start + PAGE_ROWS;
                 let mut bytes = vec![0xA5];
@@ -2410,25 +2409,25 @@ mod tests {
             let len = (next() % 1500) as usize;
             let density = [0, 1, 50, 90, 99, 100][round % 6];
             let valid: Vec<bool> = (0..len).map(|_| next() % 100 < density).collect();
-            let mut b = BooleanBufferBuilder::new(len);
+            let mut b = BitBufferBuilder::new(len);
             b.append_slice(&valid);
-            let bits = b.finish();
+            let bits = b;
             let ones = valid.iter().filter(|&&v| v).count();
             let values: Vec<bool> = (0..ones).map(|_| next() % 2 == 0).collect();
-            let mut d = BooleanBufferBuilder::new(ones);
+            let mut d = BitBufferBuilder::new(ones);
             d.append_slice(&values);
-            let dense = d.finish();
+            let dense = d;
 
             let lead = (next() % 70) as usize;
-            let mut out = BooleanBufferBuilder::new(0);
+            let mut out = BitBufferBuilder::new(0);
             out.append_n(lead, true);
             let slots = Slots {
-                bits: bits.values(),
+                bits: bits.as_slice(),
                 len,
                 valid: ones,
             };
-            deposit_bits(dense.values(), &slots, &mut out);
-            let got = out.finish();
+            deposit_bits(dense.as_slice(), &slots, &mut out);
+            let got = out;
             let mut it = values.iter();
             let want = valid.iter().map(|&v| v && *it.next().unwrap());
             assert!(got.iter().take(lead).all(|b| b));

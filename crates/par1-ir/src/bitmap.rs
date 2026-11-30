@@ -99,6 +99,11 @@ impl BitBufferBuilder {
         index < self.len && crate::bit::get_bit(&self.data, index)
     }
 
+    /// Iterates over the written bits, excluding padding and scratch space.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = bool> + '_ {
+        (0..self.len).map(|i| crate::bit::get_bit(&self.data, i))
+    }
+
     /// Sets bit `index`, or does nothing past the written bits.
     #[inline]
     pub fn set_bit(&mut self, index: usize, value: bool) {
@@ -324,6 +329,14 @@ impl BitBufferBuilder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn iter_excludes_padding() {
+        let mut bits = super::BitBufferBuilder::new(64);
+        assert_eq!(bits.iter().len(), 0);
+        bits.append_slice(&[true, false, true]);
+        assert!(bits.iter().eq([true, false, true]));
+    }
+
     use super::*;
     use rand::prelude::*;
 

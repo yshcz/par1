@@ -33,9 +33,10 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use arrow_array::ArrayRef;
-use arrow_buffer::{BooleanBufferBuilder, Buffer};
+use arrow_buffer::Buffer;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
+use par1_ir::bitmap::BitBufferBuilder;
 use par1_kernel::levels::nested::{RepDecoder, SlotLevels, check_nesting, count_ge, slot_bits};
 use par1_kernel::levels::{LevelDecoder, count_eq, mask};
 
@@ -643,7 +644,7 @@ pub(super) struct NestedLeaf<F: ValueDecoder> {
     next_id: u64,
     ahead: Ahead,
     /// The validity of the slots being decoded, reused.
-    scratch: BooleanBufferBuilder,
+    scratch: BitBufferBuilder,
     batch: Batch,
     /// The rows of the row group.
     num_rows: u64,
@@ -711,7 +712,7 @@ impl<F: ValueDecoder> NestedLeaf<F> {
             loaded: VecDeque::new(),
             next_id: 0,
             ahead: Ahead::default(),
-            scratch: BooleanBufferBuilder::new(0),
+            scratch: BitBufferBuilder::new(0),
             batch: Batch::default(),
             num_rows: rows,
             rows_left: rows,
@@ -1414,7 +1415,7 @@ fn take_values<F: ValueDecoder>(
     shape: &LeafShape,
     family: &mut F,
     batch: &mut Batch,
-    scratch: &mut BooleanBufferBuilder,
+    scratch: &mut BitBufferBuilder,
 ) -> Result<usize> {
     let max_def = shape.max_def;
     let slot_def = shape.slot_def();

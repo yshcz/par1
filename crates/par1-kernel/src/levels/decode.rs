@@ -11,13 +11,13 @@
 
 use std::mem::MaybeUninit;
 
-use arrow_buffer::BooleanBufferBuilder;
-use arrow_buffer::bit_chunk_iterator::UnalignedBitChunk;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
+use par1_ir::bit::UnalignedBitChunk;
+use par1_ir::bitmap::BitBufferBuilder;
 
 use crate::bitpack::{low_bits, packed_len, read_u64_le, unpack_into};
-use crate::buffers::{as_uninit, reserve, reserve_bits};
+use crate::buffers::{as_uninit, reserve};
 use crate::levels::{level_bit_width, mask};
 use crate::rle::{BitRuns, HybridDecoder, Run, split_length_prefixed};
 
@@ -290,8 +290,8 @@ impl<'a> LevelDecoder<'a> {
     /// definition levels of a flat nullable column, its null count.
     ///
     /// Bit-packed runs of 1-bit levels are copied as they are.
-    pub fn decode_validity(&mut self, n: usize, out: &mut BooleanBufferBuilder) -> Result<usize> {
-        reserve_bits(out, n)?;
+    pub fn decode_validity(&mut self, n: usize, out: &mut BitBufferBuilder) -> Result<usize> {
+        out.try_reserve(n)?;
         let start = out.len();
         // The bits are then written in place, a word at a time
         out.append_n(n, false);
@@ -593,12 +593,12 @@ mod tests {
                 1 => dec.skip(k).unwrap(),
                 2 => assert_eq!(dec.count_max(k).unwrap(), count_eq(expected, max)),
                 3 => {
-                    let mut out = BooleanBufferBuilder::new(0);
+                    let mut out = BitBufferBuilder::new(0);
                     let lead = rng.random_range(0..9);
                     out.append_n(lead, true);
                     let nulls = dec.decode_validity(k, &mut out).unwrap();
                     assert_eq!(nulls, k - count_eq(expected, max));
-                    let bits = out.finish();
+                    let bits = out;
                     assert!(
                         bits.iter()
                             .skip(lead)
@@ -718,7 +718,7 @@ mod tests {
         assert!(
             LevelDecoder::bit_packed(&data, 2, 3)
                 .unwrap()
-                .decode_validity(3, &mut BooleanBufferBuilder::new(0))
+                .decode_validity(3, &mut BitBufferBuilder::new(0))
                 .is_err()
         );
         assert!(LevelDecoder::bit_packed(&[], 1, usize::MAX).is_err());
@@ -746,15 +746,10 @@ mod tests {
             let mut out = Vec::new();
             dec.clone().decode(n, &mut out).unwrap();
             assert_eq!(out, levels);
-            let mut validity = BooleanBufferBuilder::new(0);
+            let mut validity = BitBufferBuilder::new(0);
             let nulls = dec.clone().decode_validity(n, &mut validity).unwrap();
             assert_eq!(nulls, n - count_eq(levels, max));
-            assert!(
-                validity
-                    .finish()
-                    .iter()
-                    .eq(levels.iter().map(|&l| l == max))
-            );
+            assert!(validity.iter().eq(levels.iter().map(|&l| l == max)));
             assert_eq!(dec.count_max(n).unwrap(), count_eq(levels, max));
         }
     }
@@ -780,7 +775,7 @@ mod tests {
                 if dec.clone().decode(n, &mut out).is_err() {
                     assert_eq!(out, [7, 7]);
                 }
-                let mut bits = BooleanBufferBuilder::new(0);
+                let mut bits = BitBufferBuilder::new(0);
                 bits.append_slice(&[true, false, true]);
                 // Bits in 2^60 bytes
                 let huge_fails = crate::buffers::HUGE_RESERVATIONS_FAIL || n != usize::MAX / 2;
@@ -931,7 +926,7 @@ mod tests {
                 crate::rle::foreign_stream(&mut rng, n, level_bit_width(max), u32::from(max));
             let mut dec = LevelDecoder::rle(&stream, max).unwrap();
             let lead = rng.random_range(0..200);
-            let mut out = BooleanBufferBuilder::new(0);
+            let mut out = BitBufferBuilder::new(0);
             out.append_n(lead, true);
             let (mut pos, mut nulls) = (0, 0);
             while pos < n {
@@ -939,7 +934,7 @@ mod tests {
                 nulls += dec.decode_validity(k, &mut out).unwrap();
                 pos += k;
             }
-            let bits = out.finish();
+            let bits = out;
             assert_eq!(bits.len(), lead + n);
             assert!(bits.iter().take(lead).all(|b| b));
             let want = values[..n].iter().map(|&v| v == u32::from(max));
@@ -951,7 +946,7 @@ mod tests {
             // Past the end of the stream: an error, and the bits as they were.
             // A cut last group holds at most 7 values past those of `values`,
             // the rest of its last byte
-            let mut out = BooleanBufferBuilder::new(0);
+            let mut out = BitBufferBuilder::new(0);
             out.append_n(lead, false);
             let past = values.len() + 8 + rng.random_range(0..9);
             assert!(
@@ -961,7 +956,7 @@ mod tests {
                     .is_err()
             );
             assert_eq!(out.len(), lead);
-            assert!(out.finish().iter().all(|b| !b));
+            assert!(out.iter().all(|b| !b));
         }
     }
 
@@ -1001,10 +996,10 @@ mod tests {
                 {
                     0 | 1 => {
                         let lead = rng.random_range(0..70);
-                        let mut out = BooleanBufferBuilder::new(0);
+                        let mut out = BitBufferBuilder::new(0);
                         out.append_n(lead, true);
                         let ra = a.decode_validity(k, &mut out).map(|nulls| {
-                            let bits: Vec<bool> = out.finish().iter().collect();
+                            let bits: Vec<bool> = out.iter().collect();
                             assert!(bits[..lead].iter().all(|&b| b));
                             assert_eq!(nulls, bits[lead..].iter().filter(|&&b| !b).count());
                             bits[lead..].to_vec()
@@ -1065,7 +1060,7 @@ mod tests {
         assert!(
             LevelDecoder::rle(&block, 2)
                 .unwrap()
-                .decode_validity(1, &mut BooleanBufferBuilder::new(0))
+                .decode_validity(1, &mut BitBufferBuilder::new(0))
                 .is_err()
         );
         let mut block = Vec::new();
@@ -1080,7 +1075,7 @@ mod tests {
         assert!(
             LevelDecoder::rle(&block, 2)
                 .unwrap()
-                .decode_validity(10, &mut BooleanBufferBuilder::new(0))
+                .decode_validity(10, &mut BitBufferBuilder::new(0))
                 .is_err()
         );
         assert!(
@@ -1117,7 +1112,7 @@ mod tests {
                 let _ = LevelDecoder::rle(short, max).unwrap().count_max(n);
                 let _ = LevelDecoder::rle(short, max)
                     .unwrap()
-                    .decode_validity(n, &mut BooleanBufferBuilder::new(0));
+                    .decode_validity(n, &mut BitBufferBuilder::new(0));
                 let _ = LevelDecoder::rle(short, max).unwrap().skip(n);
                 let _ = LevelDecoder::rle(short, max).unwrap().skip_max_runs(n);
             }
@@ -1134,7 +1129,7 @@ mod tests {
                 let _ = dec.clone().count_max(n);
                 let _ = dec
                     .clone()
-                    .decode_validity(n, &mut BooleanBufferBuilder::new(0));
+                    .decode_validity(n, &mut BitBufferBuilder::new(0));
                 let _ = dec.skip_max_runs(n);
                 let _ = dec.skip(n);
             }

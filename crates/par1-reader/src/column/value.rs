@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, NullArray};
 use arrow_buffer::bit_chunk_iterator::BitChunks;
-use arrow_buffer::{BooleanBufferBuilder, Buffer, MutableBuffer, NullBuffer};
+use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
+use par1_ir::bitmap::BitBufferBuilder;
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
 use par1_kernel::delta::{
@@ -478,20 +479,25 @@ fn rows_for(bits: &[u8], len: usize, t: usize) -> usize {
     len
 }
 
+/// Takes the packed bits as an Arrow buffer without copying them.
+pub(super) fn finish_bits(bits: BitBufferBuilder) -> BooleanBuffer {
+    let (bytes, len) = bits.finish();
+    BooleanBuffer::new(Buffer::from_vec(bytes), 0, len)
+}
 /// The validity of the batch being built, made only once a null comes.
 #[derive(Default)]
 pub(super) struct Batch {
-    validity: Option<BooleanBufferBuilder>,
+    validity: Option<BitBufferBuilder>,
     nulls: usize,
     len: usize,
     pub(super) capacity: usize,
 }
 
 impl Batch {
-    fn validity(&mut self) -> &mut BooleanBufferBuilder {
+    fn validity(&mut self) -> &mut BitBufferBuilder {
         let (len, capacity) = (self.len, self.capacity);
         self.validity.get_or_insert_with(|| {
-            let mut b = BooleanBufferBuilder::new(capacity.max(len));
+            let mut b = BitBufferBuilder::new(capacity.max(len));
             b.append_n(len, true);
             b
         })
@@ -561,31 +567,14 @@ impl Batch {
         let Some(b) = &mut self.validity else {
             return Ok(());
         };
-        let need = b.len().checked_add(n);
-        if need.is_some_and(|need| need <= b.capacity()) {
-            return Ok(());
-        }
-        // The builder has no fallible reserve: grow its buffer instead
-        let len = b.len();
-        let buffer = std::mem::replace(b, BooleanBufferBuilder::new(0)).finish();
-        let mut buffer = buffer
-            .into_inner()
-            .into_mutable()
-            .unwrap_or_else(|shared| MutableBuffer::from(shared.as_slice().to_vec()));
-        let bytes = need.map(|need| need.div_ceil(8).saturating_sub(buffer.len()));
-        let r = match bytes {
-            Some(bytes) => buffer.try_reserve(bytes).map_err(|e| e.to_string()),
-            None => Err("overflow".to_string()),
-        };
-        *b = BooleanBufferBuilder::new_from_buffer(buffer, len);
-        r.map_err(|e| ParquetError::General(format!("cannot allocate {n} validity bits: {e}")))
+        Ok(b.try_reserve(n)?)
     }
 
     pub(super) fn take(&mut self) -> (usize, Option<NullBuffer>) {
         let len = std::mem::take(&mut self.len);
         let nulls = std::mem::take(&mut self.nulls);
-        let validity = self.validity.take().map(|mut b| {
-            let b = b.finish();
+        let validity = self.validity.take().map(|b| {
+            let b = finish_bits(b);
             debug_assert_eq!(b.len(), len);
             debug_assert_eq!(b.len() - b.count_set_bits(), nulls);
             // SAFETY: `nulls` counts the unset bits appended to the builder
@@ -605,7 +594,7 @@ pub(super) struct SelectCtx<'a, 'l> {
     pub(super) levels: &'a mut LevelDecoder<'l>,
     pub(super) page: &'a PageCtx<'a>,
     pub(super) sel: &'a MaskSlice<'a>,
-    pub(super) scratch: &'a mut BooleanBufferBuilder,
+    pub(super) scratch: &'a mut BitBufferBuilder,
     pub(super) scratch_keys: &'a mut Vec<u32>,
     pub(super) batch: &'a mut Batch,
 }

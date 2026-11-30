@@ -33,11 +33,12 @@
 //! array, with `T::default()` at the null slots.
 
 use arrow_buffer::bit_chunk_iterator::BitChunks;
-use arrow_buffer::{BooleanBufferBuilder, i256};
+use arrow_buffer::i256;
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::bitmap::BitBufferBuilder;
 
 use super::PlainValue;
-use crate::buffers::{reserve, reserve_bits};
+use crate::buffers::reserve;
 use crate::spread::{Validity, scatter, scatter_dense};
 use crate::validity::{compact, count_set_bits};
 
@@ -470,7 +471,7 @@ pub fn decode_bool(
     input: &[u8],
     bit_offset: usize,
     n: usize,
-    out: &mut BooleanBufferBuilder,
+    out: &mut BitBufferBuilder,
 ) -> Result<usize> {
     let end = bit_offset
         .checked_add(n)
@@ -481,7 +482,7 @@ pub fn decode_bool(
                 input.len()
             ))
         })?;
-    reserve_bits(out, n)?;
+    out.try_reserve(n)?;
     out.append_packed_range(bit_offset..end, input);
     Ok(end)
 }
@@ -915,7 +916,7 @@ mod tests {
             assert!(decode_decimal(&page, n, 17, &mut c).is_err());
             assert!(decode_fixed_map(&page, n, &mut c, |v: [u8; 5]| v[0].into()).is_err());
             assert_eq!(c, [1]);
-            let mut bits = BooleanBufferBuilder::new(0);
+            let mut bits = BitBufferBuilder::new(0);
             bits.append(true);
             assert!(decode_bool(&page, 3, n.max(400), &mut bits).is_err());
             assert_eq!(bits.len(), 1);
@@ -1012,13 +1013,13 @@ mod tests {
             let n = rng.random_range(0..300);
             let bools: Vec<bool> = (0..n).map(|_| rng.random()).collect();
             let lead = rng.random_range(0..20);
-            let mut page = BooleanBufferBuilder::new(lead + n);
+            let mut page = BitBufferBuilder::new(lead + n);
             page.append_n(lead, true);
             page.append_slice(&bools);
             let page = page.as_slice().to_vec();
 
             let have = rng.random_range(0..20);
-            let mut out = BooleanBufferBuilder::new(0);
+            let mut out = BitBufferBuilder::new(0);
             out.append_n(have, true);
             let split = rng.random_range(0..=n);
             let mid = decode_bool(&page, lead, split, &mut out).unwrap();
@@ -1027,17 +1028,17 @@ mod tests {
                 decode_bool(&page, mid, n - split, &mut out).unwrap(),
                 lead + n
             );
-            let got = out.finish();
+            let got = out;
             assert_eq!(got.len(), have + n);
-            assert!((0..have).all(|i| got.value(i)));
-            assert!((0..n).all(|i| got.value(have + i) == bools[i]));
+            assert!((0..have).all(|i| got.get_bit(i)));
+            assert!((0..n).all(|i| got.get_bit(have + i) == bools[i]));
 
-            let mut out = BooleanBufferBuilder::new(0);
+            let mut out = BitBufferBuilder::new(0);
             let too_many = page.len() * 8 - lead + 1;
             assert!(decode_bool(&page, lead, too_many, &mut out).is_err());
             assert!(out.is_empty());
         }
-        let mut out = BooleanBufferBuilder::new(0);
+        let mut out = BitBufferBuilder::new(0);
         assert!(decode_bool(&[0], usize::MAX, 2, &mut out).is_err());
         assert!(decode_bool(&[0], 0, usize::MAX, &mut out).is_err());
     }

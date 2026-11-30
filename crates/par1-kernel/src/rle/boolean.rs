@@ -9,8 +9,8 @@
 //! bit-packed, at most 63 per run. At the end, fewer than 8 values join the
 //! open bit-packed run, padded, or else become an RLE run if they are equal.
 
-use arrow_buffer::BooleanBufferBuilder;
-use arrow_buffer::bit_chunk_iterator::BitChunks;
+use par1_ir::bit::BitChunks;
+use par1_ir::bitmap::BitBufferBuilder;
 
 use par1_format::errors::Result;
 use par1_format::thrift::{varint_len, write_varint};
@@ -262,7 +262,7 @@ impl<'a> RleBoolDecoder<'a> {
 
     /// Appends the next `n` values to `out` and returns how many are true; fails
     /// if the page holds fewer values.
-    pub fn decode(&mut self, n: usize, out: &mut BooleanBufferBuilder) -> Result<usize> {
+    pub fn decode(&mut self, n: usize, out: &mut BitBufferBuilder) -> Result<usize> {
         self.decoder.decode_bits(n, out)
     }
 
@@ -337,7 +337,7 @@ mod tests {
             let mut page = encode_page(&bits);
             page.extend_from_slice(&[0xFF; 3]);
             let mut dec = RleBoolDecoder::new(&page).unwrap();
-            let mut out = BooleanBufferBuilder::new(0);
+            let mut out = BitBufferBuilder::new(0);
             let lead = rng.random_range(0..10);
             out.append_n(lead, false);
             let mut pos = 0;
@@ -355,11 +355,11 @@ mod tests {
                 pos += k;
             }
 
-            let got = out.finish();
+            let got = out;
             assert!(got.iter().skip(lead).eq(bits.iter().copied()));
 
             // At most the padding of the last group remains
-            assert!(dec.decode(8, &mut BooleanBufferBuilder::new(0)).is_err());
+            assert!(dec.decode(8, &mut BitBufferBuilder::new(0)).is_err());
         }
     }
 
@@ -373,13 +373,13 @@ mod tests {
         assert!(
             RleBoolDecoder::new(&[0, 0, 0, 0])
                 .unwrap()
-                .decode(1, &mut BooleanBufferBuilder::new(0))
+                .decode(1, &mut BitBufferBuilder::new(0))
                 .is_err()
         );
 
         // An RLE value other than 0 and 1
         let mut dec = RleBoolDecoder::new(&[2, 0, 0, 0, 2, 2]).unwrap();
-        assert!(dec.decode(1, &mut BooleanBufferBuilder::new(0)).is_err());
+        assert!(dec.decode(1, &mut BitBufferBuilder::new(0)).is_err());
 
         let bits: Vec<bool> = (0..500)
             .map(|i| i % 3 == 0 || (100..300).contains(&i))
@@ -387,14 +387,14 @@ mod tests {
         let page = encode_page(&bits);
         for len in 0..page.len() {
             if let Ok(mut dec) = RleBoolDecoder::new(&page[..len]) {
-                let _ = dec.decode(500, &mut BooleanBufferBuilder::new(0));
+                let _ = dec.decode(500, &mut BitBufferBuilder::new(0));
             }
 
             let mut bad = page.clone();
             bad[len] ^= 1 << rng.random_range(0..8);
             if let Ok(mut dec) = RleBoolDecoder::new(&bad) {
                 let _ = dec.clone().skip(500);
-                let _ = dec.decode(500, &mut BooleanBufferBuilder::new(0));
+                let _ = dec.decode(500, &mut BitBufferBuilder::new(0));
             }
         }
     }
@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn errors_leave_outputs_unchanged() {
         let page = encode_page(&[true, false, true, true, false]);
-        let mut out = BooleanBufferBuilder::new(0);
+        let mut out = BitBufferBuilder::new(0);
         out.append_slice(&[false, true]);
         for n in [9, usize::MAX] {
             let mut dec = RleBoolDecoder::new(&page).unwrap();
