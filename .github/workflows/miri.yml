@@ -1,0 +1,77 @@
+name: Miri
+
+# Runs the par1-kernel tests under Miri, which reports undefined behavior in
+# the kernel's unsafe code. scripts/miri holds the commands, flags and the
+# pinned nightly, and runs the same thing locally.
+#
+# Only changes that can alter the result trigger it: the kernel, the
+# workspace crates it depends on, the lock file and the Miri setup. It is not
+# a required check, so skipping it on other changes blocks nothing. There is
+# no schedule: with the nightly pinned, unchanged code gives the same result.
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/par1-kernel/**
+      - crates/par1-format/**
+      - Cargo.toml
+      - Cargo.lock
+      - .config/nextest.toml
+      - scripts/miri
+      - .github/workflows/miri.yml
+  pull_request:
+    paths:
+      - crates/par1-kernel/**
+      - crates/par1-format/**
+      - Cargo.toml
+      - Cargo.lock
+      - .config/nextest.toml
+      - scripts/miri
+      - .github/workflows/miri.yml
+  workflow_dispatch:
+
+# A newer push to the same branch or pull request replaces the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# No RUSTFLAGS here: scripts/miri sets them per variant, and a value from the
+# environment would replace them.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  # x86_64 with default features runs the SSE2 and portable paths, x86_64 with
+  # AVX2/BMI2/POPCNT the runtime-dispatched ones (under Miri the feature checks
+  # see only compile-time features), aarch64 the NEON paths. Miri interprets
+  # every target on this x86_64 host.
+  miri:
+    name: Miri (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    # A variant takes 15 to 25 minutes.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [x86_64, avx2, aarch64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      # The nightly pinned in scripts/miri, not the stable one that
+      # rust-toolchain.toml names.
+      - name: Install Rust
+        run: >-
+          rustup toolchain install "$(scripts/miri toolchain)"
+          --profile minimal --component miri,rust-src --no-self-update
+      - name: Install nextest
+        uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c  # v2.90.7
+        with:
+          tool: nextest
+      - name: Miri
+        run: scripts/miri ${{ matrix.variant }}

@@ -1,0 +1,173 @@
+#!/bin/sh
+# Run the par1-kernel tests under Miri, as the Miri workflow in CI does.
+#
+# Miri interprets the tests and reports undefined behavior in the kernel's
+# unsafe code (out-of-bounds or misaligned accesses, invalid pointer
+# provenance, uninitialized reads) that native test runs cannot see. Each
+# test runs in its own interpreter through cargo-nextest, so one failure
+# does not stop the rest.
+#
+# Variants:
+#   x86_64    x86_64-unknown-linux-gnu, default target features: the SSE2
+#             and portable paths.
+#   avx2      x86_64-unknown-linux-gnu with +avx2,+bmi2,+popcnt: the
+#             runtime-dispatched paths. Under Miri `is_x86_feature_detected!`
+#             is true only for features enabled at compile time, so this
+#             build is the only way these paths are interpreted.
+#   aarch64   aarch64-unknown-linux-gnu: the NEON paths.
+#   all       The three above in sequence (the default). A failing variant
+#             does not stop the next one; the exit status is non-zero if
+#             any failed.
+# Other targets are interpreted on any host; no cross toolchain is needed.
+# Each takes about 8 minutes on an 8-core Apple Silicon machine with three
+# interpreters at a time, a few minutes more on the first build.
+#
+# Usage:
+#   scripts/miri [x86_64|avx2|aarch64|all] [nextest args...]
+#   scripts/miri toolchain        Print the pinned nightly (used by CI)
+#   scripts/miri -h | --help
+#
+#   Arguments after the variant go to `cargo nextest run`, e.g. filters or
+#   options (`-j`):
+#     scripts/miri avx2 levels::nested
+#     scripts/miri aarch64 -j 2 dict::
+#
+# Parallelism: nextest runs one interpreter per core by default. To share
+# the machine, cap it with `-j N` or NEXTEST_TEST_THREADS, and lower the
+# priority:
+#   NEXTEST_TEST_THREADS=3 nice -n 10 scripts/miri
+#
+# Miri flags: -Zmiri-symbolic-alignment-check (alignment is checked
+# against the type, not against where the allocator happened to place the
+# buffer) and -Zmiri-strict-provenance (no integer-to-pointer casts).
+#
+# Environment:
+#   MIRIFLAGS          Appended to the flags above (e.g. -Zmiri-seed=1).
+#   CARGO_TARGET_DIR   Base directory (default: <repo>/target); each variant
+#                      builds in its own `miri-<variant>` directory below it,
+#                      since their RUSTFLAGS differ.
+#   RUSTFLAGS is set per variant and replaces any value in the environment.
+#
+# Per-test timeout: the `default-miri` profile in `.config/nextest.toml`,
+# which nextest selects by itself under Miri.
+#
+# Toolchain: Miri needs nightly, pinned below so that a new nightly (new
+# Miri checks, new lints) cannot change the result of unchanged code. CI
+# reads the pin from this script (`scripts/miri toolchain`); the
+# repository's `rust-toolchain.toml` (stable) is not involved. To bump it,
+# set MIRI_TOOLCHAIN to a newer nightly-YYYY-MM-DD (it holds the nightly
+# built from the previous day's commit; `rustup toolchain install` refuses
+# a date that lacks `miri`), install it with the command the script
+# prints, run `scripts/miri`, and commit the change with any fixes.
+
+set -eu
+
+MIRI_TOOLCHAIN="nightly-2026-11-21"
+BASE_MIRIFLAGS="-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance"
+
+log() {
+    printf '[miri] %s\n' "$*" >&2
+}
+
+die() {
+    printf '[miri] ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    # Print the header comment, without the shebang and the `# ` prefix.
+    sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
+}
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+# Fails with the command that installs what is missing.
+check_toolchain() {
+    install_cmd="rustup toolchain install ${MIRI_TOOLCHAIN} --profile minimal --component miri,rust-src"
+    command -v rustup >/dev/null 2>&1 || die "rustup not found (https://rustup.rs)"
+    if ! rustup toolchain list | grep -q "^${MIRI_TOOLCHAIN}-"; then
+        die "toolchain ${MIRI_TOOLCHAIN} is not installed. Install it with:
+    ${install_cmd}"
+    fi
+    installed="$(rustup component list --toolchain "${MIRI_TOOLCHAIN}" --installed)"
+    for component in miri rust-src; do
+        if ! printf '%s\n' "${installed}" | grep -q "^${component}"; then
+            die "component ${component} of ${MIRI_TOOLCHAIN} is not installed. Install it with:
+    ${install_cmd}"
+        fi
+    done
+    if ! cargo "+${MIRI_TOOLCHAIN}" nextest --version >/dev/null 2>&1; then
+        die "cargo-nextest not found. Install it with:
+    cargo install --locked cargo-nextest"
+    fi
+}
+
+# run_variant <variant> [nextest args...]
+run_variant() {
+    variant="$1"
+    shift
+    case "${variant}" in
+        x86_64)
+            target="x86_64-unknown-linux-gnu"
+            rustflags=""
+            ;;
+        avx2)
+            target="x86_64-unknown-linux-gnu"
+            rustflags="-Ctarget-feature=+avx2,+bmi2,+popcnt"
+            ;;
+        aarch64)
+            target="aarch64-unknown-linux-gnu"
+            rustflags=""
+            ;;
+        *)
+            die "unknown variant: ${variant} (expected x86_64, avx2, aarch64 or all; see --help)"
+            ;;
+    esac
+    log "${variant}: ${target} RUSTFLAGS='${rustflags}'"
+    # A subshell keeps the exports from reaching the next variant. In `all`
+    # it runs as the left side of `||`, where `set -e` does not apply.
+    (
+        cd "${REPO_ROOT}" || exit 1
+        unset CARGO_ENCODED_RUSTFLAGS
+        RUSTFLAGS="${rustflags}"
+        MIRIFLAGS="${BASE_MIRIFLAGS}${MIRIFLAGS:+ ${MIRIFLAGS}}"
+        CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/miri-${variant}"
+        export RUSTFLAGS MIRIFLAGS CARGO_TARGET_DIR
+        exec cargo "+${MIRI_TOOLCHAIN}" miri nextest run \
+            -p par1-kernel --target "${target}" --locked --no-fail-fast "$@"
+    )
+}
+
+variant="${1:-all}"
+if [ $# -gt 0 ]; then
+    shift
+fi
+
+case "${variant}" in
+    -h|--help|help)
+        usage
+        exit 0
+        ;;
+    toolchain)
+        printf '%s\n' "${MIRI_TOOLCHAIN}"
+        exit 0
+        ;;
+    x86_64|avx2|aarch64)
+        check_toolchain
+        run_variant "${variant}" "$@"
+        ;;
+    all)
+        check_toolchain
+        failed=""
+        for v in x86_64 avx2 aarch64; do
+            run_variant "${v}" "$@" || failed="${failed} ${v}"
+        done
+        if [ -n "${failed}" ]; then
+            die "failed variants:${failed}"
+        fi
+        log "all variants passed"
+        ;;
+    *)
+        die "unknown variant: ${variant} (expected x86_64, avx2, aarch64 or all; see --help)"
+        ;;
+esac
