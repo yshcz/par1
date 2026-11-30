@@ -23,17 +23,22 @@
 //! known before it is reserved.
 
 use arrow_array::{ArrayRef, OffsetSizeTrait};
-use arrow_buffer::{Buffer, NullBuffer};
+use arrow_buffer::{BooleanBufferBuilder, Buffer, NullBuffer};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_kernel::dict::gather::{OffsetDictionary, ViewDictionary};
+use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::decode_bytes::{Taken, each, view_of};
 use par1_kernel::rle::HybridDecoder;
 
 use super::super::chunk::{
-    ByteValues, DictionaryCtx, Family, Indices, PageCtx, Slots, Values, indices, reserve, rest,
+    Batch, ByteValues, DictEmit, DictionaryCtx, Family, Indices, Lossy, PageCtx, SelectPage, Slots,
+    Values, indices, reserve, rest,
 };
-use super::{MAX_BUILT_BYTES, Offsets, Views, takes_one};
+use super::{
+    MAX_BUILT_BYTES, Offsets, Views, max_offset, select_delta_bytes, select_plain_bytes, takes_one,
+};
+use crate::selection::MaskSlice;
 
 #[cold]
 fn overflow(bytes: usize, of: &str) -> ParquetError {
@@ -67,14 +72,6 @@ fn write_replaced(value: &[u8], len: usize, out: &mut Vec<u8>) -> Result<()> {
     reserve(out, len)?;
     replaced(value, |piece| out.extend_from_slice(piece));
     Ok(())
-}
-
-/// The largest offset `O` holds.
-fn max_offset<O: OffsetSizeTrait>() -> usize {
-    match O::IS_LARGE {
-        true => usize::try_from(i64::MAX).unwrap_or(usize::MAX),
-        false => i32::MAX as usize,
-    }
 }
 
 /// Appends `value`, replaced, to the offsets and values of an array if its
@@ -272,6 +269,116 @@ impl<O: OffsetSizeTrait> Family for LossyOffsets<O> {
             Values::Encoded(Indices { indices, .. }) => Some(indices),
             _ => None,
         }
+    }
+
+    fn dictionary_array(
+        &mut self,
+        body: &Buffer,
+        n: usize,
+    ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
+        let saved = self.inner.max_bytes;
+        self.inner.max_bytes = usize::MAX;
+        let res = (|| {
+            let mut values = Values::Plain {
+                data: body.as_slice(),
+                pos: 0,
+            };
+            let page = PageCtx {
+                buffer: body,
+                values_start: 0,
+                id: u64::MAX,
+                rows_left: n,
+            };
+            let taken = self.dense(&mut values, &page, n)?;
+            if taken < n {
+                let _ = self.finish(taken, None);
+                return Ok(None);
+            }
+            Ok(Some((self.finish(n, None)?, None)))
+        })();
+        self.inner.max_bytes = saved;
+        res
+    }
+
+    fn select_page<'a>(
+        &mut self,
+        nullable: bool,
+        levels: &mut LevelDecoder<'_>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        page: &PageCtx<'_>,
+        sel: &MaskSlice<'_>,
+        scratch: &mut BooleanBufferBuilder,
+        scratch_keys: &mut Vec<u32>,
+        batch: &mut Batch,
+    ) -> Result<SelectPage> {
+        if matches!(values, Values::Encoded(_)) {
+            return self.inner.select_page(
+                nullable,
+                levels,
+                values,
+                page,
+                sel,
+                scratch,
+                scratch_keys,
+                batch,
+            );
+        }
+
+        let max_off = max_offset::<O>();
+        let limit = self.inner.max_bytes.min(MAX_BUILT_BYTES).min(max_off);
+        reserve(&mut self.inner.offsets, sel.selected())?;
+
+        let push_val = |inner: &mut Offsets<O>, slice: &[u8]| -> Result<DictEmit> {
+            let valid = std::str::from_utf8(slice).is_ok();
+            let len = if valid {
+                slice.len()
+            } else {
+                replaced_len(slice)
+            };
+            if len > limit.saturating_sub(inner.values.len()) {
+                if inner.offsets.len() > 1 {
+                    return Ok(DictEmit::Stop);
+                }
+                if len > max_off.saturating_sub(inner.values.len()) {
+                    return Err(overflow(len, "offsets of the array"));
+                }
+            }
+            reserve(&mut inner.offsets, 1)?;
+            if valid {
+                reserve(&mut inner.values, len)?;
+                inner.values.extend_from_slice(slice);
+            } else {
+                write_replaced(slice, len, &mut inner.values)?;
+            }
+            inner.offsets.push(O::usize_as(inner.values.len()));
+            Ok(DictEmit::Continue)
+        };
+
+        let consumed_rows =
+            match values {
+                Values::Plain { data, pos } => {
+                    select_plain_bytes(nullable, levels, data, pos, sel, scratch, batch, |row| {
+                        match row {
+                            None => {
+                                self.inner.push_null_slot()?;
+                                Ok(DictEmit::Continue)
+                            }
+                            Some((_, slice)) => push_val(&mut self.inner, slice),
+                        }
+                    })?
+                }
+                Values::Other(d) => {
+                    select_delta_bytes(nullable, levels, d, sel, scratch, batch, |row| match row {
+                        None => {
+                            self.inner.push_null_slot()?;
+                            Ok(DictEmit::Continue)
+                        }
+                        Some((_, slice)) => push_val(&mut self.inner, slice),
+                    })?
+                }
+                Values::Encoded(_) => unreachable!(),
+            };
+        Ok(SelectPage::Handled { consumed_rows })
     }
 }
 
@@ -545,6 +652,10 @@ impl Family for LossyViews {
         self.inner.finish(len, nulls)
     }
 
+    fn finish_selected(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
+        self.inner.finish_selected(len, nulls)
+    }
+
     fn dictionary_indices_mut<'a, 'b>(
         values: &'b mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
     ) -> Option<&'b mut HybridDecoder<'a>> {
@@ -552,5 +663,138 @@ impl Family for LossyViews {
             Values::Encoded(Indices { indices, .. }) => Some(indices),
             _ => None,
         }
+    }
+
+    fn dictionary_array(
+        &mut self,
+        body: &Buffer,
+        n: usize,
+    ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
+        let saved = self.inner.max_built;
+        self.inner.max_built = MAX_BUILT_BYTES;
+        let res = (|| {
+            let mut values = Values::Plain {
+                data: body.as_slice(),
+                pos: 0,
+            };
+            let page = PageCtx {
+                buffer: body,
+                values_start: 0,
+                id: u64::MAX,
+                rows_left: n,
+            };
+            let taken = self.dense(&mut values, &page, n)?;
+            if taken < n {
+                let _ = self.finish(taken, None);
+                return Ok(None);
+            }
+            Ok(Some((self.finish(n, None)?, None)))
+        })();
+        self.inner.max_built = saved;
+        res
+    }
+
+    fn select_page<'a>(
+        &mut self,
+        nullable: bool,
+        levels: &mut LevelDecoder<'_>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        page: &PageCtx<'_>,
+        sel: &MaskSlice<'_>,
+        scratch: &mut BooleanBufferBuilder,
+        scratch_keys: &mut Vec<u32>,
+        batch: &mut Batch,
+    ) -> Result<SelectPage> {
+        if matches!(values, Values::Encoded(_)) {
+            return self.inner.select_page(
+                nullable,
+                levels,
+                values,
+                page,
+                sel,
+                scratch,
+                scratch_keys,
+                batch,
+            );
+        }
+
+        reserve(&mut self.inner.views, sel.selected())?;
+        let push_val = |inner: &mut Views, at: Option<usize>, slice: &[u8]| -> Result<DictEmit> {
+            reserve(&mut inner.views, 1)?;
+            let valid = std::str::from_utf8(slice).is_ok();
+            if valid && slice.len() <= 12 {
+                inner.views.push(view_of(slice, 0, 0));
+                return Ok(DictEmit::Continue);
+            }
+            if valid && let Some(at) = at {
+                let offset = page
+                    .values_start
+                    .checked_add(at)
+                    .and_then(|o| u32::try_from(o).ok())
+                    .ok_or_else(|| overflow(slice.len(), "u32 offsets of views"))?;
+                let buf_idx = inner.ensure_page_buffer(page)?;
+                inner.views.push(view_of(slice, buf_idx, offset));
+                return Ok(DictEmit::Continue);
+            }
+            if !valid && replaced_len(slice) <= 12 {
+                inner.views.push(inline_replaced(slice));
+                return Ok(DictEmit::Continue);
+            }
+            let len = if valid {
+                slice.len()
+            } else {
+                replaced_len(slice)
+            };
+            if len > inner.max_built.saturating_sub(inner.built.len()) {
+                if !inner.views.is_empty() {
+                    return Ok(DictEmit::Stop);
+                }
+                if len > (u32::MAX as usize).saturating_sub(inner.built.len()) {
+                    return Err(overflow(len, "offsets of views"));
+                }
+            }
+            let start = inner.built.len();
+            let offset = u32::try_from(start)
+                .ok()
+                .filter(|_| u32::try_from(start + len).is_ok())
+                .ok_or_else(|| overflow(len, "u32 offsets of views"))?;
+            if valid {
+                reserve(&mut inner.built, len)?;
+                inner.built.extend_from_slice(slice);
+            } else {
+                write_replaced(slice, len, &mut inner.built)?;
+            }
+            let buf_idx = inner.built_buffer()?;
+            inner
+                .views
+                .push(view_of(&inner.built[start..], buf_idx, offset));
+            Ok(DictEmit::Continue)
+        };
+
+        let consumed_rows =
+            match values {
+                Values::Plain { data, pos } => {
+                    select_plain_bytes(nullable, levels, data, pos, sel, scratch, batch, |row| {
+                        match row {
+                            None => {
+                                self.inner.views.push(0);
+                                Ok(DictEmit::Continue)
+                            }
+                            Some((at, slice)) => push_val(&mut self.inner, Some(at), slice),
+                        }
+                    })?
+                }
+                Values::Other(d) => {
+                    select_delta_bytes(nullable, levels, d, sel, scratch, batch, |row| match row {
+                        None => {
+                            self.inner.views.push(0);
+                            Ok(DictEmit::Continue)
+                        }
+                        Some((at_opt, slice)) => push_val(&mut self.inner, at_opt, slice),
+                    })?
+                }
+                Values::Encoded(_) => unreachable!(),
+            };
+        Ok(SelectPage::Handled { consumed_rows })
     }
 }

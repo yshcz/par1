@@ -21,6 +21,8 @@ use par1_kernel::rle::{HybridDecoder, Run};
 use par1_kernel::spread::Validity;
 
 use super::page::{DataHeader, DataKind, DictionaryHeader, Page, PageMetrics, Pages, SparsePage};
+use crate::compact::compact_array;
+use crate::selection::{MaskSlice, WindowSelection};
 
 /// The values section of a data page, with the position of the next value:
 /// PLAIN, in the dictionary (or boolean `RLE`) encoding of its [`Family`],
@@ -767,11 +769,195 @@ pub(super) trait Family: Send + 'static {
     ) -> Option<&'b mut HybridDecoder<'a>> {
         None
     }
+
+    /// Optional encoding-specialized scattered selective decode for `sel.len()`
+    /// rows of the current data page (`sel.len() <= page.rows_left`).
+    ///
+    /// When [`SelectPage::Handled`] is returned, `levels`, `values`, `batch`,
+    /// and `self` have advanced by `consumed_rows` window rows (with only
+    /// selected rows emitted into `self` and `batch`). When
+    /// [`SelectPage::Fallback`] is returned, zero state was modified.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal page-level selective decode hook reusing chunk scratch"
+    )]
+    fn select_page<'a>(
+        &mut self,
+        _nullable: bool,
+        _levels: &mut LevelDecoder<'_>,
+        _values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        _page: &PageCtx<'_>,
+        _sel: &MaskSlice<'_>,
+        _scratch: &mut BooleanBufferBuilder,
+        _scratch_keys: &mut Vec<u32>,
+        _batch: &mut Batch,
+    ) -> Result<SelectPage> {
+        Ok(SelectPage::Fallback)
+    }
+
+    /// Finishes a selective batch (e.g. compacting sparse byte-view buffers).
+    fn finish_selected(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
+        self.finish(len, nulls)
+    }
+}
+
+/// Outcome of [`Family::select_page`].
+pub(super) enum SelectPage {
+    /// Specialized scattered fast path consumed `consumed_rows` window rows.
+    Handled { consumed_rows: usize },
+    /// No specialized scattered fast path applies; zero rows were consumed.
+    Fallback,
+}
+
+/// Control flow for emitting one selected dictionary value inside
+/// [`select_dict_indices`].
+pub(super) enum DictEmit {
+    /// Emitted the value; continue scanning.
+    Continue,
+    /// Batch budget reached before emitting this value; stop before this row.
+    Stop,
+}
+
+/// Shared 64-bit word-mask dictionary selection driver:
+/// - Coalesces consecutive all-zero 64-bit mask words into one
+///   [`HybridDecoder::skip`].
+/// - For non-zero mask words, decodes validity, skips keys when all selected
+///   rows in the word are null, otherwise unpacks at most 64 keys and invokes
+///   `on_null` / `on_valid` only for selected rows.
+/// - Rewinds `levels` and `indices` to the exact row if `on_valid` returns
+///   [`DictEmit::Stop`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared zero-allocation selective dictionary driver reusing caller scratch"
+)]
+pub(super) fn select_dict_indices(
+    nullable: bool,
+    levels: &mut LevelDecoder<'_>,
+    indices: &mut HybridDecoder<'_>,
+    dict_len: usize,
+    sel: &MaskSlice<'_>,
+    scratch: &mut BooleanBufferBuilder,
+    scratch_keys: &mut Vec<u32>,
+    batch: &mut Batch,
+    mut emit: impl FnMut(Option<u32>) -> Result<DictEmit>,
+) -> Result<usize> {
+    let total = sel.len();
+    let mut pos = 0usize;
+    while pos < total {
+        let mut zero_rows = 0usize;
+        while pos + zero_rows < total {
+            let (w, width) = sel.word_at(pos + zero_rows);
+            if w != 0 {
+                break;
+            }
+            zero_rows += width;
+        }
+        if zero_rows > 0 {
+            let valid = if nullable {
+                levels.count_max(zero_rows)?
+            } else {
+                zero_rows
+            };
+            if valid > 0 {
+                indices.skip(valid)?;
+            }
+            pos += zero_rows;
+            if pos >= total {
+                break;
+            }
+        }
+
+        let (w, width) = sel.word_at(pos);
+        debug_assert!(w != 0 && width > 0);
+        let saved_levels = nullable.then(|| levels.clone());
+        let v_word = if nullable {
+            scratch.truncate(0);
+            let nulls = levels.decode_validity(width, scratch)?;
+            if nulls == 0 {
+                low_bits(width as u32)
+            } else if nulls == width {
+                0
+            } else {
+                read_u64_le(scratch.as_slice(), 0) & low_bits(width as u32)
+            }
+        } else {
+            low_bits(width as u32)
+        };
+        let valid = v_word.count_ones() as usize;
+        let sel_valid = w & v_word;
+        if sel_valid == 0 {
+            if valid > 0 {
+                indices.skip(valid)?;
+            }
+            let sel_count = w.count_ones() as usize;
+            for _ in 0..sel_count {
+                let _ = emit(None)?;
+            }
+            batch.null(sel_count);
+            pos += width;
+            continue;
+        }
+
+        let saved_indices = indices.clone();
+        scratch_keys.clear();
+        indices.decode_checked(valid, u32::MAX, scratch_keys)?;
+
+        let mut bits = w;
+        let mut out_valid_word = 0u64;
+        let mut out_count = 0usize;
+        let mut stopped_at: Option<(usize, usize)> = None;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if ((v_word >> bit) & 1) == 0 {
+                let _ = emit(None)?;
+                out_count += 1;
+            } else {
+                let dense_idx = (v_word & ((1u64 << bit) - 1)).count_ones() as usize;
+                let key = scratch_keys[dense_idx];
+                if key as usize >= dict_len {
+                    return Err(ParquetError::General(format!(
+                        "dictionary index {key} out of bounds for dictionary of length {dict_len}"
+                    )));
+                }
+                match emit(Some(key))? {
+                    DictEmit::Continue => {
+                        out_valid_word |= 1u64 << out_count;
+                        out_count += 1;
+                    }
+                    DictEmit::Stop => {
+                        stopped_at = Some((bit, dense_idx));
+                        break;
+                    }
+                }
+            }
+        }
+        if out_count > 0 {
+            batch.append_word(out_valid_word, out_count);
+        }
+        if let Some((stop_bit, stop_dense)) = stopped_at {
+            if let Some(mut lv) = saved_levels {
+                if stop_bit > 0 {
+                    lv.skip(stop_bit)?;
+                }
+                *levels = lv;
+            }
+            *indices = saved_indices;
+            if stop_dense > 0 {
+                indices.skip(stop_dense)?;
+            }
+            return Ok(pos + stop_bit);
+        }
+        pos += width;
+    }
+    Ok(total)
 }
 
 /// The operations of a column chunk reader, whatever its family.
 pub(super) trait ChunkDecode: Send {
     fn read(&mut self, n: usize) -> Result<ArrayRef>;
+    /// Selectively reads `sel`, returning `(array_of_selected_rows_in_consumed_prefix, consumed_window_rows)`.
+    fn read_selected(&mut self, sel: &WindowSelection) -> Result<(ArrayRef, usize)>;
     fn skip(&mut self, n: usize) -> Result<usize>;
     /// Evaluates `IsNull` (`keep_nulls = true`) or `IsNotNull` (`keep_nulls = false`)
     /// on the next `n` rows without decoding values, advancing the cursor by
@@ -1217,6 +1403,35 @@ impl Batch {
         self.validity().append_n(n, false);
         self.nulls += n;
         self.len += n;
+    }
+
+    /// Appends `width` validity bits packed in the low bits of `word`.
+    #[inline]
+    pub(super) fn append_word(&mut self, word: u64, width: usize) {
+        if width == 0 {
+            return;
+        }
+        let ones = (word & low_bits(width as u32)).count_ones() as usize;
+        if ones == width {
+            self.valid(width);
+        } else if ones == 0 {
+            self.null(width);
+        } else {
+            self.validity()
+                .append_word(word & low_bits(width as u32), width);
+            self.nulls += width - ones;
+            self.len += width;
+        }
+    }
+
+    /// Appends one validity bit (`true` = valid, `false` = null).
+    #[inline]
+    pub(super) fn push_valid(&mut self, valid: bool) {
+        if valid {
+            self.valid(1);
+        } else {
+            self.null(1);
+        }
     }
 
     /// Appends the first `rows` bits of `bits`, of which `valid` are set.
@@ -1743,6 +1958,10 @@ impl<F: Family> Chunk<F> {
     }
 
     fn read_rows(&mut self, n: usize) -> Result<ArrayRef> {
+        self.read_rows_with(n, false)
+    }
+
+    fn read_rows_with(&mut self, n: usize, compact_views: bool) -> Result<ArrayRef> {
         let n = n
             .min(usize::try_from(self.rows_left).unwrap_or(usize::MAX))
             .min(self.family.max_rows());
@@ -1795,7 +2014,350 @@ impl<F: Family> Chunk<F> {
         self.rows_left -= done as u64;
         let (len, nulls) = self.batch.take();
         debug_assert_eq!(len, done);
-        self.family.finish(len, nulls)
+        if compact_views {
+            self.family.finish_selected(len, nulls)
+        } else {
+            self.family.finish(len, nulls)
+        }
+    }
+
+    fn read_selected_rows(&mut self, sel: &WindowSelection) -> Result<(ArrayRef, usize)> {
+        match sel {
+            WindowSelection::All(n) => {
+                let arr = self.read_rows_with(*n, true)?;
+                let consumed = arr.len();
+                return Ok((arr, consumed));
+            }
+            WindowSelection::None(n) => {
+                let skipped = self.skip_rows(*n)?;
+                let arr = self.family.finish(0, None)?;
+                return Ok((arr, skipped));
+            }
+            WindowSelection::Mask { .. } => {}
+        }
+
+        let avail = usize::try_from(self.rows_left).unwrap_or(usize::MAX);
+        let mut total = sel.len().min(avail);
+        if total == 0 {
+            return Ok((self.family.finish(0, None)?, 0));
+        }
+
+        let mut full_mask = sel
+            .as_mask_slice()
+            .expect("Mask variant")
+            .subslice(0, total);
+        if full_mask.is_empty() {
+            let skipped = self.skip_rows(total)?;
+            return Ok((self.family.finish(0, None)?, skipped));
+        }
+
+        let max_rows = self.family.max_rows();
+        if full_mask.selected() > max_rows {
+            total = full_mask.prefix_for_selected(max_rows);
+            full_mask = full_mask.subslice(0, total);
+        }
+
+        let reserve = full_mask.selected().min(MAX_RESERVE);
+        self.family.reserve(reserve)?;
+        self.batch.capacity = reserve;
+
+        if sel.avg_run_len() >= 32.0 {
+            return self.read_selected_clustered(sel, total);
+        }
+        self.read_selected_scattered(full_mask, total)
+    }
+
+    /// Clustered selective decode (`avg_run >= 32`): skips unselected gaps via
+    /// [`Self::skip_rows`] and decodes selected runs directly via
+    /// [`Self::read_page`], stopping immediately on any short read.
+    fn read_selected_clustered(
+        &mut self,
+        sel: &WindowSelection,
+        total: usize,
+    ) -> Result<(ArrayRef, usize)> {
+        let mut consumed = 0usize;
+        let mut short_read = false;
+
+        'runs: for run in sel.iter_runs() {
+            let run_start = run.start.min(total);
+            let run_end = run.end.min(total);
+            if run_start >= run_end {
+                break;
+            }
+            if run_start > consumed {
+                let gap = run_start - consumed;
+                let skipped = self.skip_rows(gap)?;
+                consumed += skipped;
+                if skipped < gap {
+                    short_read = true;
+                    break;
+                }
+            }
+            let mut run_done = 0usize;
+            let run_len = run_end - run_start;
+            while run_done < run_len {
+                if self.fast_page.is_some() {
+                    self.materialize_fast_page()?;
+                }
+                self.flush_deferred_value_skips()?;
+                let page_rows = self.page.as_ref().map_or(0, |p| p.rows_left);
+                if page_rows == 0 {
+                    self.page = None;
+                    match self.next_data_page()? {
+                        Some(header) => {
+                            if let Some(loc) = header.location
+                                && loc.first_row_index != self.cursor_row
+                            {
+                                return Err(ParquetError::General(format!(
+                                    "sparse page {} starts at row {}, expected row {}",
+                                    loc.page_ordinal, loc.first_row_index, self.cursor_row
+                                )));
+                            }
+                            if header.rows == 0 {
+                                continue;
+                            }
+                            self.load(&header)?;
+                        }
+                        None => {
+                            short_read = true;
+                            break 'runs;
+                        }
+                    }
+                    continue;
+                }
+                let want = (run_len - run_done).min(page_rows);
+                let got = self.read_page(want)?;
+                run_done += got;
+                consumed += got;
+                self.cursor_row += got as u64;
+                self.rows_left -= got as u64;
+                if self.page.as_ref().is_some_and(|p| p.rows_left == 0) {
+                    self.page = None;
+                }
+                if got < want {
+                    short_read = true;
+                    break 'runs;
+                }
+            }
+        }
+
+        if !short_read && consumed < total {
+            let trail = total - consumed;
+            let skipped = self.skip_rows(trail)?;
+            consumed += skipped;
+        }
+
+        if consumed == 0 && total > 0 {
+            return Err(ParquetError::General(format!(
+                "column chunk read no row of the {} it has left",
+                self.rows_left
+            )));
+        }
+        let (len, nulls) = self.batch.take();
+        let arr = self.family.finish_selected(len, nulls)?;
+        Ok((arr, consumed))
+    }
+
+    /// Scattered selective decode (`avg_run < 32`): skips whole unselected
+    /// pages without decompression, invokes encoding-specialized
+    /// [`Family::select_page`] fast paths, and falls back per-page to trimmed
+    /// [`Self::read_page`] + [`compact_array`] for other encodings.
+    fn read_selected_scattered(
+        &mut self,
+        full_mask: MaskSlice<'_>,
+        total: usize,
+    ) -> Result<(ArrayRef, usize)> {
+        let mut consumed = 0usize;
+
+        while consumed < total {
+            if let Some(fp) = &self.fast_page {
+                let fp_left = fp.rows_left();
+                if fp_left == 0 {
+                    if let Some(FastPage::Header {
+                        count_as_skipped: true,
+                        ..
+                    }) = self.fast_page.take()
+                    {
+                        self.pages.record_page_skipped();
+                    }
+                    continue;
+                }
+                let span = fp_left.min(total - consumed);
+                if full_mask.subslice(consumed, span).is_empty() {
+                    let s = self.skip_rows(span)?;
+                    consumed += s;
+                    if s < span {
+                        break;
+                    }
+                    continue;
+                }
+                self.materialize_fast_page()?;
+            }
+
+            let page_rows = self.page.as_ref().map_or(0, |p| p.rows_left);
+            if page_rows == 0 {
+                self.page = None;
+                let Some(header) = self.next_data_page()? else {
+                    if self.pages.is_sparse()
+                        && full_mask.subslice(consumed, total - consumed).is_empty()
+                    {
+                        let s = self.skip_rows(total - consumed)?;
+                        consumed += s;
+                    }
+                    break;
+                };
+                if let Some(loc) = header.location {
+                    if loc.first_row_index > self.cursor_row {
+                        let gap = usize::try_from(loc.first_row_index - self.cursor_row)
+                            .unwrap_or(usize::MAX);
+                        let gap_in_win = gap.min(total - consumed);
+                        if !full_mask.subslice(consumed, gap_in_win).is_empty() {
+                            return Err(ParquetError::General(format!(
+                                "sparse page {} starts at row {}, expected row {}",
+                                loc.page_ordinal, loc.first_row_index, self.cursor_row
+                            )));
+                        }
+                        self.stashed = Some(header);
+                        let s = self.skip_rows(gap_in_win)?;
+                        consumed += s;
+                        if s < gap_in_win {
+                            break;
+                        }
+                        continue;
+                    } else if loc.first_row_index < self.cursor_row {
+                        return Err(ParquetError::General(format!(
+                            "sparse page {} starts at row {}, expected row {}",
+                            loc.page_ordinal, loc.first_row_index, self.cursor_row
+                        )));
+                    }
+                }
+                if header.rows == 0 {
+                    continue;
+                }
+                let span = header.rows.min(total - consumed);
+                let page_mask = full_mask.subslice(consumed, span);
+                if page_mask.is_empty() && header.rows <= total - consumed {
+                    consumed += header.rows;
+                    self.cursor_row += header.rows as u64;
+                    self.rows_left -= header.rows as u64;
+                    self.pages.record_page_skipped();
+                    continue;
+                }
+                if page_mask.is_empty() {
+                    self.stashed = Some(header);
+                    let s = self.skip_rows(span)?;
+                    consumed += s;
+                    break;
+                }
+                self.load(&header)?;
+                continue;
+            }
+
+            let span = page_rows.min(total - consumed);
+            let page_mask = full_mask.subslice(consumed, span);
+            if page_mask.is_empty() {
+                let s = self.skip_rows(span)?;
+                consumed += s;
+                if s < span {
+                    break;
+                }
+                continue;
+            }
+
+            self.flush_deferred_value_skips()?;
+            let outcome = {
+                let Self {
+                    page,
+                    family,
+                    scratch,
+                    scratch_keys,
+                    batch,
+                    nullable,
+                    ..
+                } = self;
+                let page = page.as_mut().expect("loaded above");
+                let ctx = PageCtx {
+                    buffer: &page.buffer,
+                    values_start: page.values_start,
+                    id: page.id,
+                    rows_left: page.rows_left,
+                };
+                family.select_page(
+                    *nullable,
+                    &mut page.levels,
+                    &mut page.values,
+                    &ctx,
+                    &page_mask,
+                    scratch,
+                    scratch_keys,
+                    batch,
+                )?
+            };
+
+            match outcome {
+                SelectPage::Handled { consumed_rows } => {
+                    if consumed_rows > 0 {
+                        let page = self.page.as_mut().expect("loaded above");
+                        page.rows_left -= consumed_rows;
+                        consumed += consumed_rows;
+                        self.cursor_row += consumed_rows as u64;
+                        self.rows_left -= consumed_rows as u64;
+                        if page.rows_left == 0 {
+                            self.page = None;
+                        }
+                    }
+                    if consumed_rows < span {
+                        break;
+                    }
+                }
+                SelectPage::Fallback => {
+                    // If earlier pages already populated `self.batch`, end the
+                    // batch at this page boundary as a short read.
+                    if self.batch.len() > 0 {
+                        break;
+                    }
+                    let bounds = page_mask.selected_bounds().expect("non-empty page_mask");
+                    if bounds.start > 0 {
+                        let s = self.skip_rows(bounds.start)?;
+                        consumed += s;
+                        if s < bounds.start {
+                            break;
+                        }
+                    }
+                    let active_len = bounds.end - bounds.start;
+                    let got = self.read_page(active_len)?;
+                    consumed += got;
+                    self.cursor_row += got as u64;
+                    self.rows_left -= got as u64;
+                    if self.page.as_ref().is_some_and(|p| p.rows_left == 0) {
+                        self.page = None;
+                    }
+                    let (raw_len, nulls) = self.batch.take();
+                    debug_assert_eq!(raw_len, got);
+                    let raw_arr = self.family.finish(raw_len, nulls)?;
+                    let active_sel = page_mask.subslice(bounds.start, got).to_window_selection();
+                    let compacted = compact_array(&raw_arr, &active_sel)?;
+                    if got == active_len {
+                        let trail = span - bounds.end;
+                        if trail > 0 {
+                            let s = self.skip_rows(trail)?;
+                            consumed += s;
+                        }
+                    }
+                    return Ok((compacted, consumed));
+                }
+            }
+        }
+
+        if consumed == 0 && total > 0 {
+            return Err(ParquetError::General(format!(
+                "column chunk read no row of the {} it has left",
+                self.rows_left
+            )));
+        }
+        let (len, nulls) = self.batch.take();
+        let arr = self.family.finish_selected(len, nulls)?;
+        Ok((arr, consumed))
     }
 
     fn skip_rows(&mut self, n: usize) -> Result<usize> {
@@ -2539,6 +3101,10 @@ impl<F: Family> ChunkDecode for Chunk<F> {
         self.read_rows(n)
     }
 
+    fn read_selected(&mut self, sel: &WindowSelection) -> Result<(ArrayRef, usize)> {
+        self.read_selected_rows(sel)
+    }
+
     fn skip(&mut self, n: usize) -> Result<usize> {
         self.skip_rows(n)
     }
@@ -2695,6 +3261,16 @@ impl ChunkDecode for NullChunk {
     fn read(&mut self, n: usize) -> Result<ArrayRef> {
         let rows = self.advance(n, false)?;
         Ok(Arc::new(NullArray::new(rows)))
+    }
+
+    fn read_selected(&mut self, sel: &WindowSelection) -> Result<(ArrayRef, usize)> {
+        let consumed = self.advance(sel.len(), sel.is_empty())?;
+        let selected = if consumed == sel.len() {
+            sel.selected_count()
+        } else {
+            sel.slice(0, consumed).selected_count()
+        };
+        Ok((Arc::new(NullArray::new(selected)), consumed))
     }
 
     fn skip(&mut self, n: usize) -> Result<usize> {

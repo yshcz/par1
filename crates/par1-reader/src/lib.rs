@@ -54,6 +54,7 @@
 //! [Apache Arrow]: https://arrow.apache.org/
 
 mod column;
+mod compact;
 pub mod decoder;
 pub mod filter;
 pub mod io;

@@ -675,6 +675,12 @@ impl super::super::chunk::ChunkDecode for Panics {
     fn read(&mut self, _: usize) -> Result<ArrayRef> {
         panic!("read")
     }
+    fn read_selected(
+        &mut self,
+        _: &crate::selection::WindowSelection,
+    ) -> Result<(ArrayRef, usize)> {
+        panic!("read_selected")
+    }
     fn skip(&mut self, _: usize) -> Result<usize> {
         Ok(0)
     }
