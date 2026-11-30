@@ -726,6 +726,7 @@ pub(crate) mod avx2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_sizes::{StdRng, lengths, or_miri, random_bytes};
     use rand::prelude::*;
 
     /// One value at a time, bit by bit.
@@ -763,7 +764,7 @@ mod tests {
         }
 
         let mut rng = StdRng::seed_from_u64(1);
-        for _ in 0..20 {
+        for _ in 0..or_miri(20, 2) {
             seq(&mut rng);
         }
 
@@ -779,12 +780,10 @@ mod tests {
     fn unpack_any_range() {
         let mut rng = StdRng::seed_from_u64(2);
         for bit_width in 0..=32u8 {
-            let n = rng.random_range(0..300);
-            let data: Vec<u8> = (0..packed_len(n, bit_width).unwrap())
-                .map(|_| rng.random())
-                .collect();
+            let n = rng.random_range(0..or_miri(300, 100));
+            let data = random_bytes(&mut rng, packed_len(n, bit_width).unwrap());
 
-            for _ in 0..20 {
+            for _ in 0..or_miri(20, 4) {
                 let offset = rng.random_range(0..=n);
                 let len = rng.random_range(0..=n - offset);
                 let mut out = vec![7];
@@ -813,11 +812,9 @@ mod tests {
     fn lanes_unpack_any_range_and_short_data() {
         let mut rng = StdRng::seed_from_u64(4);
         for bit_width in 0..=32u8 {
-            let n = rng.random_range(0..700);
-            let full: Vec<u8> = (0..packed_len(n, bit_width).unwrap())
-                .map(|_| rng.random())
-                .collect();
-            for _ in 0..30 {
+            let n = rng.random_range(0..or_miri(700, 200));
+            let full = random_bytes(&mut rng, packed_len(n, bit_width).unwrap());
+            for _ in 0..or_miri(30, 3) {
                 // Cut the bytes anywhere, as a bit-packed run may be
                 let data = &full[..rng.random_range(0..=full.len())];
                 let value = |i: usize| match (i + 1) * bit_width as usize <= data.len() * 8 {
@@ -865,7 +862,10 @@ mod tests {
     #[test]
     fn pack_round_trip_lengths() {
         let mut rng = StdRng::seed_from_u64(3);
-        for n in (0..=70usize).chain([95, 96, 97, 511, 512, 513]) {
+        for n in lengths(0..=70)
+            .into_iter()
+            .chain([95, 96, 97, 511, 512, 513])
+        {
             let values: Vec<u32> = (0..n).map(|_| rng.random::<u32>() & 0x1FFF).collect();
             let mut packed = vec![0u8; n.div_ceil(8) * 13];
             pack::<13>(&values, &mut packed);

@@ -469,7 +469,7 @@ fn write_uleb128(out: &mut Vec<u8>, mut v: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::StdRng;
+    use crate::test_sizes::{self, StdRng, or_miri};
     use rand::{RngExt, SeedableRng};
 
     /// Decodes a level block written by [`DefLevelEncoder::finish_into`].
@@ -529,7 +529,7 @@ mod tests {
     fn random_pushes_roundtrip() {
         let mut rng = StdRng::seed_from_u64(7);
         let mut enc = DefLevelEncoder::default();
-        for iter in 0..2000 {
+        for iter in 0..or_miri(2000, 10) {
             let mut expected = vec![];
             let pushes = rng.random_range(0..6);
 
@@ -537,7 +537,7 @@ mod tests {
                 let len = match rng.random_range(0..4) {
                     0 => rng.random_range(0..10),
                     1 => rng.random_range(0..200),
-                    _ => rng.random_range(0..3000),
+                    _ => rng.random_range(0..or_miri(3000, 600)),
                 };
 
                 match rng.random_range(0..4) {
@@ -608,7 +608,7 @@ mod tests {
     #[test]
     fn plans_match_the_reference() {
         let mut rng = StdRng::seed_from_u64(9);
-        for _ in 0..3000 {
+        for _ in 0..or_miri(3000, 10) {
             let n = rng.random_range(0..600);
             let max_def = rng.random_range(1..4u8);
             let def: Vec<u8> = (0..n).map(|_| rng.random_range(0..=max_def)).collect();
@@ -659,7 +659,13 @@ mod tests {
     #[test]
     fn histograms_match_a_scan() {
         let mut rng = StdRng::seed_from_u64(11);
-        let lengths = (0..=20).chain([63, 64, 65, 127, 128, 129, 255, 256, 257, 1000, 5000]);
+        let long = or_miri(
+            vec![63, 64, 65, 127, 128, 129, 255, 256, 257, 1000, 5000],
+            vec![65],
+        );
+        let lengths = test_sizes::lengths(0..=or_miri(20, 9))
+            .into_iter()
+            .chain(long);
         for len in lengths {
             for bins in [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 255, 256] {
                 let max = (bins - 1) as u8;

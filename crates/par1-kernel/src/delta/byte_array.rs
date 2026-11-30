@@ -343,15 +343,16 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_sizes::{lengths, or_miri};
 
     #[test]
     fn common_prefix_matches_naive() {
         let naive = |a: &[u8], b: &[u8]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
         let base: Vec<u8> = (0..80u8).collect();
 
-        for la in 0..48 {
-            for lb in 0..48 {
-                for diff in 0..la.max(lb) + 1 {
+        for la in lengths(0..or_miri(48, 34)) {
+            for lb in lengths(0..or_miri(48, 34)) {
+                for diff in lengths(0..la.max(lb) + 1) {
                     let a = &base[..la];
                     let mut b = base[..lb].to_vec();
 

@@ -60,6 +60,8 @@ pub mod plain;
 pub mod rle;
 pub mod spread;
 pub mod stats;
+#[cfg(test)]
+pub(crate) mod test_sizes;
 pub mod validity;
 
 #[inline]

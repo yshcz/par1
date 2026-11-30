@@ -285,6 +285,7 @@ fn has_uniform_byte(x: u64) -> bool {
 mod tests {
     use super::*;
 
+    use crate::test_sizes::{StdRng, or_miri};
     use rand::prelude::*;
 
     fn encode_page(bits: &[bool]) -> Vec<u8> {
@@ -322,8 +323,8 @@ mod tests {
     #[test]
     fn round_trip() {
         let mut rng = StdRng::seed_from_u64(1);
-        for _ in 0..400 {
-            let n = rng.random_range(0..3000);
+        for _ in 0..or_miri(400, 6) {
+            let n = rng.random_range(0..or_miri(3000, 1500));
             let density = [0.0, 0.01, 0.5, 0.99, 1.0][rng.random_range(0..5)];
             let run = rng.random_range(1..100);
             let mut bits = Vec::with_capacity(n);

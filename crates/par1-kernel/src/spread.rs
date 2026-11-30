@@ -815,12 +815,13 @@ unsafe fn spread_offsets_word_back<O: Copy>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::test_sizes::{StdRng, or_miri};
     use crate::validity::tests::mixed_validity;
     use arrow_buffer::BooleanBufferBuilder;
     use rand::prelude::*;
 
     /// Random validity of `n` slots after `shift` bits, as a bitmap and bools.
-    pub(crate) fn random_validity(rng: &mut StdRng, n: usize) -> (Vec<u8>, usize, Vec<bool>) {
+    pub(crate) fn random_validity(rng: &mut impl Rng, n: usize) -> (Vec<u8>, usize, Vec<bool>) {
         let shift = rng.random_range(0..70);
         let mut all = match rng.random_range(0..6) {
             0 => vec![true; shift + n],
@@ -870,7 +871,7 @@ pub(crate) mod tests {
     #[test]
     fn spread_matches_model() {
         let mut rng = StdRng::seed_from_u64(1);
-        for _ in 0..600 {
+        for _ in 0..or_miri(600, 12) {
             let n = lengths(&mut rng);
             let (bits, shift, valid) = random_validity(&mut rng, n);
             let validity = Validity::new(&bits, shift, n).unwrap();
@@ -915,7 +916,7 @@ pub(crate) mod tests {
             rng: &mut StdRng,
             value: impl Fn(usize) -> T,
         ) {
-            let n = rng.random_range(0..5000);
+            let n = rng.random_range(0..or_miri(5000, 1500));
             let (bits, shift, valid) = random_validity(rng, n);
             let validity = Validity::new(&bits, shift, n).unwrap();
             let dense: Vec<T> = (0..validity.valid()).map(&value).collect();
@@ -930,7 +931,7 @@ pub(crate) mod tests {
         }
 
         let mut rng = StdRng::seed_from_u64(4);
-        for _ in 0..200 {
+        for _ in 0..or_miri(200, 3) {
             check(&mut rng, |i| (i % 251) as u8 + 1);
             check(&mut rng, |i| i as u64 + 1);
             check(&mut rng, |i| (i as u128 + 1) << 64);
@@ -942,7 +943,7 @@ pub(crate) mod tests {
     #[test]
     fn sliced_boolean_buffers() {
         let mut rng = StdRng::seed_from_u64(3);
-        for _ in 0..300 {
+        for _ in 0..or_miri(300, 15) {
             let total = rng.random_range(0..600);
             let all: Vec<bool> = (0..total).map(|_| rng.random_bool(0.6)).collect();
             let buffer = BooleanBuffer::from(all.clone());
@@ -993,7 +994,7 @@ pub(crate) mod tests {
     #[test]
     fn offsets_match_model() {
         let mut rng = StdRng::seed_from_u64(2);
-        for _ in 0..600 {
+        for _ in 0..or_miri(600, 20) {
             let n = lengths(&mut rng);
             let (bits, shift, valid) = random_validity(&mut rng, n);
             let validity = Validity::new(&bits, shift, n).unwrap();

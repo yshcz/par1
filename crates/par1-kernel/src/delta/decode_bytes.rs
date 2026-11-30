@@ -1056,6 +1056,7 @@ mod tests {
     use super::*;
     use crate::delta::decode::tests::encode;
     use crate::delta::{DeltaByteArrayEncoder, DeltaLayout, DeltaLengthEncoder};
+    use crate::test_sizes::{StdRng, lengths, or_miri, random_bytes};
     use arrow_array::{StringArray, StringViewArray};
     use arrow_buffer::{Buffer, OffsetBuffer, ScalarBuffer, i256};
     use rand::prelude::*;
@@ -1215,7 +1216,7 @@ mod tests {
         };
         match (ascii, rng.random_range(0..3)) {
             (true, _) => (0..len).map(|_| rng.random_range(0..128)).collect(),
-            (false, 0) => (0..len).map(|_| rng.random()).collect(),
+            (false, 0) => random_bytes(rng, len),
             _ => {
                 let s: String = (0..len / 2)
                     .map(|_| char::from_u32(rng.random_range(0..0x11_0000)).unwrap_or('é'))
@@ -1356,11 +1357,12 @@ mod tests {
     fn round_trips() {
         let mut rng = StdRng::seed_from_u64(1);
         for kind in [Kind::Length, Kind::Bytes] {
-            for layout in layouts() {
-                for _ in 0..30 {
+            // Under Miri the default layout and one of a single miniblock
+            for layout in or_miri(layouts(), layouts()[..2].to_vec()) {
+                for _ in 0..or_miri(30, 1) {
                     let n = match rng.random_range(0..3) {
                         0 => rng.random_range(0..4),
-                        _ => rng.random_range(0..700),
+                        _ => rng.random_range(0..or_miri(700, 300)),
                     };
                     let ascii = rng.random_bool(0.4);
                     let values = random_values(&mut rng, n, ascii);
@@ -1434,7 +1436,7 @@ mod tests {
             b"\xf0\x9f\x98",
         ];
         let mut rng = StdRng::seed_from_u64(3);
-        for _ in 0..800 {
+        for _ in 0..or_miri(800, 12) {
             let n = rng.random_range(1..12);
             let mut values = random_values(&mut rng, n, false);
             for v in &mut values {
@@ -1453,7 +1455,7 @@ mod tests {
     #[test]
     fn byte_limits() {
         let mut rng = StdRng::seed_from_u64(4);
-        for _ in 0..300 {
+        for _ in 0..or_miri(300, 5) {
             let kind = [Kind::Length, Kind::Bytes][rng.random_range(0..2)];
             let n = rng.random_range(0..60);
             let values = random_values(&mut rng, n, true);
@@ -1511,7 +1513,7 @@ mod tests {
     fn fixed_len_byte_arrays() {
         let mut rng = StdRng::seed_from_u64(5);
         for width in [1usize, 2, 3, 12, 16, 33] {
-            let n = rng.random_range(0..500);
+            let n = rng.random_range(0..or_miri(500, 100));
             let mut flat: Vec<u8> = Vec::new();
             for i in 0..n {
                 // Runs of values that share a prefix, as sorted decimals do
@@ -1599,7 +1601,7 @@ mod tests {
 
         // Values that repeat a long prefix fail at the first: the work does
         // not grow with the prefix times the values
-        let page = repeating_page(100_000, 20_000, 0);
+        let page = repeating_page(or_miri(100_000, 1000), or_miri(20_000, 1000), 0);
         let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
         let mut out: Vec<i128> = Vec::new();
         assert!(d.decode_decimals(20_000, &mut out).is_err());
@@ -1713,17 +1715,18 @@ mod tests {
         assert!(d.skip(300).is_err());
 
         // Many empty values in a few bytes
-        let zeros = vec![0; 100_000];
+        let many = or_miri(100_000, 2000);
+        let zeros = vec![0; many];
         let page = with_lengths(&zeros, &[]);
         assert!(page.len() < 5000);
         let mut d = DeltaLengthDecoder::try_new(&page).unwrap();
         let (mut offsets, mut values) = (Vec::<i32>::new(), Vec::new());
         assert_eq!(
-            d.decode_offsets(100_000, true, 0, &mut offsets, &mut values)
+            d.decode_offsets(many, true, 0, &mut offsets, &mut values)
                 .unwrap(),
-            100_000
+            many
         );
-        assert_eq!(offsets.len(), 100_001);
+        assert_eq!(offsets.len(), many + 1);
         assert!(
             d.decode_offsets(1, true, 0, &mut offsets, &mut values)
                 .is_err()
@@ -1741,7 +1744,7 @@ mod tests {
             assert!(d.decode_decimals::<i32>(n, &mut Vec::new()).is_err());
             assert!(d.skip(n).is_err());
         }
-        assert_eq!(offsets.len(), 100_001);
+        assert_eq!(offsets.len(), many + 1);
     }
 
     /// A DELTA_BYTE_ARRAY page of these prefix and suffix lengths, then
@@ -1834,7 +1837,7 @@ mod tests {
                     page.len() - d.suffixes.data.len()
                 }
             };
-            for cut in 0..page.len() {
+            for cut in lengths(0..page.len()) {
                 let Ok(mut d) = Dec::new(kind, &page[..cut]) else {
                     continue;
                 };
@@ -1869,7 +1872,7 @@ mod tests {
     #[test]
     fn bit_flips_keep_the_contract() {
         let mut rng = StdRng::seed_from_u64(7);
-        for _ in 0..1500 {
+        for _ in 0..or_miri(1500, 12) {
             let kind = [Kind::Length, Kind::Bytes][rng.random_range(0..2)];
             let n = rng.random_range(1..30);
             let ascii = rng.random_bool(0.5);
@@ -1918,9 +1921,9 @@ mod tests {
     #[test]
     fn random_bytes_do_not_panic() {
         let mut rng = StdRng::seed_from_u64(8);
-        for _ in 0..3000 {
+        for _ in 0..or_miri(3000, 60) {
             let len = rng.random_range(0..80);
-            let mut page: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+            let mut page = random_bytes(&mut rng, len);
             if len > 8 && rng.random_bool(0.7) {
                 page[..3].copy_from_slice(&[128, 1, 4]);
                 page[3] = rng.random_range(0..20);
@@ -2038,47 +2041,51 @@ mod tests {
     /// values that do add a suffix, and the offsets.
     #[test]
     fn repeated_values_do_not_amplify() {
-        let page = repeating_page(100_000, 1000, 0);
-        assert!(page.len() < 100_500);
+        // The length of the first value, and the limits in its multiples:
+        // under Miri shorter, as the offsets copy it 1000 times
+        let len = or_miri(100_000, 300);
+        let page = repeating_page(len, 1000, 0);
+        assert!(page.len() < len + 500);
         let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
         let (mut data, mut views) = (Vec::new(), Vec::new());
         let taken = d
-            .decode_views(1000, true, 200_000, 3, &mut data, &mut views)
+            .decode_views(1000, true, 2 * len, 3, &mut data, &mut views)
             .unwrap();
         assert_eq!(taken, 1000);
-        assert_eq!(data.len(), 100_000);
+        assert_eq!(data.len(), len);
         assert!(views.iter().all(|&v| v == views[0]));
-        assert_eq!(view_value(views[999], &data), vec![b'r'; 100_000]);
+        assert_eq!(view_value(views[999], &data), vec![b'r'; len]);
 
         // Offsets copy every value: the limit ends the call
         let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
         let (mut offsets, mut values) = (Vec::<i64>::new(), Vec::new());
         let taken = d
-            .decode_offsets(1000, false, 450_000, &mut offsets, &mut values)
+            .decode_offsets(1000, false, 4 * len + len / 2, &mut offsets, &mut values)
             .unwrap();
-        assert_eq!((taken, values.len()), (4, 400_000));
+        assert_eq!((taken, values.len()), (4, 4 * len));
         // The rest follows, from the value kept across calls
         let taken = d
             .decode_offsets(996, false, usize::MAX, &mut offsets, &mut values)
             .unwrap();
-        assert_eq!((taken, values.len()), (996, 100_000_000));
+        assert_eq!((taken, values.len()), (996, 1000 * len));
         assert!(d.is_empty());
 
         // One byte of suffix per value: each is a copy, up to the limit
-        let page = repeating_page(10_000, 1000, 1);
+        let len = or_miri(10_000, 300);
+        let page = repeating_page(len, 1000, 1);
         let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
         let (mut data, mut views) = (Vec::new(), Vec::new());
         let taken = d
-            .decode_views(1000, false, 50_000, 3, &mut data, &mut views)
+            .decode_views(1000, false, 5 * len, 3, &mut data, &mut views)
             .unwrap();
         assert_eq!(taken, 4);
-        assert_eq!(data.len(), 10_000 + 10_001 + 10_002 + 10_003);
+        assert_eq!(data.len(), len + (len + 1) + (len + 2) + (len + 3));
         let taken = d
-            .decode_views(996, false, 15_000, 3, &mut data, &mut views)
+            .decode_views(996, false, len + len / 2, 3, &mut data, &mut views)
             .unwrap();
         assert_eq!(taken, 1);
-        assert_eq!(view_len(views[4]), 10_004);
-        assert_eq!(view_value(views[4], &data)[10_000..], *b"bcde");
+        assert_eq!(view_len(views[4]), len + 4);
+        assert_eq!(view_value(views[4], &data)[len..], *b"bcde");
     }
 
     /// Values that point at the bytes of the value before them, shorter
@@ -2162,7 +2169,7 @@ mod tests {
         use arrow_array::BinaryViewArray;
         let mut rng = StdRng::seed_from_u64(9);
         let mut invalid = 0;
-        for _ in 0..400 {
+        for _ in 0..or_miri(400, 10) {
             let n = rng.random_range(0..80);
             let ascii = rng.random_bool(0.5);
             let utf8 = rng.random_bool(0.5);
@@ -2215,7 +2222,7 @@ mod tests {
                 StringViewArray::try_new(views, buffers, None).unwrap();
             }
         }
-        assert!(invalid > 10, "{invalid}");
+        assert!(invalid > or_miri(10, 1), "{invalid}");
     }
 
     /// Values handed whole to a caller that stops at a budget of its own,
@@ -2224,7 +2231,7 @@ mod tests {
     #[test]
     fn each_value_whole_and_after_an_error() {
         let mut rng = StdRng::seed_from_u64(10);
-        for _ in 0..300 {
+        for _ in 0..or_miri(300, 8) {
             let kind = [Kind::Length, Kind::Bytes][rng.random_range(0..2)];
             let n = rng.random_range(0..60);
             let ascii = rng.random_bool(0.3);

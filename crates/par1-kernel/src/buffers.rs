@@ -548,11 +548,22 @@ fn past_source(len: usize) -> ParquetError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_sizes::lengths;
+
+    /// [`lengths`] of `range`, under Miri with the edges of the arms of
+    /// [`copy_any`] and [`copy_value`] that are not next to a power of two.
+    fn copy_lengths(range: std::ops::RangeInclusive<usize>) -> Vec<usize> {
+        let mut lens = lengths(range);
+        if cfg!(miri) {
+            lens.extend([4, 96, 97]);
+        }
+        lens
+    }
 
     #[test]
     fn prefixed_values_append_every_length() {
         let source: Vec<u8> = (0..=255).collect();
-        for p in 0..=140 {
+        for p in copy_lengths(0..=140) {
             for s in [
                 0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 33, 64, 65, 97, 128, 129, 200,
             ] {
@@ -617,7 +628,8 @@ mod tests {
     #[test]
     fn values_of_every_length_are_copied_exactly() {
         let source: Vec<u8> = (0..400u32).map(|i| (i * 7 + 3) as u8).collect();
-        for len in 0..=200 {
+        let lens = copy_lengths(0..=200);
+        for &len in &lens {
             for shift in [0, 1, 7, 15] {
                 // At the end of the source, then with bytes after it
                 for src in [&source[source.len() - len..], &source[shift..]] {
@@ -632,18 +644,19 @@ mod tests {
         }
         let (mut offsets, mut values) = (Vec::<i64>::new(), Vec::new());
         let mut out = ByteOut::new(&mut offsets, &mut values, 300, usize::MAX).unwrap();
-        for len in 0..=200 {
+        for &len in &lens {
             assert!(out.push(&source[source.len() - len..], len).unwrap());
             assert!(out.push(&source[len..], len).unwrap());
         }
         out.finish();
         let mut want = Vec::new();
-        for len in 0..=200 {
+        for &len in &lens {
             want.extend_from_slice(&source[source.len() - len..]);
             want.extend_from_slice(&source[len..2 * len]);
         }
         assert_eq!(values, want);
-        assert_eq!(offsets.len(), 403);
+        // 403 natively
+        assert_eq!(offsets.len(), 2 * lens.len() + 1);
         assert_eq!(*offsets.last().unwrap() as usize, want.len());
     }
 
