@@ -1115,3 +1115,512 @@ fn projections_resolve_like_projection_masks() {
         .build()
         .unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// BloomFilterLoader
+
+/// Writes a 2-row-group Parquet file with `par1-writer`:
+/// - col 0 (`id`): large bloom filter (bitset > 256 bytes, requires 2 RTTs without length)
+/// - col 1 (`tag`): small bloom filter (bitset <= 64 bytes, fits in 256B probe)
+/// - col 2 (`plain`): no bloom filter
+fn bloom_test_file(position: par1_writer::BloomFilterPosition) -> Bytes {
+    use par1_format::schema::ColumnPath;
+    use par1_writer::{BloomFilterProperties, ParquetWriter, WriterProperties};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, false),
+        Field::new("plain", DataType::Int64, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(500))
+        .set_bloom_filter_position(position)
+        .set_column_bloom_filter_properties(
+            ColumnPath::from("id"),
+            BloomFilterProperties::builder()
+                .with_fpp(0.001)
+                .with_max_ndv(500)
+                .try_build()
+                .unwrap(),
+        )
+        .set_column_bloom_filter_properties(
+            ColumnPath::from("tag"),
+            BloomFilterProperties::builder()
+                .with_fpp(0.05)
+                .with_max_ndv(8)
+                .try_build()
+                .unwrap(),
+        )
+        .build();
+
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).unwrap();
+    for rg in 0..2i64 {
+        let base = rg * 10_000;
+        let ids: Int64Array = (0..500).map(|i| base + i).collect();
+        let tags: StringArray = (0..500)
+            .map(|i| Some(format!("rg{rg}-tag{}", i % 5)))
+            .collect();
+        let plain: Int64Array = (0..500).map(|i| base + i).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(ids), Arc::new(tags), Arc::new(plain)],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+    }
+    writer.close().unwrap();
+    Bytes::from(out)
+}
+
+type LoadedFilters = Vec<((usize, usize), par1_format::bloom_filter::Sbbf)>;
+
+/// Drives `loader` to completion against `file`, returning the requests issued in
+/// each round and the decoded bloom filters.
+fn drive_bloom_loader(
+    loader: &mut BloomFilterLoader,
+    file: &[u8],
+) -> (Vec<Vec<IoRequest>>, LoadedFilters) {
+    let mut rounds = Vec::new();
+    loop {
+        let mut reqs = Vec::new();
+        loader.drain_requests(&mut reqs);
+        if reqs.is_empty() {
+            let filters = loader
+                .poll_filters()
+                .unwrap()
+                .expect("loader must finish when no requests are pending");
+            return (rounds, filters);
+        }
+        assert!(loader.poll_filters().unwrap().is_none());
+        for r in &reqs {
+            assert!(
+                r.range.end <= file.len() as u64,
+                "request {:?} read past EOF ({})",
+                r.range,
+                file.len()
+            );
+            let data = Bytes::copy_from_slice(&file[r.range.start as usize..r.range.end as usize]);
+            loader.complete(r.id, data).unwrap();
+        }
+        rounds.push(reqs);
+    }
+}
+
+/// Returns a copy of `meta` with `edit` applied to its cloned `ParquetMetaData`.
+fn edit_metadata(
+    meta: &ReaderMetadata,
+    file_size: u64,
+    edit: impl FnOnce(&mut Vec<RowGroupMetaData>),
+) -> ReaderMetadata {
+    let mut parquet = meta.parquet_metadata().as_ref().clone();
+    let mut row_groups = parquet.row_groups.to_vec();
+    edit(&mut row_groups);
+    parquet.row_groups = row_groups.into();
+    ReaderMetadata::try_new(Arc::new(parquet), file_size, SchemaOptions::default()).unwrap()
+}
+
+#[test]
+fn bloom_loader_reads_one_rtt_and_two_rtt_real_files() {
+    use par1_format::bloom_filter::BloomFilterHeader;
+    use par1_kernel::bloom::hash_bytes;
+    use par1_writer::BloomFilterPosition;
+
+    for position in [BloomFilterPosition::AfterRowGroup, BloomFilterPosition::End] {
+        let file = bloom_test_file(position);
+        let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let parquet = meta.parquet_metadata();
+        assert_eq!(parquet.num_row_groups(), 2);
+        // Sanity-check test setup: col 0 is > 256B, col 1 fits in <= 256B, col 2 has none.
+        for rg in 0..2 {
+            assert!(
+                parquet.row_groups[rg].columns[0]
+                    .bloom_filter_length
+                    .unwrap()
+                    > 256
+            );
+            assert!(
+                parquet.row_groups[rg].columns[1]
+                    .bloom_filter_length
+                    .unwrap()
+                    <= 256
+            );
+            assert!(
+                parquet.row_groups[rg].columns[2]
+                    .bloom_filter_offset
+                    .is_none()
+            );
+        }
+
+        // Duplicate targets and columns without bloom filters.
+        let targets = [(1, 1), (0, 0), (0, 2), (0, 1), (1, 0), (0, 0), (1, 2)];
+
+        // 1-RTT path (`bloom_filter_length` present).
+        let mut loader = BloomFilterLoader::new(&meta, &targets).unwrap();
+        let (rounds, filters_1rtt) = drive_bloom_loader(&mut loader, &file);
+        assert_eq!(rounds.len(), 1, "{position:?}: expected 1 RTT");
+        assert_eq!(rounds[0].len(), 4);
+        assert!(
+            rounds[0]
+                .iter()
+                .all(|r| r.kind == RangeKind::BloomFilterBitset)
+        );
+        let keys: Vec<_> = filters_1rtt.iter().map(|&(k, _)| k).collect();
+        assert_eq!(keys, [(0, 0), (0, 1), (1, 0), (1, 1)]);
+        // A second poll after completion returns empty.
+        assert!(loader.poll_filters().unwrap().unwrap().is_empty());
+
+        // Round-trip hash match / mismatch via shared `par1_kernel::bloom::hash_bytes`.
+        let by_key: HashMap<_, _> = filters_1rtt.iter().map(|(k, f)| (*k, f)).collect();
+        for rg in 0..2i64 {
+            let id_filter = by_key[&(rg as usize, 0)];
+            let base = rg * 10_000;
+            for i in 0..500i64 {
+                assert!(id_filter.check_hash(hash_bytes(&(base + i).to_le_bytes())));
+            }
+            let misses = (0..500i64)
+                .filter(|&i| {
+                    !id_filter.check_hash(hash_bytes(&(900_000 + rg * 1000 + i).to_le_bytes()))
+                })
+                .count();
+            assert!(
+                misses > 490,
+                "expected low FPP on id filter, got {misses} misses"
+            );
+
+            let tag_filter = by_key[&(rg as usize, 1)];
+            for i in 0..5 {
+                let s = format!("rg{rg}-tag{i}");
+                assert!(tag_filter.check_hash(hash_bytes(s.as_bytes())));
+            }
+            let tag_misses = (0..100)
+                .filter(|i| {
+                    !tag_filter.check_hash(hash_bytes(format!("absent-{rg}-{i}").as_bytes()))
+                })
+                .count();
+            assert!(
+                tag_misses > 80,
+                "expected low FPP on tag filter, got {tag_misses} misses"
+            );
+        }
+
+        // 2-RTT path (`bloom_filter_length` omitted, Parquet < 2.10).
+        let meta_no_len = edit_metadata(&meta, file.len() as u64, |rgs| {
+            for rg in rgs {
+                for chunk in &mut rg.columns {
+                    chunk.bloom_filter_length = None;
+                }
+            }
+        });
+        let mut loader = BloomFilterLoader::new(&meta_no_len, &targets).unwrap();
+        let (rounds, filters_2rtt) = drive_bloom_loader(&mut loader, &file);
+        assert_eq!(
+            rounds.len(),
+            2,
+            "{position:?}: expected 2 RTTs for large filters"
+        );
+        assert_eq!(rounds[0].len(), 4);
+        assert!(
+            rounds[0]
+                .iter()
+                .all(|r| r.kind == RangeKind::BloomFilterHeader)
+        );
+        assert!(rounds[0].iter().all(|r| r.range.end - r.range.start <= 256));
+
+        // Only the two large filters (col 0) should issue round 2; col 1 finished in round 1.
+        assert_eq!(rounds[1].len(), 2);
+        assert!(
+            rounds[1]
+                .iter()
+                .all(|r| r.kind == RangeKind::BloomFilterBitset)
+        );
+        let round2_targets: Vec<_> = rounds[1]
+            .iter()
+            .map(|r| (r.row_group.unwrap(), r.column.unwrap()))
+            .collect();
+        assert_eq!(round2_targets, [(0, 0), (1, 0)]);
+        for req in &rounds[1] {
+            let rg = req.row_group.unwrap() as usize;
+            let col = req.column.unwrap() as usize;
+            let offset = parquet.row_groups[rg].columns[col]
+                .bloom_filter_offset
+                .unwrap() as u64;
+            let (header, header_len) = BloomFilterHeader::parse(&file[offset as usize..]).unwrap();
+            let bitset_len = header.bitset_length().unwrap() as u64;
+            assert_eq!(
+                req.range,
+                offset + header_len as u64..offset + header_len as u64 + bitset_len
+            );
+        }
+        assert_eq!(filters_2rtt, filters_1rtt);
+
+        // Small filters alone complete in 1 RTT even when `bloom_filter_length` is omitted.
+        let mut small_only = BloomFilterLoader::new(&meta_no_len, &[(0, 1), (1, 1)]).unwrap();
+        let (small_rounds, small_filters) = drive_bloom_loader(&mut small_only, &file);
+        assert_eq!(small_rounds.len(), 1);
+        assert!(
+            small_rounds[0]
+                .iter()
+                .all(|r| r.kind == RangeKind::BloomFilterHeader)
+        );
+        assert_eq!(small_filters.len(), 2);
+        assert_eq!(small_filters[0].1, *by_key[&(0, 1)]);
+        assert_eq!(small_filters[1].1, *by_key[&(1, 1)]);
+    }
+}
+
+#[test]
+fn bloom_loader_clamps_header_probe_near_eof() {
+    use par1_format::bloom_filter::{BloomFilterHeader, Sbbf};
+    use par1_kernel::bloom::hash_bytes;
+
+    let base_file = bloom_test_file(par1_writer::BloomFilterPosition::End);
+    let base_meta = ReaderMetadata::open(&base_file, OpenConfig::default()).unwrap();
+
+    // Place a 1-block filter (16B header + 32B bitset = 48B) 50 bytes before EOF.
+    let mut sbbf = Sbbf::new_with_num_of_bytes(32);
+    sbbf.insert_hash(hash_bytes(b"near-eof-hit"));
+    let mut filter_bytes = Vec::new();
+    sbbf.write(&mut filter_bytes).unwrap();
+    assert!(filter_bytes.len() < 64);
+
+    let mut buf = base_file.to_vec();
+    let offset = buf.len() as u64;
+    buf.extend_from_slice(&filter_bytes);
+    buf.extend_from_slice(&[0u8; 2]);
+    let file_size = buf.len() as u64;
+
+    let meta = edit_metadata(&base_meta, file_size, |rgs| {
+        rgs[0].columns[0].bloom_filter_offset = Some(offset as i64);
+        rgs[0].columns[0].bloom_filter_length = None;
+    });
+    let mut loader = BloomFilterLoader::new(&meta, &[(0, 0)]).unwrap();
+    let (rounds, filters) = drive_bloom_loader(&mut loader, &buf);
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0][0].kind, RangeKind::BloomFilterHeader);
+    assert_eq!(rounds[0][0].range, offset..file_size);
+    assert_eq!(filters.len(), 1);
+    assert!(filters[0].1.check_hash(hash_bytes(b"near-eof-hit")));
+    assert!(!filters[0].1.check_hash(hash_bytes(b"near-eof-miss")));
+
+    // A header near EOF whose bitset would extend past `file_size` is clamped on
+    // round 1 and omitted without issuing an out-of-bounds round 2 read.
+    let mut truncated = base_file.to_vec();
+    let trunc_offset = truncated.len() as u64;
+    BloomFilterHeader::new(1024).write(&mut truncated).unwrap();
+    truncated.extend_from_slice(&[0u8; 8]); // far short of 1024B bitset
+    let trunc_size = truncated.len() as u64;
+
+    let trunc_meta = edit_metadata(&base_meta, trunc_size, |rgs| {
+        rgs[0].columns[0].bloom_filter_offset = Some(trunc_offset as i64);
+        rgs[0].columns[0].bloom_filter_length = None;
+    });
+    let mut loader = BloomFilterLoader::new(&trunc_meta, &[(0, 0)]).unwrap();
+    let (rounds, filters) = drive_bloom_loader(&mut loader, &truncated);
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0][0].range, trunc_offset..trunc_size);
+    assert!(filters.is_empty());
+}
+
+#[test]
+fn bloom_loader_omits_corrupt_out_of_bounds_and_failed_targets() {
+    use par1_format::bloom_filter::{BITSET_MAX_LENGTH, BloomFilterHeader};
+    use par1_writer::{
+        BloomFilterPosition, BloomFilterProperties, ParquetWriter, WriterProperties,
+    };
+
+    // Build a 1-row-group, 12-column file where every column has a real bloom filter.
+    let num_cols = 12usize;
+    let fields: Vec<Field> = (0..num_cols)
+        .map(|i| Field::new(format!("c{i}"), DataType::Int64, false))
+        .collect();
+    let schema = Arc::new(Schema::new(fields));
+    let props = WriterProperties::builder()
+        .set_bloom_filter_position(BloomFilterPosition::End)
+        .set_bloom_filter_properties(
+            BloomFilterProperties::builder()
+                .with_fpp(0.001)
+                .with_max_ndv(500)
+                .try_build()
+                .unwrap(),
+        )
+        .build();
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).unwrap();
+    let cols: Vec<ArrayRef> = (0..num_cols)
+        .map(|c| {
+            let arr: Int64Array = (0..500).map(|i| (c as i64) * 10_000 + i).collect();
+            Arc::new(arr) as ArrayRef
+        })
+        .collect();
+    writer
+        .write(&RecordBatch::try_new(Arc::clone(&schema), cols).unwrap())
+        .unwrap();
+    writer.close().unwrap();
+
+    // Parse the real footer first, then append synthetic corrupt payloads.
+    let base_meta = ReaderMetadata::open(&Bytes::from(out.clone()), OpenConfig::default()).unwrap();
+
+    let corrupt_header_offset = out.len() as i64;
+    let corrupt_header_bytes = [0xffu8; 64];
+    out.extend_from_slice(&corrupt_header_bytes);
+
+    let bad_bitset_len_offset = out.len() as i64;
+    let mut bad_bitset_payload = Vec::new();
+    BloomFilterHeader::new(33)
+        .write(&mut bad_bitset_payload)
+        .unwrap();
+    bad_bitset_payload.extend_from_slice(&[0u8; 40]);
+    out.extend_from_slice(&bad_bitset_payload);
+
+    let file = Bytes::from(out);
+    let file_size = file.len() as u64;
+
+    // Col 0: valid 1-RTT control
+    // Col 1: valid 2-RTT control (`bloom_filter_length = None`, > 256B)
+    // Col 2: negative offset
+    // Col 3: offset >= file_size
+    // Col 4: zero length
+    // Col 5: length past EOF
+    // Col 6: truncated `bloom_filter_length` (header valid, bitset cut short)
+    // Col 7: corrupt Thrift header (1-RTT)
+    // Col 8: invalid `num_bytes = 33` in header (2-RTT)
+    // Col 9: `fail()` on round 1 (1-RTT)
+    // Col 10: `fail()` on round 2 (2-RTT)
+    // Col 11: no bloom filter (`offset = None`)
+    let meta = edit_metadata(&base_meta, file_size, |rgs| {
+        let cols = &mut rgs[0].columns;
+        cols[1].bloom_filter_length = None;
+        cols[2].bloom_filter_offset = Some(-8);
+        cols[3].bloom_filter_offset = Some(file_size as i64);
+        cols[4].bloom_filter_length = Some(0);
+        cols[5].bloom_filter_length = Some(file_size as i32);
+        cols[6].bloom_filter_length = Some(24);
+        cols[7].bloom_filter_offset = Some(corrupt_header_offset);
+        cols[7].bloom_filter_length = Some(corrupt_header_bytes.len() as i32);
+        cols[8].bloom_filter_offset = Some(bad_bitset_len_offset);
+        cols[8].bloom_filter_length = None;
+        cols[10].bloom_filter_length = None;
+        cols[11].bloom_filter_offset = None;
+        cols[11].bloom_filter_length = None;
+    });
+
+    let targets: Vec<_> = (0..num_cols).map(|c| (0, c)).collect();
+    let mut loader = BloomFilterLoader::new(&meta, &targets).unwrap();
+
+    // Round 1
+    let mut r1 = Vec::new();
+    loader.drain_requests(&mut r1);
+    let r1_cols: Vec<_> = r1.iter().map(|r| r.column.unwrap()).collect();
+    // Cols 2, 3, 4, 5, 11 must be omitted before any I/O is requested.
+    assert_eq!(r1_cols, [0, 1, 6, 7, 8, 9, 10]);
+    // Unknown fail ID is ignored.
+    loader.fail(RequestId::fresh(), std::io::Error::other("unknown"));
+    for r in &r1 {
+        if r.column == Some(9) {
+            loader.fail(r.id, std::io::Error::other("r1 failure"));
+        } else {
+            let data = Bytes::copy_from_slice(&file[r.range.start as usize..r.range.end as usize]);
+            loader.complete(r.id, data).unwrap();
+        }
+    }
+    assert!(loader.poll_filters().unwrap().is_none());
+
+    // Round 2: only col 1 and col 10 (col 8 had invalid `num_bytes = 33`, omitted in round 1).
+    let mut r2 = Vec::new();
+    loader.drain_requests(&mut r2);
+    let r2_cols: Vec<_> = r2.iter().map(|r| r.column.unwrap()).collect();
+    assert_eq!(r2_cols, [1, 10]);
+    for r in &r2 {
+        if r.column == Some(10) {
+            loader.fail(r.id, std::io::Error::other("r2 failure"));
+        } else {
+            let data = Bytes::copy_from_slice(&file[r.range.start as usize..r.range.end as usize]);
+            loader.complete(r.id, data).unwrap();
+        }
+    }
+
+    let filters = loader.poll_filters().unwrap().unwrap();
+    let keys: Vec<_> = filters.iter().map(|&(k, _)| k).collect();
+    assert_eq!(keys, [(0, 0), (0, 1)]);
+
+    // Also cover 2-RTT corrupt Thrift header, 1-RTT invalid `num_bytes = 33`,
+    // and negative `bloom_filter_length`.
+    let meta2 = edit_metadata(&base_meta, file_size, |rgs| {
+        let cols = &mut rgs[0].columns;
+        cols[1].bloom_filter_offset = Some(corrupt_header_offset);
+        cols[1].bloom_filter_length = None;
+        cols[2].bloom_filter_offset = Some(bad_bitset_len_offset);
+        cols[2].bloom_filter_length = Some(bad_bitset_payload.len() as i32);
+        cols[3].bloom_filter_length = Some(-16);
+    });
+    let mut loader = BloomFilterLoader::new(&meta2, &[(0, 0), (0, 1), (0, 2), (0, 3)]).unwrap();
+    let (rounds, filters) = drive_bloom_loader(&mut loader, &file);
+    assert_eq!(rounds.len(), 1);
+    let keys: Vec<_> = filters.iter().map(|&(k, _)| k).collect();
+    assert_eq!(keys, [(0, 0)]);
+
+    // Oversized `bloom_filter_length` (> 128 MiB + header overhead) is omitted
+    // before issuing a read even on a multi-gigabyte file.
+    let huge_meta = edit_metadata(&base_meta, 1u64 << 32, |rgs| {
+        rgs[0].columns[0].bloom_filter_offset = Some(4);
+        rgs[0].columns[0].bloom_filter_length = Some((BITSET_MAX_LENGTH as i32) + 100_000);
+        rgs[0].columns[1].bloom_filter_offset = Some(i64::MAX - 4);
+        rgs[0].columns[1].bloom_filter_length = Some(100);
+    });
+    let mut loader = BloomFilterLoader::new(&huge_meta, &[(0, 0), (0, 1)]).unwrap();
+    let mut reqs = Vec::new();
+    loader.drain_requests(&mut reqs);
+    assert!(reqs.is_empty());
+    assert!(loader.poll_filters().unwrap().unwrap().is_empty());
+}
+
+#[test]
+fn bloom_loader_rejects_protocol_errors_and_handles_empty_targets() {
+    let file = bloom_test_file(par1_writer::BloomFilterPosition::End);
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+
+    // Out-of-bounds targets fail `new`.
+    assert!(matches!(
+        BloomFilterLoader::new(&meta, &[(2, 0)]),
+        Err(ParquetError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        BloomFilterLoader::new(&meta, &[(0, 3)]),
+        Err(ParquetError::InvalidInput(_))
+    ));
+
+    // Empty targets finish immediately with zero requests.
+    let mut empty = BloomFilterLoader::new(&meta, &[]).unwrap();
+    let mut reqs = Vec::new();
+    empty.drain_requests(&mut reqs);
+    assert!(reqs.is_empty());
+    assert!(empty.poll_filters().unwrap().unwrap().is_empty());
+
+    // Protocol errors in `complete`: unknown ID, wrong byte length (preserves
+    // pending request), and duplicate completion.
+    let mut loader = BloomFilterLoader::new(&meta, &[(0, 1)]).unwrap();
+    let mut reqs = Vec::new();
+    loader.drain_requests(&mut reqs);
+    assert_eq!(reqs.len(), 1);
+    let req = &reqs[0];
+
+    assert!(matches!(
+        loader.complete(RequestId::fresh(), Bytes::new()),
+        Err(ParquetError::InvalidInput(_))
+    ));
+    let exact = Bytes::copy_from_slice(&file[req.range.start as usize..req.range.end as usize]);
+    assert!(matches!(
+        loader.complete(req.id, exact.slice(..exact.len() - 1)),
+        Err(ParquetError::InvalidInput(_))
+    ));
+    // Wrong length did not drop the pending request; valid completion still works.
+    loader.complete(req.id, exact).unwrap();
+    assert!(matches!(
+        loader.complete(req.id, Bytes::new()),
+        Err(ParquetError::InvalidInput(_))
+    ));
+    let filters = loader.poll_filters().unwrap().unwrap();
+    assert_eq!(filters.len(), 1);
+    assert_eq!(filters[0].0, (0, 1));
+}

@@ -19,7 +19,7 @@ use par1_arrow::schema::{
     ArrowSchemaMapping, ArrowSchemaOptions, Int96Timestamp, ParquetField, ParquetFieldKind,
     parquet_to_arrow, parquet_to_arrow_requested,
 };
-use par1_format::bloom_filter::Sbbf;
+use par1_format::bloom_filter::{BITSET_MAX_LENGTH, BloomFilterHeader, Sbbf};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{
     ColumnChunkMetaData, ColumnIndex, FOOTER_TAIL_LEN, FooterLocation, MetadataOptions,
@@ -33,7 +33,6 @@ use crate::io::{
     IoBudget, IoHints, IoIntent, IoRequest, RangeKind, ReadAt, RequestId, Requester, SyncDispatcher,
 };
 use crate::settings::{Projection, resolve_projection};
-use crate::{nyi, nyi_value};
 
 /// Maps names, paths and Parquet `field_id`s to Parquet leaf column
 /// indices, and leaves to their Arrow fields, for one file.
@@ -1404,55 +1403,305 @@ fn fail_overlapping(entries: &mut [IndexEntry]) {
     }
 }
 
-/// Not implemented yet: every method but [`Self::new`] returns
-/// [`ParquetError::NYI`] or does nothing.
-///
+/// Initial header probe size when a column chunk omits `bloom_filter_length`
+/// (Parquet < 2.10). Standard `BloomFilterHeader` structs are 15–19 bytes, so
+/// 256 bytes also covers small bitsets (up to 7 blocks) in one round trip.
+const BLOOM_HEADER_PROBE_BYTES: u64 = 256;
+
+/// Upper bound on an advertised `bloom_filter_length`: the maximum valid
+/// bitset ([`BITSET_MAX_LENGTH`]) plus room for unknown Thrift header fields.
+const MAX_BLOOM_FILTER_LEN: u64 = BITSET_MAX_LENGTH as u64 + 4096;
+
+/// Where one bloom filter of a [`BloomFilterLoader`] is.
+#[derive(Debug)]
+enum BloomState {
+    /// Waiting for the whole filter (`bloom_filter_length` was present).
+    WaitingWhole { range: Range<u64> },
+    /// Waiting for the initial header probe (`bloom_filter_length` was absent).
+    WaitingHeader { offset: u64, range: Range<u64> },
+    /// Waiting for the bitset after parsing the header in round 1.
+    WaitingBitset {
+        header: BloomFilterHeader,
+        range: Range<u64>,
+    },
+    /// Decoded and ready to return from [`BloomFilterLoader::poll_filters`].
+    Ready(Sbbf),
+    /// Omitted (absent, invalid/corrupt, or failed I/O) or already returned.
+    Omitted,
+}
+
+/// One target of a [`BloomFilterLoader`].
+#[derive(Debug)]
+struct BloomEntry {
+    row_group: usize,
+    column: usize,
+    state: BloomState,
+}
+
+/// Sorted, deduplicated positive structure offsets in `metadata` within
+/// `file_size`, used to bound header probes when `bloom_filter_length` is
+/// omitted without reading into the next chunk, bloom filter, or index.
+fn collect_sorted_offsets(metadata: &ParquetMetaData, file_size: u64) -> Vec<u64> {
+    let mut offsets = Vec::new();
+    let mut push = |raw: i64| {
+        if let Ok(o) = u64::try_from(raw)
+            && o > 0
+            && o <= file_size
+        {
+            offsets.push(o);
+        }
+    };
+    for rg in metadata.row_groups.iter() {
+        for chunk in &rg.columns {
+            push(chunk.data_page_offset);
+            if let Some(o) = chunk.dictionary_page_offset {
+                push(o);
+            }
+            if let Some(o) = chunk.index_page_offset {
+                push(o);
+            }
+            if let Some(o) = chunk.column_index_offset {
+                push(o);
+            }
+            if let Some(o) = chunk.offset_index_offset {
+                push(o);
+            }
+            if let Some(o) = chunk.bloom_filter_offset {
+                push(o);
+            }
+        }
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    offsets
+}
+
+/// Parses a `BloomFilterHeader` and its bitset from the start of `data`.
+fn decode_bloom_prefix(data: &[u8]) -> Option<Sbbf> {
+    let (header, header_len) = BloomFilterHeader::parse(data).ok()?;
+    let bitset_len = header.bitset_length().ok()?;
+    let end = header_len.checked_add(bitset_len)?;
+    let bitset = data.get(header_len..end)?;
+    Sbbf::from_header_and_bitset(&header, bitset).ok()
+}
+
 /// Reads the bloom filters of some `(row group, leaf column)` pairs, with
 /// the request protocol of [`FileDecoder`](crate::FileDecoder): one round
-/// trip when the column chunks record the filters' lengths, two when not.
+/// trip when a column chunk records `bloom_filter_length`, or up to two
+/// round trips when it is omitted (Parquet < 2.10).
+///
+/// Every requested range is bounded by [`ReaderMetadata::file_size`]. Targets
+/// without a bloom filter, with out-of-bounds or corrupt metadata/headers, or
+/// whose I/O fails are omitted from [`Self::poll_filters`] without failing
+/// other valid targets, because a missing bloom filter only prunes less.
 #[derive(Debug)]
 pub struct BloomFilterLoader {
-    #[expect(dead_code, reason = "read by the bloom filter loading, not built yet")]
-    targets: Vec<(usize, usize)>,
+    file_size: u64,
+    entries: Vec<BloomEntry>,
+    /// The requests made and not drained yet.
+    requests: Vec<IoRequest>,
+    /// The entry index of each request awaiting an answer.
+    awaiting: HashMap<RequestId, usize>,
 }
 
 impl BloomFilterLoader {
     /// A loader of the bloom filters of `targets`, pairs of
-    /// `(row group, leaf column)` of `metadata`. Fails if a target does not
-    /// exist.
-    pub fn new(metadata: &ParquetMetaData, targets: &[(usize, usize)]) -> Result<Self> {
-        check_targets(metadata, targets)?;
+    /// `(row group, leaf column)` of `metadata`, whose ranges are checked
+    /// against [`ReaderMetadata::file_size`]. Fails if a target does not
+    /// exist. A target named twice is loaded once.
+    pub fn new(metadata: &ReaderMetadata, targets: &[(usize, usize)]) -> Result<Self> {
+        check_targets(&metadata.parquet, targets)?;
+        let mut targets = targets.to_vec();
+        targets.sort_unstable();
+        targets.dedup();
+
+        let parquet = metadata.parquet.as_ref();
+        let file_size = metadata.file_size;
+        let mut sorted_offsets: Option<Vec<u64>> = None;
+        let mut entries = Vec::new();
+        let mut requests = Vec::new();
+        let mut awaiting = HashMap::new();
+
+        for (row_group, column) in targets {
+            let chunk = &parquet.row_groups[row_group].columns[column];
+            let Some(raw_offset) = chunk.bloom_filter_offset else {
+                continue;
+            };
+            let Ok(offset) = u64::try_from(raw_offset) else {
+                continue;
+            };
+            if offset >= file_size {
+                continue;
+            }
+
+            let (request, state) = match chunk.bloom_filter_length {
+                Some(raw_len) => {
+                    let Ok(len) = u64::try_from(raw_len) else {
+                        continue;
+                    };
+                    if len == 0 || len > MAX_BLOOM_FILTER_LEN {
+                        continue;
+                    }
+                    let Some(end) = offset.checked_add(len).filter(|&end| end <= file_size) else {
+                        continue;
+                    };
+                    let range = offset..end;
+                    let request = new_request(
+                        range.clone(),
+                        RangeKind::BloomFilterBitset,
+                        Some((row_group, column)),
+                    );
+                    (request, BloomState::WaitingWhole { range })
+                }
+                None => {
+                    let offsets = sorted_offsets
+                        .get_or_insert_with(|| collect_sorted_offsets(parquet, file_size));
+                    let upper = offsets
+                        .get(offsets.partition_point(|&o| o <= offset))
+                        .copied()
+                        .unwrap_or(file_size);
+                    let end = offset
+                        .saturating_add(BLOOM_HEADER_PROBE_BYTES)
+                        .min(upper)
+                        .min(file_size);
+                    if end <= offset {
+                        continue;
+                    }
+                    let range = offset..end;
+                    let request = new_request(
+                        range.clone(),
+                        RangeKind::BloomFilterHeader,
+                        Some((row_group, column)),
+                    );
+                    (request, BloomState::WaitingHeader { offset, range })
+                }
+            };
+
+            let idx = entries.len();
+            awaiting.insert(request.id, idx);
+            requests.push(request);
+            entries.push(BloomEntry {
+                row_group,
+                column,
+                state,
+            });
+        }
+
         Ok(Self {
-            targets: targets.to_vec(),
+            file_size,
+            entries,
+            requests,
+            awaiting,
         })
     }
 
     /// Appends to `out` the requests made since the last call.
     pub fn drain_requests(&mut self, out: &mut Vec<IoRequest>) {
-        let _ = out;
-        nyi_value("BloomFilterLoader::drain_requests", ());
+        out.append(&mut self.requests);
     }
 
     /// Answers request `id` with its bytes. Fails if `data` is not as long
     /// as the request's range, or `id` is not a request awaiting an answer.
+    ///
+    /// Corrupt bloom filter headers or invalid bitset lengths omit only that
+    /// target rather than returning an error.
     pub fn complete(&mut self, id: RequestId, data: Bytes) -> Result<()> {
-        let _ = (id, data);
-        nyi("BloomFilterLoader::complete")
+        let Some(&idx) = self.awaiting.get(&id) else {
+            return Err(ParquetError::InvalidInput(format!(
+                "I/O request {id:?} does not await an answer from the bloom filter loader"
+            )));
+        };
+        let range = match &self.entries[idx].state {
+            BloomState::WaitingWhole { range }
+            | BloomState::WaitingHeader { range, .. }
+            | BloomState::WaitingBitset { range, .. } => range,
+            BloomState::Ready(_) | BloomState::Omitted => {
+                unreachable!("awaiting bloom filter entry must be waiting")
+            }
+        };
+        check_answer_len(id, range, &data)?;
+        self.awaiting.remove(&id);
+
+        let state = std::mem::replace(&mut self.entries[idx].state, BloomState::Omitted);
+        match state {
+            BloomState::WaitingWhole { .. } => {
+                if let Some(sbbf) = decode_bloom_prefix(&data) {
+                    self.entries[idx].state = BloomState::Ready(sbbf);
+                }
+            }
+            BloomState::WaitingHeader { offset, .. } => {
+                let Ok((header, header_len)) = BloomFilterHeader::parse(&data) else {
+                    return Ok(());
+                };
+                let Ok(bitset_len) = header.bitset_length() else {
+                    return Ok(());
+                };
+                if let Some(bitset) = header_len
+                    .checked_add(bitset_len)
+                    .and_then(|end| data.get(header_len..end))
+                {
+                    if let Ok(sbbf) = Sbbf::from_header_and_bitset(&header, bitset) {
+                        self.entries[idx].state = BloomState::Ready(sbbf);
+                    }
+                    return Ok(());
+                }
+                let Some(start) = offset.checked_add(header_len as u64) else {
+                    return Ok(());
+                };
+                let Some(end) = start
+                    .checked_add(bitset_len as u64)
+                    .filter(|&end| end <= self.file_size)
+                else {
+                    return Ok(());
+                };
+                let range = start..end;
+                let target = (self.entries[idx].row_group, self.entries[idx].column);
+                let request =
+                    new_request(range.clone(), RangeKind::BloomFilterBitset, Some(target));
+                self.awaiting.insert(request.id, idx);
+                self.requests.push(request);
+                self.entries[idx].state = BloomState::WaitingBitset { header, range };
+            }
+            BloomState::WaitingBitset { header, .. } => {
+                if let Ok(sbbf) = Sbbf::from_header_and_bitset(&header, &data) {
+                    self.entries[idx].state = BloomState::Ready(sbbf);
+                }
+            }
+            BloomState::Ready(_) | BloomState::Omitted => {
+                unreachable!("awaiting bloom filter entry must be waiting")
+            }
+        }
+        Ok(())
     }
 
-    /// Reports that request `id` failed: the targets the request held are
+    /// Reports that request `id` failed: the target the request held is
     /// left out of [`Self::poll_filters`] (a missing bloom filter only
     /// prunes less). An `id` not awaiting an answer is ignored.
-    pub fn fail(&mut self, id: RequestId, error: io::Error) {
-        nyi_value("BloomFilterLoader::fail", ());
-        let _ = (id, error);
+    pub fn fail(&mut self, id: RequestId, _error: io::Error) {
+        if let Some(idx) = self.awaiting.remove(&id) {
+            self.entries[idx].state = BloomState::Omitted;
+        }
     }
 
-    /// The bloom filters of the targets that have one, keyed by
-    /// `(row group, leaf column)`, once read; `None` while it waits for
-    /// requests (after the first round when headers had to be read first).
+    /// The bloom filters of the targets that have a valid one, keyed by
+    /// `(row group, leaf column)`, once all requests finish; `None` while
+    /// requests still await answers (including after round 1 when headers had
+    /// to be probed first).
+    ///
+    /// Calling this again after it has returned `Some` returns an empty list.
     #[expect(clippy::type_complexity, reason = "the signature of the design")]
     pub fn poll_filters(&mut self) -> Result<Option<Vec<((usize, usize), Sbbf)>>> {
-        nyi("BloomFilterLoader::poll_filters")
+        if !self.awaiting.is_empty() {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        for entry in &mut self.entries {
+            if let BloomState::Ready(sbbf) =
+                std::mem::replace(&mut entry.state, BloomState::Omitted)
+            {
+                out.push(((entry.row_group, entry.column), sbbf));
+            }
+        }
+        Ok(Some(out))
     }
 }
