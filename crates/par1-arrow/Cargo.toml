@@ -29,6 +29,7 @@ default = ["ipc"]
 ipc = ["dep:arrow-ipc", "dep:flatbuffers"]
 
 [dev-dependencies]
+bytes = { version = "1.10", default-features = false, features = ["std"] }
 parquet = { workspace = true, features = ["arrow"] }
 # Path-only (no version) so that `cargo package` strips it: `par1-compat`
 # depends on this crate, and a versioned dev-dependency would leave no

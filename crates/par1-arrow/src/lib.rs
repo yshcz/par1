@@ -15,6 +15,8 @@ pub mod schema;
 
 #[cfg(test)]
 mod arrow_to_ir;
+#[cfg(test)]
+mod convert;
 
 pub use leaf::LeafColumn;
 pub use nested::Levels;

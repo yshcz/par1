@@ -850,6 +850,7 @@ dependencies = [
  "arrow-data",
  "arrow-ipc",
  "arrow-schema",
+ "bytes",
  "flatbuffers",
  "par1-compat",
  "par1-format",
