@@ -5,15 +5,15 @@
 //! values of the Arrow arrays: offsets windows, gathered ranges with nulls,
 //! or the values of views.
 
-use arrow_buffer::NullBuffer;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::Encoding;
+use par1_ir::Mask;
 
 use super::super::encoding::{PageCut, delta_layout, fallback_encoding};
 use super::input::{ByteSource, Gather, Keyed, Offsets, Views};
 use super::stats::ByteMinMax;
-use crate::column::mask_window;
+use crate::column::input::mask_window;
 use crate::properties::WriterProperties;
 use par1_kernel::delta::{DeltaByteArrayEncoder, DeltaLengthEncoder};
 use par1_kernel::stats::Extremes;
@@ -96,7 +96,7 @@ pub(crate) trait DeltaSource<'a>: ByteSource<'a> {
         &self,
         encoder: &mut DeltaByteArrayEncoder,
         staged: &mut Vec<u8>,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         gather: &mut Gather,
@@ -110,7 +110,7 @@ pub(crate) trait DeltaSource<'a>: ByteSource<'a> {
         encoder: &mut DeltaLengthEncoder,
         out: &mut Vec<u8>,
         bytes: bool,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         gather: &mut Gather,
@@ -119,7 +119,7 @@ pub(crate) trait DeltaSource<'a>: ByteSource<'a> {
     /// Adds the valid values to `acc`.
     fn extremes(
         &self,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         acc: &mut Option<Extremes<'a>>,
@@ -143,7 +143,7 @@ impl<'a, O: par1_ir::Offset> DeltaSource<'a> for Offsets<'a, O> {
         &self,
         encoder: &mut DeltaByteArrayEncoder,
         staged: &mut Vec<u8>,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         gather: &mut Gather,
@@ -165,7 +165,7 @@ impl<'a, O: par1_ir::Offset> DeltaSource<'a> for Offsets<'a, O> {
         encoder: &mut DeltaLengthEncoder,
         out: &mut Vec<u8>,
         bytes: bool,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         gather: &mut Gather,
@@ -199,7 +199,7 @@ impl<'a> DeltaSource<'a> for Views<'a> {
         &self,
         encoder: &mut DeltaByteArrayEncoder,
         staged: &mut Vec<u8>,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         _gather: &mut Gather,
@@ -214,7 +214,7 @@ impl<'a> DeltaSource<'a> for Views<'a> {
         encoder: &mut DeltaLengthEncoder,
         out: &mut Vec<u8>,
         bytes: bool,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         _gather: &mut Gather,
@@ -234,7 +234,7 @@ impl<'a, S: ByteSource<'a>> DeltaSource<'a> for Keyed<'a, S> {
         &self,
         encoder: &mut DeltaByteArrayEncoder,
         staged: &mut Vec<u8>,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         _gather: &mut Gather,
@@ -249,7 +249,7 @@ impl<'a, S: ByteSource<'a>> DeltaSource<'a> for Keyed<'a, S> {
         encoder: &mut DeltaLengthEncoder,
         out: &mut Vec<u8>,
         bytes: bool,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         _gather: &mut Gather,

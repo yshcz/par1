@@ -125,6 +125,12 @@ impl Values<u8> {
     }
 }
 
+impl AsRef<[u8]> for Values<u8> {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes()
+    }
+}
+
 /// A validity bitmap, with its own bit offset independent of the values.
 #[derive(Debug, Clone)]
 pub struct IrNulls {
