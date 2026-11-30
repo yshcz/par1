@@ -10,7 +10,8 @@
 //! - [`buffer`]: refcounted byte buffers with a stable allocation identity.
 //! - [`error`]: [`IrError`], the error of every fallible operation here.
 //! - [`offset`]: the sealed `i32` / `i64` offset trait.
-//! - [`schema`]: Arrow-free field and data types.
+//! - [`schema`]: Arrow-free field and data types and the Parquet-to-field
+//!   tree a decoder follows.
 
 #![doc(test(attr(deny(warnings))))]
 pub mod bit;
