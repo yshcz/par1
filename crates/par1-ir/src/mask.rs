@@ -1,14 +1,9 @@
 //! A borrowed validity mask with optional known counts.
 //!
-//! [`Mask`] is a `Copy` window of a bitmap: a byte slice, a bit offset, and a
-//! number of rows. It validates its bounds on construction and never counts
-//! its set bits until [`Mask::valid`] asks for them, so passing a mask through
-//! several layers costs nothing. A count that a caller already knows, such as
-//! `len - null_count`, is kept with [`Mask::with_valid`] and used instead.
-//!
-//! [`valid_runs`] and [`prefix_with_values`] are the Arrow-free replacements
-//! of `par1_kernel::validity`'s functions of the same names: they take the
-//! mask directly, without a `NullBuffer`.
+//! [`Mask`] is a `Copy` window over a bitmap: a byte slice, a bit
+//! offset, and a row count. It checks its bounds on construction and
+//! counts the set bits on demand. A caller that knows the count can
+//! give it to [`Mask::with_valid`] to avoid scanning the bitmap.
 
 use crate::bit::{BitSliceIterator, Runs, count_set_bits};
 use crate::error::{IrError, Result};
@@ -93,7 +88,7 @@ impl<'a> Mask<'a> {
     /// The number of valid rows, computed from the bitmap when the caller did
     /// not know it.
     #[must_use]
-    pub fn valid(&self) -> usize {
+    pub fn valid_count(&self) -> usize {
         match self.valid {
             Some(valid) => valid,
             None => count_set_bits(self.bits, self.offset, self.len),
@@ -102,14 +97,8 @@ impl<'a> Mask<'a> {
 
     /// The number of null rows.
     #[must_use]
-    pub fn nulls(&self) -> usize {
-        self.len - self.valid()
-    }
-
-    /// [`Self::nulls`], under the name Arrow uses for it.
-    #[must_use]
     pub fn null_count(&self) -> usize {
-        self.nulls()
+        self.len - self.valid_count()
     }
 
     /// The number of rows.
@@ -143,7 +132,7 @@ impl<'a> Mask<'a> {
     /// The valid count the caller gave, if any.
     #[inline]
     #[must_use]
-    pub const fn known_valid(&self) -> Option<usize> {
+    pub const fn known_valid_count(&self) -> Option<usize> {
         self.valid
     }
 
@@ -164,7 +153,7 @@ impl<'a> Mask<'a> {
     /// The contiguous runs of valid rows.
     #[must_use]
     pub fn valid_runs(&self) -> Runs<'a> {
-        match self.known_valid() {
+        match self.known_valid_count() {
             _ if self.is_empty() => Runs::All(None),
             Some(0) => Runs::All(None),
             Some(n) if n == self.len => Runs::All(Some((0, n))),
@@ -176,7 +165,7 @@ impl<'a> Mask<'a> {
 /// The valid count of the first `len` rows of `mask`.
 fn valid_in(mask: &Mask<'_>, len: usize) -> usize {
     if len == mask.len() {
-        mask.valid()
+        mask.valid_count()
     } else {
         count_set_bits(mask.bytes(), mask.offset(), len)
     }
@@ -274,29 +263,29 @@ mod tests {
     fn windows_validate_logical_bounds() {
         let bits = [0b1010_1010u8; 3];
         let mask = Mask::new(&bits, 2, 20).unwrap();
-        assert!(mask.known_valid().is_none());
+        assert!(mask.known_valid_count().is_none());
         let window = mask.window(3, 10).unwrap();
         assert_eq!(window.offset(), 5);
         assert_eq!(window.len(), 10);
-        assert!(window.known_valid().is_none());
+        assert!(window.known_valid_count().is_none());
         assert_eq!(window.is_valid(0), crate::bit::get_bit(&bits, 5));
         assert!(mask.window(20, 0).is_ok());
         assert!(mask.window(20, 1).is_err());
         assert!(mask.window(21, 0).is_err());
         assert!(mask.window(usize::MAX, 1).is_err());
         assert!(mask.window_with_valid(0, 5, 6).is_err());
-        assert_eq!(mask.window_with_valid(0, 5, 3).unwrap().valid(), 3);
+        assert_eq!(mask.window_with_valid(0, 5, 3).unwrap().valid_count(), 3);
     }
 
     #[test]
     fn only_the_full_window_preserves_the_known_count() {
         let mask = Mask::with_valid(&[0b0001_0100], 2, 4, 2).unwrap();
-        assert_eq!(mask.window(0, 4).unwrap().known_valid(), Some(2));
+        assert_eq!(mask.window(0, 4).unwrap().known_valid_count(), Some(2));
         for (start, len) in [(0, 3), (1, 3), (4, 0)] {
-            assert_eq!(mask.window(start, len).unwrap().known_valid(), None);
+            assert_eq!(mask.window(start, len).unwrap().known_valid_count(), None);
         }
         assert_eq!(
-            mask.window_with_valid(1, 3, 1).unwrap().known_valid(),
+            mask.window_with_valid(1, 3, 1).unwrap().known_valid_count(),
             Some(1)
         );
     }
@@ -315,8 +304,8 @@ mod tests {
             let mask = Mask::new(&bytes, offset, len).unwrap();
             let bits = bits_of(mask);
             let valid = bits.iter().filter(|&&b| b).count();
-            assert_eq!(mask.valid(), valid);
-            assert_eq!(mask.nulls(), len - valid);
+            assert_eq!(mask.valid_count(), valid);
+            assert_eq!(mask.null_count(), len - valid);
             assert_eq!(mask.valid_runs().collect::<Vec<_>>(), reference_runs(&bits));
 
             let start = rng.random_range(0..=len);
@@ -324,7 +313,10 @@ mod tests {
             let window = mask.window(start, window_len).unwrap();
             let window_bits = bits_of(window);
             assert_eq!(window_bits, bits[start..start + window_len]);
-            assert_eq!(window.valid(), window_bits.iter().filter(|&&b| b).count());
+            assert_eq!(
+                window.valid_count(),
+                window_bits.iter().filter(|&&b| b).count()
+            );
             assert_eq!(
                 valid_runs(Some(window), window_len).collect::<Vec<_>>(),
                 reference_runs(&window_bits)
@@ -341,8 +333,8 @@ mod tests {
                 let known =
                     Mask::with_valid(bytes.as_slice(), offset + start, window_len, window_valid)
                         .unwrap();
-                assert_eq!(known.valid(), window_valid);
-                assert_eq!(known.known_valid(), Some(window_valid));
+                assert_eq!(known.valid_count(), window_valid);
+                assert_eq!(known.known_valid_count(), Some(window_valid));
             }
         }
     }
@@ -383,7 +375,7 @@ mod tests {
     fn empty_masks_have_no_runs() {
         let mask = Mask::new(&[], 0, 0).unwrap();
         assert!(mask.is_empty());
-        assert_eq!(mask.nulls(), 0);
+        assert_eq!(mask.null_count(), 0);
         assert_eq!(mask.valid_runs().next(), None);
         assert_eq!(prefix_with_values(Some(mask), 0, 0), (0, 0));
         assert_eq!(mask.chunks().count_ones(), 0);

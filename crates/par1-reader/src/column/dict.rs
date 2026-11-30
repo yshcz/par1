@@ -214,7 +214,7 @@ impl KeyBuf {
         let len = ix.dict.len;
         with_keys!(self, v: _K => {
             let start = v.len();
-            decode_keys(&mut ix.indices, len, validity.valid(), v)?;
+            decode_keys(&mut ix.indices, len, validity.valid_count(), v)?;
             spread_in_place(v, start, validity)
         })
     }
@@ -1330,7 +1330,7 @@ impl<F: ValueDecoder> ValueDecoder for DictFamily<F> {
                         let start = s.indices.len();
                         let bound = dict.len as u32;
                         ix.indices
-                            .decode_checked(validity.valid(), bound, &mut s.indices)?;
+                            .decode_checked(validity.valid_count(), bound, &mut s.indices)?;
                         dict.check(&s.indices[start..])?;
                         spread_in_place(&mut s.indices, start, &validity)?;
                     }

@@ -181,7 +181,7 @@ impl IrNulls {
 
     /// The number of null rows, counted on demand if not supplied.
     pub fn null_count(&self) -> usize {
-        self.mask().nulls()
+        self.mask().null_count()
     }
 
     /// Moves out the bitmap, offset, length, and any known null count.
