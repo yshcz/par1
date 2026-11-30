@@ -1507,6 +1507,7 @@ fn view_value(view: u128, len: usize, buffers: &[Buffer]) -> Result<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_sizes::{StdRng, lengths, or_miri};
     use arrow_array::{Array, BinaryViewArray};
     use rand::prelude::*;
     use std::collections::HashMap;
@@ -1600,8 +1601,9 @@ mod tests {
     #[test]
     fn bucket_lookups_match_scalar() {
         let mut rng = StdRng::seed_from_u64(17);
-        for _ in 0..20_000 {
-            let fill = rng.random_range(0..=LANES);
+        for i in 0..or_miri(20_000, 100) {
+            // Under Miri every fill in turn
+            let fill = or_miri(rng.random_range(0..=LANES), i % (LANES + 1));
             let mut b = Bucket::default();
             for l in 0..fill {
                 b.tags[l] = (rng.random_range(1..4) << 4) | rng.random_range(1..3);
@@ -1634,16 +1636,28 @@ mod tests {
     #[test]
     fn random_against_model() {
         let mut rng = StdRng::seed_from_u64(9);
-        for (n, distinct, max_len) in [
-            (0, 1, 4),
-            (1, 1, 0),
-            (1000, 3, 2),
-            (5000, 100, 9),
-            (5000, 1000, 17),
-            (20_000, 20_000, 40),
-            (3000, 50, 300),
-        ] {
-            for call_len in [1, 7, 128, 129, 4096] {
+        let cases = or_miri(
+            vec![
+                (0, 1, 4),
+                (1, 1, 0),
+                (1000, 3, 2),
+                (5000, 100, 9),
+                (5000, 1000, 17),
+                (20_000, 20_000, 40),
+                (3000, 50, 300),
+            ],
+            vec![
+                (0, 1, 4),
+                (1, 1, 0),
+                (100, 3, 2),
+                (100, 50, 9),
+                (100, 50, 17),
+                (260, 260, 40),
+                (50, 20, 300),
+            ],
+        );
+        for (n, distinct, max_len) in cases {
+            for call_len in or_miri(vec![1, 7, 128, 129, 4096], vec![4096]) {
                 let values = random_values(&mut rng, n, distinct, max_len);
                 let mut dict = ByteDictionary::new();
                 let mut model = Model::new();
@@ -1659,15 +1673,28 @@ mod tests {
     fn sparse_clears_empty_the_table() {
         let mut rng = StdRng::seed_from_u64(19);
         let mut dict = ByteDictionary::new();
-        for (n, distinct, max_len) in [
-            (20_000, 20_000, 30),
-            (10, 5, 20),
-            (300, 300, 3),
-            (1, 1, 0),
-            (5000, 4000, 40),
-            (0, 1, 1),
-            (50, 50, 12),
-        ] {
+        // Under Miri no large set: only the last one below, of more than 512
+        // distinct values, fills an eighth of the table
+        let cases = or_miri(
+            vec![
+                (20_000, 20_000, 30),
+                (10, 5, 20),
+                (300, 300, 3),
+                (1, 1, 0),
+                (5000, 4000, 40),
+                (0, 1, 1),
+                (50, 50, 12),
+            ],
+            vec![
+                (60, 60, 30),
+                (10, 5, 20),
+                (50, 50, 3),
+                (1, 1, 0),
+                (0, 1, 1),
+                (50, 50, 12),
+            ],
+        );
+        for (n, distinct, max_len) in cases {
             let values = random_values(&mut rng, n, distinct, max_len);
             let mut model = Model::new();
             intern_all::<i32>(&mut dict, &mut model, &values, 0, 128);
@@ -1678,8 +1705,9 @@ mod tests {
             assert!(dict.buckets.iter().all(|b| b.tags == [0; LANES]));
             assert!(dict.is_empty() && dict.page_bytes().is_empty());
         }
-        // Full hashing, and the table cleared in full when the values fill it
-        let values = random_values(&mut rng, 2000, 2000, 40);
+        // Full hashing, and the table cleared in full when the values fill it. Under
+        // Miri fewer values drawn from the 2000, still more than 512 distinct ones
+        let values = random_values(&mut rng, or_miri(2000, 700), 2000, 40);
         let mut model = Model::new();
         force_full_hash(&mut dict);
         intern_all::<i32>(&mut dict, &mut model, &values, 0, 128);
@@ -1687,7 +1715,9 @@ mod tests {
         dict.clear_sparse();
         assert!(dict.buckets.iter().all(|b| b.tags == [0; LANES]));
         let mut model = Model::new();
-        intern_all::<i64>(&mut dict, &mut model, &values, 2, 7);
+        // Under Miri a part of them
+        let again = &values[..or_miri(values.len(), 100)];
+        intern_all::<i64>(&mut dict, &mut model, again, 2, 7);
         assert_findable(&dict);
     }
 
@@ -1711,7 +1741,7 @@ mod tests {
         let rev: Vec<_> = values.iter().rev().cloned().collect();
         values.extend(rev);
 
-        for skip in [0, 1, 15] {
+        for skip in or_miri(vec![0, 1, 15], vec![1]) {
             let mut dict = ByteDictionary::new();
             let mut model = Model::new();
             intern_all::<i32>(&mut dict, &mut model, &values, skip, 100);
@@ -1721,6 +1751,12 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "interns 140 000 distinct values; the growth it repeats is safe code, and \
+                  `mid_lengths` and `mixed_lengths` run the lookups of tables large enough \
+                  to prefetch from, made by `reserve`"
+    )]
     fn many_distinct_and_clear() {
         let values: Vec<Vec<u8>> = (0..70_000u32)
             .map(|i| {
@@ -1750,10 +1786,10 @@ mod tests {
     #[test]
     fn runs_mixed_with_random() {
         let mut rng = StdRng::seed_from_u64(11);
-        for max_len in [6, 14, 40] {
+        for max_len in or_miri(vec![6, 14, 40], vec![6, 40]) {
             let pool = random_values(&mut rng, 50, 50, max_len);
             let mut values = Vec::new();
-            for _ in 0..200 {
+            for _ in 0..or_miri(200, 8) {
                 let v = &pool[rng.random_range(0..pool.len())];
                 let run = if rng.random_bool(0.5) {
                     rng.random_range(1..300)
@@ -1765,12 +1801,12 @@ mod tests {
             }
 
             // Runs of known values that start in a block of distinct values
-            for k in 0..20 {
+            for k in 0..or_miri(20, 2) {
                 values.extend(pool.iter().skip(k % 7).cloned());
-                values.extend(std::iter::repeat_n(pool[k].clone(), 500));
+                values.extend(std::iter::repeat_n(pool[k].clone(), or_miri(500, 300)));
             }
 
-            for call_len in [100, 128, 1000, 100_000] {
+            for call_len in or_miri(vec![100, 128, 1000, 100_000], vec![128]) {
                 let mut dict = ByteDictionary::new();
                 let mut model = Model::new();
                 intern_all::<i32>(&mut dict, &mut model, &values, 0, call_len);
@@ -1780,14 +1816,16 @@ mod tests {
 
     #[test]
     fn shared_head_and_tail() {
-        // Long values that differ only in the middle collide under the partial hash
-        let values: Vec<Vec<u8>> = (0..5000u32)
+        // Long values that differ only in the middle collide under the partial hash.
+        // Under Miri a first call of just enough of them for the switch, at the start
+        // of the next
+        let values: Vec<Vec<u8>> = (0..or_miri(5000u32, 64))
             .map(|i| format!("https://example.com/api/{i:08}/details/index.html").into_bytes())
             .collect();
 
         let mut dict = ByteDictionary::new();
         let mut model = Model::new();
-        intern_all::<i32>(&mut dict, &mut model, &values, 0, 1000);
+        intern_all::<i32>(&mut dict, &mut model, &values, 0, or_miri(1000, 50));
         assert!(dict.full_hash);
         intern_all::<i64>(&mut dict, &mut model, &values, 0, 4096);
         assert!(dict.max_probe_len() < 16, "{}", dict.max_probe_len());
@@ -1855,11 +1893,12 @@ mod tests {
     /// tails within a length.
     fn every_length_to_80() -> Vec<Vec<u8>> {
         let mut values = Vec::new();
-        for len in 0..=80usize {
+        for len in lengths(0..=80) {
             for fill in [0u8, b'a', 0xFF] {
                 values.push(vec![fill; len]);
 
-                for at in [0, len / 2, len.saturating_sub(1)] {
+                // Under Miri only the middle one, which keeps the head and tail
+                for at in or_miri(vec![0, len / 2, len.saturating_sub(1)], vec![len / 2]) {
                     if len > 0 {
                         let mut v = vec![fill; len];
                         v[at] ^= 0x41;
@@ -1890,8 +1929,8 @@ mod tests {
         let mixed = every_length_to_80();
 
         // Up to and past the first growth of the table at 2048 values, and several
-        for filler in [0, 100, 1700, 2100, 5000, 20_000] {
-            for call_len in [1, 100, 4096] {
+        for filler in or_miri(vec![0, 100, 1700, 2100, 5000, 20_000], vec![0]) {
+            for call_len in or_miri(vec![1, 100, 4096], vec![100]) {
                 let mut values = mixed.clone();
                 values.extend(numbered(&mut rng, 0..filler));
                 values.shuffle(&mut rng);
@@ -1908,8 +1947,14 @@ mod tests {
                 assert_eq!((dict.len(), dict.bits), (len, bits));
                 assert_findable(&dict);
 
-                // Inserts and growth after the switch
-                let more = numbered(&mut rng, 1 << 20..(1 << 20) + 2 * len as u32 + 1000);
+                // Inserts and growth after the switch. Under Miri fewer inserts, and
+                // the growth from `reserve`, which rebuilds the table as an insert
+                // past half its slots does
+                let count = or_miri(2 * len as u32 + 1000, 40);
+                let more = numbered(&mut rng, 1 << 20..(1 << 20) + count);
+                if cfg!(miri) {
+                    dict.reserve(2 << bits);
+                }
                 intern_all::<i32>(&mut dict, &mut model, &more, 0, call_len);
                 intern_all::<i32>(&mut dict, &mut model, &mixed, 0, call_len);
                 assert!(dict.bits > bits);
@@ -1937,18 +1982,21 @@ mod tests {
     fn full_hash_switch_from_lookups_with_medium_values() {
         // Long values sharing heads and tails switch to full hashing on their own, in a
         // dictionary that already holds values of 9 to 15 bytes
-        let mut values: Vec<Vec<u8>> = (0..100)
+        let medium = or_miri(100, 20);
+        let mut values: Vec<Vec<u8>> = (0..medium)
             .map(|i| format!("medium-{i:04}").into_bytes())
             .collect();
 
+        // Under Miri just enough of them in the first call for the switch
         values
-            .extend((0..5000u32).map(|i| {
+            .extend((0..or_miri(5000u32, 64)).map(|i| {
                 format!("https://example.com/api/{i:08}/details/index.html").into_bytes()
             }));
         values.extend(every_length_to_80());
-        values.extend((0..100).map(|i| format!("medium-{i:04}").into_bytes()));
+        values.extend((0..medium).map(|i| format!("medium-{i:04}").into_bytes()));
 
-        for call_len in [1000, 100_000] {
+        // Under Miri a call of fewer values than there are, for a second check
+        for call_len in or_miri(vec![1000, 100_000], vec![100]) {
             let mut dict = ByteDictionary::new();
             let mut model = Model::new();
             intern_all::<i32>(&mut dict, &mut model, &values, 0, call_len);
@@ -1961,7 +2009,9 @@ mod tests {
     #[test]
     fn colliding_hashes() {
         // Force every value onto one hash: correctness must not depend on the hash
-        let values: Vec<Vec<u8>> = (0..300u32).map(|i| i.to_le_bytes()[..2].to_vec()).collect();
+        let values: Vec<Vec<u8>> = (0..or_miri(300u32, 100))
+            .map(|i| i.to_le_bytes()[..2].to_vec())
+            .collect();
         let mut dict = ByteDictionary::new();
         let mut keys = Vec::new();
         dict.ensure_capacity(600).unwrap();
@@ -1972,7 +2022,7 @@ mod tests {
             assert_eq!(*keys.last().unwrap(), model.key(v));
         }
 
-        let long: Vec<Vec<u8>> = (0..200u32)
+        let long: Vec<Vec<u8>> = (0..or_miri(200u32, 60))
             .map(|i| vec![i as u8; 9 + i as usize % 3])
             .collect();
 
@@ -1982,14 +2032,20 @@ mod tests {
         }
 
         model.check(&dict);
-        assert!(dict.max_probe_len() >= 100);
+        // A chain of all the values, of a quarter as many buckets
+        assert!(dict.max_probe_len() >= or_miri(100, 30));
     }
 
     #[test]
     fn views_match_offsets() {
         let mut rng = StdRng::seed_from_u64(5);
-        let mut values = random_values(&mut rng, 5000, 700, 30);
-        values.extend(random_values(&mut rng, 3000, 300, 100));
+        let mut values = random_values(&mut rng, or_miri(5000, 250), or_miri(700, 60), 30);
+        values.extend(random_values(
+            &mut rng,
+            or_miri(3000, 150),
+            or_miri(300, 30),
+            100,
+        ));
         let array = BinaryViewArray::from_iter_values(values.iter());
         let mut dict = ByteDictionary::new();
         let mut keys = Vec::new();
@@ -2042,15 +2098,19 @@ mod tests {
     #[test]
     fn pairs_against_model() {
         let mut rng = StdRng::seed_from_u64(21);
-        for (n, distinct, max_len) in [
-            (3000, 40, 7),
-            (3000, 500, 20),
-            (5000, 3000, 32),
-            (2000, 100, 90),
-        ] {
+        let cases = or_miri(
+            vec![
+                (3000, 40, 7),
+                (3000, 500, 20),
+                (5000, 3000, 32),
+                (2000, 100, 90),
+            ],
+            vec![(100, 40, 7), (100, 60, 20), (260, 200, 32), (100, 50, 90)],
+        );
+        for (n, distinct, max_len) in cases {
             let values = random_values(&mut rng, n, distinct, max_len);
 
-            for call_len in [1, 9, 256, 1000, 5000] {
+            for call_len in or_miri(vec![1, 9, 256, 1000, 5000], vec![256]) {
                 let mut dict = ByteDictionary::new();
                 let mut model = Model::new();
 
@@ -2093,16 +2153,21 @@ mod tests {
     fn mid_lengths() {
         let mut rng = StdRng::seed_from_u64(23);
 
-        // Small tables, and one that with its page exceeds `MID_PREFETCH_BYTES`
-        for distinct in [10, 600, 12_000] {
+        // Small tables, and one that with its page exceeds `MID_PREFETCH_BYTES`.
+        // Under Miri a few values in a table as large, from `reserve`
+        let (cases, reserve) = or_miri((vec![10, 600, 12_000], 0), (vec![30], 5000));
+        for distinct in cases {
             let pool = mid_values(&mut rng, distinct);
-            let values: Vec<Vec<u8>> = (0..3 * distinct.max(3000))
+            let values: Vec<Vec<u8>> = (0..3 * distinct.max(or_miri(3000, 30)))
                 .map(|_| pool[rng.random_range(0..distinct)].clone())
                 .collect();
 
-            for call_len in [256, 1000, 100_000] {
-                for skip in [0, 3] {
+            for call_len in or_miri(vec![256, 1000, 100_000], vec![256]) {
+                for skip in or_miri(vec![0, 3], vec![3]) {
                     let mut dict = ByteDictionary::new();
+                    if reserve > 0 {
+                        dict.reserve(reserve);
+                    }
                     let mut model = Model::new();
                     intern_all::<i32>(&mut dict, &mut model, &values, skip, call_len);
                     assert_findable(&dict);
@@ -2118,7 +2183,7 @@ mod tests {
                     look_up_all(&mut dict, &mut model, call_len);
                     assert!(dict.full_hash);
                     assert_findable(&dict);
-                    let more = mid_values(&mut rng, 500);
+                    let more = mid_values(&mut rng, or_miri(500, 50));
                     intern_all::<i64>(&mut dict, &mut model, &more, 1, call_len);
                     assert_findable(&dict);
                 }
@@ -2128,7 +2193,7 @@ mod tests {
         // Blocks of 16 to 32 bytes next to blocks of other lengths, values straddling
         // the class boundaries
         let mut values = Vec::new();
-        for round in 0..40 {
+        for round in 0..or_miri(40, 4) {
             let lens: &[usize] = match round % 4 {
                 0 => &[16, 32],
                 1 => &[15, 16, 17],
@@ -2136,7 +2201,7 @@ mod tests {
                 _ => &[20, 24, 28],
             };
 
-            for k in 0..300 {
+            for k in 0..or_miri(300, 40) {
                 let len = lens[k % lens.len()];
                 let mut v = vec![b'x'; len];
                 v[k % len] = (k / len) as u8;
@@ -2144,7 +2209,7 @@ mod tests {
             }
         }
 
-        for call_len in [256, 300, 4096] {
+        for call_len in or_miri(vec![256, 300, 4096], vec![40]) {
             let mut dict = ByteDictionary::new();
             let mut model = Model::new();
             intern_all::<i32>(&mut dict, &mut model, &values, 0, call_len);
@@ -2244,7 +2309,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(31);
 
         // Small tables, and one that with its page exceeds `MID_PREFETCH_BYTES`
-        for distinct in [10, 600, 12_000] {
+        for distinct in or_miri(vec![10, 600, 12_000], vec![25]) {
             let mid = mid_values(&mut rng, distinct);
             let mixed = late_values(&mut rng, distinct, BOUNDARIES);
             let edges = late_values(&mut rng, distinct, &[16, 17, 31, 32]);
@@ -2252,13 +2317,14 @@ mod tests {
             // Runs of whole blocks of 16 to 32 bytes between runs of other lengths,
             // at and off block boundaries
             let mut values = Vec::new();
-            while values.len() < 3 * distinct.max(3000) {
-                let n = [256, 255, 257, 512, 100, 1000][rng.random_range(0..6)];
+            // Under Miri runs of at most 257 values
+            while values.len() < 3 * distinct.max(or_miri(3000, 60)) {
+                let n = [256, 255, 257, 512, 100, 1000][rng.random_range(0..or_miri(6, 3))];
                 let pool = [&mid, &mixed, &edges][rng.random_range(0..3)];
                 values.extend((0..n).map(|_| pool[rng.random_range(0..pool.len())].clone()));
             }
 
-            for call_len in [1, 255, 256, 1000, values.len()] {
+            for call_len in or_miri(vec![1, 255, 256, 1000, values.len()], vec![256]) {
                 let mut dict = ByteDictionary::new();
                 let mut model = Model::new();
                 intern_views_all(&mut rng, &mut dict, &mut model, &values, call_len);
@@ -2285,14 +2351,14 @@ mod tests {
     #[test]
     fn invalid_views_in_mid_blocks() {
         let mut rng = StdRng::seed_from_u64(37);
-        let values = late_values(&mut rng, 600, &[16, 17, 31, 32]);
+        let values = late_values(&mut rng, or_miri(600, 300), &[16, 17, 31, 32]);
         let (views, buffers) = views_of(&mut rng, &values, 3);
         let set = |view: u128, at: usize, x: u32| {
             let mask = !(u128::from(u32::MAX) << at);
             (view & mask) | (u128::from(x) << at)
         };
 
-        for i in [0, 100, 255, 300, 599] {
+        for i in or_miri(vec![0, 100, 255, 300, 599], vec![0, 299]) {
             let view = views[i];
             let (index, offset) = ((view >> 64) as u32, (view >> 96) as u32);
             let end = buffers[index as usize].len() as u32;
@@ -2352,15 +2418,23 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(29);
 
         // Tables that stay in cache and one that is prefetched from, values up to and
-        // past the masked compare's width
-        for (distinct, max_len) in [(50, 70), (3000, 48), (3000, 100), (40_000, 80)] {
+        // past the masked compare's width. Under Miri the large table holds few
+        // values, from `reserve`
+        let cases = or_miri(
+            vec![(50, 70, 0), (3000, 48, 0), (3000, 100, 0), (40_000, 80, 0)],
+            vec![(40, 70, 0), (60, 100, 5000)],
+        );
+        for (distinct, max_len, reserve) in cases {
             let pool = structured_values(&mut rng, distinct, max_len);
-            let values: Vec<Vec<u8>> = (0..2 * distinct.max(5000))
+            let values: Vec<Vec<u8>> = (0..2 * distinct.max(or_miri(5000, 60)))
                 .map(|_| pool[rng.random_range(0..distinct)].clone())
                 .collect();
 
-            for skip in [0, 5] {
+            for skip in or_miri(vec![0, 5], vec![5]) {
                 let mut dict = ByteDictionary::new();
+                if reserve > 0 {
+                    dict.reserve(reserve);
+                }
                 let mut model = Model::new();
                 intern_all::<i32>(&mut dict, &mut model, &values, skip, 4096);
                 assert_findable(&dict);

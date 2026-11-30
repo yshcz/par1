@@ -13,7 +13,15 @@ mod env {
             .ok()
             .map_or(default, |s| s.parse().expect("PAR1_CASES"))
     }
+
+    /// `native`, or `miri` under Miri, which interprets the code two to three
+    /// orders of magnitude slower: it checks the unsafe code on fewer cases.
+    pub(super) fn or_miri<T>(native: T, miri: T) -> T {
+        if cfg!(miri) { miri } else { native }
+    }
 }
+
+use env::or_miri;
 
 fn naive<'a>(vals: &[&'a [u8]]) -> (&'a [u8], &'a [u8]) {
     (*vals.iter().min().unwrap(), *vals.iter().max().unwrap())
@@ -225,7 +233,8 @@ fn extremes_hand_picked() {
         check_all(&r);
         let mut n = 0;
 
-        if c.len() <= 7 {
+        // Under Miri no permutations: the pools below have them
+        if c.len() <= 7 && !cfg!(miri) {
             permutations(c.len(), &mut |perm| {
                 let v: Vec<Vec<u8>> = perm.iter().map(|&i| c[i].clone()).collect();
                 check_standalone(&v);
@@ -240,11 +249,11 @@ fn extremes_hand_picked() {
 fn extremes_permutations_of_adversarial_pools() {
     let mut rng = StdRng::seed_from_u64(0x5eed_0005);
     let mut cases = 0u64;
-    let rounds = env::num_cases(300);
+    let rounds = env::num_cases(or_miri(300, 2));
 
     for _ in 0..rounds {
         let pool = pool(&mut rng);
-        let n = rng.random_range(4..=6);
+        let n = rng.random_range(4..=or_miri(6, 4));
         let pick: Vec<Vec<u8>> = (0..n)
             .map(|_| pool[rng.random_range(0..pool.len())].clone())
             .collect();
@@ -263,7 +272,7 @@ fn extremes_permutations_of_adversarial_pools() {
 #[test]
 fn extremes_random_walks() {
     let mut rng = StdRng::seed_from_u64(0x5eed_1005);
-    let rounds = env::num_cases(4000);
+    let rounds = env::num_cases(or_miri(4000, 6));
 
     for _ in 0..rounds {
         let alpha: Vec<u8> = match rng.random_range(0..3) {
@@ -277,7 +286,7 @@ fn extremes_random_walks() {
             .map(|_| alpha[rng.random_range(0..alpha.len())])
             .collect();
 
-        let n = rng.random_range(1..60);
+        let n = rng.random_range(1..or_miri(60, 20));
         let values: Vec<Vec<u8>> = (0..n)
             .map(|_| {
                 let keep = rng.random_range(0..=base.len().min(80));
