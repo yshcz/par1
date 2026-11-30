@@ -16,10 +16,11 @@ use arrow_schema::DataType;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
-use par1_kernel::bitpack::read_u64_le;
+use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
 use par1_kernel::delta::DeltaByteArrayDecoder;
 use par1_kernel::dict::gather::{decode_dict, decode_dict_fixed, decode_dict_spaced};
+use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::PlainValue;
 use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit, MAX_DECIMAL_LEN};
 use par1_kernel::plain::decode_bytes;
@@ -27,9 +28,10 @@ use par1_kernel::rle::{HybridDecoder, RleBoolDecoder};
 use par1_kernel::spread::{Validity, spread_in_place};
 
 use super::chunk::{
-    ByteValues, DictionaryCtx, Family, FlbaValues, Indices, IntValues, Lossy, Never, PageCtx,
-    Slots, Values, indices, reserve, rest,
+    Batch, ByteValues, DictEmit, DictionaryCtx, Family, FlbaValues, Indices, IntValues, Lossy,
+    Never, PageCtx, SelectPage, Slots, Values, indices, reserve, rest, select_dict_indices,
 };
+use crate::selection::MaskSlice;
 
 fn eof(n: usize, width: usize, len: usize) -> ParquetError {
     ParquetError::EOF(format!(
@@ -112,6 +114,19 @@ pub(super) trait Plain: Send + Sync + 'static {
 
     /// Skips the next `n` values of `values`.
     fn skip_other(&self, values: &mut Self::Other<'_>, n: usize) -> Result<()>;
+
+    /// Byte width of one PLAIN value when fixed-width (`None` for variable
+    /// `BYTE_ARRAY` decimals).
+    fn fixed_width(&self) -> Option<usize> {
+        None
+    }
+
+    /// Decodes a single PLAIN value from `bytes` (length == `fixed_width()`),
+    /// appending it to `out`.
+    #[inline]
+    fn decode_one(&self, bytes: &[u8], out: &mut Vec<Self::T>) -> Result<()> {
+        self.decode(bytes, 1, out).map(drop)
+    }
 }
 
 /// The buffers of the decodings that go through one, kept from page to
@@ -383,6 +398,11 @@ impl<P: Stored + ArrowNativeType> Plain for Native<P> {
     fn skip_other(&self, values: &mut P::Other<'_>, n: usize) -> Result<()> {
         P::skip(values, n)
     }
+
+    #[inline]
+    fn fixed_width(&self) -> Option<usize> {
+        Some(P::WIDTH)
+    }
 }
 
 /// A physical type whose values convert to those of the array with `f`,
@@ -444,6 +464,11 @@ where
 
     fn skip_other(&self, values: &mut P::Other<'_>, n: usize) -> Result<()> {
         P::skip(values, n)
+    }
+
+    #[inline]
+    fn fixed_width(&self) -> Option<usize> {
+        Some(P::WIDTH)
     }
 }
 
@@ -585,6 +610,11 @@ impl Plain for NarrowI64 {
     fn skip_other(&self, values: &mut Self::Other<'_>, n: usize) -> Result<()> {
         values.skip(n)
     }
+
+    #[inline]
+    fn fixed_width(&self) -> Option<usize> {
+        Some(8)
+    }
 }
 
 /// The Julian day of 1970-01-01.
@@ -662,6 +692,11 @@ impl Plain for Int96 {
 
     fn skip_other(&self, values: &mut Never, _n: usize) -> Result<()> {
         values.absurd()
+    }
+
+    #[inline]
+    fn fixed_width(&self) -> Option<usize> {
+        Some(12)
     }
 }
 
@@ -870,6 +905,11 @@ impl<U: IntervalParts> Plain for NarrowInterval<U> {
     fn skip_other(&self, values: &mut FlbaValues<'_>, n: usize) -> Result<()> {
         values.skip(n)
     }
+
+    #[inline]
+    fn fixed_width(&self) -> Option<usize> {
+        Some(12)
+    }
 }
 
 /// The error of the decimal `value` (big-endian bytes) of `what`, wider
@@ -962,6 +1002,11 @@ impl<T: DecimalNative + ArrowNativeType> Plain for FlbaDecimal<T> {
     fn skip_other(&self, values: &mut FlbaValues<'_>, n: usize) -> Result<()> {
         values.skip(n)
     }
+
+    #[inline]
+    fn fixed_width(&self) -> Option<usize> {
+        Some(self.width)
+    }
 }
 
 /// `FIXED_LEN_BYTE_ARRAY` values of `W` bytes, converted with `f`.
@@ -1005,6 +1050,11 @@ where
 
     fn skip_other(&self, values: &mut FlbaValues<'_>, n: usize) -> Result<()> {
         values.skip(n)
+    }
+
+    #[inline]
+    fn fixed_width(&self) -> Option<usize> {
+        Some(W)
     }
 }
 
@@ -1246,6 +1296,179 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
             _ => None,
         }
     }
+
+    fn select_page<'a>(
+        &mut self,
+        nullable: bool,
+        levels: &mut LevelDecoder<'_>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        _page: &PageCtx<'_>,
+        sel: &MaskSlice<'_>,
+        scratch: &mut BooleanBufferBuilder,
+        scratch_keys: &mut Vec<u32>,
+        batch: &mut Batch,
+    ) -> Result<SelectPage> {
+        match values {
+            Values::Plain { data, pos } => {
+                // Use sparse trailing_zeros gather when < 25% of the page slice
+                // is selected; denser masks fall back to bulk decode + compact.
+                if sel.selected().saturating_mul(4) >= sel.len() {
+                    return Ok(SelectPage::Fallback);
+                }
+                let Some(width) = self.kind.fixed_width() else {
+                    return Ok(SelectPage::Fallback);
+                };
+                reserve(&mut self.values, sel.selected())?;
+                let kind = &self.kind;
+                let out = &mut self.values;
+                let consumed_rows = select_plain_fixed(
+                    nullable,
+                    levels,
+                    data,
+                    pos,
+                    width,
+                    sel,
+                    scratch,
+                    batch,
+                    |bytes| match bytes {
+                        None => {
+                            out.push(K::T::default());
+                            Ok(())
+                        }
+                        Some(b) => kind.decode_one(b, out),
+                    },
+                )?;
+                Ok(SelectPage::Handled { consumed_rows })
+            }
+            Values::Encoded(Indices { indices, dict }) => {
+                reserve(&mut self.values, sel.selected())?;
+                let out = &mut self.values;
+                let dict_values = &dict.values;
+                let lossy = dict.lossy.as_ref();
+                let consumed_rows = select_dict_indices(
+                    nullable,
+                    levels,
+                    indices,
+                    dict_values.len(),
+                    sel,
+                    scratch,
+                    scratch_keys,
+                    batch,
+                    |key| match key {
+                        None => {
+                            out.push(K::T::default());
+                            Ok(DictEmit::Continue)
+                        }
+                        Some(k) => {
+                            if let Some(lossy) = lossy {
+                                lossy.check(&[k])?;
+                            }
+                            out.push(dict_values[k as usize]);
+                            Ok(DictEmit::Continue)
+                        }
+                    },
+                )?;
+                Ok(SelectPage::Handled { consumed_rows })
+            }
+            Values::Other(_) => Ok(SelectPage::Fallback),
+        }
+    }
+}
+
+/// Sparse (`selected * 4 < len`) 64-bit word `trailing_zeros` gather over
+/// fixed-width `PLAIN` bytes of width `width`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared sparse PLAIN gather reusing chunk scratch buffers"
+)]
+fn select_plain_fixed(
+    nullable: bool,
+    levels: &mut LevelDecoder<'_>,
+    data: &[u8],
+    pos: &mut usize,
+    width: usize,
+    sel: &MaskSlice<'_>,
+    scratch: &mut BooleanBufferBuilder,
+    batch: &mut Batch,
+    mut emit: impl FnMut(Option<&[u8]>) -> Result<()>,
+) -> Result<usize> {
+    let total = sel.len();
+    if !nullable {
+        let total_bytes = fixed_len(rest(data, *pos), total, width)?;
+        let base = *pos;
+        let mut row = 0usize;
+        while row < total {
+            let (mut bits, w_len) = sel.word_at(row);
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let off = base + (row + bit) * width;
+                emit(Some(&data[off..off + width]))?;
+            }
+            row += w_len;
+        }
+        *pos = base + total_bytes;
+        batch.valid(sel.selected());
+        return Ok(total);
+    }
+
+    let mut row = 0usize;
+    while row < total {
+        let mut zero_rows = 0usize;
+        while row + zero_rows < total {
+            let (w, w_len) = sel.word_at(row + zero_rows);
+            if w != 0 {
+                break;
+            }
+            zero_rows += w_len;
+        }
+        if zero_rows > 0 {
+            let valid = levels.count_max(zero_rows)?;
+            if valid > 0 {
+                *pos += fixed_len(rest(data, *pos), valid, width)?;
+            }
+            row += zero_rows;
+            if row >= total {
+                break;
+            }
+        }
+
+        let (w, w_len) = sel.word_at(row);
+        debug_assert!(w != 0 && w_len > 0);
+        scratch.truncate(0);
+        let nulls = levels.decode_validity(w_len, scratch)?;
+        let v_word = if nulls == 0 {
+            low_bits(w_len as u32)
+        } else if nulls == w_len {
+            0
+        } else {
+            read_u64_le(scratch.as_slice(), 0) & low_bits(w_len as u32)
+        };
+        let valid = v_word.count_ones() as usize;
+        let block_bytes = fixed_len(rest(data, *pos), valid, width)?;
+        let block = &data[*pos..*pos + block_bytes];
+
+        let mut bits = w;
+        let mut out_valid_word = 0u64;
+        let mut out_count = 0usize;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if ((v_word >> bit) & 1) == 0 {
+                emit(None)?;
+            } else {
+                let dense_idx = (v_word & ((1u64 << bit) - 1)).count_ones() as usize;
+                let off = dense_idx * width;
+                emit(Some(&block[off..off + width]))?;
+                out_valid_word |= 1u64 << out_count;
+            }
+            out_count += 1;
+        }
+        batch.append_word(out_valid_word, out_count);
+        *pos += block_bytes;
+        row += w_len;
+    }
+    Ok(total)
 }
 
 /// Booleans, PLAIN (bit-packed) or `RLE`.
@@ -1605,6 +1828,105 @@ impl Family for FixedBinary {
         match values {
             Values::Encoded(Indices { indices, .. }) => Some(indices),
             _ => None,
+        }
+    }
+
+    fn dictionary_array(
+        &mut self,
+        body: &Buffer,
+        n: usize,
+    ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
+        let saved = self.max_bytes;
+        self.max_bytes = FIXED_BINARY_BATCH_BYTES;
+        let res = (|| {
+            let mut values = Values::Plain {
+                data: body.as_slice(),
+                pos: 0,
+            };
+            let page = PageCtx {
+                buffer: body,
+                values_start: 0,
+                id: u64::MAX,
+                rows_left: n,
+            };
+            let taken = self.dense(&mut values, &page, n)?;
+            if taken < n {
+                let _ = self.finish(taken, None);
+                return Ok(None);
+            }
+            Ok(Some((self.finish(n, None)?, None)))
+        })();
+        self.max_bytes = saved;
+        res
+    }
+
+    fn select_page<'a>(
+        &mut self,
+        nullable: bool,
+        levels: &mut LevelDecoder<'_>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        _page: &PageCtx<'_>,
+        sel: &MaskSlice<'_>,
+        scratch: &mut BooleanBufferBuilder,
+        scratch_keys: &mut Vec<u32>,
+        batch: &mut Batch,
+    ) -> Result<SelectPage> {
+        let width = self.width;
+        match values {
+            Values::Plain { data, pos } => {
+                if sel.selected().saturating_mul(4) >= sel.len() {
+                    return Ok(SelectPage::Fallback);
+                }
+                let bytes = self.bytes(sel.selected())?;
+                reserve(&mut self.values, bytes)?;
+                let out = &mut self.values;
+                let consumed_rows = select_plain_fixed(
+                    nullable,
+                    levels,
+                    data,
+                    pos,
+                    width,
+                    sel,
+                    scratch,
+                    batch,
+                    |src| {
+                        match src {
+                            None => out.resize(out.len() + width, 0),
+                            Some(b) => out.extend_from_slice(b),
+                        }
+                        Ok(())
+                    },
+                )?;
+                Ok(SelectPage::Handled { consumed_rows })
+            }
+            Values::Encoded(Indices { indices, dict }) => {
+                let dict_len = dict.len() / width;
+                let bytes = self.bytes(sel.selected())?;
+                reserve(&mut self.values, bytes)?;
+                let out = &mut self.values;
+                let consumed_rows = select_dict_indices(
+                    nullable,
+                    levels,
+                    indices,
+                    dict_len,
+                    sel,
+                    scratch,
+                    scratch_keys,
+                    batch,
+                    |key| {
+                        match key {
+                            None => out.resize(out.len() + width, 0),
+                            Some(k) => {
+                                let off = (k as usize) * width;
+                                out.extend_from_slice(&dict[off..off + width]);
+                            }
+                        }
+                        Ok(DictEmit::Continue)
+                    },
+                )?;
+                Ok(SelectPage::Handled { consumed_rows })
+            }
+            Values::Other(_) => Ok(SelectPage::Fallback),
         }
     }
 }
