@@ -17,16 +17,17 @@ use std::sync::Arc;
 
 use arrow_array::types::*;
 use arrow_array::*;
-use arrow_buffer::{ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, NullBuffer};
+use arrow_buffer::{ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, Buffer, NullBuffer};
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use par1_format::errors::{ParquetError, Result};
+use par1_kernel::bitpack::low_bits;
 
 #[cfg(test)]
 use super::ColumnPredicate;
 #[cfg(test)]
 use super::compile::CompiledFilter;
 use super::compile::{
-    BytesPred, CompiledColumnPredicate, F16, FloatPred, MS_PER_DAY_I64, OrdPred, TypedPredicate,
+    BytesPred, CompiledColumnPredicate, FloatPred, MS_PER_DAY_I64, OrdPred, TypedPredicate,
 };
 use super::{ArrayEvaluator, BatchEvaluator};
 
@@ -190,37 +191,13 @@ pub(crate) fn eval_column_predicate(
             eval_ord_prim::<UInt64Type>(array, ancestor_nulls, null_allowed, pred)
         }
         (TypedPredicate::Float16(pred), DataType::Float16) => {
-            let a = array.as_any().downcast_ref::<Float16Array>().unwrap();
-            Ok(eval_float16_slice(
-                len,
-                a.nulls(),
-                ancestor_nulls,
-                null_allowed,
-                pred,
-                a.values(),
-            ))
+            eval_float_prim::<Float16Type>(array, ancestor_nulls, null_allowed, pred)
         }
         (TypedPredicate::Float32(pred), DataType::Float32) => {
-            let a = array.as_any().downcast_ref::<Float32Array>().unwrap();
-            Ok(eval_float32_slice(
-                len,
-                a.nulls(),
-                ancestor_nulls,
-                null_allowed,
-                pred,
-                a.values(),
-            ))
+            eval_float_prim::<Float32Type>(array, ancestor_nulls, null_allowed, pred)
         }
         (TypedPredicate::Float64(pred), DataType::Float64) => {
-            let a = array.as_any().downcast_ref::<Float64Array>().unwrap();
-            Ok(eval_float64_slice(
-                len,
-                a.nulls(),
-                ancestor_nulls,
-                null_allowed,
-                pred,
-                a.values(),
-            ))
+            eval_float_prim::<Float64Type>(array, ancestor_nulls, null_allowed, pred)
         }
         (TypedPredicate::Decimal32(pred), DataType::Decimal32(_, _)) => {
             eval_ord_prim::<Decimal32Type>(array, ancestor_nulls, null_allowed, pred)
@@ -566,14 +543,102 @@ where
         .downcast_ref::<PrimitiveArray<T>>()
         .expect("primitive downcast");
     let values = a.values();
-    Ok(eval_ord_slice(
-        a.len(),
-        a.nulls(),
-        ancestor_nulls,
+    let nulls = WordValidity {
+        own: a.nulls(),
+        ancestor: ancestor_nulls,
         null_allowed,
-        pred,
-        |i| values[i],
-    ))
+    };
+    Ok(match pred {
+        OrdPred::Eq(rhs) => eval_words(values, nulls, |v| v == *rhs),
+        OrdPred::NotEq(rhs) => eval_words(values, nulls, |v| v != *rhs),
+        OrdPred::Range { lower, upper } => match (lower, upper) {
+            (Some(lo), Some(hi)) => eval_words(values, nulls, |v| (v >= *lo) & (v <= *hi)),
+            (Some(lo), None) => eval_words(values, nulls, |v| v >= *lo),
+            (None, Some(hi)) => eval_words(values, nulls, |v| v <= *hi),
+            (None, None) => eval_words(values, nulls, |_| true),
+        },
+        OrdPred::In(_) | OrdPred::NotIn(_) => eval_ord_slice(
+            a.len(),
+            a.nulls(),
+            ancestor_nulls,
+            null_allowed,
+            pred,
+            |i| values[i],
+        ),
+    })
+}
+
+#[derive(Clone, Copy)]
+struct WordValidity<'a> {
+    own: Option<&'a NullBuffer>,
+    ancestor: Option<&'a NullBuffer>,
+    null_allowed: bool,
+}
+
+#[inline]
+fn comparison_word<T: Copy>(values: &[T], matches: &impl Fn(T) -> bool) -> u64 {
+    values
+        .iter()
+        .enumerate()
+        .fold(0, |word, (i, &v)| word | (u64::from(matches(v)) << i))
+}
+
+/// Compare physical slots, then overwrite matches for logical nulls. Reading
+/// validity in chunks honors each bitmap's independent bit offset and avoids
+/// materializing a combined validity buffer just to consume it once.
+#[inline]
+fn eval_words<T: Copy>(
+    values: &[T],
+    nulls: WordValidity<'_>,
+    matches: impl Fn(T) -> bool,
+) -> BooleanBuffer {
+    let len = values.len();
+    let (blocks, tail) = values.as_chunks::<64>();
+    let mut words = Vec::with_capacity(len.div_ceil(64));
+    words.extend(blocks.iter().map(|block| comparison_word(block, &matches)));
+    if !tail.is_empty() {
+        words.push(comparison_word(tail, &matches));
+    }
+    if nulls.own.is_some() || nulls.ancestor.is_some() {
+        apply_word_validity(&mut words, nulls, len);
+    }
+    #[cfg(target_endian = "big")]
+    for word in &mut words {
+        *word = word.to_le();
+    }
+    BooleanBuffer::new(Buffer::from(words), 0, len)
+}
+
+fn apply_word_validity(words: &mut [u64], nulls: WordValidity<'_>, len: usize) {
+    let null_fill = 0u64.wrapping_sub(u64::from(nulls.null_allowed));
+    let apply = |word: &mut u64, valid: u64| {
+        *word = (*word & valid) | (null_fill & !valid);
+    };
+    match (nulls.own, nulls.ancestor) {
+        (Some(own), Some(ancestor)) => {
+            let own = own.inner().bit_chunks();
+            let ancestor = ancestor.inner().bit_chunks();
+            for ((word, x), y) in words
+                .iter_mut()
+                .zip(own.iter_padded())
+                .zip(ancestor.iter_padded())
+            {
+                apply(word, x & y);
+            }
+        }
+        (Some(valid), None) | (None, Some(valid)) => {
+            for (word, valid) in words
+                .iter_mut()
+                .zip(valid.inner().bit_chunks().iter_padded())
+            {
+                apply(word, valid);
+            }
+        }
+        (None, None) => return,
+    }
+    if !len.is_multiple_of(64) {
+        words[len / 64] &= low_bits((len % 64) as u32);
+    }
 }
 
 #[inline]
@@ -597,20 +662,32 @@ fn eval_ord_slice<T: Ord>(
     pred: &OrdPred<T>,
     get: impl Fn(usize) -> T,
 ) -> BooleanBuffer {
+    eval_rows(len, own_nulls, ancestor_nulls, null_allowed, |i| {
+        match_ord(get(i), pred)
+    })
+}
+
+fn eval_rows(
+    len: usize,
+    own_nulls: Option<&NullBuffer>,
+    ancestor_nulls: Option<&NullBuffer>,
+    null_allowed: bool,
+    matches: impl Fn(usize) -> bool,
+) -> BooleanBuffer {
     let mut b = BooleanBufferBuilder::new(len);
     match NullBuffer::union(own_nulls, ancestor_nulls) {
         None => {
             for i in 0..len {
-                b.append(match_ord(get(i), pred));
+                b.append(matches(i));
             }
         }
         Some(valid) => {
             for i in 0..len {
-                if valid.is_null(i) {
-                    b.append(null_allowed);
+                b.append(if valid.is_null(i) {
+                    null_allowed
                 } else {
-                    b.append(match_ord(get(i), pred));
-                }
+                    matches(i)
+                });
             }
         }
     }
@@ -620,166 +697,56 @@ fn eval_ord_slice<T: Ord>(
 // ---------------------------------------------------------------------------
 // SQL float evaluators (IEEE 754 operators directly — NEVER arrow_ord::cmp!)
 
-#[inline]
-fn match_f16(v: F16, pred: &FloatPred<F16>) -> bool {
-    match pred {
-        FloatPred::Eq(rhs) => v == *rhs,
-        FloatPred::NotEq(rhs) => v != *rhs,
-        FloatPred::Range { lower, upper } => {
-            if v.is_nan() {
-                return false;
-            }
-            let lo_ok = match lower {
-                None => true,
-                Some((lo, true)) => v >= *lo,
-                Some((lo, false)) => v > *lo,
-            };
-            let hi_ok = match upper {
-                None => true,
-                Some((hi, true)) => v <= *hi,
-                Some((hi, false)) => v < *hi,
-            };
-            lo_ok && hi_ok
-        }
-        FloatPred::In(set) => set.contains(&v),
-        FloatPred::NotIn(set) => !set.contains(&v),
-    }
-}
-
-#[inline]
-fn match_f32(v: f32, pred: &FloatPred<f32>) -> bool {
-    match pred {
-        FloatPred::Eq(rhs) => v == *rhs,
-        FloatPred::NotEq(rhs) => v != *rhs,
-        FloatPred::Range { lower, upper } => {
-            if v.is_nan() {
-                return false;
-            }
-            let lo_ok = match lower {
-                None => true,
-                Some((lo, true)) => v >= *lo,
-                Some((lo, false)) => v > *lo,
-            };
-            let hi_ok = match upper {
-                None => true,
-                Some((hi, true)) => v <= *hi,
-                Some((hi, false)) => v < *hi,
-            };
-            lo_ok && hi_ok
-        }
-        FloatPred::In(set) => set.contains(&v),
-        FloatPred::NotIn(set) => !set.contains(&v),
-    }
-}
-
-#[inline]
-fn match_f64(v: f64, pred: &FloatPred<f64>) -> bool {
-    match pred {
-        FloatPred::Eq(rhs) => v == *rhs,
-        FloatPred::NotEq(rhs) => v != *rhs,
-        FloatPred::Range { lower, upper } => {
-            if v.is_nan() {
-                return false;
-            }
-            let lo_ok = match lower {
-                None => true,
-                Some((lo, true)) => v >= *lo,
-                Some((lo, false)) => v > *lo,
-            };
-            let hi_ok = match upper {
-                None => true,
-                Some((hi, true)) => v <= *hi,
-                Some((hi, false)) => v < *hi,
-            };
-            lo_ok && hi_ok
-        }
-        FloatPred::In(set) => set.contains(&v),
-        FloatPred::NotIn(set) => !set.contains(&v),
-    }
-}
-
-fn eval_float16_slice(
-    len: usize,
-    own_nulls: Option<&NullBuffer>,
+fn eval_float_prim<T>(
+    array: &dyn Array,
     ancestor_nulls: Option<&NullBuffer>,
     null_allowed: bool,
-    pred: &FloatPred<F16>,
-    values: &[F16],
-) -> BooleanBuffer {
-    let mut b = BooleanBufferBuilder::new(len);
-    match NullBuffer::union(own_nulls, ancestor_nulls) {
-        None => {
-            for &v in &values[..len] {
-                b.append(match_f16(v, pred));
+    pred: &FloatPred<T::Native>,
+) -> Result<BooleanBuffer>
+where
+    T: ArrowPrimitiveType,
+    T::Native: PartialOrd,
+{
+    let a = array
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .expect("primitive downcast");
+    let values = a.values();
+    let nulls = WordValidity {
+        own: a.nulls(),
+        ancestor: ancestor_nulls,
+        null_allowed,
+    };
+    Ok(match pred {
+        FloatPred::Eq(rhs) => eval_words(values, nulls, |v| v == *rhs),
+        FloatPred::NotEq(rhs) => eval_words(values, nulls, |v| v != *rhs),
+        // An ordered comparison fails for NaN even when the other bound is absent.
+        FloatPred::Range { lower, upper } => match (lower, upper) {
+            (Some((lo, true)), Some((hi, true))) => {
+                eval_words(values, nulls, |v| (v >= *lo) & (v <= *hi))
             }
-        }
-        Some(valid) => {
-            for (i, &v) in values[..len].iter().enumerate() {
-                if valid.is_null(i) {
-                    b.append(null_allowed);
-                } else {
-                    b.append(match_f16(v, pred));
-                }
+            (Some((lo, true)), Some((hi, false))) => {
+                eval_words(values, nulls, |v| (v >= *lo) & (v < *hi))
             }
-        }
-    }
-    b.finish()
-}
-
-fn eval_float32_slice(
-    len: usize,
-    own_nulls: Option<&NullBuffer>,
-    ancestor_nulls: Option<&NullBuffer>,
-    null_allowed: bool,
-    pred: &FloatPred<f32>,
-    values: &[f32],
-) -> BooleanBuffer {
-    let mut b = BooleanBufferBuilder::new(len);
-    match NullBuffer::union(own_nulls, ancestor_nulls) {
-        None => {
-            for &v in &values[..len] {
-                b.append(match_f32(v, pred));
+            (Some((lo, false)), Some((hi, true))) => {
+                eval_words(values, nulls, |v| (v > *lo) & (v <= *hi))
             }
-        }
-        Some(valid) => {
-            for (i, &v) in values[..len].iter().enumerate() {
-                if valid.is_null(i) {
-                    b.append(null_allowed);
-                } else {
-                    b.append(match_f32(v, pred));
-                }
+            (Some((lo, false)), Some((hi, false))) => {
+                eval_words(values, nulls, |v| (v > *lo) & (v < *hi))
             }
-        }
-    }
-    b.finish()
-}
-
-fn eval_float64_slice(
-    len: usize,
-    own_nulls: Option<&NullBuffer>,
-    ancestor_nulls: Option<&NullBuffer>,
-    null_allowed: bool,
-    pred: &FloatPred<f64>,
-    values: &[f64],
-) -> BooleanBuffer {
-    let mut b = BooleanBufferBuilder::new(len);
-    match NullBuffer::union(own_nulls, ancestor_nulls) {
-        None => {
-            for &v in &values[..len] {
-                b.append(match_f64(v, pred));
-            }
-        }
-        Some(valid) => {
-            for (i, &v) in values[..len].iter().enumerate() {
-                if valid.is_null(i) {
-                    b.append(null_allowed);
-                } else {
-                    b.append(match_f64(v, pred));
-                }
-            }
-        }
-    }
-    b.finish()
+            (Some((lo, true)), None) => eval_words(values, nulls, |v| v >= *lo),
+            (Some((lo, false)), None) => eval_words(values, nulls, |v| v > *lo),
+            (None, Some((hi, true))) => eval_words(values, nulls, |v| v <= *hi),
+            (None, Some((hi, false))) => eval_words(values, nulls, |v| v < *hi),
+            (None, None) => eval_words(values, nulls, |v| v.partial_cmp(&v).is_some()),
+        },
+        FloatPred::In(set) => eval_rows(a.len(), a.nulls(), ancestor_nulls, null_allowed, |i| {
+            set.contains(&values[i])
+        }),
+        FloatPred::NotIn(set) => eval_rows(a.len(), a.nulls(), ancestor_nulls, null_allowed, |i| {
+            !set.contains(&values[i])
+        }),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -836,4 +803,174 @@ fn eval_bytes_slice<'a>(
         }
     }
     b.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filter::compile::F16;
+
+    fn check_windows<T: ArrowPrimitiveType>(
+        pattern: &[T::Native],
+        reference: impl Fn(T::Native) -> bool,
+        evaluate: impl Fn(&PrimitiveArray<T>, Option<&NullBuffer>, bool) -> BooleanBuffer,
+    ) {
+        let total = 149;
+        let values = (0..total).map(|i| pattern[(i ^ (i / 7)) % pattern.len()]);
+        let values = values.collect::<Vec<_>>();
+        let own = NullBuffer::new((0..total).map(|i| i % 5 != 2).collect());
+        let ancestor = NullBuffer::new((0..total).map(|i| i % 7 != 4).collect());
+        for offset in [0, 1, 3, 9] {
+            for len in [0, 1, 7, 8, 63, 64, 65, 127, 128, 129] {
+                let parent = ancestor.slice(offset + 2, len);
+                for own in [None, Some(own.clone())] {
+                    let array = PrimitiveArray::<T>::new(values.clone().into(), own);
+                    let array = array.slice(offset, len);
+                    for parent in [None, Some(&parent)] {
+                        for null_allowed in [false, true] {
+                            let expected: BooleanBuffer = (0..len)
+                                .map(|i| {
+                                    if array.is_null(i) || parent.is_some_and(|n| n.is_null(i)) {
+                                        null_allowed
+                                    } else {
+                                        reference(array.value(i))
+                                    }
+                                })
+                                .collect();
+                            let actual = evaluate(&array, parent, null_allowed);
+                            assert_eq!(
+                                actual, expected,
+                                "offset={offset}, len={len}, null_allowed={null_allowed}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_ord<T: ArrowPrimitiveType>(pattern: &[T::Native])
+    where
+        T::Native: Ord,
+    {
+        let [min, max, lo, hi, ..] = *pattern else {
+            panic!("short pattern")
+        };
+        for pred in [
+            OrdPred::Eq(min),
+            OrdPred::NotEq(max),
+            OrdPred::Range {
+                lower: Some(lo),
+                upper: Some(hi),
+            },
+            OrdPred::Range {
+                lower: Some(max),
+                upper: None,
+            },
+            OrdPred::Range {
+                lower: None,
+                upper: Some(min),
+            },
+            OrdPred::In(vec![lo, hi]),
+            OrdPred::NotIn(vec![min, max]),
+        ] {
+            check_windows::<T>(
+                pattern,
+                |v| match_ord(v, &pred),
+                |array, ancestor, null_allowed| {
+                    eval_ord_prim::<T>(array, ancestor, null_allowed, &pred).unwrap()
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn ordered_word_masks_match_row_evaluation() {
+        check_ord::<Int64Type>(&[i64::MIN, i64::MAX, -2, 2, -3, -1, 0, 1, 3]);
+        check_ord::<UInt64Type>(&[0, u64::MAX, i64::MAX as u64, 1 << 63, 1, (1 << 63) + 1]);
+        check_ord::<Int32Type>(&[i32::MIN, i32::MAX, -2, 2, -3, -1, 0, 1, 3]);
+        check_ord::<UInt32Type>(&[0, u32::MAX, i32::MAX as u32, 1 << 31, 1, (1 << 31) + 1]);
+    }
+
+    fn check_float<T: ArrowPrimitiveType>(pattern: &[T::Native], is_nan: impl Fn(T::Native) -> bool)
+    where
+        T::Native: PartialOrd,
+    {
+        let [neg_zero, pos_zero, one, ..] = *pattern else {
+            panic!("short pattern")
+        };
+        let eq = FloatPred::Eq(pos_zero);
+        let neq = FloatPred::NotEq(neg_zero);
+        let (in_set, not_in_set) = (
+            FloatPred::In(vec![pos_zero, one]),
+            FloatPred::NotIn(vec![pos_zero, one]),
+        );
+        let lower = [None, Some((neg_zero, true)), Some((pos_zero, false))];
+        let upper = [None, Some((one, true)), Some((one, false))];
+        let ranges = lower
+            .into_iter()
+            .flat_map(|lower| upper.map(|upper| FloatPred::Range { lower, upper }));
+        for pred in [eq, neq, in_set, not_in_set].into_iter().chain(ranges) {
+            check_windows::<T>(
+                pattern,
+                |v| match &pred {
+                    FloatPred::Eq(rhs) => v == *rhs,
+                    FloatPred::NotEq(rhs) => v != *rhs,
+                    FloatPred::In(set) => set.contains(&v),
+                    FloatPred::NotIn(set) => !set.contains(&v),
+                    FloatPred::Range { lower, upper } => {
+                        !is_nan(v)
+                            && lower.is_none_or(|(lo, incl)| if incl { v >= lo } else { v > lo })
+                            && upper.is_none_or(|(hi, incl)| if incl { v <= hi } else { v < hi })
+                    }
+                },
+                |array, ancestor, null_allowed| {
+                    eval_float_prim::<T>(array, ancestor, null_allowed, &pred).unwrap()
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn float_word_masks_match_row_evaluation() {
+        check_float::<Float16Type>(
+            &[
+                F16::NEG_ZERO,
+                F16::ZERO,
+                F16::ONE,
+                F16::NEG_ONE,
+                F16::INFINITY,
+                F16::NEG_INFINITY,
+                F16::from_bits(0x7e31),
+                F16::from_bits(0xfd23),
+            ],
+            F16::is_nan,
+        );
+        check_float::<Float32Type>(
+            &[
+                -0.0,
+                0.0,
+                1.0,
+                -1.0,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::from_bits(0x7fc0_0031),
+                f32::from_bits(0xff80_0123),
+            ],
+            f32::is_nan,
+        );
+        check_float::<Float64Type>(
+            &[
+                -0.0,
+                0.0,
+                1.0,
+                -1.0,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::from_bits(0x7ff8_0000_0000_0031),
+                f64::from_bits(0xfff0_0000_0000_0123),
+            ],
+            f64::is_nan,
+        );
+    }
 }
