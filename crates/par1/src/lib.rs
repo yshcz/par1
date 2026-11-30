@@ -254,12 +254,12 @@ pub use par1_writer::{
 pub use par1_reader::{
     ArrayEvaluator, AsyncReadAt, BatchEvaluator, ColumnPredicate, ColumnTarget, DecodeMetrics,
     DynamicColumnFilter, FetchPolicy, FieldMatching, FileDecoder, FileDecoderBuilder, Filter,
-    FilterOrder, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler, LeafMapping,
-    MemoryUsage, MetadataDecoder, OpenConfig, PageIndexLoader, PageIndexPolicy, PageIndexProvider,
-    ParquetPageIndex, ParquetReader, PhysicalRead, PhysicalReadId, PollDecode, Projection,
-    PruningOptions, RangeKind, ReadAt, ReaderMetadata, RequestId, RowGroupDecoder, RowGroupReport,
-    RowGroupSpec, RowSelection, RowSelector, ScalarValue, SchemaOptions, SkipReason, Utf8Mode,
-    VirtualColumn,
+    FilterMetrics, FilterOrder, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,
+    LeafMapping, MemoryUsage, MetadataDecoder, OpenConfig, PageIndexLoader, PageIndexPolicy,
+    PageIndexProvider, ParquetPageIndex, ParquetReader, PhysicalRead, PhysicalReadId, PollDecode,
+    Projection, PruningOptions, RangeKind, ReadAt, ReaderMetadata, RequestId, RowGroupDecoder,
+    RowGroupReport, RowGroupSpec, RowSelection, RowSelector, ScalarValue, SchemaOptions,
+    SkipReason, Utf8Mode, VirtualColumn,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -436,6 +436,7 @@ mod reader_tests {
         let _: fn(&mut D, RowGroupReport) = D::report_row_group;
         let _: fn(&D) -> MemoryUsage = D::memory_usage;
         let _: fn(RowGroupDecoder) -> RowGroupReport = RowGroupDecoder::into_report;
+        let _: fn(&FilterMetrics) -> u64 = FilterMetrics::rows_dropped;
         let _: fn() -> RequestId = RequestId::fresh;
         let _ = (
             IoIntent::Required,

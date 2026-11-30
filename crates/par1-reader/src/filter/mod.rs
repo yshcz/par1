@@ -152,6 +152,9 @@ where
 /// row window. Dyn-compatible.
 pub trait DynamicColumnFilter: Send + Sync {
     /// A version that grows whenever the predicate changes.
+    ///
+    /// Changes invalidate adaptive filter-ordering feedback. Separate calls to
+    /// [`Self::generation`] and [`Self::current`] are not an atomic snapshot.
     fn generation(&self) -> u64;
 
     /// The predicate as it is now; `None` lets every row pass.
@@ -228,9 +231,13 @@ impl fmt::Debug for Filter {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FilterOrder {
-    /// The reader orders them by their measured cost per row dropped.
+    /// Starts from a static cost heuristic (nullability predicates,
+    /// dictionary-encoded columns, fixed-width columns, variable-width columns,
+    /// single-column evaluators, then batch evaluators, breaking ties by
+    /// compressed chunk size and registration order) and reorders filters by
+    /// measured evaluation cost per row dropped within and across row groups.
     #[default]
     Adaptive,
-    /// The order they were given in.
+    /// Strict caller registration order, never reordered.
     Fixed,
 }

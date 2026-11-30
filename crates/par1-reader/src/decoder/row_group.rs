@@ -5,16 +5,22 @@
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, SchemaRef};
 use par1_format::errors::{ParquetError, Result};
-use par1_format::schema::ColumnDescriptor;
+use par1_format::metadata::RowGroupMetaData;
+use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 
+use super::adaptive::{
+    AdaptiveFeedback, ColdFilterKey, FilterFeedback, cold_filter_keys, rank_adaptive_filters,
+};
 use super::compact::{
     can_coalesce_batches, compact_array, compact_null_buffer, concat_record_batches,
 };
-use super::{DecodeMetrics, RowGroupReport};
+use super::ranges::pages_for_row_range;
+use super::{DecodeMetrics, FilterMetrics, RowGroupReport};
 use crate::column::{
     ChunkMeta, ChunkOptions, ColumnChunkDecoder, LeafDecoder, PageMetrics, SparsePage,
 };
@@ -123,32 +129,144 @@ pub(crate) struct ActiveFilters {
     /// Indexed by `CompiledFilter::id()`: `DecodeColumn` binding for each
     /// filter.
     pub(crate) bindings: Arc<[FilterBinding]>,
+    /// Cold-start static ordering keys indexed by registration order (`0..n`);
+    /// populated only under [`FilterOrder::Adaptive`].
+    cold_keys: Vec<ColdFilterKey>,
+    /// Cross-row-group feedback prior indexed by registration order (`0..n`);
+    /// populated only under [`FilterOrder::Adaptive`].
+    prior_feedback: Vec<FilterFeedback>,
+    /// Snapshot of each [`CompiledFilter::DynamicColumn`]'s generation taken
+    /// when `prior_feedback` was captured, so any later generation bump
+    /// (including during chunk I/O or after hand-off) invalidates stale prior
+    /// statistics before window 0 runs.
+    pub(crate) initial_dynamic_generations: Vec<Option<u64>>,
     /// Filter indices (`0..compiled.filters().len()`) in execution order
     /// (strictly `0..n` for [`FilterOrder::Fixed`]).
     pub(crate) eval_order: Vec<usize>,
 }
 
 impl ActiveFilters {
-    pub(crate) fn new(
+    pub(super) fn new(
         compiled: Arc<CompiledFilters>,
         skip_filter: Vec<bool>,
         bindings: Arc<[FilterBinding]>,
+        rg_meta: &RowGroupMetaData,
+        schema_descr: &SchemaDescriptor,
+        adaptive: &AdaptiveFeedback,
     ) -> Self {
-        let filters = compiled.filters();
-        let mut eval_order: Vec<usize> = (0..filters.len()).collect();
-        if compiled.order() == FilterOrder::Adaptive {
-            eval_order.sort_by_key(|&idx| match &filters[idx] {
-                CompiledFilter::Column { .. } => 0u8,
-                CompiledFilter::DynamicColumn { .. } => 1,
-                CompiledFilter::ColumnEval { .. } => 2,
-                CompiledFilter::Batch { .. } => 3,
-            });
-        }
+        let n = compiled.filters().len();
+        let initial_dynamic_generations: Vec<Option<u64>> = compiled
+            .filters()
+            .iter()
+            .map(|cf| match cf {
+                CompiledFilter::DynamicColumn { source, .. } => Some(source.generation()),
+                _ => None,
+            })
+            .collect();
+        let (cold_keys, prior_feedback, eval_order) = if compiled.order() == FilterOrder::Adaptive {
+            let cold_keys = cold_filter_keys(&compiled, rg_meta, schema_descr);
+            let eval_order = adaptive.rank_filters(&cold_keys);
+            let mut prior = adaptive.filters().to_vec();
+            prior.resize(n, FilterFeedback::default());
+            (cold_keys, prior, eval_order)
+        } else {
+            (Vec::new(), Vec::new(), (0..n).collect())
+        };
         Self {
             compiled,
             skip_filter,
             bindings,
+            cold_keys,
+            prior_feedback,
+            initial_dynamic_generations,
             eval_order,
+        }
+    }
+}
+
+/// Counters transferred from a partly-decoded [`RowGroupDecoder`] back to
+/// [`FileDecoder`](super::FileDecoder) on mid-row-group hand-off.
+pub(crate) struct HandoffStats {
+    pub(crate) metrics: DecodeMetrics,
+    pub(crate) filter_metrics: Vec<FilterMetrics>,
+    pub(crate) filter_eval_rows: Vec<u64>,
+    pub(crate) pages_survival_ratio: Option<f64>,
+}
+
+/// Tracks distinct evaluated and surviving payload pages for
+/// [`RowGroupReport::pages_survival_ratio`], recorded per window right after
+/// filter evaluation (before `OFFSET`/`LIMIT`) and reset on mid-RG hand-off.
+#[derive(Debug)]
+struct PayloadPageTracker {
+    oi: ValidatedOffsetIndex,
+    highest_evaluated: Option<usize>,
+    evaluated_pages: usize,
+    highest_touched: Option<usize>,
+    touched_pages: usize,
+}
+
+impl PayloadPageTracker {
+    fn new(oi: ValidatedOffsetIndex) -> Self {
+        Self {
+            oi,
+            highest_evaluated: None,
+            evaluated_pages: 0,
+            highest_touched: None,
+            touched_pages: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.highest_evaluated = None;
+        self.evaluated_pages = 0;
+        self.highest_touched = None;
+        self.touched_pages = 0;
+    }
+
+    fn record_evaluated(&mut self, rg_start: usize, pre_filter_sel: &WindowSelection) {
+        record_pages_in_window(
+            &self.oi,
+            rg_start,
+            pre_filter_sel,
+            &mut self.highest_evaluated,
+            &mut self.evaluated_pages,
+        );
+    }
+
+    fn record_surviving(&mut self, rg_start: usize, post_filter_sel: &WindowSelection) {
+        record_pages_in_window(
+            &self.oi,
+            rg_start,
+            post_filter_sel,
+            &mut self.highest_touched,
+            &mut self.touched_pages,
+        );
+    }
+}
+
+fn record_pages_in_window(
+    oi: &ValidatedOffsetIndex,
+    rg_start: usize,
+    sel: &WindowSelection,
+    highest: &mut Option<usize>,
+    count: &mut usize,
+) {
+    let Some(bounds) = sel.selected_bounds() else {
+        return;
+    };
+    let row_range = rg_start + bounds.start..rg_start + bounds.end;
+    for ord in pages_for_row_range(oi, row_range) {
+        if highest.is_some_and(|last| ord <= last) {
+            continue;
+        }
+        let p = &oi.pages[ord];
+        let page_start = p.first_row_index;
+        let page_end = page_start.saturating_add(p.row_count);
+        let rel_start = page_start.saturating_sub(rg_start);
+        let rel_end = page_end.saturating_sub(rg_start).min(sel.len());
+        if sel.any_selected_in(rel_start..rel_end) {
+            *highest = Some(ord);
+            *count += 1;
         }
     }
 }
@@ -257,6 +375,10 @@ pub(crate) struct PendingWindow {
     /// Row-group-local starting row coordinate of `sel[0]`.
     pub(crate) rg_start: usize,
     pub(crate) sel: WindowSelection,
+    /// Pre-filter selection snapshot for `PayloadPageTracker` accounting
+    /// (populated only when `payload_page_trackers` is non-empty and consumed
+    /// once when filters finish on this window slice).
+    pre_filter_sel: Option<WindowSelection>,
     live_columns: Vec<Option<ArrayRef>>,
     /// Position in `ActiveFilters::eval_order` to resume from (`usize::MAX` or
     /// `eval_order.len()` when all filters have already run on `sel`).
@@ -303,6 +425,9 @@ pub(crate) struct RowGroupPlan {
     /// Validated `OffsetIndex`es of active indexed leaves so window extraction
     /// stops before any skipped run that omits a sparse page.
     pub(crate) leaf_page_indexes: Vec<ValidatedOffsetIndex>,
+    /// Validated `OffsetIndex`es of payload (`OutputOnly`, or output) leaves
+    /// used to measure [`RowGroupReport::pages_survival_ratio`].
+    pub(crate) payload_page_indexes: Vec<ValidatedOffsetIndex>,
 }
 
 /// Decodes selected rows of one row group from owned column-chunk bytes into
@@ -341,6 +466,9 @@ pub struct RowGroupDecoder {
     /// Total post-filter surviving rows seen across this row group (used to
     /// distinguish `FilteredOut` from `OffsetSkipped`).
     total_survivors: usize,
+    /// Post-filter surviving rows seen since hand-off (fallback numerator for
+    /// `pages_survival_ratio` when no payload offset index is present).
+    handoff_survivors: usize,
     /// RG-local cursor just past the last batch yielded to the caller.
     emitted_rg_end: usize,
     /// Streaming cursor over the row group's initial [`RowSelection`].
@@ -352,6 +480,19 @@ pub struct RowGroupDecoder {
     /// Whether this decoder runs row filters dynamically.
     dynamic: bool,
     active_filters: Option<ActiveFilters>,
+    /// Per-filter evaluation counters since hand-off, indexed by registration
+    /// order (`0..num_filters`), reported in [`RowGroupReport::filter_metrics`].
+    filter_metrics: Vec<FilterMetrics>,
+    /// Per-filter scanned row counts aligned with `filter_metrics`.
+    filter_eval_rows: Vec<u64>,
+    /// Intra-RG cumulative adaptive stats per filter (not reset on hand-off;
+    /// reset per filter when a `DynamicColumnFilter` generation changes).
+    rg_adaptive_stats: Vec<FilterFeedback>,
+    /// Last observed `DynamicColumnFilter::generation()` per filter index.
+    dynamic_generations: Vec<Option<u64>>,
+    /// Number of filtered windows evaluated in this row group (controls
+    /// periodic reordering cadence under [`FilterOrder::Adaptive`]).
+    windows_evaluated: u64,
     schema: SchemaRef,
     estimated_memory_bytes: usize,
     metrics: DecodeMetrics,
@@ -375,6 +516,9 @@ pub struct RowGroupDecoder {
     /// Validated `OffsetIndex`es of active indexed leaves so window extraction
     /// stops before any skipped run that omits a sparse page.
     leaf_page_indexes: Vec<ValidatedOffsetIndex>,
+    /// Per-leaf payload page survival trackers for
+    /// [`RowGroupReport::pages_survival_ratio`].
+    payload_page_trackers: Vec<PayloadPageTracker>,
     /// Accumulated `Projection::None` rows carried from earlier `FilterFirst`
     /// windows when handing off mid-RG to [`Iterator::next`].
     carried_proj_none_rows: usize,
@@ -386,12 +530,25 @@ impl RowGroupDecoder {
     /// Creates a row group decoder from a [`RowGroupPlan`].
     pub(crate) fn new_plan(plan: RowGroupPlan) -> Self {
         let dynamic = plan.active_filters.is_some();
+        let num_filters = plan
+            .active_filters
+            .as_ref()
+            .map_or(0, |af| af.compiled.filters().len());
+        let dynamic_generations = plan
+            .active_filters
+            .as_ref()
+            .map_or_else(Vec::new, |af| af.initial_dynamic_generations.clone());
         let active_columns = if dynamic {
             plan.columns.len()
         } else {
             plan.output_columns
         };
         let row_range = OwnedSelectionCursor::selected_bounds(&plan.selection);
+        let payload_page_trackers: Vec<PayloadPageTracker> = plan
+            .payload_page_indexes
+            .into_iter()
+            .map(PayloadPageTracker::new)
+            .collect();
         let chunk_bytes: u64 = plan.chunks.values().map(|c| c.data.byte_len()).sum();
         let rows = plan.selection.selected_rows().min(plan.batch_size);
         let batches: usize = plan
@@ -422,12 +579,18 @@ impl RowGroupDecoder {
             rows_emitted: 0,
             total_emitted_ever: 0,
             total_survivors: 0,
+            handoff_survivors: 0,
             emitted_rg_end,
             cursor: OwnedSelectionCursor::new(plan.selection),
             offset_remaining: plan.offset_remaining,
             limit_remaining: plan.limit_remaining,
             dynamic,
             active_filters: plan.active_filters,
+            filter_metrics: vec![FilterMetrics::default(); num_filters],
+            filter_eval_rows: vec![0; num_filters],
+            rg_adaptive_stats: vec![FilterFeedback::default(); num_filters],
+            dynamic_generations,
+            windows_evaluated: 0,
             schema: plan.schema,
             estimated_memory_bytes: usize::try_from(chunk_bytes)
                 .unwrap_or(usize::MAX)
@@ -444,6 +607,7 @@ impl RowGroupDecoder {
             ready_batches: VecDeque::new(),
             chunk_bytes,
             leaf_page_indexes: plan.leaf_page_indexes,
+            payload_page_trackers,
             carried_proj_none_rows: 0,
             carried_proj_none_rg_end: 0,
         }
@@ -504,6 +668,7 @@ impl RowGroupDecoder {
             offset_remaining: 0,
             limit_remaining: None,
             leaf_page_indexes: Vec::new(),
+            payload_page_indexes: Vec::new(),
         });
         decoder.row_range = row_range.clone();
         decoder.orig_rg_cursor = row_range.start;
@@ -549,14 +714,52 @@ impl RowGroupDecoder {
         self.estimated_memory_bytes
     }
 
-    /// Consumes this decoder, finished or not, and returns its report: the rows
-    /// and counters of the batches it yielded since it was handed out.
+    /// Consumes this decoder, finished or not, and returns its report: the
+    /// rows, counters, per-filter evaluation metrics, and observed page
+    /// survival ratio since it was handed out.
     pub fn into_report(self) -> RowGroupReport {
+        let pages_survival_ratio = self.pages_survival_ratio();
         RowGroupReport {
             row_group: self.row_group,
             rows_emitted: self.rows_emitted,
             metrics: self.metrics,
+            filter_metrics: self.filter_metrics,
+            pages_survival_ratio,
+            filter_eval_rows: self.filter_eval_rows,
         }
+    }
+
+    /// Observed payload page survival ratio (or row survival ratio when no
+    /// payload offset index is available) for this filtered row group since
+    /// hand-off.
+    pub(crate) fn pages_survival_ratio(&self) -> Option<f64> {
+        if !self.dynamic || self.metrics.rows_decoded == 0 {
+            return None;
+        }
+        let total_evaluated: usize = self
+            .payload_page_trackers
+            .iter()
+            .map(|t| t.evaluated_pages)
+            .sum();
+        if total_evaluated > 0 {
+            let touched: usize = self
+                .payload_page_trackers
+                .iter()
+                .map(|t| t.touched_pages)
+                .sum();
+            return Some((touched as f64 / total_evaluated as f64).clamp(0.0, 1.0));
+        }
+        Some((self.handoff_survivors as f64 / self.metrics.rows_decoded as f64).clamp(0.0, 1.0))
+    }
+
+    /// Per-filter evaluation metrics accumulated since hand-off.
+    pub(crate) fn filter_metrics(&self) -> &[FilterMetrics] {
+        &self.filter_metrics
+    }
+
+    /// Per-filter scanned row counts aligned with [`Self::filter_metrics`].
+    pub(crate) fn filter_eval_rows(&self) -> &[u64] {
+        &self.filter_eval_rows
     }
 
     /// Whether this decoder runs dynamic row filters.
@@ -655,12 +858,28 @@ impl RowGroupDecoder {
     /// Makes the rows returned so far the file decoder's, for a row group
     /// decoder handed out mid row group: the range starts after them, and
     /// their counters are returned and no longer this decoder's.
-    pub(crate) fn hand_off(&mut self) -> DecodeMetrics {
+    pub(crate) fn hand_off(&mut self) -> HandoffStats {
+        let pages_survival_ratio = self.pages_survival_ratio();
         let start = self.row_range.start.max(self.emitted_rg_end);
         self.row_range.start = start.min(self.row_range.end);
         self.rows_emitted = 0;
         self.offset_consumed = 0;
-        std::mem::take(&mut self.metrics)
+        self.handoff_survivors = 0;
+        for tracker in &mut self.payload_page_trackers {
+            tracker.reset();
+        }
+        let num_filters = self.filter_metrics.len();
+        let filter_metrics = std::mem::replace(
+            &mut self.filter_metrics,
+            vec![FilterMetrics::default(); num_filters],
+        );
+        let filter_eval_rows = std::mem::replace(&mut self.filter_eval_rows, vec![0; num_filters]);
+        HandoffStats {
+            metrics: std::mem::take(&mut self.metrics),
+            filter_metrics,
+            filter_eval_rows,
+            pages_survival_ratio,
+        }
     }
 
     /// Returns at most `rows` more rows (used by static `tighten_limit`).
@@ -1076,11 +1295,7 @@ impl RowGroupDecoder {
         win: &mut PendingWindow,
         mut gap_skips_payload_page: impl FnMut(Range<usize>) -> bool,
     ) -> Result<WindowFilterStep> {
-        if let Some(af) = self.active_filters.clone()
-            && win.next_filter_pos < af.eval_order.len()
-        {
-            self.evaluate_window_filters(win, &af)?;
-        }
+        self.run_active_filters_on_window(win)?;
         self.drain_page_metrics();
 
         let cur_len = win.sel.len();
@@ -1144,6 +1359,7 @@ impl RowGroupDecoder {
     /// how many survivors to skip and emit.
     fn commit_window_survivors(&mut self, survivors: usize) -> (usize, usize) {
         self.total_survivors += survivors;
+        self.handoff_survivors += survivors;
         let skip = self.offset_remaining.min(survivors);
         self.offset_remaining -= skip;
         self.offset_consumed += skip;
@@ -1329,11 +1545,7 @@ impl RowGroupDecoder {
             };
 
             // If filters are active and haven't all run yet on `win`, evaluate them.
-            if let Some(af) = self.active_filters.clone()
-                && win.next_filter_pos < af.eval_order.len()
-            {
-                self.evaluate_window_filters(&mut win, &af)?;
-            }
+            self.run_active_filters_on_window(&mut win)?;
 
             let cur_len = win.sel.len();
             let survivors = win.sel.selected_count();
@@ -1512,31 +1724,147 @@ impl RowGroupDecoder {
             })
         };
         debug_assert_ne!(sel.len(), 0);
+        let pre_filter_sel = (!self.payload_page_trackers.is_empty()).then(|| sel.clone());
         Some(PendingWindow {
             rg_start,
             sel,
+            pre_filter_sel,
             live_columns: vec![None; self.active_columns],
             next_filter_pos: 0,
         })
     }
 
+    /// Records evaluated (pre-filter) and surviving (post-filter) payload pages
+    /// for `win` once filter evaluation finishes, before `OFFSET`/`LIMIT`.
+    fn record_payload_pages_for_window(&mut self, win: &mut PendingWindow) {
+        let Some(pre) = win.pre_filter_sel.take() else {
+            return;
+        };
+        for tracker in &mut self.payload_page_trackers {
+            tracker.record_evaluated(win.rg_start, &pre);
+            tracker.record_surviving(win.rg_start, &win.sel);
+        }
+    }
+
+    /// Runs active filters on `win` if any remain, without cloning
+    /// [`ActiveFilters`] per window, records pre/post-filter payload page
+    /// survival before `OFFSET`/`LIMIT`, and updates [`FilterOrder::Adaptive`]
+    /// order at clean window boundaries.
+    fn run_active_filters_on_window(&mut self, win: &mut PendingWindow) -> Result<()> {
+        let Some(mut af) = self.active_filters.take() else {
+            return Ok(());
+        };
+        let res = if win.next_filter_pos < af.eval_order.len() {
+            self.evaluate_window_filters(win, &mut af)
+        } else {
+            Ok(())
+        };
+        let filters_done = win.next_filter_pos >= af.eval_order.len();
+        self.active_filters = Some(af);
+        res?;
+        if filters_done {
+            self.record_payload_pages_for_window(win);
+        }
+        Ok(())
+    }
+
+    /// Records one filter evaluation measurement for both [`RowGroupReport`]
+    /// and intra-RG [`FilterOrder::Adaptive`] ranking.
+    fn record_filter_sample(
+        &mut self,
+        id: usize,
+        rows_in: u64,
+        rows_out: u64,
+        rows_evaluated: u64,
+        eval_nanos: u64,
+    ) {
+        if let Some(m) = self.filter_metrics.get_mut(id) {
+            m.rows_in = m.rows_in.saturating_add(rows_in);
+            m.rows_out = m.rows_out.saturating_add(rows_out);
+            m.eval_nanos = m.eval_nanos.saturating_add(eval_nanos);
+        }
+        if let Some(ev) = self.filter_eval_rows.get_mut(id) {
+            *ev = ev.saturating_add(rows_evaluated.max(rows_in));
+        }
+        if let Some(stat) = self.rg_adaptive_stats.get_mut(id) {
+            stat.add_window(rows_in, rows_out, rows_evaluated, eval_nanos);
+        }
+    }
+
+    /// Whether no queued short-read tail is mid-way through filter evaluation,
+    /// so mutating `af.eval_order` cannot skip or duplicate a filter.
+    fn can_reorder_filters(&self, num_filters: usize) -> bool {
+        match &self.state {
+            Columns::Open {
+                pending_windows, ..
+            } => pending_windows
+                .iter()
+                .all(|w| w.next_filter_pos == 0 || w.next_filter_pos >= num_filters),
+            _ => true,
+        }
+    }
+
     /// Evaluates active filters on `win` starting at `win.next_filter_pos`,
     /// preserving `FilterOrder::Fixed` registration order, snapshotting
     /// `DynamicColumnFilter` at window start, sharing decoded columns in
-    /// `win.live_columns`, and distinguishing window vs relative masks.
+    /// `win.live_columns`, measuring evaluation time excluding column decode
+    /// and initialization overhead, and periodically reordering under
+    /// `FilterOrder::Adaptive`.
     fn evaluate_window_filters(
         &mut self,
         win: &mut PendingWindow,
-        af: &ActiveFilters,
+        af: &mut ActiveFilters,
     ) -> Result<()> {
-        let filters = af.compiled.filters();
-        while win.next_filter_pos < af.eval_order.len() {
+        let num_filters = af.eval_order.len();
+        let mut dynamic_gen_changed = false;
+
+        // Before running window filters from scratch, check if any
+        // DynamicColumnFilter generation advanced since setup or the prior
+        // window (e.g. during chunk I/O or after hand-off) so stale prior
+        // stats are invalidated before selecting window 0's execution order.
+        if win.next_filter_pos == 0 {
+            let mut pre_bumped = false;
+            for cf in af.compiled.filters() {
+                if let CompiledFilter::DynamicColumn { id, source, .. } = cf {
+                    let generation = source.generation();
+                    if let Some(prev) = self.dynamic_generations[*id]
+                        && prev != generation
+                    {
+                        pre_bumped = true;
+                        dynamic_gen_changed = true;
+                        self.rg_adaptive_stats[*id] = FilterFeedback::default();
+                        if let Some(prior) = af.prior_feedback.get_mut(*id) {
+                            *prior = FilterFeedback::default();
+                        }
+                    }
+                    self.dynamic_generations[*id] = Some(generation);
+                }
+            }
+            if pre_bumped
+                && af.compiled.order() == FilterOrder::Adaptive
+                && num_filters > 1
+                && self.can_reorder_filters(num_filters)
+            {
+                let effective: Vec<FilterFeedback> = (0..num_filters)
+                    .map(|i| {
+                        if self.rg_adaptive_stats[i].has_min_samples() {
+                            self.rg_adaptive_stats[i]
+                        } else {
+                            af.prior_feedback.get(i).copied().unwrap_or_default()
+                        }
+                    })
+                    .collect();
+                af.eval_order = rank_adaptive_filters(&af.cold_keys, &effective);
+            }
+        }
+
+        while win.next_filter_pos < num_filters {
             if win.sel.is_empty() {
-                win.next_filter_pos = af.eval_order.len();
-                return Ok(());
+                win.next_filter_pos = num_filters;
+                break;
             }
             let filter_idx = af.eval_order[win.next_filter_pos];
-            let cf = &filters[filter_idx];
+            let cf = &af.compiled.filters()[filter_idx];
             if af.skip_filter[cf.id()] {
                 win.next_filter_pos += 1;
                 continue;
@@ -1554,9 +1882,12 @@ impl RowGroupDecoder {
                     };
                     self.ensure_columns_decoded(win, &[*col_idx])?;
                     if win.sel.is_empty() {
-                        win.next_filter_pos = af.eval_order.len();
-                        return Ok(());
+                        win.next_filter_pos = num_filters;
+                        break;
                     }
+                    let rows_in = win.sel.selected_count() as u64;
+                    let rows_eval = win.sel.len() as u64;
+                    let start = Instant::now();
                     let arr = win.live_columns[*col_idx]
                         .as_ref()
                         .expect("filter column decoded");
@@ -1571,8 +1902,23 @@ impl RowGroupDecoder {
                         compiled,
                     )?;
                     win.sel.and_mask(&mask);
+                    let elapsed = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    let rows_out = win.sel.selected_count() as u64;
+                    self.record_filter_sample(*id, rows_in, rows_out, rows_eval, elapsed);
                 }
                 CompiledFilter::DynamicColumn { id, source, .. } => {
+                    let generation = source.generation();
+                    if let Some(prev) = self.dynamic_generations[*id]
+                        && prev != generation
+                    {
+                        dynamic_gen_changed = true;
+                        self.rg_adaptive_stats[*id] = FilterFeedback::default();
+                        if let Some(prior) = af.prior_feedback.get_mut(*id) {
+                            *prior = FilterFeedback::default();
+                        }
+                    }
+                    self.dynamic_generations[*id] = Some(generation);
+
                     // Snapshot at THIS window (never cache None across the RG).
                     let snap = source.current();
                     if let Some(pred) = snap {
@@ -1587,9 +1933,12 @@ impl RowGroupDecoder {
                         };
                         self.ensure_columns_decoded(win, &[*col_idx])?;
                         if win.sel.is_empty() {
-                            win.next_filter_pos = af.eval_order.len();
-                            return Ok(());
+                            win.next_filter_pos = num_filters;
+                            break;
                         }
+                        let rows_in = win.sel.selected_count() as u64;
+                        let rows_eval = win.sel.len() as u64;
+                        let start = Instant::now();
                         let arr = win.live_columns[*col_idx]
                             .as_ref()
                             .expect("dynamic filter column decoded");
@@ -1605,6 +1954,12 @@ impl RowGroupDecoder {
                             Some(&pred),
                         )?;
                         win.sel.and_mask(&mask);
+                        let elapsed = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                        let rows_out = win.sel.selected_count() as u64;
+                        self.record_filter_sample(*id, rows_in, rows_out, rows_eval, elapsed);
+                    } else {
+                        let rows_in = win.sel.selected_count() as u64;
+                        self.record_filter_sample(*id, rows_in, rows_in, rows_in, 0);
                     }
                 }
                 CompiledFilter::ColumnEval { id, evaluator, .. } => {
@@ -1619,9 +1974,11 @@ impl RowGroupDecoder {
                     };
                     self.ensure_columns_decoded(win, &[*col_idx])?;
                     if win.sel.is_empty() {
-                        win.next_filter_pos = af.eval_order.len();
-                        return Ok(());
+                        win.next_filter_pos = num_filters;
+                        break;
                     }
+                    let rows_in = win.sel.selected_count() as u64;
+                    let start = Instant::now();
                     let arr = win.live_columns[*col_idx]
                         .as_ref()
                         .expect("ColumnEval column decoded");
@@ -1649,6 +2006,9 @@ impl RowGroupDecoder {
                         )?;
                         win.sel.and_relative(&rel_mask);
                     }
+                    let elapsed = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    let rows_out = win.sel.selected_count() as u64;
+                    self.record_filter_sample(*id, rows_in, rows_out, rows_in, elapsed);
                 }
                 CompiledFilter::Batch { id, evaluator, .. } => {
                     let FilterBinding::Batch {
@@ -1662,9 +2022,11 @@ impl RowGroupDecoder {
                     };
                     self.ensure_columns_decoded(win, col_indices)?;
                     if win.sel.is_empty() {
-                        win.next_filter_pos = af.eval_order.len();
-                        return Ok(());
+                        win.next_filter_pos = num_filters;
+                        break;
                     }
+                    let rows_in = win.sel.selected_count() as u64;
+                    let start = Instant::now();
                     let batch = if col_indices.is_empty() {
                         let rows = win.sel.selected_count();
                         let opts = RecordBatchOptions::new().with_row_count(Some(rows));
@@ -1690,10 +2052,34 @@ impl RowGroupDecoder {
                     } else {
                         win.sel.and_relative(&mask);
                     }
+                    let elapsed = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    let rows_out = win.sel.selected_count() as u64;
+                    self.record_filter_sample(*id, rows_in, rows_out, rows_in, elapsed);
                 }
             }
             win.next_filter_pos += 1;
         }
+
+        self.windows_evaluated = self.windows_evaluated.saturating_add(1);
+        if af.compiled.order() == FilterOrder::Adaptive
+            && num_filters > 1
+            && self.can_reorder_filters(num_filters)
+            && (dynamic_gen_changed
+                || self.windows_evaluated <= 2
+                || self.windows_evaluated.is_multiple_of(4))
+        {
+            let effective: Vec<FilterFeedback> = (0..num_filters)
+                .map(|i| {
+                    if self.rg_adaptive_stats[i].has_min_samples() {
+                        self.rg_adaptive_stats[i]
+                    } else {
+                        af.prior_feedback.get(i).copied().unwrap_or_default()
+                    }
+                })
+                .collect();
+            af.eval_order = rank_adaptive_filters(&af.cold_keys, &effective);
+        }
+
         Ok(())
     }
 
@@ -1855,6 +2241,11 @@ fn split_window(
     debug_assert!(keep > 0 && keep < total);
     let tail_sel = win.sel.slice(keep, total - keep);
     win.sel = win.sel.slice(0, keep);
+    let tail_pre_filter_sel = win.pre_filter_sel.as_mut().map(|pre| {
+        let tail_pre = pre.slice(keep, total - keep);
+        *pre = pre.slice(0, keep);
+        tail_pre
+    });
     let mut tail_live = Vec::with_capacity(win.live_columns.len());
     for slot in &mut win.live_columns {
         match slot {
@@ -1868,6 +2259,7 @@ fn split_window(
     pending_windows.push_front(PendingWindow {
         rg_start: win.rg_start + keep,
         sel: tail_sel,
+        pre_filter_sel: tail_pre_filter_sel,
         live_columns: tail_live,
         next_filter_pos: win.next_filter_pos,
     });

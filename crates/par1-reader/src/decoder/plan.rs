@@ -8,6 +8,7 @@ use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::RowGroupMetaData;
 
+use super::adaptive::AdaptiveFeedback;
 use super::ranges::{
     chunk_range, dict_prefix_range, newly_needed_pages, pad_range, page_byte_range,
     pages_for_row_range, pages_for_selection,
@@ -425,26 +426,6 @@ impl HeadState {
     }
 }
 
-/// Simple runtime survival-ratio feedback for [`FetchPolicy::Adaptive`].
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct AdaptiveFeedback {
-    observed_input_rows: u64,
-    observed_surviving_rows: u64,
-}
-
-impl AdaptiveFeedback {
-    pub(crate) fn record(&mut self, input_rows: u64, surviving_rows: u64) {
-        self.observed_input_rows = self.observed_input_rows.saturating_add(input_rows);
-        self.observed_surviving_rows = self.observed_surviving_rows.saturating_add(surviving_rows);
-    }
-
-    pub(crate) fn survival_ratio(&self) -> Option<f64> {
-        (self.observed_input_rows > 0).then(|| {
-            (self.observed_surviving_rows as f64 / self.observed_input_rows as f64).clamp(0.0, 1.0)
-        })
-    }
-}
-
 /// Resolves whether to use [`FetchPolicy::FilterFirst`] or [`FetchPolicy::RowGroup`]
 /// for a filtered row group in `poll_batch()`.
 pub(crate) fn resolve_fetch_policy(
@@ -454,7 +435,7 @@ pub(crate) fn resolve_fetch_policy(
     hints: IoHints,
     leaves: &[LeafPlanInfo],
     selection: &RowSelection,
-    feedback: AdaptiveFeedback,
+    feedback: &AdaptiveFeedback,
 ) -> FetchPolicy {
     if !for_batch || !has_active_filters {
         return FetchPolicy::RowGroup;

@@ -15,6 +15,7 @@
 //! 3. Deliver results back by [`RequestId`] via [`FileDecoder::complete`],
 //!    [`FileDecoder::decline`], or [`FileDecoder::fail`].
 
+mod adaptive;
 mod compact;
 mod plan;
 mod ranges;
@@ -42,11 +43,12 @@ use crate::pruning::page_index::{PageIndexPruning, eval_page_index_with_provider
 use crate::pruning::stats::{RowGroupStatsOutcome, eval_row_group_stats};
 use crate::selection::RowSelection;
 use crate::settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
+use adaptive::AdaptiveFeedback;
 use plan::{
-    AdaptiveFeedback, BloomStage, FetchAllStage, FetchSlot, FetchSlotKind, FilterFirstPhase,
-    FilterFirstReqTarget, FilterFirstStage, HeadState, LeafTracker, PageIndexStage, RequestStage,
-    SlotState, active_column_index_leaves, active_rg_leaves, compute_footer_batch_rows,
-    compute_window_rows, plan_fetch_all_slots, prepare_leaf_plans, resolve_fetch_policy,
+    BloomStage, FetchAllStage, FetchSlot, FetchSlotKind, FilterFirstPhase, FilterFirstReqTarget,
+    FilterFirstStage, HeadState, LeafTracker, PageIndexStage, RequestStage, SlotState,
+    active_column_index_leaves, active_rg_leaves, compute_footer_batch_rows, compute_window_rows,
+    plan_fetch_all_slots, prepare_leaf_plans, resolve_fetch_policy,
 };
 use ranges::{chunk_range, pad_range, page_byte_range, pages_for_row_range};
 pub use row_group::RowGroupDecoder;
@@ -199,9 +201,39 @@ impl DecodeMetrics {
     }
 }
 
+/// Runtime evaluation counters for one filter over a row group.
+///
+/// Evaluation time excludes one-time column initialization (opening the column
+/// decoder, decoding its dictionary page, and reading column chunks or pages)
+/// so [`FilterOrder::Adaptive`] compares steady-state predicate cost per row
+/// dropped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FilterMetrics {
+    /// Selected rows entering this filter before evaluation.
+    pub rows_in: u64,
+    /// Selected rows still surviving after this filter ran.
+    pub rows_out: u64,
+    /// Accumulated predicate evaluation time in nanoseconds, excluding
+    /// one-time column initialization overhead.
+    pub eval_nanos: u64,
+}
+
+impl FilterMetrics {
+    /// Rows eliminated by this filter (`rows_in.saturating_sub(rows_out)`).
+    #[inline]
+    pub fn rows_dropped(&self) -> u64 {
+        self.rows_in.saturating_sub(self.rows_out)
+    }
+}
+
 /// What a finished [`RowGroupDecoder`] tells its [`FileDecoder`]
-/// ([`FileDecoder::report_row_group`]): rows emitted for the limit, counters, and
-/// the filter measurements for adaptive ordering.
+/// ([`FileDecoder::report_row_group`]): counters, per-filter evaluation
+/// metrics, and observed page survival ratio for adaptive scheduling.
+///
+/// Reporting is optional and strictly advisory for metrics and adaptive
+/// feedback; dropping, duplicating, or reordering reports never affects
+/// global `offset` or `limit` accounting.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RowGroupReport {
@@ -213,6 +245,16 @@ pub struct RowGroupReport {
     pub rows_emitted: usize,
     /// The row group decoder's counters.
     pub metrics: DecodeMetrics,
+    /// Per-filter evaluation counters in caller registration order
+    /// (`0..num_filters`), or empty when no filters ran on this row group.
+    pub filter_metrics: Vec<FilterMetrics>,
+    /// Observed fraction of candidate payload pages (or decoded rows when no
+    /// payload offset index is available) that survived filtering (`0.0..=1.0`),
+    /// or `None` when no filtered rows were decoded.
+    pub pages_survival_ratio: Option<f64>,
+    /// Internal per-filter scanned row counts aligned with `filter_metrics`
+    /// for unbiased per-row cost estimation across row groups.
+    pub(crate) filter_eval_rows: Vec<u64>,
 }
 
 /// One row group occurrence of the plan of a read, not handed out or reported
@@ -646,7 +688,14 @@ impl FileDecoder {
             if let Some(mut rg) = self.current.take() {
                 if !rg.is_done() {
                     let done = rg.hand_off();
-                    self.metrics.add(&done);
+                    if let Some(ratio) = done.pages_survival_ratio {
+                        self.adaptive.record_survival_ratio(ratio);
+                    }
+                    if !done.filter_metrics.is_empty() {
+                        self.adaptive
+                            .record_filter_metrics(&done.filter_metrics, &done.filter_eval_rows);
+                    }
+                    self.metrics.add(&done.metrics);
                     if rg.is_dynamic() && (self.offset_left > 0 || self.limit_left.is_some()) {
                         rg.sync_budget(self.offset_left, self.limit_left);
                         if let Err(e) = rg.resolve_remaining_for_handoff() {
@@ -655,12 +704,14 @@ impl FileDecoder {
                         self.offset_left = rg.offset_remaining();
                         self.limit_left = rg.limit_remaining();
                         if rg.is_done() {
+                            self.record_rg_feedback(&rg);
                             self.metrics.add(&rg.metrics());
                             continue;
                         }
                     }
                     return Ok(PollDecode::Ready(rg));
                 }
+                self.record_rg_feedback(&rg);
                 self.metrics.add(&rg.metrics());
             }
 
@@ -680,6 +731,7 @@ impl FileDecoder {
                                 let emitted_ever = rg.total_emitted_ever();
                                 let row_group = rg.row_group();
                                 let survivors = rg.total_survivors();
+                                self.record_rg_feedback(&rg);
                                 self.metrics.add(&rg.metrics());
                                 if emitted_ever == 0 {
                                     let reason = if survivors > 0 {
@@ -715,6 +767,7 @@ impl FileDecoder {
                             } else {
                                 SkipReason::FilteredOut
                             };
+                            self.record_rg_feedback(&rg);
                             self.metrics.add(&rg.metrics());
                             return Ok(PollDecode::RowGroupSkipped { row_group, reason });
                         }
@@ -752,9 +805,7 @@ impl FileDecoder {
                         let survivors = finished.total_survivors();
                         let row_group = finished.row_group();
                         let metrics = finished.metrics();
-                        if dynamic {
-                            self.adaptive.record(metrics.rows_decoded, survivors as u64);
-                        }
+                        self.record_rg_feedback(&finished);
                         self.metrics.add(&metrics);
                         if dynamic && emitted_ever == 0 {
                             let reason = if survivors > 0 {
@@ -805,14 +856,35 @@ impl FileDecoder {
     }
 
     /// Takes the report of a [`RowGroupDecoder`] from [`Self::poll_row_group`]:
-    /// its counters join the decoder's [`Self::metrics`] and update adaptive
-    /// fetch feedback.
+    /// its counters join [`Self::metrics`] and its filter metrics and page
+    /// survival ratio update adaptive feedback for subsequent row groups.
+    ///
+    /// Reporting is optional and strictly advisory; missing, duplicated, or
+    /// out-of-order reports are safe and never affect `offset` or `limit`.
     pub fn report_row_group(&mut self, report: RowGroupReport) {
-        if self.compiled_filters.is_some() && report.metrics.rows_decoded > 0 {
-            self.adaptive
-                .record(report.metrics.rows_decoded, report.rows_emitted as u64);
+        if let Some(compiled) = &self.compiled_filters {
+            if let Some(ratio) = report.pages_survival_ratio {
+                self.adaptive.record_survival_ratio(ratio);
+            }
+            if report.filter_metrics.len() == compiled.filters().len() {
+                self.adaptive
+                    .record_filter_metrics(&report.filter_metrics, &report.filter_eval_rows);
+            }
         }
         self.metrics.add(&report.metrics);
+    }
+
+    /// Merges a finished [`RowGroupDecoder`]'s survival ratio and per-filter
+    /// measurements into `self.adaptive`.
+    fn record_rg_feedback(&mut self, rg: &RowGroupDecoder) {
+        if !rg.is_dynamic() {
+            return;
+        }
+        if let Some(ratio) = rg.pages_survival_ratio() {
+            self.adaptive.record_survival_ratio(ratio);
+        }
+        self.adaptive
+            .record_filter_metrics(rg.filter_metrics(), rg.filter_eval_rows());
     }
 
     /// The next row group of the plan not yet handed out or reported, if
@@ -1514,6 +1586,7 @@ impl FileDecoder {
                         .iter()
                         .filter_map(|l| l.validated_oi.clone())
                         .collect();
+                    let payload_page_indexes = payload_page_indexes_of(&fetch.leaves);
                     let chunks = fetch.into_chunks();
                     return Ok(PollDecode::Ready(self.row_group_decoder(
                         entry.row_group,
@@ -1523,6 +1596,7 @@ impl FileDecoder {
                         eff_batch,
                         win_rows,
                         leaf_page_indexes,
+                        payload_page_indexes,
                     )));
                 }
                 Some(HeadState::FilterFirst(ff)) => {
@@ -1557,6 +1631,10 @@ impl FileDecoder {
             if self.limit_left == Some(0) {
                 self.pop_entry();
                 return Ok(self.skipped(row_group, SkipReason::LimitReached));
+            }
+
+            if let Some(compiled) = &self.compiled_filters {
+                self.adaptive.sync_dynamic_generations(compiled);
             }
 
             // Row-group statistics pruning (0 I/O).
@@ -1790,6 +1868,7 @@ impl FileDecoder {
                     eff_batch,
                     eff_batch,
                     Vec::new(),
+                    Vec::new(),
                 ))));
             }
             let leaves = prepare_leaf_plans(
@@ -1837,6 +1916,7 @@ impl FileDecoder {
                 eff_batch,
                 eff_batch,
                 Vec::new(),
+                Vec::new(),
             ))));
         }
 
@@ -1856,7 +1936,7 @@ impl FileDecoder {
             self.effective_io_hints(),
             &leaves,
             &selection,
-            self.adaptive,
+            &self.adaptive,
         );
 
         if chosen == FetchPolicy::FilterFirst {
@@ -1873,6 +1953,7 @@ impl FileDecoder {
                 .iter()
                 .filter_map(|l| l.validated_oi.clone())
                 .collect();
+            let payload_page_indexes = payload_page_indexes_of(&leaves);
             let rg = RowGroupDecoder::new_incremental(RowGroupPlan {
                 row_group,
                 selection,
@@ -1888,6 +1969,7 @@ impl FileDecoder {
                 offset_remaining: self.offset_left,
                 limit_remaining: self.limit_left,
                 leaf_page_indexes,
+                payload_page_indexes,
             });
             let trackers = leaves.into_iter().map(LeafTracker::new).collect();
             self.head = Some(HeadState::FilterFirst(Box::new(FilterFirstStage {
@@ -2365,8 +2447,7 @@ impl FileDecoder {
             let omitted = ff.total_omitted_pages();
             ff.rg.record_sparse_skipped_pages(omitted);
             let metrics = ff.rg.metrics();
-            self.adaptive
-                .record(metrics.rows_decoded, ff.rg.total_survivors() as u64);
+            self.record_rg_feedback(&ff.rg);
             self.metrics.add(&metrics);
             self.abandon_plan_requests(ff.plan_idx);
             self.pop_entry();
@@ -2431,7 +2512,14 @@ impl FileDecoder {
             ff.proj_none_rows = 0;
         }
         let done = ff.rg.hand_off();
-        self.metrics.add(&done);
+        if let Some(ratio) = done.pages_survival_ratio {
+            self.adaptive.record_survival_ratio(ratio);
+        }
+        if !done.filter_metrics.is_empty() {
+            self.adaptive
+                .record_filter_metrics(&done.filter_metrics, &done.filter_eval_rows);
+        }
+        self.metrics.add(&done.metrics);
         self.abandon_plan_requests(ff.plan_idx);
         self.pop_entry();
         Ok(PollDecode::Ready(ff.rg))
@@ -2454,15 +2542,19 @@ impl FileDecoder {
         if compiled.is_statically_false() {
             return Err(SkipReason::StatsPruned);
         }
+        let parquet = self.metadata.parquet_metadata();
+        let rg_meta = &parquet.row_groups[entry.row_group];
+        let schema_descr = &parquet.file_metadata.schema_descr;
         if !self.settings.pruning.row_group_stats {
             return Ok(Some(ActiveFilters::new(
                 Arc::clone(compiled),
                 vec![false; compiled.filters().len()],
                 Arc::clone(&self.filter_bindings),
+                rg_meta,
+                schema_descr,
+                &self.adaptive,
             )));
         }
-        let parquet = self.metadata.parquet_metadata();
-        let rg_meta = &parquet.row_groups[entry.row_group];
         let eval = eval_row_group_stats(
             &parquet.file_metadata,
             rg_meta,
@@ -2477,6 +2569,9 @@ impl FileDecoder {
                 Arc::clone(compiled),
                 eval.matched_filters,
                 Arc::clone(&self.filter_bindings),
+                rg_meta,
+                schema_descr,
+                &self.adaptive,
             ))),
         }
     }
@@ -2495,6 +2590,7 @@ impl FileDecoder {
         effective_batch_rows: usize,
         window_rows: usize,
         leaf_page_indexes: Vec<crate::metadata::validate::ValidatedOffsetIndex>,
+        payload_page_indexes: Vec<crate::metadata::validate::ValidatedOffsetIndex>,
     ) -> RowGroupDecoder {
         let batch_size = match self.output_columns == 0 {
             true => usize::MAX,
@@ -2520,6 +2616,7 @@ impl FileDecoder {
             offset_remaining,
             limit_remaining,
             leaf_page_indexes,
+            payload_page_indexes,
         })
     }
 
@@ -2619,6 +2716,27 @@ impl FileDecoder {
         );
         Ok(())
     }
+}
+
+/// Selects validated `OffsetIndex`es of `OutputOnly` payload leaves (falling
+/// back to any output leaf when all outputs are also filter columns) for
+/// [`RowGroupReport::pages_survival_ratio`].
+fn payload_page_indexes_of(
+    leaves: &[plan::LeafPlanInfo],
+) -> Vec<crate::metadata::validate::ValidatedOffsetIndex> {
+    let output_only: Vec<_> = leaves
+        .iter()
+        .filter(|l| l.is_output && !l.is_filter)
+        .filter_map(|l| l.validated_oi.clone())
+        .collect();
+    if !output_only.is_empty() {
+        return output_only;
+    }
+    leaves
+        .iter()
+        .filter(|l| l.is_output)
+        .filter_map(|l| l.validated_oi.clone())
+        .collect()
 }
 
 /// The error of an answer to a request the decoder did not make or no
