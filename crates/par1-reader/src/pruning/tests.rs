@@ -15,8 +15,8 @@ use par1_format::metadata::{
 use par1_format::schema::{SchemaDescriptor, Type as SchemaType};
 use par1_format::statistics::{MinMaxEncoding, StatValue, Statistics};
 use par1_format::types::{
-    ColumnOrder, ConvertedType, DecimalType, IntType, LogicalType, Repetition, SortOrder,
-    Type as PhysicalType,
+    BoundaryOrder, ColumnOrder, ConvertedType, DecimalType, IntType, LogicalType, Repetition,
+    SortOrder, Type as PhysicalType,
 };
 
 use super::stats::{
@@ -2739,4 +2739,1562 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         ),
         super::bloom::BloomPruningResult::Excluded
     );
+}
+
+// ---------------------------------------------------------------------------
+// BoundaryOrder full-column validation & overlapping binary search tests
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn range_usize(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+
+    fn range_i32(&mut self, lo: i32, hi: i32) -> i32 {
+        let span = (i64::from(hi) - i64::from(lo) + 1) as u64;
+        (i64::from(lo) + (self.next_u64() % span) as i64) as i32
+    }
+
+    fn coin(&mut self, num: u64, den: u64) -> bool {
+        (self.next_u64() % den) < num
+    }
+}
+
+struct PageSpec {
+    null_page: bool,
+    min: Vec<u8>,
+    max: Vec<u8>,
+    null_count: Option<i64>,
+    nan_count: Option<i64>,
+    rows: usize,
+}
+
+fn build_single_leaf_page_index_meta(
+    field: SchemaType,
+    column_order: ColumnOrder,
+    schema_opts: SchemaOptions,
+    boundary_order: BoundaryOrder,
+    pages: &[PageSpec],
+) -> (
+    ReaderMetadata,
+    Arc<ColumnIndex>,
+    crate::metadata::validate::ValidatedOffsetIndex,
+) {
+    let schema = schema_with_fields(vec![field]);
+    let phys = schema.column(0).physical_type();
+    let mut cib = ColumnIndexBuilder::new(phys);
+    cib.set_boundary_order(boundary_order);
+    let mut oib = OffsetIndexBuilder::new();
+    let mut offset = 100i64;
+    let mut total_rows = 0usize;
+    for p in pages {
+        cib.append(p.null_page, &p.min, &p.max, p.null_count, p.nan_count);
+        oib.append(offset, 50, p.rows as i64, None);
+        offset += 50;
+        total_rows += p.rows;
+    }
+    let ci = Arc::new(cib.build().unwrap());
+    let oi = Arc::new(oib.build());
+    let chunk_end = (offset as u64).max(150);
+    let mut rg = RowGroupMetaData::default();
+    rg.num_rows = total_rows as i64;
+    rg.columns = vec![chunk_with_range(
+        total_rows as i64,
+        100,
+        (chunk_end - 100) as i64,
+        None,
+    )];
+
+    let mut pi = TestPageIndex::default();
+    pi.col.insert((0, 0), Arc::clone(&ci));
+    pi.off.insert((0, 0), Arc::clone(&oi));
+
+    let meta = make_reader_metadata(
+        schema,
+        Some("par1"),
+        Some(vec![column_order]),
+        vec![rg],
+        schema_opts,
+    )
+    .with_page_index(Arc::new(pi));
+
+    let validated_oi = if pages.is_empty() {
+        crate::metadata::validate::ValidatedOffsetIndex {
+            pages: Vec::new(),
+            rg_num_rows: 0,
+        }
+    } else {
+        crate::metadata::validate::validate_offset_index(&oi, 100..chunk_end, total_rows as i64)
+            .expect("valid test OffsetIndex")
+    };
+
+    (meta, ci, validated_oi)
+}
+
+fn resolve_all_pages<'a>(
+    meta: &'a ReaderMetadata,
+    validated_oi: &crate::metadata::validate::ValidatedOffsetIndex,
+    ci: &'a ColumnIndex,
+) -> Vec<super::trust::ResolvedStats<'a>> {
+    let fm = &meta.parquet_metadata().file_metadata;
+    let descr = fm.schema_descr.column(0);
+    validated_oi
+        .pages
+        .iter()
+        .enumerate()
+        .map(|(page_idx, page)| {
+            let page_value_count = (descr.max_rep_level() == 0).then_some(page.row_count as u64);
+            resolve_page_stats(fm, 0, descr, ci, page_idx, page_value_count)
+        })
+        .collect()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper comparing binary search against linear baseline"
+)]
+fn assert_bsearch_matches_linear(
+    meta: &ReaderMetadata,
+    validated_oi: &crate::metadata::validate::ValidatedOffsetIndex,
+    ci: &ColumnIndex,
+    static_filters: &[Filter],
+    dynamic_filters: &[Filter],
+    utf8_replace: bool,
+    expect_ordered: bool,
+    expect_first_pred_bsearch: Option<bool>,
+) {
+    let fm = &meta.parquet_metadata().file_metadata;
+    let descr = fm.schema_descr.column(0);
+    let resolved = resolve_all_pages(meta, validated_oi, ci);
+    let ordered = super::page_index::validate_ordered_column(ci.boundary_order(), &resolved);
+    assert_eq!(
+        ordered.is_some(),
+        expect_ordered,
+        "unexpected validate_ordered_column result for boundary_order={:?}",
+        ci.boundary_order()
+    );
+
+    let static_compiled = compile_for_meta(meta, static_filters, utf8_replace);
+    let dynamic_compiled = compile_for_meta(meta, dynamic_filters, utf8_replace);
+    let static_preds: Vec<_> = static_compiled
+        .filters()
+        .iter()
+        .filter_map(|f| match f {
+            CompiledFilter::Column { compiled, .. } => Some(compiled.clone()),
+            _ => None,
+        })
+        .collect();
+    let dynamic_preds: Vec<_> = dynamic_compiled
+        .filters()
+        .iter()
+        .filter_map(|f| match f {
+            CompiledFilter::Column { compiled, .. } => Some(compiled.clone()),
+            _ => None,
+        })
+        .collect();
+
+    if let (Some(want_bsearch), Some(ord), Some(first)) = (
+        expect_first_pred_bsearch,
+        ordered.as_ref(),
+        static_preds.first(),
+    ) {
+        let got_bsearch = super::page_index::try_eval_predicate_binary_search(
+            ord,
+            first,
+            validated_oi.pages.len(),
+        );
+        assert_eq!(
+            got_bsearch.is_some(),
+            want_bsearch,
+            "unexpected binary-search eligibility for {:?}",
+            first.predicate
+        );
+    }
+
+    let got = super::page_index::eval_leaf_pages(
+        fm,
+        0,
+        descr,
+        validated_oi,
+        ci,
+        &static_preds,
+        &dynamic_preds,
+    );
+    let expected = super::page_index::eval_leaf_pages_linear(
+        fm,
+        0,
+        descr,
+        validated_oi,
+        ci,
+        &static_preds,
+        &dynamic_preds,
+    );
+    assert_eq!(
+        got,
+        expected,
+        "binary search disagreed with linear baseline (order={:?}, pages={})",
+        ci.boundary_order(),
+        validated_oi.pages.len()
+    );
+}
+
+#[test]
+fn page_index_boundary_order_overlapping_binary_search_core() {
+    // 1) Overlapping ASCENDING and DESCENDING pages with duplicates, interleaved
+    //    all-null pages, and mixed null_counts (0, >0, and absent).
+    let asc_pages = vec![
+        PageSpec {
+            null_page: true,
+            min: vec![],
+            max: vec![],
+            null_count: Some(5),
+            nan_count: None,
+            rows: 5,
+        },
+        PageSpec {
+            null_page: false,
+            min: 0i32.to_le_bytes().to_vec(),
+            max: 20i32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 5,
+        },
+        // Overlapping with previous page (max[1] = 20 > min[2] = 10), mixed nulls.
+        PageSpec {
+            null_page: false,
+            min: 10i32.to_le_bytes().to_vec(),
+            max: 30i32.to_le_bytes().to_vec(),
+            null_count: Some(2),
+            nan_count: None,
+            rows: 5,
+        },
+        // Duplicate bounds with previous page.
+        PageSpec {
+            null_page: false,
+            min: 10i32.to_le_bytes().to_vec(),
+            max: 30i32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 5,
+        },
+        PageSpec {
+            null_page: true,
+            min: vec![],
+            max: vec![],
+            null_count: Some(5),
+            nan_count: None,
+            rows: 5,
+        },
+        PageSpec {
+            null_page: false,
+            min: 25i32.to_le_bytes().to_vec(),
+            max: 50i32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 5,
+        },
+        PageSpec {
+            null_page: false,
+            min: 50i32.to_le_bytes().to_vec(),
+            max: 100i32.to_le_bytes().to_vec(),
+            null_count: Some(1),
+            nan_count: None,
+            rows: 5,
+        },
+    ];
+    let desc_pages: Vec<PageSpec> = asc_pages
+        .iter()
+        .rev()
+        .map(|p| PageSpec {
+            null_page: p.null_page,
+            min: p.min.clone(),
+            max: p.max.clone(),
+            null_count: p.null_count,
+            nan_count: p.nan_count,
+            rows: p.rows,
+        })
+        .collect();
+    let asc_no_nc: Vec<PageSpec> = asc_pages
+        .iter()
+        .map(|p| PageSpec {
+            null_page: p.null_page,
+            min: p.min.clone(),
+            max: p.max.clone(),
+            null_count: None,
+            nan_count: None,
+            rows: p.rows,
+        })
+        .collect();
+
+    let int_preds = vec![
+        (ColumnPredicate::Eq(ScalarValue::Int32(-5)), true),
+        (ColumnPredicate::Eq(ScalarValue::Int32(0)), true),
+        (ColumnPredicate::Eq(ScalarValue::Int32(15)), true),
+        (ColumnPredicate::Eq(ScalarValue::Int32(25)), true),
+        (ColumnPredicate::Eq(ScalarValue::Int32(50)), true),
+        (ColumnPredicate::Eq(ScalarValue::Int32(105)), true),
+        (
+            ColumnPredicate::Range {
+                lower: Some((ScalarValue::Int32(10), true)),
+                upper: Some((ScalarValue::Int32(25), true)),
+            },
+            true,
+        ),
+        (
+            ColumnPredicate::Range {
+                lower: Some((ScalarValue::Int32(10), false)),
+                upper: Some((ScalarValue::Int32(25), false)),
+            },
+            true,
+        ),
+        (
+            ColumnPredicate::Range {
+                lower: Some((ScalarValue::Int32(30), false)),
+                upper: None,
+            },
+            true,
+        ),
+        (
+            ColumnPredicate::Range {
+                lower: None,
+                upper: Some((ScalarValue::Int32(10), false)),
+            },
+            true,
+        ),
+        (
+            ColumnPredicate::In(Arc::from([
+                ScalarValue::Int32(-1),
+                ScalarValue::Int32(15),
+                ScalarValue::Int32(99),
+            ])),
+            true,
+        ),
+        // |S| == 16 -> binary search eligible.
+        (
+            ColumnPredicate::In((0..16).map(|v| ScalarValue::Int32(v * 5)).collect()),
+            true,
+        ),
+        // |S| == 17 -> exceeds threshold, falls back to linear.
+        (
+            ColumnPredicate::In((0..17).map(|v| ScalarValue::Int32(v * 5)).collect()),
+            false,
+        ),
+        (ColumnPredicate::NotEq(ScalarValue::Int32(15)), false),
+        (
+            ColumnPredicate::NotIn(Arc::from([ScalarValue::Int32(15), ScalarValue::Int32(50)])),
+            false,
+        ),
+    ];
+
+    for (order, pages) in [
+        (BoundaryOrder::ASCENDING, &asc_pages),
+        (BoundaryOrder::DESCENDING, &desc_pages),
+        (BoundaryOrder::ASCENDING, &asc_no_nc),
+    ] {
+        let (meta, ci, voi) = build_single_leaf_page_index_meta(
+            prim_field("x", PhysicalType::INT32, None, None, None, None),
+            ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+            SchemaOptions::default(),
+            order,
+            pages,
+        );
+        for (pred, want_bsearch) in &int_preds {
+            for null_allowed in [false, true] {
+                let f = vec![Filter::Column {
+                    target: ColumnTarget::Name("x".into()),
+                    predicate: pred.clone(),
+                    null_allowed,
+                }];
+                assert_bsearch_matches_linear(
+                    &meta,
+                    &voi,
+                    &ci,
+                    &f,
+                    &[],
+                    false,
+                    true,
+                    Some(*want_bsearch),
+                );
+            }
+        }
+
+        // Verify `AllExcluded { by_dynamic }` matches static vs dynamic elimination.
+        let dyn_src = TestDynamicFilter::new();
+        dyn_src.update(ColumnPredicate::Eq(ScalarValue::Int32(999)));
+        let compiled_dyn = compile_for_meta(
+            &meta,
+            &[
+                Filter::Column {
+                    target: ColumnTarget::Name("x".into()),
+                    predicate: ColumnPredicate::Range {
+                        lower: Some((ScalarValue::Int32(10), true)),
+                        upper: Some((ScalarValue::Int32(60), true)),
+                    },
+                    null_allowed: false,
+                },
+                Filter::DynamicColumn {
+                    target: ColumnTarget::Name("x".into()),
+                    source: dyn_src,
+                },
+            ],
+            false,
+        );
+        assert_eq!(
+            super::page_index::eval_page_index(
+                &meta,
+                0,
+                &compiled_dyn,
+                &[false, false],
+                None,
+                false
+            ),
+            super::page_index::PageIndexPruning::AllExcluded { by_dynamic: true }
+        );
+    }
+
+    // 2) Edge page counts: 0, 1, 2, 3, 64, 257 (ASCENDING and DESCENDING).
+    for count in [0usize, 1, 2, 3, 64, 257] {
+        for order in [BoundaryOrder::ASCENDING, BoundaryOrder::DESCENDING] {
+            let mut pages: Vec<PageSpec> = (0..count)
+                .map(|i| {
+                    let lo = (i as i32) * 10;
+                    let hi = lo + 15; // overlaps next page by 5
+                    PageSpec {
+                        null_page: false,
+                        min: lo.to_le_bytes().to_vec(),
+                        max: hi.to_le_bytes().to_vec(),
+                        null_count: Some(i64::from(i % 7 == 0)),
+                        nan_count: None,
+                        rows: 4,
+                    }
+                })
+                .collect();
+            if order == BoundaryOrder::DESCENDING {
+                pages.reverse();
+            }
+            let (meta, ci, voi) = build_single_leaf_page_index_meta(
+                prim_field("x", PhysicalType::INT32, None, None, None, None),
+                ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+                SchemaOptions::default(),
+                order,
+                &pages,
+            );
+            for probe in [-5, 0, 12, (count as i32) * 5, (count as i32) * 10 + 100] {
+                let f = vec![Filter::Column {
+                    target: ColumnTarget::Name("x".into()),
+                    predicate: ColumnPredicate::Eq(ScalarValue::Int32(probe)),
+                    null_allowed: false,
+                }];
+                assert_bsearch_matches_linear(&meta, &voi, &ci, &f, &[], false, true, Some(true));
+            }
+        }
+    }
+
+    // 3) Bytes/StartsWith including all-0xFF prefix and EndsWith fallback.
+    let byte_pages_asc = vec![
+        PageSpec {
+            null_page: false,
+            min: b"aa".to_vec(),
+            max: b"ba".to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: b"az".to_vec(),
+            max: b"foo9".to_vec(),
+            null_count: Some(1),
+            nan_count: None,
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: b"fop".to_vec(),
+            max: b"\xff\xfe".to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: b"\xff\xff\x00".to_vec(),
+            max: b"\xff\xff\x99".to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+    ];
+    let byte_pages_desc: Vec<PageSpec> = byte_pages_asc
+        .iter()
+        .rev()
+        .map(|p| PageSpec {
+            null_page: p.null_page,
+            min: p.min.clone(),
+            max: p.max.clone(),
+            null_count: p.null_count,
+            nan_count: p.nan_count,
+            rows: p.rows,
+        })
+        .collect();
+    for (order, pages) in [
+        (BoundaryOrder::ASCENDING, &byte_pages_asc),
+        (BoundaryOrder::DESCENDING, &byte_pages_desc),
+    ] {
+        let (meta, ci, voi) = build_single_leaf_page_index_meta(
+            prim_field("b", PhysicalType::BYTE_ARRAY, None, None, None, None),
+            ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED),
+            SchemaOptions::default(),
+            order,
+            pages,
+        );
+        for (pred, want_bsearch) in [
+            (
+                ColumnPredicate::StartsWith(Bytes::from_static(b"foo")),
+                true,
+            ),
+            (
+                ColumnPredicate::StartsWith(Bytes::from_static(b"\xff\xff")),
+                true,
+            ),
+            (ColumnPredicate::StartsWith(Bytes::from_static(b"")), false),
+            (
+                ColumnPredicate::Range {
+                    lower: Some((ScalarValue::Bytes(Bytes::from_static(b"az")), false)),
+                    upper: Some((ScalarValue::Bytes(Bytes::from_static(b"fop")), false)),
+                },
+                true,
+            ),
+            (ColumnPredicate::EndsWith(Bytes::from_static(b"oo")), false),
+        ] {
+            for null_allowed in [false, true] {
+                let f = vec![Filter::Column {
+                    target: ColumnTarget::Name("b".into()),
+                    predicate: pred.clone(),
+                    null_allowed,
+                }];
+                assert_bsearch_matches_linear(
+                    &meta,
+                    &voi,
+                    &ci,
+                    &f,
+                    &[],
+                    false,
+                    true,
+                    Some(want_bsearch),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn page_index_boundary_order_floats_and_ieee_total_order() {
+    // 1) Float64 with -inf, -0.0-only page, +0.0, +inf under BOTH
+    //    TYPE_DEFINED_ORDER and IEEE_754_TOTAL_ORDER (ASCENDING & DESCENDING).
+    let f64_asc = vec![
+        PageSpec {
+            null_page: false,
+            min: f64::NEG_INFINITY.to_le_bytes().to_vec(),
+            max: (-1.0f64).to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: Some(0),
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: (-0.0f64).to_le_bytes().to_vec(),
+            max: (-0.0f64).to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: Some(0),
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: 0.0f64.to_le_bytes().to_vec(),
+            max: 2.5f64.to_le_bytes().to_vec(),
+            null_count: Some(1),
+            nan_count: Some(0),
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: 1.5f64.to_le_bytes().to_vec(),
+            max: f64::INFINITY.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: Some(0),
+            rows: 4,
+        },
+    ];
+    let f64_desc: Vec<PageSpec> = f64_asc
+        .iter()
+        .rev()
+        .map(|p| PageSpec {
+            null_page: p.null_page,
+            min: p.min.clone(),
+            max: p.max.clone(),
+            null_count: p.null_count,
+            nan_count: p.nan_count,
+            rows: p.rows,
+        })
+        .collect();
+
+    let f64_preds = vec![
+        ColumnPredicate::Eq(ScalarValue::Float64(0.0)),
+        ColumnPredicate::Eq(ScalarValue::Float64(-0.0)),
+        ColumnPredicate::Eq(ScalarValue::Float64(f64::NEG_INFINITY)),
+        ColumnPredicate::Eq(ScalarValue::Float64(f64::INFINITY)),
+        ColumnPredicate::Range {
+            lower: Some((ScalarValue::Float64(0.0), false)),
+            upper: None,
+        },
+        ColumnPredicate::Range {
+            lower: Some((ScalarValue::Float64(0.0), true)),
+            upper: None,
+        },
+        ColumnPredicate::Range {
+            lower: None,
+            upper: Some((ScalarValue::Float64(0.0), false)),
+        },
+        ColumnPredicate::Range {
+            lower: None,
+            upper: Some((ScalarValue::Float64(0.0), true)),
+        },
+        ColumnPredicate::In(Arc::from([
+            ScalarValue::Float64(0.0),
+            ScalarValue::Float64(2.0),
+        ])),
+    ];
+
+    for col_order in [
+        ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+        ColumnOrder::IEEE_754_TOTAL_ORDER,
+    ] {
+        for (border, pages) in [
+            (BoundaryOrder::ASCENDING, &f64_asc),
+            (BoundaryOrder::DESCENDING, &f64_desc),
+        ] {
+            let (meta, ci, voi) = build_single_leaf_page_index_meta(
+                prim_field("f", PhysicalType::DOUBLE, None, None, None, None),
+                col_order,
+                SchemaOptions::default(),
+                border,
+                pages,
+            );
+            for pred in &f64_preds {
+                for null_allowed in [false, true] {
+                    let f = vec![Filter::Column {
+                        target: ColumnTarget::Name("f".into()),
+                        predicate: pred.clone(),
+                        null_allowed,
+                    }];
+                    assert_bsearch_matches_linear(
+                        &meta,
+                        &voi,
+                        &ci,
+                        &f,
+                        &[],
+                        false,
+                        true,
+                        Some(true),
+                    );
+                }
+            }
+            // Specifically verify -0.0-only page is retained for Eq(+0.0) under IEEE_754_TOTAL_ORDER!
+            if col_order == ColumnOrder::IEEE_754_TOTAL_ORDER && border == BoundaryOrder::ASCENDING
+            {
+                let compiled = compile_for_meta(
+                    &meta,
+                    &[Filter::Column {
+                        target: ColumnTarget::Name("f".into()),
+                        predicate: ColumnPredicate::Eq(ScalarValue::Float64(0.0)),
+                        null_allowed: false,
+                    }],
+                    false,
+                );
+                let fm = &meta.parquet_metadata().file_metadata;
+                let descr = fm.schema_descr.column(0);
+                let CompiledFilter::Column { compiled: cp, .. } = &compiled.filters()[0] else {
+                    unreachable!();
+                };
+                let (keep, _) = super::page_index::eval_leaf_pages(
+                    fm,
+                    0,
+                    descr,
+                    &voi,
+                    &ci,
+                    std::slice::from_ref(cp),
+                    &[],
+                );
+                assert_eq!(keep, vec![false, true, true, false]);
+            }
+        }
+    }
+
+    // 2) Float32 and Float16 with -0.0-only page under IEEE_754_TOTAL_ORDER.
+    let f32_pages = vec![
+        PageSpec {
+            null_page: false,
+            min: (-2.0f32).to_le_bytes().to_vec(),
+            max: (-1.0f32).to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: Some(0),
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: (-0.0f32).to_le_bytes().to_vec(),
+            max: (-0.0f32).to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: Some(0),
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: 0.0f32.to_le_bytes().to_vec(),
+            max: 1.0f32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: Some(0),
+            rows: 4,
+        },
+    ];
+    let (f32_meta, f32_ci, f32_voi) = build_single_leaf_page_index_meta(
+        prim_field("f32", PhysicalType::FLOAT, None, None, None, None),
+        ColumnOrder::IEEE_754_TOTAL_ORDER,
+        SchemaOptions::default(),
+        BoundaryOrder::ASCENDING,
+        &f32_pages,
+    );
+    assert_bsearch_matches_linear(
+        &f32_meta,
+        &f32_voi,
+        &f32_ci,
+        &[Filter::Column {
+            target: ColumnTarget::Name("f32".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Float32(0.0)),
+            null_allowed: false,
+        }],
+        &[],
+        false,
+        true,
+        Some(true),
+    );
+
+    let f16_pages = vec![
+        PageSpec {
+            null_page: false,
+            min: F16::from_f32(-2.0).to_le_bytes().to_vec(),
+            max: F16::from_f32(-1.0).to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: Some(0),
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: F16::NEG_ZERO.to_le_bytes().to_vec(),
+            max: F16::NEG_ZERO.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: Some(0),
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: F16::ZERO.to_le_bytes().to_vec(),
+            max: F16::from_f32(3.0).to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: Some(0),
+            rows: 4,
+        },
+    ];
+    let (f16_meta, f16_ci, f16_voi) = build_single_leaf_page_index_meta(
+        prim_field(
+            "f16",
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            Some(LogicalType::Float16),
+            None,
+            Some(2),
+            None,
+        ),
+        ColumnOrder::IEEE_754_TOTAL_ORDER,
+        SchemaOptions::default(),
+        BoundaryOrder::ASCENDING,
+        &f16_pages,
+    );
+    assert_bsearch_matches_linear(
+        &f16_meta,
+        &f16_voi,
+        &f16_ci,
+        &[Filter::Column {
+            target: ColumnTarget::Name("f16".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Float32(0.0)),
+            null_allowed: false,
+        }],
+        &[],
+        false,
+        true,
+        Some(true),
+    );
+
+    // 3) NaN bound / all-NaN page forces full-column validation fallback to linear
+    //    with exact agreement and zero false pruning.
+    let nan_pages = vec![
+        PageSpec {
+            null_page: false,
+            min: 1.0f64.to_le_bytes().to_vec(),
+            max: 2.0f64.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: Some(0),
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: f64::NAN.to_le_bytes().to_vec(),
+            max: f64::NAN.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: Some(4),
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: 3.0f64.to_le_bytes().to_vec(),
+            max: 4.0f64.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: Some(0),
+            rows: 4,
+        },
+    ];
+    for col_order in [
+        ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+        ColumnOrder::IEEE_754_TOTAL_ORDER,
+    ] {
+        let (nan_meta, nan_ci, nan_voi) = build_single_leaf_page_index_meta(
+            prim_field("f", PhysicalType::DOUBLE, None, None, None, None),
+            col_order,
+            SchemaOptions::default(),
+            BoundaryOrder::ASCENDING,
+            &nan_pages,
+        );
+        assert_bsearch_matches_linear(
+            &nan_meta,
+            &nan_voi,
+            &nan_ci,
+            &[Filter::Column {
+                target: ColumnTarget::Name("f".into()),
+                predicate: ColumnPredicate::Eq(ScalarValue::Float64(3.5)),
+                null_allowed: false,
+            }],
+            &[],
+            false,
+            false,
+            None,
+        );
+    }
+}
+
+#[test]
+fn page_index_boundary_order_corrupt_and_guard_fallbacks() {
+    // 1) Corrupt ASCENDING claims:
+    //    (a) middle page violates min[k] < min[k-1] while max is ascending.
+    //    (b) middle page violates max[k] < max[k-1] while min is ascending.
+    let corrupt_asc_min = vec![
+        PageSpec {
+            null_page: false,
+            min: 10i32.to_le_bytes().to_vec(),
+            max: 20i32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: 50i32.to_le_bytes().to_vec(),
+            max: 60i32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+        // Out-of-order min=5 (hidden behind page 1 min=50): would be falsely pruned
+        // by an unvalidated binary search for Eq(7)!
+        PageSpec {
+            null_page: false,
+            min: 5i32.to_le_bytes().to_vec(),
+            max: 70i32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: 80i32.to_le_bytes().to_vec(),
+            max: 90i32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+    ];
+    let corrupt_asc_max = vec![
+        PageSpec {
+            null_page: false,
+            min: 10i32.to_le_bytes().to_vec(),
+            max: 80i32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: 20i32.to_le_bytes().to_vec(),
+            max: 30i32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: 40i32.to_le_bytes().to_vec(),
+            max: 90i32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+    ];
+    for pages in [&corrupt_asc_min, &corrupt_asc_max] {
+        let (meta, ci, voi) = build_single_leaf_page_index_meta(
+            prim_field("x", PhysicalType::INT32, None, None, None, None),
+            ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+            SchemaOptions::default(),
+            BoundaryOrder::ASCENDING,
+            pages,
+        );
+        for probe in [7, 25, 55, 75, 85] {
+            assert_bsearch_matches_linear(
+                &meta,
+                &voi,
+                &ci,
+                &[Filter::Column {
+                    target: ColumnTarget::Name("x".into()),
+                    predicate: ColumnPredicate::Eq(ScalarValue::Int32(probe)),
+                    null_allowed: false,
+                }],
+                &[],
+                false,
+                false,
+                None,
+            );
+        }
+    }
+
+    // 2) Corrupt DESCENDING claims: min violation and max violation.
+    let corrupt_desc_min = vec![
+        PageSpec {
+            null_page: false,
+            min: 80i32.to_le_bytes().to_vec(),
+            max: 90i32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: 20i32.to_le_bytes().to_vec(),
+            max: 85i32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+        // Violates DESCENDING min (50 > 20).
+        PageSpec {
+            null_page: false,
+            min: 50i32.to_le_bytes().to_vec(),
+            max: 70i32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+    ];
+    let corrupt_desc_max = vec![
+        PageSpec {
+            null_page: false,
+            min: 50i32.to_le_bytes().to_vec(),
+            max: 60i32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+        // Violates DESCENDING max (95 > 60): Eq(90) MUST retain page 1!
+        PageSpec {
+            null_page: false,
+            min: 40i32.to_le_bytes().to_vec(),
+            max: 95i32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: 10i32.to_le_bytes().to_vec(),
+            max: 20i32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+    ];
+    for pages in [&corrupt_desc_min, &corrupt_desc_max] {
+        let (meta, ci, voi) = build_single_leaf_page_index_meta(
+            prim_field("x", PhysicalType::INT32, None, None, None, None),
+            ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+            SchemaOptions::default(),
+            BoundaryOrder::DESCENDING,
+            pages,
+        );
+        for probe in [15, 55, 65, 90] {
+            assert_bsearch_matches_linear(
+                &meta,
+                &voi,
+                &ci,
+                &[Filter::Column {
+                    target: ColumnTarget::Name("x".into()),
+                    predicate: ColumnPredicate::Eq(ScalarValue::Int32(probe)),
+                    null_allowed: false,
+                }],
+                &[],
+                false,
+                false,
+                None,
+            );
+        }
+    }
+
+    // 3) Utf8Mode::Replace must NOT binary-search even when BoundaryOrder::ASCENDING is valid.
+    let utf8_pages = vec![
+        PageSpec {
+            null_page: false,
+            min: vec![0xF0, 0x90, 0x80, 0x80],
+            max: vec![0xF1, 0x80, 0x80, 0x80],
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: vec![0xF1, 0x90, 0x80, 0x80],
+            max: vec![0xF2, 0x80, 0x80, 0x80],
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+    ];
+    let (utf8_meta, utf8_ci, utf8_voi) = build_single_leaf_page_index_meta(
+        prim_field(
+            "s",
+            PhysicalType::BYTE_ARRAY,
+            Some(LogicalType::String),
+            Some(ConvertedType::UTF8),
+            None,
+            None,
+        ),
+        ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED),
+        SchemaOptions {
+            utf8_mode: Utf8Mode::Replace,
+            ..Default::default()
+        },
+        BoundaryOrder::ASCENDING,
+        &utf8_pages,
+    );
+    assert_bsearch_matches_linear(
+        &utf8_meta,
+        &utf8_voi,
+        &utf8_ci,
+        &[Filter::Column {
+            target: ColumnTarget::Name("s".into()),
+            predicate: ColumnPredicate::Range {
+                lower: None,
+                upper: Some((
+                    ScalarValue::Bytes(Bytes::from("\u{10000}".as_bytes().to_vec())),
+                    false,
+                )),
+            },
+            null_allowed: false,
+        }],
+        &[],
+        true,
+        true,
+        Some(false),
+    );
+
+    // 4) Wrapping narrow integer (INT32 UINT_8) falls back and does not prune.
+    let u8_pages = vec![
+        PageSpec {
+            null_page: false,
+            min: 1u32.to_le_bytes().to_vec(),
+            max: 10u32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: 20u32.to_le_bytes().to_vec(),
+            max: 256u32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+    ];
+    let (u8_meta, u8_ci, u8_voi) = build_single_leaf_page_index_meta(
+        prim_field(
+            "u",
+            PhysicalType::INT32,
+            Some(LogicalType::Integer(IntType {
+                bit_width: 8,
+                is_signed: false,
+            })),
+            Some(ConvertedType::UINT_8),
+            None,
+            None,
+        ),
+        ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED),
+        SchemaOptions::default(),
+        BoundaryOrder::ASCENDING,
+        &u8_pages,
+    );
+    assert_bsearch_matches_linear(
+        &u8_meta,
+        &u8_voi,
+        &u8_ci,
+        &[Filter::Column {
+            target: ColumnTarget::Name("u".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Int32(0)),
+            null_allowed: false,
+        }],
+        &[],
+        false,
+        true,
+        Some(false),
+    );
+
+    // 5) Decimal32 (FLBA 8 bytes): in-range uses binary search, overflowing endpoint
+    //    falls back to linear with exact agreement.
+    let dec_field = prim_field(
+        "d",
+        PhysicalType::FIXED_LEN_BYTE_ARRAY,
+        Some(LogicalType::Decimal(DecimalType {
+            scale: 2,
+            precision: 9,
+        })),
+        None,
+        Some(8),
+        Some((9, 2)),
+    );
+    let dec_req_schema = Arc::new(Schema::new(vec![Field::new(
+        "d",
+        DataType::Decimal32(9, 2),
+        true,
+    )]));
+    let dec_in_range = vec![
+        PageSpec {
+            null_page: false,
+            min: 100i64.to_be_bytes().to_vec(),
+            max: 500i64.to_be_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: 400i64.to_be_bytes().to_vec(),
+            max: 900i64.to_be_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+    ];
+    let (dec_meta, dec_ci, dec_voi) = build_single_leaf_page_index_meta(
+        dec_field.clone(),
+        ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+        SchemaOptions::default(),
+        BoundaryOrder::ASCENDING,
+        &dec_in_range,
+    );
+    let dec_meta = dec_meta
+        .with_requested_schema(Arc::clone(&dec_req_schema))
+        .unwrap();
+    assert_bsearch_matches_linear(
+        &dec_meta,
+        &dec_voi,
+        &dec_ci,
+        &[Filter::Column {
+            target: ColumnTarget::Name("d".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Int128(450)),
+            null_allowed: false,
+        }],
+        &[],
+        false,
+        true,
+        Some(true),
+    );
+
+    let dec_overflow = vec![
+        PageSpec {
+            null_page: false,
+            min: 100i64.to_be_bytes().to_vec(),
+            max: 500i64.to_be_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+        PageSpec {
+            null_page: false,
+            min: 400i64.to_be_bytes().to_vec(),
+            max: (i64::from(i32::MAX) + 10).to_be_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+    ];
+    let (dec_ov_meta, dec_ov_ci, dec_ov_voi) = build_single_leaf_page_index_meta(
+        dec_field,
+        ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+        SchemaOptions::default(),
+        BoundaryOrder::ASCENDING,
+        &dec_overflow,
+    );
+    let dec_ov_meta = dec_ov_meta.with_requested_schema(dec_req_schema).unwrap();
+    assert_bsearch_matches_linear(
+        &dec_ov_meta,
+        &dec_ov_voi,
+        &dec_ov_ci,
+        &[Filter::Column {
+            target: ColumnTarget::Name("d".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Int128(450)),
+            null_allowed: false,
+        }],
+        &[],
+        false,
+        true,
+        Some(false),
+    );
+}
+
+#[test]
+fn page_index_boundary_order_randomized_differential() {
+    let mut rng = SplitMix64::new(0x5EED_CAFE_BEEF_1337);
+
+    // A) Randomized Int32 overlapping ASCENDING & DESCENDING layouts.
+    for _trial in 0..40 {
+        let num_pages = 1 + rng.range_usize(68);
+        let order = if rng.coin(1, 2) {
+            BoundaryOrder::ASCENDING
+        } else {
+            BoundaryOrder::DESCENDING
+        };
+        let mut cur_min = -200i32;
+        let mut cur_max = -200i32;
+        let has_null_counts = rng.coin(3, 4);
+        let mut pages = Vec::with_capacity(num_pages);
+        for _ in 0..num_pages {
+            if rng.coin(1, 8) {
+                pages.push(PageSpec {
+                    null_page: true,
+                    min: vec![],
+                    max: vec![],
+                    null_count: has_null_counts.then_some(4),
+                    nan_count: None,
+                    rows: 4,
+                });
+                continue;
+            }
+            let min_step = rng.range_i32(0, 12);
+            cur_min += min_step;
+            let raw_max = cur_min + rng.range_i32(0, 30);
+            cur_max = cur_max.max(raw_max);
+            let nc = has_null_counts.then(|| i64::from(rng.coin(1, 3)));
+            pages.push(PageSpec {
+                null_page: false,
+                min: cur_min.to_le_bytes().to_vec(),
+                max: cur_max.to_le_bytes().to_vec(),
+                null_count: nc,
+                nan_count: None,
+                rows: 4,
+            });
+        }
+        if order == BoundaryOrder::DESCENDING {
+            pages.reverse();
+        }
+        let (meta, ci, voi) = build_single_leaf_page_index_meta(
+            prim_field("x", PhysicalType::INT32, None, None, None, None),
+            ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+            SchemaOptions::default(),
+            order,
+            &pages,
+        );
+        for _q in 0..25 {
+            let null_allowed = rng.coin(1, 3);
+            let pred = match rng.range_usize(4) {
+                0 => ColumnPredicate::Eq(ScalarValue::Int32(rng.range_i32(-220, cur_max + 20))),
+                1 => {
+                    let lo = rng.coin(3, 4).then(|| {
+                        (
+                            ScalarValue::Int32(rng.range_i32(-220, cur_max + 20)),
+                            rng.coin(1, 2),
+                        )
+                    });
+                    let hi = rng.coin(3, 4).then(|| {
+                        (
+                            ScalarValue::Int32(rng.range_i32(-220, cur_max + 20)),
+                            rng.coin(1, 2),
+                        )
+                    });
+                    ColumnPredicate::Range {
+                        lower: lo,
+                        upper: hi,
+                    }
+                }
+                2 => {
+                    let len = rng.range_usize(21);
+                    let vals: Arc<[ScalarValue]> = (0..len)
+                        .map(|_| ScalarValue::Int32(rng.range_i32(-220, cur_max + 20)))
+                        .collect();
+                    ColumnPredicate::In(vals)
+                }
+                _ => ColumnPredicate::NotEq(ScalarValue::Int32(rng.range_i32(-220, cur_max + 20))),
+            };
+            assert_bsearch_matches_linear(
+                &meta,
+                &voi,
+                &ci,
+                &[Filter::Column {
+                    target: ColumnTarget::Name("x".into()),
+                    predicate: pred,
+                    null_allowed,
+                }],
+                &[],
+                false,
+                true,
+                None,
+            );
+        }
+    }
+
+    // B) Randomized Float64 with -0.0/+0.0/±inf under both column orders.
+    let f64_pool: [f64; 12] = [
+        f64::NEG_INFINITY,
+        -100.0,
+        -10.5,
+        -1.0,
+        -0.0,
+        0.0,
+        0.5,
+        1.0,
+        2.5,
+        10.0,
+        100.0,
+        f64::INFINITY,
+    ];
+    for _trial in 0..20 {
+        let num_pages = 1 + rng.range_usize(24);
+        let order = if rng.coin(1, 2) {
+            BoundaryOrder::ASCENDING
+        } else {
+            BoundaryOrder::DESCENDING
+        };
+        let col_order = if rng.coin(1, 2) {
+            ColumnOrder::IEEE_754_TOTAL_ORDER
+        } else {
+            ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)
+        };
+        let mut lo_idx = 0usize;
+        let mut hi_idx = 0usize;
+        let mut pages = Vec::with_capacity(num_pages);
+        for _ in 0..num_pages {
+            if rng.coin(1, 7) {
+                pages.push(PageSpec {
+                    null_page: true,
+                    min: vec![],
+                    max: vec![],
+                    null_count: Some(4),
+                    nan_count: Some(0),
+                    rows: 4,
+                });
+                continue;
+            }
+            lo_idx = (lo_idx + rng.range_usize(3)).min(f64_pool.len() - 1);
+            hi_idx = hi_idx.max((lo_idx + rng.range_usize(4)).min(f64_pool.len() - 1));
+            pages.push(PageSpec {
+                null_page: false,
+                min: f64_pool[lo_idx].to_le_bytes().to_vec(),
+                max: f64_pool[hi_idx].to_le_bytes().to_vec(),
+                null_count: Some(i64::from(rng.coin(1, 3))),
+                nan_count: Some(0),
+                rows: 4,
+            });
+        }
+        if order == BoundaryOrder::DESCENDING {
+            pages.reverse();
+        }
+        let (meta, ci, voi) = build_single_leaf_page_index_meta(
+            prim_field("f", PhysicalType::DOUBLE, None, None, None, None),
+            col_order,
+            SchemaOptions::default(),
+            order,
+            &pages,
+        );
+        for _q in 0..20 {
+            let null_allowed = rng.coin(1, 3);
+            let pred = match rng.range_usize(3) {
+                0 => {
+                    let v = f64_pool[rng.range_usize(f64_pool.len())];
+                    ColumnPredicate::Eq(ScalarValue::Float64(v))
+                }
+                1 => {
+                    let lo = rng.coin(3, 4).then(|| {
+                        (
+                            ScalarValue::Float64(f64_pool[rng.range_usize(f64_pool.len())]),
+                            rng.coin(1, 2),
+                        )
+                    });
+                    let hi = rng.coin(3, 4).then(|| {
+                        (
+                            ScalarValue::Float64(f64_pool[rng.range_usize(f64_pool.len())]),
+                            rng.coin(1, 2),
+                        )
+                    });
+                    ColumnPredicate::Range {
+                        lower: lo,
+                        upper: hi,
+                    }
+                }
+                _ => {
+                    let len = rng.range_usize(18);
+                    let vals: Arc<[ScalarValue]> = (0..len)
+                        .map(|_| ScalarValue::Float64(f64_pool[rng.range_usize(f64_pool.len())]))
+                        .collect();
+                    ColumnPredicate::In(vals)
+                }
+            };
+            assert_bsearch_matches_linear(
+                &meta,
+                &voi,
+                &ci,
+                &[Filter::Column {
+                    target: ColumnTarget::Name("f".into()),
+                    predicate: pred,
+                    null_allowed,
+                }],
+                &[],
+                false,
+                true,
+                None,
+            );
+        }
+    }
+
+    // C) Randomized ByteArray with StartsWith (including 0xFF prefixes) and Range.
+    let byte_pool: [&[u8]; 12] = [
+        b"",
+        b"a",
+        b"aa",
+        b"ab",
+        b"b",
+        b"foo",
+        b"foo0",
+        b"foo9",
+        b"fop",
+        b"z",
+        b"\xff\xfe",
+        b"\xff\xff\x01",
+    ];
+    for _trial in 0..20 {
+        let num_pages = 1 + rng.range_usize(20);
+        let order = if rng.coin(1, 2) {
+            BoundaryOrder::ASCENDING
+        } else {
+            BoundaryOrder::DESCENDING
+        };
+        let mut lo_idx = 0usize;
+        let mut hi_idx = 0usize;
+        let mut pages = Vec::with_capacity(num_pages);
+        for _ in 0..num_pages {
+            lo_idx = (lo_idx + rng.range_usize(3)).min(byte_pool.len() - 1);
+            hi_idx = hi_idx.max((lo_idx + rng.range_usize(4)).min(byte_pool.len() - 1));
+            pages.push(PageSpec {
+                null_page: false,
+                min: byte_pool[lo_idx].to_vec(),
+                max: byte_pool[hi_idx].to_vec(),
+                null_count: Some(i64::from(rng.coin(1, 3))),
+                nan_count: None,
+                rows: 4,
+            });
+        }
+        if order == BoundaryOrder::DESCENDING {
+            pages.reverse();
+        }
+        let (meta, ci, voi) = build_single_leaf_page_index_meta(
+            prim_field("b", PhysicalType::BYTE_ARRAY, None, None, None, None),
+            ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED),
+            SchemaOptions::default(),
+            order,
+            &pages,
+        );
+        for _q in 0..20 {
+            let null_allowed = rng.coin(1, 3);
+            let pred = match rng.range_usize(3) {
+                0 => {
+                    let b = byte_pool[rng.range_usize(byte_pool.len())];
+                    ColumnPredicate::StartsWith(Bytes::copy_from_slice(b))
+                }
+                1 => {
+                    let lo = rng.coin(3, 4).then(|| {
+                        let b = byte_pool[rng.range_usize(byte_pool.len())];
+                        (
+                            ScalarValue::Bytes(Bytes::copy_from_slice(b)),
+                            rng.coin(1, 2),
+                        )
+                    });
+                    let hi = rng.coin(3, 4).then(|| {
+                        let b = byte_pool[rng.range_usize(byte_pool.len())];
+                        (
+                            ScalarValue::Bytes(Bytes::copy_from_slice(b)),
+                            rng.coin(1, 2),
+                        )
+                    });
+                    ColumnPredicate::Range {
+                        lower: lo,
+                        upper: hi,
+                    }
+                }
+                _ => {
+                    let b = byte_pool[rng.range_usize(byte_pool.len())];
+                    ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::copy_from_slice(b)))
+                }
+            };
+            assert_bsearch_matches_linear(
+                &meta,
+                &voi,
+                &ci,
+                &[Filter::Column {
+                    target: ColumnTarget::Name("b".into()),
+                    predicate: pred,
+                    null_allowed,
+                }],
+                &[],
+                false,
+                true,
+                None,
+            );
+        }
+    }
 }
