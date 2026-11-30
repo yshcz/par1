@@ -57,6 +57,7 @@
 //! [Apache Parquet]: https://parquet.apache.org/
 //! [Apache Arrow]: https://arrow.apache.org/
 
+mod arrow_compat;
 mod column;
 mod leaf;
 pub mod properties;
@@ -64,6 +65,7 @@ mod schema;
 mod stats;
 mod writer;
 
+pub use arrow_compat::{ParquetWriter, ParquetWriterOptions};
 pub use column::{ColumnEncoder, EncodedChunk};
 pub use leaf::IrLeaf;
 pub use par1_arrow::LeafColumn;
@@ -72,7 +74,12 @@ pub use properties::{
     DeltaBinaryPackedEncoderOptions, EnabledStatistics, WriterProperties, WriterPropertiesBuilder,
     WriterVersion,
 };
-pub use writer::{FileWriter, ParquetWriter, ParquetWriterOptions};
+pub use writer::FileWriter;
+
+/// The native batch writer and its options.
+pub mod native {
+    pub use crate::writer::{ParquetWriter, ParquetWriterOptions};
+}
 
 // The types of the format that the writer's API takes and returns, so that a
 // user need not name `par1_format`.
