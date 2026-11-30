@@ -31,6 +31,7 @@ use super::dictionary::{AbandonPolicy, Dictionary};
 use super::encoding::{PageCut, delta_layout, fallback_encoding};
 use super::values::{
     Decision, PageStats, Step, ValueEncoder, ValuesPage, page_row_limit, plain_page_rows,
+    valid_values,
 };
 use crate::properties::{EnabledStatistics, WriterProperties};
 use crate::stats::{IndexOrder, bytes_greater};
@@ -451,7 +452,7 @@ impl FlbaEncoder {
 
         self.scratch = scratch;
 
-        Ok(Step::Took(rows))
+        Ok(Step::Took { rows, values })
     }
 
     /// Encodes the open page's values in the fallback encoding to `out`.
@@ -598,7 +599,10 @@ impl ValueEncoder for FlbaEncoder {
         if self.dict.is_fallback() {
             return match self.fallback {
                 Fallback::Delta { .. } => self.delta_step(array, offset, rows, force),
-                _ => Ok(Step::Took(rows)),
+                _ => Ok(Step::Took {
+                    rows,
+                    values: valid_values(array.nulls(), offset, rows),
+                }),
             };
         }
 
@@ -624,7 +628,7 @@ impl ValueEncoder for FlbaEncoder {
         if is_keyed(array) {
             self.keyed_step(array, offset, rows)?;
             self.dict.took(rows, values, values * width);
-            return Ok(Step::Took(rows));
+            return Ok(Step::Took { rows, values });
         }
 
         let has_nulls = values < rows;
@@ -670,7 +674,7 @@ impl ValueEncoder for FlbaEncoder {
 
         self.dict.took(rows, values, values * width);
 
-        Ok(Step::Took(rows))
+        Ok(Step::Took { rows, values })
     }
 
     fn plain_value_bits(&self) -> u64 {

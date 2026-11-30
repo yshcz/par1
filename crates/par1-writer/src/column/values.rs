@@ -6,6 +6,7 @@
 //! never per value, so a trait object costs nothing measurable here.
 
 use arrow_array::Array;
+use arrow_buffer::NullBuffer;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnPath;
 use par1_format::statistics::Statistics;
@@ -20,11 +21,28 @@ use crate::stats::IndexOrder;
 /// buffer. The `bool` says whether that range has any nulls.
 pub(crate) type AppendFn = fn(&dyn Array, usize, usize, bool, &mut Vec<u8>) -> Result<()>;
 
+/// Counts valid values in `offset..offset + rows` when the step does not
+/// already determine the count while sizing or encoding the page.
+pub(crate) fn valid_values(nulls: Option<&NullBuffer>, offset: usize, rows: usize) -> usize {
+    match nulls.filter(|n| n.null_count() > 0) {
+        None => rows,
+        Some(nulls) if rows == nulls.len() => rows - nulls.null_count(),
+        Some(nulls) => nulls
+            .buffer()
+            .count_set_bits_offset(nulls.offset() + offset, rows),
+    }
+}
+
 /// What a value encoder did with the rows it was offered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// Took this many rows (at least one) into the page.
-    Took(usize),
+    /// Took `rows` rows (at least one) into the page, `values` of them valid.
+    Took {
+        /// The rows taken.
+        rows: usize,
+        /// The valid values among them, at most `rows`.
+        values: usize,
+    },
     /// The next value does not fit the page: close it, then step again.
     FlushPage,
     /// The dictionary is due for a check before the next value.

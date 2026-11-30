@@ -131,7 +131,10 @@ impl ByteArrayEncoder {
             self.page_values += p.values;
             self.page_bytes += p.bytes;
 
-            return Ok(Step::Took(p.rows));
+            return Ok(Step::Took {
+                rows: p.rows,
+                values: p.values,
+            });
         }
 
         let limits = self.dict.limits(rows, force);
@@ -153,7 +156,10 @@ impl ByteArrayEncoder {
         self.dict.took(p.rows, p.values, p.bytes);
         debug_assert_eq!(self.dict.keys.len(), self.page_values);
 
-        Ok(Step::Took(p.rows))
+        Ok(Step::Took {
+            rows: p.rows,
+            values: p.values,
+        })
     }
 
     /// A step of a `DELTA_BYTE_ARRAY` page: encodes the valid values of the
@@ -208,7 +214,10 @@ impl ByteArrayEncoder {
         self.page_bytes += p.bytes;
         cut.took(p.values, encoder.estimated_len());
 
-        Ok(Step::Took(p.rows))
+        Ok(Step::Took {
+            rows: p.rows,
+            values: p.values,
+        })
     }
 
     /// Encodes the open page's values in the fallback encoding to `out`,
@@ -872,15 +881,20 @@ mod tests {
 
             for (offset, len) in [(0, 2), (1, 3), (5, 30), (0, 39)] {
                 let mut e = super::ByteArrayEncoder::try_new(&descr, &props).unwrap();
-                let Step::Took(n) = e.step(array.as_ref(), offset, len, false).unwrap() else {
+                let Step::Took { rows, values } =
+                    e.step(array.as_ref(), offset, len, false).unwrap()
+                else {
                     panic!("{encoding}: no rows taken");
                 };
 
-                assert_eq!(n, len);
-                let nulls = len
-                    - (offset..offset + len)
+                assert_eq!(rows, len);
+                assert_eq!(
+                    values,
+                    (offset..offset + len)
                         .filter(|&i| array.is_valid(i))
-                        .count();
+                        .count()
+                );
+                let nulls = len - values;
 
                 let segment = Segment {
                     array: Arc::clone(&array),

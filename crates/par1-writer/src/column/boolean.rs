@@ -20,6 +20,7 @@ use super::bloom::{ChunkHashes, ChunkSummary};
 use super::encoding::fallback_encoding;
 use super::values::{
     PageStats, Step, ValueEncoder, ValuesPage, downcast, page_row_limit, plain_page_rows,
+    valid_values,
 };
 use crate::properties::{EnabledStatistics, WriterProperties};
 use crate::stats::{IndexOrder, bytes_greater};
@@ -84,8 +85,17 @@ impl ValueEncoder for BoolEncoder {
         self.page_rows
     }
 
-    fn step(&mut self, _: &dyn Array, _: usize, rows: usize, _force: bool) -> Result<Step> {
-        Ok(Step::Took(rows))
+    fn step(
+        &mut self,
+        array: &dyn Array,
+        offset: usize,
+        rows: usize,
+        _force: bool,
+    ) -> Result<Step> {
+        Ok(Step::Took {
+            rows,
+            values: valid_values(array.nulls(), offset, rows),
+        })
     }
 
     /// The most bits per value of an `RLE` page.
