@@ -39,3 +39,48 @@ fn primitive_defaults_and_compatible_hints() {
         Some(LossyTarget::Int96BelowUnit)
     );
 }
+
+use par1_format::schema::{GroupType, SchemaDescriptor};
+use par1_format::types::{ConvertedType, Repetition};
+
+fn nested_schema() -> SchemaDescriptor {
+    let item = PrimitiveType::builder("element", Physical::INT32)
+        .with_repetition(Repetition::OPTIONAL)
+        .with_id(4)
+        .build()
+        .unwrap();
+    let repeated = GroupType::builder("list")
+        .with_repetition(Repetition::REPEATED)
+        .with_fields(vec![item.into()])
+        .build()
+        .unwrap();
+    let list = GroupType::builder("items")
+        .with_repetition(Repetition::OPTIONAL)
+        .with_converted_type(ConvertedType::LIST)
+        .with_id(3)
+        .with_fields(vec![repeated.into()])
+        .build()
+        .unwrap();
+    let binary = PrimitiveType::builder("b", Physical::BYTE_ARRAY)
+        .with_repetition(Repetition::REQUIRED)
+        .build()
+        .unwrap();
+    let root = GroupType::builder("s")
+        .with_fields(vec![list.into(), binary.into()])
+        .build()
+        .unwrap();
+    SchemaDescriptor::new(root)
+}
+
+#[test]
+fn optional_list_and_element_have_distinct_levels() {
+    let schema = nested_schema();
+    let roots = super::visitor::Visitor::visit_schema(&schema).unwrap();
+    let list = &roots[0];
+    let super::ParquetFieldKind::List { element } = list.kind() else {
+        panic!("expected an optional list");
+    };
+    assert_eq!(list.def_level(), 2);
+    assert_eq!((element.rep_level(), element.def_level()), (1, 3));
+    assert!(element.field().is_nullable());
+}
