@@ -17,6 +17,7 @@ use arrow_buffer::{BooleanBufferBuilder, Buffer, NullBuffer, OffsetBuffer, Scala
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
+use par1_ir::buffer::SharedBuffer;
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::dict::gather::{
     OffsetDictionary, ViewDictionary, decode_dict_bytes, decode_dict_views,
@@ -514,7 +515,7 @@ pub(super) fn select_delta_bytes(
 /// Byte arrays as offsets `O` into one values buffer. With `utf8`, every
 /// value is checked to be UTF-8, once, by the kernel that reads it from the
 /// page.
-pub(super) struct Offsets<O: OffsetSizeTrait> {
+pub(super) struct Offsets<O: OffsetSizeTrait + par1_ir::Offset> {
     /// Starts with 0, and ends with `values.len()`.
     offsets: Vec<O>,
     values: Vec<u8>,
@@ -523,7 +524,7 @@ pub(super) struct Offsets<O: OffsetSizeTrait> {
     max_bytes: usize,
 }
 
-impl<O: OffsetSizeTrait> Offsets<O> {
+impl<O: OffsetSizeTrait + par1_ir::Offset> Offsets<O> {
     pub(super) fn new(utf8: bool) -> Self {
         Self::with_max_bytes(utf8, usize::MAX)
     }
@@ -532,7 +533,7 @@ impl<O: OffsetSizeTrait> Offsets<O> {
     /// (and at least one value).
     pub(super) fn with_max_bytes(utf8: bool, max_bytes: usize) -> Self {
         Self {
-            offsets: vec![O::zero()],
+            offsets: vec![O::ZERO],
             values: Vec::new(),
             utf8,
             max_bytes,
@@ -608,14 +609,18 @@ impl<O: OffsetSizeTrait> Offsets<O> {
         if offsets.is_empty() {
             offsets.push(0);
         }
-        OffsetDictionary::try_new(offsets, Buffer::from_vec(values))
+        OffsetDictionary::try_new(offsets, bytes::Bytes::from(values))
     }
 
     /// Appends one null slot to `self.offsets`.
     #[inline]
     fn push_null_slot(&mut self) -> Result<()> {
         reserve(&mut self.offsets, 1)?;
-        let last = self.offsets.last().copied().unwrap_or_else(O::zero);
+        let last = self
+            .offsets
+            .last()
+            .copied()
+            .unwrap_or_else(<O as par1_ir::Offset>::zero);
         self.offsets.push(last);
         Ok(())
     }
@@ -652,12 +657,13 @@ impl<O: OffsetSizeTrait> Offsets<O> {
             return Err(error);
         }
         self.values.extend_from_slice(slice);
-        self.offsets.push(O::usize_as(self.values.len()));
+        self.offsets
+            .push(<O as par1_ir::Offset>::usize_as(self.values.len()));
         Ok(DictEmit::Continue)
     }
 }
 
-impl<O: OffsetSizeTrait> ValueDecoder for Offsets<O> {
+impl<O: OffsetSizeTrait + par1_ir::Offset> ValueDecoder for Offsets<O> {
     type Dict = OffsetDictionary<i32>;
     type Encoded<'a> = Indices<'a, OffsetDictionary<i32>>;
     type Other<'a> = ByteValues<'a>;
@@ -728,7 +734,7 @@ impl<O: OffsetSizeTrait> ValueDecoder for Offsets<O> {
 
     fn nulls(&mut self, n: usize) -> Result<()> {
         reserve(&mut self.offsets, n)?;
-        let last = self.offsets.last().copied().unwrap_or_else(O::zero);
+        let last = self.offsets.last().copied().unwrap_or(O::ZERO);
         self.offsets.resize(self.offsets.len() + n, last);
         Ok(())
     }
@@ -742,7 +748,7 @@ impl<O: OffsetSizeTrait> ValueDecoder for Offsets<O> {
     }
 
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        let offsets = fit(std::mem::replace(&mut self.offsets, vec![O::zero()]));
+        let offsets = fit(std::mem::replace(&mut self.offsets, vec![O::ZERO]));
         let values = Buffer::from_vec(fit(std::mem::take(&mut self.values)));
         debug_assert_eq!(offsets.len(), len + 1);
         // SAFETY: the offsets start at 0 and ascend within the values: each
@@ -847,7 +853,7 @@ impl<O: OffsetSizeTrait> ValueDecoder for Offsets<O> {
             )?,
             Values::Encoded(Indices { indices, dict }) => {
                 let dict_offsets = dict.offsets();
-                let dict_bytes = dict.values().as_slice();
+                let dict_bytes = dict.values();
                 select_dict_indices(ctx, indices, dict.len(), |key| match key {
                     None => {
                         self.push_null_slot()?;
@@ -986,7 +992,12 @@ impl Views {
             return Ok(shift);
         }
         let shift = self.next_buffer()?;
-        self.buffers.extend(dict.buffers().iter().cloned());
+        for buffer in dict.buffers() {
+            let bytes = buffer.as_bytes_if_bytes().ok_or_else(|| {
+                ParquetError::General("dictionary buffer is not backed by bytes".to_string())
+            })?;
+            self.buffers.push(Buffer::from(bytes));
+        }
         self.dict_shift = Some(shift);
         Ok(shift)
     }
@@ -997,7 +1008,7 @@ impl Views {
         let mut views = Vec::new();
         let (_, long) = decode_views_long(page.as_slice(), n, self.utf8, 0, 0, &mut views)?;
         let buffers = match long {
-            true => vec![page.clone()],
+            true => vec![SharedBuffer::from(bytes::Bytes::from(page.clone()))],
             false => Vec::new(),
         };
         ViewDictionary::try_new(views, buffers)

@@ -24,10 +24,10 @@
 //! The outputs grow by the length of the validity, which the caller bounds by
 //! its batch size.
 
-use arrow_array::OffsetSizeTrait;
 use arrow_buffer::BooleanBuffer;
 use arrow_buffer::bit_chunk_iterator::BitChunks;
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::Offset;
 
 use crate::buffers::reserve;
 use crate::validity::SPARSE_WORD;
@@ -723,7 +723,7 @@ unsafe fn spread_word_back<T: Copy + Default>(
 ///
 /// Returns an error unless `offsets[start..]` has one offset per valid slot
 /// plus one.
-pub fn spread_offsets_in_place<O: OffsetSizeTrait>(
+pub fn spread_offsets_in_place<O: Offset>(
     offsets: &mut Vec<O>,
     start: usize,
     validity: &Validity<'_>,

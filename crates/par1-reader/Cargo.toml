@@ -18,6 +18,7 @@ par1-arrow = { workspace = true }
 par1-compress = { workspace = true }
 par1-kernel = { workspace = true }
 par1-format = { workspace = true }
+par1-ir = { workspace = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 # The null padding of fixed-size lists (`MutableArrayData`).

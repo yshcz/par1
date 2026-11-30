@@ -252,6 +252,12 @@ impl SharedBuffer {
     }
 }
 
+impl AsRef<[u8]> for SharedBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes()
+    }
+}
+
 impl From<Vec<u8>> for SharedBuffer {
     fn from(bytes: Vec<u8>) -> Self {
         Self::from_vec(bytes)
@@ -291,6 +297,10 @@ mod tests {
 
     #[test]
     fn vec_buffers_slice_without_copying() {
+        assert_eq!(
+            SharedBuffer::from_vec(vec![0, 1]).slice(1..2).as_ref(),
+            &[1]
+        );
         let buffer = SharedBuffer::from(vec![1u8, 2, 3, 4, 5]);
         assert_eq!(buffer.bytes(), [1, 2, 3, 4, 5]);
         assert_eq!(buffer.len(), 5);

@@ -5,7 +5,7 @@
 //! Taken from the parquet-testing files of arrow-rs and DuckDB named on
 //! each.
 
-use arrow_array::OffsetSizeTrait;
+use par1_ir::Offset;
 
 use super::decode::{DeltaBitPackDecoder, DeltaValue};
 use super::decode_bytes::{DeltaByteArrayDecoder, DeltaLengthDecoder};
@@ -179,7 +179,7 @@ impl<'a> Bytes<'a> {
         }
     }
 
-    fn offsets<O: OffsetSizeTrait>(
+    fn offsets<O: Offset>(
         &mut self,
         n: usize,
         utf8: bool,

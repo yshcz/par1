@@ -4,9 +4,9 @@
 
 use std::mem::MaybeUninit;
 
-use arrow_array::OffsetSizeTrait;
 use arrow_buffer::{BooleanBufferBuilder, MutableBuffer};
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::Offset;
 
 /// Bytes past the values that [`ByteOut`] keeps reserved and may write, to
 /// copy a value of up to 64 bytes in one move of 16 or 64.
@@ -248,7 +248,7 @@ pub(crate) unsafe fn as_uninit<T>(s: &mut [T]) -> &mut [MaybeUninit<T>] {
 }
 
 /// The largest offset `O` holds.
-fn max_offset<O: OffsetSizeTrait>() -> usize {
+fn max_offset<O: Offset>() -> usize {
     if O::IS_LARGE {
         usize::try_from(i64::MAX).unwrap_or(usize::MAX)
     } else {
@@ -258,7 +258,7 @@ fn max_offset<O: OffsetSizeTrait>() -> usize {
 
 /// The number of value bytes that may follow `base` bytes in an array of
 /// offsets `O`, at most `max_bytes`.
-pub(crate) fn offset_room<O: OffsetSizeTrait>(base: usize, max_bytes: usize) -> usize {
+pub(crate) fn offset_room<O: Offset>(base: usize, max_bytes: usize) -> usize {
     max_offset::<O>().saturating_sub(base).min(max_bytes)
 }
 
@@ -273,7 +273,7 @@ pub(crate) fn offset_room<O: OffsetSizeTrait>(base: usize, max_bytes: usize) -> 
 /// paths take the `Vec`s alone: then nothing takes the address of a
 /// `ByteOut`, its fields stay in registers, and no store of a value's bytes
 /// (which may alias anything) makes them be read again from memory.
-pub(crate) struct ByteOut<'a, O: OffsetSizeTrait> {
+pub(crate) struct ByteOut<'a, O: Offset> {
     offsets: &'a mut Vec<O>,
     values: &'a mut Vec<u8>,
     /// `offsets.len()` on entry, and the position of the start offset of the
@@ -328,7 +328,7 @@ fn grow_offsets<O>(offsets: &mut Vec<O>, len: usize) -> Result<()> {
     reserve(offsets, 1)
 }
 
-impl<'a, O: OffsetSizeTrait> ByteOut<'a, O> {
+impl<'a, O: Offset> ByteOut<'a, O> {
     /// Starts appending values of at most `max_bytes` bytes in all to
     /// `offsets`, which ends with `values.len()` or is empty and then gets
     /// that offset first, reserving for `n` of them.
@@ -515,7 +515,7 @@ impl<'a, O: OffsetSizeTrait> ByteOut<'a, O> {
     }
 }
 
-impl<O: OffsetSizeTrait> Drop for ByteOut<'_, O> {
+impl<O: Offset> Drop for ByteOut<'_, O> {
     #[inline(always)]
     fn drop(&mut self) {
         if !self.done {

@@ -24,8 +24,8 @@
 
 use std::mem::MaybeUninit;
 
-use arrow_array::OffsetSizeTrait;
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::Offset;
 
 use super::decode::{DecimalNative, decimal_error, decimal_from_be};
 use crate::buffers::{ByteOut, reserve};
@@ -102,7 +102,7 @@ pub(crate) fn is_utf8(b: &[u8]) -> bool {
 ///
 /// `offsets` ends with `values.len()`, or is empty, and then gets that
 /// offset first.
-pub fn decode_offsets<O: OffsetSizeTrait>(
+pub fn decode_offsets<O: Offset>(
     input: &[u8],
     n: usize,
     utf8: bool,
@@ -126,7 +126,7 @@ pub fn decode_offsets<O: OffsetSizeTrait>(
 /// The CPU has AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn decode_offsets_avx2<O: OffsetSizeTrait>(
+unsafe fn decode_offsets_avx2<O: Offset>(
     input: &[u8],
     n: usize,
     utf8: bool,
@@ -139,7 +139,7 @@ unsafe fn decode_offsets_avx2<O: OffsetSizeTrait>(
 
 /// [`decode_offsets`], for any target features.
 #[inline(always)]
-fn decode_offsets_with<O: OffsetSizeTrait>(
+fn decode_offsets_with<O: Offset>(
     input: &[u8],
     n: usize,
     utf8: bool,
@@ -223,11 +223,7 @@ fn equal_lengths(input: &[u8], pos: usize, k: usize, max: usize) -> Option<usize
 /// Whether every value of `data`, the values from offset `base`, starts at a
 /// character boundary, given the offsets of the value starts.
 #[inline(never)]
-pub(crate) fn starts_at_boundaries<O: OffsetSizeTrait>(
-    data: &[u8],
-    base: usize,
-    starts: &[O],
-) -> bool {
+pub(crate) fn starts_at_boundaries<O: Offset>(data: &[u8], base: usize, starts: &[O]) -> bool {
     starts.iter().fold(true, |ok, &s| {
         // A start at the end is that of an empty value
         let b = data
