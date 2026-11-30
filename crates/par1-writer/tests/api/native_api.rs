@@ -9,14 +9,14 @@ use std::sync::Arc;
 use arrow::array::*;
 use arrow::datatypes::*;
 use bytes::Bytes;
-use par1_format::metadata::{MetadataOptions, read_footer, read_page_indexes};
-use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, Type};
-use par1_format::types::{LogicalType, Repetition, Type as PhysicalType};
-use par1_writer::{
+use par1_arrow::writer::{
     BloomFilterPosition, ColumnPath, Compression, EnabledStatistics, FileWriter, KeyValue,
     LeafColumn, ParquetMetaData, ParquetWriter, ParquetWriterOptions, RowGroupMetaData,
     SortingColumn, WriterProperties, WriterVersion, ZstdLevel,
 };
+use par1_format::metadata::{MetadataOptions, read_footer, read_page_indexes};
+use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, Type};
+use par1_format::types::{LogicalType, Repetition, Type as PhysicalType};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 fn flat_schema() -> SchemaRef {
@@ -411,7 +411,7 @@ fn options_parquet_schema() {
     assert_eq!(read.columns(), batch.columns());
 }
 
-/// [`FileWriter`] with one [`ColumnEncoder`](par1_writer::ColumnEncoder)
+/// [`FileWriter`] with one [`ColumnEncoder`](par1_arrow::writer::ColumnEncoder)
 /// per leaf, each row group encoded on one thread per leaf.
 #[test]
 fn file_writer_with_encoders_on_threads() {

@@ -197,7 +197,8 @@ fn arrow_rs_file(
 /// `batch` written by the par1 writer.
 fn par1_file(batch: &RecordBatch) -> Bytes {
     let mut out = Vec::new();
-    let mut writer = par1_writer::ParquetWriter::try_new(&mut out, batch.schema(), None).unwrap();
+    let mut writer =
+        par1_arrow::writer::ParquetWriter::try_new(&mut out, batch.schema(), None).unwrap();
     writer.write(batch).unwrap();
     writer.close().unwrap();
     Bytes::from(out)
@@ -1123,9 +1124,9 @@ fn projections_resolve_like_projection_masks() {
 /// - col 0 (`id`): large bloom filter (bitset > 256 bytes, requires 2 RTTs without length)
 /// - col 1 (`tag`): small bloom filter (bitset <= 64 bytes, fits in 256B probe)
 /// - col 2 (`plain`): no bloom filter
-fn bloom_test_file(position: par1_writer::BloomFilterPosition) -> Bytes {
+fn bloom_test_file(position: par1_arrow::writer::BloomFilterPosition) -> Bytes {
+    use par1_arrow::writer::{BloomFilterProperties, ParquetWriter, WriterProperties};
     use par1_format::schema::ColumnPath;
-    use par1_writer::{BloomFilterProperties, ParquetWriter, WriterProperties};
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -1222,9 +1223,9 @@ fn edit_metadata(
 
 #[test]
 fn bloom_loader_reads_one_rtt_and_two_rtt_real_files() {
+    use par1_arrow::writer::BloomFilterPosition;
     use par1_format::bloom_filter::BloomFilterHeader;
     use par1_kernel::bloom::hash_bytes;
-    use par1_writer::BloomFilterPosition;
 
     for position in [BloomFilterPosition::AfterRowGroup, BloomFilterPosition::End] {
         let file = bloom_test_file(position);
@@ -1374,7 +1375,7 @@ fn bloom_loader_clamps_header_probe_near_eof() {
     use par1_format::bloom_filter::{BloomFilterHeader, Sbbf};
     use par1_kernel::bloom::hash_bytes;
 
-    let base_file = bloom_test_file(par1_writer::BloomFilterPosition::End);
+    let base_file = bloom_test_file(par1_arrow::writer::BloomFilterPosition::End);
     let base_meta = ReaderMetadata::open(&base_file, OpenConfig::default()).unwrap();
 
     // Place a 1-block filter (16B header + 32B bitset = 48B) 50 bytes before EOF.
@@ -1424,10 +1425,10 @@ fn bloom_loader_clamps_header_probe_near_eof() {
 
 #[test]
 fn bloom_loader_omits_corrupt_out_of_bounds_and_failed_targets() {
-    use par1_format::bloom_filter::{BITSET_MAX_LENGTH, BloomFilterHeader};
-    use par1_writer::{
+    use par1_arrow::writer::{
         BloomFilterPosition, BloomFilterProperties, ParquetWriter, WriterProperties,
     };
+    use par1_format::bloom_filter::{BITSET_MAX_LENGTH, BloomFilterHeader};
 
     // Build a 1-row-group, 12-column file where every column has a real bloom filter.
     let num_cols = 12usize;
@@ -1577,7 +1578,7 @@ fn bloom_loader_omits_corrupt_out_of_bounds_and_failed_targets() {
 
 #[test]
 fn bloom_loader_rejects_protocol_errors_and_handles_empty_targets() {
-    let file = bloom_test_file(par1_writer::BloomFilterPosition::End);
+    let file = bloom_test_file(par1_arrow::writer::BloomFilterPosition::End);
     let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
 
     // Out-of-bounds targets fail `new`.
@@ -1629,10 +1630,10 @@ fn bloom_loader_rejects_protocol_errors_and_handles_empty_targets() {
 fn check_bloom_filter_matches_par1_writer_across_types_and_signed_zero() {
     use arrow_array::types::{ArrowPrimitiveType, Float16Type};
     use arrow_array::{FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array};
-    use par1_format::schema::ColumnPath;
-    use par1_writer::{
+    use par1_arrow::writer::{
         BloomFilterPosition, BloomFilterProperties, ParquetWriter, WriterProperties,
     };
+    use par1_format::schema::ColumnPath;
     type F16 = <Float16Type as ArrowPrimitiveType>::Native;
 
     let schema = Arc::new(Schema::new(vec![

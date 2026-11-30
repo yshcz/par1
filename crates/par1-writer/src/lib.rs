@@ -1,6 +1,6 @@
-//! An [Apache Parquet] writer for [Apache Arrow] record batches.
+//! An [Apache Parquet] writer for columnar batches.
 //!
-//! [`ParquetWriter`] writes [`RecordBatch`](arrow_array::RecordBatch)es
+//! [`ParquetWriter`] writes [`IrBatch`](par1_ir::IrBatch)es
 //! sequentially to any [`std::io::Write`] sink and splits row groups according
 //! to [`WriterProperties`]. To encode columns on separate threads, use
 //! [`FileWriter`] together with one `Send` [`ColumnEncoder`] per leaf column;
@@ -9,14 +9,14 @@
 //! off for its column.
 //!
 //! Supports Data Page v1 and v2; flat primitives, decimals (`Decimal32` through
-//! `Decimal256`), temporals, strings/binaries/views, Arrow `Dictionary` and
+//! `Decimal256`), temporals, strings/binaries/views, `Dictionary` and
 //! `RunEndEncoded` inputs, and nested `Struct`, `List*`, `FixedSizeList`, and
 //! `Map` columns; `PLAIN`, `RLE_DICTIONARY`, `RLE`, `DELTA_BINARY_PACKED`,
 //! `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, and `BYTE_STREAM_SPLIT`; all
 //! six Parquet compression codecs (`SNAPPY`, `ZSTD`, `LZ4_RAW`, `LZ4`, `GZIP`,
 //! `BROTLI`), optional page CRC-32 checksums, column and page statistics,
-//! Column and Offset Indexes, Split Block Bloom Filters, embedded Arrow schema
-//! metadata, and explicit Parquet schema overrides ([`ParquetWriterOptions`]).
+//! Column and Offset Indexes, Split Block Bloom Filters, and explicit Parquet
+//! schema overrides ([`ParquetWriterOptions`]).
 //! Content-defined chunking, `ALP`, and encryption are not implemented yet.
 //!
 //! # Example
@@ -24,22 +24,15 @@
 //! ```
 //! use std::sync::Arc;
 //!
-//! use arrow_array::{Int64Array, RecordBatch, StringArray};
-//! use arrow_schema::{DataType, Field, Schema};
+//! use par1_ir::{IrBatch, IrColumn};
+//! use par1_ir::column::{ColumnData, Values};
+//! use par1_ir::schema::{DataType, Field, Schema};
 //! use par1_writer::{ParquetWriter, WriterProperties};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let schema = Arc::new(Schema::new(vec![
-//!     Field::new("id", DataType::Int64, false),
-//!     Field::new("name", DataType::Utf8, true),
-//! ]));
-//! let batch = RecordBatch::try_new(
-//!     Arc::clone(&schema),
-//!     vec![
-//!         Arc::new(Int64Array::from(vec![1, 2, 3])),
-//!         Arc::new(StringArray::from(vec![Some("alice"), None, Some("carol")])),
-//!     ],
-//! )?;
+//! let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+//! let column = IrColumn::new(ColumnData::Int64(Values::Owned(vec![1, 2, 3])), 0, 3, None)?;
+//! let batch = IrBatch::new(Arc::clone(&schema), vec![column], 3)?;
 //!
 //! let props = WriterProperties::builder()
 //!     .set_max_row_group_row_count(Some(1024))
@@ -55,9 +48,7 @@
 //! ```
 //!
 //! [Apache Parquet]: https://parquet.apache.org/
-//! [Apache Arrow]: https://arrow.apache.org/
 
-mod arrow_compat;
 mod column;
 mod leaf;
 pub mod properties;
@@ -67,22 +58,14 @@ mod stats;
 mod test_input;
 mod writer;
 
-pub use arrow_compat::{ColumnEncoder, FileWriter, ParquetWriter, ParquetWriterOptions};
-pub use column::EncodedChunk;
+pub use column::{ColumnEncoder, EncodedChunk};
 pub use leaf::IrLeaf;
-pub use par1_arrow::LeafColumn;
 pub use properties::{
     BloomFilterPosition, BloomFilterProperties, BloomFilterPropertiesBuilder,
     DeltaBinaryPackedEncoderOptions, EnabledStatistics, WriterProperties, WriterPropertiesBuilder,
     WriterVersion,
 };
-
-/// The native batch writer, file writer and column encoder.
-pub mod native {
-    pub use crate::IrLeaf;
-    pub use crate::column::ColumnEncoder;
-    pub use crate::writer::{FileWriter, ParquetWriter, ParquetWriterOptions};
-}
+pub use writer::{FileWriter, ParquetWriter, ParquetWriterOptions};
 
 // The types of the format that the writer's API takes and returns, so that a
 // user need not name `par1_format`.

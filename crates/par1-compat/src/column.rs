@@ -1,5 +1,5 @@
 //! [`ColumnEncoder`] and [`EncodedChunk`] with `parquet`'s types: the
-//! column encoders of `par1_writer`, made from `parquet`'s schema and
+//! column encoders of `par1_arrow::writer`, made from `parquet`'s schema and
 //! properties, whose chunks `parquet`'s `SerializedRowGroupWriter` appends.
 
 use std::io::{Read, Write};
@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use arrow_schema::{Field, Schema};
 use bytes::Bytes;
-use par1_arrow::LeafColumn;
+use par1_arrow::writer::LeafColumn;
 use parquet::column::writer::ColumnCloseResult;
 use parquet::errors::{ParquetError, Result};
 use parquet::file::properties::WriterProperties;
@@ -20,7 +20,7 @@ use crate::metadata::column_close_result_to_parquet;
 use crate::properties::{writer_properties_from_parquet, writer_properties_from_parquet_for};
 use crate::schema::{column_descriptor_from_parquet, schema_descriptor_from_parquet};
 
-/// [`par1_writer::ColumnEncoder`] made from `parquet`'s column
+/// [`par1_arrow::writer::ColumnEncoder`] made from `parquet`'s column
 /// descriptor and [`WriterProperties`]: encodes the Arrow leaves of one
 /// Parquet column into [`EncodedChunk`]s, one per row group.
 ///
@@ -30,7 +30,7 @@ use crate::schema::{column_descriptor_from_parquet, schema_descriptor_from_parqu
 /// [`Self::finish_chunk`] leaves the chunk incomplete, as the native
 /// encoder documents.
 pub struct ColumnEncoder {
-    inner: par1_writer::ColumnEncoder,
+    inner: par1_arrow::writer::ColumnEncoder,
     descr: ColumnDescPtr,
 }
 
@@ -58,7 +58,7 @@ impl ColumnEncoder {
         let native = || {
             let props = writer_properties_from_parquet_for(props, [descr.path()])?;
             let native_descr = Arc::new(column_descriptor_from_parquet(&descr)?);
-            par1_writer::ColumnEncoder::try_new(field, native_descr, &props)
+            par1_arrow::writer::ColumnEncoder::try_new(field, native_descr, &props)
         };
         let inner = native().map_err(error_to_parquet)?;
         Ok(Self { inner, descr })
@@ -75,7 +75,7 @@ impl ColumnEncoder {
         let native = || {
             let schema = schema_descriptor_from_parquet(parquet)?;
             let props = writer_properties_from_parquet(props, parquet)?;
-            par1_writer::ColumnEncoder::try_new_for_schema(arrow, &schema, &props)
+            par1_arrow::writer::ColumnEncoder::try_new_for_schema(arrow, &schema, &props)
         };
         let encoders = native().map_err(error_to_parquet)?;
         Ok(Self::wrap(encoders, parquet))
@@ -83,7 +83,7 @@ impl ColumnEncoder {
 
     /// The native encoders of the leaves of `parquet`, in order.
     pub(crate) fn wrap(
-        encoders: Vec<par1_writer::ColumnEncoder>,
+        encoders: Vec<par1_arrow::writer::ColumnEncoder>,
         parquet: &SchemaDescriptor,
     ) -> Vec<Self> {
         encoders
@@ -133,12 +133,12 @@ impl ColumnEncoder {
 }
 
 /// The encoded pages of one column chunk and its close result:
-/// [`par1_writer::EncodedChunk`] with `parquet`'s close result.
+/// [`par1_arrow::writer::EncodedChunk`] with `parquet`'s close result.
 ///
 /// Append it with [`FileWriter::append_chunk`](crate::FileWriter::append_chunk),
 /// or to `parquet`'s writer with [`Self::append_to_row_group`].
 pub struct EncodedChunk {
-    pub(crate) inner: par1_writer::EncodedChunk,
+    pub(crate) inner: par1_arrow::writer::EncodedChunk,
     descr: ColumnDescPtr,
     /// `parquet`'s form of the close result, made on the first
     /// [`Self::close_result`].

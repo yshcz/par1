@@ -577,11 +577,11 @@ mod tests {
     use par1_format::types::Compression;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-    use crate::native::FileWriter;
+    use crate::FileWriter;
     use crate::properties::{WriterProperties, WriterVersion};
     use crate::test_input;
 
-    use par1_arrow::LeafColumn;
+    use par1_arrow::writer::LeafColumn;
 
     #[test]
     fn repeated_nested_ranges_keep_sliced_bitmap_coordinates() {

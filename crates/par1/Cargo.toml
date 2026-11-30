@@ -15,10 +15,11 @@ rust-version = { workspace = true }
 all-features = true
 
 [dependencies]
-par1-arrow = { workspace = true }
+par1-arrow = { workspace = true, features = ["ipc"] }
 par1-compress = { workspace = true }
 par1-kernel = { workspace = true }
 par1-format = { workspace = true }
+par1-ir = { workspace = true }
 par1-writer = { workspace = true, optional = true }
 par1-reader = { workspace = true, optional = true }
 par1-compat = { workspace = true, optional = true }
@@ -30,7 +31,7 @@ arrow-schema = { workspace = true }
 [features]
 default = ["writer", "reader", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
 # Enable the Parquet writer
-writer = ["dep:par1-writer"]
+writer = ["dep:par1-writer", "par1-arrow/writer"]
 # Enable the Parquet reader
 reader = ["dep:par1-reader"]
 # Enable Snappy compression

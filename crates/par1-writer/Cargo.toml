@@ -2,7 +2,7 @@
 name = "par1-writer"
 version = { workspace = true }
 license = { workspace = true }
-description = "Apache Parquet writer for Apache Arrow record batches"
+description = "Apache Parquet writer for columnar batches"
 repository = { workspace = true }
 documentation = "https://docs.rs/par1-writer"
 categories = { workspace = true }
@@ -15,20 +15,20 @@ exclude = ["tests/*"]
 all-features = true
 
 [dependencies]
-par1-arrow = { workspace = true }
 par1-compress = { workspace = true }
 par1-kernel = { workspace = true }
 par1-format = { workspace = true }
 par1-ir = { workspace = true }
-arrow-array = { workspace = true }
-arrow-buffer = { workspace = true }
-arrow-schema = { workspace = true }
 # CRC-32 of the page checksums; `std` detects the CRC instructions at run time.
 crc32fast = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 arrow = { workspace = true, features = ["test_utils"] }
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
 arrow-data = { workspace = true }
+arrow-schema = { workspace = true }
+par1-arrow = { path = "../par1-arrow", default-features = false, features = ["ipc", "writer"] }
 bytes = { version = "1.1", default-features = false, features = ["std"] }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
 par1-compress = { workspace = true, features = ["test-utils"] }

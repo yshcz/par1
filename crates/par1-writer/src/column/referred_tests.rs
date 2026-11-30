@@ -18,7 +18,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use super::page::{REFER_VALUES, REFERRED_PAGES};
 use crate::properties::{WriterProperties, WriterVersion};
-use crate::{Encoding, FileWriter, LeafColumn, ParquetWriter};
+use crate::{Encoding, FileWriter, ParquetWriter, test_input};
 
 struct Rng(u64);
 
@@ -157,11 +157,13 @@ fn write(
     REFER_VALUES.set(refer);
     REFERRED_PAGES.set(0);
     let schema = batches[0].schema();
-    let mut writer = ParquetWriter::try_new(Vec::new(), schema, Some(props.clone())).unwrap();
+    let mut writer =
+        ParquetWriter::try_new(Vec::new(), test_input::schema(&schema), Some(props.clone()))
+            .unwrap();
     let mut observed = vec![];
 
     for batch in batches {
-        writer.write(batch).unwrap();
+        writer.write(&test_input::batch(batch)).unwrap();
         observed.push(Observed {
             rows: writer.in_progress_rows(),
             in_progress: writer.in_progress_size(),
@@ -257,13 +259,17 @@ fn input_is_released_when_its_row_group_is_written() {
     let array = Int64Array::from_iter_values((0..100_000).map(|i| i * 7919));
     let buffer = array.values().inner().clone();
     let batch = int64_batch(array);
-    let mut writer =
-        ParquetWriter::try_new(Vec::new(), batch.schema(), Some(plain_props())).unwrap();
+    let mut writer = ParquetWriter::try_new(
+        Vec::new(),
+        test_input::schema(&batch.schema()),
+        Some(plain_props()),
+    )
+    .unwrap();
     assert_eq!(buffer.strong_count(), 2);
 
     // Rows 0..60,000 were written as the first row group; the second holds
     // two pages of the batch.
-    writer.write(&batch).unwrap();
+    writer.write(&test_input::batch(&batch)).unwrap();
     assert_eq!(writer.flushed_row_groups().len(), 1);
     assert_eq!(buffer.strong_count(), 3);
     drop(batch);
@@ -278,10 +284,15 @@ fn chunks_keep_their_input_until_recycled_or_dropped() {
     let array = Int64Array::from_iter_values((0..50_000).map(|i| i * 31));
     let buffer = array.values().inner().clone();
     let batch = int64_batch(array);
-    let mut writer = FileWriter::try_new(Vec::new(), batch.schema(), Some(plain_props())).unwrap();
+    let mut writer = FileWriter::try_new(
+        Vec::new(),
+        test_input::schema(&batch.schema()),
+        Some(plain_props()),
+    )
+    .unwrap();
     let mut encoders = writer.column_encoders().unwrap();
     let field = batch.schema().field(0).clone();
-    let leaves = LeafColumn::compute(&field, batch.column(0)).unwrap();
+    let leaves = test_input::leaves(&field, batch.column(0));
     drop(batch);
 
     for recycle in [true, false] {
@@ -289,10 +300,10 @@ fn chunks_keep_their_input_until_recycled_or_dropped() {
         encoders[0].write(&leaves[0]).unwrap();
         let mut chunk = encoders[0].finish_chunk().unwrap();
         // The leaf, and the chunk's pages of 20,000, 20,000 and 10,000 rows
-        assert_eq!(buffer.strong_count(), 3);
+        assert_eq!(buffer.strong_count(), 2);
         writer.append_chunk(&mut chunk).unwrap();
         writer.close_row_group().unwrap();
-        assert_eq!(buffer.strong_count(), 3);
+        assert_eq!(buffer.strong_count(), 2);
 
         match recycle {
             true => encoders[0].recycle(chunk),
@@ -315,7 +326,6 @@ fn small_slices_of_large_arrays_are_copied() {
         let props = WriterProperties::builder()
             .set_dictionary_enabled(false)
             .build();
-        use crate::{native::ParquetWriter, test_input};
         let mut writer =
             ParquetWriter::try_new(Vec::new(), test_input::schema(&batch.schema()), Some(props))
                 .unwrap();
@@ -345,8 +355,9 @@ fn boolean_pages_are_referred_from_byte_boundaries() {
         let column = Arc::new(array.slice(offset, len));
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column]).unwrap();
         let mut writer =
-            ParquetWriter::try_new(Vec::new(), Arc::clone(&schema), Some(props.clone())).unwrap();
-        writer.write(&batch).unwrap();
+            ParquetWriter::try_new(Vec::new(), test_input::schema(&schema), Some(props.clone()))
+                .unwrap();
+        writer.write(&test_input::batch(&batch)).unwrap();
         drop(batch);
         assert_eq!(
             buffer.strong_count(),
@@ -386,9 +397,16 @@ impl Write for Limited {
 fn fail_after(batches: &[RecordBatch], limit: usize, refer: bool) -> (Vec<bool>, usize, Vec<u8>) {
     REFER_VALUES.set(refer);
     let sink = Limited { out: vec![], limit };
-    let mut writer =
-        ParquetWriter::try_new(sink, batches[0].schema(), Some(plain_props())).unwrap();
-    let mut results: Vec<bool> = batches.iter().map(|b| writer.write(b).is_ok()).collect();
+    let mut writer = ParquetWriter::try_new(
+        sink,
+        test_input::schema(&batches[0].schema()),
+        Some(plain_props()),
+    )
+    .unwrap();
+    let mut results: Vec<bool> = batches
+        .iter()
+        .map(|b| writer.write(&test_input::batch(b)).is_ok())
+        .collect();
     results.push(writer.flush().is_ok());
     results.push(writer.finish().is_ok());
     let written = writer.bytes_written();
@@ -422,10 +440,15 @@ fn failing_sinks_end_as_with_copied_values() {
         out: vec![],
         limit: 1000,
     };
-    let mut writer = FileWriter::try_new(sink, batch.schema(), Some(plain_props())).unwrap();
+    let mut writer = FileWriter::try_new(
+        sink,
+        test_input::schema(&batch.schema()),
+        Some(plain_props()),
+    )
+    .unwrap();
     let mut encoders = writer.column_encoders().unwrap();
     let field = batch.schema().field(0).clone();
-    let leaves = LeafColumn::compute(&field, batch.column(0)).unwrap();
+    let leaves = test_input::leaves(&field, batch.column(0));
     drop((batch, field));
     writer.start_row_group().unwrap();
     encoders[0].write(&leaves[0]).unwrap();

@@ -30,8 +30,8 @@ pub(super) fn arrow_rs_codec(name: &str) -> Compression {
     }
 }
 
-fn par1_codec(name: &str) -> par1_writer::Compression {
-    use par1_writer::Compression as C;
+fn par1_codec(name: &str) -> par1_arrow::writer::Compression {
+    use par1_arrow::writer::Compression as C;
     match name {
         "uncompressed" => C::UNCOMPRESSED,
         "snappy" => C::SNAPPY,
@@ -92,7 +92,7 @@ pub(super) fn write_arrow_rs(array: &ArrayRef, s: &Settings, rng: &mut StdRng) -
 
 /// `array` written by the par1 writer with `s`, with page checksums.
 fn write_par1(array: &ArrayRef, s: &Settings) -> Bytes {
-    use par1_writer::{Encoding as E, WriterProperties as P, WriterVersion as V};
+    use par1_arrow::writer::{Encoding as E, WriterProperties as P, WriterVersion as V};
     let boolean = array.data_type() == &DataType::Boolean;
     let props = P::builder()
         .set_writer_version(match s.v2 {
@@ -113,8 +113,9 @@ fn write_par1(array: &ArrayRef, s: &Settings) -> Bytes {
         .build();
     let batch = batch(Arc::clone(array), s.required);
     let mut out = Vec::new();
-    let mut writer = par1_writer::ParquetWriter::try_new(&mut out, batch.schema(), Some(props))
-        .unwrap_or_else(|e| panic!("{}: {e}", array.data_type()));
+    let mut writer =
+        par1_arrow::writer::ParquetWriter::try_new(&mut out, batch.schema(), Some(props))
+            .unwrap_or_else(|e| panic!("{}: {e}", array.data_type()));
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     Bytes::from(out)

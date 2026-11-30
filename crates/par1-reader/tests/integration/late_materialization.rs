@@ -17,6 +17,10 @@ use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use common::reference_eval::{ReferenceQuery, assert_batches_eq_exact, evaluate_file};
+use par1_arrow::writer::{
+    BloomFilterPosition, BloomFilterProperties, EnabledStatistics, ParquetWriter, WriterProperties,
+    WriterVersion,
+};
 use par1_format::metadata::{
     ColumnIndex, FileMetaData, MetadataOptions, OffsetIndex, PageLocation, RowGroupMetaData,
     read_footer, write_footer,
@@ -28,10 +32,6 @@ use par1_format::schema::ColumnPath;
 use par1_format::types::{BoundaryOrder, CompressionCodec, Encoding};
 use par1_reader::io::IoHints;
 use par1_reader::*;
-use par1_writer::{
-    BloomFilterPosition, BloomFilterProperties, EnabledStatistics, ParquetWriter, WriterProperties,
-    WriterVersion,
-};
 
 // ---------------------------------------------------------------------------
 // Recording ReadAt source and helper drivers

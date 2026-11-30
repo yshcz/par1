@@ -26,6 +26,7 @@ fn translate_schema(schema: &ArrowSchema, policy: Policy) -> Result<Schema> {
 }
 
 /// Translates an Arrow field to IR.
+#[cfg(feature = "writer")]
 pub fn field_from_arrow(field: &ArrowField) -> Result<Field> {
     translate_field(field, Policy::Strict, MAX_TYPE_DEPTH)
 }

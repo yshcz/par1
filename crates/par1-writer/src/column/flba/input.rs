@@ -309,7 +309,7 @@ mod tests {
     use super::*;
     use arrow_array::{Decimal128Array, Decimal256Array};
     use arrow_buffer::i256;
-    use par1_arrow::InputAdapter;
+    use par1_arrow::writer::InputAdapter;
 
     #[test]
     fn decimal_lengths() {

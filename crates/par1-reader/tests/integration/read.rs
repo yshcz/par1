@@ -265,8 +265,8 @@ fn arrow_rs_codec(name: &str) -> Compression {
     }
 }
 
-fn par1_codec(name: &str) -> par1_writer::Compression {
-    use par1_writer::Compression as C;
+fn par1_codec(name: &str) -> par1_arrow::writer::Compression {
+    use par1_arrow::writer::Compression as C;
     match name {
         "uncompressed" => C::UNCOMPRESSED,
         "snappy" => C::SNAPPY,
@@ -418,7 +418,7 @@ fn write_par1(batch: &RecordBatch, s: &Settings) -> Bytes {
 
 /// [`write_par1`], with `rng` for the encodings of the columns.
 fn write_par1_with(batch: &RecordBatch, s: &Settings, rng: &mut StdRng) -> Bytes {
-    use par1_writer::{Encoding as E, WriterProperties as P, WriterVersion as V};
+    use par1_arrow::writer::{Encoding as E, WriterProperties as P, WriterVersion as V};
     let mut props = P::builder()
         .set_writer_version(match s.v2 {
             true => V::PARQUET_2_0,
@@ -441,7 +441,7 @@ fn write_par1_with(batch: &RecordBatch, s: &Settings, rng: &mut StdRng) -> Bytes
         let encodings = column_encodings(&batch.schema(), rng);
         for (field, (encoding, dictionary)) in batch.schema().fields().iter().zip(encodings) {
             let encoding: E = format!("{encoding:?}").parse().unwrap();
-            let path = || par1_writer::ColumnPath::from(field.name().as_str());
+            let path = || par1_arrow::writer::ColumnPath::from(field.name().as_str());
             props = props
                 .set_column_encoding(path(), encoding)
                 .set_column_dictionary_enabled(path(), s.dictionary && dictionary);
@@ -449,7 +449,8 @@ fn write_par1_with(batch: &RecordBatch, s: &Settings, rng: &mut StdRng) -> Bytes
     }
     let mut out = Vec::new();
     let mut writer =
-        par1_writer::ParquetWriter::try_new(&mut out, batch.schema(), Some(props.build())).unwrap();
+        par1_arrow::writer::ParquetWriter::try_new(&mut out, batch.schema(), Some(props.build()))
+            .unwrap();
     writer.write(batch).unwrap();
     writer.close().unwrap();
     Bytes::from(out)
@@ -2010,7 +2011,7 @@ fn old_parquet_mr_chunks_are_padded() {
 #[test]
 fn decode_metrics_count_decompressed_and_skipped_pages() {
     use arrow_array::builder::{Int32Builder, ListBuilder};
-    use par1_writer::{
+    use par1_arrow::writer::{
         Compression as WCompression, ParquetWriter, WriterProperties as WProps,
         WriterVersion as WVer,
     };

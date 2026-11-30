@@ -836,6 +836,7 @@ dependencies = [
  "par1-compat",
  "par1-compress",
  "par1-format",
+ "par1-ir",
  "par1-kernel",
  "par1-reader",
  "par1-writer",
@@ -855,6 +856,7 @@ dependencies = [
  "par1-compat",
  "par1-format",
  "par1-ir",
+ "par1-writer",
  "parquet",
 ]
 
@@ -894,7 +896,6 @@ dependencies = [
  "bytes",
  "par1-arrow",
  "par1-format",
- "par1-writer",
  "parquet",
 ]
 
@@ -960,7 +961,6 @@ dependencies = [
  "par1-format",
  "par1-ir",
  "par1-kernel",
- "par1-writer",
  "parquet",
  "rand",
 ]

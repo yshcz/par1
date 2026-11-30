@@ -225,21 +225,24 @@
 )]
 
 pub use par1_arrow as arrow;
+#[cfg(feature = "writer")]
+pub use par1_arrow::writer;
 #[cfg(feature = "compat")]
 pub use par1_compat as compat;
 pub use par1_compress as compress;
 pub use par1_format as format;
+pub use par1_ir as ir;
 pub use par1_kernel as kernel;
 #[cfg(feature = "reader")]
 pub use par1_reader as reader;
 #[cfg(feature = "writer")]
-pub use par1_writer as writer;
+pub use par1_writer as native_writer;
 
 pub use par1_arrow::LeafColumn;
 pub use par1_format::errors::{ParquetError, Result};
 // The writer and the types of the format that its API takes and returns.
 #[cfg(feature = "writer")]
-pub use par1_writer::{
+pub use writer::{
     BloomFilterPosition, BloomFilterProperties, BloomFilterPropertiesBuilder, BrotliLevel,
     ColumnCloseResult, ColumnDescriptor, ColumnEncoder, ColumnPath, Compression, CompressionCodec,
     DeltaBinaryPackedEncoderOptions, EnabledStatistics, EncodedChunk, Encoding, FileWriter,

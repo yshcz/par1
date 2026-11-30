@@ -2,14 +2,14 @@
 //! crates' builders, the converted properties answer every accessor, for
 //! every leaf column and without a path, as the source does.
 
+use par1_arrow::writer::properties::{
+    BloomFilterPosition, BloomFilterProperties, DeltaBinaryPackedEncoderOptions, EnabledStatistics,
+    WriterProperties, WriterPropertiesBuilder, WriterVersion,
+};
 use par1_compat::*;
 use par1_format::metadata::{KeyValue, SortingColumn};
 use par1_format::schema::ColumnPath;
 use par1_format::types::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
-use par1_writer::properties::{
-    BloomFilterPosition, BloomFilterProperties, DeltaBinaryPackedEncoderOptions, EnabledStatistics,
-    WriterProperties, WriterPropertiesBuilder, WriterVersion,
-};
 use parquet::file::metadata as pqm;
 use parquet::file::properties as pq;
 use parquet::schema::parser::parse_message_type;

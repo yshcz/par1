@@ -355,22 +355,3 @@ fn decimal_length_from_precision(precision: u8) -> i32 {
     // digits = floor(log10(2^(8 * n - 1) - 1)), solved for n.
     (((10.0_f64.powi(i32::from(precision)) + 1.0).log2() + 1.0) / 8.0).ceil() as i32
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preserves_leaf_ids_and_normalizes_dictionary_schema() {
-        let ty = DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8));
-        let field = Field::new("label", ty, true)
-            .with_metadata([("PARQUET:field_id".to_owned(), "7".to_owned())]);
-        let native = Schema::new(vec![field]);
-        let parquet = ir_to_parquet_schema(&native, false, Some("records")).unwrap();
-        assert_eq!(parquet.root().name(), "records");
-        let leaf = parquet.column(0);
-        assert_eq!(leaf.physical_type(), PhysicalType::BYTE_ARRAY);
-        assert_eq!(leaf.primitive().logical_type(), Some(&LogicalType::String));
-        assert_eq!(leaf.primitive().field_id(), Some(7));
-    }
-}

@@ -31,9 +31,9 @@ bytes = { version = "1.1", default-features = false, features = ["std"] }
 crc32fast = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+par1-arrow = { workspace = true, features = ["ipc", "writer"] }
 # The reference reader and writer of the comparison tests.
 parquet = { workspace = true, features = ["arrow"] }
-par1-writer = { workspace = true }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng"] }
 
 # The codecs of the reference writer and reader of the column tests; the

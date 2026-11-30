@@ -89,6 +89,7 @@ impl Levels {
     /// # Errors
     ///
     /// Returns an error if the levels or validity do not match the slot ranges.
+    #[cfg(feature = "writer")]
     pub fn to_compact_ir(
         &self,
         slots: usize,
@@ -1478,6 +1479,7 @@ fn list_node<O: Offsets + ?Sized>(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "writer")]
     #[test]
     fn compaction_keeps_present_slots_across_null_and_empty_lists() {
         use arrow_array::types::Int32Type;
