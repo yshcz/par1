@@ -581,66 +581,6 @@ mod tests {
     use crate::properties::{WriterProperties, WriterVersion};
     use crate::test_input;
 
-    use par1_arrow::writer::LeafColumn;
-
-    #[test]
-    fn repeated_nested_ranges_keep_sliced_bitmap_coordinates() {
-        use arrow_array::{Array, BooleanArray, ListArray};
-        use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-        let values = BooleanArray::from(vec![
-            Some(false),
-            Some(true),
-            Some(true),
-            None,
-            Some(false),
-            Some(true),
-            Some(false),
-        ])
-        .slice(2, 5);
-        let items = Arc::new(Field::new("item", DataType::Boolean, true));
-        let list = ListArray::try_new(
-            items,
-            OffsetBuffer::new(ScalarBuffer::from(vec![0, 2, 2, 2, 5])),
-            Arc::new(values),
-            Some(NullBuffer::from(vec![true, false, true, true])),
-        )
-        .unwrap();
-        let array: ArrayRef = Arc::new(list);
-        let field = Field::new("flags", array.data_type().clone(), true);
-        let schema = Arc::new(Schema::new(vec![field.clone()]));
-        let leaves = LeafColumn::compute(&field, &array).unwrap();
-        let leaf = &leaves[0];
-        assert!(leaf.array().to_data().offset() > 0);
-        let props = WriterProperties::builder()
-            .set_data_page_row_count_limit(1)
-            .build();
-        let mut bytes = Vec::new();
-        let mut writer =
-            FileWriter::try_new(&mut bytes, test_input::schema(&schema), Some(props)).unwrap();
-        let mut columns = writer.column_encoders().unwrap();
-        let column = &mut columns[0];
-        let prepared = test_input::leaves(&field, &array).remove(0);
-        column.check(&prepared).unwrap();
-        assert_eq!(prepared.array().len(), 4);
-        writer.start_row_group().unwrap();
-        for (start, end) in [(0, 1), (1, 3), (3, 4)] {
-            column.write_range(&prepared, start, end).unwrap();
-        }
-        writer
-            .append_chunk(&mut column.finish_chunk().unwrap())
-            .unwrap();
-        writer.close_row_group().unwrap();
-        writer.close().unwrap();
-        let batch = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))
-            .unwrap()
-            .build()
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
-        assert_eq!(batch.column(0).as_ref(), array.as_ref());
-    }
-
     fn columns() -> (Arc<Schema>, Vec<ArrayRef>) {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {

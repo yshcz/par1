@@ -352,62 +352,84 @@ fn valid_keys<'a>(
 }
 
 #[cfg(test)]
-mod remap_tests {
+mod tests {
     use super::*;
-    use par1_ir::IrNulls;
+    use std::sync::Arc;
+
+    use arrow_array::types::UInt32Type;
+    use arrow_array::{ArrayRef, DictionaryArray, Int64Array, StringArray, UInt32Array};
+    use par1_arrow::writer::InputAdapter;
+
+    fn dictionary(keys: &[Option<u32>], values: &ArrayRef, input: &mut InputAdapter) -> IrColumn {
+        let array = DictionaryArray::<UInt32Type>::try_new(
+            UInt32Array::from(keys.to_vec()),
+            Arc::clone(values),
+        )
+        .unwrap();
+        input.column(&array).unwrap()
+    }
 
     #[test]
-    fn budget_rejection_keeps_output_and_reuses_cached_keys() {
-        let values = IrColumn::new(
-            ColumnData::UInt8(Values::Shared(SharedBuffer::from_vec(vec![10, 11, 12]))),
-            0,
-            3,
-            None,
-        )
-        .unwrap();
-        let keys = IrColumn::new(
-            ColumnData::UInt32(Values::Owned(vec![2, 0, 1, 2])),
-            0,
-            4,
-            None,
-        )
-        .unwrap();
-        let nulls = IrNulls::new(Values::Owned(vec![0b1101]), 0, 4, Some(1)).unwrap();
-        let column = IrColumn::new(
-            ColumnData::Dictionary {
-                keys: Box::new(keys),
-                values: Box::new(values),
-            },
-            0,
-            4,
-            Some(nulls),
-        )
-        .unwrap();
-        let input = downcast_keyed(&column).unwrap();
+    fn entries_are_interned_once_when_first_referred_to() {
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![10, 11, 12, 13]));
+        let mut input = InputAdapter::default();
         let mut remap = Remap::default();
-        let mut out = vec![19];
-        assert_eq!(
+        let mut interned = vec![];
+        let mut next = 0;
+        let mut out = vec![];
+        let mut run = |remap: &mut Remap, keys: &[Option<u32>], out: &mut Vec<u32>| {
+            let a = dictionary(keys, &values, &mut input);
+            let a = downcast_keyed(&a).unwrap();
+
             remap
-                .map_within(input, 0, 4, 5, |_| 2, &mut out, |_, _| unreachable!())
-                .unwrap(),
-            None
+                .map(a, 0, keys.len(), out, |entries, keys| {
+                    for &e in entries {
+                        interned.push(e);
+                        keys.push(next);
+                        next += 1;
+                    }
+
+                    Ok(())
+                })
+                .unwrap();
+        };
+
+        run(&mut remap, &[Some(2), None, Some(2), Some(0)], &mut out);
+        run(&mut remap, &[Some(0), Some(3), Some(2)], &mut out);
+        assert_eq!(out, [0, 0, 1, 1, 2, 0]);
+        drop(run);
+        assert_eq!(interned, [2, 0, 3]);
+    }
+
+    #[test]
+    fn mapping_within_a_budget_is_all_or_nothing() {
+        let values: ArrayRef = Arc::new(StringArray::from(vec!["aaa", "b", "cc", "dddd"]));
+        let a = dictionary(
+            &[Some(3), None, Some(1), Some(3), Some(2)],
+            &values,
+            &mut InputAdapter::default(),
         );
-        assert_eq!(out, [19]);
-        let intern = |entries: &[u32], keys: &mut Vec<u32>| {
-            assert_eq!(entries, [2, 1]);
-            keys.extend([7, 8]);
+        let a = downcast_keyed(&a).unwrap();
+        let len = |i: usize| [3, 1, 2, 4][i];
+        let mut remap = Remap::default();
+        let mut out = vec![7];
+        let mut calls = 0;
+        let mut intern = |entries: &[u32], keys: &mut Vec<u32>| {
+            calls += 1;
+            keys.extend(entries.iter().map(|&e| 100 + e));
             Ok(())
         };
-        assert_eq!(
-            remap
-                .map_within(input, 0, 4, 6, |_| 2, &mut out, intern)
-                .unwrap(),
-            Some(6)
-        );
-        remap
-            .map(input, 2, 2, &mut out, |_, _| unreachable!())
-            .unwrap();
-        assert_eq!(out, [19, 7, 8, 7, 8, 7]);
-        remap.clear();
+
+        let over = remap.map_within(a, 0, 5, 10, len, &mut out, &mut intern);
+        assert_eq!(over.unwrap(), None);
+        assert_eq!(out, [7]);
+        let within = remap.map_within(a, 0, 5, 11, len, &mut out, &mut intern);
+        assert_eq!(within.unwrap(), Some(11));
+        assert_eq!(out, [7, 103, 101, 103, 102]);
+        let sliced = remap.map_within(a, 3, 2, 6, len, &mut out, &mut intern);
+        assert_eq!(sliced.unwrap(), Some(6));
+        assert_eq!(out[5..], [103, 102]);
+        drop(intern);
+        assert_eq!(calls, 1);
     }
 }
