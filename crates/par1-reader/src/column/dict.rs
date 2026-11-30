@@ -70,6 +70,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_kernel::dict::keys::{Key, decode_keys};
 use par1_kernel::dict::{ByteDictionary, FixedDictionary};
+use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::{Validity, spread_in_place};
 
 use super::chunk::{
@@ -80,8 +81,8 @@ fn arrow_error(e: arrow_schema::ArrowError) -> ParquetError {
     ParquetError::General(e.to_string())
 }
 
-/// The dictionary page of a chunk: its PLAIN body and number of values,
-/// and its values once a page selects from them.
+/// The dictionary page of a chunk: its PLAIN body and number of values, and
+/// its values once a page selects from them.
 pub(super) struct DictPage {
     body: Buffer,
     len: usize,
@@ -1363,5 +1364,22 @@ impl<F: Family> Family for DictFamily<F> {
 
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
         self.finish_batch(len, nulls)
+    }
+
+    fn dictionary_array(
+        &mut self,
+        body: &Buffer,
+        n: usize,
+    ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
+        self.inner.dictionary_array(body, n)
+    }
+
+    fn dictionary_indices_mut<'a, 'b>(
+        values: &'b mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+    ) -> Option<&'b mut HybridDecoder<'a>> {
+        match values {
+            Values::Encoded(DictEncoded::Keys(ix)) => Some(&mut ix.indices),
+            _ => None,
+        }
     }
 }

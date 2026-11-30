@@ -55,6 +55,12 @@ pub use row_group::RowGroupDecoder;
 use row_group::{ActiveFilters, RowGroupPlan, WindowFilterStep};
 pub(crate) use row_group::{ColumnRole, DecodeColumn, DecodeLeaf, FilterBinding};
 
+/// Upper bound (16 MiB) on retained dictionary filter state per column.
+/// Charge the evaluation array, any separate decompressed body it keeps for
+/// ordinary decoding, and every logical cache entry and packed mask. Input
+/// slices, ordinary decoder state, and spare hash table capacity are excluded.
+const MAX_DICT_FILTER_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+
 /// The settings a [`FileDecoderBuilder`](crate::FileDecoderBuilder) gathers, read by the
 /// [`FileDecoder`].
 #[derive(Debug, Clone)]
@@ -1954,6 +1960,9 @@ impl FileDecoder {
                 .filter_map(|l| l.validated_oi.clone())
                 .collect();
             let payload_page_indexes = payload_page_indexes_of(&leaves);
+            let dict_filter_budget = usize::try_from(self.settings.prefetch_bytes / 4)
+                .unwrap_or(MAX_DICT_FILTER_BUDGET_BYTES)
+                .min(MAX_DICT_FILTER_BUDGET_BYTES);
             let rg = RowGroupDecoder::new_incremental(RowGroupPlan {
                 row_group,
                 selection,
@@ -1970,6 +1979,8 @@ impl FileDecoder {
                 limit_remaining: self.limit_left,
                 leaf_page_indexes,
                 payload_page_indexes,
+                dictionary_pruning: self.settings.pruning.dictionary_pages,
+                dict_filter_budget,
             });
             let trackers = leaves.into_iter().map(LeafTracker::new).collect();
             self.head = Some(HeadState::FilterFirst(Box::new(FilterFirstStage {
@@ -2601,6 +2612,9 @@ impl FileDecoder {
         } else {
             (0, None)
         };
+        let dict_filter_budget = usize::try_from(self.settings.prefetch_bytes / 4)
+            .unwrap_or(MAX_DICT_FILTER_BUDGET_BYTES)
+            .min(MAX_DICT_FILTER_BUDGET_BYTES);
         RowGroupDecoder::new_plan(RowGroupPlan {
             row_group,
             selection,
@@ -2617,6 +2631,8 @@ impl FileDecoder {
             limit_remaining,
             leaf_page_indexes,
             payload_page_indexes,
+            dictionary_pruning: self.settings.pruning.dictionary_pages,
+            dict_filter_budget,
         })
     }
 

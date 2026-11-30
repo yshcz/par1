@@ -23,7 +23,7 @@ use par1_kernel::dict::gather::{decode_dict, decode_dict_fixed, decode_dict_spac
 use par1_kernel::plain::PlainValue;
 use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit, MAX_DECIMAL_LEN};
 use par1_kernel::plain::decode_bytes;
-use par1_kernel::rle::RleBoolDecoder;
+use par1_kernel::rle::{HybridDecoder, RleBoolDecoder};
 use par1_kernel::spread::{Validity, spread_in_place};
 
 use super::chunk::{
@@ -1237,6 +1237,15 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
         let lossy = self.kind.decode_dictionary(body, n, &mut self.values)?;
         Ok(Some((self.finish(n, None)?, lossy)))
     }
+
+    fn dictionary_indices_mut<'a, 'b>(
+        values: &'b mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+    ) -> Option<&'b mut HybridDecoder<'a>> {
+        match values {
+            Values::Encoded(Indices { indices, .. }) => Some(indices),
+            _ => None,
+        }
+    }
 }
 
 /// Booleans, PLAIN (bit-packed) or `RLE`.
@@ -1588,6 +1597,15 @@ impl Family for FixedBinary {
         let array = FixedSizeBinaryArray::try_new_with_len(width, values, nulls, len)
             .map_err(arrow_error)?;
         Ok(Arc::new(array))
+    }
+
+    fn dictionary_indices_mut<'a, 'b>(
+        values: &'b mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+    ) -> Option<&'b mut HybridDecoder<'a>> {
+        match values {
+            Values::Encoded(Indices { indices, .. }) => Some(indices),
+            _ => None,
+        }
     }
 }
 

@@ -1,20 +1,23 @@
 //! The driver of a column chunk read: pages, levels and validity, generic
 //! over the [`Family`] that decodes the values into the batch's buffers.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, NullArray};
+use arrow_array::{Array, ArrayRef, NullArray};
 use arrow_buffer::bit_chunk_iterator::{BitChunks, UnalignedBitChunk};
-use arrow_buffer::{BooleanBufferBuilder, Buffer, MutableBuffer, NullBuffer};
+use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, Buffer, MutableBuffer, NullBuffer};
+use arrow_schema::DataType;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
+use par1_kernel::bitpack::{low_bits, read_u64_le, unpack};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
 use par1_kernel::delta::{
     DeltaBitPackDecoder, DeltaByteArrayDecoder, DeltaLengthDecoder, DeltaValue,
 };
 use par1_kernel::levels::LevelDecoder;
-use par1_kernel::rle::HybridDecoder;
+use par1_kernel::rle::{HybridDecoder, Run};
 use par1_kernel::spread::Validity;
 
 use super::page::{DataHeader, DataKind, DictionaryHeader, Page, PageMetrics, Pages, SparsePage};
@@ -207,11 +210,170 @@ pub(super) struct Indices<'a, D> {
     pub(super) dict: Arc<D>,
 }
 
+/// How a dictionary-filter evaluation interacts with value decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DictEvalMode {
+    /// Only bypass whole 0-match dictionary-encoded pages without decompressing
+    /// them; if any entry (or NULL) can match, fall back to row-level decoding.
+    SkipOnly,
+    /// Evaluate the predicate directly on dictionary keys without materializing
+    /// column values (for exclusive filter-only columns).
+    FilterOnly,
+    /// Decode the output array once while evaluating the cached dictionary
+    /// predicate mask on the page's keys (for `ArrayEvaluator` filters on
+    /// filter-and-output columns).
+    MaterializeOutput,
+}
+
+/// Outcome of attempting dictionary-level filter evaluation on the next rows.
+pub(crate) enum DictFilterOutcome {
+    /// Evaluated the predicate on the next `mask.len()` rows (advancing the
+    /// reader cursor by `mask.len()`), without materializing a column array.
+    Evaluated(BooleanBuffer),
+    /// Evaluated the predicate on the next `mask.len()` rows while decoding
+    /// their output array in a single pass (advancing the reader cursor by
+    /// `mask.len()`).
+    EvaluatedWithArray {
+        array: ArrayRef,
+        mask: BooleanBuffer,
+    },
+    /// Dictionary evaluation did not apply; zero rows were consumed and the
+    /// caller should fall back to standard row-level evaluation.
+    Fallback,
+}
+
+/// Cache key for pre-evaluated dictionary filter masks:
+/// `(filter_id, target_type)` for static filters.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct DictFilterKey {
+    /// Registration index of the filter.
+    pub(crate) filter_id: usize,
+    /// Target Arrow type of the decoded column.
+    pub(crate) target_type: DataType,
+}
+
+/// Pre-evaluated predicate result over every entry of a column chunk's
+/// dictionary page.
+#[derive(Debug, Clone)]
+struct DictFilterCache {
+    /// Packed 64-bit bitset of matching dictionary entry indices.
+    mask: Vec<u64>,
+    /// Number of dictionary entries matching the predicate.
+    match_count: usize,
+    /// The sole matching dictionary index when `match_count == 1`.
+    single_hit: Option<u32>,
+    /// Whether a NULL value satisfies the predicate.
+    null_matches: bool,
+    /// Number of entries in the dictionary page.
+    dict_len: usize,
+}
+
+impl DictFilterCache {
+    /// Bytes charged for one logical cache entry, including the key and Arc,
+    /// the Arc allocation (value and two reference counts), and mask words.
+    fn entry_bytes(dict_len: usize) -> usize {
+        size_of::<(DictFilterKey, Arc<Self>)>()
+            .saturating_add(size_of::<Self>() + 2 * size_of::<usize>())
+            .saturating_add(dict_len.div_ceil(64) * size_of::<u64>())
+    }
+
+    /// Builds a [`DictFilterCache`] from a per-dictionary-entry `BooleanBuffer`.
+    fn from_mask(buf: &BooleanBuffer, null_matches: bool) -> Self {
+        let dict_len = buf.len();
+        let mut mask = vec![0u64; dict_len.div_ceil(64)];
+        let mut match_count = 0usize;
+        let mut single_hit: Option<u32> = None;
+
+        let chunks = buf.bit_chunks();
+        for (word_idx, word) in chunks.iter().enumerate() {
+            mask[word_idx] = word;
+            let ones = word.count_ones() as usize;
+            if ones > 0 {
+                if match_count == 0 && ones == 1 {
+                    single_hit = u32::try_from(word_idx * 64 + word.trailing_zeros() as usize).ok();
+                } else {
+                    single_hit = None;
+                }
+                match_count += ones;
+            }
+        }
+        let rem = chunks.remainder_len();
+        if rem > 0 {
+            let tail_mask = (1u64 << rem) - 1;
+            let word = chunks.remainder_bits() & tail_mask;
+            let word_idx = mask.len() - 1;
+            mask[word_idx] = word;
+            let ones = word.count_ones() as usize;
+            if ones > 0 {
+                if match_count == 0 && ones == 1 {
+                    single_hit = u32::try_from(word_idx * 64 + word.trailing_zeros() as usize).ok();
+                } else {
+                    single_hit = None;
+                }
+                match_count += ones;
+            }
+        }
+        if match_count != 1 {
+            single_hit = None;
+        }
+        Self {
+            mask,
+            match_count,
+            single_hit,
+            null_matches,
+            dict_len,
+        }
+    }
+
+    /// Returns whether dictionary entry `idx` (`idx < dict_len`) matched.
+    #[inline(always)]
+    fn matches_key(&self, idx: u32) -> bool {
+        let i = idx as usize;
+        (self.mask[i / 64] >> (i % 64)) & 1 != 0
+    }
+}
+
+/// Cached dictionary page state, decoded Arrow array, and per-filter bitsets
+/// for dictionary-level filter evaluation.
+struct DictEvalState {
+    /// Decompressed PLAIN body of the dictionary page kept only while
+    /// [`Dictionary::decoded`] is still `None`, so [`DictionaryCtx::get`]
+    /// takes it without re-decompressing and releases it immediately.
+    body: Option<Buffer>,
+    /// Number of entries in the dictionary page.
+    len: usize,
+    /// Decoded dictionary array for filter pre-evaluation.
+    array: ArrayRef,
+    /// Bytes charged for the array, excluding any buffer backed by input.
+    array_bytes: usize,
+    /// Extra allocation held by `body` but not by `array`.
+    body_bytes: usize,
+    /// Cached masks for static filters.
+    cache: HashMap<DictFilterKey, Arc<DictFilterCache>>,
+}
+
+impl DictEvalState {
+    fn bytes_with_next_entry(&self) -> usize {
+        self.array_bytes
+            .saturating_add(self.body_bytes)
+            .saturating_add(
+                self.cache
+                    .len()
+                    .saturating_add(1)
+                    .saturating_mul(DictFilterCache::entry_bytes(self.len)),
+            )
+    }
+}
+
 /// The dictionary page of a chunk: its header until a dictionary-encoded
 /// data page is loaded, then its entries, shared by the pages that use it.
 pub(super) struct Dictionary<D> {
     pending: Option<DictionaryHeader>,
     decoded: Option<Arc<D>>,
+    eval: Option<DictEvalState>,
+    /// Set once dictionary pre-evaluation is permanently disabled for this
+    /// chunk (for example budget exceeded, overflow, or lossy entries).
+    eval_disabled: bool,
 }
 
 impl<D> Dictionary<D> {
@@ -220,6 +382,8 @@ impl<D> Dictionary<D> {
         Self {
             pending: None,
             decoded: None,
+            eval: None,
+            eval_disabled: false,
         }
     }
 
@@ -331,7 +495,19 @@ impl<'c, D> DictionaryCtx<'c, D> {
         if let Some(dict) = &self.dictionary.decoded {
             return Ok(Arc::clone(dict));
         }
-        let Some(header) = self.dictionary.pending.take() else {
+        if let Some(eval) = self.dictionary.eval.as_mut()
+            && let Some(body) = eval.body.take()
+        {
+            eval.body_bytes = 0;
+            let dict = Arc::new(decode(&body, eval.len)?);
+            self.dictionary.decoded = Some(Arc::clone(&dict));
+            return Ok(dict);
+        }
+        // Keep the lightweight header slice in `pending` (no extra heap
+        // allocation) so a later `eval_dict_filter` can still open the
+        // dictionary if needed, without pinning the decompressed body on
+        // unfiltered or output-only chunks.
+        let Some(header) = self.dictionary.pending.as_ref() else {
             return Err(ParquetError::General(
                 "dictionary-encoded data page in a column chunk without a dictionary page"
                     .to_string(),
@@ -346,7 +522,8 @@ impl<'c, D> DictionaryCtx<'c, D> {
             }
         }
         let body = self.pages.body(&header.body)?;
-        let dict = Arc::new(decode(&body, header.num_values as usize)?);
+        let len = header.num_values as usize;
+        let dict = Arc::new(decode(&body, len)?);
         self.dictionary.decoded = Some(Arc::clone(&dict));
         Ok(dict)
     }
@@ -582,12 +759,40 @@ pub(super) trait Family: Send + 'static {
         }
         Ok(Some((self.finish(n, None)?, None)))
     }
+
+    /// Mutable access to the dictionary index decoder when `values` is a
+    /// dictionary-encoded page; `None` otherwise.
+    fn dictionary_indices_mut<'a, 'b>(
+        _values: &'b mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+    ) -> Option<&'b mut HybridDecoder<'a>> {
+        None
+    }
 }
 
 /// The operations of a column chunk reader, whatever its family.
 pub(super) trait ChunkDecode: Send {
     fn read(&mut self, n: usize) -> Result<ArrayRef>;
     fn skip(&mut self, n: usize) -> Result<usize>;
+    /// Evaluates `IsNull` (`keep_nulls = true`) or `IsNotNull` (`keep_nulls = false`)
+    /// on the next `n` rows without decoding values, advancing the cursor by
+    /// the returned mask's length.
+    fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<BooleanBuffer>;
+    /// Evaluates a predicate over the chunk's dictionary page on the next
+    /// dictionary-encoded rows (up to `n`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal chunk trait passing filter evaluation context without extra allocation"
+    )]
+    fn eval_dict_filter(
+        &mut self,
+        n: usize,
+        mode: DictEvalMode,
+        key: &DictFilterKey,
+        null_matches: bool,
+        active_rows: usize,
+        dict_budget_bytes: usize,
+        eval: &mut dyn FnMut(&ArrayRef) -> Result<BooleanBuffer>,
+    ) -> Result<DictFilterOutcome>;
     fn rows_left(&self) -> u64;
     /// Returns and resets page-level counters accumulated since the last call.
     fn take_page_metrics(&mut self) -> PageMetrics;
@@ -621,7 +826,360 @@ struct DataPage<F: Family> {
     rows_left: usize,
     values_start: usize,
     id: u64,
+    /// Non-null values whose definition levels were consumed by `eval_nulls`
+    /// without advancing `values`; flushed before any value read or discarded
+    /// for free when the page ends.
+    deferred_value_skips: usize,
     buffer: Buffer,
+}
+
+/// Active page state for non-materializing filter fast paths (`eval_nulls` and
+/// `eval_dict_filter`). Mutually exclusive with [`Chunk::page`]; promoted to
+/// [`DataPage`] on demand via [`Chunk::materialize_fast_page`] if a caller
+/// later reads values from the remainder of the page.
+///
+/// As in [`DataPage`], every `'static` decoder borrows from the `buffer` field
+/// declared last in its variant.
+enum FastPage {
+    /// Page whose body has neither been checksummed nor decompressed.
+    Header {
+        header: DataHeader,
+        rows_consumed: usize,
+        rows_left: usize,
+        /// Whether completing this page without decompressing should increment
+        /// `pages_skipped`.
+        count_as_skipped: bool,
+    },
+    /// Data Page v2 whose raw body was read (and checksummed if configured)
+    /// without decompressing the value payload, decoding only its uncompressed
+    /// definition levels.
+    V2Levels {
+        header: DataHeader,
+        levels: LevelDecoder<'static>,
+        rows_consumed: usize,
+        rows_left: usize,
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "owns backing page bytes borrowed by levels")
+        )]
+        buffer: Buffer,
+    },
+    /// Dictionary-encoded page decompressed into `buffer` with its levels and
+    /// index stream ready, without decoding the family's own dictionary.
+    DictKeys {
+        header: DataHeader,
+        levels: LevelDecoder<'static>,
+        indices: HybridDecoder<'static>,
+        rows_consumed: usize,
+        rows_left: usize,
+        values_consumed: usize,
+        values_start: usize,
+        buffer: Buffer,
+    },
+}
+
+impl FastPage {
+    fn header(&self) -> &DataHeader {
+        match self {
+            Self::Header { header, .. }
+            | Self::V2Levels { header, .. }
+            | Self::DictKeys { header, .. } => header,
+        }
+    }
+
+    fn rows_left(&self) -> usize {
+        match self {
+            Self::Header { rows_left, .. }
+            | Self::V2Levels { rows_left, .. }
+            | Self::DictKeys { rows_left, .. } => *rows_left,
+        }
+    }
+}
+
+#[inline]
+fn is_dict_encoding(code: EncodingCode) -> bool {
+    matches!(
+        code.known(),
+        Some(Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY)
+    )
+}
+
+/// Parses definition levels and value-section start offset from a decompressed
+/// flat data page body.
+fn decode_page_levels(
+    header: &DataHeader,
+    data: &'static [u8],
+    nullable: bool,
+) -> Result<(LevelDecoder<'static>, usize)> {
+    let max_def = u8::from(nullable);
+    match header.kind {
+        DataKind::V1 {
+            num_values,
+            def_level_encoding,
+            ..
+        } => {
+            let level_encoding = match max_def {
+                0 => Encoding::RLE,
+                _ => known(def_level_encoding)?,
+            };
+            let (levels, rest) =
+                LevelDecoder::v1(level_encoding, data, max_def, num_values as usize)?;
+            Ok((levels, data.len() - rest.len()))
+        }
+        DataKind::V2 {
+            rep_levels_len,
+            def_levels_len,
+            ..
+        } => {
+            let (_, def, end) = v2_levels(data, rep_levels_len, def_levels_len)?;
+            Ok((LevelDecoder::rle(def, max_def)?, end))
+        }
+    }
+}
+
+/// Returns whether a data page has a constant nullability result (`Some(true)`
+/// for all-null, `Some(false)` for all-non-null) known from header metadata
+/// alone, without reading or decompressing the page body.
+fn constant_page_nullability(nullable: bool, header: &DataHeader) -> Option<bool> {
+    if !nullable {
+        return Some(false);
+    }
+    match header.kind {
+        DataKind::V2 {
+            num_nulls: Some(0),
+            num_values,
+            ..
+        } if num_values as usize == header.rows => Some(false),
+        DataKind::V2 {
+            num_nulls: Some(nn),
+            num_values,
+            ..
+        } if nn == num_values && num_values as usize == header.rows => Some(true),
+        _ => None,
+    }
+}
+
+/// Returns whether a dictionary-encoded data page has zero matching rows
+/// (including nulls) and can be bypassed without decompressing or CRC checks.
+fn can_whole_page_skip(nullable: bool, header: &DataHeader, cache: &DictFilterCache) -> bool {
+    if cache.match_count > 0 {
+        return false;
+    }
+    if !cache.null_matches || !nullable {
+        return true;
+    }
+    matches!(
+        header.kind,
+        DataKind::V2 {
+            num_nulls: Some(0),
+            num_values,
+            ..
+        } if num_values as usize == header.rows
+    )
+}
+
+/// The 64 bits of `data` starting at bit `at`, zero-padded past the end.
+#[inline]
+fn read_bits_at(data: &[u8], at: usize) -> u64 {
+    let (byte, shift) = (at / 8, at % 8);
+    match shift {
+        0 => read_u64_le(data, byte),
+        s => (read_u64_le(data, byte) >> s) | (read_u64_le(data, byte + 8) << (64 - s)),
+    }
+}
+
+/// Decodes `n` definition levels and appends `IsNull` (`keep_nulls = true`) or
+/// `IsNotNull` (`keep_nulls = false`) bits to `out`, returning the count of
+/// non-null (valid) rows consumed.
+fn append_null_eval(
+    levels: &mut LevelDecoder<'_>,
+    n: usize,
+    keep_nulls: bool,
+    scratch: &mut BooleanBufferBuilder,
+    out: &mut BooleanBufferBuilder,
+) -> Result<usize> {
+    scratch.truncate(0);
+    let nulls = levels.decode_validity(n, scratch)?;
+    let valid = n - nulls;
+    if nulls == 0 {
+        out.append_n(n, !keep_nulls);
+    } else if valid == 0 {
+        out.append_n(n, keep_nulls);
+    } else if !keep_nulls {
+        out.append_packed_range(0..n, scratch.as_slice());
+    } else {
+        let chunks = BitChunks::new(scratch.as_slice(), 0, n);
+        for w in &chunks {
+            out.append_word(!w, 64);
+        }
+        let rem = chunks.remainder_len();
+        if rem > 0 {
+            out.append_word(!chunks.remainder_bits() & low_bits(rem as u32), rem);
+        }
+    }
+    Ok(valid)
+}
+
+/// Chunk size for unpacking bit-packed dictionary keys into reusable scratch.
+const DICT_KEY_CHUNK: usize = 256;
+
+/// Evaluates `count` non-null dictionary indices against `cache`, checking
+/// bounds against `cache.dict_len` and appending `count` result bits to `out`.
+fn eval_dense_keys(
+    indices: &mut HybridDecoder<'_>,
+    count: usize,
+    cache: &DictFilterCache,
+    scratch_keys: &mut Vec<u32>,
+    out: &mut BooleanBufferBuilder,
+) -> Result<()> {
+    let mut left = count;
+    let bit_width = indices.bit_width();
+    while left > 0 {
+        let Some(run) = indices.next_run(left)? else {
+            return Err(ParquetError::EOF(format!(
+                "dictionary index stream ends before {count} values"
+            )));
+        };
+        match run {
+            Run::Rle { value, len } => {
+                if value as usize >= cache.dict_len {
+                    return Err(ParquetError::General(format!(
+                        "dictionary index {value} out of bounds for dictionary of length {}",
+                        cache.dict_len
+                    )));
+                }
+                let matched = match cache.single_hit {
+                    Some(needle) => value == needle,
+                    None if cache.match_count == 0 => false,
+                    None => cache.matches_key(value),
+                };
+                out.append_n(len, matched);
+                left -= len;
+            }
+            Run::BitPacked { data, offset, len } => {
+                let mut pos = 0;
+                while pos < len {
+                    let chunk = (len - pos).min(DICT_KEY_CHUNK);
+                    scratch_keys.clear();
+                    unpack(bit_width, data, offset + pos, chunk, scratch_keys)?;
+                    let max_key = scratch_keys.iter().copied().fold(0u32, u32::max);
+                    if max_key as usize >= cache.dict_len {
+                        return Err(ParquetError::General(format!(
+                            "dictionary index {max_key} out of bounds for dictionary of length {}",
+                            cache.dict_len
+                        )));
+                    }
+                    if cache.match_count == 0 {
+                        out.append_n(chunk, false);
+                    } else if let Some(needle) = cache.single_hit {
+                        for group in scratch_keys.chunks(64) {
+                            let mut word = 0u64;
+                            for (bit, &k) in group.iter().enumerate() {
+                                word |= u64::from(k == needle) << bit;
+                            }
+                            out.append_word(word, group.len());
+                        }
+                    } else {
+                        let mask = &cache.mask;
+                        for group in scratch_keys.chunks(64) {
+                            let mut word = 0u64;
+                            for (bit, &k) in group.iter().enumerate() {
+                                let i = k as usize;
+                                let hit = (mask[i / 64] >> (i % 64)) & 1;
+                                word |= hit << bit;
+                            }
+                            out.append_word(word, group.len());
+                        }
+                    }
+                    pos += chunk;
+                }
+                left -= len;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates `n` rows of dictionary indices combined with definition levels,
+/// returning the number of non-null indices consumed from `indices`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper reusing caller scratch buffers to avoid allocations"
+)]
+fn eval_dict_keys(
+    nullable: bool,
+    levels: &mut LevelDecoder<'_>,
+    indices: &mut HybridDecoder<'_>,
+    n: usize,
+    cache: &DictFilterCache,
+    scratch_validity: &mut BooleanBufferBuilder,
+    scratch_keys: &mut Vec<u32>,
+    scratch_dense: &mut BooleanBufferBuilder,
+    out: &mut BooleanBufferBuilder,
+) -> Result<usize> {
+    if !nullable {
+        eval_dense_keys(indices, n, cache, scratch_keys, out)?;
+        return Ok(n);
+    }
+    let m = levels.skip_max_runs(n)?;
+    if m > 0 {
+        eval_dense_keys(indices, m, cache, scratch_keys, out)?;
+    }
+    let rem = n - m;
+    if rem == 0 {
+        return Ok(m);
+    }
+    scratch_validity.truncate(0);
+    let nulls = levels.decode_validity(rem, scratch_validity)?;
+    let valid = rem - nulls;
+    if nulls == 0 {
+        eval_dense_keys(indices, rem, cache, scratch_keys, out)?;
+        return Ok(m + rem);
+    }
+    if valid == 0 {
+        out.append_n(rem, cache.null_matches);
+        return Ok(m);
+    }
+    scratch_dense.truncate(0);
+    eval_dense_keys(indices, valid, cache, scratch_keys, scratch_dense)?;
+    let dense_bytes = scratch_dense.as_slice();
+    let chunks = BitChunks::new(scratch_validity.as_slice(), 0, rem);
+    let words = chunks.iter().map(|w| (w, 64)).chain(std::iter::once((
+        chunks.remainder_bits(),
+        chunks.remainder_len(),
+    )));
+    let mut dense_pos = 0usize;
+    for (v_word, width) in words {
+        if width == 0 {
+            continue;
+        }
+        let ones = v_word.count_ones() as usize;
+        if ones == width {
+            out.append_word(
+                read_bits_at(dense_bytes, dense_pos) & low_bits(width as u32),
+                width,
+            );
+        } else if ones == 0 {
+            out.append_n(width, cache.null_matches);
+        } else {
+            let mut dense_bits = read_bits_at(dense_bytes, dense_pos);
+            let mut deposited = 0u64;
+            let mut avail = v_word;
+            while avail != 0 {
+                let tz = avail.trailing_zeros();
+                deposited |= (dense_bits & 1) << tz;
+                dense_bits >>= 1;
+                avail &= avail - 1;
+            }
+            if cache.null_matches {
+                deposited |= (!v_word) & low_bits(width as u32);
+            }
+            out.append_word(deposited, width);
+        }
+        dense_pos += ones;
+    }
+    debug_assert_eq!(dense_pos, valid);
+    Ok(m + valid)
 }
 
 /// The validity of the batch being built, made only once a null comes.
@@ -725,9 +1283,16 @@ pub(super) struct Chunk<F: Family> {
     /// are only skipped whole do not need it).
     dictionary: Dictionary<F::Dict>,
     page: Option<DataPage<F>>,
+    /// Active non-materialized page state for `eval_nulls` / `eval_dict_filter`.
+    /// Mutually exclusive with `page`.
+    fast_page: Option<FastPage>,
     next_id: u64,
     /// The validity of the levels being decoded, reused.
     scratch: BooleanBufferBuilder,
+    /// Scratch buffer for unpacked dictionary indices during key evaluation.
+    scratch_keys: Vec<u32>,
+    /// Scratch buffer for dense dictionary evaluation results on nullable pages.
+    scratch_dense: BooleanBufferBuilder,
     batch: Batch,
     /// The rows of the chunk not read or skipped yet, per the footer.
     rows_left: u64,
@@ -747,8 +1312,11 @@ impl<F: Family> Chunk<F> {
             nullable,
             dictionary: Dictionary::new(),
             page: None,
+            fast_page: None,
             next_id: 0,
             scratch: BooleanBufferBuilder::new(0),
+            scratch_keys: Vec::new(),
+            scratch_dense: BooleanBufferBuilder::new(0),
             batch: Batch::default(),
             rows_left: rows,
             cursor_row: 0,
@@ -764,38 +1332,302 @@ impl<F: Family> Chunk<F> {
         next_data_page(&mut self.pages, &mut self.dictionary)
     }
 
+    /// Flushes any non-null value skips deferred by `eval_nulls` on the active
+    /// [`DataPage`].
+    fn flush_deferred_value_skips(&mut self) -> Result<()> {
+        if let Some(page) = self.page.as_mut()
+            && page.deferred_value_skips > 0
+        {
+            let skip = std::mem::take(&mut page.deferred_value_skips);
+            self.family.skip(&mut page.values, skip)?;
+        }
+        Ok(())
+    }
+
+    /// Promotes any active [`FastPage`] into `self.page` positioned at the
+    /// exact row cursor, reusing an already-decompressed `DictKeysOnly` buffer
+    /// without re-decompressing it.
+    fn materialize_fast_page(&mut self) -> Result<()> {
+        let Some(fp) = self.fast_page.take() else {
+            return Ok(());
+        };
+        match fp {
+            FastPage::Header {
+                header,
+                rows_consumed,
+                rows_left,
+                count_as_skipped,
+            } => {
+                if rows_left == 0 {
+                    if count_as_skipped {
+                        self.pages.record_page_skipped();
+                    }
+                    return Ok(());
+                }
+                self.load(&header)?;
+                if rows_consumed > 0 {
+                    let page = self.page.as_mut().expect("load sets page");
+                    let dense = if self.nullable {
+                        page.levels.count_max(rows_consumed)?
+                    } else {
+                        rows_consumed
+                    };
+                    if dense > 0 {
+                        self.family.skip(&mut page.values, dense)?;
+                    }
+                    page.rows_left = rows_left;
+                }
+            }
+            FastPage::V2Levels {
+                header,
+                rows_consumed,
+                rows_left,
+                ..
+            } => {
+                if rows_left == 0 {
+                    return Ok(());
+                }
+                self.load(&header)?;
+                if rows_consumed > 0 {
+                    let page = self.page.as_mut().expect("load sets page");
+                    let dense = if self.nullable {
+                        page.levels.count_max(rows_consumed)?
+                    } else {
+                        rows_consumed
+                    };
+                    if dense > 0 {
+                        self.family.skip(&mut page.values, dense)?;
+                    }
+                    page.rows_left = rows_left;
+                }
+            }
+            FastPage::DictKeys {
+                header,
+                levels,
+                indices,
+                rows_left,
+                values_consumed,
+                values_start,
+                buffer,
+                ..
+            } => {
+                if rows_left == 0 {
+                    return Ok(());
+                }
+                // SAFETY: `buffer` moves directly into `DataPage.buffer` below,
+                // keeping its heap bytes pinned for `levels` and `values`.
+                let data: &'static [u8] =
+                    unsafe { &*std::ptr::from_ref::<[u8]>(buffer.as_slice()) };
+                let section = rest(data, values_start);
+                let mut values = values_of(
+                    &self.family,
+                    header.encoding,
+                    section,
+                    &mut self.dictionary,
+                    &mut self.pages,
+                )?;
+                if let Some(val_indices) = F::dictionary_indices_mut(&mut values) {
+                    *val_indices = indices;
+                } else if values_consumed > 0 {
+                    self.family.skip(&mut values, values_consumed)?;
+                }
+                let id = self.next_id;
+                self.next_id += 1;
+                self.page = Some(DataPage {
+                    levels,
+                    values,
+                    rows_left,
+                    values_start,
+                    id,
+                    deferred_value_skips: 0,
+                    buffer,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads a dictionary-encoded data page into [`FastPage::DictKeys`]
+    /// without decoding the family's own dictionary representation.
+    fn load_dict_keys_only(&mut self, header: DataHeader, rows_consumed: usize) -> Result<()> {
+        debug_assert!(self.page.is_none() && self.fast_page.is_none());
+        let buffer = self.pages.body(&header.body)?;
+        // SAFETY: `buffer` moves into `FastPage::DictKeys.buffer` (last
+        // field), keeping its heap bytes pinned while `levels` and `indices`
+        // borrow it.
+        let data: &'static [u8] = unsafe { &*std::ptr::from_ref::<[u8]>(buffer.as_slice()) };
+        let (mut levels, values_start) = decode_page_levels(&header, data, self.nullable)?;
+        let section = rest(data, values_start);
+        let mut indices = HybridDecoder::dictionary_indices(section)?;
+        let values_consumed = if rows_consumed > 0 {
+            let dense = if self.nullable {
+                levels.count_max(rows_consumed)?
+            } else {
+                rows_consumed
+            };
+            if dense > 0 {
+                indices.skip(dense)?;
+            }
+            dense
+        } else {
+            0
+        };
+        let rows_left = header.rows.saturating_sub(rows_consumed);
+        self.fast_page = Some(FastPage::DictKeys {
+            header,
+            levels,
+            indices,
+            rows_consumed,
+            rows_left,
+            values_consumed,
+            values_start,
+            buffer,
+        });
+        Ok(())
+    }
+
+    /// Loads a Data Page v2's uncompressed definition levels into
+    /// [`FastPage::V2Levels`] without decompressing its value payload.
+    fn load_v2_levels_only(
+        &mut self,
+        header: DataHeader,
+        rep_levels_len: usize,
+        def_levels_len: usize,
+        rows_consumed: usize,
+    ) -> Result<()> {
+        debug_assert!(self.page.is_none() && self.fast_page.is_none());
+        let buffer = self.pages.v2_raw_body(&header.body)?;
+        // SAFETY: `buffer` moves into `FastPage::V2Levels.buffer` (last
+        // field), keeping its heap bytes pinned while `levels` borrows it.
+        let data: &'static [u8] = unsafe { &*std::ptr::from_ref::<[u8]>(buffer.as_slice()) };
+        let (_, def, _) = v2_levels(data, rep_levels_len, def_levels_len)?;
+        let mut levels = LevelDecoder::rle(def, u8::from(self.nullable))?;
+        if rows_consumed > 0 && self.nullable {
+            levels.skip(rows_consumed)?;
+        }
+        let rows_left = header.rows.saturating_sub(rows_consumed);
+        self.fast_page = Some(FastPage::V2Levels {
+            header,
+            levels,
+            rows_consumed,
+            rows_left,
+            buffer,
+        });
+        Ok(())
+    }
+
+    /// Looks up or computes the [`DictFilterCache`] for `key` on this chunk's
+    /// dictionary page, enforcing `dict_budget_bytes`, the large-dictionary /
+    /// small-selection guard, and non-lossy dictionary decoding.
+    fn get_or_eval_dict_filter(
+        &mut self,
+        key: &DictFilterKey,
+        null_matches: bool,
+        active_rows: usize,
+        dict_budget_bytes: usize,
+        eval: &mut dyn FnMut(&ArrayRef) -> Result<BooleanBuffer>,
+    ) -> Result<Option<Arc<DictFilterCache>>> {
+        if self.dictionary.eval_disabled {
+            return Ok(None);
+        }
+        if let Some(eval_state) = &self.dictionary.eval
+            && let Some(cached) = eval_state.cache.get(key)
+        {
+            return Ok(Some(Arc::clone(cached)));
+        }
+
+        if self.dictionary.eval.is_none() {
+            let Some(header) = self.dictionary.pending.as_ref() else {
+                return Ok(None);
+            };
+            if !matches!(
+                known(header.encoding)?,
+                Encoding::PLAIN | Encoding::PLAIN_DICTIONARY
+            ) {
+                return Ok(None);
+            }
+            let dict_len = header.num_values as usize;
+            if dict_len >= 20_000 && active_rows <= 1024 {
+                return Ok(None);
+            }
+            let decompressed_size = self.pages.decompressed_size(&header.body);
+            let keep_body = self.dictionary.decoded.is_none();
+            let min_body_bytes = if keep_body {
+                decompressed_size.unwrap_or(0)
+            } else {
+                0
+            };
+            if min_body_bytes.saturating_add(DictFilterCache::entry_bytes(dict_len))
+                > dict_budget_bytes
+            {
+                self.dictionary.eval_disabled = true;
+                return Ok(None);
+            }
+
+            // Leave the pending header in place until ordinary decode can use
+            // it, including when this attempt rejects the opened body.
+            let body = self.pages.dictionary_eval_body(&header.body)?;
+            let Some((array, None)) = self.family.dictionary_array(&body, dict_len)? else {
+                self.dictionary.eval_disabled = true;
+                return Ok(None);
+            };
+            // View arrays can share the dictionary body. Count a decompressed
+            // allocation once, and never charge a slice of the existing input.
+            let shares_body = array.to_data().buffers().iter().any(|b| b.ptr_eq(&body));
+            let mut array_bytes = array.get_array_memory_size();
+            if shares_body && decompressed_size.is_none() {
+                array_bytes = array_bytes.saturating_sub(body.capacity());
+            }
+            let body_bytes = if keep_body && !shares_body && decompressed_size.is_some() {
+                body.capacity()
+            } else {
+                0
+            };
+            let state = DictEvalState {
+                body: keep_body.then_some(body),
+                len: dict_len,
+                array,
+                array_bytes,
+                body_bytes,
+                cache: HashMap::new(),
+            };
+            if state.bytes_with_next_entry() > dict_budget_bytes {
+                self.dictionary.eval_disabled = true;
+                return Ok(None);
+            }
+            self.dictionary.eval = Some(state);
+        }
+
+        let Some(eval_state) = self.dictionary.eval.as_mut() else {
+            return Ok(None);
+        };
+        if eval_state.len >= 20_000 && active_rows <= 1024 {
+            return Ok(None);
+        }
+        if eval_state.bytes_with_next_entry() > dict_budget_bytes {
+            return Ok(None);
+        }
+        let arr = &eval_state.array;
+        let buf = if arr.is_empty() {
+            BooleanBuffer::new_unset(0)
+        } else {
+            eval(arr)?
+        };
+        debug_assert_eq!(buf.len(), arr.len());
+        let entry = Arc::new(DictFilterCache::from_mask(&buf, null_matches));
+        eval_state.cache.insert(key.clone(), Arc::clone(&entry));
+        Ok(Some(entry))
+    }
+
     /// Makes the data page `header` the current page.
     fn load(&mut self, header: &DataHeader) -> Result<()> {
         self.page = None;
+        self.fast_page = None;
         let buffer = self.pages.body(&header.body)?;
         // SAFETY: see `DataPage`: `buffer` moves into the `DataPage` that
         // holds every decoder built from `data`
         let data: &'static [u8] = unsafe { &*std::ptr::from_ref::<[u8]>(buffer.as_slice()) };
-        let max_def = u8::from(self.nullable);
-
-        let (levels, values_start) = match header.kind {
-            DataKind::V1 {
-                num_values,
-                def_level_encoding,
-                ..
-            } => {
-                let level_encoding = match max_def {
-                    0 => Encoding::RLE,
-                    _ => known(def_level_encoding)?,
-                };
-                let (levels, rest) =
-                    LevelDecoder::v1(level_encoding, data, max_def, num_values as usize)?;
-                (levels, data.len() - rest.len())
-            }
-            DataKind::V2 {
-                rep_levels_len,
-                def_levels_len,
-                ..
-            } => {
-                let (_, def, end) = v2_levels(data, rep_levels_len, def_levels_len)?;
-                (LevelDecoder::rle(def, max_def)?, end)
-            }
-        };
+        let (levels, values_start) = decode_page_levels(header, data, self.nullable)?;
 
         let section = rest(data, values_start);
         let values = values_of(
@@ -814,6 +1646,7 @@ impl<F: Family> Chunk<F> {
             rows_left: header.rows,
             values_start,
             id,
+            deferred_value_skips: 0,
             buffer,
         });
         Ok(())
@@ -920,6 +1753,10 @@ impl<F: Family> Chunk<F> {
         self.batch.capacity = reserve;
         let mut done = 0;
         while done < n {
+            if self.fast_page.is_some() {
+                self.materialize_fast_page()?;
+            }
+            self.flush_deferred_value_skips()?;
             let page_rows = self.page.as_ref().map_or(0, |p| p.rows_left);
             if page_rows == 0 {
                 self.page = None;
@@ -965,6 +1802,83 @@ impl<F: Family> Chunk<F> {
         let n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
         let mut done = 0;
         while done < n {
+            if let Some(fp) = self.fast_page.as_mut() {
+                let left = fp.rows_left();
+                if left == 0 {
+                    if let Some(FastPage::Header {
+                        count_as_skipped: true,
+                        ..
+                    }) = self.fast_page.take()
+                    {
+                        self.pages.record_page_skipped();
+                    }
+                    continue;
+                }
+                let k = (n - done).min(left);
+                match fp {
+                    FastPage::Header {
+                        rows_consumed,
+                        rows_left,
+                        count_as_skipped,
+                        ..
+                    } => {
+                        *rows_consumed += k;
+                        *rows_left -= k;
+                        let finished = *rows_left == 0;
+                        let record = *count_as_skipped;
+                        if finished {
+                            if record {
+                                self.pages.record_page_skipped();
+                            }
+                            self.fast_page = None;
+                        }
+                    }
+                    FastPage::V2Levels {
+                        levels,
+                        rows_consumed,
+                        rows_left,
+                        ..
+                    } => {
+                        if k == *rows_left {
+                            self.fast_page = None;
+                        } else {
+                            if self.nullable {
+                                levels.skip(k)?;
+                            }
+                            *rows_consumed += k;
+                            *rows_left -= k;
+                        }
+                    }
+                    FastPage::DictKeys {
+                        levels,
+                        indices,
+                        rows_consumed,
+                        rows_left,
+                        values_consumed,
+                        ..
+                    } => {
+                        if k == *rows_left {
+                            self.fast_page = None;
+                        } else {
+                            let dense = if self.nullable {
+                                levels.count_max(k)?
+                            } else {
+                                k
+                            };
+                            if dense > 0 {
+                                indices.skip(dense)?;
+                            }
+                            *rows_consumed += k;
+                            *rows_left -= k;
+                            *values_consumed += dense;
+                        }
+                    }
+                }
+                done += k;
+                self.cursor_row += k as u64;
+                continue;
+            }
+
             let page_rows = self.page.as_ref().map_or(0, |p| p.rows_left);
             if page_rows == 0 {
                 self.page = None;
@@ -1003,6 +1917,7 @@ impl<F: Family> Chunk<F> {
             }
 
             let k = (n - done).min(page_rows);
+            self.flush_deferred_value_skips()?;
             let Some(page) = self.page.as_mut() else {
                 break;
             };
@@ -1021,6 +1936,602 @@ impl<F: Family> Chunk<F> {
         self.rows_left -= done as u64;
         Ok(done)
     }
+
+    fn eval_nulls_rows(&mut self, n: usize, keep_nulls: bool) -> Result<BooleanBuffer> {
+        let n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
+        let mut out = BooleanBufferBuilder::new(n);
+        let mut done = 0usize;
+        while done < n {
+            if let Some(fp) = self.fast_page.as_mut() {
+                if fp.rows_left() == 0 {
+                    if let Some(FastPage::Header {
+                        count_as_skipped: true,
+                        ..
+                    }) = self.fast_page.take()
+                    {
+                        self.pages.record_page_skipped();
+                    }
+                    continue;
+                }
+                match fp {
+                    FastPage::Header {
+                        header,
+                        rows_consumed,
+                        rows_left,
+                        count_as_skipped,
+                    } => {
+                        if let Some(all_null) = constant_page_nullability(self.nullable, header) {
+                            let bit = if all_null { keep_nulls } else { !keep_nulls };
+                            let k = (n - done).min(*rows_left);
+                            out.append_n(k, bit);
+                            *rows_consumed += k;
+                            *rows_left -= k;
+                            done += k;
+                            self.cursor_row += k as u64;
+                            if *rows_left == 0 {
+                                let record = *count_as_skipped;
+                                self.fast_page = None;
+                                if record {
+                                    self.pages.record_page_skipped();
+                                }
+                            }
+                            continue;
+                        }
+                        // Mixed-null page entered via a prior dict skip: promote
+                        // to V2LevelsOnly (no value decompression) or full DataPage.
+                        let Some(FastPage::Header {
+                            header,
+                            rows_consumed,
+                            rows_left,
+                            ..
+                        }) = self.fast_page.take()
+                        else {
+                            unreachable!()
+                        };
+                        if let DataKind::V2 {
+                            rep_levels_len,
+                            def_levels_len,
+                            ..
+                        } = header.kind
+                        {
+                            self.load_v2_levels_only(
+                                header,
+                                rep_levels_len,
+                                def_levels_len,
+                                rows_consumed,
+                            )?;
+                        } else {
+                            self.fast_page = Some(FastPage::Header {
+                                header,
+                                rows_consumed,
+                                rows_left,
+                                count_as_skipped: false,
+                            });
+                            self.materialize_fast_page()?;
+                        }
+                        continue;
+                    }
+                    FastPage::V2Levels {
+                        levels,
+                        rows_consumed,
+                        rows_left,
+                        ..
+                    } => {
+                        let k = (n - done).min(*rows_left);
+                        if !self.nullable {
+                            out.append_n(k, !keep_nulls);
+                        } else {
+                            append_null_eval(levels, k, keep_nulls, &mut self.scratch, &mut out)?;
+                        }
+                        *rows_consumed += k;
+                        *rows_left -= k;
+                        done += k;
+                        self.cursor_row += k as u64;
+                        if *rows_left == 0 {
+                            self.fast_page = None;
+                        }
+                        continue;
+                    }
+                    FastPage::DictKeys {
+                        levels,
+                        indices,
+                        rows_consumed,
+                        rows_left,
+                        values_consumed,
+                        ..
+                    } => {
+                        let k = (n - done).min(*rows_left);
+                        let valid = if !self.nullable {
+                            out.append_n(k, !keep_nulls);
+                            k
+                        } else {
+                            append_null_eval(levels, k, keep_nulls, &mut self.scratch, &mut out)?
+                        };
+                        if k < *rows_left && valid > 0 {
+                            indices.skip(valid)?;
+                        }
+                        *rows_consumed += k;
+                        *rows_left -= k;
+                        *values_consumed += valid;
+                        done += k;
+                        self.cursor_row += k as u64;
+                        if *rows_left == 0 {
+                            self.fast_page = None;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if let Some(page) = self.page.as_mut() {
+                if page.rows_left == 0 {
+                    self.page = None;
+                    continue;
+                }
+                let k = (n - done).min(page.rows_left);
+                let valid = if !self.nullable {
+                    out.append_n(k, !keep_nulls);
+                    k
+                } else {
+                    append_null_eval(&mut page.levels, k, keep_nulls, &mut self.scratch, &mut out)?
+                };
+                page.deferred_value_skips += valid;
+                page.rows_left -= k;
+                done += k;
+                self.cursor_row += k as u64;
+                if page.rows_left == 0 {
+                    self.page = None;
+                }
+                continue;
+            }
+
+            let Some(header) = self.next_data_page()? else {
+                break;
+            };
+            if let Some(loc) = header.location
+                && loc.first_row_index != self.cursor_row
+            {
+                return Err(ParquetError::General(format!(
+                    "sparse page {} starts at row {}, expected row {}",
+                    loc.page_ordinal, loc.first_row_index, self.cursor_row
+                )));
+            }
+            if header.rows == 0 {
+                continue;
+            }
+            if let Some(all_null) = constant_page_nullability(self.nullable, &header) {
+                let bit = if all_null { keep_nulls } else { !keep_nulls };
+                if header.rows <= n - done {
+                    out.append_n(header.rows, bit);
+                    done += header.rows;
+                    self.cursor_row += header.rows as u64;
+                    self.pages.record_page_skipped();
+                } else {
+                    self.fast_page = Some(FastPage::Header {
+                        rows_left: header.rows,
+                        header,
+                        rows_consumed: 0,
+                        count_as_skipped: true,
+                    });
+                }
+            } else if let DataKind::V2 {
+                rep_levels_len,
+                def_levels_len,
+                ..
+            } = header.kind
+            {
+                self.load_v2_levels_only(header, rep_levels_len, def_levels_len, 0)?;
+            } else {
+                self.load(&header)?;
+            }
+        }
+
+        if done == 0 && n > 0 {
+            return Err(ParquetError::General(format!(
+                "column chunk read no row of the {} it has left",
+                self.rows_left
+            )));
+        }
+        self.rows_left -= done as u64;
+        Ok(out.finish())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal chunk method carrying filter context without extra allocation"
+    )]
+    fn eval_dict_filter_rows(
+        &mut self,
+        n: usize,
+        mode: DictEvalMode,
+        key: &DictFilterKey,
+        null_matches: bool,
+        active_rows: usize,
+        dict_budget_bytes: usize,
+        eval: &mut dyn FnMut(&ArrayRef) -> Result<BooleanBuffer>,
+    ) -> Result<DictFilterOutcome> {
+        let mut n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
+        if mode == DictEvalMode::MaterializeOutput {
+            n = n.min(self.family.max_rows());
+        }
+        if n == 0 || self.dictionary.eval_disabled {
+            return Ok(DictFilterOutcome::Fallback);
+        }
+
+        // Verify the current (or next) page is dictionary-encoded before
+        // touching or decompressing the dictionary page.
+        loop {
+            if let Some(fp) = &self.fast_page {
+                if fp.rows_left() == 0 {
+                    if let Some(FastPage::Header {
+                        count_as_skipped: true,
+                        ..
+                    }) = self.fast_page.take()
+                    {
+                        self.pages.record_page_skipped();
+                    }
+                    continue;
+                }
+                if !is_dict_encoding(fp.header().encoding) {
+                    return Ok(DictFilterOutcome::Fallback);
+                }
+                break;
+            }
+            if let Some(page) = self.page.as_mut() {
+                if page.rows_left == 0 {
+                    self.page = None;
+                    continue;
+                }
+                if F::dictionary_indices_mut(&mut page.values).is_none() {
+                    return Ok(DictFilterOutcome::Fallback);
+                }
+                break;
+            }
+            let Some(header) = self.next_data_page()? else {
+                return Ok(DictFilterOutcome::Fallback);
+            };
+            if let Some(loc) = header.location
+                && loc.first_row_index != self.cursor_row
+            {
+                return Err(ParquetError::General(format!(
+                    "sparse page {} starts at row {}, expected row {}",
+                    loc.page_ordinal, loc.first_row_index, self.cursor_row
+                )));
+            }
+            if header.rows == 0 {
+                continue;
+            }
+            let is_dict = is_dict_encoding(header.encoding);
+            self.stashed = Some(header);
+            if !is_dict {
+                return Ok(DictFilterOutcome::Fallback);
+            }
+            break;
+        }
+
+        let Some(cache) =
+            self.get_or_eval_dict_filter(key, null_matches, active_rows, dict_budget_bytes, eval)?
+        else {
+            return Ok(DictFilterOutcome::Fallback);
+        };
+
+        let mut out = BooleanBufferBuilder::new(n);
+        let mut done = 0usize;
+        let mut materialized = false;
+        let mut reserved_for_batch = false;
+
+        while done < n {
+            if self.fast_page.is_some() {
+                let left = self.fast_page.as_ref().map_or(0, FastPage::rows_left);
+                if left == 0 {
+                    if let Some(FastPage::Header {
+                        count_as_skipped: true,
+                        ..
+                    }) = self.fast_page.take()
+                    {
+                        self.pages.record_page_skipped();
+                    }
+                    continue;
+                }
+                let enc = self.fast_page.as_ref().expect("checked").header().encoding;
+                if !is_dict_encoding(enc) {
+                    break;
+                }
+                match self.fast_page.as_mut().expect("checked") {
+                    FastPage::Header {
+                        header,
+                        rows_consumed,
+                        rows_left,
+                        count_as_skipped,
+                    } => {
+                        let can_skip =
+                            !materialized && can_whole_page_skip(self.nullable, header, &cache);
+                        if can_skip {
+                            let k = (n - done).min(*rows_left);
+                            out.append_n(k, false);
+                            *rows_consumed += k;
+                            *rows_left -= k;
+                            done += k;
+                            self.cursor_row += k as u64;
+                            if *rows_left == 0 {
+                                let record = *count_as_skipped;
+                                self.fast_page = None;
+                                if record {
+                                    self.pages.record_page_skipped();
+                                }
+                            }
+                            continue;
+                        }
+                        match mode {
+                            DictEvalMode::SkipOnly => break,
+                            DictEvalMode::FilterOnly => {
+                                let Some(FastPage::Header {
+                                    header,
+                                    rows_consumed,
+                                    ..
+                                }) = self.fast_page.take()
+                                else {
+                                    unreachable!()
+                                };
+                                self.load_dict_keys_only(header, rows_consumed)?;
+                                continue;
+                            }
+                            DictEvalMode::MaterializeOutput => {
+                                if done > 0 && !materialized {
+                                    break;
+                                }
+                                self.materialize_fast_page()?;
+                                continue;
+                            }
+                        }
+                    }
+                    FastPage::V2Levels {
+                        header,
+                        levels,
+                        rows_consumed,
+                        rows_left,
+                        ..
+                    } => {
+                        let can_skip =
+                            !materialized && can_whole_page_skip(self.nullable, header, &cache);
+                        if can_skip {
+                            let k = (n - done).min(*rows_left);
+                            out.append_n(k, false);
+                            if k == *rows_left {
+                                self.fast_page = None;
+                            } else {
+                                if self.nullable {
+                                    levels.skip(k)?;
+                                }
+                                *rows_consumed += k;
+                                *rows_left -= k;
+                            }
+                            done += k;
+                            self.cursor_row += k as u64;
+                            continue;
+                        }
+                        match mode {
+                            DictEvalMode::SkipOnly => break,
+                            DictEvalMode::FilterOnly => {
+                                let Some(FastPage::V2Levels {
+                                    header,
+                                    rows_consumed,
+                                    ..
+                                }) = self.fast_page.take()
+                                else {
+                                    unreachable!()
+                                };
+                                self.load_dict_keys_only(header, rows_consumed)?;
+                                continue;
+                            }
+                            DictEvalMode::MaterializeOutput => {
+                                if done > 0 && !materialized {
+                                    break;
+                                }
+                                self.materialize_fast_page()?;
+                                continue;
+                            }
+                        }
+                    }
+                    FastPage::DictKeys {
+                        levels,
+                        indices,
+                        rows_consumed,
+                        rows_left,
+                        values_consumed,
+                        ..
+                    } => match mode {
+                        DictEvalMode::SkipOnly => break,
+                        DictEvalMode::MaterializeOutput => {
+                            if done > 0 && !materialized {
+                                break;
+                            }
+                            self.materialize_fast_page()?;
+                            continue;
+                        }
+                        DictEvalMode::FilterOnly => {
+                            let k = (n - done).min(*rows_left);
+                            let valid = eval_dict_keys(
+                                self.nullable,
+                                levels,
+                                indices,
+                                k,
+                                &cache,
+                                &mut self.scratch,
+                                &mut self.scratch_keys,
+                                &mut self.scratch_dense,
+                                &mut out,
+                            )?;
+                            *rows_consumed += k;
+                            *rows_left -= k;
+                            *values_consumed += valid;
+                            done += k;
+                            self.cursor_row += k as u64;
+                            if *rows_left == 0 {
+                                self.fast_page = None;
+                            }
+                            continue;
+                        }
+                    },
+                }
+            }
+
+            if self.page.is_some() {
+                let page_rows = self.page.as_ref().map_or(0, |p| p.rows_left);
+                if page_rows == 0 {
+                    self.page = None;
+                    continue;
+                }
+                let is_dict_page = self
+                    .page
+                    .as_mut()
+                    .and_then(|p| F::dictionary_indices_mut(&mut p.values))
+                    .is_some();
+                if !is_dict_page || mode == DictEvalMode::SkipOnly {
+                    break;
+                }
+                self.flush_deferred_value_skips()?;
+                match mode {
+                    DictEvalMode::SkipOnly => unreachable!(),
+                    DictEvalMode::FilterOnly => {
+                        let k = (n - done).min(page_rows);
+                        let page = self.page.as_mut().expect("checked");
+                        let indices = F::dictionary_indices_mut(&mut page.values).expect("checked");
+                        eval_dict_keys(
+                            self.nullable,
+                            &mut page.levels,
+                            indices,
+                            k,
+                            &cache,
+                            &mut self.scratch,
+                            &mut self.scratch_keys,
+                            &mut self.scratch_dense,
+                            &mut out,
+                        )?;
+                        page.rows_left -= k;
+                        done += k;
+                        self.cursor_row += k as u64;
+                        if page.rows_left == 0 {
+                            self.page = None;
+                        }
+                    }
+                    DictEvalMode::MaterializeOutput => {
+                        if done > 0 && !materialized {
+                            break;
+                        }
+                        if !reserved_for_batch {
+                            let reserve = (n - done).min(MAX_RESERVE);
+                            self.family.reserve(reserve)?;
+                            self.batch.capacity = reserve;
+                            reserved_for_batch = true;
+                        }
+                        let want = (n - done).min(page_rows);
+                        let (mut eval_levels, mut eval_indices) = {
+                            let page = self.page.as_mut().expect("checked");
+                            let indices =
+                                F::dictionary_indices_mut(&mut page.values).expect("checked");
+                            (page.levels.clone(), indices.clone())
+                        };
+                        let got = self.read_page(want)?;
+                        if got == 0 {
+                            break;
+                        }
+                        eval_dict_keys(
+                            self.nullable,
+                            &mut eval_levels,
+                            &mut eval_indices,
+                            got,
+                            &cache,
+                            &mut self.scratch,
+                            &mut self.scratch_keys,
+                            &mut self.scratch_dense,
+                            &mut out,
+                        )?;
+                        materialized = true;
+                        done += got;
+                        self.cursor_row += got as u64;
+                        if self.page.as_ref().is_some_and(|p| p.rows_left == 0) {
+                            self.page = None;
+                        }
+                        if got < want {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let Some(header) = self.next_data_page()? else {
+                break;
+            };
+            if let Some(loc) = header.location
+                && loc.first_row_index != self.cursor_row
+            {
+                return Err(ParquetError::General(format!(
+                    "sparse page {} starts at row {}, expected row {}",
+                    loc.page_ordinal, loc.first_row_index, self.cursor_row
+                )));
+            }
+            if header.rows == 0 {
+                continue;
+            }
+            if !is_dict_encoding(header.encoding) {
+                self.stashed = Some(header);
+                break;
+            }
+            if can_whole_page_skip(self.nullable, &header, &cache) {
+                if materialized {
+                    self.stashed = Some(header);
+                    break;
+                }
+                if header.rows <= n - done {
+                    out.append_n(header.rows, false);
+                    done += header.rows;
+                    self.cursor_row += header.rows as u64;
+                    self.pages.record_page_skipped();
+                } else {
+                    self.fast_page = Some(FastPage::Header {
+                        rows_left: header.rows,
+                        header,
+                        rows_consumed: 0,
+                        count_as_skipped: true,
+                    });
+                }
+                continue;
+            }
+            match mode {
+                DictEvalMode::SkipOnly => {
+                    self.stashed = Some(header);
+                    break;
+                }
+                DictEvalMode::FilterOnly => {
+                    self.load_dict_keys_only(header, 0)?;
+                }
+                DictEvalMode::MaterializeOutput => {
+                    if done > 0 && !materialized {
+                        self.stashed = Some(header);
+                        break;
+                    }
+                    self.load(&header)?;
+                }
+            }
+        }
+
+        if done == 0 {
+            return Ok(DictFilterOutcome::Fallback);
+        }
+        self.rows_left -= done as u64;
+        let mask = out.finish();
+        debug_assert_eq!(mask.len(), done);
+        if materialized {
+            let (len, nulls) = self.batch.take();
+            debug_assert_eq!(len, done);
+            let array = self.family.finish(len, nulls)?;
+            Ok(DictFilterOutcome::EvaluatedWithArray { array, mask })
+        } else {
+            Ok(DictFilterOutcome::Evaluated(mask))
+        }
+    }
 }
 
 impl<F: Family> ChunkDecode for Chunk<F> {
@@ -1030,6 +2541,31 @@ impl<F: Family> ChunkDecode for Chunk<F> {
 
     fn skip(&mut self, n: usize) -> Result<usize> {
         self.skip_rows(n)
+    }
+
+    fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<BooleanBuffer> {
+        self.eval_nulls_rows(n, keep_nulls)
+    }
+
+    fn eval_dict_filter(
+        &mut self,
+        n: usize,
+        mode: DictEvalMode,
+        key: &DictFilterKey,
+        null_matches: bool,
+        active_rows: usize,
+        dict_budget_bytes: usize,
+        eval: &mut dyn FnMut(&ArrayRef) -> Result<BooleanBuffer>,
+    ) -> Result<DictFilterOutcome> {
+        self.eval_dict_filter_rows(
+            n,
+            mode,
+            key,
+            null_matches,
+            active_rows,
+            dict_budget_bytes,
+            eval,
+        )
     }
 
     fn rows_left(&self) -> u64 {
@@ -1050,7 +2586,15 @@ impl<F: Family> ChunkDecode for Chunk<F> {
 
     #[cfg(test)]
     fn page_address(&self) -> Option<usize> {
-        self.page.as_ref().map(|p| p.buffer.as_ptr() as usize)
+        if let Some(p) = &self.page {
+            return Some(p.buffer.as_ptr() as usize);
+        }
+        match &self.fast_page {
+            Some(FastPage::V2Levels { buffer, .. } | FastPage::DictKeys { buffer, .. }) => {
+                Some(buffer.as_ptr() as usize)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1157,6 +2701,26 @@ impl ChunkDecode for NullChunk {
         self.advance(n, true)
     }
 
+    fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<BooleanBuffer> {
+        let rows = self.advance(n, true)?;
+        let mut out = BooleanBufferBuilder::new(rows);
+        out.append_n(rows, keep_nulls);
+        Ok(out.finish())
+    }
+
+    fn eval_dict_filter(
+        &mut self,
+        _n: usize,
+        _mode: DictEvalMode,
+        _key: &DictFilterKey,
+        _null_matches: bool,
+        _active_rows: usize,
+        _dict_budget_bytes: usize,
+        _eval: &mut dyn FnMut(&ArrayRef) -> Result<BooleanBuffer>,
+    ) -> Result<DictFilterOutcome> {
+        Ok(DictFilterOutcome::Fallback)
+    }
+
     fn rows_left(&self) -> u64 {
         self.rows_left
     }
@@ -1182,6 +2746,52 @@ impl ChunkDecode for NullChunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dict_filter_cache_handles_zero_single_multi_and_wide_masks() {
+        // Empty dictionary
+        let empty = DictFilterCache::from_mask(&BooleanBuffer::new_unset(0), false);
+        assert_eq!(empty.dict_len, 0);
+        assert_eq!(empty.match_count, 0);
+        assert_eq!(empty.single_hit, None);
+        assert!(!empty.null_matches);
+
+        // Zero matches across >64 entries with tail bits
+        let mut b = BooleanBufferBuilder::new(131);
+        b.append_n(131, false);
+        let zero = DictFilterCache::from_mask(&b.finish(), true);
+        assert_eq!(zero.dict_len, 131);
+        assert_eq!(zero.match_count, 0);
+        assert_eq!(zero.single_hit, None);
+        assert!(zero.null_matches);
+        for i in 0..131 {
+            assert!(!zero.matches_key(i));
+        }
+
+        // Single hit in tail word (index 130)
+        let mut b = BooleanBufferBuilder::new(131);
+        for i in 0..131 {
+            b.append(i == 130);
+        }
+        let single = DictFilterCache::from_mask(&b.finish(), false);
+        assert_eq!(single.match_count, 1);
+        assert_eq!(single.single_hit, Some(130));
+        assert!(single.matches_key(130));
+        assert!(!single.matches_key(0));
+        assert!(!single.matches_key(129));
+
+        // Multiple hits across full and tail words
+        let mut b = BooleanBufferBuilder::new(131);
+        for i in 0..131 {
+            b.append(i == 3 || i == 64 || i == 130);
+        }
+        let multi = DictFilterCache::from_mask(&b.finish(), false);
+        assert_eq!(multi.match_count, 3);
+        assert_eq!(multi.single_hit, None);
+        for i in 0..131u32 {
+            assert_eq!(multi.matches_key(i), matches!(i, 3 | 64 | 130));
+        }
+    }
 
     #[test]
     fn rows_for_counts_slots_before_a_valid_value() {
@@ -1254,5 +2864,238 @@ mod tests {
         assert_eq!((m.pages_decompressed, m.pages_skipped), (0, 2));
         assert_eq!(whole.read(7).unwrap().len(), 7);
         assert_eq!(whole.take_page_metrics(), PageMetrics::default());
+    }
+
+    #[test]
+    fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
+        use std::cell::Cell;
+
+        use arrow_array::Int32Array;
+        use arrow_array::types::Int32Type;
+        use arrow_schema::DataType;
+        use bytes::Bytes;
+        use par1_compress::{Compressor, Decompressor};
+        use par1_format::page_header::{
+            DataPageV1Header, DictionaryPageHeader, write_data_page_v1_header,
+            write_dictionary_page_header,
+        };
+        use par1_format::types::{Compression, CompressionCodec};
+
+        use super::super::fixed::{Fixed, Native};
+
+        // Build one dictionary page [10, 20, 30] and two RLE_DICTIONARY data pages
+        // (4 rows each, bit_width=2, RLE runs of index 1 and index 2).
+        let mut chunk_bytes = Vec::new();
+        let mut dict_body = Vec::new();
+        for v in [10i32, 20, 30] {
+            dict_body.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut compressor = Compressor::try_new(Compression::SNAPPY).unwrap().unwrap();
+        let mut compressed_dict = Vec::new();
+        compressor
+            .compress(&dict_body, &mut compressed_dict)
+            .unwrap();
+        write_dictionary_page_header(
+            &mut chunk_bytes,
+            &DictionaryPageHeader {
+                uncompressed_size: dict_body.len(),
+                compressed_size: compressed_dict.len(),
+                crc: None,
+                num_values: 3,
+                encoding: Encoding::PLAIN,
+                is_sorted: false,
+            },
+        )
+        .unwrap();
+        chunk_bytes.extend_from_slice(&compressed_dict);
+
+        for idx in [1u8, 2u8] {
+            // bit_width = 2, RLE header = (4 << 1) = 8, value = idx
+            let data_body = [2u8, 8u8, idx];
+            let mut compressed_data = Vec::new();
+            compressor
+                .compress(&data_body, &mut compressed_data)
+                .unwrap();
+            write_data_page_v1_header(
+                &mut chunk_bytes,
+                &DataPageV1Header {
+                    uncompressed_size: data_body.len(),
+                    compressed_size: compressed_data.len(),
+                    crc: None,
+                    num_values: 4,
+                    encoding: Encoding::RLE_DICTIONARY,
+                    def_level_encoding: Encoding::RLE,
+                    rep_level_encoding: Encoding::RLE,
+                    statistics: None,
+                },
+            )
+            .unwrap();
+            chunk_bytes.extend_from_slice(&compressed_data);
+        }
+
+        let make_chunk = || {
+            let decompressor = Decompressor::try_new(CompressionCodec::SNAPPY).unwrap();
+            let pages = Pages::new(
+                Bytes::from(chunk_bytes.clone()),
+                4,
+                8,
+                decompressor,
+                1 << 20,
+                false,
+            );
+            let family =
+                Fixed::<Native<i32>, Int32Type>::try_new(Native::new(), &DataType::Int32).unwrap();
+            Chunk::new(pages, 8, false, family)
+        };
+
+        // 1. Unfiltered read must NOT populate `dictionary.eval` (no pinned body).
+        let mut unfiltered = make_chunk();
+        let arr = unfiltered.read_rows(8).unwrap();
+        assert_eq!(arr.len(), 8);
+        assert!(unfiltered.dictionary.decoded.is_some());
+        assert!(unfiltered.dictionary.eval.is_none());
+
+        let key0 = DictFilterKey {
+            filter_id: 0,
+            target_type: DataType::Int32,
+        };
+        let key1 = DictFilterKey {
+            filter_id: 1,
+            target_type: DataType::Int32,
+        };
+        let entry_bytes = DictFilterCache::entry_bytes(3);
+        let mut never_eval = |_: &ArrayRef| -> Result<BooleanBuffer> {
+            panic!("cache hit or budget rejection must not invoke the evaluator");
+        };
+
+        // Enough budget to open the body and build the array, but not enough
+        // to keep both together with the first entry. Ordinary decoding must
+        // still find the header, and the rejected body must not stay pinned.
+        let mut rejected = make_chunk();
+        assert!(matches!(
+            rejected
+                .eval_dict_filter_rows(
+                    2,
+                    DictEvalMode::FilterOnly,
+                    &key0,
+                    false,
+                    2,
+                    dict_body.len() + entry_bytes,
+                    &mut never_eval
+                )
+                .unwrap(),
+            DictFilterOutcome::Fallback
+        ));
+        assert!(rejected.dictionary.pending.is_some());
+        assert!(rejected.dictionary.eval.is_none());
+        assert_eq!(rejected.pages.kept_capacity(), 0);
+        assert_eq!(rejected.read_rows(8).unwrap().to_data(), arr.to_data());
+
+        // Allow the array, body, and one entry, with less than a second
+        // entry's worth of spare space even after handing off the body.
+        let mut filtered = make_chunk();
+        let eval_calls = Cell::new(0);
+        let budget = arr.get_array_memory_size() + dict_body.len() + entry_bytes;
+        let eval = |dict: &ArrayRef, value| {
+            eval_calls.set(eval_calls.get() + 1);
+            let ints = dict.as_any().downcast_ref::<Int32Array>().unwrap();
+            let mut b = BooleanBufferBuilder::new(ints.len());
+            for i in 0..ints.len() {
+                b.append(ints.value(i) == value);
+            }
+            Ok(b.finish())
+        };
+        let out0 = filtered
+            .eval_dict_filter_rows(
+                2,
+                DictEvalMode::FilterOnly,
+                &key0,
+                false,
+                2,
+                budget,
+                &mut |dict| eval(dict, 20),
+            )
+            .unwrap();
+        assert!(matches!(out0, DictFilterOutcome::Evaluated(ref m) if m.count_set_bits() == 2));
+        assert_eq!(eval_calls.get(), 1);
+        let state = filtered.dictionary.eval.as_ref().unwrap();
+        assert!(state.body.is_some());
+        assert!(state.body_bytes >= dict_body.len());
+        assert_eq!(state.cache.len(), 1);
+
+        // A distinct key does not fit. Rejection consumes no rows and keeps
+        // the original entry available for the second half of the same page.
+        assert!(matches!(
+            filtered
+                .eval_dict_filter_rows(
+                    2,
+                    DictEvalMode::FilterOnly,
+                    &key1,
+                    false,
+                    2,
+                    budget,
+                    &mut never_eval
+                )
+                .unwrap(),
+            DictFilterOutcome::Fallback
+        ));
+        assert_eq!(filtered.dictionary.eval.as_ref().unwrap().cache.len(), 1);
+        let out1 = filtered
+            .eval_dict_filter_rows(
+                2,
+                DictEvalMode::FilterOnly,
+                &key0,
+                false,
+                2,
+                budget,
+                &mut never_eval,
+            )
+            .unwrap();
+        assert!(matches!(out1, DictFilterOutcome::Evaluated(ref m) if m.count_set_bits() == 2));
+
+        // Repeat the miss on the next page and compare ordinary fallback
+        // rows with the same rows from the unfiltered decode.
+        assert!(matches!(
+            filtered
+                .eval_dict_filter_rows(
+                    2,
+                    DictEvalMode::FilterOnly,
+                    &key1,
+                    false,
+                    2,
+                    budget,
+                    &mut never_eval
+                )
+                .unwrap(),
+            DictFilterOutcome::Fallback
+        ));
+        assert_eq!(
+            filtered.read_rows(2).unwrap().to_data(),
+            arr.slice(4, 2).to_data()
+        );
+        assert!(filtered.dictionary.decoded.is_some());
+        let state = filtered.dictionary.eval.as_ref().unwrap();
+        assert!(state.body.is_none(), "ordinary decode must take the body");
+        assert_eq!(state.body_bytes, 0);
+
+        // With room for a second filter, materialize output while evaluating
+        // the new static mask on the rest of the page.
+        let out2 = filtered
+            .eval_dict_filter_rows(
+                2,
+                DictEvalMode::MaterializeOutput,
+                &key1,
+                false,
+                2,
+                1 << 20,
+                &mut |dict| eval(dict, 30),
+            )
+            .unwrap();
+        assert!(matches!(
+            out2,
+            DictFilterOutcome::EvaluatedWithArray { ref array, ref mask }
+            if array.len() == 2 && mask.count_set_bits() == 2
+        ));
+        assert_eq!(eval_calls.get(), 2);
     }
 }

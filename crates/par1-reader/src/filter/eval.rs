@@ -21,11 +21,14 @@ use arrow_buffer::{ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, NullBuf
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use par1_format::errors::{ParquetError, Result};
 
+#[cfg(test)]
+use super::ColumnPredicate;
+#[cfg(test)]
+use super::compile::CompiledFilter;
 use super::compile::{
-    BytesPred, CompiledColumnPredicate, CompiledFilter, F16, FloatPred, MS_PER_DAY_I64, OrdPred,
-    TypedPredicate,
+    BytesPred, CompiledColumnPredicate, F16, FloatPred, MS_PER_DAY_I64, OrdPred, TypedPredicate,
 };
-use super::{ArrayEvaluator, BatchEvaluator, ColumnPredicate};
+use super::{ArrayEvaluator, BatchEvaluator};
 
 /// Walks `struct_path` down a top-level Arrow `StructArray`, returning the
 /// target leaf array and the combined `NullBuffer` of all enclosing `Struct`
@@ -339,6 +342,7 @@ pub(crate) fn eval_column_predicate(
 
 /// Evaluates a snapped `Option<&ColumnPredicate>` for a
 /// [`CompiledFilter::DynamicColumn`] without caching static permanence.
+#[cfg(test)]
 pub(crate) fn eval_dynamic_snapshot(
     array: &dyn Array,
     ancestor_nulls: Option<&NullBuffer>,
