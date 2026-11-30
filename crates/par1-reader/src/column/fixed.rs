@@ -134,6 +134,9 @@ pub(super) trait Plain: Send + Sync + 'static {
     fn decode_one(&self, bytes: &[u8], out: &mut Vec<Self::T>) -> Result<()> {
         self.decode(bytes, 1, out).map(drop)
     }
+
+    /// Whether encoded values can accumulate across pages in a selected batch.
+    const SELECT_OTHER: bool = false;
 }
 
 /// The buffers of the decodings that go through one, kept from page to
@@ -182,6 +185,9 @@ fn through_plain<T>(
 /// `u32` for its bits), `INT64` (`i64`, `u64`), `FLOAT`, `DOUBLE`, and the
 /// `u16` bits of a `Float16`, a `FIXED_LEN_BYTE_ARRAY(2)`.
 pub(super) trait Stored: PlainValue {
+    /// Native numeric values can be selected after decoding DELTA or BSS.
+    const SELECT_OTHER: bool = false;
+
     /// The decoder of the other encodings.
     type Other<'a>: Send;
 
@@ -216,6 +222,7 @@ macro_rules! stored_int {
     ($t:ty, $delta:ty, $bits:expr) => {
         impl Stored for $t {
             type Other<'a> = IntValues<'a, $delta>;
+            const SELECT_OTHER: bool = true;
 
             fn other(encoding: Encoding, section: &[u8]) -> Option<Result<Self::Other<'_>>> {
                 IntValues::new(encoding, section)
@@ -268,6 +275,7 @@ macro_rules! stored_float {
     ($t:ty) => {
         impl Stored for $t {
             type Other<'a> = ByteStreamSplitDecoder<'a>;
+            const SELECT_OTHER: bool = true;
 
             fn other(encoding: Encoding, section: &[u8]) -> Option<Result<Self::Other<'_>>> {
                 (encoding == Encoding::BYTE_STREAM_SPLIT)
@@ -367,6 +375,7 @@ impl<P> Native<P> {
 impl<P: Stored + ArrowNativeType> Plain for Native<P> {
     type T = P;
     type Other<'a> = P::Other<'a>;
+    const SELECT_OTHER: bool = P::SELECT_OTHER;
 
     #[inline]
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<P>) -> Result<usize> {
@@ -1383,9 +1392,103 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
                 )?;
                 Ok(SelectPage::Handled { consumed_rows })
             }
+            Values::Other(values) if K::SELECT_OTHER => {
+                self.select_other(nullable, levels, values, sel, scratch, batch)?;
+                Ok(SelectPage::Handled {
+                    consumed_rows: sel.len(),
+                })
+            }
             Values::Other(_) => Ok(SelectPage::Fallback),
         }
     }
+}
+
+impl<K: Plain, A: ArrowPrimitiveType> Fixed<K, A> {
+    fn select_other(
+        &mut self,
+        nullable: bool,
+        levels: &mut LevelDecoder<'_>,
+        values: &mut K::Other<'_>,
+        sel: &MaskSlice<'_>,
+        scratch: &mut BooleanBufferBuilder,
+        batch: &mut Batch,
+    ) -> Result<()> {
+        let bounds = sel.selected_bounds().expect("nonempty page selection");
+        let skip = |levels: &mut LevelDecoder<'_>, values: &mut K::Other<'_>, n| -> Result<()> {
+            if n != 0 {
+                let valid = if nullable { levels.count_max(n)? } else { n };
+                if valid != 0 {
+                    self.kind.skip_other(values, valid)?;
+                }
+            }
+            Ok(())
+        };
+        skip(levels, values, bounds.start)?;
+        let len = bounds.len();
+        let nulls = if nullable {
+            scratch.truncate(0);
+            levels.decode_validity(len, scratch)?
+        } else {
+            0
+        };
+        let valid = len - nulls;
+        if valid == 0 {
+            reserve(&mut self.values, sel.selected())?;
+            self.values
+                .resize(self.values.len() + sel.selected(), K::T::default());
+            batch.null(sel.selected());
+        } else {
+            let start = self.values.len();
+            self.kind
+                .decode_other(values, valid, &mut self.values, &mut self.scratch)?;
+            let validity = if nulls == 0 {
+                None
+            } else {
+                let bits = scratch.as_slice();
+                spread_in_place(&mut self.values, start, &Validity::new(bits, 0, len)?)?;
+                Some(bits)
+            };
+            compact_other_selection(
+                &mut self.values[start..],
+                sel,
+                bounds.start,
+                validity,
+                batch,
+            );
+            self.values.truncate(start + sel.selected());
+        }
+        skip(levels, values, sel.len() - bounds.end)
+    }
+}
+
+/// Compacts the new page suffix forward; every target is at or before its
+/// source as the selection is visited in row order.
+fn compact_other_selection<T: Copy>(
+    values: &mut [T],
+    sel: &MaskSlice<'_>,
+    offset: usize,
+    validity: Option<&[u8]>,
+    batch: &mut Batch,
+) {
+    let mut write = 0;
+    for row in (0..values.len()).step_by(64) {
+        let (mut selected, _) = sel.word_at(offset + row);
+        // Bits beyond the active span's end are zero: it ends immediately
+        // after the slice's last selected row.
+        let valid = validity.map_or(u64::MAX, |bits| read_u64_le(bits, row / 8));
+        let mut packed = 0;
+        let mut count = 0;
+        while selected != 0 {
+            let bit = selected.trailing_zeros();
+            selected &= selected - 1;
+            values[write] = values[row + bit as usize];
+            write += 1;
+            packed |= ((valid >> bit) & 1) << count;
+            count += 1;
+        }
+        batch.append_word(packed, count);
+    }
+    debug_assert_eq!(write, sel.selected());
 }
 
 /// 64-bit word `trailing_zeros` gather over fixed-width `PLAIN` bytes.
