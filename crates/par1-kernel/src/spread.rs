@@ -24,101 +24,35 @@
 //! The outputs grow by the length of the validity, which the caller bounds by
 //! its batch size.
 
-use arrow_buffer::BooleanBuffer;
-use arrow_buffer::bit_chunk_iterator::BitChunks;
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::Mask;
 use par1_ir::Offset;
+use par1_ir::bit::BitChunks;
 
 use crate::buffers::reserve;
 use crate::validity::SPARSE_WORD;
 
-/// The validity of `len` slots: slot `i` is valid when bit `offset + i` of a
-/// bitmap is set, LSB first.
-#[derive(Debug, Clone, Copy)]
-pub struct Validity<'a> {
-    bits: &'a [u8],
-    offset: usize,
-    len: usize,
-    valid: usize,
+/// Counts the bitmap itself before it authorizes any unchecked dense reads.
+#[inline]
+pub(crate) fn exact_mask<'a>(mask: &Mask<'a>) -> Result<Mask<'a>> {
+    Ok(mask.window_with_valid(0, mask.len(), mask.chunks().count_ones())?)
 }
 
-impl<'a> Validity<'a> {
-    /// The validity of `len` slots from bit `offset` of `bits`, or an error if
-    /// `bits` has fewer than `offset + len` bits.
-    pub fn new(bits: &'a [u8], offset: usize, len: usize) -> Result<Self> {
-        let end = offset
-            .checked_add(len)
-            .filter(|&end| end.div_ceil(8) <= bits.len())
-            .ok_or_else(|| {
-                ParquetError::InvalidInput(format!(
-                    "validity of {len} slots from bit {offset} exceeds a bitmap of {} bytes",
-                    bits.len()
-                ))
-            })?;
-        debug_assert!(end <= bits.len() * 8);
-        let valid = crate::validity::count_set_bits(&BitChunks::new(bits, offset, len));
-        Ok(Self {
-            bits,
-            offset,
-            len,
-            valid,
-        })
+/// Checks the actual bits against the number of dense values.
+pub(crate) fn checked_dense<'a>(validity: &Mask<'a>, dense: usize) -> Result<Mask<'a>> {
+    let validity = exact_mask(validity)?;
+    let actual = validity.valid();
+    if dense != actual {
+        return Err(ParquetError::InvalidInput(format!(
+            "{dense} dense values for {actual} valid slots"
+        )));
     }
-
-    /// Total number of slots (valid and null).
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Whether there are no slots.
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// The number of valid slots, which is the number of dense values.
-    pub fn valid(&self) -> usize {
-        self.valid
-    }
-
-    /// The validity of the `len` slots from slot `start`, which are within.
-    pub(crate) fn slice(&self, start: usize, len: usize) -> Self {
-        debug_assert!(start + len <= self.len);
-        let len = len.min(self.len.saturating_sub(start));
-        let offset = self.offset + start.min(self.len);
-        let valid = crate::validity::count_set_bits(&BitChunks::new(self.bits, offset, len));
-        Self {
-            bits: self.bits,
-            offset,
-            len,
-            valid,
-        }
-    }
-
-    fn chunks(&self) -> BitChunks<'a> {
-        // The constructor checked the bounds
-        BitChunks::new(self.bits, self.offset, self.len)
-    }
-
-    fn check_dense(&self, dense: usize) -> Result<()> {
-        if dense != self.valid {
-            return Err(ParquetError::InvalidInput(format!(
-                "{dense} dense values for {} valid slots",
-                self.valid
-            )));
-        }
-        Ok(())
-    }
+    Ok(validity)
 }
 
-impl<'a> From<&'a BooleanBuffer> for Validity<'a> {
-    fn from(b: &'a BooleanBuffer) -> Self {
-        Self {
-            bits: b.values(),
-            offset: b.offset(),
-            len: b.len(),
-            valid: b.count_set_bits(),
-        }
-    }
+#[inline]
+fn chunks<'a>(validity: &Mask<'a>) -> BitChunks<'a> {
+    BitChunks::new(validity.bytes(), validity.offset(), validity.len())
 }
 
 /// Writes `validity.len()` values to `dst`: `read(k)` for the `k`-th valid
@@ -127,15 +61,15 @@ impl<'a> From<&'a BooleanBuffer> for Validity<'a> {
 /// # Safety
 ///
 /// `dst` is writable for `validity.len()` values, and `read(k)` may be called
-/// for any `k < validity.valid()`.
+/// for any `k < validity.valid()`. Any cached valid count must match the bitmap.
 #[inline(always)]
 pub(crate) unsafe fn scatter<T: Copy + Default>(
-    validity: &Validity<'_>,
+    validity: &Mask<'_>,
     dst: *mut T,
     read: impl Fn(usize) -> T,
 ) {
-    let chunks = validity.chunks();
-    let valid = validity.valid;
+    let chunks = chunks(validity);
+    let valid = validity.valid();
     let mut k = 0;
     for (w, word) in chunks.iter().enumerate() {
         // SAFETY: the word's 64 slots are within the `len` of `dst`, and `k`
@@ -236,10 +170,10 @@ unsafe fn scatter_word<T: Copy + Default>(
 /// # Safety
 ///
 /// `dst` is writable for `validity.len()` values, and `src` is readable,
-/// unaligned, for `validity.valid()`.
+/// unaligned, for `validity.valid()`. Any cached valid count must match the bitmap.
 #[inline]
 pub(crate) unsafe fn scatter_dense<T: Copy + Default>(
-    validity: &Validity<'_>,
+    validity: &Mask<'_>,
     dst: *mut T,
     src: *const T,
 ) {
@@ -277,7 +211,7 @@ mod avx2 {
         _mm256_loadu_si256, _mm256_permutevar8x32_epi32, _mm256_storeu_si256,
     };
 
-    use super::{Validity, scatter_word, spread_word_back};
+    use super::{Mask, chunks, scatter_word, spread_word_back};
 
     /// For each 8-bit group, byte `j` is the number of set bits below bit `j`:
     /// the dense value of slot `j` if it is valid.
@@ -364,7 +298,7 @@ mod avx2 {
     ///
     /// That of `scatter_dense`, and AVX2 and POPCNT are available.
     #[target_feature(enable = "avx2,popcnt")]
-    pub(super) unsafe fn scatter4(validity: &Validity<'_>, dst: *mut u32, src: *const u32) {
+    pub(super) unsafe fn scatter4(validity: &Mask<'_>, dst: *mut u32, src: *const u32) {
         // SAFETY: the caller's, as in `scatter8`, with groups of 8 slots
         // reading 8 dense values
         unsafe {
@@ -389,7 +323,7 @@ mod avx2 {
     ///
     /// That of `scatter_dense`, and AVX2 and POPCNT are available.
     #[target_feature(enable = "avx2,popcnt")]
-    pub(super) unsafe fn scatter8(validity: &Validity<'_>, dst: *mut u64, src: *const u64) {
+    pub(super) unsafe fn scatter8(validity: &Mask<'_>, dst: *mut u64, src: *const u64) {
         // SAFETY: the caller's; `words` hands out the words with at least
         // 8 dense values after their own, so each group of 4 slots reads its
         // 4 dense values from `src` within them, and writes its 4 slots of
@@ -421,13 +355,13 @@ mod avx2 {
     /// That of `scatter_dense`.
     #[inline(always)]
     unsafe fn words<T: Copy + Default>(
-        validity: &Validity<'_>,
+        validity: &Mask<'_>,
         dst: *mut T,
         src: *const T,
         mixed: impl Fn(u64, *mut T, *const T),
     ) {
-        let chunks = validity.chunks();
-        let valid = validity.valid;
+        let chunks = chunks(validity);
+        let valid = validity.valid();
         let read = |k: usize| {
             // SAFETY: `scatter_word` reads below `valid`
             unsafe { src.add(k).read_unaligned() }
@@ -468,7 +402,7 @@ mod avx2 {
     /// `p` is writable for `validity.len()` values, of which the first
     /// `validity.valid()` are initialized, and AVX2 and POPCNT are available.
     #[target_feature(enable = "avx2,popcnt")]
-    pub(super) unsafe fn in_place4(validity: &Validity<'_>, p: *mut u32) {
+    pub(super) unsafe fn in_place4(validity: &Mask<'_>, p: *mut u32) {
         // SAFETY: the caller's, as in `in_place8`, with groups of 8 slots
         // reading the 8 dense values that end at theirs
         unsafe {
@@ -497,7 +431,7 @@ mod avx2 {
     ///
     /// That of [`in_place4`].
     #[target_feature(enable = "avx2,popcnt")]
-    pub(super) unsafe fn in_place8(validity: &Validity<'_>, p: *mut u64) {
+    pub(super) unsafe fn in_place8(validity: &Mask<'_>, p: *mut u64) {
         // SAFETY: the caller's; `words_back` hands out the words with at
         // least 8 dense values before their own, and each group of 4 slots,
         // from the last, loads the 4 dense values that end at its own (none
@@ -529,11 +463,11 @@ mod avx2 {
     /// That of [`in_place4`].
     #[inline(always)]
     unsafe fn words_back<T: Copy + Default>(
-        validity: &Validity<'_>,
+        validity: &Mask<'_>,
         p: *mut T,
         mixed: impl Fn(u64, usize, usize),
     ) {
-        let chunks = validity.chunks();
+        let chunks = chunks(validity);
         let words = chunks.chunk_len();
         // SAFETY: as in `spread_in_place`
         unsafe {
@@ -542,7 +476,7 @@ mod avx2 {
                 chunks.remainder_len(),
                 p,
                 64 * words,
-                validity.valid,
+                validity.valid(),
             );
             let mut w = words;
             while w > 0 && k < 64 * w {
@@ -565,13 +499,9 @@ mod avx2 {
 /// at the valid slots and `T::default()` at the null ones.
 ///
 /// Returns an error unless `dense` has one value per valid slot.
-pub fn spread<T: Copy + Default>(
-    dense: &[T],
-    validity: &Validity<'_>,
-    out: &mut Vec<T>,
-) -> Result<()> {
-    validity.check_dense(dense.len())?;
-    let len = validity.len;
+pub fn spread<T: Copy + Default>(dense: &[T], validity: &Mask<'_>, out: &mut Vec<T>) -> Result<()> {
+    let validity = &checked_dense(validity, dense.len())?;
+    let len = validity.len();
     reserve(out, len)?;
     let dst = out.spare_capacity_mut().as_mut_ptr().cast::<T>();
     // SAFETY: the reserve makes `dst` writable for `len` values, and `dense`
@@ -591,7 +521,7 @@ pub fn spread<T: Copy + Default>(
 pub fn spread_in_place<T: Copy + Default>(
     values: &mut Vec<T>,
     start: usize,
-    validity: &Validity<'_>,
+    validity: &Mask<'_>,
 ) -> Result<()> {
     let dense = values.len().checked_sub(start).ok_or_else(|| {
         ParquetError::InvalidInput(format!(
@@ -599,12 +529,12 @@ pub fn spread_in_place<T: Copy + Default>(
             values.len()
         ))
     })?;
-    validity.check_dense(dense)?;
-    let (len, valid) = (validity.len, validity.valid);
+    let validity = &checked_dense(validity, dense)?;
+    let (len, valid) = (validity.len(), validity.valid());
     reserve(values, len - valid)?;
     // SAFETY: `start <= values.len()`
     let p = unsafe { values.as_mut_ptr().add(start) };
-    let chunks = validity.chunks();
+    let chunks = chunks(validity);
     let words = chunks.chunk_len();
 
     #[cfg(target_arch = "x86_64")]
@@ -726,7 +656,7 @@ unsafe fn spread_word_back<T: Copy + Default>(
 pub fn spread_offsets_in_place<O: Offset>(
     offsets: &mut Vec<O>,
     start: usize,
-    validity: &Validity<'_>,
+    validity: &Mask<'_>,
 ) -> Result<()> {
     let dense = offsets
         .len()
@@ -738,12 +668,12 @@ pub fn spread_offsets_in_place<O: Offset>(
                 offsets.len()
             ))
         })?;
-    validity.check_dense(dense)?;
-    let (len, valid) = (validity.len, validity.valid);
+    let validity = &checked_dense(validity, dense)?;
+    let (len, valid) = (validity.len(), validity.valid());
     reserve(offsets, len - valid)?;
     // SAFETY: `start < offsets.len()`
     let q = unsafe { offsets.as_mut_ptr().add(start) };
-    let chunks = validity.chunks();
+    let chunks = chunks(validity);
     let words = chunks.chunk_len();
 
     // SAFETY: `q` is writable for `len + 1` offsets after the reserve, of
@@ -817,7 +747,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::test_sizes::{StdRng, or_miri};
     use crate::validity::tests::mixed_validity;
-    use arrow_buffer::BooleanBufferBuilder;
+    use par1_ir::bitmap::BitBufferBuilder;
     use rand::prelude::*;
 
     /// Random validity of `n` slots after `shift` bits, as a bitmap and bools.
@@ -831,7 +761,7 @@ pub(crate) mod tests {
         for v in &mut all[..shift] {
             *v = rng.random();
         }
-        let mut b = BooleanBufferBuilder::new(shift + n);
+        let mut b = BitBufferBuilder::new(shift + n);
         b.append_slice(&all);
         // Trailing bytes past the bits must not matter
         let mut bits = b.as_slice().to_vec();
@@ -850,14 +780,20 @@ pub(crate) mod tests {
 
     #[test]
     fn validity_bounds() {
-        assert!(Validity::new(&[0xff], 0, 8).is_ok());
-        assert!(Validity::new(&[0xff], 1, 8).is_err());
-        assert!(Validity::new(&[], 0, 0).is_ok());
-        assert!(Validity::new(&[], usize::MAX, 1).is_err());
-        assert!(Validity::new(&[0xff; 2], 3, usize::MAX).is_err());
-        assert_eq!(Validity::new(&[0b1011], 1, 3).unwrap().valid(), 2);
-        let b = BooleanBuffer::from(vec![true, false, true]).slice(1, 2);
-        assert_eq!(Validity::from(&b).valid(), 1);
+        assert!(Mask::new(&[0xff], 0, 8).is_ok());
+        assert!(Mask::new(&[0xff], 1, 8).is_err());
+        assert!(Mask::new(&[], 0, 0).is_ok());
+        assert!(Mask::new(&[], usize::MAX, 1).is_err());
+        assert!(Mask::new(&[0xff; 2], 3, usize::MAX).is_err());
+        assert_eq!(Mask::new(&[0b1011], 1, 3).unwrap().valid(), 2);
+        assert_eq!(
+            Mask::new(&[0b101], 0, 3)
+                .unwrap()
+                .window(1, 2)
+                .unwrap()
+                .valid(),
+            1
+        );
     }
 
     fn model<T: Copy + Default>(dense: &[T], valid: &[bool]) -> Vec<T> {
@@ -874,7 +810,7 @@ pub(crate) mod tests {
         for _ in 0..or_miri(600, 12) {
             let n = lengths(&mut rng);
             let (bits, shift, valid) = random_validity(&mut rng, n);
-            let validity = Validity::new(&bits, shift, n).unwrap();
+            let validity = Mask::new(&bits, shift, n).unwrap();
             let count = valid.iter().filter(|&&v| v).count();
             assert_eq!(validity.valid(), count);
             let dense: Vec<u64> = (0..count).map(|_| rng.random_range(1..u64::MAX)).collect();
@@ -918,7 +854,7 @@ pub(crate) mod tests {
         ) {
             let n = rng.random_range(0..or_miri(5000, 1500));
             let (bits, shift, valid) = random_validity(rng, n);
-            let validity = Validity::new(&bits, shift, n).unwrap();
+            let validity = Mask::new(&bits, shift, n).unwrap();
             let dense: Vec<T> = (0..validity.valid()).map(&value).collect();
             let expected = model(&dense, &valid);
             let mut out = vec![value(9999)];
@@ -946,11 +882,13 @@ pub(crate) mod tests {
         for _ in 0..or_miri(300, 15) {
             let total = rng.random_range(0..600);
             let all: Vec<bool> = (0..total).map(|_| rng.random_bool(0.6)).collect();
-            let buffer = BooleanBuffer::from(all.clone());
+            let buffer = crate::validity::tests::bitmap(&all);
             let start = rng.random_range(0..=total);
             let len = rng.random_range(0..=total - start);
-            let sliced = buffer.slice(start, len);
-            let validity = Validity::from(&sliced);
+            let validity = Mask::new(buffer.as_slice(), 0, total)
+                .unwrap()
+                .window(start, len)
+                .unwrap();
             let valid = &all[start..start + len];
             assert_eq!(validity.len(), len);
             assert_eq!(validity.valid(), valid.iter().filter(|&&v| v).count());
@@ -975,9 +913,22 @@ pub(crate) mod tests {
 
     /// Contract A: on every error the outputs are as they were.
     #[test]
+    fn a_cached_count_cannot_authorize_dense_reads() {
+        let mask = Mask::with_valid(&[0b11], 0, 2, 1).unwrap();
+        let mut out = vec![5i32];
+        assert!(spread(&[7], &mask, &mut out).is_err());
+        assert_eq!(out, [5]);
+        assert!(spread_in_place(&mut out, 0, &mask).is_err());
+        assert_eq!(out, [5]);
+        let mut offsets = vec![0i32, 1];
+        assert!(spread_offsets_in_place(&mut offsets, 0, &mask).is_err());
+        assert_eq!(offsets, [0, 1]);
+    }
+
+    #[test]
     fn errors_leave_outputs_unchanged() {
         let bits = [0b1011_0110u8; 4];
-        let validity = Validity::new(&bits, 1, 30).unwrap();
+        let validity = Mask::new(&bits, 1, 30).unwrap();
         let mut out = vec![1u64, 2];
         assert!(spread(&[5; 3], &validity, &mut out).is_err());
         assert_eq!(out, [1, 2]);
@@ -997,7 +948,7 @@ pub(crate) mod tests {
         for _ in 0..or_miri(600, 20) {
             let n = lengths(&mut rng);
             let (bits, shift, valid) = random_validity(&mut rng, n);
-            let validity = Validity::new(&bits, shift, n).unwrap();
+            let validity = Mask::new(&bits, shift, n).unwrap();
             let count = validity.valid();
             let base = rng.random_range(0..100i32);
             let mut dense = vec![base];

@@ -25,6 +25,7 @@
 use std::mem::MaybeUninit;
 
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::Mask;
 use par1_ir::Offset;
 use par1_ir::buffer::SharedBuffer;
 
@@ -33,7 +34,7 @@ use crate::bitpack::avx2::{self, MAX_WIDTH};
 use crate::bitpack::{Lanes, Whole32, unpack_into, unpack32, unpack32_with, with_bit_width};
 use crate::buffers::{ByteOut, as_uninit, offset_room, reserve};
 use crate::rle::{HybridDecoder, Run};
-use crate::spread::{Validity, scatter};
+use crate::spread::{checked_dense, exact_mask, scatter};
 
 /// Indices unpacked at a time from a bit-packed run.
 const BLOCK: usize = 256;
@@ -192,19 +193,13 @@ fn gather_with<S: Source + ?Sized>(dict: &S, indices: &[u32], out: &mut Vec<S::O
 fn gather_spaced_with<S: Source + ?Sized>(
     dict: &S,
     indices: &[u32],
-    validity: &Validity<'_>,
+    validity: &Mask<'_>,
     out: &mut Vec<S::Out>,
 ) -> Result<()>
 where
     S::Out: Default,
 {
-    if indices.len() != validity.valid() {
-        return Err(ParquetError::InvalidInput(format!(
-            "{} dictionary indices for {} valid slots",
-            indices.len(),
-            validity.valid()
-        )));
-    }
+    let validity = &checked_dense(validity, indices.len())?;
     check_indices(indices, dict.len())?;
     let len = validity.len();
     reserve(out, len)?;
@@ -420,7 +415,7 @@ fn decode_checked_block(
 fn decode_spaced_with<S: Source + ?Sized>(
     indices: &mut HybridDecoder<'_>,
     dict: &S,
-    validity: &Validity<'_>,
+    validity: &Mask<'_>,
     out: &mut Vec<S::Out>,
 ) -> Result<()>
 where
@@ -441,7 +436,8 @@ where
     let mut block = [0u32; SPACED_BLOCK];
     let mut at = 0;
     while at < len {
-        let part = validity.slice(at, (len - at).min(SPACED_BLOCK));
+        let part = validity.window(at, (len - at).min(SPACED_BLOCK))?;
+        let part = exact_mask(&part)?;
         let block = &mut block[..part.valid()];
         decode_checked_block(indices, dict.len(), block)?;
         // SAFETY: `dst` is writable for the `len` slots after the reserve, of
@@ -473,7 +469,7 @@ where
 unsafe fn decode_dense_spaced<S: Source + ?Sized>(
     indices: &mut HybridDecoder<'_>,
     dict: &S,
-    validity: &Validity<'_>,
+    validity: &Mask<'_>,
     dst: *mut S::Out,
 ) -> Result<()>
 where
@@ -483,7 +479,8 @@ where
     let mut buf = [MaybeUninit::<S::Out>::uninit(); SPACED_BLOCK];
     let mut at = 0;
     while at < len {
-        let part = validity.slice(at, (len - at).min(SPACED_BLOCK));
+        let part = validity.window(at, (len - at).min(SPACED_BLOCK))?;
+        let part = exact_mask(&part)?;
         let dense = &mut buf[..part.valid()];
         decode_to(indices, dict, dense)?;
         // SAFETY: `dst` is writable for the `len` slots, of which `part`
@@ -508,7 +505,7 @@ pub fn gather<T: Copy>(dict: &[T], indices: &[u32], out: &mut Vec<T>) -> Result<
 pub fn gather_spaced<T: Copy + Default>(
     dict: &[T],
     indices: &[u32],
-    validity: &Validity<'_>,
+    validity: &Mask<'_>,
     out: &mut Vec<T>,
 ) -> Result<()> {
     gather_spaced_with(dict, indices, validity, out)
@@ -531,7 +528,7 @@ pub fn decode_dict<T: Copy>(
 pub fn decode_dict_spaced<T: Copy + Default>(
     indices: &mut HybridDecoder<'_>,
     dict: &[T],
-    validity: &Validity<'_>,
+    validity: &Mask<'_>,
     out: &mut Vec<T>,
 ) -> Result<()> {
     decode_spaced_with(indices, dict, validity, out)
@@ -713,7 +710,7 @@ pub fn decode_dict_views_spaced(
     indices: &mut HybridDecoder<'_>,
     dict: &ViewDictionary,
     shift: u32,
-    validity: &Validity<'_>,
+    validity: &Mask<'_>,
     out: &mut Vec<u128>,
 ) -> Result<()> {
     match unshifted(dict, shift) {
@@ -1139,7 +1136,7 @@ mod tests {
         for _ in 0..or_miri(400, 6) {
             let n = rng.random_range(0..1500);
             let (bits, shift, valid) = random_validity(&mut rng, n);
-            let validity = Validity::new(&bits, shift, n).unwrap();
+            let validity = Mask::new(&bits, shift, n).unwrap();
             let dict: Vec<u128> = (0..rng.random_range(1..50)).map(|_| rng.random()).collect();
             let indices = random_indices(&mut rng, validity.valid(), dict.len());
             let want = model(&dict, &indices, Some(&valid));
@@ -1396,7 +1393,7 @@ mod tests {
 
             let len = rng.random_range(0..600);
             let (bits, off, valid) = random_validity(&mut rng, len);
-            let validity = Validity::new(&bits, off, len).unwrap();
+            let validity = Mask::new(&bits, off, len).unwrap();
             let indices = random_indices(&mut rng, validity.valid(), dict.len());
             let (stream, bit_width) = encoded(&indices, dict.len());
             let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
@@ -1564,7 +1561,7 @@ mod tests {
                     3 => {
                         // At most `k <= n - pos` valid slots
                         let (vbits, voff, valid) = random_validity(&mut rng, k);
-                        let validity = Validity::new(&vbits, voff, k).unwrap();
+                        let validity = Mask::new(&vbits, voff, k).unwrap();
                         let k = validity.valid();
                         let window = &values[pos..pos + k];
                         let mut out = Vec::new();
@@ -1892,7 +1889,7 @@ mod tests {
         for n in [6, 19, 100, usize::MAX / 32, usize::MAX] {
             // 2^62 bytes of `u64` values or `i64` offsets
             let huge_fails = crate::buffers::HUGE_RESERVATIONS_FAIL || n != usize::MAX / 32;
-            let validity = Validity::new(&validity_bits, 0, n.min(2000)).unwrap();
+            let validity = Mask::new(&validity_bits, 0, n.min(2000)).unwrap();
             let mut a = vec![1u64];
             if huge_fails {
                 assert!(decode_dict(&mut fresh(), &fixed, n, &mut a).is_err());
@@ -1913,7 +1910,7 @@ mod tests {
         let bad = [0u32, 2, 3];
         let mut a = vec![1u64];
         assert!(gather(&fixed, &bad, &mut a).is_err());
-        let validity = Validity::new(&validity_bits, 0, 3).unwrap();
+        let validity = Mask::new(&validity_bits, 0, 3).unwrap();
         assert!(gather_spaced(&fixed, &bad, &validity, &mut a).is_err());
         assert!(gather_spaced(&fixed, &bad[..2], &validity, &mut a).is_err());
         assert_eq!(a, [1]);

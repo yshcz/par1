@@ -68,10 +68,11 @@ use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_schema::DataType;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
+use par1_ir::Mask;
 use par1_kernel::dict::keys::{Key, decode_keys};
 use par1_kernel::dict::{ByteDictionary, FixedDictionary};
 use par1_kernel::rle::HybridDecoder;
-use par1_kernel::spread::{Validity, spread_in_place};
+use par1_kernel::spread::spread_in_place;
 
 use super::value::{
     DictEmit, Dictionary, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage, Slots,
@@ -209,11 +210,7 @@ impl KeyBuf {
 
     /// Appends one key per slot of `validity`: the next index of `indices`
     /// at a valid slot, 0 at a null one.
-    fn decode_spaced(
-        &mut self,
-        ix: &mut Indices<'_, DictPage>,
-        validity: &Validity<'_>,
-    ) -> Result<()> {
+    fn decode_spaced(&mut self, ix: &mut Indices<'_, DictPage>, validity: &Mask<'_>) -> Result<()> {
         let len = ix.dict.len;
         with_keys!(self, v: _K => {
             let start = v.len();

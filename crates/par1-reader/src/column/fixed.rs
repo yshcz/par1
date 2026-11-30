@@ -14,6 +14,7 @@ use arrow_schema::DataType;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
+use par1_ir::Mask;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
@@ -24,7 +25,7 @@ use par1_kernel::plain::PlainValue;
 use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit, MAX_DECIMAL_LEN};
 use par1_kernel::plain::decode_bytes;
 use par1_kernel::rle::{HybridDecoder, RleBoolDecoder};
-use par1_kernel::spread::{Validity, spread_in_place};
+use par1_kernel::spread::spread_in_place;
 #[cfg(target_endian = "little")]
 use par1_kernel::validity::compact_copy_into;
 
@@ -71,7 +72,7 @@ pub(super) trait Plain: Send + Sync + 'static {
     fn decode_spaced(
         &self,
         input: &[u8],
-        validity: &Validity<'_>,
+        validity: &Mask<'_>,
         out: &mut Vec<Self::T>,
     ) -> Result<usize> {
         let start = out.len();
@@ -399,12 +400,7 @@ impl<P: Stored + ArrowNativeType> Plain for Native<P> {
     }
 
     #[inline]
-    fn decode_spaced(
-        &self,
-        input: &[u8],
-        validity: &Validity<'_>,
-        out: &mut Vec<P>,
-    ) -> Result<usize> {
+    fn decode_spaced(&self, input: &[u8], validity: &Mask<'_>, out: &mut Vec<P>) -> Result<usize> {
         plain::decode_spaced(input, validity, out)
     }
 
@@ -480,12 +476,7 @@ where
     }
 
     #[inline]
-    fn decode_spaced(
-        &self,
-        input: &[u8],
-        validity: &Validity<'_>,
-        out: &mut Vec<T>,
-    ) -> Result<usize> {
+    fn decode_spaced(&self, input: &[u8], validity: &Mask<'_>, out: &mut Vec<T>) -> Result<usize> {
         plain::decode_map_spaced(input, validity, out, self.f)
     }
 
@@ -585,7 +576,7 @@ impl Plain for NarrowI64 {
     fn decode_spaced(
         &self,
         input: &[u8],
-        validity: &Validity<'_>,
+        validity: &Mask<'_>,
         out: &mut Vec<i32>,
     ) -> Result<usize> {
         self.check(input, validity.valid())?;
@@ -1517,7 +1508,7 @@ impl<K: Plain, A: ArrowPrimitiveType> Fixed<K, A> {
             return Ok(());
         }
         let bits = ctx.scratch.as_slice();
-        let validity = Validity::new(bits, 0, sel.len())?;
+        let validity = Mask::new(bits, 0, sel.len())?;
         let scratch = &mut self.nullable_plain;
         scratch.clear();
         *pos += self
@@ -1571,7 +1562,7 @@ impl<K: Plain, A: ArrowPrimitiveType> Fixed<K, A> {
                 None
             } else {
                 let bits = scratch.as_slice();
-                spread_in_place(&mut self.values, start, &Validity::new(bits, 0, len)?)?;
+                spread_in_place(&mut self.values, start, &Mask::new(bits, 0, len)?)?;
                 Some(bits)
             };
             compact_other_selection(
