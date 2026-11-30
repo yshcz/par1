@@ -406,19 +406,17 @@ fn read_statistics(r: &mut Reader<'_>, t: Type) -> DecodeResult<Statistics> {
     };
     let count = |v: Option<i64>| u64::try_from(v?).ok();
 
-    let mut stats = Statistics::new(min, max)
+    // Without explicit exactness flags, numeric values are treated as exact
+    // and byte arrays as bounds (which may be truncated); the flags
+    // themselves are kept as read, absent ones included.
+    let assumed_exact = fixed_width(t).is_some();
+    Ok(Statistics::new(min, max)
         .with_distinct_count(count(distinct_count))
         .with_null_count(count(null_count))
         .with_min_max_encoding(encoding)
-        .with_nan_count(count(nan_count));
-    // Without explicit exactness flags, numeric values are treated as exact
-    // and byte arrays as bounds (which may be truncated).
-    let default_exact = fixed_width(t).is_some();
-    if !min_exact.unwrap_or(default_exact) {
-        stats = stats.with_min_is_exact(false);
-    }
-    if !max_exact.unwrap_or(default_exact) {
-        stats = stats.with_max_is_exact(false);
-    }
-    Ok(stats)
+        .with_nan_count(count(nan_count))
+        .with_min_is_exact(min_exact.unwrap_or(assumed_exact))
+        .with_raw_min_is_exact(min_exact)
+        .with_max_is_exact(max_exact.unwrap_or(assumed_exact))
+        .with_raw_max_is_exact(max_exact))
 }
