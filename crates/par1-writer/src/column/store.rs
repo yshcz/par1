@@ -5,7 +5,7 @@
 //! storage and once to the file. A page lies within one segment, except
 //! that its values can be a buffer of the input array instead.
 
-use arrow_buffer::Buffer;
+use par1_ir::buffer::SharedBuffer;
 
 use par1_compress::SegmentBuf;
 
@@ -39,11 +39,11 @@ pub(crate) struct ChunkStore {
     /// Bytes in `spans`.
     len: usize,
     /// Page values that are slices of input arrays, kept alive here.
-    referred: Vec<Buffer>,
+    referred: Vec<SharedBuffer>,
     /// Recycled segments, keeping their high-water mark of initialized bytes.
     pool: Vec<SegmentBuf>,
     spare_spans: Vec<Span>,
-    spare_referred: Vec<Buffer>,
+    spare_referred: Vec<SharedBuffer>,
     /// Bytes of the previous chunk, to size the first segment.
     hint: usize,
 }
@@ -120,7 +120,7 @@ impl ChunkStore {
 
     /// Records `values` as the values of the page pushed last, which holds
     /// its header and levels.
-    pub(crate) fn push_referred(&mut self, values: Buffer) {
+    pub(crate) fn push_referred(&mut self, values: SharedBuffer) {
         self.len += values.len();
         self.spans.push(Span::Referred(self.referred.len()));
         self.referred.push(values);
@@ -174,7 +174,7 @@ pub(crate) struct ChunkParts {
     pub(crate) segments: Vec<Vec<u8>>,
     /// The pages in file order.
     pub(crate) spans: Vec<Span>,
-    pub(crate) referred: Vec<Buffer>,
+    pub(crate) referred: Vec<SharedBuffer>,
 }
 
 impl ChunkParts {
@@ -186,7 +186,7 @@ impl ChunkParts {
                 start,
                 end,
             } => &self.segments[segment][start..end],
-            Span::Referred(i) => &self.referred[i],
+            Span::Referred(i) => self.referred[i].bytes(),
         }
     }
 }
@@ -205,7 +205,7 @@ mod tests {
         let s = store.reserve(10);
         s.extend_from_slice(&[2; 10]);
         store.push_page(32, 40);
-        store.push_referred(Buffer::from(vec![3u8; 7]));
+        store.push_referred(SharedBuffer::from(vec![3u8; 7]));
         store.push_page(40, 40);
         assert_eq!(store.len(), 40);
         let parts = store.take();

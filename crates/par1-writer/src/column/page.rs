@@ -14,7 +14,9 @@
 //! of a Data Page v2, its uncompressed levels and its values, compressed or
 //! not. The gap bounds of the headers include the CRC field.
 
-use arrow_buffer::Buffer;
+use par1_ir::buffer::SharedBuffer;
+
+use super::input::{Borrowed, validity};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{Compression, Encoding};
@@ -101,7 +103,7 @@ struct PageBody {
     values: ValuesPage,
     /// The values of the body, if they are not in the segment but in the
     /// input array: the body is the segment's bytes, then these.
-    referred: Option<Buffer>,
+    referred: Option<SharedBuffer>,
 }
 
 /// The levels of a column's data pages.
@@ -204,7 +206,7 @@ impl PageWriter {
         self.levels.clear();
         let body = body?;
         let buf = store.current();
-        let referred = body.referred.as_ref().map_or(&[][..], |b| b.as_slice());
+        let referred = body.referred.as_ref().map_or(&[][..], SharedBuffer::bytes);
         let stored = buf.len() - body.body_start + referred.len();
         // Every body path ends here with the stored body at the end of the
         // segment, just written, followed by the referred values if any.
@@ -271,10 +273,10 @@ impl PageWriter {
 
     fn push_flat_levels(&mut self, segments: &[Segment]) {
         for s in segments {
-            match s.array.nulls() {
+            match validity(&s.array) {
                 Some(n) if s.nulls > 0 => {
                     self.levels
-                        .push_bitmap(n.validity(), n.offset() + s.offset, s.len);
+                        .push_bitmap(n.bytes(), n.offset() + s.offset, s.len);
                 }
                 _ => self.levels.push_constant(true, s.len),
             }
@@ -301,8 +303,12 @@ impl PageWriter {
         };
 
         let borrowed = borrowed.map(|(bytes, values)| {
-            let referred = referable(&page.segments[0], bytes);
-            let copied = if referred.is_some() { &[][..] } else { bytes };
+            let referred = referable(&page.segments[0], &bytes);
+            let copied = if referred.is_some() {
+                &[][..]
+            } else {
+                bytes.bytes()
+            };
             (copied, referred, values)
         });
 
@@ -353,7 +359,8 @@ impl PageWriter {
             offset,
             start,
             body_start,
-            uncompressed_len: seg.len() - body_start + referred.as_ref().map_or(0, Buffer::len),
+            uncompressed_len: seg.len() - body_start
+                + referred.as_ref().map_or(0, SharedBuffer::len),
             levels_v2,
             is_compressed: false,
             values,
@@ -389,7 +396,7 @@ impl PageWriter {
         };
 
         let (input, values): (&[u8], ValuesPage) = match borrowed {
-            Some((bytes, values)) => (bytes, values),
+            Some((bytes, values)) => (bytes.bytes(), values),
             None => {
                 let values_bound = values.encoded_page_bound(page.values());
                 let scratch = &mut self.scratch;
@@ -609,23 +616,10 @@ fn page_crc(body: &[u8]) -> u32 {
 /// allocation that the buffer keeps alive: a small slice of a large array
 /// is copied rather than keeping the whole array until the row group is
 /// written.
-fn referable(segment: &Segment, bytes: &[u8]) -> Option<Buffer> {
-    let array = segment.array.as_ref();
-    let data = array.to_data();
-    let start = bytes.as_ptr() as usize;
-    let (buffer, offset) = data.buffers().iter().find_map(|b| {
-        let offset = start.checked_sub(b.as_ptr() as usize)?;
-        (offset + bytes.len() <= b.len()).then_some((b, offset))
-    })?;
-
-    // The bytes of the array's values, at the segment's bytes per value
-    let covered = array.len() as u128 * bytes.len() as u128 / segment.len.max(1) as u128;
-
-    if covered * 2 < buffer.capacity() as u128 {
-        return None;
-    }
-
-    Some(buffer.slice_with_length(offset, bytes.len()))
+fn referable(segment: &Segment, bytes: &Borrowed<'_>) -> Option<SharedBuffer> {
+    let covered =
+        segment.array.len() as u128 * bytes.bytes().len() as u128 / segment.len.max(1) as u128;
+    bytes.refer(covered)
 }
 
 /// Writes the encoded levels as Data Page v1 level blocks.

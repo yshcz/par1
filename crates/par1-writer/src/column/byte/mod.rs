@@ -11,14 +11,14 @@ use par1_format::errors::Result;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::Statistics;
 use par1_format::types::{ConvertedType, Encoding, LogicalType};
-use par1_ir::Mask;
+use par1_ir::{IrColumn, Mask};
 
+use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
 use super::dict_input::Cached;
 use super::dictionary::{AbandonPolicy, Dictionary};
 use super::input::{dictionary_values, validity};
 use super::values::{Decision, PageStats, Step, ValueEncoder, ValuesPage};
-use super::{PreparedInput, Segment};
 use crate::properties::{EnabledStatistics, WriterProperties};
 use crate::stats::{IndexOrder, bytes_greater};
 use delta::{DeltaSource, Fallback};
@@ -236,8 +236,8 @@ impl ByteArrayEncoder {
                 out.reserve(self.page_bytes + PLAIN_SLACK);
 
                 for seg in segments {
-                    let nulls = validity(seg.array.native()?).filter(|_| seg.nulls > 0);
-                    with_source!(seg.array.native()?, src => {
+                    let nulls = validity(seg.array.as_ref()).filter(|_| seg.nulls > 0);
+                    with_source!(seg.array.as_ref(), src => {
                         let acc = want_stats.then_some(&mut acc);
                         src.encode_valid(nulls, seg.offset, seg.len, out, acc, &mut self.gather)?;
                         if let Some(hashes) = &mut self.hashes {
@@ -251,9 +251,9 @@ impl ByteArrayEncoder {
 
                 for bytes in [false, true] {
                     for seg in segments {
-                        let nulls = validity(seg.array.native()?).filter(|_| seg.nulls > 0);
+                        let nulls = validity(seg.array.as_ref()).filter(|_| seg.nulls > 0);
 
-                        with_source!(seg.array.native()?, src => {
+                        with_source!(seg.array.as_ref(), src => {
                             let (o, l) = (seg.offset, seg.len);
                             src.put_length(encoder, out, bytes, nulls, o, l, &mut self.gather)?;
 
@@ -303,12 +303,7 @@ impl ByteArrayEncoder {
 
 impl ValueEncoder for ByteArrayEncoder {
     /// The entries of a dictionary are checked once while the input shares it.
-    fn uses_native_input(&self) -> bool {
-        true
-    }
-
-    fn check_array(&mut self, array: &PreparedInput) -> Result<()> {
-        let array = array.native()?;
+    fn check_array(&mut self, array: &IrColumn) -> Result<()> {
         let Some(entries) = dictionary_values(array) else {
             return with_source!(array, src => src.validate(array.len(), validity(array)));
         };
@@ -330,14 +325,7 @@ impl ValueEncoder for ByteArrayEncoder {
         self.dict.page_rows()
     }
 
-    fn step(
-        &mut self,
-        array: &PreparedInput,
-        offset: usize,
-        rows: usize,
-        force: bool,
-    ) -> Result<Step> {
-        let array = array.native()?;
+    fn step(&mut self, array: &IrColumn, offset: usize, rows: usize, force: bool) -> Result<Step> {
         let nulls = validity(array);
         with_source!(array, src => self.step_with(&src, nulls, offset, rows, force))
     }
@@ -878,15 +866,11 @@ mod tests {
             .collect();
 
         let arrow: ArrayRef = Arc::new(StringArray::from(values));
-        let native = Arc::new(
+        let array = Arc::new(
             par1_arrow::InputAdapter::default()
                 .column(arrow.as_ref())
                 .unwrap(),
         );
-        let array = super::PreparedInput {
-            arrow,
-            native: Some(Arc::clone(&native)),
-        };
 
         for encoding in [
             Encoding::PLAIN,
@@ -909,7 +893,7 @@ mod tests {
                 assert_eq!(
                     values,
                     (offset..offset + len)
-                        .filter(|&i| super::validity(&native).is_none_or(|mask| mask.is_valid(i)))
+                        .filter(|&i| super::validity(&array).is_none_or(|mask| mask.is_valid(i)))
                         .count()
                 );
                 let nulls = len - values;

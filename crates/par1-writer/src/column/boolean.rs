@@ -19,6 +19,7 @@ use par1_ir::column::{ColumnData, Values};
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
 use super::encoding::fallback_encoding;
+use super::input::{Borrowed, borrow, invalid, valid_values, validity};
 use super::values::{PageStats, Step, ValueEncoder, ValuesPage, page_row_limit, plain_page_rows};
 use crate::properties::{EnabledStatistics, WriterProperties};
 use crate::stats::{IndexOrder, bytes_greater};
@@ -73,41 +74,23 @@ impl BoolEncoder {
 fn downcast_bool(array: &IrColumn) -> Result<&Values<u8>> {
     match array.data() {
         ColumnData::Boolean(values) => Ok(values),
-        _ => Err(ParquetError::InvalidInput(
-            "expected Boolean leaf storage".into(),
-        )),
+        _ => Err(invalid("Boolean")),
     }
 }
 
 impl ValueEncoder for BoolEncoder {
-    fn uses_native_input(&self) -> bool {
-        true
-    }
-
-    fn check_array(&mut self, array: &super::PreparedInput) -> Result<()> {
-        downcast_bool(array.native()?).map(drop)
+    fn check_array(&mut self, array: &IrColumn) -> Result<()> {
+        downcast_bool(array).map(drop)
     }
 
     fn page_rows(&self) -> usize {
         self.page_rows
     }
 
-    fn step(
-        &mut self,
-        array: &super::PreparedInput,
-        offset: usize,
-        rows: usize,
-        _force: bool,
-    ) -> Result<Step> {
-        let array = array.native()?;
+    fn step(&mut self, array: &IrColumn, offset: usize, rows: usize, _force: bool) -> Result<Step> {
         Ok(Step::Took {
             rows,
-            values: array.nulls().map_or(Ok(rows), |nulls| {
-                nulls
-                    .mask()
-                    .window(offset, rows)
-                    .map(|mask| mask.valid_count())
-            })?,
+            values: valid_values(validity(array), offset, rows),
         })
     }
 
@@ -185,7 +168,7 @@ impl ValueEncoder for BoolEncoder {
         &mut self,
         segments: &'a [Segment],
         null_count: usize,
-    ) -> Result<Option<(&'a [u8], ValuesPage)>> {
+    ) -> Result<Option<(Borrowed<'a>, ValuesPage)>> {
         if self.rle.is_some() {
             return Ok(None);
         }
@@ -198,19 +181,18 @@ impl ValueEncoder for BoolEncoder {
             return Ok(None);
         }
 
-        let array = s.array.native()?;
-        let values = downcast_bool(array)?;
-        let start = array.offset() + s.offset;
+        let values = downcast_bool(&s.array)?;
+        let start = s.array.offset() + s.offset;
 
         if !start.is_multiple_of(8) || !s.len.is_multiple_of(8) {
             return Ok(None);
         }
 
-        let Some(bytes) = values.bytes().get(start / 8..(start + s.len) / 8) else {
+        let Some(bytes) = borrow(values, start / 8..(start + s.len) / 8) else {
             return Ok(None);
         };
         let valid = s.len;
-        let ones = count_ones(bytes);
+        let ones = count_ones(bytes.bytes());
 
         if let Some(hashes) = &mut self.hashes {
             if ones > 0 {
@@ -300,15 +282,10 @@ impl ValueEncoder for BoolEncoder {
 fn encode_plain(segments: &[Segment], out: &mut Vec<u8>) -> Result<(usize, usize)> {
     let mut bits = BitAppender::new(out);
     for s in segments {
-        let array = s.array.native()?;
-        let values = downcast_bool(array)?.bytes();
-        let start = array.offset() + s.offset;
+        let values = downcast_bool(&s.array)?.bytes();
+        let start = s.array.offset() + s.offset;
 
-        match array
-            .nulls()
-            .map(par1_ir::IrNulls::mask)
-            .filter(|_| s.nulls > 0)
-        {
+        match validity(&s.array).filter(|_| s.nulls > 0) {
             None => bits.copy(values, start, s.len),
             Some(n) => bits.compact(values, n.bytes(), start, n.offset() + s.offset, s.len),
         }
@@ -327,15 +304,10 @@ fn encode_rle(
     rle.begin(out);
     let mut ones = 0;
     for s in segments {
-        let array = s.array.native()?;
-        let values = downcast_bool(array)?.bytes();
-        let start = array.offset() + s.offset;
+        let values = downcast_bool(&s.array)?.bytes();
+        let start = s.array.offset() + s.offset;
 
-        match array
-            .nulls()
-            .map(par1_ir::IrNulls::mask)
-            .filter(|_| s.nulls > 0)
-        {
+        match validity(&s.array).filter(|_| s.nulls > 0) {
             None => {
                 rle.push_bitmap(out, values, start, s.len);
                 ones += count_set_bits(values, start, s.len);

@@ -265,9 +265,9 @@ fn input_is_released_when_its_row_group_is_written() {
     // two pages of the batch.
     writer.write(&batch).unwrap();
     assert_eq!(writer.flushed_row_groups().len(), 1);
-    assert_eq!(buffer.strong_count(), 4);
-    drop(batch);
     assert_eq!(buffer.strong_count(), 3);
+    drop(batch);
+    assert_eq!(buffer.strong_count(), 2);
     writer.flush().unwrap();
     assert_eq!(buffer.strong_count(), 1);
     writer.close().unwrap();
@@ -289,10 +289,10 @@ fn chunks_keep_their_input_until_recycled_or_dropped() {
         encoders[0].write(&leaves[0]).unwrap();
         let mut chunk = encoders[0].finish_chunk().unwrap();
         // The leaf, and the chunk's pages of 20,000, 20,000 and 10,000 rows
-        assert_eq!(buffer.strong_count(), 5);
+        assert_eq!(buffer.strong_count(), 3);
         writer.append_chunk(&mut chunk).unwrap();
         writer.close_row_group().unwrap();
-        assert_eq!(buffer.strong_count(), 5);
+        assert_eq!(buffer.strong_count(), 3);
 
         match recycle {
             true => encoders[0].recycle(chunk),
@@ -318,8 +318,7 @@ fn small_slices_of_large_arrays_are_copied() {
         let mut writer = ParquetWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
         writer.write(&batch).unwrap();
         drop(batch);
-        let pages = len / 20_000;
-        let expected = if referred { 2 + pages } else { 2 };
+        let expected = if referred { 3 } else { 2 };
         assert_eq!(buffer.strong_count(), expected, "{offset} {len}");
         writer.close().unwrap();
         assert_eq!(buffer.strong_count(), 2);
@@ -346,7 +345,11 @@ fn boolean_pages_are_referred_from_byte_boundaries() {
             ParquetWriter::try_new(Vec::new(), Arc::clone(&schema), Some(props.clone())).unwrap();
         writer.write(&batch).unwrap();
         drop(batch);
-        assert_eq!(buffer.strong_count(), 2 + referred, "{offset} {len}");
+        assert_eq!(
+            buffer.strong_count(),
+            2 + usize::from(referred > 0),
+            "{offset} {len}"
+        );
         writer.close().unwrap();
         assert_eq!(buffer.strong_count(), 2);
     }
@@ -428,7 +431,7 @@ fn failing_sinks_end_as_with_copied_values() {
     assert!(writer.append_chunk(&mut chunk).is_err());
     assert!(chunk.close_result().is_none());
     assert!(writer.append_chunk(&mut chunk).is_err());
-    assert_eq!(buffer.strong_count(), 4);
+    assert_eq!(buffer.strong_count(), 2);
     encoders[0].recycle(chunk);
     assert_eq!(buffer.strong_count(), 1);
     assert!(writer.close_row_group().is_err());
