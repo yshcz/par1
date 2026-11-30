@@ -12,7 +12,7 @@ use par1_format::types::{ConvertedType, LogicalType, Repetition};
 
 use super::primitive::default_type;
 use super::{MAX_NESTING_DEPTH, ParquetField, ParquetFieldKind};
-use crate::schema::PARQUET_FIELD_ID_META_KEY;
+use par1_ir::schema::PARQUET_FIELD_ID_META_KEY;
 
 fn general(message: String) -> ParquetError {
     ParquetError::General(message)

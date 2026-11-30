@@ -15,7 +15,7 @@ use super::primitive::{
     accepts, binary_as_string, default_type, hinted_type, is_unannotated_binary, lossy, view_type,
 };
 use super::{ArrowSchemaOptions, FieldMatching, ParquetField, ParquetFieldKind};
-use crate::schema::PARQUET_FIELD_ID_META_KEY;
+use par1_ir::schema::PARQUET_FIELD_ID_META_KEY;
 
 /// The schema's leaves and the options, for both passes.
 pub(super) struct Context<'a> {

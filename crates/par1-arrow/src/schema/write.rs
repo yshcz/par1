@@ -18,9 +18,7 @@ use par1_format::types::{ConvertedType, LogicalType, Repetition, TimeUnit, Type 
 /// The key of the key-value pair that holds the embedded Arrow schema.
 pub const ARROW_SCHEMA_META_KEY: &str = "ARROW:schema";
 
-/// The Arrow field metadata key whose integer value becomes the Parquet
-/// field id.
-pub const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
+pub use par1_ir::schema::PARQUET_FIELD_ID_META_KEY;
 
 /// The name of the root of the Parquet schema when none is given.
 pub const DEFAULT_SCHEMA_ROOT: &str = "arrow_schema";
