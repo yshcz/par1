@@ -3,9 +3,7 @@
 //! them. Every loop takes a whole run, so there is no per-value dispatch.
 
 use arrow_array::types::UInt32Type;
-use arrow_array::{
-    Array, BinaryViewArray, DictionaryArray, GenericByteArray, OffsetSizeTrait, StringViewArray,
-};
+use arrow_array::{Array, BinaryViewArray, DictionaryArray, GenericByteArray, StringViewArray};
 use arrow_buffer::bit_chunk_iterator::BitChunks;
 use arrow_buffer::{Buffer, NullBuffer, ToByteSlice};
 use arrow_schema::DataType;
@@ -287,7 +285,7 @@ pub(crate) struct Offsets<'a, O> {
     pub(super) data: &'a [u8],
 }
 
-impl<'a, O: OffsetSizeTrait> Offsets<'a, O> {
+impl<'a, O: par1_ir::Offset> Offsets<'a, O> {
     pub(crate) fn new(offsets: &'a [O], data: &'a [u8]) -> Self {
         Self { offsets, data }
     }
@@ -298,7 +296,7 @@ impl<'a, O: OffsetSizeTrait> Offsets<'a, O> {
     }
 }
 
-impl<'a, O: OffsetSizeTrait> ByteSource<'a> for Offsets<'a, O> {
+impl<'a, O: par1_ir::Offset> ByteSource<'a> for Offsets<'a, O> {
     fn validate(&self, len: usize, nulls: Option<&NullBuffer>) -> Result<()> {
         let offsets = self.offsets.get(..len + 1).ok_or_else(|| {
             ParquetError::General("byte array offsets shorter than the array".to_string())
@@ -435,7 +433,7 @@ impl<'a, O: OffsetSizeTrait> ByteSource<'a> for Offsets<'a, O> {
     }
 }
 
-impl<O: OffsetSizeTrait> Offsets<'_, O> {
+impl<O: par1_ir::Offset> Offsets<'_, O> {
     /// Collects the ranges of the valid values of the rows `start..start + len`
     /// relative to the start of the first row, returning that start, or `None` if
     /// they do not fit `u32`.

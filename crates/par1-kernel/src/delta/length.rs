@@ -1,8 +1,8 @@
 //! `DELTA_LENGTH_BYTE_ARRAY` encoding of byte arrays: the lengths of the
 //! values `DELTA_BINARY_PACKED`, then the values back to back.
 
-use arrow_array::OffsetSizeTrait;
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::Offset;
 
 use super::binary_packed::{DeltaBitPackEncoder, DeltaLayout};
 use crate::plain::bytes::{Pairs, Spans, Window, check_offsets, check_pairs};
@@ -65,7 +65,7 @@ impl DeltaLengthEncoder {
     }
 
     /// Appends the lengths of the values `data[offsets[i]..offsets[i + 1]]`.
-    pub fn put_lengths<O: OffsetSizeTrait>(
+    pub fn put_lengths<O: Offset>(
         &mut self,
         out: &mut Vec<u8>,
         offsets: &[O],
@@ -187,7 +187,7 @@ impl DeltaLengthEncoder {
 
     /// Appends the values `data[offsets[i]..offsets[i + 1]]`, finishing the
     /// lengths on the first call.
-    pub fn put_bytes<O: OffsetSizeTrait>(
+    pub fn put_bytes<O: Offset>(
         &mut self,
         out: &mut Vec<u8>,
         offsets: &[O],
@@ -235,7 +235,7 @@ impl DeltaLengthEncoder {
     }
 
     /// Writes a page of the values of an offsets window.
-    pub fn encode<O: OffsetSizeTrait>(
+    pub fn encode<O: Offset>(
         &mut self,
         out: &mut Vec<u8>,
         offsets: &[O],

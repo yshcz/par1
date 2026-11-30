@@ -6,9 +6,8 @@ use super::hash::{
 };
 use super::prefetch;
 use crate::plain::bytes::{Pairs, Spans, Window, check_offsets, check_pairs};
-use arrow_array::OffsetSizeTrait;
-use arrow_buffer::Buffer;
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::Offset;
 
 /// Values are hashed in blocks of this many, then probed.
 const BLOCK: usize = 256;
@@ -329,7 +328,7 @@ impl ByteDictionary {
 
     /// Interns `data[offsets[i]..offsets[i + 1]]` for every `i`, appending one key per
     /// value to `keys`.
-    pub fn intern_offsets<O: OffsetSizeTrait>(
+    pub fn intern_offsets<O: Offset>(
         &mut self,
         offsets: &[O],
         data: &[u8],
@@ -691,7 +690,7 @@ impl ByteDictionary {
     pub fn intern_views(
         &mut self,
         views: &[u128],
-        buffers: &[Buffer],
+        buffers: &[impl AsRef<[u8]>],
         keys: &mut Vec<u32>,
     ) -> Result<()> {
         let base = keys.len();
@@ -744,10 +743,13 @@ impl ByteDictionary {
                 } else {
                     self.view_mid_block::<false>(chunk, buffers, out, &mut scratch, values)
                 }
-            } else if far {
-                self.view_mixed_block::<true>(chunk, buffers, out, &mut scratch)
             } else {
-                self.view_mixed_block::<false>(chunk, buffers, out, &mut scratch)
+                let values = &mut values.get_or_insert([&[]; BLOCK])[..chunk.len()];
+                if far {
+                    self.view_mixed_block::<true>(chunk, buffers, out, &mut scratch, values)
+                } else {
+                    self.view_mixed_block::<false>(chunk, buffers, out, &mut scratch, values)
+                }
             };
 
             if let Err(e) = res {
@@ -840,7 +842,7 @@ impl ByteDictionary {
     fn view_mid_block<'b, const PREFETCH: bool>(
         &mut self,
         chunk: &[u128],
-        buffers: &'b [Buffer],
+        buffers: &'b [impl AsRef<[u8]>],
         out: &mut [u32],
         Scratch { tags, words, .. }: &mut Scratch,
         values: &mut [&'b [u8]],
@@ -910,17 +912,23 @@ impl ByteDictionary {
     /// Interns a block of views containing out-of-line or >[`INLINE_LEN`] values in
     /// three decoupled loops (hash → bucket prefetch → page prefetch & verify).
     #[inline(never)]
-    fn view_mixed_block<const PREFETCH: bool>(
+    fn view_mixed_block<'b, const PREFETCH: bool>(
         &mut self,
         chunk: &[u128],
-        buffers: &[Buffer],
+        buffers: &'b [impl AsRef<[u8]>],
         out: &mut [u32],
         Scratch { tags, words, found }: &mut Scratch,
+        values: &mut [&'b [u8]],
     ) -> Result<()> {
         let n = chunk.len();
         let (tags, words, found) = (&mut tags[..n], &mut words[..n], &mut found[..n]);
         let (seed, full) = (self.seed, self.full_hash);
-        for ((&view, t), w) in chunk.iter().zip(tags.iter_mut()).zip(words.iter_mut()) {
+        for (((&view, t), w), stored) in chunk
+            .iter()
+            .zip(tags.iter_mut())
+            .zip(words.iter_mut())
+            .zip(values.iter_mut())
+        {
             let len = view as u32 as usize;
             if len <= 12 {
                 let (a, b) = view_inline_words(view, len);
@@ -928,6 +936,9 @@ impl ByteDictionary {
                 *w = a;
             } else {
                 let value = view_value(view, len, buffers)?;
+                // Reuse this exact borrow: `AsRef` can return a different
+                // slice on a later call.
+                *stored = value;
                 let h = if len <= SHORT_LEN {
                     let (a, b) = short_words(value, 0, len);
                     hash_short(a, b, len, &seed)
@@ -976,9 +987,7 @@ impl ByteDictionary {
             let len = view as u32 as usize;
             let (start, stored_len) = (f as u32 as usize, (f >> 32) as usize);
             if len > 12 {
-                let index = (view >> 64) as u32 as usize;
-                let offset = (view >> 96) as u32 as usize;
-                let value = &buffers[index][offset..offset + len];
+                let value = values[i];
                 let eq = out[i] != NO_KEY
                     && stored_len == len
                     && page
@@ -1495,12 +1504,12 @@ fn short_eq(a: &[u8], b: &[u8]) -> bool {
     a == b
 }
 
-fn view_value(view: u128, len: usize, buffers: &[Buffer]) -> Result<&[u8]> {
+fn view_value(view: u128, len: usize, buffers: &[impl AsRef<[u8]>]) -> Result<&[u8]> {
     let index = (view >> 64) as u32 as usize;
     let offset = (view >> 96) as u32 as usize;
     buffers
         .get(index)
-        .and_then(|b| b.get(offset..offset + len))
+        .and_then(|b| b.as_ref().get(offset..offset + len))
         .ok_or_else(|| ParquetError::General("invalid byte view".to_string()))
 }
 
@@ -1509,6 +1518,7 @@ mod tests {
     use super::*;
     use crate::test_sizes::{StdRng, lengths, or_miri};
     use arrow_array::{Array, BinaryViewArray};
+    use arrow_buffer::Buffer;
     use rand::prelude::*;
     use std::collections::HashMap;
 
@@ -1549,7 +1559,7 @@ mod tests {
         }
     }
 
-    fn intern_all<O: OffsetSizeTrait>(
+    fn intern_all<O: Offset>(
         dict: &mut ByteDictionary,
         model: &mut Model,
         values: &[Vec<u8>],
@@ -2447,6 +2457,38 @@ mod tests {
     }
 
     #[test]
+    fn mixed_views_reuse_the_hashed_slice() {
+        use std::cell::Cell;
+
+        struct ChangingBuffer(Cell<usize>);
+
+        impl AsRef<[u8]> for ChangingBuffer {
+            fn as_ref(&self) -> &[u8] {
+                let call = self.0.get();
+                self.0.set(call + 1);
+                match call {
+                    0 => b"first storage",
+                    1 => b"other storage",
+                    _ => b"",
+                }
+            }
+        }
+
+        // The empty inline view forces the mixed-block path. Two long views
+        // share a buffer but resolve to distinct slices in the hash pass.
+        let buffers = [ChangingBuffer(Cell::new(0))];
+        let mut dict = ByteDictionary::new();
+        let mut keys = Vec::new();
+        dict.intern_views(&[0, 13, 13], &buffers, &mut keys)
+            .unwrap();
+        assert_eq!(buffers[0].0.get(), 2);
+        assert_eq!(dict.value(keys[0]), b"");
+        assert_eq!(dict.value(keys[1]), b"first storage");
+        assert_eq!(dict.value(keys[2]), b"other storage");
+        assert_findable(&dict);
+    }
+
+    #[test]
     fn invalid_input() {
         let mut dict = ByteDictionary::new();
         let mut keys = Vec::new();
@@ -2461,7 +2503,10 @@ mod tests {
                 .is_err()
         );
         let bad_view = 0x14 | (3u128 << 64);
-        assert!(dict.intern_views(&[bad_view], &[], &mut keys).is_err());
+        assert!(
+            dict.intern_views(&[bad_view], &[] as &[&[u8]], &mut keys)
+                .is_err()
+        );
         assert!(dict.intern_offsets::<i32>(&[], &[], &mut keys).is_ok());
         assert!(keys.is_empty());
     }

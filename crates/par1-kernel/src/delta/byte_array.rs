@@ -3,8 +3,8 @@
 //! length of the rest, both `DELTA_BINARY_PACKED`, then the rests back to
 //! back.
 
-use arrow_array::OffsetSizeTrait;
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::Offset;
 
 use super::binary_packed::{DeltaBitPackEncoder, DeltaLayout};
 use super::length::append_value;
@@ -93,12 +93,7 @@ impl DeltaByteArrayEncoder {
     }
 
     /// Appends the values `data[offsets[i]..offsets[i + 1]]`.
-    pub fn put<O: OffsetSizeTrait>(
-        &mut self,
-        out: &mut Vec<u8>,
-        offsets: &[O],
-        data: &[u8],
-    ) -> Result<()> {
+    pub fn put<O: Offset>(&mut self, out: &mut Vec<u8>, offsets: &[O], data: &[u8]) -> Result<()> {
         check_offsets(offsets, data)?;
         self.put_spans(out, Window(offsets), data)
     }
@@ -236,7 +231,7 @@ impl DeltaByteArrayEncoder {
     }
 
     /// Writes a page of the values of an offsets window.
-    pub fn encode<O: OffsetSizeTrait>(
+    pub fn encode<O: Offset>(
         &mut self,
         out: &mut Vec<u8>,
         offsets: &[O],
