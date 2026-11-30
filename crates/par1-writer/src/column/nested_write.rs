@@ -12,7 +12,6 @@
 
 use std::sync::Arc;
 
-use arrow_array::ArrayRef;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 
@@ -72,7 +71,7 @@ impl ColumnEncoder {
     /// row `row` starts at level `level`.
     pub(super) fn write_nested(
         &mut self,
-        array: &ArrayRef,
+        array: &super::PreparedInput,
         levels: &Arc<Levels>,
         mut row: usize,
         end: usize,
@@ -118,10 +117,7 @@ impl ColumnEncoder {
                 continue;
             }
 
-            match self
-                .values
-                .step(array.as_ref(), slot, target - slot, false)?
-            {
+            match self.values.step(array, slot, target - slot, false)? {
                 Step::Took {
                     rows: n,
                     values: mut valid,
@@ -136,7 +132,7 @@ impl ColumnEncoder {
                             // The rest of the row
                             let next = levels.slot(r + 1);
 
-                            match self.values.step(array.as_ref(), stop, next - stop, true)? {
+                            match self.values.step(array, stop, next - stop, true)? {
                                 Step::Took { rows: m, values } if m == next - stop => {
                                     valid += values;
                                 }
@@ -251,7 +247,7 @@ impl ColumnEncoder {
     /// the leaf slots `slots`, `written` of which are valid, to the open page.
     fn take(
         &mut self,
-        array: &ArrayRef,
+        array: &super::PreparedInput,
         levels: &Arc<Levels>,
         rows: std::ops::Range<usize>,
         level_range: std::ops::Range<usize>,
@@ -264,7 +260,7 @@ impl ColumnEncoder {
 
         if len > 0 {
             self.page.segments.push(Segment {
-                array: ArrayRef::clone(array),
+                array: array.clone(),
                 offset: slots.start,
                 len,
                 nulls: len - written,
@@ -282,7 +278,7 @@ impl ColumnEncoder {
                 s.level_range.end = level_range.end;
             }
             _ => page.spans.push(LevelSpan {
-                array: ArrayRef::clone(array),
+                array: array.clone(),
                 levels: Arc::clone(levels),
                 rows,
                 level_range,

@@ -24,8 +24,9 @@ mod values;
 
 use std::sync::Arc;
 
-use arrow_array::ArrayRef;
+use arrow_array::{Array, ArrayRef};
 use arrow_schema::{DataType, Field, Schema};
+use par1_arrow::InputAdapter;
 use par1_arrow::LeafColumn;
 use par1_arrow::dict_input::keyed_values;
 use par1_arrow::leaf::{check_flat, check_type, incompatible, leaf_fields, types_compatible};
@@ -34,6 +35,7 @@ use par1_compress::SegmentBuf;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_format::types::Type as PhysicalType;
+use par1_ir::IrColumn;
 
 use crate::properties::WriterProperties;
 
@@ -72,6 +74,7 @@ pub struct ColumnEncoder {
     /// For columns with repetition levels or definition levels above 1.
     nested: Option<NestedConfig>,
     values: Box<dyn ValueEncoder>,
+    input_adapter: InputAdapter,
     page: OpenPage,
     pages: PageWriter,
     store: ChunkStore,
@@ -124,11 +127,42 @@ impl OpenPage {
     }
 }
 
+/// A leaf with its original slot coordinates in both representations.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedInput {
+    arrow: ArrayRef,
+    native: Option<Arc<IrColumn>>,
+}
+
+impl AsRef<dyn Array> for PreparedInput {
+    fn as_ref(&self) -> &(dyn Array + 'static) {
+        self.arrow.as_ref()
+    }
+}
+
+impl std::ops::Deref for PreparedInput {
+    type Target = dyn Array;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_ref()
+    }
+}
+
+impl PreparedInput {
+    fn native(&self) -> Result<&IrColumn> {
+        self.native.as_deref().ok_or_else(invalid_native_input)
+    }
+}
+
+fn invalid_native_input() -> ParquetError {
+    ParquetError::General("the encoder did not prepare native leaf storage".to_owned())
+}
+
 /// Rows (for nested columns: leaf slots) `offset..offset + len` of `array`,
 /// `nulls` of them null (not written).
 #[derive(Debug)]
 struct Segment {
-    array: ArrayRef,
+    array: PreparedInput,
     offset: usize,
     len: usize,
     nulls: usize,
@@ -137,7 +171,7 @@ struct Segment {
 /// The rows `rows` of a nested leaf, at its levels `levels`.
 #[derive(Debug)]
 struct LevelSpan {
-    array: ArrayRef,
+    array: PreparedInput,
     levels: Arc<Levels>,
     rows: std::ops::Range<usize>,
     level_range: std::ops::Range<usize>,
@@ -173,6 +207,7 @@ impl ColumnEncoder {
             failed: false,
             descr,
             values,
+            input_adapter: InputAdapter::default(),
             page: OpenPage::default(),
             pages,
             store: ChunkStore::default(),
@@ -224,28 +259,24 @@ impl ColumnEncoder {
     /// such as a decimal of another scale.
     pub fn write(&mut self, leaf: &LeafColumn) -> Result<()> {
         self.check_usable()?;
-        self.check(leaf)?;
-        self.write_checked(leaf)
+        let array = self.check(leaf)?;
+        self.write_range(leaf, &array, 0, leaf.len())
     }
 
-    /// [`Self::write`] for a `leaf` that passed [`Self::check`].
-    pub(crate) fn write_checked(&mut self, leaf: &LeafColumn) -> Result<()> {
-        self.write_range(leaf, 0, leaf.len())
-    }
-
-    /// Writes the rows `start..end` of a `leaf` that passed [`Self::check`].
+    /// Writes rows from a leaf and the storage returned by [`Self::check`].
     pub(crate) fn write_range(
         &mut self,
         leaf: &LeafColumn,
+        array: &PreparedInput,
         start: usize,
         end: usize,
     ) -> Result<()> {
         self.check_usable()?;
         let result = match leaf.levels() {
-            None => self.write_rows(leaf.array(), start, end),
+            None => self.write_rows(array, start, end),
             Some(levels) => {
                 let level = levels.level(start);
-                self.write_nested(leaf.array(), levels, start, end, level)
+                self.write_nested(array, levels, start, end, level)
             }
         };
 
@@ -264,11 +295,11 @@ impl ColumnEncoder {
         Ok(())
     }
 
-    fn write_rows(&mut self, array: &ArrayRef, mut offset: usize, end: usize) -> Result<()> {
+    fn write_rows(&mut self, array: &PreparedInput, mut offset: usize, end: usize) -> Result<()> {
         while offset < end {
             let page_rows = self.values.page_rows();
             let cap = (end - offset).min(page_rows - self.page.rows);
-            let (rows, values) = match self.values.step(array.as_ref(), offset, cap, false)? {
+            let (rows, values) = match self.values.step(array, offset, cap, false)? {
                 Step::Took { rows, values } => (rows, values),
                 Step::FlushPage => {
                     self.flush_page()?;
@@ -283,7 +314,7 @@ impl ColumnEncoder {
             let segment_nulls = rows - values;
 
             self.page.segments.push(Segment {
-                array: ArrayRef::clone(array),
+                array: array.clone(),
                 offset,
                 len: rows,
                 nulls: segment_nulls,
@@ -341,8 +372,8 @@ impl ColumnEncoder {
         Ok(decision)
     }
 
-    /// Returns the error [`Self::write`] would return for `leaf`, if any.
-    pub(crate) fn check(&mut self, leaf: &LeafColumn) -> Result<()> {
+    /// Validates a leaf and prepares its storage for any number of ranges.
+    pub(crate) fn check(&mut self, leaf: &LeafColumn) -> Result<PreparedInput> {
         let array = leaf.array().as_ref();
 
         if let Some(error) = leaf.error() {
@@ -374,7 +405,17 @@ impl ColumnEncoder {
         }
 
         // Type errors surface here rather than when the page is encoded.
-        self.values.check_array(array)
+        let native = self
+            .values
+            .uses_native_input()
+            .then(|| self.input_adapter.column(array).map(Arc::new))
+            .transpose()?;
+        let prepared = PreparedInput {
+            arrow: Arc::clone(leaf.array()),
+            native,
+        };
+        self.values.check_array(&prepared)?;
+        Ok(prepared)
     }
 
     /// Estimated encoded size of the current chunk, including buffered rows.
@@ -588,6 +629,62 @@ mod tests {
 
     use crate::properties::{WriterProperties, WriterVersion};
     use crate::{FileWriter, LeafColumn};
+
+    #[test]
+    fn repeated_nested_ranges_keep_sliced_bitmap_coordinates() {
+        use arrow_array::{Array, BooleanArray, ListArray};
+        use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+        let values = BooleanArray::from(vec![
+            Some(false),
+            Some(true),
+            Some(true),
+            None,
+            Some(false),
+            Some(true),
+            Some(false),
+        ])
+        .slice(2, 5);
+        let items = Arc::new(Field::new("item", DataType::Boolean, true));
+        let list = ListArray::try_new(
+            items,
+            OffsetBuffer::new(ScalarBuffer::from(vec![0, 2, 2, 2, 5])),
+            Arc::new(values),
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        )
+        .unwrap();
+        let array: ArrayRef = Arc::new(list);
+        let field = Field::new("flags", array.data_type().clone(), true);
+        let schema = Arc::new(Schema::new(vec![field.clone()]));
+        let leaves = LeafColumn::compute(&field, &array).unwrap();
+        let leaf = &leaves[0];
+        assert!(leaf.array().to_data().offset() > 0);
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(1)
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer = FileWriter::try_new(&mut bytes, schema, Some(props)).unwrap();
+        let mut columns = writer.column_encoders().unwrap();
+        let column = &mut columns[0];
+        let prepared = column.check(leaf).unwrap();
+        assert_ne!(prepared.native().unwrap().offset(), 0);
+        writer.start_row_group().unwrap();
+        for (start, end) in [(0, 1), (1, 3), (3, 4)] {
+            column.write_range(leaf, &prepared, start, end).unwrap();
+        }
+        writer
+            .append_chunk(&mut column.finish_chunk().unwrap())
+            .unwrap();
+        writer.close_row_group().unwrap();
+        writer.close().unwrap();
+        let batch = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.column(0).as_ref(), array.as_ref());
+    }
 
     fn columns() -> (Arc<Schema>, Vec<ArrayRef>) {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;

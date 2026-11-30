@@ -14,7 +14,6 @@
 //! of a Data Page v2, its uncompressed levels and its values, compressed or
 //! not. The gap bounds of the headers include the CRC field.
 
-use arrow_array::Array;
 use arrow_buffer::Buffer;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;

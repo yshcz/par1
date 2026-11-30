@@ -7,8 +7,8 @@ mod delta;
 pub(crate) mod input;
 pub(crate) mod stats;
 
+use arrow_array::DictionaryArray;
 use arrow_array::types::UInt32Type;
-use arrow_array::{Array, DictionaryArray};
 use par1_format::errors::Result;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::Statistics;
@@ -303,7 +303,8 @@ impl ByteArrayEncoder {
 
 impl ValueEncoder for ByteArrayEncoder {
     /// The entries of a dictionary are checked once while the input shares it.
-    fn check_array(&mut self, array: &dyn Array) -> Result<()> {
+    fn check_array(&mut self, array: &super::PreparedInput) -> Result<()> {
+        let array = array.as_ref();
         let Some(keyed) = array.as_any().downcast_ref::<DictionaryArray<UInt32Type>>() else {
             return with_source!(array, src => src.validate(array.len(), array.nulls()));
         };
@@ -327,7 +328,14 @@ impl ValueEncoder for ByteArrayEncoder {
         self.dict.page_rows()
     }
 
-    fn step(&mut self, array: &dyn Array, offset: usize, rows: usize, force: bool) -> Result<Step> {
+    fn step(
+        &mut self,
+        array: &super::PreparedInput,
+        offset: usize,
+        rows: usize,
+        force: bool,
+    ) -> Result<Step> {
+        let array = array.as_ref();
         let nulls = array.nulls();
         with_source!(array, src => self.step_with(&src, nulls, offset, rows, force))
     }
@@ -881,8 +889,17 @@ mod tests {
 
             for (offset, len) in [(0, 2), (1, 3), (5, 30), (0, 39)] {
                 let mut e = super::ByteArrayEncoder::try_new(&descr, &props).unwrap();
-                let Step::Took { rows, values } =
-                    e.step(array.as_ref(), offset, len, false).unwrap()
+                let Step::Took { rows, values } = e
+                    .step(
+                        &super::super::PreparedInput {
+                            arrow: Arc::clone(&array),
+                            native: None,
+                        },
+                        offset,
+                        len,
+                        false,
+                    )
+                    .unwrap()
                 else {
                     panic!("{encoding}: no rows taken");
                 };
@@ -897,7 +914,10 @@ mod tests {
                 let nulls = len - values;
 
                 let segment = Segment {
-                    array: Arc::clone(&array),
+                    array: super::super::PreparedInput {
+                        arrow: Arc::clone(&array),
+                        native: None,
+                    },
                     offset,
                     len,
                     nulls,

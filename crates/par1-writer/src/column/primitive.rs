@@ -579,7 +579,8 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
 }
 
 impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
-    fn check_array(&mut self, array: &dyn Array) -> Result<()> {
+    fn check_array(&mut self, array: &super::PreparedInput) -> Result<()> {
+        let array = array.as_ref();
         let array = match is_keyed(array) {
             false => array,
             true => downcast_keyed(array)?.values().as_ref(),
@@ -595,7 +596,14 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
         }
     }
 
-    fn step(&mut self, array: &dyn Array, offset: usize, rows: usize, force: bool) -> Result<Step> {
+    fn step(
+        &mut self,
+        array: &super::PreparedInput,
+        offset: usize,
+        rows: usize,
+        force: bool,
+    ) -> Result<Step> {
+        let array = array.as_ref();
         if self.dict.is_fallback() {
             return match self.fallback {
                 Fallback::Delta { .. } => self.delta_step(array, offset, rows, force),
@@ -1118,7 +1126,10 @@ mod tests {
     /// Steps through `values`, checking the keys, and returns whether the
     /// dictionary ended up hashed.
     fn intern(e: &mut PrimitiveEncoder<i64>, values: &[i64]) -> bool {
-        let array = Int64Array::from(values.to_vec());
+        let array = super::super::PreparedInput {
+            arrow: std::sync::Arc::new(Int64Array::from(values.to_vec())),
+            native: None,
+        };
         let mut offset = 0;
         while offset < values.len() {
             match e

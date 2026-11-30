@@ -13,12 +13,12 @@ pub mod leaf;
 pub mod nested;
 pub mod schema;
 
-#[cfg(test)]
 #[path = "writer/input.rs"]
 mod input;
+pub use input::InputAdapter;
 
-#[cfg(test)]
 mod arrow_to_ir;
+pub use arrow_to_ir::type_from_arrow_checked;
 #[cfg(test)]
 mod convert;
 
