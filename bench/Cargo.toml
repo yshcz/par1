@@ -58,5 +58,9 @@ harness = false
 name = "fixed_dict"
 harness = false
 
+[[bench]]
+name = "pruning"
+harness = false
+
 [lints]
 workspace = true
