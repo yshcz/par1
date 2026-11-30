@@ -13,6 +13,8 @@
 use crate::bit::{BitSliceIterator, Runs, count_set_bits};
 use crate::error::{IrError, Result};
 
+pub use crate::levels::skip_rows;
+
 /// A window of a validity bitmap.
 ///
 /// Bits are LSB-first: row `index` of the mask is bit `offset + index` of
