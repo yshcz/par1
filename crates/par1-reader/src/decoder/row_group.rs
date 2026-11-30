@@ -202,6 +202,7 @@ pub(crate) struct HandoffStats {
 #[derive(Debug)]
 struct PayloadPageTracker {
     oi: ValidatedOffsetIndex,
+    nested_min_page_rows: Option<usize>,
     highest_evaluated: Option<usize>,
     evaluated_pages: usize,
     highest_touched: Option<usize>,
@@ -209,14 +210,31 @@ struct PayloadPageTracker {
 }
 
 impl PayloadPageTracker {
-    fn new(oi: ValidatedOffsetIndex) -> Self {
+    fn new(oi: ValidatedOffsetIndex, nested_output: bool) -> Self {
+        let nested_min_page_rows = if nested_output {
+            oi.pages.iter().map(|page| page.row_count).min()
+        } else {
+            None
+        };
         Self {
             oi,
+            nested_min_page_rows,
             highest_evaluated: None,
             evaluated_pages: 0,
             highest_touched: None,
             touched_pages: 0,
         }
+    }
+
+    fn nested_page_fits(&self, gap: &Range<usize>) -> bool {
+        if self.nested_min_page_rows.is_none_or(|min| gap.len() < min) {
+            return false;
+        }
+        let pages = &self.oi.pages;
+        let i = pages.partition_point(|p| p.first_row_index < gap.start);
+        pages
+            .get(i)
+            .is_some_and(|p| p.first_row_index + p.row_count <= gap.end)
     }
 
     fn reset(&mut self) {
@@ -462,7 +480,7 @@ pub(crate) struct RowGroupPlan {
     pub(crate) leaf_page_indexes: Vec<ValidatedOffsetIndex>,
     /// Validated `OffsetIndex`es of payload (`OutputOnly`, or output) leaves
     /// used to measure [`RowGroupReport::pages_survival_ratio`].
-    pub(crate) payload_page_indexes: Vec<ValidatedOffsetIndex>,
+    pub(crate) payload_page_indexes: Vec<(usize, ValidatedOffsetIndex)>,
     /// Whether dictionary-page filter pre-evaluation and whole-page skipping
     /// are enabled (`PruningOptions::dictionary_pages`).
     pub(crate) dictionary_pruning: bool,
@@ -592,7 +610,14 @@ impl RowGroupDecoder {
         let payload_page_trackers: Vec<PayloadPageTracker> = plan
             .payload_page_indexes
             .into_iter()
-            .map(PayloadPageTracker::new)
+            .map(|(leaf, oi)| {
+                let nested_output = plan.columns[..plan.output_columns].iter().any(|column| {
+                    column.role == ColumnRole::OutputOnly
+                        && column.nested.is_some()
+                        && column.leaves.iter().any(|l| l.leaf == leaf)
+                });
+                PayloadPageTracker::new(oi, nested_output)
+            })
             .collect();
         let chunk_bytes: u64 = plan.chunks.values().map(|c| c.data.byte_len()).sum();
         let rows = plan.selection.selected_rows().min(plan.batch_size);
@@ -1372,32 +1397,15 @@ impl RowGroupDecoder {
             });
         }
 
-        // Trim leading unselected rows and split trailing unselected rows so
-        // payload I/O never fetches pages outside surviving rows.
         if let Some(bounds) = win.sel.selected_bounds() {
-            if bounds.start > 0 {
-                self.trim_window_leading(win, bounds.start);
-            }
-            let trimmed_end = bounds.end - bounds.start;
-            if trimmed_end < win.sel.len()
-                && let Columns::Open {
-                    pending_windows, ..
-                } = &mut self.state
-            {
-                split_window(win, trimmed_end, pending_windows);
-            }
+            self.trim_payload_window(win, bounds);
         }
-
-        // If an internal unselected gap spans an entire payload page, split
-        // before the gap so that intermediate page is never fetched or decoded.
         let win_rg_start = win.rg_start;
         if let Some(split_at) = win.sel.find_page_skipping_gap(|g| {
             gap_skips_payload_page(win_rg_start + g.start..win_rg_start + g.end)
-        }) && split_at > 0
-            && split_at < win.sel.len()
-            && let Columns::Open {
-                pending_windows, ..
-            } = &mut self.state
+        }) && let Columns::Open {
+            pending_windows, ..
+        } = &mut self.state
         {
             split_window(win, split_at, pending_windows);
         }
@@ -1513,9 +1521,23 @@ impl RowGroupDecoder {
         Ok(Some(batch))
     }
 
-    /// Trims `lead` leading unselected rows off `win`, advancing
-    /// `orig_rg_cursor` and `pending_skips` for undecoded columns while slicing
-    /// already-decoded columns in `win.live_columns`.
+    /// Keeps the supplied bounds, preserving filter progress in any tail.
+    fn trim_payload_window(&mut self, win: &mut PendingWindow, bounds: Range<usize>) {
+        let end = bounds.end - bounds.start;
+        if bounds.start > 0 {
+            self.trim_window_leading(win, bounds.start);
+        }
+        if end < win.sel.len()
+            && let Columns::Open {
+                pending_windows, ..
+            } = &mut self.state
+        {
+            split_window(win, end, pending_windows);
+        }
+    }
+
+    /// Trims `lead` leading unselected rows off `win`, advancing readers
+    /// through the same accounting as an eliminated window.
     fn trim_window_leading(&mut self, win: &mut PendingWindow, lead: usize) {
         debug_assert!(lead > 0 && lead < win.sel.len());
         if let Columns::Open { pending_skips, .. } = &mut self.state {
@@ -1530,6 +1552,61 @@ impl RowGroupDecoder {
         win.sel = win.sel.slice(lead, win.sel.len() - lead);
         win.rg_start += lead;
         self.orig_rg_cursor += lead;
+    }
+
+    /// Avoids planning/assembling rejected rows in nested payloads. Flat
+    /// payload readers already take the selection directly.
+    fn trim_nested_payload_window(&mut self, win: &mut PendingWindow) {
+        if win.sel.is_all()
+            || self.active_filters.is_none()
+            || !self.columns[..self.output_columns]
+                .iter()
+                .zip(&win.live_columns)
+                .any(|(col, slot)| {
+                    col.role == ColumnRole::OutputOnly
+                        && col.nested.is_some()
+                        && slot.is_undecoded()
+                })
+        {
+            return;
+        }
+        let Some(bounds) = win.sel.selected_bounds() else {
+            return;
+        };
+        // Require substantial savings per split. Index hints must not turn a
+        // scattered mask into many tiny nested plans and Arrow batches.
+        // Base this on the original window cap, not on each shrinking tail.
+        let min_gap = self.window_rows.div_ceil(8);
+        let trackers = &self.payload_page_trackers;
+        let split_at = if trackers.iter().any(|t| t.nested_min_page_rows.is_some()) {
+            win.sel.find_page_skipping_gap(|gap| {
+                if gap.len() < min_gap {
+                    return false;
+                }
+                let gap = win.rg_start + gap.start..win.rg_start + gap.end;
+                trackers.iter().any(|t| t.nested_page_fits(&gap))
+            })
+        } else {
+            None
+        };
+        // Offsets only identify a profitable split in a gap already proven
+        // empty by the predicate. Readers advance using actual decoded rows.
+        let start = if bounds.start >= min_gap {
+            bounds.start
+        } else {
+            0
+        };
+        let end = split_at.unwrap_or_else(|| {
+            if win.sel.len() - bounds.end >= min_gap {
+                bounds.end
+            } else {
+                win.sel.len()
+            }
+        });
+        if start > 0 && win.live_columns.iter().any(|c| !c.is_undecoded()) {
+            self.metrics.rows_decoded += start as u64;
+        }
+        self.trim_payload_window(win, start..end);
     }
 
     /// Produces the next non-empty [`RecordBatch`] (coalescing small surviving
@@ -1632,6 +1709,7 @@ impl RowGroupDecoder {
             // `offset_remaining`/`limit_remaining` so a short read in an
             // OutputOnly column splits `win` without double-counting.
             if self.output_columns > 0 {
+                self.trim_nested_payload_window(&mut win);
                 self.ensure_output_columns_decoded(&mut win)?;
             }
 

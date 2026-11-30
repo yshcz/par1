@@ -2601,7 +2601,7 @@ impl FileDecoder {
         effective_batch_rows: usize,
         window_rows: usize,
         leaf_page_indexes: Vec<crate::metadata::validate::ValidatedOffsetIndex>,
-        payload_page_indexes: Vec<crate::metadata::validate::ValidatedOffsetIndex>,
+        payload_page_indexes: Vec<(usize, crate::metadata::validate::ValidatedOffsetIndex)>,
     ) -> RowGroupDecoder {
         let batch_size = match self.output_columns == 0 {
             true => usize::MAX,
@@ -2739,11 +2739,11 @@ impl FileDecoder {
 /// [`RowGroupReport::pages_survival_ratio`].
 fn payload_page_indexes_of(
     leaves: &[plan::LeafPlanInfo],
-) -> Vec<crate::metadata::validate::ValidatedOffsetIndex> {
+) -> Vec<(usize, crate::metadata::validate::ValidatedOffsetIndex)> {
     let output_only: Vec<_> = leaves
         .iter()
         .filter(|l| l.is_output && !l.is_filter)
-        .filter_map(|l| l.validated_oi.clone())
+        .filter_map(|l| l.validated_oi.clone().map(|oi| (l.leaf, oi)))
         .collect();
     if !output_only.is_empty() {
         return output_only;
@@ -2751,7 +2751,7 @@ fn payload_page_indexes_of(
     leaves
         .iter()
         .filter(|l| l.is_output)
-        .filter_map(|l| l.validated_oi.clone())
+        .filter_map(|l| l.validated_oi.clone().map(|oi| (l.leaf, oi)))
         .collect()
 }
 
