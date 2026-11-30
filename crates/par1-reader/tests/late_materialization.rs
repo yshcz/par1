@@ -626,6 +626,196 @@ fn partial_corrupt_offset_index_degrades_gracefully_per_column() {
 }
 
 // ---------------------------------------------------------------------------
+// Nested RowGroup payload decoding after filtering.
+
+#[test]
+fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
+    let n = 96usize;
+    let mut lists = ListBuilder::new(Int32Builder::new());
+    for i in 0..n as i32 {
+        if i % 9 == 0 {
+            lists.append_null();
+        } else {
+            for j in 0..i % 4 {
+                lists
+                    .values()
+                    .append_option((j % 2 == 0).then_some(i * 10 + j));
+            }
+            lists.append(true);
+        }
+    }
+    let fields = Fields::from(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, true),
+    ]);
+    let nested = StructArray::new(
+        fields,
+        vec![
+            Arc::new(Int32Array::from_iter_values((0..n as i32).map(|i| i * -11))),
+            Arc::new(Int32Array::from_iter(
+                (0..n as i32).map(|i| (i % 6 != 0).then_some(i * 7)),
+            )),
+        ],
+        Some(NullBuffer::from_iter((0..n).map(|i| i % 5 != 0))),
+    );
+    let batch = RecordBatch::try_from_iter([
+        (
+            "k",
+            Arc::new(Int32Array::from_iter_values(0..n as i32)) as ArrayRef,
+        ),
+        ("s", Arc::new(nested) as ArrayRef),
+        ("items", Arc::new(lists.finish()) as ArrayRef),
+    ])
+    .unwrap();
+    let filter = Filter::Column {
+        target: ColumnTarget::Name("k".into()),
+        predicate: ColumnPredicate::In(Arc::from([3, 5, 55, 57, 86, 90].map(ScalarValue::Int32))),
+        null_allowed: false,
+    };
+    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        let props = WriterProperties::builder()
+            .set_writer_version(version)
+            .set_compression(CompressionCodec::SNAPPY.into())
+            .set_dictionary_enabled(true)
+            .set_page_checksum_enabled(true)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_data_page_row_count_limit(12)
+            .set_column_data_page_row_count_limit(ColumnPath::new(vec!["s".into(), "a".into()]), 8)
+            .set_column_data_page_row_count_limit(ColumnPath::new(vec!["s".into(), "b".into()]), 16)
+            .set_max_row_group_row_count(Some(n))
+            .build();
+        let clean = write_par1_rgs(std::slice::from_ref(&batch), props);
+        let mut open = OpenConfig::default();
+        open.page_index = PageIndexPolicy::Required;
+        let meta = ReaderMetadata::open(&clean, open).unwrap();
+        let index = meta.page_index().unwrap();
+        let mut corrupt = clean.to_vec();
+        let mut boundaries = Vec::new();
+        for leaf in 1..=3 {
+            let oi = index.offset_index(0, leaf).unwrap();
+            let pages = &oi.page_locations;
+            boundaries.push(pages[1].first_row_index);
+            // Sequential V1 List skips may need to decode repetition levels.
+            // Struct and V2 List can skip using their page headers alone.
+            if leaf == 3 && version == WriterVersion::PARQUET_1_0 {
+                continue;
+            }
+            let corrupt_loc = pages
+                .windows(2)
+                .find(|pair| pair[0].first_row_index >= 16 && pair[1].first_row_index <= 48)
+                .map(|pair| &pair[0])
+                .expect("a complete payload page inside the gap");
+            let end = (corrupt_loc.offset + i64::from(corrupt_loc.compressed_page_size)) as usize;
+            corrupt[end - 1] ^= 0xff;
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        assert!(
+            boundaries.len() >= 2,
+            "fixture needs misaligned payload pages"
+        );
+        let corrupt = Bytes::from(corrupt);
+        let err = FileDecoderBuilder::new(meta.clone())
+            .with_verify_checksums(true)
+            .build_reader(corrupt.clone())
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap_err();
+        assert!(matches!(err, ParquetError::ChecksumMismatch { .. }));
+
+        let expected = evaluate_file(
+            &clean,
+            &meta,
+            &ReferenceQuery {
+                filters: vec![filter.clone()],
+                offset: 1,
+                limit: Some(4),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let build = |meta, policy| {
+            FileDecoderBuilder::new(meta)
+                .with_filter(filter.clone())
+                .with_fetch_policy(policy)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_verify_checksums(true)
+                .with_batch_size(64)
+                .with_offset(1)
+                .with_limit(4)
+        };
+        let payload = chunk_span(&meta.parquet_metadata().row_groups[0].columns[3]);
+        for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
+            let src = RecordingSource::new(corrupt.clone(), IoHints::IN_MEMORY);
+            let mut reader = build(meta.clone(), policy).build_reader(&src).unwrap();
+            let got = reader.by_ref().collect::<Result<Vec<_>>>().unwrap();
+            assert_batches_eq_exact(&got, &expected.batches, &format!("{version:?} {policy:?}"));
+            assert!(
+                reader.metrics().pages_skipped >= 3,
+                "{version:?} {policy:?}"
+            );
+            let read = src.bytes_overlapping(payload.clone());
+            if policy == FetchPolicy::RowGroup {
+                assert_eq!(read, payload.end - payload.start, "full chunk fetched once");
+            } else {
+                assert!(
+                    read < payload.end - payload.start,
+                    "omits skipped pages at I/O"
+                );
+            }
+        }
+
+        let mut wrong_rows = (*index.offset_index(0, 3).unwrap()).clone();
+        let actual_start = wrong_rows.page_locations[1].first_row_index;
+        assert!(actual_start > 1);
+        wrong_rows.page_locations[1].first_row_index -= 1;
+        let wrong_index = meta.clone().with_page_index(Arc::new(OverridePageIndex {
+            inner: Arc::clone(index),
+            override_offset: HashMap::from([((0, 3), Arc::new(wrong_rows))]),
+        }));
+        let got = FileDecoderBuilder::new(wrong_index)
+            .with_filter(Filter::Column {
+                target: ColumnTarget::Name("k".into()),
+                predicate: ColumnPredicate::Eq(ScalarValue::Int32(actual_start as i32)),
+                null_allowed: false,
+            })
+            .with_fetch_policy(FetchPolicy::RowGroup)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_verify_checksums(true)
+            .with_batch_size(64)
+            .with_limit(1)
+            .build_reader(clean.clone())
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_batches_eq_exact(
+            &got,
+            &[batch.slice(actual_start as usize, 1)],
+            "monotonic but incorrect List index must not affect row alignment",
+        );
+
+        for truncated in [false, true] {
+            let mut invalid = (*index.offset_index(0, 3).unwrap()).clone();
+            if truncated {
+                invalid.page_locations.pop().unwrap();
+            } else {
+                invalid.page_locations[1].first_row_index = 0;
+            }
+            let fallback = meta.clone().with_page_index(Arc::new(OverridePageIndex {
+                inner: Arc::clone(index),
+                override_offset: HashMap::from([((0, 3), Arc::new(invalid))]),
+            }));
+            let got = build(fallback, FetchPolicy::RowGroup)
+                .build_reader(clean.clone())
+                .unwrap()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            assert_batches_eq_exact(&got, &expected.batches, "unusable List index falls back");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 4. Repeated List V1 & V2 sparse page skipping + synthetic rep[0] != 0 error
 
 #[test]
