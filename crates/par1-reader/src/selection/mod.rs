@@ -5,7 +5,7 @@ mod window;
 
 #[cfg(test)]
 pub(crate) use window::SelectionCursor;
-pub(crate) use window::{OwnedSelectionCursor, WindowSelection};
+pub(crate) use window::{MaskSlice, OwnedSelectionCursor, WindowSelection};
 
 use std::ops::Range;
 

@@ -17,15 +17,14 @@ use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use super::adaptive::{
     AdaptiveFeedback, ColdFilterKey, FilterFeedback, cold_filter_keys, rank_adaptive_filters,
 };
-use super::compact::{
-    can_coalesce_batches, compact_array, compact_null_buffer, concat_record_batches,
-};
+use super::compact::{can_coalesce_batches, concat_record_batches};
 use super::ranges::pages_for_row_range;
 use super::{DecodeMetrics, FilterMetrics, RowGroupReport};
 use crate::column::{
     ChunkMeta, ChunkOptions, ColumnChunkDecoder, DictEvalMode, DictFilterKey, DictFilterOutcome,
     LeafDecoder, PageMetrics, SparsePage,
 };
+use crate::compact::{compact_array, compact_null_buffer};
 use crate::filter::FilterOrder;
 use crate::filter::compile::{
     CompiledColumnPredicate, CompiledFilter, CompiledFilters, TypedPredicate,
@@ -375,6 +374,9 @@ enum LiveColumn {
     Undecoded,
     /// `readers[c]` has decoded past `sel` end and holds the array of length `sel.len()`.
     Materialized(ArrayRef),
+    /// `readers[c]` has selectively decoded past `sel` end and holds only the
+    /// `sel.selected_count()` selected rows of `sel`.
+    Selected(ArrayRef),
     /// `readers[c]` has consumed `sel` via a non-materializing filter fast path
     /// (`eval_nulls` or dictionary key evaluation / 0-match skip); no array was
     /// materialized and `pending_skips[c]` must not be incremented for `sel`.
@@ -391,7 +393,7 @@ impl LiveColumn {
     fn as_array(&self) -> Option<&ArrayRef> {
         match self {
             Self::Materialized(arr) => Some(arr),
-            Self::Undecoded | Self::Consumed => None,
+            Self::Undecoded | Self::Selected(_) | Self::Consumed => None,
         }
     }
 }
@@ -645,7 +647,10 @@ impl RowGroupDecoder {
             columns: plan.columns,
             output_columns: plan.output_columns,
             active_columns,
-            options: plan.options,
+            options: ChunkOptions {
+                max_batch_bytes: Some(plan.batch_bytes.max(1)),
+                ..plan.options
+            },
             state: Columns::Chunks(plan.chunks),
             ready_batches: VecDeque::new(),
             chunk_bytes,
@@ -1429,8 +1434,7 @@ impl RowGroupDecoder {
         mut win: PendingWindow,
     ) -> Result<Option<RecordBatch>> {
         if self.output_columns > 0 {
-            let output_cols: Vec<usize> = (0..self.output_columns).collect();
-            self.ensure_columns_decoded(&mut win, &output_cols)?;
+            self.ensure_output_columns_decoded(&mut win)?;
         }
         self.drain_page_metrics();
 
@@ -1455,10 +1459,20 @@ impl RowGroupDecoder {
 
         let mut arrays = Vec::with_capacity(self.output_columns);
         for slot in win.live_columns.iter().take(self.output_columns) {
-            let arr = slot
-                .as_array()
-                .expect("output column decoded before compaction");
-            arrays.push(compact_array(arr, &emit_sel)?);
+            match slot {
+                LiveColumn::Materialized(arr) => arrays.push(compact_array(arr, &emit_sel)?),
+                LiveColumn::Selected(arr) => {
+                    debug_assert_eq!(arr.len(), survivors);
+                    arrays.push(if skip_off == 0 && take_n == survivors {
+                        Arc::clone(arr)
+                    } else {
+                        arr.slice(skip_off, take_n)
+                    });
+                }
+                LiveColumn::Undecoded | LiveColumn::Consumed => {
+                    unreachable!("output column decoded before emission")
+                }
+            }
         }
         let batch = RecordBatch::try_new(Arc::clone(&self.schema), arrays).map_err(arrow_error)?;
 
@@ -1509,7 +1523,7 @@ impl RowGroupDecoder {
                 match slot {
                     LiveColumn::Materialized(arr) => *arr = arr.slice(lead, arr.len() - lead),
                     LiveColumn::Undecoded => pending_skips[c] += lead,
-                    LiveColumn::Consumed => {}
+                    LiveColumn::Selected(_) | LiveColumn::Consumed => {}
                 }
             }
         }
@@ -1618,8 +1632,7 @@ impl RowGroupDecoder {
             // `offset_remaining`/`limit_remaining` so a short read in an
             // OutputOnly column splits `win` without double-counting.
             if self.output_columns > 0 {
-                let output_cols: Vec<usize> = (0..self.output_columns).collect();
-                self.ensure_columns_decoded(&mut win, &output_cols)?;
+                self.ensure_output_columns_decoded(&mut win)?;
             }
 
             // Recompute lengths after any possible OutputOnly short-read split!
@@ -1658,10 +1671,20 @@ impl RowGroupDecoder {
             // Compact each output column ONCE from `live_columns`.
             let mut arrays = Vec::with_capacity(self.output_columns);
             for slot in win.live_columns.iter().take(self.output_columns) {
-                let arr = slot
-                    .as_array()
-                    .expect("output column decoded before compaction");
-                arrays.push(compact_array(arr, &emit_sel)?);
+                match slot {
+                    LiveColumn::Materialized(arr) => arrays.push(compact_array(arr, &emit_sel)?),
+                    LiveColumn::Selected(arr) => {
+                        debug_assert_eq!(arr.len(), survivors);
+                        arrays.push(if skip_off == 0 && take_n == survivors {
+                            Arc::clone(arr)
+                        } else {
+                            arr.slice(skip_off, take_n)
+                        });
+                    }
+                    LiveColumn::Undecoded | LiveColumn::Consumed => {
+                        unreachable!("output column decoded before emission")
+                    }
+                }
             }
             let batch =
                 RecordBatch::try_new(Arc::clone(&self.schema), arrays).map_err(arrow_error)?;
@@ -2551,6 +2574,115 @@ impl RowGroupDecoder {
         Ok(())
     }
 
+    /// Decodes any still-undecoded output columns (`0..self.output_columns`)
+    /// after all active filters have run on `win`, using selective decoding
+    /// (`read_selected`) for flat columns when `win.sel` is a partial mask.
+    fn ensure_output_columns_decoded(&mut self, win: &mut PendingWindow) -> Result<()> {
+        if win.sel.is_all() && self.active_filters.is_none() {
+            let output_cols: Vec<usize> = (0..self.output_columns).collect();
+            return self.ensure_columns_decoded(win, &output_cols);
+        }
+
+        let mut to_decode = Vec::new();
+        for (c, slot) in win
+            .live_columns
+            .iter()
+            .enumerate()
+            .take(self.output_columns)
+        {
+            debug_assert!(
+                !matches!(slot, LiveColumn::Consumed),
+                "ensure_output_columns_decoded called on consumed column {c}"
+            );
+            if slot.is_undecoded() {
+                to_decode.push(c);
+            }
+        }
+        if to_decode.is_empty() {
+            return Ok(());
+        }
+
+        for &c in &to_decode {
+            self.ensure_column_open(c)?;
+        }
+
+        let Columns::Open {
+            readers,
+            pending_skips,
+            pending_windows,
+            ..
+        } = &mut self.state
+        else {
+            return Err(ParquetError::General(
+                "The row group decoder has no open columns".to_string(),
+            ));
+        };
+
+        for &c in &to_decode {
+            let skip = pending_skips[c];
+            if skip > 0 {
+                let reader = readers[c].as_mut().expect("column opened above");
+                let skipped = reader.skip(skip)?;
+                if skipped != skip {
+                    return Err(chunk_ended(&self.columns[c], self.row_group));
+                }
+                pending_skips[c] = 0;
+            }
+        }
+
+        {
+            let mut nested: Vec<&mut NestedDecoder> = readers
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(idx, reader)| match reader.as_mut() {
+                    Some(ColumnDecoder::Nested(r)) if to_decode.contains(&idx) => Some(r),
+                    _ => None,
+                })
+                .collect();
+            if !nested.is_empty() {
+                let (row, group) = (self.orig_rg_cursor, self.row_group);
+                let name = || format!("Row {row} of row group {group}");
+                let planned = plan_rows(&mut nested, win.sel.len(), &name)?;
+                if planned < win.sel.len() {
+                    split_window(win, planned, pending_windows);
+                }
+            }
+        }
+
+        for &c in &to_decode {
+            if win.sel.is_empty() {
+                break;
+            }
+            let want = win.sel.len();
+            let reader = readers[c].as_mut().expect("column opened above");
+            match reader {
+                ColumnDecoder::Flat(r) => {
+                    let (array, consumed) = r.read_selected(&win.sel)?;
+                    if consumed == 0 {
+                        return Err(chunk_ended(&self.columns[c], self.row_group));
+                    }
+                    if consumed < want {
+                        split_window(win, consumed, pending_windows);
+                    }
+                    debug_assert_eq!(array.len(), win.sel.selected_count());
+                    win.live_columns[c] = LiveColumn::Selected(array);
+                }
+                ColumnDecoder::Nested(r) => {
+                    let array = r.read(want)?;
+                    if array.is_empty() {
+                        return Err(chunk_ended(&self.columns[c], self.row_group));
+                    }
+                    if array.len() < want {
+                        split_window(win, array.len(), pending_windows);
+                    }
+                    win.live_columns[c] = LiveColumn::Materialized(array);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Accounts `pending_skips += cur_len` for every column NOT decoded in
     /// `win`, updates `orig_rg_cursor`, `selected_ordinal`, and `rows_decoded`.
     fn skip_undecoded_and_advance(
@@ -2585,7 +2717,9 @@ fn split_window(
     let total = win.sel.len();
     debug_assert!(keep > 0 && keep < total);
     let tail_sel = win.sel.slice(keep, total - keep);
-    win.sel = win.sel.slice(0, keep);
+    let head_sel = win.sel.slice(0, keep);
+    let head_selected = head_sel.selected_count();
+    win.sel = head_sel;
     let tail_pre_filter_sel = win.pre_filter_sel.as_mut().map(|pre| {
         let tail_pre = pre.slice(keep, total - keep);
         *pre = pre.slice(0, keep);
@@ -2597,6 +2731,13 @@ fn split_window(
             LiveColumn::Materialized(arr) => {
                 tail_live.push(LiveColumn::Materialized(arr.slice(keep, arr.len() - keep)));
                 *arr = arr.slice(0, keep);
+            }
+            LiveColumn::Selected(arr) => {
+                debug_assert_eq!(arr.len(), head_selected + tail_sel.selected_count());
+                tail_live.push(LiveColumn::Selected(
+                    arr.slice(head_selected, arr.len() - head_selected),
+                ));
+                *arr = arr.slice(0, head_selected);
             }
             LiveColumn::Undecoded => tail_live.push(LiveColumn::Undecoded),
             LiveColumn::Consumed => tail_live.push(LiveColumn::Consumed),
