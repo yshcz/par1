@@ -594,6 +594,13 @@ fn window_selection_and_mask_and_relative_and_slice_model() {
             let start = off.min(len);
             let end = start.saturating_add(slen).min(len);
             check_window(&w.slice(off, slen), &base[start..end]);
+            let expected_any = base[start..end].iter().any(|&b| b);
+            assert_eq!(
+                w.any_selected_in(off..off.saturating_add(slen)),
+                expected_any
+            );
         }
+        assert!(!w.any_selected_in(len..len + 5));
+        assert!(!w.any_selected_in(5..5));
     }
 }

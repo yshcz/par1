@@ -309,6 +309,49 @@ impl WindowSelection {
         }
     }
 
+    /// Returns whether at least one row in `range` (window-local coordinates)
+    /// is selected.
+    pub(crate) fn any_selected_in(&self, range: Range<usize>) -> bool {
+        let len = self.len();
+        let start = range.start.min(len);
+        let end = range.end.min(len);
+        if start >= end {
+            return false;
+        }
+        match self {
+            Self::All(_) => true,
+            Self::None(_) => false,
+            Self::Mask { words, .. } => {
+                let first_word = start / 64;
+                let first_bit = start % 64;
+                let last_word = (end - 1) / 64;
+                let last_bit = (end - 1) % 64;
+                if first_word == last_word {
+                    let count = end - start;
+                    let mask = if count == 64 {
+                        u64::MAX
+                    } else {
+                        ((1u64 << count) - 1) << first_bit
+                    };
+                    (words[first_word] & mask) != 0
+                } else {
+                    if (words[first_word] & (u64::MAX << first_bit)) != 0 {
+                        return true;
+                    }
+                    if words[first_word + 1..last_word].iter().any(|&w| w != 0) {
+                        return true;
+                    }
+                    let tail = if last_bit == 63 {
+                        u64::MAX
+                    } else {
+                        (1u64 << (last_bit + 1)) - 1
+                    };
+                    (words[last_word] & tail) != 0
+                }
+            }
+        }
+    }
+
     /// If two selected runs are separated by an unselected gap covering at
     /// least one full span tested by `gap_skips_page(gap_start..gap_end)`,
     /// returns `Some(gap_start)` so the caller can split the window before the

@@ -66,8 +66,8 @@ pub mod settings;
 
 pub use column::Utf8Mode;
 pub use decoder::{
-    DecodeMetrics, FileDecoder, MemoryUsage, PollDecode, RowGroupDecoder, RowGroupReport,
-    SkipReason,
+    DecodeMetrics, FileDecoder, FilterMetrics, MemoryUsage, PollDecode, RowGroupDecoder,
+    RowGroupReport, SkipReason,
 };
 pub use filter::{
     ArrayEvaluator, BatchEvaluator, ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter,
@@ -107,6 +107,10 @@ const _: () = {
     const fn send_static<T: Send + 'static>() {}
 
     send_static::<RowGroupDecoder>();
+    clone::<RowGroupReport>();
+    send::<RowGroupReport>();
+    clone::<FilterMetrics>();
+    send::<FilterMetrics>();
     send::<FileDecoder>();
     clone::<ReaderMetadata>();
     send::<ReaderMetadata>();
