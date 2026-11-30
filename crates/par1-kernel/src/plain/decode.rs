@@ -32,6 +32,7 @@
 //! [`decode_map_spaced`] decodes straight into the slots of a nullable
 //! array, with `T::default()` at the null slots.
 
+#[cfg(test)]
 use arrow_buffer::i256;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Mask;
@@ -268,7 +269,7 @@ mod private {
     }
 }
 
-/// The integer of an Arrow decimal type: `i32`, `i64`, `i128` or `i256`.
+/// A decoded decimal: `i32`, `i64`, `i128`, or 32 sign-extended big-endian bytes.
 pub trait DecimalNative: private::Decimal + Copy + Default + 'static {}
 
 /// The most bytes a decimal value may take, here and in the readers: twice
@@ -376,13 +377,25 @@ decimal_native!(
     i128,
     [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
 );
-decimal_native!(
-    i256,
-    [
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-        26, 27, 28, 29, 30, 31, 32
-    ]
-);
+impl DecimalNative for [u8; 32] {}
+
+impl private::Decimal for [u8; 32] {
+    fn from_be_tail(b: &[u8]) -> Self {
+        let b = &b[b.len().saturating_sub(32)..];
+        let sign = if b.first().is_some_and(|&x| x & 0x80 != 0) {
+            0xff
+        } else {
+            0
+        };
+        let mut bytes = [sign; 32];
+        bytes[32 - b.len()..].copy_from_slice(b);
+        bytes
+    }
+
+    fn decode_be(input: &[u8], n: usize, width: usize, out: &mut Vec<Self>) -> Result<usize> {
+        decode_wide(input, n, width, out)
+    }
+}
 
 /// Appends the `n` PLAIN `FIXED_LEN_BYTE_ARRAY` decimals of `width` bytes at
 /// the front of `input`, big-endian two's complement, to `out` as `T`, and
@@ -814,10 +827,15 @@ mod tests {
 
             let mut wide = Vec::new();
             assert_eq!(
-                decode_decimal::<i256>(&page, n, w, &mut wide).unwrap(),
+                decode_decimal::<[u8; 32]>(&page, n, w, &mut wide).unwrap(),
                 n * w
             );
-            assert_eq!(wide, values);
+            assert!(
+                wide.iter()
+                    .copied()
+                    .map(i256::from_be_bytes)
+                    .eq(values.iter().copied())
+            );
 
             // Values wider than the target fit if they only extend the sign
             let narrow = |out: &mut dyn FnMut() -> Result<Vec<i256>>, size: usize| {
@@ -856,15 +874,15 @@ mod tests {
                 4,
             );
             if n > 0 {
-                assert!(decode_decimal::<i256>(&page[1..], n, w, &mut wide).is_err());
+                assert!(decode_decimal::<[u8; 32]>(&page[1..], n, w, &mut wide).is_err());
             }
         }
         let mut out = Vec::new();
         assert!(decode_decimal::<i128>(&[0; 4], 1, 0, &mut out).is_err());
         let mut wide = Vec::new();
-        decode_decimal::<i256>(&[0xff; 40], 1, 33, &mut wide).unwrap();
-        assert_eq!(wide, [i256::MINUS_ONE]);
-        assert!(decode_decimal::<i256>(&[1; 40], 1, 33, &mut wide).is_err());
+        decode_decimal::<[u8; 32]>(&[0xff; 40], 1, 33, &mut wide).unwrap();
+        assert_eq!(wide, [[0xff; 32]]);
+        assert!(decode_decimal::<[u8; 32]>(&[1; 40], 1, 33, &mut wide).is_err());
         assert_eq!(wide.len(), 1);
     }
 

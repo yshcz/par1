@@ -9,7 +9,7 @@ use std::sync::Arc;
 use arrow_array::types::ArrowPrimitiveType;
 use arrow_array::{ArrayRef, BooleanArray, FixedSizeBinaryArray, PrimitiveArray};
 use arrow_buffer::bit_chunk_iterator::BitChunks;
-use arrow_buffer::{ArrowNativeType, Buffer, IntervalDayTime, NullBuffer, ScalarBuffer};
+use arrow_buffer::{ArrowNativeType, Buffer, IntervalDayTime, NullBuffer, ScalarBuffer, i256};
 use arrow_schema::DataType;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
@@ -972,6 +972,50 @@ fn decimal_overflow<T>(what: &str, value: &[u8]) -> ParquetError {
     ))
 }
 
+/// Decodes the kernel's decimal representation into the Arrow native type.
+trait ArrowDecimal: ArrowNativeType {
+    type Wire: DecimalNative;
+
+    fn decode_wire<R>(
+        out: &mut Vec<Self>,
+        decode: impl FnOnce(&mut Vec<Self::Wire>) -> Result<R>,
+    ) -> Result<R>;
+}
+
+macro_rules! native_decimals {
+    ($($t:ty),*) => {$(
+        impl ArrowDecimal for $t {
+            type Wire = Self;
+
+            fn decode_wire<R>(
+                out: &mut Vec<Self>,
+                decode: impl FnOnce(&mut Vec<Self>) -> Result<R>,
+            ) -> Result<R> {
+                decode(out)
+            }
+        }
+    )*};
+}
+
+native_decimals!(i32, i64, i128);
+
+impl ArrowDecimal for i256 {
+    type Wire = [u8; 32];
+
+    fn decode_wire<R>(
+        out: &mut Vec<Self>,
+        decode: impl FnOnce(&mut Vec<Self::Wire>) -> Result<R>,
+    ) -> Result<R> {
+        let mut bytes = Vec::new();
+        let result = decode(&mut bytes)?;
+        out.try_reserve(bytes.len()).map_err(|e| {
+            ParquetError::General(format!("cannot allocate Decimal256 values: {e}"))
+        })?;
+        out.extend(bytes.into_iter().map(i256::from_be_bytes));
+        Ok(result)
+    }
+}
+
 /// `FIXED_LEN_BYTE_ARRAY` decimals of `width` bytes; one wider than `T`
 /// whose extra bytes are not sign extension is an error that names it.
 pub(super) struct FlbaDecimal<T> {
@@ -991,16 +1035,19 @@ impl<T> FlbaDecimal<T> {
     }
 }
 
-impl<T: DecimalNative + ArrowNativeType> Plain for FlbaDecimal<T> {
+impl<T: ArrowDecimal> Plain for FlbaDecimal<T> {
     type T = T;
 
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<T>) -> Result<usize> {
-        plain::decode_decimal(input, n, self.width, out).map_err(|e| {
+        T::decode_wire(out, |wire| {
+            plain::decode_decimal(input, n, self.width, wire)
+        })
+        .map_err(|e| {
             let mut one = Vec::new();
             input
                 .chunks_exact(self.width)
                 .take(n)
-                .find(|v| plain::decode_decimal::<T>(v, 1, self.width, &mut one).is_err())
+                .find(|v| plain::decode_decimal::<T::Wire>(v, 1, self.width, &mut one).is_err())
                 .map_or(e, |v| decimal_overflow::<T>(&self.what, v))
         })
     }
@@ -1031,8 +1078,7 @@ impl<T: DecimalNative + ArrowNativeType> Plain for FlbaDecimal<T> {
                     self.decode(b, k, out).map(drop)
                 })
             }
-            FlbaValues::Split(d) => d
-                .decode_decimal(n, out)
+            FlbaValues::Split(d) => T::decode_wire(out, |wire| d.decode_decimal(n, wire))
                 .map_err(|e| decimal_error(&self.what, e)),
         }
     }
@@ -1113,11 +1159,11 @@ impl<T> ByteDecimal<T> {
     }
 }
 
-impl<T: DecimalNative + ArrowNativeType> Plain for ByteDecimal<T> {
+impl<T: ArrowDecimal> Plain for ByteDecimal<T> {
     type T = T;
 
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<T>) -> Result<usize> {
-        decode_bytes::decode_decimals(input, n, out).map_err(|e| {
+        T::decode_wire(out, |wire| decode_bytes::decode_decimals(input, n, wire)).map_err(|e| {
             // The value that does not fit, read one at a time
             let mut one = Vec::new();
             let mut pos = 0;
@@ -1126,7 +1172,7 @@ impl<T: DecimalNative + ArrowNativeType> Plain for ByteDecimal<T> {
                 let Ok(len) = decode_bytes::skip(value, 1) else {
                     break;
                 };
-                if decode_bytes::decode_decimals::<T>(value, 1, &mut one).is_err() {
+                if decode_bytes::decode_decimals::<T::Wire>(value, 1, &mut one).is_err() {
                     let bytes = value.get(4..len).unwrap_or_default();
                     return decimal_overflow::<T>(&self.what, bytes);
                 }
@@ -1153,10 +1199,10 @@ impl<T: DecimalNative + ArrowNativeType> Plain for ByteDecimal<T> {
         out: &mut Vec<T>,
         _scratch: &mut Scratch,
     ) -> Result<()> {
-        match values {
-            ByteValues::Length(d) => d.decode_decimals(n, out),
-            ByteValues::Bytes(d) => d.decode_decimals(n, out),
-        }
+        T::decode_wire(out, |wire| match values {
+            ByteValues::Length(d) => d.decode_decimals(n, wire),
+            ByteValues::Bytes(d) => d.decode_decimals(n, wire),
+        })
         .map_err(|e| decimal_error(&self.what, e))
     }
 

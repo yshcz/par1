@@ -1579,10 +1579,10 @@ mod tests {
             d.decimals(4, &mut out).unwrap();
             assert_eq!(out, [3, 0, -128, -1, 127]);
             let mut d = Dec::new(kind, &page).unwrap();
-            let mut wide: Vec<i256> = Vec::new();
+            let mut wide: Vec<[u8; 32]> = Vec::new();
             d.skip(4).unwrap();
             d.decimals(1, &mut wide).unwrap();
-            assert_eq!(wide, [i256::from_i128(-(0x80_0000) + 1)]);
+            assert_eq!(wide, [i256::from_i128(-(0x80_0000) + 1).to_be_bytes()]);
 
             // A value too wide for the target leaves the output as it was
             let wide = vec![vec![1], vec![1; 17]];
@@ -1596,9 +1596,9 @@ mod tests {
             let long = vec![vec![0xff; 64], vec![0; 65]];
             let page = page_of(kind, &long, DeltaLayout::default_for::<i32>());
             let mut d = Dec::new(kind, &page).unwrap();
-            let mut out: Vec<i256> = Vec::new();
+            let mut out: Vec<[u8; 32]> = Vec::new();
             d.decimals(1, &mut out).unwrap();
-            assert_eq!(out, [i256::MINUS_ONE]);
+            assert_eq!(out, [[0xff; 32]]);
             let e = d.decimals(1, &mut out).unwrap_err().to_string();
             assert!(e.contains("65 bytes") && e.contains("64"), "{e}");
             assert_eq!(out.len(), 1);
