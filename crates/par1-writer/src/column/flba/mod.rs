@@ -120,7 +120,13 @@ impl Keyed {
         }
 
         self.physical.clear();
-        let result = (input.append)(values.as_ref(), 0, values.len(), false, &mut self.physical);
+        let result = (input.append)(
+            values.as_ref(),
+            0,
+            values.len(),
+            values.len(),
+            &mut self.physical,
+        );
 
         if result.is_err() {
             self.entries.clear();
@@ -274,7 +280,7 @@ impl FlbaEncoder {
         array: &'a dyn Array,
         offset: usize,
         rows: usize,
-        has_nulls: bool,
+        values: usize,
     ) -> Result<&'a [u8]> {
         if let Some(keyed) = keyed {
             let array = downcast_keyed(array)?;
@@ -285,10 +291,10 @@ impl FlbaEncoder {
         }
 
         match input.borrow {
-            Some(borrow) if !has_nulls => borrow(array, offset, rows),
+            Some(borrow) if values == rows => borrow(array, offset, rows),
             _ => {
                 scratch.clear();
-                (input.append)(array, offset, rows, has_nulls, scratch)?;
+                (input.append)(array, offset, rows, values, scratch)?;
                 Ok(scratch.as_slice())
             }
         }
@@ -423,7 +429,6 @@ impl FlbaEncoder {
         let mut scratch = std::mem::take(&mut self.scratch);
         let width = self.config.width;
         let keyed = keyed_state(&mut self.keyed, array);
-        let has_nulls = values < rows;
         let bytes = Self::plain_values(
             self.input,
             keyed,
@@ -432,7 +437,7 @@ impl FlbaEncoder {
             array,
             offset,
             rows,
-            has_nulls,
+            values,
         )?;
         self.add_page_values(bytes);
 
@@ -464,10 +469,10 @@ impl FlbaEncoder {
                 let start = out.len();
 
                 for s in segments {
-                    let (array, has_nulls) = (s.array.as_ref(), s.nulls > 0);
+                    let (array, values) = (s.array.as_ref(), s.len - s.nulls);
 
                     match keyed_state(&mut self.keyed, array) {
-                        None => (self.input.append)(array, s.offset, s.len, has_nulls, out)?,
+                        None => (self.input.append)(array, s.offset, s.len, values, out)?,
                         Some(keyed) => {
                             let array = downcast_keyed(array)?;
                             keyed.load(array, self.input)?;
@@ -495,7 +500,7 @@ impl FlbaEncoder {
                 }
 
                 for s in segments {
-                    let (array, has_nulls) = (s.array.as_ref(), s.nulls > 0);
+                    let (array, values) = (s.array.as_ref(), s.len - s.nulls);
                     let bytes = Self::plain_values(
                         self.input,
                         keyed_state(&mut self.keyed, array),
@@ -504,7 +509,7 @@ impl FlbaEncoder {
                         array,
                         s.offset,
                         s.len,
-                        has_nulls,
+                        values,
                     )?;
                     self.add_page_values(bytes);
 
@@ -571,7 +576,7 @@ impl ValueEncoder for FlbaEncoder {
             true => downcast_keyed(array)?.values().as_ref(),
         };
 
-        (self.input.append)(array, 0, 0, false, &mut Vec::new())?;
+        (self.input.append)(array, 0, 0, 0, &mut Vec::new())?;
 
         if self.fixed_size_binary {
             let width = fsb_width(array)?;
@@ -657,7 +662,7 @@ impl ValueEncoder for FlbaEncoder {
                     Some(borrow) if !has_nulls => borrow(array, offset, rows)?,
                     _ => {
                         self.scratch.clear();
-                        (self.input.append)(array, offset, rows, has_nulls, &mut self.scratch)?;
+                        (self.input.append)(array, offset, rows, values, &mut self.scratch)?;
                         self.scratch.as_slice()
                     }
                 };
