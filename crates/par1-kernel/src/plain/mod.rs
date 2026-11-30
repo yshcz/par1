@@ -5,8 +5,8 @@ pub mod bytes;
 pub mod decode;
 pub mod decode_bytes;
 
-use arrow_buffer::bit_chunk_iterator::BitChunks;
-use arrow_buffer::{ArrowNativeType, NullBuffer};
+use par1_ir::Mask;
+use par1_ir::bit::BitChunks;
 
 use crate::validity::compact;
 
@@ -25,6 +25,18 @@ pub trait PlainValue: sealed::Sealed + Copy + Send + Sync + 'static {
 
     /// `[u8; Self::WIDTH]`.
     type PlainBytes: Bytes;
+
+    /// Borrows the PLAIN bytes on little-endian targets. Returns `None` on
+    /// big-endian targets.
+    fn le_slice(values: &[Self]) -> Option<&[u8]> {
+        if cfg!(target_endian = "little") {
+            // SAFETY: all implementations are sealed primitives with no
+            // padding; the byte slice covers exactly the initialized values.
+            Some(unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)) })
+        } else {
+            None
+        }
+    }
 
     /// Writes the PLAIN bytes of `self` to `dst`, which is `WIDTH` long.
     fn write_le(self, dst: &mut [u8]);
@@ -86,22 +98,6 @@ pub unsafe trait Bytes: Copy {}
 // SAFETY: byte arrays have no padding
 unsafe impl<const N: usize> Bytes for [u8; N] {}
 
-/// The valid values of a slice, selected by a validity bitmap.
-///
-/// Bit `offset + i` of `nulls` selects `values[i]`, and `valid` is the number
-/// of set bits of `nulls` in `offset..offset + values.len()`. The kernels
-/// reserve and write exactly `valid` values, checking the count during
-/// compaction without a separate bitmap scan.
-#[derive(Debug, Clone, Copy)]
-pub struct Selection<'a> {
-    /// The bitmap of the values.
-    pub nulls: &'a NullBuffer,
-    /// The bit of `nulls` of the first value.
-    pub offset: usize,
-    /// The number of set bits of `nulls` in `offset..offset + values.len()`.
-    pub valid: usize,
-}
-
 /// Appends the PLAIN bytes of each valid value of `values` to `out`, in order.
 ///
 /// When `selection` is `Some`, it selects the values to encode; when `None`,
@@ -112,26 +108,16 @@ pub struct Selection<'a> {
 /// Panics if the selection is outside the bitmap, its valid count is
 /// incorrect, or the output does not fit in a buffer.
 #[inline(always)]
-pub fn encode<T: PlainValue + ArrowNativeType>(
-    values: &[T],
-    selection: Option<Selection<'_>>,
-    out: &mut Vec<u8>,
-) {
+pub fn encode<T: PlainValue>(values: &[T], selection: Option<Mask<'_>>, out: &mut Vec<u8>) {
     match selection {
         Some(selection) => {
             const COPY: bool = cfg!(target_endian = "little");
             encode_compacted::<T, T::PlainBytes, COPY>(values, selection, out, T::plain_bytes);
         }
-        None => {
-            #[cfg(target_endian = "little")]
-            {
-                use arrow_buffer::ToByteSlice;
-                out.extend_from_slice(values.to_byte_slice());
-            }
-
-            #[cfg(not(target_endian = "little"))]
-            encode_mapped(values, None, out, T::plain_bytes);
-        }
+        None => match T::le_slice(values) {
+            Some(bytes) => out.extend_from_slice(bytes),
+            None => encode_mapped(values, None, out, T::plain_bytes),
+        },
     }
 }
 
@@ -148,7 +134,7 @@ pub fn encode<T: PlainValue + ArrowNativeType>(
 #[inline(always)]
 pub fn encode_mapped<T: Copy, O: Bytes>(
     values: &[T],
-    selection: Option<Selection<'_>>,
+    selection: Option<Mask<'_>>,
     out: &mut Vec<u8>,
     map: impl Fn(T) -> O,
 ) {
@@ -178,21 +164,13 @@ pub fn encode_mapped<T: Copy, O: Bytes>(
 #[inline(always)]
 fn encode_compacted<T: Copy, O: Bytes, const COPY: bool>(
     values: &[T],
-    selection: Selection<'_>,
+    selection: Mask<'_>,
     out: &mut Vec<u8>,
     f: impl Fn(T) -> O,
 ) {
-    let Selection {
-        nulls,
-        offset,
-        valid,
-    } = selection;
-    assert!(
-        offset <= nulls.len() && values.len() <= nulls.len() - offset,
-        "selection outside the validity bitmap"
-    );
-    let chunks = BitChunks::new(nulls.validity(), nulls.offset() + offset, values.len());
-    assert!(valid <= values.len(), "valid count larger than values");
+    assert_eq!(selection.len(), values.len(), "selection length mismatch");
+    let chunks = BitChunks::new(selection.bytes(), selection.offset(), selection.len());
+    let valid = selection.valid();
     let bytes = valid
         .checked_mul(size_of::<O>())
         .expect("the selected values fit a buffer");
@@ -215,7 +193,7 @@ fn encode_compacted<T: Copy, O: Bytes, const COPY: bool>(
 mod tests {
     use super::*;
     use crate::test_sizes::{StdRng, or_miri};
-    use crate::validity::tests::mixed_validity;
+    use crate::validity::tests::{bitmap, mixed_validity};
     use rand::prelude::*;
 
     #[test]
@@ -233,14 +211,10 @@ mod tests {
     #[should_panic(expected = "valid count smaller than set bits")]
     fn a_selection_with_a_small_count_in_a_full_word_panics() {
         let values = [42i32; 128];
-        let nulls = NullBuffer::new_valid(values.len());
+        let nulls = [0xff; 16];
         encode(
             &values,
-            Some(Selection {
-                nulls: &nulls,
-                offset: 0,
-                valid: 127,
-            }),
+            Some(Mask::with_valid(&nulls, 0, values.len(), 127).unwrap()),
             &mut Vec::new(),
         );
     }
@@ -251,15 +225,11 @@ mod tests {
     #[should_panic(expected = "valid count")]
     fn a_selection_with_a_small_count_panics() {
         let values = [1i32, 2, 3, 4];
-        let nulls = NullBuffer::from(vec![true; 4]);
+        let nulls = [0b1111];
         let mut out = Vec::new();
         encode(
             &values,
-            Some(Selection {
-                nulls: &nulls,
-                offset: 0,
-                valid: 3,
-            }),
+            Some(Mask::with_valid(&nulls, 0, values.len(), 3).unwrap()),
             &mut out,
         );
     }
@@ -270,15 +240,11 @@ mod tests {
     #[should_panic(expected = "valid count")]
     fn a_selection_with_a_large_count_panics() {
         let values = [1i32, 2, 3, 4];
-        let nulls = NullBuffer::from(vec![true, false, false, false]);
+        let nulls = [1];
         let mut out = Vec::new();
         encode(
             &values,
-            Some(Selection {
-                nulls: &nulls,
-                offset: 0,
-                valid: 3,
-            }),
+            Some(Mask::with_valid(&nulls, 0, values.len(), 3).unwrap()),
             &mut out,
         );
     }
@@ -291,7 +257,8 @@ mod tests {
             let shift = rng.random_range(0..64);
             let valid = mixed_validity(&mut rng, n, shift);
             let values: Vec<[u8; N]> = (0..n).map(|_| rng.random()).collect();
-            let nulls = NullBuffer::from(valid.clone());
+            let bits = bitmap(&valid);
+            let nulls = Mask::new(bits.as_slice(), 0, n).unwrap();
             let offset = match rng.random_bool(0.5) {
                 true => shift.min(n),
                 false => rng.random_range(0..=n),
@@ -308,11 +275,7 @@ mod tests {
             let capacity = bytes.capacity();
             encode_mapped(
                 &values[offset..offset + len],
-                Some(Selection {
-                    nulls: &nulls,
-                    offset,
-                    valid: count,
-                }),
+                Some(nulls.window_with_valid(offset, len, count).unwrap()),
                 &mut bytes,
                 |v| v,
             );
@@ -336,14 +299,15 @@ mod tests {
 
     /// [`encode`] with nulls, whose 4-byte values take a vector kernel on
     /// aarch64, against the portable kernel and the reference.
-    fn check_plain<T: PlainValue + ArrowNativeType>(seed: u64, value: impl Fn(&mut StdRng) -> T) {
+    fn check_plain<T: PlainValue>(seed: u64, value: impl Fn(&mut StdRng) -> T) {
         let mut rng = StdRng::seed_from_u64(seed);
         for _ in 0..or_miri(400, 3) {
             let n = rng.random_range(or_miri(0..400, 256..400));
             let shift = rng.random_range(0..64);
             let valid = mixed_validity(&mut rng, n, shift);
             let values: Vec<T> = (0..n).map(|_| value(&mut rng)).collect();
-            let nulls = NullBuffer::from(valid.clone());
+            let bits = bitmap(&valid);
+            let nulls = Mask::new(bits.as_slice(), 0, n).unwrap();
             let offset = rng.random_range(0..=n);
             let len = rng.random_range(0..=n - offset);
             let count = valid[offset..offset + len].iter().filter(|&&v| v).count();
@@ -359,11 +323,7 @@ mod tests {
             let capacity = got.capacity();
             encode(
                 &values[offset..offset + len],
-                Some(Selection {
-                    nulls: &nulls,
-                    offset,
-                    valid: count,
-                }),
+                Some(nulls.window_with_valid(offset, len, count).unwrap()),
                 &mut got,
             );
             assert_eq!(got.capacity(), capacity);
@@ -372,11 +332,7 @@ mod tests {
             let mut portable = vec![7u8];
             encode_mapped(
                 &values[offset..offset + len],
-                Some(Selection {
-                    nulls: &nulls,
-                    offset,
-                    valid: count,
-                }),
+                Some(nulls.window_with_valid(offset, len, count).unwrap()),
                 &mut portable,
                 PlainValue::plain_bytes,
             );
@@ -408,17 +364,14 @@ mod tests {
     #[test]
     fn compaction_bytes_matches_native() {
         let values: Vec<i64> = (0..200).collect();
-        let nulls = NullBuffer::from((0..200).map(|i| i % 3 != 0).collect::<Vec<_>>());
+        let bits = bitmap(&(0..200).map(|i| i % 3 != 0).collect::<Vec<_>>());
+        let nulls = Mask::new(bits.as_slice(), 0, 200).unwrap();
         let expected: Vec<i64> = (1..150).filter(|i| i % 3 != 0).collect();
 
         let mut bytes = Vec::new();
         encode_mapped(
             &values[1..150],
-            Some(Selection {
-                nulls: &nulls,
-                offset: 1,
-                valid: expected.len(),
-            }),
+            Some(nulls.window_with_valid(1, 149, expected.len()).unwrap()),
             &mut bytes,
             PlainValue::plain_bytes,
         );
@@ -432,11 +385,12 @@ mod tests {
     #[test]
     fn sliced_selections_use_precomputed_counts() {
         let bits: Vec<bool> = (0..300).map(|i| i % 5 != 0 && i % 11 != 0).collect();
-        let whole = NullBuffer::from(bits.clone());
+        let packed = bitmap(&bits);
+        let whole = Mask::new(packed.as_slice(), 0, bits.len()).unwrap();
         let values: Vec<i32> = (0..300).collect();
 
         for shift in [0usize, 1, 7, 63, 64, 65, 129] {
-            let nulls = whole.slice(shift, 300 - shift);
+            let nulls = whole.window(shift, 300 - shift).unwrap();
             let available = 300 - shift;
 
             for offset in [0usize, 1, 63, 64, 127] {
@@ -452,11 +406,7 @@ mod tests {
                         .filter(|&i| bits[shift + i])
                         .map(|i| values[shift + i])
                         .collect();
-                    let selection = Some(Selection {
-                        nulls: &nulls,
-                        offset,
-                        valid,
-                    });
+                    let selection = Some(nulls.window_with_valid(offset, len, valid).unwrap());
                     let slice = &values[shift..shift + available][offset..offset + len];
 
                     let mut native = Vec::new();

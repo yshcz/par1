@@ -1,8 +1,9 @@
 //! Validity bitmap runs and branchless compaction kernels.
 
 use arrow_buffer::NullBuffer;
-use arrow_buffer::bit_chunk_iterator::BitChunks;
 use arrow_buffer::bit_iterator::BitSliceIterator;
+use par1_ir::Mask;
+use par1_ir::bit::BitChunks;
 
 /// The runs of valid rows of `offset..offset + len`, relative to `offset`.
 pub enum Runs<'a> {
@@ -73,19 +74,25 @@ pub fn prefix_with_values(
 
 /// Appends `map(v)` for each valid value `v` of `values` to `out`, in order.
 ///
-/// When `nulls` is `Some((buf, offset))`, bit `offset + i` of `buf` selects
-/// `values[i]`; when `None`, every value of `values` is mapped.
+/// When `mask` is present, its row `i` selects `values[i]`; otherwise every
+/// value is mapped.
+///
+/// # Panics
+///
+/// Panics if the mask length differs from the number of values or its valid
+/// count does not match the bits.
 #[inline(always)]
 pub fn compact_into<T: Copy, O: Copy>(
     values: &[T],
-    nulls: Option<(&NullBuffer, usize)>,
+    mask: Option<Mask<'_>>,
     out: &mut Vec<O>,
     map: impl Fn(T) -> O,
 ) {
-    match nulls {
-        Some((nulls, offset)) => {
-            let chunks = BitChunks::new(nulls.validity(), nulls.offset() + offset, values.len());
-            let valid = count_set_bits(&chunks);
+    match mask {
+        Some(mask) => {
+            assert_eq!(mask.len(), values.len(), "selection length mismatch");
+            let chunks = BitChunks::new(mask.bytes(), mask.offset(), mask.len());
+            let valid = mask.valid();
             out.reserve(valid);
             let dst = out.spare_capacity_mut().as_mut_ptr().cast::<O>();
             // SAFETY: the reserve makes `dst` writable for the `valid` set bits
@@ -111,11 +118,7 @@ pub fn compact_into<T: Copy, O: Copy>(
 /// Appends the values selected by `mask` in order, without converting them.
 /// The mask must have one bit per value in `values`.
 #[inline]
-pub fn compact_copy_into<T: arrow_buffer::ArrowNativeType>(
-    values: &[T],
-    mask: &BitChunks<'_>,
-    out: &mut Vec<T>,
-) {
+pub fn compact_copy_into<T: Copy>(values: &[T], mask: &BitChunks<'_>, out: &mut Vec<T>) {
     assert_eq!(values.len(), mask.chunk_len() * 64 + mask.remainder_len());
     let selected = count_set_bits(mask);
     out.reserve(selected);
@@ -123,8 +126,7 @@ pub fn compact_copy_into<T: arrow_buffer::ArrowNativeType>(
     let dst = spare.as_mut_ptr().cast::<T>();
     // SAFETY: `mask` covers exactly `values`, with `selected` set bits;
     // `spare` is writable for at least `selected` values and does not alias
-    // `values`. `ArrowNativeType` has no padding and the identity mapping
-    // leaves the representation unchanged.
+    // `values`. The identity mapping preserves the representation of `T`.
     let written = unsafe { compact::<T, T, true>(mask, spare.len(), values, dst, |v| v) };
     debug_assert_eq!(written, selected);
     // SAFETY: `compact` initialized the `written` values after the length.
@@ -138,7 +140,6 @@ pub(crate) fn count_set_bits(chunks: &BitChunks<'_>) -> usize {
         .sum::<usize>();
     words + chunks.remainder_bits().count_ones() as usize
 }
-
 /// For each byte value, the positions of its set bits in ascending order,
 /// one per byte from the low byte, and zero after them.
 static SET_BITS: [u64; 256] = {
@@ -385,7 +386,7 @@ mod neon {
 mod avx2 {
     use std::arch::x86_64::{__m256i, _mm256_permutevar8x32_epi32};
 
-    use arrow_buffer::bit_chunk_iterator::BitChunks;
+    use par1_ir::bit::BitChunks;
 
     use super::{SPARSE_WORD, compact_exact};
 
@@ -625,7 +626,8 @@ pub(crate) mod tests {
             let shift = rng.random_range(0..64);
             let valid = mixed_validity(&mut rng, n, shift);
             let values: Vec<[u8; N]> = (0..n).map(|_| rng.random()).collect();
-            let nulls = NullBuffer::from(valid.clone());
+            let bits = bitmap(&valid);
+            let nulls = Mask::new(bits.as_slice(), 0, n).unwrap();
             let offset = match rng.random_bool(0.5) {
                 true => shift.min(n),
                 false => rng.random_range(0..=n),
@@ -642,7 +644,7 @@ pub(crate) mod tests {
             let capacity = got.capacity();
             compact_into(
                 &values[offset..offset + len],
-                Some((&nulls, offset)),
+                Some(nulls.window(offset, len).unwrap()),
                 &mut got,
                 |v| v,
             );
@@ -667,11 +669,17 @@ pub(crate) mod tests {
     #[test]
     fn compaction_converts() {
         let values: Vec<i64> = (0..200).collect();
-        let nulls = NullBuffer::from((0..200).map(|i| i % 3 != 0).collect::<Vec<_>>());
+        let bits = bitmap(&(0..200).map(|i| i % 3 != 0).collect::<Vec<_>>());
+        let nulls = Mask::new(bits.as_slice(), 0, 200).unwrap();
         let expected: Vec<i32> = (1i32..150).filter(|i| i % 3 != 0).collect();
 
         let mut got = Vec::new();
-        compact_into(&values[1..150], Some((&nulls, 1)), &mut got, |v| v as i32);
+        compact_into(
+            &values[1..150],
+            Some(nulls.window(1, 149).unwrap()),
+            &mut got,
+            |v| v as i32,
+        );
         assert_eq!(got, expected);
 
         let mut unmasked = Vec::new();

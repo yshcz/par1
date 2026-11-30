@@ -10,7 +10,7 @@ use arrow_buffer::BooleanBuffer;
 #[cfg(any(test, not(target_endian = "little")))]
 use arrow_buffer::Buffer;
 #[cfg(target_endian = "little")]
-use arrow_buffer::{ToByteSlice, bit_chunk_iterator::BitChunks};
+use arrow_buffer::ToByteSlice;
 
 use super::{RowSelection, RowSelector};
 
@@ -517,8 +517,8 @@ impl MaskSlice<'_> {
     /// Views these native words in Arrow's little-endian bit order.
     #[cfg(target_endian = "little")]
     #[inline]
-    pub(crate) fn bit_chunks(&self) -> BitChunks<'_> {
-        BitChunks::new(self.words.to_byte_slice(), self.bit_offset, self.len)
+    pub(crate) fn bit_chunks(&self) -> par1_ir::bit::BitChunks<'_> {
+        par1_ir::bit::BitChunks::new(self.words.to_byte_slice(), self.bit_offset, self.len)
     }
 
     /// Total rows in this slice.

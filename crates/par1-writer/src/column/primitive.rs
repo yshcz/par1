@@ -13,7 +13,7 @@
 
 use arrow_array::types::*;
 use arrow_array::{Array, ArrowPrimitiveType, DictionaryArray, PrimitiveArray};
-use arrow_buffer::{ArrowNativeType, NullBuffer};
+use arrow_buffer::ArrowNativeType;
 use arrow_schema::{DataType, TimeUnit};
 use par1_format::errors::Result;
 use par1_format::schema::{ColumnDescriptor, ColumnPath};
@@ -28,13 +28,14 @@ use super::values::{
     AppendFn, Decision, PageStats, Step, ValueEncoder, ValuesPage, downcast, page_row_limit,
     plain_page_rows, valid_values,
 };
+use crate::column::{known_mask_window, mask_window};
 use crate::properties::{EnabledStatistics, WriterProperties};
 use crate::stats::{IndexOrder, MinMax, StatsValue, le_order};
 use par1_arrow::dict_input::{Cached, Remap, downcast_keyed, is_keyed, keyed_state, keyed_values};
 use par1_kernel::byte_stream_split::ByteStreamSplitEncoder;
 use par1_kernel::delta::{DeltaBitPackEncoder, DeltaInt};
 use par1_kernel::dict::{FixedDictionary, FixedValue};
-use par1_kernel::plain::{self, PlainValue, Selection};
+use par1_kernel::plain::{self, PlainValue};
 use par1_kernel::validity::{compact_into, prefix_with_values, valid_runs};
 
 /// Probe length, in buckets, that signals colliding input, abandoning the
@@ -858,7 +859,7 @@ where
     S::Native: PlainValue,
 {
     let array = downcast_primitive::<S>(array)?;
-    let selection = selection(array.nulls(), valid, len, offset);
+    let selection = known_mask_window(array.nulls(), offset, len, valid)?;
     plain::encode(&array.values()[offset..offset + len], selection, out);
 
     Ok(())
@@ -879,27 +880,12 @@ where
     P: PlainValue,
 {
     let array = downcast_primitive::<S>(array)?;
-    let selection = selection(array.nulls(), valid, len, offset);
+    let selection = known_mask_window(array.nulls(), offset, len, valid)?;
     plain::encode_mapped(&array.values()[offset..offset + len], selection, out, |v| {
         convert(v).plain_bytes()
     });
 
     Ok(())
-}
-
-/// The `valid` valid values of the range `offset..offset + len`, selected by
-/// `nulls` if it has nulls there.
-fn selection(
-    nulls: Option<&NullBuffer>,
-    valid: usize,
-    len: usize,
-    offset: usize,
-) -> Option<Selection<'_>> {
-    nulls.filter(|_| valid < len).map(|nulls| Selection {
-        nulls,
-        offset,
-        valid,
-    })
 }
 
 /// Gathers Arrow values that are physical values, see [`GatherFn`].
@@ -916,10 +902,10 @@ where
     let array = downcast_primitive::<S>(array)?;
     let values = &array.values()[offset..offset + len];
 
-    match array.nulls() {
-        Some(nulls) if has_nulls => {
+    match mask_window(array.nulls().filter(|_| has_nulls), offset, len)? {
+        Some(mask) => {
             scratch.clear();
-            compact_into(values, Some((nulls, offset)), scratch, |v| v);
+            compact_into(values, Some(mask), scratch, |v| v);
             Ok(scratch)
         }
         _ => Ok(values),
@@ -941,7 +927,7 @@ where
     P: Copy,
 {
     let array = downcast_primitive::<S>(array)?;
-    let mask = array.nulls().filter(|_| has_nulls).map(|n| (n, offset));
+    let mask = mask_window(array.nulls().filter(|_| has_nulls), offset, len)?;
     scratch.clear();
     compact_into(
         &array.values()[offset..offset + len],

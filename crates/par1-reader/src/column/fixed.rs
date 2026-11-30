@@ -15,6 +15,7 @@ use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::Mask;
+use par1_ir::bit::BitChunks as IrBitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
@@ -139,7 +140,7 @@ pub(super) trait Plain: Send + Sync + 'static {
     fn decode_compacted(
         &self,
         _input: &[u8],
-        _mask: &BitChunks<'_>,
+        _mask: &IrBitChunks<'_>,
         _out: &mut Vec<Self::T>,
     ) -> Result<Option<usize>> {
         Ok(None)
@@ -440,7 +441,7 @@ impl<P: Stored + ArrowNativeType> Plain for Native<P> {
     fn decode_compacted(
         &self,
         input: &[u8],
-        mask: &BitChunks<'_>,
+        mask: &IrBitChunks<'_>,
         out: &mut Vec<P>,
     ) -> Result<Option<usize>> {
         plain::decode_compacted(input, mask, out).map(Some)
@@ -1624,7 +1625,7 @@ fn select_plain_fixed<O>(
     scratch: &mut BitBufferBuilder,
     batch: &mut Batch,
     out: &mut O,
-    compact: impl Fn(&mut O, &[u8], &BitChunks<'_>) -> Result<Option<usize>>,
+    compact: impl Fn(&mut O, &[u8], &IrBitChunks<'_>) -> Result<Option<usize>>,
     mut emit: impl FnMut(&mut O, Option<&[u8]>) -> Result<()>,
 ) -> Result<usize> {
     let total = sel.len();
@@ -1680,7 +1681,7 @@ fn select_plain_fixed<O>(
         let nulls = levels.decode_validity(w_len, scratch)?;
         if nulls == 0 {
             let mask = w.to_le_bytes();
-            let chunks = BitChunks::new(&mask, 0, w_len);
+            let chunks = IrBitChunks::new(&mask, 0, w_len);
             if let Some(bytes) = compact(out, rest(data, *pos), &chunks)? {
                 *pos += bytes;
                 batch.valid(w.count_ones() as usize);
