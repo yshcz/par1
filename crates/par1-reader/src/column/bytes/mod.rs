@@ -13,21 +13,25 @@ use arrow_array::types::{BinaryViewType, StringViewType};
 use arrow_array::{
     ArrayRef, GenericBinaryArray, GenericByteViewArray, GenericStringArray, OffsetSizeTrait,
 };
-use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow_buffer::{BooleanBufferBuilder, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
+use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::dict::gather::{
     OffsetDictionary, ViewDictionary, decode_dict_bytes, decode_dict_views,
     decode_dict_views_spaced,
 };
-use par1_kernel::plain::decode_bytes::{decode_offsets, decode_views_long, skip};
+use par1_kernel::levels::LevelDecoder;
+use par1_kernel::plain::decode_bytes::{decode_offsets, decode_views_long, skip, view_of};
 use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::{spread_in_place, spread_offsets_in_place};
 
 use super::chunk::{
-    ByteValues, DictionaryCtx, Family, Indices, PageCtx, Slots, Values, indices, reserve, rest,
+    Batch, ByteValues, DictEmit, DictionaryCtx, Family, Indices, Lossy, PageCtx, SelectPage, Slots,
+    Values, indices, reserve, rest, select_dict_indices,
 };
+use crate::selection::MaskSlice;
 
 /// Skips `n` byte array values.
 fn skip_values<D>(values: &mut Values<'_, Indices<'_, D>, ByteValues<'_>>, n: usize) -> Result<()> {
@@ -114,6 +118,302 @@ fn any_long(views: &[u128]) -> bool {
     views
         .iter()
         .fold(false, |long, &v| long | ((v as u32) > 12))
+}
+
+/// Largest offset `O` can represent.
+#[inline]
+pub(super) fn max_offset<O: OffsetSizeTrait>() -> usize {
+    match O::IS_LARGE {
+        true => usize::try_from(i64::MAX).unwrap_or(usize::MAX),
+        false => i32::MAX as usize,
+    }
+}
+
+/// `PLAIN` `BYTE_ARRAY` selective scan (`PlainSelect`):
+/// - Coalesces consecutive all-zero 64-bit mask words into [`skip`].
+/// - For unselected rows in non-zero words, jumps `pos += 4 + len` without
+///   copying bytes or validating UTF-8.
+/// - Invokes `on_null` / `on_valid(section_offset, slice)` only for selected
+///   rows; stops and rewinds `levels` if `on_valid` returns [`DictEmit::Stop`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared PLAIN byte-array selective scan reusing chunk scratch"
+)]
+pub(super) fn select_plain_bytes(
+    nullable: bool,
+    levels: &mut LevelDecoder<'_>,
+    data: &[u8],
+    pos: &mut usize,
+    sel: &MaskSlice<'_>,
+    scratch: &mut BooleanBufferBuilder,
+    batch: &mut Batch,
+    mut emit: impl FnMut(Option<(usize, &[u8])>) -> Result<DictEmit>,
+) -> Result<usize> {
+    let total = sel.len();
+    let mut row = 0usize;
+    while row < total {
+        let mut zero_rows = 0usize;
+        while row + zero_rows < total {
+            let (w, width) = sel.word_at(row + zero_rows);
+            if w != 0 {
+                break;
+            }
+            zero_rows += width;
+        }
+        if zero_rows > 0 {
+            let valid = if nullable {
+                levels.count_max(zero_rows)?
+            } else {
+                zero_rows
+            };
+            if valid > 0 {
+                *pos += skip(rest(data, *pos), valid)?;
+            }
+            row += zero_rows;
+            if row >= total {
+                break;
+            }
+        }
+
+        let (w, width) = sel.word_at(row);
+        debug_assert!(w != 0 && width > 0);
+        let saved_levels = nullable.then(|| levels.clone());
+        let v_word = if nullable {
+            scratch.truncate(0);
+            let nulls = levels.decode_validity(width, scratch)?;
+            if nulls == 0 {
+                low_bits(width as u32)
+            } else if nulls == width {
+                0
+            } else {
+                read_u64_le(scratch.as_slice(), 0) & low_bits(width as u32)
+            }
+        } else {
+            low_bits(width as u32)
+        };
+        let valid = v_word.count_ones() as usize;
+        if (w & v_word) == 0 {
+            if valid > 0 {
+                *pos += skip(rest(data, *pos), valid)?;
+            }
+            let sel_count = w.count_ones() as usize;
+            for _ in 0..sel_count {
+                let _ = emit(None)?;
+            }
+            batch.null(sel_count);
+            row += width;
+            continue;
+        }
+
+        let mut out_valid_word = 0u64;
+        let mut out_count = 0usize;
+        let mut stopped_at: Option<usize> = None;
+        for i in 0..width {
+            let is_valid = ((v_word >> i) & 1) != 0;
+            let is_sel = ((w >> i) & 1) != 0;
+            if !is_valid {
+                if is_sel {
+                    let _ = emit(None)?;
+                    out_count += 1;
+                }
+                continue;
+            }
+            let hdr = data.get(*pos..*pos + 4).ok_or_else(|| {
+                ParquetError::EOF("PLAIN byte array truncated in length prefix".to_string())
+            })?;
+            let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+            let val_start = *pos + 4;
+            let val_end = val_start
+                .checked_add(len)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| {
+                    ParquetError::EOF("PLAIN byte array value extends past end of page".to_string())
+                })?;
+            if !is_sel {
+                *pos = val_end;
+                continue;
+            }
+            match emit(Some((val_start, &data[val_start..val_end])))? {
+                DictEmit::Continue => {
+                    *pos = val_end;
+                    out_valid_word |= 1u64 << out_count;
+                    out_count += 1;
+                }
+                DictEmit::Stop => {
+                    stopped_at = Some(i);
+                    break;
+                }
+            }
+        }
+        if out_count > 0 {
+            batch.append_word(out_valid_word, out_count);
+        }
+        if let Some(stop_bit) = stopped_at {
+            if let Some(mut lv) = saved_levels {
+                if stop_bit > 0 {
+                    lv.skip(stop_bit)?;
+                }
+                *levels = lv;
+            }
+            return Ok(row + stop_bit);
+        }
+        row += width;
+    }
+    Ok(total)
+}
+
+/// Finds the next set bit in `valid_bits` at or after `from` (`from < len`).
+#[inline]
+fn next_valid_row(valid_bits: &[u8], nullable: bool, len: usize, from: usize) -> usize {
+    if !nullable {
+        return from;
+    }
+    let mut p = from;
+    while p < len {
+        let byte = valid_bits[p / 8] >> (p % 8);
+        if byte != 0 {
+            return (p + byte.trailing_zeros() as usize).min(len);
+        }
+        p = (p / 8 + 1) * 8;
+    }
+    len
+}
+
+/// Selective scan over `DELTA_LENGTH_BYTE_ARRAY` or `DELTA_BYTE_ARRAY`:
+/// - Skips leading unselected rows via `values.skip`.
+/// - Tracks lengths/prefixes up to `last_end` (`len - trailing_zeros`) via a
+///   single `each()` pass, skipping UTF-8 validation and output copies on
+///   unselected rows.
+/// - Skips trailing unselected rows via `values.skip`.
+/// - Rewinds `levels` (leaving `values` positioned before the stopped item)
+///   if `on_valid` returns [`DictEmit::Stop`].
+pub(super) fn select_delta_bytes(
+    nullable: bool,
+    levels: &mut LevelDecoder<'_>,
+    values: &mut ByteValues<'_>,
+    sel: &MaskSlice<'_>,
+    scratch: &mut BooleanBufferBuilder,
+    batch: &mut Batch,
+    mut emit: impl FnMut(Option<(Option<usize>, &[u8])>) -> Result<DictEmit>,
+) -> Result<usize> {
+    let total = sel.len();
+    let Some(bounds) = sel.selected_bounds() else {
+        let valid = if nullable {
+            levels.count_max(total)?
+        } else {
+            total
+        };
+        if valid > 0 {
+            values.skip(valid)?;
+        }
+        return Ok(total);
+    };
+    let lead = bounds.start;
+    let last_end = bounds.end;
+    let trail = total - last_end;
+
+    if lead > 0 {
+        let lv = if nullable {
+            levels.count_max(lead)?
+        } else {
+            lead
+        };
+        if lv > 0 {
+            values.skip(lv)?;
+        }
+    }
+
+    let active_len = last_end - lead;
+    let saved_levels = nullable.then(|| levels.clone());
+    let active_valid = if nullable {
+        scratch.truncate(0);
+        let nulls = levels.decode_validity(active_len, scratch)?;
+        active_len - nulls
+    } else {
+        active_len
+    };
+
+    if active_valid == 0 {
+        let sel_count = sel.selected();
+        for _ in 0..sel_count {
+            let _ = emit(None)?;
+        }
+        batch.null(sel_count);
+        if trail > 0 {
+            let tv = levels.count_max(trail)?;
+            if tv > 0 {
+                values.skip(tv)?;
+            }
+        }
+        return Ok(total);
+    }
+
+    let valid_bits: &[u8] = if nullable { scratch.as_slice() } else { &[] };
+    let mut row_idx = 0usize;
+    let mut stop_rel: Option<usize> = None;
+
+    let mut visit = |at_opt: Option<usize>, slice: &[u8]| -> Result<bool> {
+        let bit_k = next_valid_row(valid_bits, nullable, active_len, row_idx);
+        debug_assert!(bit_k < active_len);
+        for r in row_idx..bit_k {
+            if sel.bit(lead + r) {
+                let _ = emit(None)?;
+                batch.push_valid(false);
+            }
+        }
+        if !sel.bit(lead + bit_k) {
+            row_idx = bit_k + 1;
+            return Ok(true);
+        }
+        match emit(Some((at_opt, slice)))? {
+            DictEmit::Continue => {
+                batch.push_valid(true);
+                row_idx = bit_k + 1;
+                Ok(true)
+            }
+            DictEmit::Stop => {
+                stop_rel = Some(bit_k);
+                Ok(false)
+            }
+        }
+    };
+
+    match values {
+        ByteValues::Length(d) => {
+            d.each(active_valid, |at, v| visit(Some(at), v))?;
+        }
+        ByteValues::Bytes(d) => {
+            d.each(active_valid, |v| visit(None, v))?;
+        }
+    }
+
+    if let Some(stop_bit) = stop_rel {
+        if let Some(mut lv) = saved_levels {
+            if stop_bit > 0 {
+                lv.skip(stop_bit)?;
+            }
+            *levels = lv;
+        }
+        return Ok(lead + stop_bit);
+    }
+
+    for r in row_idx..active_len {
+        if sel.bit(lead + r) {
+            let _ = emit(None)?;
+            batch.push_valid(false);
+        }
+    }
+    if trail > 0 {
+        let tv = if nullable {
+            levels.count_max(trail)?
+        } else {
+            trail
+        };
+        if tv > 0 {
+            values.skip(tv)?;
+        }
+    }
+    Ok(total)
 }
 
 /// Byte arrays as offsets `O` into one values buffer. With `utf8`, every
@@ -214,6 +514,47 @@ impl<O: OffsetSizeTrait> Offsets<O> {
             offsets.push(0);
         }
         OffsetDictionary::try_new(offsets, Buffer::from_vec(values))
+    }
+
+    /// Appends one null slot to `self.offsets`.
+    #[inline]
+    fn push_null_slot(&mut self) -> Result<()> {
+        reserve(&mut self.offsets, 1)?;
+        let last = self.offsets.last().copied().unwrap_or_else(O::zero);
+        self.offsets.push(last);
+        Ok(())
+    }
+
+    /// Appends one non-null value slice to `self`, checking `limit` (and
+    /// allowing one value up to `max_offset::<O>()` when the batch is empty)
+    /// and validating UTF-8 when `check_utf8` is true.
+    fn push_strict_value(
+        &mut self,
+        slice: &[u8],
+        limit: usize,
+        check_utf8: bool,
+    ) -> Result<DictEmit> {
+        let len = slice.len();
+        if len > limit.saturating_sub(self.values.len()) {
+            if self.offsets.len() > 1 {
+                return Ok(DictEmit::Stop);
+            }
+            if len > max_offset::<O>().saturating_sub(self.values.len()) {
+                return Err(ParquetError::General(format!(
+                    "byte array value of {len} bytes overflows array offsets"
+                )));
+            }
+        }
+        if check_utf8 && std::str::from_utf8(slice).is_err() {
+            return Err(ParquetError::General(
+                "invalid UTF-8 in string column".to_string(),
+            ));
+        }
+        reserve(&mut self.offsets, 1)?;
+        reserve(&mut self.values, len)?;
+        self.values.extend_from_slice(slice);
+        self.offsets.push(O::usize_as(self.values.len()));
+        Ok(DictEmit::Continue)
     }
 }
 
@@ -344,6 +685,109 @@ impl<O: OffsetSizeTrait> Family for Offsets<O> {
             _ => None,
         }
     }
+
+    fn dictionary_array(
+        &mut self,
+        body: &Buffer,
+        n: usize,
+    ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
+        let saved = self.max_bytes;
+        self.max_bytes = usize::MAX;
+        let res = (|| {
+            let mut values = Values::Plain {
+                data: body.as_slice(),
+                pos: 0,
+            };
+            let page = PageCtx {
+                buffer: body,
+                values_start: 0,
+                id: u64::MAX,
+                rows_left: n,
+            };
+            let taken = self.dense(&mut values, &page, n)?;
+            if taken < n {
+                let _ = self.finish(taken, None);
+                return Ok(None);
+            }
+            Ok(Some((self.finish(n, None)?, None)))
+        })();
+        self.max_bytes = saved;
+        res
+    }
+
+    fn select_page<'a>(
+        &mut self,
+        nullable: bool,
+        levels: &mut LevelDecoder<'_>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        _page: &PageCtx<'_>,
+        sel: &MaskSlice<'_>,
+        scratch: &mut BooleanBufferBuilder,
+        scratch_keys: &mut Vec<u32>,
+        batch: &mut Batch,
+    ) -> Result<SelectPage> {
+        let utf8 = self.utf8;
+        let max_off = max_offset::<O>();
+        let plain_limit = self.max_bytes.min(max_off);
+        let built_limit = self.max_bytes.min(MAX_BUILT_BYTES).min(max_off);
+        reserve(&mut self.offsets, sel.selected())?;
+
+        let consumed_rows =
+            match values {
+                Values::Plain { data, pos } => {
+                    select_plain_bytes(nullable, levels, data, pos, sel, scratch, batch, |row| {
+                        match row {
+                            None => {
+                                self.push_null_slot()?;
+                                Ok(DictEmit::Continue)
+                            }
+                            Some((_, slice)) => self.push_strict_value(slice, plain_limit, utf8),
+                        }
+                    })?
+                }
+                Values::Encoded(Indices { indices, dict }) => {
+                    let dict_offsets = dict.offsets();
+                    let dict_bytes = dict.values().as_slice();
+                    select_dict_indices(
+                        nullable,
+                        levels,
+                        indices,
+                        dict.len(),
+                        sel,
+                        scratch,
+                        scratch_keys,
+                        batch,
+                        |key| match key {
+                            None => {
+                                self.push_null_slot()?;
+                                Ok(DictEmit::Continue)
+                            }
+                            Some(k) => {
+                                let k = k as usize;
+                                let s = dict_offsets[k] as usize;
+                                let e = dict_offsets[k + 1] as usize;
+                                // Dictionary values were validated when the dictionary page decoded.
+                                self.push_strict_value(&dict_bytes[s..e], built_limit, false)
+                            }
+                        },
+                    )?
+                }
+                Values::Other(d) => {
+                    let limit = match d {
+                        ByteValues::Length(_) => plain_limit,
+                        ByteValues::Bytes(_) => built_limit,
+                    };
+                    select_delta_bytes(nullable, levels, d, sel, scratch, batch, |row| match row {
+                        None => {
+                            self.push_null_slot()?;
+                            Ok(DictEmit::Continue)
+                        }
+                        Some((_, slice)) => self.push_strict_value(slice, limit, utf8),
+                    })?
+                }
+            };
+        Ok(SelectPage::Handled { consumed_rows })
+    }
 }
 
 /// Byte arrays as views (`Utf8View` with `utf8`, `BinaryView`): values of
@@ -457,6 +901,166 @@ impl Views {
             false => Vec::new(),
         };
         ViewDictionary::try_new(views, buffers)
+    }
+
+    /// Ensures `page.buffer` is registered in `self.buffers` and returns its
+    /// buffer index.
+    pub(super) fn ensure_page_buffer(&mut self, page: &PageCtx<'_>) -> Result<u32> {
+        if let Some((id, idx)) = self.page
+            && id == page.id
+        {
+            return Ok(idx);
+        }
+        let idx = self.next_buffer()?;
+        self.buffers.push(page.buffer.clone());
+        self.page = Some((page.id, idx));
+        Ok(idx)
+    }
+
+    /// Appends one strict (valid UTF-8 if `self.utf8`) value slice either
+    /// inline, pointing into `page.buffer` (when `section_offset` is `Some`),
+    /// or copied into `self.built` (when `section_offset` is `None`).
+    fn push_strict_view(
+        &mut self,
+        page: &PageCtx<'_>,
+        section_offset: Option<usize>,
+        slice: &[u8],
+    ) -> Result<DictEmit> {
+        if self.utf8 && std::str::from_utf8(slice).is_err() {
+            return Err(ParquetError::General(
+                "invalid UTF-8 in string column".to_string(),
+            ));
+        }
+        reserve(&mut self.views, 1)?;
+        if slice.len() <= 12 {
+            self.views.push(view_of(slice, 0, 0));
+            return Ok(DictEmit::Continue);
+        }
+        if let Some(at) = section_offset {
+            let offset = page
+                .values_start
+                .checked_add(at)
+                .and_then(|o| u32::try_from(o).ok())
+                .ok_or_else(|| {
+                    ParquetError::General(format!(
+                        "view offset overflows u32 for value of {} bytes",
+                        slice.len()
+                    ))
+                })?;
+            let buf_idx = self.ensure_page_buffer(page)?;
+            self.views.push(view_of(slice, buf_idx, offset));
+            return Ok(DictEmit::Continue);
+        }
+        // `DELTA_BYTE_ARRAY` long value: copy into `self.built` respecting `self.max_built`.
+        let len = slice.len();
+        if len > self.max_built.saturating_sub(self.built.len()) {
+            if !self.views.is_empty() {
+                return Ok(DictEmit::Stop);
+            }
+            if len > (u32::MAX as usize).saturating_sub(self.built.len()) {
+                return Err(ParquetError::General(format!(
+                    "built view value of {len} bytes overflows u32 offset"
+                )));
+            }
+        }
+        let start = self.built.len();
+        let offset = u32::try_from(start)
+            .ok()
+            .filter(|_| u32::try_from(start + len).is_ok())
+            .ok_or_else(|| {
+                ParquetError::General(format!("built view value of {len} bytes overflows u32"))
+            })?;
+        reserve(&mut self.built, len)?;
+        self.built.extend_from_slice(slice);
+        let buf_idx = self.built_buffer()?;
+        self.views
+            .push(view_of(&self.built[start..], buf_idx, offset));
+        Ok(DictEmit::Continue)
+    }
+
+    /// Compacts any backing buffer in `self.buffers` whose surviving long
+    /// (`> 12B`) view bytes are strictly less than 75% (`retained * 4 < buf.len() * 3`)
+    /// of the buffer's size, copying surviving long strings into a compact
+    /// buffer so low-selectivity views do not pin large page buffers.
+    pub(super) fn compact_sparse_buffers(&mut self) -> Result<()> {
+        if self.buffers.is_empty() {
+            return Ok(());
+        }
+        if let Some(index) = self.built_index.take() {
+            let built = Buffer::from_vec(fit(std::mem::take(&mut self.built)));
+            if let Some(slot) = self.buffers.get_mut(index as usize) {
+                *slot = built;
+            }
+        }
+        let mut retained = vec![0usize; self.buffers.len()];
+        for &v in &self.views {
+            let len = v as u32 as usize;
+            if len > 12 {
+                let buf_idx = (v >> 64) as u32 as usize;
+                retained[buf_idx] = retained[buf_idx].saturating_add(len);
+            }
+        }
+        let any_sparse = self
+            .buffers
+            .iter()
+            .enumerate()
+            .any(|(i, buf)| retained[i].saturating_mul(4) < buf.len().saturating_mul(3));
+        if !any_sparse {
+            return Ok(());
+        }
+
+        let mut is_dense = vec![false; self.buffers.len()];
+        let mut remap = vec![0u32; self.buffers.len()];
+        let mut new_buffers: Vec<Buffer> = Vec::new();
+        let mut sparse_total = 0usize;
+        for (i, buf) in self.buffers.iter().enumerate() {
+            if retained[i] > 0 && retained[i].saturating_mul(4) >= buf.len().saturating_mul(3) {
+                is_dense[i] = true;
+                remap[i] = u32::try_from(new_buffers.len())
+                    .map_err(|_| ParquetError::General("too many view buffers".to_string()))?;
+                new_buffers.push(buf.clone());
+            } else {
+                sparse_total = sparse_total.saturating_add(retained[i]);
+            }
+        }
+
+        let mut compact_data: Vec<u8> = Vec::new();
+        if sparse_total > 0 {
+            reserve(&mut compact_data, sparse_total.min(u32::MAX as usize))?;
+        }
+        let mut compact_buf_idx = u32::try_from(new_buffers.len())
+            .map_err(|_| ParquetError::General("too many view buffers".to_string()))?;
+
+        for v in &mut self.views {
+            let len = *v as u32 as usize;
+            if len <= 12 {
+                continue;
+            }
+            let old_idx = (*v >> 64) as u32 as usize;
+            if is_dense[old_idx] {
+                let new_idx = remap[old_idx];
+                *v = (*v & !(0xFFFF_FFFFu128 << 64)) | (u128::from(new_idx) << 64);
+            } else {
+                let old_off = (*v >> 96) as u32 as usize;
+                let slice = &self.buffers[old_idx].as_slice()[old_off..old_off + len];
+                if compact_data.len().saturating_add(len) > u32::MAX as usize {
+                    new_buffers.push(Buffer::from_vec(std::mem::take(&mut compact_data)));
+                    compact_buf_idx = u32::try_from(new_buffers.len())
+                        .map_err(|_| ParquetError::General("too many view buffers".to_string()))?;
+                }
+                let new_off = compact_data.len() as u32;
+                compact_data.extend_from_slice(slice);
+                *v = view_of(slice, compact_buf_idx, new_off);
+            }
+        }
+
+        if !compact_data.is_empty() {
+            new_buffers.push(Buffer::from_vec(compact_data));
+        }
+        self.buffers = new_buffers;
+        self.page = None;
+        self.dict_shift = None;
+        Ok(())
     }
 }
 
@@ -625,6 +1229,11 @@ impl Family for Views {
         Ok(Arc::new(array))
     }
 
+    fn finish_selected(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
+        self.compact_sparse_buffers()?;
+        self.finish(len, nulls)
+    }
+
     fn dictionary_indices_mut<'a, 'b>(
         values: &'b mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
     ) -> Option<&'b mut HybridDecoder<'a>> {
@@ -632,5 +1241,102 @@ impl Family for Views {
             Values::Encoded(Indices { indices, .. }) => Some(indices),
             _ => None,
         }
+    }
+
+    fn dictionary_array(
+        &mut self,
+        body: &Buffer,
+        n: usize,
+    ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
+        let saved = self.max_built;
+        self.max_built = MAX_BUILT_BYTES;
+        let res = (|| {
+            let mut values = Values::Plain {
+                data: body.as_slice(),
+                pos: 0,
+            };
+            let page = PageCtx {
+                buffer: body,
+                values_start: 0,
+                id: u64::MAX,
+                rows_left: n,
+            };
+            let taken = self.dense(&mut values, &page, n)?;
+            if taken < n {
+                let _ = self.finish(taken, None);
+                return Ok(None);
+            }
+            Ok(Some((self.finish(n, None)?, None)))
+        })();
+        self.max_built = saved;
+        res
+    }
+
+    fn select_page<'a>(
+        &mut self,
+        nullable: bool,
+        levels: &mut LevelDecoder<'_>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        page: &PageCtx<'_>,
+        sel: &MaskSlice<'_>,
+        scratch: &mut BooleanBufferBuilder,
+        scratch_keys: &mut Vec<u32>,
+        batch: &mut Batch,
+    ) -> Result<SelectPage> {
+        reserve(&mut self.views, sel.selected())?;
+        let consumed_rows =
+            match values {
+                Values::Plain { data, pos } => {
+                    select_plain_bytes(nullable, levels, data, pos, sel, scratch, batch, |row| {
+                        match row {
+                            None => {
+                                self.views.push(0);
+                                Ok(DictEmit::Continue)
+                            }
+                            Some((at, slice)) => self.push_strict_view(page, Some(at), slice),
+                        }
+                    })?
+                }
+                Values::Encoded(Indices { indices, dict }) => {
+                    let shift = self.dict_buffers(dict)?;
+                    let dict_views = dict.views();
+                    let out_views = &mut self.views;
+                    select_dict_indices(
+                        nullable,
+                        levels,
+                        indices,
+                        dict.len(),
+                        sel,
+                        scratch,
+                        scratch_keys,
+                        batch,
+                        |key| {
+                            match key {
+                                None => out_views.push(0),
+                                Some(k) => {
+                                    let v = dict_views[k as usize];
+                                    let shifted = if (v as u32) > 12 {
+                                        v + (u128::from(shift) << 64)
+                                    } else {
+                                        v
+                                    };
+                                    out_views.push(shifted);
+                                }
+                            }
+                            Ok(DictEmit::Continue)
+                        },
+                    )?
+                }
+                Values::Other(d) => {
+                    select_delta_bytes(nullable, levels, d, sel, scratch, batch, |row| match row {
+                        None => {
+                            self.views.push(0);
+                            Ok(DictEmit::Continue)
+                        }
+                        Some((at_opt, slice)) => self.push_strict_view(page, at_opt, slice),
+                    })?
+                }
+            };
+        Ok(SelectPage::Handled { consumed_rows })
     }
 }

@@ -70,12 +70,15 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_kernel::dict::keys::{Key, decode_keys};
 use par1_kernel::dict::{ByteDictionary, FixedDictionary};
+use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::{Validity, spread_in_place};
 
 use super::chunk::{
-    Dictionary, DictionaryCtx, Family, Indices, Lossy, PageCtx, Slots, Values, indices,
+    Batch, DictEmit, Dictionary, DictionaryCtx, Family, Indices, Lossy, PageCtx, SelectPage, Slots,
+    Values, indices, select_dict_indices,
 };
+use crate::selection::MaskSlice;
 
 fn arrow_error(e: arrow_schema::ArrowError) -> ParquetError {
     ParquetError::General(e.to_string())
@@ -226,6 +229,26 @@ impl KeyBuf {
         with_keys!(self, v: K => {
             super::chunk::reserve(v, n)?;
             v.resize(v.len() + n, K::default());
+            Ok(())
+        })
+    }
+
+    /// Appends one null key (`0`).
+    #[inline]
+    fn push_null(&mut self) -> Result<()> {
+        with_keys!(self, v: K => {
+            super::chunk::reserve(v, 1)?;
+            v.push(K::default());
+            Ok(())
+        })
+    }
+
+    /// Appends one dictionary index key (`idx < Self::entries()`).
+    #[inline]
+    fn push_index(&mut self, idx: u32) -> Result<()> {
+        with_keys!(self, v: K => {
+            super::chunk::reserve(v, 1)?;
+            v.push(<K as Key>::from_index(idx));
             Ok(())
         })
     }
@@ -1381,5 +1404,103 @@ impl<F: Family> Family for DictFamily<F> {
             Values::Encoded(DictEncoded::Keys(ix)) => Some(&mut ix.indices),
             _ => None,
         }
+    }
+
+    fn select_page<'a>(
+        &mut self,
+        nullable: bool,
+        levels: &mut LevelDecoder<'_>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        page: &PageCtx<'_>,
+        sel: &MaskSlice<'_>,
+        scratch: &mut BooleanBufferBuilder,
+        scratch_keys: &mut Vec<u32>,
+        batch: &mut Batch,
+    ) -> Result<SelectPage> {
+        debug_assert!(self.short_reads, "select_page is flat-chunk only");
+        let batch_before = batch.len();
+        let outcome;
+        *values = match split(std::mem::replace(
+            values,
+            Values::Plain { data: &[], pos: 0 },
+        )) {
+            Err(mut ix) => {
+                outcome = (|| {
+                    let dict = Arc::clone(&ix.dict);
+                    let Some(kind) = self.enter_dict(&dict)? else {
+                        return Ok(SelectPage::Handled { consumed_rows: 0 });
+                    };
+                    let consumed_rows = match kind {
+                        Kind::Keys => select_dict_indices(
+                            nullable,
+                            levels,
+                            &mut ix.indices,
+                            dict.len,
+                            sel,
+                            scratch,
+                            scratch_keys,
+                            batch,
+                            |key| {
+                                match key {
+                                    None => self.keys.push_null()?,
+                                    Some(k) => self.keys.push_index(k)?,
+                                }
+                                Ok(DictEmit::Continue)
+                            },
+                        )?,
+                        Kind::Indices => select_dict_indices(
+                            nullable,
+                            levels,
+                            &mut ix.indices,
+                            dict.len,
+                            sel,
+                            scratch,
+                            scratch_keys,
+                            batch,
+                            |key| {
+                                match key {
+                                    None => {
+                                        super::chunk::reserve(&mut self.indices, 1)?;
+                                        self.indices.push(0);
+                                    }
+                                    Some(k) => {
+                                        dict.check(&[k])?;
+                                        super::chunk::reserve(&mut self.indices, 1)?;
+                                        self.indices.push(k);
+                                    }
+                                }
+                                Ok(DictEmit::Continue)
+                            },
+                        )?,
+                        Kind::Values => unreachable!("enter_dict never returns Values"),
+                    };
+                    Ok(SelectPage::Handled { consumed_rows })
+                })();
+                Values::Encoded(DictEncoded::Keys(ix))
+            }
+            Ok(mut own) => {
+                outcome = (|| {
+                    if !self.enter_values()? {
+                        return Ok(SelectPage::Handled { consumed_rows: 0 });
+                    }
+                    self.inner.select_page(
+                        nullable,
+                        levels,
+                        &mut own,
+                        page,
+                        sel,
+                        scratch,
+                        scratch_keys,
+                        batch,
+                    )
+                })();
+                join(own)
+            }
+        };
+        let outcome = outcome?;
+        if let SelectPage::Handled { .. } = outcome {
+            self.len += batch.len() - batch_before;
+        }
+        Ok(outcome)
     }
 }
