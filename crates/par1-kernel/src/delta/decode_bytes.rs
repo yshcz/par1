@@ -39,7 +39,8 @@
 //! UTF-8 is validated on whole values, never on suffixes alone: a prefix may
 //! end inside a character. As in [`crate::plain::decode_bytes`], offsets
 //! validate the bytes appended in one pass (an ASCII fast path, else one
-//! `from_utf8` and a check that every value starts at a character boundary);
+//! bulk UTF-8 check and a check that every value starts at a character
+//! boundary);
 //! views of `DELTA_LENGTH_BYTE_ARRAY` validate the bytes of the page that the
 //! values span in one pass, and those of `DELTA_BYTE_ARRAY` each value that
 //! is built, and of a value that points at the one before (valid already),
@@ -70,6 +71,7 @@ use crate::buffers::{append_prefixed, append_two, offset_room, reserve};
 use crate::plain::decode::MAX_DECIMAL_LEN;
 use crate::plain::decode::{DecimalNative, decimal_error, decimal_from_be};
 use crate::plain::decode_bytes::{invalid_utf8, is_utf8, long_view, starts_at_boundaries};
+use crate::utf8;
 
 /// The most lengths decoded at a time into the buffer of a call.
 pub const LENGTHS: usize = 256;
@@ -105,8 +107,7 @@ fn starts_char(data: &[u8], i: usize) -> bool {
 /// and every value of it starts at a character boundary, given the offsets
 /// of the value starts.
 fn utf8_values<O: OffsetSizeTrait>(data: &[u8], base: usize, starts: &[O]) -> bool {
-    data.is_ascii()
-        || (std::str::from_utf8(data).is_ok() && starts_at_boundaries(data, base, starts))
+    data.is_ascii() || (utf8::validate(data) && starts_at_boundaries(data, base, starts))
 }
 
 /// The 16-byte Arrow view of a value of at most 12 bytes, `len`, which
@@ -579,7 +580,7 @@ impl<'a> DeltaLengthDecoder<'a> {
             Ok(true)
         });
         let ok = match r {
-            Ok((_, bytes)) => !utf8 || (!bad && is_utf8(&data[run..run + bytes])),
+            Ok((_, bytes)) => !utf8 || (!bad && utf8::validate_run(&data[run..run + bytes])),
             Err(e) => {
                 views.truncate(had);
                 return Err(e);
@@ -1400,6 +1401,10 @@ mod tests {
             }
             for bad in [
                 vec![e[..1].to_vec(), e[1..].to_vec()],
+                vec![
+                    [&[b'q'; 31][..], &e[..1]].concat(),
+                    [&e[1..], &[b'r'; 95][..]].concat(),
+                ],
                 vec![b"ab".to_vec(), vec![0x80]],
                 vec![[&[b'q'; 12][..], &e[..1]].concat(), e[1..].to_vec()],
                 vec![vec![b'l'; 30], [vec![b'l'; 29], e[..1].to_vec()].concat()],

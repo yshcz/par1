@@ -10,7 +10,7 @@
 //! - [`decode_offsets`] copies the values into one contiguous buffer, and
 //!   folds the bytes its copies move into an ASCII check of them (which
 //!   bytes read past a value can only fail), falling back to a pass of
-//!   `is_ascii`, then one `std::str::from_utf8`, over the whole buffer and a
+//!   `is_ascii`, then one bulk UTF-8 check over the whole buffer and a
 //!   pass over the offsets that checks each value starts at a character
 //!   boundary. A valid buffer cut at character boundaries is a sequence of
 //!   valid strings.
@@ -29,6 +29,7 @@ use par1_format::errors::{ParquetError, Result};
 
 use super::decode::{DecimalNative, decimal_error, decimal_from_be};
 use crate::buffers::{ByteOut, reserve};
+use crate::utf8;
 
 /// The values a call decoded, and the bytes of the input they took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,8 +178,7 @@ fn decode_offsets_with<O: OffsetSizeTrait>(
     // The copies read every byte of the values: no pass of its own for ASCII
     if utf8 && !out.surely_ascii() {
         let (base, data, starts) = out.appended();
-        if !data.is_ascii()
-            && (std::str::from_utf8(data).is_err() || !starts_at_boundaries(data, base, starts))
+        if !data.is_ascii() && (!utf8::validate(data) || !starts_at_boundaries(data, base, starts))
         {
             return Err(invalid_utf8());
         }
@@ -373,13 +373,13 @@ pub fn decode_views_long(
         };
         d.write(view);
         if utf8 && (len as u32) & 0x8080_8080 != 0 {
-            if !is_utf8(&input[run..pos]) {
+            if !utf8::validate_run(&input[run..pos]) {
                 return Err(invalid_utf8());
             }
             run = start;
         }
     }
-    if utf8 && !is_utf8(&input[run..page.pos]) {
+    if utf8 && !utf8::validate_run(&input[run..page.pos]) {
         return Err(invalid_utf8());
     }
     // SAFETY: the loop initialized `n` views after the length
@@ -790,6 +790,10 @@ mod tests {
             // A character split by a value boundary: the concatenation is
             // valid, the values are not
             vec![e[..1].to_vec(), e[1..].to_vec()],
+            vec![
+                [&[b'q'; 31][..], &euro[..1]].concat(),
+                [&euro[1..], &[b'r'; 95][..]].concat(),
+            ],
             vec![
                 b"ab".to_vec(),
                 [b"cd".as_slice(), &euro[..2]].concat(),
