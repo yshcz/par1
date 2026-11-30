@@ -22,8 +22,6 @@ mod values;
 
 use std::sync::Arc;
 
-use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
-use par1_arrow::{InputAdapter, LeafColumn};
 use par1_ir::levels::{Levels, MAX_LEVEL};
 use par1_ir::schema::{DataType, Field, Schema};
 use par1_ir::{IrColumn, Mask};
@@ -72,7 +70,6 @@ pub struct ColumnEncoder {
     /// For columns with repetition levels or definition levels above 1.
     nested: Option<NestedConfig>,
     values: Box<dyn ValueEncoder>,
-    input: InputAdapter,
     page: OpenPage,
     pages: PageWriter,
     store: ChunkStore,
@@ -145,7 +142,7 @@ struct LevelSpan {
 }
 
 impl ColumnEncoder {
-    /// Creates an encoder for the leaf column `descr` of the Arrow `field`,
+    /// Creates an encoder for the leaf column `descr` of the IR `field`,
     /// the leaf's own field: for a column nested in a struct, list or map,
     /// the innermost field, such as a list's item.
     ///
@@ -157,14 +154,6 @@ impl ColumnEncoder {
     /// Returns [`ParquetError::NYI`] for column types and [`WriterProperties`]
     /// this writer does not support yet.
     pub fn try_new(
-        field: &ArrowField,
-        descr: Arc<ColumnDescriptor>,
-        props: &WriterProperties,
-    ) -> Result<Self> {
-        Self::try_new_ir(&par1_arrow::field_from_arrow(field)?, descr, props)
-    }
-
-    pub(crate) fn try_new_ir(
         field: &Field,
         descr: Arc<ColumnDescriptor>,
         props: &WriterProperties,
@@ -182,7 +171,6 @@ impl ColumnEncoder {
             failed: false,
             descr,
             values,
-            input: InputAdapter::default(),
             page: OpenPage::default(),
             pages,
             store: ChunkStore::default(),
@@ -194,14 +182,6 @@ impl ColumnEncoder {
     /// Creates the encoders for every leaf column of `parquet`, which must be
     /// the Parquet schema of `schema`.
     pub fn try_new_for_schema(
-        schema: &ArrowSchema,
-        parquet: &SchemaDescriptor,
-        props: &WriterProperties,
-    ) -> Result<Vec<Self>> {
-        Self::try_new_for_ir_schema(&par1_arrow::schema_from_arrow(schema)?, parquet, props)
-    }
-
-    pub(crate) fn try_new_for_ir_schema(
         schema: &Schema,
         parquet: &SchemaDescriptor,
         props: &WriterProperties,
@@ -227,7 +207,7 @@ impl ColumnEncoder {
         leaves
             .into_iter()
             .zip(parquet.columns())
-            .map(|(field, descr)| Self::try_new_ir(field, Arc::clone(descr), props))
+            .map(|(field, descr)| Self::try_new(field, Arc::clone(descr), props))
             .collect()
     }
 
@@ -244,10 +224,10 @@ impl ColumnEncoder {
     /// Returns an error, leaving the encoder as it was, for a leaf computed
     /// from an array whose type is incompatible with this encoder's field,
     /// such as a decimal of another scale.
-    pub fn write(&mut self, leaf: &LeafColumn) -> Result<()> {
+    pub fn write(&mut self, leaf: &IrLeaf) -> Result<()> {
         self.check_usable()?;
-        let leaf = self.check(leaf)?;
-        self.write_checked(&leaf)
+        self.check(leaf)?;
+        self.write_checked(leaf)
     }
 
     /// [`Self::write`] for a `leaf` that passed [`Self::check`].
@@ -359,41 +339,7 @@ impl ColumnEncoder {
     }
 
     /// Returns the error [`Self::write`] would return for `leaf`, if any.
-    pub(crate) fn check(&mut self, leaf: &LeafColumn) -> Result<IrLeaf> {
-        if let Some(error) = leaf.error() {
-            return Err(ParquetError::InvalidInput(format!(
-                "{error} (column '{}')",
-                self.descr.path()
-            )));
-        }
-        let original = par1_arrow::type_from_arrow_checked(leaf.data_type())?;
-        let (ty, array) = if crate::leaf::logical_type(&original) == &DataType::Null {
-            (
-                DataType::Null,
-                IrColumn::new(
-                    par1_ir::column::ColumnData::Null,
-                    0,
-                    leaf.array().len(),
-                    None,
-                )?,
-            )
-        } else {
-            (
-                par1_arrow::type_from_arrow_checked(leaf.array().data_type())?,
-                self.input.column(leaf.array().as_ref())?,
-            )
-        };
-        let leaf = if let Some(levels) = leaf.levels() {
-            let (levels, rows) = levels.to_compact_ir(array.len(), leaf.array().nulls())?;
-            IrLeaf::try_project(ty, &array, Arc::new(levels), rows)?
-        } else {
-            IrLeaf::try_new(ty, array, None)?
-        };
-        self.check_ir(&leaf)?;
-        Ok(leaf)
-    }
-
-    pub(crate) fn check_ir(&mut self, leaf: &IrLeaf) -> Result<()> {
+    pub(crate) fn check(&mut self, leaf: &IrLeaf) -> Result<()> {
         let array = leaf.array().as_ref();
 
         if !types_compatible(self.field.data_type(), leaf.data_type()) {
@@ -631,8 +577,11 @@ mod tests {
     use par1_format::types::Compression;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
+    use crate::native::FileWriter;
     use crate::properties::{WriterProperties, WriterVersion};
-    use crate::{FileWriter, LeafColumn};
+    use crate::test_input;
+
+    use par1_arrow::LeafColumn;
 
     #[test]
     fn repeated_nested_ranges_keep_sliced_bitmap_coordinates() {
@@ -666,10 +615,12 @@ mod tests {
             .set_data_page_row_count_limit(1)
             .build();
         let mut bytes = Vec::new();
-        let mut writer = FileWriter::try_new(&mut bytes, schema, Some(props)).unwrap();
+        let mut writer =
+            FileWriter::try_new(&mut bytes, test_input::schema(&schema), Some(props)).unwrap();
         let mut columns = writer.column_encoders().unwrap();
         let column = &mut columns[0];
-        let prepared = column.check(leaf).unwrap();
+        let prepared = test_input::leaves(&field, &array).remove(0);
+        column.check(&prepared).unwrap();
         assert_eq!(prepared.array().len(), 4);
         writer.start_row_group().unwrap();
         for (start, end) in [(0, 1), (1, 3), (3, 4)] {
@@ -721,7 +672,8 @@ mod tests {
         let (schema, arrays) = columns();
         let mut out = Vec::new();
         let mut writer =
-            FileWriter::try_new(&mut out, Arc::clone(&schema), Some(props.clone())).unwrap();
+            FileWriter::try_new(&mut out, test_input::schema(&schema), Some(props.clone()))
+                .unwrap();
         let mut encoders = writer.column_encoders().unwrap();
 
         if overflow {
@@ -734,7 +686,7 @@ mod tests {
             writer.start_row_group().unwrap();
 
             for ((encoder, field), array) in encoders.iter_mut().zip(schema.fields()).zip(&arrays) {
-                for leaf in LeafColumn::compute(field, array).unwrap() {
+                for leaf in test_input::leaves(field, array) {
                     encoder.write(&leaf).unwrap();
                 }
 
@@ -758,12 +710,15 @@ mod tests {
         let array: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), None, Some(3), None, None]));
 
         let mut out = Vec::new();
-        let writer =
-            FileWriter::try_new(&mut out, Arc::new(Schema::new(vec![field.clone()])), None)
-                .unwrap();
+        let writer = FileWriter::try_new(
+            &mut out,
+            test_input::schema(&Schema::new(vec![field.clone()])),
+            None,
+        )
+        .unwrap();
         let mut encoders = writer.column_encoders().unwrap();
 
-        for leaf in LeafColumn::compute(&field, &array).unwrap() {
+        for leaf in test_input::leaves(&field, &array) {
             encoders[0].write(&leaf).unwrap();
         }
 
@@ -796,12 +751,15 @@ mod tests {
         let array: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(rows));
 
         let mut out = Vec::new();
-        let writer =
-            FileWriter::try_new(&mut out, Arc::new(Schema::new(vec![field.clone()])), None)
-                .unwrap();
+        let writer = FileWriter::try_new(
+            &mut out,
+            test_input::schema(&Schema::new(vec![field.clone()])),
+            None,
+        )
+        .unwrap();
         let mut encoders = writer.column_encoders().unwrap();
 
-        for leaf in LeafColumn::compute(&field, &array).unwrap() {
+        for leaf in test_input::leaves(&field, &array) {
             encoders[0].write(&leaf).unwrap();
         }
 
@@ -813,6 +771,7 @@ mod tests {
 
         let segment_nulls: usize = page.segments.iter().map(|s| s.nulls).sum();
         let segment_values: usize = page.segments.iter().map(|s| s.len - s.nulls).sum();
+        // Nested leaves project only the slots with a present definition.
         assert_eq!(segment_nulls, 0);
         assert_eq!(segment_values, 2);
     }

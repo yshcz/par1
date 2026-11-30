@@ -315,8 +315,11 @@ fn small_slices_of_large_arrays_are_copied() {
         let props = WriterProperties::builder()
             .set_dictionary_enabled(false)
             .build();
-        let mut writer = ParquetWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
-        writer.write(&batch).unwrap();
+        use crate::{native::ParquetWriter, test_input};
+        let mut writer =
+            ParquetWriter::try_new(Vec::new(), test_input::schema(&batch.schema()), Some(props))
+                .unwrap();
+        writer.write(&test_input::batch(&batch)).unwrap();
         drop(batch);
         let expected = if referred { 3 } else { 2 };
         assert_eq!(buffer.strong_count(), expected, "{offset} {len}");

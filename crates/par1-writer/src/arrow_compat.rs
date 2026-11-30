@@ -4,17 +4,21 @@ use std::io::Write;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{Field, Schema, SchemaRef};
 
 use par1_arrow::leaf::{incompatible, types_compatible};
 use par1_arrow::schema::{arrow_to_parquet_schema, embed_arrow_schema};
 
+use crate::native as par1_writer;
 use crate::{
-    KeyValue, ParquetError, ParquetMetaData, Result, RowGroupMetaData, SchemaDescriptor,
-    WriterProperties,
+    ColumnDescriptor, EncodedChunk, KeyValue, ParquetError, ParquetMetaData, Result,
+    RowGroupMetaData, SchemaDescriptor, WriterProperties,
 };
 use par1_arrow::InputAdapter;
-use par1_arrow::schema_from_arrow as ir_schema;
+use par1_arrow::{
+    LeafColumn, field_from_arrow as ir_field, schema_from_arrow as ir_schema,
+    type_from_arrow_checked as ir_data_type,
+};
 
 /// Options for Arrow writers beyond [`WriterProperties`].
 #[derive(Debug, Clone, Default)]
@@ -64,7 +68,7 @@ impl ParquetWriterOptions {
         }
     }
 
-    pub(crate) fn for_ir(self, schema: &Schema) -> Result<crate::native::ParquetWriterOptions> {
+    pub(crate) fn for_ir(self, schema: &Schema) -> Result<par1_writer::ParquetWriterOptions> {
         let parquet = match self.schema_descr {
             Some(parquet) => parquet,
             None => arrow_to_parquet_schema(
@@ -79,7 +83,7 @@ impl ParquetWriterOptions {
             embed_arrow_schema(schema, &mut metadata);
             properties = properties.with_key_value_metadata(metadata);
         }
-        Ok(crate::native::ParquetWriterOptions::new()
+        Ok(par1_writer::ParquetWriterOptions::new()
             .with_properties(properties)
             .with_parquet_schema(parquet))
     }
@@ -87,9 +91,9 @@ impl ParquetWriterOptions {
 
 /// Writes Arrow record batches to a Parquet file, pinning the batch buffers
 /// that are still needed for open pages or uncompressed page output.
-/// See [`crate::native::ParquetWriter`] for row-group limits and writer states.
+/// See [`par1_writer::ParquetWriter`] for row-group limits and writer states.
 pub struct ParquetWriter<W: Write> {
-    inner: crate::native::ParquetWriter<W>,
+    inner: par1_writer::ParquetWriter<W>,
     schema: SchemaRef,
     input: InputAdapter,
 }
@@ -125,7 +129,7 @@ impl<W: Write> ParquetWriter<W> {
         options: ParquetWriterOptions,
     ) -> Result<Self> {
         let options = options.for_ir(&schema)?;
-        let inner = crate::native::ParquetWriter::try_new_with_options(
+        let inner = par1_writer::ParquetWriter::try_new_with_options(
             sink,
             Arc::new(ir_schema(&schema)?),
             options,
@@ -252,5 +256,206 @@ impl<W: Write> ParquetWriter<W> {
     /// Returns an error for a failed writer or failed encoding or I/O.
     pub fn into_inner(self) -> Result<W> {
         self.inner.into_inner()
+    }
+}
+/// Assembles a Parquet file from independently encoded column chunks.
+/// See [`par1_writer::FileWriter`] for the row-group protocol.
+pub struct FileWriter<W: Write>(par1_writer::FileWriter<W>);
+
+impl<W: Write> std::fmt::Debug for FileWriter<W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl<W: Write> FileWriter<W> {
+    /// Creates a file writer for the Arrow `schema`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unsupported schema or failed I/O.
+    pub fn try_new(sink: W, schema: SchemaRef, props: Option<WriterProperties>) -> Result<Self> {
+        Self::try_new_with_options(
+            sink,
+            schema,
+            ParquetWriterOptions::new().with_properties(props.unwrap_or_default()),
+        )
+    }
+
+    /// Creates a file writer with schema and metadata options.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unsupported schema or failed I/O.
+    pub fn try_new_with_options(
+        sink: W,
+        schema: SchemaRef,
+        options: ParquetWriterOptions,
+    ) -> Result<Self> {
+        let options = options.for_ir(&schema)?;
+        par1_writer::FileWriter::try_new_with_options(sink, Arc::new(ir_schema(&schema)?), options)
+            .map(Self)
+    }
+
+    /// Makes one encoder for each Parquet leaf, in column order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a column type or setting is unsupported.
+    pub fn column_encoders(&self) -> Result<Vec<ColumnEncoder>> {
+        Ok(self
+            .0
+            .column_encoders()?
+            .into_iter()
+            .map(ColumnEncoder::from_ir)
+            .collect())
+    }
+
+    /// Starts the next row group.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a row group is already open or the writer failed.
+    pub fn start_row_group(&mut self) -> Result<()> {
+        self.0.start_row_group()
+    }
+
+    /// Appends a chunk in Parquet column order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid chunk or if the write fails.
+    pub fn append_chunk(&mut self, chunk: &mut EncodedChunk) -> Result<()> {
+        self.0.append_chunk(chunk)
+    }
+
+    /// Closes the completed row group.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an incomplete row group or failed writer.
+    pub fn close_row_group(&mut self) -> Result<()> {
+        self.0.close_row_group()
+    }
+
+    /// Adds a footer metadata pair unless the writer has failed.
+    pub fn append_key_value_metadata(&mut self, kv: KeyValue) {
+        self.0.append_key_value_metadata(kv);
+    }
+
+    /// Writes the footer and returns its metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an open row group, a failed writer, or failed I/O.
+    pub fn close(self) -> Result<ParquetMetaData> {
+        self.0.close()
+    }
+}
+
+/// Encodes Arrow leaves for a single Parquet column, one chunk per row group.
+#[derive(Debug)]
+pub struct ColumnEncoder {
+    inner: par1_writer::ColumnEncoder,
+    input: InputAdapter,
+}
+
+impl ColumnEncoder {
+    fn from_ir(inner: par1_writer::ColumnEncoder) -> Self {
+        Self {
+            inner,
+            input: InputAdapter::default(),
+        }
+    }
+
+    /// Creates an encoder for an Arrow leaf field, given its Parquet column.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unsupported type or unsupported properties.
+    pub fn try_new(
+        field: &Field,
+        descr: Arc<ColumnDescriptor>,
+        props: &WriterProperties,
+    ) -> Result<Self> {
+        par1_writer::ColumnEncoder::try_new(&ir_field(field)?, descr, props).map(Self::from_ir)
+    }
+
+    /// Makes encoders for the leaves of `schema` in Parquet column order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an incompatible or unsupported schema.
+    pub fn try_new_for_schema(
+        schema: &Schema,
+        parquet: &SchemaDescriptor,
+        props: &WriterProperties,
+    ) -> Result<Vec<Self>> {
+        Ok(
+            par1_writer::ColumnEncoder::try_new_for_schema(&ir_schema(schema)?, parquet, props)?
+                .into_iter()
+                .map(Self::from_ir)
+                .collect(),
+        )
+    }
+
+    /// Returns the Parquet column descriptor.
+    pub fn column_descr(&self) -> &Arc<ColumnDescriptor> {
+        self.inner.column_descr()
+    }
+
+    /// Writes the rows of an Arrow leaf.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for incompatible input, invalid levels or a failed
+    /// encoder, or if the chunk cannot be encoded.
+    pub fn write(&mut self, leaf: &LeafColumn) -> Result<()> {
+        if let Some(error) = leaf.error() {
+            return Err(ParquetError::InvalidInput(format!(
+                "{error} (column '{}')",
+                self.column_descr().path()
+            )));
+        }
+        let (ty, array) = if crate::leaf::logical_type(&ir_data_type(leaf.data_type())?)
+            == &par1_ir::schema::DataType::Null
+        {
+            let data = par1_ir::column::ColumnData::Null;
+            (
+                par1_ir::schema::DataType::Null,
+                par1_ir::IrColumn::new(data, 0, leaf.array().len(), None)?,
+            )
+        } else {
+            (
+                ir_data_type(leaf.array().data_type())?,
+                self.input.column(leaf.array().as_ref())?,
+            )
+        };
+        let leaf = if let Some(levels) = leaf.levels() {
+            let (levels, rows) = levels.to_compact_ir(array.len(), leaf.array().nulls())?;
+            par1_writer::IrLeaf::try_project(ty, &array, Arc::new(levels), rows)?
+        } else {
+            par1_writer::IrLeaf::try_new(ty, array, None)?
+        };
+        self.inner.write(&leaf)
+    }
+
+    /// Estimates the encoded size including the currently buffered page.
+    pub fn estimated_chunk_size(&self) -> usize {
+        self.inner.estimated_chunk_size()
+    }
+
+    /// Finishes the chunk and resets the encoder for the next row group.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the encoder is failed or cannot finish the chunk.
+    pub fn finish_chunk(&mut self) -> Result<EncodedChunk> {
+        self.inner.finish_chunk()
+    }
+
+    /// Recycles buffers from a consumed chunk.
+    pub fn recycle(&mut self, chunk: EncodedChunk) {
+        self.inner.recycle(chunk);
     }
 }

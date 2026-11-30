@@ -63,10 +63,12 @@ mod leaf;
 pub mod properties;
 mod schema;
 mod stats;
+#[cfg(test)]
+mod test_input;
 mod writer;
 
-pub use arrow_compat::{ParquetWriter, ParquetWriterOptions};
-pub use column::{ColumnEncoder, EncodedChunk};
+pub use arrow_compat::{ColumnEncoder, FileWriter, ParquetWriter, ParquetWriterOptions};
+pub use column::EncodedChunk;
 pub use leaf::IrLeaf;
 pub use par1_arrow::LeafColumn;
 pub use properties::{
@@ -74,11 +76,12 @@ pub use properties::{
     DeltaBinaryPackedEncoderOptions, EnabledStatistics, WriterProperties, WriterPropertiesBuilder,
     WriterVersion,
 };
-pub use writer::FileWriter;
 
-/// The native batch writer and its options.
+/// The native batch writer, file writer and column encoder.
 pub mod native {
-    pub use crate::writer::{ParquetWriter, ParquetWriterOptions};
+    pub use crate::IrLeaf;
+    pub use crate::column::ColumnEncoder;
+    pub use crate::writer::{FileWriter, ParquetWriter, ParquetWriterOptions};
 }
 
 // The types of the format that the writer's API takes and returns, so that a

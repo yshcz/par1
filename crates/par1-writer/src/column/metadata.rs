@@ -376,8 +376,9 @@ mod tests {
     use rand::{RngExt, SeedableRng};
 
     use super::*;
+    use crate::native::FileWriter;
     use crate::properties::{WriterProperties, WriterVersion};
-    use crate::{FileWriter, LeafColumn};
+    use crate::test_input;
 
     /// `rows` lists of up to 4 items, as `List<Int64>` with nullable items
     /// if `nullable`, else as required lists of required items.
@@ -425,12 +426,12 @@ mod tests {
                 .build();
 
             let schema = Arc::new(Schema::new(vec![field.clone()]));
-            let writer = FileWriter::try_new(Vec::new(), schema, Some(props)).unwrap();
+            let writer =
+                FileWriter::try_new(Vec::new(), test_input::schema(&schema), Some(props)).unwrap();
             let mut encoder = writer.column_encoders().unwrap().remove(0);
             let s = encoder.chunk.settings();
 
-            for leaf in LeafColumn::compute(&field, &array).unwrap() {
-                let leaf = encoder.check(&leaf).unwrap();
+            for leaf in test_input::leaves(&field, &array) {
                 let mut row = 0;
                 while row < leaf.len() {
                     let end = (row + rng.random_range(1..300)).min(leaf.len());
