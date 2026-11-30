@@ -32,7 +32,7 @@ pub(crate) mod tests;
 
 use arrow_array::ArrayRef;
 use arrow_array::types::*;
-use arrow_buffer::{IntervalMonthDayNano, i256};
+use arrow_buffer::{BooleanBuffer, IntervalMonthDayNano, i256};
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use par1_compress::{Decompressor, MAX_PAGE_LEN};
 use par1_format::errors::{ParquetError, Result};
@@ -43,6 +43,7 @@ use par1_kernel::plain::decode::{Int96Unit, MAX_DECIMAL_LEN};
 
 use bytes::{LossyOffsets, LossyViews, Offsets, Views};
 use chunk::{Chunk, ChunkDecode, Family, NullChunk};
+pub(crate) use chunk::{DictEvalMode, DictFilterKey, DictFilterOutcome};
 use dict::{DictFamily, KeyBuf};
 use fixed::{
     Bool, ByteDecimal, Cast, DayTime, Fixed, FixedBinary, FixedMap, FlbaDecimal, Int96, NarrowI64,
@@ -389,6 +390,41 @@ impl ColumnChunkDecoder {
     /// fewer than `n` only at the end of the chunk.
     pub(crate) fn skip(&mut self, n: usize) -> Result<usize> {
         self.guard(|inner| inner.skip(n))
+    }
+
+    /// Evaluates `IsNull` (`keep_nulls = true`) or `IsNotNull` (`keep_nulls = false`)
+    /// on the next `n` rows without decoding values.
+    pub(crate) fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<BooleanBuffer> {
+        self.guard(|inner| inner.eval_nulls(n, keep_nulls))
+    }
+
+    /// Attempts dictionary-level predicate evaluation on the next dictionary-encoded
+    /// rows (up to `n`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal decoder entry point avoiding intermediate struct overhead"
+    )]
+    pub(crate) fn eval_dict_filter(
+        &mut self,
+        n: usize,
+        mode: DictEvalMode,
+        key: &DictFilterKey,
+        null_matches: bool,
+        active_rows: usize,
+        dict_budget_bytes: usize,
+        eval: &mut dyn FnMut(&ArrayRef) -> Result<BooleanBuffer>,
+    ) -> Result<DictFilterOutcome> {
+        self.guard(|inner| {
+            inner.eval_dict_filter(
+                n,
+                mode,
+                key,
+                null_matches,
+                active_rows,
+                dict_budget_bytes,
+                eval,
+            )
+        })
     }
 
     /// The address of the body of the data page being read, if any.

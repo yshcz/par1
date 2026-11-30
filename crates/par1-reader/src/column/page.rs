@@ -102,15 +102,13 @@ pub(super) enum DataKind {
     V2 {
         rep_levels_len: usize,
         def_levels_len: usize,
+        /// The values (levels) of the page, as its header gives them.
+        num_values: u32,
         /// The rows of the page, as its header gives them: a page of a
         /// column with repetition starts at a row and ends at its end.
         num_rows: u32,
         /// The nulls of the page, as its header gives them (`None` when
         /// negative/unknown on the wire).
-        #[cfg_attr(
-            not(test),
-            expect(dead_code, reason = "used by dictionary-page null-free proofs")
-        )]
         num_nulls: Option<u32>,
     },
 }
@@ -352,6 +350,7 @@ fn data_header_from(
                 kind: DataKind::V2 {
                     rep_levels_len,
                     def_levels_len,
+                    num_values: d.num_values,
                     num_rows: d.num_rows,
                     num_nulls: d.num_nulls,
                 },
@@ -865,6 +864,42 @@ impl Pages {
         self.decompressor.is_some() && body.compressed
     }
 
+    /// Returns the raw (un-decompressed) bytes of a Data Page v2 so
+    /// level-only readers can decode its uncompressed definition levels without
+    /// decompressing its value payload, while still verifying CRC-32 when
+    /// `verify_checksums` is enabled.
+    pub(super) fn v2_raw_body(&self, body: &Body) -> Result<Buffer> {
+        if self.verify_checksums
+            && let Some(expected) = body.crc
+        {
+            let actual = crc32fast::hash(&body.bytes);
+            if actual != expected {
+                return Err(ParquetError::ChecksumMismatch {
+                    offset: body.file_offset,
+                    expected,
+                    actual,
+                });
+            }
+        }
+        Ok(Buffer::from(body.bytes.clone()))
+    }
+
+    /// Claimed size of the allocation needed to decompress `body`, or `None`
+    /// when opening it borrows the existing input bytes.
+    pub(super) fn decompressed_size(&self, body: &Body) -> Option<usize> {
+        (self.decompressor.is_some() && body.compressed).then_some(body.uncompressed_size)
+    }
+
+    /// Opens a dictionary for filter evaluation without keeping its new
+    /// allocation in the decompression scratch slot if evaluation rejects it.
+    pub(super) fn dictionary_eval_body(&mut self, body: &Body) -> Result<Buffer> {
+        let result = self.body(body);
+        if self.decompressed_size(body).is_some() {
+            self.last = None;
+        }
+        result
+    }
+
     /// The body of the page `body` (read by [`Self::next`]), its checksum
     /// verified if that is asked for and the page has one, decompressed.
     ///
@@ -954,7 +989,7 @@ impl Pages {
     /// The capacity of the buffer the next page decompresses into, for
     /// tests.
     #[cfg(test)]
-    fn kept_capacity(&self) -> usize {
+    pub(super) fn kept_capacity(&self) -> usize {
         self.last.as_ref().map_or(0, Buffer::capacity)
     }
 }

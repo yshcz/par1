@@ -28,6 +28,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_kernel::dict::gather::{OffsetDictionary, ViewDictionary};
 use par1_kernel::plain::decode_bytes::{Taken, each, view_of};
+use par1_kernel::rle::HybridDecoder;
 
 use super::super::chunk::{
     ByteValues, DictionaryCtx, Family, Indices, PageCtx, Slots, Values, indices, reserve, rest,
@@ -262,6 +263,15 @@ impl<O: OffsetSizeTrait> Family for LossyOffsets<O> {
 
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
         self.inner.finish(len, nulls)
+    }
+
+    fn dictionary_indices_mut<'a, 'b>(
+        values: &'b mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+    ) -> Option<&'b mut HybridDecoder<'a>> {
+        match values {
+            Values::Encoded(Indices { indices, .. }) => Some(indices),
+            _ => None,
+        }
     }
 }
 
@@ -533,5 +543,14 @@ impl Family for LossyViews {
 
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
         self.inner.finish(len, nulls)
+    }
+
+    fn dictionary_indices_mut<'a, 'b>(
+        values: &'b mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+    ) -> Option<&'b mut HybridDecoder<'a>> {
+        match values {
+            Values::Encoded(Indices { indices, .. }) => Some(indices),
+            _ => None,
+        }
     }
 }
