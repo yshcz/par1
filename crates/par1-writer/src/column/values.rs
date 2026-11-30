@@ -5,12 +5,11 @@
 //! that fits the open page and the next dictionary check) and once per page,
 //! never per value, so a trait object costs nothing measurable here.
 
-use arrow_array::Array;
-use arrow_buffer::NullBuffer;
-use par1_format::errors::{ParquetError, Result};
+use par1_format::errors::Result;
 use par1_format::schema::ColumnPath;
 use par1_format::statistics::Statistics;
 use par1_format::types::Encoding;
+use par1_ir::IrColumn;
 
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
@@ -20,19 +19,7 @@ use crate::stats::IndexOrder;
 /// Appends the `valid` non-null values of `array[offset..offset + len]` to
 /// the page buffer `out`.
 pub(crate) type AppendFn =
-    fn(array: &dyn Array, offset: usize, len: usize, valid: usize, out: &mut Vec<u8>) -> Result<()>;
-
-/// Counts valid values in `offset..offset + rows` when the step does not
-/// already determine the count while sizing or encoding the page.
-pub(crate) fn valid_values(nulls: Option<&NullBuffer>, offset: usize, rows: usize) -> usize {
-    match nulls.filter(|n| n.null_count() > 0) {
-        None => rows,
-        Some(nulls) if rows == nulls.len() => rows - nulls.null_count(),
-        Some(nulls) => nulls
-            .buffer()
-            .count_set_bits_offset(nulls.offset() + offset, rows),
-    }
-}
+    fn(array: &IrColumn, offset: usize, len: usize, valid: usize, out: &mut Vec<u8>) -> Result<()>;
 
 /// What a value encoder did with the rows it was offered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,20 +198,6 @@ pub(crate) trait ValueEncoder: Send + std::fmt::Debug {
     /// distinct count, if it counts them, of every value of the chunk. The
     /// pages must have been encoded.
     fn take_summary(&mut self, bloom: bool) -> Result<ChunkSummary>;
-}
-
-/// Downcasts `array`, or returns the error for a column that expects
-/// `expected` values.
-pub(crate) fn downcast<T: 'static>(
-    array: &dyn Array,
-    expected: impl std::fmt::Display,
-) -> Result<&T> {
-    array.as_any().downcast_ref::<T>().ok_or_else(|| {
-        ParquetError::InvalidInput(format!(
-            "Incompatible type: column expects {expected} values, got {}",
-            array.data_type()
-        ))
-    })
 }
 
 /// The data page row count limit of the column at `path`.
