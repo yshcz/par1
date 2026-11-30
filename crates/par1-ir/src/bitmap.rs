@@ -164,6 +164,69 @@ impl BitBufferBuilder {
         self.try_append(value).expect("cannot append a bitmap bit");
     }
 
+    /// Appends the `len` bits of `bits` from bit `offset` on.
+    pub fn try_append_bitmap(&mut self, bits: &[u8], offset: usize, len: usize) -> Result<()> {
+        let available = bits.len().saturating_mul(8);
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| IrError::bit_range("append_bitmap", offset, len, available))?;
+        if end > available {
+            return Err(IrError::bit_range("append_bitmap", offset, len, available));
+        }
+        let new_len = self
+            .len
+            .checked_add(len)
+            .ok_or_else(|| IrError::count("bitmap append", len, usize::MAX - self.len))?;
+        self.try_ensure(new_len)?;
+        let mut written = 0;
+        while written < len {
+            let take = (len - written).min(64);
+            let chunks = crate::bit::BitChunks::new(bits, offset + written, take);
+            let word = if chunks.chunk_len() == 0 {
+                chunks.remainder_bits()
+            } else {
+                chunks.chunk(0)
+            };
+            self.write_word(word, take);
+            written += take;
+        }
+        Ok(())
+    }
+
+    /// [`Self::try_append_bitmap`] that panics on an invalid range or a failed
+    /// allocation.
+    pub fn append_bitmap(&mut self, bits: &[u8], offset: usize, len: usize) {
+        self.try_append_bitmap(bits, offset, len)
+            .expect("cannot append a bitmap");
+    }
+
+    /// Appends the bits in `range` of `bits`.
+    pub fn append_packed_range(&mut self, range: std::ops::Range<usize>, bits: &[u8]) {
+        assert!(range.start <= range.end, "reversed bitmap range");
+        self.append_bitmap(bits, range.start, range.len());
+    }
+
+    /// Appends one bit of `values` per element.
+    pub fn try_append_slice(&mut self, values: &[bool]) -> Result<()> {
+        let new_len = self
+            .len
+            .checked_add(values.len())
+            .ok_or_else(|| IrError::count("bitmap append", values.len(), usize::MAX - self.len))?;
+        self.try_ensure(new_len)?;
+        for &value in values {
+            let at = self.len;
+            self.len = at + 1;
+            crate::bit::set_bit(&mut self.data, at, value);
+        }
+        Ok(())
+    }
+
+    /// [`Self::try_append_slice`] that panics on a failed allocation.
+    pub fn append_slice(&mut self, values: &[bool]) {
+        self.try_append_slice(values)
+            .expect("cannot append bitmap bits");
+    }
+
     /// The bits `start..end` of the data, which must be initialized.
     fn fill(&mut self, start: usize, end: usize, value: bool) {
         if start >= end {
@@ -188,6 +251,31 @@ impl BitBufferBuilder {
         }
         let tail = low_bits(((end - 1) % 8 + 1) as u32) as u8;
         self.data[last] = (self.data[last] & !tail) | (pattern & tail);
+    }
+
+    /// Writes the low `n` bits, preserving bits before the append.
+    #[inline]
+    fn write_word(&mut self, word: u64, n: usize) {
+        let byte = self.len / 8;
+        let shift = self.len % 8;
+        let word = word & low_bits(n as u32);
+        let prefix = u64::from(self.data[byte]) & low_bits(shift as u32);
+        let value = prefix | (word << shift);
+        self.data[byte..byte + 8].copy_from_slice(&value.to_le_bytes());
+        if shift + n > 64 {
+            self.data[byte + 8] = (word >> (64 - shift)) as u8;
+        }
+        self.len += n;
+    }
+
+    /// Appends the low `n` bits of `word`; `n` must be at most 64.
+    pub fn append_word(&mut self, word: u64, n: usize) {
+        assert!(n <= 64);
+        self.try_ensure(self.len.checked_add(n).expect("bitmap length overflow"))
+            .expect("cannot append bitmap word");
+        if n != 0 {
+            self.write_word(word, n);
+        }
     }
 
     /// Truncates the bitmap to `len` bits, zeroing the bits after it.
@@ -237,6 +325,7 @@ impl BitBufferBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::prelude::*;
 
     fn reference(builder: &BitBufferBuilder) -> Vec<bool> {
         (0..builder.len()).map(|i| builder.get_bit(i)).collect()
@@ -335,5 +424,80 @@ mod tests {
         assert!(b.try_reserve(usize::MAX).is_err());
         assert_eq!(reference(&b), [true; 11]);
         assert_eq!(b.len(), 11);
+    }
+
+    #[test]
+    fn random_operations_match_a_bit_vector() {
+        let mut rng = StdRng::seed_from_u64(21);
+        let mut b = BitBufferBuilder::new(0);
+        let mut expected: Vec<bool> = Vec::new();
+        for _ in 0..4000 {
+            match rng.random_range(0..5) {
+                0 => {
+                    let n = rng.random_range(0..70);
+                    b.append_n(n, false);
+                    expected.extend(std::iter::repeat_n(false, n));
+                }
+                1 => {
+                    let n = rng.random_range(0..70);
+                    b.append_n(n, true);
+                    expected.extend(std::iter::repeat_n(true, n));
+                }
+                2 => {
+                    let len = rng.random_range(0..expected.len().max(1));
+                    b.truncate(len);
+                    expected.truncate(len);
+                }
+                3 => {
+                    let len: usize = rng.random_range(0..300);
+                    let bits: Vec<bool> = (0..len).map(|_| rng.random()).collect();
+                    let offset: usize = rng.random_range(0..=3);
+                    let mut source =
+                        vec![rng.random::<u8>(); offset.div_ceil(8) + len.div_ceil(8) + 1];
+                    for (i, &bit) in bits.iter().enumerate() {
+                        crate::bit::set_bit(&mut source, offset + i, bit);
+                    }
+                    b.append_bitmap(&source, offset, len);
+                    expected.extend(bits);
+                }
+                _ => {
+                    let bit = rng.random();
+                    b.append(bit);
+                    expected.push(bit);
+                }
+            }
+            assert_eq!(reference(&b), expected);
+        }
+        let (bytes, bits) = b.finish();
+        assert_eq!(bits, expected.len());
+        assert_eq!(bytes.len(), expected.len().div_ceil(8));
+        for (i, &bit) in expected.iter().enumerate() {
+            assert_eq!(crate::bit::get_bit(&bytes, i), bit, "bit {i}");
+        }
+    }
+
+    #[test]
+    fn bitmap_appends_at_unaligned_offsets() {
+        let source = [0b1010_1100u8, 0b1100_0011, 0xFF];
+        for offset in 0..16 {
+            for len in 0..=17 {
+                if offset + len > source.len() * 8 {
+                    continue;
+                }
+                let mut b = BitBufferBuilder::new(3);
+                b.append_n(3, true);
+                b.append_bitmap(&source, offset, len);
+                let got = reference(&b);
+                assert_eq!(&got[..3], [true; 3]);
+                for i in 0..len {
+                    assert_eq!(got[3 + i], crate::bit::get_bit(&source, offset + i));
+                }
+            }
+        }
+        assert!(
+            BitBufferBuilder::new(0)
+                .try_append_bitmap(&[0], 8, 1)
+                .is_err()
+        );
     }
 }
