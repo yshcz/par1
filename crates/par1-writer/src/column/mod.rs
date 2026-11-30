@@ -6,12 +6,10 @@ mod bloom;
 mod boolean;
 mod byte;
 mod chunk;
-#[cfg(test)]
 mod dict_input;
 mod dictionary;
 mod encoding;
 mod flba;
-#[cfg(test)]
 pub(crate) mod input;
 mod metadata;
 mod nested_write;
@@ -583,7 +581,12 @@ fn value_encoder(
         (None, PhysicalType::FIXED_LEN_BYTE_ARRAY) => {
             Box::new(FlbaEncoder::try_new(data_type, descr, props).ok_or_else(nyi)?)
         }
-        (None, _) => primitive::try_new(data_type, descr, props).ok_or_else(nyi)?,
+        (None, _) => primitive::try_new(
+            &par1_arrow::type_from_arrow_checked(data_type)?,
+            descr,
+            props,
+        )
+        .ok_or_else(nyi)?,
     };
 
     if let Some(hashes) = ChunkHashes::try_new(props, descr.path())? {

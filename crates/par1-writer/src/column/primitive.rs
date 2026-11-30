@@ -1,9 +1,9 @@
-//! Arrow primitive arrays in `INT32`, `INT64`, `FLOAT` and `DOUBLE` columns:
+//! Primitive arrays in `INT32`, `INT64`, `FLOAT` and `DOUBLE` columns:
 //! dictionary encoding with [`FixedDictionary`], falling back to PLAIN,
 //! `BYTE_STREAM_SPLIT` or `DELTA_BINARY_PACKED`.
 //!
 //! Each dictionary step gathers the valid physical values of up to a check
-//! interval of rows into one slice (the Arrow values themselves when they
+//! interval of rows into one slice (the input values themselves when they
 //! need no conversion and have no nulls), finds their min / max in one
 //! vectorized pass, and interns the slice with that range as the hint for
 //! the direct table. The same min / max make the page statistics, so the
@@ -11,27 +11,27 @@
 //! gathered slice in the same way, and `BYTE_STREAM_SPLIT` pages gather
 //! each segment when the page is encoded.
 
-use arrow_array::types::*;
-use arrow_array::{Array, ArrowPrimitiveType, DictionaryArray, PrimitiveArray};
-use arrow_buffer::ArrowNativeType;
-use arrow_schema::{DataType, TimeUnit};
 use par1_format::errors::Result;
 use par1_format::schema::{ColumnDescriptor, ColumnPath};
 use par1_format::statistics::Statistics;
 use par1_format::types::{Encoding, SortOrder, Type as PhysicalType};
+use par1_ir::IrColumn;
+use par1_ir::column::{ColumnData, Int256, Scalar, Values};
+use par1_ir::schema::{DataType, TimeUnit};
 
-use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
+use super::dict_input::{
+    Cached, KeyedInput, Remap, downcast_keyed, is_keyed, keyed_state, keyed_values,
+};
 use super::dictionary::{AbandonPolicy, Dictionary};
 use super::encoding::{PageCut, delta_layout, fallback_encoding};
+use super::input::{invalid, known_mask_window, mask_window, valid_values, validity, window};
 use super::values::{
-    AppendFn, Decision, PageStats, Step, ValueEncoder, ValuesPage, downcast, page_row_limit,
-    plain_page_rows, valid_values,
+    Decision, PageStats, Step, ValueEncoder, ValuesPage, page_row_limit, plain_page_rows,
 };
-use crate::column::{known_mask_window, mask_window};
+use super::{PreparedInput, Segment};
 use crate::properties::{EnabledStatistics, WriterProperties};
 use crate::stats::{IndexOrder, MinMax, StatsValue, le_order};
-use par1_arrow::dict_input::{Cached, Remap, downcast_keyed, is_keyed, keyed_state, keyed_values};
 use par1_kernel::byte_stream_split::ByteStreamSplitEncoder;
 use par1_kernel::delta::{DeltaBitPackEncoder, DeltaInt};
 use par1_kernel::dict::{FixedDictionary, FixedValue};
@@ -42,18 +42,20 @@ use par1_kernel::validity::{compact_into, prefix_with_values, valid_runs};
 /// dictionary. The table picks new hash multipliers first.
 const MAX_PROBE_LEN: usize = 32;
 
+type AppendFn = fn(&IrColumn, usize, usize, usize, &mut Vec<u8>) -> Result<()>;
+
 /// Returns the valid physical values of `array[offset..offset + len]`: the
 /// array's own values if they need no conversion and the range has no nulls,
 /// else the values written to the scratch vector. The `bool` says whether
 /// the range has any nulls.
 pub(crate) type GatherFn<P> =
-    for<'a> fn(&'a dyn Array, usize, usize, bool, &'a mut Vec<P>) -> Result<&'a [P]>;
+    for<'a> fn(&'a IrColumn, usize, usize, bool, &'a mut Vec<P>) -> Result<&'a [P]>;
 
 /// Returns the PLAIN bytes of `array[offset..offset + len]`, which has no
 /// nulls, if the array stores them as they are.
-type BorrowFn = for<'a> fn(&'a dyn Array, usize, usize) -> Result<&'a [u8]>;
+type BorrowFn = for<'a> fn(&'a IrColumn, usize, usize) -> Result<Option<&'a [u8]>>;
 
-/// The kernels reading one Arrow type into physical values `P`.
+/// The kernels reading one input type into physical values `P`.
 #[derive(Clone, Copy)]
 pub(crate) struct Kernels<P> {
     append: AppendFn,
@@ -62,7 +64,7 @@ pub(crate) struct Kernels<P> {
 }
 
 /// A physical value of a primitive column.
-pub(crate) trait PhysicalValue: StatsValue + FixedValue + ArrowNativeType {
+pub(crate) trait PhysicalValue: StatsValue + FixedValue + Scalar + Default {
     /// The `DELTA_BINARY_PACKED` integer of the type; floats have none, and
     /// name an integer only to fill the type parameter.
     type Delta: DeltaInt;
@@ -161,7 +163,7 @@ impl<D: DeltaInt> Fallback<D> {
     }
 }
 
-/// The entries of the Arrow dictionary of `DictionaryArray` input, as
+/// The entries of a dictionary array, as
 /// physical values, and their Parquet dictionary keys.
 #[derive(Debug, Default)]
 struct Keyed<P> {
@@ -175,15 +177,15 @@ struct Keyed<P> {
 impl<P: PhysicalValue> Keyed<P> {
     /// Converts the entries of the dictionary of `array`, unless they are
     /// those of the last one.
-    fn load(&mut self, array: &DictionaryArray<UInt32Type>, gather: GatherFn<P>) -> Result<()> {
-        let values = array.values();
+    fn load(&mut self, array: KeyedInput<'_>, gather: GatherFn<P>) -> Result<()> {
+        let values = array.values;
 
-        if self.entries.is_of(values.as_ref()) {
+        if self.entries.is_of(values) {
             return Ok(());
         }
 
         let mut scratch = std::mem::take(&mut self.pending);
-        let result = gather(values.as_ref(), 0, values.len(), false, &mut scratch).map(|p| {
+        let result = gather(values, 0, values.len(), false, &mut scratch).map(|p| {
             self.physical.clear();
             self.physical.extend_from_slice(p);
         });
@@ -201,16 +203,16 @@ impl<P: PhysicalValue> Keyed<P> {
     /// of `array` to `out`, and returns them.
     fn gather<'a>(
         &self,
-        array: &DictionaryArray<UInt32Type>,
+        array: KeyedInput<'_>,
         offset: usize,
         len: usize,
         out: &'a mut Vec<P>,
     ) -> Result<&'a [P]> {
-        let keys = &array.keys().values()[offset..offset + len];
+        let keys = &array.keys[offset..offset + len];
         let physical = self.physical.as_slice();
         out.clear();
 
-        for (s, e) in valid_runs(mask_window(array.nulls(), offset, len)?, len) {
+        for (s, e) in valid_runs(mask_window(array.nulls, offset, len)?, len) {
             out.extend(keys[s..e].iter().map(|&k| physical[k as usize]));
         }
 
@@ -228,7 +230,7 @@ struct Config {
     header_statistics: bool,
 }
 
-/// Encoder of a fixed-width physical type `P`, reading one Arrow type.
+/// Encoder of a fixed-width physical type `P`, reading one input type.
 pub(crate) struct PrimitiveEncoder<P: PhysicalValue> {
     kernels: Kernels<P>,
     config: Config,
@@ -307,7 +309,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
     fn gather_rows<'a>(
         kernels: Kernels<P>,
         keyed: Option<&mut Keyed<P>>,
-        array: &'a dyn Array,
+        array: &'a IrColumn,
         offset: usize,
         len: usize,
         has_nulls: bool,
@@ -325,7 +327,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
 
     /// A dictionary step of `DictionaryArray` input: maps the keys of the
     /// valid rows `offset..offset + rows` to Parquet keys.
-    fn keyed_step(&mut self, array: &dyn Array, offset: usize, rows: usize) -> Result<()> {
+    fn keyed_step(&mut self, array: &IrColumn, offset: usize, rows: usize) -> Result<()> {
         let array = downcast_keyed(array)?;
         let unsigned = self.config.unsigned;
         let keyed = &mut **self.keyed.get_or_insert_with(Box::default);
@@ -442,7 +444,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
     /// the longest prefix of the rows that fits the next cut.
     fn delta_step(
         &mut self,
-        array: &dyn Array,
+        array: &IrColumn,
         offset: usize,
         rows: usize,
         force: bool,
@@ -458,7 +460,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
 
         let cap = if force { usize::MAX } else { cut.step_values() };
         let (rows, values) =
-            prefix_with_values(mask_window(array.nulls(), offset, rows)?, rows, cap);
+            prefix_with_values(mask_window(validity(array), offset, rows)?, rows, cap);
 
         if rows == 0 {
             return Ok(Step::FlushPage);
@@ -506,7 +508,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
                 let values_start = out.len();
 
                 for s in segments {
-                    let (array, values) = (s.array.as_ref(), s.len - s.nulls);
+                    let (array, values) = (s.array.native()?, s.len - s.nulls);
 
                     match keyed_state(&mut self.keyed, array) {
                         None => (self.kernels.append)(array, s.offset, s.len, values, out)?,
@@ -533,7 +535,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
                 split.begin(out, values);
 
                 for s in segments {
-                    let (array, has_nulls) = (s.array.as_ref(), s.nulls > 0);
+                    let (array, has_nulls) = (s.array.native()?, s.nulls > 0);
                     let keyed = keyed_state(&mut self.keyed, array);
                     let scratch = &mut self.scratch;
                     let physical = Self::gather_rows(
@@ -579,11 +581,15 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
 }
 
 impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
-    fn check_array(&mut self, array: &super::PreparedInput) -> Result<()> {
-        let array = array.as_ref();
+    fn uses_native_input(&self) -> bool {
+        true
+    }
+
+    fn check_array(&mut self, array: &PreparedInput) -> Result<()> {
+        let array = array.native()?;
         let array = match is_keyed(array) {
             false => array,
-            true => downcast_keyed(array)?.values().as_ref(),
+            true => downcast_keyed(array)?.values,
         };
         (self.kernels.append)(array, 0, 0, 0, &mut Vec::new())
     }
@@ -598,18 +604,18 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
 
     fn step(
         &mut self,
-        array: &super::PreparedInput,
+        array: &PreparedInput,
         offset: usize,
         rows: usize,
         force: bool,
     ) -> Result<Step> {
-        let array = array.as_ref();
+        let array = array.native()?;
         if self.dict.is_fallback() {
             return match self.fallback {
                 Fallback::Delta { .. } => self.delta_step(array, offset, rows, force),
                 _ => Ok(Step::Took {
                     rows,
-                    values: valid_values(array.nulls(), offset, rows),
+                    values: valid_values(validity(array), offset, rows),
                 }),
             };
         }
@@ -622,7 +628,7 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
         }
 
         let (rows, values) = prefix_with_values(
-            mask_window(array.nulls(), offset, limits.rows)?,
+            mask_window(validity(array), offset, limits.rows)?,
             limits.rows,
             limits.values.min(by_bytes),
         );
@@ -751,11 +757,13 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
             return Ok(None);
         };
 
-        if s.nulls > 0 || is_keyed(s.array.as_ref()) {
+        if s.nulls > 0 || is_keyed(s.array.native()?) {
             return Ok(None);
         }
 
-        let bytes = borrow(s.array.as_ref(), s.offset, s.len)?;
+        let Some(bytes) = borrow(s.array.native()?, s.offset, s.len)? else {
+            return Ok(None);
+        };
         self.dict.fallback_page_written();
 
         if let Some(hashes) = &mut self.hashes {
@@ -850,25 +858,47 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
     }
 }
 
-fn downcast_primitive<S: ArrowPrimitiveType>(array: &dyn Array) -> Result<&PrimitiveArray<S>> {
-    downcast::<PrimitiveArray<S>>(array, S::DATA_TYPE)
+trait InputPrimitive {
+    type Native: Scalar;
+    fn values(array: &IrColumn) -> Result<&Values<Self::Native>>;
 }
+
+macro_rules! primitives {
+    ($($storage:ident : $native:ty),* $(,)?) => {$(
+        struct $storage;
+        impl InputPrimitive for $storage {
+            type Native = $native;
+            fn values(array: &IrColumn) -> Result<&Values<Self::Native>> {
+                match array.data() {
+                    ColumnData::$storage(values) => Ok(values),
+                    _ => Err(invalid(stringify!($storage))),
+                }
+            }
+        }
+    )*};
+}
+
+primitives!(
+    Int8: i8, Int16: i16, Int32: i32, Int64: i64,
+    UInt8: u8, UInt16: u16, UInt32: u32, UInt64: u64,
+    Float32: f32, Float64: f64, Decimal128: i128, Decimal256: Int256,
+);
 
 /// Appends Arrow values whose native representation is the PLAIN encoding.
 fn append_native_values<S>(
-    array: &dyn Array,
+    array: &IrColumn,
     offset: usize,
     len: usize,
     valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()>
 where
-    S: ArrowPrimitiveType,
+    S: InputPrimitive,
     S::Native: PlainValue,
 {
-    let array = downcast_primitive::<S>(array)?;
-    let selection = known_mask_window(array.nulls(), offset, len, valid)?;
-    plain::encode(&array.values()[offset..offset + len], selection, out);
+    let values = window(S::values(array)?, array)?;
+    let selection = known_mask_window(validity(array), offset, len, valid)?;
+    plain::encode(&values[offset..offset + len], selection, out);
 
     Ok(())
 }
@@ -876,7 +906,7 @@ where
 /// Appends `convert(v)` for the valid Arrow values `v`.
 #[inline(always)]
 fn append_converted_values<S, P>(
-    array: &dyn Array,
+    array: &IrColumn,
     offset: usize,
     len: usize,
     valid: usize,
@@ -884,12 +914,12 @@ fn append_converted_values<S, P>(
     convert: impl Fn(S::Native) -> P + Copy,
 ) -> Result<()>
 where
-    S: ArrowPrimitiveType,
+    S: InputPrimitive,
     P: PlainValue,
 {
-    let array = downcast_primitive::<S>(array)?;
-    let selection = known_mask_window(array.nulls(), offset, len, valid)?;
-    plain::encode_mapped(&array.values()[offset..offset + len], selection, out, |v| {
+    let values = window(S::values(array)?, array)?;
+    let selection = known_mask_window(validity(array), offset, len, valid)?;
+    plain::encode_mapped(&values[offset..offset + len], selection, out, |v| {
         convert(v).plain_bytes()
     });
 
@@ -898,19 +928,19 @@ where
 
 /// Gathers Arrow values that are physical values, see [`GatherFn`].
 fn gather_native<'a, S>(
-    array: &'a dyn Array,
+    array: &'a IrColumn,
     offset: usize,
     len: usize,
     has_nulls: bool,
     scratch: &'a mut Vec<S::Native>,
 ) -> Result<&'a [S::Native]>
 where
-    S: ArrowPrimitiveType,
+    S: InputPrimitive,
 {
-    let array = downcast_primitive::<S>(array)?;
-    let values = &array.values()[offset..offset + len];
+    let values = window(S::values(array)?, array)?;
+    let values = &values[offset..offset + len];
 
-    match mask_window(array.nulls().filter(|_| has_nulls), offset, len)? {
+    match mask_window(validity(array).filter(|_| has_nulls), offset, len)? {
         Some(mask) => {
             scratch.clear();
             compact_into(values, Some(mask), scratch, |v| v);
@@ -923,7 +953,7 @@ where
 /// Gathers `convert(v)` for the valid Arrow values `v`, see [`GatherFn`].
 #[inline(always)]
 fn gather_converted<'a, S, P>(
-    array: &'a dyn Array,
+    array: &'a IrColumn,
     offset: usize,
     len: usize,
     has_nulls: bool,
@@ -931,31 +961,27 @@ fn gather_converted<'a, S, P>(
     convert: impl Fn(S::Native) -> P + Copy,
 ) -> Result<&'a [P]>
 where
-    S: ArrowPrimitiveType,
+    S: InputPrimitive,
     P: Copy,
 {
-    let array = downcast_primitive::<S>(array)?;
-    let mask = mask_window(array.nulls().filter(|_| has_nulls), offset, len)?;
+    let values = window(S::values(array)?, array)?;
+    let mask = mask_window(validity(array).filter(|_| has_nulls), offset, len)?;
     scratch.clear();
-    compact_into(
-        &array.values()[offset..offset + len],
-        mask,
-        scratch,
-        convert,
-    );
+    compact_into(&values[offset..offset + len], mask, scratch, convert);
 
     Ok(scratch)
 }
 
 #[cfg(target_endian = "little")]
-fn borrow_native<S: ArrowPrimitiveType>(
-    array: &dyn Array,
+fn borrow_native<S: InputPrimitive>(
+    array: &IrColumn,
     offset: usize,
     len: usize,
-) -> Result<&[u8]> {
-    use arrow_buffer::ToByteSlice;
-    let array = downcast_primitive::<S>(array)?;
-    Ok(array.values()[offset..offset + len].to_byte_slice())
+) -> Result<Option<&[u8]>> {
+    let width = size_of::<S::Native>();
+    let start = (array.offset() + offset) * width;
+    let values = S::values(array)?.as_slice()?;
+    Ok(Scalar::as_bytes(values).get(start..start + len * width))
 }
 
 /// The kernels of an Arrow type whose values are physical values.
@@ -976,7 +1002,7 @@ macro_rules! native {
 macro_rules! converted {
     ($t:ty => $p:ty, $conv:expr) => {{
         fn append(
-            array: &dyn Array,
+            array: &IrColumn,
             offset: usize,
             len: usize,
             valid: usize,
@@ -985,7 +1011,7 @@ macro_rules! converted {
             append_converted_values::<$t, $p>(array, offset, len, valid, out, $conv)
         }
         fn gather<'a>(
-            array: &'a dyn Array,
+            array: &'a IrColumn,
             offset: usize,
             len: usize,
             has_nulls: bool,
@@ -1006,7 +1032,7 @@ macro_rules! converted {
 macro_rules! reinterpreted {
     ($t:ty => $p:ty) => {{
         fn gather<'a>(
-            array: &'a dyn Array,
+            array: &'a IrColumn,
             offset: usize,
             len: usize,
             has_nulls: bool,
@@ -1028,22 +1054,22 @@ macro_rules! reinterpreted {
 /// The INT32 conversion kernels for `data_type`.
 fn int32_kernels(data_type: &DataType) -> Option<Kernels<i32>> {
     Some(match data_type {
-        DataType::Int8 => converted!(Int8Type => i32, |v| v as i32),
-        DataType::Int16 => converted!(Int16Type => i32, |v| v as i32),
-        DataType::Int32 => native!(Int32Type),
-        DataType::UInt8 => converted!(UInt8Type => i32, |v| v as i32),
-        DataType::UInt16 => converted!(UInt16Type => i32, |v| v as i32),
+        DataType::Int8 => converted!(Int8 => i32, |v| v as i32),
+        DataType::Int16 => converted!(Int16 => i32, |v| v as i32),
+        DataType::Int32 => native!(Int32),
+        DataType::UInt8 => converted!(UInt8 => i32, |v| v as i32),
+        DataType::UInt16 => converted!(UInt16 => i32, |v| v as i32),
         // Reinterpreted, as the C++ and Rust writers do.
-        DataType::UInt32 => reinterpreted!(UInt32Type => i32),
-        DataType::Date32 => native!(Date32Type),
-        DataType::Date64 => converted!(Date64Type => i32, |v| (v / 86_400_000) as i32),
-        DataType::Time32(TimeUnit::Second) => native!(Time32SecondType),
-        DataType::Time32(TimeUnit::Millisecond) => native!(Time32MillisecondType),
-        DataType::Decimal32(_, _) => native!(Decimal32Type),
-        DataType::Decimal64(_, _) => converted!(Decimal64Type => i32, |v| v as i32),
-        DataType::Decimal128(_, _) => converted!(Decimal128Type => i32, |v| v as i32),
+        DataType::UInt32 => reinterpreted!(UInt32 => i32),
+        DataType::Date32 => native!(Int32),
+        DataType::Date64 => converted!(Int64 => i32, |v| (v / 86_400_000) as i32),
+        DataType::Time32(TimeUnit::Second) => native!(Int32),
+        DataType::Time32(TimeUnit::Millisecond) => native!(Int32),
+        DataType::Decimal32(_, _) => native!(Int32),
+        DataType::Decimal64(_, _) => converted!(Int64 => i32, |v| v as i32),
+        DataType::Decimal128(_, _) => converted!(Decimal128 => i32, |v| v as i32),
         DataType::Decimal256(_, _) => {
-            converted!(Decimal256Type => i32, |v| v.as_i128() as i32)
+            converted!(Decimal256 => i32, |v| v.low as i32)
         }
         _ => return None,
     })
@@ -1052,24 +1078,24 @@ fn int32_kernels(data_type: &DataType) -> Option<Kernels<i32>> {
 /// The INT64 conversion kernels for `data_type`.
 fn int64_kernels(data_type: &DataType) -> Option<Kernels<i64>> {
     Some(match data_type {
-        DataType::Int64 => native!(Int64Type),
-        DataType::UInt64 => reinterpreted!(UInt64Type => i64),
-        DataType::Date64 => native!(Date64Type),
-        DataType::Time64(TimeUnit::Microsecond) => native!(Time64MicrosecondType),
-        DataType::Time64(TimeUnit::Nanosecond) => native!(Time64NanosecondType),
-        DataType::Timestamp(TimeUnit::Second, _) => native!(TimestampSecondType),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => native!(TimestampMillisecondType),
-        DataType::Timestamp(TimeUnit::Microsecond, _) => native!(TimestampMicrosecondType),
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => native!(TimestampNanosecondType),
-        DataType::Duration(TimeUnit::Second) => native!(DurationSecondType),
-        DataType::Duration(TimeUnit::Millisecond) => native!(DurationMillisecondType),
-        DataType::Duration(TimeUnit::Microsecond) => native!(DurationMicrosecondType),
-        DataType::Duration(TimeUnit::Nanosecond) => native!(DurationNanosecondType),
-        DataType::Decimal32(_, _) => converted!(Decimal32Type => i64, |v| v as i64),
-        DataType::Decimal64(_, _) => native!(Decimal64Type),
-        DataType::Decimal128(_, _) => converted!(Decimal128Type => i64, |v| v as i64),
+        DataType::Int64 => native!(Int64),
+        DataType::UInt64 => reinterpreted!(UInt64 => i64),
+        DataType::Date64 => native!(Int64),
+        DataType::Time64(TimeUnit::Microsecond) => native!(Int64),
+        DataType::Time64(TimeUnit::Nanosecond) => native!(Int64),
+        DataType::Timestamp(TimeUnit::Second, _) => native!(Int64),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => native!(Int64),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => native!(Int64),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => native!(Int64),
+        DataType::Duration(TimeUnit::Second) => native!(Int64),
+        DataType::Duration(TimeUnit::Millisecond) => native!(Int64),
+        DataType::Duration(TimeUnit::Microsecond) => native!(Int64),
+        DataType::Duration(TimeUnit::Nanosecond) => native!(Int64),
+        DataType::Decimal32(_, _) => converted!(Int32 => i64, |v| v as i64),
+        DataType::Decimal64(_, _) => native!(Int64),
+        DataType::Decimal128(_, _) => converted!(Decimal128 => i64, |v| v as i64),
         DataType::Decimal256(_, _) => {
-            converted!(Decimal256Type => i64, |v| v.as_i128() as i64)
+            converted!(Decimal256 => i64, |v| v.low as i64)
         }
         _ => return None,
     })
@@ -1107,12 +1133,8 @@ pub(crate) fn try_new(
             let kernels = int64_kernels(data_type)?;
             encoder(kernels, unsigned, descr, props)
         }
-        (PhysicalType::FLOAT, DataType::Float32) => {
-            encoder(native!(Float32Type), false, descr, props)
-        }
-        (PhysicalType::DOUBLE, DataType::Float64) => {
-            encoder(native!(Float64Type), false, descr, props)
-        }
+        (PhysicalType::FLOAT, DataType::Float32) => encoder(native!(Float32), false, descr, props),
+        (PhysicalType::DOUBLE, DataType::Float64) => encoder(native!(Float64), false, descr, props),
         _ => None,
     }
 }
@@ -1120,15 +1142,18 @@ pub(crate) fn try_new(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::Int64Array;
     use rand::prelude::*;
 
     /// Steps through `values`, checking the keys, and returns whether the
     /// dictionary ended up hashed.
     fn intern(e: &mut PrimitiveEncoder<i64>, values: &[i64]) -> bool {
-        let array = super::super::PreparedInput {
-            arrow: std::sync::Arc::new(Int64Array::from(values.to_vec())),
-            native: None,
+        let arrow = std::sync::Arc::new(arrow_array::Int64Array::from(values.to_vec()));
+        let native = par1_arrow::InputAdapter::default()
+            .column(arrow.as_ref())
+            .unwrap();
+        let array = PreparedInput {
+            arrow,
+            native: Some(std::sync::Arc::new(native)),
         };
         let mut offset = 0;
         while offset < values.len() {
@@ -1159,7 +1184,7 @@ mod tests {
         let props = WriterProperties::default();
         let path = ColumnPath::from("c");
         let mut e = PrimitiveEncoder::new(
-            native!(Int64Type),
+            native!(Int64),
             false,
             Fallback::Plain,
             AbandonPolicy::Standard,
