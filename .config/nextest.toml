@@ -1,0 +1,8 @@
+# nextest uses the `default-miri` profile by itself under `cargo miri
+# nextest` (see scripts/miri); native runs keep the built-in `default`.
+
+[profile.default-miri]
+# The slowest kernel test takes about 45 s under Miri on a fast machine and
+# up to about 150 s on a CI runner. A test still running after ten minutes
+# is hung or runs at native size: stop it so that it fails the run.
+slow-timeout = { period = "60s", terminate-after = 10 }
