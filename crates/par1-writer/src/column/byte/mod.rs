@@ -122,7 +122,7 @@ impl ByteArrayEncoder {
                 },
             };
 
-            let p = plan(src, nulls, offset, limits);
+            let p = plan(src, nulls, offset, limits)?;
 
             if p.rows == 0 {
                 return Ok(Step::FlushPage);
@@ -189,7 +189,7 @@ impl ByteArrayEncoder {
             force_first: true,
         };
 
-        let p = plan(src, nulls, offset, limits);
+        let p = plan(src, nulls, offset, limits)?;
 
         if p.rows == 0 {
             return Ok(Step::FlushPage);
@@ -204,7 +204,7 @@ impl ByteArrayEncoder {
 
         if self.config.statistics != EnabledStatistics::None {
             let mut acc = None;
-            src.extremes(nulls, offset, p.rows, &mut acc);
+            src.extremes(nulls, offset, p.rows, &mut acc)?;
             if let Some(e) = acc {
                 page.merge(e.min, e.max, Order::Unsigned);
             }
@@ -258,7 +258,7 @@ impl ByteArrayEncoder {
                             src.put_length(encoder, out, bytes, nulls, o, l, &mut self.gather)?;
 
                             if bytes && want_stats {
-                                src.extremes(nulls, o, l, &mut acc);
+                                src.extremes(nulls, o, l, &mut acc)?;
                             }
 
                             if let Some(hashes) = self.hashes.as_mut().filter(|_| bytes) {

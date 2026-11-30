@@ -1,8 +1,8 @@
 //! PLAIN encoding of byte arrays: each value as a little-endian `u32` length
 //! followed by its bytes.
 
-use arrow_buffer::NullBuffer;
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::Mask;
 use par1_ir::Offset;
 
 use crate::stats::{Extremes, MinMax, prefix_key, prefix_of_head};
@@ -19,8 +19,13 @@ pub fn check_offsets<O: Offset>(offsets: &[O], data: &[u8]) -> Result<(usize, us
 pub fn check_array_offsets<O: Offset>(
     offsets: &[O],
     data: &[u8],
-    nulls: Option<&NullBuffer>,
+    nulls: Option<Mask<'_>>,
 ) -> Result<()> {
+    if nulls.is_some_and(|mask| mask.len() != offsets.len().saturating_sub(1)) {
+        return Err(ParquetError::InvalidInput(
+            "validity length does not match byte array offsets".to_string(),
+        ));
+    }
     let range = check_offset_range(offsets, data)?;
     check_value_lengths(offsets, range, |i| nulls.is_none_or(|n| n.is_valid(i)))
 }

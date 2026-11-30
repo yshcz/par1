@@ -205,16 +205,16 @@ impl<P: PhysicalValue> Keyed<P> {
         offset: usize,
         len: usize,
         out: &'a mut Vec<P>,
-    ) -> &'a [P] {
+    ) -> Result<&'a [P]> {
         let keys = &array.keys().values()[offset..offset + len];
         let physical = self.physical.as_slice();
         out.clear();
 
-        for (s, e) in valid_runs(array.nulls(), offset, len) {
+        for (s, e) in valid_runs(mask_window(array.nulls(), offset, len)?, len) {
             out.extend(keys[s..e].iter().map(|&k| physical[k as usize]));
         }
 
-        out
+        Ok(out)
     }
 }
 
@@ -318,7 +318,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
             Some(keyed) => {
                 let array = downcast_keyed(array)?;
                 keyed.load(array, kernels.gather)?;
-                Ok(keyed.gather(array, offset, len, scratch))
+                keyed.gather(array, offset, len, scratch)
             }
         }
     }
@@ -334,7 +334,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
         if self.config.statistics != EnabledStatistics::None {
             if P::IS_FLOAT {
                 // NaNs are counted per row
-                let physical = keyed.gather(array, offset, rows, &mut self.scratch);
+                let physical = keyed.gather(array, offset, rows, &mut self.scratch)?;
                 if let Some((min, max, nans)) = P::min_max_values(physical, unsigned) {
                     self.page.update(min, max, unsigned);
                     self.page_nans += nans;
@@ -457,7 +457,8 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
         };
 
         let cap = if force { usize::MAX } else { cut.step_values() };
-        let (rows, values) = prefix_with_values(array.nulls(), offset, rows, cap);
+        let (rows, values) =
+            prefix_with_values(mask_window(array.nulls(), offset, rows)?, rows, cap);
 
         if rows == 0 {
             return Ok(Step::FlushPage);
@@ -613,8 +614,7 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
         }
 
         let (rows, values) = prefix_with_values(
-            array.nulls(),
-            offset,
+            mask_window(array.nulls(), offset, limits.rows)?,
             limits.rows,
             limits.values.min(by_bytes),
         );
