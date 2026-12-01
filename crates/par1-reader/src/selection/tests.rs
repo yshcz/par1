@@ -192,3 +192,408 @@ fn model_check() {
         assert_eq!(s, from_bools(&model), "one representation per selection");
     }
 }
+
+/// Checks every invariant of a `WindowSelection` against a boolean slice model.
+fn check_window(w: &WindowSelection, model: &[bool]) {
+    let selected = model.iter().filter(|&&b| b).count();
+    assert_eq!(w.len(), model.len());
+    assert_eq!(w.selected_count(), selected);
+    assert_eq!(w.is_empty(), selected == 0);
+    assert_eq!(w.is_all(), selected == model.len());
+
+    // Canonical variant invariants.
+    match w {
+        WindowSelection::All(n) => {
+            assert_eq!(*n, model.len());
+            assert_eq!(selected, model.len());
+        }
+        WindowSelection::None(n) => {
+            assert_eq!(*n, model.len());
+            assert_eq!(selected, 0);
+        }
+        WindowSelection::Mask {
+            words,
+            len,
+            selected: sel,
+        } => {
+            assert_eq!(*len, model.len());
+            assert_eq!(*sel, selected);
+            assert!(*sel > 0 && *sel < *len);
+            assert_eq!(words.len(), len.div_ceil(64));
+            if !len.is_multiple_of(64) {
+                let tail_mask = (1u64 << (len % 64)) - 1;
+                assert_eq!(
+                    words[words.len() - 1] & !tail_mask,
+                    0,
+                    "padding bits must be zero"
+                );
+            }
+            let pop: usize = words.iter().map(|x| x.count_ones() as usize).sum();
+            assert_eq!(pop, *sel);
+        }
+    }
+
+    // BooleanBuffer round-trip.
+    let buf = w.to_boolean_buffer();
+    assert_eq!(buf.iter().collect::<Vec<_>>(), model);
+
+    // Selected indices (ExactSizeIterator).
+    let expected_indices: Vec<usize> = model
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| b.then_some(i))
+        .collect();
+    let idx_iter = w.selected_indices();
+    assert_eq!(idx_iter.len(), selected);
+    let actual_indices: Vec<usize> = idx_iter.collect();
+    assert_eq!(actual_indices, expected_indices);
+
+    // Contiguous selected runs and avg_run_len.
+    let mut expected_runs = Vec::new();
+    let mut i = 0;
+    while i < model.len() {
+        if model[i] {
+            let start = i;
+            while i < model.len() && model[i] {
+                i += 1;
+            }
+            expected_runs.push(start..i);
+        } else {
+            i += 1;
+        }
+    }
+    let actual_runs: Vec<Range<usize>> = w.iter_runs().collect();
+    assert_eq!(actual_runs, expected_runs);
+    let expected_avg = if selected == 0 {
+        0.0
+    } else {
+        selected as f64 / expected_runs.len() as f64
+    };
+    assert!((w.avg_run_len() - expected_avg).abs() < 1e-12);
+}
+
+/// Builds a `BooleanBuffer` with a non-zero bit offset to exercise unaligned
+/// `bit_chunks()` paths.
+fn offset_bool_buf(bits: &[bool], bit_offset: usize) -> BooleanBuffer {
+    let mut padded = vec![true; bit_offset];
+    padded.extend_from_slice(bits);
+    padded.extend_from_slice(&[true; 7]);
+    BooleanBuffer::from(padded).slice(bit_offset, bits.len())
+}
+
+#[test]
+fn slice_selected_basics_and_model() {
+    // Empty selection.
+    check(&RowSelection::none(0).slice_selected(0, 10), &[]);
+    check(&RowSelection::none(10).slice_selected(0, 5), &[false; 10]);
+
+    // Multi-run RG-local coordinate preservation.
+    // Selected indices: 1, 2, 5, 6, 7, 9
+    let sel = RowSelection::from_ranges(10, [1..3, 5..8, 9..10]);
+    check(&sel.slice_selected(0, 0), &[false; 10]);
+    check(&sel.slice_selected(6, 10), &[false; 10]);
+    check(
+        &sel.slice_selected(0, 6),
+        &[
+            false, true, true, false, false, true, true, true, false, true,
+        ],
+    );
+    // Skip first 1 selected (row 1), take 3 selected (rows 2, 5, 6).
+    check(
+        &sel.slice_selected(1, 3),
+        &[
+            false, false, true, false, false, true, true, false, false, false,
+        ],
+    );
+    // Skip 4 selected (rows 1, 2, 5, 6), take 10 (keeps rows 7, 9).
+    check(
+        &sel.slice_selected(4, 10),
+        &[
+            false, false, false, false, false, false, false, true, false, true,
+        ],
+    );
+
+    let mut rng = Rng(101);
+    for _ in 0..1000 {
+        let model = rng.mask(140);
+        let s = from_bools(&model);
+        let skip = rng.below(s.selected_rows() + 5);
+        let take = rng.below(s.selected_rows() + 5);
+        let mut seen = 0usize;
+        let expected: Vec<bool> = model
+            .iter()
+            .map(|&b| {
+                if !b {
+                    return false;
+                }
+                let ord = seen;
+                seen += 1;
+                ord >= skip && ord < skip.saturating_add(take)
+            })
+            .collect();
+        check(&s.slice_selected(skip, take), &expected);
+    }
+}
+
+#[test]
+fn from_page_mask_basics_and_model() {
+    // Standard contiguous pages.
+    let pages = [(0, 4), (4, 3), (7, 0), (7, 5)];
+    check(
+        &RowSelection::from_page_mask(12, &pages, &[true, false, false, true]),
+        &[
+            true, true, true, true, false, false, false, true, true, true, true, true,
+        ],
+    );
+    // All kept merges to a single run.
+    let all = RowSelection::from_page_mask(12, &pages, &[true, true, true, true]);
+    check(&all, &[true; 12]);
+    assert_eq!(all.selectors().len(), 1);
+    // All dropped merges to a single skip run.
+    let none = RowSelection::from_page_mask(12, &pages, &[false, false, false, false]);
+    check(&none, &[false; 12]);
+    // Gaps and past-end clamping.
+    check(
+        &RowSelection::from_page_mask(10, &[(2, 3), (8, 5)], &[true, true]),
+        &[
+            false, false, true, true, true, false, false, false, true, true,
+        ],
+    );
+    // Unsorted / overlapping defensive fallback.
+    check(
+        &RowSelection::from_page_mask(10, &[(6, 3), (1, 4), (3, 4)], &[true, true, true]),
+        &[false, true, true, true, true, true, true, true, true, false],
+    );
+    // Zero total rows.
+    check(&RowSelection::from_page_mask(0, &[(0, 5)], &[true]), &[]);
+
+    let mut rng = Rng(202);
+    for _ in 0..500 {
+        let total = rng.below(150);
+        let n_pages = rng.below(10);
+        let mut ranges = Vec::with_capacity(n_pages);
+        let mut keep = Vec::with_capacity(n_pages);
+        let mut cur = 0usize;
+        let ordered = rng.below(4) != 0;
+        for _ in 0..n_pages {
+            let first = if ordered {
+                cur += rng.below(5);
+                cur
+            } else {
+                rng.below(total + 10)
+            };
+            let count = rng.below(25);
+            if ordered {
+                cur = first + count;
+            }
+            ranges.push((first, count));
+            keep.push(rng.below(2) == 0);
+        }
+        let expected: Vec<bool> = (0..total)
+            .map(|row| {
+                ranges
+                    .iter()
+                    .zip(&keep)
+                    .any(|(&(f, c), &k)| k && row >= f && row < f.saturating_add(c))
+            })
+            .collect();
+        check(
+            &RowSelection::from_page_mask(total, &ranges, &keep),
+            &expected,
+        );
+    }
+}
+
+#[test]
+fn selection_cursor_windows_and_coordinates() {
+    // Empty selection.
+    let empty = RowSelection::none(0);
+    let mut cur = SelectionCursor::new(&empty);
+    assert!(cur.is_finished());
+    assert_eq!(cur.orig_row_cursor(), 0);
+    assert_eq!(cur.selected_ordinal(), 0);
+    assert_eq!(cur.remaining_rows(), 0);
+    assert_eq!(cur.take_window(64), WindowSelection::None(0));
+
+    // Uniform all-selected and all-skipped use zero-alloc All/None variants.
+    let all = RowSelection::all(130);
+    let mut cur = SelectionCursor::new(&all);
+    assert_eq!(cur.take_window(64), WindowSelection::All(64));
+    assert_eq!((cur.orig_row_cursor(), cur.selected_ordinal()), (64, 64));
+    assert_eq!(cur.take_window(65), WindowSelection::All(65));
+    assert_eq!((cur.orig_row_cursor(), cur.selected_ordinal()), (129, 129));
+    assert_eq!(cur.take_window(64), WindowSelection::All(1));
+    assert!(cur.is_finished());
+    assert_eq!(cur.take_window(10), WindowSelection::None(0));
+
+    let none = RowSelection::none(70);
+    let mut cur = SelectionCursor::new(&none);
+    assert_eq!(cur.take_window(63), WindowSelection::None(63));
+    assert_eq!((cur.orig_row_cursor(), cur.selected_ordinal()), (63, 0));
+    assert_eq!(cur.take_window(64), WindowSelection::None(7));
+    assert!(cur.is_finished());
+
+    // Randomized model check across edge window sizes.
+    let mut rng = Rng(303);
+    for _ in 0..400 {
+        let model = rng.mask(260);
+        let sel = from_bools(&model);
+        let mut cur = SelectionCursor::new(&sel);
+        let mut rebuilt = Vec::with_capacity(model.len());
+        let mut expected_orig = 0usize;
+        let mut expected_ord = 0usize;
+        while !cur.is_finished() {
+            let win_size = match rng.below(8) {
+                0 => 0,
+                1 => 1,
+                2 => 63,
+                3 => 64,
+                4 => 65,
+                5 => 128,
+                _ => 1 + rng.below(90),
+            };
+            let w = cur.take_window(win_size);
+            let expected_len = win_size.min(model.len() - expected_orig);
+            let slice = &model[expected_orig..expected_orig + expected_len];
+            check_window(&w, slice);
+            expected_orig += expected_len;
+            expected_ord += slice.iter().filter(|&&b| b).count();
+            assert_eq!(cur.orig_row_cursor(), expected_orig);
+            assert_eq!(cur.selected_ordinal(), expected_ord);
+            assert_eq!(cur.remaining_rows(), model.len() - expected_orig);
+            rebuilt.extend(w.to_boolean_buffer().iter());
+        }
+        assert_eq!(rebuilt, model);
+        assert_eq!(cur.selected_ordinal(), sel.selected_rows());
+    }
+}
+
+#[test]
+fn window_selection_edge_lengths_and_avg_run_len() {
+    for len in [0usize, 1, 63, 64, 65, 127, 128, 129, 4096] {
+        // All-true and all-false.
+        let all_model = vec![true; len];
+        let all_w =
+            WindowSelection::from_boolean_buffer(&BooleanBuffer::from(all_model.as_slice()));
+        check_window(&all_w, &all_model);
+        if len == 0 {
+            assert_eq!(all_w, WindowSelection::None(0));
+            assert_eq!(all_w.avg_run_len(), 0.0);
+        } else {
+            assert_eq!(all_w, WindowSelection::All(len));
+            assert_eq!(all_w.avg_run_len(), len as f64);
+        }
+
+        let none_model = vec![false; len];
+        let none_w =
+            WindowSelection::from_boolean_buffer(&BooleanBuffer::from(none_model.as_slice()));
+        check_window(&none_w, &none_model);
+        assert_eq!(none_w, WindowSelection::None(len));
+        assert_eq!(none_w.avg_run_len(), 0.0);
+
+        if len >= 2 {
+            // Alternating 1010... -> avg_run_len == 1.0 (scattered).
+            let alt: Vec<bool> = (0..len).map(|i| i % 2 == 0).collect();
+            let w_alt = WindowSelection::from_boolean_buffer(&offset_bool_buf(&alt, 5));
+            check_window(&w_alt, &alt);
+            assert!((w_alt.avg_run_len() - 1.0).abs() < 1e-12);
+
+            // Single run crossing word boundaries when len >= 128.
+            let start = len / 4;
+            let end = (len * 3) / 4;
+            if start < end {
+                let mut clustered = vec![false; len];
+                clustered[start..end].fill(true);
+                let w_clu = WindowSelection::from_boolean_buffer(&offset_bool_buf(&clustered, 3));
+                check_window(&w_clu, &clustered);
+                assert!((w_clu.avg_run_len() - (end - start) as f64).abs() < 1e-12);
+            }
+        }
+    }
+
+    // Explicit clustered vs scattered threshold check on 4096 rows.
+    let mut sparse_singletons = vec![false; 4096];
+    for i in (0..4096).step_by(100) {
+        sparse_singletons[i] = true;
+    }
+    let w_sparse = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(sparse_singletons));
+    assert!((w_sparse.avg_run_len() - 1.0).abs() < 1e-12);
+    assert!(w_sparse.avg_run_len() < 32.0);
+
+    let mut clustered_runs = vec![false; 4096];
+    clustered_runs[30..94].fill(true); // 64 rows across word 0..1 boundary
+    clustered_runs[2000..2064].fill(true); // 64 rows across word 31..32 boundary
+    let w_clustered =
+        WindowSelection::from_boolean_buffer(&BooleanBuffer::from(clustered_runs.as_slice()));
+    check_window(&w_clustered, &clustered_runs);
+    assert!((w_clustered.avg_run_len() - 64.0).abs() < 1e-12);
+    assert!(w_clustered.avg_run_len() >= 32.0);
+}
+
+#[test]
+fn window_selection_and_mask_and_relative_and_slice_model() {
+    let mut rng = Rng(404);
+    let edge_lens = [0usize, 1, 2, 63, 64, 65, 127, 128, 129, 257];
+    for case in 0..600 {
+        let len = if case < edge_lens.len() * 10 {
+            edge_lens[case % edge_lens.len()]
+        } else {
+            rng.below(200)
+        };
+        let mut base = Vec::with_capacity(len);
+        let density = match rng.below(5) {
+            0 => 0,
+            1 => 100,
+            _ => 1 + rng.below(99),
+        };
+        while base.len() < len {
+            let run = 1 + rng.below(35);
+            let val = rng.below(100) < density;
+            base.extend(std::iter::repeat_n(val, run.min(len - base.len())));
+        }
+        let bit_off = rng.below(13);
+        let w = WindowSelection::from_boolean_buffer(&offset_bool_buf(&base, bit_off));
+        check_window(&w, &base);
+
+        // and_mask with an unaligned BooleanBuffer.
+        let m: Vec<bool> = (0..len).map(|_| rng.below(2) == 0).collect();
+        let mut w_and = w.clone();
+        w_and.and_mask(&offset_bool_buf(&m, rng.below(13)));
+        let expected_and: Vec<bool> = base.iter().zip(&m).map(|(&a, &b)| a && b).collect();
+        check_window(&w_and, &expected_and);
+
+        // and_relative with all-false, all-true, and mixed relative masks.
+        let sel_count = w.selected_count();
+        let rel_mode = rng.below(4);
+        let rel: Vec<bool> = match rel_mode {
+            0 => vec![false; sel_count],
+            1 => vec![true; sel_count],
+            _ => (0..sel_count).map(|_| rng.below(2) == 0).collect(),
+        };
+        let mut w_rel = w.clone();
+        w_rel.and_relative(&offset_bool_buf(&rel, rng.below(13)));
+        let mut rel_iter = rel.iter().copied();
+        let expected_rel: Vec<bool> = base
+            .iter()
+            .map(|&b| b && rel_iter.next().unwrap_or(false))
+            .collect();
+        check_window(&w_rel, &expected_rel);
+
+        // slice at edge offsets and lengths.
+        for &(off, slen) in &[
+            (0, len),
+            (0, 0),
+            (1, 63),
+            (1, 64),
+            (63, 2),
+            (63, 65),
+            (64, 64),
+            (len.saturating_sub(1), 5),
+            (len + 3, 10),
+        ] {
+            let start = off.min(len);
+            let end = start.saturating_add(slen).min(len);
+            check_window(&w.slice(off, slen), &base[start..end]);
+        }
+    }
+}
