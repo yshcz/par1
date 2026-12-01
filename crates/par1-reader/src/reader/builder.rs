@@ -1,21 +1,25 @@
 //! Read configuration and construction: [`FileDecoderBuilder`] resolves projections,
-//! validates column decoders and row-group plans, and produces either a
-//! [`FileDecoder`] (for custom or async drivers) or a synchronous
-//! [`ParquetReader`].
+//! validates column decoders, compiles filters, builds row-group plans, and
+//! produces either a [`FileDecoder`] (for custom or async drivers) or a
+//! synchronous [`ParquetReader`].
 
 use std::sync::Arc;
 
 use bytes::Bytes;
-use par1_arrow::schema::ParquetFieldKind;
+use par1_arrow::schema::{ParquetField, ParquetFieldKind};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::CompressionCodec;
 
 use super::ParquetReader;
 use crate::column::{ChunkMeta, ChunkOptions, ColumnChunkDecoder, LeafDecoder};
-use crate::decoder::{DecodeColumn, DecodeLeaf, FileDecoder, PlanEntry, ReadSettings, SkipReason};
+use crate::decoder::{
+    ColumnRole, DecodeColumn, DecodeLeaf, FileDecoder, FilterBinding, PlanEntry, ReadSettings,
+    SkipReason,
+};
+use crate::filter::compile::{CompileContext, CompiledFilter, CompiledFilters};
 use crate::filter::{Filter, FilterOrder};
 use crate::io::{IoHints, ReadAt};
-use crate::metadata::ReaderMetadata;
+use crate::metadata::{ReaderMetadata, Utf8Mode};
 use crate::nested::NestedField;
 use crate::nyi;
 use crate::settings::{
@@ -65,10 +69,8 @@ impl FileDecoderBuilder {
     }
 
     /// Reads the plan `specs`: row groups in this order, each with its own
-    /// selection and filter switch. A selection of some but not all rows of
-    /// its row group is not built yet ([`ParquetError::NYI`] at build); one
-    /// of no rows reports the row group as
-    /// [`SkipReason::Empty`].
+    /// row selection and filter switch. A selection of no rows reports the row
+    /// group as [`SkipReason::Empty`].
     pub fn with_row_group_specs(mut self, specs: Vec<RowGroupSpec>) -> Self {
         self.settings.row_groups = Some(specs);
         self
@@ -87,33 +89,25 @@ impl FileDecoderBuilder {
     }
 
     /// Adds a filter; a row is returned if it passes every filter.
-    ///
-    /// Not built yet: any filter makes the build return
-    /// [`ParquetError::NYI`].
     pub fn with_filter(mut self, filter: Filter) -> Self {
         self.settings.filters.push(filter);
         self
     }
 
     /// Adds filters; a row is returned if it passes every filter.
-    ///
-    /// Not built yet: any filter makes the build return
-    /// [`ParquetError::NYI`].
     pub fn with_filters(mut self, filters: impl IntoIterator<Item = Filter>) -> Self {
         self.settings.filters.extend(filters);
         self
     }
 
     /// The order the filters are evaluated in (default:
-    /// [`FilterOrder::Adaptive`]). Accepted, and without effect until
-    /// filters are built.
+    /// [`FilterOrder::Adaptive`]).
     pub fn with_filter_order(mut self, order: FilterOrder) -> Self {
         self.settings.filter_order = order;
         self
     }
 
     /// The pruning steps the reader runs (default: [`PruningOptions::ALL`]).
-    /// Accepted, and without effect until filters are built.
     pub fn with_pruning(mut self, pruning: PruningOptions) -> Self {
         self.settings.pruning = pruning;
         self
@@ -193,17 +187,14 @@ impl FileDecoderBuilder {
     ///
     /// Fails on a setting that does not fit the file: a column that does
     /// not exist, a row group that does not exist, a selection whose length
-    /// is not its row group's, a batch size of 0
-    /// ([`ParquetError::InvalidInput`]).
+    /// is not its row group's, an invalid filter target or scalar, or a batch
+    /// size of 0 ([`ParquetError::InvalidInput`]).
     ///
     /// Returns [`ParquetError::NYI`], naming it, for what is not built yet:
-    /// a projected column that the reader cannot decode into its Arrow type
-    /// yet (levels deeper than 255), and any of these settings when it is
-    /// not the default:
-    /// filters, a selection that selects some but not all rows of a row
-    /// group, virtual columns, a batch byte limit, row windows,
-    /// [`FetchPolicy::FilterFirst`], the prefetch byte limit. The filter
-    /// order and the pruning steps apply to filters only, and are accepted.
+    /// a projected or filter column that the reader cannot decode into its
+    /// Arrow type yet (levels deeper than 255), and any of these settings when
+    /// it is not the default: virtual columns, a batch byte limit, row
+    /// windows, [`FetchPolicy::FilterFirst`], the prefetch byte limit.
     pub fn build(self) -> Result<FileDecoder> {
         let projection = self.resolve_projection()?;
         self.check_supported()?;
@@ -212,13 +203,33 @@ impl FileDecoderBuilder {
                 "The batch size must be at least 1 row".to_string(),
             ));
         }
-        let columns = self.decode_columns(&projection)?;
+
+        let compiled_filters = if self.settings.filters.is_empty() {
+            None
+        } else {
+            let ctx = CompileContext {
+                parquet_schema: self.metadata.parquet_schema(),
+                arrow_mapping: self.metadata.leaf_mapping().arrow_mapping(),
+                utf8_replace: self.metadata.schema_options().utf8_mode == Utf8Mode::Replace,
+            };
+            Some(Arc::new(CompiledFilters::compile(
+                &ctx,
+                &self.settings.filters,
+                self.settings.filter_order,
+            )?))
+        };
+
+        let (columns, output_columns, filter_bindings) =
+            self.build_columns_and_bindings(&projection, compiled_filters.as_deref())?;
         let plan = self.plan()?;
         Ok(FileDecoder::new(
             self.metadata,
             Arc::clone(projection.schema()),
             self.settings,
             columns.into(),
+            output_columns,
+            compiled_filters,
+            filter_bindings.into(),
             plan,
         ))
     }
@@ -227,9 +238,6 @@ impl FileDecoderBuilder {
     fn check_supported(&self) -> Result<()> {
         let s = &self.settings;
         let default = ReadSettings::default();
-        if !s.filters.is_empty() {
-            return nyi("Filtering rows (FileDecoderBuilder::with_filter)");
-        }
         if !s.virtual_columns.is_empty() {
             return nyi("Virtual columns (FileDecoderBuilder::with_virtual_columns)");
         }
@@ -248,10 +256,134 @@ impl FileDecoderBuilder {
         Ok(())
     }
 
-    /// The columns of `projection` to decode, one per field: a flat leaf, or
-    /// the leaves of a nested field and its tree; making a reader of each
-    /// leaf checks that it can be decoded into its type.
-    fn decode_columns(&self, projection: &ResolvedProjection) -> Result<Vec<DecodeColumn>> {
+    /// Builds the unified column list (`0..output_columns` output,
+    /// `output_columns..` filter-only), assigns [`ColumnRole`]s, and creates
+    /// one [`FilterBinding`] per compiled filter.
+    fn build_columns_and_bindings(
+        &self,
+        projection: &ResolvedProjection,
+        compiled_filters: Option<&CompiledFilters>,
+    ) -> Result<(Vec<DecodeColumn>, usize, Vec<FilterBinding>)> {
+        let mut columns = Vec::with_capacity(projection.fields().len());
+        let mut col_fields: Vec<ParquetField> = Vec::with_capacity(projection.fields().len());
+        for field in projection.fields() {
+            columns.push(self.decode_column(field, ColumnRole::OutputOnly)?);
+            col_fields.push(field.clone());
+        }
+        let output_columns = columns.len();
+
+        let Some(compiled) = compiled_filters else {
+            return Ok((columns, output_columns, Vec::new()));
+        };
+
+        let arrow_mapping = self.metadata.leaf_mapping().arrow_mapping();
+        let mut bindings = Vec::with_capacity(compiled.filters().len());
+
+        for cf in compiled.filters() {
+            match cf {
+                CompiledFilter::Column { compiled: pred, .. } => {
+                    let binding = self.bind_single_leaf(
+                        pred.target.leaf,
+                        arrow_mapping,
+                        &mut columns,
+                        &mut col_fields,
+                    )?;
+                    bindings.push(binding);
+                }
+                CompiledFilter::ColumnEval { target, .. }
+                | CompiledFilter::DynamicColumn { target, .. } => {
+                    let binding = self.bind_single_leaf(
+                        target.leaf,
+                        arrow_mapping,
+                        &mut columns,
+                        &mut col_fields,
+                    )?;
+                    bindings.push(binding);
+                }
+                CompiledFilter::Batch {
+                    projection: batch_proj,
+                    ..
+                } => {
+                    let mut col_indices = Vec::with_capacity(batch_proj.fields().len());
+                    for bf in batch_proj.fields() {
+                        let bf_leaves = collect_field_leaves(bf);
+                        let existing = col_fields.iter().position(|ef| {
+                            ef.field() == bf.field() && collect_field_leaves(ef) == bf_leaves
+                        });
+                        let col_idx = match existing {
+                            Some(idx) => {
+                                if columns[idx].role == ColumnRole::OutputOnly {
+                                    columns[idx].role = ColumnRole::FilterAndOutput;
+                                }
+                                idx
+                            }
+                            None => {
+                                let idx = columns.len();
+                                columns.push(self.decode_column(bf, ColumnRole::FilterOnly)?);
+                                col_fields.push(bf.clone());
+                                idx
+                            }
+                        };
+                        col_indices.push(col_idx);
+                    }
+                    bindings.push(FilterBinding::Batch {
+                        schema: Arc::clone(batch_proj.schema()),
+                        col_indices,
+                    });
+                }
+            }
+        }
+
+        Ok((columns, output_columns, bindings))
+    }
+
+    /// Finds an existing [`DecodeColumn`] that already contains `target_leaf`
+    /// (flat or nested inside `Struct` ancestors), or appends a minimal
+    /// `FilterOnly` [`DecodeColumn`] for `target_leaf`.
+    fn bind_single_leaf(
+        &self,
+        target_leaf: usize,
+        arrow_mapping: &par1_arrow::schema::ArrowSchemaMapping,
+        columns: &mut Vec<DecodeColumn>,
+        col_fields: &mut Vec<ParquetField>,
+    ) -> Result<FilterBinding> {
+        for (idx, field) in col_fields.iter().enumerate() {
+            let mut path = Vec::new();
+            if find_struct_leaf_path(field, target_leaf, &mut path) {
+                if columns[idx].role == ColumnRole::OutputOnly {
+                    columns[idx].role = ColumnRole::FilterAndOutput;
+                }
+                return Ok(FilterBinding::Single {
+                    col_idx: idx,
+                    struct_path: path,
+                });
+            }
+        }
+
+        let min_proj = resolve_projection(arrow_mapping, &Projection::Leaves(vec![target_leaf]))?;
+        let min_field = min_proj.fields().first().ok_or_else(|| {
+            ParquetError::InvalidInput(format!(
+                "Leaf column {target_leaf} has no readable Arrow field"
+            ))
+        })?;
+        let mut path = Vec::new();
+        if !find_struct_leaf_path(min_field, target_leaf, &mut path) {
+            return Err(ParquetError::InvalidInput(format!(
+                "Leaf column {target_leaf} is not a flat or struct-nested primitive column"
+            )));
+        }
+        let col_idx = columns.len();
+        columns.push(self.decode_column(min_field, ColumnRole::FilterOnly)?);
+        col_fields.push(min_field.clone());
+        Ok(FilterBinding::Single {
+            col_idx,
+            struct_path: path,
+        })
+    }
+
+    /// Builds and probes a [`DecodeColumn`] for `field` (checking that the
+    /// reader can decode every leaf into its target Arrow type).
+    fn decode_column(&self, field: &ParquetField, role: ColumnRole) -> Result<DecodeColumn> {
         let leaves = self.metadata.parquet_schema().columns();
         let options = ChunkOptions {
             verify_checksums: self.settings.verify_checksums,
@@ -272,59 +404,53 @@ impl FileDecoderBuilder {
                 ))
             })
         };
-        let mut columns = Vec::with_capacity(projection.fields().len());
-        for field in projection.fields() {
-            let name = field.field().name();
-            let named = |e| match e {
-                ParquetError::NYI(m) => ParquetError::NYI(format!("{m} (column {name:?})")),
-                e => e,
-            };
-            if let ParquetFieldKind::Primitive { leaf } = field.kind()
-                && field.rep_level() == 0
-                && field.def_level() <= 1
-            {
-                let descriptor = descriptor(*leaf, name)?;
-                ColumnChunkDecoder::try_new(
-                    Bytes::new(),
-                    &descriptor,
-                    &probe,
-                    field.data_type(),
-                    &options,
-                )
-                .map_err(named)?;
-                columns.push(DecodeColumn::flat(
-                    *leaf,
-                    descriptor,
-                    field.data_type().clone(),
-                ));
-                continue;
-            }
+        let name = field.field().name();
+        let named = |e| match e {
+            ParquetError::NYI(m) => ParquetError::NYI(format!("{m} (column {name:?})")),
+            e => e,
+        };
+        if let ParquetFieldKind::Primitive { leaf } = field.kind()
+            && field.rep_level() == 0
+            && field.def_level() <= 1
+        {
+            let descriptor = descriptor(*leaf, name)?;
+            ColumnChunkDecoder::try_new(
+                Bytes::new(),
+                &descriptor,
+                &probe,
+                field.data_type(),
+                &options,
+            )
+            .map_err(named)?;
+            let mut col = DecodeColumn::flat(*leaf, descriptor, field.data_type().clone());
+            col.role = role;
+            return Ok(col);
+        }
 
-            let nested = NestedField::new(field).map_err(named)?;
-            let mut decode_leaves = Vec::with_capacity(nested.leaves.len());
-            for leaf in &nested.leaves {
-                let descriptor = descriptor(leaf.column, name)?;
-                LeafDecoder::try_new(
-                    Bytes::new(),
-                    &descriptor,
-                    &probe,
-                    &leaf.data_type,
-                    &options,
-                    leaf.shape.clone(),
-                )
-                .map_err(named)?;
-                decode_leaves.push(DecodeLeaf {
-                    leaf: leaf.column,
-                    descriptor,
-                });
-            }
-            columns.push(DecodeColumn {
-                leaves: decode_leaves,
-                data_type: field.data_type().clone(),
-                nested: Some(Arc::new(nested)),
+        let nested = NestedField::new(field).map_err(named)?;
+        let mut decode_leaves = Vec::with_capacity(nested.leaves.len());
+        for leaf in &nested.leaves {
+            let descriptor = descriptor(leaf.column, name)?;
+            LeafDecoder::try_new(
+                Bytes::new(),
+                &descriptor,
+                &probe,
+                &leaf.data_type,
+                &options,
+                leaf.shape.clone(),
+            )
+            .map_err(named)?;
+            decode_leaves.push(DecodeLeaf {
+                leaf: leaf.column,
+                descriptor,
             });
         }
-        Ok(columns)
+        Ok(DecodeColumn {
+            leaves: decode_leaves,
+            data_type: field.data_type().clone(),
+            nested: Some(Arc::new(nested)),
+            role,
+        })
     }
 
     /// The row groups to read, in order, with those known to produce
@@ -337,6 +463,8 @@ impl FileDecoderBuilder {
                 .map(|(plan_idx, row_group)| PlanEntry {
                     plan_idx,
                     row_group,
+                    selection: None,
+                    apply_filters: true,
                     skip: None,
                 })
                 .collect());
@@ -351,26 +479,29 @@ impl FileDecoderBuilder {
                 )));
             };
             let mut skip = None;
-            if let Some(selection) = &spec.selection {
+            let mut selection = None;
+            if let Some(sel) = &spec.selection {
                 let rows = usize::try_from(rg.num_rows).map_err(|_| {
                     ParquetError::General(format!("Row group {row_group} has {} rows", rg.num_rows))
                 })?;
-                if selection.total_rows() != rows {
+                if sel.total_rows() != rows {
                     return Err(ParquetError::InvalidInput(format!(
                         "The selection of row group {row_group} is of {} rows, the row group has \
                          {rows}",
-                        selection.total_rows()
+                        sel.total_rows()
                     )));
                 }
-                if selection.selects_none() && rows > 0 {
+                if sel.selects_none() && rows > 0 {
                     skip = Some(SkipReason::Empty);
-                } else if !selection.selects_all() {
-                    return nyi("Selecting rows inside a row group (RowGroupSpec::selection)");
+                } else if !sel.selects_all() {
+                    selection = Some(sel.clone());
                 }
             }
             plan.push(PlanEntry {
                 plan_idx,
                 row_group,
+                selection,
+                apply_filters: spec.apply_filters,
                 skip,
             });
         }
@@ -390,6 +521,50 @@ impl FileDecoderBuilder {
     /// [`Self::build`].
     pub fn build_reader<R: ReadAt>(self, source: R) -> Result<ParquetReader<R>> {
         Ok(ParquetReader::from_decoder(source, self.build()?))
+    }
+}
+
+/// Walks `field` through `Struct` ancestors only, recording the child index
+/// path to `target_leaf` if found.
+fn find_struct_leaf_path(field: &ParquetField, target_leaf: usize, path: &mut Vec<usize>) -> bool {
+    match field.kind() {
+        ParquetFieldKind::Primitive { leaf } => *leaf == target_leaf,
+        ParquetFieldKind::Struct { children } => {
+            for (idx, child) in children.iter().enumerate() {
+                path.push(idx);
+                if find_struct_leaf_path(child, target_leaf, path) {
+                    return true;
+                }
+                path.pop();
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Collects all Parquet leaf indices under `field` in schema order.
+fn collect_field_leaves(field: &ParquetField) -> Vec<usize> {
+    let mut leaves = Vec::new();
+    collect_leaves_rec(field, &mut leaves);
+    leaves
+}
+
+fn collect_leaves_rec(field: &ParquetField, out: &mut Vec<usize>) {
+    match field.kind() {
+        ParquetFieldKind::Primitive { leaf } => out.push(*leaf),
+        ParquetFieldKind::Struct { children } => {
+            for child in children {
+                collect_leaves_rec(child, out);
+            }
+        }
+        ParquetFieldKind::List { element } => {
+            collect_leaves_rec(element, out);
+        }
+        ParquetFieldKind::Map { key, value } => {
+            collect_leaves_rec(key, out);
+            collect_leaves_rec(value, out);
+        }
     }
 }
 

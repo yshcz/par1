@@ -1,22 +1,14 @@
-//! Micro-level bitmask selection ([`WindowSelection`]) and streaming cursor
-//! ([`SelectionCursor`]) for row-window execution.
+//! Micro-level bitmask selection ([`WindowSelection`]) and streaming cursors
+//! ([`SelectionCursor`], [`OwnedSelectionCursor`]) for row-window execution.
 //!
 //! Kept alongside [`RowSelection`] in `selection/`: depends only on `std` and
 //! `arrow_buffer`.
-
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "micro-window selection foundation; wired into RowGroupDecoder by follow-up pruning commits"
-    )
-)]
 
 use std::ops::Range;
 
 use arrow_buffer::{BooleanBuffer, Buffer};
 
-use super::{RowSelection, Runs};
+use super::{RowSelection, RowSelector, Runs};
 
 /// Bitmask with the lowest `bits` bits set (`0 < bits < 64`).
 #[inline]
@@ -189,6 +181,13 @@ impl WindowSelection {
     /// `len as f64` for non-empty `All(len)`, and `selected / selected_runs`
     /// for `Mask` (used to choose clustered `>= 32` vs scattered `< 32`
     /// decode strategies).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "run-density heuristic; consumed by scattered vs clustered decode paths"
+        )
+    )]
     pub(crate) fn avg_run_len(&self) -> f64 {
         match self {
             Self::All(n) => *n as f64,
@@ -326,6 +325,13 @@ impl WindowSelection {
 
     /// Converts this window selection into a [`BooleanBuffer`] of length
     /// `self.len()`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "selection conversion helper used in tests and future callers"
+        )
+    )]
     pub(crate) fn to_boolean_buffer(&self) -> BooleanBuffer {
         match self {
             Self::All(n) => BooleanBuffer::new_set(*n),
@@ -338,6 +344,26 @@ impl WindowSelection {
                 BooleanBuffer::new(Buffer::from_vec(bytes), 0, *len)
             }
         }
+    }
+
+    /// Returns a window of the same length keeping only selected rows in
+    /// `[skip_selected .. skip_selected + take_selected)` (counting selected
+    /// rows only).
+    pub(crate) fn slice_selected(&self, skip_selected: usize, take_selected: usize) -> Self {
+        let len = self.len();
+        let total_sel = self.selected_count();
+        if skip_selected >= total_sel || take_selected == 0 {
+            return Self::None(len);
+        }
+        let keep = take_selected.min(total_sel - skip_selected);
+        if skip_selected == 0 && keep == total_sel {
+            return self.clone();
+        }
+        let mut words = vec![0u64; len.div_ceil(64)];
+        for idx in self.selected_indices().skip(skip_selected).take(keep) {
+            words[idx / 64] |= 1u64 << (idx % 64);
+        }
+        Self::from_words(words, len, keep)
     }
 
     /// Returns the sub-window covering `offset..offset + len` in window-local
@@ -498,6 +524,13 @@ impl ExactSizeIterator for WindowIndices<'_> {}
 /// Tracks both the row-group-local coordinate of the next unconsumed row
 /// (`orig_row_cursor`) and the count of selected rows already yielded before
 /// that position (`selected_ordinal`).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "borrowed cursor variant; OwnedSelectionCursor drives RowGroupDecoder"
+    )
+)]
 #[derive(Debug, Clone)]
 pub(crate) struct SelectionCursor<'a> {
     runs: Runs<'a>,
@@ -506,6 +539,13 @@ pub(crate) struct SelectionCursor<'a> {
     selected_ordinal: usize,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "borrowed cursor variant; OwnedSelectionCursor drives RowGroupDecoder"
+    )
+)]
 impl<'a> SelectionCursor<'a> {
     /// Creates a cursor positioned at row 0 of `selection`.
     pub(crate) fn new(selection: &'a RowSelection) -> Self {
@@ -579,5 +619,159 @@ impl<'a> SelectionCursor<'a> {
         self.orig_row_cursor += len;
         self.selected_ordinal += selected;
         WindowSelection::from_words(words, len, selected)
+    }
+}
+
+/// Owned, `Send + 'static` forward streaming cursor advancing over a
+/// [`RowSelection`] in row-group-local windows.
+#[derive(Debug, Clone)]
+pub(crate) struct OwnedSelectionCursor {
+    selectors: Vec<RowSelector>,
+    run_idx: usize,
+    taken: usize,
+    total_rows: usize,
+    total_selected: usize,
+    orig_row_cursor: usize,
+    selected_ordinal: usize,
+}
+
+impl OwnedSelectionCursor {
+    /// Creates a cursor positioned at row 0 of `selection`.
+    pub(crate) fn new(selection: RowSelection) -> Self {
+        Self {
+            total_rows: selection.total,
+            total_selected: selection.selected,
+            selectors: selection.selectors,
+            run_idx: 0,
+            taken: 0,
+            orig_row_cursor: 0,
+            selected_ordinal: 0,
+        }
+    }
+
+    /// Number of row-group-local rows remaining to be consumed.
+    #[inline]
+    pub(crate) fn remaining_rows(&self) -> usize {
+        self.total_rows - self.orig_row_cursor
+    }
+
+    /// Number of selected rows remaining to be consumed.
+    #[inline]
+    pub(crate) fn remaining_selected(&self) -> usize {
+        self.total_selected - self.selected_ordinal
+    }
+
+    /// Whether all rows of the underlying [`RowSelection`] have been consumed.
+    #[inline]
+    pub(crate) fn is_finished(&self) -> bool {
+        self.orig_row_cursor == self.total_rows
+    }
+
+    /// Whether all remaining selected rows form a single contiguous run
+    /// starting immediately at `orig_row_cursor` (followed only by skips, if
+    /// any).
+    #[inline]
+    pub(crate) fn is_remaining_contiguous(&self) -> bool {
+        let Some(first) = self.selectors.get(self.run_idx) else {
+            return true;
+        };
+        if first.skip {
+            return self.selectors[self.run_idx + 1..].iter().all(|r| r.skip);
+        }
+        self.selectors[self.run_idx + 1..].iter().all(|r| r.skip)
+    }
+
+    /// Marks the entire remaining selection as consumed in O(1) without
+    /// allocating a bitmask.
+    #[inline]
+    pub(crate) fn finish(&mut self) {
+        self.run_idx = self.selectors.len();
+        self.taken = 0;
+        self.orig_row_cursor = self.total_rows;
+        self.selected_ordinal = self.total_selected;
+    }
+
+    /// Consumes up to `max_len` row-group-local rows and returns them as a
+    /// [`WindowSelection`], advancing `orig_row_cursor` and `selected_ordinal`.
+    pub(crate) fn take_window(&mut self, max_len: usize) -> WindowSelection {
+        let len = max_len.min(self.remaining_rows());
+        if len == 0 {
+            return WindowSelection::None(0);
+        }
+        // Fast path: the entire window lies inside a single uniform run.
+        if let Some(run) = self.selectors.get(self.run_idx) {
+            let avail = run.count - self.taken;
+            if avail >= len {
+                let selected = !run.skip;
+                self.taken += len;
+                if self.taken == run.count {
+                    self.run_idx += 1;
+                    self.taken = 0;
+                }
+                self.orig_row_cursor += len;
+                return if selected {
+                    self.selected_ordinal += len;
+                    WindowSelection::All(len)
+                } else {
+                    WindowSelection::None(len)
+                };
+            }
+        }
+
+        let mut words = vec![0u64; len.div_ceil(64)];
+        let mut pos = 0usize;
+        let mut selected = 0usize;
+        while pos < len {
+            let run = self.selectors[self.run_idx];
+            let n = (run.count - self.taken).min(len - pos);
+            self.taken += n;
+            if self.taken == run.count {
+                self.run_idx += 1;
+                self.taken = 0;
+            }
+            if !run.skip {
+                set_bit_range(&mut words, pos, n);
+                selected += n;
+            }
+            pos += n;
+        }
+        self.orig_row_cursor += len;
+        self.selected_ordinal += selected;
+        WindowSelection::from_words(words, len, selected)
+    }
+
+    /// Advances the cursor past any leading skipped runs without allocating a
+    /// bitmask, returning the number of skipped rows.
+    pub(crate) fn take_leading_skip(&mut self) -> usize {
+        let mut skipped = 0usize;
+        while let Some(run) = self.selectors.get(self.run_idx) {
+            if !run.skip {
+                break;
+            }
+            let n = run.count - self.taken;
+            self.run_idx += 1;
+            self.taken = 0;
+            self.orig_row_cursor += n;
+            skipped += n;
+        }
+        skipped
+    }
+
+    /// Returns the row-group-local bounding span `[first_selected..last_selected_end)`
+    /// of all selected rows in `selection`, or `0..0` if none are selected.
+    pub(crate) fn selected_bounds(selection: &RowSelection) -> Range<usize> {
+        let mut pos = 0usize;
+        let mut start: Option<usize> = None;
+        let mut end = 0usize;
+        for sel in selection.selectors() {
+            if !sel.skip && sel.count > 0 {
+                if start.is_none() {
+                    start = Some(pos);
+                }
+                end = pos + sel.count;
+            }
+            pos += sel.count;
+        }
+        start.map_or(0..0, |s| s..end)
     }
 }

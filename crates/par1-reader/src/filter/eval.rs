@@ -13,14 +13,6 @@
 //! and child slot `0`) is treated as logically NULL without modifying the
 //! original parent or child Arrow buffers.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "residual filter evaluators; wired into RowGroupDecoder in a follow-up commit"
-    )
-)]
-
 use std::sync::Arc;
 
 use arrow_array::types::*;

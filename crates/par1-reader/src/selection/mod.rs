@@ -3,14 +3,9 @@
 
 mod window;
 
-#[cfg_attr(
-    not(test),
-    expect(
-        unused_imports,
-        reason = "micro-window selection foundation; wired into RowGroupDecoder by follow-up pruning commits"
-    )
-)]
-pub(crate) use window::{SelectionCursor, WindowSelection};
+#[cfg(test)]
+pub(crate) use window::SelectionCursor;
+pub(crate) use window::{OwnedSelectionCursor, WindowSelection};
 
 use std::ops::Range;
 
@@ -208,13 +203,6 @@ impl RowSelection {
     /// Keeps at most `take_selected` selected rows after skipping the first
     /// `skip_selected` selected rows, preserving [`Self::total_rows`] in
     /// row-group-local coordinates (dropped selected rows become skipped runs).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "macro selection helper; wired by offset/limit pushdown"
-        )
-    )]
     pub(crate) fn slice_selected(&self, skip_selected: usize, take_selected: usize) -> Self {
         if take_selected == 0 || skip_selected >= self.selected {
             return Self::none(self.total);

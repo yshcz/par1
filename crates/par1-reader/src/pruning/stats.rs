@@ -18,13 +18,6 @@ use crate::filter::compile::{
 };
 
 /// Result of evaluating one predicate against row-group or page statistics.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by row-group and page-index pruning in follow-up commits"
-    )
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PruningResult {
     /// Zero values in the unit can satisfy the predicate.
@@ -37,17 +30,12 @@ pub(crate) enum PruningResult {
 
 /// Overall statistics-pruning outcome for one row group across all active
 /// filters of a read.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by FileDecoder row-group pruning in follow-up commits"
-    )
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RowGroupStatsOutcome {
-    /// At least one filter proved no row in the row group can pass.
+    /// At least one static filter proved no row in the row group can pass.
     Excluded,
+    /// A dynamic filter snapshot proved no row in the row group can pass.
+    DynamicExcluded,
     /// Every active filter is statically proven `AllMatched` with no opaque or
     /// dynamic filters; row-level filter evaluation can be skipped.
     AllMatched,
@@ -57,13 +45,6 @@ pub(crate) enum RowGroupStatsOutcome {
 
 /// Detailed row-group statistics evaluation result, including which individual
 /// static filters were proven `AllMatched` so they can be skipped per row group.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by FileDecoder row-group pruning in follow-up commits"
-    )
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RowGroupStatsEval {
     /// Overall row-group outcome.
@@ -81,13 +62,6 @@ pub(crate) struct RowGroupStatsEval {
 /// - 0 passable values -> [`PruningResult::AllExcluded`]
 /// - 0 failable values -> [`PruningResult::AllMatched`]
 /// - otherwise -> [`PruningResult::Partial`]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by row-group and page-index pruning in follow-up commits"
-    )
-)]
 pub(crate) fn eval_stats_predicate(
     compiled: &CompiledColumnPredicate,
     stats: &ResolvedStats<'_>,
@@ -123,13 +97,6 @@ pub(crate) fn eval_stats_predicate(
 
 /// Evaluates all active filters in `compiled_filters` against `rg_meta`'s
 /// footer statistics.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by FileDecoder row-group pruning in follow-up commits"
-    )
-)]
 pub(crate) fn eval_row_group_stats(
     file_meta: &FileMetaData,
     rg_meta: &RowGroupMetaData,
@@ -205,7 +172,7 @@ pub(crate) fn eval_row_group_stats(
                         resolve_row_group_stats(file_meta, target.leaf, descr, chunk, policy);
                     if eval_stats_predicate(&compiled, &resolved) == PruningResult::AllExcluded {
                         return RowGroupStatsEval {
-                            outcome: RowGroupStatsOutcome::Excluded,
+                            outcome: RowGroupStatsOutcome::DynamicExcluded,
                             matched_filters,
                         };
                     }
