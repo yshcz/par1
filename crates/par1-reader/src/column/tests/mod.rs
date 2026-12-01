@@ -20,7 +20,7 @@ use par1_format::schema::ColumnDescriptor;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rand::prelude::*;
 
-use super::{ChunkMeta, ChunkOptions, ColumnChunkDecoder};
+use super::{ChunkMeta, ChunkOptions, FlatLeafDecoder};
 
 /// The first column chunk of a row group of a file.
 pub(crate) struct TestChunk {
@@ -31,7 +31,7 @@ pub(crate) struct TestChunk {
 }
 
 impl TestChunk {
-    pub(super) fn reader(&self, target: &arrow_schema::DataType) -> Result<ColumnChunkDecoder> {
+    pub(super) fn reader(&self, target: &arrow_schema::DataType) -> Result<FlatLeafDecoder> {
         self.reader_with(self.data.clone(), target, &ChunkOptions::default())
     }
 
@@ -40,8 +40,8 @@ impl TestChunk {
         data: Bytes,
         target: &arrow_schema::DataType,
         options: &ChunkOptions,
-    ) -> Result<ColumnChunkDecoder> {
-        ColumnChunkDecoder::try_new(data, &self.column, &self.meta, target, options)
+    ) -> Result<FlatLeafDecoder> {
+        FlatLeafDecoder::try_new(data, &self.column, &self.meta, target, options)
     }
 }
 
@@ -106,7 +106,7 @@ pub(super) fn compare_chunk(
 /// returns as many rows as asked for while there are rows left; without, at
 /// least one.
 pub(super) fn compare_reader(
-    mut reader: ColumnChunkDecoder,
+    mut reader: FlatLeafDecoder,
     rows: usize,
     expected: &ArrayRef,
     at: usize,
@@ -211,51 +211,51 @@ pub(crate) fn byte_limited_reader(
     chunk: &TestChunk,
     target: &arrow_schema::DataType,
     max_bytes: usize,
-) -> ColumnChunkDecoder {
+) -> FlatLeafDecoder {
     use super::bytes::{Offsets, Views};
-    use super::chunk::{Chunk, ChunkDecode};
     use super::fixed::FixedBinary;
+    use super::flat_leaf::{FlatLeaf, FlatLeafDecode};
     use arrow_schema::DataType as D;
 
     let (pages, nullable, rows) = test_pages(chunk);
-    let inner: Box<dyn ChunkDecode> = match target {
-        D::Utf8 => Box::new(Chunk::new(
+    let inner: Box<dyn FlatLeafDecode> = match target {
+        D::Utf8 => Box::new(FlatLeaf::new(
             pages,
             rows,
             nullable,
             Offsets::<i32>::with_max_bytes(true, max_bytes),
         )),
-        D::Binary => Box::new(Chunk::new(
+        D::Binary => Box::new(FlatLeaf::new(
             pages,
             rows,
             nullable,
             Offsets::<i32>::with_max_bytes(false, max_bytes),
         )),
-        D::LargeBinary => Box::new(Chunk::new(
+        D::LargeBinary => Box::new(FlatLeaf::new(
             pages,
             rows,
             nullable,
             Offsets::<i64>::with_max_bytes(false, max_bytes),
         )),
-        D::FixedSizeBinary(w) => Box::new(Chunk::new(
+        D::FixedSizeBinary(w) => Box::new(FlatLeaf::new(
             pages,
             rows,
             nullable,
             FixedBinary::with_max_bytes(*w as usize, max_bytes),
         )),
-        D::LargeUtf8 => Box::new(Chunk::new(
+        D::LargeUtf8 => Box::new(FlatLeaf::new(
             pages,
             rows,
             nullable,
             Offsets::<i64>::with_max_bytes(true, max_bytes),
         )),
-        D::Utf8View => Box::new(Chunk::new(
+        D::Utf8View => Box::new(FlatLeaf::new(
             pages,
             rows,
             nullable,
             Views::with_max_built(true, max_bytes),
         )),
-        D::BinaryView => Box::new(Chunk::new(
+        D::BinaryView => Box::new(FlatLeaf::new(
             pages,
             rows,
             nullable,
@@ -263,7 +263,7 @@ pub(crate) fn byte_limited_reader(
         )),
         other => panic!("{other}"),
     };
-    ColumnChunkDecoder::from_inner(inner, target)
+    FlatLeafDecoder::from_inner(inner, target)
 }
 
 /// [`byte_limited_reader`] of strings with invalid UTF-8 replaced, into
@@ -272,26 +272,26 @@ pub(crate) fn lossy_limited_reader(
     chunk: &TestChunk,
     target: &arrow_schema::DataType,
     max_bytes: usize,
-) -> ColumnChunkDecoder {
+) -> FlatLeafDecoder {
     use super::bytes::{LossyOffsets, LossyViews};
-    use super::chunk::{Chunk, ChunkDecode};
+    use super::flat_leaf::{FlatLeaf, FlatLeafDecode};
     use arrow_schema::DataType as D;
 
     let (pages, nullable, rows) = test_pages(chunk);
-    let inner: Box<dyn ChunkDecode> = match target {
-        D::Utf8 => Box::new(Chunk::new(
+    let inner: Box<dyn FlatLeafDecode> = match target {
+        D::Utf8 => Box::new(FlatLeaf::new(
             pages,
             rows,
             nullable,
             LossyOffsets::<i32>::with_max_bytes(max_bytes),
         )),
-        D::LargeUtf8 => Box::new(Chunk::new(
+        D::LargeUtf8 => Box::new(FlatLeaf::new(
             pages,
             rows,
             nullable,
             LossyOffsets::<i64>::with_max_bytes(max_bytes),
         )),
-        D::Utf8View => Box::new(Chunk::new(
+        D::Utf8View => Box::new(FlatLeaf::new(
             pages,
             rows,
             nullable,
@@ -299,12 +299,12 @@ pub(crate) fn lossy_limited_reader(
         )),
         other => panic!("{other}"),
     };
-    ColumnChunkDecoder::from_inner(inner, target)
+    FlatLeafDecoder::from_inner(inner, target)
 }
 
 /// Reads the whole chunk with random batches, for malformed input: returns
 /// the error that stopped it, if any. Must not panic.
-pub(super) fn drain(reader: &mut ColumnChunkDecoder, rng: &mut StdRng) -> Result<usize> {
+pub(super) fn drain(reader: &mut FlatLeafDecoder, rng: &mut StdRng) -> Result<usize> {
     let mut rows = 0;
     for _ in 0..10_000 {
         let n = rng.random_range(1..500);

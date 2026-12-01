@@ -12,7 +12,7 @@ use rand::prelude::*;
 
 use super::{DecodeColumn, RowGroupDecoder};
 use crate::column::tests::{TestChunk, byte_limited_reader};
-use crate::column::{ChunkMeta, ChunkOptions, ColumnChunkDecoder};
+use crate::column::{ChunkMeta, ChunkOptions, FlatLeafDecoder};
 
 /// A file of one row group of a `Utf8`, a `LargeBinary` and a `Utf8`
 /// column, with nulls, and the arrow-rs reader's batch of it.
@@ -112,12 +112,12 @@ fn a_batch_is_cut_to_its_shortest_column() {
                     DecodeColumn::flat(0, Arc::clone(&chunk.column), field.data_type().clone())
                 })
                 .collect();
-            let readers: Vec<ColumnChunkDecoder> = chunks
+            let readers: Vec<FlatLeafDecoder> = chunks
                 .iter()
                 .zip(&columns)
                 .zip(limits)
                 .map(|((chunk, column), limit)| match limit {
-                    usize::MAX => ColumnChunkDecoder::try_new(
+                    usize::MAX => FlatLeafDecoder::try_new(
                         chunk.data.clone(),
                         &chunk.column,
                         &chunk.meta,

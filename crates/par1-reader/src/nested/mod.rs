@@ -1,7 +1,7 @@
 //! Nested fields: the tree a projected field is assembled along
 //! ([`NestedField`], compiled from `par1_arrow`'s
 //! [`ParquetField`]), and the reader of a field ([`NestedDecoder`]), which
-//! reads the same rows from each of its leaves ([`LeafDecoder`]) and
+//! reads the same rows from each of its leaves ([`NestedLeafDecoder`]) and
 //! assembles the field's array from their levels and values ([`assemble`]).
 //!
 //! # The batch budget
@@ -11,7 +11,7 @@
 //! the memory of a batch. Its rows are fixed before any value is decoded
 //! ([`plan_rows`]): every leaf of the nested columns of the batch decodes the
 //! levels of the rows to come into a buffer it keeps (see
-//! `crate::column::LeafDecoder::extend`), the batch takes the most rows
+//! `crate::column::NestedLeafDecoder::extend`), the batch takes the most rows
 //! whose estimate, summed over the leaves, is within a soft target, and
 //! every column, nested or flat, reads that many rows. Levels decoded past
 //! the batch stay buffered for the next ones: each level is decoded once.
@@ -85,7 +85,7 @@ use arrow_schema::{DataType, FieldRef, Fields};
 use par1_arrow::schema::{ParquetField, ParquetFieldKind};
 use par1_format::errors::{ParquetError, Result};
 
-use crate::column::{LeafBatch, LeafDecoder, LeafLevels, LeafShape, LevelCost, Limit};
+use crate::column::{LeafBatch, LeafLevels, LeafShape, LevelCost, Limit, NestedLeafDecoder};
 use assemble::Scratch;
 
 /// The rows of a batch of flat columns that the soft target of a batch
@@ -660,7 +660,7 @@ pub(crate) fn plan_rows(
         .iter()
         .map(|c| usize::try_from(c.rows_left()).unwrap_or(usize::MAX))
         .fold(want, usize::min);
-    let mut leaves: Vec<&mut LeafDecoder> = columns
+    let mut leaves: Vec<&mut NestedLeafDecoder> = columns
         .iter_mut()
         .flat_map(|c| c.leaves.iter_mut())
         .collect();
@@ -676,7 +676,7 @@ pub(crate) fn plan_rows(
 
 /// [`plan_rows`] over `leaves`, for `n` rows, at least 1.
 fn plan_leaves(
-    leaves: &mut [&mut LeafDecoder],
+    leaves: &mut [&mut NestedLeafDecoder],
     n: usize,
     budget: &BatchBudget,
     row: &dyn Fn() -> String,
@@ -706,7 +706,7 @@ fn plan_leaves(
     // Rows 2, 4, 8, ... ahead in every leaf, each within what the others
     // leave of the soft target
     let target = budget.target;
-    let bytes = |leaves: &[&mut LeafDecoder], rows: usize| {
+    let bytes = |leaves: &[&mut NestedLeafDecoder], rows: usize| {
         leaves
             .iter()
             .map(|l| l.bytes(rows))
@@ -762,7 +762,7 @@ fn plan_leaves(
 #[derive(Debug)]
 pub(crate) struct NestedDecoder {
     field: Arc<NestedField>,
-    leaves: Vec<LeafDecoder>,
+    leaves: Vec<NestedLeafDecoder>,
     batches: Vec<LeafBatch>,
     scratch: Scratch,
     budget: BatchBudget,
@@ -775,7 +775,7 @@ impl NestedDecoder {
     /// order, at the same row, with batches of `budget`.
     pub(crate) fn new(
         field: Arc<NestedField>,
-        leaves: Vec<LeafDecoder>,
+        leaves: Vec<NestedLeafDecoder>,
         budget: &BatchBudget,
     ) -> Self {
         let batches = leaves.iter().map(|_| LeafBatch::default()).collect();
@@ -827,7 +827,8 @@ impl NestedDecoder {
             let rows: Vec<usize> = self.batches.iter().map(|b| b.rows).collect();
             return Err(self.rows_differ(&rows));
         }
-        let levels: Vec<LeafLevels<'_>> = self.leaves.iter().map(LeafDecoder::levels).collect();
+        let levels: Vec<LeafLevels<'_>> =
+            self.leaves.iter().map(NestedLeafDecoder::levels).collect();
         let array = assemble::assemble(
             &self.field.root,
             &self.field.leaves,
@@ -867,7 +868,7 @@ impl NestedDecoder {
     pub(crate) fn rows_left(&self) -> u64 {
         self.leaves
             .iter()
-            .map(LeafDecoder::rows_left)
+            .map(NestedLeafDecoder::rows_left)
             .min()
             .unwrap_or(0)
     }
@@ -913,12 +914,15 @@ impl NestedDecoder {
     /// it holds, for tests.
     #[cfg(test)]
     pub(crate) fn ahead_buffers(&self) -> Vec<(usize, usize)> {
-        self.leaves.iter().map(LeafDecoder::ahead_buffer).collect()
+        self.leaves
+            .iter()
+            .map(NestedLeafDecoder::ahead_buffer)
+            .collect()
     }
 
     /// The levels the leaves decoded so far, for tests.
     #[cfg(test)]
     pub(crate) fn decoded(&self) -> Vec<u64> {
-        self.leaves.iter().map(LeafDecoder::decoded).collect()
+        self.leaves.iter().map(NestedLeafDecoder::decoded).collect()
     }
 }

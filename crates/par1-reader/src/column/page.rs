@@ -1009,6 +1009,31 @@ fn reserve_page(out: &mut Vec<u8>, len: usize) -> Result<()> {
         .map_err(|e| general(format!("cannot allocate a page of {len} bytes: {e}")))
 }
 
+/// The level blocks at the front of the body `data` of a Data Page v2,
+/// whose header gives them `rep_len` and `def_len` bytes: the repetition
+/// levels, the definition levels, and where the values start.
+#[inline(always)]
+pub(super) fn v2_levels(
+    data: &[u8],
+    rep_len: usize,
+    def_len: usize,
+) -> Result<(&[u8], &[u8], usize)> {
+    let end = rep_len.checked_add(def_len);
+    // The definition levels first: once they are in `data`, so are the
+    // repetition levels before them, and a caller that does not use those
+    // checks nothing more
+    let levels = end.and_then(|end| {
+        let def = data.get(rep_len..end)?;
+        Some((data.get(..rep_len)?, def, end))
+    });
+    levels.ok_or_else(|| {
+        ParquetError::EOF(format!(
+            "levels of {rep_len} and {def_len} bytes overrun a page of {} bytes",
+            data.len()
+        ))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use par1_compress::{Compressor, Decompressor};

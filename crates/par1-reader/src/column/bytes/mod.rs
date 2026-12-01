@@ -27,9 +27,9 @@ use par1_kernel::plain::decode_bytes::{decode_offsets, decode_views_long, skip, 
 use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::{spread_in_place, spread_offsets_in_place};
 
-use super::chunk::{
-    Batch, ByteValues, DictEmit, DictionaryCtx, Family, Indices, Lossy, PageCtx, SelectPage, Slots,
-    Values, indices, reserve, rest, select_dict_indices,
+use super::value::{
+    Batch, ByteValues, DictEmit, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage,
+    Slots, ValueDecoder, Values, indices, reserve, rest, select_dict_indices,
 };
 use crate::selection::MaskSlice;
 
@@ -63,7 +63,7 @@ fn takes_one(taken: usize, n: usize, slots: usize) -> bool {
     taken == 0 && n > 0 && slots == 0
 }
 
-/// The slots of `slots` that a call of [`Family::spaced`] took, for the
+/// The slots of `slots` that a call of [`ValueDecoder::spaced`] took, for the
 /// `taken` of their valid values its values call took: all of them, or
 /// those before the first value not taken.
 fn rows_taken(slots: &Slots<'_>, taken: usize) -> usize {
@@ -449,7 +449,7 @@ impl<O: OffsetSizeTrait> Offsets<O> {
         MAX_BUILT_BYTES.saturating_sub(self.values.len())
     }
 
-    /// Spreads the `taken` values a [`Family::spaced`] call appended after
+    /// Spreads the `taken` values a [`ValueDecoder::spaced`] call appended after
     /// the offsets of `start` slots to the slots of `slots` they fill, and
     /// returns how many those are.
     fn spread(&mut self, start: usize, slots: &Slots<'_>, taken: usize) -> Result<usize> {
@@ -558,7 +558,7 @@ impl<O: OffsetSizeTrait> Offsets<O> {
     }
 }
 
-impl<O: OffsetSizeTrait> Family for Offsets<O> {
+impl<O: OffsetSizeTrait> ValueDecoder for Offsets<O> {
     type Dict = OffsetDictionary<i32>;
     type Encoded<'a> = Indices<'a, OffsetDictionary<i32>>;
     type Other<'a> = ByteValues<'a>;
@@ -717,75 +717,71 @@ impl<O: OffsetSizeTrait> Family for Offsets<O> {
 
     fn select_page<'a>(
         &mut self,
-        nullable: bool,
-        levels: &mut LevelDecoder<'_>,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        _page: &PageCtx<'_>,
-        sel: &MaskSlice<'_>,
-        scratch: &mut BooleanBufferBuilder,
-        scratch_keys: &mut Vec<u32>,
-        batch: &mut Batch,
+        ctx: &mut SelectCtx<'_, '_>,
     ) -> Result<SelectPage> {
         let utf8 = self.utf8;
         let max_off = max_offset::<O>();
         let plain_limit = self.max_bytes.min(max_off);
         let built_limit = self.max_bytes.min(MAX_BUILT_BYTES).min(max_off);
-        reserve(&mut self.offsets, sel.selected())?;
+        reserve(&mut self.offsets, ctx.sel.selected())?;
 
-        let consumed_rows =
-            match values {
-                Values::Plain { data, pos } => {
-                    select_plain_bytes(nullable, levels, data, pos, sel, scratch, batch, |row| {
-                        match row {
-                            None => {
-                                self.push_null_slot()?;
-                                Ok(DictEmit::Continue)
-                            }
-                            Some((_, slice)) => self.push_strict_value(slice, plain_limit, utf8),
-                        }
-                    })?
-                }
-                Values::Encoded(Indices { indices, dict }) => {
-                    let dict_offsets = dict.offsets();
-                    let dict_bytes = dict.values().as_slice();
-                    select_dict_indices(
-                        nullable,
-                        levels,
-                        indices,
-                        dict.len(),
-                        sel,
-                        scratch,
-                        scratch_keys,
-                        batch,
-                        |key| match key {
-                            None => {
-                                self.push_null_slot()?;
-                                Ok(DictEmit::Continue)
-                            }
-                            Some(k) => {
-                                let k = k as usize;
-                                let s = dict_offsets[k] as usize;
-                                let e = dict_offsets[k + 1] as usize;
-                                // Dictionary values were validated when the dictionary page decoded.
-                                self.push_strict_value(&dict_bytes[s..e], built_limit, false)
-                            }
-                        },
-                    )?
-                }
-                Values::Other(d) => {
-                    let limit = match d {
-                        ByteValues::Length(_) => plain_limit,
-                        ByteValues::Bytes(_) => built_limit,
-                    };
-                    select_delta_bytes(nullable, levels, d, sel, scratch, batch, |row| match row {
+        let consumed_rows = match values {
+            Values::Plain { data, pos } => select_plain_bytes(
+                ctx.nullable,
+                ctx.levels,
+                data,
+                pos,
+                ctx.sel,
+                ctx.scratch,
+                ctx.batch,
+                |row| match row {
+                    None => {
+                        self.push_null_slot()?;
+                        Ok(DictEmit::Continue)
+                    }
+                    Some((_, slice)) => self.push_strict_value(slice, plain_limit, utf8),
+                },
+            )?,
+            Values::Encoded(Indices { indices, dict }) => {
+                let dict_offsets = dict.offsets();
+                let dict_bytes = dict.values().as_slice();
+                select_dict_indices(ctx, indices, dict.len(), |key| match key {
+                    None => {
+                        self.push_null_slot()?;
+                        Ok(DictEmit::Continue)
+                    }
+                    Some(k) => {
+                        let k = k as usize;
+                        let s = dict_offsets[k] as usize;
+                        let e = dict_offsets[k + 1] as usize;
+                        // Dictionary values were validated when the dictionary page decoded.
+                        self.push_strict_value(&dict_bytes[s..e], built_limit, false)
+                    }
+                })?
+            }
+            Values::Other(d) => {
+                let limit = match d {
+                    ByteValues::Length(_) => plain_limit,
+                    ByteValues::Bytes(_) => built_limit,
+                };
+                select_delta_bytes(
+                    ctx.nullable,
+                    ctx.levels,
+                    d,
+                    ctx.sel,
+                    ctx.scratch,
+                    ctx.batch,
+                    |row| match row {
                         None => {
                             self.push_null_slot()?;
                             Ok(DictEmit::Continue)
                         }
                         Some((_, slice)) => self.push_strict_value(slice, limit, utf8),
-                    })?
-                }
-            };
+                    },
+                )?
+            }
+        };
         Ok(SelectPage::Handled { consumed_rows })
     }
 }
@@ -870,7 +866,7 @@ impl Views {
         Ok(index)
     }
 
-    /// Spreads the `taken` views a [`Family::spaced`] call appended after
+    /// Spreads the `taken` views a [`ValueDecoder::spaced`] call appended after
     /// `start` views to the slots of `slots` they fill, and returns how many
     /// those are.
     fn spread(&mut self, start: usize, slots: &Slots<'_>, taken: usize) -> Result<usize> {
@@ -1064,7 +1060,7 @@ impl Views {
     }
 }
 
-impl Family for Views {
+impl ValueDecoder for Views {
     type Dict = ViewDictionary;
     type Encoded<'a> = Indices<'a, ViewDictionary>;
     type Other<'a> = ByteValues<'a>;
@@ -1274,69 +1270,64 @@ impl Family for Views {
 
     fn select_page<'a>(
         &mut self,
-        nullable: bool,
-        levels: &mut LevelDecoder<'_>,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
-        sel: &MaskSlice<'_>,
-        scratch: &mut BooleanBufferBuilder,
-        scratch_keys: &mut Vec<u32>,
-        batch: &mut Batch,
+        ctx: &mut SelectCtx<'_, '_>,
     ) -> Result<SelectPage> {
-        reserve(&mut self.views, sel.selected())?;
-        let consumed_rows =
-            match values {
-                Values::Plain { data, pos } => {
-                    select_plain_bytes(nullable, levels, data, pos, sel, scratch, batch, |row| {
-                        match row {
-                            None => {
-                                self.views.push(0);
-                                Ok(DictEmit::Continue)
-                            }
-                            Some((at, slice)) => self.push_strict_view(page, Some(at), slice),
+        reserve(&mut self.views, ctx.sel.selected())?;
+        let page = ctx.page;
+        let consumed_rows = match values {
+            Values::Plain { data, pos } => select_plain_bytes(
+                ctx.nullable,
+                ctx.levels,
+                data,
+                pos,
+                ctx.sel,
+                ctx.scratch,
+                ctx.batch,
+                |row| match row {
+                    None => {
+                        self.views.push(0);
+                        Ok(DictEmit::Continue)
+                    }
+                    Some((at, slice)) => self.push_strict_view(page, Some(at), slice),
+                },
+            )?,
+            Values::Encoded(Indices { indices, dict }) => {
+                let shift = self.dict_buffers(dict)?;
+                let dict_views = dict.views();
+                let out_views = &mut self.views;
+                select_dict_indices(ctx, indices, dict.len(), |key| {
+                    match key {
+                        None => out_views.push(0),
+                        Some(k) => {
+                            let v = dict_views[k as usize];
+                            let shifted = if (v as u32) > 12 {
+                                v + (u128::from(shift) << 64)
+                            } else {
+                                v
+                            };
+                            out_views.push(shifted);
                         }
-                    })?
-                }
-                Values::Encoded(Indices { indices, dict }) => {
-                    let shift = self.dict_buffers(dict)?;
-                    let dict_views = dict.views();
-                    let out_views = &mut self.views;
-                    select_dict_indices(
-                        nullable,
-                        levels,
-                        indices,
-                        dict.len(),
-                        sel,
-                        scratch,
-                        scratch_keys,
-                        batch,
-                        |key| {
-                            match key {
-                                None => out_views.push(0),
-                                Some(k) => {
-                                    let v = dict_views[k as usize];
-                                    let shifted = if (v as u32) > 12 {
-                                        v + (u128::from(shift) << 64)
-                                    } else {
-                                        v
-                                    };
-                                    out_views.push(shifted);
-                                }
-                            }
-                            Ok(DictEmit::Continue)
-                        },
-                    )?
-                }
-                Values::Other(d) => {
-                    select_delta_bytes(nullable, levels, d, sel, scratch, batch, |row| match row {
-                        None => {
-                            self.views.push(0);
-                            Ok(DictEmit::Continue)
-                        }
-                        Some((at_opt, slice)) => self.push_strict_view(page, at_opt, slice),
-                    })?
-                }
-            };
+                    }
+                    Ok(DictEmit::Continue)
+                })?
+            }
+            Values::Other(d) => select_delta_bytes(
+                ctx.nullable,
+                ctx.levels,
+                d,
+                ctx.sel,
+                ctx.scratch,
+                ctx.batch,
+                |row| match row {
+                    None => {
+                        self.views.push(0);
+                        Ok(DictEmit::Continue)
+                    }
+                    Some((at_opt, slice)) => self.push_strict_view(page, at_opt, slice),
+                },
+            )?,
+        };
         Ok(SelectPage::Handled { consumed_rows })
     }
 }

@@ -1,7 +1,7 @@
-//! The reader of a leaf column chunk of a nested field ([`LeafChunk`]): its
+//! The reader of a leaf column chunk of a nested field ([`NestedLeaf`]): its
 //! repetition and definition levels, which the assembly of the field reads,
 //! and the values of its slots, decoded straight into the batch's buffers by
-//! the same [`Family`] as a flat column.
+//! the same [`ValueDecoder`] as a flat leaf.
 //!
 //! A leaf has a slot at a level whose definition level is at least its slot
 //! level (the element level of the innermost list above it, 0 without one):
@@ -12,7 +12,7 @@
 //! # The levels ahead
 //!
 //! A leaf with lists above decodes its levels ahead of its reads, into a
-//! buffer it keeps from batch to batch: a plan ([`LeafDecode::extend`])
+//! buffer it keeps from batch to batch: a plan ([`NestedLeafDecode::extend`])
 //! decodes levels a block at a time to the end of the buffer, noting where
 //! each row ends and the running estimate of its bytes (see
 //! `crate::nested`), until the buffer holds the rows asked for or the
@@ -31,20 +31,18 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::Arc;
 
-use arrow_array::{ArrayRef, NullArray};
-use arrow_buffer::{BooleanBufferBuilder, Buffer, NullBuffer};
+use arrow_array::ArrayRef;
+use arrow_buffer::{BooleanBufferBuilder, Buffer};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_kernel::levels::nested::{RepDecoder, SlotLevels, check_nesting, count_ge, slot_bits};
 use par1_kernel::levels::{LevelDecoder, count_eq, mask};
 
-use super::chunk::{
-    Batch, Dictionary, DictionaryCtx, Family, PageCtx, Slots, Values, known, next_data_page, rest,
-    v2_levels, values_of,
+use super::page::{DataHeader, DataKind, PageMetrics, Pages, SparsePage, v2_levels};
+use super::value::{
+    Batch, Dictionary, PageCtx, Slots, ValueDecoder, Values, known, next_data_page, rest, values_of,
 };
-use super::page::{DataHeader, DataKind, PageMetrics, Pages, SparsePage};
 
 /// The levels decoded at a time.
 const SCAN_BLOCK: usize = 4096;
@@ -145,7 +143,7 @@ impl LeafShape {
 }
 
 /// What a read gives the assembly besides its levels
-/// ([`LeafDecode::levels`]): the rows, and the array of the slots.
+/// ([`NestedLeafDecode::levels`]): the rows, and the array of the slots.
 #[derive(Debug, Default)]
 pub(crate) struct LeafBatch {
     /// The rows read.
@@ -180,7 +178,7 @@ impl<'a> LeafLevels<'a> {
 }
 
 /// A limit on the estimated bytes a leaf holds ahead, for
-/// [`LeafDecode::extend`].
+/// [`NestedLeafDecode::extend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Limit {
     pub(crate) bytes: u64,
@@ -196,8 +194,8 @@ impl Limit {
     };
 }
 
-/// The operations of a leaf reader, whatever its family.
-pub(super) trait LeafDecode: Send {
+/// The operations of a nested leaf reader, whatever its value decoder.
+pub(super) trait NestedLeafDecode: Send {
     /// Decodes levels ahead until the next `rows` rows (at most those left)
     /// are whole in the buffer, or the chunk ends: `true`; or until the
     /// bytes held ([`Self::held`]) pass `limit`: `false`. Decodes no value,
@@ -238,11 +236,11 @@ pub(super) trait LeafDecode: Send {
     fn ahead_buffer(&self) -> (usize, usize);
 }
 
-/// A data page loaded; see `chunk::DataPage` for why the decoders may
+/// A data page loaded; see `flat_leaf::DataPage` for why the decoders may
 /// borrow `buffer`, the last field, with the `'static` lifetime (the same
 /// conditions hold here: the decoders are dropped first, are only replaced
 /// by clones taken from this same page, and no slice leaves the struct).
-struct LeafPage<F: Family> {
+struct LeafPage<F: ValueDecoder> {
     rep: RepDecoder<'static>,
     def: LevelDecoder<'static>,
     values: Values<'static, F::Encoded<'static>, F::Other<'static>>,
@@ -464,7 +462,7 @@ impl Ahead {
     }
 }
 
-/// The levels [`LeafChunk::scan`] counts at a time without a branch.
+/// The levels [`NestedLeaf::scan`] counts at a time without a branch.
 const SCAN_CHUNK: usize = 64;
 
 /// The tables of the estimate of a level (see [`LevelCost`]).
@@ -498,7 +496,7 @@ impl Costs<'_> {
     /// first at position `at`, from the running estimates `start` (without
     /// and with the value bytes), a row open before them if `open`: appends
     /// the block of the rows they end to `ends`, and returns the estimates
-    /// after them. The same sums as the loop of [`LeafChunk::scan`], which
+    /// after them. The same sums as the loop of [`NestedLeaf::scan`], which
     /// has no row end before a level of repetition level 0 that starts the
     /// chunk without a row open.
     #[inline]
@@ -558,7 +556,7 @@ impl Costs<'_> {
 }
 
 impl Costs<'_> {
-    /// The loop of [`LeafChunk::scan`], a level at a time: counts the
+    /// The loop of [`NestedLeaf::scan`], a level at a time: counts the
     /// estimates of the levels `rep` and `def`, the first at position `at`,
     /// from the running estimates `start`, a row open before them if
     /// `*open`, and appends the end of every row they end to `ends`; until
@@ -623,7 +621,7 @@ enum Scanned {
 
 /// The reader of a leaf column chunk of a nested field whose values `F`
 /// decodes.
-pub(super) struct LeafChunk<F: Family> {
+pub(super) struct NestedLeaf<F: ValueDecoder> {
     pages: Pages,
     family: F,
     shape: LeafShape,
@@ -671,7 +669,7 @@ pub(super) struct LeafChunk<F: Family> {
     decoded: u64,
 }
 
-impl<F: Family> LeafChunk<F> {
+impl<F: ValueDecoder> NestedLeaf<F> {
     pub(super) fn new(pages: Pages, rows: u64, shape: LeafShape, family: F) -> Self {
         const { assert!(size_of::<LeafPage<F>>() as u64 <= PAGE_BYTES) };
         let table = |from: &[u64]| {
@@ -964,10 +962,12 @@ impl<F: Family> LeafChunk<F> {
             num_rows,
             ..
         } = self;
+
         // Page charges since the last scan included
         if a.soft >= MAX_BITS {
             return Err(estimate_overflow());
         }
+
         let base = shape.cost.base.min(MAX_LEVEL_BITS);
         let (mut bits, mut soft) = (a.bits, a.soft);
         let start = a.scanned;
@@ -1029,7 +1029,7 @@ impl<F: Family> LeafChunk<F> {
         Ok(result)
     }
 
-    /// [`LeafDecode::extend`] of a leaf with lists.
+    /// [`NestedLeafDecode::extend`] of a leaf with lists.
     fn extend_ahead(&mut self, rows: usize, limit: Limit) -> Result<bool> {
         let rows = self.left(rows);
         self.ahead.compact();
@@ -1234,7 +1234,7 @@ impl<F: Family> LeafChunk<F> {
         }
     }
 
-    /// [`LeafDecode::skip`] of a leaf with lists.
+    /// [`NestedLeafDecode::skip`] of a leaf with lists.
     fn skip_ahead(&mut self, n: usize) -> Result<usize> {
         let n = self.left(n);
         if n == 0 {
@@ -1298,7 +1298,7 @@ impl<F: Family> LeafChunk<F> {
         }
     }
 
-    /// [`LeafDecode::read`] of a leaf without lists: a row per level.
+    /// [`NestedLeafDecode::read`] of a leaf without lists: a row per level.
     fn read_flat(&mut self, n: usize) -> Result<(usize, usize)> {
         let n = self.left(n);
         let max_def = self.shape.max_def;
@@ -1338,7 +1338,7 @@ impl<F: Family> LeafChunk<F> {
         Ok((rows, at_max))
     }
 
-    /// [`LeafDecode::skip`] of a leaf without lists.
+    /// [`NestedLeafDecode::skip`] of a leaf without lists.
     fn skip_flat(&mut self, n: usize) -> Result<usize> {
         let n = self.left(n);
         let mut rows = 0;
@@ -1407,7 +1407,7 @@ impl<F: Family> LeafChunk<F> {
 /// Decodes the values of the slots of the next `take` levels of `page`,
 /// whose definition levels are `def` (empty at a maximum of 0), into
 /// `family` and `batch`; returns the levels at the maximum.
-fn take_values<F: Family>(
+fn take_values<F: ValueDecoder>(
     page: &mut LeafPage<F>,
     take: usize,
     def: &[u8],
@@ -1507,7 +1507,7 @@ fn too_large(slots: usize) -> ParquetError {
     ))
 }
 
-impl<F: Family> LeafDecode for LeafChunk<F> {
+impl<F: ValueDecoder> NestedLeafDecode for NestedLeaf<F> {
     fn extend(&mut self, rows: usize, limit: Limit) -> Result<bool> {
         match self.repeated() {
             true => self.extend_ahead(rows, limit),
@@ -1658,63 +1658,6 @@ impl<F: Family> LeafDecode for LeafChunk<F> {
             a.rep.len().max(a.def.len()),
             a.rep.capacity().max(a.def.capacity()),
         )
-    }
-}
-
-/// The family of a leaf read as `Null`: its levels count, its values are
-/// never decoded.
-pub(super) struct NullValues;
-
-impl Family for NullValues {
-    type Dict = ();
-    type Encoded<'a> = ();
-    type Other<'a> = ();
-
-    fn encoded(
-        &self,
-        _encoding: Encoding,
-        _section: &[u8],
-        _dictionary: DictionaryCtx<'_, ()>,
-    ) -> Option<Result<()>> {
-        Some(Ok(()))
-    }
-
-    fn other(&self, _encoding: Encoding, _section: &[u8]) -> Option<Result<()>> {
-        Some(Ok(()))
-    }
-
-    fn reserve(&mut self, _rows: usize) -> Result<()> {
-        Ok(())
-    }
-
-    fn dense(
-        &mut self,
-        _values: &mut Values<'_, (), ()>,
-        _page: &PageCtx<'_>,
-        n: usize,
-    ) -> Result<usize> {
-        Ok(n)
-    }
-
-    fn spaced(
-        &mut self,
-        _values: &mut Values<'_, (), ()>,
-        _page: &PageCtx<'_>,
-        slots: &Slots<'_>,
-    ) -> Result<usize> {
-        Ok(slots.len)
-    }
-
-    fn nulls(&mut self, _n: usize) -> Result<()> {
-        Ok(())
-    }
-
-    fn skip(&mut self, _values: &mut Values<'_, (), ()>, _n: usize) -> Result<()> {
-        Ok(())
-    }
-
-    fn finish(&mut self, len: usize, _nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        Ok(Arc::new(NullArray::new(len)))
     }
 }
 

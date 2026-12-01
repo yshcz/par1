@@ -11,7 +11,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::types::CompressionCodec;
 
 use super::ParquetReader;
-use crate::column::{ChunkMeta, ChunkOptions, ColumnChunkDecoder, LeafDecoder};
+use crate::column::{ChunkMeta, ChunkOptions, FlatLeafDecoder, NestedLeafDecoder};
 use crate::decoder::{
     ColumnRole, DecodeColumn, DecodeLeaf, FileDecoder, FilterBinding, PlanEntry, ReadSettings,
     SkipReason,
@@ -397,7 +397,7 @@ impl FileDecoderBuilder {
             && field.def_level() <= 1
         {
             let descriptor = descriptor(*leaf, name)?;
-            ColumnChunkDecoder::try_new(
+            FlatLeafDecoder::try_new(
                 Bytes::new(),
                 &descriptor,
                 &probe,
@@ -414,7 +414,7 @@ impl FileDecoderBuilder {
         let mut decode_leaves = Vec::with_capacity(nested.leaves.len());
         for leaf in &nested.leaves {
             let descriptor = descriptor(leaf.column, name)?;
-            LeafDecoder::try_new(
+            NestedLeafDecoder::try_new(
                 Bytes::new(),
                 &descriptor,
                 &probe,
