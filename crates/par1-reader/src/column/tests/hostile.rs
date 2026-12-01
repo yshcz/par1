@@ -21,7 +21,7 @@ use rand::prelude::*;
 use crate::column::DictFilterKey;
 
 use super::generate::{CODECS, array};
-use super::{ChunkMeta, ChunkOptions, ColumnChunkDecoder, chunks, drain};
+use super::{ChunkMeta, ChunkOptions, FlatLeafDecoder, chunks, drain};
 
 pub(super) fn column(physical: PhysicalType, max_def: i16, max_rep: i16) -> ColumnDescriptor {
     column_of_length(physical, max_def, max_rep, 4)
@@ -64,8 +64,8 @@ pub(super) fn reader(
     column: &ColumnDescriptor,
     meta: &ChunkMeta,
     target: &DataType,
-) -> Result<ColumnChunkDecoder> {
-    ColumnChunkDecoder::try_new(
+) -> Result<FlatLeafDecoder> {
+    FlatLeafDecoder::try_new(
         Bytes::from(chunk),
         column,
         meta,
@@ -319,7 +319,7 @@ fn huge_claims_allocate_nothing() {
             &[0x80, 0x80, 0x80, 0x04, 0, 0, 0, 0],
             size,
         );
-        let mut r = ColumnChunkDecoder::try_new(
+        let mut r = FlatLeafDecoder::try_new(
             Bytes::from(chunk),
             &required,
             &meta(10, snappy),
@@ -671,7 +671,7 @@ fn a_reader_is_spent_after_an_error() {
 /// A chunk reader that panics.
 struct Panics;
 
-impl super::super::chunk::ChunkDecode for Panics {
+impl super::super::flat_leaf::FlatLeafDecode for Panics {
     fn read(&mut self, _: usize) -> Result<ArrayRef> {
         panic!("read")
     }
@@ -690,14 +690,14 @@ impl super::super::chunk::ChunkDecode for Panics {
     fn eval_dict_filter(
         &mut self,
         _: usize,
-        _: super::super::chunk::DictEvalMode,
+        _: super::super::flat_leaf::DictEvalMode,
         _: &DictFilterKey,
         _: bool,
         _: usize,
         _: usize,
         _: &mut dyn FnMut(&ArrayRef) -> Result<arrow_buffer::BooleanBuffer>,
-    ) -> Result<super::super::chunk::DictFilterOutcome> {
-        Ok(super::super::chunk::DictFilterOutcome::Fallback)
+    ) -> Result<super::super::flat_leaf::DictFilterOutcome> {
+        Ok(super::super::flat_leaf::DictFilterOutcome::Fallback)
     }
     fn rows_left(&self) -> u64 {
         1
@@ -714,7 +714,7 @@ impl super::super::chunk::ChunkDecode for Panics {
 
 #[test]
 fn a_reader_is_spent_after_a_panic() {
-    let mut r = ColumnChunkDecoder::from_inner(Box::new(Panics), &DataType::Int32);
+    let mut r = FlatLeafDecoder::from_inner(Box::new(Panics), &DataType::Int32);
     assert_eq!(r.skip(1).unwrap(), 0);
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.read(1)));
     assert!(caught.is_err());
@@ -1265,7 +1265,7 @@ enum Cut {
 
 /// Reads all the rows of `r` with random reads and skips, comparing each
 /// read with the rows of `want`; returns the error that stopped it, if any.
-fn drain_against(r: &mut ColumnChunkDecoder, want: &ArrayRef, rng: &mut StdRng) -> Result<()> {
+fn drain_against(r: &mut FlatLeafDecoder, want: &ArrayRef, rng: &mut StdRng) -> Result<()> {
     let mut row = 0;
     while row < want.len() {
         let n = rng.random_range(1..80);

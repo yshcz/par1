@@ -32,7 +32,7 @@ use rand::prelude::*;
 
 use super::{BatchBudget, NestedDecoder, NestedField, plan_rows};
 use crate::column::{
-    ChunkMeta, ChunkOptions, LeafBatch, LeafDecoder, LeafLevels, LeafShape, LevelCost, Limit,
+    ChunkMeta, ChunkOptions, LeafBatch, LeafLevels, LeafShape, LevelCost, Limit, NestedLeafDecoder,
     PAGE_BYTES, ROW_END_BITS,
 };
 use crate::metadata::{OpenConfig, ReaderMetadata};
@@ -204,7 +204,12 @@ fn chunk(rng: &mut StdRng, r: &Rows, v2: f64) -> (Vec<u8>, Vec<usize>) {
     (out, firsts)
 }
 
-fn reader(data: Vec<u8>, num_values: u64, num_rows: u64, target: &DataType) -> Result<LeafDecoder> {
+fn reader(
+    data: Vec<u8>,
+    num_values: u64,
+    num_rows: u64,
+    target: &DataType,
+) -> Result<NestedLeafDecoder> {
     reader_of(
         data,
         num_values,
@@ -220,14 +225,14 @@ fn reader_of(
     num_rows: u64,
     target: &DataType,
     codec: CompressionCodec,
-) -> Result<LeafDecoder> {
+) -> Result<NestedLeafDecoder> {
     let meta = ChunkMeta {
         codec,
         num_values,
         num_rows,
         file_offset: 0,
     };
-    LeafDecoder::try_new(
+    NestedLeafDecoder::try_new(
         Bytes::from(data),
         &column(),
         &meta,
@@ -825,7 +830,8 @@ fn nested_reader(
                 options.max_page_size,
             );
             let column = schema.column(leaf.column);
-            LeafDecoder::try_new(data, column, &meta, &leaf.data_type, &options, shape).unwrap()
+            NestedLeafDecoder::try_new(data, column, &meta, &leaf.data_type, &options, shape)
+                .unwrap()
         })
         .collect();
     NestedDecoder::new(Arc::new(field), leaves, budget)

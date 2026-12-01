@@ -21,8 +21,8 @@ use super::compact::{can_coalesce_batches, concat_record_batches};
 use super::ranges::pages_for_row_range;
 use super::{DecodeMetrics, FilterMetrics, RowGroupReport};
 use crate::column::{
-    ChunkMeta, ChunkOptions, ColumnChunkDecoder, DictEvalMode, DictFilterKey, DictFilterOutcome,
-    LeafDecoder, PageMetrics, SparsePage,
+    ChunkMeta, ChunkOptions, DictEvalMode, DictFilterKey, DictFilterOutcome, FlatLeafDecoder,
+    NestedLeafDecoder, PageMetrics, SparsePage,
 };
 use crate::compact::{compact_array, compact_null_buffer};
 use crate::filter::FilterOrder;
@@ -295,7 +295,7 @@ fn record_pages_in_window(
 /// The reader of a decoded column.
 #[derive(Debug)]
 enum ColumnDecoder {
-    Flat(ColumnChunkDecoder),
+    Flat(FlatLeafDecoder),
     Nested(NestedDecoder),
 }
 
@@ -723,7 +723,7 @@ impl RowGroupDecoder {
         row_range: Range<usize>,
         schema: SchemaRef,
         columns: Arc<[DecodeColumn]>,
-        readers: Vec<ColumnChunkDecoder>,
+        readers: Vec<FlatLeafDecoder>,
         batch_size: usize,
     ) -> Self {
         let len = row_range.len();
@@ -1060,7 +1060,7 @@ impl RowGroupDecoder {
             };
             let chunk = get_chunk(leaf.leaf)?;
             let mut reader = match &chunk.data {
-                RowGroupChunkData::Contiguous(bytes) => ColumnChunkDecoder::try_new(
+                RowGroupChunkData::Contiguous(bytes) => FlatLeafDecoder::try_new(
                     bytes.clone(),
                     &leaf.descriptor,
                     &chunk.meta,
@@ -1072,7 +1072,7 @@ impl RowGroupDecoder {
                     pages,
                     skipped_pages,
                 } => {
-                    let mut r = ColumnChunkDecoder::try_new_sparse(
+                    let mut r = FlatLeafDecoder::try_new_sparse(
                         dict_prefix.clone(),
                         pages.clone(),
                         &leaf.descriptor,
@@ -1099,7 +1099,7 @@ impl RowGroupDecoder {
                 self.options.max_page_size,
             );
             let leaf_decoder = match &chunk.data {
-                RowGroupChunkData::Contiguous(bytes) => LeafDecoder::try_new(
+                RowGroupChunkData::Contiguous(bytes) => NestedLeafDecoder::try_new(
                     bytes.clone(),
                     &leaf.descriptor,
                     &chunk.meta,
@@ -1112,7 +1112,7 @@ impl RowGroupDecoder {
                     pages,
                     skipped_pages,
                 } => {
-                    let mut r = LeafDecoder::try_new_sparse(
+                    let mut r = NestedLeafDecoder::try_new_sparse(
                         dict_prefix.clone(),
                         pages.clone(),
                         &leaf.descriptor,
@@ -2048,7 +2048,7 @@ impl RowGroupDecoder {
     }
 
     /// Mutable access to an already-open flat column chunk decoder.
-    fn flat_reader_mut(&mut self, c: usize) -> Result<&mut ColumnChunkDecoder> {
+    fn flat_reader_mut(&mut self, c: usize) -> Result<&mut FlatLeafDecoder> {
         let Columns::Open { readers, .. } = &mut self.state else {
             return Err(ParquetError::General(
                 "The row group decoder has no open columns".to_string(),

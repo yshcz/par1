@@ -27,9 +27,10 @@ use par1_kernel::plain::decode_bytes;
 use par1_kernel::rle::{HybridDecoder, RleBoolDecoder};
 use par1_kernel::spread::{Validity, spread_in_place};
 
-use super::chunk::{
-    Batch, ByteValues, DictEmit, DictionaryCtx, Family, FlbaValues, Indices, IntValues, Lossy,
-    Never, PageCtx, SelectPage, Slots, Values, indices, reserve, rest, select_dict_indices,
+use super::value::{
+    Batch, ByteValues, DictEmit, DictionaryCtx, FlbaValues, Indices, IntValues, Lossy, Never,
+    PageCtx, SelectCtx, SelectPage, Slots, ValueDecoder, Values, indices, reserve, rest,
+    select_dict_indices,
 };
 use crate::selection::MaskSlice;
 
@@ -428,7 +429,7 @@ impl<P: Stored + ArrowNativeType> Plain for Native<P> {
 
 /// A physical type whose values convert to those of the array with `f`,
 /// which must be exact for every value of a conforming file (see
-/// `ColumnChunkDecoder` for the conversions).
+/// `FlatLeafDecoder` for the conversions).
 pub(super) struct Cast<P, F> {
     f: F,
     _p: PhantomData<fn(P)>,
@@ -1189,7 +1190,7 @@ impl<K: Plain, A: ArrowPrimitiveType> Fixed<K, A> {
     }
 }
 
-impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
+impl<K: Plain, A: ArrowPrimitiveType> ValueDecoder for Fixed<K, A> {
     type Dict = FixedDict<K::T>;
     type Encoded<'a> = Indices<'a, FixedDict<K::T>>;
     type Other<'a> = K::Other<'a>;
@@ -1320,38 +1321,33 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
 
     fn select_page<'a>(
         &mut self,
-        nullable: bool,
-        levels: &mut LevelDecoder<'_>,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        _page: &PageCtx<'_>,
-        sel: &MaskSlice<'_>,
-        scratch: &mut BooleanBufferBuilder,
-        scratch_keys: &mut Vec<u32>,
-        batch: &mut Batch,
+        ctx: &mut SelectCtx<'_, '_>,
     ) -> Result<SelectPage> {
         match values {
             Values::Plain { data, pos } => {
                 // Native PLAIN gathers across page boundaries even for dense
                 // masks: the bulk fallback ends the output batch at one page.
-                if !self.kind.gather_dense_plain() && sel.selected().saturating_mul(4) >= sel.len()
+                if !self.kind.gather_dense_plain()
+                    && ctx.sel.selected().saturating_mul(4) >= ctx.sel.len()
                 {
                     return Ok(SelectPage::Fallback);
                 }
                 let Some(width) = self.kind.fixed_width() else {
                     return Ok(SelectPage::Fallback);
                 };
-                reserve(&mut self.values, sel.selected())?;
+                reserve(&mut self.values, ctx.sel.selected())?;
                 let kind = &self.kind;
                 let out = &mut self.values;
                 let consumed_rows = select_plain_fixed(
-                    nullable,
-                    levels,
+                    ctx.nullable,
+                    ctx.levels,
                     data,
                     pos,
                     width,
-                    sel,
-                    scratch,
-                    batch,
+                    ctx.sel,
+                    ctx.scratch,
+                    ctx.batch,
                     |bytes| match bytes {
                         None => {
                             out.push(K::T::default());
@@ -1363,39 +1359,35 @@ impl<K: Plain, A: ArrowPrimitiveType> Family for Fixed<K, A> {
                 Ok(SelectPage::Handled { consumed_rows })
             }
             Values::Encoded(Indices { indices, dict }) => {
-                reserve(&mut self.values, sel.selected())?;
+                reserve(&mut self.values, ctx.sel.selected())?;
                 let out = &mut self.values;
                 let dict_values = &dict.values;
                 let lossy = dict.lossy.as_ref();
-                let consumed_rows = select_dict_indices(
-                    nullable,
-                    levels,
-                    indices,
-                    dict_values.len(),
-                    sel,
-                    scratch,
-                    scratch_keys,
-                    batch,
-                    |key| match key {
-                        None => {
-                            out.push(K::T::default());
-                            Ok(DictEmit::Continue)
-                        }
+                let consumed_rows = select_dict_indices(ctx, indices, dict_values.len(), |key| {
+                    match key {
+                        None => out.push(K::T::default()),
                         Some(k) => {
                             if let Some(lossy) = lossy {
                                 lossy.check(&[k])?;
                             }
                             out.push(dict_values[k as usize]);
-                            Ok(DictEmit::Continue)
                         }
-                    },
-                )?;
+                    }
+                    Ok(DictEmit::Continue)
+                })?;
                 Ok(SelectPage::Handled { consumed_rows })
             }
             Values::Other(values) if K::SELECT_OTHER => {
-                self.select_other(nullable, levels, values, sel, scratch, batch)?;
+                self.select_other(
+                    ctx.nullable,
+                    ctx.levels,
+                    values,
+                    ctx.sel,
+                    ctx.scratch,
+                    ctx.batch,
+                )?;
                 Ok(SelectPage::Handled {
-                    consumed_rows: sel.len(),
+                    consumed_rows: ctx.sel.len(),
                 })
             }
             Values::Other(_) => Ok(SelectPage::Fallback),
@@ -1618,7 +1610,7 @@ fn decode_bools(
     Ok(())
 }
 
-impl Family for Bool {
+impl ValueDecoder for Bool {
     /// Booleans have no dictionary encoding here.
     type Dict = ();
     type Encoded<'a> = RleBoolDecoder<'a>;
@@ -1844,7 +1836,7 @@ impl FixedBinary {
     }
 }
 
-impl Family for FixedBinary {
+impl ValueDecoder for FixedBinary {
     type Dict = Vec<u8>;
     type Encoded<'a> = Indices<'a, Vec<u8>>;
     type Other<'a> = FlbaValues<'a>;
@@ -1977,33 +1969,27 @@ impl Family for FixedBinary {
 
     fn select_page<'a>(
         &mut self,
-        nullable: bool,
-        levels: &mut LevelDecoder<'_>,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        _page: &PageCtx<'_>,
-        sel: &MaskSlice<'_>,
-        scratch: &mut BooleanBufferBuilder,
-        scratch_keys: &mut Vec<u32>,
-        batch: &mut Batch,
+        ctx: &mut SelectCtx<'_, '_>,
     ) -> Result<SelectPage> {
         let width = self.width;
         match values {
             Values::Plain { data, pos } => {
-                if sel.selected().saturating_mul(4) >= sel.len() {
+                if ctx.sel.selected().saturating_mul(4) >= ctx.sel.len() {
                     return Ok(SelectPage::Fallback);
                 }
-                let bytes = self.bytes(sel.selected())?;
+                let bytes = self.bytes(ctx.sel.selected())?;
                 reserve(&mut self.values, bytes)?;
                 let out = &mut self.values;
                 let consumed_rows = select_plain_fixed(
-                    nullable,
-                    levels,
+                    ctx.nullable,
+                    ctx.levels,
                     data,
                     pos,
                     width,
-                    sel,
-                    scratch,
-                    batch,
+                    ctx.sel,
+                    ctx.scratch,
+                    ctx.batch,
                     |src| {
                         match src {
                             None => out.resize(out.len() + width, 0),
@@ -2016,29 +2002,19 @@ impl Family for FixedBinary {
             }
             Values::Encoded(Indices { indices, dict }) => {
                 let dict_len = dict.len() / width;
-                let bytes = self.bytes(sel.selected())?;
+                let bytes = self.bytes(ctx.sel.selected())?;
                 reserve(&mut self.values, bytes)?;
                 let out = &mut self.values;
-                let consumed_rows = select_dict_indices(
-                    nullable,
-                    levels,
-                    indices,
-                    dict_len,
-                    sel,
-                    scratch,
-                    scratch_keys,
-                    batch,
-                    |key| {
-                        match key {
-                            None => out.resize(out.len() + width, 0),
-                            Some(k) => {
-                                let off = (k as usize) * width;
-                                out.extend_from_slice(&dict[off..off + width]);
-                            }
+                let consumed_rows = select_dict_indices(ctx, indices, dict_len, |key| {
+                    match key {
+                        None => out.resize(out.len() + width, 0),
+                        Some(k) => {
+                            let off = (k as usize) * width;
+                            out.extend_from_slice(&dict[off..off + width]);
                         }
-                        Ok(DictEmit::Continue)
-                    },
-                )?;
+                    }
+                    Ok(DictEmit::Continue)
+                })?;
                 Ok(SelectPage::Handled { consumed_rows })
             }
             Values::Other(_) => Ok(SelectPage::Fallback),

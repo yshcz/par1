@@ -18,7 +18,7 @@
 //! more than the keys index (arrow-rs fails on such a dictionary page for
 //! byte arrays, and builds the batch's dictionary from its values for the
 //! other types). So is a dictionary with entries that a read must not
-//! return (`super::chunk::Lossy`), whose indices are checked against them:
+//! return (`super::value::Lossy`), whose indices are checked against them:
 //! the batch fails only if a row selects one.
 //!
 //! # Other pages
@@ -70,15 +70,13 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_kernel::dict::keys::{Key, decode_keys};
 use par1_kernel::dict::{ByteDictionary, FixedDictionary};
-use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::{Validity, spread_in_place};
 
-use super::chunk::{
-    Batch, DictEmit, Dictionary, DictionaryCtx, Family, Indices, Lossy, PageCtx, SelectPage, Slots,
-    Values, indices, select_dict_indices,
+use super::value::{
+    DictEmit, Dictionary, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage, Slots,
+    ValueDecoder, Values, indices, select_dict_indices,
 };
-use crate::selection::MaskSlice;
 
 fn arrow_error(e: arrow_schema::ArrowError) -> ParquetError {
     ParquetError::General(e.to_string())
@@ -199,7 +197,7 @@ impl KeyBuf {
     }
 
     fn reserve(&mut self, n: usize) -> Result<()> {
-        with_keys!(self, v: _K => super::chunk::reserve(v, n))
+        with_keys!(self, v: _K => super::value::reserve(v, n))
     }
 
     /// Appends the next `n` indices of `indices` as keys of a dictionary of
@@ -227,7 +225,7 @@ impl KeyBuf {
     /// Appends `n` keys 0, of null slots.
     fn nulls(&mut self, n: usize) -> Result<()> {
         with_keys!(self, v: K => {
-            super::chunk::reserve(v, n)?;
+            super::value::reserve(v, n)?;
             v.resize(v.len() + n, K::default());
             Ok(())
         })
@@ -237,7 +235,7 @@ impl KeyBuf {
     #[inline]
     fn push_null(&mut self) -> Result<()> {
         with_keys!(self, v: K => {
-            super::chunk::reserve(v, 1)?;
+            super::value::reserve(v, 1)?;
             v.push(K::default());
             Ok(())
         })
@@ -247,7 +245,7 @@ impl KeyBuf {
     #[inline]
     fn push_index(&mut self, idx: u32) -> Result<()> {
         with_keys!(self, v: K => {
-            super::chunk::reserve(v, 1)?;
+            super::value::reserve(v, 1)?;
             v.push(<K as Key>::from_index(idx));
             Ok(())
         })
@@ -278,7 +276,7 @@ impl KeyBuf {
     fn set(&mut self, ids: &[u32]) -> Result<()> {
         with_keys!(self, v: K => {
             v.clear();
-            super::chunk::reserve(v, ids.len())?;
+            super::value::reserve(v, ids.len())?;
             v.extend(ids.iter().map(|&i| <K as Key>::from_index(i)));
         });
         Ok(())
@@ -327,7 +325,7 @@ enum Kind {
 
 /// A column read as an Arrow dictionary whose values `F` decodes: see the
 /// [module documentation](self).
-pub(super) struct DictFamily<F: Family> {
+pub(super) struct DictFamily<F: ValueDecoder> {
     inner: F,
     keys: KeyBuf,
     indices: Vec<u32>,
@@ -380,7 +378,7 @@ fn join<E, X>(values: Values<'_, E, X>) -> Values<'_, DictEncoded<'_, E>, X> {
     }
 }
 
-impl<F: Family> DictFamily<F> {
+impl<F: ValueDecoder> DictFamily<F> {
     /// The family of a column read as a dictionary of the keys of `keys`
     /// whose values `inner` decodes into arrays of `value_type`; with
     /// `short_reads`, a batch ends where the kind of page changes.
@@ -511,7 +509,7 @@ impl<F: Family> DictFamily<F> {
                 self.keys.nulls(nulls)
             }
             Kind::Indices => {
-                super::chunk::reserve(&mut self.indices, room)?;
+                super::value::reserve(&mut self.indices, room)?;
                 self.indices.resize(self.indices.len() + nulls, 0);
                 Ok(())
             }
@@ -536,7 +534,7 @@ impl<F: Family> DictFamily<F> {
             self.segments.open = true;
             self.interner.clear();
         }
-        super::chunk::reserve(&mut self.segments.ids, n)?;
+        super::value::reserve(&mut self.segments.ids, n)?;
         match kind {
             Kind::Values => {
                 // Sized for the batch, not the segment: copied if kept
@@ -567,7 +565,7 @@ impl<F: Family> DictFamily<F> {
         let local = self.interner.local.get_or_insert_with(FixedDictionary::new);
         local.clear();
         let mut ids = Vec::new();
-        super::chunk::reserve(&mut ids, n)?;
+        super::value::reserve(&mut ids, n)?;
         let range = values
             .len()
             .checked_sub(1)
@@ -590,11 +588,11 @@ impl<F: Family> DictFamily<F> {
         // The entries the slots select, each once, in the order they first
         // occur
         let mut entries = Vec::new();
-        super::chunk::reserve(&mut entries, local.len())?;
+        super::value::reserve(&mut entries, local.len())?;
         entries.extend((0..local.len()).map(|k| local.value(k as u32) as usize));
         let used = take(&values, &entries)?;
         let mut entry_ids = Vec::new();
-        super::chunk::reserve(&mut entry_ids, entries.len())?;
+        super::value::reserve(&mut entry_ids, entries.len())?;
         self.segments
             .add(&mut self.interner, used, true, &mut entry_ids)?;
         let segment_ids = &mut self.segments.ids;
@@ -658,7 +656,7 @@ impl<F: Family> DictFamily<F> {
     }
 
     /// The dictionary array of the batch of `len` slots: see
-    /// [`Family::finish`].
+    /// [`ValueDecoder::finish`].
     fn finish_batch(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
         debug_assert_eq!(len, self.len);
         // The slots that hold a value: the valid ones, and of a required
@@ -682,7 +680,7 @@ impl<F: Family> DictFamily<F> {
                     let (ids, distinct) = self.interner.indices(&indices, self.dict_len())?;
                     let olds = self.keys_of(ids, distinct, held.as_ref())?;
                     let mut entries = Vec::new();
-                    super::chunk::reserve(&mut entries, olds.len())?;
+                    super::value::reserve(&mut entries, olds.len())?;
                     entries.extend(olds.iter().map(|&o| self.interner.index(o)));
                     self.indices = indices;
                     self.indices.clear();
@@ -701,7 +699,7 @@ impl<F: Family> DictFamily<F> {
             // Null slots while the batch had no kind, which only its first
             // slots can be
             let nulls = std::mem::take(&mut self.nulls);
-            super::chunk::reserve(&mut self.segments.ids, nulls)?;
+            super::value::reserve(&mut self.segments.ids, nulls)?;
             let ids = &mut self.segments.ids;
             ids.resize(ids.len() + nulls, 0);
             let Segments {
@@ -766,7 +764,7 @@ impl<F: Family> DictFamily<F> {
         // The slot where each id first occurs: ids are numbered in the
         // order they first occur
         let mut firsts = Vec::new();
-        super::chunk::reserve(&mut firsts, distinct)?;
+        super::value::reserve(&mut firsts, distinct)?;
         for (slot, &id) in ids.iter().enumerate() {
             if id as usize == firsts.len() {
                 firsts.push(slot);
@@ -777,7 +775,7 @@ impl<F: Family> DictFamily<F> {
         }
         let olds = self.keys_of(ids, distinct, held)?;
         let mut positions = Vec::new();
-        super::chunk::reserve(&mut positions, olds.len())?;
+        super::value::reserve(&mut positions, olds.len())?;
         for &o in &olds {
             let slot = firsts.get(o as usize).copied();
             positions.push(slot.ok_or_else(|| lost_slots(&self.what, olds.len(), distinct))?);
@@ -829,7 +827,7 @@ impl Segments {
         // The new ids are numbered from `before` in the order they first
         // occur
         let mut rows = Vec::new();
-        super::chunk::reserve(&mut rows, self.distinct - before)?;
+        super::value::reserve(&mut rows, self.distinct - before)?;
         let mut next = before;
         for (row, &id) in ids.get(start..).unwrap_or_default().iter().enumerate() {
             if id as usize == next {
@@ -867,14 +865,14 @@ fn gather(
     }
     // The first id of each array
     let mut starts = Vec::new();
-    super::chunk::reserve(&mut starts, values.len())?;
+    super::value::reserve(&mut starts, values.len())?;
     let mut at = 0usize;
     for v in values {
         starts.push(at);
         at = at.saturating_add(v.len());
     }
     let mut picks = Vec::new();
-    super::chunk::reserve(&mut picks, olds.len())?;
+    super::value::reserve(&mut picks, olds.len())?;
     for &o in olds {
         let o = o as usize;
         let i = starts.partition_point(|&s| s <= o).saturating_sub(1);
@@ -922,7 +920,7 @@ fn renumber(
             {
                 return Err(past(id));
             }
-            super::chunk::reserve(&mut olds, distinct)?;
+            super::value::reserve(&mut olds, distinct)?;
             olds.extend(0..distinct as u32);
         }
         Some(nulls) => {
@@ -930,7 +928,7 @@ fn renumber(
                 return Err(lost_slots(what, ids.len(), nulls.len()));
             }
             let mut new = Vec::new();
-            super::chunk::reserve(&mut new, distinct)?;
+            super::value::reserve(&mut new, distinct)?;
             new.resize(distinct, u32::MAX);
             let mut at = 0;
             for (start, end) in nulls.inner().set_slices() {
@@ -939,7 +937,7 @@ fn renumber(
                     let n = new.get_mut(*id as usize).ok_or_else(|| past(*id))?;
                     if *n == u32::MAX {
                         *n = olds.len() as u32;
-                        super::chunk::reserve(&mut olds, 1)?;
+                        super::value::reserve(&mut olds, 1)?;
                         olds.push(*id);
                     }
                     *id = *n;
@@ -974,7 +972,7 @@ fn built(array: ArrayRef) -> ArrayRef {
 /// The values of `array` at `positions`, in that order.
 fn take(array: &ArrayRef, positions: &[usize]) -> Result<ArrayRef> {
     let mut picks = Vec::new();
-    super::chunk::reserve(&mut picks, positions.len())?;
+    super::value::reserve(&mut picks, positions.len())?;
     picks.extend(positions.iter().map(|&p| (0, p)));
     take_from(std::slice::from_ref(array), &picks, array.data_type())
 }
@@ -1100,7 +1098,7 @@ impl Interner {
         let d = self.local.get_or_insert_with(FixedDictionary::new);
         d.clear();
         let mut ids = Vec::new();
-        super::chunk::reserve(&mut ids, indices.len())?;
+        super::value::reserve(&mut ids, indices.len())?;
         let range = (len > 0).then(|| (0u32, (len - 1) as u32));
         d.intern(indices, range, &mut ids)?;
         Ok((ids, d.len()))
@@ -1123,7 +1121,7 @@ impl Interner {
                 .get(i)
                 .ok_or_else(|| ParquetError::General("an array without its buffers".to_string()))
         };
-        super::chunk::reserve(ids, len)?;
+        super::value::reserve(ids, len)?;
         match data.data_type() {
             D::Null => {
                 ids.resize(ids.len() + len, 0);
@@ -1237,7 +1235,7 @@ impl Interner {
     }
 }
 
-impl<F: Family> Family for DictFamily<F> {
+impl<F: ValueDecoder> ValueDecoder for DictFamily<F> {
     type Dict = DictPage;
     type Encoded<'a> = DictEncoded<'a, F::Encoded<'a>>;
     type Other<'a> = F::Other<'a>;
@@ -1280,7 +1278,7 @@ impl<F: Family> Family for DictFamily<F> {
         match self.kind {
             None => Ok(()),
             Some(Kind::Keys) => self.keys.reserve(rows),
-            Some(Kind::Indices) => super::chunk::reserve(&mut self.indices, rows),
+            Some(Kind::Indices) => super::value::reserve(&mut self.indices, rows),
             Some(Kind::Values) => self.inner.reserve(rows),
         }
     }
@@ -1361,7 +1359,7 @@ impl<F: Family> Family for DictFamily<F> {
             None => self.nulls += n,
             Some(Kind::Keys) => self.keys.nulls(n)?,
             Some(Kind::Indices) => {
-                super::chunk::reserve(&mut self.indices, n)?;
+                super::value::reserve(&mut self.indices, n)?;
                 self.indices.resize(self.indices.len() + n, 0);
             }
             Some(Kind::Values) => self.inner.nulls(n)?,
@@ -1408,17 +1406,11 @@ impl<F: Family> Family for DictFamily<F> {
 
     fn select_page<'a>(
         &mut self,
-        nullable: bool,
-        levels: &mut LevelDecoder<'_>,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
-        sel: &MaskSlice<'_>,
-        scratch: &mut BooleanBufferBuilder,
-        scratch_keys: &mut Vec<u32>,
-        batch: &mut Batch,
+        ctx: &mut SelectCtx<'_, '_>,
     ) -> Result<SelectPage> {
-        debug_assert!(self.short_reads, "select_page is flat-chunk only");
-        let batch_before = batch.len();
+        debug_assert!(self.short_reads, "select_page is flat-leaf only");
+        let batch_before = ctx.batch.len();
         let outcome;
         *values = match split(std::mem::replace(
             values,
@@ -1431,47 +1423,29 @@ impl<F: Family> Family for DictFamily<F> {
                         return Ok(SelectPage::Handled { consumed_rows: 0 });
                     };
                     let consumed_rows = match kind {
-                        Kind::Keys => select_dict_indices(
-                            nullable,
-                            levels,
-                            &mut ix.indices,
-                            dict.len,
-                            sel,
-                            scratch,
-                            scratch_keys,
-                            batch,
-                            |key| {
-                                match key {
-                                    None => self.keys.push_null()?,
-                                    Some(k) => self.keys.push_index(k)?,
-                                }
-                                Ok(DictEmit::Continue)
-                            },
-                        )?,
-                        Kind::Indices => select_dict_indices(
-                            nullable,
-                            levels,
-                            &mut ix.indices,
-                            dict.len,
-                            sel,
-                            scratch,
-                            scratch_keys,
-                            batch,
-                            |key| {
+                        Kind::Keys => select_dict_indices(ctx, &mut ix.indices, dict.len, |key| {
+                            match key {
+                                None => self.keys.push_null()?,
+                                Some(k) => self.keys.push_index(k)?,
+                            }
+                            Ok(DictEmit::Continue)
+                        })?,
+                        Kind::Indices => {
+                            select_dict_indices(ctx, &mut ix.indices, dict.len, |key| {
                                 match key {
                                     None => {
-                                        super::chunk::reserve(&mut self.indices, 1)?;
+                                        super::value::reserve(&mut self.indices, 1)?;
                                         self.indices.push(0);
                                     }
                                     Some(k) => {
                                         dict.check(&[k])?;
-                                        super::chunk::reserve(&mut self.indices, 1)?;
+                                        super::value::reserve(&mut self.indices, 1)?;
                                         self.indices.push(k);
                                     }
                                 }
                                 Ok(DictEmit::Continue)
-                            },
-                        )?,
+                            })?
+                        }
                         Kind::Values => unreachable!("enter_dict never returns Values"),
                     };
                     Ok(SelectPage::Handled { consumed_rows })
@@ -1483,23 +1457,14 @@ impl<F: Family> Family for DictFamily<F> {
                     if !self.enter_values()? {
                         return Ok(SelectPage::Handled { consumed_rows: 0 });
                     }
-                    self.inner.select_page(
-                        nullable,
-                        levels,
-                        &mut own,
-                        page,
-                        sel,
-                        scratch,
-                        scratch_keys,
-                        batch,
-                    )
+                    self.inner.select_page(&mut own, ctx)
                 })();
                 join(own)
             }
         };
         let outcome = outcome?;
         if let SelectPage::Handled { .. } = outcome {
-            self.len += batch.len() - batch_before;
+            self.len += ctx.batch.len() - batch_before;
         }
         Ok(outcome)
     }
