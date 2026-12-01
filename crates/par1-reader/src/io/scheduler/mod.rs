@@ -97,10 +97,9 @@ impl Default for IoBudget {
 /// away, while the read stays within [`IoHints::max_request`],
 /// [`IoBudget::max_in_flight_bytes`], and [`IoHints::max_coalesce_overread_percent`]
 /// (a range inside the read so far always joins it). A required read also
-/// serves prefetches that lie inside it or can extend it within the same
-/// limits and end at most `coalesce_gap` bytes past its last required byte. A
-/// required request inside a large prefetch is read on its own. A read
-/// larger than `max_request` is handed out in pieces of at most that many
+/// serves prefetches contained in its byte range. A prefetch never extends a
+/// required read, so an error outside that range cannot fail its required
+/// requests. A read larger than `max_request` is handed out in pieces of at most that many
 /// bytes, each created only when it is handed out. Reads go out while the
 /// [`IoBudget`] allows; a read that does not fit stops the handing out, so
 /// that a later read never overtakes an earlier one. With
@@ -211,7 +210,7 @@ impl CoalescingRange {
     }
 
     /// Includes `start..end` if the extended range fits the size and density
-    /// limits. The caller checks the absolute gap (or prefetch reach) first.
+    /// limits. The caller checks the absolute gap first.
     fn try_extend(&mut self, start: u64, end: u64, limit: u64, percent: Option<u8>) -> bool {
         if start >= self.start && end <= self.end {
             return true;
@@ -598,8 +597,9 @@ impl IoScheduler {
         }
 
         if !prefetch {
-            // The prefetches inside the read, or past it by at most a gap.
-            let reach = range.end.saturating_add(gap);
+            // Reuse required bytes without introducing any optional bytes
+            // whose read failure could also fail the required requests.
+            let end = range.end;
             let mut taken = Vec::new();
             let mut skipped = 0;
             for (&key, _) in self
@@ -609,10 +609,10 @@ impl IoScheduler {
             {
                 steps += 1;
                 let (s, e, _) = key;
-                if s > reach {
+                if s > end {
                     break;
                 }
-                if e <= reach && range.try_extend(s, e, limit, percent) {
+                if e <= end {
                     taken.push(key);
                 } else {
                     skipped += 1;
