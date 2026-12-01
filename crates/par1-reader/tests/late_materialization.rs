@@ -216,6 +216,112 @@ impl PageIndexProvider for OverridePageIndex {
     }
 }
 
+#[test]
+fn remote_filter_first_bounds_physical_overread_and_keeps_dense_reads_coalesced() {
+    const PAGE_ROWS: usize = 64;
+    const ROWS: usize = 16 * PAGE_ROWS;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("left", DataType::Int64, false),
+        Field::new("keep", DataType::Boolean, false),
+        Field::new("right", DataType::Int64, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_data_page_row_count_limit(PAGE_ROWS)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_dictionary_enabled(false)
+        .set_compression(CompressionCodec::UNCOMPRESSED.into())
+        .build();
+
+    for clustered in [true, false] {
+        let selected = |row: usize| {
+            let page = row / PAGE_ROWS;
+            if clustered {
+                // Entire matching pages separated by several rejected pages.
+                matches!(page, 2 | 10)
+            } else {
+                // Isolated matches in many, but not all, pages.
+                !page.is_multiple_of(3) && matches!(row % PAGE_ROWS, 1 | 47)
+            }
+        };
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new((0..ROWS as i64).collect::<Int64Array>()),
+                Arc::new((0..ROWS).map(selected).collect::<BooleanArray>()),
+                Arc::new((0..ROWS as i64).map(|row| -row).collect::<Int64Array>()),
+            ],
+        )
+        .unwrap();
+        let bytes = write_par1_rgs(std::slice::from_ref(&batch), props.clone());
+        let mut open = OpenConfig::default();
+        open.page_index = PageIndexPolicy::Required;
+        // Open and index I/O are separate from the physical scan reads below.
+        let metadata = ReaderMetadata::open(&bytes, open).unwrap();
+        let read = |hints, filter: Option<Filter>, batch_size| {
+            let source = RecordingSource::new(bytes.clone(), hints);
+            let mut builder = FileDecoderBuilder::new(metadata.clone())
+                .with_projection(Projection::names(["left", "right"]))
+                .with_batch_size(batch_size)
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_pruning(PruningOptions::DECODE_ONLY);
+            if let Some(filter) = filter {
+                builder = builder.with_filter(filter);
+            }
+            let batches = builder
+                .build_reader(&source)
+                .unwrap()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            let ranges = source.ranges.into_inner().unwrap();
+            let total: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+            (batches, total, ranges.len())
+        };
+        let filter = Filter::Column {
+            target: ColumnTarget::Name("keep".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Bool(true)),
+            null_allowed: false,
+        };
+        let mut uncapped = IoHints::REMOTE;
+        uncapped.max_coalesce_overread_percent = None;
+        let mut exact = uncapped;
+        exact.coalesce_gap = 0;
+        let (expected, useful, exact_calls) = read(exact, Some(filter.clone()), 4 * PAGE_ROWS);
+        let (unbounded, old_bytes, _) = read(uncapped, Some(filter.clone()), 4 * PAGE_ROWS);
+        let (bounded, new_bytes, new_calls) = read(IoHints::REMOTE, Some(filter), 4 * PAGE_ROWS);
+
+        assert_batches_eq_exact(&bounded, &expected, "bounded remote filter-first");
+        assert_batches_eq_exact(&unbounded, &expected, "uncapped remote filter-first");
+        let rows = bounded.iter().flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        });
+        assert!(rows.eq((0..ROWS).filter(|&row| selected(row)).map(|row| row as i64)));
+        assert!(old_bytes > useful + useful / 4, "clustered={clustered}");
+        assert!((useful..=useful + useful / 4).contains(&new_bytes));
+        assert!(new_calls <= exact_calls);
+
+        // Reading both payload chunks without a filter should still be one
+        // call: it is worth bridging the small, unprojected Boolean chunk.
+        let (dense_expected, dense_useful, dense_exact_calls) = read(exact, None, ROWS);
+        let (dense, dense_bytes, dense_calls) = read(IoHints::REMOTE, None, ROWS);
+        let (_, old_dense_bytes, old_dense_calls) = read(uncapped, None, ROWS);
+        assert_batches_eq_exact(&dense, &dense_expected, "dense remote read");
+        assert_eq!(dense_exact_calls, 2);
+        assert_eq!(dense_calls, 1);
+        assert_eq!(
+            (dense_bytes, dense_calls),
+            (old_dense_bytes, old_dense_calls)
+        );
+        assert!(dense_bytes > dense_useful);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. Misaligned OffsetIndex boundaries, 0 boundary re-decompressions, 0 payload I/O
 
