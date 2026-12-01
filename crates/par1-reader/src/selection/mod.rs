@@ -244,13 +244,6 @@ impl RowSelection {
     /// Runs in O(pages) without sorting when `page_ranges` are ordered and
     /// non-overlapping (the standard `OffsetIndex` layout), and falls back to
     /// [`Self::from_ranges`] for unsorted or overlapping inputs.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "macro selection helper; wired by page-index pruning"
-        )
-    )]
     pub(crate) fn from_page_mask(
         total_rows: usize,
         page_ranges: &[(usize, usize)],

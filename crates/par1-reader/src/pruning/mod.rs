@@ -3,6 +3,8 @@
 //! arrays ([`StatisticsConverter`], [`StatisticsTrustPolicy`]) and probing
 //! Split Block Bloom Filters ([`check_bloom_filter`]).
 
+pub(crate) mod bloom;
+pub(crate) mod page_index;
 pub(crate) mod stats;
 pub(crate) mod trust;
 
@@ -17,7 +19,6 @@ use par1_format::schema::ColumnDescriptor;
 
 use crate::filter::ScalarValue;
 use crate::metadata::ReaderMetadata;
-use crate::nyi;
 
 use self::stats::convert_stat_values;
 use self::trust::{column_min_max_trusted, resolve_page_stats, resolve_row_group_stats};
@@ -353,17 +354,24 @@ impl<'a> StatisticsConverter<'a> {
     }
 }
 
-/// Not implemented yet: returns [`ParquetError::NYI`].
-///
 /// Whether `value` may be in a column chunk with bloom filter `filter`:
-/// `false` proves it is not. The value is hashed as the specification says
-/// (xxHash64, seed 0, over its PLAIN encoding in the type of `descr`).
-/// Fails if the value does not fit the column's type.
+/// `false` proves it is not.
+///
+/// The value is encoded in Parquet PLAIN format for `descr.physical_type()`
+/// (`INT32`/`INT64`/`FLOAT`/`DOUBLE` little-endian, `INT96` 12 raw bytes,
+/// `BYTE_ARRAY` raw bytes without a length prefix, `FIXED_LEN_BYTE_ARRAY`
+/// exact `type_length()` bytes) and hashed with xxHash64 (seed 0).
+///
+/// For floating-point columns (`FLOAT`, `DOUBLE`, and `FLOAT16`), `NaN`
+/// conservatively returns `Ok(true)`, and `±0.0` dual-probes both `+0.0` and
+/// `-0.0` bit patterns so SQL `-0.0 == +0.0` equality holds.
+///
+/// Returns [`ParquetError::InvalidInput`] for `BOOLEAN` columns or if `value`
+/// does not fit `descr`.
 pub fn check_bloom_filter(
     filter: &Sbbf,
     value: &ScalarValue,
     descr: &ColumnDescriptor,
 ) -> Result<bool> {
-    let _ = (filter, value, descr);
-    nyi("check_bloom_filter")
+    bloom::check_bloom_filter_impl(filter, value, descr)
 }

@@ -8,6 +8,8 @@
 //! while [`OpenConfig`] and [`SchemaOptions`] control how files and schemas are
 //! interpreted.
 
+pub(crate) mod validate;
+
 use std::collections::HashMap;
 use std::io;
 use std::ops::Range;
