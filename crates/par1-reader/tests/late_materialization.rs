@@ -40,6 +40,7 @@ struct RecordingSource {
     bytes: Bytes,
     hints: IoHints,
     ranges: Mutex<Vec<Range<u64>>>,
+    rounds: AtomicU64,
 }
 
 impl RecordingSource {
@@ -48,11 +49,13 @@ impl RecordingSource {
             bytes,
             hints,
             ranges: Mutex::new(Vec::new()),
+            rounds: AtomicU64::new(0),
         }
     }
 
     fn clear(&self) {
         self.ranges.lock().unwrap().clear();
+        self.rounds.store(0, Ordering::Relaxed);
     }
 
     fn bytes_overlapping(&self, target: Range<u64>) -> u64 {
@@ -77,6 +80,14 @@ impl ReadAt for RecordingSource {
     fn read_at(&self, range: Range<u64>) -> std::io::Result<Bytes> {
         self.ranges.lock().unwrap().push(range.clone());
         Ok(self.bytes.slice(range.start as usize..range.end as usize))
+    }
+
+    fn read_ranges(&self, ranges: &[Range<u64>]) -> std::io::Result<Vec<Bytes>> {
+        self.rounds.fetch_add(1, Ordering::Relaxed);
+        ranges
+            .iter()
+            .map(|range| self.read_at(range.clone()))
+            .collect()
     }
 
     fn hints(&self) -> IoHints {
@@ -403,6 +414,435 @@ fn remote_filter_first_bounds_physical_overread_and_keeps_dense_reads_coalesced(
             (old_dense_bytes, old_dense_calls)
         );
         assert!(dense_bytes > dense_useful);
+    }
+}
+
+#[test]
+fn payload_lookahead_honors_survivor_budget_and_stages_pages_in_order() {
+    const PAGE_ROWS: usize = 64;
+    const ROWS: usize = 8 * PAGE_ROWS;
+    let selected = [1, 3, 129, 134, 257, 385];
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("keep", DataType::Boolean, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let payload: StringArray = (0..ROWS).map(|row| Some(format!("value-{row}"))).collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(
+                (0..ROWS)
+                    .map(|row| selected.contains(&row))
+                    .collect::<BooleanArray>(),
+            ),
+            Arc::new(payload),
+        ],
+    )
+    .unwrap();
+    let bytes = write_par1_rgs(
+        &[batch],
+        WriterProperties::builder()
+            .set_data_page_row_count_limit(PAGE_ROWS)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_dictionary_enabled(true)
+            .build(),
+    );
+    let mut open = OpenConfig::default();
+    open.page_index = PageIndexPolicy::Required;
+    let metadata = ReaderMetadata::open(&bytes, open).unwrap();
+    let index = metadata.page_index().unwrap().offset_index(0, 1).unwrap();
+    assert_eq!(index.page_locations.len(), 8);
+
+    for (offset, limit, budget, pages, decline, tighten) in [
+        (0, 6, 1 << 20, &[2, 4, 6][..], false, false),
+        (0, 6, 1 << 20, &[2, 4, 6], true, false),
+        (0, 6, 1 << 20, &[2, 4, 6], false, true),
+        (0, 2, 1 << 20, &[], false, false),
+        (1, 2, 1 << 20, &[2], false, false),
+        (4, 1, 1 << 20, &[4], false, false),
+        (0, 6, 0, &[], false, false),
+        (0, 6, 1, &[], false, false),
+    ] {
+        let source = RecordingSource::new(bytes.clone(), IoHints::REMOTE);
+        let mut decoder = FileDecoderBuilder::new(metadata.clone())
+            .with_batch_size(ROWS)
+            .with_fetch_policy(FetchPolicy::FilterFirst)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_io_hints(IoHints::REMOTE)
+            .with_prefetch_bytes(budget)
+            .with_projection(Projection::names(["payload"]))
+            .with_offset(offset)
+            .with_limit(limit)
+            .with_filter(Filter::Column {
+                target: ColumnTarget::Name("keep".into()),
+                predicate: ColumnPredicate::Eq(ScalarValue::Bool(true)),
+                null_allowed: false,
+            })
+            .build()
+            .unwrap();
+        assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+        answer_all(&mut decoder, &source);
+        assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+        let mut requests = Vec::new();
+        decoder.drain_requests(&mut requests);
+        assert!(requests.iter().any(|r| r.column == Some(1)
+            && r.kind == par1_reader::io::RangeKind::DictionaryPage
+            && r.intent == IoIntent::Required));
+        let optional: Vec<_> = requests
+            .iter()
+            .filter(|r| r.intent == IoIntent::Prefetch)
+            .map(|r| {
+                assert_eq!(r.column, Some(1));
+                assert_eq!(r.kind, par1_reader::io::RangeKind::DataPage);
+                let ord = r.page.unwrap();
+                let p = &index.page_locations[ord as usize];
+                assert_eq!(
+                    r.range,
+                    p.offset as u64..p.offset as u64 + p.compressed_page_size as u64
+                );
+                ord
+            })
+            .collect();
+        assert_eq!(
+            optional, pages,
+            "offset={offset}, limit={limit}, budget={budget}"
+        );
+
+        // Answer speculative data before the required dictionary and head.
+        // Nothing should be fed to the sparse leaf out of ordinal order.
+        let mut outstanding_tails = Vec::new();
+        for r in requests.into_iter().rev() {
+            if r.intent == IoIntent::Prefetch && tighten {
+                outstanding_tails.push(r.id);
+            } else if r.intent == IoIntent::Prefetch && decline {
+                if r.page == Some(2) {
+                    decoder.decline(r.id).unwrap();
+                } else {
+                    decoder.fail(r.id, std::io::Error::other("speculative read failed"));
+                }
+            } else {
+                decoder
+                    .complete(r.id, source.read_at(r.range).unwrap())
+                    .unwrap();
+            }
+        }
+        if tighten {
+            let PollDecode::Ready(head) = decoder.poll_batch().unwrap() else {
+                panic!("the required head must not wait for a speculative page");
+            };
+            assert_eq!(head.num_rows(), 2);
+            decoder.tighten_limit(0);
+            for id in outstanding_tails {
+                decoder.fail(id, std::io::Error::other("out-of-limit page failed"));
+            }
+            assert!(matches!(
+                decoder.poll_batch().unwrap(),
+                PollDecode::Finished
+            ));
+            let mut unused = Vec::new();
+            decoder.drain_requests(&mut unused);
+            assert!(unused.is_empty());
+            continue;
+        }
+        let (batches, _) = drive_batches(&mut decoder, &source);
+        let actual: Vec<_> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .iter()
+            })
+            .map(|value| value.unwrap().to_owned())
+            .collect();
+        let expected: Vec<_> = selected
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|row| format!("value-{row}"))
+            .collect();
+        assert_eq!(actual, expected);
+        for ord in [1, 3, 5, 7] {
+            let page = &index.page_locations[ord];
+            let start = page.offset as u64;
+            assert_eq!(
+                source.bytes_overlapping(start..start + page.compressed_page_size as u64),
+                0
+            );
+        }
+    }
+}
+
+#[test]
+fn payload_lookahead_bounds_duplicate_runs_and_long_rejected_gaps() {
+    const PAGE_ROWS: usize = 512;
+    const ROWS: usize = 128 * 1024;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("keep", DataType::Boolean, false),
+        Field::new("payload", DataType::Int32, false),
+    ]));
+    let survives =
+        |row: usize| row == 1 || row == ROWS - 1 || (row / PAGE_ROWS == 2 && row.is_multiple_of(2));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new((0..ROWS).map(survives).collect::<BooleanArray>()),
+            Arc::new((0..ROWS as i32).collect::<Int32Array>()),
+        ],
+    )
+    .unwrap();
+    let bytes = write_par1_rgs(
+        &[batch],
+        WriterProperties::builder()
+            .set_data_page_row_count_limit(PAGE_ROWS)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_dictionary_enabled(false)
+            .build(),
+    );
+    let mut open = OpenConfig::default();
+    open.page_index = PageIndexPolicy::Required;
+    let metadata = ReaderMetadata::open(&bytes, open).unwrap();
+    let mut decoder = FileDecoderBuilder::new(metadata)
+        .with_batch_size(ROWS)
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_io_hints(IoHints::REMOTE)
+        .with_projection(Projection::names(["payload"]))
+        .with_filter(Filter::Column {
+            target: ColumnTarget::Name("keep".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Bool(true)),
+            null_allowed: false,
+        })
+        .build()
+        .unwrap();
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    answer_all(&mut decoder, &bytes);
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    let requests = answer_all(&mut decoder, &bytes);
+    let speculative: Vec<_> = requests
+        .iter()
+        .filter(|request| request.intent == IoIntent::Prefetch)
+        .map(|request| request.page.unwrap())
+        .collect();
+    assert_eq!(speculative, [2]);
+    let (batches, _) = drive_batches(&mut decoder, &bytes);
+    let rows = batches.iter().flat_map(|b| {
+        b.column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .values()
+            .iter()
+            .copied()
+    });
+    assert!(rows.eq((0..ROWS).filter(|&row| survives(row)).map(|row| row as i32)));
+}
+
+#[test]
+fn payload_lookahead_reduces_total_rounds_without_delaying_first_batch() {
+    const PAGE_ROWS: usize = 100;
+    const ROWS: usize = 20 * PAGE_ROWS;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("keep", DataType::Boolean, false),
+        Field::new("payload", DataType::Int32, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_data_page_row_count_limit(PAGE_ROWS)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_dictionary_enabled(false)
+        .set_compression(CompressionCodec::UNCOMPRESSED.into())
+        .build();
+    for clustered in [false, true] {
+        let survives = |row: usize| {
+            if clustered {
+                matches!(row / PAGE_ROWS, 2 | 10)
+            } else {
+                (row / PAGE_ROWS).is_multiple_of(2) && matches!(row % PAGE_ROWS, 1 | 51)
+            }
+        };
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new((0..ROWS).map(survives).collect::<BooleanArray>()),
+                Arc::new((0..ROWS as i32).collect::<Int32Array>()),
+            ],
+        )
+        .unwrap();
+        let bytes = write_par1_rgs(&[batch], props.clone());
+        let mut open = OpenConfig::default();
+        open.page_index = PageIndexPolicy::Required;
+        let metadata = ReaderMetadata::open(&bytes, open).unwrap();
+        let read = |budget| {
+            let mut hints = IoHints::REMOTE;
+            hints.coalesce_gap = 0;
+            let source = RecordingSource::new(bytes.clone(), hints);
+            let mut reader = FileDecoderBuilder::new(metadata.clone())
+                .with_projection(Projection::names(["payload"]))
+                .with_batch_size(ROWS)
+                .with_prefetch_bytes(budget)
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_filter(Filter::Column {
+                    target: ColumnTarget::Name("keep".into()),
+                    predicate: ColumnPredicate::Eq(ScalarValue::Bool(true)),
+                    null_allowed: false,
+                })
+                .build_reader(&source)
+                .unwrap();
+            let first = reader.next().unwrap().unwrap();
+            let first_round = source.rounds.load(Ordering::Relaxed);
+            let mut batches = vec![first];
+            batches.extend(reader.map(Result::unwrap));
+            let total_rounds = source.rounds.load(Ordering::Relaxed);
+            (batches, first_round, total_rounds)
+        };
+        let (off, first_off, total_off) = read(0);
+        let (on, first_on, total_on) = read(1 << 20);
+        assert_batches_eq_exact(&off, &on, "payload prefetch round comparison");
+        assert_eq!(first_on, first_off);
+        assert!(
+            total_on < total_off,
+            "clustered={clustered}, rounds off={total_off}, on={total_on}"
+        );
+    }
+}
+
+#[test]
+fn prefetched_nested_pages_are_reused_when_handing_off_a_row_group() {
+    const PAGE_ROWS: usize = 32;
+    const ROWS: usize = 5 * PAGE_ROWS;
+    let selected = [1, 2 * PAGE_ROWS + 1, 4 * PAGE_ROWS + 1];
+    let mut lists = ListBuilder::new(Int32Builder::new());
+    for row in 0..ROWS as i32 {
+        lists.values().append_value(row);
+        lists.values().append_value(-row);
+        lists.append(true);
+    }
+    let lists = lists.finish();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("keep", DataType::Boolean, false),
+        Field::new("items", lists.data_type().clone(), false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(
+                (0..ROWS)
+                    .map(|row| selected.contains(&row))
+                    .collect::<BooleanArray>(),
+            ),
+            Arc::new(lists),
+        ],
+    )
+    .unwrap();
+    let bytes = write_par1_rgs(
+        &[batch],
+        WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_dictionary_enabled(true)
+            .set_data_page_row_count_limit(PAGE_ROWS)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build(),
+    );
+    let mut open = OpenConfig::default();
+    open.page_index = PageIndexPolicy::Required;
+    let metadata = ReaderMetadata::open(&bytes, open).unwrap();
+    let index = metadata.page_index().unwrap().offset_index(0, 1).unwrap();
+    let ordinals = selected.map(|row| {
+        let ordinal = index
+            .page_locations
+            .partition_point(|p| p.first_row_index <= row as i64)
+            - 1;
+        ordinal as u32
+    });
+    assert!(ordinals[0] + 1 < ordinals[1] && ordinals[1] + 1 < ordinals[2]);
+    let filter = Filter::Column {
+        target: ColumnTarget::Name("keep".into()),
+        predicate: ColumnPredicate::Eq(ScalarValue::Bool(true)),
+        null_allowed: false,
+    };
+    for handoff_after_batch in [false, true] {
+        let mut decoder = FileDecoderBuilder::new(metadata.clone())
+            .with_io_hints(IoHints::REMOTE)
+            .with_projection(Projection::names(["items"]))
+            .with_batch_size(ROWS)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_fetch_policy(FetchPolicy::FilterFirst)
+            .with_filter(filter.clone())
+            .build()
+            .unwrap();
+        assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+        answer_all(&mut decoder, &bytes);
+        assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+        let mut requests = Vec::new();
+        decoder.drain_requests(&mut requests);
+        let speculative: Vec<_> = requests
+            .iter()
+            .filter(|r| r.intent == IoIntent::Prefetch && r.column == Some(1))
+            .map(|r| r.page.unwrap())
+            .collect();
+        assert_eq!(speculative, ordinals[1..]);
+        let mut outstanding_tail = None;
+        for req in &requests {
+            if req.intent == IoIntent::Prefetch
+                && req.column == Some(1)
+                && req.page == Some(ordinals[2])
+            {
+                outstanding_tail = Some(req);
+            } else {
+                decoder
+                    .complete(req.id, bytes.read_at(req.range.clone()).unwrap())
+                    .unwrap();
+            }
+        }
+        assert!(outstanding_tail.is_some());
+
+        let mut batches = Vec::new();
+        if handoff_after_batch {
+            let PollDecode::Ready(batch) = decoder.poll_batch().unwrap() else {
+                panic!("expected a batch before handoff");
+            };
+            batches.push(batch);
+        }
+        loop {
+            match decoder.poll_row_group().unwrap() {
+                PollDecode::NeedIo => {
+                    for req in answer_all(&mut decoder, &bytes) {
+                        assert!(!requests.iter().any(|previous| previous.range == req.range));
+                    }
+                    if let Some(req) = outstanding_tail.take() {
+                        decoder
+                            .complete(req.id, bytes.read_at(req.range.clone()).unwrap())
+                            .unwrap();
+                    }
+                }
+                PollDecode::Ready(rg) => batches.extend(rg.map(Result::unwrap)),
+                PollDecode::Finished => break,
+                other @ PollDecode::RowGroupSkipped { .. } => {
+                    panic!("unexpected poll during handoff: {other:?}")
+                }
+            }
+        }
+        let rows: Vec<_> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .unwrap()
+                    .iter()
+            })
+            .map(|row| {
+                let row = row.unwrap();
+                row.as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(rows, selected.map(|r| vec![r as i32, -(r as i32)]));
     }
 }
 

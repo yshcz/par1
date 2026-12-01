@@ -378,6 +378,18 @@ impl WindowSelection {
         }
     }
 
+    /// Iterates selected runs within the first `rows` positions, without
+    /// scanning or copying the rest of the selection bitmap.
+    pub(crate) fn iter_runs_in_prefix(&self, rows: usize) -> WindowRuns<'_> {
+        let mut runs = self.iter_runs();
+        match &mut runs {
+            WindowRuns::Single(Some(run)) => run.end = run.end.min(rows),
+            WindowRuns::Mask { len, .. } => *len = (*len).min(rows),
+            WindowRuns::Empty | WindowRuns::Single(None) => {}
+        }
+        if rows == 0 { WindowRuns::Empty } else { runs }
+    }
+
     /// Iterates window-local indices of selected rows in ascending order.
     pub(crate) fn selected_indices(&self) -> WindowIndices<'_> {
         match self {

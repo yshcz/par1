@@ -21,7 +21,7 @@ mod plan;
 mod ranges;
 mod row_group;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
@@ -2081,19 +2081,21 @@ impl FileDecoder {
     }
 
     /// Issues any missing or declined requests for leaves matching `select_leaf`
-    /// covering `row_range` inside `HeadState::FilterFirst`.
+    /// covering `row_range` inside `HeadState::FilterFirst`. Returns whether
+    /// any of the selected bytes are still missing, including in-flight reads.
     fn ensure_filter_first_requests(
         &mut self,
         row_range: Range<usize>,
         select_leaf: impl Fn(&LeafTracker) -> bool,
         intent: IoIntent,
-    ) {
+    ) -> bool {
         let Some(HeadState::FilterFirst(ff)) = &self.head else {
-            return;
+            return false;
         };
         let (plan_idx, row_group) = (ff.plan_idx, ff.row_group);
         let prefetch_budget = self.settings.prefetch_bytes;
         let mut projected_bytes = self.in_flight_bytes.saturating_add(ff.buffered);
+        let mut missing = false;
 
         struct PendingReq {
             leaf_idx: usize,
@@ -2120,6 +2122,7 @@ impl FileDecoder {
                         Some(SlotState::Declined) => intent == IoIntent::Required,
                         Some(SlotState::InFlight { .. } | SlotState::Ready(_)) => false,
                     };
+                    missing |= !matches!(tracker.dict_state, Some(SlotState::Ready(_)));
                     if should_request {
                         let len = dict_range.end - dict_range.start;
                         if intent == IoIntent::Required
@@ -2144,7 +2147,9 @@ impl FileDecoder {
                     {
                         continue;
                     }
-                    let should_request = match tracker.page_states.get(&ord) {
+                    let state = tracker.page_states.get(&ord);
+                    missing |= !matches!(state, Some(SlotState::Ready(_)));
+                    let should_request = match state {
                         None => true,
                         Some(SlotState::Declined) => intent == IoIntent::Required,
                         Some(SlotState::InFlight { .. } | SlotState::Ready(_)) => false,
@@ -2171,6 +2176,7 @@ impl FileDecoder {
                     }
                 }
             } else if !tracker.contiguous_delivered {
+                missing |= !matches!(tracker.contiguous_state, Some(SlotState::Ready(_)));
                 let should_request = match &tracker.contiguous_state {
                     None => true,
                     Some(SlotState::Declined) => intent == IoIntent::Required,
@@ -2224,6 +2230,120 @@ impl FileDecoder {
                         tracker.contiguous_state = Some(SlotState::InFlight { id, intent });
                     }
                 }
+            }
+        }
+        missing
+    }
+
+    /// Adds declinable payload requests for survivors in the current window's
+    /// evaluated tail. Do not deliver ahead of the required head.
+    fn prefetch_filtered_payload_tail(&mut self) {
+        // Bound bitmap scanning separately from leaf/page visits: a single
+        // bitmap run can cross many rejected rows before finding a candidate.
+        const SCAN_ROWS: usize = 64 * 1024;
+        const WORK: usize = 512;
+        if self.effective_io_hints().in_memory
+            || self.settings.prefetch_bytes == 0
+            || self.requests.len() > WORK
+        {
+            return;
+        }
+        let Some(HeadState::FilterFirst(ff)) = &self.head else {
+            return;
+        };
+        let FilterFirstPhase::WaitingPayload { win, .. } = &ff.phase else {
+            return;
+        };
+        let mut room = self
+            .settings
+            .prefetch_bytes
+            .saturating_sub(self.in_flight_bytes)
+            .saturating_sub(ff.buffered)
+            .saturating_sub(ff.rg.buffered_bytes());
+        for req in &self.requests {
+            room = room.saturating_sub(req.range.end - req.range.start);
+        }
+        if room == 0 {
+            return;
+        }
+
+        let mut work = WORK;
+        let mut staged = Vec::new();
+        let mut seen = HashSet::new();
+        ff.rg.visit_filtered_payload_tail(win, SCAN_ROWS, |rows| {
+            for (leaf_idx, tracker) in ff.leaves.iter().enumerate() {
+                if work == 0 {
+                    return false;
+                }
+                work -= 1;
+                if !tracker.info.is_output || tracker.info.is_filter {
+                    continue;
+                }
+                let Some(oi) = &tracker.info.validated_oi else {
+                    continue;
+                };
+                // The head asks every payload leaf for its dictionary prefix
+                // first. A declined prefix is never retried by lookahead.
+                if tracker.info.dict_prefix_range.is_some()
+                    && !tracker.dict_delivered
+                    && !matches!(
+                        tracker.dict_state,
+                        Some(SlotState::Ready(_) | SlotState::InFlight { .. })
+                    )
+                {
+                    continue;
+                }
+                let start = oi.pages.partition_point(|p| {
+                    p.first_row_index.saturating_add(p.row_count) <= rows.start
+                });
+                for (ordinal, page) in oi.pages.iter().enumerate().skip(start) {
+                    if work == 0 {
+                        return false;
+                    }
+                    work -= 1;
+                    if page.first_row_index >= rows.end {
+                        break;
+                    }
+                    if tracker
+                        .highest_delivered_ordinal
+                        .is_some_and(|n| ordinal <= n)
+                        || tracker.page_states.contains_key(&ordinal)
+                        || !seen.insert((leaf_idx, ordinal))
+                    {
+                        continue;
+                    }
+                    let range = page_byte_range(page);
+                    let len = range.end - range.start;
+                    if len <= room {
+                        room -= len;
+                        staged.push((leaf_idx, tracker.info.leaf, ordinal, range));
+                        if room == 0 {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        });
+
+        let (plan_idx, row_group) = (ff.plan_idx, ff.row_group);
+        for (leaf_idx, leaf, ordinal, range) in staged {
+            let intent = IoIntent::Prefetch;
+            let id = self.issue_filter_first_request(
+                plan_idx,
+                row_group,
+                leaf,
+                range,
+                RangeKind::DataPage,
+                u32::try_from(ordinal).ok(),
+                intent,
+            );
+            if let Some(HeadState::FilterFirst(ff)) = &mut self.head {
+                ff.req_targets
+                    .insert(id, FilterFirstReqTarget::Page { leaf_idx, ordinal });
+                ff.leaves[leaf_idx]
+                    .page_states
+                    .insert(ordinal, SlotState::InFlight { id, intent });
             }
         }
     }
@@ -2440,11 +2560,13 @@ impl FileDecoder {
                     win,
                     row_range: row_range.clone(),
                 };
-                self.ensure_filter_first_requests(
+                if self.ensure_filter_first_requests(
                     row_range,
                     |t| t.info.is_output && !t.info.is_filter,
                     IoIntent::Required,
-                );
+                ) {
+                    self.prefetch_filtered_payload_tail();
+                }
             }
         }
         Ok(())
