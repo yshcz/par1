@@ -1353,6 +1353,64 @@ impl RowGroupDecoder {
         }
     }
 
+    /// Visits surviving row runs in the already evaluated tail of `head`.
+    /// The incremental payload phase only queues fragments of this window via
+    /// `split_window`; it has not pulled the next source window from the cursor.
+    /// Apply OFFSET and LIMIT on copies, since delivery still owns the budget.
+    pub(crate) fn visit_filtered_payload_tail(
+        &self,
+        head: &PendingWindow,
+        max_rows: usize,
+        mut visit: impl FnMut(Range<usize>) -> bool,
+    ) {
+        let Columns::Open {
+            pending_windows, ..
+        } = &self.state
+        else {
+            return;
+        };
+        let filters = self
+            .active_filters
+            .as_ref()
+            .map_or(0, |af| af.eval_order.len());
+        let head_selected = head.sel.selected_count();
+        let mut offset = self.offset_remaining.saturating_sub(head_selected);
+        let mut limit = self
+            .limit_remaining
+            .unwrap_or(usize::MAX)
+            .saturating_sub(head_selected.saturating_sub(self.offset_remaining));
+        let mut next_start = head.rg_start + head.sel.len();
+        let end = next_start.saturating_add(max_rows);
+        for tail in pending_windows {
+            if limit == 0
+                || next_start >= end
+                || tail.rg_start != next_start
+                || tail.next_filter_pos < filters
+            {
+                break;
+            }
+            let len = tail.sel.len();
+            let survivors = tail.sel.selected_count();
+            if offset >= survivors {
+                offset -= survivors;
+            } else {
+                for run in tail.sel.iter_runs_in_prefix(end - next_start) {
+                    let skip = offset.min(run.len());
+                    offset -= skip;
+                    let take = limit.min(run.len() - skip);
+                    if take != 0 {
+                        let start = tail.rg_start + run.start + skip;
+                        limit -= take;
+                        if !visit(start..start + take) || limit == 0 {
+                            return;
+                        }
+                    }
+                }
+            }
+            next_start += len;
+        }
+    }
+
     /// Pushes an in-progress window back onto the front of `pending_windows`
     /// (used when transitioning a `FilterFirst` RG to `poll_row_group()`).
     pub(crate) fn push_front_pending_window(&mut self, win: PendingWindow) {
