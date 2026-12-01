@@ -148,8 +148,9 @@ where
 /// A single-column predicate that may tighten during the read (a top-N
 /// bound, the keys of a hash join's build side).
 ///
-/// The reader checks it at row group and window boundaries, and reads
-/// [`Self::current`] again only when [`Self::generation`] has changed.
+/// For metadata pruning to be sound, each snapshot from [`Self::current`]
+/// during a read must accept the same rows as, or a subset of, every earlier
+/// snapshot, including rows with null values. `None` accepts all rows.
 /// Dyn-compatible.
 pub trait DynamicColumnFilter: Send + Sync {
     /// A version that grows whenever the predicate changes.
