@@ -1,7 +1,29 @@
 //! Boolean UTF-8 validation of contiguous runs of bytes.
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod aarch64;
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+mod lookup;
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
 #[inline]
 pub(crate) fn validate_run(data: &[u8]) -> bool {
+    // NEON can check ASCII and UTF-8 from the same load for a single block.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if data.len() == 64 {
+        return aarch64::validate(data);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 64 {
+        if let Ok(block) = <&[u8; 64]>::try_from(data) {
+            return block.is_ascii() || x86::validate_64_non_ascii(block);
+        }
+        return x86::validate_large(data);
+    }
     data.is_ascii() || validate(data)
 }
 
@@ -12,84 +34,14 @@ pub(crate) fn validate_run(data: &[u8]) -> bool {
 #[inline]
 pub(crate) fn validate(data: &[u8]) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if data.len() >= 64 && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the CPU has AVX2.
-        return unsafe { validate_avx2(data) };
-    }
+    return x86::validate(data);
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    return aarch64::validate(data);
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
     std::str::from_utf8(data).is_ok()
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn validate_avx2(data: &[u8]) -> bool {
-    use std::arch::x86_64::*;
-
-    let mut pos = 0;
-    let mut carry = 0;
-    while data.len() - pos > 32 {
-        // SAFETY: the loop guard proves both overlapping 32-byte loads
-        // at `pos` and `pos + 1` stay in the slice. Neither requires alignment.
-        let (bytes, next) = unsafe {
-            let p = data.as_ptr().add(pos);
-            (
-                _mm256_loadu_si256(p.cast()),
-                _mm256_loadu_si256(p.add(1).cast()),
-            )
-        };
-        let high = _mm256_movemask_epi8(bytes) as u32;
-        if high == 0 && carry == 0 {
-            pos += 32;
-            continue;
-        }
-        let gt = |a, b| _mm256_cmpgt_epi8(a, b);
-        let eq = |a, b| _mm256_cmpeq_epi8(a, b);
-        let splat = |v: u8| _mm256_set1_epi8(v as i8);
-        let mask = |v| _mm256_movemask_epi8(v) as u32;
-
-        // Signed byte comparisons put 80..BF below C0, and ASCII above FF.
-        // First verify the exact positions of all continuation bytes. Bits
-        // shifted beyond this block describe required bytes in the next one.
-        let cont = mask(gt(splat(0xC0), bytes));
-        let lead = high ^ cont;
-        let lead3 = lead & mask(gt(bytes, splat(0xDF)));
-        let lead4 = lead3 & mask(gt(bytes, splat(0xEF)));
-        let expected =
-            carry | (u64::from(lead) << 1) | (u64::from(lead3) << 2) | (u64::from(lead4) << 3);
-        if expected as u32 != cont {
-            return false;
-        }
-        carry = expected >> 32;
-
-        // C0/C1 always overencode; F5..FF cannot begin a Unicode scalar.
-        let invalid_lead = eq(_mm256_and_si256(bytes, splat(0xFE)), splat(0xC0));
-        let too_high = mask(gt(bytes, splat(0xF4))) & high;
-        if mask(invalid_lead) | too_high != 0 {
-            return false;
-        }
-
-        // The second byte must eliminate overlongs, surrogates and values
-        // beyond U+10FFFF. `next` gives the second byte beside each lead,
-        // including at the last position of this block.
-        let e0 = _mm256_and_si256(eq(bytes, splat(0xE0)), gt(splat(0xA0), next));
-        let ed = _mm256_and_si256(eq(bytes, splat(0xED)), gt(next, splat(0x9F)));
-        let f0 = _mm256_and_si256(eq(bytes, splat(0xF0)), gt(splat(0x90), next));
-        let f4 = _mm256_and_si256(eq(bytes, splat(0xF4)), gt(next, splat(0x8F)));
-        let bad = _mm256_or_si256(_mm256_or_si256(e0, ed), _mm256_or_si256(f0, f4));
-        if mask(bad) != 0 {
-            return false;
-        }
-        pos += 32;
-    }
-
-    // Validate the remaining bytes from a character boundary. Any pending
-    // continuation belongs to the last lead, at most three bytes behind.
-    if carry != 0 {
-        pos -= 1;
-        while data[pos] & 0xC0 == 0x80 {
-            pos -= 1;
-        }
-    }
-    std::str::from_utf8(&data[pos..]).is_ok()
 }
 
 #[cfg(test)]
@@ -98,18 +50,32 @@ mod tests {
 
     fn compare(data: &[u8]) {
         let expected = std::str::from_utf8(data).is_ok();
+        assert_eq!(validate(data), expected, "length {}: {data:?}", data.len());
         assert_eq!(
             validate_run(data),
             expected,
             "length {}: {data:?}",
             data.len()
         );
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            // SAFETY: this build has NEON, so the backend can be called
+            // directly even for lengths normally sent to the scalar path.
+            let actual = unsafe { aarch64::validate_neon(data) };
+            assert_eq!(actual, expected, "NEON, length {}: {data:?}", data.len());
+        }
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 is available, including for lengths that dispatch
             // normally leaves to the scalar validator.
-            let actual = unsafe { validate_avx2(data) };
-            assert_eq!(actual, expected, "length {}: {data:?}", data.len());
+            let actual = unsafe { x86::validate_avx2(data) };
+            assert_eq!(actual, expected, "AVX2, length {}: {data:?}", data.len());
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: SSE4.2 is available even when dispatch favors another backend.
+            let actual = unsafe { x86::validate_sse42(data) };
+            assert_eq!(actual, expected, "SSE4.2, length {}: {data:?}", data.len());
         }
     }
 
@@ -177,11 +143,74 @@ mod tests {
     }
 
     #[test]
-    fn all_adjacent_byte_pairs_match_std_across_a_block() {
-        let mut data = [b'a'; 66];
-        for pair in 0..=u16::MAX {
-            data[31..33].copy_from_slice(&pair.to_le_bytes());
-            compare(&data);
+    fn all_adjacent_byte_pairs_match_std_across_vector_boundaries() {
+        let mut data = [b'a'; 128];
+        for cut in [16, 32, 48, 64] {
+            for pair in 0..=u16::MAX {
+                let [first, second] = pair.to_le_bytes();
+                data[cut - 1..cut + 1].copy_from_slice(&[first, second]);
+                data[cut + 1..cut + 3].fill(b'a');
+                compare(&data);
+                // Also complete the scalar when testing a possible 3- or
+                // 4-byte lead. This catches falsely rejected second bytes.
+                let suffix = match first {
+                    0xe0..=0xef => [0x80, b'a'],
+                    0xf0..=0xff => [0x80; 2],
+                    _ => continue,
+                };
+                data[cut + 1..cut + 3].copy_from_slice(&suffix);
+                compare(&data);
+            }
+            data[cut - 1..cut + 3].fill(b'a');
+        }
+    }
+
+    #[test]
+    fn carry_at_end_and_across_ascii_blocks() {
+        // Incomplete suffixes with either one, two or three bytes pending.
+        let cases: &[&[u8]] = &[
+            &[0xc2, 0x80],
+            &[0xe0, 0xa0, 0x80],
+            &[0xed, 0x9f, 0x80],
+            &[0xf0, 0x90, 0x80, 0x80],
+            &[0xf4, 0x8f, 0x80, 0x80],
+        ];
+        for cut in [16, 32, 64, 128] {
+            for scalar in cases {
+                for prefix in 1..scalar.len() {
+                    let mut data = [b'a'; 256];
+                    let start = cut - prefix;
+                    let end = start + scalar.len();
+                    data[..2].copy_from_slice(&[0xc2, 0x80]);
+                    data[start..end].copy_from_slice(scalar);
+                    compare(&data[..cut]);
+                    compare(&data[..end]);
+                    compare(&data);
+                    data[193..195].copy_from_slice(&[0xc2, 0x80]);
+                    compare(&data);
+                    data[cut..end].fill(b'a');
+                    compare(&data[..cut + 1]);
+                    compare(&data);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_alignment_and_tail_length() {
+        #[repr(align(64))]
+        struct Aligned([u8; 256]);
+
+        for offset in 0..64 {
+            let mut data = Aligned([b'a'; 256]);
+            let input = &mut data.0[offset..offset + 128];
+            // These 4-byte scalars cross both 16- and 64-byte boundaries.
+            for scalar in input[1..].as_chunks_mut::<4>().0 {
+                scalar.copy_from_slice("🦀".as_bytes());
+            }
+            for len in 0..128 {
+                compare(&input[..len]);
+            }
         }
     }
 }
