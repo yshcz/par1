@@ -84,6 +84,30 @@ impl ReadAt for RecordingSource {
     }
 }
 
+struct FaultingSource {
+    bytes: Bytes,
+    fault_at: u64,
+    failures: AtomicU64,
+}
+
+impl ReadAt for FaultingSource {
+    fn size(&self) -> std::io::Result<u64> {
+        Ok(self.bytes.len() as u64)
+    }
+
+    fn read_at(&self, range: Range<u64>) -> std::io::Result<Bytes> {
+        if range.contains(&self.fault_at) {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+            return Err(std::io::Error::other("page read failed"));
+        }
+        self.bytes.read_at(range)
+    }
+
+    fn hints(&self) -> IoHints {
+        IoHints::REMOTE
+    }
+}
+
 fn chunk_span(chunk: &par1_format::metadata::ColumnChunkMetaData) -> Range<u64> {
     let start = match chunk.dictionary_page_offset {
         Some(d) if d > 0 && d < chunk.data_page_offset => d as u64,
@@ -214,6 +238,66 @@ impl PageIndexProvider for OverridePageIndex {
     fn memory_size(&self) -> usize {
         self.inner.memory_size()
     }
+}
+
+#[test]
+fn failed_adjacent_filter_prefetch_does_not_fail_the_first_batch() {
+    const PAGE_ROWS: usize = 64;
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new((0..2 * PAGE_ROWS as i32).collect::<Int32Array>())],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_data_page_row_count_limit(PAGE_ROWS)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_dictionary_enabled(false)
+        .set_compression(CompressionCodec::UNCOMPRESSED.into())
+        .build();
+    let bytes = write_par1_rgs(&[batch], props);
+    let mut open = OpenConfig::default();
+    open.page_index = PageIndexPolicy::Required;
+    let metadata = ReaderMetadata::open(&bytes, open).unwrap();
+    let index = metadata.page_index().unwrap().offset_index(0, 0).unwrap();
+    let [first, second] = index.page_locations.as_slice() else {
+        panic!("expected two data pages");
+    };
+    assert_eq!(
+        first.offset + i64::from(first.compressed_page_size),
+        second.offset
+    );
+    let source = FaultingSource {
+        bytes,
+        fault_at: second.offset as u64,
+        failures: AtomicU64::new(0),
+    };
+    let mut reader = FileDecoderBuilder::new(metadata)
+        .with_batch_size(PAGE_ROWS)
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_filter(Filter::Column {
+            target: ColumnTarget::Name("k".into()),
+            predicate: ColumnPredicate::Range {
+                lower: None,
+                upper: Some((ScalarValue::Int32(100), false)),
+            },
+            null_allowed: false,
+        })
+        .build_reader(&source)
+        .unwrap();
+
+    let first = reader.next().unwrap().unwrap();
+    let values = first
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    assert!(values.values().iter().copied().eq(0..PAGE_ROWS as i32));
+    let prefetch_failures = source.failures.load(Ordering::Relaxed);
+    assert!(prefetch_failures > 0, "expected a failed speculative read");
+    assert!(matches!(reader.next(), Some(Err(_))));
+    assert!(source.failures.load(Ordering::Relaxed) > prefetch_failures);
 }
 
 #[test]

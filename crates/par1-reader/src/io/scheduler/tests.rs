@@ -138,29 +138,29 @@ fn both_directions_share_the_gap_budget_and_overlapping_bytes_count_once() {
 }
 
 #[test]
-fn extending_prefetches_share_the_gap_budget() {
-    let mut p = IoScheduler::new(IoHints::REMOTE, budget(u64::MAX, 0));
+fn coalescing_prefetches_share_the_gap_budget() {
+    let mut p = IoScheduler::new(IoHints::REMOTE, unlimited());
     p.enqueue([
-        required(0, 100..140),
+        prefetch(0, 100..140),
         prefetch(1, 150..160), // 10 gap bytes, 50 useful
-        prefetch(2, 168..176), // 18 gap bytes, 58 useful: decline
+        prefetch(2, 168..176), // 18 gap bytes, 58 useful: split
     ])
     .unwrap();
     let mut reads = Vec::new();
     p.next_reads(0, &mut reads);
-    assert_eq!(ranges(&reads), [100..160]);
-    assert_eq!(drain(&mut p), [RequestId(2)]);
+    assert_eq!(ranges(&reads), [100..160, 168..176]);
+    assert!(drain(&mut p).is_empty());
 }
 
 #[test]
-fn prefetches_inside_an_existing_bridge_do_not_credit_it_back() {
+fn prefetches_can_reuse_bytes_in_a_required_bridge() {
     let mut p = IoScheduler::new(IoHints::REMOTE, budget(u64::MAX, 0));
     p.enqueue([
         required(0, 0..40),
         required(1, 60..100),
         prefetch(2, 40..60),   // the entire existing bridge
         prefetch(3, 50..90),   // overlaps the bridge and a required range
-        prefetch(4, 108..118), // 28 charged gap bytes, 90 useful: decline
+        prefetch(4, 108..118), // outside the required hull: decline
     ])
     .unwrap();
     let mut reads = Vec::new();
@@ -630,8 +630,7 @@ fn a_required_request_never_makes_a_large_prefetch_required() {
     assert_eq!(ranges(&reads), [5..15]);
     assert_eq!(drain(&mut p), [RequestId(0)]);
 
-    // Prefetches inside a required read, or past it by at most the gap,
-    // are served by it; others are not.
+    // Only prefetches entirely inside a required read are served by it.
     let data = file(1000);
     let mut p = IoScheduler::new(hints(100, 0, 8), budget(u64::MAX, 0));
     p.enqueue([
@@ -644,8 +643,8 @@ fn a_required_request_never_makes_a_large_prefetch_required() {
     .unwrap();
     let mut reads = Vec::new();
     p.next_reads(0, &mut reads);
-    assert_eq!(ranges(&reads), [100..300]);
-    assert_eq!(drain(&mut p), [RequestId(3), RequestId(4)]);
+    assert_eq!(ranges(&reads), [100..200]);
+    assert_eq!(drain(&mut p), [RequestId(2), RequestId(3), RequestId(4)]);
     let mut got: Vec<RequestId> = complete(&mut p, &reads[0], &data)
         .into_iter()
         .map(|(id, bytes)| {
@@ -655,7 +654,7 @@ fn a_required_request_never_makes_a_large_prefetch_required() {
         })
         .collect();
     got.sort();
-    assert_eq!(got, [RequestId(0), RequestId(1), RequestId(2)]);
+    assert_eq!(got, [RequestId(0), RequestId(1)]);
 }
 
 #[test]
@@ -819,7 +818,7 @@ struct Seen {
 /// in random order: every request gets exactly its bytes, exactly once, or
 /// is declined (only a prefetch) or failed once; the limits hold, the
 /// committed bytes stay within the prefetch budget when a prefetch is
-/// accepted, a required read takes prefetch bytes only within a gap; the
+/// accepted, a required read is never extended by prefetches; the
 /// scheduler never stalls.
 #[test]
 fn model_check() {
@@ -1010,7 +1009,7 @@ fn model_check_seed(seed: u64, seen: &mut Seen) {
 
 /// The groups created by the last `next_reads`: a prefetch group fits the
 /// prefetch budget with every committed byte counted, and a required group
-/// takes prefetch bytes only within a gap of its required bytes.
+/// covers exactly the hull of the required bytes.
 fn check_new_groups(
     p: &IoScheduler,
     groups_before: u64,
@@ -1057,10 +1056,7 @@ fn check_new_groups(
         let start = required.clone().map(|m| m.range.start).min().unwrap();
         let end = required.map(|m| m.range.end).max().unwrap();
         assert_eq!(g.span.start, start, "seed {seed}");
-        assert!(
-            g.span.end <= end.saturating_add(h.coalesce_gap),
-            "seed {seed}"
-        );
+        assert_eq!(g.span.end, end, "seed {seed}");
         seen.mixed += usize::from(g.members.iter().any(|m| m.intent == IoIntent::Prefetch));
     }
 }

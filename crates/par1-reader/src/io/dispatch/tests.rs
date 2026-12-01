@@ -92,20 +92,22 @@ fn local(concurrency: usize) -> IoHints {
 }
 
 #[test]
-fn a_failed_prefetch_fails_only_itself() {
+fn an_adjacent_failed_prefetch_fails_only_itself() {
     let source = Flaky {
         data: data(),
-        bad: 500..510,
+        bad: 105..106,
         short: None,
     };
     let required = request(0..100, IoIntent::Required);
-    let prefetch = request(500..600, IoIntent::Prefetch);
+    let prefetch = request(100..120, IoIntent::Prefetch);
     let (r, p) = (required.id, prefetch.id);
     let mut fake = Fake {
         to_request: vec![required, prefetch],
         ..Fake::default()
     };
-    let mut dispatcher = SyncDispatcher::new(local(8), IoBudget::default());
+    let mut hints = local(8);
+    hints.coalesce_gap = 64;
+    let mut dispatcher = SyncDispatcher::new(hints, IoBudget::default());
     dispatcher.round(&source, &mut fake).unwrap();
     assert_eq!(fake.completed[&r], data().slice(0..100));
     assert_eq!(fake.failed, [(p, io::ErrorKind::ConnectionReset)]);
