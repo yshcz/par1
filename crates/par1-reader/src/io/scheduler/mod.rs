@@ -94,11 +94,11 @@ impl Default for IoBudget {
 /// [`Required`](IoIntent::Required) request first), then priority, then
 /// offset: the next request in that order is read together with its
 /// neighbours of the same intent at most [`IoHints::coalesce_gap`] bytes
-/// away, while the read stays within [`IoHints::max_request`] and
-/// [`IoBudget::max_in_flight_bytes`] (a range inside the read so far always
-/// joins it). A required read also serves the prefetches that lie inside it
-/// or end at most `coalesce_gap` bytes past its last required byte, so a
-/// required request never makes a prefetch beyond that a required read; a
+/// away, while the read stays within [`IoHints::max_request`],
+/// [`IoBudget::max_in_flight_bytes`], and [`IoHints::max_coalesce_overread_percent`]
+/// (a range inside the read so far always joins it). A required read also
+/// serves prefetches that lie inside it or can extend it within the same
+/// limits and end at most `coalesce_gap` bytes past its last required byte. A
 /// required request inside a large prefetch is read on its own. A read
 /// larger than `max_request` is handed out in pieces of at most that many
 /// bytes, each created only when it is handed out. Reads go out while the
@@ -118,6 +118,7 @@ impl Default for IoBudget {
 pub struct IoScheduler {
     in_memory: bool,
     coalesce_gap: u64,
+    max_overread_percent: Option<u8>,
     /// The length of the pieces of a split read; `u64::MAX` for no limit.
     piece_len: u64,
     /// The largest read coalescing builds.
@@ -188,6 +189,55 @@ impl Queue {
     /// The request planned next: the smallest priority, then offset.
     fn first(&self) -> Option<(u64, OffsetKey)> {
         self.by_priority.first().copied()
+    }
+}
+
+/// The hull of the requests selected so far and a conservative count of
+/// bytes in its gaps. Filling an interior gap does not credit it back, so
+/// adding any kind of overlap never double-counts useful bytes.
+struct CoalescingRange {
+    start: u64,
+    end: u64,
+    gap_bytes: u64,
+}
+
+impl CoalescingRange {
+    fn new(start: u64, end: u64) -> Self {
+        Self {
+            start,
+            end,
+            gap_bytes: 0,
+        }
+    }
+
+    /// Includes `start..end` if the extended range fits the size and density
+    /// limits. The caller checks the absolute gap (or prefetch reach) first.
+    fn try_extend(&mut self, start: u64, end: u64, limit: u64, percent: Option<u8>) -> bool {
+        if start >= self.start && end <= self.end {
+            return true;
+        }
+        let low = start.min(self.start);
+        let high = end.max(self.end);
+        let len = high - low;
+        if len > limit {
+            return false;
+        }
+        if let Some(percent) = percent {
+            let new_gap = self.start.saturating_sub(end) + start.saturating_sub(self.end);
+            if new_gap != 0 {
+                // The new gap is outside the old hull. Their gap byte counts
+                // sum to at most the new hull length, including for empty ranges.
+                let gaps = self.gap_bytes + new_gap;
+                let useful = len - gaps;
+                if u128::from(gaps) * 100 > u128::from(useful) * u128::from(percent) {
+                    return false;
+                }
+                self.gap_bytes = gaps;
+            }
+        }
+        self.start = low;
+        self.end = high;
+        true
     }
 }
 
@@ -327,6 +377,7 @@ impl IoScheduler {
         Self {
             in_memory: hints.in_memory,
             coalesce_gap: hints.coalesce_gap,
+            max_overread_percent: hints.max_coalesce_overread_percent,
             piece_len,
             coalesce_limit: piece_len.min(budget.max_in_flight_bytes),
             concurrency: budget.max_concurrency.min(hints.concurrency).max(1),
@@ -492,10 +543,11 @@ impl IoScheduler {
 
     /// Takes the request `seed` and its neighbours out of the queue of their
     /// class into a new group, ready to be handed out; a required group also
-    /// takes the prefetches it serves at no more than the cost of a gap.
-    /// Coalescing never grows the group past `limit` bytes.
+    /// takes the prefetches within reach. Any extension must satisfy the
+    /// density limit and keep the group at most `limit` bytes long.
     fn form_group(&mut self, prefetch: bool, priority: u64, seed: OffsetKey, limit: u64) {
         let gap = self.coalesce_gap;
+        let percent = self.max_overread_percent;
         let mut steps = 0;
         let queue = if prefetch {
             &mut self.prefetch
@@ -506,9 +558,9 @@ impl IoScheduler {
             return;
         };
         let mut members = vec![(seed, p)];
-        let (mut start, mut end) = (seed.0, seed.1);
+        let mut range = CoalescingRange::new(seed.0, seed.1);
 
-        // To the right: starts at least `start`, in order.
+        // To the right: starts at least `range.start`, in order.
         let mut cursor = seed;
         loop {
             steps += 1;
@@ -517,20 +569,17 @@ impl IoScheduler {
                 break;
             };
             let (s, e, _) = key;
-            let inside = e <= end;
-            let near = s <= end.saturating_add(gap) && e.max(end) - start <= limit;
-            if !(inside || near) {
+            if s > range.end.saturating_add(gap) || !range.try_extend(s, e, limit, percent) {
                 break;
             }
             let Some(p) = queue.remove(key) else {
                 break;
             };
             members.push((key, p));
-            end = end.max(e);
             cursor = key;
         }
 
-        // To the left: starts at most `start`, in reverse order.
+        // To the left: starts at most `range.start`, in reverse order.
         cursor = seed;
         loop {
             steps += 1;
@@ -538,38 +587,33 @@ impl IoScheduler {
                 break;
             };
             let (s, e, _) = key;
-            let inside = s >= start && e <= end;
-            let near = e.saturating_add(gap) >= start && end.max(e) - s <= limit;
-            if !(inside || near) {
+            if e.saturating_add(gap) < range.start || !range.try_extend(s, e, limit, percent) {
                 break;
             }
             let Some(p) = queue.remove(key) else {
                 break;
             };
             members.push((key, p));
-            start = start.min(s);
-            end = end.max(e);
             cursor = key;
         }
 
         if !prefetch {
             // The prefetches inside the read, or past it by at most a gap.
-            let reach = end.saturating_add(gap);
+            let reach = range.end.saturating_add(gap);
             let mut taken = Vec::new();
             let mut skipped = 0;
             for (&key, _) in self
                 .prefetch
                 .by_offset
-                .range((start, u64::MIN, RequestId(u64::MIN))..)
+                .range((range.start, u64::MIN, RequestId(u64::MIN))..)
             {
                 steps += 1;
                 let (s, e, _) = key;
                 if s > reach {
                     break;
                 }
-                if e <= reach && (e <= end || e - start <= limit) {
+                if e <= reach && range.try_extend(s, e, limit, percent) {
                     taken.push(key);
-                    end = end.max(e);
                 } else {
                     skipped += 1;
                     if skipped > MAX_PREFETCH_SKIPS {
@@ -588,7 +632,7 @@ impl IoScheduler {
         self.add_group(
             prefetch,
             priority,
-            Span::new(start, end, self.piece_len),
+            Span::new(range.start, range.end, self.piece_len),
             members,
         );
     }

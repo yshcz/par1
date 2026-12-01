@@ -36,8 +36,8 @@ pub type IoFuture<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'stat
 
 /// What a source tells the reader about its storage.
 ///
-/// The constants are trade-offs taken from other readers, not measurements.
-/// A source with other needs starts from one of them and changes fields:
+/// The presets balance the number of reads against the bytes read. A source
+/// with different costs can start from a preset and change its fields:
 ///
 /// ```
 /// # use par1_reader::io::IoHints;
@@ -47,10 +47,19 @@ pub type IoFuture<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'stat
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct IoHints {
-    /// Two ranges at most this many bytes apart are read as one request,
-    /// the bytes between them included; 0 still reads ranges that touch or
-    /// overlap as one.
+    /// Largest gap eligible for coalescing, subject to the other limits.
+    /// A value of 0 still allows touching or overlapping ranges to merge.
     pub coalesce_gap: u64,
+    /// Maximum gap bytes as an integer percentage of the unique explicitly
+    /// requested bytes in a coalesced group. `Some(25)` allows one gap byte
+    /// per four requested bytes; `Some(0)` disallows positive gaps. `None`
+    /// applies only the absolute gap, size, and budget limits.
+    ///
+    /// The scheduler counts gaps added at the ends of the group and does not
+    /// subtract them when later requests cover those bytes, so it may stop
+    /// short of the configured maximum. The limit does not account for reads
+    /// of the same bytes by different groups.
+    pub max_coalesce_overread_percent: Option<u8>,
     /// A request larger than this many bytes is split into several; 0 means
     /// no limit.
     ///
@@ -76,16 +85,18 @@ impl IoHints {
     /// a 64 KiB footer guess.
     pub const LOCAL: Self = Self {
         coalesce_gap: 16 * 1024,
+        max_coalesce_overread_percent: None,
         max_request: 0,
         concurrency: 8,
         footer_prefetch: 64 * 1024,
         in_memory: false,
     };
 
-    /// An object store: coalesce within 1 MiB, requests up to 16 MiB, 16 in
-    /// flight, a 512 KiB footer guess.
+    /// An object store: coalesce within 1 MiB and with up to 25% overread,
+    /// requests up to 16 MiB, 16 in flight, a 512 KiB footer guess.
     pub const REMOTE: Self = Self {
         coalesce_gap: 1024 * 1024,
+        max_coalesce_overread_percent: Some(25),
         max_request: 16 * 1024 * 1024,
         concurrency: 16,
         footer_prefetch: 512 * 1024,
@@ -96,6 +107,7 @@ impl IoHints {
     /// footer guess.
     pub const IN_MEMORY: Self = Self {
         coalesce_gap: 0,
+        max_coalesce_overread_percent: None,
         max_request: 0,
         concurrency: 1,
         footer_prefetch: 64 * 1024,

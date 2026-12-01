@@ -102,6 +102,130 @@ fn neighbours_coalesce_within_the_gap() {
 }
 
 #[test]
+fn remote_gap_must_be_small_relative_to_the_requested_bytes() {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    for page in [8 * KIB, MIB] {
+        let mut p = IoScheduler::new(IoHints::REMOTE, unlimited());
+        let second = page + 512 * KIB..2 * page + 512 * KIB;
+        p.enqueue([required(0, 0..page), required(1, second.clone())])
+            .unwrap();
+        let mut reads = Vec::new();
+        p.next_reads(0, &mut reads);
+        if page == MIB {
+            // The positive gap is exactly 25% of the two pages combined.
+            assert_eq!(ranges(&reads), [0..second.end]);
+        } else {
+            assert_eq!(ranges(&reads), [0..page, second]);
+        }
+    }
+}
+
+#[test]
+fn both_directions_share_the_gap_budget_and_overlapping_bytes_count_once() {
+    let mut p = IoScheduler::new(IoHints::REMOTE, unlimited());
+    p.enqueue([
+        request(0, 60..100, IoIntent::Required, 0), // seed in the middle
+        request(1, 120..160, IoIntent::Required, 1), // 20 gap bytes, 80 useful
+        request(2, 120..160, IoIntent::Required, 1), // duplicate gives no credit
+        request(3, 130..160, IoIntent::Required, 1), // overlap gives no credit
+        request(4, 42..52, IoIntent::Required, 1),  // 28 gap bytes, 90 useful: split
+    ])
+    .unwrap();
+    let mut reads = Vec::new();
+    p.next_reads(0, &mut reads);
+    assert_eq!(ranges(&reads), [60..160, 42..52]);
+}
+
+#[test]
+fn extending_prefetches_share_the_gap_budget() {
+    let mut p = IoScheduler::new(IoHints::REMOTE, budget(u64::MAX, 0));
+    p.enqueue([
+        required(0, 100..140),
+        prefetch(1, 150..160), // 10 gap bytes, 50 useful
+        prefetch(2, 168..176), // 18 gap bytes, 58 useful: decline
+    ])
+    .unwrap();
+    let mut reads = Vec::new();
+    p.next_reads(0, &mut reads);
+    assert_eq!(ranges(&reads), [100..160]);
+    assert_eq!(drain(&mut p), [RequestId(2)]);
+}
+
+#[test]
+fn prefetches_inside_an_existing_bridge_do_not_credit_it_back() {
+    let mut p = IoScheduler::new(IoHints::REMOTE, budget(u64::MAX, 0));
+    p.enqueue([
+        required(0, 0..40),
+        required(1, 60..100),
+        prefetch(2, 40..60),   // the entire existing bridge
+        prefetch(3, 50..90),   // overlaps the bridge and a required range
+        prefetch(4, 108..118), // 28 charged gap bytes, 90 useful: decline
+    ])
+    .unwrap();
+    let mut reads = Vec::new();
+    p.next_reads(0, &mut reads);
+    assert_eq!(ranges(&reads), [0..100]);
+    assert_eq!(drain(&mut p), [RequestId(4)]);
+    let mut got = complete(&mut p, &reads[0], &file(120));
+    got.sort_unstable_by_key(|(id, _)| *id);
+    assert_eq!(
+        got.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+        [RequestId(0), RequestId(1), RequestId(2), RequestId(3)]
+    );
+}
+
+#[test]
+fn empty_ranges_do_not_pay_for_gap_bytes() {
+    let mut p = IoScheduler::new(IoHints::REMOTE, unlimited());
+    p.enqueue([required(0, 10..10), required(1, 11..11)])
+        .unwrap();
+    let mut reads = Vec::new();
+    p.next_reads(0, &mut reads);
+    assert_eq!(ranges(&reads), [10..10, 11..11]);
+    assert_eq!(p.in_flight_bytes(), 0);
+    for r in &reads {
+        assert_eq!(complete(&mut p, r, &file(20)).len(), 1);
+    }
+    assert!(p.live.is_empty());
+}
+
+#[test]
+fn density_comparison_handles_large_offsets_and_lengths() {
+    let mut h = IoHints::REMOTE;
+    h.coalesce_gap = u64::MAX;
+    h.max_request = 0;
+    let mut p = IoScheduler::new(h, unlimited());
+    let n = 1 << 61;
+    p.enqueue([required(0, n..5 * n - 1), required(1, 6 * n - 1..u64::MAX)])
+        .unwrap();
+    let mut reads = Vec::new();
+    p.next_reads(0, &mut reads);
+    assert_eq!(ranges(&reads), [n..u64::MAX]);
+}
+
+#[test]
+fn oversized_seed_can_still_serve_contained_requests() {
+    let mut h = IoHints::REMOTE;
+    h.max_request = 0;
+    let mut p = IoScheduler::new(h, budget(50, 0));
+    p.enqueue([
+        required(0, 0..100),
+        required(1, 10..20),
+        required(2, 100..101),
+        prefetch(3, 20..30),
+    ])
+    .unwrap();
+    let mut reads = Vec::new();
+    p.next_reads(0, &mut reads);
+    assert_eq!(ranges(&reads), [0..100]);
+    assert_eq!(complete(&mut p, &reads[0], &file(101)).len(), 3);
+    reads.clear();
+    p.next_reads(0, &mut reads);
+    assert_eq!(ranges(&reads), [100..101]);
+}
+
+#[test]
 fn slices_share_the_read_buffer() {
     let data = file(100);
     let mut p = IoScheduler::new(hints(0, 100, 1), unlimited());
@@ -724,6 +848,7 @@ fn model_check_seed(seed: u64, seen: &mut Seen) {
     };
     let mut h = hints(rng.below(300), max_request, rng.below(5) as usize);
     h.in_memory = in_memory;
+    h.max_coalesce_overread_percent = [None, Some(0), Some(25), Some(50)][seed as usize % 4];
     let budget = IoBudget {
         max_in_flight_bytes: rng.below(2500),
         max_buffered_bytes: rng.below(4000),
@@ -907,6 +1032,19 @@ fn check_new_groups(
     }
     for g in new {
         let span = g.span.end - g.span.start;
+        if let Some(percent) = h.max_coalesce_overread_percent {
+            let mut ranges: Vec<_> = g.members.iter().map(|m| &m.range).collect();
+            ranges.sort_unstable_by_key(|r| r.start);
+            let (mut end, mut useful) = (g.span.start, 0);
+            for range in ranges {
+                useful += range.end.saturating_sub(range.start.max(end));
+                end = end.max(range.end);
+            }
+            assert!(
+                u128::from(span - useful) * 100 <= u128::from(useful) * u128::from(percent),
+                "seed {seed}: span {span}, useful {useful}, cap {percent}%"
+            );
+        }
         if g.ready.0 {
             assert!(
                 g.members.iter().all(|m| m.intent == IoIntent::Prefetch),
