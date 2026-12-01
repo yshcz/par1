@@ -2,14 +2,11 @@
 //! checksummed and decompressed on demand.
 
 use std::collections::VecDeque;
-use std::ops::Range;
-use std::sync::Arc;
 
 use arrow_buffer::Buffer;
 use bytes::Bytes;
 use par1_compress::Decompressor;
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::OffsetIndex;
 use par1_format::page_header::{
     EncodingCode, PageHeader, PageHeaderOptions, PageKind, read_page_header,
 };
@@ -32,8 +29,7 @@ impl PageMetrics {
     }
 }
 
-/// Page-index coordinates attached to a [`DataHeader`] when pages come from
-/// an [`OffsetIndex`] (`IndexedContiguous` or `Sparse`).
+/// `OffsetIndex` coordinates attached to a sparse data page's [`DataHeader`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PageLocationMeta {
     /// Original ordinal of the data page in the column chunk's `OffsetIndex`.
@@ -119,13 +115,12 @@ pub(super) struct DataHeader {
     pub(super) body: Body,
     /// The levels of the page that the chunk reads (its rows, for a flat
     /// column): for contiguous full-chunk reads, clamped by `values_left` from
-    /// the footer; for indexed/sparse reads, the page header's `num_values`.
+    /// the footer; for sparse reads, the page header's `num_values`.
     pub(super) rows: usize,
     /// The encoding of the values.
     pub(super) encoding: EncodingCode,
     pub(super) kind: DataKind,
-    /// `OffsetIndex` coordinates when the page comes from an indexed or sparse
-    /// source; `None` for unindexed contiguous scans.
+    /// `OffsetIndex` coordinates for sparse pages; `None` for contiguous scans.
     pub(super) location: Option<PageLocationMeta>,
 }
 
@@ -137,8 +132,8 @@ pub(super) enum Page {
 }
 
 /// Backing source for [`Pages`], separating termination condition, byte
-/// slicing, and dictionary prefix scanning across full-chunk, indexed-chunk,
-/// and sparse-page reads.
+/// slicing, and dictionary prefix scanning across full-chunk and sparse-page
+/// reads.
 enum PageSource {
     /// Full column chunk scanned linearly from `pos = 0`; terminates when
     /// `values_left` (the footer's level count) reaches 0.
@@ -147,22 +142,6 @@ enum PageSource {
         pos: usize,
         file_offset: u64,
         values_left: u64,
-    },
-    /// Full column chunk with an [`OffsetIndex`]: scans `dict_prefix` (if
-    /// present), then jumps directly to each scheduled page ordinal without
-    /// parsing headers of skipped pages; terminates when `schedule` empties.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired when page-index pruning lands")
-    )]
-    IndexedContiguous {
-        chunk: Bytes,
-        chunk_start: u64,
-        offset_index: Arc<OffsetIndex>,
-        num_rows: u64,
-        schedule: VecDeque<usize>,
-        next_ordinal: usize,
-        dict_prefix: Option<Range<usize>>,
     },
     /// Selected dictionary prefix (if any) plus queued [`SparsePage`]s;
     /// terminates when `pages` empties and supports incremental pushes across
@@ -179,15 +158,14 @@ enum PageSource {
 /// Every header is a claim, checked here before anything acts on it:
 /// - a body must lie within its backing slice;
 /// - contiguous reads stop once `values_left` reaches 0 (ignoring trailing
-///   values and erroring if bytes end first); indexed and sparse reads stop
-///   when their scheduled/queued pages are exhausted without using
-///   `values_left`;
+///   values and erroring if bytes end first); sparse reads stop when their
+///   queued pages are exhausted without using `values_left`;
 /// - at most one dictionary page, before every data page;
 /// - a page is decompressed only up to `max_page_size` and the codec's
 ///   expansion check.
 ///
-/// Skipped pages in indexed or sparse sources are never parsed, decompressed,
-/// or checksummed.
+/// Pages omitted from a sparse source are never parsed, decompressed, or
+/// checksummed.
 pub(super) struct Pages {
     source: PageSource,
     decompressor: Option<Decompressor>,
@@ -221,17 +199,6 @@ impl std::fmt::Debug for Pages {
                     .field("len", &chunk.len())
                     .field("pos", pos)
                     .field("values_left", values_left);
-            }
-            PageSource::IndexedContiguous {
-                chunk,
-                schedule,
-                next_ordinal,
-                ..
-            } => {
-                s.field("source", &"IndexedContiguous")
-                    .field("len", &chunk.len())
-                    .field("scheduled_left", &schedule.len())
-                    .field("next_ordinal", next_ordinal);
             }
             PageSource::Sparse { dict_prefix, pages } => {
                 s.field("source", &"Sparse")
@@ -392,57 +359,6 @@ impl Pages {
         )
     }
 
-    /// The selected pages of `chunk` (starting at `chunk_start`), jumping
-    /// directly via `offset_index` to each ordinal in `selected_pages`.
-    ///
-    /// `dict_prefix` (if present) is scanned with standard page-header parsing
-    /// before the first selected data page so legacy `data_page_offset`
-    /// layouts and skipped index/unknown pages remain safe.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors Pages::new plus OffsetIndex schedule parameters"
-    )]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired when page-index pruning lands")
-    )]
-    pub(crate) fn new_indexed_contiguous(
-        chunk: Bytes,
-        chunk_start: u64,
-        offset_index: Arc<OffsetIndex>,
-        num_rows: u64,
-        selected_pages: Vec<usize>,
-        dict_prefix: Option<Range<usize>>,
-        decompressor: Option<Decompressor>,
-        max_page_size: usize,
-        verify_checksums: bool,
-    ) -> Self {
-        let total_pages = offset_index.page_locations.len();
-        let empty = selected_pages.is_empty();
-        let mut pages = Self::with_source(
-            PageSource::IndexedContiguous {
-                chunk,
-                chunk_start,
-                offset_index,
-                num_rows,
-                schedule: selected_pages.into(),
-                next_ordinal: if empty { total_pages } else { 0 },
-                dict_prefix: if empty {
-                    None
-                } else {
-                    dict_prefix.filter(|r| !r.is_empty())
-                },
-            },
-            decompressor,
-            max_page_size,
-            verify_checksums,
-        );
-        if empty {
-            pages.pages_skipped = total_pages as u64;
-        }
-        pages
-    }
-
     /// A sparse page source fed with an optional `(dict_prefix_bytes,
     /// file_offset)` and an initial queue of [`SparsePage`]s. Additional
     /// pages may be appended across windows with [`Self::push_page`] and
@@ -503,7 +419,7 @@ impl Pages {
     pub(crate) fn push_page(&mut self, page: SparsePage) {
         match &mut self.source {
             PageSource::Sparse { pages, .. } => pages.push_back(page),
-            _ => panic!("Pages::push_page requires PageSource::Sparse"),
+            PageSource::Contiguous { .. } => panic!("Pages::push_page requires PageSource::Sparse"),
         }
     }
 
@@ -511,7 +427,9 @@ impl Pages {
     pub(crate) fn extend_pages(&mut self, more: impl IntoIterator<Item = SparsePage>) {
         match &mut self.source {
             PageSource::Sparse { pages, .. } => pages.extend(more),
-            _ => panic!("Pages::extend_pages requires PageSource::Sparse"),
+            PageSource::Contiguous { .. } => {
+                panic!("Pages::extend_pages requires PageSource::Sparse")
+            }
         }
     }
 
@@ -639,165 +557,6 @@ impl Pages {
                     }
                 }
             },
-
-            PageSource::IndexedContiguous {
-                chunk,
-                chunk_start,
-                offset_index,
-                num_rows,
-                schedule,
-                next_ordinal,
-                dict_prefix,
-            } => {
-                let total_pages = offset_index.page_locations.len();
-                if schedule.is_empty() {
-                    *dict_prefix = None;
-                    if *next_ordinal < total_pages {
-                        self.pages_skipped = self
-                            .pages_skipped
-                            .saturating_add((total_pages - *next_ordinal) as u64);
-                        *next_ordinal = total_pages;
-                    }
-                    return Ok(None);
-                }
-
-                if let Some(prefix) = dict_prefix.as_mut() {
-                    if prefix.start > prefix.end || prefix.end > chunk.len() {
-                        return Err(ParquetError::EOF(format!(
-                            "dictionary prefix {:?} overruns the column chunk of {} bytes",
-                            prefix,
-                            chunk.len()
-                        )));
-                    }
-                    let mut pos = prefix.start;
-                    let dict = next_prefix_dictionary(
-                        chunk,
-                        &mut pos,
-                        prefix.end,
-                        *chunk_start,
-                        self.data_seen,
-                        &mut self.dictionary_seen,
-                    )?;
-                    prefix.start = pos;
-                    if prefix.start >= prefix.end {
-                        *dict_prefix = None;
-                    }
-                    if let Some(dict) = dict {
-                        return Ok(Some(Page::Dictionary(dict)));
-                    }
-                }
-
-                let Some(page_ordinal) = schedule.pop_front() else {
-                    return Ok(None);
-                };
-                let loc = offset_index
-                    .page_locations
-                    .get(page_ordinal)
-                    .ok_or_else(|| {
-                        general(format!(
-                            "page ordinal {page_ordinal} out of bounds for OffsetIndex with {total_pages} pages"
-                        ))
-                    })?;
-                if page_ordinal < *next_ordinal {
-                    return Err(general(format!(
-                        "indexed page ordinal {page_ordinal} is not strictly ascending (next is {})",
-                        *next_ordinal
-                    )));
-                }
-
-                let loc_offset = u64::try_from(loc.offset)
-                    .ok()
-                    .filter(|&o| o >= *chunk_start)
-                    .ok_or_else(|| {
-                        general(format!(
-                            "indexed page {page_ordinal} offset {} precedes chunk start {}",
-                            loc.offset, *chunk_start
-                        ))
-                    })?;
-                let loc_size = usize::try_from(loc.compressed_page_size)
-                    .ok()
-                    .filter(|&s| s > 0)
-                    .ok_or_else(|| {
-                        general(format!(
-                            "indexed page {page_ordinal} at {loc_offset} has invalid size {}",
-                            loc.compressed_page_size
-                        ))
-                    })?;
-                let local_start = usize::try_from(loc_offset - *chunk_start).map_err(|_| {
-                    ParquetError::EOF(format!(
-                        "indexed page {page_ordinal} at {loc_offset} overruns column chunk of {} bytes",
-                        chunk.len()
-                    ))
-                })?;
-                let local_end = local_start
-                    .checked_add(loc_size)
-                    .filter(|&end| end <= chunk.len())
-                    .ok_or_else(|| {
-                        ParquetError::EOF(format!(
-                            "indexed page {page_ordinal} at {loc_offset} of {loc_size} bytes overruns column chunk of {} bytes",
-                            chunk.len()
-                        ))
-                    })?;
-                let first_row_index = u64::try_from(loc.first_row_index).map_err(|_| {
-                    general(format!(
-                        "indexed page {page_ordinal} has negative first_row_index {}",
-                        loc.first_row_index
-                    ))
-                })?;
-                let next_first_row = offset_index
-                    .page_locations
-                    .get(page_ordinal + 1)
-                    .and_then(|n| u64::try_from(n.first_row_index).ok())
-                    .unwrap_or(*num_rows);
-                let row_count = next_first_row.saturating_sub(first_row_index);
-
-                let slice = &chunk[local_start..local_end];
-                let (header, header_len) = read_page_header(slice, &PageHeaderOptions::new())?;
-                let body_start = local_start + header_len;
-                let body_end = body_start
-                    .checked_add(header.compressed_size)
-                    .filter(|&end| end <= local_end)
-                    .ok_or_else(|| {
-                        ParquetError::EOF(format!(
-                            "page at {loc_offset} of {} bytes overruns indexed page of {loc_size} bytes",
-                            header.compressed_size
-                        ))
-                    })?;
-
-                let num_values = match &header.kind {
-                    PageKind::DataPage(d) => d.num_values as usize,
-                    PageKind::DataPageV2(d) => d.num_values as usize,
-                    _ => 0,
-                };
-                let location = Some(PageLocationMeta {
-                    page_ordinal: u32::try_from(page_ordinal).unwrap_or(u32::MAX),
-                    first_row_index,
-                    row_count,
-                });
-                let data = data_header_from(
-                    &header,
-                    chunk.slice(body_start..body_end),
-                    loc_offset,
-                    num_values,
-                    self.v2_always_compressed,
-                    location,
-                )?;
-                let skipped_before = (page_ordinal - *next_ordinal) as u64;
-                *next_ordinal = page_ordinal + 1;
-                let skipped_after = if schedule.is_empty() && *next_ordinal < total_pages {
-                    let trailing = (total_pages - *next_ordinal) as u64;
-                    *next_ordinal = total_pages;
-                    trailing
-                } else {
-                    0
-                };
-                self.pages_skipped = self
-                    .pages_skipped
-                    .saturating_add(skipped_before)
-                    .saturating_add(skipped_after);
-                self.data_seen = true;
-                Ok(Some(Page::Data(data)))
-            }
 
             PageSource::Sparse { dict_prefix, pages } => {
                 if let Some((buf, pos, base_offset)) = dict_prefix.as_mut() {
@@ -1378,6 +1137,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "snap")]
     fn v1_page_with_crc(
         num_values: u32,
         raw: &[u8],
@@ -1454,14 +1214,11 @@ mod tests {
         out
     }
 
-    /// Compares `Contiguous`, `IndexedContiguous`, and `Sparse` on both flat and
-    /// repeated (level count >> row count) V1 & V2 chunks with dictionaries and
-    /// skipped `IndexPage`s inside `dict_prefix`.
+    /// Compares contiguous and sparse reads of V1 and V2 chunks with a
+    /// dictionary prefix containing an `IndexPage`.
     #[cfg(feature = "snap")]
     #[test]
-    fn page_sources_agree_on_flat_and_repeated_v1_v2_chunks_with_dictionaries() {
-        use par1_format::metadata::OffsetIndexBuilder;
-
+    fn sparse_pages_match_contiguous_v1_v2_reads_with_dictionary_prefix() {
         let chunk_start = 512u64;
         // Repeated column layout: 5 pages with many levels per top-level row.
         // Total levels = 40 + 120 + 15 + 200 + 60 = 435, total top-level rows = 15.
@@ -1473,7 +1230,6 @@ mod tests {
             (60, 12, 3), // rows 12..15
         ];
         let total_levels: u64 = specs.iter().map(|&(n, _, _)| u64::from(n)).sum();
-        let total_rows = 15u64;
 
         for (is_v2, codec) in [
             (false, Compression::SNAPPY),
@@ -1487,11 +1243,9 @@ mod tests {
             // prefix scanning uses full header parsing.
             let mut prefix = unknown_page(1, 5);
             prefix.extend_from_slice(&dict_bytes);
-            let prefix_len = prefix.len();
 
             let mut chunk_vec = prefix.clone();
-            let mut page_slices: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();
-            let mut idx_builder = OffsetIndexBuilder::new();
+            let mut page_slices = Vec::new();
             for (idx, &(num_values, _first_row, row_count)) in specs.iter().enumerate() {
                 let raw: Vec<u8> = (0..num_values as usize)
                     .map(|j| ((idx * 37 + j) & 0xff) as u8)
@@ -1510,21 +1264,13 @@ mod tests {
                     v1_page_with_crc(num_values, &raw, codec, None)
                 };
                 let offset = chunk_start + chunk_vec.len() as u64;
-                idx_builder.append(
-                    offset as i64,
-                    encoded.len() as i32,
-                    i64::from(row_count),
-                    None,
-                );
                 chunk_vec.extend_from_slice(&encoded);
-                page_slices.push((offset, encoded, raw));
+                page_slices.push((offset, Bytes::from(encoded)));
             }
-            let chunk = Bytes::from(chunk_vec);
-            let offset_index = Arc::new(idx_builder.build());
 
-            // 1. Contiguous baseline: yields dict + all 5 pages.
+            // Contiguous reads the dictionary and all five data pages.
             let mut contig = Pages::new(
-                chunk.clone(),
+                Bytes::from(chunk_vec),
                 chunk_start,
                 total_levels,
                 Decompressor::try_new(codec_id).unwrap(),
@@ -1539,11 +1285,15 @@ mod tests {
                 dict_raw.as_slice()
             );
             let mut c_bodies = Vec::new();
-            while let Some(Page::Data(h)) = contig.next().unwrap() {
+            for (num_values, _, _) in specs {
+                let Some(Page::Data(h)) = contig.next().unwrap() else {
+                    panic!("expected contiguous data page");
+                };
+                assert_eq!(h.rows, num_values as usize);
                 assert!(h.location.is_none());
-                c_bodies.push((h.rows, contig.body(&h.body).unwrap().to_vec()));
+                c_bodies.push(contig.body(&h.body).unwrap().to_vec());
             }
-            assert_eq!(c_bodies.len(), 5);
+            assert!(contig.next().unwrap().is_none());
             let c_metrics = contig.take_metrics();
             assert_eq!(c_metrics.pages_skipped, 0);
             assert_eq!(
@@ -1555,89 +1305,19 @@ mod tests {
                 }
             );
 
-            // 2. IndexedContiguous selecting [1, 3]: skips [0, 2, 4] without touching them.
-            let selected = vec![1usize, 3];
-            let mut indexed = Pages::new_indexed_contiguous(
-                chunk.clone(),
-                chunk_start,
-                Arc::clone(&offset_index),
-                total_rows,
-                selected.clone(),
-                Some(0..prefix_len),
-                Decompressor::try_new(codec_id).unwrap(),
-                1 << 20,
-                true,
-            );
-            let Some(Page::Dictionary(i_dict)) = indexed.next().unwrap() else {
-                panic!("expected dictionary page from IndexedContiguous");
-            };
-            assert_eq!(
-                indexed.body(&i_dict.body).unwrap().as_slice(),
-                dict_raw.as_slice()
-            );
-            let mut i_out = Vec::new();
-            while let Some(Page::Data(h)) = indexed.next().unwrap() {
-                let loc = h
-                    .location
-                    .expect("IndexedContiguous must populate PageLocationMeta");
-                i_out.push((h.rows, loc, indexed.body(&h.body).unwrap().to_vec()));
-            }
-            assert_eq!(i_out.len(), 2);
-            for (&ord, (rows, loc, body)) in selected.iter().zip(&i_out) {
-                let (num_values, first_row, row_count) = specs[ord];
-                assert_eq!(*rows, num_values as usize);
-                assert_eq!(
-                    *loc,
-                    PageLocationMeta {
-                        page_ordinal: ord as u32,
-                        first_row_index: first_row,
-                        row_count: u64::from(row_count),
-                    }
-                );
-                assert_eq!(*body, c_bodies[ord].1);
-            }
-            let i_metrics = indexed.take_metrics();
-            assert_eq!(i_metrics.pages_skipped, 3);
-            assert_eq!(
-                i_metrics.pages_decompressed,
-                if codec == Compression::UNCOMPRESSED {
-                    0
-                } else {
-                    3
-                }
-            );
-
-            // 3. IndexedContiguous with empty selection skips all 5 pages and never reads dict.
-            let mut empty_idx = Pages::new_indexed_contiguous(
-                chunk.clone(),
-                chunk_start,
-                Arc::clone(&offset_index),
-                total_rows,
-                Vec::new(),
-                Some(0..prefix_len),
-                Decompressor::try_new(codec_id).unwrap(),
-                1 << 20,
-                true,
-            );
-            assert!(empty_idx.next().unwrap().is_none());
-            let e_metrics = empty_idx.take_metrics();
-            assert_eq!(
-                (e_metrics.pages_decompressed, e_metrics.pages_skipped),
-                (0, 5)
-            );
-
-            // 4. Sparse fed with `dict_prefix` + pages [1, 3]: matches IndexedContiguous exactly.
-            let sparse_pages: VecDeque<SparsePage> = selected
-                .iter()
-                .map(|&ord| {
+            // Sparse receives the same dictionary prefix, but only pages 1 and 3.
+            let selected = [1, 3];
+            let sparse_pages = selected
+                .into_iter()
+                .map(|ord| {
                     let (_, first_row, row_count) = specs[ord];
-                    let (offset, ref encoded, _) = page_slices[ord];
+                    let (offset, encoded) = &page_slices[ord];
                     SparsePage {
                         page_ordinal: ord as u32,
-                        file_offset: offset,
+                        file_offset: *offset,
                         first_row_index: first_row,
                         row_count: u64::from(row_count),
-                        bytes: Bytes::copy_from_slice(encoded),
+                        bytes: encoded.clone(),
                     }
                 })
                 .collect();
@@ -1655,12 +1335,23 @@ mod tests {
                 sparse.body(&s_dict.body).unwrap().as_slice(),
                 dict_raw.as_slice()
             );
-            let mut s_out = Vec::new();
-            while let Some(Page::Data(h)) = sparse.next().unwrap() {
-                let loc = h.location.expect("Sparse must populate PageLocationMeta");
-                s_out.push((h.rows, loc, sparse.body(&h.body).unwrap().to_vec()));
+            for ord in selected {
+                let Some(Page::Data(h)) = sparse.next().unwrap() else {
+                    panic!("expected sparse data page {ord}");
+                };
+                let (num_values, first_row, row_count) = specs[ord];
+                assert_eq!(h.rows, num_values as usize);
+                assert_eq!(
+                    h.location,
+                    Some(PageLocationMeta {
+                        page_ordinal: ord as u32,
+                        first_row_index: first_row,
+                        row_count: u64::from(row_count),
+                    })
+                );
+                assert_eq!(sparse.body(&h.body).unwrap().as_slice(), c_bodies[ord]);
             }
-            assert_eq!(s_out, i_out);
+            assert!(sparse.next().unwrap().is_none());
             let s_metrics = sparse.take_metrics();
             assert_eq!(s_metrics.pages_skipped, 0);
             assert_eq!(
@@ -1750,8 +1441,6 @@ mod tests {
     #[cfg(feature = "snap")]
     #[test]
     fn skipped_corrupt_crc_page_is_ignored_and_selected_reports_exact_file_offset() {
-        use par1_format::metadata::OffsetIndexBuilder;
-
         let chunk_start = 4096u64;
         let codec = Compression::SNAPPY;
         let codec_id = CompressionCodec::SNAPPY;
@@ -1763,21 +1452,18 @@ mod tests {
         let p0_off = chunk_start;
         let p1_off = p0_off + p0.len() as u64;
         let p2_off = p1_off + p1.len() as u64;
-        let chunk = Bytes::from([p0.as_slice(), p1.as_slice(), p2.as_slice()].concat());
-        let mut idx_builder = OffsetIndexBuilder::new();
-        idx_builder.append(p0_off as i64, p0.len() as i32, 10, None);
-        idx_builder.append(p1_off as i64, p1.len() as i32, 10, None);
-        idx_builder.append(p2_off as i64, p2.len() as i32, 10, None);
-        let offset_index = Arc::new(idx_builder.build());
+        let sparse_page = |page_ordinal, file_offset, bytes| SparsePage {
+            page_ordinal,
+            file_offset,
+            first_row_index: u64::from(page_ordinal) * 10,
+            row_count: 10,
+            bytes: Bytes::from(bytes),
+        };
 
-        // Selecting [0, 2] skips corrupt page 1 with zero error.
-        let mut skipped = Pages::new_indexed_contiguous(
-            chunk.clone(),
-            chunk_start,
-            Arc::clone(&offset_index),
-            30,
-            vec![0, 2],
+        // Supplying only pages 0 and 2 skips corrupt page 1 without error.
+        let mut skipped = Pages::new_sparse(
             None,
+            VecDeque::from([sparse_page(0, p0_off, p0), sparse_page(2, p2_off, p2)]),
             Decompressor::try_new(codec_id).unwrap(),
             1 << 20,
             true,
@@ -1787,41 +1473,12 @@ mod tests {
             decoded.push(skipped.body(&h.body).unwrap().to_vec());
         }
         assert_eq!(decoded, [plain(&[1, 2, 3, 4]), plain(&[9, 10, 11, 12])]);
-        let m = skipped.take_metrics();
-        assert_eq!((m.pages_decompressed, m.pages_skipped), (2, 1));
+        assert_eq!(skipped.take_metrics().pages_decompressed, 2);
 
-        // Selecting corrupt page 1 via IndexedContiguous reports exact `p1_off`.
-        let mut idx_bad = Pages::new_indexed_contiguous(
-            chunk,
-            chunk_start,
-            offset_index,
-            30,
-            vec![1],
-            None,
-            Decompressor::try_new(codec_id).unwrap(),
-            1 << 20,
-            true,
-        );
-        let Some(Page::Data(h)) = idx_bad.next().unwrap() else {
-            panic!("expected page 1");
-        };
-        let err = idx_bad.body(&h.body).unwrap_err();
-        assert!(
-            matches!(err, ParquetError::ChecksumMismatch { offset, expected: 0xdead_beef, .. } if offset == p1_off),
-            "unexpected error: {err:?}"
-        );
-        assert_eq!(idx_bad.take_metrics().pages_decompressed, 0);
-
-        // Selecting corrupt page 1 via Sparse also reports exact `p1_off`.
+        // Supplying corrupt page 1 reports its exact file offset.
         let mut sparse_bad = Pages::new_sparse(
             None,
-            VecDeque::from([SparsePage {
-                page_ordinal: 1,
-                file_offset: p1_off,
-                first_row_index: 10,
-                row_count: 10,
-                bytes: Bytes::from(p1),
-            }]),
+            VecDeque::from([sparse_page(1, p1_off, p1)]),
             Decompressor::try_new(codec_id).unwrap(),
             1 << 20,
             true,
@@ -1835,12 +1492,18 @@ mod tests {
             "unexpected error: {err:?}"
         );
 
-        // Duplicate dictionary pages in `dict_prefix` are rejected in Sparse too.
+        assert_eq!(sparse_bad.take_metrics().pages_decompressed, 0);
+    }
+
+    #[cfg(feature = "snap")]
+    #[test]
+    fn sparse_rejects_duplicate_dictionary_pages_in_prefix() {
+        let codec = Compression::SNAPPY;
         let dup_dict = [dict_page(&[1], codec, None), dict_page(&[2], codec, None)].concat();
         let mut dup = Pages::new_sparse(
             Some((Bytes::from(dup_dict), 64)),
             VecDeque::new(),
-            Decompressor::try_new(codec_id).unwrap(),
+            Decompressor::try_new(CompressionCodec::SNAPPY).unwrap(),
             1 << 20,
             false,
         );
@@ -1851,8 +1514,6 @@ mod tests {
     #[cfg(feature = "snap")]
     #[test]
     fn v2_num_nulls_and_uncompressed_v2_decompression_metrics() {
-        use par1_format::metadata::OffsetIndexBuilder;
-
         let raw = plain(&[1, 2, 3, 4]);
         let p_zero = v2_page_with_counts(4, 0, 4, &raw, Compression::SNAPPY, true, None);
         let p_seven = v2_page_with_counts(10, 7, 10, &raw, Compression::SNAPPY, false, None);
@@ -1862,11 +1523,6 @@ mod tests {
         let off1 = off0 + p_zero.len() as u64;
         let off2 = off1 + p_seven.len() as u64;
         let chunk = Bytes::from([p_zero.as_slice(), p_seven.as_slice(), p_neg.as_slice()].concat());
-        let mut idx_builder = OffsetIndexBuilder::new();
-        idx_builder.append(off0 as i64, p_zero.len() as i32, 4, None);
-        idx_builder.append(off1 as i64, p_seven.len() as i32, 10, None);
-        idx_builder.append(off2 as i64, p_neg.len() as i32, 4, None);
-        let offset_index = Arc::new(idx_builder.build());
 
         let check = |mut p: Pages| {
             let mut nulls = Vec::new();
@@ -1883,20 +1539,9 @@ mod tests {
         };
 
         check(Pages::new(
-            chunk.clone(),
-            chunk_start,
-            18,
-            Decompressor::try_new(CompressionCodec::SNAPPY).unwrap(),
-            1 << 20,
-            true,
-        ));
-        check(Pages::new_indexed_contiguous(
             chunk,
             chunk_start,
-            offset_index,
             18,
-            vec![0, 1, 2],
-            None,
             Decompressor::try_new(CompressionCodec::SNAPPY).unwrap(),
             1 << 20,
             true,
@@ -1952,95 +1597,5 @@ mod tests {
         };
         assert_eq!(sparse_v2.body(&h.body).unwrap().as_slice(), raw.as_slice());
         assert_eq!(sparse_v2.take_metrics().pages_decompressed, 1);
-    }
-
-    #[test]
-    fn indexed_contiguous_accounts_trailing_skips_early_and_rejects_bad_schedules() {
-        use par1_format::metadata::OffsetIndexBuilder;
-
-        let chunk_start = 256u64;
-        let mut chunk_vec = Vec::new();
-        let mut idx_builder = OffsetIndexBuilder::new();
-        for i in 0..5u32 {
-            let page =
-                v1_page_with_crc(10, &plain(&[i as i32; 4]), Compression::UNCOMPRESSED, None);
-            let offset = chunk_start + chunk_vec.len() as u64;
-            idx_builder.append(offset as i64, page.len() as i32, 10, None);
-            chunk_vec.extend_from_slice(&page);
-        }
-        let chunk = Bytes::from(chunk_vec);
-        let offset_index = Arc::new(idx_builder.build());
-
-        // Selecting [1, 3] of 5: trailing page 4 must be counted immediately when
-        // page 3 is yielded, without needing an extra `next()` call past EOF.
-        let mut p = Pages::new_indexed_contiguous(
-            chunk.clone(),
-            chunk_start,
-            Arc::clone(&offset_index),
-            50,
-            vec![1, 3],
-            None,
-            None,
-            1 << 20,
-            false,
-        );
-        assert!(
-            matches!(p.next().unwrap(), Some(Page::Data(h)) if h.location.unwrap().page_ordinal == 1)
-        );
-        assert_eq!(p.take_metrics().pages_skipped, 1); // page 0
-        assert!(
-            matches!(p.next().unwrap(), Some(Page::Data(h)) if h.location.unwrap().page_ordinal == 3)
-        );
-        assert_eq!(p.take_metrics().pages_skipped, 2); // page 2 + trailing page 4
-        // Calling `next()` past EOF must not double-count.
-        assert!(p.next().unwrap().is_none());
-        assert_eq!(p.take_metrics().pages_skipped, 0);
-
-        // Empty schedule counts all 5 pages immediately, even before `next()`,
-        // and does not double-count when `next()` is called.
-        let mut empty = Pages::new_indexed_contiguous(
-            chunk.clone(),
-            chunk_start,
-            Arc::clone(&offset_index),
-            50,
-            Vec::new(),
-            None,
-            None,
-            1 << 20,
-            false,
-        );
-        assert_eq!(empty.take_metrics().pages_skipped, 5);
-        assert!(empty.next().unwrap().is_none());
-        assert_eq!(empty.take_metrics().pages_skipped, 0);
-
-        // Non-monotonic schedule `[3, 1]` is rejected.
-        let mut non_mono = Pages::new_indexed_contiguous(
-            chunk.clone(),
-            chunk_start,
-            Arc::clone(&offset_index),
-            50,
-            vec![3, 1],
-            None,
-            None,
-            1 << 20,
-            false,
-        );
-        assert!(non_mono.next().unwrap().is_some());
-        assert!(non_mono.next().is_err(), "non-monotonic schedule must fail");
-
-        // Duplicate ordinal `[1, 1]` is rejected.
-        let mut dup = Pages::new_indexed_contiguous(
-            chunk,
-            chunk_start,
-            offset_index,
-            50,
-            vec![1, 1],
-            None,
-            None,
-            1 << 20,
-            false,
-        );
-        assert!(dup.next().unwrap().is_some());
-        assert!(dup.next().is_err(), "duplicate schedule ordinal must fail");
     }
 }

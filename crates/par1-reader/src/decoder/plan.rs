@@ -820,3 +820,51 @@ pub(crate) fn plan_fetch_all_slots(
 
     (planned, skipped_by_leaf)
 }
+
+#[cfg(test)]
+mod tests {
+    use par1_format::types::CompressionCodec;
+
+    use super::*;
+    use crate::metadata::validate::ValidatedPage;
+
+    #[test]
+    fn empty_selection_skips_all_sparse_pages_and_dictionary_prefix() {
+        let leaf = LeafPlanInfo {
+            leaf: 0,
+            is_filter: false,
+            is_output: true,
+            meta: ChunkMeta {
+                codec: CompressionCodec::UNCOMPRESSED,
+                num_values: 20,
+                num_rows: 20,
+                file_offset: 100,
+            },
+            uncompressed_size: 70,
+            chunk_range: 100..170,
+            padded_range: 100..170,
+            validated_oi: Some(ValidatedOffsetIndex {
+                pages: vec![
+                    ValidatedPage {
+                        offset: 110,
+                        compressed_page_size: 30,
+                        first_row_index: 0,
+                        row_count: 10,
+                    },
+                    ValidatedPage {
+                        offset: 140,
+                        compressed_page_size: 30,
+                        first_row_index: 10,
+                        row_count: 10,
+                    },
+                ],
+                rg_num_rows: 20,
+            }),
+            dict_prefix_range: Some(100..110),
+        };
+
+        let (slots, skipped) = plan_fetch_all_slots(&[leaf], &RowSelection::from_ranges(20, []));
+        assert!(slots.is_empty());
+        assert_eq!(skipped, HashMap::from([(0, 2)]));
+    }
+}
