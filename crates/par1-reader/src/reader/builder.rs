@@ -16,7 +16,7 @@ use crate::decoder::{
     ColumnRole, DecodeColumn, DecodeLeaf, FileDecoder, FilterBinding, PlanEntry, ReadSettings,
     SkipReason,
 };
-use crate::filter::compile::{CompileContext, CompiledFilter, CompiledFilters};
+use crate::filter::compile::{CompileContext, CompiledFilter, CompiledFilters, find_struct_leaf};
 use crate::filter::{Filter, FilterOrder};
 use crate::io::{IoHints, ReadAt};
 use crate::metadata::{ReaderMetadata, Utf8Mode};
@@ -289,9 +289,9 @@ impl FileDecoderBuilder {
                 } => {
                     let mut col_indices = Vec::with_capacity(batch_proj.fields().len());
                     for bf in batch_proj.fields() {
-                        let bf_leaves = collect_field_leaves(bf);
+                        let bf_leaves = field_leaves(bf);
                         let existing = col_fields.iter().position(|ef| {
-                            ef.field() == bf.field() && collect_field_leaves(ef) == bf_leaves
+                            ef.field() == bf.field() && field_leaves(ef) == bf_leaves
                         });
                         let col_idx = match existing {
                             Some(idx) => {
@@ -332,7 +332,7 @@ impl FileDecoderBuilder {
     ) -> Result<FilterBinding> {
         for (idx, field) in col_fields.iter().enumerate() {
             let mut path = Vec::new();
-            if find_struct_leaf_path(field, target_leaf, &mut path) {
+            if find_struct_leaf(field, target_leaf, &mut path).is_some() {
                 if columns[idx].role == ColumnRole::OutputOnly {
                     columns[idx].role = ColumnRole::FilterAndOutput;
                 }
@@ -350,7 +350,7 @@ impl FileDecoderBuilder {
             ))
         })?;
         let mut path = Vec::new();
-        if !find_struct_leaf_path(min_field, target_leaf, &mut path) {
+        if find_struct_leaf(min_field, target_leaf, &mut path).is_none() {
             return Err(ParquetError::InvalidInput(format!(
                 "Leaf column {target_leaf} is not a flat or struct-nested primitive column"
             )));
@@ -507,48 +507,11 @@ impl FileDecoderBuilder {
     }
 }
 
-/// Walks `field` through `Struct` ancestors only, recording the child index
-/// path to `target_leaf` if found.
-fn find_struct_leaf_path(field: &ParquetField, target_leaf: usize, path: &mut Vec<usize>) -> bool {
-    match field.kind() {
-        ParquetFieldKind::Primitive { leaf } => *leaf == target_leaf,
-        ParquetFieldKind::Struct { children } => {
-            for (idx, child) in children.iter().enumerate() {
-                path.push(idx);
-                if find_struct_leaf_path(child, target_leaf, path) {
-                    return true;
-                }
-                path.pop();
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-/// Collects all Parquet leaf indices under `field` in schema order.
-fn collect_field_leaves(field: &ParquetField) -> Vec<usize> {
+/// The Parquet leaf indices under `field`, in schema order.
+fn field_leaves(field: &ParquetField) -> Vec<usize> {
     let mut leaves = Vec::new();
-    collect_leaves_rec(field, &mut leaves);
+    field.leaves(&mut leaves);
     leaves
-}
-
-fn collect_leaves_rec(field: &ParquetField, out: &mut Vec<usize>) {
-    match field.kind() {
-        ParquetFieldKind::Primitive { leaf } => out.push(*leaf),
-        ParquetFieldKind::Struct { children } => {
-            for child in children {
-                collect_leaves_rec(child, out);
-            }
-        }
-        ParquetFieldKind::List { element } => {
-            collect_leaves_rec(element, out);
-        }
-        ParquetFieldKind::Map { key, value } => {
-            collect_leaves_rec(key, out);
-            collect_leaves_rec(value, out);
-        }
-    }
 }
 
 impl FileDecoder {

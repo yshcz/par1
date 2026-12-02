@@ -906,9 +906,6 @@ mod tests {
                 let mut compiled = CompiledColumnPredicate {
                     target: ResolvedTarget {
                         leaf: 0,
-                        root_index: 0,
-                        struct_path: Vec::new(),
-                        has_nullable_struct_ancestor: false,
                         arrow_type: array.data_type().clone(),
                         lossy: None,
                     },

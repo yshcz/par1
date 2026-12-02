@@ -17,7 +17,8 @@ use par1_format::types::{
 
 use super::compile::{
     CompileContext, CompiledFilter, CompiledFilters, F16, MS_PER_DAY_I64, OrdPred,
-    PruningCapabilities, TypedPredicate, compile_column_predicate, resolve_target,
+    PruningCapabilities, TypedPredicate, compile_column_predicate, find_struct_leaf,
+    resolve_target,
 };
 use super::eval::{
     eval_array_evaluator, eval_batch_evaluator, eval_column_predicate, eval_dynamic_snapshot,
@@ -979,9 +980,9 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
 
     // Must detect struct lineage even though max_def <= 1!
     let t = resolve_target(&ctx, &ColumnTarget::Path(vec!["s".into(), "x".into()])).unwrap();
-    assert!(!t.is_flat());
-    assert_eq!(t.struct_path, vec![0]);
-    assert!(t.has_nullable_struct_ancestor);
+    let mut struct_path = Vec::new();
+    assert!(find_struct_leaf(&mapping.fields()[0], t.leaf, &mut struct_path).is_some());
+    assert_eq!(struct_path, vec![0]);
     // FieldId resolution also finds the same leaf.
     assert_eq!(resolve_target(&ctx, &ColumnTarget::FieldId(42)).unwrap(), t);
 
@@ -995,7 +996,7 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
         )
         .unwrap(),
     );
-    let (leaf_arr, ancestor_nulls) = extract_struct_leaf_and_nulls(&s_arr, &t.struct_path).unwrap();
+    let (leaf_arr, ancestor_nulls) = extract_struct_leaf_and_nulls(&s_arr, &struct_path).unwrap();
     assert!(ancestor_nulls.is_some());
 
     // s.x == 0 (null_allowed = false) -> row 1 (s = NULL, slot 0) is FALSE!
@@ -1358,8 +1359,6 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     )
     .unwrap();
     assert_eq!(compiled.order(), FilterOrder::Fixed);
-    assert_eq!(compiled.filter_leaves(), &[0]);
-    assert!(compiled.has_opaque_or_dynamic());
     assert_eq!(compiled.filters().len(), 4);
     assert_eq!(compiled.filters()[0].id(), 0);
     assert_eq!(compiled.filters()[1].id(), 1);

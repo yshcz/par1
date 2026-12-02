@@ -3,22 +3,14 @@
 //! [`Filter`]s.
 //!
 //! Depends only on `par1_arrow`, `par1_format`, `arrow_array`,
-//! `arrow_buffer`, `arrow_schema`, `bytes`, and `crate::settings` (never
-//! on `metadata`, `pruning`, `column`, `nested`, or `decoder`).
-
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "filter compilation foundation; wired into pruning and decoder in follow-up commits"
-    )
-)]
+//! `arrow_buffer`, `arrow_schema`, `bytes`, `crate::settings`, and the value
+//! helpers of `crate::metadata::value_types` (never on the rest of `metadata`,
+//! nor on `pruning`, `column`, `nested`, or `decoder`).
 
 use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow_array::types::{ArrowPrimitiveType, Float16Type};
 use arrow_buffer::i256;
 use arrow_schema::{DataType, IntervalUnit};
 use bytes::Bytes;
@@ -31,10 +23,11 @@ use super::{
     ArrayEvaluator, BatchEvaluator, ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter,
     FilterOrder, ScalarValue,
 };
+use crate::metadata::value_types::decode_be_signed_i256;
 use crate::settings::{ResolvedProjection, resolve_projection};
 
-/// IEEE 754 binary16 native type re-exported via `arrow_array`.
-pub(crate) type F16 = <Float16Type as ArrowPrimitiveType>::Native;
+// The filter code names `F16` through this module.
+pub(crate) use crate::metadata::value_types::F16;
 
 /// Milliseconds per day for `INT32 DATE -> Date64` scaling.
 pub(crate) const MS_PER_DAY: i128 = 86_400_000;
@@ -58,15 +51,6 @@ pub(crate) struct CompileContext<'a> {
 pub(crate) struct ResolvedTarget {
     /// Parquet leaf column index.
     pub(crate) leaf: usize,
-    /// Top-level field index in `ArrowSchemaMapping::schema()`.
-    pub(crate) root_index: usize,
-    /// Child indices walking through `Struct` ancestors from `root_index` to
-    /// this leaf. Empty iff the leaf is a flat top-level column (determined by
-    /// schema lineage, NOT `max_def <= 1`).
-    pub(crate) struct_path: Vec<usize>,
-    /// `true` iff any enclosing `Struct` ancestor in `struct_path` is nullable
-    /// (requiring ancestor NULL synthesis during evaluation).
-    pub(crate) has_nullable_struct_ancestor: bool,
     /// Decoded Arrow data type of this leaf (may be `Dictionary(K, V)`).
     pub(crate) arrow_type: DataType,
     /// Lossy target conversion marker from `ParquetField::lossy()`, if any.
@@ -74,13 +58,6 @@ pub(crate) struct ResolvedTarget {
 }
 
 impl ResolvedTarget {
-    /// Whether this target is a flat top-level primitive column with no
-    /// enclosing `Struct` ancestors.
-    #[inline]
-    pub(crate) fn is_flat(&self) -> bool {
-        self.struct_path.is_empty()
-    }
-
     /// The underlying value `DataType`, unwrapping any `Dictionary(K, V)`
     /// wrapper to `V`.
     #[inline]
@@ -157,6 +134,30 @@ pub(crate) enum OrdPred<T> {
     NotIn(Vec<T>),
 }
 
+impl<T> OrdPred<T> {
+    /// `x IN values`, or `x NOT IN values` when `negated`, of sorted and
+    /// deduplicated `values`: an `Eq` or `NotEq` of one value, and `None` of
+    /// no value (see [`null_fold_no_points`]).
+    fn of_set(mut values: Vec<T>, negated: bool) -> Option<Self> {
+        Some(match (values.len(), negated) {
+            (0, _) => return None,
+            (1, false) => Self::Eq(values.pop()?),
+            (1, true) => Self::NotEq(values.pop()?),
+            (_, false) => Self::In(values),
+            (_, true) => Self::NotIn(values),
+        })
+    }
+
+    /// The values an `Eq` or `In` predicate accepts; `None` for the others.
+    pub(crate) fn points(&self) -> Option<&[T]> {
+        match self {
+            Self::Eq(value) => Some(std::slice::from_ref(value)),
+            Self::In(set) => Some(set),
+            _ => None,
+        }
+    }
+}
+
 /// SQL floating-point predicate on `f16`, `f32`, or `f64`.
 ///
 /// Invariants:
@@ -185,6 +186,30 @@ pub(crate) enum FloatPred<T> {
     NotIn(Vec<T>),
 }
 
+impl<T> FloatPred<T> {
+    /// `x IN values`, or `x NOT IN values` when `negated`, of sorted and
+    /// deduplicated `values`: an `Eq` or `NotEq` of one value, and `None` of
+    /// no value (see [`null_fold_no_points`]).
+    fn of_set(mut values: Vec<T>, negated: bool) -> Option<Self> {
+        Some(match (values.len(), negated) {
+            (0, _) => return None,
+            (1, false) => Self::Eq(values.pop()?),
+            (1, true) => Self::NotEq(values.pop()?),
+            (_, false) => Self::In(values),
+            (_, true) => Self::NotIn(values),
+        })
+    }
+
+    /// The values an `Eq` or `In` predicate accepts; `None` for the others.
+    pub(crate) fn points(&self) -> Option<&[T]> {
+        match self {
+            Self::Eq(value) => Some(std::slice::from_ref(value)),
+            Self::In(set) => Some(set),
+            _ => None,
+        }
+    }
+}
+
 /// Unsigned byte-order predicate for strings, binaries, views, and fixed-size
 /// binaries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,6 +233,28 @@ pub(crate) enum BytesPred {
     StartsWith(Bytes),
     /// `x.ends_with(suffix)` (non-empty suffix).
     EndsWith(Bytes),
+}
+
+impl BytesPred {
+    /// [`OrdPred::of_set`] of byte strings.
+    fn of_set(mut values: Vec<Bytes>, negated: bool) -> Option<Self> {
+        Some(match (values.len(), negated) {
+            (0, _) => return None,
+            (1, false) => Self::Eq(values.pop()?),
+            (1, true) => Self::NotEq(values.pop()?),
+            (_, false) => Self::In(values),
+            (_, true) => Self::NotIn(values),
+        })
+    }
+
+    /// The values an `Eq` or `In` predicate accepts; `None` for the others.
+    pub(crate) fn points(&self) -> Option<&[Bytes]> {
+        match self {
+            Self::Eq(value) => Some(std::slice::from_ref(value)),
+            Self::In(set) => Some(set),
+            _ => None,
+        }
+    }
 }
 
 /// Bound, domain-normalized predicate for a compiled single-column filter.
@@ -259,6 +306,34 @@ pub(crate) enum TypedPredicate {
     Decimal256(OrdPred<i256>),
     /// Unsigned byte-order predicate (`Utf8*`, `Binary*`, `FixedSizeBinary`, `Interval(DayTime)`).
     Bytes(BytesPred),
+}
+
+impl TypedPredicate {
+    /// The number of values an `Eq` (one) or `In` predicate accepts; `None`
+    /// for any other predicate.
+    pub(crate) fn point_count(&self) -> Option<usize> {
+        fn len<T>(points: Option<&[T]>) -> Option<usize> {
+            points.map(<[T]>::len)
+        }
+        match self {
+            Self::AlwaysTrue | Self::AlwaysFalse | Self::IsNull | Self::IsNotNull => None,
+            Self::Bool(p) => len(p.points()),
+            Self::Int8(p) => len(p.points()),
+            Self::Int16(p) => len(p.points()),
+            Self::Int32(p) | Self::Date64FromDays(p) | Self::Decimal32(p) => len(p.points()),
+            Self::Int64(p) | Self::Decimal64(p) => len(p.points()),
+            Self::UInt8(p) => len(p.points()),
+            Self::UInt16(p) => len(p.points()),
+            Self::UInt32(p) => len(p.points()),
+            Self::UInt64(p) => len(p.points()),
+            Self::Float16(p) => len(p.points()),
+            Self::Float32(p) => len(p.points()),
+            Self::Float64(p) => len(p.points()),
+            Self::Decimal128(p) => len(p.points()),
+            Self::Decimal256(p) => len(p.points()),
+            Self::Bytes(p) => len(p.points()),
+        }
+    }
 }
 
 /// A compiled single-column structured predicate ready for pruning and
@@ -498,6 +573,25 @@ impl CompiledFilter {
         };
         compile_column_predicate(target, descriptor, *utf8_replace, pred, false).map(Some)
     }
+
+    /// The predicate a [`Self::DynamicColumn`] filter has now, compiled, for
+    /// pruning. `None` for any other filter, for a source without a predicate
+    /// yet, and for a predicate that does not compile: pruning then keeps
+    /// everything, and evaluating the rows reports the error.
+    pub(crate) fn dynamic_snapshot(&self) -> Option<CompiledColumnPredicate> {
+        let Self::DynamicColumn { source, .. } = self else {
+            return None;
+        };
+        self.compile_dynamic_snapshot(source.current().as_ref())
+            .ok()
+            .flatten()
+    }
+
+    /// Whether `skip`, indexed by [`Self::id`], marks this filter as already
+    /// proven to match every row.
+    pub(crate) fn is_skipped(&self, skip: &[bool]) -> bool {
+        skip.get(self.id()).copied().unwrap_or(false)
+    }
 }
 
 impl fmt::Debug for CompiledFilter {
@@ -535,8 +629,9 @@ impl fmt::Debug for CompiledFilter {
 pub(crate) struct CompiledFilters {
     filters: Vec<CompiledFilter>,
     order: FilterOrder,
-    /// Sorted, deduplicated Parquet leaf indices referenced by any filter.
-    filter_leaves: Vec<usize>,
+    /// The static column predicates with those of the same leaf merged; see
+    /// [`Self::pruning_column_predicates`].
+    merged_static: Vec<CompiledColumnPredicate>,
     /// `true` iff static column predicates prove no row can pass (ignoring row
     /// groups with `apply_filters = false`).
     statically_false: bool,
@@ -552,7 +647,6 @@ impl CompiledFilters {
         order: FilterOrder,
     ) -> Result<Self> {
         let mut compiled = Vec::with_capacity(filters.len());
-        let mut filter_leaves = Vec::new();
         let mut statically_false = false;
 
         for (id, filter) in filters.iter().enumerate() {
@@ -574,12 +668,10 @@ impl CompiledFilters {
                     if matches!(pred.predicate, TypedPredicate::AlwaysFalse) {
                         statically_false = true;
                     }
-                    filter_leaves.push(resolved.leaf);
                     compiled.push(CompiledFilter::Column { id, compiled: pred });
                 }
                 Filter::ColumnEval { target, evaluator } => {
                     let resolved = resolve_target(ctx, target)?;
-                    filter_leaves.push(resolved.leaf);
                     compiled.push(CompiledFilter::ColumnEval {
                         id,
                         target: resolved,
@@ -589,7 +681,6 @@ impl CompiledFilters {
                 Filter::DynamicColumn { target, source } => {
                     let resolved = resolve_target(ctx, target)?;
                     let descriptor = Arc::clone(&ctx.parquet_schema.columns()[resolved.leaf]);
-                    filter_leaves.push(resolved.leaf);
                     compiled.push(CompiledFilter::DynamicColumn {
                         id,
                         target: resolved,
@@ -603,7 +694,6 @@ impl CompiledFilters {
                     evaluator,
                 } => {
                     let resolved = resolve_projection(ctx.arrow_mapping, projection)?;
-                    filter_leaves.extend_from_slice(&resolved.leaves);
                     compiled.push(CompiledFilter::Batch {
                         id,
                         projection: resolved,
@@ -613,37 +703,18 @@ impl CompiledFilters {
             }
         }
 
-        // Detect static contradictions across same-leaf static Column filters
-        // without altering `compiled` order (preserving FilterOrder::Fixed).
-        if !statically_false {
-            let mut per_leaf: Vec<CompiledColumnPredicate> = Vec::new();
-            for cf in &compiled {
-                if let CompiledFilter::Column { compiled: pred, .. } = cf {
-                    if let Some(existing) = per_leaf
-                        .iter_mut()
-                        .find(|p| p.target.leaf == pred.target.leaf)
-                    {
-                        if let Some(merged) = existing.intersect(pred) {
-                            if matches!(merged.predicate, TypedPredicate::AlwaysFalse) {
-                                statically_false = true;
-                                break;
-                            }
-                            *existing = merged;
-                        }
-                    } else {
-                        per_leaf.push(pred.clone());
-                    }
-                }
-            }
-        }
-
-        filter_leaves.sort_unstable();
-        filter_leaves.dedup();
+        // Merging the static predicates of a leaf also finds those that
+        // contradict each other; `compiled` keeps the caller's order.
+        let merged_static = merge_static(&compiled, &[]);
+        let statically_false = statically_false
+            || merged_static
+                .iter()
+                .any(|p| matches!(p.predicate, TypedPredicate::AlwaysFalse));
 
         Ok(Self {
             filters: compiled,
             order,
-            filter_leaves,
+            merged_static,
             statically_false,
         })
     }
@@ -660,57 +731,64 @@ impl CompiledFilters {
         self.order
     }
 
-    /// Sorted, deduplicated Parquet leaf indices needed by all filters.
-    #[inline]
-    pub(crate) fn filter_leaves(&self) -> &[usize] {
-        &self.filter_leaves
-    }
-
     /// Whether static column predicates already prove no row can pass.
     #[inline]
     pub(crate) fn is_statically_false(&self) -> bool {
         self.statically_false
     }
 
-    /// Whether any filter is non-static (`ColumnEval`, `DynamicColumn`, or
-    /// `Batch`), which prevents proving RG-wide `fully_matched` from footer
-    /// statistics alone.
-    pub(crate) fn has_opaque_or_dynamic(&self) -> bool {
-        self.filters.iter().any(|f| {
-            matches!(
-                f,
-                CompiledFilter::ColumnEval { .. }
-                    | CompiledFilter::DynamicColumn { .. }
-                    | CompiledFilter::Batch { .. }
-            )
-        })
-    }
-
     /// Returns static single-column predicates with same-leaf predicates
     /// opportunistically merged for pruning (e.g. `IsNull AND Eq(7, true)` ->
     /// `IsNull`, `x >= 10 AND x <= 20` -> `Range [10, 20]`).
-    pub(crate) fn pruning_column_predicates(&self) -> Vec<CompiledColumnPredicate> {
-        let mut out: Vec<CompiledColumnPredicate> = Vec::new();
-        for cf in &self.filters {
-            let CompiledFilter::Column { compiled: pred, .. } = cf else {
-                continue;
-            };
-            let mut merged = false;
-            for existing in &mut out {
-                if existing.target.leaf == pred.target.leaf
-                    && let Some(combined) = existing.intersect(pred)
-                {
-                    *existing = combined;
-                    merged = true;
-                    break;
-                }
-            }
-            if !merged {
-                out.push(pred.clone());
-            }
-        }
-        out
+    #[inline]
+    pub(crate) fn pruning_column_predicates(&self) -> &[CompiledColumnPredicate] {
+        &self.merged_static
     }
+
+    /// [`Self::pruning_column_predicates`] of the filters that `skip` (indexed
+    /// by [`CompiledFilter::id`]) does not mark: a filter already proven to
+    /// match every row of a row group must not tighten the others there.
+    pub(crate) fn merged_static(&self, skip: &[bool]) -> Vec<CompiledColumnPredicate> {
+        merge_static(&self.filters, skip)
+    }
+
+    /// The compiled predicates that the dynamic filters not marked in `skip`
+    /// have now; see [`CompiledFilter::dynamic_snapshot`].
+    pub(crate) fn dynamic_snapshots(
+        &self,
+        skip: &[bool],
+    ) -> impl Iterator<Item = CompiledColumnPredicate> {
+        self.filters
+            .iter()
+            .filter(move |cf| !cf.is_skipped(skip))
+            .filter_map(CompiledFilter::dynamic_snapshot)
+    }
+}
+
+/// The static column predicates of `filters` that `skip` does not mark, in
+/// registration order, each merged into an earlier one of the same leaf when
+/// [`CompiledColumnPredicate::intersect`] can express the conjunction.
+fn merge_static(filters: &[CompiledFilter], skip: &[bool]) -> Vec<CompiledColumnPredicate> {
+    let mut out: Vec<CompiledColumnPredicate> = Vec::new();
+    for cf in filters {
+        let CompiledFilter::Column { compiled: pred, .. } = cf else {
+            continue;
+        };
+        if cf.is_skipped(skip) {
+            continue;
+        }
+        let merged = out.iter_mut().any(|existing| {
+            existing.target.leaf == pred.target.leaf
+                && existing
+                    .intersect(pred)
+                    .map(|combined| *existing = combined)
+                    .is_some()
+        });
+        if !merged {
+            out.push(pred.clone());
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -835,7 +913,7 @@ pub(crate) fn resolve_target(
         return Err(ParquetError::InvalidInput(format!(
             "Single-column filter cannot target repeated leaf '{}' (max_rep_level = {}); \
              use Filter::Batch over the assembled List/Map column instead",
-            descriptor.path().parts().join("."),
+            descriptor.path(),
             descriptor.max_rep_level()
         )));
     }
@@ -844,46 +922,35 @@ pub(crate) fn resolve_target(
         ParquetError::InvalidInput(format!("Leaf column {leaf} is not in the Arrow schema"))
     })?;
     let root_field = &mapping.fields()[root_index];
-    let mut struct_path = Vec::new();
-    let (leaf_field, has_nullable_struct_ancestor) =
-        find_struct_leaf_lineage(root_field, leaf, &mut struct_path, false).ok_or_else(|| {
-            ParquetError::InvalidInput(format!(
-                "Single-column filter cannot target leaf '{}' inside a List/Map; \
-                 use Filter::Batch over the assembled column instead",
-                descriptor.path().parts().join(".")
-            ))
-        })?;
+    let leaf_field = find_struct_leaf(root_field, leaf, &mut Vec::new()).ok_or_else(|| {
+        ParquetError::InvalidInput(format!(
+            "Single-column filter cannot target leaf '{}' inside a List/Map; \
+             use Filter::Batch over the assembled column instead",
+            descriptor.path()
+        ))
+    })?;
 
     Ok(ResolvedTarget {
         leaf,
-        root_index,
-        struct_path,
-        has_nullable_struct_ancestor,
         arrow_type: leaf_field.data_type().clone(),
         lossy: leaf_field.lossy(),
     })
 }
 
-/// Walks `ParquetField` lineage through `Struct` ancestors to locate `target_leaf`.
-fn find_struct_leaf_lineage<'a>(
+/// Finds the primitive field of `target_leaf` under `node`, walking through
+/// `Struct` ancestors only (a leaf inside a `List` or `Map` is not found), and
+/// leaves in `path` the child index of each `Struct` on the way to it.
+pub(crate) fn find_struct_leaf<'a>(
     node: &'a ParquetField,
     target_leaf: usize,
     path: &mut Vec<usize>,
-    any_nullable_ancestor: bool,
-) -> Option<(&'a ParquetField, bool)> {
+) -> Option<&'a ParquetField> {
     match node.kind() {
-        ParquetFieldKind::Primitive { leaf } if *leaf == target_leaf => {
-            Some((node, any_nullable_ancestor))
-        }
-        ParquetFieldKind::Primitive { .. } => None,
+        ParquetFieldKind::Primitive { leaf } => (*leaf == target_leaf).then_some(node),
         ParquetFieldKind::Struct { children } => {
-            let ancestor_nullable =
-                any_nullable_ancestor || node.nullable() || node.field().is_nullable();
             for (idx, child) in children.iter().enumerate() {
                 path.push(idx);
-                if let Some(found) =
-                    find_struct_leaf_lineage(child, target_leaf, path, ancestor_nullable)
-                {
+                if let Some(found) = find_struct_leaf(child, target_leaf, path) {
                     return Some(found);
                 }
                 path.pop();
@@ -1030,8 +1097,9 @@ fn compute_capabilities(
                 | DataType::Decimal128(_, _)
                 | DataType::Decimal256(_, _)
         );
-    let mut can_prune_bloom =
-        physical != PhysicalType::BOOLEAN && !is_variable_byte_array_decimal && is_eq_or_in(typed);
+    let mut can_prune_bloom = physical != PhysicalType::BOOLEAN
+        && !is_variable_byte_array_decimal
+        && typed.point_count().is_some();
 
     // Predicate-specific restrictions on byte predicates.
     if let TypedPredicate::Bytes(bp) = typed {
@@ -1086,30 +1154,6 @@ fn has_ambiguous_utf8_replace_preimage(bytes: &[u8]) -> bool {
     }
 }
 
-fn is_eq_or_in(typed: &TypedPredicate) -> bool {
-    matches!(
-        typed,
-        TypedPredicate::Bool(OrdPred::Eq(_) | OrdPred::In(_))
-            | TypedPredicate::Int8(OrdPred::Eq(_) | OrdPred::In(_))
-            | TypedPredicate::Int16(OrdPred::Eq(_) | OrdPred::In(_))
-            | TypedPredicate::Int32(OrdPred::Eq(_) | OrdPred::In(_))
-            | TypedPredicate::Int64(OrdPred::Eq(_) | OrdPred::In(_))
-            | TypedPredicate::Date64FromDays(OrdPred::Eq(_) | OrdPred::In(_))
-            | TypedPredicate::UInt8(OrdPred::Eq(_) | OrdPred::In(_))
-            | TypedPredicate::UInt16(OrdPred::Eq(_) | OrdPred::In(_))
-            | TypedPredicate::UInt32(OrdPred::Eq(_) | OrdPred::In(_))
-            | TypedPredicate::UInt64(OrdPred::Eq(_) | OrdPred::In(_))
-            | TypedPredicate::Float16(FloatPred::Eq(_) | FloatPred::In(_))
-            | TypedPredicate::Float32(FloatPred::Eq(_) | FloatPred::In(_))
-            | TypedPredicate::Float64(FloatPred::Eq(_) | FloatPred::In(_))
-            | TypedPredicate::Decimal32(OrdPred::Eq(_) | OrdPred::In(_))
-            | TypedPredicate::Decimal64(OrdPred::Eq(_) | OrdPred::In(_))
-            | TypedPredicate::Decimal128(OrdPred::Eq(_) | OrdPred::In(_))
-            | TypedPredicate::Decimal256(OrdPred::Eq(_) | OrdPred::In(_))
-            | TypedPredicate::Bytes(BytesPred::Eq(_) | BytesPred::In(_))
-    )
-}
-
 #[inline]
 fn null_fold_empty(null_allowed: bool) -> TypedPredicate {
     if null_allowed {
@@ -1126,6 +1170,28 @@ fn null_fold_non_null_tautology(null_allowed: bool) -> TypedPredicate {
     } else {
         TypedPredicate::IsNotNull
     }
+}
+
+/// The fold of an `IN`, or of a `NOT IN` when `negated`, none of whose values
+/// the column can hold: no non-NULL row passes the first, and all pass the
+/// second.
+#[inline]
+fn null_fold_no_points(negated: bool, null_allowed: bool) -> TypedPredicate {
+    if negated {
+        null_fold_non_null_tautology(null_allowed)
+    } else {
+        null_fold_empty(null_allowed)
+    }
+}
+
+/// A bound of a [`ColumnPredicate::Range`] with its scalar read by `scalar`.
+fn bind_bound<T>(
+    bound: Option<&(ScalarValue, bool)>,
+    scalar: impl Fn(&ScalarValue) -> Result<T>,
+) -> Result<Option<(T, bool)>> {
+    bound
+        .map(|(value, inclusive)| Ok((scalar(value)?, *inclusive)))
+        .transpose()
 }
 
 /// Binds a non-`IsNull`/non-`IsNotNull` [`ColumnPredicate`] to `val_ty` and
@@ -1296,14 +1362,8 @@ fn bind_bool(predicate: &ColumnPredicate, null_allowed: bool) -> Result<TypedPre
         ColumnPredicate::Eq(s) => Ok(TypedPredicate::Bool(OrdPred::Eq(scalar_as_bool(s)?))),
         ColumnPredicate::NotEq(s) => Ok(TypedPredicate::Bool(OrdPred::NotEq(scalar_as_bool(s)?))),
         ColumnPredicate::Range { lower, upper } => {
-            let lower_bound = lower
-                .as_ref()
-                .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_bool(s)?, *inc)))
-                .transpose()?;
-            let upper_bound = upper
-                .as_ref()
-                .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_bool(s)?, *inc)))
-                .transpose()?;
+            let lower_bound = bind_bound(lower.as_ref(), scalar_as_bool)?;
+            let upper_bound = bind_bound(upper.as_ref(), scalar_as_bool)?;
             let lo = match lower_bound {
                 None => false,
                 Some((v, true)) => v,
@@ -1395,14 +1455,8 @@ fn bind_int_domain<T: Ord + Copy>(
             }
         }
         ColumnPredicate::Range { lower, upper } => {
-            let lower_bound = lower
-                .as_ref()
-                .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_i128(s)?, *inc)))
-                .transpose()?;
-            let upper_bound = upper
-                .as_ref()
-                .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_i128(s)?, *inc)))
-                .transpose()?;
+            let lower_bound = bind_bound(lower.as_ref(), scalar_as_i128)?;
+            let upper_bound = bind_bound(upper.as_ref(), scalar_as_i128)?;
             let lo = match lower_bound {
                 None => dom_min,
                 Some((v, true)) => v.max(dom_min),
@@ -1436,7 +1490,8 @@ fn bind_int_domain<T: Ord + Copy>(
                 }))
             }
         }
-        ColumnPredicate::In(vs) => {
+        ColumnPredicate::In(vs) | ColumnPredicate::NotIn(vs) => {
+            let negated = matches!(predicate, ColumnPredicate::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 let v = scalar_as_i128(s)?;
@@ -1446,27 +1501,8 @@ fn bind_int_domain<T: Ord + Copy>(
             }
             vals.sort_unstable();
             vals.dedup();
-            match vals.as_slice() {
-                [] => Ok(null_fold_empty(null_allowed)),
-                [single] => Ok(wrap(OrdPred::Eq(*single))),
-                _ => Ok(wrap(OrdPred::In(vals))),
-            }
-        }
-        ColumnPredicate::NotIn(vs) => {
-            let mut vals = Vec::with_capacity(vs.len());
-            for s in vs.iter() {
-                let v = scalar_as_i128(s)?;
-                if v >= dom_min && v <= dom_max {
-                    vals.push(cast(v));
-                }
-            }
-            vals.sort_unstable();
-            vals.dedup();
-            match vals.as_slice() {
-                [] => Ok(null_fold_non_null_tautology(null_allowed)),
-                [single] => Ok(wrap(OrdPred::NotEq(*single))),
-                _ => Ok(wrap(OrdPred::NotIn(vals))),
-            }
+            Ok(OrdPred::of_set(vals, negated)
+                .map_or_else(|| null_fold_no_points(negated, null_allowed), wrap))
         }
         ColumnPredicate::StartsWith(_) | ColumnPredicate::EndsWith(_) => {
             Err(ParquetError::InvalidInput(
@@ -1556,7 +1592,8 @@ fn bind_date64_from_days(
                 }))
             }
         }
-        ColumnPredicate::In(vs) => {
+        ColumnPredicate::In(vs) | ColumnPredicate::NotIn(vs) => {
+            let negated = matches!(predicate, ColumnPredicate::NotIn(_));
             let mut days = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 if let Some(d) = ms_to_exact_day(scalar_as_i128(s)?) {
@@ -1565,26 +1602,10 @@ fn bind_date64_from_days(
             }
             days.sort_unstable();
             days.dedup();
-            match days.as_slice() {
-                [] => Ok(null_fold_empty(null_allowed)),
-                [single] => Ok(TypedPredicate::Date64FromDays(OrdPred::Eq(*single))),
-                _ => Ok(TypedPredicate::Date64FromDays(OrdPred::In(days))),
-            }
-        }
-        ColumnPredicate::NotIn(vs) => {
-            let mut days = Vec::with_capacity(vs.len());
-            for s in vs.iter() {
-                if let Some(d) = ms_to_exact_day(scalar_as_i128(s)?) {
-                    days.push(d);
-                }
-            }
-            days.sort_unstable();
-            days.dedup();
-            match days.as_slice() {
-                [] => Ok(null_fold_non_null_tautology(null_allowed)),
-                [single] => Ok(TypedPredicate::Date64FromDays(OrdPred::NotEq(*single))),
-                _ => Ok(TypedPredicate::Date64FromDays(OrdPred::NotIn(days))),
-            }
+            Ok(OrdPred::of_set(days, negated).map_or_else(
+                || null_fold_no_points(negated, null_allowed),
+                TypedPredicate::Date64FromDays,
+            ))
         }
         ColumnPredicate::StartsWith(_) | ColumnPredicate::EndsWith(_) => {
             Err(ParquetError::InvalidInput(
@@ -1732,14 +1753,8 @@ fn bind_float16(predicate: &ColumnPredicate, null_allowed: bool) -> Result<Typed
             }
         }
         ColumnPredicate::Range { lower, upper } => {
-            let lower_bound = lower
-                .as_ref()
-                .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_f64(s)?, *inc)))
-                .transpose()?;
-            let upper_bound = upper
-                .as_ref()
-                .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_f64(s)?, *inc)))
-                .transpose()?;
+            let lower_bound = bind_bound(lower.as_ref(), scalar_as_f64)?;
+            let upper_bound = bind_bound(upper.as_ref(), scalar_as_f64)?;
             let lo = match lower_bound {
                 None => None,
                 Some((x, inc)) => {
@@ -1779,7 +1794,8 @@ fn bind_float16(predicate: &ColumnPredicate, null_allowed: bool) -> Result<Typed
                 upper: hi.filter(|&v| v < F16::INFINITY).map(|v| (v, true)),
             }))
         }
-        ColumnPredicate::In(vs) => {
+        ColumnPredicate::In(vs) | ColumnPredicate::NotIn(vs) => {
+            let negated = matches!(predicate, ColumnPredicate::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 let x = scalar_as_f64(s)?;
@@ -1791,29 +1807,10 @@ fn bind_float16(predicate: &ColumnPredicate, null_allowed: bool) -> Result<Typed
             }
             vals.sort_by(|a, b| a.total_cmp(b));
             vals.dedup();
-            match vals.as_slice() {
-                [] => Ok(null_fold_empty(null_allowed)),
-                [single] => Ok(TypedPredicate::Float16(FloatPred::Eq(*single))),
-                _ => Ok(TypedPredicate::Float16(FloatPred::In(vals))),
-            }
-        }
-        ColumnPredicate::NotIn(vs) => {
-            let mut vals = Vec::with_capacity(vs.len());
-            for s in vs.iter() {
-                let x = scalar_as_f64(s)?;
-                if !x.is_nan()
-                    && let Some(v) = exact_f16(x)
-                {
-                    vals.push(v);
-                }
-            }
-            vals.sort_by(|a, b| a.total_cmp(b));
-            vals.dedup();
-            match vals.as_slice() {
-                [] => Ok(null_fold_non_null_tautology(null_allowed)),
-                [single] => Ok(TypedPredicate::Float16(FloatPred::NotEq(*single))),
-                _ => Ok(TypedPredicate::Float16(FloatPred::NotIn(vals))),
-            }
+            Ok(FloatPred::of_set(vals, negated).map_or_else(
+                || null_fold_no_points(negated, null_allowed),
+                TypedPredicate::Float16,
+            ))
         }
         ColumnPredicate::StartsWith(_) | ColumnPredicate::EndsWith(_) => {
             Err(ParquetError::InvalidInput(
@@ -1899,14 +1896,8 @@ fn bind_float32(predicate: &ColumnPredicate, null_allowed: bool) -> Result<Typed
             }
         }
         ColumnPredicate::Range { lower, upper } => {
-            let lower_bound = lower
-                .as_ref()
-                .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_f64(s)?, *inc)))
-                .transpose()?;
-            let upper_bound = upper
-                .as_ref()
-                .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_f64(s)?, *inc)))
-                .transpose()?;
+            let lower_bound = bind_bound(lower.as_ref(), scalar_as_f64)?;
+            let upper_bound = bind_bound(upper.as_ref(), scalar_as_f64)?;
             let lo = match lower_bound {
                 None => None,
                 Some((x, inc)) => {
@@ -1944,7 +1935,8 @@ fn bind_float32(predicate: &ColumnPredicate, null_allowed: bool) -> Result<Typed
                 upper: hi.filter(|&(v, inc)| !(v == f32::INFINITY && inc)),
             }))
         }
-        ColumnPredicate::In(vs) => {
+        ColumnPredicate::In(vs) | ColumnPredicate::NotIn(vs) => {
+            let negated = matches!(predicate, ColumnPredicate::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 let x = scalar_as_f64(s)?;
@@ -1956,29 +1948,10 @@ fn bind_float32(predicate: &ColumnPredicate, null_allowed: bool) -> Result<Typed
             }
             vals.sort_by(f32::total_cmp);
             vals.dedup();
-            match vals.as_slice() {
-                [] => Ok(null_fold_empty(null_allowed)),
-                [single] => Ok(TypedPredicate::Float32(FloatPred::Eq(*single))),
-                _ => Ok(TypedPredicate::Float32(FloatPred::In(vals))),
-            }
-        }
-        ColumnPredicate::NotIn(vs) => {
-            let mut vals = Vec::with_capacity(vs.len());
-            for s in vs.iter() {
-                let x = scalar_as_f64(s)?;
-                if !x.is_nan()
-                    && let Some(v) = exact_f32(x)
-                {
-                    vals.push(v);
-                }
-            }
-            vals.sort_by(f32::total_cmp);
-            vals.dedup();
-            match vals.as_slice() {
-                [] => Ok(null_fold_non_null_tautology(null_allowed)),
-                [single] => Ok(TypedPredicate::Float32(FloatPred::NotEq(*single))),
-                _ => Ok(TypedPredicate::Float32(FloatPred::NotIn(vals))),
-            }
+            Ok(FloatPred::of_set(vals, negated).map_or_else(
+                || null_fold_no_points(negated, null_allowed),
+                TypedPredicate::Float32,
+            ))
         }
         ColumnPredicate::StartsWith(_) | ColumnPredicate::EndsWith(_) => {
             Err(ParquetError::InvalidInput(
@@ -2012,14 +1985,8 @@ fn bind_float64(predicate: &ColumnPredicate, null_allowed: bool) -> Result<Typed
             }
         }
         ColumnPredicate::Range { lower, upper } => {
-            let lower_bound = lower
-                .as_ref()
-                .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_f64(s)?, *inc)))
-                .transpose()?;
-            let upper_bound = upper
-                .as_ref()
-                .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_f64(s)?, *inc)))
-                .transpose()?;
+            let lower_bound = bind_bound(lower.as_ref(), scalar_as_f64)?;
+            let upper_bound = bind_bound(upper.as_ref(), scalar_as_f64)?;
             let lo = match lower_bound {
                 None => None,
                 Some((x, inc)) => {
@@ -2051,7 +2018,8 @@ fn bind_float64(predicate: &ColumnPredicate, null_allowed: bool) -> Result<Typed
                 upper: hi.filter(|&(v, inc)| !(v == f64::INFINITY && inc)),
             }))
         }
-        ColumnPredicate::In(vs) => {
+        ColumnPredicate::In(vs) | ColumnPredicate::NotIn(vs) => {
+            let negated = matches!(predicate, ColumnPredicate::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 let x = scalar_as_f64(s)?;
@@ -2061,27 +2029,10 @@ fn bind_float64(predicate: &ColumnPredicate, null_allowed: bool) -> Result<Typed
             }
             vals.sort_by(f64::total_cmp);
             vals.dedup();
-            match vals.as_slice() {
-                [] => Ok(null_fold_empty(null_allowed)),
-                [single] => Ok(TypedPredicate::Float64(FloatPred::Eq(*single))),
-                _ => Ok(TypedPredicate::Float64(FloatPred::In(vals))),
-            }
-        }
-        ColumnPredicate::NotIn(vs) => {
-            let mut vals = Vec::with_capacity(vs.len());
-            for s in vs.iter() {
-                let x = scalar_as_f64(s)?;
-                if !x.is_nan() {
-                    vals.push(canonical_zero_f64(x));
-                }
-            }
-            vals.sort_by(f64::total_cmp);
-            vals.dedup();
-            match vals.as_slice() {
-                [] => Ok(null_fold_non_null_tautology(null_allowed)),
-                [single] => Ok(TypedPredicate::Float64(FloatPred::NotEq(*single))),
-                _ => Ok(TypedPredicate::Float64(FloatPred::NotIn(vals))),
-            }
+            Ok(FloatPred::of_set(vals, negated).map_or_else(
+                || null_fold_no_points(negated, null_allowed),
+                TypedPredicate::Float64,
+            ))
         }
         ColumnPredicate::StartsWith(_) | ColumnPredicate::EndsWith(_) => {
             Err(ParquetError::InvalidInput(
@@ -2102,32 +2053,14 @@ enum DecimalScalar {
     AboveMax,
 }
 
-/// Decodes a signed two's-complement big-endian byte slice; an empty slice
-/// represents `0`.
+/// [`decode_be_signed_i256`], telling on which side a value overflows.
 fn parse_be_signed_decimal(bytes: &[u8]) -> DecimalScalar {
-    if bytes.is_empty() {
-        return DecimalScalar::InRange(i256::ZERO);
+    match decode_be_signed_i256(bytes) {
+        Some(value) => DecimalScalar::InRange(value),
+        // Only a value of more than 32 bytes overflows: it has a sign byte.
+        None if bytes[0] & 0x80 != 0 => DecimalScalar::BelowMin,
+        None => DecimalScalar::AboveMax,
     }
-    let negative = (bytes[0] & 0x80) != 0;
-    let pad = if negative { 0xFF } else { 0x00 };
-    let mut start = 0;
-    while start + 1 < bytes.len()
-        && bytes[start] == pad
-        && ((bytes[start + 1] & 0x80) != 0) == negative
-    {
-        start += 1;
-    }
-    let trimmed = &bytes[start..];
-    if trimmed.len() > 32 {
-        return if negative {
-            DecimalScalar::BelowMin
-        } else {
-            DecimalScalar::AboveMax
-        };
-    }
-    let mut buf = [pad; 32];
-    buf[32 - trimmed.len()..].copy_from_slice(trimmed);
-    DecimalScalar::InRange(i256::from_be_bytes(buf))
 }
 
 fn scalar_as_decimal(s: &ScalarValue) -> Result<DecimalScalar> {
@@ -2164,14 +2097,8 @@ fn bind_decimal_domain<T: Ord + Copy>(
             _ => Ok(null_fold_non_null_tautology(null_allowed)),
         },
         ColumnPredicate::Range { lower, upper } => {
-            let lower_bound = lower
-                .as_ref()
-                .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_decimal(s)?, *inc)))
-                .transpose()?;
-            let upper_bound = upper
-                .as_ref()
-                .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_decimal(s)?, *inc)))
-                .transpose()?;
+            let lower_bound = bind_bound(lower.as_ref(), scalar_as_decimal)?;
+            let upper_bound = bind_bound(upper.as_ref(), scalar_as_decimal)?;
             let lo = match lower_bound {
                 None => dom_min,
                 Some((scalar, inc)) => match scalar {
@@ -2225,7 +2152,8 @@ fn bind_decimal_domain<T: Ord + Copy>(
                 }))
             }
         }
-        ColumnPredicate::In(vs) => {
+        ColumnPredicate::In(vs) | ColumnPredicate::NotIn(vs) => {
+            let negated = matches!(predicate, ColumnPredicate::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 if let DecimalScalar::InRange(v) = scalar_as_decimal(s)?
@@ -2237,29 +2165,8 @@ fn bind_decimal_domain<T: Ord + Copy>(
             }
             vals.sort_unstable();
             vals.dedup();
-            match vals.as_slice() {
-                [] => Ok(null_fold_empty(null_allowed)),
-                [single] => Ok(wrap(OrdPred::Eq(*single))),
-                _ => Ok(wrap(OrdPred::In(vals))),
-            }
-        }
-        ColumnPredicate::NotIn(vs) => {
-            let mut vals = Vec::with_capacity(vs.len());
-            for s in vs.iter() {
-                if let DecimalScalar::InRange(v) = scalar_as_decimal(s)?
-                    && v >= dom_min
-                    && v <= dom_max
-                {
-                    vals.push(cast(v));
-                }
-            }
-            vals.sort_unstable();
-            vals.dedup();
-            match vals.as_slice() {
-                [] => Ok(null_fold_non_null_tautology(null_allowed)),
-                [single] => Ok(wrap(OrdPred::NotEq(*single))),
-                _ => Ok(wrap(OrdPred::NotIn(vals))),
-            }
+            Ok(OrdPred::of_set(vals, negated)
+                .map_or_else(|| null_fold_no_points(negated, null_allowed), wrap))
         }
         ColumnPredicate::StartsWith(_) | ColumnPredicate::EndsWith(_) => {
             Err(ParquetError::InvalidInput(
@@ -2303,14 +2210,8 @@ fn bind_bytes(
             Ok(TypedPredicate::Bytes(BytesPred::NotEq(b)))
         }
         ColumnPredicate::Range { lower, upper } => {
-            let lo = lower
-                .as_ref()
-                .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_bytes(s)?, *inc)))
-                .transpose()?;
-            let hi = upper
-                .as_ref()
-                .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_bytes(s)?, *inc)))
-                .transpose()?;
+            let lo = bind_bound(lower.as_ref(), scalar_as_bytes)?;
+            let hi = bind_bound(upper.as_ref(), scalar_as_bytes)?;
             // `< b""` is always empty for unsigned byte slices.
             if let Some((ref h, false)) = hi
                 && h.is_empty()
@@ -2341,7 +2242,8 @@ fn bind_bytes(
                 upper: hi,
             }))
         }
-        ColumnPredicate::In(vs) => {
+        ColumnPredicate::In(vs) | ColumnPredicate::NotIn(vs) => {
+            let negated = matches!(predicate, ColumnPredicate::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 let b = scalar_as_bytes(s)?;
@@ -2351,27 +2253,10 @@ fn bind_bytes(
             }
             vals.sort_unstable();
             vals.dedup();
-            match vals.as_slice() {
-                [] => Ok(null_fold_empty(null_allowed)),
-                [single] => Ok(TypedPredicate::Bytes(BytesPred::Eq(single.clone()))),
-                _ => Ok(TypedPredicate::Bytes(BytesPred::In(vals))),
-            }
-        }
-        ColumnPredicate::NotIn(vs) => {
-            let mut vals = Vec::with_capacity(vs.len());
-            for s in vs.iter() {
-                let b = scalar_as_bytes(s)?;
-                if fixed_width.is_none_or(|w| b.len() == w) {
-                    vals.push(b);
-                }
-            }
-            vals.sort_unstable();
-            vals.dedup();
-            match vals.as_slice() {
-                [] => Ok(null_fold_non_null_tautology(null_allowed)),
-                [single] => Ok(TypedPredicate::Bytes(BytesPred::NotEq(single.clone()))),
-                _ => Ok(TypedPredicate::Bytes(BytesPred::NotIn(vals))),
-            }
+            Ok(BytesPred::of_set(vals, negated).map_or_else(
+                || null_fold_no_points(negated, null_allowed),
+                TypedPredicate::Bytes,
+            ))
         }
         ColumnPredicate::StartsWith(prefix) => {
             if prefix.is_empty() {
