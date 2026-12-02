@@ -108,6 +108,29 @@ pub fn compact_into<T: Copy, O: Copy>(
     }
 }
 
+/// Appends the values selected by `mask` in order, without converting them.
+/// The mask must have one bit per value in `values`.
+#[inline]
+pub fn compact_copy_into<T: arrow_buffer::ArrowNativeType>(
+    values: &[T],
+    mask: &BitChunks<'_>,
+    out: &mut Vec<T>,
+) {
+    assert_eq!(values.len(), mask.chunk_len() * 64 + mask.remainder_len());
+    let selected = count_set_bits(mask);
+    out.reserve(selected);
+    let spare = out.spare_capacity_mut();
+    let dst = spare.as_mut_ptr().cast::<T>();
+    // SAFETY: `mask` covers exactly `values`, with `selected` set bits;
+    // `spare` is writable for at least `selected` values and does not alias
+    // `values`. `ArrowNativeType` has no padding and the identity mapping
+    // leaves the representation unchanged.
+    let written = unsafe { compact::<T, T, true>(mask, spare.len(), values, dst, |v| v) };
+    debug_assert_eq!(written, selected);
+    // SAFETY: `compact` initialized the `written` values after the length.
+    unsafe { out.set_len(out.len() + written) };
+}
+
 pub(crate) fn count_set_bits(chunks: &BitChunks<'_>) -> usize {
     let words = chunks
         .iter()
