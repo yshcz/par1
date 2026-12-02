@@ -253,6 +253,8 @@ fn cmp_filter_rank(
 pub(super) struct AdaptiveFeedback {
     /// EWMA of observed payload page (or row) survival ratios in `0.0..=1.0`.
     survival_ratio: Option<f64>,
+    /// EWMA of whether complete row groups had at least one surviving row.
+    row_group_hit_rate: Option<f64>,
     /// Per-filter decayed evaluation feedback indexed by registration order.
     filters: Vec<FilterFeedback>,
     /// Last observed generation per filter for [`CompiledFilter::DynamicColumn`],
@@ -297,6 +299,19 @@ impl AdaptiveFeedback {
     /// Observed survival ratio for adaptive fetching, if any.
     pub(super) fn survival_ratio(&self) -> Option<f64> {
         self.survival_ratio
+    }
+
+    /// Records whether a complete filtered row group had any survivors.
+    pub(super) fn record_row_group_hit(&mut self, hit: bool) {
+        let sample = f64::from(u8::from(hit));
+        self.row_group_hit_rate = Some(match self.row_group_hit_rate {
+            None => sample,
+            Some(prev) => 0.5 * prev + 0.5 * sample,
+        });
+    }
+
+    pub(super) fn row_group_hit_rate(&self) -> Option<f64> {
+        self.row_group_hit_rate
     }
 
     /// Merges per-filter measurements from a finished or reported row group.

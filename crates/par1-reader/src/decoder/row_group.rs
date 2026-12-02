@@ -796,12 +796,14 @@ impl RowGroupDecoder {
     /// survival ratio since it was handed out.
     pub fn into_report(self) -> RowGroupReport {
         let pages_survival_ratio = self.pages_survival_ratio();
+        let predicate_hit = self.complete_predicate_hit();
         RowGroupReport {
             row_group: self.row_group,
             rows_emitted: self.rows_emitted,
             metrics: self.metrics,
             filter_metrics: self.filter_metrics,
             pages_survival_ratio,
+            predicate_hit,
             filter_eval_rows: self.filter_eval_rows,
         }
     }
@@ -827,6 +829,22 @@ impl RowGroupDecoder {
             return Some((touched as f64 / total_evaluated as f64).clamp(0.0, 1.0));
         }
         Some((self.handoff_survivors as f64 / self.metrics.rows_decoded as f64).clamp(0.0, 1.0))
+    }
+
+    /// Whether a completely evaluated row group had any survivors, before
+    /// offset and limit. Partial, failed and limit-ended scans are not samples.
+    pub(crate) fn complete_predicate_hit(&self) -> Option<bool> {
+        if !self.dynamic || self.limit_remaining == Some(0) || !self.cursor.is_finished() {
+            return None;
+        }
+        let complete = match &self.state {
+            Columns::Open {
+                pending_windows, ..
+            } => pending_windows.is_empty(),
+            Columns::Drained => true,
+            Columns::Chunks(_) | Columns::Failed => false,
+        };
+        complete.then_some(self.total_survivors != 0)
     }
 
     /// Per-filter evaluation metrics accumulated since hand-off.

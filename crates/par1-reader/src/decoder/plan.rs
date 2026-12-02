@@ -464,24 +464,27 @@ pub(crate) fn resolve_fetch_policy(
                 return FetchPolicy::RowGroup;
             }
             let filter_share_small = filter_bytes.saturating_mul(4) <= total_bytes;
-            match feedback.survival_ratio() {
-                None => {
-                    // Initial heuristic: filter share <= 25% and payload savings
-                    // exceed storage coalesce gap.
-                    if filter_share_small && payload_bytes > hints.coalesce_gap {
-                        FetchPolicy::FilterFirst
-                    } else {
-                        FetchPolicy::RowGroup
-                    }
+            let has_indexed_payload = leaves
+                .iter()
+                .any(|l| l.is_output && !l.is_filter && l.validated_oi.is_some());
+            let est_saved = if has_indexed_payload {
+                match feedback.survival_ratio() {
+                    Some(ratio) if ratio >= 0.5 => return FetchPolicy::RowGroup,
+                    Some(ratio) => (payload_bytes as f64 * (1.0 - ratio)) as u64,
+                    None => payload_bytes,
                 }
-                Some(ratio) => {
-                    let est_saved = ((payload_bytes as f64) * (1.0 - ratio)) as u64;
-                    if ratio < 0.5 && filter_share_small && est_saved > hints.coalesce_gap {
-                        FetchPolicy::FilterFirst
-                    } else {
-                        FetchPolicy::RowGroup
-                    }
+            } else {
+                // Without an index, even one surviving row needs the entire
+                // payload chunk. Only row groups with no survivors save I/O.
+                match feedback.row_group_hit_rate() {
+                    Some(hit_rate) => (payload_bytes as f64 * (1.0 - hit_rate)) as u64,
+                    None => payload_bytes,
                 }
+            };
+            if filter_share_small && est_saved > hints.coalesce_gap {
+                FetchPolicy::FilterFirst
+            } else {
+                FetchPolicy::RowGroup
             }
         }
     }

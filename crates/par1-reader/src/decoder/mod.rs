@@ -258,6 +258,8 @@ pub struct RowGroupReport {
     /// payload offset index is available) that survived filtering (`0.0..=1.0`),
     /// or `None` when no filtered rows were decoded.
     pub pages_survival_ratio: Option<f64>,
+    /// Whether a complete filtered row group had survivors before offset and limit.
+    pub(crate) predicate_hit: Option<bool>,
     /// Internal per-filter scanned row counts aligned with `filter_metrics`
     /// for unbiased per-row cost estimation across row groups.
     pub(crate) filter_eval_rows: Vec<u64>,
@@ -872,6 +874,9 @@ impl FileDecoder {
             if let Some(ratio) = report.pages_survival_ratio {
                 self.adaptive.record_survival_ratio(ratio);
             }
+            if let Some(hit) = report.predicate_hit {
+                self.adaptive.record_row_group_hit(hit);
+            }
             if report.filter_metrics.len() == compiled.filters().len() {
                 self.adaptive
                     .record_filter_metrics(&report.filter_metrics, &report.filter_eval_rows);
@@ -888,6 +893,9 @@ impl FileDecoder {
         }
         if let Some(ratio) = rg.pages_survival_ratio() {
             self.adaptive.record_survival_ratio(ratio);
+        }
+        if let Some(hit) = rg.complete_predicate_hit() {
+            self.adaptive.record_row_group_hit(hit);
         }
         self.adaptive
             .record_filter_metrics(rg.filter_metrics(), rg.filter_eval_rows());
