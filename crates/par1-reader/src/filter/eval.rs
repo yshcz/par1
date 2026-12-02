@@ -213,69 +213,27 @@ pub(crate) fn eval_column_predicate(
         }
         (TypedPredicate::Bytes(pred), DataType::Utf8) => {
             let a = array.as_any().downcast_ref::<StringArray>().unwrap();
-            Ok(eval_bytes_slice(
-                len,
-                a.nulls(),
-                ancestor_nulls,
-                null_allowed,
-                pred,
-                |i| a.value(i).as_bytes(),
-            ))
+            Ok(eval_byte_array(a, ancestor_nulls, null_allowed, pred))
         }
         (TypedPredicate::Bytes(pred), DataType::LargeUtf8) => {
             let a = array.as_any().downcast_ref::<LargeStringArray>().unwrap();
-            Ok(eval_bytes_slice(
-                len,
-                a.nulls(),
-                ancestor_nulls,
-                null_allowed,
-                pred,
-                |i| a.value(i).as_bytes(),
-            ))
+            Ok(eval_byte_array(a, ancestor_nulls, null_allowed, pred))
         }
         (TypedPredicate::Bytes(pred), DataType::Utf8View) => {
             let a = array.as_any().downcast_ref::<StringViewArray>().unwrap();
-            Ok(eval_bytes_slice(
-                len,
-                a.nulls(),
-                ancestor_nulls,
-                null_allowed,
-                pred,
-                |i| a.value(i).as_bytes(),
-            ))
+            Ok(eval_byte_views(a, ancestor_nulls, null_allowed, pred))
         }
         (TypedPredicate::Bytes(pred), DataType::Binary) => {
             let a = array.as_any().downcast_ref::<BinaryArray>().unwrap();
-            Ok(eval_bytes_slice(
-                len,
-                a.nulls(),
-                ancestor_nulls,
-                null_allowed,
-                pred,
-                |i| a.value(i),
-            ))
+            Ok(eval_byte_array(a, ancestor_nulls, null_allowed, pred))
         }
         (TypedPredicate::Bytes(pred), DataType::LargeBinary) => {
             let a = array.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
-            Ok(eval_bytes_slice(
-                len,
-                a.nulls(),
-                ancestor_nulls,
-                null_allowed,
-                pred,
-                |i| a.value(i),
-            ))
+            Ok(eval_byte_array(a, ancestor_nulls, null_allowed, pred))
         }
         (TypedPredicate::Bytes(pred), DataType::BinaryView) => {
             let a = array.as_any().downcast_ref::<BinaryViewArray>().unwrap();
-            Ok(eval_bytes_slice(
-                len,
-                a.nulls(),
-                ancestor_nulls,
-                null_allowed,
-                pred,
-                |i| a.value(i),
-            ))
+            Ok(eval_byte_views(a, ancestor_nulls, null_allowed, pred))
         }
         (TypedPredicate::Bytes(pred), DataType::FixedSizeBinary(_)) => {
             let a = array
@@ -284,9 +242,11 @@ pub(crate) fn eval_column_predicate(
                 .unwrap();
             Ok(eval_bytes_slice(
                 len,
-                a.nulls(),
-                ancestor_nulls,
-                null_allowed,
+                WordValidity {
+                    own: a.nulls(),
+                    ancestor: ancestor_nulls,
+                    null_allowed,
+                },
                 pred,
                 |i| a.value(i),
             ))
@@ -757,19 +717,7 @@ fn eval_bytes_pred(val: &[u8], pred: &BytesPred) -> bool {
     match pred {
         BytesPred::Eq(rhs) => val == rhs.as_ref(),
         BytesPred::NotEq(rhs) => val != rhs.as_ref(),
-        BytesPred::Range { lower, upper } => {
-            let lo_ok = match lower {
-                None => true,
-                Some((lo, true)) => val >= lo.as_ref(),
-                Some((lo, false)) => val > lo.as_ref(),
-            };
-            let hi_ok = match upper {
-                None => true,
-                Some((hi, true)) => val <= hi.as_ref(),
-                Some((hi, false)) => val < hi.as_ref(),
-            };
-            lo_ok && hi_ok
-        }
+        BytesPred::Range { lower, upper } => match_bytes_range(val, lower.as_ref(), upper.as_ref()),
         BytesPred::In(set) => set.binary_search_by(|b| b.as_ref().cmp(val)).is_ok(),
         BytesPred::NotIn(set) => set.binary_search_by(|b| b.as_ref().cmp(val)).is_err(),
         BytesPred::StartsWith(prefix) => val.starts_with(prefix.as_ref()),
@@ -777,38 +725,228 @@ fn eval_bytes_pred(val: &[u8], pred: &BytesPred) -> bool {
     }
 }
 
+#[inline]
+fn match_bytes_range(
+    val: &[u8],
+    lower: Option<&(bytes::Bytes, bool)>,
+    upper: Option<&(bytes::Bytes, bool)>,
+) -> bool {
+    let lo_ok = match lower {
+        None => true,
+        Some((lo, true)) => val >= lo.as_ref(),
+        Some((lo, false)) => val > lo.as_ref(),
+    };
+    let hi_ok = match upper {
+        None => true,
+        Some((hi, true)) => val <= hi.as_ref(),
+        Some((hi, false)) => val < hi.as_ref(),
+    };
+    lo_ok && hi_ok
+}
+
+fn eval_byte_array<T: ByteArrayType>(
+    array: &GenericByteArray<T>,
+    ancestor: Option<&NullBuffer>,
+    null_allowed: bool,
+    pred: &BytesPred,
+) -> BooleanBuffer
+where
+    T::Native: AsRef<[u8]>,
+{
+    let nulls = WordValidity {
+        own: array.nulls(),
+        ancestor,
+        null_allowed,
+    };
+    if let Some(want_empty) = empty_comparison(pred) {
+        // The offsets are already sliced to this window (including the
+        // terminal offset), so comparing neighbors doesn't touch value bytes.
+        let offsets = array.value_offsets();
+        return eval_byte_matches(array.len(), nulls, |i| {
+            (offsets[i] == offsets[i + 1]) == want_empty
+        });
+    }
+    eval_bytes_slice(array.len(), nulls, pred, |i| array.value(i).as_ref())
+}
+
+fn eval_byte_views<T: ByteViewType + ?Sized>(
+    array: &GenericByteViewArray<T>,
+    ancestor: Option<&NullBuffer>,
+    null_allowed: bool,
+    pred: &BytesPred,
+) -> BooleanBuffer
+where
+    T::Native: AsRef<[u8]>,
+{
+    let nulls = WordValidity {
+        own: array.nulls(),
+        ancestor,
+        null_allowed,
+    };
+    if let Some(want_empty) = empty_comparison(pred) {
+        // Inline and external views both store byte length in the low 32 bits.
+        return eval_words(array.views(), nulls, |v| {
+            ((v & u128::from(u32::MAX)) == 0) == want_empty
+        });
+    }
+    eval_bytes_slice(array.len(), nulls, pred, |i| array.value(i).as_ref())
+}
+
+fn empty_comparison(pred: &BytesPred) -> Option<bool> {
+    match pred {
+        BytesPred::Eq(rhs) if rhs.is_empty() => Some(true),
+        BytesPred::NotEq(rhs) if rhs.is_empty() => Some(false),
+        _ => None,
+    }
+}
+
 fn eval_bytes_slice<'a>(
     len: usize,
-    own_nulls: Option<&NullBuffer>,
-    ancestor_nulls: Option<&NullBuffer>,
-    null_allowed: bool,
+    nulls: WordValidity<'_>,
     pred: &BytesPred,
     get: impl Fn(usize) -> &'a [u8],
 ) -> BooleanBuffer {
-    let mut b = BooleanBufferBuilder::new(len);
-    match NullBuffer::union(own_nulls, ancestor_nulls) {
-        None => {
-            for i in 0..len {
-                b.append(eval_bytes_pred(get(i), pred));
-            }
+    match pred {
+        BytesPred::Eq(rhs) => eval_byte_matches(len, nulls, |i| get(i) == rhs.as_ref()),
+        BytesPred::NotEq(rhs) => eval_byte_matches(len, nulls, |i| get(i) != rhs.as_ref()),
+        BytesPred::Range { lower, upper } => eval_byte_matches(len, nulls, |i| {
+            match_bytes_range(get(i), lower.as_ref(), upper.as_ref())
+        }),
+        BytesPred::In(set) => eval_byte_matches(len, nulls, |i| {
+            let val = get(i);
+            set.binary_search_by(|b| b.as_ref().cmp(val)).is_ok()
+        }),
+        BytesPred::NotIn(set) => eval_byte_matches(len, nulls, |i| {
+            let val = get(i);
+            set.binary_search_by(|b| b.as_ref().cmp(val)).is_err()
+        }),
+        BytesPred::StartsWith(prefix) => {
+            eval_byte_matches(len, nulls, |i| get(i).starts_with(prefix))
         }
-        Some(valid) => {
-            for i in 0..len {
-                if valid.is_null(i) {
-                    b.append(null_allowed);
-                } else {
-                    b.append(eval_bytes_pred(get(i), pred));
-                }
-            }
-        }
+        BytesPred::EndsWith(suffix) => eval_byte_matches(len, nulls, |i| get(i).ends_with(suffix)),
     }
-    b.finish()
+}
+
+#[inline]
+fn eval_byte_matches(
+    len: usize,
+    nulls: WordValidity<'_>,
+    matches: impl Fn(usize) -> bool,
+) -> BooleanBuffer {
+    let pack = |start, count| {
+        (0..count).fold(0, |word, bit| {
+            word | (u64::from(matches(start + bit)) << bit)
+        })
+    };
+    let full = len / 64;
+    let tail = len % 64;
+    let mut words = Vec::with_capacity(len.div_ceil(64));
+    words.extend((0..full).map(|i| pack(i * 64, 64)));
+    if tail != 0 {
+        words.push(pack(full * 64, tail));
+    }
+    // Arrow byte values at null slots are well-defined; replace their results
+    // with null_allowed, honoring both independently sliced validity bitmaps.
+    if nulls.own.is_some() || nulls.ancestor.is_some() {
+        apply_word_validity(&mut words, nulls, len);
+    }
+    #[cfg(target_endian = "big")]
+    for word in &mut words {
+        *word = word.to_le();
+    }
+    BooleanBuffer::new(Buffer::from(words), 0, len)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::filter::compile::F16;
+    use bytes::Bytes;
+
+    use crate::filter::compile::{F16, PruningCapabilities, ResolvedTarget};
+
+    #[test]
+    fn byte_masks_match_row_evaluation_on_sliced_arrays() {
+        let pattern = [
+            Some(""),
+            Some("é"),
+            None,
+            Some("a long external view"),
+            Some("ab"),
+        ];
+        let text: Vec<_> = (0..149)
+            .map(|i| pattern[(i ^ (i / 7)) % pattern.len()])
+            .collect();
+        let bytes = || text.iter().map(|s| s.map(str::as_bytes));
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from_iter(text.iter().copied())),
+            Arc::new(LargeStringArray::from_iter(text.iter().copied())),
+            Arc::new(StringViewArray::from_iter(text.iter().copied())),
+            Arc::new(BinaryArray::from_iter(bytes())),
+            Arc::new(LargeBinaryArray::from_iter(bytes())),
+            Arc::new(BinaryViewArray::from_iter(bytes())),
+        ];
+        let b = Bytes::from_static;
+        let preds = [
+            BytesPred::Eq(Bytes::new()),
+            BytesPred::NotEq(Bytes::new()),
+            BytesPred::Eq(b(b"ab")),
+            BytesPred::NotEq(b(b"ab")),
+            BytesPred::Range {
+                lower: Some((b(b"a"), false)),
+                upper: Some((b(b"ab"), true)),
+            },
+            BytesPred::In(vec![Bytes::new(), b(b"ab")]),
+            BytesPred::NotIn(vec![Bytes::new(), b(b"ab")]),
+            BytesPred::StartsWith(b(b"a")),
+            BytesPred::EndsWith(b(b"view")),
+        ];
+        let parent = NullBuffer::new((0..149).map(|i| i % 7 != 1).collect());
+        for array in arrays {
+            for pred in &preds {
+                let mut compiled = CompiledColumnPredicate {
+                    target: ResolvedTarget {
+                        leaf: 0,
+                        root_index: 0,
+                        struct_path: Vec::new(),
+                        has_nullable_struct_ancestor: false,
+                        arrow_type: array.data_type().clone(),
+                        lossy: None,
+                    },
+                    predicate: TypedPredicate::Bytes(pred.clone()),
+                    null_allowed: false,
+                    capabilities: PruningCapabilities::NONE,
+                };
+                for (offset, len) in [(0, 0), (1, 1), (3, 63), (7, 64), (9, 65), (11, 129)] {
+                    let sliced = array.slice(offset, len);
+                    let validity = parent.slice(offset + 2, len);
+                    for ancestor in [None, Some(&validity)] {
+                        for null_allowed in [false, true] {
+                            compiled.null_allowed = null_allowed;
+                            let expected: BooleanBuffer = (0..len)
+                                .map(|i| {
+                                    if ancestor.is_some_and(|n| n.is_null(i)) {
+                                        null_allowed
+                                    } else {
+                                        text[offset + i].map_or(null_allowed, |s| {
+                                            eval_bytes_pred(s.as_bytes(), pred)
+                                        })
+                                    }
+                                })
+                                .collect();
+                            let got = eval_column_predicate(sliced.as_ref(), ancestor, &compiled)
+                                .unwrap();
+                            assert_eq!(
+                                got,
+                                expected,
+                                "{:?} {pred:?} offset={offset} len={len} null_allowed={null_allowed}",
+                                array.data_type()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     fn check_windows<T: ArrowPrimitiveType>(
         pattern: &[T::Native],
