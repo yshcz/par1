@@ -7,7 +7,7 @@
 //! `+0.0` and `-0.0` bit patterns so SQL `-0.0 == +0.0` equality never falsely
 //! excludes a row group.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use arrow_buffer::i256;
 use par1_format::bloom_filter::Sbbf;
@@ -18,11 +18,8 @@ use par1_format::types::{LogicalType, SortOrder, Type as PhysicalType};
 use par1_kernel::bloom::hash_bytes;
 
 use crate::filter::ScalarValue;
-use crate::filter::compile::{
-    BytesPred, CompiledColumnPredicate, CompiledFilter, CompiledFilters, F16, FloatPred, OrdPred,
-    TypedPredicate,
-};
-use crate::pruning::trust::is_decimal_column;
+use crate::filter::compile::{CompiledColumnPredicate, CompiledFilters, TypedPredicate};
+use crate::metadata::value_types::{F16, is_decimal_column};
 
 /// Maximum `IN (...)` set cardinality probed against a bloom filter.
 pub(crate) const MAX_BLOOM_IN_VALUES: usize = 100;
@@ -65,69 +62,21 @@ pub(crate) fn check_bloom_filter_impl(
         PhysicalType::BOOLEAN => Err(invalid(
             "Bloom filters are not supported for BOOLEAN columns".to_string(),
         )),
+        PhysicalType::INT32 if unsigned => {
+            let v: u32 = scalar_int(value, "unsigned INT32")?;
+            Ok(probe_bytes(filter, &v.to_le_bytes()))
+        }
         PhysicalType::INT32 => {
-            let bytes = if unsigned {
-                let v: u32 = match *value {
-                    ScalarValue::Int32(x) => u32::try_from(x),
-                    ScalarValue::Int64(x) => u32::try_from(x),
-                    ScalarValue::Int128(x) => u32::try_from(x),
-                    _ => {
-                        return Err(invalid(format!(
-                            "Scalar {value:?} does not match unsigned INT32 column"
-                        )));
-                    }
-                }
-                .map_err(|_| {
-                    invalid(format!("Scalar {value:?} out of range for unsigned INT32"))
-                })?;
-                v.to_le_bytes()
-            } else {
-                let v: i32 = match *value {
-                    ScalarValue::Int32(x) => Ok(x),
-                    ScalarValue::Int64(x) => i32::try_from(x).map_err(|_| ()),
-                    ScalarValue::Int128(x) => i32::try_from(x).map_err(|_| ()),
-                    _ => {
-                        return Err(invalid(format!(
-                            "Scalar {value:?} does not match INT32 column"
-                        )));
-                    }
-                }
-                .map_err(|()| invalid(format!("Scalar {value:?} out of range for INT32")))?;
-                v.to_le_bytes()
-            };
-            Ok(probe_bytes(filter, &bytes))
+            let v: i32 = scalar_int(value, "INT32")?;
+            Ok(probe_bytes(filter, &v.to_le_bytes()))
+        }
+        PhysicalType::INT64 if unsigned => {
+            let v: u64 = scalar_int(value, "unsigned INT64")?;
+            Ok(probe_bytes(filter, &v.to_le_bytes()))
         }
         PhysicalType::INT64 => {
-            let bytes = if unsigned {
-                let v: u64 = match *value {
-                    ScalarValue::Int32(x) => u64::try_from(x),
-                    ScalarValue::Int64(x) => u64::try_from(x),
-                    ScalarValue::Int128(x) => u64::try_from(x),
-                    _ => {
-                        return Err(invalid(format!(
-                            "Scalar {value:?} does not match unsigned INT64 column"
-                        )));
-                    }
-                }
-                .map_err(|_| {
-                    invalid(format!("Scalar {value:?} out of range for unsigned INT64"))
-                })?;
-                v.to_le_bytes()
-            } else {
-                let v: i64 = match *value {
-                    ScalarValue::Int32(x) => Ok(i64::from(x)),
-                    ScalarValue::Int64(x) => Ok(x),
-                    ScalarValue::Int128(x) => i64::try_from(x).map_err(|_| ()),
-                    _ => {
-                        return Err(invalid(format!(
-                            "Scalar {value:?} does not match INT64 column"
-                        )));
-                    }
-                }
-                .map_err(|()| invalid(format!("Scalar {value:?} out of range for INT64")))?;
-                v.to_le_bytes()
-            };
-            Ok(probe_bytes(filter, &bytes))
+            let v: i64 = scalar_int(value, "INT64")?;
+            Ok(probe_bytes(filter, &v.to_le_bytes()))
         }
         PhysicalType::FLOAT => match *value {
             ScalarValue::Float32(v) => Ok(probe_f32(filter, v)),
@@ -167,35 +116,24 @@ pub(crate) fn check_bloom_filter_impl(
                 })?;
 
             if matches!(descr.logical_type(), Some(LogicalType::Float16)) && expected == 2 {
+                // An `f32` widens to `f64` exactly, so one path serves both.
+                let wide = match *value {
+                    ScalarValue::Float32(v) => Some(f64::from(v)),
+                    ScalarValue::Float64(v) => Some(v),
+                    _ => None,
+                };
+                if let Some(v) = wide {
+                    if v.is_nan() {
+                        return Ok(true);
+                    }
+                    if v == 0.0 {
+                        return Ok(probe_f16(filter, F16::ZERO));
+                    }
+                    let f16 = F16::from_f64(v);
+                    // A value `f16` cannot represent equals no stored value.
+                    return Ok(f16.to_f64() == v && probe_f16(filter, f16));
+                }
                 return match value {
-                    ScalarValue::Float32(v) => {
-                        if v.is_nan() {
-                            return Ok(true);
-                        }
-                        if *v == 0.0 {
-                            return Ok(probe_f16(filter, F16::ZERO));
-                        }
-                        let f16 = F16::from_f32(*v);
-                        if f16.to_f32() != *v {
-                            // Non-representable f32 cannot equal any stored f16 value.
-                            return Ok(false);
-                        }
-                        Ok(probe_f16(filter, f16))
-                    }
-                    ScalarValue::Float64(v) => {
-                        if v.is_nan() {
-                            return Ok(true);
-                        }
-                        if *v == 0.0 {
-                            return Ok(probe_f16(filter, F16::ZERO));
-                        }
-                        let f16 = F16::from_f64(*v);
-                        if f16.to_f64() != *v {
-                            // Non-representable f64 cannot equal any stored f16 value.
-                            return Ok(false);
-                        }
-                        Ok(probe_f16(filter, f16))
-                    }
                     ScalarValue::Bytes(b) if b.len() == 2 => {
                         let f16 = F16::from_le_bytes([b[0], b[1]]);
                         Ok(probe_f16(filter, f16))
@@ -212,27 +150,12 @@ pub(crate) fn check_bloom_filter_impl(
                     "FIXED_LEN_BYTE_ARRAY({expected}) bloom probe requires {expected} bytes, got {}",
                     b.len()
                 ))),
-                ScalarValue::Int32(v) if is_decimal_column(descr) => {
-                    let encoded = encode_be_signed_fixed(i256::from_i128(i128::from(*v)), expected)
-                        .ok_or_else(|| {
-                            invalid(format!(
-                                "Decimal value {v} does not fit in FIXED_LEN_BYTE_ARRAY({expected})"
-                            ))
-                        })?;
-                    Ok(probe_bytes(filter, &encoded))
-                }
-                ScalarValue::Int64(v) if is_decimal_column(descr) => {
-                    let encoded = encode_be_signed_fixed(i256::from_i128(i128::from(*v)), expected)
-                        .ok_or_else(|| {
-                            invalid(format!(
-                                "Decimal value {v} does not fit in FIXED_LEN_BYTE_ARRAY({expected})"
-                            ))
-                        })?;
-                    Ok(probe_bytes(filter, &encoded))
-                }
-                ScalarValue::Int128(v) if is_decimal_column(descr) => {
-                    let encoded = encode_be_signed_fixed(i256::from_i128(*v), expected)
-                        .ok_or_else(|| {
+                ScalarValue::Int32(_) | ScalarValue::Int64(_) | ScalarValue::Int128(_)
+                    if is_decimal_column(descr) =>
+                {
+                    let v: i128 = scalar_int(value, "DECIMAL")?;
+                    let encoded =
+                        encode_be_signed_fixed(i256::from_i128(v), expected).ok_or_else(|| {
                             invalid(format!(
                                 "Decimal value {v} does not fit in FIXED_LEN_BYTE_ARRAY({expected})"
                             ))
@@ -247,31 +170,21 @@ pub(crate) fn check_bloom_filter_impl(
     }
 }
 
-/// Collects active (non-skipped) static single-column predicates, intersecting
-/// consecutive predicates on the same leaf when possible so tighter static
-/// conjunctions (e.g. `x IN (1, 2) AND x IN (2, 3)`) produce fewer Bloom probes
-/// without ever reviving filters already proven `AllMatched` in `skip_filter`.
-fn active_static_column_predicates(
-    compiled_filters: &CompiledFilters,
-    skip_filter: &[bool],
-) -> Vec<CompiledColumnPredicate> {
-    let mut by_leaf: BTreeMap<usize, Vec<CompiledColumnPredicate>> = BTreeMap::new();
-    for cf in compiled_filters.filters() {
-        if skip_filter.get(cf.id()).copied().unwrap_or(false) {
-            continue;
+/// The integer scalar `value` as the `T` of a `what` column.
+fn scalar_int<T: TryFrom<i128>>(value: &ScalarValue, what: &str) -> Result<T> {
+    let wide = match *value {
+        ScalarValue::Int32(v) => i128::from(v),
+        ScalarValue::Int64(v) => i128::from(v),
+        ScalarValue::Int128(v) => v,
+        _ => {
+            return Err(ParquetError::InvalidInput(format!(
+                "Scalar {value:?} does not match {what} column"
+            )));
         }
-        if let CompiledFilter::Column { compiled, .. } = cf {
-            let entry = by_leaf.entry(compiled.target.leaf).or_default();
-            if let Some(last) = entry.last_mut()
-                && let Some(merged) = last.intersect(compiled)
-            {
-                *last = merged;
-            } else {
-                entry.push(compiled.clone());
-            }
-        }
-    }
-    by_leaf.into_values().flatten().collect()
+    };
+    T::try_from(wide).map_err(|_| {
+        ParquetError::InvalidInput(format!("Scalar {value:?} out of range for {what}"))
+    })
 }
 
 /// Returns sorted, deduplicated Parquet leaf indices in `rg_meta` that have a
@@ -296,19 +209,13 @@ pub(crate) fn bloom_probe_targets(
         }
     };
 
-    for pred in active_static_column_predicates(compiled_filters, skip_filter) {
+    // Merged same-leaf conjunctions (`x IN (1, 2) AND x IN (2, 3)`) need
+    // fewer probes, and never revive a filter that `skip_filter` marks.
+    for pred in compiled_filters.merged_static(skip_filter) {
         consider(&pred);
     }
-    for cf in compiled_filters.filters() {
-        if skip_filter.get(cf.id()).copied().unwrap_or(false) {
-            continue;
-        }
-        if let CompiledFilter::DynamicColumn { source, .. } = cf
-            && let Some(pred) = source.current()
-            && let Ok(Some(compiled)) = cf.compile_dynamic_snapshot(Some(&pred))
-        {
-            consider(&compiled);
-        }
+    for pred in compiled_filters.dynamic_snapshots(skip_filter) {
+        consider(&pred);
     }
 
     leaves.sort_unstable();
@@ -333,21 +240,13 @@ pub(crate) fn eval_bloom_filters(
         return BloomPruningResult::Keep;
     }
 
-    for pred in active_static_column_predicates(compiled_filters, skip_filter) {
+    for pred in compiled_filters.merged_static(skip_filter) {
         if probe_compiled_excluded(rg_meta, schema, filters_by_leaf, &pred) {
             return BloomPruningResult::Excluded;
         }
     }
-
-    for cf in compiled_filters.filters() {
-        if skip_filter.get(cf.id()).copied().unwrap_or(false) {
-            continue;
-        }
-        if let CompiledFilter::DynamicColumn { source, .. } = cf
-            && let Some(pred) = source.current()
-            && let Ok(Some(compiled)) = cf.compile_dynamic_snapshot(Some(&pred))
-            && probe_compiled_excluded(rg_meta, schema, filters_by_leaf, &compiled)
-        {
+    for pred in compiled_filters.dynamic_snapshots(skip_filter) {
+        if probe_compiled_excluded(rg_meta, schema, filters_by_leaf, &pred) {
             return BloomPruningResult::DynamicExcluded;
         }
     }
@@ -389,50 +288,21 @@ fn is_bloom_eligible(pred: &CompiledColumnPredicate, null_count: Option<u64>) ->
     if pred.passes_null() && null_count != Some(0) {
         return false;
     }
-    match &pred.predicate {
-        TypedPredicate::Int32(OrdPred::Eq(_))
-        | TypedPredicate::Date64FromDays(OrdPred::Eq(_))
-        | TypedPredicate::Int64(OrdPred::Eq(_))
-        | TypedPredicate::UInt32(OrdPred::Eq(_))
-        | TypedPredicate::UInt64(OrdPred::Eq(_))
-        | TypedPredicate::Decimal32(OrdPred::Eq(_))
-        | TypedPredicate::Decimal64(OrdPred::Eq(_))
-        | TypedPredicate::Decimal128(OrdPred::Eq(_))
-        | TypedPredicate::Decimal256(OrdPred::Eq(_))
-        | TypedPredicate::Float16(FloatPred::Eq(_))
-        | TypedPredicate::Float32(FloatPred::Eq(_))
-        | TypedPredicate::Float64(FloatPred::Eq(_))
-        | TypedPredicate::Bytes(BytesPred::Eq(_)) => true,
-        TypedPredicate::Int32(OrdPred::In(s)) | TypedPredicate::Date64FromDays(OrdPred::In(s)) => {
-            !s.is_empty() && s.len() <= MAX_BLOOM_IN_VALUES
-        }
-        TypedPredicate::Int64(OrdPred::In(s)) => !s.is_empty() && s.len() <= MAX_BLOOM_IN_VALUES,
-        TypedPredicate::UInt32(OrdPred::In(s)) => !s.is_empty() && s.len() <= MAX_BLOOM_IN_VALUES,
-        TypedPredicate::UInt64(OrdPred::In(s)) => !s.is_empty() && s.len() <= MAX_BLOOM_IN_VALUES,
-        TypedPredicate::Decimal32(OrdPred::In(s)) => {
-            !s.is_empty() && s.len() <= MAX_BLOOM_IN_VALUES
-        }
-        TypedPredicate::Decimal64(OrdPred::In(s)) => {
-            !s.is_empty() && s.len() <= MAX_BLOOM_IN_VALUES
-        }
-        TypedPredicate::Decimal128(OrdPred::In(s)) => {
-            !s.is_empty() && s.len() <= MAX_BLOOM_IN_VALUES
-        }
-        TypedPredicate::Decimal256(OrdPred::In(s)) => {
-            !s.is_empty() && s.len() <= MAX_BLOOM_IN_VALUES
-        }
-        TypedPredicate::Float16(FloatPred::In(s)) => {
-            !s.is_empty() && s.len() <= MAX_BLOOM_IN_VALUES
-        }
-        TypedPredicate::Float32(FloatPred::In(s)) => {
-            !s.is_empty() && s.len() <= MAX_BLOOM_IN_VALUES
-        }
-        TypedPredicate::Float64(FloatPred::In(s)) => {
-            !s.is_empty() && s.len() <= MAX_BLOOM_IN_VALUES
-        }
-        TypedPredicate::Bytes(BytesPred::In(s)) => !s.is_empty() && s.len() <= MAX_BLOOM_IN_VALUES,
-        _ => false,
-    }
+    // A narrow integer is stored widened and a boolean has no filter: an
+    // `Eq` or `In` of either is never probed.
+    let probed = !matches!(
+        pred.predicate,
+        TypedPredicate::Bool(_)
+            | TypedPredicate::Int8(_)
+            | TypedPredicate::Int16(_)
+            | TypedPredicate::UInt8(_)
+            | TypedPredicate::UInt16(_)
+    );
+    probed
+        && pred
+            .predicate
+            .point_count()
+            .is_some_and(|n| (1..=MAX_BLOOM_IN_VALUES).contains(&n))
 }
 
 /// Returns `true` if ANY candidate value of `pred` hits `sbbf` (or cannot be
@@ -442,102 +312,37 @@ fn eval_bloom_predicate_any_hit(
     descr: &ColumnDescriptor,
     pred: &TypedPredicate,
 ) -> bool {
+    /// Whether `hit` holds for any of `points`, the values of an `Eq` or
+    /// `In`; `true` for a predicate of another kind, which has none.
+    fn any<T>(points: Option<&[T]>, hit: impl Fn(&T) -> bool) -> bool {
+        points.is_none_or(|points| points.iter().any(hit))
+    }
     let phys = descr.physical_type();
+    let type_length = descr.type_length();
+    let decimal = |v: i256| probe_decimal(sbbf, phys, type_length, v);
     match pred {
-        TypedPredicate::Int32(OrdPred::Eq(v)) | TypedPredicate::Date64FromDays(OrdPred::Eq(v)) => {
-            if phys == PhysicalType::INT32 {
-                probe_bytes(sbbf, &v.to_le_bytes())
-            } else {
-                true
-            }
+        TypedPredicate::Int32(p) | TypedPredicate::Date64FromDays(p) => {
+            phys != PhysicalType::INT32 || any(p.points(), |v| probe_bytes(sbbf, &v.to_le_bytes()))
         }
-        TypedPredicate::Int32(OrdPred::In(s)) | TypedPredicate::Date64FromDays(OrdPred::In(s)) => {
-            if phys == PhysicalType::INT32 {
-                s.iter().any(|v| probe_bytes(sbbf, &v.to_le_bytes()))
-            } else {
-                true
-            }
+        TypedPredicate::Int64(p) => any(p.points(), |&v| probe_int64_physical(sbbf, phys, v)),
+        TypedPredicate::UInt32(p) => {
+            phys != PhysicalType::INT32 || any(p.points(), |v| probe_bytes(sbbf, &v.to_le_bytes()))
         }
-        TypedPredicate::Int64(OrdPred::Eq(v)) => probe_int64_physical(sbbf, phys, *v),
-        TypedPredicate::Int64(OrdPred::In(s)) => {
-            s.iter().any(|&v| probe_int64_physical(sbbf, phys, v))
+        TypedPredicate::UInt64(p) => {
+            phys != PhysicalType::INT64 || any(p.points(), |v| probe_bytes(sbbf, &v.to_le_bytes()))
         }
-        TypedPredicate::UInt32(OrdPred::Eq(v)) => {
-            if phys == PhysicalType::INT32 {
-                probe_bytes(sbbf, &v.to_le_bytes())
-            } else {
-                true
-            }
+        TypedPredicate::Float16(p) => any(p.points(), |&v| probe_f16(sbbf, v)),
+        TypedPredicate::Float32(p) => any(p.points(), |&v| probe_f32(sbbf, v)),
+        TypedPredicate::Float64(p) => any(p.points(), |&v| probe_f64(sbbf, v)),
+        TypedPredicate::Decimal32(p) => {
+            any(p.points(), |&v| decimal(i256::from_i128(i128::from(v))))
         }
-        TypedPredicate::UInt32(OrdPred::In(s)) => {
-            if phys == PhysicalType::INT32 {
-                s.iter().any(|v| probe_bytes(sbbf, &v.to_le_bytes()))
-            } else {
-                true
-            }
+        TypedPredicate::Decimal64(p) => {
+            any(p.points(), |&v| decimal(i256::from_i128(i128::from(v))))
         }
-        TypedPredicate::UInt64(OrdPred::Eq(v)) => {
-            if phys == PhysicalType::INT64 {
-                probe_bytes(sbbf, &v.to_le_bytes())
-            } else {
-                true
-            }
-        }
-        TypedPredicate::UInt64(OrdPred::In(s)) => {
-            if phys == PhysicalType::INT64 {
-                s.iter().any(|v| probe_bytes(sbbf, &v.to_le_bytes()))
-            } else {
-                true
-            }
-        }
-        TypedPredicate::Float16(FloatPred::Eq(v)) => probe_f16(sbbf, *v),
-        TypedPredicate::Float16(FloatPred::In(s)) => s.iter().any(|&v| probe_f16(sbbf, v)),
-        TypedPredicate::Float32(FloatPred::Eq(v)) => probe_f32(sbbf, *v),
-        TypedPredicate::Float32(FloatPred::In(s)) => s.iter().any(|&v| probe_f32(sbbf, v)),
-        TypedPredicate::Float64(FloatPred::Eq(v)) => probe_f64(sbbf, *v),
-        TypedPredicate::Float64(FloatPred::In(s)) => s.iter().any(|&v| probe_f64(sbbf, v)),
-        TypedPredicate::Decimal32(OrdPred::Eq(v)) => probe_decimal(
-            sbbf,
-            phys,
-            descr.type_length(),
-            i256::from_i128(i128::from(*v)),
-        ),
-        TypedPredicate::Decimal32(OrdPred::In(s)) => s.iter().any(|&v| {
-            probe_decimal(
-                sbbf,
-                phys,
-                descr.type_length(),
-                i256::from_i128(i128::from(v)),
-            )
-        }),
-        TypedPredicate::Decimal64(OrdPred::Eq(v)) => probe_decimal(
-            sbbf,
-            phys,
-            descr.type_length(),
-            i256::from_i128(i128::from(*v)),
-        ),
-        TypedPredicate::Decimal64(OrdPred::In(s)) => s.iter().any(|&v| {
-            probe_decimal(
-                sbbf,
-                phys,
-                descr.type_length(),
-                i256::from_i128(i128::from(v)),
-            )
-        }),
-        TypedPredicate::Decimal128(OrdPred::Eq(v)) => {
-            probe_decimal(sbbf, phys, descr.type_length(), i256::from_i128(*v))
-        }
-        TypedPredicate::Decimal128(OrdPred::In(s)) => s
-            .iter()
-            .any(|&v| probe_decimal(sbbf, phys, descr.type_length(), i256::from_i128(v))),
-        TypedPredicate::Decimal256(OrdPred::Eq(v)) => {
-            probe_decimal(sbbf, phys, descr.type_length(), *v)
-        }
-        TypedPredicate::Decimal256(OrdPred::In(s)) => s
-            .iter()
-            .any(|&v| probe_decimal(sbbf, phys, descr.type_length(), v)),
-        TypedPredicate::Bytes(BytesPred::Eq(b)) => probe_bytes(sbbf, b.as_ref()),
-        TypedPredicate::Bytes(BytesPred::In(s)) => s.iter().any(|b| probe_bytes(sbbf, b.as_ref())),
+        TypedPredicate::Decimal128(p) => any(p.points(), |&v| decimal(i256::from_i128(v))),
+        TypedPredicate::Decimal256(p) => any(p.points(), |&v| decimal(v)),
+        TypedPredicate::Bytes(p) => any(p.points(), |b| probe_bytes(sbbf, b.as_ref())),
         // Narrow ints have `can_prune_bloom == false` due to wrapping; any
         // unexpected variant conservatively reports hit (`true`).
         _ => true,
@@ -562,40 +367,28 @@ fn probe_int64_physical(filter: &Sbbf, physical: PhysicalType, v: i64) -> bool {
     }
 }
 
-#[inline]
-fn probe_f16(filter: &Sbbf, v: F16) -> bool {
-    if v.is_nan() {
-        return true;
-    }
-    if v == F16::ZERO {
-        return probe_bytes(filter, &F16::ZERO.to_le_bytes())
-            || probe_bytes(filter, &F16::NEG_ZERO.to_le_bytes());
-    }
-    probe_bytes(filter, &v.to_le_bytes())
+/// Defines the probe of a float: a NaN always hits, and a zero hits if the
+/// encoding of either zero does.
+macro_rules! probe_float {
+    ($($name:ident: $float:ty, $zero:expr, $neg_zero:expr;)*) => {$(
+        #[inline]
+        fn $name(filter: &Sbbf, v: $float) -> bool {
+            if v.is_nan() {
+                return true;
+            }
+            if v == $zero {
+                return probe_bytes(filter, &$zero.to_le_bytes())
+                    || probe_bytes(filter, &$neg_zero.to_le_bytes());
+            }
+            probe_bytes(filter, &v.to_le_bytes())
+        }
+    )*};
 }
 
-#[inline]
-fn probe_f32(filter: &Sbbf, v: f32) -> bool {
-    if v.is_nan() {
-        return true;
-    }
-    if v == 0.0 {
-        return probe_bytes(filter, &0.0f32.to_le_bytes())
-            || probe_bytes(filter, &(-0.0f32).to_le_bytes());
-    }
-    probe_bytes(filter, &v.to_le_bytes())
-}
-
-#[inline]
-fn probe_f64(filter: &Sbbf, v: f64) -> bool {
-    if v.is_nan() {
-        return true;
-    }
-    if v == 0.0 {
-        return probe_bytes(filter, &0.0f64.to_le_bytes())
-            || probe_bytes(filter, &(-0.0f64).to_le_bytes());
-    }
-    probe_bytes(filter, &v.to_le_bytes())
+probe_float! {
+    probe_f16: F16, F16::ZERO, F16::NEG_ZERO;
+    probe_f32: f32, 0.0f32, -0.0f32;
+    probe_f64: f64, 0.0f64, -0.0f64;
 }
 
 fn probe_decimal(sbbf: &Sbbf, physical: PhysicalType, type_length: Option<i32>, val: i256) -> bool {

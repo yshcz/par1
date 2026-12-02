@@ -124,7 +124,7 @@ pub(crate) fn eval_row_group_stats(
         };
         let descr = schema.column(leaf);
         let resolved = resolve_row_group_stats(file_meta, leaf, descr, chunk, policy);
-        if eval_stats_predicate(&merged, &resolved) == PruningResult::AllExcluded {
+        if eval_stats_predicate(merged, &resolved) == PruningResult::AllExcluded {
             return RowGroupStatsEval {
                 outcome: RowGroupStatsOutcome::Excluded,
                 matched_filters,
@@ -158,13 +158,12 @@ pub(crate) fn eval_row_group_stats(
                     }
                 }
             }
-            CompiledFilter::DynamicColumn { target, source, .. } => {
+            CompiledFilter::DynamicColumn { target, .. } => {
                 // Dynamic filters may tighten later, so they never allow
                 // proving RG-wide `AllMatched`; a snapshot that proves
                 // `AllExcluded` is sound because dynamic bounds only tighten.
                 all_matched = false;
-                if let Some(pred) = source.current()
-                    && let Ok(Some(compiled)) = filter.compile_dynamic_snapshot(Some(&pred))
+                if let Some(compiled) = filter.dynamic_snapshot()
                     && let Some(chunk) = rg_meta.columns.get(target.leaf)
                 {
                     let descr = schema.column(target.leaf);
@@ -184,7 +183,7 @@ pub(crate) fn eval_row_group_stats(
         }
     }
 
-    let outcome = if all_matched && !compiled_filters.has_opaque_or_dynamic() {
+    let outcome = if all_matched {
         RowGroupStatsOutcome::AllMatched
     } else {
         RowGroupStatsOutcome::Partial
