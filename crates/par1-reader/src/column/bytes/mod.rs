@@ -26,6 +26,7 @@ use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::decode_bytes::{decode_offsets, decode_views_long, skip, view_of};
 use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::{spread_in_place, spread_offsets_in_place};
+use par1_kernel::utf8::validate_run;
 
 use super::value::{
     Batch, ByteValues, DictEmit, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage,
@@ -129,24 +130,103 @@ pub(super) fn max_offset<O: OffsetSizeTrait>() -> usize {
     }
 }
 
+fn invalid_utf8() -> ParquetError {
+    ParquetError::General("invalid UTF-8 in string column".to_string())
+}
+
+#[derive(Clone, Copy)]
+enum Utf8Check {
+    None,
+    Immediate,
+    Run,
+}
+
+impl Utf8Check {
+    fn immediate(utf8: bool) -> Self {
+        if utf8 { Self::Immediate } else { Self::None }
+    }
+
+    fn run(utf8: bool) -> Self {
+        if utf8 { Self::Run } else { Self::None }
+    }
+}
+
+#[derive(Default)]
+struct Utf8Run(Option<(usize, usize)>);
+
+impl Utf8Run {
+    #[inline]
+    fn flush(&mut self, data: &[u8]) -> Result<()> {
+        if let Some((start, end)) = self.0.take()
+            && !validate_run(&data[start..end])
+        {
+            return Err(invalid_utf8());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn extend(&mut self, start: usize, end: usize) {
+        if let Some((_, prev_end)) = self.0.as_mut() {
+            debug_assert_eq!(*prev_end, start);
+            *prev_end = end;
+        } else {
+            self.0 = Some((start, end));
+        }
+    }
+}
+
 /// `PLAIN` `BYTE_ARRAY` selective scan (`PlainSelect`):
 /// - Coalesces consecutive all-zero 64-bit mask words into [`skip`].
 /// - For unselected rows in non-zero words, jumps `pos += 4 + len` without
 ///   copying bytes or validating UTF-8.
-/// - Invokes `on_null` / `on_valid(section_offset, slice)` only for selected
-///   rows; stops and rewinds `levels` if `on_valid` returns [`DictEmit::Stop`].
+/// - Invokes `emit` only for selected rows and rewinds `levels` on [`DictEmit::Stop`].
+/// - Validates runs of accepted values when `validate_utf8` is set; ASCII length
+///   prefixes between strings guarantee their internal UTF-8 boundaries.
 #[expect(
     clippy::too_many_arguments,
     reason = "shared PLAIN byte-array selective scan reusing chunk scratch"
 )]
 pub(super) fn select_plain_bytes(
     nullable: bool,
+    validate_utf8: bool,
     levels: &mut LevelDecoder<'_>,
     data: &[u8],
     pos: &mut usize,
     sel: &MaskSlice<'_>,
     scratch: &mut BooleanBufferBuilder,
     batch: &mut Batch,
+    emit: impl FnMut(Option<(usize, &[u8])>) -> Result<DictEmit>,
+) -> Result<usize> {
+    let mut pending = Utf8Run::default();
+    let result = select_plain_bytes_inner(
+        nullable,
+        validate_utf8,
+        levels,
+        data,
+        pos,
+        sel,
+        scratch,
+        batch,
+        &mut pending,
+        emit,
+    );
+    // A later framing, level or emit error cannot hide an earlier invalid value.
+    pending.flush(data)?;
+    result
+}
+
+#[expect(clippy::too_many_arguments, reason = "shared selective scan state")]
+fn select_plain_bytes_inner(
+    nullable: bool,
+    validate_utf8: bool,
+    levels: &mut LevelDecoder<'_>,
+    data: &[u8],
+    pos: &mut usize,
+    sel: &MaskSlice<'_>,
+    scratch: &mut BooleanBufferBuilder,
+    batch: &mut Batch,
+    pending: &mut Utf8Run,
     mut emit: impl FnMut(Option<(usize, &[u8])>) -> Result<DictEmit>,
 ) -> Result<usize> {
     let total = sel.len();
@@ -161,6 +241,7 @@ pub(super) fn select_plain_bytes(
             zero_rows += width;
         }
         if zero_rows > 0 {
+            pending.flush(data)?;
             let valid = if nullable {
                 levels.count_max(zero_rows)?
             } else {
@@ -193,6 +274,7 @@ pub(super) fn select_plain_bytes(
         };
         let valid = v_word.count_ones() as usize;
         if (w & v_word) == 0 {
+            pending.flush(data)?;
             if valid > 0 {
                 *pos += skip(rest(data, *pos), valid)?;
             }
@@ -211,6 +293,9 @@ pub(super) fn select_plain_bytes(
         for i in 0..width {
             let is_valid = ((v_word >> i) & 1) != 0;
             let is_sel = ((w >> i) & 1) != 0;
+            if validate_utf8 && !is_sel {
+                pending.flush(data)?;
+            }
             if !is_valid {
                 if is_sel {
                     let _ = emit(None)?;
@@ -221,10 +306,10 @@ pub(super) fn select_plain_bytes(
             let hdr = data.get(*pos..*pos + 4).ok_or_else(|| {
                 ParquetError::EOF("PLAIN byte array truncated in length prefix".to_string())
             })?;
-            let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+            let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
             let val_start = *pos + 4;
             let val_end = val_start
-                .checked_add(len)
+                .checked_add(len as usize)
                 .filter(|&e| e <= data.len())
                 .ok_or_else(|| {
                     ParquetError::EOF("PLAIN byte array value extends past end of page".to_string())
@@ -233,8 +318,17 @@ pub(super) fn select_plain_bytes(
                 *pos = val_end;
                 continue;
             }
+            let run_start = if validate_utf8 && len & 0x8080_8080 != 0 {
+                pending.flush(data)?;
+                val_start
+            } else {
+                *pos
+            };
             match emit(Some((val_start, &data[val_start..val_end])))? {
                 DictEmit::Continue => {
+                    if validate_utf8 {
+                        pending.extend(run_start, val_end);
+                    }
                     *pos = val_end;
                     out_valid_word |= 1u64 << out_count;
                     out_count += 1;
@@ -249,6 +343,7 @@ pub(super) fn select_plain_bytes(
             batch.append_word(out_valid_word, out_count);
         }
         if let Some(stop_bit) = stopped_at {
+            pending.flush(data)?;
             if let Some(mut lv) = saved_levels {
                 if stop_bit > 0 {
                     lv.skip(stop_bit)?;
@@ -527,12 +622,12 @@ impl<O: OffsetSizeTrait> Offsets<O> {
 
     /// Appends one non-null value slice to `self`, checking `limit` (and
     /// allowing one value up to `max_offset::<O>()` when the batch is empty)
-    /// and validating UTF-8 when `check_utf8` is true.
+    /// and validating UTF-8 immediately or in the caller's run.
     fn push_strict_value(
         &mut self,
         slice: &[u8],
         limit: usize,
-        check_utf8: bool,
+        check_utf8: Utf8Check,
     ) -> Result<DictEmit> {
         let len = slice.len();
         if len > limit.saturating_sub(self.values.len()) {
@@ -545,13 +640,17 @@ impl<O: OffsetSizeTrait> Offsets<O> {
                 )));
             }
         }
-        if check_utf8 && std::str::from_utf8(slice).is_err() {
-            return Err(ParquetError::General(
-                "invalid UTF-8 in string column".to_string(),
-            ));
+        if matches!(check_utf8, Utf8Check::Immediate) && std::str::from_utf8(slice).is_err() {
+            return Err(invalid_utf8());
         }
-        reserve(&mut self.offsets, 1)?;
-        reserve(&mut self.values, len)?;
+        let reserved = reserve(&mut self.offsets, 1).and_then(|()| reserve(&mut self.values, len));
+        if let Err(error) = reserved {
+            // Budget/offset failures precede validation; reserve failures follow it.
+            if matches!(check_utf8, Utf8Check::Run) && !validate_run(slice) {
+                return Err(invalid_utf8());
+            }
+            return Err(error);
+        }
         self.values.extend_from_slice(slice);
         self.offsets.push(O::usize_as(self.values.len()));
         Ok(DictEmit::Continue)
@@ -729,6 +828,7 @@ impl<O: OffsetSizeTrait> ValueDecoder for Offsets<O> {
         let consumed_rows = match values {
             Values::Plain { data, pos } => select_plain_bytes(
                 ctx.nullable,
+                utf8,
                 ctx.levels,
                 data,
                 pos,
@@ -740,7 +840,9 @@ impl<O: OffsetSizeTrait> ValueDecoder for Offsets<O> {
                         self.push_null_slot()?;
                         Ok(DictEmit::Continue)
                     }
-                    Some((_, slice)) => self.push_strict_value(slice, plain_limit, utf8),
+                    Some((_, slice)) => {
+                        self.push_strict_value(slice, plain_limit, Utf8Check::run(utf8))
+                    }
                 },
             )?,
             Values::Encoded(Indices { indices, dict }) => {
@@ -756,7 +858,7 @@ impl<O: OffsetSizeTrait> ValueDecoder for Offsets<O> {
                         let s = dict_offsets[k] as usize;
                         let e = dict_offsets[k + 1] as usize;
                         // Dictionary values were validated when the dictionary page decoded.
-                        self.push_strict_value(&dict_bytes[s..e], built_limit, false)
+                        self.push_strict_value(&dict_bytes[s..e], built_limit, Utf8Check::None)
                     }
                 })?
             }
@@ -777,7 +879,9 @@ impl<O: OffsetSizeTrait> ValueDecoder for Offsets<O> {
                             self.push_null_slot()?;
                             Ok(DictEmit::Continue)
                         }
-                        Some((_, slice)) => self.push_strict_value(slice, limit, utf8),
+                        Some((_, slice)) => {
+                            self.push_strict_value(slice, limit, Utf8Check::immediate(utf8))
+                        }
                     },
                 )?
             }
@@ -913,7 +1017,7 @@ impl Views {
         Ok(idx)
     }
 
-    /// Appends one strict (valid UTF-8 if `self.utf8`) value slice either
+    /// Appends a value (validating UTF-8 when `check_utf8` is set) either
     /// inline, pointing into `page.buffer` (when `section_offset` is `Some`),
     /// or copied into `self.built` (when `section_offset` is `None`).
     fn push_strict_view(
@@ -921,11 +1025,10 @@ impl Views {
         page: &PageCtx<'_>,
         section_offset: Option<usize>,
         slice: &[u8],
+        check_utf8: bool,
     ) -> Result<DictEmit> {
-        if self.utf8 && std::str::from_utf8(slice).is_err() {
-            return Err(ParquetError::General(
-                "invalid UTF-8 in string column".to_string(),
-            ));
+        if check_utf8 && std::str::from_utf8(slice).is_err() {
+            return Err(invalid_utf8());
         }
         reserve(&mut self.views, 1)?;
         if slice.len() <= 12 {
@@ -1275,9 +1378,11 @@ impl ValueDecoder for Views {
     ) -> Result<SelectPage> {
         reserve(&mut self.views, ctx.sel.selected())?;
         let page = ctx.page;
+        let utf8 = self.utf8;
         let consumed_rows = match values {
             Values::Plain { data, pos } => select_plain_bytes(
                 ctx.nullable,
+                utf8,
                 ctx.levels,
                 data,
                 pos,
@@ -1289,7 +1394,16 @@ impl ValueDecoder for Views {
                         self.views.push(0);
                         Ok(DictEmit::Continue)
                     }
-                    Some((at, slice)) => self.push_strict_view(page, Some(at), slice),
+                    Some((at, slice)) => self
+                        .push_strict_view(page, Some(at), slice, false)
+                        .map_err(|error| {
+                            // Views validate before attempting to reserve or append.
+                            if utf8 && !validate_run(slice) {
+                                invalid_utf8()
+                            } else {
+                                error
+                            }
+                        }),
                 },
             )?,
             Values::Encoded(Indices { indices, dict }) => {
@@ -1324,10 +1438,305 @@ impl ValueDecoder for Views {
                         self.views.push(0);
                         Ok(DictEmit::Continue)
                     }
-                    Some((at_opt, slice)) => self.push_strict_view(page, at_opt, slice),
+                    Some((at_opt, slice)) => self.push_strict_view(page, at_opt, slice, utf8),
                 },
             )?,
         };
         Ok(SelectPage::Handled { consumed_rows })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::selection::WindowSelection;
+    use arrow_buffer::BooleanBuffer;
+
+    fn frame(out: &mut Vec<u8>, value: &[u8]) {
+        out.extend_from_slice(&u32::try_from(value.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(value);
+    }
+
+    fn selection(bits: &[bool]) -> WindowSelection {
+        let bits: BooleanBuffer = bits.iter().copied().collect();
+        WindowSelection::from_boolean_buffer(&bits)
+    }
+
+    type ScanOutput = (usize, usize, Vec<Option<Vec<u8>>>, Batch);
+
+    fn scan(
+        data: &[u8],
+        scan_from: usize,
+        keep: &[bool],
+        def: Option<&[u8]>,
+        validate_utf8: bool,
+    ) -> Result<ScanOutput> {
+        let mut levels =
+            LevelDecoder::rle(def.unwrap_or_default(), u8::from(def.is_some())).unwrap();
+        let mut pos = scan_from;
+        let mut batch = Batch::default();
+        let mut emitted = Vec::new();
+        let took = select_plain_bytes(
+            def.is_some(),
+            validate_utf8,
+            &mut levels,
+            data,
+            &mut pos,
+            &selection(keep).as_mask_slice().unwrap(),
+            &mut BooleanBufferBuilder::new(64),
+            &mut batch,
+            |value| {
+                emitted.push(value.map(|(_, bytes)| bytes.to_vec()));
+                Ok(DictEmit::Continue)
+            },
+        )?;
+        Ok((took, pos, emitted, batch))
+    }
+
+    fn assert_invalid_utf8(error: ParquetError) {
+        match error {
+            ParquetError::General(s) => assert_eq!(s, "invalid UTF-8 in string column"),
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn plain_utf8_runs_match_scalar_for_selected_values() {
+        for count in [63, 64, 65, 257] {
+            for nullable in [false, true] {
+                let keep: Vec<_> = (0..count)
+                    .map(|i| match i {
+                        64 if count == 65 => true,
+                        64..=127 => false,
+                        128..=191 => !nullable || i % 2 == 0,
+                        _ => i % 13 != 4,
+                    })
+                    .collect();
+                let values: Vec<_> = (0..count)
+                    .map(|i| {
+                        if nullable && (i % 7 == 0 || ((128..192).contains(&i) && keep[i])) {
+                            None
+                        } else if keep[i] {
+                            let len = [0, 12, 13, 127, 128, 255, 256, 32768][i % 8];
+                            let mut value = vec![b'x'; len];
+                            if len >= 4 {
+                                value[..2].copy_from_slice("é".as_bytes());
+                                value[len - 2..].copy_from_slice("ß".as_bytes());
+                            }
+                            Some(value)
+                        } else {
+                            Some(vec![0xff, 0xc2])
+                        }
+                    })
+                    .collect();
+                let mut data = vec![0xFF; 3];
+                let mut def = Vec::new();
+                for value in &values {
+                    def.extend([2, u8::from(value.is_some())]);
+                    if let Some(value) = value {
+                        frame(&mut data, value);
+                    }
+                }
+                let expected: Vec<_> = values
+                    .into_iter()
+                    .zip(&keep)
+                    .filter(|(_, keep)| **keep)
+                    .map(|(value, _)| {
+                        value.inspect(|value| assert!(std::str::from_utf8(value).is_ok()))
+                    })
+                    .collect();
+                let (took, pos, values, mut batch) =
+                    scan(&data, 3, &keep, nullable.then_some(def.as_slice()), true).unwrap();
+                assert_eq!((took, pos), (count, data.len()));
+                let (slots, validity) = batch.take();
+                assert_eq!(slots, expected.len());
+                assert_eq!(values, expected);
+                for (i, value) in expected.iter().enumerate() {
+                    assert_eq!(
+                        validity.as_ref().is_none_or(|v| v.is_valid(i)),
+                        value.is_some()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_utf8_run_boundaries_do_not_heal_invalid_values() {
+        for len in [127, 128, 255, 256, 32768] {
+            let next = vec![b'x'; len];
+            for (values, keep) in [
+                (
+                    [b"\xc2".as_slice(), next.as_slice(), b"ignored".as_slice()],
+                    [true, true, false],
+                ),
+                (
+                    [b"\xc2".as_slice(), b"\x80".as_slice(), next.as_slice()],
+                    [true, false, true],
+                ),
+                (
+                    [next.as_slice(), b"\xff".as_slice(), b"\x80".as_slice()],
+                    [true, false, true],
+                ),
+            ] {
+                assert!(
+                    values
+                        .iter()
+                        .zip(keep)
+                        .any(|(v, k)| k && std::str::from_utf8(v).is_err())
+                );
+                let mut data = Vec::new();
+                for value in values {
+                    frame(&mut data, value);
+                }
+                let err = scan(&data, 0, &keep, None, true).err().unwrap();
+                assert_invalid_utf8(err);
+                assert!(scan(&data, 0, &keep, None, false).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn plain_utf8_run_flushes_before_later_errors() {
+        let keep = [true, true, false];
+        for (suffix, message) in [
+            (
+                b"\x01\x00".as_slice(),
+                "PLAIN byte array truncated in length prefix",
+            ),
+            (
+                b"\x02\x00\x00\x00x".as_slice(),
+                "PLAIN byte array value extends past end of page",
+            ),
+        ] {
+            for value in [b"valid".as_slice(), b"\xff".as_slice()] {
+                let mut data = Vec::new();
+                frame(&mut data, value);
+                data.extend_from_slice(suffix);
+                let err = scan(&data, 0, &keep, None, true).err().unwrap();
+                if std::str::from_utf8(value).is_ok() {
+                    assert!(matches!(err, ParquetError::EOF(s) if s == message));
+                } else {
+                    assert_invalid_utf8(err);
+                }
+            }
+        }
+        let mut data = Vec::new();
+        for _ in 0..64 {
+            frame(&mut data, b"\xff");
+        }
+        let mut keep = vec![true; 66];
+        keep[65] = false;
+        let def = [2, 1].repeat(64); // the next word runs out of definition levels
+        assert_invalid_utf8(scan(&data, 0, &keep, Some(&def), true).err().unwrap());
+
+        let mut levels = LevelDecoder::rle(&[], 0).unwrap();
+        let mut calls = 0;
+        let err = select_plain_bytes(
+            false,
+            true,
+            &mut levels,
+            &data,
+            &mut 0,
+            &selection(&[true, true, false]).as_mask_slice().unwrap(),
+            &mut BooleanBufferBuilder::new(64),
+            &mut Batch::default(),
+            |_| {
+                calls += 1;
+                if calls == 1 {
+                    Ok(DictEmit::Continue)
+                } else {
+                    Err(ParquetError::General("emit failed".into()))
+                }
+            },
+        )
+        .err()
+        .unwrap();
+        assert_invalid_utf8(err);
+    }
+
+    #[test]
+    fn plain_utf8_stop_validates_accepted_values_and_rewinds_nullable_input() {
+        for first in [b"ok".as_slice(), b"\xff".as_slice()] {
+            let mut data = Vec::new();
+            frame(&mut data, first);
+            let second = data.len();
+            frame(&mut data, b"\xc2");
+            frame(&mut data, b"last");
+            // A selected null has no bytes; the null immediately after Stop
+            // is unselected and checks the level position on resume.
+            let def = [2, 1, 2, 0, 2, 1, 2, 0, 2, 1];
+            let mut levels = LevelDecoder::rle(&def, 1).unwrap();
+            let mut scratch = BooleanBufferBuilder::new(64);
+            let mut pos = 0;
+            let mut batch = Batch::default();
+            let mut offsets = Offsets::<i32>::with_max_bytes(true, first.len());
+            let result = select_plain_bytes(
+                true,
+                true,
+                &mut levels,
+                &data,
+                &mut pos,
+                &selection(&[true, true, true, false, true])
+                    .as_mask_slice()
+                    .unwrap(),
+                &mut scratch,
+                &mut batch,
+                |value| match value {
+                    None => offsets.push_null_slot().map(|()| DictEmit::Continue),
+                    Some((_, bytes)) => {
+                        offsets.push_strict_value(bytes, first.len(), Utf8Check::Run)
+                    }
+                },
+            );
+            if first == b"\xff" {
+                assert_invalid_utf8(result.unwrap_err());
+                continue;
+            }
+            assert_eq!(result.unwrap(), 2);
+            assert_eq!(pos, second);
+            let (n, validity) = batch.take();
+            assert_eq!(n, 2);
+            assert_eq!(validity.unwrap().iter().collect::<Vec<_>>(), [true, false]);
+            let keep = selection(&[true, false, true]);
+            let mask = keep.as_mask_slice().unwrap();
+            let mut seen = Vec::new();
+            let mut trial_pos = pos;
+            let err = select_plain_bytes(
+                true,
+                true,
+                &mut levels.clone(),
+                &data,
+                &mut trial_pos,
+                &mask,
+                &mut scratch,
+                &mut Batch::default(),
+                |value| {
+                    seen.push(value.map(|(offset, slice)| (offset, slice.to_vec())));
+                    Ok(DictEmit::Continue)
+                },
+            )
+            .unwrap_err();
+            assert_invalid_utf8(err);
+            assert_eq!(seen, [Some((second + 4, b"\xc2".to_vec()))]);
+            let mut resumed = Vec::new();
+            let rows = select_plain_bytes(
+                true,
+                false,
+                &mut levels,
+                &data,
+                &mut pos,
+                &mask,
+                &mut scratch,
+                &mut batch,
+                |value| {
+                    resumed.push(value.map(|(_, slice)| slice.to_vec()));
+                    Ok(DictEmit::Continue)
+                },
+            )
+            .unwrap();
+            assert_eq!((rows, pos), (3, data.len()));
+            assert_eq!(resumed, [Some(b"\xc2".to_vec()), Some(b"last".to_vec())]);
+        }
     }
 }

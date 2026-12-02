@@ -840,12 +840,20 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
     let mut s_dict: Vec<Option<Vec<u8>>> = Vec::with_capacity(n);
 
     for i in 0..n {
-        let key = (i % 10) as i32;
+        let key = match i % 10 {
+            0..=2 => 0,
+            5..=6 => 1,
+            _ => 2,
+        };
         k.push(key);
-        // Row with `key == 0` is valid UTF-8; `key == 1` has invalid UTF-8;
-        // other keys have invalid UTF-8 so skipped rows under `key == 0` contain invalid UTF-8!
+        // Short adjacent runs keep the scattered decoder active. Valid runs
+        // include an empty, an inline multibyte and a long external value.
         let bytes = if key == 0 {
-            format!("valid-selected-row-{i:04}-payload-text").into_bytes()
+            match i % 10 {
+                0 => Vec::new(),
+                1 => "é".as_bytes().to_vec(),
+                _ => format!("valid-selected-row-{i:04}-payload-text").into_bytes(),
+            }
         } else if key == 1 {
             let mut b = format!("bad-row-{i:04}-").into_bytes();
             b.extend_from_slice(&[0xFF, 0xFE, b'!', b'-', b'e', b'n', b'd']);
@@ -870,7 +878,7 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
     let batch = RecordBatch::try_new(
         write_schema,
         vec![
-            Arc::new(Int32Array::from(k)),
+            Arc::new(Int32Array::from(k.clone())),
             Arc::new(BinaryArray::from_opt_vec(
                 s_plain.iter().map(|v| v.as_deref()).collect(),
             )),
@@ -893,6 +901,8 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
     let props = WriterProperties::builder()
         .set_dictionary_enabled(false)
         .set_column_dictionary_enabled(ColumnPath::from("s_dict"), true)
+        .set_column_encoding(ColumnPath::from("s_plain"), Encoding::PLAIN)
+        .set_column_encoding(ColumnPath::from("v_plain"), Encoding::PLAIN)
         .set_column_encoding(
             ColumnPath::from("s_dlen"),
             Encoding::DELTA_LENGTH_BYTE_ARRAY,
@@ -941,7 +951,7 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
     .unwrap();
     let dec = FileDecoderBuilder::new(meta_replace)
         .with_projection(proj_all_str)
-        .with_filter(filter_bad)
+        .with_filter(filter_bad.clone())
         .with_pruning(PruningOptions::DECODE_ONLY)
         .build()
         .unwrap();
@@ -965,28 +975,54 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
         null_allowed: false,
     };
     let proj_plain = Projection::Names(vec!["s_plain".into(), "v_plain".into()]);
-    let dec_strict = FileDecoderBuilder::new(meta_strict)
+    let dec_strict = FileDecoderBuilder::new(meta_strict.clone())
         .with_projection(proj_plain)
         .with_filter(filter_valid)
         .with_pruning(PruningOptions::DECODE_ONLY)
         .build()
         .unwrap();
     let got_strict = drive_decoder(dec_strict, &file);
-    let total_rows: usize = got_strict.iter().map(RecordBatch::num_rows).sum();
-    assert_eq!(total_rows, 40);
-    for b in &got_strict {
-        let s = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
-        let v = b
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringViewArray>()
+    let expected: Vec<_> = s_plain
+        .iter()
+        .zip(&k)
+        .filter(|(_, key)| **key == 0)
+        .map(|(bytes, _)| bytes.as_deref().map(|b| std::str::from_utf8(b).unwrap()))
+        .collect();
+    let offsets: Vec<_> = got_strict
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .iter()
+        })
+        .collect();
+    let views: Vec<_> = got_strict
+        .iter()
+        .flat_map(|b| {
+            b.column(1)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap()
+                .iter()
+        })
+        .collect();
+    assert_eq!(offsets, expected);
+    assert_eq!(views, expected);
+
+    for name in ["s_plain", "v_plain"] {
+        let mut reader = FileDecoderBuilder::new(meta_strict.clone())
+            .with_projection(Projection::names([name]))
+            .with_filter(filter_bad.clone())
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .build_reader(&file)
             .unwrap();
-        for row in 0..b.num_rows() {
-            if s.is_valid(row) {
-                assert!(s.value(row).starts_with("valid-selected-row-"));
-                assert_eq!(s.value(row), v.value(row));
-            }
-        }
+        let error = reader.next().unwrap().unwrap_err();
+        assert!(
+            matches!(error, ParquetError::General(ref msg) if msg == "invalid UTF-8 in string column"),
+            "{name}: {error}"
+        );
     }
 }
 
