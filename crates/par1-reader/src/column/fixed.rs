@@ -26,12 +26,16 @@ use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit, MAX_DE
 use par1_kernel::plain::decode_bytes;
 use par1_kernel::rle::{HybridDecoder, RleBoolDecoder};
 use par1_kernel::spread::{Validity, spread_in_place};
+#[cfg(target_endian = "little")]
+use par1_kernel::validity::compact_copy_into;
 
 use super::value::{
     Batch, ByteValues, DictEmit, DictionaryCtx, FlbaValues, Indices, IntValues, Lossy, Never,
     PageCtx, SelectCtx, SelectPage, Slots, ValueDecoder, Values, indices, reserve, rest,
     select_dict_indices,
 };
+#[cfg(target_endian = "little")]
+use crate::compact::for_each_selected_validity;
 use crate::selection::MaskSlice;
 
 fn eof(n: usize, width: usize, len: usize) -> ParquetError {
@@ -124,7 +128,8 @@ pub(super) trait Plain: Send + Sync + 'static {
 
     /// Whether dense scattered PLAIN slices can use the fixed-width gather.
     /// Native values do not need a per-value conversion; keep the existing
-    /// bulk path for types with conversion or validation costs.
+    /// bulk path for types with conversion or validation costs. Returning
+    /// `true` requires [`Self::decode_compacted`] to support the type.
     fn gather_dense_plain(&self) -> bool {
         false
     }
@@ -1182,6 +1187,8 @@ pub(super) struct FixedDict<T> {
 pub(super) struct Fixed<K: Plain, A> {
     kind: K,
     values: Vec<K::T>,
+    #[cfg(target_endian = "little")]
+    nullable_plain: Vec<K::T>,
     scratch: Scratch,
     data_type: DataType,
     _a: PhantomData<fn() -> A>,
@@ -1203,6 +1210,8 @@ impl<K: Plain, A: ArrowPrimitiveType> Fixed<K, A> {
         Ok(Self {
             kind,
             values: Vec::new(),
+            #[cfg(target_endian = "little")]
+            nullable_plain: Vec::new(),
             scratch: Scratch::default(),
             data_type: data_type.clone(),
             _a: PhantomData,
@@ -1357,6 +1366,45 @@ impl<K: Plain, A: ArrowPrimitiveType> ValueDecoder for Fixed<K, A> {
                     return Ok(SelectPage::Fallback);
                 };
                 reserve(&mut self.values, ctx.sel.selected())?;
+                let sel = *ctx.sel;
+                #[cfg(target_endian = "little")]
+                let sel = if ctx.nullable && self.kind.gather_dense_plain() {
+                    let mut sel = sel;
+                    let leading = ctx.levels.skip_max_runs(sel.len())?;
+                    if leading > 0 {
+                        let prefix = if leading == sel.len() {
+                            sel
+                        } else {
+                            sel.subslice(0, leading)
+                        };
+                        self.compact_non_null_plain(data, pos, &prefix, ctx.batch)?;
+                        if leading == sel.len() {
+                            return Ok(SelectPage::Handled {
+                                consumed_rows: leading,
+                            });
+                        }
+                        sel = sel.subslice(leading, sel.len() - leading);
+                    }
+                    if let Some(bounds) = sel.selected_bounds()
+                        && sel.selected().saturating_mul(4) >= bounds.len()
+                    {
+                        let trailing = sel.len() - bounds.end;
+                        let active = if bounds.len() == sel.len() {
+                            sel
+                        } else {
+                            sel.subslice(bounds.start, bounds.len())
+                        };
+                        self.skip_nullable_plain(data, pos, ctx.levels, bounds.start)?;
+                        self.compact_dense_nullable_plain(data, pos, &active, ctx)?;
+                        self.skip_nullable_plain(data, pos, ctx.levels, trailing)?;
+                        return Ok(SelectPage::Handled {
+                            consumed_rows: ctx.sel.len(),
+                        });
+                    }
+                    sel
+                } else {
+                    sel
+                };
                 let kind = &self.kind;
                 let consumed_rows = select_plain_fixed(
                     ctx.nullable,
@@ -1364,7 +1412,7 @@ impl<K: Plain, A: ArrowPrimitiveType> ValueDecoder for Fixed<K, A> {
                     data,
                     pos,
                     width,
-                    ctx.sel,
+                    &sel,
                     ctx.scratch,
                     ctx.batch,
                     &mut self.values,
@@ -1377,6 +1425,7 @@ impl<K: Plain, A: ArrowPrimitiveType> ValueDecoder for Fixed<K, A> {
                         Some(b) => kind.decode_one(b, out),
                     },
                 )?;
+                let consumed_rows = ctx.sel.len() - sel.len() + consumed_rows;
                 Ok(SelectPage::Handled { consumed_rows })
             }
             Values::Encoded(Indices { indices, dict }) => {
@@ -1417,6 +1466,71 @@ impl<K: Plain, A: ArrowPrimitiveType> ValueDecoder for Fixed<K, A> {
 }
 
 impl<K: Plain, A: ArrowPrimitiveType> Fixed<K, A> {
+    #[cfg(target_endian = "little")]
+    fn skip_nullable_plain(
+        &self,
+        data: &[u8],
+        pos: &mut usize,
+        levels: &mut LevelDecoder<'_>,
+        rows: usize,
+    ) -> Result<()> {
+        if rows != 0 {
+            let values = levels.count_max(rows)?;
+            *pos += self.kind.skip(rest(data, *pos), values)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_endian = "little")]
+    fn compact_non_null_plain(
+        &mut self,
+        data: &[u8],
+        pos: &mut usize,
+        sel: &MaskSlice<'_>,
+        batch: &mut Batch,
+    ) -> Result<()> {
+        let bytes = self
+            .kind
+            .decode_compacted(rest(data, *pos), &sel.bit_chunks(), &mut self.values)?
+            .expect("native PLAIN decoder supports compaction");
+        *pos += bytes;
+        batch.valid(sel.selected());
+        Ok(())
+    }
+
+    #[cfg(target_endian = "little")]
+    fn compact_dense_nullable_plain(
+        &mut self,
+        data: &[u8],
+        pos: &mut usize,
+        sel: &MaskSlice<'_>,
+        ctx: &mut SelectCtx<'_, '_>,
+    ) -> Result<()> {
+        ctx.scratch.truncate(0);
+        let nulls = ctx.levels.decode_validity(sel.len(), ctx.scratch)?;
+        if nulls == 0 {
+            return self.compact_non_null_plain(data, pos, sel, ctx.batch);
+        }
+        if nulls == sel.len() {
+            self.values
+                .resize(self.values.len() + sel.selected(), K::T::default());
+            ctx.batch.null(sel.selected());
+            return Ok(());
+        }
+        let bits = ctx.scratch.as_slice();
+        let validity = Validity::new(bits, 0, sel.len())?;
+        let scratch = &mut self.nullable_plain;
+        scratch.clear();
+        *pos += self
+            .kind
+            .decode_spaced(rest(data, *pos), &validity, scratch)?;
+        compact_copy_into(scratch, &sel.bit_chunks(), &mut self.values);
+        for_each_selected_validity(sel, &BitChunks::new(bits, 0, sel.len()), |word, n| {
+            ctx.batch.append_word(word, n);
+        });
+        Ok(())
+    }
+
     fn select_other(
         &mut self,
         nullable: bool,
@@ -2096,9 +2210,12 @@ fn spread_fixed(values: &mut Vec<u8>, start: usize, width: usize, slots: &Slots<
 mod tests {
     use super::*;
 
-    #[test]
-    fn native_plain_selection_appends_across_unaligned_pages() {
-        use arrow_array::types::Float64Type;
+    fn check_native_plain_selection<A, P>(value: impl Fn(usize) -> P)
+    where
+        A: ArrowPrimitiveType<Native = P>,
+        P: Stored + ArrowNativeType,
+        P::PlainBytes: std::fmt::Debug + Eq + AsRef<[u8]>,
+    {
         use arrow_buffer::BooleanBuffer;
         use par1_kernel::levels::DefLevelEncoder;
 
@@ -2106,23 +2223,30 @@ mod tests {
 
         const PAGE_ROWS: usize = 137;
         const ROWS: usize = 3 * PAGE_ROWS;
-        let selected = |i: usize| i % 7 != 1;
-        let selection = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(
-            (0..ROWS).map(selected).collect::<Vec<_>>(),
-        ));
-        let mask = selection.as_mask_slice().unwrap();
-        let bits = |i: usize| match i % 5 {
-            0 => 0,
-            1 => 0x7FF0_0000_0000_0042,
-            2 => 1 << 63,
-            3 => 0xFFF8_0000_0000_1234,
-            _ => i as u64,
-        };
-        for nullable in [false, true] {
-            let valid = |i: usize| !nullable || i % PAGE_ROWS < 64 || !i.is_multiple_of(7);
-            let mut fixed =
-                Fixed::<Native<f64>, Float64Type>::try_new(Native::new(), &DataType::Float64)
-                    .unwrap();
+        for (nullable, null_percent, pattern) in [
+            (false, 0, 0),
+            (true, 0, 0),
+            (true, 5, 0),
+            (true, 100, 0),
+            (true, 5, 1),
+            (true, 50, 2),
+            (true, 50, 3),
+        ] {
+            let selected = |i: usize| {
+                let local = i % PAGE_ROWS;
+                match pattern {
+                    1 => i % 10 == 1,
+                    2 => local % 4 == 1 && local != 65,
+                    3 => local % 4 == 1,
+                    _ => i % 7 != 1,
+                }
+            };
+            let selection = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(
+                (0..ROWS).map(selected).collect::<Vec<_>>(),
+            ));
+            let mask = selection.as_mask_slice().unwrap();
+            let valid = |i: usize| (i * 23 + 3) % 100 >= null_percent;
+            let mut fixed = Fixed::<Native<P>, A>::try_new(Native::new(), &A::DATA_TYPE).unwrap();
             fixed.reserve(mask.selected()).unwrap();
             let mut batch = Batch::default();
             let mut scratch = BooleanBufferBuilder::new(0);
@@ -2130,7 +2254,7 @@ mod tests {
                 let rows = start..start + PAGE_ROWS;
                 let mut bytes = vec![0xA5];
                 for i in rows.clone().filter(|&i| valid(i)) {
-                    bytes.extend(bits(i).to_le_bytes());
+                    bytes.extend_from_slice(value(i).plain_bytes().as_ref());
                 }
                 let body = Buffer::from_vec(bytes);
                 let validity = BooleanBuffer::from(rows.map(valid).collect::<Vec<_>>());
@@ -2141,6 +2265,7 @@ mod tests {
                     data: body.as_slice(),
                     pos: 1,
                 };
+                let base = fixed.values.len();
                 let outcome = fixed
                     .select_page(
                         &mut values,
@@ -2167,18 +2292,107 @@ mod tests {
                     }
                 ));
                 assert!(matches!(values, Values::Plain { pos, .. } if pos == body.len()));
+                if nullable {
+                    // Run the original scalar gather on the same span regardless
+                    // of density to cross-check both compaction and dispatch.
+                    let mut scalar = Vec::new();
+                    let mut scalar_batch = Batch::default();
+                    let mut scalar_pos = 1;
+                    let mut levels = LevelDecoder::rle(def.v2_block(), 1).unwrap();
+                    let sel = mask.subslice(start, PAGE_ROWS);
+                    let consumed = select_plain_fixed(
+                        true,
+                        &mut levels,
+                        body.as_slice(),
+                        &mut scalar_pos,
+                        P::WIDTH,
+                        &sel,
+                        &mut scratch,
+                        &mut scalar_batch,
+                        &mut scalar,
+                        |_, _, _| Ok(None),
+                        |out, bytes| {
+                            if let Some(bytes) = bytes {
+                                fixed.kind.decode_one(bytes, out)
+                            } else {
+                                out.push(P::default());
+                                Ok(())
+                            }
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(consumed, PAGE_ROWS);
+                    assert_eq!(scalar_pos, body.len());
+                    assert!(
+                        fixed.values[base..]
+                            .iter()
+                            .map(|v| v.plain_bytes())
+                            .eq(scalar.iter().map(|v| v.plain_bytes()))
+                    );
+                    let (n, nulls) = scalar_batch.take();
+                    assert_eq!(n, sel.selected());
+                    assert!(
+                        (start..start + PAGE_ROWS)
+                            .filter(|&i| selected(i))
+                            .map(valid)
+                            .eq((0..n).map(|i| nulls.as_ref().is_none_or(|n| n.is_valid(i))))
+                    );
+                }
+                if start + PAGE_ROWS == ROWS && body.len() > 1 {
+                    let mut levels = LevelDecoder::rle(def.v2_block(), u8::from(nullable)).unwrap();
+                    let mut truncated = Values::Plain {
+                        data: &body.as_slice()[..body.len() - 1],
+                        pos: 1,
+                    };
+                    let mut empty =
+                        Fixed::<Native<P>, A>::try_new(Native::new(), &A::DATA_TYPE).unwrap();
+                    let outcome = empty.select_page(
+                        &mut truncated,
+                        &mut SelectCtx {
+                            nullable,
+                            levels: &mut levels,
+                            page: &PageCtx {
+                                buffer: &body,
+                                values_start: 1,
+                                id: start as u64,
+                                rows_left: PAGE_ROWS,
+                            },
+                            sel: &mask.subslice(start, PAGE_ROWS),
+                            scratch: &mut scratch,
+                            scratch_keys: &mut Vec::new(),
+                            batch: &mut Batch::default(),
+                        },
+                    );
+                    assert!(matches!(outcome, Err(ParquetError::EOF(_))));
+                }
             }
             let (len, nulls) = batch.take();
             assert_eq!(len, mask.selected());
-            assert_eq!(nulls.is_some(), nullable);
             for (out, row) in (0..ROWS).filter(|&i| selected(i)).enumerate() {
                 assert_eq!(nulls.as_ref().is_none_or(|n| n.is_valid(out)), valid(row));
-                assert_eq!(
-                    fixed.values[out].to_bits(),
-                    if valid(row) { bits(row) } else { 0 }
-                );
+                let expected = if valid(row) { value(row) } else { P::default() };
+                assert_eq!(fixed.values[out].plain_bytes(), expected.plain_bytes());
             }
         }
+    }
+
+    #[test]
+    fn native_plain_selection_appends_across_unaligned_pages() {
+        use arrow_array::types::{Float64Type, Int32Type, Int64Type};
+
+        check_native_plain_selection::<Int32Type, _>(|i| (i as i32).wrapping_mul(-1729));
+        check_native_plain_selection::<Int64Type, _>(|i| {
+            (i as i64).wrapping_mul(-0x1234_5678_9876)
+        });
+        check_native_plain_selection::<Float64Type, _>(|i| {
+            f64::from_bits(match i % 5 {
+                0 => 0,
+                1 => 0x7FF0_0000_0000_0042,
+                2 => 1 << 63,
+                3 => 0xFFF8_0000_0000_1234,
+                _ => i as u64,
+            })
+        });
     }
 
     /// Booleans spread to the valid slots of words of every density, against
