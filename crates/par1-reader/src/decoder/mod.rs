@@ -1579,7 +1579,7 @@ impl FileDecoder {
                     }
                     continue;
                 }
-                Some(HeadState::FetchAll(fetch)) => {
+                Some(HeadState::FetchAll(mut fetch)) => {
                     if fetch.missing > 0 {
                         self.head = Some(HeadState::FetchAll(fetch));
                         self.upgrade_declined_fetch_all_slots();
@@ -1591,8 +1591,8 @@ impl FileDecoder {
                         ));
                     };
                     debug_assert_eq!(fetch.plan_idx, entry.plan_idx);
-                    let selection = fetch.selection.clone();
-                    let active_filters = fetch.active_filters.clone();
+                    let selection = std::mem::take(&mut fetch.selection);
+                    let active_filters = fetch.active_filters.take();
                     let eff_batch = fetch.effective_batch_rows;
                     let win_rows = fetch.window_rows;
                     let leaf_page_indexes: Vec<_> = fetch
@@ -1652,7 +1652,7 @@ impl FileDecoder {
             }
 
             // Row-group statistics pruning (0 I/O).
-            let active_filters = match self.evaluate_rg_filters(&entry) {
+            let mut active_filters = match self.evaluate_rg_filters(&entry) {
                 Ok(af) => af,
                 Err(reason) => {
                     self.pop_entry();
@@ -1660,7 +1660,7 @@ impl FileDecoder {
                 }
             };
 
-            let base_selection = entry
+            let mut base_selection = entry
                 .selection
                 .unwrap_or_else(|| RowSelection::all(rg_rows));
 
@@ -1674,11 +1674,14 @@ impl FileDecoder {
                     let targets: Vec<(usize, usize)> =
                         bloom_leaves.into_iter().map(|c| (row_group, c)).collect();
                     let loader = BloomFilterLoader::new(&self.metadata, &targets)?;
+                    let af = active_filters
+                        .take()
+                        .expect("bloom targets come from filters");
                     self.head = Some(HeadState::Bloom(BloomStage {
                         plan_idx: entry.plan_idx,
                         row_group,
-                        base_selection: base_selection.clone(),
-                        active_filters: af.clone(),
+                        base_selection,
+                        active_filters: af,
                         for_batch,
                         loader,
                         in_flight: 0,
@@ -1691,7 +1694,11 @@ impl FileDecoder {
                     }
                     // Loader skipped all targets (e.g. out-of-bounds offsets):
                     // drop stage and continue directly to page index.
-                    self.head = None;
+                    let Some(HeadState::Bloom(stage)) = self.head.take() else {
+                        unreachable!("the bloom stage was just installed");
+                    };
+                    base_selection = stage.base_selection;
+                    active_filters = Some(stage.active_filters);
                 }
             }
 
@@ -2535,22 +2542,14 @@ impl FileDecoder {
         let Some(HeadState::FilterFirst(ff)) = &mut self.head else {
             return Ok(());
         };
-        let step = {
-            let payload_indexes: Vec<&crate::metadata::validate::ValidatedOffsetIndex> = ff
-                .leaves
+        let leaves = &ff.leaves;
+        let step = ff.rg.run_filter_step(&mut win, |gap| {
+            leaves
                 .iter()
                 .filter(|t| t.info.is_output && !t.info.is_filter)
                 .filter_map(|t| t.info.validated_oi.as_ref())
-                .collect();
-            ff.rg.run_filter_step(&mut win, |gap| {
-                payload_indexes.iter().any(|oi| {
-                    let first = oi.pages.partition_point(|p| p.first_row_index < gap.start);
-                    oi.pages
-                        .get(first)
-                        .is_some_and(|p| p.first_row_index.saturating_add(p.row_count) <= gap.end)
-                })
-            })?
-        };
+                .any(|oi| oi.has_page_within(&gap))
+        })?;
         self.offset_left = ff.rg.offset_remaining();
         self.limit_left = ff.rg.limit_remaining();
 

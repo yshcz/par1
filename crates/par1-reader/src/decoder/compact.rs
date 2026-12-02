@@ -2,260 +2,212 @@
 
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
 use arrow_array::types::*;
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, DictionaryArray, FixedSizeListArray, LargeListArray, ListArray,
-    MapArray, NullArray, PrimitiveArray, RecordBatch, RecordBatchOptions, StringArray, StructArray,
-    make_array,
+    Array, ArrayRef, DictionaryArray, NullArray, PrimitiveArray, RecordBatch, RecordBatchOptions,
+    StructArray, downcast_dictionary_array, make_array,
 };
 use arrow_buffer::{ArrowNativeType, BooleanBufferBuilder, NullBuffer};
 use arrow_data::transform::MutableArrayData;
 use arrow_schema::{DataType, SchemaRef};
 use par1_format::errors::{ParquetError, Result};
 
-/// Checks whether appending `next` to `accum` can be coalesced without
-/// overflowing 32-bit offsets (`Utf8`/`Binary`/`List`/`Map`) or any
-/// `Dictionary` key type (including inside nested containers).
-pub(crate) fn can_coalesce_batches(accum: &[RecordBatch], next: &RecordBatch) -> bool {
-    if accum.is_empty() {
-        return true;
-    }
-    for col in 0..next.num_columns() {
-        let parts: Vec<ArrayRef> = accum.iter().map(|b| Arc::clone(b.column(col))).collect();
-        if !can_coalesce_arrays(&parts, next.column(col)) {
-            return false;
-        }
-    }
-    true
+/// Running totals that decide whether one more batch can join the batches
+/// already accumulated for coalescing without overflowing 32-bit offsets
+/// (`Utf8`/`Binary`/`List`/`Map`) or the key range of a `Dictionary` with
+/// 8- or 16-bit keys (including inside nested containers).
+///
+/// Built from the first accumulated batch and updated with each batch that
+/// joins, so each check costs one pass over the incoming batch's column
+/// tree instead of a rescan of everything accumulated so far.
+pub(crate) struct CoalesceBudget {
+    columns: Vec<Budget>,
 }
 
-fn can_coalesce_arrays(accum: &[ArrayRef], next: &ArrayRef) -> bool {
-    if accum.is_empty() {
-        return true;
+impl CoalesceBudget {
+    pub(crate) fn new(first: &RecordBatch) -> Self {
+        Self {
+            columns: first
+                .columns()
+                .iter()
+                .map(|c| Budget::new(c.as_ref()))
+                .collect(),
+        }
     }
-    match next.data_type() {
-        DataType::Utf8 => {
-            let total_bytes = accum
-                .iter()
-                .chain(std::iter::once(next))
-                .map(|a| {
-                    let s = a.as_any().downcast_ref::<StringArray>().unwrap();
-                    let offsets = s.value_offsets();
-                    offsets
-                        .last()
-                        .zip(offsets.first())
-                        .map_or(0usize, |(&end, &start)| (end - start).max(0) as usize)
-                })
-                .fold(0usize, usize::saturating_add);
-            i32::try_from(total_bytes).is_ok()
+
+    /// Whether `next` can be coalesced with every batch added so far.
+    pub(crate) fn admits(&self, next: &RecordBatch) -> bool {
+        self.columns
+            .iter()
+            .zip(next.columns())
+            .all(|(budget, col)| budget.admits(col.as_ref()))
+    }
+
+    /// Records `next` as accumulated. Call only after [`Self::admits`].
+    pub(crate) fn add(&mut self, next: &RecordBatch) {
+        for (budget, col) in self.columns.iter_mut().zip(next.columns()) {
+            budget.add(col.as_ref());
         }
-        DataType::Binary => {
-            let total_bytes = accum
-                .iter()
-                .chain(std::iter::once(next))
-                .map(|a| {
-                    let b = a.as_any().downcast_ref::<BinaryArray>().unwrap();
-                    let offsets = b.value_offsets();
-                    offsets
-                        .last()
-                        .zip(offsets.first())
-                        .map_or(0usize, |(&end, &start)| (end - start).max(0) as usize)
-                })
-                .fold(0usize, usize::saturating_add);
-            i32::try_from(total_bytes).is_ok()
-        }
-        DataType::Dictionary(key_type, _) => {
-            let max_keys: Option<usize> = match key_type.as_ref() {
-                DataType::Int8 => Some(i8::MAX as usize),
-                DataType::UInt8 => Some(u8::MAX as usize),
-                DataType::Int16 => Some(i16::MAX as usize),
-                DataType::UInt16 => Some(u16::MAX as usize),
-                _ => None,
-            };
-            let Some(max_keys) = max_keys else {
-                return true;
-            };
-            let first = &accum[0];
-            if accum
-                .iter()
-                .chain(std::iter::once(next))
-                .all(|a| dict_values_ptr_eq(first, a, key_type))
-            {
-                return true;
-            }
-            let total_vals = accum
-                .iter()
-                .map(|a| dict_values_len(a, key_type))
-                .sum::<usize>()
-                .saturating_add(dict_values_len(next, key_type));
-            total_vals <= max_keys
-        }
-        DataType::Struct(fields) => {
-            let next_s = next
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .expect("StructArray downcast");
-            for child_idx in 0..fields.len() {
-                let child_arrays: Vec<ArrayRef> = accum
-                    .iter()
-                    .map(|a| {
-                        Arc::clone(
-                            a.as_any()
-                                .downcast_ref::<StructArray>()
-                                .expect("StructArray downcast")
-                                .column(child_idx),
-                        )
-                    })
-                    .collect();
-                if !can_coalesce_arrays(&child_arrays, next_s.column(child_idx)) {
-                    return false;
+    }
+}
+
+enum Budget {
+    /// No limit applies to this array or anything under it.
+    Unbounded,
+    /// 32-bit offsets spanning `total` child items, with the child's own
+    /// budget for `List`/`Map` values.
+    Offsets {
+        total: usize,
+        child: Option<Box<Budget>>,
+    },
+    /// A dictionary whose keys address at most `max_keys` values. While
+    /// every batch shares `values`, the batches keep sharing one dictionary
+    /// and no limit applies.
+    Dictionary {
+        max_keys: usize,
+        values: ArrayRef,
+        shared: bool,
+        total: usize,
+    },
+    Struct(Vec<Budget>),
+    /// `LargeList`/`FixedSizeList`: only the values carry a limit.
+    Values(Box<Budget>),
+}
+
+impl Budget {
+    fn new(array: &dyn Array) -> Self {
+        match array.data_type() {
+            DataType::Utf8 | DataType::Binary => Self::Offsets {
+                total: offsets_span(array),
+                child: None,
+            },
+            DataType::List(_) | DataType::Map(_, _) => Self::Offsets {
+                total: offsets_span(array),
+                child: Some(Box::new(Self::new(nested_values(array)))),
+            },
+            DataType::Dictionary(key_type, _) => {
+                let max_keys = match key_type.as_ref() {
+                    DataType::Int8 => i8::MAX as usize,
+                    DataType::UInt8 => u8::MAX as usize,
+                    DataType::Int16 => i16::MAX as usize,
+                    DataType::UInt16 => u16::MAX as usize,
+                    _ => return Self::Unbounded,
+                };
+                let values = Arc::clone(array.as_any_dictionary().values());
+                Self::Dictionary {
+                    max_keys,
+                    total: values.len(),
+                    values,
+                    shared: true,
                 }
             }
-            true
-        }
-        DataType::List(_) => {
-            let total_elems = accum
-                .iter()
-                .chain(std::iter::once(next))
-                .map(|a| {
-                    let l = a.as_any().downcast_ref::<ListArray>().unwrap();
-                    let offsets = l.value_offsets();
-                    offsets
-                        .last()
-                        .zip(offsets.first())
-                        .map_or(0usize, |(&end, &start)| (end - start).max(0) as usize)
-                })
-                .fold(0usize, usize::saturating_add);
-            if i32::try_from(total_elems).is_err() {
-                return false;
+            DataType::Struct(_) => Self::Struct(
+                array
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .expect("StructArray downcast")
+                    .columns()
+                    .iter()
+                    .map(|c| Self::new(c.as_ref()))
+                    .collect(),
+            ),
+            DataType::LargeList(_) | DataType::FixedSizeList(_, _) => {
+                Self::Values(Box::new(Self::new(nested_values(array))))
             }
-            let child_arrays: Vec<ArrayRef> = accum
-                .iter()
-                .map(|a| Arc::clone(a.as_any().downcast_ref::<ListArray>().unwrap().values()))
-                .collect();
-            let next_vals = next.as_any().downcast_ref::<ListArray>().unwrap().values();
-            can_coalesce_arrays(&child_arrays, next_vals)
+            _ => Self::Unbounded,
         }
-        DataType::LargeList(_) => {
-            let child_arrays: Vec<ArrayRef> = accum
-                .iter()
-                .map(|a| {
-                    Arc::clone(
-                        a.as_any()
-                            .downcast_ref::<LargeListArray>()
-                            .unwrap()
-                            .values(),
-                    )
-                })
-                .collect();
-            let next_vals = next
-                .as_any()
-                .downcast_ref::<LargeListArray>()
-                .unwrap()
-                .values();
-            can_coalesce_arrays(&child_arrays, next_vals)
-        }
-        DataType::FixedSizeList(_, _) => {
-            let child_arrays: Vec<ArrayRef> = accum
-                .iter()
-                .map(|a| {
-                    Arc::clone(
-                        a.as_any()
-                            .downcast_ref::<FixedSizeListArray>()
-                            .unwrap()
-                            .values(),
-                    )
-                })
-                .collect();
-            let next_vals = next
-                .as_any()
-                .downcast_ref::<FixedSizeListArray>()
-                .unwrap()
-                .values();
-            can_coalesce_arrays(&child_arrays, next_vals)
-        }
-        DataType::Map(_, _) => {
-            let total_entries = accum
-                .iter()
-                .chain(std::iter::once(next))
-                .map(|a| {
-                    let m = a.as_any().downcast_ref::<MapArray>().unwrap();
-                    let offsets = m.value_offsets();
-                    offsets
-                        .last()
-                        .zip(offsets.first())
-                        .map_or(0usize, |(&end, &start)| (end - start).max(0) as usize)
-                })
-                .fold(0usize, usize::saturating_add);
-            if i32::try_from(total_entries).is_err() {
-                return false;
+    }
+
+    fn admits(&self, next: &dyn Array) -> bool {
+        match self {
+            Self::Unbounded => true,
+            Self::Offsets { total, child } => {
+                i32::try_from(total.saturating_add(offsets_span(next))).is_ok()
+                    && child.as_ref().is_none_or(|c| c.admits(nested_values(next)))
             }
-            let child_arrays: Vec<ArrayRef> = accum
-                .iter()
-                .map(|a| {
-                    Arc::new(
-                        a.as_any()
-                            .downcast_ref::<MapArray>()
-                            .unwrap()
-                            .entries()
-                            .clone(),
-                    ) as ArrayRef
-                })
-                .collect();
-            let next_entries: ArrayRef = Arc::new(
-                next.as_any()
-                    .downcast_ref::<MapArray>()
-                    .unwrap()
-                    .entries()
-                    .clone(),
-            );
-            can_coalesce_arrays(&child_arrays, &next_entries)
+            Self::Dictionary {
+                max_keys,
+                values,
+                shared,
+                total,
+            } => {
+                let next_values = next.as_any_dictionary().values();
+                (*shared && Arc::ptr_eq(values, next_values))
+                    || total.saturating_add(next_values.len()) <= *max_keys
+            }
+            Self::Struct(children) => {
+                let next = next
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .expect("StructArray downcast");
+                children
+                    .iter()
+                    .zip(next.columns())
+                    .all(|(c, col)| c.admits(col.as_ref()))
+            }
+            Self::Values(child) => child.admits(nested_values(next)),
         }
-        _ => true,
+    }
+
+    fn add(&mut self, next: &dyn Array) {
+        match self {
+            Self::Unbounded => {}
+            Self::Offsets { total, child } => {
+                *total = total.saturating_add(offsets_span(next));
+                if let Some(c) = child {
+                    c.add(nested_values(next));
+                }
+            }
+            Self::Dictionary {
+                values,
+                shared,
+                total,
+                ..
+            } => {
+                let next_values = next.as_any_dictionary().values();
+                *shared = *shared && Arc::ptr_eq(values, next_values);
+                *total = total.saturating_add(next_values.len());
+            }
+            Self::Struct(children) => {
+                let next = next
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .expect("StructArray downcast");
+                for (c, col) in children.iter_mut().zip(next.columns()) {
+                    c.add(col.as_ref());
+                }
+            }
+            Self::Values(child) => child.add(nested_values(next)),
+        }
     }
 }
 
-fn dict_values_ptr_eq(a: &ArrayRef, b: &ArrayRef, key_type: &DataType) -> bool {
-    macro_rules! check {
-        ($k:ty) => {{
-            let da = a.as_any().downcast_ref::<DictionaryArray<$k>>().unwrap();
-            let db = b.as_any().downcast_ref::<DictionaryArray<$k>>().unwrap();
-            Arc::ptr_eq(da.values(), db.values())
-        }};
-    }
-    match key_type {
-        DataType::Int8 => check!(Int8Type),
-        DataType::Int16 => check!(Int16Type),
-        DataType::Int32 => check!(Int32Type),
-        DataType::Int64 => check!(Int64Type),
-        DataType::UInt8 => check!(UInt8Type),
-        DataType::UInt16 => check!(UInt16Type),
-        DataType::UInt32 => check!(UInt32Type),
-        DataType::UInt64 => check!(UInt64Type),
-        _ => false,
-    }
+/// Number of child items the 32-bit offsets of a `Utf8`, `Binary`, `List`
+/// or `Map` array span.
+fn offsets_span(array: &dyn Array) -> usize {
+    let offsets: &[i32] = match array.data_type() {
+        DataType::Utf8 => array.as_string::<i32>().value_offsets(),
+        DataType::Binary => array.as_binary::<i32>().value_offsets(),
+        DataType::List(_) => array.as_list::<i32>().value_offsets(),
+        DataType::Map(_, _) => array.as_map().value_offsets(),
+        _ => unreachable!("offsets_span on {}", array.data_type()),
+    };
+    offsets
+        .last()
+        .zip(offsets.first())
+        .map_or(0, |(&end, &start)| (end - start).max(0) as usize)
 }
 
-fn dict_values_len(a: &ArrayRef, key_type: &DataType) -> usize {
-    macro_rules! len_of {
-        ($k:ty) => {{
-            a.as_any()
-                .downcast_ref::<DictionaryArray<$k>>()
-                .unwrap()
-                .values()
-                .len()
-        }};
-    }
-    match key_type {
-        DataType::Int8 => len_of!(Int8Type),
-        DataType::Int16 => len_of!(Int16Type),
-        DataType::Int32 => len_of!(Int32Type),
-        DataType::Int64 => len_of!(Int64Type),
-        DataType::UInt8 => len_of!(UInt8Type),
-        DataType::UInt16 => len_of!(UInt16Type),
-        DataType::UInt32 => len_of!(UInt32Type),
-        DataType::UInt64 => len_of!(UInt64Type),
-        _ => 0,
+/// The child array of a `List`, `LargeList`, `FixedSizeList` or `Map`
+/// (its entries struct).
+fn nested_values(array: &dyn Array) -> &dyn Array {
+    match array.data_type() {
+        DataType::List(_) => array.as_list::<i32>().values().as_ref(),
+        DataType::LargeList(_) => array.as_list::<i64>().values().as_ref(),
+        DataType::FixedSizeList(_, _) => array.as_fixed_size_list().values().as_ref(),
+        DataType::Map(_, _) => array.as_map().entries(),
+        _ => unreachable!("nested_values on {}", array.data_type()),
     }
 }
 
@@ -326,19 +278,13 @@ fn concat_arrays(arrays: &[ArrayRef]) -> Result<ArrayRef> {
                 .map_err(|e| ParquetError::General(format!("Cannot concat StructArray: {e}")))?;
             Ok(Arc::new(out))
         }
-        DataType::Dictionary(key_type, _) => match key_type.as_ref() {
-            DataType::Int8 => concat_dict::<Int8Type>(arrays),
-            DataType::Int16 => concat_dict::<Int16Type>(arrays),
-            DataType::Int32 => concat_dict::<Int32Type>(arrays),
-            DataType::Int64 => concat_dict::<Int64Type>(arrays),
-            DataType::UInt8 => concat_dict::<UInt8Type>(arrays),
-            DataType::UInt16 => concat_dict::<UInt16Type>(arrays),
-            DataType::UInt32 => concat_dict::<UInt32Type>(arrays),
-            DataType::UInt64 => concat_dict::<UInt64Type>(arrays),
-            other => Err(ParquetError::General(format!(
-                "Unsupported Dictionary key type {other:?}"
-            ))),
-        },
+        DataType::Dictionary(_, _) => {
+            let first = &arrays[0];
+            downcast_dictionary_array! {
+                first => concat_dict(first, arrays),
+                _ => unreachable!("matched a dictionary type"),
+            }
+        }
         _ => {
             let array_data: Vec<_> = arrays.iter().map(|a| a.to_data()).collect();
             let refs: Vec<&_> = array_data.iter().collect();
@@ -355,18 +301,16 @@ fn concat_arrays(arrays: &[ArrayRef]) -> Result<ArrayRef> {
     }
 }
 
-fn concat_dict<K: ArrowDictionaryKeyType>(arrays: &[ArrayRef]) -> Result<ArrayRef> {
-    let dicts: Vec<&DictionaryArray<K>> = arrays
-        .iter()
-        .map(|a| {
-            a.as_any()
-                .downcast_ref::<DictionaryArray<K>>()
-                .expect("DictionaryArray downcast")
-        })
-        .collect();
+/// Concatenates `arrays`, dictionaries of the key type of `first`, their
+/// first element.
+fn concat_dict<K: ArrowDictionaryKeyType>(
+    first: &DictionaryArray<K>,
+    arrays: &[ArrayRef],
+) -> Result<ArrayRef> {
+    let dicts: Vec<&DictionaryArray<K>> = arrays.iter().map(|a| a.as_dictionary()).collect();
     let shared = dicts
         .iter()
-        .all(|d| Arc::ptr_eq(d.values(), dicts[0].values()));
+        .all(|d| Arc::ptr_eq(d.values(), first.values()));
     if shared {
         let key_parts: Vec<ArrayRef> = dicts
             .iter()
@@ -407,4 +351,69 @@ fn concat_dict<K: ArrowDictionaryKeyType>(arrays: &[ArrayRef]) -> Result<ArrayRe
     let out = DictionaryArray::<K>::try_new(key_array, combined_values)
         .map_err(|e| ParquetError::General(format!("Cannot concat DictionaryArray: {e}")))?;
     Ok(Arc::new(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::{Int32Array, StringArray, UInt8Array};
+    use arrow_schema::{Field, Schema};
+
+    use super::*;
+
+    fn dict_batch(keys: UInt8Array, values: &ArrayRef) -> RecordBatch {
+        let dict: ArrayRef =
+            Arc::new(DictionaryArray::<UInt8Type>::try_new(keys, Arc::clone(values)).unwrap());
+        let wrapped: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new("d", dict.data_type().clone(), false)),
+            Arc::clone(&dict),
+        )]));
+        let schema = Schema::new(vec![
+            Field::new("d", dict.data_type().clone(), false),
+            Field::new("s", wrapped.data_type().clone(), false),
+        ]);
+        RecordBatch::try_new(Arc::new(schema), vec![dict, wrapped]).unwrap()
+    }
+
+    fn values(n: usize) -> ArrayRef {
+        Arc::new(StringArray::from_iter_values((0..n).map(|i| i.to_string())))
+    }
+
+    #[test]
+    fn budget_tracks_small_dictionary_keys_across_batches() {
+        let keys = || UInt8Array::from(vec![0u8, 0]);
+        let shared = values(200);
+        let first = dict_batch(keys(), &shared);
+        let mut budget = CoalesceBudget::new(&first);
+
+        // A distinct dictionary must fit the key range together with every
+        // value accumulated so far: 200 + 55 fits a `u8` key, one more not.
+        assert!(budget.admits(&dict_batch(keys(), &values(55))));
+        assert!(!budget.admits(&dict_batch(keys(), &values(56))));
+
+        // Batches sharing one dictionary never run out of keys, but they
+        // still count against a later distinct one.
+        for _ in 0..3 {
+            let next = dict_batch(keys(), &shared);
+            assert!(budget.admits(&next));
+            budget.add(&next);
+        }
+        assert!(!budget.admits(&dict_batch(keys(), &values(1))));
+        budget.add(&dict_batch(keys(), &values(1)));
+        assert!(!budget.admits(&dict_batch(keys(), &shared)));
+    }
+
+    #[test]
+    fn budget_ignores_unbounded_columns() {
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
+        let batch = |n: i32| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int32Array::from_iter_values(0..n))],
+            )
+            .unwrap()
+        };
+        let mut budget = CoalesceBudget::new(&batch(10));
+        budget.add(&batch(1000));
+        assert!(budget.admits(&batch(1000)));
+    }
 }
