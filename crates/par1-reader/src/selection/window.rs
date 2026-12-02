@@ -1,5 +1,5 @@
 //! Micro-level bitmask selection ([`WindowSelection`]) and streaming cursors
-//! ([`SelectionCursor`], [`OwnedSelectionCursor`]) for row-window execution.
+//! ([`OwnedSelectionCursor`]) for row-window execution.
 //!
 //! Kept alongside [`RowSelection`] in `selection/`: depends only on `std` and
 //! `arrow_buffer`.
@@ -12,7 +12,7 @@ use arrow_buffer::Buffer;
 #[cfg(target_endian = "little")]
 use arrow_buffer::{ToByteSlice, bit_chunk_iterator::BitChunks};
 
-use super::{RowSelection, RowSelector, Runs};
+use super::{RowSelection, RowSelector};
 
 /// Bitmask with the lowest `bits` bits set (`0 < bits < 64`).
 #[inline]
@@ -783,110 +783,6 @@ impl Iterator for WindowIndices<'_> {
 
 impl ExactSizeIterator for WindowIndices<'_> {}
 
-/// A forward streaming cursor advancing over a [`RowSelection`] in
-/// row-group-local windows.
-///
-/// Tracks both the row-group-local coordinate of the next unconsumed row
-/// (`orig_row_cursor`) and the count of selected rows already yielded before
-/// that position (`selected_ordinal`).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "borrowed cursor variant; OwnedSelectionCursor drives RowGroupDecoder"
-    )
-)]
-#[derive(Debug, Clone)]
-pub(crate) struct SelectionCursor<'a> {
-    runs: Runs<'a>,
-    total_rows: usize,
-    orig_row_cursor: usize,
-    selected_ordinal: usize,
-}
-
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "borrowed cursor variant; OwnedSelectionCursor drives RowGroupDecoder"
-    )
-)]
-impl<'a> SelectionCursor<'a> {
-    /// Creates a cursor positioned at row 0 of `selection`.
-    pub(crate) fn new(selection: &'a RowSelection) -> Self {
-        Self {
-            runs: Runs::new(&selection.selectors),
-            total_rows: selection.total,
-            orig_row_cursor: 0,
-            selected_ordinal: 0,
-        }
-    }
-
-    /// Row-group-local row index of the next row to be consumed.
-    #[inline]
-    pub(crate) fn orig_row_cursor(&self) -> usize {
-        self.orig_row_cursor
-    }
-
-    /// Number of selected rows yielded before [`Self::orig_row_cursor`].
-    #[inline]
-    pub(crate) fn selected_ordinal(&self) -> usize {
-        self.selected_ordinal
-    }
-
-    /// Number of row-group-local rows remaining to be consumed.
-    #[inline]
-    pub(crate) fn remaining_rows(&self) -> usize {
-        self.total_rows - self.orig_row_cursor
-    }
-
-    /// Whether all rows of the underlying [`RowSelection`] have been consumed.
-    #[inline]
-    pub(crate) fn is_finished(&self) -> bool {
-        self.orig_row_cursor == self.total_rows
-    }
-
-    /// Consumes up to `max_len` row-group-local rows and returns them as a
-    /// [`WindowSelection`], advancing both `orig_row_cursor` and
-    /// `selected_ordinal`.
-    pub(crate) fn take_window(&mut self, max_len: usize) -> WindowSelection {
-        let len = max_len.min(self.remaining_rows());
-        if len == 0 {
-            return WindowSelection::None(0);
-        }
-        // Fast path: the entire window lies inside a single uniform run.
-        if self.runs.peek().is_some_and(|avail| avail >= len) {
-            let (n, selected) = self.runs.take(len).expect("peek confirmed availability");
-            debug_assert_eq!(n, len);
-            self.orig_row_cursor += len;
-            return if selected {
-                self.selected_ordinal += len;
-                WindowSelection::All(len)
-            } else {
-                WindowSelection::None(len)
-            };
-        }
-
-        let mut words = vec![0u64; len.div_ceil(64)];
-        let mut pos = 0usize;
-        let mut selected = 0usize;
-        while pos < len {
-            let (n, is_sel) = self
-                .runs
-                .take(len - pos)
-                .expect("remaining_rows tracks total run length");
-            if is_sel {
-                set_bit_range(&mut words, pos, n);
-                selected += n;
-            }
-            pos += n;
-        }
-        self.orig_row_cursor += len;
-        self.selected_ordinal += selected;
-        WindowSelection::from_words(words, len, selected)
-    }
-}
-
 /// Owned, `Send + 'static` forward streaming cursor advancing over a
 /// [`RowSelection`] in row-group-local windows.
 #[derive(Debug, Clone)]
@@ -937,13 +833,7 @@ impl OwnedSelectionCursor {
     /// any).
     #[inline]
     pub(crate) fn is_remaining_contiguous(&self) -> bool {
-        let Some(first) = self.selectors.get(self.run_idx) else {
-            return true;
-        };
-        if first.skip {
-            return self.selectors[self.run_idx + 1..].iter().all(|r| r.skip);
-        }
-        self.selectors[self.run_idx + 1..].iter().all(|r| r.skip)
+        self.selectors.iter().skip(self.run_idx + 1).all(|r| r.skip)
     }
 
     /// Marks the entire remaining selection as consumed in O(1) without

@@ -404,32 +404,40 @@ fn from_page_mask_basics_and_model() {
     }
 }
 
+/// `(orig_row_cursor, selected_ordinal)` of `cur`, derived from what it
+/// has left of `sel`.
+fn coords(cur: &OwnedSelectionCursor, sel: &RowSelection) -> (usize, usize) {
+    (
+        sel.total_rows() - cur.remaining_rows(),
+        sel.selected_rows() - cur.remaining_selected(),
+    )
+}
+
 #[test]
 fn selection_cursor_windows_and_coordinates() {
     // Empty selection.
     let empty = RowSelection::none(0);
-    let mut cur = SelectionCursor::new(&empty);
+    let mut cur = OwnedSelectionCursor::new(empty.clone());
     assert!(cur.is_finished());
-    assert_eq!(cur.orig_row_cursor(), 0);
-    assert_eq!(cur.selected_ordinal(), 0);
+    assert_eq!(coords(&cur, &empty), (0, 0));
     assert_eq!(cur.remaining_rows(), 0);
     assert_eq!(cur.take_window(64), WindowSelection::None(0));
 
     // Uniform all-selected and all-skipped use zero-alloc All/None variants.
     let all = RowSelection::all(130);
-    let mut cur = SelectionCursor::new(&all);
+    let mut cur = OwnedSelectionCursor::new(all.clone());
     assert_eq!(cur.take_window(64), WindowSelection::All(64));
-    assert_eq!((cur.orig_row_cursor(), cur.selected_ordinal()), (64, 64));
+    assert_eq!(coords(&cur, &all), (64, 64));
     assert_eq!(cur.take_window(65), WindowSelection::All(65));
-    assert_eq!((cur.orig_row_cursor(), cur.selected_ordinal()), (129, 129));
+    assert_eq!(coords(&cur, &all), (129, 129));
     assert_eq!(cur.take_window(64), WindowSelection::All(1));
     assert!(cur.is_finished());
     assert_eq!(cur.take_window(10), WindowSelection::None(0));
 
     let none = RowSelection::none(70);
-    let mut cur = SelectionCursor::new(&none);
+    let mut cur = OwnedSelectionCursor::new(none.clone());
     assert_eq!(cur.take_window(63), WindowSelection::None(63));
-    assert_eq!((cur.orig_row_cursor(), cur.selected_ordinal()), (63, 0));
+    assert_eq!(coords(&cur, &none), (63, 0));
     assert_eq!(cur.take_window(64), WindowSelection::None(7));
     assert!(cur.is_finished());
 
@@ -438,7 +446,7 @@ fn selection_cursor_windows_and_coordinates() {
     for _ in 0..400 {
         let model = rng.mask(260);
         let sel = from_bools(&model);
-        let mut cur = SelectionCursor::new(&sel);
+        let mut cur = OwnedSelectionCursor::new(sel.clone());
         let mut rebuilt = Vec::with_capacity(model.len());
         let mut expected_orig = 0usize;
         let mut expected_ord = 0usize;
@@ -458,13 +466,12 @@ fn selection_cursor_windows_and_coordinates() {
             check_window(&w, slice);
             expected_orig += expected_len;
             expected_ord += slice.iter().filter(|&&b| b).count();
-            assert_eq!(cur.orig_row_cursor(), expected_orig);
-            assert_eq!(cur.selected_ordinal(), expected_ord);
+            assert_eq!(coords(&cur, &sel), (expected_orig, expected_ord));
             assert_eq!(cur.remaining_rows(), model.len() - expected_orig);
             rebuilt.extend(w.to_boolean_buffer().iter());
         }
         assert_eq!(rebuilt, model);
-        assert_eq!(cur.selected_ordinal(), sel.selected_rows());
+        assert_eq!(cur.remaining_selected(), 0);
     }
 }
 

@@ -26,7 +26,7 @@ use crate::filter::compile::{
     TypedPredicate,
 };
 use crate::metadata::validate::{
-    ValidatedOffsetIndex, chunk_byte_range, validate_column_index, validate_offset_index,
+    ValidatedOffsetIndex, chunk_range, pad_range, validate_column_index, validate_offset_index,
 };
 use crate::metadata::{PageIndexProvider, ReaderMetadata};
 use crate::pruning::stats::{PruningResult, eval_stats_predicate, next_prefix};
@@ -173,8 +173,13 @@ pub(crate) fn eval_page_index_with_provider(
             // never disables pruning on other leaves.
             continue;
         };
-        let Some(chunk_range) = chunk_byte_range(chunk, file_size, pad_parquet_816) else {
+        let Ok(chunk_range) = chunk_range(chunk, file_size) else {
             continue;
+        };
+        let chunk_range = if pad_parquet_816 {
+            pad_range(chunk_range, file_size)
+        } else {
+            chunk_range
         };
         let Some(validated_oi) = validate_offset_index(&oi, chunk_range, rg_meta.num_rows) else {
             continue;
