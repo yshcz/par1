@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use arrow_array::*;
-use arrow_buffer::i256;
-use arrow_schema::{DataType, TimeUnit};
+use arrow_schema::{ArrowError, DataType, TimeUnit};
+use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{FileMetaData, RowGroupMetaData};
 use par1_format::types::Type as PhysicalType;
@@ -198,246 +198,76 @@ pub(crate) fn eval_row_group_stats(
 /// Evaluates `(non_null_can_pass, non_null_can_fail)` assuming `!stats.all_null`.
 fn eval_non_null(compiled: &CompiledColumnPredicate, stats: &ResolvedStats<'_>) -> (bool, bool) {
     let caps = compiled.capabilities;
+    // `get` reads a bound as the predicate's type: a bound of another variant,
+    // or one that does not fit the type, counts as missing.
+    fn ord<'a, T: Ord + Copy>(
+        pred: &OrdPred<T>,
+        stats: &ResolvedStats<'a>,
+        caps: PruningCapabilities,
+        get: impl Fn(StatValueRef<'a>) -> Option<T>,
+    ) -> (bool, bool) {
+        eval_ord_non_null(
+            pred,
+            stats.min.and_then(&get),
+            stats.max.and_then(&get),
+            caps.can_prune_stats_order,
+            caps.can_prune_stats_eq,
+        )
+    }
+    fn float<'a, T: Copy + PartialOrd>(
+        pred: &FloatPred<T>,
+        stats: &ResolvedStats<'a>,
+        caps: PruningCapabilities,
+        get: impl Fn(StatValueRef<'a>) -> Option<T>,
+    ) -> (bool, bool) {
+        eval_float_non_null(
+            pred,
+            stats.min.and_then(&get),
+            stats.max.and_then(&get),
+            stats.nan_count != Some(0),
+            stats.all_non_null_are_nan,
+            caps,
+        )
+    }
     match &compiled.predicate {
         TypedPredicate::AlwaysTrue | TypedPredicate::IsNotNull => (true, false),
         TypedPredicate::AlwaysFalse | TypedPredicate::IsNull => (false, true),
-        TypedPredicate::Bool(p) => eval_ord_non_null(
-            p,
-            stats.min.and_then(|v| match v {
-                StatValueRef::Bool(b) => Some(b),
-                _ => None,
-            }),
-            stats.max.and_then(|v| match v {
-                StatValueRef::Bool(b) => Some(b),
-                _ => None,
-            }),
-            caps.can_prune_stats_order,
-            caps.can_prune_stats_eq,
-        ),
-        TypedPredicate::Int8(p) => eval_ord_non_null(
-            p,
-            stats.min.and_then(|v| match v {
-                StatValueRef::Int32(x) => i8::try_from(x).ok(),
-                _ => None,
-            }),
-            stats.max.and_then(|v| match v {
-                StatValueRef::Int32(x) => i8::try_from(x).ok(),
-                _ => None,
-            }),
-            caps.can_prune_stats_order,
-            caps.can_prune_stats_eq,
-        ),
-        TypedPredicate::Int16(p) => eval_ord_non_null(
-            p,
-            stats.min.and_then(|v| match v {
-                StatValueRef::Int32(x) => i16::try_from(x).ok(),
-                _ => None,
-            }),
-            stats.max.and_then(|v| match v {
-                StatValueRef::Int32(x) => i16::try_from(x).ok(),
-                _ => None,
-            }),
-            caps.can_prune_stats_order,
-            caps.can_prune_stats_eq,
-        ),
-        TypedPredicate::Int32(p) | TypedPredicate::Date64FromDays(p) => eval_ord_non_null(
-            p,
-            stats.min.and_then(|v| match v {
-                StatValueRef::Int32(x) => Some(x),
-                _ => None,
-            }),
-            stats.max.and_then(|v| match v {
-                StatValueRef::Int32(x) => Some(x),
-                _ => None,
-            }),
-            caps.can_prune_stats_order,
-            caps.can_prune_stats_eq,
-        ),
-        TypedPredicate::Int64(p) => eval_ord_non_null(
-            p,
-            stats.min.and_then(|v| match v {
-                StatValueRef::Int64(x) => Some(x),
-                _ => None,
-            }),
-            stats.max.and_then(|v| match v {
-                StatValueRef::Int64(x) => Some(x),
-                _ => None,
-            }),
-            caps.can_prune_stats_order,
-            caps.can_prune_stats_eq,
-        ),
-        TypedPredicate::UInt8(p) => eval_ord_non_null(
-            p,
-            stats.min.and_then(|v| match v {
-                StatValueRef::UInt32(x) => u8::try_from(x).ok(),
-                _ => None,
-            }),
-            stats.max.and_then(|v| match v {
-                StatValueRef::UInt32(x) => u8::try_from(x).ok(),
-                _ => None,
-            }),
-            caps.can_prune_stats_order,
-            caps.can_prune_stats_eq,
-        ),
-        TypedPredicate::UInt16(p) => eval_ord_non_null(
-            p,
-            stats.min.and_then(|v| match v {
-                StatValueRef::UInt32(x) => u16::try_from(x).ok(),
-                _ => None,
-            }),
-            stats.max.and_then(|v| match v {
-                StatValueRef::UInt32(x) => u16::try_from(x).ok(),
-                _ => None,
-            }),
-            caps.can_prune_stats_order,
-            caps.can_prune_stats_eq,
-        ),
-        TypedPredicate::UInt32(p) => eval_ord_non_null(
-            p,
-            stats.min.and_then(|v| match v {
-                StatValueRef::UInt32(x) => Some(x),
-                _ => None,
-            }),
-            stats.max.and_then(|v| match v {
-                StatValueRef::UInt32(x) => Some(x),
-                _ => None,
-            }),
-            caps.can_prune_stats_order,
-            caps.can_prune_stats_eq,
-        ),
-        TypedPredicate::UInt64(p) => eval_ord_non_null(
-            p,
-            stats.min.and_then(|v| match v {
-                StatValueRef::UInt64(x) => Some(x),
-                _ => None,
-            }),
-            stats.max.and_then(|v| match v {
-                StatValueRef::UInt64(x) => Some(x),
-                _ => None,
-            }),
-            caps.can_prune_stats_order,
-            caps.can_prune_stats_eq,
-        ),
-        TypedPredicate::Decimal32(p) => eval_ord_non_null(
-            p,
-            stats.min.and_then(|v| match v {
-                StatValueRef::Decimal(d) => {
-                    let x = d.to_i128()?;
-                    i32::try_from(x).ok()
-                }
-                _ => None,
-            }),
-            stats.max.and_then(|v| match v {
-                StatValueRef::Decimal(d) => {
-                    let x = d.to_i128()?;
-                    i32::try_from(x).ok()
-                }
-                _ => None,
-            }),
-            caps.can_prune_stats_order,
-            caps.can_prune_stats_eq,
-        ),
-        TypedPredicate::Decimal64(p) => eval_ord_non_null(
-            p,
-            stats.min.and_then(|v| match v {
-                StatValueRef::Decimal(d) => {
-                    let x = d.to_i128()?;
-                    i64::try_from(x).ok()
-                }
-                _ => None,
-            }),
-            stats.max.and_then(|v| match v {
-                StatValueRef::Decimal(d) => {
-                    let x = d.to_i128()?;
-                    i64::try_from(x).ok()
-                }
-                _ => None,
-            }),
-            caps.can_prune_stats_order,
-            caps.can_prune_stats_eq,
-        ),
-        TypedPredicate::Decimal128(p) => eval_ord_non_null(
-            p,
-            stats.min.and_then(|v| match v {
-                StatValueRef::Decimal(d) => d.to_i128(),
-                _ => None,
-            }),
-            stats.max.and_then(|v| match v {
-                StatValueRef::Decimal(d) => d.to_i128(),
-                _ => None,
-            }),
-            caps.can_prune_stats_order,
-            caps.can_prune_stats_eq,
-        ),
-        TypedPredicate::Decimal256(p) => eval_ord_non_null(
-            p,
-            stats.min.and_then(|v| match v {
-                StatValueRef::Decimal(d) => Some(d),
-                _ => None,
-            }),
-            stats.max.and_then(|v| match v {
-                StatValueRef::Decimal(d) => Some(d),
-                _ => None,
-            }),
-            caps.can_prune_stats_order,
-            caps.can_prune_stats_eq,
-        ),
-        TypedPredicate::Float16(p) => eval_float_non_null(
-            p,
-            stats.min.and_then(|v| match v {
-                StatValueRef::Float16(x) => Some(x),
-                _ => None,
-            }),
-            stats.max.and_then(|v| match v {
-                StatValueRef::Float16(x) => Some(x),
-                _ => None,
-            }),
-            stats.nan_count != Some(0),
-            stats.all_non_null_are_nan,
-            caps,
-        ),
-        TypedPredicate::Float32(p) => eval_float_non_null(
-            p,
-            stats.min.and_then(|v| match v {
-                StatValueRef::Float32(x) => Some(x),
-                _ => None,
-            }),
-            stats.max.and_then(|v| match v {
-                StatValueRef::Float32(x) => Some(x),
-                _ => None,
-            }),
-            stats.nan_count != Some(0),
-            stats.all_non_null_are_nan,
-            caps,
-        ),
-        TypedPredicate::Float64(p) => eval_float_non_null(
-            p,
-            stats.min.and_then(|v| match v {
-                StatValueRef::Float64(x) => Some(x),
-                _ => None,
-            }),
-            stats.max.and_then(|v| match v {
-                StatValueRef::Float64(x) => Some(x),
-                _ => None,
-            }),
-            stats.nan_count != Some(0),
-            stats.all_non_null_are_nan,
-            caps,
-        ),
+        TypedPredicate::Bool(p) => ord(p, stats, caps, StatValueRef::as_bool),
+        TypedPredicate::Int8(p) => ord(p, stats, caps, |v| i8::try_from(v.as_i32()?).ok()),
+        TypedPredicate::Int16(p) => ord(p, stats, caps, |v| i16::try_from(v.as_i32()?).ok()),
+        TypedPredicate::Int32(p) | TypedPredicate::Date64FromDays(p) => {
+            ord(p, stats, caps, StatValueRef::as_i32)
+        }
+        TypedPredicate::Int64(p) => ord(p, stats, caps, StatValueRef::as_i64),
+        TypedPredicate::UInt8(p) => ord(p, stats, caps, |v| u8::try_from(v.as_u32()?).ok()),
+        TypedPredicate::UInt16(p) => ord(p, stats, caps, |v| u16::try_from(v.as_u32()?).ok()),
+        TypedPredicate::UInt32(p) => ord(p, stats, caps, StatValueRef::as_u32),
+        TypedPredicate::UInt64(p) => ord(p, stats, caps, StatValueRef::as_u64),
+        TypedPredicate::Decimal32(p) => ord(p, stats, caps, |v| {
+            i32::try_from(v.as_decimal()?.to_i128()?).ok()
+        }),
+        TypedPredicate::Decimal64(p) => ord(p, stats, caps, |v| {
+            i64::try_from(v.as_decimal()?.to_i128()?).ok()
+        }),
+        TypedPredicate::Decimal128(p) => ord(p, stats, caps, |v| v.as_decimal()?.to_i128()),
+        TypedPredicate::Decimal256(p) => ord(p, stats, caps, StatValueRef::as_decimal),
+        TypedPredicate::Float16(p) => float(p, stats, caps, StatValueRef::as_f16),
+        TypedPredicate::Float32(p) => float(p, stats, caps, StatValueRef::as_f32),
+        TypedPredicate::Float64(p) => float(p, stats, caps, StatValueRef::as_f64),
         TypedPredicate::Bytes(p) => eval_bytes_non_null(
             p,
-            stats.min.and_then(|v| match v {
-                StatValueRef::Bytes(b) => Some(b),
-                _ => None,
-            }),
-            stats.max.and_then(|v| match v {
-                StatValueRef::Bytes(b) => Some(b),
-                _ => None,
-            }),
+            stats.min.and_then(StatValueRef::as_bytes),
+            stats.max.and_then(StatValueRef::as_bytes),
             caps.can_prune_stats_order,
             caps.can_prune_stats_eq,
         ),
     }
+}
+
+/// `(can_pass, can_fail)` of the negation of a predicate with the given
+/// `(can_pass, can_fail)`: `NotEq` of `Eq`, `NotIn` of `In`.
+fn negated((can_pass, can_fail): (bool, bool)) -> (bool, bool) {
+    (can_fail, can_pass)
 }
 
 fn eval_ord_non_null<T: Ord + Copy>(
@@ -447,31 +277,41 @@ fn eval_ord_non_null<T: Ord + Copy>(
     can_order: bool,
     can_eq: bool,
 ) -> (bool, bool) {
+    let eq = |v: T| {
+        if !can_eq {
+            (true, true)
+        } else if min.is_some_and(|mn| v < mn) || max.is_some_and(|mx| v > mx) {
+            (false, true)
+        } else if min == Some(v) && max == Some(v) {
+            (true, false)
+        } else {
+            (true, true)
+        }
+    };
+    let in_set = |set: &[T]| {
+        if !can_eq {
+            return (true, true);
+        }
+        // `set` is sorted: its first value not below `min` is the one that
+        // can be within the bounds.
+        let first = min.map_or(0, |mn| set.partition_point(|v| *v < mn));
+        let any_in_bounds = set
+            .get(first)
+            .is_some_and(|v| max.is_none_or(|mx| *v <= mx));
+        if !any_in_bounds {
+            (false, true)
+        } else if let (Some(mn), Some(mx)) = (min, max)
+            && mn == mx
+            && set.binary_search(&mn).is_ok()
+        {
+            (true, false)
+        } else {
+            (true, true)
+        }
+    };
     match pred {
-        OrdPred::Eq(v) => {
-            if !can_eq {
-                return (true, true);
-            }
-            if min.is_some_and(|mn| *v < mn) || max.is_some_and(|mx| *v > mx) {
-                (false, true)
-            } else if min == Some(*v) && max == Some(*v) {
-                (true, false)
-            } else {
-                (true, true)
-            }
-        }
-        OrdPred::NotEq(v) => {
-            if !can_eq {
-                return (true, true);
-            }
-            if min == Some(*v) && max == Some(*v) {
-                (false, true)
-            } else if min.is_some_and(|mn| *v < mn) || max.is_some_and(|mx| *v > mx) {
-                (true, false)
-            } else {
-                (true, true)
-            }
-        }
+        OrdPred::Eq(v) => eq(*v),
+        OrdPred::NotEq(v) => negated(eq(*v)),
         OrdPred::Range { lower, upper } => {
             if !can_order {
                 return (true, true);
@@ -489,43 +329,8 @@ fn eval_ord_non_null<T: Ord + Copy>(
                 (true, true)
             }
         }
-        OrdPred::In(set) => {
-            if !can_eq {
-                return (true, true);
-            }
-            let any_in_bounds = set
-                .iter()
-                .any(|v| min.is_none_or(|mn| *v >= mn) && max.is_none_or(|mx| *v <= mx));
-            if !any_in_bounds {
-                return (false, true);
-            }
-            if let (Some(mn), Some(mx)) = (min, max)
-                && mn == mx
-                && set.binary_search(&mn).is_ok()
-            {
-                return (true, false);
-            }
-            (true, true)
-        }
-        OrdPred::NotIn(set) => {
-            if !can_eq {
-                return (true, true);
-            }
-            if let (Some(mn), Some(mx)) = (min, max)
-                && mn == mx
-                && set.binary_search(&mn).is_ok()
-            {
-                return (false, true);
-            }
-            let any_in_bounds = set
-                .iter()
-                .any(|v| min.is_none_or(|mn| *v >= mn) && max.is_none_or(|mx| *v <= mx));
-            if !any_in_bounds {
-                (true, false)
-            } else {
-                (true, true)
-            }
-        }
+        OrdPred::In(set) => in_set(set),
+        OrdPred::NotIn(set) => negated(in_set(set)),
     }
 }
 
@@ -544,36 +349,46 @@ fn eval_float_non_null<T: Copy + PartialOrd>(
     // Separate `NaN` behavior from regular (finite/inf) behavior:
     // - Eq / Range / In: NaN ALWAYS fails (`nan_pass = false, nan_fail = has_nans`).
     // - NotEq / NotIn: NaN ALWAYS passes (`nan_pass = has_nans, nan_fail = false`).
+    // `reg` is the answer for the values that are not NaN.
+    let with_nans = |(reg_pass, reg_fail): (bool, bool)| (reg_pass, has_nans || reg_fail);
+    let eq = |v: T| {
+        with_nans(if all_nans {
+            (false, false)
+        } else if !can_eq {
+            (true, true)
+        } else if min.is_some_and(|mn| v < mn) || max.is_some_and(|mx| v > mx) {
+            (false, true)
+        } else if min.is_some_and(|mn| mn == v) && max.is_some_and(|mx| mx == v) {
+            // Uses IEEE `==`, so `-0.0 == +0.0` holds even under IEEE_754_TOTAL_ORDER!
+            (true, false)
+        } else {
+            (true, true)
+        })
+    };
+    let in_set = |set: &[T]| {
+        with_nans(if all_nans {
+            (false, false)
+        } else if !can_eq {
+            (true, true)
+        } else {
+            let any_in_bounds = set
+                .iter()
+                .any(|v| !min.is_some_and(|mn| *v < mn) && !max.is_some_and(|mx| *v > mx));
+            if !any_in_bounds {
+                (false, true)
+            } else if let (Some(mn), Some(mx)) = (min, max)
+                && mn == mx
+                && set.contains(&mn)
+            {
+                (true, false)
+            } else {
+                (true, true)
+            }
+        })
+    };
     match pred {
-        FloatPred::Eq(v) => {
-            let (reg_pass, reg_fail) = if all_nans {
-                (false, false)
-            } else if !can_eq {
-                (true, true)
-            } else if min.is_some_and(|mn| *v < mn) || max.is_some_and(|mx| *v > mx) {
-                (false, true)
-            } else if min.is_some_and(|mn| mn == *v) && max.is_some_and(|mx| mx == *v) {
-                // Uses IEEE `==`, so `-0.0 == +0.0` holds even under IEEE_754_TOTAL_ORDER!
-                (true, false)
-            } else {
-                (true, true)
-            };
-            (reg_pass, has_nans || reg_fail)
-        }
-        FloatPred::NotEq(v) => {
-            let (reg_pass, reg_fail) = if all_nans {
-                (false, false)
-            } else if !can_eq {
-                (true, true)
-            } else if min.is_some_and(|mn| mn == *v) && max.is_some_and(|mx| mx == *v) {
-                (false, true)
-            } else if min.is_some_and(|mn| *v < mn) || max.is_some_and(|mx| *v > mx) {
-                (true, false)
-            } else {
-                (true, true)
-            };
-            (has_nans || reg_pass, reg_fail)
-        }
+        FloatPred::Eq(v) => eq(*v),
+        FloatPred::NotEq(v) => negated(eq(*v)),
         FloatPred::Range { lower, upper } => {
             let (reg_pass, reg_fail) = if all_nans {
                 (false, false)
@@ -614,50 +429,8 @@ fn eval_float_non_null<T: Copy + PartialOrd>(
             };
             (reg_pass, has_nans || reg_fail)
         }
-        FloatPred::In(set) => {
-            let (reg_pass, reg_fail) = if all_nans {
-                (false, false)
-            } else if !can_eq {
-                (true, true)
-            } else {
-                let any_in_bounds = set
-                    .iter()
-                    .any(|v| !min.is_some_and(|mn| *v < mn) && !max.is_some_and(|mx| *v > mx));
-                if !any_in_bounds {
-                    (false, true)
-                } else if let (Some(mn), Some(mx)) = (min, max)
-                    && mn == mx
-                    && set.contains(&mn)
-                {
-                    (true, false)
-                } else {
-                    (true, true)
-                }
-            };
-            (reg_pass, has_nans || reg_fail)
-        }
-        FloatPred::NotIn(set) => {
-            let (reg_pass, reg_fail) = if all_nans {
-                (false, false)
-            } else if !can_eq {
-                (true, true)
-            } else if let (Some(mn), Some(mx)) = (min, max)
-                && mn == mx
-                && set.contains(&mn)
-            {
-                (false, true)
-            } else {
-                let any_in_bounds = set
-                    .iter()
-                    .any(|v| !min.is_some_and(|mn| *v < mn) && !max.is_some_and(|mx| *v > mx));
-                if !any_in_bounds {
-                    (true, false)
-                } else {
-                    (true, true)
-                }
-            };
-            (has_nans || reg_pass, reg_fail)
-        }
+        FloatPred::In(set) => in_set(set),
+        FloatPred::NotIn(set) => negated(in_set(set)),
     }
 }
 
@@ -677,33 +450,41 @@ fn eval_bytes_non_null(
     can_order: bool,
     can_eq: bool,
 ) -> (bool, bool) {
+    let eq = |v: &[u8]| {
+        if !can_eq {
+            (true, true)
+        } else if min.is_some_and(|mn| v < mn) || max.is_some_and(|mx| v > mx) {
+            (false, true)
+        } else if min == Some(v) && max == Some(v) {
+            (true, false)
+        } else {
+            (true, true)
+        }
+    };
+    let in_set = |set: &[Bytes]| {
+        if !can_eq {
+            return (true, true);
+        }
+        // `set` is sorted: its first value not below `min` is the one that
+        // can be within the bounds.
+        let first = min.map_or(0, |mn| set.partition_point(|v| v.as_ref() < mn));
+        let any_in_bounds = set
+            .get(first)
+            .is_some_and(|v| max.is_none_or(|mx| v.as_ref() <= mx));
+        if !any_in_bounds {
+            (false, true)
+        } else if let (Some(mn), Some(mx)) = (min, max)
+            && mn == mx
+            && set.binary_search_by(|b| b.as_ref().cmp(mn)).is_ok()
+        {
+            (true, false)
+        } else {
+            (true, true)
+        }
+    };
     match pred {
-        BytesPred::Eq(v) => {
-            if !can_eq {
-                return (true, true);
-            }
-            let vb = v.as_ref();
-            if min.is_some_and(|mn| vb < mn) || max.is_some_and(|mx| vb > mx) {
-                (false, true)
-            } else if min == Some(vb) && max == Some(vb) {
-                (true, false)
-            } else {
-                (true, true)
-            }
-        }
-        BytesPred::NotEq(v) => {
-            if !can_eq {
-                return (true, true);
-            }
-            let vb = v.as_ref();
-            if min == Some(vb) && max == Some(vb) {
-                (false, true)
-            } else if min.is_some_and(|mn| vb < mn) || max.is_some_and(|mx| vb > mx) {
-                (true, false)
-            } else {
-                (true, true)
-            }
-        }
+        BytesPred::Eq(v) => eq(v),
+        BytesPred::NotEq(v) => negated(eq(v)),
         BytesPred::Range { lower, upper } => {
             if !can_order {
                 return (true, true);
@@ -739,45 +520,8 @@ fn eval_bytes_non_null(
                 (true, true)
             }
         }
-        BytesPred::In(set) => {
-            if !can_eq {
-                return (true, true);
-            }
-            let any_in_bounds = set.iter().any(|v| {
-                let vb = v.as_ref();
-                min.is_none_or(|mn| vb >= mn) && max.is_none_or(|mx| vb <= mx)
-            });
-            if !any_in_bounds {
-                return (false, true);
-            }
-            if let (Some(mn), Some(mx)) = (min, max)
-                && mn == mx
-                && set.binary_search_by(|b| b.as_ref().cmp(mn)).is_ok()
-            {
-                return (true, false);
-            }
-            (true, true)
-        }
-        BytesPred::NotIn(set) => {
-            if !can_eq {
-                return (true, true);
-            }
-            if let (Some(mn), Some(mx)) = (min, max)
-                && mn == mx
-                && set.binary_search_by(|b| b.as_ref().cmp(mn)).is_ok()
-            {
-                return (false, true);
-            }
-            let any_in_bounds = set.iter().any(|v| {
-                let vb = v.as_ref();
-                min.is_none_or(|mn| vb >= mn) && max.is_none_or(|mx| vb <= mx)
-            });
-            if !any_in_bounds {
-                (true, false)
-            } else {
-                (true, true)
-            }
-        }
+        BytesPred::In(set) => in_set(set),
+        BytesPred::NotIn(set) => negated(in_set(set)),
         BytesPred::StartsWith(prefix) => {
             if !can_order {
                 return (true, true);
@@ -814,179 +558,53 @@ pub(crate) fn convert_stat_values(
     physical_type: PhysicalType,
 ) -> Result<ArrayRef> {
     let target_dt = unwrap_dictionary_value(arrow_type);
+    let arrow_error = |e: ArrowError| ParquetError::General(e.to_string());
+    // The `$array` of what `$get` reads of each value: a value of another
+    // variant, or one that does not fit the type, is null.
+    macro_rules! collect {
+        ($array:ty, $get:expr) => {
+            values.iter().map(|v| v.and_then($get)).collect::<$array>()
+        };
+    }
+    macro_rules! array {
+        ($array:ty, $get:expr) => {
+            Arc::new(collect!($array, $get))
+        };
+    }
 
     let array: ArrayRef = match target_dt {
-        DataType::Boolean => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Bool(b)) => Some(*b),
-                    _ => None,
-                })
-                .collect::<BooleanArray>(),
-        ),
-        DataType::Int8 => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Int32(x)) => i8::try_from(*x).ok(),
-                    _ => None,
-                })
-                .collect::<Int8Array>(),
-        ),
-        DataType::Int16 => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Int32(x)) => i16::try_from(*x).ok(),
-                    _ => None,
-                })
-                .collect::<Int16Array>(),
-        ),
-        DataType::Int32 => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Int32(x)) => Some(*x),
-                    _ => None,
-                })
-                .collect::<Int32Array>(),
-        ),
-        DataType::Int64 => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Int64(x)) => Some(*x),
-                    _ => None,
-                })
-                .collect::<Int64Array>(),
-        ),
-        DataType::UInt8 => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::UInt32(x)) => u8::try_from(*x).ok(),
-                    _ => None,
-                })
-                .collect::<UInt8Array>(),
-        ),
-        DataType::UInt16 => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::UInt32(x)) => u16::try_from(*x).ok(),
-                    _ => None,
-                })
-                .collect::<UInt16Array>(),
-        ),
-        DataType::UInt32 => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::UInt32(x)) => Some(*x),
-                    _ => None,
-                })
-                .collect::<UInt32Array>(),
-        ),
-        DataType::UInt64 => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::UInt64(x)) => Some(*x),
-                    _ => None,
-                })
-                .collect::<UInt64Array>(),
-        ),
-        DataType::Float16 => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Float16(x)) => Some(*x),
-                    _ => None,
-                })
-                .collect::<Float16Array>(),
-        ),
-        DataType::Float32 => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Float32(x)) => Some(*x),
-                    _ => None,
-                })
-                .collect::<Float32Array>(),
-        ),
-        DataType::Float64 => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Float64(x)) => Some(*x),
-                    _ => None,
-                })
-                .collect::<Float64Array>(),
-        ),
-        DataType::Date32 => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Int32(x)) => Some(*x),
-                    _ => None,
-                })
-                .collect::<Date32Array>(),
-        ),
-        DataType::Date64 => Arc::new(
-            values
-                .iter()
-                .map(|v| match (physical_type, v) {
-                    (PhysicalType::INT32, Some(StatValueRef::Int32(d))) => {
-                        Some(i64::from(*d) * MS_PER_DAY_I64)
-                    }
-                    (_, Some(StatValueRef::Int64(ms))) => Some(*ms),
-                    _ => None,
-                })
-                .collect::<Date64Array>(),
-        ),
-        DataType::Time32(TimeUnit::Second) => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Int32(x)) => Some(*x),
-                    _ => None,
-                })
-                .collect::<Time32SecondArray>(),
-        ),
-        DataType::Time32(TimeUnit::Millisecond) => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Int32(x)) => Some(*x),
-                    _ => None,
-                })
-                .collect::<Time32MillisecondArray>(),
-        ),
-        DataType::Time64(TimeUnit::Microsecond) => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Int64(x)) => Some(*x),
-                    _ => None,
-                })
-                .collect::<Time64MicrosecondArray>(),
-        ),
-        DataType::Time64(TimeUnit::Nanosecond) => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Int64(x)) => Some(*x),
-                    _ => None,
-                })
-                .collect::<Time64NanosecondArray>(),
-        ),
+        DataType::Boolean => array!(BooleanArray, StatValueRef::as_bool),
+        DataType::Int8 => array!(Int8Array, |v| i8::try_from(v.as_i32()?).ok()),
+        DataType::Int16 => array!(Int16Array, |v| i16::try_from(v.as_i32()?).ok()),
+        DataType::Int32 => array!(Int32Array, StatValueRef::as_i32),
+        DataType::Int64 => array!(Int64Array, StatValueRef::as_i64),
+        DataType::UInt8 => array!(UInt8Array, |v| u8::try_from(v.as_u32()?).ok()),
+        DataType::UInt16 => array!(UInt16Array, |v| u16::try_from(v.as_u32()?).ok()),
+        DataType::UInt32 => array!(UInt32Array, StatValueRef::as_u32),
+        DataType::UInt64 => array!(UInt64Array, StatValueRef::as_u64),
+        DataType::Float16 => array!(Float16Array, StatValueRef::as_f16),
+        DataType::Float32 => array!(Float32Array, StatValueRef::as_f32),
+        DataType::Float64 => array!(Float64Array, StatValueRef::as_f64),
+        DataType::Date32 => array!(Date32Array, StatValueRef::as_i32),
+        DataType::Date64 => array!(Date64Array, |v| match (physical_type, v) {
+            (PhysicalType::INT32, StatValueRef::Int32(d)) => Some(i64::from(d) * MS_PER_DAY_I64),
+            (_, StatValueRef::Int64(ms)) => Some(ms),
+            _ => None,
+        }),
+        DataType::Time32(TimeUnit::Second) => array!(Time32SecondArray, StatValueRef::as_i32),
+        DataType::Time32(TimeUnit::Millisecond) => {
+            array!(Time32MillisecondArray, StatValueRef::as_i32)
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            array!(Time64MicrosecondArray, StatValueRef::as_i64)
+        }
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            array!(Time64NanosecondArray, StatValueRef::as_i64)
+        }
         DataType::Timestamp(unit, tz) => {
-            let ints = values.iter().map(|v| match v {
-                Some(StatValueRef::Int64(x)) => Some(*x),
-                Some(StatValueRef::Int32(x)) => Some(i64::from(*x)),
-                _ => None,
-            });
+            let ints = values
+                .iter()
+                .map(|v| v.and_then(|v| v.as_i64().or_else(|| v.as_i32().map(i64::from))));
             match unit {
                 TimeUnit::Second => Arc::new(
                     ints.collect::<TimestampSecondArray>()
@@ -1006,136 +624,59 @@ pub(crate) fn convert_stat_values(
                 ),
             }
         }
-        DataType::Duration(unit) => {
-            let ints = values.iter().map(|v| match v {
-                Some(StatValueRef::Int64(x)) => Some(*x),
-                _ => None,
-            });
-            match unit {
-                TimeUnit::Second => Arc::new(ints.collect::<DurationSecondArray>()),
-                TimeUnit::Millisecond => Arc::new(ints.collect::<DurationMillisecondArray>()),
-                TimeUnit::Microsecond => Arc::new(ints.collect::<DurationMicrosecondArray>()),
-                TimeUnit::Nanosecond => Arc::new(ints.collect::<DurationNanosecondArray>()),
-            }
-        }
-        DataType::Decimal32(p, s) => {
-            let arr = values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Decimal(d)) => {
-                        let x = d.to_i128()?;
-                        i32::try_from(x).ok()
-                    }
-                    _ => None,
-                })
-                .collect::<Decimal32Array>()
+        DataType::Duration(unit) => match unit {
+            TimeUnit::Second => array!(DurationSecondArray, StatValueRef::as_i64),
+            TimeUnit::Millisecond => array!(DurationMillisecondArray, StatValueRef::as_i64),
+            TimeUnit::Microsecond => array!(DurationMicrosecondArray, StatValueRef::as_i64),
+            TimeUnit::Nanosecond => array!(DurationNanosecondArray, StatValueRef::as_i64),
+        },
+        DataType::Decimal32(p, s) => Arc::new(
+            collect!(Decimal32Array, |v| i32::try_from(
+                v.as_decimal()?.to_i128()?
+            )
+            .ok())
+            .with_precision_and_scale(*p, *s)
+            .map_err(arrow_error)?,
+        ),
+        DataType::Decimal64(p, s) => Arc::new(
+            collect!(Decimal64Array, |v| i64::try_from(
+                v.as_decimal()?.to_i128()?
+            )
+            .ok())
+            .with_precision_and_scale(*p, *s)
+            .map_err(arrow_error)?,
+        ),
+        DataType::Decimal128(p, s) => Arc::new(
+            collect!(Decimal128Array, |v| v.as_decimal()?.to_i128())
                 .with_precision_and_scale(*p, *s)
-                .map_err(|e| ParquetError::General(e.to_string()))?;
-            Arc::new(arr)
-        }
-        DataType::Decimal64(p, s) => {
-            let arr = values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Decimal(d)) => {
-                        let x = d.to_i128()?;
-                        i64::try_from(x).ok()
-                    }
-                    _ => None,
-                })
-                .collect::<Decimal64Array>()
+                .map_err(arrow_error)?,
+        ),
+        DataType::Decimal256(p, s) => Arc::new(
+            collect!(Decimal256Array, StatValueRef::as_decimal)
                 .with_precision_and_scale(*p, *s)
-                .map_err(|e| ParquetError::General(e.to_string()))?;
-            Arc::new(arr)
+                .map_err(arrow_error)?,
+        ),
+        DataType::Utf8 => array!(StringArray, |v| std::str::from_utf8(v.as_bytes()?).ok()),
+        DataType::LargeUtf8 => {
+            array!(LargeStringArray, |v| std::str::from_utf8(v.as_bytes()?)
+                .ok())
         }
-        DataType::Decimal128(p, s) => {
-            let arr = values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Decimal(d)) => d.to_i128(),
-                    _ => None,
-                })
-                .collect::<Decimal128Array>()
-                .with_precision_and_scale(*p, *s)
-                .map_err(|e| ParquetError::General(e.to_string()))?;
-            Arc::new(arr)
+        DataType::Utf8View => {
+            array!(StringViewArray, |v| std::str::from_utf8(v.as_bytes()?).ok())
         }
-        DataType::Decimal256(p, s) => {
-            let arr = values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Decimal(d)) => Some(*d),
-                    _ => None,
-                })
-                .collect::<Decimal256Array>()
-                .with_precision_and_scale(*p, *s)
-                .map_err(|e| ParquetError::General(e.to_string()))?;
-            Arc::new(arr)
-        }
-        DataType::Utf8 => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Bytes(b)) => std::str::from_utf8(b).ok(),
-                    _ => None,
-                })
-                .collect::<StringArray>(),
-        ),
-        DataType::LargeUtf8 => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Bytes(b)) => std::str::from_utf8(b).ok(),
-                    _ => None,
-                })
-                .collect::<LargeStringArray>(),
-        ),
-        DataType::Utf8View => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Bytes(b)) => std::str::from_utf8(b).ok(),
-                    _ => None,
-                })
-                .collect::<StringViewArray>(),
-        ),
-        DataType::Binary => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Bytes(b)) => Some(*b),
-                    _ => None,
-                })
-                .collect::<BinaryArray>(),
-        ),
-        DataType::LargeBinary => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Bytes(b)) => Some(*b),
-                    _ => None,
-                })
-                .collect::<LargeBinaryArray>(),
-        ),
-        DataType::BinaryView => Arc::new(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(StatValueRef::Bytes(b)) => Some(*b),
-                    _ => None,
-                })
-                .collect::<BinaryViewArray>(),
-        ),
+        DataType::Binary => array!(BinaryArray, StatValueRef::as_bytes),
+        DataType::LargeBinary => array!(LargeBinaryArray, StatValueRef::as_bytes),
+        DataType::BinaryView => array!(BinaryViewArray, StatValueRef::as_bytes),
         DataType::FixedSizeBinary(width) => {
             let expected = usize::try_from(*width).unwrap_or(0);
             let arr = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
-                values.iter().map(|v| match v {
-                    Some(StatValueRef::Bytes(b)) if b.len() == expected => Some(*b),
-                    _ => None,
+                values.iter().map(|v| {
+                    v.and_then(StatValueRef::as_bytes)
+                        .filter(|b| b.len() == expected)
                 }),
                 *width,
             )
-            .map_err(|e| ParquetError::General(e.to_string()))?;
+            .map_err(arrow_error)?;
             Arc::new(arr)
         }
         _ => new_null_array(target_dt, values.len()),
@@ -1143,6 +684,3 @@ pub(crate) fn convert_stat_values(
 
     Ok(array)
 }
-
-/// Suppress unused-import warning when compiling with `Decimal256` helper.
-const _: fn(i256) -> i256 = |x| x;
