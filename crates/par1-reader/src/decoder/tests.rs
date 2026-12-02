@@ -237,6 +237,97 @@ fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
     }
 }
 
+#[test]
+fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
+    use arrow_array::{BooleanArray, Int32Array};
+    use par1_writer::{EnabledStatistics, ParquetWriter, WriterProperties};
+
+    use super::{HeadState, PollDecode};
+    use crate::filter::{ColumnPredicate, ColumnTarget, Filter, ScalarValue};
+    use crate::metadata::{OpenConfig, PageIndexPolicy, ReaderMetadata};
+    use crate::reader::FileDecoderBuilder;
+    use crate::{FetchPolicy, Projection, PruningOptions};
+
+    const ROWS: usize = 192;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("keep", DataType::Boolean, false),
+        Field::new("id", DataType::Int32, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(BooleanArray::from_iter((0..ROWS).map(|i| Some(i % 8 == 1)))),
+            Arc::new(Int32Array::from_iter_values((0..ROWS).map(|i| i as i32))),
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(64)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new(&mut out, schema, Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let file = Bytes::from(out);
+    let open = OpenConfig {
+        page_index: PageIndexPolicy::Required,
+        ..Default::default()
+    };
+    let meta = ReaderMetadata::open(&file, open).unwrap();
+    assert_eq!(
+        meta.page_index()
+            .unwrap()
+            .offset_index(0, 1)
+            .unwrap()
+            .page_locations
+            .len(),
+        3
+    );
+    let mut decoder = FileDecoderBuilder::new(meta)
+        .with_batch_size(ROWS)
+        .with_prefetch_bytes(0)
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_projection(Projection::names(["id"]))
+        .with_filter(Filter::Column {
+            target: ColumnTarget::Name("keep".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Bool(true)),
+            null_allowed: false,
+        })
+        .with_limit(2)
+        .build()
+        .unwrap();
+    loop {
+        match decoder.poll_batch().unwrap() {
+            PollDecode::Ready(batch) => {
+                assert_eq!(batch.num_rows(), 2);
+                break;
+            }
+            PollDecode::NeedIo => {
+                let mut requests = Vec::new();
+                decoder.drain_requests(&mut requests);
+                assert!(!requests.is_empty());
+                for req in requests {
+                    if req.column == Some(1) {
+                        assert_eq!(req.page, Some(0));
+                    }
+                    decoder
+                        .complete(req.id, slice_for(&file, &req.range))
+                        .unwrap();
+                }
+            }
+            other => panic!("expected first batch, got {other:?}"),
+        }
+    }
+    let Some(HeadState::FilterFirst(stage)) = &decoder.head else {
+        panic!("expected active filter-first stage");
+    };
+    assert_eq!(stage.rg.filter_metrics()[0].rows_out, (ROWS / 8) as u64);
+    assert_eq!(stage.rg.pages_survival_ratio(), Some(1.0));
+}
+
 fn slice_for(file: &Bytes, range: &std::ops::Range<u64>) -> Bytes {
     file.slice(range.start as usize..range.end as usize)
 }

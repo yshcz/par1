@@ -1473,6 +1473,7 @@ impl RowGroupDecoder {
             });
         }
 
+        self.truncate_terminal_payload_window(win);
         if let Some(bounds) = win.sel.selected_bounds() {
             self.trim_payload_window(win, bounds);
         }
@@ -1785,6 +1786,9 @@ impl RowGroupDecoder {
             // `offset_remaining`/`limit_remaining` so a short read in an
             // OutputOnly column splits `win` without double-counting.
             if self.output_columns > 0 {
+                if self.dynamic {
+                    self.truncate_terminal_payload_window(&mut win);
+                }
                 self.trim_nested_payload_window(&mut win);
                 self.ensure_output_columns_decoded(&mut win)?;
             }
@@ -2147,6 +2151,24 @@ impl RowGroupDecoder {
         {
             split_window(win, keep, pending_windows);
         }
+    }
+
+    /// Bounds a filtered window to the last survivor needed for OFFSET and
+    /// LIMIT, before any payload fetch or decode. Keep the tail queued so a
+    /// payload short read can split the retained prefix in the normal order.
+    fn truncate_terminal_payload_window(&mut self, win: &mut PendingWindow) {
+        let Some(limit) = self.limit_remaining.filter(|&limit| limit != 0) else {
+            return;
+        };
+        let needed = self.offset_remaining.saturating_add(limit);
+        if needed >= win.sel.selected_count() {
+            return;
+        }
+        let prefix = win
+            .sel
+            .as_mask_slice()
+            .map_or(needed, |mask| mask.prefix_for_selected(needed));
+        self.split_open_window(win, prefix);
     }
 
     /// Evaluates a compiled single-column predicate (static or dynamic snapshot)
