@@ -9,15 +9,11 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use arrow_array::types::{ArrowPrimitiveType, Float16Type};
-use arrow_buffer::i256;
 use par1_format::metadata::{ColumnChunkMetaData, ColumnIndex, FileMetaData, OffsetIndex};
 use par1_format::schema::ColumnDescriptor;
-use par1_format::types::{
-    ColumnOrder, ConvertedType, LogicalType, SortOrder, Type as PhysicalType,
-};
+use par1_format::types::{ColumnOrder, ConvertedType, SortOrder, Type as PhysicalType};
 
-type F16 = <Float16Type as ArrowPrimitiveType>::Native;
+use super::value_types::{F16, decode_be_signed_i256, is_decimal_column, is_float_column};
 
 /// Padding added to column chunks of old parquet-mr writers (PARQUET-816).
 const PARQUET_816_PADDING: u64 = 100;
@@ -281,22 +277,6 @@ pub(crate) fn validate_column_index(
     true
 }
 
-fn is_float_column(descr: &ColumnDescriptor) -> bool {
-    match descr.physical_type() {
-        PhysicalType::FLOAT | PhysicalType::DOUBLE => true,
-        PhysicalType::FIXED_LEN_BYTE_ARRAY => {
-            matches!(descr.logical_type(), Some(LogicalType::Float16))
-                && descr.type_length() == Some(2)
-        }
-        _ => false,
-    }
-}
-
-fn is_decimal_column(descr: &ColumnDescriptor) -> bool {
-    matches!(descr.logical_type(), Some(LogicalType::Decimal(_)))
-        || descr.converted_type() == Some(ConvertedType::DECIMAL)
-}
-
 fn expected_fixed_width(descr: &ColumnDescriptor) -> Option<usize> {
     match descr.physical_type() {
         PhysicalType::BOOLEAN => Some(1),
@@ -314,40 +294,23 @@ fn validate_float_page_bounds(
     max_b: &[u8],
     ieee_total: bool,
 ) -> bool {
+    macro_rules! ordered {
+        ($float:ty) => {{
+            let (Ok(a), Ok(b)) = (min_b.try_into(), max_b.try_into()) else {
+                return false;
+            };
+            let (mn, mx) = (<$float>::from_le_bytes(a), <$float>::from_le_bytes(b));
+            if ieee_total {
+                mn.total_cmp(&mx) != Ordering::Greater
+            } else {
+                !mn.is_nan() && !mx.is_nan() && mn <= mx
+            }
+        }};
+    }
     match physical {
-        PhysicalType::FLOAT => {
-            let (Ok(a), Ok(b)) = (<[u8; 4]>::try_from(min_b), <[u8; 4]>::try_from(max_b)) else {
-                return false;
-            };
-            let (mn, mx) = (f32::from_le_bytes(a), f32::from_le_bytes(b));
-            if ieee_total {
-                mn.total_cmp(&mx) != Ordering::Greater
-            } else {
-                !mn.is_nan() && !mx.is_nan() && mn <= mx
-            }
-        }
-        PhysicalType::DOUBLE => {
-            let (Ok(a), Ok(b)) = (<[u8; 8]>::try_from(min_b), <[u8; 8]>::try_from(max_b)) else {
-                return false;
-            };
-            let (mn, mx) = (f64::from_le_bytes(a), f64::from_le_bytes(b));
-            if ieee_total {
-                mn.total_cmp(&mx) != Ordering::Greater
-            } else {
-                !mn.is_nan() && !mx.is_nan() && mn <= mx
-            }
-        }
-        PhysicalType::FIXED_LEN_BYTE_ARRAY => {
-            let (Ok(a), Ok(b)) = (<[u8; 2]>::try_from(min_b), <[u8; 2]>::try_from(max_b)) else {
-                return false;
-            };
-            let (mn, mx) = (F16::from_le_bytes(a), F16::from_le_bytes(b));
-            if ieee_total {
-                mn.total_cmp(&mx) != Ordering::Greater
-            } else {
-                !mn.is_nan() && !mx.is_nan() && mn <= mx
-            }
-        }
+        PhysicalType::FLOAT => ordered!(f32),
+        PhysicalType::DOUBLE => ordered!(f64),
+        PhysicalType::FIXED_LEN_BYTE_ARRAY => ordered!(F16),
         _ => false,
     }
 }
@@ -405,28 +368,6 @@ fn validate_non_float_page_bounds(
         }
         _ => true,
     }
-}
-
-fn decode_be_signed_i256(bytes: &[u8]) -> Option<i256> {
-    if bytes.is_empty() {
-        return Some(i256::ZERO);
-    }
-    let negative = (bytes[0] & 0x80) != 0;
-    let pad = if negative { 0xFF } else { 0x00 };
-    let mut start = 0;
-    while start + 1 < bytes.len()
-        && bytes[start] == pad
-        && ((bytes[start + 1] & 0x80) != 0) == negative
-    {
-        start += 1;
-    }
-    let trimmed = &bytes[start..];
-    if trimmed.len() > 32 {
-        return None;
-    }
-    let mut buf = [pad; 32];
-    buf[32 - trimmed.len()..].copy_from_slice(trimmed);
-    Some(i256::from_be_bytes(buf))
 }
 
 #[cfg(test)]
