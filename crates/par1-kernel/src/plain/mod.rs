@@ -34,6 +34,10 @@ pub trait PlainValue: sealed::Sealed + Copy + Send + Sync + 'static {
 
     /// The value of its PLAIN bytes.
     fn from_plain_bytes(bytes: Self::PlainBytes) -> Self;
+
+    /// Groups bytes into complete PLAIN values without requiring alignment.
+    #[doc(hidden)]
+    fn plain_chunks(bytes: &[u8]) -> &[Self::PlainBytes];
 }
 
 macro_rules! plain_value {
@@ -58,6 +62,11 @@ macro_rules! plain_value {
             #[inline(always)]
             fn from_plain_bytes(bytes: Self::PlainBytes) -> Self {
                 <$t>::from_le_bytes(bytes)
+            }
+
+            #[inline(always)]
+            fn plain_chunks(bytes: &[u8]) -> &[Self::PlainBytes] {
+                bytes.as_chunks::<{ size_of::<Self>() }>().0
             }
         }
     )*};
@@ -153,7 +162,8 @@ fn encode_compacted<T: Copy, O: Bytes, const COPY: bool>(
     // SAFETY: the reserve makes `dst` writable for the `valid` set bits of
     // `chunks`, as values of `O`, which `compact` writes unaligned; whatever
     // bytes `COPY` moves are a value of `O: Bytes`
-    unsafe { compact::<T, O, COPY>(&chunks, valid, values, dst, f) };
+    let written = unsafe { compact::<T, O, COPY>(&chunks, valid, values, dst, f) };
+    debug_assert_eq!(written, valid);
     // SAFETY: `compact` initialized the `valid` values after the length, all
     // of whose bytes are initialized as `O: Bytes`
     unsafe { out.set_len(out.len() + bytes) };

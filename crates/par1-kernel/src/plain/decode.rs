@@ -32,12 +32,14 @@
 //! [`decode_map_spaced`] decodes straight into the slots of a nullable
 //! array, with `T::default()` at the null slots.
 
+use arrow_buffer::bit_chunk_iterator::BitChunks;
 use arrow_buffer::{BooleanBufferBuilder, i256};
 use par1_format::errors::{ParquetError, Result};
 
 use super::PlainValue;
 use crate::buffers::{reserve, reserve_bits};
 use crate::spread::{Validity, scatter, scatter_dense};
+use crate::validity::{compact, count_set_bits};
 
 /// The number of bytes of `n` values of `width` bytes, or an error if
 /// `input` is shorter.
@@ -94,6 +96,42 @@ pub fn decode<T: PlainValue>(input: &[u8], n: usize, out: &mut Vec<T>) -> Result
 
     #[cfg(not(target_endian = "little"))]
     decode_map(input, n, out, |v: T| v)
+}
+
+/// Appends the PLAIN values selected by `mask` in row order. The mask has
+/// one bit for each input value, including values not selected. Returns the
+/// bytes consumed by all these values. `input` need not be aligned.
+#[inline]
+pub fn decode_compacted<T: PlainValue>(
+    input: &[u8],
+    mask: &BitChunks<'_>,
+    out: &mut Vec<T>,
+) -> Result<usize> {
+    const COPY: bool = cfg!(target_endian = "little");
+    let n = mask.chunk_len() * 64 + mask.remainder_len();
+    let bytes = bytes_of(input, n, size_of::<T::PlainBytes>())?;
+    let selected = count_set_bits(mask);
+    if selected == 0 {
+        return Ok(bytes);
+    }
+    if selected == n {
+        return decode(input, n, out);
+    }
+    let values = T::plain_chunks(&input[..bytes]);
+    reserve(out, selected)?;
+    let spare = out.spare_capacity_mut();
+    let dst = spare.as_mut_ptr().cast::<T>();
+    // SAFETY: `values` and `mask` have the same length, `dst` does not alias
+    // `values`, and `spare` is writable for at least `selected` values. On
+    // little-endian targets the sealed `T` has the same bytes as its PLAIN
+    // representation.
+    let written = unsafe {
+        compact::<T::PlainBytes, T, COPY>(mask, spare.len(), values, dst, T::from_plain_bytes)
+    };
+    debug_assert_eq!(written, selected);
+    // SAFETY: `compact` initialized the `written` values after the length.
+    unsafe { out.set_len(out.len() + written) };
+    Ok(bytes)
 }
 
 /// Appends `f(v)` for each of the `n` PLAIN values `v` of `P` at the front of
@@ -508,6 +546,89 @@ mod tests {
         check_round_trip(4, |r| r.random::<u64>());
         check_round_trip(5, |r| (r.random::<f32>() - 0.5) * 1e30);
         check_round_trip(6, |r| (r.random::<f64>() - 0.5) * 1e300);
+    }
+
+    fn check_compacted<T>(values: impl Fn(usize) -> T)
+    where
+        T: PlainValue + arrow_buffer::ArrowNativeType,
+        T::PlainBytes: std::fmt::Debug + Eq,
+    {
+        for offset in [0, 1, 7, 63, 73] {
+            for len in [0, 1, 63, 64, 65, 5 * 64 + 31] {
+                for (shift, count) in [0, 16, 17, 63, 64].into_iter().enumerate() {
+                    let mut select: Vec<_> = (0..len)
+                        .map(|i| (i * 17 + shift) % 64 < [count, 64, 0, 17, 63][i / 64 % 5])
+                        .collect();
+                    select.splice(..0, std::iter::repeat_n(true, offset));
+                    select.extend([true; 7]);
+                    let mask = arrow_buffer::BooleanBuffer::from(select);
+                    let chunks = BitChunks::new(mask.values(), offset, len);
+                    let first = values(3);
+                    let values: Vec<T> = (0..len).map(&values).collect();
+                    let mut page = vec![0xA5];
+                    page.extend(encoded(&values));
+                    let want: Vec<_> = std::iter::once(first.plain_bytes())
+                        .chain(
+                            (0..len)
+                                .filter(|&i| mask.value(offset + i))
+                                .map(|i| values[i].plain_bytes()),
+                        )
+                        .collect();
+                    for spare in [0, 64] {
+                        let mut out = Vec::with_capacity(want.len() + spare);
+                        out.push(first);
+                        let capacity = out.capacity();
+                        assert_eq!(
+                            decode_compacted(&page[1..], &chunks, &mut out).unwrap(),
+                            len * T::WIDTH
+                        );
+                        assert_eq!(out.capacity(), capacity);
+                        assert_eq!(
+                            out.into_iter().map(T::plain_bytes).collect::<Vec<_>>(),
+                            want
+                        );
+                    }
+                    if len != 0 {
+                        assert!(
+                            decode_compacted::<T>(&page[1..page.len() - 1], &chunks, &mut vec![])
+                                .is_err()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_compacted_types() {
+        check_compacted(|i| (i as i32).wrapping_mul(21341));
+        check_compacted(|i| (i as u64).wrapping_mul(0x1234_5678_9ABC_DEF0));
+        check_compacted(|i| {
+            f32::from_bits([0, 1 << 31, 0x7F80_0001, 0xFFC0_0042, i as u32][i % 5])
+        });
+        check_compacted(|i| {
+            f64::from_bits(
+                [
+                    0,
+                    1 << 63,
+                    0x7FF0_0000_0000_0001,
+                    0xFFF8_0000_0000_0042,
+                    i as u64,
+                ][i % 5],
+            )
+        });
+    }
+
+    #[test]
+    fn compacted_matches_scalar() {
+        check_compacted_types();
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[test]
+    fn compacted_portable_matches_scalar() {
+        crate::validity::PORTABLE.set(true);
+        check_compacted_types();
+        crate::validity::PORTABLE.set(false);
     }
 
     #[test]

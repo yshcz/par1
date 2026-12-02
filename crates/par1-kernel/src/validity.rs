@@ -90,7 +90,8 @@ pub fn compact_into<T: Copy, O: Copy>(
             let dst = out.spare_capacity_mut().as_mut_ptr().cast::<O>();
             // SAFETY: the reserve makes `dst` writable for the `valid` set bits
             // of `chunks`
-            unsafe { compact::<T, O, false>(&chunks, valid, values, dst, map) };
+            let written = unsafe { compact::<T, O, false>(&chunks, valid, values, dst, map) };
+            debug_assert_eq!(written, valid);
             // SAFETY: `compact` initialized the `valid` values after the length
             unsafe { out.set_len(out.len() + valid) };
         }
@@ -139,51 +140,71 @@ static SET_BITS: [u64; 256] = {
 /// time; denser ones one byte of the word at a time.
 pub(crate) const SPARSE_WORD: u32 = 16;
 
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
+thread_local! {
+    /// Whether to use the portable kernels on this test thread.
+    pub(crate) static PORTABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[inline]
+fn allow_simd() -> bool {
+    #[cfg(test)]
+    {
+        !PORTABLE.get()
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
 /// Writes `f(v)` to `dst`, in order, for each value `v` of `src` whose bit in
-/// `chunks` is set, of which there are `valid`.
+/// `chunks` is set, and returns the number written. May also write values
+/// beyond that count, but only within `writable` slots.
 ///
 /// # Safety
 ///
-/// `chunks` has the bits of `src`, `valid` of them set, and `dst` is
-/// writable, unaligned, for `valid` values. With `COPY`, the bytes of `f(v)`
-/// are those of `v`.
+/// `chunks` has one bit per value of `src`, at most `writable` of them set.
+/// `dst` is writable, unaligned, for `writable` values and does not overlap
+/// `src`. With `COPY`, the bytes of `f(v)` are those of `v`.
 #[inline(always)]
 pub(crate) unsafe fn compact<T: Copy, O: Copy, const COPY: bool>(
     chunks: &BitChunks<'_>,
-    valid: usize,
+    writable: usize,
     src: &[T],
     dst: *mut O,
     f: impl Fn(T) -> O,
-) {
+) -> usize {
     #[cfg(target_arch = "x86_64")]
     if COPY
         && size_of::<T>() == size_of::<O>()
         && matches!(size_of::<T>(), 4 | 8)
+        && allow_simd()
         && avx2::available()
     {
         // SAFETY: the CPU has the features, `size_of::<T>()` is 4 or 8, and
         // with `COPY` the bytes of `f(v)`, of the size of `T`, are those of `v`
-        return unsafe { avx2::compact(chunks, valid, src, dst.cast::<T>()) };
+        return unsafe { avx2::compact(chunks, writable, src, dst.cast::<T>()) };
     }
 
     let (words, tail) = src.as_chunks::<64>();
     let mut k = 0;
 
     for (w, rows) in chunks.iter().zip(words) {
-        k += if k + 64 <= valid {
-            // SAFETY: `dst` is writable for `valid >= k + 64` values, and
+        k += if writable - k >= 64 {
+            // SAFETY: `dst` has at least 64 writable values after `k`, and
             // `COPY` holds as the caller guarantees
             unsafe { compact_word::<T, O, COPY>(w, rows, dst.add(k), &f) }
         } else {
-            // SAFETY: `k` counts the set bits before `w`, so `k` plus those
-            // of `w` is at most `valid`
+            // SAFETY: `k` counts the set bits before `w`, so adding those
+            // of `w` cannot exceed `writable`
             unsafe { compact_exact(w, rows, dst.add(k), &f) }
         };
     }
 
     // SAFETY: as above, for the last bits
-    k += unsafe { compact_exact(chunks.remainder_bits(), tail, dst.add(k), &f) };
-    debug_assert_eq!(k, valid);
+    k + unsafe { compact_exact(chunks.remainder_bits(), tail, dst.add(k), &f) }
 }
 
 /// Writes `f(v)` to `dst`, in order, for each value `v` of `rows` whose bit
@@ -242,7 +263,7 @@ unsafe fn compact_word<T: Copy, O: Copy, const COPY: bool>(
     // A shuffle per 4 values beats the table below for 4-byte values, but
     // not for 8-byte ones
     #[cfg(target_arch = "aarch64")]
-    if COPY && size_of::<T>() == 4 && size_of::<O>() == 4 {
+    if COPY && size_of::<T>() == 4 && size_of::<O>() == 4 && allow_simd() {
         // SAFETY: `rows` and the 64 values at `dst` are 256 bytes, and the
         // bytes of `f(v)` are those of `v`
         return unsafe { neon::compact_word_4(w, rows.as_ptr().cast(), dst.cast()) };
@@ -365,20 +386,9 @@ mod avx2 {
     static LANES_4: Lanes<256> = lanes(1);
     static LANES_8: Lanes<16> = lanes(2);
 
-    #[cfg(test)]
-    thread_local! {
-        /// Whether to use the portable kernels; tests compare them with these.
-        pub(crate) static PORTABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
     /// Whether the CPU has the features of [`compact`].
     #[inline]
     pub(super) fn available() -> bool {
-        #[cfg(test)]
-        if PORTABLE.get() {
-            return false;
-        }
-
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("popcnt")
     }
 
@@ -392,27 +402,26 @@ mod avx2 {
     #[target_feature(enable = "avx2,popcnt")]
     pub(super) unsafe fn compact<T: Copy>(
         chunks: &BitChunks<'_>,
-        valid: usize,
+        writable: usize,
         src: &[T],
         dst: *mut T,
-    ) {
+    ) -> usize {
         let (words, tail) = src.as_chunks::<64>();
         let mut k = 0;
 
         for (w, rows) in chunks.iter().zip(words) {
-            k += if k + 64 <= valid {
-                // SAFETY: `dst` is writable for `valid >= k + 64` values
+            k += if writable - k >= 64 {
+                // SAFETY: `dst` has at least 64 writable values after `k`
                 unsafe { compact_word(w, rows, dst.add(k)) }
             } else {
-                // SAFETY: `k` counts the set bits before `w`, so `k` plus
-                // those of `w` is at most `valid`
+                // SAFETY: `k` counts the set bits before `w`, so adding those
+                // of `w` cannot exceed `writable`
                 unsafe { compact_exact(w, rows, dst.add(k), &|v| v) }
             };
         }
 
         // SAFETY: as above, for the last bits
-        k += unsafe { compact_exact(chunks.remainder_bits(), tail, dst.add(k), &|v| v) };
-        debug_assert_eq!(k, valid);
+        k + unsafe { compact_exact(chunks.remainder_bits(), tail, dst.add(k), &|v| v) }
     }
 
     /// Writes the values of `rows` whose bit is set in `w` to `dst` in order,
@@ -589,13 +598,6 @@ pub(crate) mod tests {
 
     #[test]
     fn compaction_matches_reference() {
-        #[cfg(target_arch = "x86_64")]
-        for portable in [true, false] {
-            avx2::PORTABLE.set(portable);
-            check_compaction::<4>(4);
-            check_compaction::<8>(8);
-        }
-
         check_compaction::<1>(1);
         check_compaction::<2>(2);
         check_compaction::<4>(4);
