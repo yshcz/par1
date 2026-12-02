@@ -7,6 +7,8 @@
 use std::ops::Range;
 
 use arrow_buffer::{BooleanBuffer, Buffer};
+#[cfg(target_endian = "little")]
+use arrow_buffer::{ToByteSlice, bit_chunk_iterator::BitChunks};
 
 use super::{RowSelection, RowSelector, Runs};
 
@@ -509,6 +511,13 @@ pub(crate) struct MaskSlice<'a> {
 }
 
 impl MaskSlice<'_> {
+    /// Views these native words in Arrow's little-endian bit order.
+    #[cfg(target_endian = "little")]
+    #[inline]
+    pub(crate) fn bit_chunks(&self) -> BitChunks<'_> {
+        BitChunks::new(self.words.to_byte_slice(), self.bit_offset, self.len)
+    }
+
     /// Total rows in this slice.
     #[inline]
     pub(crate) fn len(&self) -> usize {

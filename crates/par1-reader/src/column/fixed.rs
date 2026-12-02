@@ -129,6 +129,17 @@ pub(super) trait Plain: Send + Sync + 'static {
         false
     }
 
+    /// Appends mask-selected, non-null PLAIN values if the type supports
+    /// bulk selective decoding. `None` leaves the output unchanged.
+    fn decode_compacted(
+        &self,
+        _input: &[u8],
+        _mask: &BitChunks<'_>,
+        _out: &mut Vec<Self::T>,
+    ) -> Result<Option<usize>> {
+        Ok(None)
+    }
+
     /// Decodes a single PLAIN value from `bytes` (length == `fixed_width()`),
     /// appending it to `out`.
     #[inline]
@@ -424,6 +435,15 @@ impl<P: Stored + ArrowNativeType> Plain for Native<P> {
     #[inline]
     fn gather_dense_plain(&self) -> bool {
         true
+    }
+
+    fn decode_compacted(
+        &self,
+        input: &[u8],
+        mask: &BitChunks<'_>,
+        out: &mut Vec<P>,
+    ) -> Result<Option<usize>> {
+        plain::decode_compacted(input, mask, out).map(Some)
     }
 }
 
@@ -1338,7 +1358,6 @@ impl<K: Plain, A: ArrowPrimitiveType> ValueDecoder for Fixed<K, A> {
                 };
                 reserve(&mut self.values, ctx.sel.selected())?;
                 let kind = &self.kind;
-                let out = &mut self.values;
                 let consumed_rows = select_plain_fixed(
                     ctx.nullable,
                     ctx.levels,
@@ -1348,7 +1367,9 @@ impl<K: Plain, A: ArrowPrimitiveType> ValueDecoder for Fixed<K, A> {
                     ctx.sel,
                     ctx.scratch,
                     ctx.batch,
-                    |bytes| match bytes {
+                    &mut self.values,
+                    |out, input, mask| kind.decode_compacted(input, mask, out),
+                    |out, bytes| match bytes {
                         None => {
                             out.push(K::T::default());
                             Ok(())
@@ -1483,12 +1504,13 @@ fn compact_other_selection<T: Copy>(
     debug_assert_eq!(write, sel.selected());
 }
 
-/// 64-bit word `trailing_zeros` gather over fixed-width `PLAIN` bytes.
+/// Selects fixed-width PLAIN values, using bulk compaction for native
+/// values in all-valid spans and scalar gathering otherwise.
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared sparse PLAIN gather reusing chunk scratch buffers"
+    reason = "shared PLAIN selection reusing chunk scratch buffers"
 )]
-fn select_plain_fixed(
+fn select_plain_fixed<O>(
     nullable: bool,
     levels: &mut LevelDecoder<'_>,
     data: &[u8],
@@ -1497,10 +1519,18 @@ fn select_plain_fixed(
     sel: &MaskSlice<'_>,
     scratch: &mut BooleanBufferBuilder,
     batch: &mut Batch,
-    mut emit: impl FnMut(Option<&[u8]>) -> Result<()>,
+    out: &mut O,
+    compact: impl Fn(&mut O, &[u8], &BitChunks<'_>) -> Result<Option<usize>>,
+    mut emit: impl FnMut(&mut O, Option<&[u8]>) -> Result<()>,
 ) -> Result<usize> {
     let total = sel.len();
     if !nullable {
+        #[cfg(target_endian = "little")]
+        if let Some(bytes) = compact(out, rest(data, *pos), &sel.bit_chunks())? {
+            *pos += bytes;
+            batch.valid(sel.selected());
+            return Ok(total);
+        }
         let total_bytes = fixed_len(rest(data, *pos), total, width)?;
         let base = *pos;
         let mut row = 0usize;
@@ -1510,7 +1540,7 @@ fn select_plain_fixed(
                 let bit = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let off = base + (row + bit) * width;
-                emit(Some(&data[off..off + width]))?;
+                emit(out, Some(&data[off..off + width]))?;
             }
             row += w_len;
         }
@@ -1544,6 +1574,16 @@ fn select_plain_fixed(
         debug_assert!(w != 0 && w_len > 0);
         scratch.truncate(0);
         let nulls = levels.decode_validity(w_len, scratch)?;
+        if nulls == 0 {
+            let mask = w.to_le_bytes();
+            let chunks = BitChunks::new(&mask, 0, w_len);
+            if let Some(bytes) = compact(out, rest(data, *pos), &chunks)? {
+                *pos += bytes;
+                batch.valid(w.count_ones() as usize);
+                row += w_len;
+                continue;
+            }
+        }
         let v_word = if nulls == 0 {
             low_bits(w_len as u32)
         } else if nulls == w_len {
@@ -1562,11 +1602,11 @@ fn select_plain_fixed(
             let bit = bits.trailing_zeros() as usize;
             bits &= bits - 1;
             if ((v_word >> bit) & 1) == 0 {
-                emit(None)?;
+                emit(out, None)?;
             } else {
                 let dense_idx = (v_word & ((1u64 << bit) - 1)).count_ones() as usize;
                 let off = dense_idx * width;
-                emit(Some(&block[off..off + width]))?;
+                emit(out, Some(&block[off..off + width]))?;
                 out_valid_word |= 1u64 << out_count;
             }
             out_count += 1;
@@ -1980,7 +2020,6 @@ impl ValueDecoder for FixedBinary {
                 }
                 let bytes = self.bytes(ctx.sel.selected())?;
                 reserve(&mut self.values, bytes)?;
-                let out = &mut self.values;
                 let consumed_rows = select_plain_fixed(
                     ctx.nullable,
                     ctx.levels,
@@ -1990,7 +2029,9 @@ impl ValueDecoder for FixedBinary {
                     ctx.sel,
                     ctx.scratch,
                     ctx.batch,
-                    |src| {
+                    &mut self.values,
+                    |_, _, _| Ok(None),
+                    |out, src| {
                         match src {
                             None => out.resize(out.len() + width, 0),
                             Some(b) => out.extend_from_slice(b),
@@ -2054,6 +2095,91 @@ fn spread_fixed(values: &mut Vec<u8>, start: usize, width: usize, slots: &Slots<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_plain_selection_appends_across_unaligned_pages() {
+        use arrow_array::types::Float64Type;
+        use arrow_buffer::BooleanBuffer;
+        use par1_kernel::levels::DefLevelEncoder;
+
+        use crate::selection::WindowSelection;
+
+        const PAGE_ROWS: usize = 137;
+        const ROWS: usize = 3 * PAGE_ROWS;
+        let selected = |i: usize| i % 7 != 1;
+        let selection = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(
+            (0..ROWS).map(selected).collect::<Vec<_>>(),
+        ));
+        let mask = selection.as_mask_slice().unwrap();
+        let bits = |i: usize| match i % 5 {
+            0 => 0,
+            1 => 0x7FF0_0000_0000_0042,
+            2 => 1 << 63,
+            3 => 0xFFF8_0000_0000_1234,
+            _ => i as u64,
+        };
+        for nullable in [false, true] {
+            let valid = |i: usize| !nullable || i % PAGE_ROWS < 64 || !i.is_multiple_of(7);
+            let mut fixed =
+                Fixed::<Native<f64>, Float64Type>::try_new(Native::new(), &DataType::Float64)
+                    .unwrap();
+            fixed.reserve(mask.selected()).unwrap();
+            let mut batch = Batch::default();
+            let mut scratch = BooleanBufferBuilder::new(0);
+            for start in (0..ROWS).step_by(PAGE_ROWS) {
+                let rows = start..start + PAGE_ROWS;
+                let mut bytes = vec![0xA5];
+                for i in rows.clone().filter(|&i| valid(i)) {
+                    bytes.extend(bits(i).to_le_bytes());
+                }
+                let body = Buffer::from_vec(bytes);
+                let validity = BooleanBuffer::from(rows.map(valid).collect::<Vec<_>>());
+                let mut def = DefLevelEncoder::default();
+                def.push_bitmap(validity.values(), 0, PAGE_ROWS);
+                let mut levels = LevelDecoder::rle(def.v2_block(), u8::from(nullable)).unwrap();
+                let mut values = Values::Plain {
+                    data: body.as_slice(),
+                    pos: 1,
+                };
+                let outcome = fixed
+                    .select_page(
+                        &mut values,
+                        &mut SelectCtx {
+                            nullable,
+                            levels: &mut levels,
+                            page: &PageCtx {
+                                buffer: &body,
+                                values_start: 1,
+                                id: start as u64,
+                                rows_left: PAGE_ROWS,
+                            },
+                            sel: &mask.subslice(start, PAGE_ROWS),
+                            scratch: &mut scratch,
+                            scratch_keys: &mut Vec::new(),
+                            batch: &mut batch,
+                        },
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    outcome,
+                    SelectPage::Handled {
+                        consumed_rows: PAGE_ROWS
+                    }
+                ));
+                assert!(matches!(values, Values::Plain { pos, .. } if pos == body.len()));
+            }
+            let (len, nulls) = batch.take();
+            assert_eq!(len, mask.selected());
+            assert_eq!(nulls.is_some(), nullable);
+            for (out, row) in (0..ROWS).filter(|&i| selected(i)).enumerate() {
+                assert_eq!(nulls.as_ref().is_none_or(|n| n.is_valid(out)), valid(row));
+                assert_eq!(
+                    fixed.values[out].to_bits(),
+                    if valid(row) { bits(row) } else { 0 }
+                );
+            }
+        }
+    }
 
     /// Booleans spread to the valid slots of words of every density, against
     /// one slot at a time, after bits already in the output.
