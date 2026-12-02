@@ -6,7 +6,9 @@
 
 use std::ops::Range;
 
-use arrow_buffer::{BooleanBuffer, Buffer};
+use arrow_buffer::BooleanBuffer;
+#[cfg(any(test, not(target_endian = "little")))]
+use arrow_buffer::Buffer;
 #[cfg(target_endian = "little")]
 use arrow_buffer::{ToByteSlice, bit_chunk_iterator::BitChunks};
 
@@ -410,6 +412,7 @@ impl WindowSelection {
 
     /// Converts this window selection into a [`BooleanBuffer`] of length
     /// `self.len()`.
+    #[cfg(any(test, not(target_endian = "little")))]
     pub(crate) fn to_boolean_buffer(&self) -> BooleanBuffer {
         match self {
             Self::All(n) => BooleanBuffer::new_set(*n),
