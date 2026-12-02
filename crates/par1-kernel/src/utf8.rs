@@ -10,8 +10,13 @@ mod lookup;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
+/// Returns whether the contiguous byte span is valid UTF-8.
+///
+/// This does not check internal value boundaries. To use the result for
+/// several values, callers must guarantee each boundary is a character
+/// boundary, for example by placing ASCII separators between the values.
 #[inline]
-pub(crate) fn validate_run(data: &[u8]) -> bool {
+pub fn validate_run(data: &[u8]) -> bool {
     // NEON can check ASCII and UTF-8 from the same load for a single block.
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     if data.len() == 64 {

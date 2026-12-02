@@ -62,7 +62,7 @@ pub mod spread;
 pub mod stats;
 #[cfg(test)]
 pub(crate) mod test_sizes;
-mod utf8;
+pub mod utf8;
 pub mod validity;
 
 #[inline]

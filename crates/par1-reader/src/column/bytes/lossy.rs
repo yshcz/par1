@@ -340,6 +340,7 @@ impl<O: OffsetSizeTrait> ValueDecoder for LossyOffsets<O> {
         let consumed_rows = match values {
             Values::Plain { data, pos } => select_plain_bytes(
                 ctx.nullable,
+                false,
                 ctx.levels,
                 data,
                 pos,
@@ -753,6 +754,7 @@ impl ValueDecoder for LossyViews {
         let consumed_rows = match values {
             Values::Plain { data, pos } => select_plain_bytes(
                 ctx.nullable,
+                false,
                 ctx.levels,
                 data,
                 pos,
