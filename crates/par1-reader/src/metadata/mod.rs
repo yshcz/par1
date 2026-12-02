@@ -9,6 +9,7 @@
 //! interpreted.
 
 pub(crate) mod validate;
+pub(crate) mod value_types;
 
 use std::collections::HashMap;
 use std::io;
