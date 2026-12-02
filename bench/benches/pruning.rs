@@ -39,12 +39,8 @@
 //!   `FetchPolicy` telemetry; when unset, runs Criterion.
 
 use std::hint::black_box;
-use std::io;
-use std::ops::Range;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
 
 use arrow_array::builder::{Int64Builder, ListBuilder};
 use arrow_array::{
@@ -56,9 +52,9 @@ use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group};
 use par1::{
     BloomFilterProperties, ColumnPath, ColumnPredicate, ColumnTarget, Compression, DecodeMetrics,
-    EnabledStatistics, Encoding, FetchPolicy, FileDecoderBuilder, Filter, IoHints, OpenConfig,
-    PageIndexPolicy, ParquetWriter, Projection, PruningOptions, ReadAt, ReaderMetadata,
-    ScalarValue, SchemaOptions, WriterProperties,
+    EnabledStatistics, Encoding, FetchPolicy, FileDecoderBuilder, Filter, OpenConfig,
+    PageIndexPolicy, ParquetWriter, Projection, PruningOptions, ReaderMetadata, ScalarValue,
+    SchemaOptions, WriterProperties,
 };
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
@@ -71,6 +67,10 @@ use rand::{RngExt, SeedableRng};
 
 /// Default row count chosen to keep local single-threaded verification fast
 /// while spanning 4 row groups and 128 pages per column.
+mod remote;
+
+use remote::{CountingRemoteSource, IoCounters, best_ms};
+
 const DEFAULT_ROWS: usize = 65_536;
 
 /// Target number of row groups in the generated fixture.
@@ -148,110 +148,6 @@ fn case_selected(name: &str) -> bool {
         }
         !any_token
     })
-}
-
-/// Snapshot of I/O counters observed on [`CountingRemoteSource`].
-#[derive(Debug, Clone, Copy, Default)]
-struct IoCounters {
-    /// Physical bytes delivered by `read_at` / `read_ranges`.
-    bytes_read: u64,
-    /// Number of individual range reads executed.
-    read_calls: u64,
-    /// Number of batched read rounds (`read_ranges` / `read_at` calls).
-    read_rounds: u64,
-}
-
-/// In-memory [`ReadAt`] wrapper advertising [`IoHints::REMOTE`] and counting
-/// physical bytes, range calls, and logical read rounds.
-#[derive(Debug)]
-struct CountingRemoteSource {
-    bytes: Bytes,
-    bytes_read: AtomicU64,
-    read_calls: AtomicU64,
-    read_rounds: AtomicU64,
-}
-
-impl CountingRemoteSource {
-    /// Wraps `bytes` with zeroed I/O counters.
-    fn new(bytes: Bytes) -> Self {
-        Self {
-            bytes,
-            bytes_read: AtomicU64::new(0),
-            read_calls: AtomicU64::new(0),
-            read_rounds: AtomicU64::new(0),
-        }
-    }
-
-    /// Resets all counters to zero before a measured run.
-    fn reset(&self) {
-        self.bytes_read.store(0, Ordering::Relaxed);
-        self.read_calls.store(0, Ordering::Relaxed);
-        self.read_rounds.store(0, Ordering::Relaxed);
-    }
-
-    /// Returns a point-in-time snapshot of the counters.
-    fn snapshot(&self) -> IoCounters {
-        IoCounters {
-            bytes_read: self.bytes_read.load(Ordering::Relaxed),
-            read_calls: self.read_calls.load(Ordering::Relaxed),
-            read_rounds: self.read_rounds.load(Ordering::Relaxed),
-        }
-    }
-
-    /// Slices `range` out of the backing buffer with standard bounds checks.
-    fn slice_range(&self, range: Range<u64>) -> io::Result<Bytes> {
-        if range.start > range.end {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid read range",
-            ));
-        }
-        let len = self.bytes.len() as u64;
-        if range.end > len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "read past end of buffer",
-            ));
-        }
-        Ok(self.bytes.slice(range.start as usize..range.end as usize))
-    }
-}
-
-impl ReadAt for CountingRemoteSource {
-    fn size(&self) -> io::Result<u64> {
-        Ok(self.bytes.len() as u64)
-    }
-
-    fn read_at(&self, range: Range<u64>) -> io::Result<Bytes> {
-        let out = self.slice_range(range)?;
-        self.bytes_read
-            .fetch_add(out.len() as u64, Ordering::Relaxed);
-        self.read_calls.fetch_add(1, Ordering::Relaxed);
-        self.read_rounds.fetch_add(1, Ordering::Relaxed);
-        Ok(out)
-    }
-
-    fn read_ranges(&self, ranges: &[Range<u64>]) -> io::Result<Vec<Bytes>> {
-        if ranges.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::with_capacity(ranges.len());
-        let mut total_bytes = 0u64;
-        for range in ranges {
-            let buf = self.slice_range(range.clone())?;
-            total_bytes += buf.len() as u64;
-            out.push(buf);
-        }
-        self.bytes_read.fetch_add(total_bytes, Ordering::Relaxed);
-        self.read_calls
-            .fetch_add(ranges.len() as u64, Ordering::Relaxed);
-        self.read_rounds.fetch_add(1, Ordering::Relaxed);
-        Ok(out)
-    }
-
-    fn hints(&self) -> IoHints {
-        IoHints::REMOTE
-    }
 }
 
 /// Telemetry collected from one `par1` read execution.
@@ -459,7 +355,6 @@ impl Selectivity {
 struct Fixture {
     compression_name: &'static str,
     file_bytes: Bytes,
-    remote: CountingRemoteSource,
     meta_open_io: IoCounters,
     par1_meta: ReaderMetadata,
     par1_meta_view: ReaderMetadata,
@@ -841,7 +736,6 @@ fn build_fixture(rows: usize, extra_payloads: bool) -> Fixture {
     open_cfg.page_index = PageIndexPolicy::Optional;
     let par1_meta = ReaderMetadata::open(&remote, open_cfg.clone()).expect("open par1 metadata");
     let meta_open_io = remote.snapshot();
-    remote.reset();
 
     let mut view_schema = SchemaOptions::default();
     view_schema.force_view_types = true;
@@ -855,7 +749,6 @@ fn build_fixture(rows: usize, extra_payloads: bool) -> Fixture {
     Fixture {
         compression_name,
         file_bytes,
-        remote,
         meta_open_io,
         par1_meta,
         par1_meta_view,
@@ -863,8 +756,8 @@ fn build_fixture(rows: usize, extra_payloads: bool) -> Fixture {
     }
 }
 
-/// Executes a `par1` read over [`Fixture::remote`] and returns full decode and
-/// remote I/O telemetry.
+/// Executes a `par1` read over a [`CountingRemoteSource`] of
+/// [`Fixture::file_bytes`] and returns full decode and remote I/O telemetry.
 fn run_par1(
     fixture: &Fixture,
     use_view_schema: bool,
@@ -872,7 +765,7 @@ fn run_par1(
     filter: Option<Filter>,
     policy: FetchPolicy,
 ) -> RunTelemetry {
-    fixture.remote.reset();
+    let remote = CountingRemoteSource::new(fixture.file_bytes.clone());
     let meta = if use_view_schema {
         fixture.par1_meta_view.clone()
     } else {
@@ -887,20 +780,18 @@ fn run_par1(
         builder = builder.with_filter(f);
     }
 
-    let mut reader = builder
-        .build_reader(&fixture.remote)
-        .expect("build par1 reader");
+    let mut reader = builder.build_reader(&remote).expect("build par1 reader");
 
     let mut rows = 0usize;
     let mut first_batch_rounds = None;
     for batch in &mut reader {
         let batch = black_box(batch.expect("decode par1 batch"));
         if batch.num_rows() > 0 && first_batch_rounds.is_none() {
-            first_batch_rounds = Some(fixture.remote.snapshot().read_rounds);
+            first_batch_rounds = Some(remote.snapshot().read_rounds);
         }
         rows += batch.num_rows();
     }
-    let io = fixture.remote.snapshot();
+    let io = remote.snapshot();
     let decode = reader.metrics();
     RunTelemetry {
         rows,
@@ -951,23 +842,6 @@ fn run_parquet(
 
 /// Times at least one repetition and returns the fastest wall duration in ms
 /// and the value from that same repetition. The first sample wins ties.
-fn best_ms<T>(reps: usize, mut f: impl FnMut() -> T) -> (f64, T) {
-    let mut best = None;
-    for _ in 0..reps.max(1) {
-        let start = Instant::now();
-        let value = f();
-        let elapsed = start.elapsed();
-        if best
-            .as_ref()
-            .is_none_or(|(duration, _)| elapsed < *duration)
-        {
-            best = Some((elapsed, value));
-        }
-    }
-    let (duration, value) = best.expect("at least one rep");
-    (duration.as_secs_f64() * 1e3, value)
-}
-
 /// Arithmetic simulated latency (`wall_ms + rounds * rtt_ms`), without sleep.
 fn sim_rtt_ms(wall_ms: f64, rounds: u64, rtt_ms: f64) -> f64 {
     wall_ms + (rounds as f64) * rtt_ms
