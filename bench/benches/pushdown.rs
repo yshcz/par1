@@ -18,11 +18,7 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::hint::black_box;
-use std::io;
-use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Instant;
 
 use arrow::compute::kernels::cmp;
 use arrow::compute::{and, filter_record_batch};
@@ -35,8 +31,8 @@ use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1::{
     ColumnPath, ColumnPredicate, ColumnTarget, Compression, DecodeMetrics, EnabledStatistics,
-    Encoding, FetchPolicy, FileDecoderBuilder, Filter, IoHints, OpenConfig, PageIndexPolicy,
-    ParquetWriter, Projection, ReadAt, ReaderMetadata, ScalarValue, WriterProperties,
+    Encoding, FetchPolicy, FileDecoderBuilder, Filter, OpenConfig, PageIndexPolicy, ParquetWriter,
+    Projection, ReadAt, ReaderMetadata, ScalarValue, WriterProperties,
 };
 use par1_format::types::PageType;
 use parquet::DecodeResult;
@@ -48,6 +44,10 @@ use parquet::arrow::push_decoder::ParquetPushDecoderBuilder;
 use parquet::file::metadata::PageIndexPolicy as ParquetPageIndexPolicy;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+
+mod remote;
+
+use remote::{CountingRemoteSource, best_ms};
 
 const ROW_GROUP_ROWS: usize = 65_536;
 const PAGE_ROWS: usize = 4_096;
@@ -519,68 +519,11 @@ fn data_batch(data: Data, rows: usize) -> RecordBatch {
                     null_pct: Some(_),
                     ..
                 }
-            ) || (matches!(data, Data::TextNullableView)
-                && name == "text");
+            ) || (matches!(data, Data::TextNullableView) && name == "text");
             (Field::new(name, col.data_type().clone(), nullable), col)
         })
         .unzip();
     RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
-}
-
-#[derive(Default)]
-struct IoCounters {
-    bytes: AtomicU64,
-    calls: AtomicU64,
-    rounds: AtomicU64,
-}
-
-impl IoCounters {
-    fn request(&self, calls: usize, bytes: usize) {
-        self.bytes.fetch_add(bytes as u64, Relaxed);
-        self.calls.fetch_add(calls as u64, Relaxed);
-        self.rounds.fetch_add(1, Relaxed);
-    }
-}
-
-/// Zero-copy simulated remote storage. A batch of ranges requested by either
-/// decoder counts as one round, and each range within it counts as one call.
-struct CountingRemoteSource {
-    file: Bytes,
-    io: IoCounters,
-}
-
-impl CountingRemoteSource {
-    fn new(file: &Bytes) -> Self {
-        Self {
-            file: file.clone(),
-            io: IoCounters::default(),
-        }
-    }
-}
-
-impl ReadAt for CountingRemoteSource {
-    fn size(&self) -> io::Result<u64> {
-        ReadAt::size(&self.file)
-    }
-
-    fn read_at(&self, range: Range<u64>) -> io::Result<Bytes> {
-        let bytes = self.file.read_at(range)?;
-        self.io.request(1, bytes.len());
-        Ok(bytes)
-    }
-
-    fn read_ranges(&self, ranges: &[Range<u64>]) -> io::Result<Vec<Bytes>> {
-        let chunks = self.file.read_ranges(ranges)?;
-        if !ranges.is_empty() {
-            self.io
-                .request(ranges.len(), chunks.iter().map(Bytes::len).sum());
-        }
-        Ok(chunks)
-    }
-
-    fn hints(&self) -> IoHints {
-        IoHints::REMOTE
-    }
 }
 
 struct Fixture {
@@ -910,7 +853,7 @@ impl Remote {
         plan: &Plan<'_>,
         visit: impl FnMut(&RecordBatch),
     ) -> (usize, Telemetry) {
-        let source = CountingRemoteSource::new(&fixture.file);
+        let source = CountingRemoteSource::new(fixture.file.clone());
         let (rows, decode) = match self {
             Self::Par1(policy, _) => {
                 let (rows, decode) = par1_read(fixture, plan, &source, policy, true, visit);
@@ -918,13 +861,13 @@ impl Remote {
             }
             Self::Pq => (pq_read(fixture, plan, &source, true, visit), None),
         };
-        let io = &source.io;
+        let io = source.snapshot();
         (
             rows,
             Telemetry {
-                bytes: io.bytes.load(Relaxed),
-                calls: io.calls.load(Relaxed),
-                rounds: io.rounds.load(Relaxed),
+                bytes: io.bytes_read,
+                calls: io.read_calls,
+                rounds: io.read_rounds,
                 decode,
             },
         )
@@ -1029,17 +972,6 @@ fn verify(
         match_pct: hits * 100.0 / count_as_f64(mask.len()),
         mean_hit_run: hits / count_as_f64(runs.max(1)),
     }
-}
-
-fn best<T>(reps: usize, mut run: impl FnMut() -> T) -> (f64, T) {
-    (0..reps)
-        .map(|_| {
-            let start = Instant::now();
-            let output = black_box(run());
-            (start.elapsed().as_secs_f64() * 1e3, output)
-        })
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .unwrap()
 }
 
 fn report_fixture(fixture: &Fixture, name: &str, page_index: bool) {
@@ -1215,7 +1147,7 @@ fn run_bench(mut criterion: Option<&mut Criterion>, reps: usize) {
             } else {
                 if !case.remote_only {
                     let [post, push, pq_post, pq_push] = CPU.map(|p| {
-                        cpu_selected(p).then(|| best(reps, || p.run(&fixture, &plan, |_| {})).0)
+                        cpu_selected(p).then(|| best_ms(reps, || p.run(&fixture, &plan, |_| {})).0)
                     });
                     let fmt =
                         |v: Option<f64>| v.map_or_else(|| "-".to_owned(), |v| format!("{v:.3}"));
@@ -1233,7 +1165,7 @@ fn run_bench(mut criterion: Option<&mut Criterion>, reps: usize) {
                     );
                 }
                 for &path in remote {
-                    let (ms, (_, telemetry)) = best(reps, || path.run(&fixture, &plan, |_| {}));
+                    let (ms, (_, telemetry)) = best_ms(reps, || path.run(&fixture, &plan, |_| {}));
                     samples.push((id.clone(), path.label(), ms, telemetry));
                 }
             }
