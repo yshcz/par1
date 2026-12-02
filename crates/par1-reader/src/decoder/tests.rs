@@ -191,6 +191,52 @@ fn two_rg_file() -> (Bytes, Vec<RecordBatch>) {
     (Bytes::from(out), expected)
 }
 
+#[test]
+fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
+    use super::PollDecode;
+    use crate::filter::{ColumnPredicate, ColumnTarget, Filter, ScalarValue};
+    use crate::metadata::{OpenConfig, ReaderMetadata};
+    use crate::reader::FileDecoderBuilder;
+    use crate::{FetchPolicy, PruningOptions};
+
+    let (file, _) = two_rg_file();
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    for (limit, expected) in [(Some(1), None), (None, Some(0.5))] {
+        let mut builder = FileDecoderBuilder::new(meta.clone())
+            .with_fetch_policy(FetchPolicy::RowGroup)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_filter(Filter::Column {
+                target: ColumnTarget::Name("id".into()),
+                predicate: ColumnPredicate::Eq(ScalarValue::Int64(0)),
+                null_allowed: false,
+            });
+        if let Some(limit) = limit {
+            builder = builder.with_limit(limit);
+        }
+        let mut decoder = builder.build().unwrap();
+        let mut emitted = 0;
+        loop {
+            match decoder.poll_batch().unwrap() {
+                PollDecode::Ready(batch) => emitted += batch.num_rows(),
+                PollDecode::NeedIo => {
+                    let mut requests = Vec::new();
+                    decoder.drain_requests(&mut requests);
+                    assert!(!requests.is_empty());
+                    for req in requests {
+                        decoder
+                            .complete(req.id, slice_for(&file, &req.range))
+                            .unwrap();
+                    }
+                }
+                PollDecode::RowGroupSkipped { .. } => {}
+                PollDecode::Finished => break,
+            }
+        }
+        assert_eq!(emitted, 1);
+        assert_eq!(decoder.adaptive.row_group_hit_rate(), expected);
+    }
+}
+
 fn slice_for(file: &Bytes, range: &std::ops::Range<u64>) -> Bytes {
     file.slice(range.start as usize..range.end as usize)
 }

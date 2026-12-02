@@ -180,6 +180,106 @@ fn drive_batches(
     (batches, skips)
 }
 
+#[test]
+fn adaptive_unindexed_fetch_uses_complete_row_group_hits_before_offset() {
+    const ROWS: usize = 64;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("keep", DataType::Boolean, false),
+        Field::new("id", DataType::Int64, false),
+    ]));
+    let batches: Vec<_> = (0..4)
+        .map(|rg| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(BooleanArray::from_iter(
+                        (0..ROWS).map(|i| Some(rg % 2 == 1 && i == 0)),
+                    )),
+                    Arc::new(Int64Array::from_iter_values(
+                        (0..ROWS).map(|i| (rg * ROWS + i) as i64),
+                    )),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+    let file = write_par1_rgs(
+        &batches,
+        WriterProperties::builder()
+            .set_compression(CompressionCodec::UNCOMPRESSED.into())
+            .set_dictionary_enabled(false)
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_offset_index_disabled(true)
+            .set_max_row_group_row_count(Some(ROWS))
+            .build(),
+    );
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let row_groups = &meta.parquet_metadata().row_groups;
+    assert_eq!(row_groups.len(), 4);
+    let payload_size = row_groups[0].columns[1].total_compressed_size as u64;
+    assert!(row_groups.iter().all(|rg| {
+        rg.columns[1].total_compressed_size as u64 == payload_size
+            && rg
+                .columns
+                .iter()
+                .all(|c| c.column_index_offset.is_none() && c.offset_index_offset.is_none())
+    }));
+    let mut hints = IoHints::REMOTE;
+    hints.coalesce_gap = 2 * payload_size / 3;
+    assert!(payload_size / 2 <= hints.coalesce_gap && hints.coalesce_gap < 3 * payload_size / 4);
+    let mut decoder = FileDecoderBuilder::new(meta)
+        .with_projection(Projection::Names(vec!["id".into()]))
+        .with_filter(Filter::Column {
+            target: ColumnTarget::Name("keep".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Bool(true)),
+            null_allowed: false,
+        })
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_fetch_policy(FetchPolicy::Adaptive)
+        .with_io_hints(hints)
+        .with_offset(1)
+        .build()
+        .unwrap();
+    let mut waves: [Vec<Vec<u32>>; 4] = std::array::from_fn(|_| Vec::new());
+    let mut ids = Vec::new();
+    loop {
+        match decoder.poll_batch().unwrap() {
+            PollDecode::NeedIo => {
+                let requests = answer_all(&mut decoder, &file);
+                let rg = requests[0].row_group.unwrap();
+                assert!(requests.iter().all(|r| r.row_group == Some(rg)));
+                let mut leaves: Vec<_> = requests.iter().filter_map(|r| r.column).collect();
+                leaves.sort_unstable();
+                waves[rg as usize].push(leaves);
+            }
+            PollDecode::Ready(batch) => ids.extend(
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied(),
+            ),
+            PollDecode::RowGroupSkipped { .. } => {}
+            PollDecode::Finished => break,
+        }
+    }
+    // The hit in RG 1 consumes OFFSET without emitting anything. Its payload
+    // is never needed, but the hit still moves RG 2 to a combined fetch.
+    assert_eq!(
+        waves,
+        [
+            vec![vec![0]],
+            vec![vec![0]],
+            vec![vec![0, 1]],
+            vec![vec![0], vec![1]]
+        ]
+    );
+    assert_eq!(ids, [(3 * ROWS) as i64]);
+}
+
 struct ModArrayEval(i32);
 
 impl ArrayEvaluator for ModArrayEval {
