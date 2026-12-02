@@ -7,6 +7,7 @@ use arrow_array::{
     Array, ArrayRef, DictionaryArray, GenericByteArray, GenericByteViewArray, NullArray,
     PrimitiveArray, StructArray, make_array, new_empty_array,
 };
+use arrow_buffer::bit_chunk_iterator::BitChunks;
 use arrow_buffer::{
     ArrowNativeType, BooleanBufferBuilder, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer,
 };
@@ -16,7 +17,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_kernel::bitpack::low_bits;
 use par1_kernel::validity::compact_copy_into;
 
-use crate::selection::WindowSelection;
+use crate::selection::{MaskSlice, WindowSelection};
 
 /// Compacts `array` (length `sel.len()`) down to the `sel.selected_count()`
 /// rows marked selected in `sel`, preserving original value bit patterns
@@ -264,15 +265,30 @@ pub(crate) fn compact_null_buffer(nulls: &NullBuffer, sel: &WindowSelection) -> 
     let mask = sel.as_mask_slice().expect("partial selection");
     let mut b = BooleanBufferBuilder::new(sel.selected_count());
     let mut any_null = false;
-    let chunks = nulls.inner().bit_chunks();
-    for (row, valid) in (0..sel.len()).step_by(64).zip(chunks.iter_padded()) {
+    for_each_selected_validity(&mask, &nulls.inner().bit_chunks(), |word, n| {
+        any_null |= word != low_bits(n as u32);
+        b.append_word(word, n);
+    });
+    any_null.then(|| NullBuffer::new(b.finish()))
+}
+
+/// Emits each non-empty word of validity packed into selected-row order.
+pub(crate) fn for_each_selected_validity(
+    mask: &MaskSlice<'_>,
+    validity: &BitChunks<'_>,
+    mut emit: impl FnMut(u64, usize),
+) {
+    debug_assert_eq!(
+        mask.len(),
+        validity.chunk_len() * 64 + validity.remainder_len()
+    );
+    for (row, valid) in (0..mask.len()).step_by(64).zip(validity.iter_padded()) {
         let (keep, width) = mask.word_at(row);
         if keep == 0 {
             continue;
         }
         let mut rejected = keep & !valid;
         let n = keep.count_ones();
-        any_null |= rejected != 0;
         let packed = if keep == low_bits(width as u32) {
             valid & keep
         } else if rejected == keep {
@@ -289,9 +305,8 @@ pub(crate) fn compact_null_buffer(nulls: &NullBuffer, sel: &WindowSelection) -> 
             }
             packed
         };
-        b.append_word(packed, n as usize);
+        emit(packed, n as usize);
     }
-    any_null.then(|| NullBuffer::new(b.finish()))
 }
 
 #[cfg(test)]
