@@ -17,7 +17,7 @@ use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use super::adaptive::{
     AdaptiveFeedback, ColdFilterKey, FilterFeedback, cold_filter_keys, rank_adaptive_filters,
 };
-use super::compact::{can_coalesce_batches, concat_record_batches};
+use super::compact::{CoalesceBudget, concat_record_batches};
 use super::ranges::pages_for_row_range;
 use super::{DecodeMetrics, FilterMetrics, RowGroupReport};
 use crate::column::{
@@ -149,6 +149,20 @@ pub(crate) struct ActiveFilters {
 }
 
 impl ActiveFilters {
+    /// The column and struct path filter `id` reads, which must be a
+    /// single-column filter.
+    fn single_binding(&self, id: usize) -> Result<(usize, &[usize])> {
+        match &self.bindings[id] {
+            FilterBinding::Single {
+                col_idx,
+                struct_path,
+            } => Ok((*col_idx, struct_path)),
+            FilterBinding::Batch { .. } => Err(ParquetError::General(format!(
+                "Filter {id} reads one column but is bound to several"
+            ))),
+        }
+    }
+
     pub(super) fn new(
         compiled: Arc<CompiledFilters>,
         skip_filter: Vec<bool>,
@@ -230,11 +244,7 @@ impl PayloadPageTracker {
         if self.nested_min_page_rows.is_none_or(|min| gap.len() < min) {
             return false;
         }
-        let pages = &self.oi.pages;
-        let i = pages.partition_point(|p| p.first_row_index < gap.start);
-        pages
-            .get(i)
-            .is_some_and(|p| p.first_row_index + p.row_count <= gap.end)
+        self.oi.has_page_within(gap)
     }
 
     fn reset(&mut self) {
@@ -1361,12 +1371,7 @@ impl RowGroupDecoder {
         } else {
             let indexes = &self.leaf_page_indexes;
             self.cursor.peek_next_selected_range(max_len, |gap| {
-                indexes.iter().any(|oi| {
-                    let first = oi.pages.partition_point(|p| p.first_row_index < gap.start);
-                    oi.pages
-                        .get(first)
-                        .is_some_and(|p| p.first_row_index.saturating_add(p.row_count) <= gap.end)
-                })
+                indexes.iter().any(|oi| oi.has_page_within(&gap))
             })
         }
     }
@@ -1740,6 +1745,7 @@ impl RowGroupDecoder {
         }
 
         let mut accum: Vec<RecordBatch> = Vec::new();
+        let mut budget: Option<CoalesceBudget> = None;
         let mut accum_rows = 0usize;
         let mut accum_bytes = 0usize;
         let mut accum_rg_end = self.orig_rg_cursor.max(self.carried_proj_none_rg_end);
@@ -1861,8 +1867,8 @@ impl RowGroupDecoder {
 
             // Coalesce small surviving windows up to `self.batch_size` / `self.batch_bytes`.
             let batch_mem = batch.get_array_memory_size();
-            if !accum.is_empty()
-                && (!can_coalesce_batches(&accum, &batch)
+            if let Some(budget) = &budget
+                && (!budget.admits(&batch)
                     || accum_bytes.saturating_add(batch_mem) > self.batch_bytes)
             {
                 self.ready_batches.push_back((batch, window_rg_end));
@@ -1872,6 +1878,10 @@ impl RowGroupDecoder {
                 accum_rows += batch.num_rows();
                 accum_bytes = accum_bytes.saturating_add(batch_mem);
                 accum_rg_end = window_rg_end;
+                match &mut budget {
+                    Some(budget) => budget.add(&batch),
+                    None => budget = Some(CoalesceBudget::new(&batch)),
+                }
                 accum.push(batch);
             } else {
                 let need = self.batch_size - accum_rows;
@@ -1944,12 +1954,7 @@ impl RowGroupDecoder {
         } else {
             let indexes = &self.leaf_page_indexes;
             self.cursor.take_window_stopping_at(max_len, |gap| {
-                indexes.iter().any(|oi| {
-                    let first = oi.pages.partition_point(|p| p.first_row_index < gap.start);
-                    oi.pages
-                        .get(first)
-                        .is_some_and(|p| p.first_row_index.saturating_add(p.row_count) <= gap.end)
-                })
+                indexes.iter().any(|oi| oi.has_page_within(&gap))
             })
         };
         debug_assert_ne!(sel.len(), 0);
@@ -2188,27 +2193,22 @@ impl RowGroupDecoder {
         struct_path: &[usize],
         compiled: &CompiledColumnPredicate,
     ) -> Result<()> {
-        match &compiled.predicate {
-            TypedPredicate::AlwaysTrue => {
-                let rows_in = win.sel.selected_count() as u64;
-                let rows_eval = win.sel.len() as u64;
-                self.record_filter_sample(filter_id, rows_in, rows_in, rows_eval, 0);
-                return Ok(());
-            }
-            TypedPredicate::IsNotNull if compiled.null_allowed => {
-                let rows_in = win.sel.selected_count() as u64;
-                let rows_eval = win.sel.len() as u64;
-                self.record_filter_sample(filter_id, rows_in, rows_in, rows_eval, 0);
-                return Ok(());
-            }
-            TypedPredicate::AlwaysFalse => {
-                let rows_in = win.sel.selected_count() as u64;
-                let rows_eval = win.sel.len() as u64;
+        let keeps_all = match compiled.predicate {
+            TypedPredicate::AlwaysTrue => true,
+            TypedPredicate::IsNotNull => compiled.null_allowed,
+            _ => false,
+        };
+        if keeps_all || matches!(compiled.predicate, TypedPredicate::AlwaysFalse) {
+            let rows_in = win.sel.selected_count() as u64;
+            let rows_eval = win.sel.len() as u64;
+            let rows_out = if keeps_all {
+                rows_in
+            } else {
                 win.sel.and_mask(&BooleanBuffer::new_unset(win.sel.len()));
-                self.record_filter_sample(filter_id, rows_in, 0, rows_eval, 0);
-                return Ok(());
-            }
-            _ => {}
+                0
+            };
+            self.record_filter_sample(filter_id, rows_in, rows_out, rows_eval, 0);
+            return Ok(());
         }
 
         let flat_undecoded = struct_path.is_empty()
@@ -2242,9 +2242,7 @@ impl RowGroupDecoder {
                 let rows_eval = win.sel.len() as u64;
                 win.live_columns[col_idx] = LiveColumn::Consumed;
                 win.sel.and_mask(&mask);
-                let elapsed = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                let rows_out = win.sel.selected_count() as u64;
-                self.record_filter_sample(filter_id, rows_in, rows_out, rows_eval, elapsed);
+                self.record_window_sample(win, filter_id, rows_in, rows_eval, start);
                 return Ok(());
             }
 
@@ -2255,52 +2253,16 @@ impl RowGroupDecoder {
                 } else {
                     DictEvalMode::SkipOnly
                 };
-                self.open_and_flush_column(col_idx)?;
-                let want = win.sel.len();
-                let active_rows = win.sel.selected_count();
-                let key = DictFilterKey {
+                if self.try_dict_filter(
+                    win,
+                    col_idx,
                     filter_id,
-                    target_type: self.columns[col_idx].data_type.clone(),
-                };
-                let dict_budget = self.dict_filter_budget;
-                let start = Instant::now();
-                let outcome = self.flat_reader_mut(col_idx)?.eval_dict_filter(
-                    want,
                     mode,
-                    &key,
                     compiled.null_allowed,
-                    active_rows,
-                    dict_budget,
+                    true,
                     &mut |dict_arr| eval_column_predicate(dict_arr.as_ref(), None, compiled),
-                )?;
-                match outcome {
-                    DictFilterOutcome::Evaluated(mask) => {
-                        if mask.len() < want {
-                            self.split_open_window(win, mask.len());
-                        }
-                        let rows_in = win.sel.selected_count() as u64;
-                        let rows_eval = win.sel.len() as u64;
-                        win.live_columns[col_idx] = LiveColumn::Consumed;
-                        win.sel.and_mask(&mask);
-                        let elapsed = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                        let rows_out = win.sel.selected_count() as u64;
-                        self.record_filter_sample(filter_id, rows_in, rows_out, rows_eval, elapsed);
-                        return Ok(());
-                    }
-                    DictFilterOutcome::EvaluatedWithArray { array, mask } => {
-                        if mask.len() < want {
-                            self.split_open_window(win, mask.len());
-                        }
-                        let rows_in = win.sel.selected_count() as u64;
-                        let rows_eval = win.sel.len() as u64;
-                        win.live_columns[col_idx] = LiveColumn::Materialized(array);
-                        win.sel.and_mask(&mask);
-                        let elapsed = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                        let rows_out = win.sel.selected_count() as u64;
-                        self.record_filter_sample(filter_id, rows_in, rows_out, rows_eval, elapsed);
-                        return Ok(());
-                    }
-                    DictFilterOutcome::Fallback => {}
+                )? {
+                    return Ok(());
                 }
             }
         }
@@ -2322,10 +2284,129 @@ impl RowGroupDecoder {
         };
         let mask = eval_column_predicate(leaf_arr.as_ref(), ancestor_nulls.as_ref(), compiled)?;
         win.sel.and_mask(&mask);
-        let elapsed = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.record_window_sample(win, filter_id, rows_in, rows_eval, start);
+        Ok(())
+    }
+
+    /// Evaluates filter `filter_id` on the dictionary page of the flat,
+    /// undecoded column `col_idx` with `eval`, applying the resulting mask
+    /// to `win`. Returns `false` when the column cannot be evaluated through
+    /// its dictionary and must be decoded instead.
+    ///
+    /// `rows_eval_all` records the window's full length as the rows
+    /// evaluated rather than its selected rows.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper sharing Column and ColumnEval dictionary evaluation"
+    )]
+    fn try_dict_filter(
+        &mut self,
+        win: &mut PendingWindow,
+        col_idx: usize,
+        filter_id: usize,
+        mode: DictEvalMode,
+        null_matches: bool,
+        rows_eval_all: bool,
+        eval: &mut dyn FnMut(&ArrayRef) -> Result<BooleanBuffer>,
+    ) -> Result<bool> {
+        self.open_and_flush_column(col_idx)?;
+        let want = win.sel.len();
+        let active_rows = win.sel.selected_count();
+        let key = DictFilterKey {
+            filter_id,
+            target_type: self.columns[col_idx].data_type.clone(),
+        };
+        let dict_budget = self.dict_filter_budget;
+        let start = Instant::now();
+        let outcome = self.flat_reader_mut(col_idx)?.eval_dict_filter(
+            want,
+            mode,
+            &key,
+            null_matches,
+            active_rows,
+            dict_budget,
+            eval,
+        )?;
+        let (live, mask) = match outcome {
+            DictFilterOutcome::Evaluated(mask) => (LiveColumn::Consumed, mask),
+            DictFilterOutcome::EvaluatedWithArray { array, mask } => {
+                (LiveColumn::Materialized(array), mask)
+            }
+            DictFilterOutcome::Fallback => return Ok(false),
+        };
+        if mask.len() < want {
+            self.split_open_window(win, mask.len());
+        }
+        let rows_in = win.sel.selected_count() as u64;
+        let rows_eval = if rows_eval_all {
+            win.sel.len() as u64
+        } else {
+            rows_in
+        };
+        win.live_columns[col_idx] = live;
+        win.sel.and_mask(&mask);
+        self.record_window_sample(win, filter_id, rows_in, rows_eval, start);
+        Ok(true)
+    }
+
+    /// Records the sample of filter `filter_id` once its mask is applied to
+    /// `win`: `rows_in` rows were selected before it, `rows_eval` were
+    /// evaluated, and evaluation started at `start`.
+    fn record_window_sample(
+        &mut self,
+        win: &PendingWindow,
+        filter_id: usize,
+        rows_in: u64,
+        rows_eval: u64,
+        start: Instant,
+    ) {
+        let elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let rows_out = win.sel.selected_count() as u64;
         self.record_filter_sample(filter_id, rows_in, rows_out, rows_eval, elapsed);
-        Ok(())
+    }
+
+    /// Records the current generation of the dynamic filter `id`, resetting
+    /// its feedback if the generation advanced since it was last seen.
+    /// Returns whether it advanced.
+    fn refresh_dynamic_generation(
+        &mut self,
+        prior_feedback: &mut [FilterFeedback],
+        id: usize,
+        generation: u64,
+    ) -> bool {
+        let advanced = self.dynamic_generations[id].is_some_and(|prev| prev != generation);
+        if advanced {
+            self.rg_adaptive_stats[id] = FilterFeedback::default();
+            if let Some(prior) = prior_feedback.get_mut(id) {
+                *prior = FilterFeedback::default();
+            }
+        }
+        self.dynamic_generations[id] = Some(generation);
+        advanced
+    }
+
+    /// Re-ranks `af.eval_order` under [`FilterOrder::Adaptive`] from this
+    /// row group's feedback, falling back to the prior feedback of filters
+    /// without enough samples yet. Does nothing for fixed order, a single
+    /// filter, or while a queued window is mid-way through evaluation.
+    fn rerank_filters(&self, af: &mut ActiveFilters) {
+        let num_filters = af.eval_order.len();
+        if af.compiled.order() != FilterOrder::Adaptive
+            || num_filters <= 1
+            || !self.can_reorder_filters(num_filters)
+        {
+            return;
+        }
+        let effective: Vec<FilterFeedback> = (0..num_filters)
+            .map(|i| {
+                if self.rg_adaptive_stats[i].has_min_samples() {
+                    self.rg_adaptive_stats[i]
+                } else {
+                    af.prior_feedback.get(i).copied().unwrap_or_default()
+                }
+            })
+            .collect();
+        af.eval_order = rank_adaptive_filters(&af.cold_keys, &effective);
     }
 
     /// Evaluates active filters on `win` starting at `win.next_filter_pos`,
@@ -2347,38 +2428,17 @@ impl RowGroupDecoder {
         // window (e.g. during chunk I/O or after hand-off) so stale prior
         // stats are invalidated before selecting window 0's execution order.
         if win.next_filter_pos == 0 {
-            let mut pre_bumped = false;
             for cf in af.compiled.filters() {
                 if let CompiledFilter::DynamicColumn { id, source, .. } = cf {
-                    let generation = source.generation();
-                    if let Some(prev) = self.dynamic_generations[*id]
-                        && prev != generation
-                    {
-                        pre_bumped = true;
-                        dynamic_gen_changed = true;
-                        self.rg_adaptive_stats[*id] = FilterFeedback::default();
-                        if let Some(prior) = af.prior_feedback.get_mut(*id) {
-                            *prior = FilterFeedback::default();
-                        }
-                    }
-                    self.dynamic_generations[*id] = Some(generation);
+                    dynamic_gen_changed |= self.refresh_dynamic_generation(
+                        &mut af.prior_feedback,
+                        *id,
+                        source.generation(),
+                    );
                 }
             }
-            if pre_bumped
-                && af.compiled.order() == FilterOrder::Adaptive
-                && num_filters > 1
-                && self.can_reorder_filters(num_filters)
-            {
-                let effective: Vec<FilterFeedback> = (0..num_filters)
-                    .map(|i| {
-                        if self.rg_adaptive_stats[i].has_min_samples() {
-                            self.rg_adaptive_stats[i]
-                        } else {
-                            af.prior_feedback.get(i).copied().unwrap_or_default()
-                        }
-                    })
-                    .collect();
-                af.eval_order = rank_adaptive_filters(&af.cold_keys, &effective);
+            if dynamic_gen_changed {
+                self.rerank_filters(af);
             }
         }
 
@@ -2395,201 +2455,117 @@ impl RowGroupDecoder {
             }
             match cf {
                 CompiledFilter::Column { id, compiled } => {
-                    let FilterBinding::Single {
-                        col_idx,
-                        struct_path,
-                    } = &af.bindings[*id]
-                    else {
-                        return Err(ParquetError::General(
-                            "Column filter binding mismatch".to_string(),
-                        ));
-                    };
+                    let (col_idx, struct_path) = af.single_binding(*id)?;
                     self.eval_compiled_column_filter(
                         win,
                         af,
                         *id,
                         true,
-                        *col_idx,
+                        col_idx,
                         struct_path,
                         compiled,
                     )?;
-                    if win.sel.is_empty() {
-                        win.next_filter_pos = num_filters;
-                        break;
-                    }
                 }
                 CompiledFilter::DynamicColumn { id, source, .. } => {
-                    let generation = source.generation();
-                    if let Some(prev) = self.dynamic_generations[*id]
-                        && prev != generation
-                    {
-                        dynamic_gen_changed = true;
-                        self.rg_adaptive_stats[*id] = FilterFeedback::default();
-                        if let Some(prior) = af.prior_feedback.get_mut(*id) {
-                            *prior = FilterFeedback::default();
-                        }
-                    }
-                    self.dynamic_generations[*id] = Some(generation);
+                    let id = *id;
+                    dynamic_gen_changed |= self.refresh_dynamic_generation(
+                        &mut af.prior_feedback,
+                        id,
+                        source.generation(),
+                    );
 
                     // Snapshot at THIS window (never cache None across the RG).
-                    let snap = source.current();
-                    if let Some(pred) = snap {
-                        let FilterBinding::Single {
+                    let compiled = match source.current() {
+                        Some(pred) => cf.compile_dynamic_snapshot(Some(&pred))?,
+                        None => None,
+                    };
+                    if let Some(compiled) = compiled {
+                        let (col_idx, struct_path) = af.single_binding(id)?;
+                        // Generation and predicate reads are not an atomic
+                        // snapshot, so no dictionary mask can be reused.
+                        self.eval_compiled_column_filter(
+                            win,
+                            af,
+                            id,
+                            false,
                             col_idx,
                             struct_path,
-                        } = &af.bindings[*id]
-                        else {
-                            return Err(ParquetError::General(
-                                "DynamicColumn filter binding mismatch".to_string(),
-                            ));
-                        };
-                        if let Some(compiled) = cf.compile_dynamic_snapshot(Some(&pred))? {
-                            // Generation and predicate reads are not an atomic
-                            // snapshot, so no dictionary mask can be reused.
-                            self.eval_compiled_column_filter(
-                                win,
-                                af,
-                                *id,
-                                false,
-                                *col_idx,
-                                struct_path,
-                                &compiled,
-                            )?;
-                            if win.sel.is_empty() {
-                                win.next_filter_pos = num_filters;
-                                break;
-                            }
-                        } else {
-                            let rows_in = win.sel.selected_count() as u64;
-                            self.record_filter_sample(*id, rows_in, rows_in, rows_in, 0);
-                        }
+                            &compiled,
+                        )?;
                     } else {
                         let rows_in = win.sel.selected_count() as u64;
-                        self.record_filter_sample(*id, rows_in, rows_in, rows_in, 0);
+                        self.record_filter_sample(id, rows_in, rows_in, rows_in, 0);
                     }
                 }
                 CompiledFilter::ColumnEval { id, evaluator, .. } => {
-                    let FilterBinding::Single {
-                        col_idx,
-                        struct_path,
-                    } = &af.bindings[*id]
-                    else {
-                        return Err(ParquetError::General(
-                            "ColumnEval filter binding mismatch".to_string(),
-                        ));
-                    };
-                    let mut dict_done = false;
+                    let (col_idx, struct_path) = af.single_binding(*id)?;
                     // Dictionary pre-evaluation for ArrayEvaluator: runs once on
                     // the dictionary page instead of per row/window. Skip Arrow
                     // Dictionary(K, V) targets because an ArrayEvaluator may
                     // downcast directly to DictionaryArray<K>.
                     if self.dictionary_pruning
                         && struct_path.is_empty()
-                        && win.live_columns[*col_idx].is_undecoded()
-                        && self.columns[*col_idx].nested.is_none()
-                        && !matches!(self.columns[*col_idx].data_type, DataType::Dictionary(_, _))
+                        && win.live_columns[col_idx].is_undecoded()
+                        && self.columns[col_idx].nested.is_none()
+                        && !matches!(self.columns[col_idx].data_type, DataType::Dictionary(_, _))
                     {
                         let mode =
-                            if self.is_exclusive_filter_only(*col_idx, af, win.next_filter_pos) {
+                            if self.is_exclusive_filter_only(col_idx, af, win.next_filter_pos) {
                                 DictEvalMode::FilterOnly
                             } else {
                                 DictEvalMode::MaterializeOutput
                             };
-                        self.open_and_flush_column(*col_idx)?;
-                        let want = win.sel.len();
-                        let active_rows = win.sel.selected_count();
-                        let key = DictFilterKey {
-                            filter_id: *id,
-                            target_type: self.columns[*col_idx].data_type.clone(),
-                        };
-                        let dict_budget = self.dict_filter_budget;
-                        let null_matches = evaluator.null_matches();
-                        let start = Instant::now();
-                        let outcome = self.flat_reader_mut(*col_idx)?.eval_dict_filter(
-                            want,
+                        if self.try_dict_filter(
+                            win,
+                            col_idx,
+                            *id,
                             mode,
-                            &key,
-                            null_matches,
-                            active_rows,
-                            dict_budget,
+                            evaluator.null_matches(),
+                            false,
                             &mut |dict_arr| {
                                 eval_array_evaluator(dict_arr, None, evaluator.as_ref())
                             },
-                        )?;
-                        match outcome {
-                            DictFilterOutcome::Evaluated(mask) => {
-                                if mask.len() < want {
-                                    self.split_open_window(win, mask.len());
-                                }
-                                let rows_in = win.sel.selected_count() as u64;
-                                win.live_columns[*col_idx] = LiveColumn::Consumed;
-                                win.sel.and_mask(&mask);
-                                let elapsed =
-                                    start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                                let rows_out = win.sel.selected_count() as u64;
-                                self.record_filter_sample(*id, rows_in, rows_out, rows_in, elapsed);
-                                dict_done = true;
-                            }
-                            DictFilterOutcome::EvaluatedWithArray { array, mask } => {
-                                if mask.len() < want {
-                                    self.split_open_window(win, mask.len());
-                                }
-                                let rows_in = win.sel.selected_count() as u64;
-                                win.live_columns[*col_idx] = LiveColumn::Materialized(array);
-                                win.sel.and_mask(&mask);
-                                let elapsed =
-                                    start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                                let rows_out = win.sel.selected_count() as u64;
-                                self.record_filter_sample(*id, rows_in, rows_out, rows_in, elapsed);
-                                dict_done = true;
-                            }
-                            DictFilterOutcome::Fallback => {}
+                        )? {
+                            win.next_filter_pos += 1;
+                            continue;
                         }
                     }
 
-                    if !dict_done {
-                        self.ensure_columns_decoded(win, &[*col_idx])?;
-                        if win.sel.is_empty() {
-                            win.next_filter_pos = num_filters;
-                            break;
-                        }
-                        let rows_in = win.sel.selected_count() as u64;
-                        let start = Instant::now();
-                        let arr = win.live_columns[*col_idx]
-                            .as_array()
-                            .expect("ColumnEval column decoded");
-                        let (leaf_arr, ancestor_nulls) = if struct_path.is_empty() {
-                            (Arc::clone(arr), None)
-                        } else {
-                            extract_struct_leaf_and_nulls(arr, struct_path)?
-                        };
-                        if win.sel.is_all() {
-                            let mask = eval_array_evaluator(
-                                &leaf_arr,
-                                ancestor_nulls.as_ref(),
-                                evaluator.as_ref(),
-                            )?;
-                            win.sel.and_mask(&mask);
-                        } else {
-                            let compact_leaf = compact_array(&leaf_arr, &win.sel)?;
-                            let compact_ancestor = ancestor_nulls
-                                .as_ref()
-                                .and_then(|n| compact_null_buffer(n, &win.sel));
-                            let rel_mask = eval_array_evaluator(
-                                &compact_leaf,
-                                compact_ancestor.as_ref(),
-                                evaluator.as_ref(),
-                            )?;
-                            win.sel.and_relative(&rel_mask);
-                        }
-                        let elapsed = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                        let rows_out = win.sel.selected_count() as u64;
-                        self.record_filter_sample(*id, rows_in, rows_out, rows_in, elapsed);
-                    }
+                    self.ensure_columns_decoded(win, &[col_idx])?;
                     if win.sel.is_empty() {
                         win.next_filter_pos = num_filters;
                         break;
                     }
+                    let rows_in = win.sel.selected_count() as u64;
+                    let start = Instant::now();
+                    let arr = win.live_columns[col_idx]
+                        .as_array()
+                        .expect("ColumnEval column decoded");
+                    let (leaf_arr, ancestor_nulls) = if struct_path.is_empty() {
+                        (Arc::clone(arr), None)
+                    } else {
+                        extract_struct_leaf_and_nulls(arr, struct_path)?
+                    };
+                    if win.sel.is_all() {
+                        let mask = eval_array_evaluator(
+                            &leaf_arr,
+                            ancestor_nulls.as_ref(),
+                            evaluator.as_ref(),
+                        )?;
+                        win.sel.and_mask(&mask);
+                    } else {
+                        let compact_leaf = compact_array(&leaf_arr, &win.sel)?;
+                        let compact_ancestor = ancestor_nulls
+                            .as_ref()
+                            .and_then(|n| compact_null_buffer(n, &win.sel));
+                        let rel_mask = eval_array_evaluator(
+                            &compact_leaf,
+                            compact_ancestor.as_ref(),
+                            evaluator.as_ref(),
+                        )?;
+                        win.sel.and_relative(&rel_mask);
+                    }
+                    self.record_window_sample(win, *id, rows_in, rows_in, start);
                 }
                 CompiledFilter::Batch { id, evaluator, .. } => {
                     let FilterBinding::Batch {
@@ -2633,32 +2609,18 @@ impl RowGroupDecoder {
                     } else {
                         win.sel.and_relative(&mask);
                     }
-                    let elapsed = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    let rows_out = win.sel.selected_count() as u64;
-                    self.record_filter_sample(*id, rows_in, rows_out, rows_in, elapsed);
+                    self.record_window_sample(win, *id, rows_in, rows_in, start);
                 }
             }
             win.next_filter_pos += 1;
         }
 
         self.windows_evaluated = self.windows_evaluated.saturating_add(1);
-        if af.compiled.order() == FilterOrder::Adaptive
-            && num_filters > 1
-            && self.can_reorder_filters(num_filters)
-            && (dynamic_gen_changed
-                || self.windows_evaluated <= 2
-                || self.windows_evaluated.is_multiple_of(4))
+        if dynamic_gen_changed
+            || self.windows_evaluated <= 2
+            || self.windows_evaluated.is_multiple_of(4)
         {
-            let effective: Vec<FilterFeedback> = (0..num_filters)
-                .map(|i| {
-                    if self.rg_adaptive_stats[i].has_min_samples() {
-                        self.rg_adaptive_stats[i]
-                    } else {
-                        af.prior_feedback.get(i).copied().unwrap_or_default()
-                    }
-                })
-                .collect();
-            af.eval_order = rank_adaptive_filters(&af.cold_keys, &effective);
+            self.rerank_filters(af);
         }
 
         Ok(())

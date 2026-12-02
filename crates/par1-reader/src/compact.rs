@@ -5,7 +5,7 @@ use std::sync::Arc;
 use arrow_array::types::*;
 use arrow_array::{
     Array, ArrayRef, DictionaryArray, GenericByteArray, GenericByteViewArray, NullArray,
-    PrimitiveArray, StructArray, make_array, new_empty_array,
+    PrimitiveArray, StructArray, downcast_dictionary_array, make_array, new_empty_array,
 };
 use arrow_buffer::bit_chunk_iterator::BitChunks;
 use arrow_buffer::{
@@ -121,18 +121,9 @@ pub(crate) fn compact_array(array: &ArrayRef, sel: &WindowSelection) -> Result<A
                 .map_err(|e| ParquetError::General(format!("Cannot compact StructArray: {e}")))?;
             Ok(Arc::new(out))
         }
-        DataType::Dictionary(key_type, _) => match key_type.as_ref() {
-            DataType::Int8 => compact_dict::<Int8Type>(array, sel),
-            DataType::Int16 => compact_dict::<Int16Type>(array, sel),
-            DataType::Int32 => compact_dict::<Int32Type>(array, sel),
-            DataType::Int64 => compact_dict::<Int64Type>(array, sel),
-            DataType::UInt8 => compact_dict::<UInt8Type>(array, sel),
-            DataType::UInt16 => compact_dict::<UInt16Type>(array, sel),
-            DataType::UInt32 => compact_dict::<UInt32Type>(array, sel),
-            DataType::UInt64 => compact_dict::<UInt64Type>(array, sel),
-            other => Err(ParquetError::General(format!(
-                "Unsupported Dictionary key type {other:?}"
-            ))),
+        DataType::Dictionary(_, _) => downcast_dictionary_array! {
+            array => compact_dict(array, sel),
+            _ => unreachable!("matched a dictionary type"),
         },
         _ => {
             let data = array.to_data();
@@ -231,13 +222,9 @@ fn compact_bytes<T: ByteArrayType>(array: &ArrayRef, sel: &WindowSelection) -> A
 }
 
 fn compact_dict<K: ArrowDictionaryKeyType>(
-    array: &ArrayRef,
+    dict: &DictionaryArray<K>,
     sel: &WindowSelection,
 ) -> Result<ArrayRef> {
-    let dict = array
-        .as_any()
-        .downcast_ref::<DictionaryArray<K>>()
-        .expect("DictionaryArray downcast");
     let keys = compact_primitive_values(dict.keys(), sel);
     let out = DictionaryArray::<K>::try_new(keys, Arc::clone(dict.values()))
         .map_err(|e| ParquetError::General(format!("Cannot compact DictionaryArray: {e}")))?;

@@ -89,20 +89,9 @@ pub(crate) fn eval_column_predicate(
     }
 
     // Dictionary arrays: evaluate once on dictionary values, then map keys.
-    if let DataType::Dictionary(key_type, _) = array.data_type() {
-        return match key_type.as_ref() {
-            DataType::Int8 => eval_dict::<Int8Type>(array, ancestor_nulls, compiled),
-            DataType::Int16 => eval_dict::<Int16Type>(array, ancestor_nulls, compiled),
-            DataType::Int32 => eval_dict::<Int32Type>(array, ancestor_nulls, compiled),
-            DataType::Int64 => eval_dict::<Int64Type>(array, ancestor_nulls, compiled),
-            DataType::UInt8 => eval_dict::<UInt8Type>(array, ancestor_nulls, compiled),
-            DataType::UInt16 => eval_dict::<UInt16Type>(array, ancestor_nulls, compiled),
-            DataType::UInt32 => eval_dict::<UInt32Type>(array, ancestor_nulls, compiled),
-            DataType::UInt64 => eval_dict::<UInt64Type>(array, ancestor_nulls, compiled),
-            other => Err(ParquetError::InvalidInput(format!(
-                "Unsupported Dictionary key type {other:?}"
-            ))),
-        };
+    downcast_dictionary_array! {
+        array => return eval_dict(array, ancestor_nulls, compiled),
+        _ => {}
     }
 
     match (&compiled.predicate, array.data_type()) {
@@ -364,18 +353,9 @@ fn eval_is_null(array: &dyn Array, ancestor_nulls: Option<&NullBuffer>) -> Boole
     if matches!(array.data_type(), DataType::Null) {
         return BooleanBuffer::new_set(len);
     }
-    if let DataType::Dictionary(key_type, _) = array.data_type() {
-        return match key_type.as_ref() {
-            DataType::Int8 => dict_is_null::<Int8Type>(array, ancestor_nulls),
-            DataType::Int16 => dict_is_null::<Int16Type>(array, ancestor_nulls),
-            DataType::Int32 => dict_is_null::<Int32Type>(array, ancestor_nulls),
-            DataType::Int64 => dict_is_null::<Int64Type>(array, ancestor_nulls),
-            DataType::UInt8 => dict_is_null::<UInt8Type>(array, ancestor_nulls),
-            DataType::UInt16 => dict_is_null::<UInt16Type>(array, ancestor_nulls),
-            DataType::UInt32 => dict_is_null::<UInt32Type>(array, ancestor_nulls),
-            DataType::UInt64 => dict_is_null::<UInt64Type>(array, ancestor_nulls),
-            _ => BooleanBuffer::new_unset(len),
-        };
+    downcast_dictionary_array! {
+        array => return dict_is_null(array, ancestor_nulls),
+        _ => {}
     }
     match NullBuffer::union(array.nulls(), ancestor_nulls) {
         None => BooleanBuffer::new_unset(len),
@@ -384,13 +364,9 @@ fn eval_is_null(array: &dyn Array, ancestor_nulls: Option<&NullBuffer>) -> Boole
 }
 
 fn dict_is_null<K: ArrowDictionaryKeyType>(
-    array: &dyn Array,
+    dict: &DictionaryArray<K>,
     ancestor_nulls: Option<&NullBuffer>,
 ) -> BooleanBuffer {
-    let dict = array
-        .as_any()
-        .downcast_ref::<DictionaryArray<K>>()
-        .expect("dictionary downcast");
     let val_is_null = eval_is_null(dict.values().as_ref(), None);
     let key_valid = NullBuffer::union(dict.nulls(), ancestor_nulls);
     let len = dict.len();
@@ -408,14 +384,10 @@ fn dict_is_null<K: ArrowDictionaryKeyType>(
 
 /// Evaluates `compiled` once on dictionary values and maps through keys.
 fn eval_dict<K: ArrowDictionaryKeyType>(
-    array: &dyn Array,
+    dict: &DictionaryArray<K>,
     ancestor_nulls: Option<&NullBuffer>,
     compiled: &CompiledColumnPredicate,
 ) -> Result<BooleanBuffer> {
-    let dict = array
-        .as_any()
-        .downcast_ref::<DictionaryArray<K>>()
-        .expect("dictionary downcast");
     let val_mask = eval_column_predicate(dict.values().as_ref(), None, compiled)?;
     let key_valid = NullBuffer::union(dict.nulls(), ancestor_nulls);
     let null_allowed = compiled.null_allowed;

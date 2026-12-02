@@ -289,11 +289,7 @@ impl AdaptiveFeedback {
         if !ratio.is_finite() {
             return;
         }
-        let clamped = ratio.clamp(0.0, 1.0);
-        self.survival_ratio = Some(match self.survival_ratio {
-            None => clamped,
-            Some(prev) => 0.5 * prev + 0.5 * clamped,
-        });
+        ewma(&mut self.survival_ratio, ratio.clamp(0.0, 1.0));
     }
 
     /// Observed survival ratio for adaptive fetching, if any.
@@ -303,11 +299,7 @@ impl AdaptiveFeedback {
 
     /// Records whether a complete filtered row group had any survivors.
     pub(super) fn record_row_group_hit(&mut self, hit: bool) {
-        let sample = f64::from(u8::from(hit));
-        self.row_group_hit_rate = Some(match self.row_group_hit_rate {
-            None => sample,
-            Some(prev) => 0.5 * prev + 0.5 * sample,
-        });
+        ewma(&mut self.row_group_hit_rate, f64::from(u8::from(hit)));
     }
 
     pub(super) fn row_group_hit_rate(&self) -> Option<f64> {
@@ -339,4 +331,10 @@ impl AdaptiveFeedback {
     pub(super) fn rank_filters(&self, cold_keys: &[ColdFilterKey]) -> Vec<usize> {
         rank_adaptive_filters(cold_keys, &self.filters)
     }
+}
+
+/// Folds `sample` into the exponentially weighted average `avg` with
+/// weight one half, starting from the first sample.
+fn ewma(avg: &mut Option<f64>, sample: f64) {
+    *avg = Some(avg.map_or(sample, |prev| 0.5 * prev + 0.5 * sample));
 }
