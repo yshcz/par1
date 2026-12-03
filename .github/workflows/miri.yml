@@ -51,14 +51,14 @@ jobs:
   # see only compile-time features), aarch64 the NEON paths. Miri interprets
   # every target on this x86_64 host.
   miri:
-    name: Miri (${{ matrix.variant }})
+    name: Miri (${{ matrix.variant }} ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    # A variant takes 15 to 25 minutes.
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         variant: [x86_64, avx2, aarch64]
+        shard: ["1/2", "2/2"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -69,9 +69,14 @@ jobs:
         run: >-
           rustup toolchain install "$(scripts/miri toolchain)"
           --profile minimal --component miri,rust-src --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          key: miri-${{ matrix.variant }}-${{ hashFiles('scripts/miri') }}
+          workspaces: ". -> target/miri-${{ matrix.variant }}"
+          save-if: ${{ matrix.shard == '1/2' }}
       - name: Install nextest
         uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c  # v2.90.7
         with:
           tool: nextest
       - name: Miri
-        run: scripts/miri ${{ matrix.variant }}
+        run: scripts/miri ${{ matrix.variant }} --partition hash:${{ matrix.shard }}

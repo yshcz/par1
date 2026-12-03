@@ -32,10 +32,6 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          # A pull request can read the caches of main but not those of other
-          # pull requests, so only runs on main save one.
-          save-if: ${{ github.ref_name == 'main' }}
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
@@ -60,17 +56,21 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install
+      - name: Install lld
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+          echo "RUSTFLAGS=${RUSTFLAGS} -C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          # A pull request can read the caches of main but not those of other
-          # pull requests, so only runs on main save one.
-          save-if: ${{ github.ref_name == 'main' }}
       - name: Install nextest
         uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c  # v2.90.7
         with:
           tool: nextest
+      # Benchmarks are type-checked and linted by Clippy in the lint job;
+      # skip compiling par1-bench here since it contains no unit or doc tests.
       - name: Tests
-        run: cargo nextest run --workspace --locked --no-fail-fast
+        run: cargo nextest run --workspace --exclude par1-bench --locked --no-fail-fast
       # nextest does not run doc tests.
       - name: Doc tests
-        run: cargo test --workspace --locked --doc
+        run: cargo test --workspace --exclude par1-bench --locked --doc
