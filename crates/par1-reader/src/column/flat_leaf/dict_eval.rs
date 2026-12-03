@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef};
 use arrow_buffer::bit_chunk_iterator::BitChunks;
-use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, Buffer};
+use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_schema::DataType;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
@@ -15,7 +15,7 @@ use par1_kernel::bitpack::{low_bits, read_u64_le, unpack};
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::{HybridDecoder, Run};
 
-use super::super::page::{DataHeader, DataKind};
+use super::super::page::{DataHeader, DataKind, PageBuffer};
 use super::super::value::{MAX_RESERVE, ValueDecoder, known, rest};
 use super::{FastPage, FlatLeaf, decode_page_levels};
 
@@ -148,7 +148,7 @@ pub(in super::super) struct DictEvalState {
     /// Decompressed PLAIN body of the dictionary page kept only while
     /// `Dictionary::decoded` is still `None`, so `DictionaryCtx::get`
     /// takes it without re-decompressing and releases it immediately.
-    body: Option<Buffer>,
+    body: Option<PageBuffer>,
     /// Number of entries in the dictionary page.
     len: usize,
     /// Decoded dictionary array for filter pre-evaluation.
@@ -162,7 +162,7 @@ pub(in super::super) struct DictEvalState {
 }
 
 impl DictEvalState {
-    pub(in super::super) fn take_body(&mut self) -> Option<(Buffer, usize)> {
+    pub(in super::super) fn take_body(&mut self) -> Option<(PageBuffer, usize)> {
         let body = self.body.take()?;
         self.body_bytes = 0;
         Some((body, self.len))
@@ -476,12 +476,18 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             };
             // View arrays can share the dictionary body. Count a decompressed
             // allocation once, and never charge a slice of the existing input.
-            let shares_body = array.to_data().buffers().iter().any(|b| b.ptr_eq(&body));
+            let data = array.to_data();
+            let backing = data
+                .buffers()
+                .iter()
+                .find(|b| !b.is_empty() && b.as_ptr() == body.as_ptr() && b.len() == body.len());
             let mut array_bytes = array.get_array_memory_size();
-            if shares_body && decompressed_size.is_none() {
-                array_bytes = array_bytes.saturating_sub(body.capacity());
+            if let Some(backing) = backing {
+                array_bytes = array_bytes
+                    .saturating_sub(backing.capacity())
+                    .saturating_add(body.capacity());
             }
-            let body_bytes = if keep_body && !shares_body && decompressed_size.is_some() {
+            let body_bytes = if keep_body && backing.is_none() && decompressed_size.is_some() {
                 body.capacity()
             } else {
                 0

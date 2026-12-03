@@ -30,6 +30,7 @@ use par1_kernel::spread::spread_in_place;
 #[cfg(target_endian = "little")]
 use par1_kernel::validity::compact_copy_into;
 
+use super::page::PageBuffer;
 use super::value::{
     Batch, ByteValues, DictEmit, DictionaryCtx, FlbaValues, Indices, IntValues, Lossy, Never,
     PageCtx, SelectCtx, SelectPage, Slots, ValueDecoder, Values, indices, reserve, rest,
@@ -91,7 +92,7 @@ pub(super) trait Plain: Send + Sync + 'static {
     /// entries a read must not return.
     fn decode_dictionary(
         &self,
-        page: &Buffer,
+        page: &PageBuffer,
         n: usize,
         out: &mut Vec<Self::T>,
     ) -> Result<Option<Lossy>> {
@@ -590,7 +591,7 @@ impl Plain for NarrowI64 {
 
     fn decode_dictionary(
         &self,
-        page: &Buffer,
+        page: &PageBuffer,
         n: usize,
         out: &mut Vec<i32>,
     ) -> Result<Option<Lossy>> {
@@ -881,7 +882,7 @@ impl<U: IntervalParts> Plain for NarrowInterval<U> {
 
     fn decode_dictionary(
         &self,
-        page: &Buffer,
+        page: &PageBuffer,
         n: usize,
         out: &mut Vec<U::T>,
     ) -> Result<Option<Lossy>> {
@@ -1369,7 +1370,7 @@ impl<K: Plain, A: ArrowPrimitiveType> ValueDecoder for Fixed<K, A> {
 
     fn dictionary_array(
         &mut self,
-        body: &Buffer,
+        body: &PageBuffer,
         n: usize,
     ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
         let lossy = self.kind.decode_dictionary(body, n, &mut self.values)?;
@@ -2131,7 +2132,7 @@ impl ValueDecoder for FixedBinary {
 
     fn dictionary_array(
         &mut self,
-        body: &Buffer,
+        body: &PageBuffer,
         n: usize,
     ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
         let saved = self.max_bytes;
@@ -2293,7 +2294,7 @@ mod tests {
                 for i in rows.clone().filter(|&i| valid(i)) {
                     bytes.extend_from_slice(value(i).plain_bytes().as_ref());
                 }
-                let body = Buffer::from_vec(bytes);
+                let body = PageBuffer::from_vec(bytes);
                 let validity = BooleanBuffer::from(rows.map(valid).collect::<Vec<_>>());
                 let mut def = DefLevelEncoder::default();
                 def.push_bitmap(validity.values(), 0, PAGE_ROWS);

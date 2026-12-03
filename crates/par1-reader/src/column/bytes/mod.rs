@@ -30,6 +30,7 @@ use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::{spread_in_place, spread_offsets_in_place};
 use par1_kernel::utf8::validate_run;
 
+use super::page::PageBuffer;
 use super::value::{
     Batch, ByteValues, DictEmit, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage,
     Slots, ValueDecoder, Values, indices, reserve, rest, select_dict_indices,
@@ -592,7 +593,7 @@ impl<O: OffsetSizeTrait + par1_ir::Offset> Offsets<O> {
     }
 
     /// The dictionary of the `n` PLAIN values of `page`.
-    fn dictionary(&self, page: &Buffer, n: usize) -> Result<OffsetDictionary<i32>> {
+    fn dictionary(&self, page: &PageBuffer, n: usize) -> Result<OffsetDictionary<i32>> {
         let (mut offsets, mut values) = (Vec::new(), Vec::new());
         let taken = decode_offsets::<i32>(
             page.as_slice(),
@@ -794,7 +795,7 @@ impl<O: OffsetSizeTrait + par1_ir::Offset> ValueDecoder for Offsets<O> {
 
     fn dictionary_array(
         &mut self,
-        body: &Buffer,
+        body: &PageBuffer,
         n: usize,
     ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
         let saved = self.max_bytes;
@@ -959,7 +960,7 @@ impl Views {
         let start = self.views.len();
         let long = decode(&mut self.views, index)?;
         if !kept && long.unwrap_or_else(|| any_long(&self.views[start..])) {
-            self.buffers.push(page.buffer.clone());
+            self.buffers.push(Buffer::from(page.buffer.bytes()));
             self.page = Some((page.id, index));
         }
         Ok(())
@@ -1005,11 +1006,11 @@ impl Views {
 
     /// The dictionary of the `n` PLAIN values of `page`, which keeps the
     /// page only if a value points into it.
-    fn dictionary(&self, page: &Buffer, n: usize) -> Result<ViewDictionary> {
+    fn dictionary(&self, page: &PageBuffer, n: usize) -> Result<ViewDictionary> {
         let mut views = Vec::new();
         let (_, long) = decode_views_long(page.as_slice(), n, self.utf8, 0, 0, &mut views)?;
         let buffers = match long {
-            true => vec![SharedBuffer::from(bytes::Bytes::from(page.clone()))],
+            true => vec![SharedBuffer::from(page.bytes())],
             false => Vec::new(),
         };
         ViewDictionary::try_new(views, buffers)
@@ -1024,7 +1025,7 @@ impl Views {
             return Ok(idx);
         }
         let idx = self.next_buffer()?;
-        self.buffers.push(page.buffer.clone());
+        self.buffers.push(Buffer::from(page.buffer.bytes()));
         self.page = Some((page.id, idx));
         Ok(idx)
     }
@@ -1356,7 +1357,7 @@ impl ValueDecoder for Views {
 
     fn dictionary_array(
         &mut self,
-        body: &Buffer,
+        body: &PageBuffer,
         n: usize,
     ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
         let saved = self.max_built;

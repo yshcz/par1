@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, NullArray};
 use arrow_buffer::bit_chunk_iterator::{BitChunks, UnalignedBitChunk};
-use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, Buffer};
+use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::bitmap::BitBufferBuilder;
@@ -20,7 +20,9 @@ use par1_kernel::bitpack::low_bits;
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
 
-use super::page::{DataHeader, DataKind, Page, PageMetrics, Pages, SparsePage, v2_levels};
+use super::page::{
+    DataHeader, DataKind, Page, PageBuffer, PageMetrics, Pages, SparsePage, v2_levels,
+};
 use super::value::{
     Batch, Dictionary, MAX_RESERVE, PageCtx, Slots, ValueDecoder, Values, known, next_data_page,
     rest, values_of,
@@ -71,8 +73,8 @@ pub(super) trait FlatLeafDecode: Send {
 ///
 /// The decoders borrow the page body from `buffer`, the last field: the
 /// borrow is given the `'static` lifetime, which is sound because
-/// - the bytes of a [`Buffer`] are on the heap, owned by an `Arc` inside it,
-///   and never move or change while it lives; moving the `Buffer` (and this
+/// - the bytes of a [`PageBuffer`] are immutable, owned by `Bytes`, and
+///   never move while it lives; moving the `PageBuffer` (and this
 ///   struct) does not move them;
 /// - `buffer` lives as long as the decoders, which are dropped before it
 ///   (field order), and are only ever replaced by clones of themselves
@@ -92,7 +94,7 @@ struct DataPage<F: ValueDecoder> {
     /// without advancing `values`; flushed before any value read or discarded
     /// for free when the page ends.
     deferred_value_skips: usize,
-    buffer: Buffer,
+    buffer: PageBuffer,
 }
 
 /// Active page state for non-materializing filter fast paths (`eval_nulls` and
@@ -124,7 +126,7 @@ enum FastPage {
             not(test),
             expect(dead_code, reason = "owns backing page bytes borrowed by levels")
         )]
-        buffer: Buffer,
+        buffer: PageBuffer,
     },
     /// Dictionary-encoded page decompressed into `buffer` with its levels and
     /// index stream ready, without decoding the value decoder's own dictionary.
@@ -136,7 +138,7 @@ enum FastPage {
         rows_left: usize,
         values_consumed: usize,
         values_start: usize,
-        buffer: Buffer,
+        buffer: PageBuffer,
     },
 }
 
