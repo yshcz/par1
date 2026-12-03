@@ -122,6 +122,52 @@ impl Levels {
         })
     }
 
+    /// Constructs levels without re-validating `def`, `rep`, or `layers` in
+    /// release builds.
+    ///
+    /// # Safety
+    ///
+    /// The arguments must satisfy every invariant checked by [`Self::new`]:
+    /// `max_def <= MAX_LEVEL`, `max_rep <= MAX_LEVEL`, every entry in `def`
+    /// is at most `max_def`, `rep` (when present) has the same length as
+    /// `def`, starts with `0` when non-empty, has every entry at most
+    /// `max_rep`, and contains exactly `rows` zeros, every list layer is
+    /// non-negative and monotone, and mapping `0` and `rows` through `layers`
+    /// yields `base` and at least `base`.
+    ///
+    /// # Panics
+    ///
+    /// With debug assertions enabled, panics if [`Self::new`] rejects the parts.
+    #[track_caller]
+    pub unsafe fn new_unchecked(
+        def: Vec<u8>,
+        rep: Option<Arc<Vec<u8>>>,
+        max_def: u8,
+        max_rep: u8,
+        rows: usize,
+        layers: Vec<Layer>,
+        base: usize,
+    ) -> Self {
+        #[cfg(debug_assertions)]
+        {
+            Self::new(def, rep, max_def, max_rep, rows, layers, base)
+                .expect("valid planner levels and slot mapping")
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            Self {
+                def,
+                max_def,
+                max_rep,
+                rows,
+                rep,
+                layers,
+                base,
+                row_index: OnceLock::new(),
+            }
+        }
+    }
+
     /// Repetition level per entry, when present.
     pub fn rep(&self) -> Option<&[u8]> {
         self.rep.as_deref().map(Vec::as_slice)
@@ -188,13 +234,44 @@ pub fn skip_rows(rep: &[u8], from: usize, k: usize) -> usize {
     if k == 0 {
         return from;
     }
+    const BLOCK: usize = 256;
     let start = from.saturating_add(1).min(rep.len());
-    rep[start..]
+    let (blocks, tail) = rep[start..].as_chunks::<BLOCK>();
+    let (mut pos, mut left) = (start, k - 1);
+    for block in blocks {
+        let zeros = block
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|word| count_zero_bytes(u64::from_ne_bytes(*word)))
+            .sum::<usize>();
+        if zeros > left {
+            return pos + find_zero(block, left).expect("counted row starts");
+        }
+        pos += BLOCK;
+        left -= zeros;
+    }
+    find_zero(tail, left).map_or(rep.len(), |index| pos + index)
+}
+
+// Adding 0x7f to the low seven bits of each byte sets its high bit iff
+// those low bits are nonzero, without any carry into the next byte. OR
+// with the original word to account for bytes that already had bit 7 set.
+#[inline]
+fn count_zero_bytes(word: u64) -> usize {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let nonzero = ((word & LOW) + LOW) | word;
+    ((!nonzero) & !LOW).count_ones() as usize
+}
+
+/// Finds the zero byte with the given zero-based rank in a block.
+fn find_zero(block: &[u8], rank: usize) -> Option<usize> {
+    block
         .iter()
         .enumerate()
-        .filter(|(_, level)| **level == 0)
-        .nth(k - 1)
-        .map_or(rep.len(), |(index, _)| start + index)
+        .filter(|&(_, &v)| v == 0)
+        .nth(rank)
+        .map(|(i, _)| i)
 }
 
 #[cfg(test)]
@@ -209,6 +286,66 @@ mod tests {
         assert_eq!(skip_rows(&rep, 2, 2), 5);
         assert_eq!(skip_rows(&rep, 2, 3), 6);
         assert_eq!(skip_rows(&rep, 6, 1), 6);
+    }
+
+    #[test]
+    fn zero_byte_count_handles_every_adjacent_byte_pair() {
+        // Subtracting a repeated 0x01 can wrongly flag a 0x01 next to a
+        // zero, so exercise every pair inside a word, not just the ends.
+        for a in 0..=u8::MAX {
+            for b in 0..=u8::MAX {
+                let word = [0xff, a, b, 1, 0, 1, 0x80, 0x7f];
+                let zeros = 1 + usize::from(a == 0) + usize::from(b == 0);
+                assert_eq!(count_zero_bytes(u64::from_ne_bytes(word)), zeros);
+            }
+        }
+    }
+
+    #[test]
+    fn block_row_skips_match_the_scalar_model() {
+        for len in [0usize, 1, 7, 8, 9, 255, 256, 257, 258, 511, 512, 513, 1025] {
+            for pattern in 0..5 {
+                let rep: Vec<u8> = (0..len)
+                    .map(|i| match pattern {
+                        0 => 0,
+                        1 => 1,
+                        2 => (i % 2 != 0).into(),
+                        3 => (i % 263 != 0).into(),
+                        _ => {
+                            if i % 7 < 3 {
+                                0
+                            } else {
+                                u8::MAX
+                            }
+                        }
+                    })
+                    .collect();
+                for from in (0..=10).chain(250..=262).chain(505..=519).chain([
+                    len.saturating_sub(1),
+                    len,
+                    len + 1,
+                    usize::MAX,
+                ]) {
+                    let starts: Vec<_> = rep
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &level)| (i > from && level == 0).then_some(i))
+                        .collect();
+                    for k in (0..=starts.len() + 2).chain([usize::MAX]) {
+                        let expected = if k == 0 {
+                            from
+                        } else {
+                            starts.get(k - 1).copied().unwrap_or(len)
+                        };
+                        assert_eq!(
+                            skip_rows(&rep, from, k),
+                            expected,
+                            "len={len}, pattern={pattern}, from={from}, k={k}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -233,6 +370,41 @@ mod tests {
             assert_eq!(levels.slot(row), 2 * row);
         }
         assert_eq!(levels.last_row_at(0, rows, 631), 315);
+    }
+
+    #[test]
+    fn unchecked_levels_preserve_row_and_slot_mapping() {
+        // SAFETY: levels, row starts, and monotone list offsets satisfy `Levels::new`.
+        let levels = unsafe {
+            Levels::new_unchecked(
+                vec![0, 2, 2, 2],
+                Some(Arc::new(vec![0, 0, 1, 0])),
+                2,
+                1,
+                3,
+                vec![Layer::List(Arc::new(Offsets::I32(Values::Owned(vec![
+                    2, 2, 4, 5,
+                ]))))],
+                2,
+            )
+        };
+        assert_eq!(
+            (0..=3).map(|row| levels.level(row)).collect::<Vec<_>>(),
+            [0, 1, 3, 4]
+        );
+        assert_eq!(
+            (0..=3).map(|row| levels.slot(row)).collect::<Vec<_>>(),
+            [0, 0, 2, 3]
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "valid planner levels and slot mapping")]
+    fn debug_unchecked_levels_still_check_offsets() {
+        let offsets = Layer::List(Arc::new(Offsets::I32(Values::Owned(vec![0, 2, 1]))));
+        // SAFETY: intentionally malformed under debug assertions to verify the debug check fires.
+        let _ = unsafe { Levels::new_unchecked(vec![1; 2], None, 1, 0, 2, vec![offsets], 0) };
     }
 
     #[test]
