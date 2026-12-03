@@ -6,9 +6,9 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use par1_arrow::schema::{ArrowSchemaMapping, ParquetField, ParquetFieldKind};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::CompressionCodec;
+use par1_ir::schema::{ParquetField, ParquetFieldKind};
 
 use super::ParquetReader;
 use crate::column::{ChunkMeta, ChunkOptions, FlatLeafDecoder, NestedLeafDecoder};
@@ -22,6 +22,7 @@ use crate::io::{IoHints, ReadAt};
 use crate::metadata::{ReaderMetadata, Utf8Mode};
 use crate::nested::NestedField;
 use crate::nyi;
+use crate::schema::SchemaMapping;
 use crate::settings::{
     FetchPolicy, Projection, PruningOptions, ResolvedProjection, RowGroupSpec, VirtualColumn,
     resolve_projection,
@@ -197,15 +198,15 @@ impl FileDecoderBuilder {
     /// a projected or filter column with levels deeper than 255, or virtual
     /// columns.
     pub fn build(self) -> Result<FileDecoder> {
-        let (projection, ir_schema) = if matches!(self.settings.projection, Projection::All) {
-            (
-                self.metadata.leaf_mapping().arrow_mapping().clone(),
-                Arc::clone(self.metadata.schema()),
-            )
+        let resolved;
+        let projection = if matches!(self.settings.projection, Projection::All) {
+            self.metadata.leaf_mapping().mapping()
         } else {
-            let resolved = self.resolve_projection()?;
-            (resolved.arrow_mapping()?, Arc::clone(resolved.schema()))
+            resolved = self.resolve_projection()?;
+            &resolved.mapping
         };
+        let ir_schema = Arc::clone(projection.schema());
+        let arrow_schema = par1_arrow::convert::schema_to_arrow(&ir_schema)?;
         self.check_supported()?;
         if self.settings.batch_size == 0 {
             return Err(ParquetError::InvalidInput(
@@ -239,11 +240,11 @@ impl FileDecoderBuilder {
         };
 
         let (columns, output_columns, filter_bindings) =
-            self.build_columns_and_bindings(&projection, compiled_filters.as_deref())?;
+            self.build_columns_and_bindings(projection, compiled_filters.as_deref())?;
         let plan = self.plan()?;
         Ok(FileDecoder::new(
             self.metadata,
-            Arc::clone(projection.schema()),
+            arrow_schema,
             ir_schema,
             self.settings,
             columns.into(),
@@ -267,7 +268,7 @@ impl FileDecoderBuilder {
     /// one [`FilterBinding`] per compiled filter.
     fn build_columns_and_bindings(
         &self,
-        projection: &ArrowSchemaMapping,
+        projection: &SchemaMapping,
         compiled_filters: Option<&CompiledFilters>,
     ) -> Result<(Vec<DecodeColumn>, usize, Vec<FilterBinding>)> {
         let mut columns = Vec::with_capacity(projection.fields().len());
@@ -282,7 +283,7 @@ impl FileDecoderBuilder {
             return Ok((columns, output_columns, Vec::new()));
         };
 
-        let arrow_mapping = self.metadata.leaf_mapping().arrow_mapping();
+        let mapping = self.metadata.leaf_mapping().mapping();
         let mut bindings = Vec::with_capacity(compiled.filters().len());
 
         for cf in compiled.filters() {
@@ -290,7 +291,7 @@ impl FileDecoderBuilder {
                 CompiledFilter::Column { compiled: pred, .. } => {
                     let binding = self.bind_single_leaf(
                         pred.target.leaf,
-                        arrow_mapping,
+                        mapping,
                         &mut columns,
                         &mut col_fields,
                     )?;
@@ -298,12 +299,8 @@ impl FileDecoderBuilder {
                 }
                 CompiledFilter::ColumnEval { target, .. }
                 | CompiledFilter::DynamicColumn { target, .. } => {
-                    let binding = self.bind_single_leaf(
-                        target.leaf,
-                        arrow_mapping,
-                        &mut columns,
-                        &mut col_fields,
-                    )?;
+                    let binding =
+                        self.bind_single_leaf(target.leaf, mapping, &mut columns, &mut col_fields)?;
                     if matches!(cf, CompiledFilter::ColumnEval { .. })
                         && let FilterBinding::Single { col_idx, .. } = &binding
                     {
@@ -316,7 +313,7 @@ impl FileDecoderBuilder {
                     ..
                 } => {
                     let schema = Arc::clone(batch_proj.schema());
-                    let batch_proj = batch_proj.arrow_mapping()?;
+                    let batch_proj = &batch_proj.mapping;
                     let mut col_indices = Vec::with_capacity(batch_proj.fields().len());
                     for bf in batch_proj.fields() {
                         let bf_leaves = field_leaves(bf);
@@ -357,13 +354,13 @@ impl FileDecoderBuilder {
     fn bind_single_leaf(
         &self,
         target_leaf: usize,
-        arrow_mapping: &ArrowSchemaMapping,
+        mapping: &SchemaMapping,
         columns: &mut Vec<DecodeColumn>,
         col_fields: &mut Vec<ParquetField>,
     ) -> Result<FilterBinding> {
         for (idx, field) in col_fields.iter().enumerate() {
             let mut path = Vec::new();
-            if find_arrow_struct_leaf(field, target_leaf, &mut path) {
+            if find_struct_leaf(field, target_leaf, &mut path) {
                 if columns[idx].role == ColumnRole::OutputOnly {
                     columns[idx].role = ColumnRole::FilterAndOutput;
                 }
@@ -374,14 +371,12 @@ impl FileDecoderBuilder {
             }
         }
 
-        let min_proj = arrow_mapping.project_leaves(&[target_leaf])?;
+        let min_proj = mapping.project_leaves(&[target_leaf])?;
         let min_field = min_proj.fields().first().ok_or_else(|| {
-            ParquetError::InvalidInput(format!(
-                "Leaf column {target_leaf} has no readable Arrow field"
-            ))
+            ParquetError::InvalidInput(format!("Leaf column {target_leaf} has no readable field"))
         })?;
         let mut path = Vec::new();
-        if !find_arrow_struct_leaf(min_field, target_leaf, &mut path) {
+        if !find_struct_leaf(min_field, target_leaf, &mut path) {
             return Err(ParquetError::InvalidInput(format!(
                 "Leaf column {target_leaf} is not a flat or struct-nested primitive column"
             )));
@@ -396,7 +391,7 @@ impl FileDecoderBuilder {
     }
 
     /// Builds and probes a [`DecodeColumn`] for `field` (checking that the
-    /// reader can decode every leaf into its target Arrow type).
+    /// reader can decode every leaf into its target type).
     fn decode_column(&self, field: &ParquetField, role: ColumnRole) -> Result<DecodeColumn> {
         let leaves = self.metadata.parquet_schema().columns();
         let options = ChunkOptions {
@@ -432,7 +427,7 @@ impl FileDecoderBuilder {
                 Bytes::new(),
                 &descriptor,
                 &probe,
-                &par1_arrow::type_from_arrow_checked(field.data_type())?,
+                field.data_type(),
                 &options,
             )
             .map_err(named)?;
@@ -461,9 +456,8 @@ impl FileDecoderBuilder {
         }
         Ok(DecodeColumn {
             leaves: decode_leaves,
-            ir_type: par1_arrow::type_from_arrow_checked(field.data_type())?,
+            ir_type: field.data_type().clone(),
             share_for_callbacks: false,
-            data_type: field.data_type().clone(),
             nested: Some(Arc::new(nested)),
             role,
         })
@@ -542,13 +536,13 @@ impl FileDecoderBuilder {
 
 /// The Parquet leaf indices under `field`, in schema order.
 // The decode-column constructor still uses Arrow assembly trees.
-fn find_arrow_struct_leaf(field: &ParquetField, target: usize, path: &mut Vec<usize>) -> bool {
+fn find_struct_leaf(field: &ParquetField, target: usize, path: &mut Vec<usize>) -> bool {
     match field.kind() {
         ParquetFieldKind::Primitive { leaf } => *leaf == target,
         ParquetFieldKind::Struct { children } => {
             for (index, child) in children.iter().enumerate() {
                 path.push(index);
-                if find_arrow_struct_leaf(child, target, path) {
+                if find_struct_leaf(child, target, path) {
                     return true;
                 }
                 path.pop();

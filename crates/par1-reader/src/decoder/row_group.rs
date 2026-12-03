@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, SchemaRef};
-use par1_arrow::{convert::ArrowBatchConverter, type_from_arrow_checked};
+use arrow_schema::SchemaRef;
+use par1_arrow::convert::ArrowBatchConverter;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::RowGroupMetaData;
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
@@ -65,7 +65,7 @@ pub(crate) struct DecodeLeaf {
 }
 
 /// A column of a read (output or filter-only): the leaves it decodes, the
-/// Arrow type of its arrays, and for a nested field how they are assembled.
+/// native column type, and for a nested field how its leaves are assembled.
 /// Shared by [`FileDecoder`](crate::FileDecoder) and its [`RowGroupDecoder`]s.
 #[derive(Debug)]
 pub(crate) struct DecodeColumn {
@@ -73,7 +73,6 @@ pub(crate) struct DecodeColumn {
     /// for a nested field.
     pub(crate) leaves: Vec<DecodeLeaf>,
     /// The type of the field in the projected/filter schema.
-    pub(crate) data_type: DataType,
     pub(crate) ir_type: IrType,
     pub(crate) share_for_callbacks: bool,
     /// The tree of a nested field; `None` for a flat column.
@@ -85,16 +84,11 @@ pub(crate) struct DecodeColumn {
 impl DecodeColumn {
     /// The flat column of the leaf `leaf`, of the schema's column `descriptor`,
     /// read as `data_type`, with role [`ColumnRole::OutputOnly`].
-    pub(crate) fn flat(
-        leaf: usize,
-        descriptor: Arc<ColumnDescriptor>,
-        data_type: DataType,
-    ) -> Self {
+    pub(crate) fn flat(leaf: usize, descriptor: Arc<ColumnDescriptor>, ir_type: IrType) -> Self {
         Self {
             leaves: vec![DecodeLeaf { leaf, descriptor }],
-            ir_type: type_from_arrow_checked(&data_type).expect("mapped decoder type"),
+            ir_type,
             share_for_callbacks: false,
-            data_type,
             nested: None,
             role: ColumnRole::OutputOnly,
         }
@@ -104,7 +98,7 @@ impl DecodeColumn {
     /// a flat column, the field's name for a nested one.
     fn name(&self) -> String {
         match (&self.nested, self.leaves.first()) {
-            (Some(field), _) => field.root.field.name().clone(),
+            (Some(field), _) => field.root.field.name().to_owned(),
             (None, Some(leaf)) => leaf.descriptor.path().parts().join("."),
             (None, None) => String::new(),
         }
@@ -2529,7 +2523,7 @@ impl RowGroupDecoder {
                         && struct_path.is_empty()
                         && win.live_columns[col_idx].is_undecoded()
                         && self.columns[col_idx].nested.is_none()
-                        && !matches!(self.columns[col_idx].data_type, DataType::Dictionary(_, _))
+                        && !matches!(self.columns[col_idx].ir_type, IrType::Dictionary(_, _))
                     {
                         let mode =
                             if self.is_exclusive_filter_only(col_idx, af, win.next_filter_pos) {

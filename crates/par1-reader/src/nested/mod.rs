@@ -1,5 +1,5 @@
 //! Nested fields: the tree a projected field is assembled along
-//! ([`NestedField`], compiled from `par1_arrow`'s
+//! ([`NestedField`], compiled from the native
 //! [`ParquetField`]), and the reader of a field ([`NestedDecoder`]), which
 //! reads the same rows from each of its leaves ([`NestedLeafDecoder`]) and
 //! assembles the field's array from their levels and values ([`assemble`]).
@@ -82,12 +82,11 @@ use std::sync::Arc;
 
 #[cfg(test)]
 use arrow_array::ArrayRef;
-use arrow_schema::{DataType, FieldRef, Fields};
 #[cfg(test)]
 use par1_arrow::convert::ArrowColumnConverter;
-use par1_arrow::schema::{ParquetField, ParquetFieldKind};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrColumn;
+use par1_ir::schema::{DataType, Field, IntervalUnit, ParquetField, ParquetFieldKind};
 
 use crate::column::{LeafBatch, LeafLevels, LeafShape, LevelCost, Limit, NestedLeafDecoder};
 use assemble::Scratch;
@@ -103,7 +102,7 @@ pub(crate) const TARGET_FLOOR: u64 = 16 << 20;
 /// and for four times the levels of the last batch are freed after it.
 const KEEP_BYTES: usize = 1 << 20;
 
-/// The layout of the Arrow array of a list node.
+/// The physical layout of a list node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ListLayout {
     List,
@@ -119,7 +118,6 @@ pub(crate) enum NodeKind {
     /// Leaf `index` of the field's leaves.
     Leaf(usize),
     Struct {
-        fields: Fields,
         children: Vec<Node>,
     },
     List {
@@ -131,14 +129,12 @@ pub(crate) enum NodeKind {
         pad: u64,
     },
     Map {
-        /// The field of the entries, a struct of the key and the value.
-        entries: FieldRef,
         key: Box<Node>,
         value: Box<Node>,
     },
 }
 
-/// A node of a nested field: an Arrow field, and the levels of the leaves
+/// A node of a nested field and the levels of the leaves
 /// below it that make its slots, validity and offsets.
 ///
 /// The node has a slot at a level of a leaf below it whose definition level
@@ -147,7 +143,7 @@ pub(crate) enum NodeKind {
 /// [`ParquetField`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Node {
-    pub(crate) field: FieldRef,
+    pub(crate) field: Field,
     pub(crate) nullable: bool,
     pub(crate) def: u8,
     pub(crate) rep: u8,
@@ -164,7 +160,7 @@ pub(crate) struct NestedLeaf {
     /// The index of the leaf column in the Parquet schema.
     pub(crate) column: usize,
     /// The type of the leaf's array.
-    pub(crate) data_type: par1_ir::schema::DataType,
+    pub(crate) data_type: DataType,
     pub(crate) shape: LeafShape,
 }
 
@@ -354,9 +350,36 @@ fn slot_bytes(data_type: &DataType) -> u64 {
         D::Utf8View | D::BinaryView => 16,
         D::FixedSizeBinary(w) => usize::try_from(*w).unwrap_or(0),
         D::Dictionary(key, value) => return dictionary_slot_bytes(key, value),
-        t => t.primitive_width().unwrap_or(1),
+        t => primitive_width(t).unwrap_or(1),
     };
     (width as u64).max(1)
+}
+
+fn primitive_width(data_type: &DataType) -> Option<usize> {
+    use DataType as D;
+    Some(match data_type {
+        D::Int8 | D::UInt8 => 1,
+        D::Int16 | D::UInt16 | D::Float16 => 2,
+        D::Int32
+        | D::UInt32
+        | D::Float32
+        | D::Date32
+        | D::Time32(_)
+        | D::Decimal32(..)
+        | D::Interval(IntervalUnit::YearMonth) => 4,
+        D::Int64
+        | D::UInt64
+        | D::Float64
+        | D::Date64
+        | D::Time64(_)
+        | D::Timestamp(..)
+        | D::Duration(_)
+        | D::Decimal64(..)
+        | D::Interval(IntervalUnit::DayTime) => 8,
+        D::Decimal128(..) | D::Interval(IntervalUnit::MonthDayNano) => 16,
+        D::Decimal256(..) => 32,
+        _ => return None,
+    })
 }
 
 /// The most bytes a slot of a leaf of `Dictionary(key, value)` holds at
@@ -368,7 +391,7 @@ fn slot_bytes(data_type: &DataType) -> u64 {
 /// [`DISTINCT_BYTES`]. A slot of keys alone holds its key: this bounds
 /// every mix of pages a batch can have.
 fn dictionary_slot_bytes(key: &DataType, value: &DataType) -> u64 {
-    let key = key.primitive_width().unwrap_or(8) as u64;
+    let key = primitive_width(key).unwrap_or(8) as u64;
     key.saturating_add(12)
         .saturating_add(slot_bytes(value).saturating_mul(2))
         .saturating_add(DISTINCT_BYTES)
@@ -387,8 +410,8 @@ fn slot_bits(data_type: &DataType) -> u64 {
 
 /// Whether the leaf type `data_type` holds value bytes besides its slots: a
 /// byte array, or a dictionary of them.
-fn byte_values(data_type: &par1_ir::schema::DataType) -> bool {
-    use par1_ir::schema::DataType as D;
+fn byte_values(data_type: &DataType) -> bool {
+    use DataType as D;
     match data_type {
         D::Utf8 | D::Binary | D::LargeUtf8 | D::LargeBinary | D::Utf8View | D::BinaryView => true,
         D::Dictionary(_, value) => byte_values(value),
@@ -538,7 +561,7 @@ fn compile(
             path.pop();
             leaves.push(NestedLeaf {
                 column: *leaf,
-                data_type: par1_arrow::type_from_arrow_checked(data_type)?,
+                data_type: data_type.clone(),
                 shape: LeafShape {
                     max_def: def,
                     list_defs: path.iter().filter(|p| p.is_list()).map(|p| p.def).collect(),
@@ -562,7 +585,6 @@ fn compile(
                 .collect::<Result<Vec<_>>>();
             path.pop();
             NodeKind::Struct {
-                fields: fields.clone(),
                 children: children?,
             }
         }
@@ -597,14 +619,13 @@ fn compile(
             }
         }
         ParquetFieldKind::Map { key, value } => {
-            let DataType::Map(entries, _) = field.data_type() else {
+            let DataType::Map(_, _) = field.data_type() else {
                 return Err(bad_tree(field));
             };
             node.kind = PathKind::Offsets { bits: 32 };
             let key = list_child(field, node, rep, key, path, leaves)?;
             let value = list_child(field, node, rep, value, path, leaves)?;
             NodeKind::Map {
-                entries: entries.clone(),
                 key: Box::new(key),
                 value: Box::new(value),
             }
@@ -784,7 +805,10 @@ impl NestedDecoder {
     ) -> Self {
         let batches = leaves.iter().map(|_| LeafBatch::default()).collect();
         #[cfg(test)]
-        let converter = ArrowColumnConverter::new(field.root.field.data_type().clone());
+        let converter = ArrowColumnConverter::new(
+            par1_arrow::convert::type_to_arrow(field.root.field.data_type())
+                .expect("decoder target has an Arrow representation"),
+        );
         Self {
             field,
             #[cfg(test)]

@@ -203,7 +203,10 @@ pub(super) fn assemble(
             .ok_or_else(|| {
                 ParquetError::General(format!("The leaf {:?} has no array", node.field.name()))
             }),
-        NodeKind::Struct { fields, children } => {
+        NodeKind::Struct { children } => {
+            let DataType::Struct(fields) = node.field.data_type() else {
+                return Err(disagree(node, "type"));
+            };
             let nulls = match node.nullable {
                 true => struct_validity(node, leaves, levels, scratch)?,
                 false => None,
@@ -225,11 +228,7 @@ pub(super) fn assemble(
         } => list_array(
             node, layout, element, *pad, leaves, levels, batches, scratch,
         ),
-        NodeKind::Map {
-            entries,
-            key,
-            value,
-        } => {
+        NodeKind::Map { key, value } => {
             let (offsets, validity) = lists::<i32>(node, leaves, levels, scratch)?;
             let keys = assemble(key, leaves, levels, batches, scratch)?;
             let values = assemble(value, leaves, levels, batches, scratch)?;
@@ -239,7 +238,10 @@ pub(super) fn assemble(
                     node.field.name()
                 )));
             }
-            let arrow_schema::DataType::Struct(fields) = entries.data_type() else {
+            let DataType::Map(entries, _) = node.field.data_type() else {
+                return Err(disagree(node, "type"));
+            };
+            let DataType::Struct(fields) = entries.data_type() else {
                 return Err(disagree(node, "type"));
             };
             if fields.len() != 2 || keys.len() != values.len() {
@@ -525,7 +527,7 @@ fn fixed_size_list(
             });
         }
     }
-    let field = padding_field(element)?;
+    let field = padding_field(element);
     let child = gather(field.data_type(), field.is_nullable(), &spans)?;
     Ok(IrColumn::new(
         C::FixedSizeList {
@@ -540,19 +542,19 @@ fn fixed_size_list(
 
 /// Required storage nodes get valid defaults, even if the requested schema
 /// relaxes their nullability. Padding does not create elements of a variable list.
-fn padding_field(node: &Node) -> Result<Field> {
+fn padding_field(node: &Node) -> Field {
     let data_type = match &node.kind {
-        NodeKind::Struct { children, .. } => {
-            DataType::Struct(children.iter().map(padding_field).collect::<Result<_>>()?)
+        NodeKind::Struct { children } => {
+            DataType::Struct(children.iter().map(padding_field).collect())
         }
         NodeKind::List {
             layout: ListLayout::FixedSizeList(size),
             element,
             ..
-        } => DataType::FixedSizeList(Box::new(padding_field(element)?), *size),
-        _ => par1_arrow::type_from_arrow_checked(node.field.data_type())?,
+        } => DataType::FixedSizeList(Box::new(padding_field(element)), *size),
+        _ => node.field.data_type().clone(),
     };
-    Ok(Field::new(node.field.name(), data_type, node.nullable))
+    Field::new(node.field.name(), data_type, node.nullable)
 }
 
 #[cfg(test)]

@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, FieldRef};
-use par1_arrow::schema::ArrowSchemaMapping;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::schema::Schema;
 
@@ -119,16 +118,6 @@ pub(crate) struct ResolvedProjection {
 }
 
 impl ResolvedProjection {
-    /// The schema and assembly trees for the current Arrow column boundary.
-    pub(crate) fn arrow_mapping(&self) -> Result<ArrowSchemaMapping> {
-        ArrowSchemaMapping::from_native(
-            self.schema(),
-            self.mapping.fields(),
-            self.mapping.num_parquet_leaves(),
-            Arc::clone(self.mapping.lookup()),
-        )
-    }
-
     /// The projected native schema.
     pub(crate) fn schema(&self) -> &Arc<Schema> {
         self.mapping.schema()
