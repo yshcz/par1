@@ -19,9 +19,9 @@ use std::sync::Arc;
 use arrow_schema::{FieldRef, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
 use par1_arrow::schema::{
-    ArrowSchemaMapping, ArrowSchemaOptions, Int96Timestamp, ParquetField, ParquetFieldKind,
-    parquet_to_arrow, parquet_to_arrow_requested,
+    ARROW_SCHEMA_META_KEY, ArrowSchemaMapping, ParquetField, ParquetFieldKind, decode_arrow_schema,
 };
+use par1_arrow::{schema_from_arrow, schema_hint};
 use par1_format::bloom_filter::{BITSET_MAX_LENGTH, BloomFilterHeader, Sbbf};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{
@@ -30,6 +30,11 @@ use par1_format::metadata::{
     offset_index_range, read_file_metadata, read_leaf_column_index, read_offset_index,
 };
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor, Type};
+use par1_ir::schema::{self as ir, Field, Schema as IrSchema};
+
+use crate::schema::{
+    SchemaMapping, SchemaOptions as IrOptions, parquet_to_requested, parquet_to_schema,
+};
 
 pub use crate::column::Utf8Mode;
 use crate::io::{
@@ -58,30 +63,39 @@ use crate::settings::{Projection, resolve_projection};
 /// id.
 #[derive(Debug, Clone)]
 pub struct LeafMapping {
-    mapping: ArrowSchemaMapping,
-    /// The top-level fields of the Arrow schema that are flat columns, by
-    /// index, sorted by name and then index.
+    mapping: SchemaMapping,
+    arrow_mapping: ArrowSchemaMapping,
+    /// Top-level flat fields, sorted by name and then index.
     by_name: Vec<usize>,
 }
 
 impl LeafMapping {
-    /// The mapping of the Arrow schema of `mapping`.
-    pub(crate) fn new(mapping: ArrowSchemaMapping) -> Self {
+    fn new(mapping: SchemaMapping) -> Result<Self> {
+        let arrow_mapping = ArrowSchemaMapping::from_native(
+            mapping.schema(),
+            mapping.fields(),
+            mapping.num_parquet_leaves(),
+            Arc::clone(mapping.lookup()),
+        )?;
         let fields = mapping.fields();
         let mut by_name: Vec<usize> = fields
             .iter()
             .enumerate()
-            .filter(|(_, field)| matches!(field.kind(), ParquetFieldKind::Primitive { .. }))
+            .filter(|(_, field)| matches!(field.kind(), ir::ParquetFieldKind::Primitive { .. }))
             .map(|(root, _)| root)
             .collect();
         // Stable: the roots of one name stay in schema order.
         by_name.sort_by(|&a, &b| fields[a].field().name().cmp(fields[b].field().name()));
-        Self { mapping, by_name }
+        Ok(Self {
+            mapping,
+            arrow_mapping,
+            by_name,
+        })
     }
 
-    /// The Arrow schema and the assembly trees.
+    /// Temporary view for consumers still using Arrow fields.
     pub(crate) fn arrow_mapping(&self) -> &ArrowSchemaMapping {
-        &self.mapping
+        &self.arrow_mapping
     }
 
     /// The heap bytes of the name lookup.
@@ -95,7 +109,7 @@ impl LeafMapping {
     /// schema gave, not the Parquet name it renamed.
     pub fn leaf_for_name(&self, name: &str) -> Option<usize> {
         let fields = self.mapping.fields();
-        let name_of = |root: usize| fields.get(root).map(|f| f.field().name().as_str());
+        let name_of = |root: usize| fields.get(root).map(|f| f.field().name());
         let at = self
             .by_name
             .partition_point(|&root| name_of(root).is_some_and(|n| n < name));
@@ -104,7 +118,7 @@ impl LeafMapping {
             return None;
         }
         match fields.get(root)?.kind() {
-            ParquetFieldKind::Primitive { leaf } => Some(*leaf),
+            ir::ParquetFieldKind::Primitive { leaf } => Some(*leaf),
             _ => None,
         }
     }
@@ -125,6 +139,11 @@ impl LeafMapping {
     /// element field); `None` for a leaf that does not exist or that the
     /// Arrow schema does not read.
     pub fn arrow_field_for_leaf(&self, leaf: usize) -> Option<&FieldRef> {
+        self.arrow_mapping.field_for_leaf(leaf)
+    }
+
+    /// The native field leaf `leaf` is read as, if this mapping reads it.
+    pub fn field_for_leaf(&self, leaf: usize) -> Option<&Field> {
         self.mapping.field_for_leaf(leaf)
     }
 
@@ -136,7 +155,7 @@ impl LeafMapping {
     /// also selects its whole key, and its whole value if no leaf of the
     /// value is selected.
     pub fn resolve_projection(&self, projection: &Projection) -> Result<Vec<usize>> {
-        Ok(resolve_projection(&self.mapping, projection)?.leaves)
+        Ok(resolve_projection(self.arrow_mapping(), projection)?.leaves)
     }
 }
 
@@ -315,7 +334,6 @@ impl PageIndexProvider for ParquetPageIndex {
 #[derive(Debug, Clone)]
 pub struct ReaderMetadata {
     parquet: Arc<ParquetMetaData>,
-    arrow_schema: SchemaRef,
     leaf_mapping: Arc<LeafMapping>,
     page_index: Option<Arc<dyn PageIndexProvider>>,
     schema_options: Arc<SchemaOptions>,
@@ -341,35 +359,42 @@ impl ReaderMetadata {
         options: SchemaOptions,
     ) -> Result<Self> {
         let file = &parquet.file_metadata;
-        let mapping = parquet_to_arrow(
+        let key_values = file.key_value_metadata.as_deref();
+        let hint = options
+            .use_embedded_arrow_schema
+            .then(|| {
+                let value = key_values?
+                    .iter()
+                    .rfind(|kv| kv.key == ARROW_SCHEMA_META_KEY && kv.value.is_some())?
+                    .value
+                    .as_deref()?;
+                let schema = decode_arrow_schema(value).ok()?;
+                schema_hint(&schema).ok()
+            })
+            .flatten();
+        let mapping = parquet_to_schema(
             &file.schema_descr,
-            file.key_value_metadata.as_deref(),
-            &arrow_options(&options),
+            key_values,
+            &ir_options(&options),
+            hint.as_ref(),
         )?;
-        Ok(Self::from_mapping(
-            parquet,
-            file_size,
-            mapping,
-            None,
-            Arc::new(options),
-        ))
+        Self::from_mapping(parquet, file_size, mapping, None, Arc::new(options))
     }
 
     fn from_mapping(
         parquet: Arc<ParquetMetaData>,
         file_size: u64,
-        mapping: ArrowSchemaMapping,
+        mapping: SchemaMapping,
         page_index: Option<Arc<dyn PageIndexProvider>>,
         schema_options: Arc<SchemaOptions>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        Ok(Self {
             parquet,
-            arrow_schema: Arc::clone(mapping.schema()),
-            leaf_mapping: Arc::new(LeafMapping::new(mapping)),
+            leaf_mapping: Arc::new(LeafMapping::new(mapping)?),
             page_index,
             schema_options,
             file_size,
-        }
+        })
     }
 
     /// Opens `source`: reads and parses its footer, and its page index if
@@ -416,7 +441,12 @@ impl ReaderMetadata {
 
     /// The Arrow schema of a read of every column.
     pub fn arrow_schema(&self) -> &SchemaRef {
-        &self.arrow_schema
+        self.leaf_mapping.arrow_mapping().schema()
+    }
+
+    /// The native schema of a read of every mapped column.
+    pub fn schema(&self) -> &Arc<IrSchema> {
+        self.leaf_mapping.mapping.schema()
     }
 
     /// The mapping between Arrow fields and Parquet leaf columns.
@@ -449,19 +479,50 @@ impl ReaderMetadata {
     /// [`SchemaOptions`] and an embedded Arrow schema do not apply. Columns
     /// `schema` does not name are not read. The page index is kept.
     pub fn with_requested_schema(&self, schema: SchemaRef) -> Result<Self> {
+        let requested = schema_from_arrow(&schema).map_err(|error| match error {
+            ParquetError::NYI(reason) => ParquetError::InvalidInput(format!(
+                "Requested schema cannot be read from Parquet: {reason}"
+            )),
+            other => other,
+        })?;
+        self.with_requested_ir_schema(&requested)
+    }
+
+    /// Remaps the file to a requested native schema, keeping its footer and
+    /// page indexes. Matching uses [`SchemaOptions::field_matching`].
+    pub fn with_requested_ir_schema(&self, schema: &IrSchema) -> Result<Self> {
         let matching = match self.schema_options.field_matching {
-            FieldMatching::Name => par1_arrow::schema::FieldMatching::Name,
-            FieldMatching::FieldId => par1_arrow::schema::FieldMatching::FieldId,
-            FieldMatching::Position => par1_arrow::schema::FieldMatching::Position,
+            FieldMatching::Name => ir::FieldMatching::Name,
+            FieldMatching::FieldId => ir::FieldMatching::FieldId,
+            FieldMatching::Position => ir::FieldMatching::Position,
         };
-        let mapping = parquet_to_arrow_requested(self.parquet_schema(), &schema, matching)?;
-        Ok(Self::from_mapping(
+        self.remap(parquet_to_requested(
+            self.parquet_schema(),
+            schema,
+            matching,
+        )?)
+    }
+
+    /// Remaps the file with a native type hint, ignoring incompatible hints
+    /// and retaining the footer, page indexes and mapping options.
+    pub fn with_schema_hint(&self, hint: &IrSchema) -> Result<Self> {
+        let file = &self.parquet.file_metadata;
+        self.remap(parquet_to_schema(
+            &file.schema_descr,
+            file.key_value_metadata.as_deref(),
+            &ir_options(&self.schema_options),
+            Some(hint),
+        )?)
+    }
+
+    fn remap(&self, mapping: SchemaMapping) -> Result<Self> {
+        Self::from_mapping(
             Arc::clone(&self.parquet),
             self.file_size,
             mapping,
             self.page_index.clone(),
             Arc::clone(&self.schema_options),
-        ))
+        )
     }
 
     /// The length of the file in bytes, as [`Self::open`], a
@@ -487,29 +548,26 @@ impl ReaderMetadata {
         let page_index = self.page_index.as_ref().map_or(0, |p| p.memory_size());
         size_of::<ParquetMetaData>()
             + parquet_metadata_heap_size(&self.parquet)
-            + schema_heap_size(&self.arrow_schema)
+            + schema_heap_size(self.arrow_schema())
             + mapping_heap_size(self.leaf_mapping.arrow_mapping(), self.parquet_schema())
+            + native_mapping_heap_size(&self.leaf_mapping.mapping)
             + self.leaf_mapping.lookup_heap_size()
             + size_of::<SchemaOptions>()
             + page_index
     }
 }
 
-/// The options of the Parquet to Arrow mapping. `INT96` follows the
-/// embedded schema under the default unit and timezone: the defaults of
-/// `par1_arrow` and of arrow-rs.
-fn arrow_options(options: &SchemaOptions) -> ArrowSchemaOptions {
-    let int96 = (options.int96_time_unit != TimeUnit::Nanosecond
-        || options.int96_timezone.is_some())
-    .then(|| Int96Timestamp {
-        unit: options.int96_time_unit,
-        timezone: options.int96_timezone.clone(),
-    });
-    ArrowSchemaOptions {
-        use_embedded_arrow_schema: options.use_embedded_arrow_schema,
+fn ir_options(options: &SchemaOptions) -> IrOptions {
+    IrOptions {
         force_view_types: options.force_view_types,
         binary_as_string: options.binary_as_string,
-        int96,
+        int96_time_unit: match options.int96_time_unit {
+            TimeUnit::Second => ir::TimeUnit::Second,
+            TimeUnit::Millisecond => ir::TimeUnit::Millisecond,
+            TimeUnit::Microsecond => ir::TimeUnit::Microsecond,
+            TimeUnit::Nanosecond => ir::TimeUnit::Nanosecond,
+        },
+        int96_timezone: options.int96_timezone.clone(),
     }
 }
 
@@ -633,6 +691,64 @@ fn mapping_heap_size(mapping: &ArrowSchemaMapping, schema: &SchemaDescriptor) ->
         .map(|leaf| path_heap_size(leaf.path().parts()) + 6 * size_of::<usize>())
         .sum();
     mapping.fields().iter().map(tree).sum::<usize>() + lookups
+}
+
+/// Extra heap bytes of the native mapping; physical lookups are shared
+/// with the Arrow view and counted there.
+fn native_mapping_heap_size(mapping: &SchemaMapping) -> usize {
+    use ir::{DataType as D, ParquetFieldKind as K};
+
+    fn metadata_size(meta: &std::collections::BTreeMap<String, String>) -> usize {
+        meta.iter()
+            .map(|(k, v)| size_of::<(String, String)>() + k.len() + v.len())
+            .sum()
+    }
+
+    fn type_size(ty: &D) -> usize {
+        match ty {
+            D::List(field)
+            | D::LargeList(field)
+            | D::ListView(field)
+            | D::LargeListView(field)
+            | D::FixedSizeList(field, _)
+            | D::Map(field, _) => field_size(field),
+            D::Struct(fields) => fields.iter().map(field_size).sum(),
+            D::Dictionary(key, value) => 2 * size_of::<D>() + type_size(key) + type_size(value),
+            D::RunEndEncoded(ends, values) => field_size(ends) + field_size(values),
+            D::Timestamp(_, Some(tz)) => tz.len(),
+            _ => 0,
+        }
+    }
+
+    fn field_size(field: &Field) -> usize {
+        size_of::<Field>()
+            + field.name().len()
+            + type_size(field.data_type())
+            + metadata_size(field.metadata())
+    }
+
+    fn tree(node: &ir::ParquetField) -> usize {
+        size_of::<ir::ParquetField>() - size_of::<Field>()
+            + field_size(node.field())
+            + match node.kind() {
+                K::Primitive { .. } => 0,
+                K::Struct { children } => children.iter().map(tree).sum(),
+                K::List { element } => tree(element),
+                K::Map { key, value } => tree(key) + tree(value),
+            }
+    }
+
+    let schema = mapping.schema();
+    let leaf_fields = (0..mapping.num_parquet_leaves())
+        .filter_map(|leaf| mapping.field_for_leaf(leaf))
+        .map(|field| field_size(field) - size_of::<Field>())
+        .sum::<usize>();
+    size_of::<IrSchema>()
+        + schema.fields().iter().map(field_size).sum::<usize>()
+        + metadata_size(schema.metadata())
+        + mapping.fields().iter().map(tree).sum::<usize>()
+        + mapping.num_parquet_leaves() * size_of::<Option<(Field, usize)>>()
+        + leaf_fields
 }
 
 /// The heap bytes of a column index, about.

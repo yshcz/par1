@@ -367,6 +367,66 @@ pub struct ArrowSchemaMapping {
 }
 
 impl ArrowSchemaMapping {
+    /// Adapts a native reader mapping for consumers still using Arrow fields.
+    #[doc(hidden)]
+    pub fn from_native(
+        schema: &par1_ir::schema::Schema,
+        fields: &[par1_ir::schema::ParquetField],
+        num_leaves: usize,
+        lookup: Arc<LeafLookup>,
+    ) -> Result<Self> {
+        use par1_ir::schema::{LossyTarget as L, ParquetField as F, ParquetFieldKind as K};
+
+        fn adapt(node: &F, depth: usize) -> Result<ParquetField> {
+            // Repeated groups contribute both a list and a struct node.
+            if depth >= crate::schema::depth::MAX_TYPE_DEPTH {
+                return Err(ParquetError::InvalidInput(
+                    "Parquet schema nesting exceeds the mapping limit".into(),
+                ));
+            }
+            let child = |node: &F| adapt(node, depth + 1);
+            let kind = match node.kind() {
+                K::Primitive { leaf } => ParquetFieldKind::Primitive { leaf: *leaf },
+                K::Struct { children } => ParquetFieldKind::Struct {
+                    children: children.iter().map(child).collect::<Result<_>>()?,
+                },
+                K::List { element } => ParquetFieldKind::List {
+                    element: Box::new(child(element)?),
+                },
+                K::Map { key, value } => ParquetFieldKind::Map {
+                    key: Box::new(child(key)?),
+                    value: Box::new(child(value)?),
+                },
+            };
+            let lossy = match node.lossy() {
+                None => None,
+                Some(L::IntervalDaysAndMillis) => Some(LossyTarget::IntervalDaysAndMillis),
+                Some(L::IntervalMonths) => Some(LossyTarget::IntervalMonths),
+                Some(L::Int96BelowUnit) => Some(LossyTarget::Int96BelowUnit),
+                Some(_) => return Err(ParquetError::NYI("Unknown lossy target".into())),
+            };
+            Ok(ParquetField {
+                field: super::native_schema::field_to_arrow(node.field())?,
+                rep_level: node.rep_level(),
+                def_level: node.def_level(),
+                nullable: node.nullable(),
+                kind,
+                lossy,
+            })
+        }
+
+        let fields = fields
+            .iter()
+            .map(|node| adapt(node, 0))
+            .collect::<Result<_>>()?;
+        let metadata = schema
+            .metadata()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        Ok(Self::new(fields, metadata, num_leaves, lookup))
+    }
+
     fn new(
         fields: Vec<ParquetField>,
         metadata: Metadata,

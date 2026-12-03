@@ -8,6 +8,8 @@ pub mod write;
 #[path = "../reader/schema.rs"]
 pub(crate) mod native_schema;
 
+pub use native_schema::{schema_to_arrow, type_to_arrow};
+
 pub use read::{
     ArrowSchemaMapping, ArrowSchemaOptions, FieldMatching, Int96Timestamp, LossyTarget,
     MAX_NESTING_DEPTH, ParquetField, ParquetFieldKind, decode_arrow_schema, parquet_to_arrow,

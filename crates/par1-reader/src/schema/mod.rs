@@ -3,6 +3,7 @@
 mod lookup;
 mod primitive;
 mod retarget;
+#[cfg(test)]
 mod tests;
 mod visitor;
 
@@ -85,7 +86,18 @@ impl SchemaMapping {
         &self.fields
     }
 
+    /// The shared path and field-id lookups of the physical schema.
+    pub(crate) fn lookup(&self) -> &Arc<LeafLookup> {
+        &self.lookup
+    }
+
+    /// The physical leaf count, including unread leaves.
+    pub(crate) fn num_parquet_leaves(&self) -> usize {
+        self.leaf_info.len()
+    }
+
     /// The leaf columns this mapping reads, in schema order.
+    #[cfg_attr(not(test), expect(dead_code))] // Used by the native projection path once callers migrate.
     pub(crate) fn leaves(&self) -> Vec<usize> {
         let mut leaves = Vec::new();
         for field in &self.fields {
@@ -104,6 +116,7 @@ impl SchemaMapping {
 
     /// The leaves under the Parquet path `parts` (a leaf or a group), in
     /// schema order.
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn leaves_for_path(&self, parts: &[&str]) -> Vec<usize> {
         self.lookup.leaves_for_path(parts)
     }
@@ -116,6 +129,7 @@ impl SchemaMapping {
 
     /// The leaves under the Parquet fields (leaves or groups) of field id
     /// `id`, in schema order.
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn leaves_for_field_id(&self, id: i32) -> Vec<usize> {
         self.lookup.leaves_for_field_id(id)
     }
@@ -128,6 +142,7 @@ impl SchemaMapping {
 
     /// The index in [`Self::schema`] of the top-level field leaf `leaf`
     /// belongs to; `None` when this mapping does not read it.
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn root_for_leaf(&self, leaf: usize) -> Option<usize> {
         self.leaf_info.get(leaf)?.as_ref().map(|(_, root)| *root)
     }
@@ -141,6 +156,7 @@ impl SchemaMapping {
     /// out. The schema keeps its metadata.
     ///
     /// Fails on a leaf this mapping does not read.
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn project_leaves(&self, leaves: &[usize]) -> Result<Self> {
         let mut selected = vec![false; self.leaf_info.len()];
         for &leaf in leaves {
@@ -168,6 +184,7 @@ impl SchemaMapping {
     /// The mapping of the top-level fields at the indices `roots` of
     /// [`Self::schema`], in schema order (the order of `roots` and repeats
     /// do not matter). Fails on an index out of range.
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn project_roots(&self, roots: &[usize]) -> Result<Self> {
         let mut selected = vec![false; self.fields.len()];
         for &root in roots {
@@ -246,12 +263,12 @@ pub(crate) fn parquet_to_requested(
     ))
 }
 
-/// Native mapping options used by schema tests.
+/// Native options that affect the mapped output schema.
 pub(crate) struct SchemaOptions {
-    force_view_types: bool,
-    binary_as_string: bool,
-    int96_time_unit: TimeUnit,
-    int96_timezone: Option<Arc<str>>,
+    pub(crate) force_view_types: bool,
+    pub(crate) binary_as_string: bool,
+    pub(crate) int96_time_unit: TimeUnit,
+    pub(crate) int96_timezone: Option<Arc<str>>,
 }
 
 impl Default for SchemaOptions {
