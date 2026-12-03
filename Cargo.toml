@@ -173,11 +173,11 @@ used_underscore_items = "allow"
 verbose_bit_mask = "allow"
 wildcard_imports = "allow"
 
-# Optimize dependencies, kernels, codecs, format, and arrow adapters so
-# randomized and differential tests stay fast and deep-schema recursion fits
-# on default test stacks, while keeping the large reader/writer test suites at
-# opt-level = 0 for fast compiles. Line tables keep panic backtraces readable
-# without full DWARF bloat.
+# Optimize dependencies, kernels, codecs, format, arrow adapters, and the
+# writer so randomized and differential tests stay fast and deep-schema
+# recursion fits on default test stacks, while keeping the large reader test
+# suite at opt-level = 0 for fast compiles. Line tables keep panic backtraces
+# readable without full DWARF bloat.
 [profile.dev]
 opt-level = 0
 debug = "line-tables-only"
@@ -196,6 +196,9 @@ opt-level = 2
 opt-level = 1
 
 [profile.dev.package.par1-arrow]
+opt-level = 1
+
+[profile.dev.package.par1-writer]
 opt-level = 1
 
 [profile.profiling]
