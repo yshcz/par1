@@ -22,11 +22,12 @@
 //! that passes the offsets alone is an error. Every buffer grows by a size
 //! known before it is reserved.
 
-use arrow_array::{ArrayRef, OffsetSizeTrait};
-use arrow_buffer::{Buffer, NullBuffer};
+use arrow_array::ArrayRef;
+use arrow_buffer::NullBuffer;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::buffer::SharedBuffer;
+use par1_ir::column::Values as Storage;
 use par1_kernel::dict::gather::{OffsetDictionary, ViewDictionary};
 use par1_kernel::plain::decode_bytes::{Taken, each, view_of};
 use par1_kernel::rle::HybridDecoder;
@@ -37,7 +38,8 @@ use super::super::value::{
     ValueDecoder, Values, indices, reserve, rest,
 };
 use super::{
-    MAX_BUILT_BYTES, Offsets, Views, max_offset, select_delta_bytes, select_plain_bytes, takes_one,
+    ByteOffset, MAX_BUILT_BYTES, Offsets, Views, max_offset, select_delta_bytes,
+    select_plain_bytes, takes_one,
 };
 
 #[cold]
@@ -77,7 +79,7 @@ fn write_replaced(value: &[u8], len: usize, out: &mut Vec<u8>) -> Result<()> {
 /// Appends `value`, replaced, to the offsets and values of an array if its
 /// values then end within `limit` bytes, at most the largest offset of `O`;
 /// returns whether it did.
-pub(super) fn push_replaced<O: OffsetSizeTrait + par1_ir::Offset>(
+pub(super) fn push_replaced<O: par1_ir::Offset>(
     offsets: &mut Vec<O>,
     values: &mut Vec<u8>,
     value: &[u8],
@@ -119,12 +121,12 @@ fn each_value<D>(
 
 /// Strings as offsets `O` into one values buffer, with invalid UTF-8
 /// replaced.
-pub(in crate::column) struct LossyOffsets<O: OffsetSizeTrait + par1_ir::Offset> {
+pub(in crate::column) struct LossyOffsets<O: ByteOffset> {
     /// The string family, which reads a call of valid values.
     inner: Offsets<O>,
 }
 
-impl<O: OffsetSizeTrait + par1_ir::Offset> LossyOffsets<O> {
+impl<O: ByteOffset> LossyOffsets<O> {
     pub(in crate::column) fn new() -> Self {
         Self::with_max_bytes(usize::MAX)
     }
@@ -197,7 +199,7 @@ impl<O: OffsetSizeTrait + par1_ir::Offset> LossyOffsets<O> {
     }
 }
 
-impl<O: OffsetSizeTrait + par1_ir::Offset> ValueDecoder for LossyOffsets<O> {
+impl<O: ByteOffset> ValueDecoder for LossyOffsets<O> {
     type Dict = OffsetDictionary<i32>;
     type Encoded<'a> = Indices<'a, OffsetDictionary<i32>>;
     type Other<'a> = ByteValues<'a>;
@@ -466,7 +468,7 @@ impl LossyViews {
             built,
             ..
         } = &mut *inner;
-        let next = |buffers: &Vec<Buffer>| {
+        let next = |buffers: &[Storage<u8>]| {
             u32::try_from(buffers.len())
                 .map_err(|_| ParquetError::General("too many view buffers".to_string()))
         };
@@ -485,7 +487,7 @@ impl LossyViews {
                         Some(index) => index,
                         None => {
                             let index = next(buffers)?;
-                            buffers.push(Buffer::from(page.buffer.bytes()));
+                            buffers.push(Storage::Shared(page.buffer.bytes().into()));
                             page_index = Some(index);
                             index
                         }
@@ -517,7 +519,7 @@ impl LossyViews {
                         Some(index) => index,
                         None => {
                             let index = next(buffers)?;
-                            buffers.push(Buffer::from_vec(Vec::<u8>::new()));
+                            buffers.push(Storage::Owned(Vec::new()));
                             built_index = Some(index);
                             index
                         }
