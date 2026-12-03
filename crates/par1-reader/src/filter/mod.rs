@@ -16,8 +16,8 @@
 
 mod arrow_eval;
 pub(crate) mod compile;
-#[cfg_attr(not(test), expect(dead_code))]
-pub(crate) mod eval;
+#[cfg(test)]
+mod eval;
 pub(crate) mod native_eval;
 
 #[cfg(test)]
@@ -236,6 +236,78 @@ pub enum Filter {
         /// The predicate.
         evaluator: Arc<dyn BatchEvaluator>,
     },
+    #[doc(hidden)]
+    IrColumnEval {
+        target: ColumnTarget,
+        evaluator: Arc<dyn IrColumnEvaluator>,
+    },
+    #[doc(hidden)]
+    IrBatch {
+        projection: Projection,
+        evaluator: Arc<dyn IrBatchEvaluator>,
+    },
+}
+
+/// One filter producing native bitmap results. All registered filters are
+/// combined, regardless of whether they were registered through Arrow or IR.
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum IrFilter {
+    /// A structured predicate eligible for reader pushdown.
+    Column {
+        /// The column.
+        target: ColumnTarget,
+        /// The predicate.
+        predicate: ColumnPredicate,
+        /// Whether nulls also pass.
+        null_allowed: bool,
+    },
+    /// An opaque native predicate on one column.
+    ColumnEval {
+        /// The column.
+        target: ColumnTarget,
+        /// The predicate.
+        evaluator: Arc<dyn IrColumnEvaluator>,
+    },
+    /// A structured predicate that can tighten while reading.
+    DynamicColumn {
+        /// The column.
+        target: ColumnTarget,
+        /// The current predicate source.
+        source: Arc<dyn DynamicColumnFilter>,
+    },
+    /// An opaque native predicate over a projection.
+    Batch {
+        /// The columns the evaluator sees.
+        projection: Projection,
+        /// The predicate.
+        evaluator: Arc<dyn IrBatchEvaluator>,
+    },
+}
+
+impl From<IrFilter> for Filter {
+    fn from(filter: IrFilter) -> Self {
+        match filter {
+            IrFilter::Column {
+                target,
+                predicate,
+                null_allowed,
+            } => Self::Column {
+                target,
+                predicate,
+                null_allowed,
+            },
+            IrFilter::ColumnEval { target, evaluator } => Self::IrColumnEval { target, evaluator },
+            IrFilter::DynamicColumn { target, source } => Self::DynamicColumn { target, source },
+            IrFilter::Batch {
+                projection,
+                evaluator,
+            } => Self::IrBatch {
+                projection,
+                evaluator,
+            },
+        }
+    }
 }
 
 impl fmt::Debug for Filter {
@@ -251,7 +323,7 @@ impl fmt::Debug for Filter {
                 .field("predicate", predicate)
                 .field("null_allowed", null_allowed)
                 .finish(),
-            Self::ColumnEval { target, .. } => f
+            Self::ColumnEval { target, .. } | Self::IrColumnEval { target, .. } => f
                 .debug_struct("ColumnEval")
                 .field("target", target)
                 .finish_non_exhaustive(),
@@ -260,7 +332,7 @@ impl fmt::Debug for Filter {
                 .field("target", target)
                 .field("generation", &source.generation())
                 .finish_non_exhaustive(),
-            Self::Batch { projection, .. } => f
+            Self::Batch { projection, .. } | Self::IrBatch { projection, .. } => f
                 .debug_struct("Batch")
                 .field("projection", projection)
                 .finish_non_exhaustive(),

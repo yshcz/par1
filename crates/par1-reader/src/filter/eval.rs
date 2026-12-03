@@ -26,9 +26,8 @@ use par1_kernel::bitpack::low_bits;
 use super::ColumnPredicate;
 #[cfg(test)]
 use super::compile::CompiledFilter;
-use super::compile::{
-    BytesPred, CompiledColumnPredicate, FloatPred, MS_PER_DAY_I64, OrdPred, TypedPredicate,
-};
+use super::compile::{BytesPred, CompiledColumnPredicate, FloatPred, OrdPred, TypedPredicate};
+use super::native_eval::{comparison_word, match_ord, scale_ord_pred_days_to_ms};
 use super::{ArrayEvaluator, BatchEvaluator};
 
 /// Walks `struct_path` down a top-level Arrow `StructArray`, returning the
@@ -457,20 +456,6 @@ fn apply_ancestor_nulls(array: &ArrayRef, ancestor_nulls: Option<&NullBuffer>) -
     make_array(data)
 }
 
-pub(super) fn scale_ord_pred_days_to_ms(pred: &OrdPred<i32>) -> OrdPred<i64> {
-    let scale = |d: i32| i64::from(d) * MS_PER_DAY_I64;
-    match pred {
-        OrdPred::Eq(d) => OrdPred::Eq(scale(*d)),
-        OrdPred::NotEq(d) => OrdPred::NotEq(scale(*d)),
-        OrdPred::Range { lower, upper } => OrdPred::Range {
-            lower: lower.map(scale),
-            upper: upper.map(scale),
-        },
-        OrdPred::In(ds) => OrdPred::In(ds.iter().copied().map(scale).collect()),
-        OrdPred::NotIn(ds) => OrdPred::NotIn(ds.iter().copied().map(scale).collect()),
-    }
-}
-
 fn eval_ord_prim<T>(
     array: &dyn Array,
     ancestor_nulls: Option<&NullBuffer>,
@@ -516,14 +501,6 @@ struct WordValidity<'a> {
     own: Option<&'a NullBuffer>,
     ancestor: Option<&'a NullBuffer>,
     null_allowed: bool,
-}
-
-#[inline]
-pub(super) fn comparison_word<T: Copy>(values: &[T], matches: &impl Fn(T) -> bool) -> u64 {
-    values
-        .iter()
-        .enumerate()
-        .fold(0, |word, (i, &v)| word | (u64::from(matches(v)) << i))
 }
 
 /// Compare physical slots, then overwrite matches for logical nulls. Reading
@@ -581,19 +558,6 @@ fn apply_word_validity(words: &mut [u64], nulls: WordValidity<'_>, len: usize) {
     }
     if !len.is_multiple_of(64) {
         words[len / 64] &= low_bits((len % 64) as u32);
-    }
-}
-
-#[inline]
-pub(super) fn match_ord<T: Ord>(v: T, pred: &OrdPred<T>) -> bool {
-    match pred {
-        OrdPred::Eq(rhs) => v == *rhs,
-        OrdPred::NotEq(rhs) => v != *rhs,
-        OrdPred::Range { lower, upper } => {
-            lower.as_ref().is_none_or(|lo| v >= *lo) && upper.as_ref().is_none_or(|hi| v <= *hi)
-        }
-        OrdPred::In(set) => set.binary_search(&v).is_ok(),
-        OrdPred::NotIn(set) => set.binary_search(&v).is_err(),
     }
 }
 

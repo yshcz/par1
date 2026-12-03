@@ -17,7 +17,7 @@ use crate::decoder::{
     SkipReason,
 };
 use crate::filter::compile::{CompileContext, CompiledFilter, CompiledFilters};
-use crate::filter::{Filter, FilterOrder};
+use crate::filter::{Filter, FilterOrder, IrFilter};
 use crate::io::{IoHints, ReadAt};
 use crate::metadata::{ReaderMetadata, Utf8Mode};
 use crate::nested::NestedField;
@@ -97,6 +97,20 @@ impl FileDecoderBuilder {
     /// Adds filters; a row is returned if it passes every filter.
     pub fn with_filters(mut self, filters: impl IntoIterator<Item = Filter>) -> Self {
         self.settings.filters.extend(filters);
+        self
+    }
+
+    /// Appends a native filter, preserving its registration order.
+    pub fn with_ir_filter(mut self, filter: IrFilter) -> Self {
+        self.settings.filters.push(filter.into());
+        self
+    }
+
+    /// Appends native filters in their registration order.
+    pub fn with_ir_filters(mut self, filters: impl IntoIterator<Item = IrFilter>) -> Self {
+        self.settings
+            .filters
+            .extend(filters.into_iter().map(Filter::from));
         self
     }
 

@@ -680,6 +680,14 @@ impl CompiledFilters {
                         evaluator,
                     });
                 }
+                Filter::IrColumnEval { target, evaluator } => {
+                    let target = resolve_target(ctx, target)?;
+                    compiled.push(CompiledFilter::ColumnEval {
+                        id,
+                        target,
+                        evaluator: Arc::clone(evaluator),
+                    });
+                }
                 Filter::DynamicColumn { target, source } => {
                     let resolved = resolve_target(ctx, target)?;
                     let descriptor = Arc::clone(&ctx.parquet_schema.columns()[resolved.leaf]);
@@ -704,6 +712,17 @@ impl CompiledFilters {
                         id,
                         projection: resolved,
                         evaluator,
+                    });
+                }
+                Filter::IrBatch {
+                    projection,
+                    evaluator,
+                } => {
+                    let projection = resolve_projection(ctx.mapping, projection)?;
+                    compiled.push(CompiledFilter::Batch {
+                        id,
+                        projection,
+                        evaluator: Arc::clone(evaluator),
                     });
                 }
             }

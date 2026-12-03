@@ -74,7 +74,7 @@ pub use decoder::{
 };
 pub use filter::{
     ArrayEvaluator, BatchEvaluator, ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter,
-    FilterOrder, ScalarValue,
+    FilterOrder, IrBatchEvaluator, IrColumnEvaluator, IrFilter, ScalarValue,
 };
 pub use io::{
     AsyncReadAt, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler, PhysicalRead,

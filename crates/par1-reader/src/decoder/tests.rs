@@ -192,6 +192,58 @@ fn two_rg_file() -> (Bytes, Vec<RecordBatch>) {
 }
 
 #[test]
+fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
+    use crate::{ColumnTarget, FileDecoderBuilder, IrFilter, Projection, ReaderMetadata};
+    use par1_ir::bitmap::BitBufferBuilder;
+    use par1_ir::column::ColumnData;
+    use par1_ir::schema::DataType as IrType;
+
+    let (file, _) = two_rg_file();
+    let meta = ReaderMetadata::open(&file, Default::default()).unwrap();
+    let evaluator = |column: &par1_ir::IrColumn, ty: &IrType| {
+        assert_eq!(*ty, IrType::Int64);
+        let ColumnData::Int64(values) = column.data() else {
+            panic!("expected INT64")
+        };
+        let mut selected = BitBufferBuilder::new(column.len());
+        for value in &values.as_slice()?[column.offset()..column.offset() + column.len()] {
+            selected.append(value % 2 == 0);
+        }
+        Ok(selected.finish_bitmap())
+    };
+    let mut reader = FileDecoderBuilder::new(meta)
+        .with_projection(Projection::names(["id"]))
+        .with_ir_filter(IrFilter::ColumnEval {
+            target: ColumnTarget::Name("id".into()),
+            evaluator: Arc::new(evaluator),
+        })
+        .with_batch_size(7)
+        .build_reader(file)
+        .unwrap();
+    let schema = Arc::clone(reader.ir_schema());
+    let mut seen = Vec::new();
+    while let Some(batch) = reader.next_ir_batch() {
+        let batch = batch.unwrap();
+        assert!(Arc::ptr_eq(&schema, batch.schema_arc()));
+        let values = batch.column(0).unwrap();
+        let ColumnData::Int64(lanes) = values.data() else {
+            panic!("expected INT64")
+        };
+        seen.extend_from_slice(
+            &lanes.as_slice().unwrap()[values.offset()..values.offset() + values.len()],
+        );
+    }
+    assert_eq!(
+        seen,
+        (0..20)
+            .chain(100..120)
+            .filter(|v| v % 2 == 0)
+            .collect::<Vec<_>>()
+    );
+    assert!(reader.next().is_none());
+}
+
+#[test]
 fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
     use super::PollDecode;
     use crate::filter::{ColumnPredicate, ColumnTarget, Filter, ScalarValue};
