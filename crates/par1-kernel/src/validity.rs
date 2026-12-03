@@ -188,9 +188,10 @@ fn allow_simd() -> bool {
 ///
 /// # Safety
 ///
-/// `chunks` has one bit per value of `src`, at most `writable` of them set.
-/// `dst` is writable, unaligned, for `writable` values and does not overlap
-/// `src`. With `COPY`, the bytes of `f(v)` are those of `v`.
+/// `chunks` has one bit per value of `src`, and `dst` is writable, unaligned,
+/// for `writable` values without overlapping `src`. With `COPY`, the bytes of
+/// `f(v)` are those of `v`. If `writable` is smaller than the number of set
+/// bits, this function panics before writing out of bounds.
 #[inline(always)]
 pub(crate) unsafe fn compact<T: Copy, O: Copy, const COPY: bool>(
     chunks: &BitChunks<'_>,
@@ -220,14 +221,26 @@ pub(crate) unsafe fn compact<T: Copy, O: Copy, const COPY: bool>(
             // `COPY` holds as the caller guarantees
             unsafe { compact_word::<T, O, COPY>(w, rows, dst.add(k), &f) }
         } else {
-            // SAFETY: `k` counts the set bits before `w`, so adding those
-            // of `w` cannot exceed `writable`
+            // The `k + 64 <= writable` branch covers the bits of `w`; this one
+            // checks the count, so that a `writable` smaller than the set bits
+            // panics rather than writing past `dst`
+            assert!(
+                k + w.count_ones() as usize <= writable,
+                "valid count smaller than set bits"
+            );
+            // SAFETY: `k` counts the set bits before `w`, and the check above
+            // makes `k` plus those of `w` at most `writable`
             unsafe { compact_exact(w, rows, dst.add(k), &f) }
         };
     }
 
+    let w = chunks.remainder_bits();
+    assert!(
+        k + w.count_ones() as usize <= writable,
+        "valid count smaller than set bits"
+    );
     // SAFETY: as above, for the last bits
-    k + unsafe { compact_exact(chunks.remainder_bits(), tail, dst.add(k), &f) }
+    k + unsafe { compact_exact(w, tail, dst.add(k), &f) }
 }
 
 /// Writes `f(v)` to `dst`, in order, for each value `v` of `rows` whose bit
@@ -421,7 +434,9 @@ mod avx2 {
     /// # Safety
     ///
     /// As for [`super::compact`], `size_of::<T>()` is 4 or 8, and the CPU has
-    /// the features [`available`] checks.
+    /// the features [`available`] checks. A `valid` that is not the number of
+    /// set bits panics before it writes out of bounds or leaves values
+    /// unwritten.
     #[target_feature(enable = "avx2,popcnt")]
     pub(super) unsafe fn compact<T: Copy>(
         chunks: &BitChunks<'_>,
@@ -437,14 +452,26 @@ mod avx2 {
                 // SAFETY: `dst` has at least 64 writable values after `k`
                 unsafe { compact_word(w, rows, dst.add(k)) }
             } else {
-                // SAFETY: `k` counts the set bits before `w`, so adding those
-                // of `w` cannot exceed `writable`
+                // The `k + 64 <= writable` branch covers the bits of `w`; this
+                // one checks the count, so that a `writable` smaller than the
+                // set bits panics rather than writing past `dst`
+                assert!(
+                    k + w.count_ones() as usize <= writable,
+                    "valid count smaller than set bits"
+                );
+                // SAFETY: `k` counts the set bits before `w`, and the check
+                // above makes `k` plus those of `w` at most `writable`
                 unsafe { compact_exact(w, rows, dst.add(k), &|v| v) }
             };
         }
 
+        let w = chunks.remainder_bits();
+        assert!(
+            k + w.count_ones() as usize <= writable,
+            "valid count smaller than set bits"
+        );
         // SAFETY: as above, for the last bits
-        k + unsafe { compact_exact(chunks.remainder_bits(), tail, dst.add(k), &|v| v) }
+        k + unsafe { compact_exact(w, tail, dst.add(k), &|v| v) }
     }
 
     /// Writes the values of `rows` whose bit is set in `w` to `dst` in order,

@@ -17,9 +17,10 @@ use super::bloom::{ChunkHashes, ChunkSummary};
 use crate::properties::WriterProperties;
 use crate::stats::IndexOrder;
 
-/// Appends the valid values of `array[offset..offset + len]` to the page
-/// buffer. The `bool` says whether that range has any nulls.
-pub(crate) type AppendFn = fn(&dyn Array, usize, usize, bool, &mut Vec<u8>) -> Result<()>;
+/// Appends the `valid` non-null values of `array[offset..offset + len]` to
+/// the page buffer `out`.
+pub(crate) type AppendFn =
+    fn(array: &dyn Array, offset: usize, len: usize, valid: usize, out: &mut Vec<u8>) -> Result<()>;
 
 /// Counts valid values in `offset..offset + rows` when the step does not
 /// already determine the count while sizing or encoding the page.

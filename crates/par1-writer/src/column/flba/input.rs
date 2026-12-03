@@ -15,7 +15,7 @@ use arrow_schema::{DataType, IntervalUnit};
 use par1_format::errors::Result;
 
 use super::super::values::{AppendFn, downcast};
-use par1_kernel::plain::encode_mapped;
+use par1_kernel::plain::{Selection, encode_mapped};
 use par1_kernel::validity::valid_runs;
 
 /// Returns the PLAIN values of `array[offset..offset + len]`, which has no
@@ -132,7 +132,7 @@ fn append_fsb(
     array: &dyn Array,
     offset: usize,
     len: usize,
-    has_nulls: bool,
+    valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let a = downcast_fsb(array)?;
@@ -140,7 +140,7 @@ fn append_fsb(
     let data = a.value_data();
 
     match a.nulls() {
-        Some(n) if has_nulls => {
+        Some(n) if valid < len => {
             for (s, e) in valid_runs(Some(n), offset, len) {
                 out.extend_from_slice(&data[(offset + s) * w..(offset + e) * w]);
             }
@@ -163,15 +163,20 @@ fn append_f16(
     array: &dyn Array,
     offset: usize,
     len: usize,
-    has_nulls: bool,
+    valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let a = downcast_primitive::<Float16Type>(array)?;
     let slice = &a.values()[offset..offset + len];
 
     match a.nulls() {
-        Some(n) if has_nulls => {
-            encode_mapped(slice, Some((n, offset)), out, |v| v.to_le_bytes());
+        Some(n) if valid < len => {
+            let selection = Selection {
+                nulls: n,
+                offset,
+                valid,
+            };
+            encode_mapped(slice, Some(selection), out, |v| v.to_le_bytes());
         }
         _ => {
             #[cfg(target_endian = "little")]
@@ -189,30 +194,34 @@ fn append_f16(
 }
 
 /// Appends the `W` bytes of `bytes(v)` for each valid value `v` of
-/// `values[offset..offset + len]` to `out`.
+/// `values[offset..offset + len]`, of which `valid` are valid, to `out`.
 #[inline(always)]
 fn append_fixed<T: Copy, const W: usize>(
     nulls: Option<&NullBuffer>,
     values: &[T],
     offset: usize,
     len: usize,
-    has_nulls: bool,
+    valid: usize,
     out: &mut Vec<u8>,
     bytes: impl Fn(T) -> [u8; W],
 ) {
-    let mask = nulls.filter(|_| has_nulls).map(|n| (n, offset));
-    encode_mapped(&values[offset..offset + len], mask, out, bytes);
+    let selection = nulls.filter(|_| valid < len).map(|nulls| Selection {
+        nulls,
+        offset,
+        valid,
+    });
+    encode_mapped(&values[offset..offset + len], selection, out, bytes);
 }
 
 fn append_decimal128<const W: usize>(
     array: &dyn Array,
     offset: usize,
     len: usize,
-    has_nulls: bool,
+    valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let a = downcast_primitive::<Decimal128Type>(array)?;
-    append_fixed::<_, W>(a.nulls(), a.values(), offset, len, has_nulls, out, |v| {
+    append_fixed::<_, W>(a.nulls(), a.values(), offset, len, valid, out, |v| {
         // Keep the low `W` bytes (values exceeding the precision truncate).
         v.to_be_bytes()[16 - W..].try_into().unwrap()
     });
@@ -224,11 +233,11 @@ fn append_decimal256<const W: usize>(
     array: &dyn Array,
     offset: usize,
     len: usize,
-    has_nulls: bool,
+    valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let a = downcast_primitive::<Decimal256Type>(array)?;
-    append_fixed::<_, W>(a.nulls(), a.values(), offset, len, has_nulls, out, |v| {
+    append_fixed::<_, W>(a.nulls(), a.values(), offset, len, valid, out, |v| {
         v.to_be_bytes()[32 - W..].try_into().unwrap()
     });
 
@@ -239,11 +248,11 @@ fn append_year_month(
     array: &dyn Array,
     offset: usize,
     len: usize,
-    has_nulls: bool,
+    valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let a = downcast_primitive::<IntervalYearMonthType>(array)?;
-    append_fixed(a.nulls(), a.values(), offset, len, has_nulls, out, |v| {
+    append_fixed(a.nulls(), a.values(), offset, len, valid, out, |v| {
         let mut dst = [0u8; 12];
         dst[..4].copy_from_slice(&v.to_le_bytes());
         dst
@@ -256,11 +265,11 @@ fn append_day_time(
     array: &dyn Array,
     offset: usize,
     len: usize,
-    has_nulls: bool,
+    valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let a = downcast_primitive::<IntervalDayTimeType>(array)?;
-    append_fixed(a.nulls(), a.values(), offset, len, has_nulls, out, |v| {
+    append_fixed(a.nulls(), a.values(), offset, len, valid, out, |v| {
         let mut dst = [0u8; 12];
         dst[4..8].copy_from_slice(&v.days.to_le_bytes());
         dst[8..].copy_from_slice(&v.milliseconds.to_le_bytes());
@@ -310,7 +319,7 @@ mod tests {
             let mut out = vec![];
             (FlbaInput::of(&DataType::Decimal128(38, 0), 16)
                 .unwrap()
-                .append)(&array, 0, values.len(), false, &mut out)
+                .append)(&array, 0, values.len(), values.len(), &mut out)
             .unwrap();
             let append: AppendFn = by_width!(
                 w,
@@ -320,7 +329,14 @@ mod tests {
             .unwrap();
 
             let mut truncated = vec![];
-            append(&array, 1, values.len() - 1, false, &mut truncated).unwrap();
+            append(
+                &array,
+                1,
+                values.len() - 1,
+                values.len() - 1,
+                &mut truncated,
+            )
+            .unwrap();
             let expected: Vec<u8> = values[1..]
                 .iter()
                 .flat_map(|v| v.to_be_bytes()[16 - w..].to_vec())
@@ -349,7 +365,7 @@ mod tests {
             .unwrap();
 
             let mut out = vec![];
-            append(&wide, 0, values.len(), false, &mut out).unwrap();
+            append(&wide, 0, values.len(), values.len(), &mut out).unwrap();
             let expected: Vec<u8> = values
                 .iter()
                 .flat_map(|v| i256::from_i128(*v).to_be_bytes()[32 - w..].to_vec())

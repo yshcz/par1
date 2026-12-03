@@ -13,7 +13,7 @@
 
 use arrow_array::types::*;
 use arrow_array::{Array, ArrowPrimitiveType, DictionaryArray, PrimitiveArray};
-use arrow_buffer::ArrowNativeType;
+use arrow_buffer::{ArrowNativeType, NullBuffer};
 use arrow_schema::{DataType, TimeUnit};
 use par1_format::errors::Result;
 use par1_format::schema::{ColumnDescriptor, ColumnPath};
@@ -34,7 +34,7 @@ use par1_arrow::dict_input::{Cached, Remap, downcast_keyed, is_keyed, keyed_stat
 use par1_kernel::byte_stream_split::ByteStreamSplitEncoder;
 use par1_kernel::delta::{DeltaBitPackEncoder, DeltaInt};
 use par1_kernel::dict::{FixedDictionary, FixedValue};
-use par1_kernel::plain::{self, PlainValue};
+use par1_kernel::plain::{self, PlainValue, Selection};
 use par1_kernel::validity::{compact_into, prefix_with_values, valid_runs};
 
 /// Probe length, in buckets, that signals colliding input, abandoning the
@@ -504,10 +504,10 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
                 let values_start = out.len();
 
                 for s in segments {
-                    let (array, has_nulls) = (s.array.as_ref(), s.nulls > 0);
+                    let (array, values) = (s.array.as_ref(), s.len - s.nulls);
 
                     match keyed_state(&mut self.keyed, array) {
-                        None => (self.kernels.append)(array, s.offset, s.len, has_nulls, out)?,
+                        None => (self.kernels.append)(array, s.offset, s.len, values, out)?,
                         keyed => {
                             let (o, l) = (s.offset, s.len);
                             let scratch = &mut self.scratch;
@@ -582,7 +582,7 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
             false => array,
             true => downcast_keyed(array)?.values().as_ref(),
         };
-        (self.kernels.append)(array, 0, 0, false, &mut Vec::new())
+        (self.kernels.append)(array, 0, 0, 0, &mut Vec::new())
     }
 
     fn page_rows(&self) -> usize {
@@ -850,7 +850,7 @@ fn append_native_values<S>(
     array: &dyn Array,
     offset: usize,
     len: usize,
-    has_nulls: bool,
+    valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()>
 where
@@ -858,8 +858,8 @@ where
     S::Native: PlainValue,
 {
     let array = downcast_primitive::<S>(array)?;
-    let mask = array.nulls().filter(|_| has_nulls).map(|n| (n, offset));
-    plain::encode(&array.values()[offset..offset + len], mask, out);
+    let selection = selection(array.nulls(), valid, len, offset);
+    plain::encode(&array.values()[offset..offset + len], selection, out);
 
     Ok(())
 }
@@ -870,7 +870,7 @@ fn append_converted_values<S, P>(
     array: &dyn Array,
     offset: usize,
     len: usize,
-    has_nulls: bool,
+    valid: usize,
     out: &mut Vec<u8>,
     convert: impl Fn(S::Native) -> P + Copy,
 ) -> Result<()>
@@ -879,12 +879,27 @@ where
     P: PlainValue,
 {
     let array = downcast_primitive::<S>(array)?;
-    let mask = array.nulls().filter(|_| has_nulls).map(|n| (n, offset));
-    plain::encode_mapped(&array.values()[offset..offset + len], mask, out, |v| {
+    let selection = selection(array.nulls(), valid, len, offset);
+    plain::encode_mapped(&array.values()[offset..offset + len], selection, out, |v| {
         convert(v).plain_bytes()
     });
 
     Ok(())
+}
+
+/// The `valid` valid values of the range `offset..offset + len`, selected by
+/// `nulls` if it has nulls there.
+fn selection(
+    nulls: Option<&NullBuffer>,
+    valid: usize,
+    len: usize,
+    offset: usize,
+) -> Option<Selection<'_>> {
+    nulls.filter(|_| valid < len).map(|nulls| Selection {
+        nulls,
+        offset,
+        valid,
+    })
 }
 
 /// Gathers Arrow values that are physical values, see [`GatherFn`].
@@ -970,10 +985,10 @@ macro_rules! converted {
             array: &dyn Array,
             offset: usize,
             len: usize,
-            has_nulls: bool,
+            valid: usize,
             out: &mut Vec<u8>,
         ) -> Result<()> {
-            append_converted_values::<$t, $p>(array, offset, len, has_nulls, out, $conv)
+            append_converted_values::<$t, $p>(array, offset, len, valid, out, $conv)
         }
         fn gather<'a>(
             array: &'a dyn Array,
