@@ -1,6 +1,8 @@
 //! Errors of the intermediate representation.
 //!
-//! Fallible representation operations return [`IrError`]. It converts into [`ParquetError`] without losing what failed,
+//! Every fallible operation of [`crate::bitmap`], [`crate::buffer`],
+//! [`crate::mask`], [`crate::column`], and [`crate::batch`] returns an
+//! [`IrError`]. It converts into [`ParquetError`] without losing what failed,
 //! so that the kernels, the reader, and the writer can keep returning their
 //! own error type.
 

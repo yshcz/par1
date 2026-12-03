@@ -9,7 +9,7 @@
 //! identity of an input buffer with the one it already keeps.
 //!
 //! Read-path columns own `Vec<T>` and `Vec<u8>` instead (see
-//! column storage): moving one into `arrow_buffer::Buffer::from_vec` copies
+//! [`crate::column`]): moving one into `arrow_buffer::Buffer::from_vec` copies
 //! nothing, while wrapping it in an `Arc` first would.
 
 use std::fmt;
