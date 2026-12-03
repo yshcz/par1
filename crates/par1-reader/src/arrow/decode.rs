@@ -45,7 +45,7 @@ impl FileDecoder {
         Ok(match self.native.poll_row_group()? {
             PollDecode::Ready(native) => PollDecode::Ready(RowGroupDecoder {
                 converter: ArrowBatchConverter::with_schemas(
-                    Arc::clone(native.ir_schema()),
+                    Arc::clone(native.schema()),
                     Arc::clone(self.converter.schema()),
                 ),
                 native,
@@ -62,7 +62,7 @@ impl FileDecoder {
     /// Advances the decoder until another Arrow batch is available.
     pub fn poll_batch(&mut self) -> Result<PollDecode<RecordBatch>> {
         self.check_failed()?;
-        Ok(match self.native.poll_ir_batch()? {
+        Ok(match self.native.poll_batch()? {
             PollDecode::Ready(batch) => {
                 // SAFETY: the native decoder validates layout, required
                 // fields, UTF-8, offsets and keys before returning a batch.
@@ -251,7 +251,7 @@ impl Iterator for RowGroupDecoder {
         if self.done {
             return None;
         }
-        let result = self.native.next_ir_batch()?.and_then(|batch| {
+        let result = self.native.next_batch()?.and_then(|batch| {
             // SAFETY: this is a validated row-group batch in the cached schema.
             unsafe { self.converter.convert_trusted(batch) }
         });
@@ -279,10 +279,7 @@ impl FileDecoderBuilder {
     /// Builds a pull-driven file decoder.
     pub fn build(self) -> Result<FileDecoder> {
         let native = self.native.build()?;
-        let converter = ArrowBatchConverter::with_schemas(
-            Arc::clone(native.ir_schema()),
-            Arc::clone(native.schema()),
-        );
+        let converter = ArrowBatchConverter::try_new(Arc::clone(native.schema()))?;
         Ok(FileDecoder {
             native,
             metadata: self.metadata,
@@ -462,7 +459,7 @@ impl<R: ReadAt> Iterator for ParquetReader<R> {
         if self.done {
             return None;
         }
-        let result = self.native.next_ir_batch()?.and_then(|batch| {
+        let result = self.native.next()?.and_then(|batch| {
             // SAFETY: the native reader yields validated decoder batches.
             unsafe { self.converter.convert_trusted(batch) }
         });

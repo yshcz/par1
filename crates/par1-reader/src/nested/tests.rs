@@ -855,6 +855,7 @@ fn read_par1(
         .with_offset(offset)
         .with_max_row_bytes(max_row_bytes)
         .build_reader(file.clone())?
+        .map(|batch| batch.and_then(par1_arrow::convert::batch_to_arrow))
         .collect()
 }
 
