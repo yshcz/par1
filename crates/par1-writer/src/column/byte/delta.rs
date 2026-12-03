@@ -5,7 +5,6 @@
 //! values of the Arrow arrays: offsets windows, gathered ranges with nulls,
 //! or the values of views.
 
-use arrow_array::OffsetSizeTrait;
 use arrow_buffer::NullBuffer;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
@@ -137,7 +136,7 @@ pub(crate) trait DeltaSource<'a>: ByteSource<'a> {
     }
 }
 
-impl<'a, O: OffsetSizeTrait> DeltaSource<'a> for Offsets<'a, O> {
+impl<'a, O: par1_ir::Offset> DeltaSource<'a> for Offsets<'a, O> {
     fn put_delta(
         &self,
         encoder: &mut DeltaByteArrayEncoder,

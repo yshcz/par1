@@ -978,6 +978,7 @@ dependencies = [
  "par1-compat",
  "par1-compress",
  "par1-format",
+ "par1-ir",
  "par1-kernel",
  "parquet",
  "rand",

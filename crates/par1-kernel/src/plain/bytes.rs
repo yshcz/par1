@@ -1,14 +1,14 @@
 //! PLAIN encoding of byte arrays: each value as a little-endian `u32` length
 //! followed by its bytes.
 
-use arrow_array::OffsetSizeTrait;
-use arrow_buffer::{Buffer, NullBuffer};
+use arrow_buffer::NullBuffer;
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::Offset;
 
 use crate::stats::{Extremes, MinMax, prefix_key, prefix_of_head};
 
 /// Validates an offsets window over `data`, returning the byte range it spans.
-pub fn check_offsets<O: OffsetSizeTrait>(offsets: &[O], data: &[u8]) -> Result<(usize, usize)> {
+pub fn check_offsets<O: Offset>(offsets: &[O], data: &[u8]) -> Result<(usize, usize)> {
     let range = check_offset_range(offsets, data)?;
     check_value_lengths(offsets, range, |_| true)?;
     Ok(range)
@@ -16,7 +16,7 @@ pub fn check_offsets<O: OffsetSizeTrait>(offsets: &[O], data: &[u8]) -> Result<(
 
 /// [`check_offsets`] for the offsets of an array with validity `nulls`: null
 /// slots may be of any length, as only valid values are encoded.
-pub fn check_array_offsets<O: OffsetSizeTrait>(
+pub fn check_array_offsets<O: Offset>(
     offsets: &[O],
     data: &[u8],
     nulls: Option<&NullBuffer>,
@@ -27,7 +27,7 @@ pub fn check_array_offsets<O: OffsetSizeTrait>(
 
 /// Checks that `offsets` ascend within `data`, returning the byte range they
 /// span.
-fn check_offset_range<O: OffsetSizeTrait>(offsets: &[O], data: &[u8]) -> Result<(usize, usize)> {
+fn check_offset_range<O: Offset>(offsets: &[O], data: &[u8]) -> Result<(usize, usize)> {
     let (Some(first), Some(last)) = (offsets.first(), offsets.last()) else {
         return Ok((0, 0));
     };
@@ -49,7 +49,7 @@ fn check_offset_range<O: OffsetSizeTrait>(offsets: &[O], data: &[u8]) -> Result<
 /// Checks that every value `i` of `offsets`, which span `first..last`, for
 /// which `is_valid(i)` fits the `u32` length of its PLAIN encoding.
 #[inline(always)]
-fn check_value_lengths<O: OffsetSizeTrait>(
+fn check_value_lengths<O: Offset>(
     offsets: &[O],
     (first, last): (usize, usize),
     is_valid: impl Fn(usize) -> bool,
@@ -118,7 +118,7 @@ pub trait Spans: Copy {
 #[derive(Debug, Clone, Copy)]
 pub struct Window<'a, O>(pub &'a [O]);
 
-impl<O: OffsetSizeTrait> Spans for Window<'_, O> {
+impl<O: Offset> Spans for Window<'_, O> {
     #[inline(always)]
     fn count(&self) -> usize {
         self.0.len().saturating_sub(1)
@@ -198,7 +198,7 @@ impl Spans for Pairs<'_> {
 pub const PLAIN_SLACK: usize = 16;
 
 /// Appends the PLAIN encoding of the values `data[offsets[i]..offsets[i + 1]]` to `out`.
-pub fn encode<O: OffsetSizeTrait>(offsets: &[O], data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+pub fn encode<O: Offset>(offsets: &[O], data: &[u8], out: &mut Vec<u8>) -> Result<()> {
     check_offsets(offsets, data)?;
     encode_spans::<_, false>(Window(offsets), data, out);
     Ok(())
@@ -213,7 +213,7 @@ pub fn encode_pairs(pairs: &[[u32; 2]], data: &[u8], out: &mut Vec<u8>) -> Resul
 
 /// [`encode`] that also returns the ranges in `data` of the smallest and largest
 /// value, if any.
-pub fn encode_min_max<O: OffsetSizeTrait>(
+pub fn encode_min_max<O: Offset>(
     offsets: &[O],
     data: &[u8],
     out: &mut Vec<u8>,
@@ -499,7 +499,7 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8>(
 pub fn encode_views<'a>(
     views: &[u128],
     view_bytes: &'a [u8],
-    buffers: &'a [Buffer],
+    buffers: &'a [impl AsRef<[u8]>],
     out: &mut Vec<u8>,
     acc: Option<&mut Option<Extremes<'a>>>,
 ) {
@@ -552,7 +552,7 @@ pub fn encode_views<'a>(
 fn encode_views_impl<'a, const STATS: bool, const WIDTH: u8>(
     views: &[u128],
     view_bytes: &'a [u8],
-    buffers: &'a [Buffer],
+    buffers: &'a [impl AsRef<[u8]>],
     out: &mut Vec<u8>,
     mut acc: Option<&mut Option<Extremes<'a>>>,
     total: usize,
@@ -567,13 +567,14 @@ fn encode_views_impl<'a, const STATS: bool, const WIDTH: u8>(
         } else {
             let buf_idx = (view >> 64) as u32 as usize;
             let off = (view >> 96) as u32 as usize;
-            &buffers[buf_idx][off..off + len]
+            &buffers[buf_idx].as_ref()[off..off + len]
         }
     };
 
-    let mut ext = if STATS {
-        let first = views[0];
-        let first_slice = view_slice(0, first, first as u32 as usize);
+    // Use the same borrow to initialize statistics and to encode the first
+    // value: an `AsRef` implementation can return a different slice later.
+    let first_slice = STATS.then(|| view_slice(0, views[0], views[0] as u32 as usize));
+    let mut ext = if let Some(first_slice) = first_slice {
         *acc.as_deref_mut()
             .expect("STATS implies acc")
             .get_or_insert_with(|| Extremes::new(first_slice))
@@ -606,9 +607,9 @@ fn encode_views_impl<'a, const STATS: bool, const WIDTH: u8>(
                 }
             }
         } else {
-            let buf_idx = (view >> 64) as u32 as usize;
-            let off = (view >> 96) as u32 as usize;
-            let slice = &buffers[buf_idx][off..off + len];
+            let slice = first_slice
+                .filter(|_| i == 0)
+                .unwrap_or_else(|| view_slice(i, view, len));
 
             // SAFETY: `o + 4 + len <= total`, so writing the 4-byte length and `len`
             // payload bytes stays strictly within `out`'s reserved spare capacity.
@@ -661,8 +662,35 @@ mod tests {
     use crate::test_sizes::{StdRng, lengths, or_miri};
     use rand::prelude::*;
 
+    #[test]
+    fn view_statistics_use_the_encoded_slice() {
+        use std::cell::Cell;
+
+        struct ChangingBuffer(Cell<usize>);
+
+        impl AsRef<[u8]> for ChangingBuffer {
+            fn as_ref(&self) -> &[u8] {
+                let call = self.0.get();
+                self.0.set(call + 1);
+                if call == 0 { b"first storage" } else { b"" }
+            }
+        }
+
+        let buffers = [ChangingBuffer(Cell::new(0))];
+        let view = 13u128;
+        let view_bytes = view.to_le_bytes();
+        let mut out = Vec::new();
+        let mut acc = None;
+        encode_views(&[view], &view_bytes, &buffers, &mut out, Some(&mut acc));
+        assert_eq!(buffers[0].0.get(), 1);
+        assert_eq!(decode(&out), [b"first storage".to_vec()]);
+        let extrema = acc.unwrap();
+        assert_eq!(extrema.min, b"first storage");
+        assert_eq!(extrema.max, b"first storage");
+    }
+
     /// Exact size of the PLAIN encoding of the values of an offsets window.
-    fn plain_len<O: OffsetSizeTrait>(offsets: &[O]) -> usize {
+    fn plain_len<O: Offset>(offsets: &[O]) -> usize {
         match (offsets.first(), offsets.last()) {
             (Some(first), Some(last)) => {
                 last.as_usize().saturating_sub(first.as_usize()) + 4 * (offsets.len() - 1)
@@ -690,7 +718,7 @@ mod tests {
 
     /// Encodes `values` from a buffer of exactly their bytes after `skip` bytes, through
     /// offsets and through pairs, with and without statistics.
-    fn check<O: OffsetSizeTrait>(values: &[Vec<u8>], skip: usize) {
+    fn check<O: Offset>(values: &[Vec<u8>], skip: usize) {
         let mut bytes = vec![7u8; skip];
         let mut offsets = vec![O::usize_as(skip)];
         for v in values {
