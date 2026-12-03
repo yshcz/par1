@@ -41,7 +41,7 @@ jobs:
       - name: Typos
         uses: crate-ci/typos@276087d9a4f06398b3e04825487805e2d7375888  # v1.52.2
 
-  # x86_64 Linux and aarch64 macOS: the kernels have SSE2, AVX2 and NEON paths
+  # x86_64 and aarch64 Linux: the kernels have SSE2, AVX2 and NEON paths
   # that only compile, and so are only tested, on their own architecture.
   test:
     name: Test (${{ matrix.os }})
@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -57,7 +57,6 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install
       - name: Install lld
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends lld
