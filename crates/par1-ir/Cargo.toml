@@ -13,6 +13,9 @@ rust-version = { workspace = true }
 [dependencies]
 par1-format = { workspace = true }
 
+[dev-dependencies]
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
+
 [lib]
 name = "par1_ir"
 bench = false
