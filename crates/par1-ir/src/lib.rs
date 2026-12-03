@@ -8,8 +8,8 @@
 //! only [`par1_format`] and [`bytes`].
 //!
 //! - [`bit`]: bit chunks, runs of set bits, and set-bit counts.
-//! - [`bitmap`]: a fallible validity bitmap builder with eight scratch bytes
-//!   of headroom for 64-bit stores.
+//! - [`bitmap`]: owned packed bitmaps and a fallible builder with eight
+//!   scratch bytes of headroom for 64-bit stores.
 //! - [`mask`]: a borrowed validity window with an optional known count.
 //! - [`offset`]: the sealed `i32` / `i64` offset trait.
 //! - [`buffer`]: refcounted byte buffers with a stable allocation identity.
@@ -45,6 +45,7 @@ pub mod offset;
 pub mod schema;
 
 pub use batch::IrBatch;
+pub use bitmap::Bitmap;
 pub use column::{IrColumn, IrNulls};
 pub use error::{IrError, Result};
 pub use mask::Mask;

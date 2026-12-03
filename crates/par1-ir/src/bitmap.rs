@@ -1,14 +1,113 @@
-//! A fallible builder of validity bitmaps.
+//! Packed bitmaps and their fallible builder.
 //!
-//! [`BitBufferBuilder`] grows a `Vec<u8>` in fallible steps
-//! ([`BitBufferBuilder::try_reserve`]) and keeps eight initialized scratch
-//! bytes after the last logical byte. Kernels can store an unaligned `u64`
-//! even when part of the word lies outside the logical bitmap. [`BitBufferBuilder::finish`] returns the bytes and the number
-//! of bits as an owned `Vec<u8>`, which
-//! `arrow_buffer::Buffer::from_vec` takes over without a copy.
+//! [`BitBufferBuilder`] keeps eight initialized scratch bytes beyond the
+//! logical bitmap so kernels can store an unaligned `u64` at its end.
+//! [`BitBufferBuilder::finish_bitmap`] takes over the allocation without
+//! copying and discards the scratch bytes from the logical view.
 
 use crate::bit::{bytes_for_bits, low_bits};
+use crate::column::Values;
 use crate::error::{IrError, Result};
+use crate::mask::Mask;
+
+/// An owned window of packed bits, numbered least significant bit first in
+/// each byte. A set bit has no inherent meaning: a caller may use it to
+/// indicate a passing row, independently of that row's validity.
+#[derive(Debug, Clone)]
+pub struct Bitmap {
+    bits: Values<u8>,
+    offset: usize,
+    len: usize,
+    set_count: Option<usize>,
+}
+
+impl Bitmap {
+    /// Creates a bitmap over `len` bits starting at bit `offset`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window exceeds the backing storage.
+    pub fn new(bits: Values<u8>, offset: usize, len: usize) -> Result<Self> {
+        Mask::new(bits.bytes(), offset, len)?;
+        Ok(Self {
+            bits,
+            offset,
+            len,
+            set_count: None,
+        })
+    }
+
+    /// As [`Self::new`], with a known set count. `set_count` must equal
+    /// the number of set bits in the window; the bits are not recounted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window exceeds the backing storage or
+    /// `set_count` exceeds `len`.
+    pub fn new_trusted(
+        bits: Values<u8>,
+        offset: usize,
+        len: usize,
+        set_count: usize,
+    ) -> Result<Self> {
+        Mask::with_valid(bits.bytes(), offset, len, set_count)?;
+        Ok(Self {
+            bits,
+            offset,
+            len,
+            set_count: Some(set_count),
+        })
+    }
+
+    /// Borrows this bitmap with its known set count, if supplied.
+    #[must_use]
+    pub fn mask(&self) -> Mask<'_> {
+        let bits = self.bits.bytes();
+        match self.set_count {
+            Some(count) => Mask::with_valid(bits, self.offset, self.len, count),
+            None => Mask::new(bits, self.offset, self.len),
+        }
+        .expect("bitmap window was checked")
+    }
+
+    /// The number of bits in this window, set or unset.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether this window has zero bits.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The number of set bits in this window, counted if not already known.
+    #[must_use]
+    pub fn count_set(&self) -> usize {
+        self.mask().valid_count()
+    }
+
+    /// Moves out the backing storage, bit offset, and bit length.
+    #[must_use]
+    pub fn into_parts(self) -> (Values<u8>, usize, usize) {
+        (self.bits, self.offset, self.len)
+    }
+
+    /// Narrows this bitmap to a window relative to its start, without copying.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window exceeds this bitmap's logical length.
+    pub fn slice(mut self, offset: usize, len: usize) -> Result<Self> {
+        let window = self.mask().window(offset, len)?;
+        let (offset, set_count) = (window.offset(), window.known_valid_count());
+        self.offset = offset;
+        self.set_count = set_count;
+        self.len = len;
+        Ok(self)
+    }
+}
 
 /// Initialized scratch bytes past the last logical byte.
 pub const HEADROOM: usize = 8;
@@ -320,6 +419,18 @@ impl BitBufferBuilder {
         (self.data, len)
     }
 
+    /// Finishes the bitmap, reusing the allocation for the written bits.
+    #[must_use]
+    pub fn finish_bitmap(self) -> Bitmap {
+        let (bits, len) = self.finish();
+        Bitmap {
+            bits: Values::Owned(bits),
+            offset: 0,
+            len,
+            set_count: None,
+        }
+    }
+
     /// The written bytes, without the length.
     #[must_use]
     pub fn into_vec(self) -> Vec<u8> {
@@ -339,6 +450,75 @@ mod tests {
 
     use super::*;
     use rand::prelude::*;
+
+    #[test]
+    fn bitmap_checks_window_and_known_count() {
+        assert!(Bitmap::new(Values::Owned(vec![0]), 7, 2).is_err());
+        assert!(Bitmap::new(Values::Owned(vec![0]), usize::MAX, 2).is_err());
+        assert!(Bitmap::new_trusted(Values::Owned(vec![0]), 0, 8, 9).is_err());
+        assert!(Bitmap::new_trusted(Values::Owned(vec![0]), 7, 2, 1).is_err());
+        let bitmap = Bitmap::new(Values::Owned(vec![0xff]), 8, 0).unwrap();
+        assert!(bitmap.is_empty());
+        assert_eq!(bitmap.count_set(), 0);
+    }
+
+    #[test]
+    fn bitmap_slices_keep_backing_and_drop_stale_counts() {
+        let bits = vec![0xff, 0x15];
+        let ptr = bits.as_ptr();
+        let bitmap = Bitmap::new_trusted(Values::Owned(bits), 6, 7, 5).unwrap();
+        let whole = bitmap.slice(0, 7).unwrap();
+        assert_eq!(whole.mask().known_valid_count(), Some(5));
+        let slice = whole.slice(3, 4).unwrap();
+        let mask = slice.mask();
+        assert_eq!(mask.offset(), 9);
+        assert_eq!(mask.known_valid_count(), None);
+        assert!(
+            (0..slice.len())
+                .map(|i| mask.is_valid(i))
+                .eq([false, true, false, true])
+        );
+        assert_eq!(slice.count_set(), 2);
+        assert!(
+            Bitmap::new(Values::Owned(vec![0xff]), 0, 4)
+                .unwrap()
+                .slice(3, 2)
+                .is_err()
+        );
+        let (bits, offset, len) = slice.into_parts();
+        assert_eq!(bits.bytes().as_ptr(), ptr);
+        assert_eq!((offset, len), (9, 4));
+    }
+
+    #[test]
+    fn explicit_validity_conversion_preserves_window_and_count() {
+        let bitmap = Bitmap::new_trusted(Values::Owned(vec![0x0a]), 1, 4, 2).unwrap();
+        let ptr = bitmap.mask().bytes().as_ptr();
+        let nulls = crate::IrNulls::from_valid_bits(bitmap);
+        let mask = nulls.mask();
+        assert_eq!(mask.bytes().as_ptr(), ptr);
+        assert_eq!(mask.offset(), 1);
+        assert_eq!(mask.len(), 4);
+        assert_eq!(mask.known_valid_count(), Some(2));
+        assert_eq!(nulls.null_count(), 2);
+    }
+
+    #[test]
+    fn finish_bitmap_reuses_bytes_and_excludes_padding() {
+        let mut builder = BitBufferBuilder::new(70);
+        builder.append_n(69, true);
+        let ptr = builder.as_slice().as_ptr();
+        builder.as_slice_mut()[8..16].fill(0xff);
+        let bitmap = builder.finish_bitmap();
+        assert_eq!(bitmap.len(), 69);
+        assert_eq!(bitmap.count_set(), 69);
+        let (bits, offset, len) = bitmap.into_parts();
+        assert_eq!((offset, len), (0, 69));
+        assert_eq!(bits.bytes().as_ptr(), ptr);
+        assert_eq!(bits.bytes().len(), 9);
+        assert_eq!(bits.bytes()[8], 0x1f);
+        assert!(BitBufferBuilder::new(0).finish_bitmap().is_empty());
+    }
 
     fn reference(builder: &BitBufferBuilder) -> Vec<bool> {
         (0..builder.len()).map(|i| builder.get_bit(i)).collect()
