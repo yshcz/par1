@@ -3,12 +3,13 @@
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::{ColumnData as C, Offsets, Scalar, Values};
 use par1_ir::schema::{DataType as D, Field as IrField, Schema};
 use par1_ir::{IrBatch, IrColumn, IrNulls, Offset};
 
-use crate::gather::{Span, gather};
+use crate::gather::{
+    GatherOffset, Span, append_list_offsets, gather, gather_validity, share_view_backing,
+};
 
 fn invalid_ir_concat() -> ParquetError {
     ParquetError::InvalidInput("column layout or range does not match native concatenation".into())
@@ -126,47 +127,6 @@ pub(crate) fn concat_ir_batches(
     Ok(IrBatch::new(Arc::clone(schema), columns, rows)?)
 }
 
-// View payloads are retained by output tables. Promote their backing once
-// while owning the inputs; scalar, offset, and validity buffers are copied
-// into the concatenation and need no promotion. Dictionaries have their
-// own shared values and retain their exact Arc identity.
-fn share_view_backing(column: IrColumn) -> Result<IrColumn> {
-    if !matches!(
-        column.data(),
-        C::View { .. } | C::Struct(_) | C::List { .. } | C::FixedSizeList { .. }
-    ) {
-        return Ok(column);
-    }
-    let (data, offset, len, nulls) = column.into_parts();
-    let data = match data {
-        C::View { views, buffers } => C::View {
-            views,
-            buffers: buffers.into_iter().map(Values::into_shared).collect(),
-        },
-        C::Struct(children) => C::Struct(
-            children
-                .into_iter()
-                .map(share_view_backing)
-                .collect::<Result<_>>()?,
-        ),
-        C::List {
-            offsets,
-            sizes,
-            child,
-        } => C::List {
-            offsets,
-            sizes,
-            child: Box::new(share_view_backing(*child)?),
-        },
-        C::FixedSizeList { size, child } => C::FixedSizeList {
-            size,
-            child: Box::new(share_view_backing(*child)?),
-        },
-        _ => unreachable!("not a view or container"),
-    };
-    Ok(IrColumn::new(data, offset, len, nulls)?)
-}
-
 fn span(column: &IrColumn, start: usize, len: usize) -> Span<'_> {
     Span {
         source: Some((column, start)),
@@ -272,30 +232,14 @@ fn concat_ir_spans(ty: &D, spans: &[Span<'_>]) -> Result<IrColumn> {
 }
 
 fn concat_ir_validity(spans: &[Span<'_>], len: usize) -> Result<Option<IrNulls>> {
-    if !spans
-        .iter()
-        .any(|part| part.source.expect("validated span").0.nulls().is_some())
-    {
-        return Ok(None);
-    }
-    let mut bits = BitBufferBuilder::try_with_capacity(len)?;
-    for part in spans {
-        let (column, start) = part.source.expect("validated span");
-        if let Some(nulls) = column.nulls() {
-            let mask = nulls.mask().window(start, part.len)?;
-            bits.try_append_bitmap(mask.bytes(), mask.offset(), mask.len())?;
-        } else {
-            bits.try_append_n(part.len, true)?;
-        }
-    }
-    Ok(Some(IrNulls::from_valid_bits(bits.finish_bitmap())))
+    gather_validity(spans, len, false)
 }
 
 fn read_offset(offsets: &Offsets, row: usize) -> Result<usize> {
     offsets.get(row)?.ok_or_else(invalid_ir_concat)
 }
 
-fn concat_ir_lists<O: Offset + Scalar>(
+fn concat_ir_lists<O: GatherOffset>(
     field: &IrField,
     view: bool,
     spans: &[Span<'_>],
@@ -340,20 +284,11 @@ fn concat_ir_lists<O: Offset + Scalar>(
             children.push(span(child, 0, child.len()));
             base = sum_rows([base, child.len()])?;
         } else {
-            let start = read_offset(source, first)?;
-            let stop = read_offset(source, end)?;
-            let count = stop.checked_sub(start).ok_or_else(invalid_ir_concat)?;
-            let mut previous = start;
-            for row in first..end {
-                let at = read_offset(source, row)?;
-                if !(previous..=stop).contains(&at) {
-                    return Err(invalid_ir_concat());
-                }
-                offsets.push(O::try_from_usize(sum_rows([base, at - start])?)?);
-                previous = at;
-            }
-            children.push(span(child, start, count));
-            base = sum_rows([base, count])?;
+            let source = O::values(source)?
+                .get(first..=end)
+                .ok_or_else(invalid_ir_concat)?;
+            let range = append_list_offsets(&mut offsets, source, child.len(), &mut base)?;
+            children.push(span(child, range.start, range.len()));
         }
     }
     let terminal = O::try_from_usize(base)?;
@@ -477,6 +412,7 @@ fn fold_dict_validity(keys: IrColumn, outer: IrNulls) -> Result<IrColumn> {
     let (data, offset, len, inner) = keys.into_parts();
     let validity = if let Some(inner) = inner {
         use par1_ir::bit::BitChunks;
+        use par1_ir::bitmap::BitBufferBuilder;
 
         // Gather already put both windows into output row order. Intersect
         // them word by word so validity lives only on the resulting keys.
@@ -507,6 +443,8 @@ fn remap_ir_keys<K: Scalar + Default + TryFrom<usize>>(
 where
     usize: TryFrom<K>,
 {
+    use par1_ir::bitmap::BitBufferBuilder;
+
     let mut keys = Vec::with_capacity(len);
     let mut valid = BitBufferBuilder::try_with_capacity(len)?;
     let mut nulls = 0;
@@ -803,6 +741,8 @@ fn offset_max(offsets: &Offsets) -> usize {
 
 #[cfg(test)]
 mod ir_tests {
+    use par1_ir::bitmap::BitBufferBuilder;
+
     use super::*;
 
     fn batch(ty: D, column: IrColumn) -> IrBatch {
@@ -863,6 +803,73 @@ mod ir_tests {
         let result = concat_ir_batches(&schema, batches.into()).unwrap();
         assert_eq!(result.row_count(), 5);
         assert_eq!(result.num_columns(), 0);
+    }
+
+    #[test]
+    fn compact_concat_sliced_lists_counts_only_appended_bits() {
+        let ty = D::List(Box::new(IrField::new("item", D::Int32, true)));
+        let valid = |start: usize, len: usize| {
+            let mut bits = BitBufferBuilder::new(start + len + 2);
+            bits.append_slice(&(0..start + len + 2).map(|i| i % 3 != 0).collect::<Vec<_>>());
+            IrNulls::from_valid_bits(bits.finish_bitmap())
+                .slice(start, len)
+                .unwrap()
+        };
+        let make = |len: usize, bias: i32| {
+            batch(
+                ty.clone(),
+                IrColumn::new(
+                    C::List {
+                        offsets: Offsets::I32(Values::Owned((0..len as i32 + 3).collect())),
+                        sizes: None,
+                        child: Box::new(
+                            IrColumn::new(
+                                C::Int32(Values::Owned((bias..bias + len as i32 + 4).collect())),
+                                2,
+                                len + 2,
+                                Some(valid(5, len + 2)),
+                            )
+                            .unwrap(),
+                        ),
+                    },
+                    2,
+                    len,
+                    Some(valid(7, len)),
+                )
+                .unwrap(),
+            )
+        };
+        let first = make(63, 0);
+        let second = make(70, 100);
+        let schema = Arc::clone(first.schema_arc());
+        let result = concat_ir_batches(&schema, vec![first, second]).unwrap();
+        let column = &result.columns()[0];
+        let C::List { offsets, child, .. } = column.data() else {
+            panic!("expected list");
+        };
+        assert!((0..=133).all(|i| offsets.get(i).unwrap() == Some(i)));
+        let C::Int32(lanes) = child.data() else {
+            panic!("expected Int32");
+        };
+        assert!(
+            lanes
+                .as_slice()
+                .unwrap()
+                .iter()
+                .copied()
+                .eq((4..67).chain(104..174))
+        );
+        for column in [column, child.as_ref()] {
+            // Both windows start at validity bit 7: parent directly, child
+            // after the list offsets skip two of the sliced child's rows.
+            let expected = (0..63).chain(0..70).map(|i| (i + 7) % 3 != 0);
+            let mask = column.nulls().unwrap().mask();
+            assert_eq!(
+                mask.known_valid_count(),
+                Some(expected.clone().filter(|&v| v).count())
+            );
+            assert!(expected.enumerate().all(|(i, v)| mask.is_valid(i) == v));
+        }
     }
 
     #[test]
