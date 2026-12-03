@@ -291,29 +291,20 @@ impl<'a> LevelDecoder<'a> {
     ///
     /// Bit-packed runs of 1-bit levels are copied as they are.
     pub fn decode_validity(&mut self, n: usize, out: &mut BitBufferBuilder) -> Result<usize> {
-        out.try_reserve(n)?;
-        let start = out.len();
-        // The bits are then written in place, a word at a time
-        out.append_n(n, false);
-        let r = match &mut self.inner {
-            // Levels of 1 bit (a maximum of 1) are their validity
-            Inner::Hybrid(decoder) if decoder.bit_width() == 1 => {
-                validity_bits(decoder, n, out.as_slice_mut(), start)
-            }
-            _ => {
-                let mut to = ValidityOut::new(out.as_slice_mut(), start);
-                self.for_each_piece(n, |piece| to.piece(piece))
-                    .map(|()| to.finish())
-            }
-        };
-
-        match r {
-            Ok(valid) => Ok(n - valid),
-            Err(e) => {
-                out.truncate(start);
-                Err(e)
-            }
-        }
+        out.try_append_with(n, |dst, start| {
+            let valid = match &mut self.inner {
+                // Levels of 1 bit (a maximum of 1) are their validity.
+                Inner::Hybrid(decoder) if decoder.bit_width() == 1 => {
+                    validity_bits(decoder, n, dst, start)?
+                }
+                _ => {
+                    let mut to = ValidityOut::new(dst, start);
+                    self.for_each_piece(n, |piece| to.piece(piece))?;
+                    to.finish()
+                }
+            };
+            Ok(n - valid)
+        })
     }
 
     /// Consumes the levels at the maximum level that come next in RLE runs, at most
