@@ -1,966 +1,920 @@
-//! Residual row-filter evaluators implementing `par1`'s SQL semantics.
-//!
-//! **Float semantics**: intentionally does **not** use `arrow_ord::cmp` (whose
-//! total order treats `-0.0 < +0.0` and `NaN == NaN`). Instead:
-//! - `-0.0 == +0.0` in comparisons, while decoded output arrays keep their
-//!   original sign bits.
-//! - `NaN` fails `Eq`, `Range`, `In`, and `IsNull`, and passes `NotEq`,
-//!   `NotIn`, and `IsNotNull`.
-//!
-//! **Struct ancestor NULL synthesis**: all single-column evaluators accept
-//! `ancestor_nulls: Option<&NullBuffer>` so a required child inside a NULL
-//! optional struct (`optional struct s { required int x; }` with `s = NULL`
-//! and child slot `0`) is treated as logically NULL without modifying the
-//! original parent or child Arrow buffers.
+//! Residual predicates over native column windows.
 
-use std::sync::Arc;
-
-use arrow_array::types::*;
-use arrow_array::*;
-use arrow_buffer::{ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, Buffer, NullBuffer};
-use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use par1_format::errors::{ParquetError, Result};
-use par1_kernel::bitpack::low_bits;
+use par1_ir::bit::{BitChunks, get_bit};
+use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::column::{ColumnData as C, Offsets, Scalar, Values};
+use par1_ir::schema::DataType;
+use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls, Mask};
 
-#[cfg(test)]
-use super::ColumnPredicate;
-#[cfg(test)]
-use super::compile::CompiledFilter;
-use super::compile::{BytesPred, CompiledColumnPredicate, FloatPred, OrdPred, TypedPredicate};
-use super::native_eval::{comparison_word, match_ord, scale_ord_pred_days_to_ms};
+use super::compile::{
+    BytesPred, CompiledColumnPredicate, FloatPred, MS_PER_DAY_I64, OrdPred, TypedPredicate,
+};
+use super::{IrBatchEvaluator, IrColumnEvaluator};
+use crate::metadata::value_types::F16;
 
-// These callbacks are used only by the test reference evaluator.
-pub(super) trait ArrayEvaluator {
-    fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray>;
-    fn null_matches(&self) -> bool;
+/// A struct leaf window. The leaf's own offset and validity remain independent
+/// of the enclosing structs. No leaf buffers are cloned to evaluate it.
+pub(crate) struct LeafWindow<'a> {
+    pub(crate) column: &'a IrColumn,
+    pub(crate) start: usize,
+    pub(crate) len: usize,
+    ancestors: Option<Ancestors<'a>>,
 }
 
-pub(super) trait BatchEvaluator {
-    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray>;
+enum Ancestors<'a> {
+    Borrowed(Mask<'a>),
+    Combined(Bitmap),
 }
 
-impl<F: Fn(&RecordBatch) -> Result<BooleanArray>> BatchEvaluator for F {
-    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray> {
-        self(batch)
-    }
-}
-
-/// Walks `struct_path` down a top-level Arrow `StructArray`, returning the
-/// target leaf array and the combined `NullBuffer` of all enclosing `Struct`
-/// ancestors (without mutating any array buffers).
-pub(crate) fn extract_struct_leaf_and_nulls(
-    root: &ArrayRef,
-    struct_path: &[usize],
-) -> Result<(ArrayRef, Option<NullBuffer>)> {
-    let mut current = Arc::clone(root);
-    let mut ancestor_nulls: Option<NullBuffer> = None;
-    for &child_idx in struct_path {
-        let struct_arr = current
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .ok_or_else(|| {
-                ParquetError::General(format!(
-                    "Expected StructArray along struct_path, found {:?}",
-                    current.data_type()
-                ))
-            })?;
-        ancestor_nulls = NullBuffer::union(ancestor_nulls.as_ref(), struct_arr.nulls());
-        let child = struct_arr.columns().get(child_idx).ok_or_else(|| {
-            ParquetError::General(format!(
-                "Struct child index {child_idx} out of bounds (struct has {} children)",
-                struct_arr.num_columns()
-            ))
-        })?;
-        current = Arc::clone(child);
-    }
-    Ok((current, ancestor_nulls))
-}
-
-/// Evaluates a compiled single-column structured predicate on `array` with
-/// optional enclosing `Struct` `ancestor_nulls`.
-pub(crate) fn eval_column_predicate(
-    array: &dyn Array,
-    ancestor_nulls: Option<&NullBuffer>,
-    compiled: &CompiledColumnPredicate,
-) -> Result<BooleanBuffer> {
-    let len = array.len();
-    let null_allowed = compiled.null_allowed;
-
-    // Terminal / NULL-only predicates work uniformly on every Arrow type.
-    match &compiled.predicate {
-        TypedPredicate::AlwaysTrue => return Ok(BooleanBuffer::new_set(len)),
-        TypedPredicate::AlwaysFalse => return Ok(BooleanBuffer::new_unset(len)),
-        TypedPredicate::IsNull => {
-            return Ok(eval_is_null(array, ancestor_nulls));
+impl Ancestors<'_> {
+    fn mask(&self) -> Mask<'_> {
+        match self {
+            Self::Borrowed(mask) => *mask,
+            Self::Combined(bits) => bits.mask(),
         }
-        TypedPredicate::IsNotNull => {
-            if null_allowed {
-                return Ok(BooleanBuffer::new_set(len));
-            }
-            return Ok(!&eval_is_null(array, ancestor_nulls));
-        }
-        _ => {}
-    }
-
-    // Dictionary arrays: evaluate once on dictionary values, then map keys.
-    downcast_dictionary_array! {
-        array => return eval_dict(array, ancestor_nulls, compiled),
-        _ => {}
-    }
-
-    match (&compiled.predicate, array.data_type()) {
-        (TypedPredicate::Bool(pred), DataType::Boolean) => {
-            let a = array.as_any().downcast_ref::<BooleanArray>().unwrap();
-            Ok(eval_ord_slice(
-                len,
-                a.nulls(),
-                ancestor_nulls,
-                null_allowed,
-                pred,
-                |i| a.value(i),
-            ))
-        }
-        (TypedPredicate::Int8(pred), DataType::Int8) => {
-            eval_ord_prim::<Int8Type>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Int16(pred), DataType::Int16) => {
-            eval_ord_prim::<Int16Type>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Int32(pred), DataType::Int32) => {
-            eval_ord_prim::<Int32Type>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Int32(pred), DataType::Date32) => {
-            eval_ord_prim::<Date32Type>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Int32(pred), DataType::Time32(TimeUnit::Second)) => {
-            eval_ord_prim::<Time32SecondType>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Int32(pred), DataType::Time32(TimeUnit::Millisecond)) => {
-            eval_ord_prim::<Time32MillisecondType>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Int32(pred), DataType::Interval(IntervalUnit::YearMonth)) => {
-            eval_ord_prim::<IntervalYearMonthType>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Int64(pred), DataType::Int64) => {
-            eval_ord_prim::<Int64Type>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Int64(pred), DataType::Date64) => {
-            eval_ord_prim::<Date64Type>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Date64FromDays(pred), DataType::Date64) => {
-            let scaled = scale_ord_pred_days_to_ms(pred);
-            eval_ord_prim::<Date64Type>(array, ancestor_nulls, null_allowed, &scaled)
-        }
-        (TypedPredicate::Int64(pred), DataType::Time64(TimeUnit::Microsecond)) => {
-            eval_ord_prim::<Time64MicrosecondType>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Int64(pred), DataType::Time64(TimeUnit::Nanosecond)) => {
-            eval_ord_prim::<Time64NanosecondType>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Int64(pred), DataType::Timestamp(TimeUnit::Second, _)) => {
-            eval_ord_prim::<TimestampSecondType>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Int64(pred), DataType::Timestamp(TimeUnit::Millisecond, _)) => {
-            eval_ord_prim::<TimestampMillisecondType>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Int64(pred), DataType::Timestamp(TimeUnit::Microsecond, _)) => {
-            eval_ord_prim::<TimestampMicrosecondType>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Int64(pred), DataType::Timestamp(TimeUnit::Nanosecond, _)) => {
-            eval_ord_prim::<TimestampNanosecondType>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Int64(pred), DataType::Duration(TimeUnit::Second)) => {
-            eval_ord_prim::<DurationSecondType>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Int64(pred), DataType::Duration(TimeUnit::Millisecond)) => {
-            eval_ord_prim::<DurationMillisecondType>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Int64(pred), DataType::Duration(TimeUnit::Microsecond)) => {
-            eval_ord_prim::<DurationMicrosecondType>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Int64(pred), DataType::Duration(TimeUnit::Nanosecond)) => {
-            eval_ord_prim::<DurationNanosecondType>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::UInt8(pred), DataType::UInt8) => {
-            eval_ord_prim::<UInt8Type>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::UInt16(pred), DataType::UInt16) => {
-            eval_ord_prim::<UInt16Type>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::UInt32(pred), DataType::UInt32) => {
-            eval_ord_prim::<UInt32Type>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::UInt64(pred), DataType::UInt64) => {
-            eval_ord_prim::<UInt64Type>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Float16(pred), DataType::Float16) => {
-            eval_float_prim_as::<Float16Type, _>(array, ancestor_nulls, null_allowed, pred, |v| {
-                crate::metadata::value_types::F16::from_bits(v.to_bits())
-            })
-        }
-        (TypedPredicate::Float32(pred), DataType::Float32) => {
-            eval_float_prim::<Float32Type>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Float64(pred), DataType::Float64) => {
-            eval_float_prim::<Float64Type>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Decimal32(pred), DataType::Decimal32(_, _)) => {
-            eval_ord_prim::<Decimal32Type>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Decimal64(pred), DataType::Decimal64(_, _)) => {
-            eval_ord_prim::<Decimal64Type>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Decimal128(pred), DataType::Decimal128(_, _)) => {
-            eval_ord_prim::<Decimal128Type>(array, ancestor_nulls, null_allowed, pred)
-        }
-        (TypedPredicate::Decimal256(pred), DataType::Decimal256(_, _)) => {
-            let a = array.as_any().downcast_ref::<Decimal256Array>().unwrap();
-            let valid = WordValidity {
-                own: a.nulls(),
-                ancestor: ancestor_nulls,
-                null_allowed,
-            };
-            Ok(eval_words(a.values(), valid, |v| {
-                let (low, high) = v.to_parts();
-                match_ord(par1_ir::column::Int256 { low, high }, pred)
-            }))
-        }
-        (TypedPredicate::Bytes(pred), DataType::Utf8) => {
-            let a = array.as_any().downcast_ref::<StringArray>().unwrap();
-            Ok(eval_byte_array(a, ancestor_nulls, null_allowed, pred))
-        }
-        (TypedPredicate::Bytes(pred), DataType::LargeUtf8) => {
-            let a = array.as_any().downcast_ref::<LargeStringArray>().unwrap();
-            Ok(eval_byte_array(a, ancestor_nulls, null_allowed, pred))
-        }
-        (TypedPredicate::Bytes(pred), DataType::Utf8View) => {
-            let a = array.as_any().downcast_ref::<StringViewArray>().unwrap();
-            Ok(eval_byte_views(a, ancestor_nulls, null_allowed, pred))
-        }
-        (TypedPredicate::Bytes(pred), DataType::Binary) => {
-            let a = array.as_any().downcast_ref::<BinaryArray>().unwrap();
-            Ok(eval_byte_array(a, ancestor_nulls, null_allowed, pred))
-        }
-        (TypedPredicate::Bytes(pred), DataType::LargeBinary) => {
-            let a = array.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
-            Ok(eval_byte_array(a, ancestor_nulls, null_allowed, pred))
-        }
-        (TypedPredicate::Bytes(pred), DataType::BinaryView) => {
-            let a = array.as_any().downcast_ref::<BinaryViewArray>().unwrap();
-            Ok(eval_byte_views(a, ancestor_nulls, null_allowed, pred))
-        }
-        (TypedPredicate::Bytes(pred), DataType::FixedSizeBinary(_)) => {
-            let a = array
-                .as_any()
-                .downcast_ref::<FixedSizeBinaryArray>()
-                .unwrap();
-            Ok(eval_bytes_slice(
-                len,
-                WordValidity {
-                    own: a.nulls(),
-                    ancestor: ancestor_nulls,
-                    null_allowed,
-                },
-                pred,
-                |i| a.value(i),
-            ))
-        }
-        (TypedPredicate::Bytes(pred), DataType::Interval(IntervalUnit::DayTime)) => {
-            let a = array
-                .as_any()
-                .downcast_ref::<IntervalDayTimeArray>()
-                .unwrap();
-            let nulls = NullBuffer::union(a.nulls(), ancestor_nulls);
-            let mut b = BooleanBufferBuilder::new(len);
-            for i in 0..len {
-                if nulls.as_ref().is_some_and(|n| n.is_null(i)) {
-                    b.append(null_allowed);
-                } else {
-                    let v = a.value(i);
-                    let mut raw = [0u8; 8];
-                    raw[..4].copy_from_slice(&v.days.to_le_bytes());
-                    raw[4..].copy_from_slice(&v.milliseconds.to_le_bytes());
-                    b.append(eval_bytes_pred(&raw, pred));
-                }
-            }
-            Ok(b.finish())
-        }
-        (pred, dt) => Err(ParquetError::General(format!(
-            "Compiled predicate {pred:?} does not match decoded array type {dt:?}"
-        ))),
     }
 }
 
-/// Evaluates a snapped `Option<&ColumnPredicate>` for a
-/// [`CompiledFilter::DynamicColumn`] without caching static permanence.
-#[cfg(test)]
-pub(crate) fn eval_dynamic_snapshot(
-    array: &dyn Array,
-    ancestor_nulls: Option<&NullBuffer>,
-    filter: &CompiledFilter,
-    predicate: Option<&ColumnPredicate>,
-) -> Result<BooleanBuffer> {
-    let Some(compiled) = filter.compile_dynamic_snapshot(predicate)? else {
-        return Ok(BooleanBuffer::new_set(array.len()));
-    };
-    eval_column_predicate(array, ancestor_nulls, &compiled)
-}
-
-/// Evaluates an opaque single-column [`ArrayEvaluator`], synthesizing
-/// `ancestor_nulls` (without mutating `array`), enforcing returned mask length,
-/// treating NULL mask entries as `false`, and applying
-/// [`ArrayEvaluator::null_matches`] to all logically NULL rows.
-pub(crate) fn eval_array_evaluator(
-    array: &ArrayRef,
-    ancestor_nulls: Option<&NullBuffer>,
-    evaluator: &dyn ArrayEvaluator,
-) -> Result<BooleanBuffer> {
-    let len = array.len();
-    let effective = apply_ancestor_nulls(array, ancestor_nulls);
-    let mask = evaluator.evaluate(effective.as_ref())?;
-    if mask.len() != len {
-        return Err(ParquetError::InvalidInput(format!(
-            "ArrayEvaluator returned {} rows, expected {len}",
-            mask.len()
-        )));
-    }
-    let null_matches = evaluator.null_matches();
-    let is_null = eval_is_null(array.as_ref(), ancestor_nulls);
-    let evaluated = boolean_array_to_buffer(&mask);
-
-    // Combine: where `is_null`, use `null_matches`; else use `evaluated`.
-    let mut b = BooleanBufferBuilder::new(len);
-    for i in 0..len {
-        if is_null.value(i) {
-            b.append(null_matches);
-        } else {
-            b.append(evaluated.value(i));
+pub(crate) fn struct_leaf<'a>(mut column: &'a IrColumn, path: &[usize]) -> Result<LeafWindow<'a>> {
+    let len = column.len();
+    let mut start = 0;
+    let mut ancestors: Option<Ancestors<'_>> = None;
+    for &child in path {
+        let C::Struct(children) = column.data() else {
+            return Err(layout_error());
+        };
+        if let Some(own) = validity(column, start, len)? {
+            ancestors = Some(match &ancestors {
+                Some(previous) => Ancestors::Combined(pack_words(
+                    len,
+                    words(Some(own))
+                        .zip(words(Some(previous.mask())))
+                        .map(|(a, b)| a & b),
+                )),
+                None => Ancestors::Borrowed(own),
+            });
         }
+        start += column.offset();
+        column = children.get(child).ok_or_else(layout_error)?;
     }
-    Ok(b.finish())
-}
-
-/// Evaluates an opaque multi-column [`BatchEvaluator`], verifying that the
-/// returned mask has `batch.num_rows()` entries and converting NULL entries to
-/// `false`.
-pub(crate) fn eval_batch_evaluator(
-    batch: &RecordBatch,
-    evaluator: &dyn BatchEvaluator,
-) -> Result<BooleanBuffer> {
-    let mask = evaluator.evaluate(batch)?;
-    if mask.len() != batch.num_rows() {
-        return Err(ParquetError::InvalidInput(format!(
-            "BatchEvaluator returned {} rows, expected {}",
-            mask.len(),
-            batch.num_rows()
-        )));
-    }
-    Ok(boolean_array_to_buffer(&mask))
-}
-
-/// Converts a [`BooleanArray`] into a [`BooleanBuffer`], treating NULL entries
-/// as `false`.
-pub(crate) fn boolean_array_to_buffer(mask: &BooleanArray) -> BooleanBuffer {
-    match mask.nulls() {
-        None => mask.values().clone(),
-        Some(nulls) => mask.values() & nulls.inner(),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-
-/// Returns a [`BooleanBuffer`] where bit `i` is `true` iff slot `i` is
-/// logically NULL (accounting for `DataType::Null`, `ancestor_nulls`, own
-/// `nulls`, and `DictionaryArray` null keys OR null dictionary values).
-fn eval_is_null(array: &dyn Array, ancestor_nulls: Option<&NullBuffer>) -> BooleanBuffer {
-    let len = array.len();
-    if matches!(array.data_type(), DataType::Null) {
-        return BooleanBuffer::new_set(len);
-    }
-    downcast_dictionary_array! {
-        array => return dict_is_null(array, ancestor_nulls),
-        _ => {}
-    }
-    match NullBuffer::union(array.nulls(), ancestor_nulls) {
-        None => BooleanBuffer::new_unset(len),
-        Some(valid) => !valid.inner(),
-    }
-}
-
-fn dict_is_null<K: ArrowDictionaryKeyType>(
-    dict: &DictionaryArray<K>,
-    ancestor_nulls: Option<&NullBuffer>,
-) -> BooleanBuffer {
-    let val_is_null = eval_is_null(dict.values().as_ref(), None);
-    let key_valid = NullBuffer::union(dict.nulls(), ancestor_nulls);
-    let len = dict.len();
-    let mut b = BooleanBufferBuilder::new(len);
-    for i in 0..len {
-        if key_valid.as_ref().is_some_and(|n| n.is_null(i)) {
-            b.append(true);
-        } else {
-            let k = dict.keys().value(i).as_usize();
-            b.append(val_is_null.value(k));
-        }
-    }
-    b.finish()
-}
-
-/// Evaluates `compiled` once on dictionary values and maps through keys.
-fn eval_dict<K: ArrowDictionaryKeyType>(
-    dict: &DictionaryArray<K>,
-    ancestor_nulls: Option<&NullBuffer>,
-    compiled: &CompiledColumnPredicate,
-) -> Result<BooleanBuffer> {
-    let val_mask = eval_column_predicate(dict.values().as_ref(), None, compiled)?;
-    let key_valid = NullBuffer::union(dict.nulls(), ancestor_nulls);
-    let null_allowed = compiled.null_allowed;
-    let len = dict.len();
-    let keys = dict.keys().values();
-    let mut b = BooleanBufferBuilder::new(len);
-    match key_valid {
-        None => {
-            for &raw_key in keys {
-                let k = raw_key.as_usize();
-                if k >= val_mask.len() {
-                    return Err(ParquetError::General(format!(
-                        "Dictionary key {k} out of bounds for dictionary of length {}",
-                        val_mask.len()
-                    )));
-                }
-                b.append(val_mask.value(k));
-            }
-        }
-        Some(valid) => {
-            for (i, &raw_key) in keys.iter().enumerate() {
-                if valid.is_null(i) {
-                    b.append(null_allowed);
-                } else {
-                    let k = raw_key.as_usize();
-                    if k >= val_mask.len() {
-                        return Err(ParquetError::General(format!(
-                            "Dictionary key {k} out of bounds for dictionary of length {}",
-                            val_mask.len()
-                        )));
-                    }
-                    b.append(val_mask.value(k));
-                }
-            }
-        }
-    }
-    Ok(b.finish())
-}
-
-/// Produces a shallow view of `array` incorporating `ancestor_nulls` without
-/// mutating original buffers.
-fn apply_ancestor_nulls(array: &ArrayRef, ancestor_nulls: Option<&NullBuffer>) -> ArrayRef {
-    let Some(ancestor) = ancestor_nulls else {
-        return Arc::clone(array);
-    };
-    if matches!(array.data_type(), DataType::Null) {
-        return Arc::clone(array);
-    }
-    let combined = NullBuffer::union(array.nulls(), Some(ancestor));
-    let data = array
-        .to_data()
-        .into_builder()
-        .nulls(combined)
-        .build()
-        .expect("applying ancestor nulls produces valid ArrayData");
-    make_array(data)
-}
-
-fn eval_ord_prim<T>(
-    array: &dyn Array,
-    ancestor_nulls: Option<&NullBuffer>,
-    null_allowed: bool,
-    pred: &OrdPred<T::Native>,
-) -> Result<BooleanBuffer>
-where
-    T: ArrowPrimitiveType,
-    T::Native: Ord + Copy,
-{
-    let a = array
-        .as_any()
-        .downcast_ref::<PrimitiveArray<T>>()
-        .expect("primitive downcast");
-    let values = a.values();
-    let nulls = WordValidity {
-        own: a.nulls(),
-        ancestor: ancestor_nulls,
-        null_allowed,
-    };
-    Ok(match pred {
-        OrdPred::Eq(rhs) => eval_words(values, nulls, |v| v == *rhs),
-        OrdPred::NotEq(rhs) => eval_words(values, nulls, |v| v != *rhs),
-        OrdPred::Range { lower, upper } => match (lower, upper) {
-            (Some(lo), Some(hi)) => eval_words(values, nulls, |v| (v >= *lo) & (v <= *hi)),
-            (Some(lo), None) => eval_words(values, nulls, |v| v >= *lo),
-            (None, Some(hi)) => eval_words(values, nulls, |v| v <= *hi),
-            (None, None) => eval_words(values, nulls, |_| true),
-        },
-        OrdPred::In(_) | OrdPred::NotIn(_) => eval_ord_slice(
-            a.len(),
-            a.nulls(),
-            ancestor_nulls,
-            null_allowed,
-            pred,
-            |i| values[i],
-        ),
+    Ok(LeafWindow {
+        column,
+        start,
+        len,
+        ancestors,
     })
 }
 
-#[derive(Clone, Copy)]
-struct WordValidity<'a> {
-    own: Option<&'a NullBuffer>,
-    ancestor: Option<&'a NullBuffer>,
-    null_allowed: bool,
-}
-
-/// Compare physical slots, then overwrite matches for logical nulls. Reading
-/// validity in chunks honors each bitmap's independent bit offset and avoids
-/// materializing a combined validity buffer just to consume it once.
-#[inline]
-fn eval_words<T: Copy>(
-    values: &[T],
-    nulls: WordValidity<'_>,
-    matches: impl Fn(T) -> bool,
-) -> BooleanBuffer {
-    let len = values.len();
-    let (blocks, tail) = values.as_chunks::<64>();
-    let mut words = Vec::with_capacity(len.div_ceil(64));
-    words.extend(blocks.iter().map(|block| comparison_word(block, &matches)));
-    if !tail.is_empty() {
-        words.push(comparison_word(tail, &matches));
-    }
-    if nulls.own.is_some() || nulls.ancestor.is_some() {
-        apply_word_validity(&mut words, nulls, len);
-    }
-    #[cfg(target_endian = "big")]
-    for word in &mut words {
-        *word = word.to_le();
-    }
-    BooleanBuffer::new(Buffer::from(words), 0, len)
-}
-
-fn apply_word_validity(words: &mut [u64], nulls: WordValidity<'_>, len: usize) {
-    let null_fill = 0u64.wrapping_sub(u64::from(nulls.null_allowed));
-    let apply = |word: &mut u64, valid: u64| {
-        *word = (*word & valid) | (null_fill & !valid);
-    };
-    match (nulls.own, nulls.ancestor) {
-        (Some(own), Some(ancestor)) => {
-            let own = own.inner().bit_chunks();
-            let ancestor = ancestor.inner().bit_chunks();
-            for ((word, x), y) in words
-                .iter_mut()
-                .zip(own.iter_padded())
-                .zip(ancestor.iter_padded())
-            {
-                apply(word, x & y);
-            }
-        }
-        (Some(valid), None) | (None, Some(valid)) => {
-            for (word, valid) in words
-                .iter_mut()
-                .zip(valid.inner().bit_chunks().iter_padded())
-            {
-                apply(word, valid);
-            }
-        }
-        (None, None) => return,
-    }
-    if !len.is_multiple_of(64) {
-        words[len / 64] &= low_bits((len % 64) as u32);
-    }
-}
-
-fn eval_ord_slice<T: Ord>(
-    len: usize,
-    own_nulls: Option<&NullBuffer>,
-    ancestor_nulls: Option<&NullBuffer>,
-    null_allowed: bool,
-    pred: &OrdPred<T>,
-    get: impl Fn(usize) -> T,
-) -> BooleanBuffer {
-    eval_rows(len, own_nulls, ancestor_nulls, null_allowed, |i| {
-        match_ord(get(i), pred)
-    })
-}
-
-fn eval_rows(
-    len: usize,
-    own_nulls: Option<&NullBuffer>,
-    ancestor_nulls: Option<&NullBuffer>,
-    null_allowed: bool,
-    matches: impl Fn(usize) -> bool,
-) -> BooleanBuffer {
-    let mut b = BooleanBufferBuilder::new(len);
-    match NullBuffer::union(own_nulls, ancestor_nulls) {
-        None => {
-            for i in 0..len {
-                b.append(matches(i));
-            }
-        }
-        Some(valid) => {
-            for i in 0..len {
-                b.append(if valid.is_null(i) {
-                    null_allowed
-                } else {
-                    matches(i)
-                });
-            }
-        }
-    }
-    b.finish()
-}
-
-// ---------------------------------------------------------------------------
-// SQL float evaluators (IEEE 754 operators directly — NEVER arrow_ord::cmp!)
-
-fn eval_float_prim<T>(
-    array: &dyn Array,
-    ancestor_nulls: Option<&NullBuffer>,
-    null_allowed: bool,
-    pred: &FloatPred<T::Native>,
-) -> Result<BooleanBuffer>
-where
-    T: ArrowPrimitiveType,
-    T::Native: PartialOrd,
-{
-    eval_float_prim_as::<T, _>(
-        array,
-        ancestor_nulls,
-        null_allowed,
-        pred,
-        std::convert::identity,
+pub(crate) fn eval_column(
+    column: &IrColumn,
+    ancestor: Option<Mask<'_>>,
+    compiled: &CompiledColumnPredicate,
+) -> Result<Bitmap> {
+    eval_predicate(
+        column,
+        0,
+        column.len(),
+        ancestor,
+        &compiled.predicate,
+        compiled.null_allowed,
     )
 }
 
-fn eval_float_prim_as<T: ArrowPrimitiveType, F: Copy + PartialOrd>(
-    array: &dyn Array,
-    ancestor_nulls: Option<&NullBuffer>,
-    null_allowed: bool,
-    pred: &FloatPred<F>,
-    convert: impl Fn(T::Native) -> F,
-) -> Result<BooleanBuffer> {
-    let a = array
-        .as_any()
-        .downcast_ref::<PrimitiveArray<T>>()
-        .expect("primitive downcast");
-    let values = a.values();
-    let nulls = WordValidity {
-        own: a.nulls(),
-        ancestor: ancestor_nulls,
-        null_allowed,
+impl LeafWindow<'_> {
+    pub(crate) fn ancestor_mask(&self) -> Option<Mask<'_>> {
+        self.ancestors.as_ref().map(Ancestors::mask)
+    }
+
+    pub(crate) fn eval(&self, compiled: &CompiledColumnPredicate) -> Result<Bitmap> {
+        eval_predicate(
+            self.column,
+            self.start,
+            self.len,
+            self.ancestor_mask(),
+            &compiled.predicate,
+            compiled.null_allowed,
+        )
+    }
+}
+
+/// Evaluates a callback on `start..start + len`, with `ancestor` in that
+/// window's coordinates. A proper slice or an ancestor mask with nulls needs
+/// shared input storage: the callback gets a shallow column with its own
+/// window and validity, leaving the decoder's original column intact.
+pub(crate) fn eval_column_evaluator(
+    column: &IrColumn,
+    data_type: &DataType,
+    start: usize,
+    len: usize,
+    ancestor: Option<Mask<'_>>,
+    evaluator: &dyn IrColumnEvaluator,
+) -> Result<Bitmap> {
+    let own = validity(column, start, len)?;
+    if ancestor.is_some_and(|v| v.len() != len) {
+        return Err(layout_error());
+    }
+    let ancestor = ancestor.filter(|v| v.null_count() != 0);
+    let overlay = ancestor.filter(|_| !matches!(column.data(), C::Null));
+    let effective = if start != 0 || len != column.len() || overlay.is_some() {
+        let shared = column.clone_shared();
+        debug_assert!(
+            shared.is_ok(),
+            "callback window input must have shared storage"
+        );
+        let window = shared?.slice(start, len)?;
+        Some(match overlay {
+            Some(v) => apply_ancestor(window, v)?,
+            None => window,
+        })
+    } else {
+        None
     };
-    Ok(match pred {
-        FloatPred::Eq(rhs) => eval_words(values, nulls, |v| convert(v) == *rhs),
-        FloatPred::NotEq(rhs) => eval_words(values, nulls, |v| convert(v) != *rhs),
-        // An ordered comparison fails for NaN even when the other bound is absent.
-        FloatPred::Range { lower, upper } => match (lower, upper) {
-            (Some((lo, true)), Some((hi, true))) => eval_words(values, nulls, |v| {
-                let v = convert(v);
-                (v >= *lo) & (v <= *hi)
-            }),
-            (Some((lo, true)), Some((hi, false))) => eval_words(values, nulls, |v| {
-                let v = convert(v);
-                (v >= *lo) & (v < *hi)
-            }),
-            (Some((lo, false)), Some((hi, true))) => eval_words(values, nulls, |v| {
-                let v = convert(v);
-                (v > *lo) & (v <= *hi)
-            }),
-            (Some((lo, false)), Some((hi, false))) => eval_words(values, nulls, |v| {
-                let v = convert(v);
-                (v > *lo) & (v < *hi)
-            }),
-            (Some((lo, true)), None) => eval_words(values, nulls, |v| convert(v) >= *lo),
-            (Some((lo, false)), None) => eval_words(values, nulls, |v| convert(v) > *lo),
-            (None, Some((hi, true))) => eval_words(values, nulls, |v| convert(v) <= *hi),
-            (None, Some((hi, false))) => eval_words(values, nulls, |v| convert(v) < *hi),
-            (None, None) => eval_words(values, nulls, |v| {
-                let v = convert(v);
-                v.partial_cmp(&v).is_some()
-            }),
-        },
-        FloatPred::In(set) => eval_rows(a.len(), a.nulls(), ancestor_nulls, null_allowed, |i| {
-            set.contains(&convert(values[i]))
-        }),
-        FloatPred::NotIn(set) => eval_rows(a.len(), a.nulls(), ancestor_nulls, null_allowed, |i| {
-            !set.contains(&convert(values[i]))
-        }),
+    let pass = evaluator.evaluate(effective.as_ref().unwrap_or(column), data_type)?;
+    check_mask_len(&pass, len)?;
+    let fill = if evaluator.null_matches() {
+        u64::MAX
+    } else {
+        0
+    };
+    if matches!(column.data(), C::Dictionary { .. }) {
+        let is_null = eval_predicate(column, start, len, ancestor, &TypedPredicate::IsNull, false)?;
+        if is_null.count_set() == 0 {
+            return Ok(pass);
+        }
+        return Ok(pack_words(
+            len,
+            words(Some(pass.mask()))
+                .zip(words(Some(is_null.mask())))
+                .map(|(p, n)| (p & !n) | (fill & n)),
+        ));
+    }
+    if matches!(column.data(), C::Null) {
+        return Ok(constant(len, fill != 0));
+    }
+    let valid = Validity {
+        own,
+        ancestor,
+        null_allowed: fill != 0,
+    };
+    if valid.own.is_none() && valid.ancestor.is_none() {
+        Ok(pass)
+    } else {
+        Ok(valid.apply(len, words(Some(pass.mask()))))
+    }
+}
+
+fn apply_ancestor(column: IrColumn, ancestor: Mask<'_>) -> Result<IrColumn> {
+    let (data, offset, len, own) = column.into_parts();
+    let valid = Validity {
+        own: own.as_ref().map(IrNulls::mask),
+        ancestor: Some(ancestor),
+        null_allowed: false,
+    };
+    if let C::Dictionary { keys, values } = data {
+        let (keys, key_at, _, key_valid) = keys.slice(offset, len)?.into_parts();
+        let combined = pack_words(
+            len,
+            valid
+                .words()
+                .zip(words(key_valid.as_ref().map(IrNulls::mask)))
+                .map(|(a, b)| a & b),
+        );
+        let keys = IrColumn::new(
+            keys,
+            key_at,
+            len,
+            Some(IrNulls::from_valid_bits(combined).into_shared()),
+        )?;
+        return Ok(IrColumn::new(
+            C::Dictionary {
+                keys: Box::new(keys),
+                values,
+            },
+            0,
+            len,
+            None,
+        )?);
+    }
+    let combined = pack_words(len, valid.words());
+    Ok(IrColumn::new(
+        data,
+        offset,
+        len,
+        Some(IrNulls::from_valid_bits(combined).into_shared()),
+    )?)
+}
+
+pub(crate) fn eval_batch_evaluator(
+    batch: &IrBatch,
+    evaluator: &dyn IrBatchEvaluator,
+) -> Result<Bitmap> {
+    let pass = evaluator.evaluate(batch)?;
+    check_mask_len(&pass, batch.row_count())?;
+    Ok(pass)
+}
+
+fn check_mask_len(pass: &Bitmap, expected: usize) -> Result<()> {
+    if pass.len() != expected {
+        return Err(ParquetError::InvalidInput(format!(
+            "Predicate returned {} rows, expected {expected}",
+            pass.len()
+        )));
+    }
+    Ok(())
+}
+
+fn layout_error() -> ParquetError {
+    ParquetError::General("Filter input does not match its native column layout".into())
+}
+
+fn validity(column: &IrColumn, start: usize, len: usize) -> Result<Option<Mask<'_>>> {
+    let end = start.checked_add(len).ok_or_else(layout_error)?;
+    if end > column.len() {
+        return Err(layout_error());
+    }
+    Ok(match column.nulls() {
+        Some(v) if v.null_count() != 0 => Some(v.mask().window(start, len)?),
+        _ => None,
     })
 }
 
-// ---------------------------------------------------------------------------
-// Bytes / Utf8 evaluator
+fn words(mask: Option<Mask<'_>>) -> impl Iterator<Item = u64> + use<'_> {
+    let mut chunks = mask.map(|m| {
+        let chunks = BitChunks::new(m.bytes(), m.offset(), m.len());
+        chunks
+            .iter()
+            .chain(std::iter::once(chunks.remainder_bits()))
+    });
+    std::iter::from_fn(move || {
+        Some(
+            chunks
+                .as_mut()
+                .map_or(u64::MAX, |it| it.next().unwrap_or(0)),
+        )
+    })
+}
 
-#[inline]
-pub(super) fn eval_bytes_pred(val: &[u8], pred: &BytesPred) -> bool {
+fn pack_words(len: usize, words: impl Iterator<Item = u64>) -> Bitmap {
+    let mut builder = BitBufferBuilder::new(len);
+    for (start, word) in (0..len).step_by(64).zip(words) {
+        builder.append_word(word, 64.min(len - start));
+    }
+    builder.finish_bitmap()
+}
+
+fn constant(len: usize, pass: bool) -> Bitmap {
+    let mut builder = BitBufferBuilder::new(len);
+    builder.append_n(len, pass);
+    builder.finish_bitmap()
+}
+
+#[derive(Copy, Clone)]
+struct Validity<'a> {
+    own: Option<Mask<'a>>,
+    ancestor: Option<Mask<'a>>,
+    null_allowed: bool,
+}
+
+impl Validity<'_> {
+    fn words(self) -> impl Iterator<Item = u64> {
+        words(self.own)
+            .zip(words(self.ancestor))
+            .map(|(a, b)| a & b)
+    }
+
+    fn at(self, row: usize) -> bool {
+        self.own.is_none_or(|v| v.is_valid(row)) && self.ancestor.is_none_or(|v| v.is_valid(row))
+    }
+
+    fn apply(self, len: usize, pass: impl Iterator<Item = u64>) -> Bitmap {
+        if self.own.is_none() && self.ancestor.is_none() {
+            return pack_words(len, pass);
+        }
+        let null_fill = if self.null_allowed { u64::MAX } else { 0 };
+        pack_words(
+            len,
+            pass.zip(self.words())
+                .map(|(pass, valid)| (pass & valid) | (null_fill & !valid)),
+        )
+    }
+
+    fn rows(self, len: usize, matches: impl Fn(usize) -> Result<bool>) -> Result<Bitmap> {
+        let mut builder = BitBufferBuilder::new(len);
+        for i in 0..len {
+            builder.append(if self.at(i) {
+                matches(i)?
+            } else {
+                self.null_allowed
+            });
+        }
+        Ok(builder.finish_bitmap())
+    }
+}
+
+fn slice<T: Scalar>(values: &Values<T>, offset: usize, len: usize) -> Result<&[T]> {
+    values
+        .as_slice()?
+        .get(offset..offset + len)
+        .ok_or_else(layout_error)
+}
+
+fn scale_ord_pred_days_to_ms(pred: &OrdPred<i32>) -> OrdPred<i64> {
+    let scale = |d: i32| i64::from(d) * MS_PER_DAY_I64;
     match pred {
-        BytesPred::Eq(rhs) => val == rhs.as_ref(),
-        BytesPred::NotEq(rhs) => val != rhs.as_ref(),
-        BytesPred::Range { lower, upper } => match_bytes_range(val, lower.as_ref(), upper.as_ref()),
-        BytesPred::In(set) => set.binary_search_by(|b| b.as_ref().cmp(val)).is_ok(),
-        BytesPred::NotIn(set) => set.binary_search_by(|b| b.as_ref().cmp(val)).is_err(),
-        BytesPred::StartsWith(prefix) => val.starts_with(prefix.as_ref()),
-        BytesPred::EndsWith(suffix) => val.ends_with(suffix.as_ref()),
+        OrdPred::Eq(d) => OrdPred::Eq(scale(*d)),
+        OrdPred::NotEq(d) => OrdPred::NotEq(scale(*d)),
+        OrdPred::Range { lower, upper } => OrdPred::Range {
+            lower: lower.map(scale),
+            upper: upper.map(scale),
+        },
+        OrdPred::In(ds) => OrdPred::In(ds.iter().copied().map(scale).collect()),
+        OrdPred::NotIn(ds) => OrdPred::NotIn(ds.iter().copied().map(scale).collect()),
     }
 }
 
 #[inline]
-fn match_bytes_range(
-    val: &[u8],
-    lower: Option<&(bytes::Bytes, bool)>,
-    upper: Option<&(bytes::Bytes, bool)>,
-) -> bool {
-    let lo_ok = match lower {
-        None => true,
-        Some((lo, true)) => val >= lo.as_ref(),
-        Some((lo, false)) => val > lo.as_ref(),
-    };
-    let hi_ok = match upper {
-        None => true,
-        Some((hi, true)) => val <= hi.as_ref(),
-        Some((hi, false)) => val < hi.as_ref(),
-    };
-    lo_ok && hi_ok
+fn comparison_word<T: Copy>(values: &[T], matches: &impl Fn(T) -> bool) -> u64 {
+    values
+        .iter()
+        .enumerate()
+        .fold(0, |word, (i, &v)| word | (u64::from(matches(v)) << i))
 }
 
-fn eval_byte_array<T: ByteArrayType>(
-    array: &GenericByteArray<T>,
-    ancestor: Option<&NullBuffer>,
-    null_allowed: bool,
-    pred: &BytesPred,
-) -> BooleanBuffer
-where
-    T::Native: AsRef<[u8]>,
-{
-    let nulls = WordValidity {
-        own: array.nulls(),
-        ancestor,
-        null_allowed,
-    };
-    if let Some(want_empty) = empty_comparison(pred) {
-        // The offsets are already sliced to this window (including the
-        // terminal offset), so comparing neighbors doesn't touch value bytes.
-        let offsets = array.value_offsets();
-        return eval_byte_matches(array.len(), nulls, |i| {
-            (offsets[i] == offsets[i + 1]) == want_empty
-        });
+#[inline]
+fn match_ord<T: Ord>(v: T, pred: &OrdPred<T>) -> bool {
+    match pred {
+        OrdPred::Eq(rhs) => v == *rhs,
+        OrdPred::NotEq(rhs) => v != *rhs,
+        OrdPred::Range { lower, upper } => {
+            lower.as_ref().is_none_or(|lo| v >= *lo) && upper.as_ref().is_none_or(|hi| v <= *hi)
+        }
+        OrdPred::In(set) => set.binary_search(&v).is_ok(),
+        OrdPred::NotIn(set) => set.binary_search(&v).is_err(),
     }
-    eval_bytes_slice(array.len(), nulls, pred, |i| array.value(i).as_ref())
 }
 
-fn eval_byte_views<T: ByteViewType + ?Sized>(
-    array: &GenericByteViewArray<T>,
-    ancestor: Option<&NullBuffer>,
-    null_allowed: bool,
-    pred: &BytesPred,
-) -> BooleanBuffer
-where
-    T::Native: AsRef<[u8]>,
-{
-    let nulls = WordValidity {
-        own: array.nulls(),
-        ancestor,
-        null_allowed,
-    };
-    if let Some(want_empty) = empty_comparison(pred) {
-        // Inline and external views both store byte length in the low 32 bits.
-        return eval_words(array.views(), nulls, |v| {
-            ((v & u128::from(u32::MAX)) == 0) == want_empty
-        });
+fn eval_ord<T: Ord + Copy>(values: &[T], valid: Validity<'_>, predicate: &OrdPred<T>) -> Bitmap {
+    // Pick the comparison once for the entire slice, not once per slot.
+    match predicate {
+        OrdPred::Eq(v) => compare_words(values, valid, |x| x == *v),
+        OrdPred::NotEq(v) => compare_words(values, valid, |x| x != *v),
+        OrdPred::Range {
+            lower: Some(lo),
+            upper: Some(hi),
+        } => compare_words(values, valid, |x| (x >= *lo) & (x <= *hi)),
+        OrdPred::Range {
+            lower: Some(lo),
+            upper: None,
+        } => compare_words(values, valid, |x| x >= *lo),
+        OrdPred::Range {
+            lower: None,
+            upper: Some(hi),
+        } => compare_words(values, valid, |x| x <= *hi),
+        OrdPred::Range {
+            lower: None,
+            upper: None,
+        } => compare_words(values, valid, |_| true),
+        OrdPred::In(set) => compare_words(values, valid, |x| set.binary_search(&x).is_ok()),
+        OrdPred::NotIn(set) => compare_words(values, valid, |x| set.binary_search(&x).is_err()),
     }
-    eval_bytes_slice(array.len(), nulls, pred, |i| array.value(i).as_ref())
+}
+
+fn compare_words<T: Copy>(
+    values: &[T],
+    valid: Validity<'_>,
+    matches: impl Fn(T) -> bool,
+) -> Bitmap {
+    let (blocks, tail) = values.as_chunks::<64>();
+    valid.apply(
+        values.len(),
+        blocks
+            .iter()
+            .map(|block| comparison_word(block, &matches))
+            .chain((!tail.is_empty()).then(|| comparison_word(tail, &matches))),
+    )
+}
+
+fn eval_float<T: PartialOrd, U: Copy>(
+    values: &[U],
+    valid: Validity<'_>,
+    p: &FloatPred<T>,
+    map: impl Fn(U) -> T,
+) -> Bitmap {
+    macro_rules! cmp {
+        ($f:expr) => {
+            compare_words(values, valid, |x| ($f)(map(x)))
+        };
+    }
+    match p {
+        FloatPred::Eq(v) => cmp!(|x| x == *v),
+        FloatPred::NotEq(v) => cmp!(|x| x != *v),
+        FloatPred::Range { lower, upper } => match (lower, upper) {
+            (Some((lo, true)), Some((hi, true))) => cmp!(|x| (x >= *lo) & (x <= *hi)),
+            (Some((lo, true)), Some((hi, false))) => cmp!(|x| (x >= *lo) & (x < *hi)),
+            (Some((lo, false)), Some((hi, true))) => cmp!(|x| (x > *lo) & (x <= *hi)),
+            (Some((lo, false)), Some((hi, false))) => cmp!(|x| (x > *lo) & (x < *hi)),
+            (Some((lo, true)), None) => cmp!(|x| x >= *lo),
+            (Some((lo, false)), None) => cmp!(|x| x > *lo),
+            (None, Some((hi, true))) => cmp!(|x| x <= *hi),
+            (None, Some((hi, false))) => cmp!(|x| x < *hi),
+            (None, None) => cmp!(|x: T| x.partial_cmp(&x).is_some()),
+        },
+        FloatPred::In(set) => cmp!(|x| set.contains(&x)),
+        FloatPred::NotIn(set) => cmp!(|x| !set.contains(&x)),
+    }
 }
 
 fn empty_comparison(pred: &BytesPred) -> Option<bool> {
     match pred {
-        BytesPred::Eq(rhs) if rhs.is_empty() => Some(true),
-        BytesPred::NotEq(rhs) if rhs.is_empty() => Some(false),
+        BytesPred::Eq(bytes) if bytes.is_empty() => Some(true),
+        BytesPred::NotEq(bytes) if bytes.is_empty() => Some(false),
         _ => None,
     }
 }
 
-fn eval_bytes_slice<'a>(
-    len: usize,
-    nulls: WordValidity<'_>,
+fn eval_offsets<O: Copy + PartialEq + TryInto<usize>>(
+    offsets: &[O],
+    values: &[u8],
+    valid: Validity<'_>,
     pred: &BytesPred,
-    get: impl Fn(usize) -> &'a [u8],
-) -> BooleanBuffer {
-    match pred {
-        BytesPred::Eq(rhs) => eval_byte_matches(len, nulls, |i| get(i) == rhs.as_ref()),
-        BytesPred::NotEq(rhs) => eval_byte_matches(len, nulls, |i| get(i) != rhs.as_ref()),
-        BytesPred::Range { lower, upper } => eval_byte_matches(len, nulls, |i| {
-            match_bytes_range(get(i), lower.as_ref(), upper.as_ref())
-        }),
-        BytesPred::In(set) => eval_byte_matches(len, nulls, |i| {
-            let val = get(i);
-            set.binary_search_by(|b| b.as_ref().cmp(val)).is_ok()
-        }),
-        BytesPred::NotIn(set) => eval_byte_matches(len, nulls, |i| {
-            let val = get(i);
-            set.binary_search_by(|b| b.as_ref().cmp(val)).is_err()
-        }),
-        BytesPred::StartsWith(prefix) => {
-            eval_byte_matches(len, nulls, |i| get(i).starts_with(prefix))
+) -> Result<Bitmap> {
+    let len = offsets.len() - 1;
+    let (starts, ends) = (&offsets[..len], &offsets[1..]);
+    if let Some(want_empty) = empty_comparison(pred) {
+        return Ok(valid.apply(
+            len,
+            (0..len).step_by(64).map(|start| {
+                let end = (start + 64).min(len);
+                starts[start..end]
+                    .iter()
+                    .zip(&ends[start..end])
+                    .enumerate()
+                    .fold(0, |w, (i, (lo, hi))| {
+                        w | (u64::from((lo == hi) == want_empty) << i)
+                    })
+            }),
+        ));
+    }
+    eval_bytes(len, valid, pred, |i| {
+        let start = starts[i].try_into().map_err(|_| layout_error())?;
+        let end = ends[i].try_into().map_err(|_| layout_error())?;
+        values.get(start..end).ok_or_else(layout_error)
+    })
+}
+
+fn eval_views(
+    views: &[u128],
+    buffers: &[Values<u8>],
+    valid: Validity<'_>,
+    pred: &BytesPred,
+) -> Result<Bitmap> {
+    if let Some(want_empty) = empty_comparison(pred) {
+        return Ok(compare_words(views, valid, |v| {
+            (v as u32 == 0) == want_empty
+        }));
+    }
+    eval_bytes(views.len(), valid, pred, |i| {
+        let view = &views[i];
+        let len = *view as u32 as usize;
+        if len <= 12 {
+            #[cfg(target_endian = "little")]
+            return Ok(&Scalar::as_bytes(std::slice::from_ref(view))[4..4 + len]);
+            #[cfg(target_endian = "big")]
+            return Ok(ViewBytes::Inline(view.to_le_bytes(), len));
         }
-        BytesPred::EndsWith(suffix) => eval_byte_matches(len, nulls, |i| get(i).ends_with(suffix)),
+        let buffer = ((*view >> 64) as u32) as usize;
+        let start = ((*view >> 96) as u32) as usize;
+        let end = start.checked_add(len).ok_or_else(layout_error)?;
+        let b = buffers
+            .get(buffer)
+            .and_then(|v| v.bytes().get(start..end))
+            .ok_or_else(layout_error)?;
+        #[cfg(target_endian = "big")]
+        let b = ViewBytes::Borrowed(b);
+        Ok(b)
+    })
+}
+
+#[cfg(target_endian = "big")]
+enum ViewBytes<'a> {
+    Inline([u8; 16], usize),
+    Borrowed(&'a [u8]),
+}
+
+#[cfg(target_endian = "big")]
+impl AsRef<[u8]> for ViewBytes<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Inline(view, len) => &view[4..4 + *len],
+            Self::Borrowed(bytes) => bytes,
+        }
+    }
+}
+
+fn eval_bytes<T: AsRef<[u8]>>(
+    len: usize,
+    valid: Validity<'_>,
+    pred: &BytesPred,
+    get: impl Fn(usize) -> Result<T>,
+) -> Result<Bitmap> {
+    // Dispatch once per column window. Each predicate runs a word loop
+    // specialized for the storage layout and the comparison.
+    macro_rules! compare {
+        ($test:expr) => {
+            eval_byte_matches(len, valid, |i| Ok(($test)(get(i)?.as_ref())))
+        };
+    }
+    match pred {
+        BytesPred::Eq(rhs) => compare!(|b: &[u8]| b == rhs.as_ref()),
+        BytesPred::NotEq(rhs) => compare!(|b: &[u8]| b != rhs.as_ref()),
+        BytesPred::StartsWith(prefix) => compare!(|b: &[u8]| b.starts_with(prefix)),
+        BytesPred::EndsWith(suffix) => compare!(|b: &[u8]| b.ends_with(suffix)),
+        BytesPred::In(set) => {
+            compare!(|b: &[u8]| set.binary_search_by(|v| v.as_ref().cmp(b)).is_ok())
+        }
+        BytesPred::NotIn(set) => {
+            compare!(|b: &[u8]| set.binary_search_by(|v| v.as_ref().cmp(b)).is_err())
+        }
+        BytesPred::Range { lower, upper } => compare!(|b: &[u8]| {
+            lower.as_ref().is_none_or(|(lo, inc)| {
+                if *inc {
+                    b >= lo.as_ref()
+                } else {
+                    b > lo.as_ref()
+                }
+            }) && upper.as_ref().is_none_or(|(hi, inc)| {
+                if *inc {
+                    b <= hi.as_ref()
+                } else {
+                    b < hi.as_ref()
+                }
+            })
+        }),
     }
 }
 
 #[inline]
 fn eval_byte_matches(
     len: usize,
-    nulls: WordValidity<'_>,
-    matches: impl Fn(usize) -> bool,
-) -> BooleanBuffer {
-    let pack = |start, count| {
-        (0..count).fold(0, |word, bit| {
-            word | (u64::from(matches(start + bit)) << bit)
-        })
+    valid: Validity<'_>,
+    matches: impl Fn(usize) -> Result<bool>,
+) -> Result<Bitmap> {
+    let mut builder = BitBufferBuilder::new(len);
+    let null_fill = if valid.null_allowed { u64::MAX } else { 0 };
+    for (start, valid) in (0..len).step_by(64).zip(valid.words()) {
+        let count = (len - start).min(64);
+        let bits = u64::MAX >> (64 - count);
+        let valid = valid & bits;
+        let mut word = 0;
+        if valid == bits {
+            for i in 0..count {
+                word |= u64::from(matches(start + i)?) << i;
+            }
+        } else {
+            // A null slot need not have a readable offset or view. Visit
+            // only the live positions and fill the nulls in one operation.
+            let mut active = valid;
+            while active != 0 {
+                let i = active.trailing_zeros();
+                active &= active - 1;
+                word |= u64::from(matches(start + i as usize)?) << i;
+            }
+        }
+        builder.append_word(word | (!valid & null_fill), count);
+    }
+    Ok(builder.finish_bitmap())
+}
+
+fn eval_predicate(
+    column: &IrColumn,
+    start: usize,
+    len: usize,
+    ancestor: Option<Mask<'_>>,
+    pred: &TypedPredicate,
+    null_allowed: bool,
+) -> Result<Bitmap> {
+    use TypedPredicate as P;
+    match pred {
+        P::AlwaysTrue => return Ok(constant(len, true)),
+        P::AlwaysFalse => return Ok(constant(len, false)),
+        P::IsNotNull if null_allowed => return Ok(constant(len, true)),
+        _ => {}
+    }
+    let valid = Validity {
+        own: validity(column, start, len)?,
+        ancestor,
+        null_allowed,
     };
-    let full = len / 64;
-    let tail = len % 64;
-    let mut words = Vec::with_capacity(len.div_ceil(64));
-    words.extend((0..full).map(|i| pack(i * 64, 64)));
-    if tail != 0 {
-        words.push(pack(full * 64, tail));
+    let offset = column.offset() + start;
+    if let C::Dictionary { keys, values } = column.data() {
+        let pass = eval_predicate(values, 0, values.len(), None, pred, null_allowed)?;
+        return map_dictionary(
+            keys,
+            offset,
+            len,
+            valid,
+            &pass,
+            matches!(pred, P::IsNull) || null_allowed,
+        );
     }
-    // Arrow byte values at null slots are well-defined; replace their results
-    // with null_allowed, honoring both independently sliced validity bitmaps.
-    if nulls.own.is_some() || nulls.ancestor.is_some() {
-        apply_word_validity(&mut words, nulls, len);
+    if matches!(column.data(), C::Null) {
+        return Ok(constant(len, matches!(pred, P::IsNull) || null_allowed));
     }
-    #[cfg(target_endian = "big")]
-    for word in &mut words {
-        *word = word.to_le();
+    macro_rules! lanes {
+        ($v:expr, $p:expr) => {
+            eval_ord(slice($v, offset, len)?, valid, $p)
+        };
     }
-    BooleanBuffer::new(Buffer::from(words), 0, len)
+    Ok(match (pred, column.data()) {
+        (P::IsNull, _) => pack_words(len, valid.words().map(|word| !word)),
+        (P::IsNotNull, _) => pack_words(len, valid.words()),
+        (P::Bool(p), C::Boolean(v)) => {
+            valid.rows(len, |i| Ok(match_ord(get_bit(v.bytes(), offset + i), p)))?
+        }
+        (P::Int8(p), C::Int8(v)) => lanes!(v, p),
+        (P::Int16(p), C::Int16(v)) => lanes!(v, p),
+        (P::Int32(p), C::Int32(v) | C::YearMonth(v)) | (P::Decimal32(p), C::Int32(v)) => {
+            lanes!(v, p)
+        }
+        (P::Int64(p) | P::Decimal64(p), C::Int64(v)) => lanes!(v, p),
+        (P::Date64FromDays(p), C::Int64(v)) => lanes!(v, &scale_ord_pred_days_to_ms(p)),
+        (P::UInt8(p), C::UInt8(v)) => lanes!(v, p),
+        (P::UInt16(p), C::UInt16(v)) => lanes!(v, p),
+        (P::UInt32(p), C::UInt32(v)) => lanes!(v, p),
+        (P::UInt64(p), C::UInt64(v)) => lanes!(v, p),
+        (P::Float16(p), C::Float16(v)) => {
+            eval_float(slice(v, offset, len)?, valid, p, F16::from_bits)
+        }
+        (P::Float32(p), C::Float32(v)) => eval_float(slice(v, offset, len)?, valid, p, |x| x),
+        (P::Float64(p), C::Float64(v)) => eval_float(slice(v, offset, len)?, valid, p, |x| x),
+        (P::Decimal128(p), C::Decimal128(v)) => lanes!(v, p),
+        (P::Decimal256(p), C::Decimal256(v)) => lanes!(v, p),
+        (P::Bytes(p), C::Binary { offsets, values }) => {
+            let size = len.checked_add(1).ok_or_else(layout_error)?;
+            let values = values.bytes();
+            match offsets {
+                Offsets::I32(o) => eval_offsets(slice(o, offset, size)?, values, valid, p)?,
+                Offsets::I64(o) => eval_offsets(slice(o, offset, size)?, values, valid, p)?,
+            }
+        }
+        (P::Bytes(p), C::View { views, buffers }) => {
+            eval_views(slice(views, offset, len)?, buffers, valid, p)?
+        }
+        (P::Bytes(p), C::FixedSizeBinary { width, values }) => {
+            if let Some(want_empty) = empty_comparison(p) {
+                let pass = (u64::from((*width == 0) == want_empty)).wrapping_neg();
+                return Ok(valid.apply(len, std::iter::repeat(pass)));
+            }
+            let values = values.bytes();
+            eval_bytes(len, valid, p, |i| {
+                let at = (offset + i) * width;
+                Ok(&values[at..at + width])
+            })?
+        }
+        (P::Bytes(p), C::DayTime(v)) => {
+            let values = slice(v, offset, len)?;
+            eval_bytes(len, valid, p, |i| {
+                let mut bytes = [0; 8];
+                bytes[..4].copy_from_slice(&values[i].days.to_le_bytes());
+                bytes[4..].copy_from_slice(&values[i].milliseconds.to_le_bytes());
+                Ok(bytes)
+            })?
+        }
+        _ => return Err(layout_error()),
+    })
+}
+
+fn map_dictionary(
+    keys: &IrColumn,
+    offset: usize,
+    len: usize,
+    outer: Validity<'_>,
+    pass: &Bitmap,
+    null_passes: bool,
+) -> Result<Bitmap> {
+    let mask = pass.mask();
+    let key_valid = validity(keys, offset, len)?;
+    let at = keys.offset() + offset;
+    macro_rules! map {
+        ($v:expr) => {{
+            let keys = slice($v, at, len)?;
+            let mut out = BitBufferBuilder::new(len);
+            for (i, &key) in keys.iter().enumerate() {
+                let pass = if outer.at(i) && key_valid.is_none_or(|m| m.is_valid(i)) {
+                    let key = usize::try_from(key).map_err(|_| layout_error())?;
+                    if key >= mask.len() {
+                        return Err(layout_error());
+                    }
+                    mask.is_valid(key)
+                } else {
+                    null_passes
+                };
+                out.append(pass);
+            }
+            out.finish_bitmap()
+        }};
+    }
+    Ok(match keys.data() {
+        C::Int8(v) => map!(v),
+        C::Int16(v) => map!(v),
+        C::Int32(v) => map!(v),
+        C::Int64(v) => map!(v),
+        C::UInt8(v) => map!(v),
+        C::UInt16(v) => map!(v),
+        C::UInt32(v) => map!(v),
+        C::UInt64(v) => map!(v),
+        _ => return Err(layout_error()),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
+    use par1_ir::schema::Schema;
+    use std::sync::Arc;
 
-    use crate::filter::compile::{PruningCapabilities, ResolvedTarget};
-    use half::f16 as F16;
+    fn bits(input: impl IntoIterator<Item = bool>) -> Bitmap {
+        let mut b = BitBufferBuilder::new(0);
+        for pass in input {
+            b.append(pass);
+        }
+        b.finish_bitmap()
+    }
+
+    fn valid(input: impl IntoIterator<Item = bool>) -> Option<IrNulls> {
+        Some(IrNulls::from_valid_bits(bits(input)))
+    }
+
+    fn actual(bitmap: &Bitmap) -> Vec<bool> {
+        let mask = bitmap.mask();
+        (0..mask.len()).map(|i| mask.is_valid(i)).collect()
+    }
 
     #[test]
-    fn byte_masks_match_row_evaluation_on_sliced_arrays() {
-        let pattern = [
-            Some(""),
-            Some("é"),
-            None,
-            Some("a long external view"),
-            Some("ab"),
-        ];
-        let text: Vec<_> = (0..149)
-            .map(|i| pattern[(i ^ (i / 7)) % pattern.len()])
-            .collect();
-        let bytes = || text.iter().map(|s| s.map(str::as_bytes));
-        let arrays: Vec<ArrayRef> = vec![
-            Arc::new(StringArray::from_iter(text.iter().copied())),
-            Arc::new(LargeStringArray::from_iter(text.iter().copied())),
-            Arc::new(StringViewArray::from_iter(text.iter().copied())),
-            Arc::new(BinaryArray::from_iter(bytes())),
-            Arc::new(LargeBinaryArray::from_iter(bytes())),
-            Arc::new(BinaryViewArray::from_iter(bytes())),
-        ];
-        let b = Bytes::from_static;
-        let preds = [
-            BytesPred::Eq(Bytes::new()),
-            BytesPred::NotEq(Bytes::new()),
-            BytesPred::Eq(b(b"ab")),
-            BytesPred::NotEq(b(b"ab")),
-            BytesPred::Range {
-                lower: Some((b(b"a"), false)),
-                upper: Some((b(b"ab"), true)),
+    fn primitive_words_preserve_independent_bitmap_windows() {
+        let len = 137;
+        let own = bits((0..len + 3).map(|i| i % 5 != 0))
+            .slice(3, len)
+            .unwrap();
+        let ancestor = bits((0..len + 7).map(|i| i % 11 != 0))
+            .slice(7, len)
+            .unwrap();
+        let column = IrColumn::new(
+            C::Int32(Values::Owned((0..200).collect())),
+            13,
+            len,
+            Some(IrNulls::from_valid_bits(own)),
+        )
+        .unwrap();
+        let pred = TypedPredicate::Int32(OrdPred::Range {
+            lower: Some(22),
+            upper: Some(110),
+        });
+        for null_passes in [false, true] {
+            let pass =
+                eval_predicate(&column, 0, len, Some(ancestor.mask()), &pred, null_passes).unwrap();
+            let expected: Vec<_> = (0..len)
+                .map(|i| {
+                    if (i + 3) % 5 == 0 || (i + 7) % 11 == 0 {
+                        null_passes
+                    } else {
+                        (22..=110).contains(&(i + 13))
+                    }
+                })
+                .collect();
+            assert_eq!(actual(&pass), expected);
+            assert_eq!(
+                pass.count_set(),
+                expected.into_iter().filter(|&x| x).count()
+            );
+        }
+    }
+
+    #[test]
+    fn byte_lanes_use_windowed_words_for_empty_and_nonempty_comparisons() {
+        use bytes::Bytes;
+        use par1_kernel::plain::decode_bytes::view_of;
+
+        let pattern: [&[u8]; 4] = [b"", b"x", b"long non-inline value", b"xyz"];
+        let rows = 180;
+        let mut ends = vec![0];
+        let mut values = Vec::new();
+        let mut views = Vec::new();
+        for i in 0..rows {
+            let value = pattern[i % pattern.len()];
+            views.push(view_of(value, 0, values.len() as u32));
+            values.extend_from_slice(value);
+            ends.push(values.len() as i32);
+        }
+        let layouts = [
+            C::Binary {
+                offsets: Offsets::I32(Values::Owned(ends.clone())),
+                values: Values::Owned(values.clone()),
             },
-            BytesPred::In(vec![Bytes::new(), b(b"ab")]),
-            BytesPred::NotIn(vec![Bytes::new(), b(b"ab")]),
-            BytesPred::StartsWith(b(b"a")),
-            BytesPred::EndsWith(b(b"view")),
+            C::Binary {
+                offsets: Offsets::I64(Values::Owned(ends.into_iter().map(i64::from).collect())),
+                values: Values::Owned(values.clone()),
+            },
+            C::View {
+                views: Values::Owned(views),
+                buffers: vec![Values::Owned(values)],
+            },
         ];
-        let parent = NullBuffer::new((0..149).map(|i| i % 7 != 1).collect());
-        for array in arrays {
-            for pred in &preds {
-                let mut compiled = CompiledColumnPredicate {
-                    target: ResolvedTarget {
-                        leaf: 0,
-                        data_type: par1_arrow::type_from_arrow_checked(array.data_type()).unwrap(),
-                        lossy: None,
+        for layout in layouts {
+            let own = bits((0..156).map(|i| i % 11 != 0)).slice(4, 151).unwrap();
+            let ancestor = bits((0..154).map(|i| i % 7 != 0));
+            let col = IrColumn::new(layout, 9, 151, Some(IrNulls::from_valid_bits(own))).unwrap();
+            let b = Bytes::from_static;
+            type Case = (BytesPred, fn(&[u8]) -> bool);
+            let cases: [Case; 9] = [
+                (BytesPred::Eq(Bytes::new()), <[u8]>::is_empty),
+                (BytesPred::NotEq(Bytes::new()), |v| !v.is_empty()),
+                (BytesPred::Eq(b(b"xyz")), |v| v == b"xyz"),
+                (BytesPred::NotEq(b(b"xyz")), |v| v != b"xyz"),
+                (BytesPred::StartsWith(b(b"x")), |v| v.starts_with(b"x")),
+                (BytesPred::EndsWith(b(b"value")), |v| v.ends_with(b"value")),
+                (BytesPred::In(vec![Bytes::new(), b(b"xyz")]), |v| {
+                    v.is_empty() || v == b"xyz"
+                }),
+                (BytesPred::NotIn(vec![Bytes::new(), b(b"xyz")]), |v| {
+                    !v.is_empty() && v != b"xyz"
+                }),
+                (
+                    BytesPred::Range {
+                        lower: Some((b(b"x"), false)),
+                        upper: Some((b(b"xyz"), true)),
                     },
-                    predicate: TypedPredicate::Bytes(pred.clone()),
-                    null_allowed: false,
-                    capabilities: PruningCapabilities::NONE,
-                };
-                for (offset, len) in [(0, 0), (1, 1), (3, 63), (7, 64), (9, 65), (11, 129)] {
-                    let sliced = array.slice(offset, len);
-                    let validity = parent.slice(offset + 2, len);
-                    for ancestor in [None, Some(&validity)] {
-                        for null_allowed in [false, true] {
-                            compiled.null_allowed = null_allowed;
-                            let expected: BooleanBuffer = (0..len)
-                                .map(|i| {
-                                    if ancestor.is_some_and(|n| n.is_null(i)) {
-                                        null_allowed
-                                    } else {
-                                        text[offset + i].map_or(null_allowed, |s| {
-                                            eval_bytes_pred(s.as_bytes(), pred)
-                                        })
-                                    }
-                                })
-                                .collect();
-                            let got = eval_column_predicate(sliced.as_ref(), ancestor, &compiled)
-                                .unwrap();
-                            assert_eq!(
-                                got,
-                                expected,
-                                "{:?} {pred:?} offset={offset} len={len} null_allowed={null_allowed}",
-                                array.data_type()
-                            );
-                        }
+                    |v| v.len() > 1 && v.starts_with(b"x"),
+                ),
+            ];
+            for len in [0, 1, 63, 64, 65, 128, 141] {
+                let mask = ancestor.mask().window(9, len).unwrap();
+                for (pred, reference) in &cases {
+                    for null_passes in [false, true] {
+                        let pass = eval_predicate(
+                            &col,
+                            5,
+                            len,
+                            Some(mask),
+                            &TypedPredicate::Bytes(pred.clone()),
+                            null_passes,
+                        )
+                        .unwrap();
+                        let expected = (0..len)
+                            .map(|i| {
+                                if (i + 9) % 11 == 0 || (i + 9) % 7 == 0 {
+                                    return null_passes;
+                                }
+                                reference(pattern[(i + 14) % pattern.len()])
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(actual(&pass), expected);
                     }
                 }
             }
         }
     }
 
-    fn check_windows<T: ArrowPrimitiveType>(
-        pattern: &[T::Native],
-        reference: impl Fn(T::Native) -> bool,
-        evaluate: impl Fn(&PrimitiveArray<T>, Option<&NullBuffer>, bool) -> BooleanBuffer,
+    // Exercise every predicate against windows whose value, own-validity,
+    // and ancestor-validity offsets are independent, including exact words.
+    fn check_windows<T: Copy>(
+        pattern: &[T],
+        reference: impl Fn(T) -> bool,
+        evaluate: impl Fn(&[T], Validity<'_>) -> Bitmap,
     ) {
-        let total = 149;
-        let values = (0..total).map(|i| pattern[(i ^ (i / 7)) % pattern.len()]);
-        let values = values.collect::<Vec<_>>();
-        let own = NullBuffer::new((0..total).map(|i| i % 5 != 2).collect());
-        let ancestor = NullBuffer::new((0..total).map(|i| i % 7 != 4).collect());
+        let values = (0..149)
+            .map(|i| pattern[(i ^ (i / 7)) % pattern.len()])
+            .collect::<Vec<_>>();
+        let own = bits((0..149).map(|i| i % 5 != 2));
+        let ancestor = bits((0..149).map(|i| i % 7 != 4));
         for offset in [0, 1, 3, 9] {
             for len in [0, 1, 7, 8, 63, 64, 65, 127, 128, 129] {
-                let parent = ancestor.slice(offset + 2, len);
-                for own in [None, Some(own.clone())] {
-                    let array = PrimitiveArray::<T>::new(values.clone().into(), own);
-                    let array = array.slice(offset, len);
-                    for parent in [None, Some(&parent)] {
+                let window = &values[offset..offset + len];
+                for own in [None, Some(own.mask().window(offset, len).unwrap())] {
+                    for ancestor in [None, Some(ancestor.mask().window(offset + 2, len).unwrap())] {
                         for null_allowed in [false, true] {
-                            let expected: BooleanBuffer = (0..len)
-                                .map(|i| {
-                                    if array.is_null(i) || parent.is_some_and(|n| n.is_null(i)) {
+                            let validity = Validity {
+                                own,
+                                ancestor,
+                                null_allowed,
+                            };
+                            let want = window
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &v)| {
+                                    if own.is_some_and(|m| !m.is_valid(i))
+                                        || ancestor.is_some_and(|m| !m.is_valid(i))
+                                    {
                                         null_allowed
                                     } else {
-                                        reference(array.value(i))
+                                        reference(v)
                                     }
                                 })
-                                .collect();
-                            let actual = evaluate(&array, parent, null_allowed);
+                                .collect::<Vec<_>>();
                             assert_eq!(
-                                actual, expected,
+                                actual(&evaluate(window, validity)),
+                                want,
                                 "offset={offset}, len={len}, null_allowed={null_allowed}"
                             );
                         }
@@ -970,10 +924,7 @@ mod tests {
         }
     }
 
-    fn check_ord<T: ArrowPrimitiveType>(pattern: &[T::Native])
-    where
-        T::Native: Ord,
-    {
+    fn check_ordered<T: Ord + Copy>(pattern: &[T]) {
         let [min, max, lo, hi, ..] = *pattern else {
             panic!("short pattern")
         };
@@ -995,44 +946,39 @@ mod tests {
             OrdPred::In(vec![lo, hi]),
             OrdPred::NotIn(vec![min, max]),
         ] {
-            check_windows::<T>(
+            check_windows(
                 pattern,
                 |v| match_ord(v, &pred),
-                |array, ancestor, null_allowed| {
-                    eval_ord_prim::<T>(array, ancestor, null_allowed, &pred).unwrap()
-                },
+                |v, mask| eval_ord(v, mask, &pred),
             );
         }
     }
 
     #[test]
-    fn ordered_word_masks_match_row_evaluation() {
-        check_ord::<Int64Type>(&[i64::MIN, i64::MAX, -2, 2, -3, -1, 0, 1, 3]);
-        check_ord::<UInt64Type>(&[0, u64::MAX, i64::MAX as u64, 1 << 63, 1, (1 << 63) + 1]);
-        check_ord::<Int32Type>(&[i32::MIN, i32::MAX, -2, 2, -3, -1, 0, 1, 3]);
-        check_ord::<UInt32Type>(&[0, u32::MAX, i32::MAX as u32, 1 << 31, 1, (1 << 31) + 1]);
+    fn ordered_word_masks_match_scalar_windows() {
+        check_ordered(&[i64::MIN, i64::MAX, -2, 2, -3, -1, 0, 1, 3]);
+        check_ordered(&[0, u64::MAX, i64::MAX as u64, 1 << 63, 1, (1 << 63) + 1]);
+        check_ordered(&[i32::MIN, i32::MAX, -2, 2, -3, -1, 0, 1, 3]);
+        check_ordered(&[0, u32::MAX, i32::MAX as u32, 1 << 31, 1, (1 << 31) + 1]);
     }
 
-    fn check_float<T: ArrowPrimitiveType>(pattern: &[T::Native], is_nan: impl Fn(T::Native) -> bool)
-    where
-        T::Native: PartialOrd,
-    {
+    fn check_float<T: Copy + PartialOrd>(pattern: &[T], is_nan: impl Fn(T) -> bool) {
         let [neg_zero, pos_zero, one, ..] = *pattern else {
             panic!("short pattern")
         };
-        let eq = FloatPred::Eq(pos_zero);
-        let neq = FloatPred::NotEq(neg_zero);
-        let (in_set, not_in_set) = (
+        let points = [
+            FloatPred::Eq(pos_zero),
+            FloatPred::NotEq(neg_zero),
             FloatPred::In(vec![pos_zero, one]),
             FloatPred::NotIn(vec![pos_zero, one]),
-        );
+        ];
         let lower = [None, Some((neg_zero, true)), Some((pos_zero, false))];
         let upper = [None, Some((one, true)), Some((one, false))];
         let ranges = lower
             .into_iter()
             .flat_map(|lower| upper.map(|upper| FloatPred::Range { lower, upper }));
-        for pred in [eq, neq, in_set, not_in_set].into_iter().chain(ranges) {
-            check_windows::<T>(
+        for pred in points.into_iter().chain(ranges) {
+            check_windows(
                 pattern,
                 |v| match &pred {
                     FloatPred::Eq(rhs) => v == *rhs,
@@ -1041,25 +987,23 @@ mod tests {
                     FloatPred::NotIn(set) => !set.contains(&v),
                     FloatPred::Range { lower, upper } => {
                         !is_nan(v)
-                            && lower.is_none_or(|(lo, incl)| if incl { v >= lo } else { v > lo })
-                            && upper.is_none_or(|(hi, incl)| if incl { v <= hi } else { v < hi })
+                            && lower.is_none_or(|(lo, inc)| if inc { v >= lo } else { v > lo })
+                            && upper.is_none_or(|(hi, inc)| if inc { v <= hi } else { v < hi })
                     }
                 },
-                |array, ancestor, null_allowed| {
-                    eval_float_prim::<T>(array, ancestor, null_allowed, &pred).unwrap()
-                },
+                |v, mask| eval_float(v, mask, &pred, std::convert::identity),
             );
         }
     }
 
     #[test]
-    fn float_word_masks_match_row_evaluation() {
-        check_float::<Float16Type>(
+    fn float_word_masks_match_scalar_windows() {
+        check_float(
             &[
                 F16::NEG_ZERO,
                 F16::ZERO,
-                F16::ONE,
-                F16::NEG_ONE,
+                F16::from_bits(0x3c00),
+                F16::from_bits(0xbc00),
                 F16::INFINITY,
                 F16::NEG_INFINITY,
                 F16::from_bits(0x7e31),
@@ -1067,7 +1011,7 @@ mod tests {
             ],
             F16::is_nan,
         );
-        check_float::<Float32Type>(
+        check_float(
             &[
                 -0.0,
                 0.0,
@@ -1080,7 +1024,7 @@ mod tests {
             ],
             f32::is_nan,
         );
-        check_float::<Float64Type>(
+        check_float(
             &[
                 -0.0,
                 0.0,
@@ -1093,5 +1037,213 @@ mod tests {
             ],
             f64::is_nan,
         );
+    }
+
+    #[test]
+    fn fixed_binary_respects_empty_fast_path_and_nonempty_windows() {
+        use bytes::Bytes;
+        let col = IrColumn::new(
+            C::FixedSizeBinary {
+                width: 2,
+                values: Values::Owned(b"aaaaabbbcc".to_vec()),
+            },
+            1,
+            4,
+            valid([true, false, true, true]),
+        )
+        .unwrap();
+        let eq = TypedPredicate::Bytes(BytesPred::Eq(Bytes::new()));
+        assert_eq!(
+            actual(&eval_predicate(&col, 1, 3, None, &eq, true).unwrap()),
+            [true, false, false]
+        );
+        let prefix = TypedPredicate::Bytes(BytesPred::StartsWith(Bytes::from_static(b"b")));
+        assert_eq!(
+            actual(&eval_predicate(&col, 1, 3, None, &prefix, false).unwrap()),
+            [false, true, false]
+        );
+    }
+
+    #[test]
+    fn struct_windows_accumulate_offsets_and_parent_validity() {
+        let leaf = IrColumn::new(C::Int32(Values::Owned((10..20).collect())), 1, 7, None).unwrap();
+        let inner = IrColumn::new(
+            C::Struct(vec![leaf]),
+            1,
+            6,
+            valid([true, true, false, true, true, true]),
+        )
+        .unwrap();
+        let outer =
+            IrColumn::new(C::Struct(vec![inner]), 2, 3, valid([true, false, true])).unwrap();
+        let view = struct_leaf(&outer, &[0, 0]).unwrap();
+        let pred = TypedPredicate::Int32(OrdPred::Eq(16));
+        let pass = eval_predicate(
+            view.column,
+            view.start,
+            view.len,
+            view.ancestor_mask(),
+            &pred,
+            false,
+        )
+        .unwrap();
+        assert_eq!(actual(&pass), [false, false, true]);
+        let nulls = eval_predicate(
+            view.column,
+            view.start,
+            view.len,
+            view.ancestor_mask(),
+            &TypedPredicate::IsNull,
+            false,
+        )
+        .unwrap();
+        assert_eq!(actual(&nulls), [true, true, false]);
+
+        let outer = outer.into_shared();
+        let view = struct_leaf(&outer, &[0, 0]).unwrap();
+        let C::Int32(backing) = view.column.data() else {
+            unreachable!()
+        };
+        let before = backing.as_slice().unwrap().as_ptr() as usize;
+        let callback = |input: &IrColumn, ty: &DataType| {
+            assert_eq!(*ty, DataType::Int32);
+            let C::Int32(v) = input.data() else {
+                unreachable!()
+            };
+            assert_eq!(v.as_slice().unwrap().as_ptr() as usize, before);
+            assert_eq!(
+                &v.as_slice().unwrap()[input.offset()..input.offset() + input.len()],
+                [14, 15, 16]
+            );
+            let own = input.nulls().unwrap().mask();
+            assert_eq!(
+                (0..input.len())
+                    .map(|i| own.is_valid(i))
+                    .collect::<Vec<_>>(),
+                [false, false, true]
+            );
+            Ok(constant(input.len(), true))
+        };
+        let pass = eval_column_evaluator(
+            view.column,
+            &DataType::Int32,
+            view.start,
+            view.len,
+            view.ancestor_mask(),
+            &callback,
+        )
+        .unwrap();
+        assert_eq!(actual(&pass), [false, false, true]);
+    }
+
+    #[test]
+    fn dictionary_logical_nulls_include_ancestor_key_and_value() {
+        let keys = IrColumn::new(
+            C::Int8(Values::Owned(vec![0, 0, -1, 1, 0])),
+            0,
+            5,
+            valid([true, true, false, true, true]),
+        )
+        .unwrap();
+        let values = IrColumn::new(
+            C::Int32(Values::Owned(vec![7, 99])),
+            0,
+            2,
+            valid([true, false]),
+        )
+        .unwrap();
+        let col = IrColumn::new(
+            C::Dictionary {
+                keys: Box::new(keys),
+                values: Arc::new(values),
+            },
+            1,
+            4,
+            None,
+        )
+        .unwrap()
+        .into_shared();
+        let ancestor = bits([false, true, true, true]);
+        let nulls = eval_predicate(
+            &col,
+            0,
+            4,
+            Some(ancestor.mask()),
+            &TypedPredicate::IsNull,
+            false,
+        )
+        .unwrap();
+        assert_eq!(actual(&nulls), [true, true, true, false]);
+        let eq = TypedPredicate::Int32(OrdPred::Eq(7));
+        let pass = eval_predicate(&col, 0, 4, Some(ancestor.mask()), &eq, false).unwrap();
+        assert_eq!(actual(&pass), [false, false, false, true]);
+        let dtype = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int32));
+        let callback = |input: &IrColumn, dtype: &DataType| {
+            assert!(matches!(dtype, DataType::Dictionary(..)));
+            assert!(
+                matches!(input.data(), C::Dictionary { keys, .. } if keys.nulls().unwrap().null_count() == 2)
+            );
+            Ok(constant(input.len(), true))
+        };
+        let pass =
+            eval_column_evaluator(&col, &dtype, 0, 4, Some(ancestor.mask()), &callback).unwrap();
+        assert_eq!(actual(&pass), [false, false, false, true]);
+    }
+
+    #[test]
+    fn float16_comparison_keeps_both_zeroes_and_excludes_nan_from_range() {
+        let col = IrColumn::new(
+            C::Float16(Values::Owned(vec![0, 0x8000, 0x7e00, 1, 0x8001])),
+            0,
+            5,
+            None,
+        )
+        .unwrap();
+        let eq = TypedPredicate::Float16(FloatPred::Eq(F16::ZERO));
+        assert_eq!(
+            actual(&eval_predicate(&col, 0, 5, None, &eq, false).unwrap()),
+            [true, true, false, false, false]
+        );
+        let range = TypedPredicate::Float16(FloatPred::Range {
+            lower: None,
+            upper: None,
+        });
+        assert_eq!(
+            actual(&eval_predicate(&col, 0, 5, None, &range, false).unwrap()),
+            [true, true, false, true, true]
+        );
+    }
+
+    #[test]
+    fn callback_masks_check_length_and_override_logical_nulls() {
+        struct Select;
+        impl IrColumnEvaluator for Select {
+            fn evaluate(&self, values: &IrColumn, dtype: &DataType) -> Result<Bitmap> {
+                assert_eq!(*dtype, DataType::Date64);
+                assert_eq!(values.nulls().unwrap().null_count(), 1);
+                bits([true, false, false, true])
+                    .slice(1, 2)
+                    .map_err(Into::into)
+            }
+            fn null_matches(&self) -> bool {
+                true
+            }
+        }
+        let col = IrColumn::new(
+            C::Int64(Values::Owned(vec![0, 0])),
+            0,
+            2,
+            valid([true, false]),
+        )
+        .unwrap();
+        assert_eq!(
+            actual(&eval_column_evaluator(&col, &DataType::Date64, 0, 2, None, &Select).unwrap()),
+            [false, true]
+        );
+        let short = |_: &IrColumn, _: &DataType| Ok(constant(1, true));
+        assert!(eval_column_evaluator(&col, &DataType::Date64, 0, 2, None, &short).is_err());
+        let batch = IrBatch::with_schema(Schema::new(vec![]), vec![], 2).unwrap();
+        let short = |_: &IrBatch| Ok(constant(1, true));
+        assert!(eval_batch_evaluator(&batch, &short).is_err());
     }
 }

@@ -136,7 +136,7 @@ pub enum SkipReason {
 /// The outcome of one CPU-only step of a [`FileDecoder`].
 #[derive(Debug)]
 pub enum PollDecode<T> {
-    /// The next row group decoder or record batch.
+    /// The next row group decoder or native batch.
     Ready(T),
     /// A row group of the plan produces nothing. Every such row group is
     /// reported, in plan order, so that a caller tracking row groups stays

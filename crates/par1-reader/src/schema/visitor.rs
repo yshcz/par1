@@ -175,7 +175,7 @@ impl<'a> Visitor<'a> {
                         )));
                     }
                 }
-                // The field id belongs to the list, the one Arrow field of the
+                // The field id belongs to the list, the one output field of the
                 // node.
                 let levels = parent.repeated(name)?;
                 Ok(self
@@ -239,7 +239,7 @@ impl<'a> Visitor<'a> {
             })?;
         if (column.max_rep_level(), column.max_def_level()) != (levels.rep, levels.def) {
             return Err(general(format!(
-                "Leaf '{}' has levels ({}, {}) in the schema and ({}, {}) in its Arrow tree",
+                "Leaf '{}' has levels ({}, {}) in the schema and ({}, {}) in its assembly tree",
                 column.path(),
                 column.max_rep_level(),
                 column.max_def_level(),
@@ -417,7 +417,7 @@ impl<'a> Visitor<'a> {
         let (Some(key), Some(value)) = (key, value) else {
             return Ok(None);
         };
-        // An Arrow map key cannot be null; the decoder rejects a null key of
+        // A map key cannot be null; the decoder rejects a null key of
         // an optional one.
         let key = if key.field().is_nullable() {
             let field = key.field();

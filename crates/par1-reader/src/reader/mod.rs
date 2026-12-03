@@ -22,7 +22,7 @@ use crate::decoder::{DecodeMetrics, FileDecoder, PollDecode};
 use crate::io::{IoBudget, IoRequest, ReadAt, RequestId, Requester, SyncDispatcher};
 use crate::metadata::{OpenConfig, ReaderMetadata};
 
-/// Reads record batches from a [`ReadAt`] source on the calling thread.
+/// Reads native batches from a [`ReadAt`] source on the calling thread.
 ///
 /// The decoder's requests go through an [`IoScheduler`](crate::IoScheduler)
 /// with the source's [`ReadAt::hints`] (or those of
