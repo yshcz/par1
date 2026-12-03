@@ -913,7 +913,7 @@ mod tests {
                 let mut compiled = CompiledColumnPredicate {
                     target: ResolvedTarget {
                         leaf: 0,
-                        arrow_type: array.data_type().clone(),
+                        data_type: par1_arrow::type_from_arrow_checked(array.data_type()).unwrap(),
                         lossy: None,
                     },
                     predicate: TypedPredicate::Bytes(pred.clone()),

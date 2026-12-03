@@ -22,7 +22,6 @@ use par1_format::types::Type as PhysicalType;
 use par1_ir::column::ColumnData;
 
 use crate::filter::ScalarValue;
-use crate::filter::compile::unwrap_dictionary_value;
 use crate::metadata::ReaderMetadata;
 
 use self::stat_columns::stat_column;
@@ -35,9 +34,16 @@ fn convert_stat_values(
     arrow_type: &DataType,
     physical: PhysicalType,
 ) -> Result<ArrayRef> {
-    let arrow_type = unwrap_dictionary_value(arrow_type);
+    let arrow_type = arrow_value_type(arrow_type);
     let target = type_from_arrow_checked(arrow_type)?;
     column_to_arrow(stat_column(values, &target, physical)?, arrow_type)
+}
+
+fn arrow_value_type(mut data_type: &DataType) -> &DataType {
+    while let DataType::Dictionary(_, value) = data_type {
+        data_type = value;
+    }
+    data_type
 }
 
 /// Which min/max statistics a [`StatisticsConverter`] trusts.
@@ -327,7 +333,7 @@ impl<'a> StatisticsConverter<'a> {
         }
         // Bounds that cannot be materialized, such as out-of-range narrow
         // integers and invalid UTF-8, also report NULL exactness.
-        let target = type_from_arrow_checked(unwrap_dictionary_value(self.field.data_type()))?;
+        let target = type_from_arrow_checked(arrow_value_type(self.field.data_type()))?;
         let converted = stat_column(&values, &target, descr.physical_type())?;
         let is_null_type = matches!(converted.data(), ColumnData::Null);
         let validity = converted.nulls().map(par1_ir::IrNulls::mask);

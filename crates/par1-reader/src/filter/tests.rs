@@ -3,17 +3,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::*;
 use arrow_buffer::{BooleanBuffer, NullBuffer, i256};
-use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
+use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
-use par1_arrow::schema::{
-    ArrowSchemaMapping, ArrowSchemaOptions, FieldMatching, Int96Timestamp, parquet_to_arrow,
-    parquet_to_arrow_requested,
-};
 use par1_format::errors::ParquetError;
 use par1_format::schema::{SchemaDescriptor, Type as SchemaType};
 use par1_format::types::{
     ConvertedType, GeometryType, IntType, LogicalType, Repetition, Type as PhysicalType,
 };
+use par1_ir::schema::{FieldMatching, TimeUnit};
 
 use super::compile::{
     CompileContext, CompiledFilter, CompiledFilters, F16, MS_PER_DAY_I64, OrdPred,
@@ -25,16 +22,22 @@ use super::eval::{
     extract_struct_leaf_and_nulls,
 };
 use super::*;
+use crate::schema::{SchemaMapping, SchemaOptions, parquet_to_requested, parquet_to_schema};
 use crate::settings::Projection;
 
-fn make_schema(fields: Vec<SchemaType>) -> (SchemaDescriptor, ArrowSchemaMapping) {
+fn make_schema(fields: Vec<SchemaType>) -> (SchemaDescriptor, SchemaMapping) {
     let root = SchemaType::group_builder("schema")
         .with_fields(fields)
         .build()
         .unwrap();
     let descr = SchemaDescriptor::new(root);
-    let mapping = parquet_to_arrow(&descr, None, &ArrowSchemaOptions::default()).unwrap();
+    let mapping = parquet_to_schema(&descr, None, &SchemaOptions::default(), None).unwrap();
     (descr, mapping)
+}
+
+fn requested_mapping(descr: &SchemaDescriptor, schema: &Schema) -> SchemaMapping {
+    let schema = par1_arrow::schema_from_arrow(schema).unwrap();
+    parquet_to_requested(descr, &schema, FieldMatching::Name).unwrap()
 }
 
 fn prim(
@@ -85,7 +88,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     )]);
     let ctx = CompileContext {
         parquet_schema: &descr,
-        arrow_mapping: &mapping,
+        mapping: &mapping,
         utf8_replace: false,
     };
 
@@ -222,7 +225,7 @@ fn float_sql_semantics_f16_f32_f64() {
     ]);
     let ctx = CompileContext {
         parquet_schema: &descr,
-        arrow_mapping: &mapping,
+        mapping: &mapping,
         utf8_replace: false,
     };
 
@@ -406,7 +409,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
     // Under Utf8Mode::Strict: Range and Eq have full capabilities.
     let strict_ctx = CompileContext {
         parquet_schema: &descr,
-        arrow_mapping: &mapping,
+        mapping: &mapping,
         utf8_replace: false,
     };
     let t_strict = resolve_target(&strict_ctx, &ColumnTarget::Name("s".into())).unwrap();
@@ -429,7 +432,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
     // Under Utf8Mode::Replace: order pruning is DISABLED!
     let replace_ctx = CompileContext {
         parquet_schema: &descr,
-        arrow_mapping: &mapping,
+        mapping: &mapping,
         utf8_replace: true,
     };
     let t_rep = resolve_target(&replace_ctx, &ColumnTarget::Name("s".into())).unwrap();
@@ -566,10 +569,10 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         Field::new("d_i32", DataType::Decimal32(7, 2), true),
         Field::new("d_i64", DataType::Decimal64(15, 3), true),
     ]);
-    let mapping = parquet_to_arrow_requested(&descr, &req, FieldMatching::Name).unwrap();
+    let mapping = requested_mapping(&descr, &req);
     let ctx = CompileContext {
         parquet_schema: &descr,
-        arrow_mapping: &mapping,
+        mapping: &mapping,
         utf8_replace: false,
     };
 
@@ -707,10 +710,10 @@ fn date64_from_int32_days_and_int64_ms() {
         Field::new("d_from_i32", DataType::Date64, true),
         Field::new("d_from_i64", DataType::Date64, true),
     ]);
-    let mapping = parquet_to_arrow_requested(&descr, &req, FieldMatching::Name).unwrap();
+    let mapping = requested_mapping(&descr, &req);
     let ctx = CompileContext {
         parquet_schema: &descr,
-        arrow_mapping: &mapping,
+        mapping: &mapping,
         utf8_replace: false,
     };
 
@@ -893,17 +896,14 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
             .build()
             .unwrap(),
     );
-    let opts = ArrowSchemaOptions {
-        int96: Some(Int96Timestamp {
-            unit: TimeUnit::Microsecond,
-            timezone: None,
-        }),
-        ..ArrowSchemaOptions::default()
+    let opts = SchemaOptions {
+        int96_time_unit: TimeUnit::Microsecond,
+        ..SchemaOptions::default()
     };
-    let mapping = parquet_to_arrow(&descr, None, &opts).unwrap();
+    let mapping = parquet_to_schema(&descr, None, &opts, None).unwrap();
     let ctx = CompileContext {
         parquet_schema: &descr,
-        arrow_mapping: &mapping,
+        mapping: &mapping,
         utf8_replace: false,
     };
 
@@ -971,7 +971,7 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
     let (descr, mapping) = make_schema(vec![s_group]);
     let ctx = CompileContext {
         parquet_schema: &descr,
-        arrow_mapping: &mapping,
+        mapping: &mapping,
         utf8_replace: false,
     };
 
@@ -1068,7 +1068,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
     let (descr, mapping) = make_schema(vec![list_col]);
     let ctx = CompileContext {
         parquet_schema: &descr,
-        arrow_mapping: &mapping,
+        mapping: &mapping,
         utf8_replace: false,
     };
 
@@ -1122,7 +1122,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
     )]);
     let i32_ctx = CompileContext {
         parquet_schema: &i32_descr,
-        arrow_mapping: &i32_mapping,
+        mapping: &i32_mapping,
         utf8_replace: false,
     };
     for bad_pred in [
@@ -1223,10 +1223,10 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
             true,
         ),
     ]);
-    let mapping = parquet_to_arrow_requested(&descr, &req, FieldMatching::Name).unwrap();
+    let mapping = requested_mapping(&descr, &req);
     let ctx = CompileContext {
         parquet_schema: &descr,
-        arrow_mapping: &mapping,
+        mapping: &mapping,
         utf8_replace: false,
     };
 
@@ -1501,7 +1501,7 @@ fn range_validates_upper_even_when_lower_folds_empty() {
     ]);
     let ctx = CompileContext {
         parquet_schema: &descr,
-        arrow_mapping: &mapping,
+        mapping: &mapping,
         utf8_replace: false,
     };
 

@@ -164,7 +164,7 @@ fn compile_for_meta(
 ) -> CompiledFilters {
     let ctx = CompileContext {
         parquet_schema: meta.parquet_schema(),
-        arrow_mapping: meta.leaf_mapping().arrow_mapping(),
+        mapping: meta.leaf_mapping().mapping(),
         utf8_replace,
     };
     CompiledFilters::compile(&ctx, filters, FilterOrder::Fixed).unwrap()
