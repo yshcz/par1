@@ -26,7 +26,7 @@ use super::dictionary::{AbandonPolicy, Dictionary};
 use super::encoding::{PageCut, delta_layout, fallback_encoding};
 use super::values::{
     AppendFn, Decision, PageStats, Step, ValueEncoder, ValuesPage, downcast, page_row_limit,
-    plain_page_rows,
+    plain_page_rows, valid_values,
 };
 use crate::properties::{EnabledStatistics, WriterProperties};
 use crate::stats::{IndexOrder, MinMax, StatsValue, le_order};
@@ -486,7 +486,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
 
         cut.took(values, encoder.estimated_len());
 
-        Ok(Step::Took(rows))
+        Ok(Step::Took { rows, values })
     }
 
     /// Encodes the open page's values in the fallback encoding to `out`,
@@ -597,7 +597,10 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
         if self.dict.is_fallback() {
             return match self.fallback {
                 Fallback::Delta { .. } => self.delta_step(array, offset, rows, force),
-                _ => Ok(Step::Took(rows)),
+                _ => Ok(Step::Took {
+                    rows,
+                    values: valid_values(array.nulls(), offset, rows),
+                }),
             };
         }
 
@@ -622,7 +625,7 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
         if is_keyed(array) {
             self.keyed_step(array, offset, rows)?;
             self.dict.took(rows, values, values * P::WIDTH);
-            return Ok(Step::Took(rows));
+            return Ok(Step::Took { rows, values });
         }
 
         let gather = self.kernels.gather;
@@ -641,7 +644,7 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
 
         self.dict.took(rows, values, values * P::WIDTH);
 
-        Ok(Step::Took(rows))
+        Ok(Step::Took { rows, values })
     }
 
     fn plain_value_bits(&self) -> u64 {
@@ -1121,7 +1124,7 @@ mod tests {
                 .step(&array, offset, values.len() - offset, false)
                 .unwrap()
             {
-                Step::Took(n) => offset += n,
+                Step::Took { rows, .. } => offset += rows,
                 Step::Check => assert_eq!(e.check(), Decision::Keep),
                 Step::FlushPage => unreachable!("pages hold 20,000 rows"),
             }

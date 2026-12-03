@@ -20,7 +20,7 @@ mod values;
 
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef};
+use arrow_array::ArrayRef;
 use arrow_schema::{DataType, Field, Schema};
 use par1_arrow::LeafColumn;
 use par1_arrow::dict_input::keyed_values;
@@ -261,13 +261,11 @@ impl ColumnEncoder {
     }
 
     fn write_rows(&mut self, array: &ArrayRef, mut offset: usize, end: usize) -> Result<()> {
-        let nulls = array.nulls().filter(|n| n.null_count() > 0);
-
         while offset < end {
             let page_rows = self.values.page_rows();
             let cap = (end - offset).min(page_rows - self.page.rows);
-            let take = match self.values.step(array.as_ref(), offset, cap, false)? {
-                Step::Took(n) => n,
+            let (rows, values) = match self.values.step(array.as_ref(), offset, cap, false)? {
+                Step::Took { rows, values } => (rows, values),
                 Step::FlushPage => {
                     self.flush_page()?;
                     continue;
@@ -277,24 +275,20 @@ impl ColumnEncoder {
                     continue;
                 }
             };
-
-            let segment_nulls = match nulls {
-                None => 0,
-                Some(n) if take == array.len() => n.null_count(),
-                Some(n) => take - n.buffer().count_set_bits_offset(n.offset() + offset, take),
-            };
+            debug_assert!(values <= rows, "more values than rows");
+            let segment_nulls = rows - values;
 
             self.page.segments.push(Segment {
                 array: ArrayRef::clone(array),
                 offset,
-                len: take,
+                len: rows,
                 nulls: segment_nulls,
             });
 
-            self.page.rows += take;
-            self.page.levels += take;
+            self.page.rows += rows;
+            self.page.levels += rows;
             self.page.nulls += segment_nulls;
-            offset += take;
+            offset += rows;
 
             if self.values.check_due() {
                 self.check_dictionary()?;
@@ -625,6 +619,73 @@ mod tests {
 
         writer.close().unwrap();
         Bytes::from(out)
+    }
+
+    /// The open page of a flat column takes its null count from the value
+    /// encoder's step, without recounting the validity bitmap.
+    #[test]
+    fn flat_segments_count_the_nulls_of_the_input() {
+        let field = Field::new("i", DataType::Int64, true);
+        let array: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), None, Some(3), None, None]));
+
+        let mut out = Vec::new();
+        let writer =
+            FileWriter::try_new(&mut out, Arc::new(Schema::new(vec![field.clone()])), None)
+                .unwrap();
+        let mut encoders = writer.column_encoders().unwrap();
+
+        for leaf in LeafColumn::compute(&field, &array).unwrap() {
+            encoders[0].write(&leaf).unwrap();
+        }
+
+        let page = &encoders[0].page;
+        assert_eq!(page.rows, 5);
+        assert_eq!(page.levels, 5);
+        assert_eq!(page.nulls, 3);
+        assert_eq!(page.values(), 2);
+        assert_eq!(page.segments.len(), 1);
+        assert_eq!(page.segments[0].len, 5);
+        assert_eq!(page.segments[0].nulls, 3);
+    }
+
+    /// The levels of blank rows, of null and empty lists, are nulls of the
+    /// page, while its segments count only the null leaf slots.
+    #[test]
+    fn nested_blank_rows_are_page_nulls() {
+        use arrow_array::ListArray;
+        use arrow_array::types::Int64Type;
+
+        let item = Field::new_list_field(DataType::Int64, true);
+        let field = Field::new("l", DataType::List(Arc::new(item)), true);
+        let rows: Vec<Option<Vec<Option<i64>>>> = vec![
+            None,
+            Some(vec![]),
+            Some(vec![Some(10), None]),
+            Some(vec![None]),
+            Some(vec![Some(30)]),
+        ];
+        let array: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(rows));
+
+        let mut out = Vec::new();
+        let writer =
+            FileWriter::try_new(&mut out, Arc::new(Schema::new(vec![field.clone()])), None)
+                .unwrap();
+        let mut encoders = writer.column_encoders().unwrap();
+
+        for leaf in LeafColumn::compute(&field, &array).unwrap() {
+            encoders[0].write(&leaf).unwrap();
+        }
+
+        let page = &encoders[0].page;
+        assert_eq!(page.rows, 5);
+        assert_eq!(page.levels, 6);
+        assert_eq!(page.nulls, 4);
+        assert_eq!(page.values(), 2);
+
+        let segment_nulls: usize = page.segments.iter().map(|s| s.nulls).sum();
+        let segment_values: usize = page.segments.iter().map(|s| s.len - s.nulls).sum();
+        assert_eq!(segment_nulls, 2);
+        assert_eq!(segment_values, 2);
     }
 
     #[test]

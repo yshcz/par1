@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef};
+use arrow_array::ArrayRef;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 
@@ -105,7 +105,7 @@ impl ColumnEncoder {
 
             if blank > row {
                 let blank_level = self.level_after(levels, row, level, blank, &p);
-                self.take(array, levels, row..blank, level..blank_level, slot..slot);
+                self.take(array, levels, row..blank, level..blank_level, slot..slot, 0);
                 (row, level) = (blank, blank_level);
 
                 if row == p.end_row {
@@ -122,7 +122,10 @@ impl ColumnEncoder {
                 .values
                 .step(array.as_ref(), slot, target - slot, false)?
             {
-                Step::Took(n) => {
+                Step::Took {
+                    rows: n,
+                    values: mut valid,
+                } => {
                     let mut stop = slot + n;
                     let mut r = p.end_row;
 
@@ -134,7 +137,9 @@ impl ColumnEncoder {
                             let next = levels.slot(r + 1);
 
                             match self.values.step(array.as_ref(), stop, next - stop, true)? {
-                                Step::Took(m) if m == next - stop => {}
+                                Step::Took { rows: m, values } if m == next - stop => {
+                                    valid += values;
+                                }
                                 s => {
                                     return Err(ParquetError::General(format!(
                                         "value encoder did not take a whole row: {s:?}"
@@ -147,7 +152,7 @@ impl ColumnEncoder {
                     }
 
                     let r_level = self.level_after(levels, row, level, r, &p);
-                    self.take(array, levels, row..r, level..r_level, slot..stop);
+                    self.take(array, levels, row..r, level..r_level, slot..stop, valid);
                     (row, level) = (r, r_level);
 
                     if self.values.check_due() && self.check_dictionary()? != Decision::Keep {
@@ -243,7 +248,7 @@ impl ColumnEncoder {
     }
 
     /// Adds the rows `rows` of the nested leaf `array`, at `level_range` and
-    /// the leaf slots `slots`, to the open page.
+    /// the leaf slots `slots`, `written` of which are valid, to the open page.
     fn take(
         &mut self,
         array: &ArrayRef,
@@ -251,14 +256,11 @@ impl ColumnEncoder {
         rows: std::ops::Range<usize>,
         level_range: std::ops::Range<usize>,
         slots: std::ops::Range<usize>,
+        written: usize,
     ) {
         let len = slots.len();
-        let written = match array.nulls() {
-            Some(n) if n.null_count() > 0 && len > 0 => n
-                .buffer()
-                .count_set_bits_offset(n.offset() + slots.start, len),
-            _ => len,
-        };
+        debug_assert!(written <= len, "more values than slots");
+        debug_assert!(written <= level_range.len(), "nulls would wrap");
 
         if len > 0 {
             self.page.segments.push(Segment {
