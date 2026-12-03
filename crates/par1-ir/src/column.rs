@@ -214,10 +214,294 @@ impl Offsets {
                 .and_then(|&v| usize::try_from(v).ok()),
         })
     }
+
+    fn len(&self) -> Result<usize> {
+        Ok(match self {
+            Self::I32(v) => v.as_slice()?.len(),
+            Self::I64(v) => v.as_slice()?.len(),
+        })
+    }
 }
+
+/// Physical layouts for columns decoded or accepted by the Parquet codecs.
+///
+/// [`IrColumn::new`] checks buffer lengths and alignment.
+/// Producers must also ensure semantic invariants such as monotone offsets, valid keys, valid byte
+/// views, and UTF-8 when required. Consumers must not rely on length or
+/// layout checks alone to justify unchecked access.
+#[derive(Debug)]
+pub enum ColumnData {
+    /// An all-null column, with no buffers.
+    Null,
+    /// Packed LSB-first boolean values.
+    Boolean(Values<u8>),
+    /// Signed 8-bit integers.
+    Int8(Values<i8>),
+    /// Signed 16-bit integers.
+    Int16(Values<i16>),
+    /// Signed 32-bit integers, including date, time, and decimal values.
+    Int32(Values<i32>),
+    /// Signed 64-bit integers, including timestamps and durations.
+    Int64(Values<i64>),
+    /// Unsigned 8-bit integers.
+    UInt8(Values<u8>),
+    /// Unsigned 16-bit integers.
+    UInt16(Values<u16>),
+    /// Unsigned 32-bit integers.
+    UInt32(Values<u32>),
+    /// Unsigned 64-bit integers.
+    UInt64(Values<u64>),
+    /// The bit patterns of binary16 floats.
+    Float16(Values<u16>),
+    /// Single-precision floats.
+    Float32(Values<f32>),
+    /// Double-precision floats.
+    Float64(Values<f64>),
+    /// Signed 128-bit decimals.
+    Decimal128(Values<i128>),
+    /// Signed 256-bit decimals.
+    Decimal256(Values<Int256>),
+    /// Intervals represented as months.
+    YearMonth(Values<i32>),
+    /// Intervals represented as days and milliseconds.
+    DayTime(Values<DayTime>),
+    /// Intervals represented as months, days, and nanoseconds.
+    MonthDayNano(Values<MonthDayNano>),
+    /// Variable-length binary or UTF-8 strings.
+    Binary {
+        /// One more offset than there are rows.
+        offsets: Offsets,
+        /// The bytes indexed by the offsets.
+        values: Values<u8>,
+    },
+    /// Fixed-width binary values.
+    FixedSizeBinary {
+        /// The width of a value in bytes.
+        width: usize,
+        /// Contiguous value bytes.
+        values: Values<u8>,
+    },
+    /// Binary or UTF-8 strings described by 16-byte views.
+    View {
+        /// Length in the low 32 bits, then inline bytes, or the prefix,
+        /// buffer index and byte offset for values longer than 12 bytes.
+        views: Values<u128>,
+        /// Buffers that hold the non-inline bytes.
+        buffers: Vec<Values<u8>>,
+    },
+    /// Variable-length lists, list views, or maps.
+    List {
+        /// Offsets relative to the child's logical start.
+        offsets: Offsets,
+        /// Length per list for list views; absent for adjacent offsets.
+        sizes: Option<Offsets>,
+        /// The elements, or the struct of key-value pairs for a map.
+        child: Box<IrColumn>,
+    },
+    /// Fixed-size lists.
+    FixedSizeList {
+        /// Number of elements per list.
+        size: usize,
+        /// All elements, including those outside the parent's window.
+        child: Box<IrColumn>,
+    },
+    /// Struct children, all addressed relative to their logical starts.
+    Struct(Vec<IrColumn>),
+    /// Dictionary keys and dictionary values.
+    Dictionary {
+        /// One integer key per backing row, with its own optional validity.
+        keys: Box<IrColumn>,
+        /// Values indexed by the keys.
+        values: Box<IrColumn>,
+    },
+    /// Runs of repeated values, accepted as writer input.
+    RunEndEncoded {
+        /// One signed integer exclusive end per run.
+        run_ends: Box<IrColumn>,
+        /// One value per run, including its own optional validity.
+        values: Box<IrColumn>,
+    },
+}
+
+/// A column composed of its backing storage and a logical row window.
+#[derive(Debug)]
+pub struct IrColumn {
+    data: ColumnData,
+    offset: usize,
+    len: usize,
+    nulls: Option<IrNulls>,
+}
+
+impl IrColumn {
+    /// Builds a column, checking that the logical window fits its buffers.
+    /// Offsets, keys, and view contents are not validated here.
+    pub fn new(
+        data: ColumnData,
+        offset: usize,
+        len: usize,
+        nulls: Option<IrNulls>,
+    ) -> Result<Self> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| IrError::row_range("column", offset, len, usize::MAX))?;
+        if let Some(nulls) = &nulls
+            && nulls.len() != len
+        {
+            return Err(IrError::length_mismatch(
+                "column validity",
+                len,
+                nulls.len(),
+            ));
+        }
+        let available = data.rows()?;
+        if end > available {
+            return Err(IrError::row_range("column", offset, len, available));
+        }
+        Ok(Self {
+            data,
+            offset,
+            len,
+            nulls,
+        })
+    }
+
+    /// Physical storage, including any values outside the logical window.
+    pub fn data(&self) -> &ColumnData {
+        &self.data
+    }
+
+    /// The offset of the window in the backing rows.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// Logical row count.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the window is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Optional validity of this window, not including child validity.
+    pub fn nulls(&self) -> Option<&IrNulls> {
+        self.nulls.as_ref()
+    }
+
+    /// Moves out the data and the window without copying any buffers.
+    pub fn into_parts(self) -> (ColumnData, usize, usize, Option<IrNulls>) {
+        (self.data, self.offset, self.len, self.nulls)
+    }
+
+    /// Narrows this column, keeping its backing allocations and children.
+    pub fn slice(mut self, start: usize, len: usize) -> Result<Self> {
+        if start.checked_add(len).is_none_or(|end| end > self.len) {
+            return Err(IrError::row_range("column slice", start, len, self.len));
+        }
+        self.nulls = self.nulls.map(|n| n.slice(start, len)).transpose()?;
+        self.offset += start;
+        self.len = len;
+        Ok(self)
+    }
+}
+
+impl ColumnData {
+    fn rows(&self) -> Result<usize> {
+        Ok(match self {
+            Self::Null => usize::MAX,
+            Self::Boolean(v) => v.bytes().len().saturating_mul(8),
+            Self::Int8(v) => v.as_slice()?.len(),
+            Self::Int16(v) => v.as_slice()?.len(),
+            Self::Int32(v) | Self::YearMonth(v) => v.as_slice()?.len(),
+            Self::Int64(v) => v.as_slice()?.len(),
+            Self::UInt8(v) => v.bytes().len(),
+            Self::UInt16(v) | Self::Float16(v) => v.as_slice()?.len(),
+            Self::UInt32(v) => v.as_slice()?.len(),
+            Self::UInt64(v) => v.as_slice()?.len(),
+            Self::Float32(v) => v.as_slice()?.len(),
+            Self::Float64(v) => v.as_slice()?.len(),
+            Self::Decimal128(v) => v.as_slice()?.len(),
+            Self::Decimal256(v) => v.as_slice()?.len(),
+            Self::DayTime(v) => v.as_slice()?.len(),
+            Self::MonthDayNano(v) => v.as_slice()?.len(),
+            Self::Binary { offsets, .. }
+            | Self::List {
+                offsets,
+                sizes: None,
+                ..
+            } => offsets
+                .len()?
+                .checked_sub(1)
+                .ok_or(IrError::Invalid("missing terminal offset"))?,
+            Self::List {
+                offsets,
+                sizes: Some(sizes),
+                ..
+            } => offsets.len()?.min(sizes.len()?),
+            Self::FixedSizeBinary { width, values } => values
+                .bytes()
+                .len()
+                .checked_div(*width)
+                .unwrap_or(usize::MAX),
+            Self::View { views, .. } => views.as_slice()?.len(),
+            Self::FixedSizeList { size, child } => {
+                child.len().checked_div(*size).unwrap_or(usize::MAX)
+            }
+            Self::Struct(children) => children
+                .iter()
+                .map(IrColumn::len)
+                .min()
+                .unwrap_or(usize::MAX),
+            Self::Dictionary { keys, .. } => keys.len(),
+            Self::RunEndEncoded { run_ends, values } => {
+                if run_ends.len() != values.len() {
+                    return Err(IrError::length_mismatch(
+                        "run ends",
+                        values.len(),
+                        run_ends.len(),
+                    ));
+                }
+                if run_ends.is_empty() {
+                    0
+                } else {
+                    let last = run_ends.offset() + run_ends.len() - 1;
+                    let end = match run_ends.data() {
+                        Self::Int16(v) => usize::try_from(v.as_slice()?[last]).ok(),
+                        Self::Int32(v) => usize::try_from(v.as_slice()?[last]).ok(),
+                        Self::Int64(v) => usize::try_from(v.as_slice()?[last]).ok(),
+                        _ => None,
+                    };
+                    end.ok_or(IrError::Invalid("invalid terminal run end"))?
+                }
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_column_slice_keeps_allocations_and_independent_offsets() {
+        let values = vec![10, 20, 30, 40, 50];
+        let ptr = values.as_ptr();
+        let nulls = IrNulls::new(Values::Owned(vec![0b0010_1000]), 3, 3, Some(1)).unwrap();
+        let c = IrColumn::new(ColumnData::Int32(Values::Owned(values)), 1, 3, Some(nulls)).unwrap();
+        let c = c.slice(1, 2).unwrap();
+        let (ColumnData::Int32(Values::Owned(values)), offset, len, Some(nulls)) = c.into_parts()
+        else {
+            panic!("wrong layout")
+        };
+        assert_eq!(values.as_ptr(), ptr);
+        assert_eq!(&values[offset..offset + len], [30, 40]);
+        assert_eq!(nulls.mask().offset(), 4);
+        assert_eq!(nulls.null_count(), 1);
+        assert!(!nulls.mask().is_valid(0));
+        assert!(nulls.mask().is_valid(1));
+    }
 
     #[test]
     fn shared_bytes_require_aligned_complete_values() {
@@ -229,5 +513,36 @@ mod tests {
             .slice(1, 2)
             .unwrap();
         assert_eq!(nulls.null_count(), 2);
+    }
+
+    #[test]
+    fn slicing_nested_rows_keeps_child_coordinates() {
+        let child = IrColumn::new(
+            ColumnData::Int32(Values::Owned(vec![10, 20, 30])),
+            0,
+            3,
+            None,
+        )
+        .unwrap();
+        let c = IrColumn::new(
+            ColumnData::List {
+                offsets: Offsets::I32(Values::Owned(vec![0, 2, 3])),
+                sizes: None,
+                child: Box::new(child),
+            },
+            0,
+            2,
+            None,
+        )
+        .unwrap()
+        .slice(1, 1)
+        .unwrap();
+        let ColumnData::List { offsets, child, .. } = c.data() else {
+            panic!("wrong layout")
+        };
+        assert_eq!(offsets.get(c.offset()).unwrap(), Some(2));
+        assert_eq!(offsets.get(c.offset() + c.len()).unwrap(), Some(3));
+        assert_eq!(child.len(), 3);
+        assert!(c.slice(1, 1).is_err());
     }
 }
