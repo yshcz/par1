@@ -981,7 +981,6 @@ mod tests {
         use std::cell::Cell;
 
         use arrow_array::Int32Array;
-        use arrow_array::types::Int32Type;
         use arrow_schema::DataType;
         use bytes::Bytes;
         use par1_compress::{Compressor, Decompressor};
@@ -990,6 +989,7 @@ mod tests {
             write_dictionary_page_header,
         };
         use par1_format::types::{Compression, CompressionCodec};
+        use par1_ir::column::ColumnData;
 
         use super::super::super::fixed::{Fixed, Native};
         use super::super::super::page::Pages;
@@ -1054,8 +1054,7 @@ mod tests {
                 1 << 20,
                 false,
             );
-            let values =
-                Fixed::<Native<i32>, Int32Type>::try_new(Native::new(), &DataType::Int32).unwrap();
+            let values = Fixed::new(Native::<i32>::new(), ColumnData::Int32, &DataType::Int32);
             FlatLeaf::new(pages, 8, false, values)
         };
 
