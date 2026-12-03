@@ -1,21 +1,15 @@
-//! Arrow statistics conversion helpers and unified 3-value statistics pruning
+//! Unified 3-value statistics pruning
 //! (`AllExcluded` / `AllMatched` / `Partial`) for row groups and pages.
 
-use std::sync::Arc;
-
-use arrow_array::*;
 use arrow_buffer::i256;
-use arrow_schema::{ArrowError, DataType, TimeUnit};
 use bytes::Bytes;
-use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{FileMetaData, RowGroupMetaData};
-use par1_format::types::Type as PhysicalType;
 
 use super::StatisticsTrustPolicy;
 use super::trust::{ResolvedStats, StatValueRef, resolve_row_group_stats};
 use crate::filter::compile::{
-    BytesPred, CompiledColumnPredicate, CompiledFilter, CompiledFilters, FloatPred, MS_PER_DAY_I64,
-    OrdPred, PruningCapabilities, TypedPredicate, unwrap_dictionary_value,
+    BytesPred, CompiledColumnPredicate, CompiledFilter, CompiledFilters, FloatPred, OrdPred,
+    PruningCapabilities, TypedPredicate,
 };
 
 /// Result of evaluating one predicate against row-group or page statistics.
@@ -548,157 +542,8 @@ fn eval_bytes_non_null(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Arrow array builder for `StatisticsConverter`
-
-// The current compiled predicate and public array still use Arrow decimals.
+// The current compiled predicate still uses Arrow decimals.
 fn decimal_for_arrow(value: StatValueRef<'_>) -> Option<i256> {
     let v = value.as_decimal()?;
     Some(i256::from_parts(v.low, v.high))
-}
-
-/// Converts a slice of validated [`StatValueRef`]s into an Arrow array of
-/// `arrow_type` (unwrapping `Dictionary(_, value_type)` to `value_type`).
-pub(crate) fn convert_stat_values(
-    values: &[Option<StatValueRef<'_>>],
-    arrow_type: &DataType,
-    physical_type: PhysicalType,
-) -> Result<ArrayRef> {
-    let target_dt = unwrap_dictionary_value(arrow_type);
-    let arrow_error = |e: ArrowError| ParquetError::General(e.to_string());
-    // The `$array` of what `$get` reads of each value: a value of another
-    // variant, or one that does not fit the type, is null.
-    macro_rules! collect {
-        ($array:ty, $get:expr) => {
-            values.iter().map(|v| v.and_then($get)).collect::<$array>()
-        };
-    }
-    macro_rules! array {
-        ($array:ty, $get:expr) => {
-            Arc::new(collect!($array, $get))
-        };
-    }
-
-    let array: ArrayRef = match target_dt {
-        DataType::Boolean => array!(BooleanArray, StatValueRef::as_bool),
-        DataType::Int8 => array!(Int8Array, |v| i8::try_from(v.as_i32()?).ok()),
-        DataType::Int16 => array!(Int16Array, |v| i16::try_from(v.as_i32()?).ok()),
-        DataType::Int32 => array!(Int32Array, StatValueRef::as_i32),
-        DataType::Int64 => array!(Int64Array, StatValueRef::as_i64),
-        DataType::UInt8 => array!(UInt8Array, |v| u8::try_from(v.as_u32()?).ok()),
-        DataType::UInt16 => array!(UInt16Array, |v| u16::try_from(v.as_u32()?).ok()),
-        DataType::UInt32 => array!(UInt32Array, StatValueRef::as_u32),
-        DataType::UInt64 => array!(UInt64Array, StatValueRef::as_u64),
-        DataType::Float16 => Arc::new(
-            values
-                .iter()
-                .map(|v| {
-                    v.and_then(StatValueRef::as_f16).map(|v| {
-                        <types::Float16Type as types::ArrowPrimitiveType>::Native::from_bits(
-                            v.to_bits(),
-                        )
-                    })
-                })
-                .collect::<Float16Array>(),
-        ),
-        DataType::Float32 => array!(Float32Array, StatValueRef::as_f32),
-        DataType::Float64 => array!(Float64Array, StatValueRef::as_f64),
-        DataType::Date32 => array!(Date32Array, StatValueRef::as_i32),
-        DataType::Date64 => array!(Date64Array, |v| match (physical_type, v) {
-            (PhysicalType::INT32, StatValueRef::Int32(d)) => Some(i64::from(d) * MS_PER_DAY_I64),
-            (_, StatValueRef::Int64(ms)) => Some(ms),
-            _ => None,
-        }),
-        DataType::Time32(TimeUnit::Second) => array!(Time32SecondArray, StatValueRef::as_i32),
-        DataType::Time32(TimeUnit::Millisecond) => {
-            array!(Time32MillisecondArray, StatValueRef::as_i32)
-        }
-        DataType::Time64(TimeUnit::Microsecond) => {
-            array!(Time64MicrosecondArray, StatValueRef::as_i64)
-        }
-        DataType::Time64(TimeUnit::Nanosecond) => {
-            array!(Time64NanosecondArray, StatValueRef::as_i64)
-        }
-        DataType::Timestamp(unit, tz) => {
-            let ints = values
-                .iter()
-                .map(|v| v.and_then(|v| v.as_i64().or_else(|| v.as_i32().map(i64::from))));
-            match unit {
-                TimeUnit::Second => Arc::new(
-                    ints.collect::<TimestampSecondArray>()
-                        .with_timezone_opt(tz.clone()),
-                ),
-                TimeUnit::Millisecond => Arc::new(
-                    ints.collect::<TimestampMillisecondArray>()
-                        .with_timezone_opt(tz.clone()),
-                ),
-                TimeUnit::Microsecond => Arc::new(
-                    ints.collect::<TimestampMicrosecondArray>()
-                        .with_timezone_opt(tz.clone()),
-                ),
-                TimeUnit::Nanosecond => Arc::new(
-                    ints.collect::<TimestampNanosecondArray>()
-                        .with_timezone_opt(tz.clone()),
-                ),
-            }
-        }
-        DataType::Duration(unit) => match unit {
-            TimeUnit::Second => array!(DurationSecondArray, StatValueRef::as_i64),
-            TimeUnit::Millisecond => array!(DurationMillisecondArray, StatValueRef::as_i64),
-            TimeUnit::Microsecond => array!(DurationMicrosecondArray, StatValueRef::as_i64),
-            TimeUnit::Nanosecond => array!(DurationNanosecondArray, StatValueRef::as_i64),
-        },
-        DataType::Decimal32(p, s) => Arc::new(
-            collect!(Decimal32Array, |v| i32::try_from(
-                v.as_decimal()?.to_i128()?
-            )
-            .ok())
-            .with_precision_and_scale(*p, *s)
-            .map_err(arrow_error)?,
-        ),
-        DataType::Decimal64(p, s) => Arc::new(
-            collect!(Decimal64Array, |v| i64::try_from(
-                v.as_decimal()?.to_i128()?
-            )
-            .ok())
-            .with_precision_and_scale(*p, *s)
-            .map_err(arrow_error)?,
-        ),
-        DataType::Decimal128(p, s) => Arc::new(
-            collect!(Decimal128Array, |v| v.as_decimal()?.to_i128())
-                .with_precision_and_scale(*p, *s)
-                .map_err(arrow_error)?,
-        ),
-        DataType::Decimal256(p, s) => Arc::new(
-            collect!(Decimal256Array, decimal_for_arrow)
-                .with_precision_and_scale(*p, *s)
-                .map_err(arrow_error)?,
-        ),
-        DataType::Utf8 => array!(StringArray, |v| std::str::from_utf8(v.as_bytes()?).ok()),
-        DataType::LargeUtf8 => {
-            array!(LargeStringArray, |v| std::str::from_utf8(v.as_bytes()?)
-                .ok())
-        }
-        DataType::Utf8View => {
-            array!(StringViewArray, |v| std::str::from_utf8(v.as_bytes()?).ok())
-        }
-        DataType::Binary => array!(BinaryArray, StatValueRef::as_bytes),
-        DataType::LargeBinary => array!(LargeBinaryArray, StatValueRef::as_bytes),
-        DataType::BinaryView => array!(BinaryViewArray, StatValueRef::as_bytes),
-        DataType::FixedSizeBinary(width) => {
-            let expected = usize::try_from(*width).unwrap_or(0);
-            let arr = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
-                values.iter().map(|v| {
-                    v.and_then(StatValueRef::as_bytes)
-                        .filter(|b| b.len() == expected)
-                }),
-                *width,
-            )
-            .map_err(arrow_error)?;
-            Arc::new(arr)
-        }
-        _ => new_null_array(target_dt, values.len()),
-    };
-
-    Ok(array)
 }
