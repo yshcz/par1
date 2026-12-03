@@ -7,7 +7,21 @@ pub(crate) use window::{MaskSlice, OwnedSelectionCursor, WindowSelection};
 
 use std::ops::Range;
 
-use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
+use arrow_buffer::{BooleanBuffer, Buffer};
+use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::column::Values;
+use par1_ir::{Bitmap, Mask};
+
+fn mask_from_arrow(mask: &BooleanBuffer) -> Mask<'_> {
+    Mask::new(mask.values(), mask.offset(), mask.len()).expect("Arrow bitmap bounds")
+}
+
+fn bitmap_to_arrow(bitmap: Bitmap) -> BooleanBuffer {
+    let (Values::Owned(bits), offset, len) = bitmap.into_parts() else {
+        unreachable!("selection owns its packed bitmap");
+    };
+    BooleanBuffer::new(Buffer::from_vec(bits), offset, len)
+}
 
 /// One run of a [`RowSelection`]: `count` rows, skipped or selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,9 +101,14 @@ impl RowSelection {
 
     /// The rows set in `mask`, out of `mask.len()`.
     pub fn from_mask(mask: BooleanBuffer) -> Self {
+        Self::from_ir_mask(mask_from_arrow(&mask))
+    }
+
+    /// The rows set in a borrowed native mask, in its logical bit window.
+    pub fn from_ir_mask(mask: Mask<'_>) -> Self {
         let mut s = Self::default();
         let mut at = 0;
-        for (start, end) in mask.set_slices() {
+        for (start, end) in mask.valid_runs() {
             s.push(start - at, true);
             s.push(end - start, false);
             at = end;
@@ -191,11 +210,18 @@ impl RowSelection {
 
     /// One bit per row covered, set where selected.
     pub fn to_mask(&self) -> BooleanBuffer {
-        let mut b = BooleanBufferBuilder::new(self.total);
-        for r in &self.selectors {
-            b.append_n(r.count, !r.skip);
+        bitmap_to_arrow(self.to_ir_mask())
+    }
+
+    /// Packs one bit per row covered, set where selected.
+    pub fn to_ir_mask(&self) -> Bitmap {
+        let mut builder = BitBufferBuilder::new(self.total);
+        for run in &self.selectors {
+            builder.append_n(run.count, !run.skip);
         }
-        b.finish()
+        let (bits, len) = builder.finish();
+        Bitmap::new_trusted(Values::Owned(bits), 0, len, self.selected)
+            .expect("selection fits its bitmap")
     }
 
     /// Keeps at most `take_selected` selected rows after skipping the first

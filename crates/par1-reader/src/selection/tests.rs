@@ -41,11 +41,40 @@ impl Rng {
 }
 
 fn bools(s: &RowSelection) -> Vec<bool> {
-    s.to_mask().iter().collect()
+    let bitmap = s.to_ir_mask();
+    let mask = bitmap.mask();
+    (0..mask.len()).map(|i| mask.is_valid(i)).collect()
 }
 
 fn from_bools(mask: &[bool]) -> RowSelection {
-    RowSelection::from_mask(BooleanBuffer::from(mask))
+    let mut builder = BitBufferBuilder::new(mask.len());
+    builder.append_slice(mask);
+    RowSelection::from_ir_mask(builder.finish_bitmap().mask())
+}
+
+#[test]
+fn native_masks_keep_bit_window_and_selection_ranks() {
+    let mut builder = BitBufferBuilder::new(140);
+    builder.append_n(67, true);
+    builder.append_slice(&(0..65).map(|i| i % 32 == 0).collect::<Vec<_>>());
+    builder.append_n(8, true);
+    let bitmap = builder.finish_bitmap().slice(67, 65).unwrap();
+    let selection = RowSelection::from_ir_mask(bitmap.mask());
+    assert_eq!(selection.selected_rows(), 3);
+    assert_eq!(selection.to_ir_mask().mask().known_valid_count(), Some(3));
+    assert_eq!(RowSelection::from_mask(selection.to_mask()), selection);
+
+    let mut window = WindowSelection::All(65);
+    window.and_ir_mask(bitmap.mask());
+    let mut relative = BitBufferBuilder::new(8);
+    relative.append_slice(&[true, true, false, true, true]);
+    let relative = relative.finish_bitmap().slice(1, 3).unwrap();
+    window.and_ir_relative(relative.mask());
+    assert!(window.selected_indices().eq([0, 64]));
+    let packed = window.to_mask();
+    assert_eq!(packed.len(), 65);
+    assert_eq!(packed.count_set(), 2);
+    assert_eq!(RowSelection::from_ir_mask(packed.mask()).selected_rows(), 2);
 }
 
 /// The invariants of the representation, and its counts against `model`.
