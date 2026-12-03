@@ -16,6 +16,12 @@
 
 pub(crate) mod compile;
 pub(crate) mod eval;
+// The Arrow row-group pipeline remains in use until native columns are wired in.
+#[expect(
+    dead_code,
+    reason = "native residuals are exercised before the pipeline conversion"
+)]
+pub(crate) mod native_eval;
 
 #[cfg(test)]
 mod tests;
@@ -26,6 +32,8 @@ use std::sync::Arc;
 use arrow_array::{Array, BooleanArray, RecordBatch};
 use bytes::Bytes;
 use par1_format::errors::Result;
+use par1_ir::schema::DataType;
+use par1_ir::{Bitmap, IrBatch, IrColumn};
 
 use crate::settings::Projection;
 
@@ -137,6 +145,42 @@ where
     F: Fn(&RecordBatch) -> Result<BooleanArray> + Send + Sync,
 {
     fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray> {
+        self(batch)
+    }
+}
+
+/// An opaque predicate on a native column. The type is the resolved field
+/// type, including logical metadata not carried by the buffers themselves.
+pub trait IrColumnEvaluator: Send + Sync {
+    /// Evaluates the predicate; the result has one pass bit per input row.
+    fn evaluate(&self, values: &IrColumn, data_type: &DataType) -> Result<Bitmap>;
+
+    /// Whether a logically null input row passes. Defaults to false.
+    fn null_matches(&self) -> bool {
+        false
+    }
+}
+
+impl<F> IrColumnEvaluator for F
+where
+    F: Fn(&IrColumn, &DataType) -> Result<Bitmap> + Send + Sync,
+{
+    fn evaluate(&self, values: &IrColumn, data_type: &DataType) -> Result<Bitmap> {
+        self(values, data_type)
+    }
+}
+
+/// An opaque predicate on a native batch of a filter's projected columns.
+pub trait IrBatchEvaluator: Send + Sync {
+    /// Evaluates the predicate; the result has one pass bit per input row.
+    fn evaluate(&self, batch: &IrBatch) -> Result<Bitmap>;
+}
+
+impl<F> IrBatchEvaluator for F
+where
+    F: Fn(&IrBatch) -> Result<Bitmap> + Send + Sync,
+{
+    fn evaluate(&self, batch: &IrBatch) -> Result<Bitmap> {
         self(batch)
     }
 }
