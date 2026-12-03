@@ -38,6 +38,7 @@ pub mod bitmap;
 pub mod buffer;
 pub mod column;
 pub mod error;
+mod int256;
 pub mod levels;
 pub mod mask;
 pub mod offset;
