@@ -1,8 +1,22 @@
-//! Arrow-free schemas and the tree from Parquet leaves to batch fields.
+//! Arrow-free schemas and the tree a decoder follows from a Parquet schema to
+//! the fields of a batch.
+//!
+//! The types here mirror the parts of `arrow_schema` that the reader and the
+//! writer need, without depending on it: [`DataType`], [`Field`], [`Schema`],
+//! and the units. [`ParquetField`] is the same tree as
+//! `par1_arrow::ParquetField`: one node per field of the batch, with the
+//! definition and repetition levels of each node, and [`LeafLookup`] finds the
+//! leaves of a `par1_format::SchemaDescriptor` by path and by field id.
+//!
+//! The Arrow layer converts between these types and `arrow_schema`'s; the
+//! Parquet layer converts between [`ParquetField`] and the Parquet schema.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
+
+use par1_format::schema::{SchemaDescriptor, Type};
 
 /// The metadata key whose integer value is a Parquet field id.
 pub const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
@@ -635,9 +649,155 @@ impl ParquetField {
     }
 }
 
+/// The leaves of a Parquet schema by path and by field id.
+///
+/// Cloning copies the paths, so a mapping keeps its lookup behind an [`Arc`]
+/// when it clones cheaply.
+#[derive(Debug, Clone, Default)]
+pub struct LeafLookup {
+    /// The path of every leaf and the leaf, sorted.
+    paths: Vec<(Vec<String>, usize)>,
+    /// The field id of every node that has one and the range of its leaves,
+    /// sorted.
+    ids: Vec<(i32, Range<usize>)>,
+    /// The field id of every leaf that has one and the leaf, sorted.
+    leaf_ids: Vec<(i32, usize)>,
+}
+
+fn compare_path(path: &[String], parts: &[&str]) -> std::cmp::Ordering {
+    path.iter().map(String::as_str).cmp(parts.iter().copied())
+}
+
+impl LeafLookup {
+    /// The lookup of `schema`.
+    #[must_use]
+    pub fn new(schema: &SchemaDescriptor) -> Self {
+        let mut paths: Vec<(Vec<String>, usize)> = schema
+            .columns()
+            .iter()
+            .enumerate()
+            .map(|(leaf, column)| (column.path().parts().to_vec(), leaf))
+            .collect();
+        paths.sort_unstable();
+        let mut lookup = Self {
+            paths,
+            ids: Vec::new(),
+            leaf_ids: Vec::new(),
+        };
+        let mut next_leaf = 0;
+        for field in schema.root().fields() {
+            lookup.add_ids(field, &mut next_leaf);
+        }
+        lookup
+            .ids
+            .sort_unstable_by_key(|(id, leaves)| (*id, leaves.start));
+        lookup.leaf_ids.sort_unstable();
+        lookup
+    }
+
+    fn add_ids(&mut self, node: &Type, next_leaf: &mut usize) {
+        let start = *next_leaf;
+        match node {
+            Type::Primitive(_) => {
+                if let Some(id) = node.field_id() {
+                    self.leaf_ids.push((id, start));
+                }
+                *next_leaf += 1;
+            }
+            Type::Group(group) => {
+                for field in group.fields() {
+                    self.add_ids(field, next_leaf);
+                }
+            }
+        }
+        if let Some(id) = node.field_id()
+            && start < *next_leaf
+        {
+            self.ids.push((id, start..*next_leaf));
+        }
+    }
+
+    /// The first leaf at exactly `parts`.
+    #[must_use]
+    pub fn leaf_for_path(&self, parts: &[&str]) -> Option<usize> {
+        let i = self
+            .paths
+            .partition_point(|(path, _)| compare_path(path, parts).is_lt());
+        let (path, leaf) = self.paths.get(i)?;
+        compare_path(path, parts).is_eq().then_some(*leaf)
+    }
+
+    /// The leaves whose path starts with `parts`, in schema order.
+    #[must_use]
+    pub fn leaves_for_path(&self, parts: &[&str]) -> Vec<usize> {
+        let start = self
+            .paths
+            .partition_point(|(path, _)| compare_path(path, parts).is_lt());
+        let mut leaves: Vec<usize> = self.paths[start..]
+            .iter()
+            .take_while(|(path, _)| {
+                path.len() >= parts.len() && compare_path(&path[..parts.len()], parts).is_eq()
+            })
+            .map(|(_, leaf)| *leaf)
+            .collect();
+        leaves.sort_unstable();
+        leaves
+    }
+
+    /// The first leaf whose own field id is `id`.
+    #[must_use]
+    pub fn leaf_for_field_id(&self, id: i32) -> Option<usize> {
+        let i = self.leaf_ids.partition_point(|&(other, _)| other < id);
+        self.leaf_ids
+            .get(i)
+            .filter(|&&(other, _)| other == id)
+            .map(|&(_, leaf)| leaf)
+    }
+
+    /// The leaves under the nodes of field id `id`, in schema order.
+    #[must_use]
+    pub fn leaves_for_field_id(&self, id: i32) -> Vec<usize> {
+        let start = self.ids.partition_point(|(other, _)| *other < id);
+        let mut leaves: Vec<usize> = self.ids[start..]
+            .iter()
+            .take_while(|(other, _)| *other == id)
+            .flat_map(|(_, leaves)| leaves.clone())
+            .collect();
+        leaves.sort_unstable();
+        leaves.dedup();
+        leaves
+    }
+
+    /// The number of leaves of the schema.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    /// Whether the schema has no leaves.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use par1_format::schema::{GroupType, PrimitiveType};
+    use par1_format::types::{Repetition, Type as PhysicalType};
+
     use super::*;
+
+    fn leaf(name: &str, id: i32) -> Type {
+        PrimitiveType::builder(name, PhysicalType::INT32)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_id(id)
+            .build()
+            .unwrap()
+            .into()
+    }
 
     #[test]
     fn data_types_display_like_arrow() {
@@ -768,5 +928,40 @@ mod tests {
         assert_eq!(struct_field.rep_level(), 0);
         assert_eq!(struct_field.def_level(), 1);
         assert!(struct_field.nullable());
+    }
+
+    fn lookup_schema() -> SchemaDescriptor {
+        let group = GroupType::builder("m")
+            .with_fields(vec![
+                leaf("a", 1),
+                Type::Group(
+                    GroupType::builder("g")
+                        .with_repetition(Repetition::OPTIONAL)
+                        .with_id(1)
+                        .with_fields(vec![leaf("b", 2)])
+                        .build()
+                        .unwrap(),
+                ),
+            ])
+            .build()
+            .unwrap();
+        SchemaDescriptor::try_new(group).unwrap()
+    }
+
+    #[test]
+    fn lookups_find_leaves_by_path_and_id() {
+        let lookup = LeafLookup::new(&lookup_schema());
+        assert_eq!(lookup.len(), 2);
+        assert!(!lookup.is_empty());
+        assert_eq!(lookup.leaf_for_path(&["a"]), Some(0));
+        assert_eq!(lookup.leaf_for_path(&["g", "b"]), Some(1));
+        assert_eq!(lookup.leaf_for_path(&["b"]), None);
+        assert_eq!(lookup.leaves_for_path(&["g"]), [1]);
+        assert_eq!(lookup.leaves_for_path(&["a"]), [0]);
+        assert_eq!(lookup.leaf_for_field_id(1), Some(0));
+        assert_eq!(lookup.leaf_for_field_id(2), Some(1));
+        assert_eq!(lookup.leaves_for_field_id(1), [0, 1]);
+        assert!(lookup.leaves_for_field_id(3).is_empty());
+        assert!(LeafLookup::default().is_empty());
     }
 }
