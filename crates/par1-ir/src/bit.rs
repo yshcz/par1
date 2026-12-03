@@ -1,4 +1,4 @@
-//! Read LSB-first packed bitmaps and count set bits in their windows.
+//! Bitmaps, bit chunks, and runs of set bits.
 //!
 //! Arrow and Parquet store bits LSB-first: bit `i` of a bitmap is bit
 //! `i % 8` of byte `i / 8`, counted from the least significant bit. The types
@@ -9,8 +9,14 @@
 //!   then the bits of the remainder.
 //! - [`UnalignedBitChunk`] yields aligned 64-bit words plus the unaligned
 //!   prefix and suffix, in the order of the logical bits.
+//! - [`BitSliceIterator`] yields the `(start, end)` ranges of the set bits.
+//! - [`Runs`] yields the `(start, end)` ranges of the rows a mask selects,
+//!   including the single range of an all-valid bitmap.
 //!
-//! [`try_count_set_bits`] checks a window before reading it.
+//! Every type reports positions relative to the first bit of the range it was
+//! given, not relative to the start of the bitmap. A constructor panics if the
+//! range does not fit its bitmap; callers that read untrusted lengths use
+//! [`try_count_set_bits`].
 
 /// The low `n` bits of a 64-bit word; `n` must be at most 64.
 #[inline(always)]
@@ -493,6 +499,127 @@ impl<'a> IntoIterator for &UnalignedBitChunk<'a> {
     }
 }
 
+/// Iterates over the contiguous runs of set bits of a bitmap range.
+///
+/// Yields `(start, end)` pairs relative to the first bit of the range, with
+/// `start` inclusive and `end` exclusive. Bits outside the range are zero, so
+/// the last run never extends past its end.
+#[derive(Debug, Clone)]
+pub struct BitSliceIterator<'a> {
+    words: BitChunkIterator<'a>,
+    remainder: Option<u64>,
+    len: usize,
+    base: usize,
+    word: u64,
+}
+
+impl<'a> BitSliceIterator<'a> {
+    /// The runs of bits `offset..offset + len` of `buffer`.
+    /// Panics if that range does not fit.
+    pub fn new(buffer: &'a [u8], offset: usize, len: usize) -> Self {
+        let chunks = BitChunks::new(buffer, offset, len);
+        let mut words = chunks.iter();
+        let mut remainder = (chunks.remainder_len() != 0).then(|| chunks.remainder_bits());
+        let word = words.next().or_else(|| remainder.take()).unwrap_or(0);
+        Self {
+            words,
+            remainder,
+            len,
+            base: 0,
+            word,
+        }
+    }
+
+    #[inline]
+    fn advance(&mut self) -> bool {
+        if let Some(word) = self.words.next().or_else(|| self.remainder.take()) {
+            self.base += 64;
+            self.word = word;
+            true
+        } else {
+            self.word = 0;
+            false
+        }
+    }
+}
+
+impl Iterator for BitSliceIterator<'_> {
+    type Item = (usize, usize);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.word == 0 {
+            if !self.advance() {
+                return None;
+            }
+        }
+        let bit = self.word.trailing_zeros();
+        let start = self.base + bit as usize;
+        self.word |= low_bits(bit);
+        while self.word == u64::MAX {
+            if !self.advance() {
+                return Some((start, self.len));
+            }
+        }
+        let end = self.word.trailing_ones();
+        self.word &= !low_bits(end);
+        Some((start, self.base + end as usize))
+    }
+}
+
+impl std::iter::FusedIterator for BitSliceIterator<'_> {}
+
+/// Iterates over the positions of set bits, relative to a bitmap window.
+#[derive(Debug, Clone)]
+pub struct BitIndexIterator<'a> {
+    runs: BitSliceIterator<'a>,
+    current: std::ops::Range<usize>,
+}
+
+impl<'a> BitIndexIterator<'a> {
+    /// Set-bit positions in `offset..offset + len`, relative to `offset`.
+    pub fn new(buffer: &'a [u8], offset: usize, len: usize) -> Self {
+        Self {
+            runs: BitSliceIterator::new(buffer, offset, len),
+            current: 0..0,
+        }
+    }
+}
+
+impl Iterator for BitIndexIterator<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.current.is_empty() {
+            let (start, end) = self.runs.next()?;
+            self.current = start..end;
+        }
+        self.current.next()
+    }
+}
+
+/// The runs of valid rows of a bitmap, or the single run of an all-valid
+/// range.
+#[derive(Debug, Clone)]
+pub enum Runs<'a> {
+    /// All rows are valid: one `(0, len)` run when non-empty.
+    All(Option<(usize, usize)>),
+    /// Validity comes from a bitmap.
+    Some(BitSliceIterator<'a>),
+}
+
+impl Iterator for Runs<'_> {
+    type Item = (usize, usize);
+
+    #[inline]
+    fn next(&mut self) -> Option<(usize, usize)> {
+        match self {
+            Self::All(run) => run.take(),
+            Self::Some(iter) => iter.next(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,6 +630,26 @@ mod tests {
         (offset..offset + len)
             .map(|bit| get_bit(bytes, bit))
             .collect()
+    }
+
+    /// The runs of `true` in `bits`, as `(start, end)`.
+    fn reference_runs(bits: &[bool]) -> Vec<(usize, usize)> {
+        let mut runs = Vec::new();
+        let mut start = None;
+        for (i, &bit) in bits.iter().enumerate() {
+            match (bit, start) {
+                (true, None) => start = Some(i),
+                (false, Some(s)) => {
+                    runs.push((s, i));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = start {
+            runs.push((s, bits.len()));
+        }
+        runs
     }
 
     /// A bitmap of `bytes` bytes with a mix of dense and sparse runs.
@@ -589,6 +736,25 @@ mod tests {
     }
 
     #[test]
+    fn runs_match_the_reference() {
+        let mut rng = StdRng::seed_from_u64(13);
+        let bytes = random_bitmap(&mut rng, 64);
+        for (offset, len) in sweep_cases() {
+            if offset + len > bytes.len() * 8 {
+                continue;
+            }
+            let expected = reference_runs(&reference_bits(&bytes, offset, len));
+            let got: Vec<_> = BitSliceIterator::new(&bytes, offset, len).collect();
+            assert_eq!(got, expected, "offset {offset} len {len}");
+            assert_eq!(
+                count_set_bits(&bytes, offset, len),
+                expected.iter().map(|(s, e)| e - s).sum::<usize>(),
+                "offset {offset} len {len}"
+            );
+        }
+    }
+
+    #[test]
     fn all_byte_offsets_and_distinct_bit_windows() {
         let bytes = random_bitmap(&mut StdRng::seed_from_u64(14), 185);
         for byte_offset in 0..=130 {
@@ -608,6 +774,33 @@ mod tests {
                 assert_eq!(count_set_bits(src, offset, len), valid);
             }
         }
+    }
+
+    #[test]
+    fn runs_of_single_words_and_boundaries() {
+        let bytes = [0b1000_0001u8, 0xFF, 0x00, 0b1111_0000];
+        // Bits 0 and 7 of the first byte, then 15 bits of ones
+        let runs: Vec<_> = BitSliceIterator::new(&bytes, 0, 32).collect();
+        assert_eq!(runs, [(0, 1), (7, 16), (28, 32)]);
+        let runs: Vec<_> = BitSliceIterator::new(&bytes, 8, 8).collect();
+        assert_eq!(runs, [(0, 8)]);
+        let runs: Vec<_> = BitSliceIterator::new(&bytes, 24, 8).collect();
+        assert_eq!(runs, [(4, 8)]);
+        assert!(BitSliceIterator::new(&bytes, 0, 0).next().is_none());
+        assert!(BitSliceIterator::new(&bytes, 16, 8).next().is_none());
+    }
+
+    #[test]
+    fn all_and_empty_runs() {
+        let bytes = [0xFF; 4];
+        let mut runs = Runs::All(Some((0, 4)));
+        assert_eq!(runs.next(), Some((0, 4)));
+        assert_eq!(runs.next(), None);
+        let mut runs = Runs::All(None);
+        assert_eq!(runs.next(), None);
+        let mut runs = Runs::Some(BitSliceIterator::new(&bytes, 0, 4));
+        assert_eq!(runs.next(), Some((0, 4)));
+        assert_eq!(runs.next(), None);
     }
 
     #[test]
