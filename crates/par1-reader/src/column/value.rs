@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use arrow_schema::DataType;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
@@ -672,9 +671,6 @@ pub(super) trait ValueDecoder: Send + 'static {
         n: usize,
     ) -> Result<()>;
 
-    /// The Arrow type of columns returned by this decoder's native finish.
-    fn arrow_type(&self) -> DataType;
-
     /// Takes the batch of `len` slots, leaving the buffers empty.
     fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn>;
 
@@ -918,10 +914,6 @@ impl ValueDecoder for NullValues {
 
     fn skip(&mut self, _values: &mut Values<'_, (), ()>, _n: usize) -> Result<()> {
         Ok(())
-    }
-
-    fn arrow_type(&self) -> DataType {
-        DataType::Null
     }
 
     fn finish_ir(&mut self, len: usize, _nulls: Option<IrNulls>) -> Result<IrColumn> {

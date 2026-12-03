@@ -1,9 +1,9 @@
 //! Selective row decoding for [`FlatLeaf`]: clustered run skipping/reading
 //! and scattered page-level selection via [`ValueDecoder::select_page`].
 
-use par1_arrow::type_from_arrow_checked;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrColumn;
+use par1_ir::schema::DataType;
 
 use super::super::value::{MAX_RESERVE, PageCtx, SelectCtx, SelectPage, ValueDecoder};
 use super::{FastPage, FlatLeaf};
@@ -14,6 +14,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
     pub(super) fn read_selected_rows(
         &mut self,
         sel: &WindowSelection,
+        data_type: &DataType,
     ) -> Result<(IrColumn, usize)> {
         match sel {
             WindowSelection::All(n) => {
@@ -57,7 +58,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         if sel.avg_run_len() >= 32.0 {
             return self.read_selected_clustered(sel, total);
         }
-        self.read_selected_scattered(full_mask, total)
+        self.read_selected_scattered(full_mask, total, data_type)
     }
 
     /// Clustered selective decode (`avg_run >= 32`): skips unselected gaps via
@@ -159,6 +160,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         &mut self,
         full_mask: MaskSlice<'_>,
         total: usize,
+        data_type: &DataType,
     ) -> Result<(IrColumn, usize)> {
         let mut consumed = 0usize;
 
@@ -329,8 +331,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                     debug_assert_eq!(raw_len, got);
                     let raw = self.values.finish_ir(raw_len, nulls)?;
                     let active_sel = page_mask.subslice(bounds.start, got).to_window_selection();
-                    let ty = type_from_arrow_checked(&self.values.arrow_type())?;
-                    let compacted = compact_column(raw, &ty, &active_sel)?;
+                    let compacted = compact_column(raw, data_type, &active_sel)?;
                     if got == active_len {
                         let trail = span - bounds.end;
                         if trail > 0 {

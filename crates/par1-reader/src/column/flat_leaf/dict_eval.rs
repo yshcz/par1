@@ -3,13 +3,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_schema::DataType;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::{ColumnData as C, Offsets, Values};
+use par1_ir::schema::DataType;
 use par1_ir::{Bitmap, IrColumn};
 use par1_kernel::bitpack::{low_bits, read_u64_le, unpack};
 use par1_kernel::levels::LevelDecoder;
@@ -54,7 +54,7 @@ pub(crate) enum DictFilterOutcome {
 pub(crate) struct DictFilterKey {
     /// Registration index of the filter.
     pub(crate) filter_id: usize,
-    /// Target Arrow type of the decoded column.
+    /// Target type of the decoded column.
     pub(crate) target_type: DataType,
 }
 
@@ -1015,7 +1015,6 @@ mod tests {
     fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
         use std::cell::Cell;
 
-        use arrow_schema::DataType;
         use bytes::Bytes;
         use par1_compress::{Compressor, Decompressor};
         use par1_format::page_header::{
@@ -1088,14 +1087,15 @@ mod tests {
                 1 << 20,
                 false,
             );
-            let values = Fixed::new(Native::<i32>::new(), ColumnData::Int32, &DataType::Int32);
+            let values = Fixed::new(Native::<i32>::new(), ColumnData::Int32);
             FlatLeaf::new(pages, 8, false, values)
         };
 
         // 1. Unfiltered read must NOT populate `dictionary.eval` (no pinned body).
         let mut unfiltered = make_leaf();
-        let to_arrow =
-            |column| par1_arrow::convert::column_to_arrow(column, &DataType::Int32).unwrap();
+        let to_arrow = |column| {
+            par1_arrow::convert::column_to_arrow(column, &arrow_schema::DataType::Int32).unwrap()
+        };
         let arr = to_arrow(unfiltered.read_rows(8).unwrap());
         assert_eq!(arr.len(), 8);
         assert!(unfiltered.dictionary.decoded.is_some());

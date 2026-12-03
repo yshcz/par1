@@ -35,7 +35,6 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 use arrow_array::ArrayRef;
-use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 #[cfg(test)]
 use par1_arrow::convert::ArrowColumnConverter;
 use par1_compress::{Decompressor, MAX_PAGE_LEN};
@@ -44,6 +43,7 @@ use par1_format::metadata::ColumnChunkMetaData;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{CompressionCodec, Type as PhysicalType};
 use par1_ir::column::{ColumnData, Int256, MonthDayNano};
+use par1_ir::schema::{DataType, IntervalUnit, TimeUnit};
 use par1_ir::{Bitmap, IrColumn};
 use par1_kernel::plain::decode::{Int96Unit, MAX_DECIMAL_LEN};
 
@@ -278,8 +278,7 @@ impl FlatLeafDecoder {
     /// page, of the leaf `column`, into arrays of `data_type`.
     ///
     /// `data_type` is one the Parquet type of `column` reads as (see
-    /// [`par1_arrow::schema::ParquetField`] for the table of accepted
-    /// targets). The reader takes ownership of a decompressor for the
+    /// [`crate::schema`] for the mapping of accepted targets). The reader takes ownership of a decompressor for the
     /// chunk's codec.
     ///
     /// # Errors
@@ -374,21 +373,27 @@ impl FlatLeafDecoder {
             inner,
             data_type: data_type.clone(),
             #[cfg(test)]
-            converter: ArrowColumnConverter::new(data_type.clone()),
+            converter: ArrowColumnConverter::new(
+                par1_arrow::convert::type_to_arrow(data_type)
+                    .expect("decoder target has an Arrow representation"),
+            ),
             spent: false,
         }
     }
 
     /// Runs `f` on the inner reader, unless the reader is spent: an error
     /// (or a panic) leaves the decoders at unspecified positions.
-    fn guard<T>(&mut self, f: impl FnOnce(&mut dyn FlatLeafDecode) -> Result<T>) -> Result<T> {
+    fn guard<T>(
+        &mut self,
+        f: impl FnOnce(&mut dyn FlatLeafDecode, &DataType) -> Result<T>,
+    ) -> Result<T> {
         if self.spent {
             return Err(ParquetError::General(
                 "column chunk reader used after an error".to_string(),
             ));
         }
         self.spent = true;
-        let r = f(self.inner.as_mut())?;
+        let r = f(self.inner.as_mut(), &self.data_type)?;
         self.spent = false;
         Ok(r)
     }
@@ -419,7 +424,7 @@ impl FlatLeafDecoder {
     }
 
     pub(crate) fn read_ir(&mut self, n: usize) -> Result<IrColumn> {
-        self.guard(|inner| inner.read(n))
+        self.guard(|inner, _| inner.read(n))
     }
 
     #[cfg(test)]
@@ -434,19 +439,19 @@ impl FlatLeafDecoder {
 
     /// Selectively reads `sel`, returning selected values and consumed rows.
     pub(crate) fn read_selected_ir(&mut self, sel: &WindowSelection) -> Result<(IrColumn, usize)> {
-        self.guard(|inner| inner.read_selected(sel))
+        self.guard(|inner, data_type| inner.read_selected(sel, data_type))
     }
 
     /// Skips the next rows, at most `n`, and returns how many it skipped:
     /// fewer than `n` only at the end of the chunk.
     pub(crate) fn skip(&mut self, n: usize) -> Result<usize> {
-        self.guard(|inner| inner.skip(n))
+        self.guard(|inner, _| inner.skip(n))
     }
 
     /// Evaluates `IsNull` (`keep_nulls = true`) or `IsNotNull` (`keep_nulls = false`)
     /// on the next `n` rows without decoding values.
     pub(crate) fn eval_nulls_ir(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
-        self.guard(|inner| inner.eval_nulls(n, keep_nulls))
+        self.guard(|inner, _| inner.eval_nulls(n, keep_nulls))
     }
 
     /// Attempts dictionary-level predicate evaluation on the next dictionary-encoded
@@ -465,7 +470,7 @@ impl FlatLeafDecoder {
         dict_budget_bytes: usize,
         eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<IrDictFilterOutcome> {
-        self.guard(|inner| {
+        self.guard(|inner, _| {
             inner.eval_dict_filter(
                 n,
                 mode,
@@ -762,7 +767,7 @@ trait Make: Sized {
         let make = DictMake {
             make: self,
             keys,
-            value: par1_arrow::type_from_arrow_checked(value)?,
+            value: value.clone(),
             what: what.into(),
         };
         select(make, column, value, utf8, None)
@@ -814,7 +819,7 @@ impl Make for Nested {
 struct DictMake<M> {
     make: M,
     keys: KeyBuf,
-    value: par1_ir::schema::DataType,
+    value: DataType,
     /// The column and the target, for errors.
     what: std::sync::Arc<str>,
 }
@@ -861,7 +866,7 @@ fn select<M: Make>(
 
     macro_rules! fixed {
         ($kind:expr, $layout:ident) => {
-            Ok(make.values(Fixed::new($kind, ColumnData::$layout, target)))
+            Ok(make.values(Fixed::new($kind, ColumnData::$layout)))
         };
     }
 

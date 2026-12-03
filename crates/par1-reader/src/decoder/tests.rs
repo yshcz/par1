@@ -121,7 +121,7 @@ fn a_batch_is_cut_to_its_shortest_column() {
                         chunk.data.clone(),
                         &chunk.column,
                         &chunk.meta,
-                        &column.data_type,
+                        &column.ir_type,
                         &ChunkOptions::default(),
                     )
                     .unwrap(),

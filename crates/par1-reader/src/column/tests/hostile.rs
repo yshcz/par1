@@ -69,7 +69,7 @@ pub(super) fn reader(
         Bytes::from(chunk),
         column,
         meta,
-        target,
+        &par1_arrow::type_from_arrow_checked(target)?,
         &ChunkOptions::default(),
     )
 }
@@ -323,7 +323,7 @@ fn huge_claims_allocate_nothing() {
             Bytes::from(chunk),
             &required,
             &meta(10, snappy),
-            &int32,
+            &par1_ir::schema::DataType::Int32,
             &options,
         )
         .unwrap();
@@ -678,6 +678,7 @@ impl super::super::flat_leaf::FlatLeafDecode for Panics {
     fn read_selected(
         &mut self,
         _: &crate::selection::WindowSelection,
+        _: &par1_ir::schema::DataType,
     ) -> Result<(par1_ir::IrColumn, usize)> {
         panic!("read_selected")
     }
@@ -714,7 +715,7 @@ impl super::super::flat_leaf::FlatLeafDecode for Panics {
 
 #[test]
 fn a_reader_is_spent_after_a_panic() {
-    let mut r = FlatLeafDecoder::from_inner(Box::new(Panics), &DataType::Int32);
+    let mut r = FlatLeafDecoder::from_inner(Box::new(Panics), &par1_ir::schema::DataType::Int32);
     assert_eq!(r.skip(1).unwrap(), 0);
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.read(1)));
     assert!(caught.is_err());

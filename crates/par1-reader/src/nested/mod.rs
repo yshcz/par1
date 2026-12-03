@@ -164,7 +164,7 @@ pub(crate) struct NestedLeaf {
     /// The index of the leaf column in the Parquet schema.
     pub(crate) column: usize,
     /// The type of the leaf's array.
-    pub(crate) data_type: DataType,
+    pub(crate) data_type: par1_ir::schema::DataType,
     pub(crate) shape: LeafShape,
 }
 
@@ -387,8 +387,8 @@ fn slot_bits(data_type: &DataType) -> u64 {
 
 /// Whether the leaf type `data_type` holds value bytes besides its slots: a
 /// byte array, or a dictionary of them.
-fn byte_values(data_type: &DataType) -> bool {
-    use DataType as D;
+fn byte_values(data_type: &par1_ir::schema::DataType) -> bool {
+    use par1_ir::schema::DataType as D;
     match data_type {
         D::Utf8 | D::Binary | D::LargeUtf8 | D::LargeBinary | D::Utf8View | D::BinaryView => true,
         D::Dictionary(_, value) => byte_values(value),
@@ -538,7 +538,7 @@ fn compile(
             path.pop();
             leaves.push(NestedLeaf {
                 column: *leaf,
-                data_type: data_type.clone(),
+                data_type: par1_arrow::type_from_arrow_checked(data_type)?,
                 shape: LeafShape {
                     max_def: def,
                     list_defs: path.iter().filter(|p| p.is_list()).map(|p| p.def).collect(),

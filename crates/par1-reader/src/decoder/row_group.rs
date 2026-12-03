@@ -1111,7 +1111,7 @@ impl RowGroupDecoder {
                     bytes.clone(),
                     &leaf.descriptor,
                     &chunk.meta,
-                    &column.data_type,
+                    &column.ir_type,
                     &self.options,
                 )?,
                 RowGroupChunkData::Sparse {
@@ -1124,7 +1124,7 @@ impl RowGroupDecoder {
                         pages.clone(),
                         &leaf.descriptor,
                         &chunk.meta,
-                        &column.data_type,
+                        &column.ir_type,
                         &self.options,
                     )?;
                     if *skipped_pages > 0 {
@@ -1134,7 +1134,7 @@ impl RowGroupDecoder {
                 }
             };
             let _ = &mut reader;
-            debug_assert_eq!(reader.data_type(), &column.data_type);
+            debug_assert_eq!(reader.data_type(), &column.ir_type);
             return Ok(ColumnDecoder::Flat(reader));
         };
         let mut leaves = Vec::with_capacity(column.leaves.len());
@@ -2331,7 +2331,7 @@ impl RowGroupDecoder {
         let active_rows = win.sel.selected_count();
         let key = DictFilterKey {
             filter_id,
-            target_type: self.columns[col_idx].data_type.clone(),
+            target_type: self.columns[col_idx].ir_type.clone(),
         };
         let dict_budget = self.dict_filter_budget;
         let start = Instant::now();
