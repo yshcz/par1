@@ -82,8 +82,10 @@ use std::sync::Arc;
 
 use arrow_array::ArrayRef;
 use arrow_schema::{DataType, FieldRef, Fields};
+use par1_arrow::convert::ArrowColumnConverter;
 use par1_arrow::schema::{ParquetField, ParquetFieldKind};
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::IrColumn;
 
 use crate::column::{LeafBatch, LeafLevels, LeafShape, LevelCost, Limit, NestedLeafDecoder};
 use assemble::Scratch;
@@ -102,11 +104,11 @@ const KEEP_BYTES: usize = 1 << 20;
 /// The layout of the Arrow array of a list node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ListLayout {
-    List(FieldRef),
-    LargeList(FieldRef),
-    ListView(FieldRef),
-    LargeListView(FieldRef),
-    FixedSizeList(FieldRef, i32),
+    List,
+    LargeList,
+    ListView,
+    LargeListView,
+    FixedSizeList(i32),
 }
 
 /// The shape of a [`Node`] and its children.
@@ -129,7 +131,6 @@ pub(crate) enum NodeKind {
     Map {
         /// The field of the entries, a struct of the key and the value.
         entries: FieldRef,
-        sorted: bool,
         key: Box<Node>,
         value: Box<Node>,
     },
@@ -396,9 +397,9 @@ fn byte_values(data_type: &DataType) -> bool {
 /// The bytes of a slot of a list of `layout` (or a map, as a `List`).
 fn list_slot_bytes(layout: &ListLayout) -> u64 {
     match layout {
-        ListLayout::List(_) | ListLayout::FixedSizeList(..) => 4,
-        ListLayout::LargeList(_) | ListLayout::ListView(_) => 8,
-        ListLayout::LargeListView(_) => 16,
+        ListLayout::List | ListLayout::FixedSizeList(_) => 4,
+        ListLayout::LargeList | ListLayout::ListView => 8,
+        ListLayout::LargeListView => 16,
     }
 }
 
@@ -565,15 +566,15 @@ fn compile(
         }
         ParquetFieldKind::List { element } => {
             let layout = match field.data_type() {
-                DataType::List(f) => ListLayout::List(f.clone()),
-                DataType::LargeList(f) => ListLayout::LargeList(f.clone()),
-                DataType::ListView(f) => ListLayout::ListView(f.clone()),
-                DataType::LargeListView(f) => ListLayout::LargeListView(f.clone()),
-                DataType::FixedSizeList(f, size) => ListLayout::FixedSizeList(f.clone(), *size),
+                DataType::List(_) => ListLayout::List,
+                DataType::LargeList(_) => ListLayout::LargeList,
+                DataType::ListView(_) => ListLayout::ListView,
+                DataType::LargeListView(_) => ListLayout::LargeListView,
+                DataType::FixedSizeList(_, size) => ListLayout::FixedSizeList(*size),
                 _ => return Err(bad_tree(field)),
             };
             node.kind = match layout {
-                ListLayout::FixedSizeList(_, size) => PathKind::Fixed {
+                ListLayout::FixedSizeList(size) => PathKind::Fixed {
                     size: u64::try_from(size).unwrap_or(0),
                 },
                 ref other => PathKind::Offsets {
@@ -582,7 +583,7 @@ fn compile(
             };
             let element = list_child(field, node, rep, element, path, leaves)?;
             let pad = match layout {
-                ListLayout::FixedSizeList(_, size) => u64::try_from(size)
+                ListLayout::FixedSizeList(size) => u64::try_from(size)
                     .unwrap_or(0)
                     .saturating_mul(padded_bytes(&element)),
                 _ => 0,
@@ -594,7 +595,7 @@ fn compile(
             }
         }
         ParquetFieldKind::Map { key, value } => {
-            let DataType::Map(entries, sorted) = field.data_type() else {
+            let DataType::Map(entries, _) = field.data_type() else {
                 return Err(bad_tree(field));
             };
             node.kind = PathKind::Offsets { bits: 32 };
@@ -602,7 +603,6 @@ fn compile(
             let value = list_child(field, node, rep, value, path, leaves)?;
             NodeKind::Map {
                 entries: entries.clone(),
-                sorted: *sorted,
                 key: Box::new(key),
                 value: Box::new(value),
             }
@@ -765,6 +765,7 @@ pub(crate) struct NestedDecoder {
     leaves: Vec<NestedLeafDecoder>,
     batches: Vec<LeafBatch>,
     scratch: Scratch,
+    converter: ArrowColumnConverter,
     budget: BatchBudget,
     /// The rows the last plan fixed, until a read or skip.
     planned: Option<usize>,
@@ -779,8 +780,10 @@ impl NestedDecoder {
         budget: &BatchBudget,
     ) -> Self {
         let batches = leaves.iter().map(|_| LeafBatch::default()).collect();
+        let converter = ArrowColumnConverter::new(field.root.field.data_type().clone());
         Self {
             field,
+            converter,
             leaves,
             batches,
             scratch: Scratch::new(budget.max_row()),
@@ -814,6 +817,14 @@ impl NestedDecoder {
     /// at least `n` rows since the last read or skip, plans first, and
     /// fails on a first row past the limit on one row.
     pub(crate) fn read(&mut self, n: usize) -> Result<ArrayRef> {
+        let column = self.read_ir(n)?;
+        // SAFETY: the leaves validated offsets, views, UTF-8, and keys.
+        // Assembly checks the level streams agree, builds bounded offsets,
+        // validates child lengths and map keys, and fills absent slots.
+        unsafe { self.converter.convert_trusted(column) }
+    }
+
+    pub(crate) fn read_ir(&mut self, n: usize) -> Result<IrColumn> {
         let rows = match self.planned {
             Some(planned) if planned >= n => n,
             _ => self.plan(n)?,

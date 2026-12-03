@@ -32,9 +32,9 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use arrow_array::ArrayRef;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
+use par1_ir::IrColumn;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_kernel::levels::nested::{RepDecoder, SlotLevels, check_nesting, count_ge, slot_bits};
 use par1_kernel::levels::{LevelDecoder, count_eq, mask};
@@ -149,7 +149,7 @@ pub(crate) struct LeafBatch {
     /// The rows read.
     pub(crate) rows: usize,
     /// The array of the leaf's slots, until assembly takes it.
-    pub(crate) values: Option<ArrayRef>,
+    pub(crate) values: Option<IrColumn>,
 }
 
 /// The levels of the last read of a leaf, borrowed from its reader.
@@ -1578,11 +1578,11 @@ impl<F: ValueDecoder> NestedLeafDecode for NestedLeaf<F> {
             }
         };
         self.last_read = (levels, at_max);
-        let (len, nulls) = self.batch.take();
+        let (len, nulls) = self.batch.take_ir();
         let nulls = nulls.filter(|_| self.shape.nullable);
         *out = LeafBatch {
             rows,
-            values: Some(self.family.finish(len, nulls)?),
+            values: Some(self.family.finish_ir(len, nulls)?),
         };
         Ok(())
     }

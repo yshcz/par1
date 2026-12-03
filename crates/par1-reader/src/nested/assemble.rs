@@ -9,17 +9,11 @@
 //! empty list, and those a null or empty fixed-size list above is padded
 //! with too. The arrays are valid for the checked constructors.
 
-use std::sync::Arc;
+use par1_ir::bit::BitChunks;
+use par1_ir::column::{ColumnData as C, IrColumn, IrNulls, Values};
+use par1_ir::schema::{DataType, Field};
 
-use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, GenericListArray, GenericListViewArray, MapArray,
-    OffsetSizeTrait, StructArray, make_array,
-};
-use arrow_buffer::bit_chunk_iterator::BitChunks;
-use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
-use arrow_data::ArrayData;
-use arrow_data::transform::MutableArrayData;
-use arrow_schema::{ArrowError, DataType, FieldRef};
+use crate::gather::{Span, gather, null_count, offsets32, offsets64};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_kernel::levels::nested::{ListLevels, SlotLevels, list_offsets, slot_bits};
@@ -70,7 +64,7 @@ impl Scratch {
 }
 
 /// The offsets of a list array: `i32` or `i64`.
-trait Offset: OffsetSizeTrait + par1_ir::Offset {
+trait Offset: par1_ir::Offset {
     /// The offsets and validity of the checks of `scratch`.
     fn scratch(scratch: &mut Scratch) -> (&mut Vec<Self>, &mut BitBufferBuilder);
 }
@@ -105,16 +99,6 @@ fn slot_levels<'a>(node: &Node, leaf: &NestedLeaf, levels: &LeafLevels<'a>) -> S
     }
 }
 
-fn arrow_error(node: &Node) -> impl Fn(ArrowError) -> ParquetError + '_ {
-    move |e| {
-        ParquetError::General(format!(
-            "Cannot assemble the field {:?}: {e}",
-            node.field.name()
-        ))
-    }
-}
-
-/// The error of leaves below `node` that disagree on its `what`.
 fn disagree(node: &Node, what: &str) -> ParquetError {
     ParquetError::General(format!(
         "The leaves of field {:?} disagree on its {what}",
@@ -172,10 +156,10 @@ fn at_least(x: &[u8], cap: u8) -> bool {
 }
 
 /// The validity of `bits` (of `len` slots), `None` without a null.
-fn nulls(bits: BitBufferBuilder) -> Option<NullBuffer> {
+fn nulls(bits: BitBufferBuilder) -> Option<IrNulls> {
     let (bytes, len) = bits.finish();
-    let bits = BooleanBuffer::new(Buffer::from_vec(bytes), 0, len);
-    Some(NullBuffer::new(bits)).filter(|n| n.null_count() > 0)
+    Some(IrNulls::new(Values::Owned(bytes), 0, len, None).expect("bitmap covers its slots"))
+        .filter(|n| n.null_count() > 0)
 }
 
 /// The leaves of `node` and their levels: the first, and the others.
@@ -211,10 +195,10 @@ pub(super) fn assemble(
     levels: &[LeafLevels<'_>],
     batches: &mut [LeafBatch],
     scratch: &mut Scratch,
-) -> Result<ArrayRef> {
+) -> Result<IrColumn> {
     match &node.kind {
-        NodeKind::Leaf(i) => batches
-            .get_mut(*i)
+        NodeKind::Leaf(index) => batches
+            .get_mut(*index)
             .and_then(|b| b.values.take())
             .ok_or_else(|| {
                 ParquetError::General(format!("The leaf {:?} has no array", node.field.name()))
@@ -228,9 +212,11 @@ pub(super) fn assemble(
                 .iter()
                 .map(|c| assemble(c, leaves, levels, batches, scratch))
                 .collect::<Result<Vec<_>>>()?;
-            let array =
-                StructArray::try_new(fields.clone(), children, nulls).map_err(arrow_error(node))?;
-            Ok(Arc::new(array))
+            let len = children.first().map_or(0, IrColumn::len);
+            if children.iter().any(|child| child.len() != len) || children.len() != fields.len() {
+                return Err(disagree(node, "struct child lengths"));
+            }
+            Ok(IrColumn::new(C::Struct(children), 0, len, nulls)?)
         }
         NodeKind::List {
             layout,
@@ -241,30 +227,38 @@ pub(super) fn assemble(
         ),
         NodeKind::Map {
             entries,
-            sorted,
             key,
             value,
         } => {
             let (offsets, validity) = lists::<i32>(node, leaves, levels, scratch)?;
             let keys = assemble(key, leaves, levels, batches, scratch)?;
             let values = assemble(value, leaves, levels, batches, scratch)?;
-            if keys.null_count() > 0 {
+            if null_count(&keys) > 0 {
                 return Err(ParquetError::General(format!(
                     "The map {:?} has a null key",
                     node.field.name()
                 )));
             }
-            let DataType::Struct(fields) = entries.data_type() else {
+            let arrow_schema::DataType::Struct(fields) = entries.data_type() else {
                 return Err(disagree(node, "type"));
             };
-            let entries_array = StructArray::try_new(fields.clone(), vec![keys, values], None)
-                .map_err(arrow_error(node))?;
-            check_elements(node, &offsets, &entries_array)?;
-            let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
-            let array =
-                MapArray::try_new(entries.clone(), offsets, entries_array, validity, *sorted)
-                    .map_err(arrow_error(node))?;
-            Ok(Arc::new(array))
+            if fields.len() != 2 || keys.len() != values.len() {
+                return Err(disagree(node, "map entry lengths"));
+            }
+            let entries_len = keys.len();
+            let entries = IrColumn::new(C::Struct(vec![keys, values]), 0, entries_len, None)?;
+            check_elements(node, &offsets, &entries)?;
+            let len = offsets.len() - 1;
+            Ok(IrColumn::new(
+                C::List {
+                    offsets: offsets32(offsets),
+                    sizes: None,
+                    child: Box::new(entries),
+                },
+                0,
+                len,
+                validity,
+            )?)
         }
     }
 }
@@ -276,7 +270,7 @@ fn struct_validity(
     leaves: &[NestedLeaf],
     levels: &[LeafLevels<'_>],
     scratch: &mut Scratch,
-) -> Result<Option<NullBuffer>> {
+) -> Result<Option<IrNulls>> {
     let ((leaf, batch), others) = leaves_of(node, leaves, levels)?;
     let mut bits = BitBufferBuilder::new(0);
     let first = slot_levels(node, leaf, batch);
@@ -308,7 +302,7 @@ fn lists<O: Offset>(
     leaves: &[NestedLeaf],
     levels: &[LeafLevels<'_>],
     scratch: &mut Scratch,
-) -> Result<(Vec<O>, Option<NullBuffer>)> {
+) -> Result<(Vec<O>, Option<IrNulls>)> {
     let list = ListLevels {
         slot_def: node.slot_def,
         elem_def: node.def,
@@ -365,12 +359,8 @@ fn lists<O: Offset>(
 }
 
 /// Checks that the lists of `offsets` hold exactly the elements of `values`.
-fn check_elements<O: OffsetSizeTrait>(
-    node: &Node,
-    offsets: &[O],
-    values: &dyn Array,
-) -> Result<()> {
-    let elements = offsets.last().and_then(|o| o.to_usize()).unwrap_or(0);
+fn check_elements<O: Offset>(node: &Node, offsets: &[O], values: &IrColumn) -> Result<()> {
+    let elements = offsets.last().copied().map_or(0, par1_ir::Offset::as_usize);
     if elements != values.len() {
         return Err(ParquetError::General(format!(
             "The lists of field {:?} hold {elements} elements, their leaves {}",
@@ -397,21 +387,41 @@ fn list_array(
     levels: &[LeafLevels<'_>],
     batches: &mut [LeafBatch],
     scratch: &mut Scratch,
-) -> Result<ArrayRef> {
+) -> Result<IrColumn> {
     macro_rules! build {
-        ($o:ty, $make:ident, $field:expr) => {{
+        ($o:ty, $offsets:expr, $view:expr) => {{
             let (offsets, nulls) = lists::<$o>(node, leaves, levels, scratch)?;
             let values = assemble(element, leaves, levels, batches, scratch)?;
             check_elements(node, &offsets, &values)?;
-            Arc::new($make::<$o>(node, $field, offsets, nulls, values)?) as ArrayRef
+            let len = offsets.len() - 1;
+            let sizes = if $view {
+                let mut sizes = Vec::new();
+                sizes
+                    .try_reserve_exact(len)
+                    .map_err(|e| ParquetError::General(e.to_string()))?;
+                sizes.extend(offsets.windows(2).map(|w| w[1] - w[0]));
+                Some($offsets(sizes))
+            } else {
+                None
+            };
+            Ok(IrColumn::new(
+                C::List {
+                    offsets: $offsets(offsets),
+                    sizes,
+                    child: Box::new(values),
+                },
+                0,
+                len,
+                nulls,
+            )?)
         }};
     }
-    Ok(match layout {
-        ListLayout::List(f) => build!(i32, list, f),
-        ListLayout::LargeList(f) => build!(i64, list, f),
-        ListLayout::ListView(f) => build!(i32, list_view, f),
-        ListLayout::LargeListView(f) => build!(i64, list_view, f),
-        ListLayout::FixedSizeList(f, size) => {
+    match layout {
+        ListLayout::List => build!(i32, offsets32, false),
+        ListLayout::LargeList => build!(i64, offsets64, false),
+        ListLayout::ListView => build!(i32, offsets32, true),
+        ListLayout::LargeListView => build!(i64, offsets64, true),
+        ListLayout::FixedSizeList(size) => {
             let (offsets, nulls) = lists::<i32>(node, leaves, levels, scratch)?;
             let values = assemble(element, leaves, levels, batches, scratch)?;
             check_elements(node, &offsets, &values)?;
@@ -420,46 +430,9 @@ fn list_array(
                 pad,
                 max_padding: scratch.max_padding,
             };
-            Arc::new(fixed_size_list(
-                node, element, f, fixed, &offsets, nulls, values,
-            )?)
+            fixed_size_list(node, element, fixed, &offsets, nulls, values)
         }
-    })
-}
-
-fn list<O: OffsetSizeTrait>(
-    node: &Node,
-    field: &FieldRef,
-    offsets: Vec<O>,
-    nulls: Option<NullBuffer>,
-    values: ArrayRef,
-) -> Result<GenericListArray<O>> {
-    // The offsets start at 0 and ascend: `OffsetBuffer::new` does not panic
-    let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
-    GenericListArray::try_new(field.clone(), offsets, values, nulls).map_err(arrow_error(node))
-}
-
-/// The list views of the lists `offsets` (from 0, ascending, as
-/// [`list_offsets`] makes them) of `values`: their offsets are all of
-/// `offsets` but the last, without a copy.
-fn list_view<O: OffsetSizeTrait>(
-    node: &Node,
-    field: &FieldRef,
-    offsets: Vec<O>,
-    nulls: Option<NullBuffer>,
-    values: ArrayRef,
-) -> Result<GenericListViewArray<O>> {
-    let lists = offsets.len().saturating_sub(1);
-    let mut sizes: Vec<O> = Vec::new();
-    sizes.try_reserve_exact(lists).map_err(|e| {
-        ParquetError::General(format!(
-            "cannot allocate the sizes of {lists} list views: {e}"
-        ))
-    })?;
-    sizes.extend(offsets.windows(2).map(|w| w[1] - w[0]));
-    let offsets = ScalarBuffer::from(offsets).slice(0, lists);
-    GenericListViewArray::try_new(field.clone(), offsets, sizes.into(), values, nulls)
-        .map_err(arrow_error(node))
+    }
 }
 
 /// The size of a fixed-size list, the estimated bytes each null or empty
@@ -482,12 +455,11 @@ struct Fixed {
 fn fixed_size_list(
     node: &Node,
     element: &Node,
-    field: &FieldRef,
     fixed: Fixed,
     offsets: &[i32],
-    nulls: Option<NullBuffer>,
-    values: ArrayRef,
-) -> Result<FixedSizeListArray> {
+    nulls: Option<IrNulls>,
+    values: IrColumn,
+) -> Result<IrColumn> {
     let size = fixed.size;
     let misaligned = |len: i32| {
         ParquetError::General(format!(
@@ -504,12 +476,20 @@ fn fixed_size_list(
             l => return Err(misaligned(l)),
         }
     }
+    let lists = offsets.len() - 1;
+    let size_len = usize::try_from(size).map_err(|_| misaligned(0))?;
     if padded == 0 {
-        return FixedSizeListArray::try_new(field.clone(), size, values, nulls)
-            .map_err(arrow_error(node));
+        return Ok(IrColumn::new(
+            C::FixedSizeList {
+                size: size_len,
+                child: Box::new(values),
+            },
+            0,
+            lists,
+            nulls,
+        )?);
     }
 
-    let size_len = usize::try_from(size).map_err(|_| misaligned(0))?;
     let bytes = (padded as u64).checked_mul(fixed.pad);
     if bytes.is_none_or(|b| b > fixed.max_padding) {
         return Err(ParquetError::General(format!(
@@ -521,62 +501,58 @@ fn fixed_size_list(
             fixed.max_padding
         )));
     }
-    let lists = offsets.len() - 1;
-    let capacity = lists.checked_mul(size_len).ok_or_else(|| misaligned(0))?;
-    let data = values.to_data();
-    let mut out =
-        MutableArrayData::try_new(vec![&data], true, capacity).map_err(arrow_error(node))?;
+    lists.checked_mul(size_len).ok_or_else(|| misaligned(0))?;
+    let values = values.into_shared();
+    let mut spans: Vec<Span<'_>> = Vec::new();
     for w in offsets.windows(2) {
-        // Ascending offsets within `values` (checked by the caller)
         let (start, end) = (w[0] as usize, w[1] as usize);
-        match start == end {
-            true => out.try_extend_nulls(size_len),
-            false => out.try_extend(0, start, end),
+        let source = (start != end).then_some((&values, start));
+        if let Some(last) = spans.last_mut()
+            && match (last.source, source) {
+                (None, None) => true,
+                (Some((_, previous)), Some((_, start))) => previous + last.len == start,
+                _ => false,
+            }
+        {
+            last.len += size_len;
+        } else {
+            spans
+                .try_reserve(1)
+                .map_err(|e| ParquetError::General(e.to_string()))?;
+            spans.push(Span {
+                source,
+                len: size_len,
+            });
         }
-        .map_err(arrow_error(node))?;
     }
-    let (padded, _) = strip_nulls(element, out.freeze())?;
-    FixedSizeListArray::try_new(field.clone(), size, make_array(padded), nulls)
-        .map_err(arrow_error(node))
+    let field = padding_field(element)?;
+    let child = gather(field.data_type(), field.is_nullable(), &spans)?;
+    Ok(IrColumn::new(
+        C::FixedSizeList {
+            size: size_len,
+            child: Box::new(child),
+        },
+        0,
+        lists,
+        nulls,
+    )?)
 }
 
-/// `data`, the array of `node` padded with nulls, without the validity of
-/// the nodes in it that are not nullable (and whether it changed): their
-/// padded slots hold zeros, empty values or empty lists, as
-/// [`MutableArrayData`] pads them.
-///
-/// Padding gives slots to the fields of a struct and the elements of a
-/// fixed-size list; a list of offsets or a map gets empty lists, and no
-/// element.
-fn strip_nulls(node: &Node, data: ArrayData) -> Result<(ArrayData, bool)> {
-    let children: &[Node] = match &node.kind {
-        NodeKind::Struct { children, .. } => children,
+/// Required storage nodes get valid defaults, even if the requested schema
+/// relaxes their nullability. Padding does not create elements of a variable list.
+fn padding_field(node: &Node) -> Result<Field> {
+    let data_type = match &node.kind {
+        NodeKind::Struct { children, .. } => {
+            DataType::Struct(children.iter().map(padding_field).collect::<Result<_>>()?)
+        }
         NodeKind::List {
-            layout: ListLayout::FixedSizeList(..),
+            layout: ListLayout::FixedSizeList(size),
             element,
             ..
-        } => std::slice::from_ref(element.as_ref()),
-        _ => &[],
+        } => DataType::FixedSizeList(Box::new(padding_field(element)?), *size),
+        _ => par1_arrow::type_from_arrow_checked(node.field.data_type())?,
     };
-    let drop = !node.nullable && data.nulls().is_some();
-    let mut changed = drop;
-    let mut child_data = Vec::with_capacity(children.len());
-    for (child, child_node) in data.child_data().iter().zip(children) {
-        let (stripped, child_changed) = strip_nulls(child_node, child.clone())?;
-        changed |= child_changed;
-        child_data.push(stripped);
-    }
-    if !changed {
-        return Ok((data, false));
-    }
-    let mut builder = data.into_builder();
-    if !children.is_empty() {
-        builder = builder.child_data(child_data);
-    }
-    if drop {
-        builder = builder.nulls(None);
-    }
-    Ok((builder.build().map_err(arrow_error(node))?, true))
+    Ok(Field::new(node.field.name(), data_type, node.nullable))
 }
 
 #[cfg(test)]
