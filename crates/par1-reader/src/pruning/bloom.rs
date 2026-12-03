@@ -341,10 +341,7 @@ fn eval_bloom_predicate_any_hit(
             any(p.points(), |&v| decimal(Int256::from_i128(i128::from(v))))
         }
         TypedPredicate::Decimal128(p) => any(p.points(), |&v| decimal(Int256::from_i128(v))),
-        TypedPredicate::Decimal256(p) => any(p.points(), |&v| {
-            let (low, high) = v.to_parts();
-            decimal(Int256 { low, high })
-        }),
+        TypedPredicate::Decimal256(p) => any(p.points(), |&v| decimal(v)),
         TypedPredicate::Bytes(p) => any(p.points(), |b| probe_bytes(sbbf, b.as_ref())),
         // Narrow ints have `can_prune_bloom == false` due to wrapping; any
         // unexpected variant conservatively reports hit (`true`).

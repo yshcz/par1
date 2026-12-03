@@ -3,7 +3,7 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{BitChunks, get_bit};
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{ColumnData as C, Int256, Scalar, Values};
+use par1_ir::column::{ColumnData as C, Scalar, Values};
 use par1_ir::schema::DataType;
 use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls, Mask};
 
@@ -435,12 +435,7 @@ fn eval_predicate(
         (P::Float32(p), C::Float32(v)) => eval_float(slice(v, offset, len)?, valid, p, |x| x),
         (P::Float64(p), C::Float64(v)) => eval_float(slice(v, offset, len)?, valid, p, |x| x),
         (P::Decimal128(p), C::Decimal128(v)) => lanes!(v, p),
-        (P::Decimal256(p), C::Decimal256(v)) => {
-            let arrow_bits = |x: Int256| arrow_buffer::i256::from_parts(x.low, x.high);
-            compare_words(slice(v, offset, len)?, valid, |x| {
-                match_ord(arrow_bits(x), p)
-            })
-        }
+        (P::Decimal256(p), C::Decimal256(v)) => lanes!(v, p),
         (P::Bytes(p), C::Binary { offsets, values }) => valid.rows(len, |i| {
             let at = offset + i;
             let b = offsets.get(at)?.ok_or_else(layout_error)?;

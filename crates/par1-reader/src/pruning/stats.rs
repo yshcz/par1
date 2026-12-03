@@ -1,7 +1,6 @@
 //! Unified 3-value statistics pruning
 //! (`AllExcluded` / `AllMatched` / `Partial`) for row groups and pages.
 
-use arrow_buffer::i256;
 use bytes::Bytes;
 use par1_format::metadata::{FileMetaData, RowGroupMetaData};
 
@@ -245,7 +244,7 @@ fn eval_non_null(compiled: &CompiledColumnPredicate, stats: &ResolvedStats<'_>) 
             i64::try_from(v.as_decimal()?.to_i128()?).ok()
         }),
         TypedPredicate::Decimal128(p) => ord(p, stats, caps, |v| v.as_decimal()?.to_i128()),
-        TypedPredicate::Decimal256(p) => ord(p, stats, caps, decimal_for_arrow),
+        TypedPredicate::Decimal256(p) => ord(p, stats, caps, StatValueRef::as_decimal),
         TypedPredicate::Float16(p) => float(p, stats, caps, StatValueRef::as_f16),
         TypedPredicate::Float32(p) => float(p, stats, caps, StatValueRef::as_f32),
         TypedPredicate::Float64(p) => float(p, stats, caps, StatValueRef::as_f64),
@@ -540,10 +539,4 @@ fn eval_bytes_non_null(
         }
         BytesPred::EndsWith(_) => (true, true),
     }
-}
-
-// The current compiled predicate still uses Arrow decimals.
-fn decimal_for_arrow(value: StatValueRef<'_>) -> Option<i256> {
-    let v = value.as_decimal()?;
-    Some(i256::from_parts(v.low, v.high))
 }

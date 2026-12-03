@@ -200,7 +200,16 @@ pub(crate) fn eval_column_predicate(
             eval_ord_prim::<Decimal128Type>(array, ancestor_nulls, null_allowed, pred)
         }
         (TypedPredicate::Decimal256(pred), DataType::Decimal256(_, _)) => {
-            eval_ord_prim::<Decimal256Type>(array, ancestor_nulls, null_allowed, pred)
+            let a = array.as_any().downcast_ref::<Decimal256Array>().unwrap();
+            let valid = WordValidity {
+                own: a.nulls(),
+                ancestor: ancestor_nulls,
+                null_allowed,
+            };
+            Ok(eval_words(a.values(), valid, |v| {
+                let (low, high) = v.to_parts();
+                match_ord(par1_ir::column::Int256 { low, high }, pred)
+            }))
         }
         (TypedPredicate::Bytes(pred), DataType::Utf8) => {
             let a = array.as_any().downcast_ref::<StringArray>().unwrap();

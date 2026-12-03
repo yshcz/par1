@@ -11,19 +11,18 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow_buffer::i256;
 use arrow_schema::{DataType, IntervalUnit};
 use bytes::Bytes;
 use par1_arrow::schema::{ArrowSchemaMapping, LossyTarget, ParquetField, ParquetFieldKind};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_format::types::{ConvertedType, SortOrder, Type as PhysicalType};
+use par1_ir::column::Int256;
 
 use super::{
     ArrayEvaluator, BatchEvaluator, ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter,
     FilterOrder, ScalarValue,
 };
-use crate::metadata::value_types::decode_be_signed_i256;
 use crate::settings::{ResolvedProjection, resolve_projection};
 
 // The filter code names `F16` through this module.
@@ -303,7 +302,7 @@ pub(crate) enum TypedPredicate {
     /// Unscaled `Decimal128`.
     Decimal128(OrdPred<i128>),
     /// Unscaled `Decimal256`.
-    Decimal256(OrdPred<i256>),
+    Decimal256(OrdPred<Int256>),
     /// Unsigned byte-order predicate (`Utf8*`, `Binary*`, `FixedSizeBinary`, `Interval(DayTime)`).
     Bytes(BytesPred),
 }
@@ -478,7 +477,7 @@ impl CompiledColumnPredicate {
         intersect_ord!(Decimal32, i32::MIN, i32::MAX);
         intersect_ord!(Decimal64, i64::MIN, i64::MAX);
         intersect_ord!(Decimal128, i128::MIN, i128::MAX);
-        intersect_ord!(Decimal256, i256::MIN, i256::MAX);
+        intersect_ord!(Decimal256, Int256::MIN, Int256::MAX);
 
         None
     }
@@ -1300,32 +1299,32 @@ fn bind_predicate(
         DataType::Decimal32(_, _) => bind_decimal_domain(
             predicate,
             null_allowed,
-            i256::from_i128(i128::from(i32::MIN)),
-            i256::from_i128(i128::from(i32::MAX)),
+            Int256::from_i128(i128::from(i32::MIN)),
+            Int256::from_i128(i128::from(i32::MAX)),
             |v| v.to_i128().unwrap() as i32,
             TypedPredicate::Decimal32,
         ),
         DataType::Decimal64(_, _) => bind_decimal_domain(
             predicate,
             null_allowed,
-            i256::from_i128(i128::from(i64::MIN)),
-            i256::from_i128(i128::from(i64::MAX)),
+            Int256::from_i128(i128::from(i64::MIN)),
+            Int256::from_i128(i128::from(i64::MAX)),
             |v| v.to_i128().unwrap() as i64,
             TypedPredicate::Decimal64,
         ),
         DataType::Decimal128(_, _) => bind_decimal_domain(
             predicate,
             null_allowed,
-            i256::from_i128(i128::MIN),
-            i256::from_i128(i128::MAX),
+            Int256::from_i128(i128::MIN),
+            Int256::from_i128(i128::MAX),
             |v| v.to_i128().unwrap(),
             TypedPredicate::Decimal128,
         ),
         DataType::Decimal256(_, _) => bind_decimal_domain(
             predicate,
             null_allowed,
-            i256::MIN,
-            i256::MAX,
+            Int256::MIN,
+            Int256::MAX,
             |v| v,
             TypedPredicate::Decimal256,
         ),
@@ -2079,13 +2078,13 @@ fn bind_float64(predicate: &ColumnPredicate, null_allowed: bool) -> Result<Typed
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecimalScalar {
     BelowMin,
-    InRange(i256),
+    InRange(Int256),
     AboveMax,
 }
 
-/// [`decode_be_signed_i256`], telling on which side a value overflows.
+/// [`Int256::from_be_signed`], telling on which side a value overflows.
 fn parse_be_signed_decimal(bytes: &[u8]) -> DecimalScalar {
-    match decode_be_signed_i256(bytes) {
+    match Int256::from_be_signed(bytes) {
         Some(value) => DecimalScalar::InRange(value),
         // Only a value of more than 32 bytes overflows: it has a sign byte.
         None if bytes[0] & 0x80 != 0 => DecimalScalar::BelowMin,
@@ -2095,9 +2094,9 @@ fn parse_be_signed_decimal(bytes: &[u8]) -> DecimalScalar {
 
 fn scalar_as_decimal(s: &ScalarValue) -> Result<DecimalScalar> {
     match s {
-        ScalarValue::Int32(v) => Ok(DecimalScalar::InRange(i256::from_i128(i128::from(*v)))),
-        ScalarValue::Int64(v) => Ok(DecimalScalar::InRange(i256::from_i128(i128::from(*v)))),
-        ScalarValue::Int128(v) => Ok(DecimalScalar::InRange(i256::from_i128(*v))),
+        ScalarValue::Int32(v) => Ok(DecimalScalar::InRange(Int256::from_i128(i128::from(*v)))),
+        ScalarValue::Int64(v) => Ok(DecimalScalar::InRange(Int256::from_i128(i128::from(*v)))),
+        ScalarValue::Int128(v) => Ok(DecimalScalar::InRange(Int256::from_i128(*v))),
         ScalarValue::Bytes(b) => Ok(parse_be_signed_decimal(b)),
         other => Err(ParquetError::InvalidInput(format!(
             "Cannot compare Decimal column against scalar {other:?}"
@@ -2108,9 +2107,9 @@ fn scalar_as_decimal(s: &ScalarValue) -> Result<DecimalScalar> {
 fn bind_decimal_domain<T: Ord + Copy>(
     predicate: &ColumnPredicate,
     null_allowed: bool,
-    dom_min: i256,
-    dom_max: i256,
-    cast: fn(i256) -> T,
+    dom_min: Int256,
+    dom_max: Int256,
+    cast: fn(Int256) -> T,
     wrap: fn(OrdPred<T>) -> TypedPredicate,
 ) -> Result<TypedPredicate> {
     match predicate {
@@ -2144,7 +2143,7 @@ fn bind_decimal_domain<T: Ord + Copy>(
                             if v >= dom_max {
                                 return Ok(null_fold_empty(null_allowed));
                             }
-                            v.checked_add(i256::ONE).unwrap_or(i256::MAX).max(dom_min)
+                            v.checked_next().unwrap_or(Int256::MAX).max(dom_min)
                         }
                     }
                 },
@@ -2164,7 +2163,7 @@ fn bind_decimal_domain<T: Ord + Copy>(
                             if v <= dom_min {
                                 return Ok(null_fold_empty(null_allowed));
                             }
-                            v.checked_sub(i256::ONE).unwrap_or(i256::MIN).min(dom_max)
+                            v.checked_prev().unwrap_or(Int256::MIN).min(dom_max)
                         }
                     }
                 },
