@@ -822,6 +822,53 @@ mod tests {
     }
 
     #[test]
+    fn typed_null_columns_match_arrow_arrays() {
+        use par1_ir::schema::{DataType as D, Field};
+
+        let field = |name, ty, nullable| Box::new(Field::new(name, ty, nullable));
+        let schema = par1_ir::schema::Schema::new(
+            [
+                D::Null,
+                D::Decimal256(76, 1),
+                D::Utf8View,
+                D::FixedSizeList(field("item", D::Int32, false), 2),
+                D::Struct(vec![Field::new("child", D::Utf8, false)]),
+                D::ListView(field("item", D::UInt16, true)),
+                D::Map(
+                    field(
+                        "entries",
+                        D::Struct(vec![
+                            Field::new("key", D::Utf8, false),
+                            Field::new("value", D::Int32, true),
+                        ]),
+                        false,
+                    ),
+                    false,
+                ),
+                D::Dictionary(Box::new(D::UInt16), Box::new(D::LargeUtf8)),
+                D::RunEndEncoded(
+                    field("run_ends", D::Int16, false),
+                    field("values", D::Int32, true),
+                ),
+            ]
+            .into_iter()
+            .map(|ty| Field::new("column", ty, true))
+            .collect(),
+        );
+        let arrow_schema = schema_to_arrow(&schema).unwrap();
+        for (field, arrow_field) in schema.fields().iter().zip(arrow_schema.fields()) {
+            let ty = field.data_type();
+            let arrow_type = arrow_field.data_type();
+            for len in [0, 9] {
+                let array =
+                    column_to_arrow(IrColumn::new_null(ty, len).unwrap(), arrow_type).unwrap();
+                let expected = arrow_array::new_null_array(arrow_type, len);
+                assert_eq!(array.as_ref(), expected.as_ref(), "{ty}");
+            }
+        }
+    }
+
+    #[test]
     fn validating_conversion_rejects_invalid_utf8_and_offsets() {
         for (offsets, bytes) in [
             (vec![0, 1], vec![0xff]),
