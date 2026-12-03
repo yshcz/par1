@@ -4,6 +4,7 @@
 //! The crate does not depend on Arrow. Its normal dependencies are
 //! [`par1_format`] and [`bytes`].
 //!
+//! - [`batch`]: a schema and the columns of a run of rows.
 //! - [`bit`]: bit chunks, runs of set bits, and set-bit counts.
 //! - [`bitmap`]: a fallible validity bitmap builder with eight scratch bytes
 //!   of headroom for 64-bit stores.
@@ -16,6 +17,7 @@
 //!   tree a decoder follows.
 
 #![doc(test(attr(deny(warnings))))]
+pub mod batch;
 pub mod bit;
 pub mod bitmap;
 pub mod buffer;
@@ -25,6 +27,7 @@ pub mod mask;
 pub mod offset;
 pub mod schema;
 
+pub use batch::IrBatch;
 pub use column::{IrColumn, IrNulls};
 pub use error::{IrError, Result};
 pub use mask::Mask;
