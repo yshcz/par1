@@ -413,6 +413,7 @@ fn check_sse42(bytes: __m128i, prev: __m128i) -> __m128i {
 #[cfg(test)]
 mod tests {
     use super::validate_avx2;
+    use crate::test_sizes::{lengths, or_miri};
 
     #[test]
     fn avx2_aligned_ascii_prefix_preserves_the_first_non_ascii_bytes() {
@@ -422,12 +423,12 @@ mod tests {
         #[repr(align(64))]
         struct Aligned([u8; 512]);
 
-        for offset in 0..64 {
+        for offset in lengths(0..64) {
             let mut storage = Aligned([b'.'; 512]);
             let data = &mut storage.0[offset..offset + 385];
             // Move a scalar (and then an invalid copy) across both the
             // initial unaligned block and every aligned prefix boundary.
-            for start in 0..data.len() - 3 {
+            for start in lengths(0..data.len() - 3) {
                 let value = &mut data[start..start + 4];
                 value.copy_from_slice("🦀".as_bytes());
                 // SAFETY: runtime detection confirmed AVX2 above.
@@ -453,9 +454,17 @@ mod tests {
             let actual = unsafe { validate_avx2(data) };
             assert_eq!(actual, std::str::from_utf8(data).is_ok(), "{data:02x?}");
         };
-        for offset in 0..64 {
+        let offsets = or_miri((0..64).collect::<Vec<_>>(), vec![0, 1, 15, 16, 31, 32, 63]);
+        let extra_lens = or_miri(
+            &[511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049][..],
+            &[512, 2047, 2048, 2049][..],
+        );
+        for offset in offsets {
             let mut storage = Aligned([b'.'; 2113]);
-            for len in (65..=385).chain([511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049]) {
+            for len in lengths(65..=385)
+                .into_iter()
+                .chain(extra_lens.iter().copied())
+            {
                 let data = &mut storage.0[offset..offset + len];
                 compare(data);
                 let unchecked = if len < 2048 {
