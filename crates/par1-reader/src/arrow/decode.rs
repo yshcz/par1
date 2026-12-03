@@ -301,7 +301,9 @@ impl FileDecoderBuilder {
 
     /// Appends virtual `columns` after the file's columns.
     pub fn with_virtual_columns(mut self, columns: Vec<VirtualColumn>) -> Self {
-        self.native = self.native.with_virtual_columns(columns);
+        self.native = self
+            .native
+            .with_virtual_columns(columns.into_iter().map(Into::into).collect());
         self
     }
 
