@@ -1,6 +1,5 @@
 //! Gather decoded values and insert padding without constructing arrays in an adapter.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
@@ -25,12 +24,6 @@ fn invalid() -> ParquetError {
 fn reserve<T>(values: &mut Vec<T>, additional: usize) -> Result<()> {
     values.try_reserve_exact(additional).map_err(|e| {
         ParquetError::General(format!("cannot allocate {additional} gathered values: {e}"))
-    })
-}
-
-fn rows<'a>(spans: &'a [Span<'a>]) -> impl Iterator<Item = Option<(&'a IrColumn, usize)>> + 'a {
-    spans.iter().flat_map(|span| {
-        (0..span.len).map(move |i| span.source.map(|(col, start)| (col, start + i)))
     })
 }
 
@@ -129,22 +122,59 @@ fn scalars<T: Scalar + Default>(
     Ok(Values::Owned(out))
 }
 
-fn binary_value(column: &IrColumn, row: usize) -> Result<&[u8]> {
+trait GatherOffset: Offset + Scalar {
+    fn values(offsets: &Offsets) -> Result<&[Self]>;
+}
+
+macro_rules! gather_offset {
+    ($ty:ty, $variant:ident) => {
+        impl GatherOffset for $ty {
+            fn values(offsets: &Offsets) -> Result<&[Self]> {
+                let Offsets::$variant(values) = offsets else {
+                    return Err(invalid());
+                };
+                Ok(values.as_slice()?)
+            }
+        }
+    };
+}
+
+gather_offset!(i32, I32);
+gather_offset!(i64, I64);
+
+struct BinarySource<'a, O> {
+    offsets: &'a [O],
+    first: usize,
+    data: &'a [u8],
+}
+
+fn binary_source<O: GatherOffset>(span: Span<'_>) -> Result<Option<BinarySource<'_, O>>> {
+    let Some((column, start)) = span.source else {
+        return Ok(None);
+    };
     let C::Binary { offsets, values } = column.data() else {
         return Err(invalid());
     };
-    let row = column.offset() + row;
-    let start = offsets.get(row)?.ok_or_else(invalid)?;
-    let end = offsets.get(row + 1)?.ok_or_else(invalid)?;
-    values.bytes().get(start..end).ok_or_else(invalid)
+    let start = column.offset() + start;
+    let offsets = O::values(offsets)?
+        .get(start..=start + span.len)
+        .ok_or_else(invalid)?;
+    let first = offsets[0].as_usize();
+    let last = offsets[span.len].as_usize();
+    let data = values.bytes().get(first..last).ok_or_else(invalid)?;
+    Ok(Some(BinarySource {
+        offsets,
+        first,
+        data,
+    }))
 }
 
-fn binary<O: Offset>(spans: &[Span<'_>], len: usize) -> Result<(Vec<O>, Values<u8>)> {
+fn binary<O: GatherOffset>(spans: &[Span<'_>], len: usize) -> Result<(Vec<O>, Values<u8>)> {
     let mut total = 0usize;
-    for (column, row) in rows(spans).flatten() {
-        total = total
-            .checked_add(binary_value(column, row)?.len())
-            .ok_or_else(invalid)?;
+    for &span in spans {
+        if let Some(source) = binary_source::<O>(span)? {
+            total = total.checked_add(source.data.len()).ok_or_else(invalid)?;
+        }
     }
     O::try_from_usize(total)?;
     let mut values = Vec::new();
@@ -152,50 +182,83 @@ fn binary<O: Offset>(spans: &[Span<'_>], len: usize) -> Result<(Vec<O>, Values<u
     let mut offsets = Vec::new();
     reserve(&mut offsets, len.checked_add(1).ok_or_else(invalid)?)?;
     offsets.push(O::ZERO);
-    for pick in rows(spans) {
-        if let Some((column, row)) = pick {
-            values.extend_from_slice(binary_value(column, row)?);
+    for &span in spans {
+        let base = values.len();
+        if let Some(BinarySource {
+            offsets: source_offsets,
+            first,
+            data,
+        }) = binary_source::<O>(span)?
+        {
+            values.extend_from_slice(data);
+            // Decoder offsets are monotone and fit the checked byte span.
+            debug_assert!(source_offsets.windows(2).all(|w| w[0] <= w[1]));
+            offsets.extend(
+                source_offsets[1..]
+                    .iter()
+                    .map(|&o| O::usize_as(base + (o.as_usize() - first))),
+            );
+        } else {
+            offsets.resize(offsets.len() + span.len, O::usize_as(base));
         }
-        offsets.push(O::try_from_usize(values.len())?);
     }
     Ok((offsets, Values::Owned(values)))
 }
 
+/// Gathers views with shared backing buffers, reusing each referenced buffer.
 fn views(spans: &[Span<'_>], len: usize) -> Result<C> {
     let mut views = Vec::new();
     reserve(&mut views, len)?;
     let mut buffers = Vec::new();
-    let mut mapped = HashMap::new();
-    for pick in rows(spans) {
-        let mut view = 0;
-        if let Some((column, row)) = pick {
-            let C::View {
-                views,
-                buffers: source,
-            } = column.data()
-            else {
-                return Err(invalid());
-            };
-            view = views.as_slice()?[column.offset() + row];
-            if view as u32 > 12 {
-                let old = (view >> 64) as u32;
-                let buffer = source.get(old as usize).ok_or_else(invalid)?;
-                let id = (std::ptr::from_ref(column), old);
-                let new = if let Some(&new) = mapped.get(&id) {
-                    new
-                } else {
-                    let new = u32::try_from(buffers.len()).map_err(|_| invalid())?;
-                    let Values::Shared(buffer) = buffer else {
-                        return Err(invalid());
-                    };
-                    buffers.push(Values::Shared(buffer.clone()));
-                    mapped.insert(id, new);
-                    new
-                };
-                view = (view & !(u128::from(u32::MAX) << 64)) | (u128::from(new) << 64);
-            }
+    // Find a source once per span, not once per view. Each source's old
+    // indices then address its own dense remapping table.
+    let mut sources: Vec<(&IrColumn, Vec<Option<u32>>)> = Vec::new();
+    for &span in spans {
+        let Some((column, start)) = span.source else {
+            views.resize(views.len() + span.len, 0);
+            continue;
+        };
+        let C::View {
+            views: source_views,
+            buffers: source,
+        } = column.data()
+        else {
+            return Err(invalid());
+        };
+        let start = column.offset() + start;
+        let source_views = source_views
+            .as_slice()?
+            .get(start..start + span.len)
+            .ok_or_else(invalid)?;
+        let index = sources
+            .iter()
+            .position(|(prior, _)| std::ptr::eq(*prior, column))
+            .unwrap_or(sources.len());
+        if index == sources.len() {
+            let mut remap = Vec::new();
+            reserve(&mut remap, source.len())?;
+            remap.resize(source.len(), None);
+            sources.push((column, remap));
         }
-        views.push(view);
+        let map = &mut sources[index].1;
+        for &view in source_views {
+            if view as u32 <= 12 {
+                views.push(view);
+                continue;
+            }
+            let old = (view >> 64) as u32 as usize;
+            let slot = map.get_mut(old).ok_or_else(invalid)?;
+            let new = match *slot {
+                Some(new) => new,
+                None => {
+                    let new = u32::try_from(buffers.len()).map_err(|_| invalid())?;
+                    buffers.push(source[old].clone_shared()?);
+                    *slot = Some(new);
+                    new
+                }
+            };
+            views.push((view & !(u128::from(u32::MAX) << 64)) | (u128::from(new) << 64));
+        }
     }
     Ok(C::View {
         views: Values::Owned(views),
@@ -302,7 +365,7 @@ fn fixed_list(field: &Field, size: usize, spans: &[Span<'_>]) -> Result<C> {
     })
 }
 
-fn list<O: Offset>(
+fn list<O: GatherOffset>(
     field: &Field,
     view: bool,
     spans: &[Span<'_>],
@@ -320,54 +383,63 @@ fn list<O: Offset>(
         reserve(&mut sizes, len)?;
     }
     let mut at = 0usize;
-    for row in rows(spans) {
-        offsets.push(O::try_from_usize(at)?);
-        let size = if let Some((column, row)) = row {
-            let C::List {
-                offsets,
-                sizes,
-                child,
-            } = column.data()
-            else {
-                return Err(invalid());
-            };
-            let row = column.offset() + row;
-            let start = offsets.get(row)?.ok_or_else(invalid)?;
-            let size = match sizes {
-                Some(sizes) => sizes.get(row)?.ok_or_else(invalid)?,
-                None => offsets
-                    .get(row + 1)?
-                    .and_then(|end| end.checked_sub(start))
-                    .ok_or_else(invalid)?,
-            };
-            if size != 0 {
-                if let Some(last) = child_spans.last_mut()
-                    && let Some((previous, first)) = last.source
-                    && std::ptr::eq(previous, child.as_ref())
-                    && first.checked_add(last.len) == Some(start)
-                {
-                    last.len = last.len.checked_add(size).ok_or_else(invalid)?;
-                } else {
-                    child_spans
-                        .try_reserve(1)
-                        .map_err(|e| ParquetError::General(e.to_string()))?;
-                    child_spans.push(Span {
-                        source: Some((child, start)),
-                        len: size,
-                    });
+    for &span in spans {
+        let Some((column, start)) = span.source else {
+            offsets.resize(offsets.len() + span.len, O::usize_as(at));
+            if view {
+                sizes.resize(sizes.len() + span.len, O::ZERO);
+            }
+            continue;
+        };
+        let C::List {
+            offsets: source_offsets,
+            sizes: source_sizes,
+            child,
+        } = column.data()
+        else {
+            return Err(invalid());
+        };
+        let start = column.offset() + start;
+        let end = start + span.len;
+        let source_offsets = O::values(source_offsets)?;
+        match source_sizes {
+            Some(source_sizes) if view => {
+                let source_sizes = O::values(source_sizes)?
+                    .get(start..end)
+                    .ok_or_else(invalid)?;
+                let source_offsets = source_offsets.get(start..end).ok_or_else(invalid)?;
+                for (&offset, &size) in source_offsets.iter().zip(source_sizes) {
+                    offsets.push(O::usize_as(at));
+                    sizes.push(size);
+                    let size = size.as_usize();
+                    at = at.checked_add(size).ok_or_else(invalid)?;
+                    O::try_from_usize(at)?;
+                    push_child_span(&mut child_spans, child, offset.as_usize(), size)?;
                 }
             }
-            size
-        } else {
-            0
-        };
-        at = at.checked_add(size).ok_or_else(invalid)?;
-        if view {
-            sizes.push(O::try_from_usize(size)?);
+            None if !view => {
+                let source = source_offsets.get(start..=end).ok_or_else(invalid)?;
+                let first = source[0].as_usize();
+                let count = source[span.len]
+                    .as_usize()
+                    .checked_sub(first)
+                    .ok_or_else(invalid)?;
+                let next = at.checked_add(count).ok_or_else(invalid)?;
+                O::try_from_usize(next)?;
+                push_child_span(&mut child_spans, child, first, count)?;
+                debug_assert!(source.windows(2).all(|w| w[0] <= w[1]));
+                offsets.extend(
+                    source[..span.len]
+                        .iter()
+                        .map(|&o| O::usize_as(at + (o.as_usize() - first))),
+                );
+                at = next;
+            }
+            _ => return Err(invalid()),
         }
     }
     if !view {
-        offsets.push(O::try_from_usize(at)?);
+        offsets.push(O::usize_as(at));
     }
     let child = gather(field.data_type(), field.is_nullable(), &child_spans)?;
     Ok(C::List {
@@ -375,6 +447,33 @@ fn list<O: Offset>(
         sizes: view.then(|| offsets_type(sizes)),
         child: Box::new(child),
     })
+}
+
+fn push_child_span<'a>(
+    spans: &mut Vec<Span<'a>>,
+    child: &'a IrColumn,
+    start: usize,
+    len: usize,
+) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    if let Some(last) = spans.last_mut()
+        && let Some((previous, first)) = last.source
+        && std::ptr::eq(previous, child)
+        && first.checked_add(last.len) == Some(start)
+    {
+        last.len = last.len.checked_add(len).ok_or_else(invalid)?;
+    } else {
+        spans
+            .try_reserve(1)
+            .map_err(|e| ParquetError::General(e.to_string()))?;
+        spans.push(Span {
+            source: Some((child, start)),
+            len,
+        });
+    }
+    Ok(())
 }
 
 fn dictionary(key: &D, value: &D, spans: &[Span<'_>], nullable: bool) -> Result<C> {
@@ -607,6 +706,77 @@ mod tests {
     }
 
     #[test]
+    fn gathers_view_spans_without_copying_backing() {
+        use par1_kernel::plain::decode_bytes::view_of;
+
+        let text = b"a long string to back the view";
+        let backing = par1_ir::buffer::SharedBuffer::from_vec(text.to_vec());
+        let source = |text: &[u8], backing, old_id| {
+            let mut buffers =
+                vec![Values::Shared(par1_ir::buffer::SharedBuffer::empty()); old_id as usize];
+            buffers.push(Values::Shared(backing));
+            IrColumn::new(
+                C::View {
+                    views: Values::Owned(vec![0, view_of(text, old_id, 0), view_of(b"ok", 0, 0)]),
+                    buffers,
+                },
+                1,
+                2,
+                None,
+            )
+            .unwrap()
+        };
+        let a = source(text, backing.clone(), 3);
+        let b_text = b"another string to back the view";
+        let b_buf = par1_ir::buffer::SharedBuffer::from_vec(b_text.to_vec());
+        let b = source(b_text, b_buf.clone(), 0);
+        let result = gather(
+            &D::Utf8View,
+            false,
+            &[
+                Span {
+                    source: Some((&a, 0)),
+                    len: 2,
+                },
+                Span {
+                    source: Some((&b, 0)),
+                    len: 1,
+                },
+                Span {
+                    source: None,
+                    len: 1,
+                },
+                Span {
+                    source: Some((&a, 0)),
+                    len: 1,
+                },
+            ],
+        )
+        .unwrap();
+        let C::View { views, buffers } = result.data() else {
+            panic!("expected views")
+        };
+        assert_eq!(
+            views.as_slice().unwrap(),
+            &[
+                view_of(text, 0, 0),
+                view_of(b"ok", 0, 0),
+                view_of(b_text, 1, 0),
+                0,
+                view_of(text, 0, 0)
+            ]
+        );
+        assert_eq!(buffers.len(), 2);
+        for (got, expected) in buffers.iter().zip([backing, b_buf]) {
+            let Values::Shared(got) = got else {
+                panic!("expected shared buffer")
+            };
+            assert_eq!(got.alloc_id(), expected.alloc_id());
+            assert_eq!(got.bytes().as_ptr(), expected.bytes().as_ptr());
+        }
+    }
+
+    #[test]
     fn gathers_both_levels_of_dictionary_nulls_onto_keys() {
         let values = Arc::new(
             IrColumn::new(C::Int32(Values::Owned(vec![9])), 0, 1, None)
@@ -662,6 +832,30 @@ mod tests {
             [false, false, true, false, false]
         );
         assert_eq!(null_count(&gathered), 4);
+    }
+
+    #[test]
+    fn binary_gather_checks_offset_overflow_before_allocating_values() {
+        const BYTES: usize = 1 << 20;
+        let column = IrColumn::new(
+            C::Binary {
+                offsets: offsets32(vec![0, BYTES as i32]),
+                values: Values::Owned(vec![0; BYTES]),
+            },
+            0,
+            1,
+            None,
+        )
+        .unwrap();
+        let spans = vec![
+            Span {
+                source: Some((&column, 0)),
+                len: 1
+            };
+            2048
+        ];
+        let error = gather(&D::Binary, false, &spans).unwrap_err();
+        assert!(error.to_string().contains("offset"), "{error}");
     }
 
     #[test]

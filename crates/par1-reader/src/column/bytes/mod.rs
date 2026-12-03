@@ -1304,7 +1304,12 @@ impl ValueDecoder for Views {
                 *slot = built;
             }
         }
-        let buffers = std::mem::take(&mut self.buffers);
+        // Gather and batch concatenation may retain these buffers more than
+        // once. Freeze built buffers here without copying their contents.
+        let buffers = std::mem::take(&mut self.buffers)
+            .into_iter()
+            .map(Storage::into_shared)
+            .collect();
         self.page = None;
         self.dict_shift = None;
         debug_assert_eq!(views.len(), len);
