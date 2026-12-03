@@ -669,18 +669,6 @@ impl CompiledFilters {
                     compiled.push(CompiledFilter::Column { id, compiled: pred });
                 }
                 Filter::ColumnEval { target, evaluator } => {
-                    let resolved = resolve_target(ctx, target)?;
-                    let evaluator = super::arrow_eval::column_evaluator(
-                        Arc::clone(evaluator),
-                        &resolved.data_type,
-                    )?;
-                    compiled.push(CompiledFilter::ColumnEval {
-                        id,
-                        target: resolved,
-                        evaluator,
-                    });
-                }
-                Filter::IrColumnEval { target, evaluator } => {
                     let target = resolve_target(ctx, target)?;
                     compiled.push(CompiledFilter::ColumnEval {
                         id,
@@ -700,21 +688,6 @@ impl CompiledFilters {
                     });
                 }
                 Filter::Batch {
-                    projection,
-                    evaluator,
-                } => {
-                    let resolved = resolve_projection(ctx.mapping, projection)?;
-                    let evaluator = super::arrow_eval::batch_evaluator(
-                        Arc::clone(evaluator),
-                        Arc::clone(resolved.schema()),
-                    )?;
-                    compiled.push(CompiledFilter::Batch {
-                        id,
-                        projection: resolved,
-                        evaluator,
-                    });
-                }
-                Filter::IrBatch {
                     projection,
                     evaluator,
                 } => {

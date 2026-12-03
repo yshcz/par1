@@ -1,6 +1,7 @@
 //! Arrow-facing views over the reader's native metadata and decoder state.
 
 mod decode;
+mod eval;
 mod fields;
 pub mod pruning;
 mod settings_impl;

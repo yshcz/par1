@@ -103,15 +103,13 @@ impl FileDecoderBuilder {
 
     /// Appends a native filter, preserving its registration order.
     pub fn with_ir_filter(mut self, filter: IrFilter) -> Self {
-        self.settings.filters.push(filter.into());
+        self.settings.filters.push(filter);
         self
     }
 
     /// Appends native filters in their registration order.
     pub fn with_ir_filters(mut self, filters: impl IntoIterator<Item = IrFilter>) -> Self {
-        self.settings
-            .filters
-            .extend(filters.into_iter().map(Filter::from));
+        self.settings.filters.extend(filters);
         self
     }
 

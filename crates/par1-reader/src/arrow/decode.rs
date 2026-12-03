@@ -336,13 +336,15 @@ impl FileDecoderBuilder {
 
     /// Adds a filter; a row is returned if it passes every filter.
     pub fn with_filter(mut self, filter: Filter) -> Self {
-        self.native = self.native.with_filter(filter);
+        self.native = self.native.with_filter(filter.into());
         self
     }
 
     /// Adds filters; a row is returned if it passes every filter.
     pub fn with_filters(mut self, filters: impl IntoIterator<Item = Filter>) -> Self {
-        self.native = self.native.with_filters(filters);
+        self.native = self
+            .native
+            .with_filters(filters.into_iter().map(Into::into));
         self
     }
 

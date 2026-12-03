@@ -28,7 +28,7 @@ use super::ColumnPredicate;
 use super::compile::CompiledFilter;
 use super::compile::{BytesPred, CompiledColumnPredicate, FloatPred, OrdPred, TypedPredicate};
 use super::native_eval::{comparison_word, match_ord, scale_ord_pred_days_to_ms};
-use super::{ArrayEvaluator, BatchEvaluator};
+use crate::arrow::{ArrayEvaluator, BatchEvaluator};
 
 /// Walks `struct_path` down a top-level Arrow `StructArray`, returning the
 /// target leaf array and the combined `NullBuffer` of all enclosing `Struct`
