@@ -20,7 +20,7 @@ use bytes::Bytes;
 use par1_format::metadata::{FileMetaData, ParquetMetaData, RowGroupMetaData};
 use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, Type};
 use par1_format::types::{Repetition, Type as PhysicalType};
-use par1_reader::*;
+use par1_reader::arrow::*;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::file::metadata::PageIndexPolicy as TheirPageIndexPolicy;

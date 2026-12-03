@@ -18,7 +18,7 @@ use common::reference_eval::{ReferenceQuery, assert_batches_eq_exact, evaluate_f
 use par1_arrow::writer::{EnabledStatistics, ParquetWriter, WriterProperties, WriterVersion};
 use par1_format::schema::ColumnPath;
 use par1_format::types::{Encoding, Type as PhysicalType};
-use par1_reader::*;
+use par1_reader::arrow::*;
 
 fn write_par1(batches: &[RecordBatch], props: WriterProperties) -> Bytes {
     let mut out = Vec::new();

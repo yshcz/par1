@@ -24,7 +24,7 @@ use par1_format::types::{
     ColumnOrder, ConvertedType, DecimalType, IntType, LogicalType, Repetition, SortOrder,
     Type as PhysicalType,
 };
-use par1_reader::*;
+use par1_reader::arrow::*;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 

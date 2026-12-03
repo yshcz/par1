@@ -34,7 +34,7 @@ use common::reference_eval::{
     ReferenceQuery, assert_arrays_eq_exact, assert_batches_eq_exact, eval_predicate_on_array,
     evaluate_batches, evaluate_file, schema_of,
 };
-use par1_reader::*;
+use par1_reader::arrow::*;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 
