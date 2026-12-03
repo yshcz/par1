@@ -16,10 +16,10 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use arrow_buffer::i256;
 use par1_format::metadata::{ColumnIndex, FileMetaData};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::BoundaryOrder;
+use par1_ir::column::Int256;
 
 use crate::filter::compile::{
     BytesPred, CompiledColumnPredicate, CompiledFilter, CompiledFilters, F16, FloatPred, OrdPred,
@@ -605,7 +605,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     return None;
                 }
                 search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::Decimal(d) => d.cmp(&i256::from_i128(i128::from(*v))),
+                    StatValueRef::Decimal(d) => d.cmp(&Int256::from_i128(i128::from(*v))),
                     _ => unreachable!("validated Decimal32 bounds"),
                 });
             }
@@ -616,7 +616,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     return None;
                 }
                 search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::Decimal(d) => d.cmp(&i256::from_i128(i128::from(*v))),
+                    StatValueRef::Decimal(d) => d.cmp(&Int256::from_i128(i128::from(*v))),
                     _ => unreachable!("validated Decimal64 bounds"),
                 });
             }
@@ -625,7 +625,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     return None;
                 }
                 search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::Decimal(d) => d.cmp(&i256::from_i128(*v)),
+                    StatValueRef::Decimal(d) => d.cmp(&Int256::from_i128(*v)),
                     _ => unreachable!("validated Decimal128 bounds"),
                 });
             }
@@ -634,7 +634,10 @@ pub(super) fn try_eval_predicate_binary_search(
                     return None;
                 }
                 search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::Decimal(d) => d.cmp(v),
+                    StatValueRef::Decimal(d) => {
+                        let (low, high) = v.to_parts();
+                        d.cmp(&Int256 { low, high })
+                    }
                     _ => unreachable!("validated Decimal256 bounds"),
                 });
             }
@@ -754,7 +757,7 @@ pub(super) fn try_eval_predicate_binary_search(
 fn decimal_endpoints_fit(
     pages: &[OrderedPage<'_>],
     order: BoundaryOrder,
-    fits: impl Fn(i256) -> bool,
+    fits: impl Fn(Int256) -> bool,
 ) -> bool {
     let (Some(first), Some(last)) = (pages.first(), pages.last()) else {
         return true;

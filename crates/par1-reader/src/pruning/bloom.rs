@@ -9,12 +9,12 @@
 
 use std::collections::HashMap;
 
-use arrow_buffer::i256;
 use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::RowGroupMetaData;
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_format::types::{LogicalType, SortOrder, Type as PhysicalType};
+use par1_ir::column::Int256;
 use par1_kernel::bloom::hash_bytes;
 
 use crate::filter::ScalarValue;
@@ -154,8 +154,8 @@ pub(crate) fn check_bloom_filter_impl(
                     if is_decimal_column(descr) =>
                 {
                     let v: i128 = scalar_int(value, "DECIMAL")?;
-                    let encoded =
-                        encode_be_signed_fixed(i256::from_i128(v), expected).ok_or_else(|| {
+                    let encoded = encode_be_signed_fixed(Int256::from_i128(v), expected)
+                        .ok_or_else(|| {
                             invalid(format!(
                                 "Decimal value {v} does not fit in FIXED_LEN_BYTE_ARRAY({expected})"
                             ))
@@ -319,7 +319,7 @@ fn eval_bloom_predicate_any_hit(
     }
     let phys = descr.physical_type();
     let type_length = descr.type_length();
-    let decimal = |v: i256| probe_decimal(sbbf, phys, type_length, v);
+    let decimal = |v: Int256| probe_decimal(sbbf, phys, type_length, v);
     match pred {
         TypedPredicate::Int32(p) | TypedPredicate::Date64FromDays(p) => {
             phys != PhysicalType::INT32 || any(p.points(), |v| probe_bytes(sbbf, &v.to_le_bytes()))
@@ -335,13 +335,16 @@ fn eval_bloom_predicate_any_hit(
         TypedPredicate::Float32(p) => any(p.points(), |&v| probe_f32(sbbf, v)),
         TypedPredicate::Float64(p) => any(p.points(), |&v| probe_f64(sbbf, v)),
         TypedPredicate::Decimal32(p) => {
-            any(p.points(), |&v| decimal(i256::from_i128(i128::from(v))))
+            any(p.points(), |&v| decimal(Int256::from_i128(i128::from(v))))
         }
         TypedPredicate::Decimal64(p) => {
-            any(p.points(), |&v| decimal(i256::from_i128(i128::from(v))))
+            any(p.points(), |&v| decimal(Int256::from_i128(i128::from(v))))
         }
-        TypedPredicate::Decimal128(p) => any(p.points(), |&v| decimal(i256::from_i128(v))),
-        TypedPredicate::Decimal256(p) => any(p.points(), |&v| decimal(v)),
+        TypedPredicate::Decimal128(p) => any(p.points(), |&v| decimal(Int256::from_i128(v))),
+        TypedPredicate::Decimal256(p) => any(p.points(), |&v| {
+            let (low, high) = v.to_parts();
+            decimal(Int256 { low, high })
+        }),
         TypedPredicate::Bytes(p) => any(p.points(), |b| probe_bytes(sbbf, b.as_ref())),
         // Narrow ints have `can_prune_bloom == false` due to wrapping; any
         // unexpected variant conservatively reports hit (`true`).
@@ -391,7 +394,12 @@ probe_float! {
     probe_f64: f64, 0.0f64, -0.0f64;
 }
 
-fn probe_decimal(sbbf: &Sbbf, physical: PhysicalType, type_length: Option<i32>, val: i256) -> bool {
+fn probe_decimal(
+    sbbf: &Sbbf,
+    physical: PhysicalType,
+    type_length: Option<i32>,
+    val: Int256,
+) -> bool {
     match physical {
         PhysicalType::INT32 => {
             let Some(v) = val.to_i128().and_then(|x| i32::try_from(x).ok()) else {
@@ -422,12 +430,13 @@ fn probe_decimal(sbbf: &Sbbf, physical: PhysicalType, type_length: Option<i32>, 
 /// Encodes `val` as signed two's-complement big-endian bytes of exact width
 /// `len` (`1..=32`), returning `None` if `val` does not fit in `len` signed
 /// bytes.
-fn encode_be_signed_fixed(val: i256, len: usize) -> Option<Vec<u8>> {
+fn encode_be_signed_fixed(val: Int256, len: usize) -> Option<Vec<u8>> {
     if len == 0 {
         return None;
     }
     let full = val.to_be_bytes();
-    let pad = if val.is_negative() { 0xFF } else { 0x00 };
+    let negative = val.high < 0;
+    let pad = if negative { 0xFF } else { 0x00 };
     if len >= 32 {
         let mut out = vec![pad; len];
         out[len - 32..].copy_from_slice(&full);
@@ -438,7 +447,7 @@ fn encode_be_signed_fixed(val: i256, len: usize) -> Option<Vec<u8>> {
         return None;
     }
     let sign_bit_neg = (full[prefix_len] & 0x80) != 0;
-    if sign_bit_neg != val.is_negative() {
+    if sign_bit_neg != negative {
         return None;
     }
     Some(full[prefix_len..].to_vec())

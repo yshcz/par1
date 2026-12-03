@@ -8,18 +8,16 @@
 
 use std::cmp::Ordering;
 
-use arrow_buffer::i256;
 use par1_format::metadata::{ColumnChunkMetaData, ColumnIndex, FileMetaData};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::{MinMaxEncoding, Statistics};
 use par1_format::types::{
     ColumnOrder, ConvertedType, LogicalType, SortOrder, Type as PhysicalType,
 };
+use par1_ir::column::Int256;
 
 use super::StatisticsTrustPolicy;
-use crate::metadata::value_types::{
-    F16, decode_be_signed_i256, is_decimal_column, is_float_column,
-};
+use crate::metadata::value_types::{F16, is_decimal_column, is_float_column};
 
 /// Validated ordering contract governing a column's `min`/`max` bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +51,7 @@ pub(crate) enum StatValueRef<'a> {
     /// `DOUBLE`.
     Float64(f64),
     /// Unscaled signed `DECIMAL` (`INT32`, `INT64`, `FLBA`, or `BYTE_ARRAY`).
-    Decimal(i256),
+    Decimal(Int256),
     /// Unsigned byte-ordered `BYTE_ARRAY` or `FIXED_LEN_BYTE_ARRAY`.
     Bytes(&'a [u8]),
 }
@@ -86,7 +84,7 @@ stat_value_accessors! {
     as_f16: Float16 => F16,
     as_f32: Float32 => f32,
     as_f64: Float64 => f64,
-    as_decimal: Decimal => i256,
+    as_decimal: Decimal => Int256,
     as_bytes: Bytes => &'a [u8],
 }
 
@@ -603,7 +601,7 @@ pub(crate) fn decode_stat_bytes<'a>(
             let arr: [u8; 4] = bytes.try_into().ok()?;
             let v = i32::from_le_bytes(arr);
             if is_decimal {
-                Some(StatValueRef::Decimal(i256::from_i128(i128::from(v))))
+                Some(StatValueRef::Decimal(Int256::from_i128(i128::from(v))))
             } else if sort == SortOrder::UNSIGNED {
                 Some(StatValueRef::UInt32(u32::from_le_bytes(arr)))
             } else {
@@ -614,7 +612,7 @@ pub(crate) fn decode_stat_bytes<'a>(
             let arr: [u8; 8] = bytes.try_into().ok()?;
             let v = i64::from_le_bytes(arr);
             if is_decimal {
-                Some(StatValueRef::Decimal(i256::from_i128(i128::from(v))))
+                Some(StatValueRef::Decimal(Int256::from_i128(i128::from(v))))
             } else if sort == SortOrder::UNSIGNED {
                 Some(StatValueRef::UInt64(u64::from_le_bytes(arr)))
             } else {
@@ -639,14 +637,14 @@ pub(crate) fn decode_stat_bytes<'a>(
                     bytes[0], bytes[1],
                 ])))
             } else if is_decimal {
-                decode_be_signed_i256(bytes).map(StatValueRef::Decimal)
+                Int256::from_be_signed(bytes).map(StatValueRef::Decimal)
             } else {
                 Some(StatValueRef::Bytes(bytes))
             }
         }
         PhysicalType::BYTE_ARRAY => {
             if is_decimal {
-                decode_be_signed_i256(bytes).map(StatValueRef::Decimal)
+                Int256::from_be_signed(bytes).map(StatValueRef::Decimal)
             } else {
                 Some(StatValueRef::Bytes(bytes))
             }
