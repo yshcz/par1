@@ -1,9 +1,6 @@
 //! Differential verification, fuzzing, regressions, snapshots, memory guard,
 //! and large-scale integration tests.
 
-#[path = "../helpers/mod.rs"]
-mod helpers;
-
 mod differential;
 mod exact_buffers;
 mod fuzz;

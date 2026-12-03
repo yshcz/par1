@@ -7,7 +7,7 @@
 //! `-0.0`/`NaN` bit preservation, `Utf8Mode::Replace`, and `Utf8View` sparse
 //! buffer compaction.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

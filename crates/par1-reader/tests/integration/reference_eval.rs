@@ -19,7 +19,7 @@
 //!   discontinuous `RowSelection` + duplicate/reordered `RowGroupSpec` +
 //!   global `offset`/`limit`.
 
-mod common;
+use crate::common;
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;

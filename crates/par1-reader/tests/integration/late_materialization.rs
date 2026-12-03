@@ -4,7 +4,7 @@
 //! skipping + `rep[0] == 0` enforcement, and `batch_bytes` / `window_bytes`
 //! memory budgets, diffed against `common::reference_eval`.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::ops::Range;

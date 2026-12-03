@@ -1,9 +1,10 @@
 //! Nested schema integration tests (Struct, List, ListView, Map, Dremel levels).
 
-#[path = "../helpers/mod.rs"]
-mod helpers;
-
 mod list_views;
+#[expect(
+    clippy::module_inception,
+    reason = "preserves the original nested/nested.rs layout in the unified binary"
+)]
 mod nested;
 mod nested_leaf_masks;
 mod raw_nested;
