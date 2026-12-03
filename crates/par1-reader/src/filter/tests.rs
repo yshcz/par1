@@ -335,7 +335,7 @@ fn float_sql_semantics_f16_f32_f64() {
 
     // Exhaustive Float16 Range check against ALL 65,536 f16 bit patterns!
     let all_f16: Vec<F16> = (0u16..=u16::MAX).map(F16::from_bits).collect();
-    let all_f16_arr = Float16Array::from(all_f16.clone());
+    let all_f16_arr = Float16Array::from_iter_values((0u16..=u16::MAX).map(half::f16::from_bits));
 
     type FloatRangeBound = (Option<(f64, bool)>, Option<(f64, bool)>);
     let probe_bounds: &[FloatRangeBound] = &[

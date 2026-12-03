@@ -582,7 +582,18 @@ pub(crate) fn convert_stat_values(
         DataType::UInt16 => array!(UInt16Array, |v| u16::try_from(v.as_u32()?).ok()),
         DataType::UInt32 => array!(UInt32Array, StatValueRef::as_u32),
         DataType::UInt64 => array!(UInt64Array, StatValueRef::as_u64),
-        DataType::Float16 => array!(Float16Array, StatValueRef::as_f16),
+        DataType::Float16 => Arc::new(
+            values
+                .iter()
+                .map(|v| {
+                    v.and_then(StatValueRef::as_f16).map(|v| {
+                        <types::Float16Type as types::ArrowPrimitiveType>::Native::from_bits(
+                            v.to_bits(),
+                        )
+                    })
+                })
+                .collect::<Float16Array>(),
+        ),
         DataType::Float32 => array!(Float32Array, StatValueRef::as_f32),
         DataType::Float64 => array!(Float64Array, StatValueRef::as_f64),
         DataType::Date32 => array!(Date32Array, StatValueRef::as_i32),

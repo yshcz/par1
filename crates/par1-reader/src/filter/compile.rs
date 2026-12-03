@@ -1730,6 +1730,36 @@ fn floor_f16_bound(x: f64, inclusive: bool) -> Option<F16> {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn binary16_bounds_match_search_over_representable_values() {
+    let values: Vec<_> = (0x8001..=0xfc00)
+        .rev()
+        .chain(0..=0x7c00)
+        .map(|bits| (half::f16::from_bits(bits).to_f64(), bits))
+        .collect();
+    let check = |x| {
+        let ge = values.partition_point(|v| v.0 < x);
+        let gt = values.partition_point(|v| v.0 <= x);
+        let get = |i| values.get(i).map(|&(_, bits)| bits);
+        let prior = |i: usize| i.checked_sub(1).and_then(get);
+        assert_eq!(
+            exact_f16(x).map(F16::to_bits),
+            if ge == gt { None } else { get(ge) }
+        );
+        assert_eq!(ceil_f16_bound(x, true).map(F16::to_bits), get(ge));
+        assert_eq!(ceil_f16_bound(x, false).map(F16::to_bits), get(gt));
+        assert_eq!(floor_f16_bound(x, true).map(F16::to_bits), prior(gt));
+        assert_eq!(floor_f16_bound(x, false).map(F16::to_bits), prior(ge));
+    };
+    for &(x, _) in &values {
+        check(x);
+        check(x.next_up());
+        check(x.next_down());
+    }
+    check(-0.0);
+}
+
 fn bind_float16(predicate: &ColumnPredicate, null_allowed: bool) -> Result<TypedPredicate> {
     match predicate {
         ColumnPredicate::Eq(s) => {
