@@ -179,7 +179,12 @@ fn apply_ancestor(column: IrColumn, ancestor: Mask<'_>) -> Result<IrColumn> {
                 .zip(words(key_valid.as_ref().map(IrNulls::mask)))
                 .map(|(a, b)| a & b),
         );
-        let keys = IrColumn::new(keys, key_at, len, Some(IrNulls::from_valid_bits(combined)))?;
+        let keys = IrColumn::new(
+            keys,
+            key_at,
+            len,
+            Some(IrNulls::from_valid_bits(combined).into_shared()),
+        )?;
         return Ok(IrColumn::new(
             C::Dictionary {
                 keys: Box::new(keys),
@@ -195,7 +200,7 @@ fn apply_ancestor(column: IrColumn, ancestor: Mask<'_>) -> Result<IrColumn> {
         data,
         offset,
         len,
-        Some(IrNulls::from_valid_bits(combined)),
+        Some(IrNulls::from_valid_bits(combined).into_shared()),
     )?)
 }
 

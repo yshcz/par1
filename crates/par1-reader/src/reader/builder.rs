@@ -285,12 +285,18 @@ impl FileDecoderBuilder {
                         &mut columns,
                         &mut col_fields,
                     )?;
+                    if matches!(cf, CompiledFilter::ColumnEval { .. })
+                        && let FilterBinding::Single { col_idx, .. } = &binding
+                    {
+                        columns[*col_idx].share_for_callbacks = true;
+                    }
                     bindings.push(binding);
                 }
                 CompiledFilter::Batch {
                     projection: batch_proj,
                     ..
                 } => {
+                    let schema = Arc::clone(batch_proj.schema());
                     let batch_proj = batch_proj.arrow_mapping()?;
                     let mut col_indices = Vec::with_capacity(batch_proj.fields().len());
                     for bf in batch_proj.fields() {
@@ -312,10 +318,11 @@ impl FileDecoderBuilder {
                                 idx
                             }
                         };
+                        columns[col_idx].share_for_callbacks = true;
                         col_indices.push(col_idx);
                     }
                     bindings.push(FilterBinding::Batch {
-                        schema: Arc::clone(batch_proj.schema()),
+                        schema,
                         col_indices,
                     });
                 }
@@ -435,6 +442,8 @@ impl FileDecoderBuilder {
         }
         Ok(DecodeColumn {
             leaves: decode_leaves,
+            ir_type: par1_arrow::type_from_arrow_checked(field.data_type())?,
+            share_for_callbacks: false,
             data_type: field.data_type().clone(),
             nested: Some(Arc::new(nested)),
             role,

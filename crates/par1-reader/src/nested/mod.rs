@@ -80,8 +80,10 @@ mod tests;
 use std::ops::Range;
 use std::sync::Arc;
 
+#[cfg(test)]
 use arrow_array::ArrayRef;
 use arrow_schema::{DataType, FieldRef, Fields};
+#[cfg(test)]
 use par1_arrow::convert::ArrowColumnConverter;
 use par1_arrow::schema::{ParquetField, ParquetFieldKind};
 use par1_format::errors::{ParquetError, Result};
@@ -765,6 +767,7 @@ pub(crate) struct NestedDecoder {
     leaves: Vec<NestedLeafDecoder>,
     batches: Vec<LeafBatch>,
     scratch: Scratch,
+    #[cfg(test)]
     converter: ArrowColumnConverter,
     budget: BatchBudget,
     /// The rows the last plan fixed, until a read or skip.
@@ -780,9 +783,11 @@ impl NestedDecoder {
         budget: &BatchBudget,
     ) -> Self {
         let batches = leaves.iter().map(|_| LeafBatch::default()).collect();
+        #[cfg(test)]
         let converter = ArrowColumnConverter::new(field.root.field.data_type().clone());
         Self {
             field,
+            #[cfg(test)]
             converter,
             leaves,
             batches,
@@ -816,6 +821,7 @@ impl NestedDecoder {
     /// the end of the chunks, or than the last plan fixed. Without a plan of
     /// at least `n` rows since the last read or skip, plans first, and
     /// fails on a first row past the limit on one row.
+    #[cfg(test)]
     pub(crate) fn read(&mut self, n: usize) -> Result<ArrayRef> {
         let column = self.read_ir(n)?;
         // SAFETY: the leaves validated offsets, views, UTF-8, and keys.

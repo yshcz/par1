@@ -1,17 +1,23 @@
 //! Compact decoded columns and validity buffers to the selected rows.
 
+#[cfg(test)]
 use std::sync::Arc;
 
+#[cfg(test)]
 use arrow_array::types::*;
+#[cfg(test)]
 use arrow_array::{
     Array, ArrayRef, DictionaryArray, GenericByteArray, GenericByteViewArray, NullArray,
     PrimitiveArray, StructArray, downcast_dictionary_array, make_array, new_empty_array,
 };
 use arrow_buffer::bit_chunk_iterator::BitChunks;
+#[cfg(test)]
 use arrow_buffer::{
     ArrowNativeType, BooleanBufferBuilder, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer,
 };
+#[cfg(test)]
 use arrow_data::transform::MutableArrayData;
+#[cfg(test)]
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bitmap::BitBufferBuilder;
@@ -169,7 +175,6 @@ pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) ->
 }
 
 /// Compacts a borrowed column without requiring any deep buffer clones.
-#[cfg_attr(not(test), expect(dead_code))] // The native decoder will call this after migration.
 pub(crate) fn compact_shared_column(
     column: &IrColumn,
     ty: &D,
@@ -317,6 +322,7 @@ fn pack_selected_bits(
 /// buffers.
 ///
 /// Zero-copy when `sel` selects every row or a single contiguous run.
+#[cfg(test)]
 pub(crate) fn compact_array(array: &ArrayRef, sel: &WindowSelection) -> Result<ArrayRef> {
     debug_assert_eq!(array.len(), sel.len());
     if sel.is_all() {
@@ -432,6 +438,7 @@ pub(crate) fn compact_array(array: &ArrayRef, sel: &WindowSelection) -> Result<A
     }
 }
 
+#[cfg(test)]
 fn compact_primitive<T: ArrowPrimitiveType>(
     array: &ArrayRef,
     sel: &WindowSelection,
@@ -443,6 +450,7 @@ fn compact_primitive<T: ArrowPrimitiveType>(
     Ok(Arc::new(compact_primitive_values(prim, sel)))
 }
 
+#[cfg(test)]
 fn compact_primitive_values<T: ArrowPrimitiveType>(
     array: &PrimitiveArray<T>,
     sel: &WindowSelection,
@@ -452,6 +460,7 @@ fn compact_primitive_values<T: ArrowPrimitiveType>(
     PrimitiveArray::<T>::new(values, nulls).with_data_type(array.data_type().clone())
 }
 
+#[cfg(test)]
 fn compact_values<T: ArrowNativeType>(values: &[T], sel: &WindowSelection) -> ScalarBuffer<T> {
     let mut out = Vec::with_capacity(sel.selected_count());
     #[cfg(target_endian = "little")]
@@ -466,6 +475,7 @@ fn compact_values<T: ArrowNativeType>(values: &[T], sel: &WindowSelection) -> Sc
     ScalarBuffer::from(out)
 }
 
+#[cfg(test)]
 fn compact_views<T: ByteViewType>(array: &ArrayRef, sel: &WindowSelection) -> ArrayRef {
     let array = array
         .as_any()
@@ -479,6 +489,7 @@ fn compact_views<T: ByteViewType>(array: &ArrayRef, sel: &WindowSelection) -> Ar
     Arc::new(unsafe { GenericByteViewArray::<T>::new_unchecked(views, buffers, nulls) })
 }
 
+#[cfg(test)]
 fn compact_bytes<T: ByteArrayType>(array: &ArrayRef, sel: &WindowSelection) -> ArrayRef {
     let array = array
         .as_any()
@@ -513,6 +524,7 @@ fn compact_bytes<T: ByteArrayType>(array: &ArrayRef, sel: &WindowSelection) -> A
     })
 }
 
+#[cfg(test)]
 fn compact_dict<K: ArrowDictionaryKeyType>(
     dict: &DictionaryArray<K>,
     sel: &WindowSelection,
@@ -526,6 +538,7 @@ fn compact_dict<K: ArrowDictionaryKeyType>(
 /// Compacts a [`NullBuffer`] (length `sel.len()`) to the `sel.selected_count()`
 /// selected positions of `sel`. Returns `None` if all compacted entries are
 /// valid.
+#[cfg(test)]
 pub(crate) fn compact_null_buffer(nulls: &NullBuffer, sel: &WindowSelection) -> Option<NullBuffer> {
     debug_assert_eq!(nulls.len(), sel.len());
     if nulls.null_count() == 0 || sel.is_empty() {

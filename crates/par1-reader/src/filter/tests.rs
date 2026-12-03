@@ -1376,17 +1376,61 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         compiled.filters()[2],
         CompiledFilter::DynamicColumn { id: 2, .. }
     ));
-    if let CompiledFilter::Batch { evaluator, .. } = &compiled.filters()[0] {
+    use par1_ir::bitmap::BitBufferBuilder;
+    use par1_ir::column::{ColumnData, Values};
+    use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls};
+    let mut valid = BitBufferBuilder::new(4);
+    valid.append_slice(&[true, true, false, true]);
+    let native = IrColumn::new(
+        ColumnData::Int32(Values::Owned(vec![2, 99, 0, 4])),
+        0,
+        4,
+        Some(IrNulls::from_valid_bits(valid.finish_bitmap())),
+    )
+    .unwrap()
+    .into_shared();
+    let native_bools = |pass: Bitmap| {
+        (0..pass.len())
+            .map(|i| pass.mask().is_valid(i))
+            .collect::<Vec<_>>()
+    };
+    if let CompiledFilter::Batch {
+        evaluator,
+        projection,
+        ..
+    } = &compiled.filters()[0]
+    {
+        let batch = IrBatch::new(
+            Arc::clone(projection.schema()),
+            vec![native.clone_shared().unwrap()],
+            4,
+        )
+        .unwrap();
         assert_eq!(
-            bools(&eval_batch_evaluator(&batch, evaluator.as_ref()).unwrap()),
+            native_bools(
+                super::native_eval::eval_batch_evaluator(&batch, evaluator.as_ref()).unwrap()
+            ),
             vec![false, true, false, true]
         );
     } else {
         panic!("expected Batch filter at index 0");
     }
-    if let CompiledFilter::ColumnEval { evaluator, .. } = &compiled.filters()[3] {
+    if let CompiledFilter::ColumnEval {
+        evaluator, target, ..
+    } = &compiled.filters()[3]
+    {
         assert_eq!(
-            bools(&eval_array_evaluator(&x_arr, None, evaluator.as_ref()).unwrap()),
+            native_bools(
+                super::native_eval::eval_column_evaluator(
+                    &native,
+                    &target.data_type,
+                    0,
+                    4,
+                    None,
+                    evaluator.as_ref()
+                )
+                .unwrap()
+            ),
             vec![true, false, false, true]
         );
     } else {
