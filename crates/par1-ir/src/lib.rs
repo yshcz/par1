@@ -9,11 +9,14 @@
 //!   of headroom for 64-bit stores.
 //! - [`buffer`]: refcounted byte buffers with a stable allocation identity.
 //! - [`error`]: [`IrError`], the error of every fallible operation here.
+//! - [`offset`]: the sealed `i32` / `i64` offset trait.
 
 #![doc(test(attr(deny(warnings))))]
 pub mod bit;
 pub mod bitmap;
 pub mod buffer;
 pub mod error;
+pub mod offset;
 
 pub use error::{IrError, Result};
+pub use offset::Offset;
