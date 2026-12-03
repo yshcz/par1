@@ -229,7 +229,7 @@ impl InputAdapter {
                     _ => return Err(layout_error()),
                 };
                 let keys = Box::new(IrColumn::new(raw, offset, len, None)?);
-                let values = self.child(data, 0)?;
+                let values = Arc::from(self.child(data, 0)?);
                 return Ok(IrColumn::new(
                     C::Dictionary { keys, values },
                     0,

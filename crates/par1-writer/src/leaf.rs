@@ -272,13 +272,25 @@ fn integer(column: &IrColumn, row: usize) -> Result<usize> {
     value.ok_or_else(|| invalid("a nonnegative integer index"))
 }
 
-fn terminal(mut column: &IrColumn) -> &IrColumn {
-    while let ColumnData::Dictionary { values, .. } | ColumnData::RunEndEncoded { values, .. } =
-        column.data()
-    {
-        column = values;
+fn terminal(mut column: &IrColumn) -> (&IrColumn, Option<&Arc<IrColumn>>) {
+    let mut shared = None;
+    loop {
+        match column.data() {
+            ColumnData::Dictionary { values, .. } => {
+                column = values;
+                shared = Some(values);
+            }
+            ColumnData::RunEndEncoded { values, .. } => {
+                column = values;
+                shared = None;
+            }
+            _ => return (column, shared),
+        }
     }
-    column
+}
+
+fn clone_terminal(column: &IrColumn, shared: Option<&Arc<IrColumn>>) -> IrColumn {
+    shared.map_or_else(|| column.clone(), IrColumn::clone_pinned)
 }
 
 fn run_at(ends: &IrColumn, row: usize) -> Result<usize> {
@@ -373,7 +385,7 @@ fn null_int32(len: usize) -> Result<IrColumn> {
 
 fn projected(column: &IrColumn, selected: &[Option<usize>]) -> Result<IrColumn> {
     let len = selected.len();
-    let values = terminal(column);
+    let (values, shared) = terminal(column);
     if matches!(values.data(), ColumnData::Null) {
         return null_int32(len);
     }
@@ -383,7 +395,7 @@ fn projected(column: &IrColumn, selected: &[Option<usize>]) -> Result<IrColumn> 
         .enumerate()
         .all(|(i, &at)| at == Some(first + i))
     {
-        let (layout, offset, _, _) = values.clone().into_parts();
+        let (layout, offset, _, _) = clone_terminal(values, shared).into_parts();
         return Ok(IrColumn::new(layout, offset + first, len, None)?);
     }
     let nulls = bitmap(len, |row| selected[row].is_some())?;
@@ -413,7 +425,7 @@ fn projected(column: &IrColumn, selected: &[Option<usize>]) -> Result<IrColumn> 
     let keys = IrColumn::new(ColumnData::UInt32(Values::Owned(keys)), 0, len, None)?;
     let data = ColumnData::Dictionary {
         keys: Box::new(keys),
-        values: Box::new(values.clone()),
+        values: shared.map_or_else(|| Arc::new(values.clone()), Arc::clone),
     };
     Ok(IrColumn::new(data, 0, len, nulls)?)
 }
@@ -739,7 +751,7 @@ fn nested_leaf(
         return Err(invalid("supported nesting depth"));
     }
     let flat = max_rep == 0 && max_def <= 1;
-    let values = terminal(column);
+    let (values, shared) = terminal(column);
     let mut gathered = Gathered {
         leaf: column,
         field: expected,
@@ -779,7 +791,7 @@ fn nested_leaf(
         .enumerate()
         .all(|(i, &at)| at == Some(first + i))
     {
-        let (layout, offset, _, _) = values.clone().into_parts();
+        let (layout, offset, _, _) = clone_terminal(values, shared).into_parts();
         IrColumn::new(layout, offset + first, len, None)?
     } else {
         projected(column, &gathered.slots)?

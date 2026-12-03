@@ -365,7 +365,7 @@ mod tests {
             // whether the buffers have the required physical layout.
             let data = ColumnData::Dictionary {
                 keys: Box::new(one_row(ColumnData::UInt8(Values::Owned(vec![255])))),
-                values: Box::new(one_row(ColumnData::Binary {
+                values: Arc::new(one_row(ColumnData::Binary {
                     offsets: offsets(false),
                     values: Values::Owned(vec![255]),
                 })),
