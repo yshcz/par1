@@ -1,4 +1,4 @@
-//! Logical types and field metadata without an Arrow dependency.
+//! Arrow-free schemas and the tree from Parquet leaves to batch fields.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -346,6 +346,295 @@ impl fmt::Display for Field {
     }
 }
 
+/// The fields of a batch and their metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Schema {
+    fields: Vec<Field>,
+    metadata: BTreeMap<String, String>,
+}
+
+impl Schema {
+    /// A schema of `fields`, without metadata.
+    #[must_use]
+    pub fn new(fields: Vec<Field>) -> Self {
+        Self {
+            fields,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    /// A schema of `fields` with `metadata`.
+    #[must_use]
+    pub fn new_with_metadata(
+        fields: Vec<Field>,
+        metadata: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        Self {
+            fields,
+            metadata: metadata.into_iter().collect(),
+        }
+    }
+
+    /// The fields.
+    #[inline]
+    #[must_use]
+    pub fn fields(&self) -> &[Field] {
+        &self.fields
+    }
+
+    /// Field `index`, or `None` past the end.
+    #[inline]
+    #[must_use]
+    pub fn field(&self, index: usize) -> Option<&Field> {
+        self.fields.get(index)
+    }
+
+    /// The first field named `name`.
+    #[must_use]
+    pub fn field_with_name(&self, name: &str) -> Option<&Field> {
+        self.fields.iter().find(|field| field.name == name)
+    }
+
+    /// The number of fields.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.fields.len()
+    }
+
+    /// Whether the schema has no fields.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+
+    /// The metadata of the batch.
+    #[inline]
+    #[must_use]
+    pub fn metadata(&self) -> &BTreeMap<String, String> {
+        &self.metadata
+    }
+}
+
+/// How the fields of a requested schema find their Parquet fields.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FieldMatching {
+    /// By name.
+    #[default]
+    Name,
+    /// By the `PARQUET:field_id` metadata of the requested field and the field
+    /// id of the Parquet field.
+    FieldId,
+    /// By position among the fields that have a leaf.
+    Position,
+}
+
+impl FieldMatching {
+    /// A short name of the rule, for error messages.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::FieldId => "field id",
+            Self::Position => "position",
+        }
+    }
+}
+
+/// The part of the stored values a leaf's type drops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LossyTarget {
+    /// `INTERVAL` read as `Interval(YearMonth)`: the days and milliseconds.
+    IntervalDaysAndMillis,
+    /// `INTERVAL` read as `Interval(DayTime)`: the months.
+    IntervalMonths,
+    /// `INT96` read as a timestamp in a unit below nanoseconds: the
+    /// nanoseconds below the unit.
+    Int96BelowUnit,
+}
+
+/// The shape of a [`ParquetField`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParquetFieldKind {
+    /// A leaf column, decoded to the type of the field.
+    Primitive {
+        /// The index of the leaf column in the Parquet schema.
+        leaf: usize,
+    },
+    /// A struct of the fields, in the order of the struct.
+    Struct {
+        /// The fields.
+        children: Vec<ParquetField>,
+    },
+    /// A list of any Arrow list type of the element.
+    List {
+        /// The element.
+        element: Box<ParquetField>,
+    },
+    /// A map of the key and the value.
+    Map {
+        /// The key.
+        key: Box<ParquetField>,
+        /// The value.
+        value: Box<ParquetField>,
+    },
+}
+
+/// One field of a batch and how a decoder assembles it from Parquet leaves.
+///
+/// The levels are those of `par1_arrow::ParquetField`: the definition level
+/// `D` of a node and its repetition level `R` say for each of its slots what
+/// a definition level `d` and a repetition level `r` mean. The documentation
+/// of the Arrow conversion has the full table; the invariants are:
+///
+/// - a primitive leaf has the maximum levels of its column;
+/// - a struct is present at `D` and repeats with its parent's `R`;
+/// - for a list or map, `D` is the level of an element, `D - 1` denotes
+///   an empty container, and `D - 2` denotes a null container if nullable.
+///   `r < R` starts a new container, `r == R` starts another element, and
+///   `r > R` continues an element containing repeated descendants.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParquetField {
+    field: Field,
+    rep_level: i16,
+    def_level: i16,
+    nullable: bool,
+    kind: ParquetFieldKind,
+    lossy: Option<LossyTarget>,
+}
+
+impl ParquetField {
+    /// A node of the tree.
+    #[must_use]
+    pub fn new(
+        field: Field,
+        rep_level: i16,
+        def_level: i16,
+        nullable: bool,
+        kind: ParquetFieldKind,
+    ) -> Self {
+        Self {
+            field,
+            rep_level,
+            def_level,
+            nullable,
+            kind,
+            lossy: None,
+        }
+    }
+
+    /// This node with the part its type drops, if any.
+    #[must_use]
+    pub fn with_lossy(mut self, lossy: Option<LossyTarget>) -> Self {
+        self.lossy = lossy;
+        self
+    }
+
+    /// The field: name, type, nullability, and metadata.
+    #[inline]
+    #[must_use]
+    pub fn field(&self) -> &Field {
+        &self.field
+    }
+
+    /// The type the decoder produces.
+    #[inline]
+    #[must_use]
+    pub fn data_type(&self) -> &DataType {
+        self.field.data_type()
+    }
+
+    /// The repetition level of the node.
+    #[inline]
+    #[must_use]
+    pub const fn rep_level(&self) -> i16 {
+        self.rep_level
+    }
+
+    /// The definition level of the node.
+    #[inline]
+    #[must_use]
+    pub const fn def_level(&self) -> i16 {
+        self.def_level
+    }
+
+    /// Whether the Parquet field can be null.
+    #[inline]
+    #[must_use]
+    pub const fn nullable(&self) -> bool {
+        self.nullable
+    }
+
+    /// The shape and the children.
+    #[inline]
+    #[must_use]
+    pub fn kind(&self) -> &ParquetFieldKind {
+        &self.kind
+    }
+
+    /// The part of the stored values the leaf's type drops.
+    #[inline]
+    #[must_use]
+    pub const fn lossy(&self) -> Option<LossyTarget> {
+        self.lossy
+    }
+
+    /// The leaf column of a primitive node.
+    #[inline]
+    #[must_use]
+    pub fn leaf(&self) -> Option<usize> {
+        match self.kind {
+            ParquetFieldKind::Primitive { leaf } => Some(leaf),
+            _ => None,
+        }
+    }
+
+    /// Appends the leaf columns under this node to `out`, in schema order.
+    pub fn leaves(&self, out: &mut Vec<usize>) {
+        match &self.kind {
+            ParquetFieldKind::Primitive { leaf } => out.push(*leaf),
+            ParquetFieldKind::Struct { children } => {
+                for child in children {
+                    child.leaves(out);
+                }
+            }
+            ParquetFieldKind::List { element } => element.leaves(out),
+            ParquetFieldKind::Map { key, value } => {
+                key.leaves(out);
+                value.leaves(out);
+            }
+        }
+    }
+
+    /// The number of leaves under the node.
+    #[must_use]
+    pub fn leaf_count(&self) -> usize {
+        match &self.kind {
+            ParquetFieldKind::Primitive { .. } => 1,
+            ParquetFieldKind::List { element } => element.leaf_count(),
+            ParquetFieldKind::Map { key, value } => key.leaf_count() + value.leaf_count(),
+            ParquetFieldKind::Struct { children } => children.iter().map(Self::leaf_count).sum(),
+        }
+    }
+
+    /// Whether leaf `leaf` is under the node.
+    #[must_use]
+    pub fn contains_leaf(&self, leaf: usize) -> bool {
+        match &self.kind {
+            ParquetFieldKind::Primitive { leaf: own } => *own == leaf,
+            ParquetFieldKind::List { element } => element.contains_leaf(leaf),
+            ParquetFieldKind::Map { key, value } => {
+                key.contains_leaf(leaf) || value.contains_leaf(leaf)
+            }
+            ParquetFieldKind::Struct { children } => {
+                children.iter().any(|child| child.contains_leaf(leaf))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,6 +663,27 @@ mod tests {
     }
 
     #[test]
+    fn cloned_schemas_preserve_nested_dictionary_ordering() {
+        let dict = Field::new(
+            "item",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            true,
+        );
+        assert_eq!(dict.dict_is_ordered(), Some(false));
+        let list = Field::new(
+            "items",
+            DataType::List(Box::new(dict.with_dict_is_ordered(true))),
+            false,
+        )
+        .with_dict_is_ordered(true);
+        assert_eq!(list.dict_is_ordered(), None);
+        let schema = Schema::new(vec![list]);
+        let cloned = schema.clone();
+        let element = cloned.field(0).unwrap().data_type().list_element().unwrap();
+        assert_eq!(element.dict_is_ordered(), Some(true));
+    }
+
+    #[test]
     fn fields_keep_their_metadata_and_id() {
         let field = Field::new("a", DataType::Int32, true).with_metadata([
             ("k".to_string(), "v".to_string()),
@@ -390,5 +700,73 @@ mod tests {
         assert_eq!(field.metadata().len(), 3);
         assert_eq!(field.data_type(), &DataType::Int32);
         assert_eq!(field.to_string(), "a: Int32");
+    }
+
+    #[test]
+    fn schemas_share_fields_and_metadata() {
+        let schema = Schema::new_with_metadata(
+            vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Utf8, true),
+            ],
+            [("x".to_string(), "y".to_string())],
+        );
+        assert_eq!(schema.len(), 2);
+        assert!(!schema.is_empty());
+        assert_eq!(schema.field(1).unwrap().name(), "b");
+        assert_eq!(schema.field_with_name("a").unwrap().name(), "a");
+        assert_eq!(schema.field_with_name("z"), None);
+        assert_eq!(schema.metadata().get("x").map(String::as_str), Some("y"));
+        assert_eq!(FieldMatching::default().describe(), "name");
+        assert_eq!(FieldMatching::FieldId.describe(), "field id");
+    }
+
+    #[test]
+    fn parquet_fields_expose_their_leaves() {
+        let struct_field = ParquetField::new(
+            Field::new("s", DataType::Struct(vec![]), true),
+            0,
+            1,
+            true,
+            ParquetFieldKind::Struct {
+                children: vec![
+                    ParquetField::new(
+                        Field::new("a", DataType::Int32, true),
+                        0,
+                        2,
+                        true,
+                        ParquetFieldKind::Primitive { leaf: 3 },
+                    ),
+                    ParquetField::new(
+                        Field::new("b", DataType::Int32, true),
+                        0,
+                        2,
+                        true,
+                        ParquetFieldKind::Primitive { leaf: 5 },
+                    ),
+                ],
+            },
+        );
+        let mut leaves = Vec::new();
+        struct_field.leaves(&mut leaves);
+        assert_eq!(leaves, [3, 5]);
+        assert_eq!(struct_field.leaf_count(), 2);
+        assert!(struct_field.contains_leaf(5));
+        assert!(!struct_field.contains_leaf(4));
+        assert_eq!(struct_field.leaf(), None);
+        assert!(matches!(
+            struct_field.kind(),
+            ParquetFieldKind::Struct { children } if children.len() == 2
+        ));
+        assert_eq!(
+            struct_field
+                .clone()
+                .with_lossy(Some(LossyTarget::IntervalMonths))
+                .lossy(),
+            Some(LossyTarget::IntervalMonths)
+        );
+        assert_eq!(struct_field.rep_level(), 0);
+        assert_eq!(struct_field.def_level(), 1);
+        assert!(struct_field.nullable());
     }
 }
