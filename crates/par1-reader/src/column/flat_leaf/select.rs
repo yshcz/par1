@@ -1,19 +1,20 @@
 //! Selective row decoding for [`FlatLeaf`]: clustered run skipping/reading
 //! and scattered page-level selection via [`ValueDecoder::select_page`].
 
-use arrow_array::ArrayRef;
+use par1_arrow::type_from_arrow_checked;
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::IrColumn;
 
 use super::super::value::{MAX_RESERVE, PageCtx, SelectCtx, SelectPage, ValueDecoder};
 use super::{FastPage, FlatLeaf};
-use crate::compact::compact_array;
+use crate::compact::compact_column;
 use crate::selection::{MaskSlice, WindowSelection};
 
 impl<F: ValueDecoder> FlatLeaf<F> {
     pub(super) fn read_selected_rows(
         &mut self,
         sel: &WindowSelection,
-    ) -> Result<(ArrayRef, usize)> {
+    ) -> Result<(IrColumn, usize)> {
         match sel {
             WindowSelection::All(n) => {
                 let arr = self.read_rows_with(*n, true)?;
@@ -22,7 +23,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             }
             WindowSelection::None(n) => {
                 let skipped = self.skip_rows(*n)?;
-                let arr = self.values.finish(0, None)?;
+                let arr = self.values.finish_ir(0, None)?;
                 return Ok((arr, skipped));
             }
             WindowSelection::Mask { .. } => {}
@@ -31,7 +32,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         let avail = usize::try_from(self.rows_left).unwrap_or(usize::MAX);
         let mut total = sel.len().min(avail);
         if total == 0 {
-            return Ok((self.values.finish(0, None)?, 0));
+            return Ok((self.values.finish_ir(0, None)?, 0));
         }
 
         let mut full_mask = sel
@@ -40,7 +41,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             .subslice(0, total);
         if full_mask.is_empty() {
             let skipped = self.skip_rows(total)?;
-            return Ok((self.values.finish(0, None)?, skipped));
+            return Ok((self.values.finish_ir(0, None)?, skipped));
         }
 
         let max_rows = self.values.max_rows();
@@ -66,7 +67,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         &mut self,
         sel: &WindowSelection,
         total: usize,
-    ) -> Result<(ArrayRef, usize)> {
+    ) -> Result<(IrColumn, usize)> {
         let mut consumed = 0usize;
         let mut short_read = false;
 
@@ -145,20 +146,20 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                 self.rows_left
             )));
         }
-        let (len, nulls) = self.batch.take();
-        let arr = self.values.finish_selected(len, nulls)?;
+        let (len, nulls) = self.batch.take_ir();
+        let arr = self.values.finish_selected_ir(len, nulls)?;
         Ok((arr, consumed))
     }
 
     /// Scattered selective decode (`avg_run < 32`): skips whole unselected
     /// pages without decompression, invokes encoding-specialized
     /// [`ValueDecoder::select_page`] fast paths, and falls back per-page to
-    /// trimmed [`Self::read_page`] + [`compact_array`] for other encodings.
+    /// trimmed [`Self::read_page`] + [`compact_column`] for other encodings.
     fn read_selected_scattered(
         &mut self,
         full_mask: MaskSlice<'_>,
         total: usize,
-    ) -> Result<(ArrayRef, usize)> {
+    ) -> Result<(IrColumn, usize)> {
         let mut consumed = 0usize;
 
         while consumed < total {
@@ -324,11 +325,12 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                     if self.page.as_ref().is_some_and(|p| p.rows_left == 0) {
                         self.page = None;
                     }
-                    let (raw_len, nulls) = self.batch.take();
+                    let (raw_len, nulls) = self.batch.take_ir();
                     debug_assert_eq!(raw_len, got);
-                    let raw_arr = self.values.finish(raw_len, nulls)?;
+                    let raw = self.values.finish_ir(raw_len, nulls)?;
                     let active_sel = page_mask.subslice(bounds.start, got).to_window_selection();
-                    let compacted = compact_array(&raw_arr, &active_sel)?;
+                    let ty = type_from_arrow_checked(&self.values.arrow_type())?;
+                    let compacted = compact_column(raw, &ty, &active_sel)?;
                     if got == active_len {
                         let trail = span - bounds.end;
                         if trail > 0 {
@@ -347,8 +349,8 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                 self.rows_left
             )));
         }
-        let (len, nulls) = self.batch.take();
-        let arr = self.values.finish_selected(len, nulls)?;
+        let (len, nulls) = self.batch.take_ir();
+        let arr = self.values.finish_selected_ir(len, nulls)?;
         Ok((arr, consumed))
     }
 }

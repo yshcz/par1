@@ -36,11 +36,13 @@ pub(crate) mod tests;
 use arrow_array::ArrayRef;
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
+use par1_arrow::convert::ArrowColumnConverter;
 use par1_compress::{Decompressor, MAX_PAGE_LEN};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::ColumnChunkMetaData;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{CompressionCodec, Type as PhysicalType};
+use par1_ir::IrColumn;
 use par1_ir::column::{ColumnData, Int256, MonthDayNano};
 use par1_kernel::plain::decode::{Int96Unit, MAX_DECIMAL_LEN};
 
@@ -253,6 +255,7 @@ impl Default for ChunkOptions {
 pub(crate) struct FlatLeafDecoder {
     inner: Box<dyn FlatLeafDecode>,
     data_type: DataType,
+    converter: ArrowColumnConverter,
     /// Set during a call, cleared when it succeeds.
     spent: bool,
 }
@@ -367,6 +370,7 @@ impl FlatLeafDecoder {
         Self {
             inner,
             data_type: data_type.clone(),
+            converter: ArrowColumnConverter::new(data_type.clone()),
             spent: false,
         }
     }
@@ -405,12 +409,31 @@ impl FlatLeafDecoder {
     /// dictionary-encoded ones to others or back; the next read goes on
     /// from there.
     pub(crate) fn read(&mut self, n: usize) -> Result<ArrayRef> {
+        let column = self.read_ir(n)?;
+        self.adapt(column)
+    }
+
+    pub(crate) fn read_ir(&mut self, n: usize) -> Result<IrColumn> {
         self.guard(|inner| inner.read(n))
+    }
+
+    fn adapt(&mut self, column: IrColumn) -> Result<ArrayRef> {
+        self.spent = true;
+        // SAFETY: leaf decoders validate UTF-8, offsets, view ranges and
+        // dictionary keys before finishing, and count validity as they go.
+        let array = unsafe { self.converter.convert_trusted(column) }?;
+        self.spent = false;
+        Ok(array)
     }
 
     /// Selectively reads `sel`, returning
     /// `(array_of_selected_rows_in_consumed_prefix, consumed_window_rows)`.
     pub(crate) fn read_selected(&mut self, sel: &WindowSelection) -> Result<(ArrayRef, usize)> {
+        let (column, consumed) = self.read_selected_ir(sel)?;
+        Ok((self.adapt(column)?, consumed))
+    }
+
+    pub(crate) fn read_selected_ir(&mut self, sel: &WindowSelection) -> Result<(IrColumn, usize)> {
         self.guard(|inner| inner.read_selected(sel))
     }
 

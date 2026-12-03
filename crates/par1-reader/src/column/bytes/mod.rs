@@ -7,8 +7,6 @@ mod lossy;
 
 pub(super) use lossy::{LossyOffsets, LossyViews};
 
-use arrow_array::ArrayRef;
-use arrow_buffer::NullBuffer;
 use arrow_schema::DataType;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
@@ -1317,9 +1315,9 @@ impl ValueDecoder for Views {
         Ok(IrColumn::new(data, 0, len, nulls)?)
     }
 
-    fn finish_selected(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
+    fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
         self.compact_sparse_buffers()?;
-        self.finish(len, nulls)
+        self.finish_ir(len, nulls)
     }
 
     fn dictionary_indices_mut<'a, 'b>(
