@@ -553,9 +553,15 @@ mod tests {
         T: PlainValue + arrow_buffer::ArrowNativeType,
         T::PlainBytes: std::fmt::Debug + Eq,
     {
-        for offset in [0, 1, 7, 63, 73] {
-            for len in [0, 1, 63, 64, 65, 5 * 64 + 31] {
-                for (shift, count) in [0, 16, 17, 63, 64].into_iter().enumerate() {
+        let offsets = or_miri(&[0, 1, 7, 63, 73][..], &[0, 7, 63][..]);
+        let lens = or_miri(
+            &[0, 1, 63, 64, 65, 5 * 64 + 31][..],
+            &[0, 1, 64, 65, 2 * 64 + 17][..],
+        );
+        let counts = or_miri(&[0, 16, 17, 63, 64][..], &[0, 17, 64][..]);
+        for &offset in offsets {
+            for &len in lens {
+                for (shift, &count) in counts.iter().enumerate() {
                     let mut select: Vec<_> = (0..len)
                         .map(|i| (i * 17 + shift) % 64 < [count, 64, 0, 17, 63][i / 64 % 5])
                         .collect();

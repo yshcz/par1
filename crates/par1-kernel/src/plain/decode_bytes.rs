@@ -680,18 +680,17 @@ mod tests {
     #[test]
     fn equal_length_blocks() {
         let mut rng = StdRng::seed_from_u64(11);
-        // Under Miri the lengths around powers of two, of inline views (12) and
-        // of strided copies (40)
-        let short = or_miri(
-            (0..=40).collect(),
-            [lengths(0..=40), vec![12, 13, 39]].concat(),
+        // Under Miri the lengths around word, inline view (12), vector, and
+        // strided copy (40) boundaries.
+        let widths = or_miri(
+            (0..=40).chain([64, 67, 96, 129, 300]).collect::<Vec<_>>(),
+            vec![0, 1, 7, 8, 12, 13, 16, 32, 39, 40, 64, 129],
         );
-        for w in short.into_iter().chain([64, 67, 96, 129, 300]) {
+        for w in widths {
             for _ in 0..or_miri(6, 1) {
-                // Under Miri three blocks or nearly for the lengths that are
-                // strided: a call strides a block once the values have grown
-                // for one, and reads past it
-                let miri = if w <= MAX_STRIDED { 100..108 } else { 32..36 };
+                // Under Miri two strided blocks plus a tail: enough to enter
+                // the strided copy path and read past it.
+                let miri = if w <= MAX_STRIDED { 66..70 } else { 18..20 };
                 let n = rng.random_range(or_miri(0..150, miri));
                 let ascii = rng.random_bool(0.5);
                 let mut values: Vec<Vec<u8>> = (0..n)
