@@ -24,6 +24,7 @@ rust-version = "1.97"
 
 [workspace.dependencies]
 par1-format = { version = "0.0.1", path = "./crates/par1-format" }
+par1-ir = { version = "0.0.1", path = "./crates/par1-ir" }
 par1-kernel = { version = "0.0.1", path = "./crates/par1-kernel" }
 par1-compress = { version = "0.0.1", path = "./crates/par1-compress", default-features = false }
 par1-arrow = { version = "0.0.1", path = "./crates/par1-arrow" }

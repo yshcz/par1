@@ -31,7 +31,7 @@ use arrow_schema::{DataType, Field, FieldRef};
 use par1_format::errors::{ParquetError, Result};
 
 use crate::dict_input::{check_nulls, runs_as_dictionary};
-use par1_kernel::levels::skip_rows;
+use par1_ir::levels::skip_rows;
 
 /// The definition level of an entry that reaches the node being visited.
 const REACHED: u8 = u8::MAX;

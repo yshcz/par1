@@ -853,7 +853,7 @@ dependencies = [
  "flatbuffers",
  "par1-compat",
  "par1-format",
- "par1-kernel",
+ "par1-ir",
  "parquet",
 ]
 
@@ -939,6 +939,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "par1-format",
+ "par1-ir",
  "rand",
  "twox-hash",
 ]

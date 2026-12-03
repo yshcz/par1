@@ -6,7 +6,7 @@
 //! runs are LSB-first, so a mixed 64-bit word of a bitmap is copied as eight
 //! bit-packed bytes, and all-valid / all-null words become RLE runs.
 
-use arrow_buffer::bit_chunk_iterator::BitChunks;
+use par1_ir::bit::BitChunks;
 
 use crate::bitpack::low_bits;
 
@@ -15,6 +15,7 @@ pub mod mask;
 pub mod nested;
 
 pub use decode::LevelDecoder;
+pub use par1_ir::levels::skip_rows;
 
 /// Streaming RLE / bit-packed hybrid encoder of 1-bit definition levels.
 ///
@@ -251,38 +252,6 @@ pub fn add_histogram(levels: &[u8], histogram: &mut [i64]) {
             *bin += partial.iter().map(|counts| counts[level]).sum::<usize>() as i64;
         }
     }
-}
-
-/// The position of the `k`th row start after `from`, or `rep.len()` if
-/// the levels hold fewer rows. Level `from` starts a row, the first of the
-/// `k` rows skipped.
-pub fn skip_rows(rep: &[u8], from: usize, k: usize) -> usize {
-    if k == 0 {
-        return from;
-    }
-
-    let mut left = k - 1;
-    let mut pos = from + 1;
-    while pos < rep.len() {
-        let block = (rep.len() - pos).min(256);
-        let zeros = count_eq(&rep[pos..pos + block], 0);
-
-        if zeros > left {
-            let mut starts = rep[pos..pos + block]
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| **r == 0);
-
-            if let Some((i, _)) = starts.nth(left) {
-                return pos + i;
-            }
-        }
-
-        left -= zeros.min(left);
-        pos += block;
-    }
-
-    rep.len()
 }
 
 /// What may still be added to the open page of a nested column.

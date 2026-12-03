@@ -29,7 +29,10 @@ use arrow_data::ArrayData;
 use arrow_schema::DataType;
 use par1_format::errors::{ParquetError, Result};
 
-use par1_kernel::validity::valid_runs;
+use par1_ir::Mask;
+use par1_ir::mask::valid_runs;
+
+use crate::mask;
 
 /// A table entry of an Arrow dictionary entry not interned yet.
 const UNMAPPED: u32 = u32::MAX;
@@ -399,7 +402,7 @@ fn check_keys<K: ArrowNativeType>(
     len: usize,
 ) -> Result<()> {
     let mut ok = true;
-    for (s, e) in valid_runs(nulls, 0, keys.len()) {
+    for (s, e) in valid_runs(mask(nulls), keys.len()) {
         ok &= keys[s..e]
             .iter()
             .fold(true, |ok, k| ok & k.to_usize().is_some_and(|k| k < len));
@@ -537,7 +540,14 @@ impl Remap {
         intern: impl FnOnce(&[u32], &mut Vec<u32>) -> Result<()>,
     ) -> Result<()> {
         self.load(array.values().as_ref());
-        let keys = valid_keys(array, start, len, &mut self.keys);
+        let validity = mask(array.nulls())
+            .map(|m| m.window(start, len))
+            .transpose()?;
+        let keys = valid_keys(
+            &array.keys().values()[start..start + len],
+            validity,
+            &mut self.keys,
+        );
         let table = self.table.as_slice();
         let at = out.len();
 
@@ -580,7 +590,14 @@ impl Remap {
             self.lens.extend((0..values.len()).map(entry_len));
         }
 
-        let keys = valid_keys(array, start, len, &mut self.keys);
+        let validity = mask(array.nulls())
+            .map(|m| m.window(start, len))
+            .transpose()?;
+        let keys = valid_keys(
+            &array.keys().values()[start..start + len],
+            validity,
+            &mut self.keys,
+        );
         let (table, lens) = (self.table.as_slice(), self.lens.as_slice());
         let at = out.len();
 
@@ -657,21 +674,17 @@ fn intern_missing(
     Ok(())
 }
 
-/// The keys of the valid rows `start..start + len` of `array`: a slice of
-/// its keys without nulls, else gathered in `scratch`.
-pub fn valid_keys<'a>(
-    array: &'a DictionaryArray<UInt32Type>,
-    start: usize,
-    len: usize,
+/// The valid keys: the input slice without nulls, else gathered in `scratch`.
+pub(crate) fn valid_keys<'a>(
+    keys: &'a [u32],
+    validity: Option<Mask<'_>>,
     scratch: &'a mut Vec<u32>,
 ) -> &'a [u32] {
-    let keys = &array.keys().values()[start..start + len];
-
-    match array.nulls().filter(|n| n.null_count() > 0) {
+    match validity {
         None => keys,
-        Some(nulls) => {
+        Some(validity) => {
             scratch.clear();
-            for (s, e) in valid_runs(Some(nulls), start, len) {
+            for (s, e) in valid_runs(Some(validity), keys.len()) {
                 scratch.extend_from_slice(&keys[s..e]);
             }
             scratch
