@@ -10,6 +10,7 @@ use arrow_schema::DataType;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
+use par1_ir::bitmap::BitBufferBuilder;
 use par1_kernel::bitpack::{low_bits, read_u64_le, unpack};
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::{HybridDecoder, Run};
@@ -308,7 +309,7 @@ fn eval_dict_keys(
     indices: &mut HybridDecoder<'_>,
     n: usize,
     cache: &DictFilterCache,
-    scratch_validity: &mut BooleanBufferBuilder,
+    scratch_validity: &mut BitBufferBuilder,
     scratch_keys: &mut Vec<u32>,
     scratch_dense: &mut BooleanBufferBuilder,
     out: &mut BooleanBufferBuilder,

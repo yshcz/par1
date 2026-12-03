@@ -4,7 +4,6 @@
 
 use std::mem::MaybeUninit;
 
-use arrow_buffer::{BooleanBufferBuilder, MutableBuffer};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Offset;
 
@@ -204,37 +203,12 @@ pub(crate) fn reserve<T>(v: &mut Vec<T>, additional: usize) -> Result<()> {
         .map_err(|e| alloc_error(format_args!("{additional} values: {e}")))
 }
 
-/// [`reserve`] for `additional` more bits in `b`.
-pub(crate) fn reserve_bits(b: &mut BooleanBufferBuilder, additional: usize) -> Result<()> {
-    let need = b
-        .len()
-        .checked_add(additional)
-        .ok_or_else(|| alloc_error(format_args!("{additional} more bits")))?;
-    if need <= b.capacity() {
-        return Ok(());
-    }
-
-    // The builder has no fallible reserve: take its buffer out, grow that,
-    // and put it back
-    let len = b.len();
-    let buffer = std::mem::replace(b, BooleanBufferBuilder::new(0))
-        .build()
-        .into_inner();
-    let mut buffer = buffer
-        .into_mutable()
-        .unwrap_or_else(|shared| MutableBuffer::from(shared.as_slice().to_vec()));
-    let r = buffer.try_reserve(need.div_ceil(8) - buffer.len());
-    *b = BooleanBufferBuilder::new_from_buffer(buffer, len);
-    r.map_err(|e| alloc_error(format_args!("{additional} more bits: {e}")))
-}
-
-/// Whether a test can expect [`reserve`] and [`reserve_bits`] to fail for a size that
+/// Whether a test can expect [`reserve`] to fail for a size that
 /// fits `isize::MAX` bytes but no memory. Natively the allocator refuses it; Miri stops
 /// with "resource exhaustion" instead. Sizes past `isize::MAX` fail before allocating,
 /// under Miri too.
 #[cfg(test)]
 pub(crate) const HUGE_RESERVATIONS_FAIL: bool = !cfg!(miri);
-
 /// `s` as a slice of possibly uninitialized elements, for a writer.
 ///
 /// # Safety
@@ -589,27 +563,6 @@ mod tests {
         assert!(append_prefixed(&mut values, 2, 2, b"x").is_err());
         assert!(append_prefixed(&mut values, usize::MAX, 2, b"x").is_err());
         assert_eq!(values, [1, 2, 3]);
-    }
-
-    #[test]
-    fn bits_reserve_keeps_the_bits() {
-        let mut b = BooleanBufferBuilder::new(0);
-        b.append_slice(&[true, false, true]);
-        reserve_bits(&mut b, 1000).unwrap();
-        assert!(b.capacity() >= 1003);
-        assert_eq!(b.len(), 3);
-        b.append(true);
-        assert_eq!(
-            b.finish().iter().collect::<Vec<_>>(),
-            [true, false, true, true]
-        );
-        // Bits in 2^61 and 2^60 bytes
-        if HUGE_RESERVATIONS_FAIL {
-            assert!(reserve_bits(&mut b, usize::MAX).is_err());
-            assert!(reserve_bits(&mut b, usize::MAX / 2).is_err());
-        }
-        assert!(b.is_empty());
-        assert!(reserve(&mut Vec::<u64>::new(), usize::MAX / 4).is_err());
     }
 
     #[test]

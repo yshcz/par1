@@ -13,10 +13,11 @@ use arrow_array::types::{BinaryViewType, StringViewType};
 use arrow_array::{
     ArrayRef, GenericBinaryArray, GenericByteViewArray, GenericStringArray, OffsetSizeTrait,
 };
-use arrow_buffer::{BooleanBufferBuilder, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
+use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::buffer::SharedBuffer;
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::dict::gather::{
@@ -195,7 +196,7 @@ pub(super) fn select_plain_bytes(
     data: &[u8],
     pos: &mut usize,
     sel: &MaskSlice<'_>,
-    scratch: &mut BooleanBufferBuilder,
+    scratch: &mut BitBufferBuilder,
     batch: &mut Batch,
     emit: impl FnMut(Option<(usize, &[u8])>) -> Result<DictEmit>,
 ) -> Result<usize> {
@@ -225,7 +226,7 @@ fn select_plain_bytes_inner(
     data: &[u8],
     pos: &mut usize,
     sel: &MaskSlice<'_>,
-    scratch: &mut BooleanBufferBuilder,
+    scratch: &mut BitBufferBuilder,
     batch: &mut Batch,
     pending: &mut Utf8Run,
     mut emit: impl FnMut(Option<(usize, &[u8])>) -> Result<DictEmit>,
@@ -388,7 +389,7 @@ pub(super) fn select_delta_bytes(
     levels: &mut LevelDecoder<'_>,
     values: &mut ByteValues<'_>,
     sel: &MaskSlice<'_>,
-    scratch: &mut BooleanBufferBuilder,
+    scratch: &mut BitBufferBuilder,
     batch: &mut Batch,
     mut emit: impl FnMut(Option<(Option<usize>, &[u8])>) -> Result<DictEmit>,
 ) -> Result<usize> {
@@ -1494,7 +1495,7 @@ mod tests {
             data,
             &mut pos,
             &selection(keep).as_mask_slice().unwrap(),
-            &mut BooleanBufferBuilder::new(64),
+            &mut BitBufferBuilder::new(64),
             &mut batch,
             |value| {
                 emitted.push(value.map(|(_, bytes)| bytes.to_vec()));
@@ -1650,7 +1651,7 @@ mod tests {
             &data,
             &mut 0,
             &selection(&[true, true, false]).as_mask_slice().unwrap(),
-            &mut BooleanBufferBuilder::new(64),
+            &mut BitBufferBuilder::new(64),
             &mut Batch::default(),
             |_| {
                 calls += 1;
@@ -1678,7 +1679,7 @@ mod tests {
             // is unselected and checks the level position on resume.
             let def = [2, 1, 2, 0, 2, 1, 2, 0, 2, 1];
             let mut levels = LevelDecoder::rle(&def, 1).unwrap();
-            let mut scratch = BooleanBufferBuilder::new(64);
+            let mut scratch = BitBufferBuilder::new(64);
             let mut pos = 0;
             let mut batch = Batch::default();
             let mut offsets = Offsets::<i32>::with_max_bytes(true, first.len());

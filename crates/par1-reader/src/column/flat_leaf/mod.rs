@@ -15,6 +15,7 @@ use arrow_buffer::bit_chunk_iterator::{BitChunks, UnalignedBitChunk};
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, Buffer};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
+use par1_ir::bitmap::BitBufferBuilder;
 use par1_kernel::bitpack::low_bits;
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
@@ -219,7 +220,7 @@ fn append_null_eval(
     levels: &mut LevelDecoder<'_>,
     n: usize,
     keep_nulls: bool,
-    scratch: &mut BooleanBufferBuilder,
+    scratch: &mut BitBufferBuilder,
     out: &mut BooleanBufferBuilder,
 ) -> Result<usize> {
     scratch.truncate(0);
@@ -259,7 +260,7 @@ pub(super) struct FlatLeaf<F: ValueDecoder> {
     fast_page: Option<FastPage>,
     next_id: u64,
     /// The validity of the levels being decoded, reused.
-    scratch: BooleanBufferBuilder,
+    scratch: BitBufferBuilder,
     /// Scratch buffer for unpacked dictionary indices during key evaluation.
     scratch_keys: Vec<u32>,
     /// Scratch buffer for dense dictionary evaluation results on nullable pages.
@@ -285,7 +286,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             page: None,
             fast_page: None,
             next_id: 0,
-            scratch: BooleanBufferBuilder::new(0),
+            scratch: BitBufferBuilder::new(0),
             scratch_keys: Vec::new(),
             scratch_dense: BooleanBufferBuilder::new(0),
             batch: Batch::default(),
