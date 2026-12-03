@@ -57,9 +57,8 @@ fn native_metadata_remaps_keep_the_footer_and_page_provider() {
         .unwrap()
         .with_page_index(Arc::new(ParquetPageIndex::default()));
     let requested = par1_ir::schema::Schema::new(vec![metadata.schema().fields()[1].clone()]);
-    let remapped = metadata.with_requested_ir_schema(&requested).unwrap();
+    let remapped = metadata.with_requested_schema(&requested).unwrap();
     assert_eq!(remapped.schema().as_ref(), &requested);
-    assert_eq!(remapped.arrow_schema().fields().len(), 1);
     assert!(remapped.leaf_mapping().field_for_leaf(0).is_none());
     assert!(remapped.leaf_mapping().field_for_leaf(1).is_some());
     assert_eq!(remapped.leaf_mapping().leaf_for_field_id(4), Some(0));
@@ -91,7 +90,7 @@ fn metadata_accepts_the_deepest_supported_group_schemas_inner() {
     use par1_arrow::schema::embed_arrow_schema;
     use par1_format::metadata::{FileMetaData, ParquetMetaData};
 
-    use crate::metadata::ReaderMetadata;
+    use crate::arrow::ReaderMetadata;
 
     fn nested_structs(depth: usize, repetition: Repetition) -> SchemaDescriptor {
         let mut node = PrimitiveType::builder("leaf", Physical::INT32)
@@ -122,7 +121,11 @@ fn metadata_accepts_the_deepest_supported_group_schemas_inner() {
         };
         let metadata = open(None);
         assert_eq!(
-            metadata.leaf_mapping().field_for_leaf(0).unwrap().name(),
+            metadata
+                .leaf_mapping()
+                .arrow_field_for_leaf(0)
+                .unwrap()
+                .name(),
             "leaf"
         );
         let requested = Arc::clone(metadata.arrow_schema());
@@ -148,7 +151,7 @@ fn requested_union_is_invalid_input() {
     use par1_format::errors::ParquetError;
     use par1_format::metadata::{FileMetaData, ParquetMetaData};
 
-    use crate::metadata::ReaderMetadata;
+    use crate::arrow::ReaderMetadata;
 
     let file = FileMetaData::new(2, 0, None, None, Arc::new(nested_schema()), None);
     let parquet = Arc::new(ParquetMetaData::new(file, Arc::from([])));

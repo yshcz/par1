@@ -1,3 +1,5 @@
+use arrow_buffer::BooleanBuffer;
+
 use super::*;
 
 /// A deterministic random number generator for the model checks.
@@ -68,11 +70,11 @@ fn native_masks_keep_bit_window_and_selection_ranks() {
     );
 
     let mut window = WindowSelection::All(65);
-    window.and_ir_mask(bitmap.mask());
+    window.and_mask(bitmap.mask());
     let mut relative = BitBufferBuilder::new(8);
     relative.append_slice(&[true, true, false, true, true]);
     let relative = relative.finish_bitmap().slice(1, 3).unwrap();
-    window.and_ir_relative(relative.mask());
+    window.and_relative(relative.mask());
     assert!(window.selected_indices().eq([0, 64]));
     let packed = window.to_mask();
     assert_eq!(packed.len(), 65);
@@ -597,7 +599,8 @@ fn window_selection_and_mask_and_relative_and_slice_model() {
         // and_mask with an unaligned BooleanBuffer.
         let m: Vec<bool> = (0..len).map(|_| rng.below(2) == 0).collect();
         let mut w_and = w.clone();
-        w_and.and_mask(&offset_bool_buf(&m, rng.below(13)));
+        let mask = offset_bool_buf(&m, rng.below(13));
+        w_and.and_mask(Mask::new(mask.values(), mask.offset(), mask.len()).unwrap());
         let expected_and: Vec<bool> = base.iter().zip(&m).map(|(&a, &b)| a && b).collect();
         check_window(&w_and, &expected_and);
 
@@ -610,7 +613,8 @@ fn window_selection_and_mask_and_relative_and_slice_model() {
             _ => (0..sel_count).map(|_| rng.below(2) == 0).collect(),
         };
         let mut w_rel = w.clone();
-        w_rel.and_relative(&offset_bool_buf(&rel, rng.below(13)));
+        let mask = offset_bool_buf(&rel, rng.below(13));
+        w_rel.and_relative(Mask::new(mask.values(), mask.offset(), mask.len()).unwrap());
         let mut rel_iter = rel.iter().copied();
         let expected_rel: Vec<bool> = base
             .iter()

@@ -16,8 +16,6 @@ use par1_ir::column::Scalar;
 #[cfg(any(test, not(target_endian = "little")))]
 use par1_ir::column::Values;
 
-#[cfg(test)]
-use super::mask_from_arrow;
 use super::{RowSelection, RowSelector};
 
 /// Bitmask with the lowest `bits` bits set (`0 < bits < 64`).
@@ -130,7 +128,9 @@ impl WindowSelection {
     /// Adapts an Arrow selection used by legacy decoder tests.
     #[cfg(test)]
     pub(crate) fn from_boolean_buffer(mask: &BooleanBuffer) -> Self {
-        Self::from_mask(mask_from_arrow(mask))
+        Self::from_mask(
+            Mask::new(mask.values(), mask.offset(), mask.len()).expect("Arrow bitmap bounds"),
+        )
     }
 
     /// Builds a window from the logical bits of a borrowed mask.
@@ -210,15 +210,9 @@ impl WindowSelection {
         }
     }
 
-    /// Intersects with a window-local Arrow selection.
-    #[cfg(test)]
-    pub(crate) fn and_mask(&mut self, mask: &BooleanBuffer) {
-        self.and_ir_mask(mask_from_arrow(mask));
-    }
-
     /// Intersects `self` in-place with a window-local `mask` of length
     /// `self.len()`.
-    pub(crate) fn and_ir_mask(&mut self, mask: Mask<'_>) {
+    pub(crate) fn and_mask(&mut self, mask: Mask<'_>) {
         assert_eq!(
             mask.len(),
             self.len(),
@@ -255,16 +249,10 @@ impl WindowSelection {
         }
     }
 
-    /// Intersects with a rank-relative Arrow selection.
-    #[cfg(test)]
-    pub(crate) fn and_relative(&mut self, relative: &BooleanBuffer) {
-        self.and_ir_relative(mask_from_arrow(relative));
-    }
-
     /// Intersects `self` in-place with `relative`, where `relative` has length
     /// `self.selected_count()` and bit `k` corresponds to the `k`-th currently
     /// selected row of `self`.
-    pub(crate) fn and_ir_relative(&mut self, relative: Mask<'_>) {
+    pub(crate) fn and_relative(&mut self, relative: Mask<'_>) {
         assert_eq!(
             relative.len(),
             self.selected_count(),
@@ -435,9 +423,9 @@ impl WindowSelection {
     }
 
     /// Adapts the packed window for callers still reading Arrow masks.
-    #[cfg(any(test, not(target_endian = "little")))]
+    #[cfg(test)]
     pub(crate) fn to_boolean_buffer(&self) -> BooleanBuffer {
-        super::bitmap_to_arrow(self.to_mask())
+        par1_arrow::convert::bitmap_to_boolean_buffer(self.to_mask())
     }
 
     /// Packs the window in little-endian bit order on any target.

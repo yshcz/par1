@@ -12,8 +12,8 @@ use par1_ir::schema::{DataType, Field, Schema};
 use crate::selection::RowSelection;
 /// The columns of the file a read decodes.
 ///
-/// A *name* is the name of a top-level field of the Arrow schema of the
-/// read's metadata ([`ReaderMetadata::arrow_schema`](crate::ReaderMetadata::arrow_schema)): the Parquet name,
+/// A *name* is the name of a top-level field of the read's
+/// [metadata schema](crate::ReaderMetadata::schema): the Parquet name,
 /// unless a requested schema
 /// ([`ReaderMetadata::with_requested_schema`](crate::ReaderMetadata::with_requested_schema)) renamed the field, in which
 /// case only the new name selects it. A *path* is a Parquet column path,

@@ -1,4 +1,4 @@
-//! An [Apache Parquet] reader producing [Apache Arrow] record batches.
+//! An [Apache Parquet] reader producing native columnar batches.
 //!
 //! Opening a file ([`ReaderMetadata`]) is separate from configuring a read
 //! ([`FileDecoderBuilder`]: column [`Projection`] including nested sub-fields,
@@ -10,7 +10,7 @@
 //! (`Send + 'static`).
 //!
 //! Supports Data Page v1 and v2; flat primitives, decimals, temporals,
-//! strings/binaries/views, Arrow `Dictionary` targets, and nested `Struct`,
+//! strings/binaries/views, `Dictionary` targets, and nested `Struct`,
 //! `List*`, `FixedSizeList`, and `Map` columns; `PLAIN`, `RLE_DICTIONARY`,
 //! `RLE`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`,
 //! `DELTA_BYTE_ARRAY`, and `BYTE_STREAM_SPLIT`; all six Parquet compression
@@ -51,7 +51,6 @@
 //! ```
 //!
 //! [Apache Parquet]: https://parquet.apache.org/
-//! [Apache Arrow]: https://arrow.apache.org/
 
 #[doc(hidden)]
 pub mod arrow;
@@ -69,7 +68,6 @@ mod schema;
 pub mod selection;
 pub mod settings;
 
-pub use arrow::{ArrayEvaluator, BatchEvaluator};
 pub use column::Utf8Mode;
 pub use decoder::{
     DecodeMetrics, FileDecoder, FilterMetrics, MemoryUsage, PollDecode, RowGroupDecoder,
@@ -77,7 +75,7 @@ pub use decoder::{
 };
 pub use filter::{
     ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter, FilterOrder, IrBatchEvaluator,
-    IrColumnEvaluator, IrFilter, ScalarValue,
+    IrColumnEvaluator, ScalarValue,
 };
 pub use io::{
     AsyncReadAt, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler, PhysicalRead,
@@ -122,8 +120,8 @@ const _: () = {
     send::<ReaderMetadata>();
     sync::<ReaderMetadata>();
     send_sync_static::<Filter>();
-    send_sync_static::<dyn ArrayEvaluator>();
-    send_sync_static::<dyn BatchEvaluator>();
+    send_sync_static::<dyn IrColumnEvaluator>();
+    send_sync_static::<dyn IrBatchEvaluator>();
     send_sync_static::<dyn DynamicColumnFilter>();
     send_sync_static::<dyn PageIndexProvider>();
     send_sync_static::<dyn ReadAt>();

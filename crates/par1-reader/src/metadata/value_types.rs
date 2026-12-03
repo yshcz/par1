@@ -2,7 +2,7 @@
 //! big-endian decimal byte decoding.
 //!
 //! Shared by filter compilation, statistics pruning, and page-index
-//! validation, so it depends only on `par1_format` and `arrow_buffer`,
+//! validation, so it depends only on `par1_format` and `par1_ir`,
 //! and on no other module of this crate.
 
 use par1_format::schema::ColumnDescriptor;

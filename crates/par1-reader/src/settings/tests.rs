@@ -8,7 +8,7 @@ use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema_by_columns};
 
 use super::*;
-use crate::metadata::{OpenConfig, ReaderMetadata};
+use crate::arrow::{OpenConfig, ReaderMetadata};
 
 /// A nested schema: the leaves are `a`, `s.x`, `s.y.z`,
 /// `s.y.w.list.item`, `l.list.item.p`, `l.list.item.q`,
@@ -77,7 +77,7 @@ fn projected_schemas_match_arrow_rs() {
     for embedded in [true, false] {
         let mut options = OpenConfig::default();
         options.schema.use_embedded_arrow_schema = embedded;
-        let meta = ReaderMetadata::open(&file, options).unwrap();
+        let meta = ReaderMetadata::open(&file, options).unwrap().into_native();
         let mapping = meta.leaf_mapping().mapping();
         let theirs = ArrowReaderMetadata::load(
             &file,
@@ -131,7 +131,7 @@ fn projected_schemas_match_arrow_rs() {
             let names = roots
                 .iter()
                 .rev()
-                .map(|&r| meta.arrow_schema().field(r).name().clone());
+                .map(|&r| meta.schema().fields()[r].name());
             check(Projection::names(names), mask);
         }
         check(Projection::All, ProjectionMask::all());
@@ -156,7 +156,7 @@ fn projections_of_a_requested_schema() {
         Field::new("b", DataType::Utf8View, true),
         meta.arrow_schema().field(1).clone(),
     ]));
-    let meta = meta.with_requested_schema(requested).unwrap();
+    let meta = meta.with_requested_schema(requested).unwrap().into_native();
     let mapping = meta.leaf_mapping().mapping();
     let all = resolve_projection(mapping, &Projection::All).unwrap();
     assert_eq!(all.leaves, [1, 2, 3, 8]);

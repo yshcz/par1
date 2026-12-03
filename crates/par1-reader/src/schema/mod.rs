@@ -86,11 +86,6 @@ impl SchemaMapping {
         &self.fields
     }
 
-    /// The shared path and field-id lookups of the physical schema.
-    pub(crate) fn lookup(&self) -> &Arc<LeafLookup> {
-        &self.lookup
-    }
-
     /// The physical leaf count, including unread leaves.
     pub(crate) fn num_parquet_leaves(&self) -> usize {
         self.leaf_info.len()

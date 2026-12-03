@@ -2229,7 +2229,7 @@ impl RowGroupDecoder {
                 let rows_in = win.sel.selected_count() as u64;
                 let rows_eval = win.sel.len() as u64;
                 win.live_columns[col_idx] = LiveColumn::Consumed;
-                win.sel.and_ir_mask(mask.mask());
+                win.sel.and_mask(mask.mask());
                 self.record_window_sample(win, filter_id, rows_in, rows_eval, start);
                 return Ok(());
             }
@@ -2270,7 +2270,7 @@ impl RowGroupDecoder {
         } else {
             struct_leaf(arr, struct_path)?.eval(compiled)?
         };
-        win.sel.and_ir_mask(mask.mask());
+        win.sel.and_mask(mask.mask());
         self.record_window_sample(win, filter_id, rows_in, rows_eval, start);
         Ok(())
     }
@@ -2332,7 +2332,7 @@ impl RowGroupDecoder {
             rows_in
         };
         win.live_columns[col_idx] = live;
-        win.sel.and_ir_mask(mask.mask());
+        win.sel.and_mask(mask.mask());
         self.record_window_sample(win, filter_id, rows_in, rows_eval, start);
         Ok(true)
     }
@@ -2549,7 +2549,7 @@ impl RowGroupDecoder {
                             leaf.ancestor_mask(),
                             evaluator.as_ref(),
                         )?;
-                        win.sel.and_ir_mask(mask.mask());
+                        win.sel.and_mask(mask.mask());
                     } else {
                         let leaf_column =
                             leaf.column.clone_shared()?.slice(leaf.start, leaf.len)?;
@@ -2573,7 +2573,7 @@ impl RowGroupDecoder {
                             compact_ancestor.as_ref().map(IrNulls::mask),
                             evaluator.as_ref(),
                         )?;
-                        win.sel.and_ir_relative(rel_mask.mask());
+                        win.sel.and_relative(rel_mask.mask());
                     }
                     self.record_window_sample(win, *id, rows_in, rows_in, start);
                 }
@@ -2606,9 +2606,9 @@ impl RowGroupDecoder {
                     let batch = checked_batch(schema, cols, win.sel.selected_count())?;
                     let mask = eval_batch_evaluator(&batch, evaluator.as_ref())?;
                     if win.sel.is_all() {
-                        win.sel.and_ir_mask(mask.mask());
+                        win.sel.and_mask(mask.mask());
                     } else {
-                        win.sel.and_ir_relative(mask.mask());
+                        win.sel.and_relative(mask.mask());
                     }
                     self.record_window_sample(win, *id, rows_in, rows_in, start);
                 }
