@@ -924,6 +924,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "par1-ir"
+version = "0.0.1"
+dependencies = [
+ "par1-format",
+]
+
+[[package]]
 name = "par1-kernel"
 version = "0.0.1"
 dependencies = [
