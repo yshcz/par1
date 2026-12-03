@@ -57,8 +57,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [x86_64, avx2, aarch64]
-        shard: ["1/2", "2/2"]
+        include:
+          - { variant: x86_64, shard: "1/3" }
+          - { variant: x86_64, shard: "2/3" }
+          - { variant: x86_64, shard: "3/3" }
+          - { variant: avx2, shard: "1/4" }
+          - { variant: avx2, shard: "2/4" }
+          - { variant: avx2, shard: "3/4" }
+          - { variant: avx2, shard: "4/4" }
+          - { variant: aarch64, shard: "1/3" }
+          - { variant: aarch64, shard: "2/3" }
+          - { variant: aarch64, shard: "3/3" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -73,7 +82,7 @@ jobs:
         with:
           key: miri-${{ matrix.variant }}-${{ hashFiles('scripts/miri') }}
           workspaces: ". -> target/miri-${{ matrix.variant }}"
-          save-if: ${{ matrix.shard == '1/2' }}
+          save-if: ${{ startsWith(matrix.shard, '1/') }}
       - name: Install nextest
         uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c  # v2.90.7
         with:
