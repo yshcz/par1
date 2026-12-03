@@ -1,4 +1,5 @@
-//! An [Apache Parquet] implementation in Rust for [Apache Arrow] arrays.
+//! An [Apache Parquet] implementation in Rust with native columnar batches
+//! and optional [Apache Arrow] adapters.
 //!
 //! `par1` provides a Parquet writer ([`ParquetWriter`], [`FileWriter`],
 //! [`ColumnEncoder`]) and a runtime-agnostic Parquet reader ([`ParquetReader`],
@@ -18,7 +19,7 @@
 //! Page Indexes, Bloom Filters, and optional per-page CRC-32 checksums).
 //!
 //! ```
-//! # #[cfg(all(feature = "writer", feature = "snap"))]
+//! # #[cfg(all(feature = "arrow", feature = "writer", feature = "snap"))]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use std::sync::Arc;
 //!
@@ -51,7 +52,7 @@
 //! assert_eq!(metadata.file_metadata.num_rows, 3);
 //! # Ok(())
 //! # }
-//! # #[cfg(not(all(feature = "writer", feature = "snap")))]
+//! # #[cfg(not(all(feature = "arrow", feature = "writer", feature = "snap")))]
 //! # fn main() {}
 //! ```
 //!
@@ -75,7 +76,7 @@
 //! group ends, for example from [`ColumnEncoder::estimated_chunk_size`].
 //!
 //! ```
-//! # #[cfg(feature = "writer")]
+//! # #[cfg(all(feature = "arrow", feature = "writer"))]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! # use std::sync::Arc;
 //! # use arrow_array::{Int64Array, RecordBatch, StringArray};
@@ -136,7 +137,7 @@
 //! assert_eq!(metadata.file_metadata.num_rows, 6);
 //! # Ok(())
 //! # }
-//! # #[cfg(not(feature = "writer"))]
+//! # #[cfg(not(all(feature = "arrow", feature = "writer")))]
 //! # fn main() {}
 //! ```
 //!
@@ -147,7 +148,7 @@
 //! iterator of [`RecordBatch`]es:
 //!
 //! ```no_run
-//! # #[cfg(feature = "reader")]
+//! # #[cfg(all(feature = "arrow", feature = "reader"))]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! for batch in par1::ParquetReader::open(std::fs::File::open("data.parquet")?)? {
 //!     let batch = batch?;
@@ -155,7 +156,7 @@
 //! }
 //! # Ok(())
 //! # }
-//! # #[cfg(not(feature = "reader"))]
+//! # #[cfg(not(all(feature = "arrow", feature = "reader")))]
 //! # fn main() {}
 //! ```
 //!
@@ -200,6 +201,7 @@
 //!
 //! | Feature | Default | Enables |
 //! |---|---|---|
+//! | `arrow` | yes | Arrow types in the enabled reader and writer APIs; without it, use native [`ir`] schemas and batches |
 //! | `writer` | yes | The writer: `ParquetWriter`, `FileWriter`, `ColumnEncoder`, `EncodedChunk`, `WriterProperties` |
 //! | `reader` | yes | The reader: `ParquetReader`, `ReaderMetadata`, `FileDecoderBuilder`, `FileDecoder`, `RowGroupDecoder` |
 //! | `snap` | yes | `SNAPPY` |
@@ -208,7 +210,11 @@
 //! | `brotli` | yes | `BROTLI` |
 //! | `flate2-zlib-rs` | yes | `GZIP`, with the `zlib-rs` backend of `flate2` |
 //! | `flate2-rust_backend` | no | `GZIP`, with the Rust backend of `flate2` |
-//! | `compat` | no | The `compat` module and a dependency on `parquet`; implies `writer` |
+//! | `compat` | no | The `compat` module and a dependency on `parquet`; implies `arrow` and `writer` |
+//!
+//! Native callers should use `native_reader` and `native_writer` to keep
+//! their APIs stable if another dependency enables `arrow` through Cargo
+//! feature unification.
 //!
 //! Writing or reading with a codec whose feature is disabled returns an
 //! error. Encryption is not implemented yet.
@@ -220,26 +226,31 @@
 
 // Without the writer or the reader, the links to their types have no target.
 #![cfg_attr(
-    not(all(feature = "writer", feature = "reader")),
+    not(all(feature = "arrow", feature = "writer", feature = "reader")),
     allow(rustdoc::broken_intra_doc_links)
 )]
 
-pub use par1_arrow as arrow;
-#[cfg(feature = "writer")]
+#[cfg(all(feature = "reader", feature = "arrow"))]
+pub use par1_arrow::reader;
+#[cfg(all(feature = "writer", feature = "arrow"))]
 pub use par1_arrow::writer;
+#[cfg(feature = "arrow")]
+pub use par1_arrow::{self as arrow, LeafColumn};
 #[cfg(feature = "compat")]
 pub use par1_compat as compat;
 pub use par1_compress as compress;
 pub use par1_format as format;
+pub use par1_format::errors::{ParquetError, Result};
 pub use par1_ir as ir;
 pub use par1_kernel as kernel;
 #[cfg(feature = "reader")]
-pub use par1_reader::arrow as reader;
+pub use par1_reader as native_reader;
+#[cfg(all(feature = "reader", not(feature = "arrow")))]
+pub use par1_reader as reader;
 #[cfg(feature = "writer")]
 pub use par1_writer as native_writer;
-
-pub use par1_arrow::LeafColumn;
-pub use par1_format::errors::{ParquetError, Result};
+#[cfg(all(feature = "writer", not(feature = "arrow")))]
+pub use par1_writer::{self as writer, IrLeaf};
 // The writer and the types of the format that its API takes and returns.
 #[cfg(feature = "writer")]
 pub use writer::{
@@ -251,21 +262,22 @@ pub use writer::{
     ZstdLevel,
 };
 // The reader.
+#[cfg(all(feature = "reader", feature = "arrow"))]
+pub use reader::{ArrayEvaluator, BatchEvaluator};
 #[cfg(feature = "reader")]
-// `StatisticsConverter`, `StatisticsTrustPolicy`, `BloomFilterLoader`, and
-// `check_bloom_filter` are not built yet: they are in the `reader` module only.
 pub use reader::{
-    ArrayEvaluator, AsyncReadAt, BatchEvaluator, ColumnPredicate, ColumnTarget, DecodeMetrics,
-    DynamicColumnFilter, FetchPolicy, FieldMatching, FileDecoder, FileDecoderBuilder, Filter,
-    FilterMetrics, FilterOrder, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,
-    LeafMapping, MemoryUsage, MetadataDecoder, OpenConfig, PageIndexLoader, PageIndexPolicy,
-    PageIndexProvider, ParquetPageIndex, ParquetReader, PhysicalRead, PhysicalReadId, PollDecode,
-    Projection, PruningOptions, RangeKind, ReadAt, ReaderMetadata, RequestId, RowGroupDecoder,
-    RowGroupReport, RowGroupSpec, RowSelection, RowSelector, ScalarValue, SchemaOptions,
-    SkipReason, Utf8Mode, VirtualColumn,
+    AsyncReadAt, ColumnPredicate, ColumnTarget, DecodeMetrics, DynamicColumnFilter, FetchPolicy,
+    FieldMatching, FileDecoder, FileDecoderBuilder, Filter, FilterMetrics, FilterOrder, IoBudget,
+    IoFuture, IoHints, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder,
+    OpenConfig, PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetPageIndex,
+    ParquetReader, PhysicalRead, PhysicalReadId, PollDecode, Projection, PruningOptions, RangeKind,
+    ReadAt, ReaderMetadata, RequestId, RowGroupDecoder, RowGroupReport, RowGroupSpec, RowSelection,
+    RowSelector, ScalarValue, SchemaOptions, SkipReason, Utf8Mode, VirtualColumn,
 };
+#[cfg(all(feature = "reader", not(feature = "arrow")))]
+pub use reader::{IrBatchEvaluator, IrColumnEvaluator};
 
-#[cfg(all(test, feature = "writer"))]
+#[cfg(all(test, feature = "writer", feature = "arrow"))]
 mod tests {
     use std::sync::Arc;
 
@@ -380,7 +392,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "reader"))]
+#[cfg(all(test, feature = "reader", feature = "arrow"))]
 mod reader_tests {
     use std::fs::File;
 
@@ -457,7 +469,7 @@ mod reader_tests {
         type Targets<'a> = &'a [(usize, usize)];
         let _: fn(&ReaderMetadata, Targets, bool, bool) -> Result<PageIndexLoader> =
             PageIndexLoader::new;
-        // Not built yet, and only in the `reader` module.
+        // These helpers are available through the `reader` module.
         let _: Option<(
             reader::BloomFilterLoader,
             reader::StatisticsConverter,

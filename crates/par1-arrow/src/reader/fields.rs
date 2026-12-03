@@ -2,11 +2,11 @@
 
 use std::{io, sync::Arc};
 
+use crate::convert::{field_to_arrow, schema_to_arrow};
+use crate::schema::{ARROW_SCHEMA_META_KEY, decode_arrow_schema};
+use crate::{schema_from_arrow, schema_hint};
 use arrow_schema::{FieldRef, SchemaRef, TimeUnit};
 use bytes::Bytes;
-use par1_arrow::convert::{field_to_arrow, schema_to_arrow};
-use par1_arrow::schema::{ARROW_SCHEMA_META_KEY, decode_arrow_schema};
-use par1_arrow::{schema_from_arrow, schema_hint};
 use par1_format::bloom_filter::Sbbf;
 use par1_format::metadata::{MetadataOptions, ParquetMetaData};
 use par1_format::schema::SchemaDescriptor;
@@ -15,14 +15,13 @@ use super::{
     FieldMatching, IoRequest, PageIndexPolicy, PageIndexProvider, ParquetError, ParquetPageIndex,
     Projection, ReadAt, RequestId, Result, Utf8Mode,
 };
-use crate::metadata as par1_reader;
 
 /// How Parquet types map to Arrow types.
 ///
 /// Start from the default and change fields:
 ///
 /// ```
-/// # use par1_reader::arrow::SchemaOptions;
+/// # use par1_arrow::reader::SchemaOptions;
 /// let mut options = SchemaOptions::default();
 /// options.force_view_types = true;
 /// ```
@@ -74,7 +73,7 @@ impl Default for SchemaOptions {
 /// Start from the default and change fields:
 ///
 /// ```
-/// # use par1_reader::arrow::{OpenConfig, PageIndexPolicy};
+/// # use par1_arrow::reader::{OpenConfig, PageIndexPolicy};
 /// let mut options = OpenConfig::default();
 /// options.page_index = PageIndexPolicy::Optional;
 /// ```
@@ -86,7 +85,7 @@ pub struct OpenConfig {
     /// takes the length as an argument instead.
     pub file_size: Option<u64>,
     /// The length of the first read of the file's tail, instead of the
-    /// source's [`footer_prefetch`](crate::io::IoHints::footer_prefetch); the
+    /// source's [`footer_prefetch`](super::IoHints::footer_prefetch); the
     /// footer's exact length, if known, saves a second read.
     pub footer_size_hint: Option<u64>,
     /// The footer fields to leave out.
@@ -99,31 +98,26 @@ pub struct OpenConfig {
 
 impl From<SchemaOptions> for par1_reader::SchemaOptions {
     fn from(options: SchemaOptions) -> Self {
-        Self {
-            force_view_types: options.force_view_types,
-            binary_as_string: options.binary_as_string,
-            utf8_mode: options.utf8_mode,
-            int96_time_unit: match options.int96_time_unit {
-                TimeUnit::Second => par1_ir::schema::TimeUnit::Second,
-                TimeUnit::Millisecond => par1_ir::schema::TimeUnit::Millisecond,
-                TimeUnit::Microsecond => par1_ir::schema::TimeUnit::Microsecond,
-                TimeUnit::Nanosecond => par1_ir::schema::TimeUnit::Nanosecond,
-            },
-            int96_timezone: options.int96_timezone,
-            field_matching: options.field_matching,
-        }
+        let mut native = Self::default();
+        native.force_view_types = options.force_view_types;
+        native.binary_as_string = options.binary_as_string;
+        native.utf8_mode = options.utf8_mode;
+        native.int96_time_unit = crate::arrow_to_ir::ir_time(options.int96_time_unit);
+        native.int96_timezone = options.int96_timezone;
+        native.field_matching = options.field_matching;
+        native
     }
 }
 
 impl From<OpenConfig> for par1_reader::OpenConfig {
     fn from(options: OpenConfig) -> Self {
-        Self {
-            file_size: options.file_size,
-            footer_size_hint: options.footer_size_hint,
-            metadata: options.metadata,
-            page_index: options.page_index,
-            schema: options.schema.into(),
-        }
+        let mut native = Self::default();
+        native.file_size = options.file_size;
+        native.footer_size_hint = options.footer_size_hint;
+        native.metadata = options.metadata;
+        native.page_index = options.page_index;
+        native.schema = options.schema.into();
+        native
     }
 }
 

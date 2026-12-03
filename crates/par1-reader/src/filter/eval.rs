@@ -28,7 +28,22 @@ use super::ColumnPredicate;
 use super::compile::CompiledFilter;
 use super::compile::{BytesPred, CompiledColumnPredicate, FloatPred, OrdPred, TypedPredicate};
 use super::native_eval::{comparison_word, match_ord, scale_ord_pred_days_to_ms};
-use crate::arrow::{ArrayEvaluator, BatchEvaluator};
+
+// These callbacks are used only by the test reference evaluator.
+pub(super) trait ArrayEvaluator {
+    fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray>;
+    fn null_matches(&self) -> bool;
+}
+
+pub(super) trait BatchEvaluator {
+    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray>;
+}
+
+impl<F: Fn(&RecordBatch) -> Result<BooleanArray>> BatchEvaluator for F {
+    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray> {
+        self(batch)
+    }
+}
 
 /// Walks `struct_path` down a top-level Arrow `StructArray`, returning the
 /// target leaf array and the combined `NullBuffer` of all enclosing `Struct`

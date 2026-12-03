@@ -17,25 +17,26 @@ pub use settings_impl::{
     ArrayEvaluator, BatchEvaluator, Filter, RowGroupSpec, RowSelection, VirtualColumn,
 };
 
-pub use crate::decoder::{
+pub use par1_format::errors::{ParquetError, Result};
+pub use par1_reader::decoder::{
     DecodeMetrics, FilterMetrics, MemoryUsage, PollDecode, RowGroupReport, SkipReason,
 };
-pub use crate::filter::{
+pub use par1_reader::filter::{
     ColumnPredicate, ColumnTarget, DynamicColumnFilter, FilterOrder, ScalarValue,
 };
-pub use crate::io;
-pub use crate::io::{
+pub use par1_reader::io;
+pub use par1_reader::io::{
     AsyncReadAt, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler, PhysicalRead,
     PhysicalReadId, RangeKind, ReadAt, RequestId,
 };
-pub use crate::metadata::{
+pub use par1_reader::metadata::{
     FieldMatching, PageIndexPolicy, PageIndexProvider, ParquetPageIndex, Utf8Mode,
 };
-pub use crate::selection::RowSelector;
-pub use crate::settings::{FetchPolicy, Projection, PruningOptions};
-pub use par1_format::errors::{ParquetError, Result};
+pub use par1_reader::selection::RowSelector;
+pub use par1_reader::settings::{FetchPolicy, Projection, PruningOptions};
 
 /// Reader configuration and synchronous driver.
+#[expect(clippy::module_inception, reason = "preserve the public module path")]
 pub mod reader {
     pub use super::{FileDecoderBuilder, ParquetReader};
 }
@@ -75,5 +76,25 @@ pub mod settings {
     pub use super::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
 }
 
-#[cfg(test)]
+// Keep the concurrency and sharing guarantees of the public Arrow API.
+const _: () = {
+    const fn send_static<T: Send + 'static>() {}
+    const fn send_sync_static<T: Send + Sync + 'static + ?Sized>() {}
+    const fn clone<T: Clone>() {}
+
+    send_static::<FileDecoder>();
+    send_static::<RowGroupDecoder>();
+    send_static::<ParquetReader<std::fs::File>>();
+    send_sync_static::<ReaderMetadata>();
+    send_sync_static::<Filter>();
+    send_sync_static::<dyn ArrayEvaluator>();
+    send_sync_static::<dyn BatchEvaluator>();
+    send_sync_static::<RowGroupReport>();
+    send_sync_static::<FilterMetrics>();
+    clone::<ReaderMetadata>();
+    clone::<RowGroupReport>();
+    clone::<FilterMetrics>();
+};
+
+#[cfg(all(test, feature = "writer", feature = "ipc"))]
 mod tests;

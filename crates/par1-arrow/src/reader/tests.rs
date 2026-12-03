@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
+use crate::writer::ParquetWriter;
 use arrow_array::types::Int8Type;
 use arrow_array::{Array, DictionaryArray, Int8Array, RecordBatch, StringArray};
 use arrow_buffer::BooleanBuffer;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, UnionFields, UnionMode};
 use bytes::Bytes;
-use par1_arrow::writer::ParquetWriter;
 
 use super::*;
 
@@ -35,6 +35,17 @@ fn adapters_retain_dictionary_hints_and_sliced_selections() {
     assert_eq!(
         metadata.arrow_schema().field(0).data_type(),
         input.column(0).data_type()
+    );
+
+    let fields = UnionFields::try_new([0], [Field::new("value", DataType::Utf8, false)]).unwrap();
+    let requested = Arc::new(Schema::new(vec![Field::new(
+        "word",
+        DataType::Union(fields, UnionMode::Dense),
+        false,
+    )]));
+    let error = metadata.with_requested_schema(requested).unwrap_err();
+    assert!(
+        matches!(error, ParquetError::InvalidInput(message) if message.contains("cannot be read from Parquet"))
     );
 
     let stats = StatisticsConverter::for_name(&metadata, "word").unwrap();

@@ -12,6 +12,8 @@ pub mod convert;
 pub mod dict_input;
 pub mod leaf;
 pub mod nested;
+#[cfg(feature = "reader")]
+pub mod reader;
 pub mod schema;
 #[cfg(feature = "writer")]
 pub mod writer;

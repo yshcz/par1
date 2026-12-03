@@ -15,6 +15,7 @@ use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Fields};
 use bytes::Bytes;
 use common::reference_eval::{ReferenceQuery, assert_batches_eq_exact, evaluate_file, schema_of};
+use par1_arrow::reader::*;
 use par1_format::metadata::{
     FileMetaData, MetadataOptions, RowGroupMetaData, read_footer, write_footer,
 };
@@ -24,7 +25,6 @@ use par1_format::types::{
     ColumnOrder, ConvertedType, DecimalType, IntType, LogicalType, Repetition, SortOrder,
     Type as PhysicalType,
 };
-use par1_reader::arrow::*;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
@@ -2335,7 +2335,7 @@ fn post_handoff_dynamic_filter_generation_bump_invalidates_stale_adaptive_prior(
 
     struct CountingPassEval(Arc<AtomicU64>);
     impl ArrayEvaluator for CountingPassEval {
-        fn evaluate(&self, values: &dyn Array) -> par1_reader::Result<BooleanArray> {
+        fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(BooleanArray::from(vec![true; values.len()]))
         }

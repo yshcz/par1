@@ -1092,9 +1092,10 @@ fn estimates_bound_the_arrays_at_any_depth_inner() {
         let batch = RecordBatch::try_from_iter([("l", Arc::clone(&column))]).unwrap();
         let file = arrow_rs_file(&batch);
         assert!(file.len() < 64 << 10, "{}", file.len());
-        let metadata = crate::arrow::ReaderMetadata::open(&file, Default::default())
+        let metadata = ReaderMetadata::open(&file, OpenConfig::default())
             .unwrap()
-            .into_native();
+            .with_schema_hint(&par1_arrow::schema_hint(batch.schema_ref()).unwrap())
+            .unwrap();
         let budget = BatchBudget::new(1, 1 << 30);
         let mut reader = nested_reader(&metadata, &file, 0, &budget);
         assert_eq!(reader.plan(1).unwrap(), 1);

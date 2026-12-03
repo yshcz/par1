@@ -2,16 +2,15 @@
 
 use std::{fmt, ops::Range, sync::Arc};
 
+use crate::convert::bitmap_to_boolean_buffer;
 use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, Field, FieldRef};
-use par1_arrow::convert::bitmap_to_boolean_buffer;
 use par1_ir::schema::{DataType as IrType, Field as IrField};
 
 use super::{
     ColumnPredicate, ColumnTarget, DynamicColumnFilter, Projection, Result, RowSelector, eval,
 };
-use crate as par1_reader;
 
 /// An opaque predicate over an Arrow column or its dictionary values.
 pub trait ArrayEvaluator: Send + Sync {
@@ -40,6 +39,15 @@ where
 }
 
 /// An Arrow caller's filter. A row must pass all registered filters.
+///
+/// Register it with [`FileDecoderBuilder::with_filter`](super::FileDecoderBuilder::with_filter).
+/// The callbacks are not available through a native filter:
+///
+/// ```compile_fail
+/// fn convert(filter: par1_arrow::reader::Filter) -> par1_reader::Filter {
+///     filter.into()
+/// }
+/// ```
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum Filter {
@@ -75,27 +83,29 @@ pub enum Filter {
     },
 }
 
-impl From<Filter> for par1_reader::filter::Filter {
-    fn from(filter: Filter) -> Self {
-        match filter {
+impl Filter {
+    // Keep native callbacks private: their input must come from the decoder.
+    pub(super) fn into_native(self) -> par1_reader::filter::Filter {
+        use par1_reader::filter::Filter as Native;
+        match self {
             Filter::Column {
                 target,
                 predicate,
                 null_allowed,
-            } => Self::Column {
+            } => Native::Column {
                 target,
                 predicate,
                 null_allowed,
             },
-            Filter::ColumnEval { target, evaluator } => Self::ColumnEval {
+            Filter::ColumnEval { target, evaluator } => Native::ColumnEval {
                 target,
                 evaluator: eval::column_evaluator(evaluator),
             },
-            Filter::DynamicColumn { target, source } => Self::DynamicColumn { target, source },
+            Filter::DynamicColumn { target, source } => Native::DynamicColumn { target, source },
             Filter::Batch {
                 projection,
                 evaluator,
-            } => Self::Batch {
+            } => Native::Batch {
                 projection,
                 evaluator: eval::batch_evaluator(evaluator),
             },
@@ -274,7 +284,7 @@ impl From<RowGroupSpec> for par1_reader::RowGroupSpec {
 /// row groups are read in.
 ///
 /// ```
-/// # use par1_reader::arrow::{RowGroupSpec, RowSelection};
+/// # use par1_arrow::reader::{RowGroupSpec, RowSelection};
 /// let spec = RowGroupSpec::all(2)
 ///     .with_selection(RowSelection::from_ranges(1000, [0..10]))
 ///     .with_apply_filters(false);

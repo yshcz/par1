@@ -18,7 +18,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 use arrow_array::{RecordBatch, RecordBatchReader};
-use par1_reader::arrow::{FileDecoderBuilder, ParquetError, ParquetReader, ReaderMetadata};
+use par1_arrow::reader::{FileDecoderBuilder, ParquetError, ParquetReader, ReaderMetadata};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 /// The environment variable naming the corpus directory.

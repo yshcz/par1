@@ -1,17 +1,18 @@
 //! Arrow callbacks over native filter inputs.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
-use arrow_schema::DataType as ArrowType;
-use par1_arrow::convert::{
-    ArrowBatchConverter, ArrowColumnConverter, boolean_array_to_bitmap, type_to_arrow,
+use crate::convert::{
+    ArrowBatchConverter, ArrowColumnConverter, boolean_array_to_bitmap, schema_to_arrow,
+    type_to_arrow,
 };
-use par1_format::errors::{ParquetError, Result};
+use arrow_schema::{DataType as ArrowType, SchemaRef};
+use par1_format::errors::Result;
 use par1_ir::schema::DataType;
 use par1_ir::{Bitmap, IrBatch, IrColumn};
 
 use super::{ArrayEvaluator, BatchEvaluator};
-use crate::filter::{IrBatchEvaluator, IrColumnEvaluator};
+use par1_reader::filter::{IrBatchEvaluator, IrColumnEvaluator};
 
 pub(super) fn column_evaluator(evaluator: Arc<dyn ArrayEvaluator>) -> Arc<dyn IrColumnEvaluator> {
     Arc::new(Column {
@@ -23,7 +24,7 @@ pub(super) fn column_evaluator(evaluator: Arc<dyn ArrayEvaluator>) -> Arc<dyn Ir
 pub(super) fn batch_evaluator(evaluator: Arc<dyn BatchEvaluator>) -> Arc<dyn IrBatchEvaluator> {
     Arc::new(Batch {
         evaluator,
-        converter: Mutex::new(None),
+        schema: OnceLock::new(),
     })
 }
 
@@ -46,9 +47,10 @@ impl IrColumnEvaluator for Column {
         // callbacks from independent row groups on a second cache.
         let mut converter = ArrowColumnConverter::new(arrow_type.clone());
         let values = values.clone_shared()?;
-        // SAFETY: the column is a validated decoder output, possibly
-        // narrowed or gathered by the native residual pipeline. The
-        // resolved logical type is fixed for this filter throughout a read.
+        // SAFETY: only the Arrow builder can install this private adapter,
+        // and its native evaluator is never exposed to callers. The decoder
+        // supplies validated, possibly compacted columns of the resolved
+        // logical type, which is fixed for this registered filter.
         let array = unsafe { converter.convert_trusted(values)? };
         boolean_array_to_bitmap(&self.evaluator.evaluate(array.as_ref())?)
     }
@@ -60,31 +62,31 @@ impl IrColumnEvaluator for Column {
 
 struct Batch {
     evaluator: Arc<dyn BatchEvaluator>,
-    converter: Mutex<Option<ArrowBatchConverter>>,
+    schema: OnceLock<SchemaRef>,
 }
 
 impl IrBatchEvaluator for Batch {
     fn evaluate(&self, batch: &IrBatch) -> Result<Bitmap> {
-        let arrow = {
-            let columns = batch
-                .columns()
-                .iter()
-                .map(IrColumn::clone_shared)
-                .collect::<par1_ir::Result<Vec<_>>>()?;
-            let batch = IrBatch::new(Arc::clone(batch.schema_arc()), columns, batch.row_count())?;
-            let mut state = self.converter.lock().map_err(|_| {
-                ParquetError::General("Arrow callback converter is poisoned".into())
-            })?;
-            let converter = match &mut *state {
-                Some(converter) => converter,
-                slot @ None => slot.insert(ArrowBatchConverter::try_new(Arc::clone(
-                    batch.schema_arc(),
-                ))?),
-            };
-            // SAFETY: the batch contains validated decoder outputs in the
-            // projection's schema order; compaction preserves their layout.
-            unsafe { converter.convert_trusted(batch)? }
+        let schema = match self.schema.get() {
+            Some(schema) => schema,
+            None => {
+                let schema = schema_to_arrow(batch.schema())?;
+                self.schema.get_or_init(|| schema)
+            }
         };
+        let mut converter =
+            ArrowBatchConverter::with_schemas(Arc::clone(batch.schema_arc()), Arc::clone(schema));
+        let columns = batch
+            .columns()
+            .iter()
+            .map(IrColumn::clone_shared)
+            .collect::<par1_ir::Result<Vec<_>>>()?;
+        let batch = IrBatch::new(Arc::clone(batch.schema_arc()), columns, batch.row_count())?;
+        // SAFETY: only the Arrow builder installs this private evaluator,
+        // which callers cannot invoke directly through a native filter.
+        // The decoder sends validated, possibly compacted batches of the
+        // fixed filter projection in schema order.
+        let arrow = unsafe { converter.convert_trusted(batch)? };
         boolean_array_to_bitmap(&self.evaluator.evaluate(&arrow)?)
     }
 }
