@@ -20,7 +20,14 @@ use par1_ir::column::{ColumnData as C, DayTime, Int256, MonthDayNano, Offsets, S
 use par1_ir::{IrBatch, IrColumn, IrNulls};
 
 use crate::schema::depth::{MAX_TYPE_DEPTH, next_depth};
-use crate::schema::native_schema::schema_to_arrow;
+pub use crate::schema::native_schema::{field_to_arrow, schema_to_arrow, type_to_arrow};
+
+mod state;
+use state::DictionaryCache;
+pub use state::{
+    ArrowBatchConverter, ArrowColumnConverter, bitmap_to_boolean_array, bitmap_to_boolean_buffer,
+    boolean_array_to_bitmap, boolean_buffer_to_bitmap,
+};
 
 fn arrow_error(error: ArrowError) -> ParquetError {
     ParquetError::General(error.to_string())
@@ -193,6 +200,7 @@ fn list<const TRUSTED: bool, O: OffsetSizeTrait>(
     sizes: Option<Values<O>>,
     child: IrColumn,
     window: Window,
+    cache: &mut DictionaryCache,
 ) -> Result<ArrayRef> {
     let Window {
         remaining,
@@ -200,7 +208,7 @@ fn list<const TRUSTED: bool, O: OffsetSizeTrait>(
         len,
         nulls,
     } = window;
-    let values = convert::<TRUSTED>(child, field.data_type(), remaining)?;
+    let values = convert::<TRUSTED>(child, field.data_type(), remaining, cache)?;
     if let Some(sizes) = sizes {
         let offsets = scalar(buffer(offsets), offset, len)?;
         let sizes = scalar(buffer(sizes), offset, len)?;
@@ -257,23 +265,18 @@ fn list<const TRUSTED: bool, O: OffsetSizeTrait>(
 
 fn dictionary<const TRUSTED: bool>(
     keys: IrColumn,
-    values: IrColumn,
+    values: ArrayRef,
     key_type: &A,
-    value_type: &A,
     window: Window,
 ) -> Result<ArrayRef> {
     let Window {
-        remaining,
-        offset,
-        len,
-        nulls,
+        offset, len, nulls, ..
     } = window;
     let (keys, offset, _, key_nulls) = keys.slice(offset, len)?.into_parts();
     if nulls.is_some() && key_nulls.is_some() {
         return Err(invalid());
     }
     let nulls = nulls.or_else(|| key_nulls.map(validity::<TRUSTED>));
-    let values = convert::<TRUSTED>(values, value_type, remaining)?;
     macro_rules! dict {
         ($k:ty, $v:expr) => {{
             let keys = primitive::<TRUSTED, $k>(key_type, buffer($v), offset, len, nulls)?;
@@ -335,6 +338,7 @@ fn convert<const TRUSTED: bool>(
     column: IrColumn,
     data_type: &A,
     remaining: usize,
+    cache: &mut DictionaryCache,
 ) -> Result<ArrayRef> {
     let remaining = next_depth(remaining)?;
     let (data, offset, len, nulls) = column.into_parts();
@@ -498,7 +502,7 @@ fn convert<const TRUSTED: bool>(
                 sizes: None,
                 child,
             },
-        ) => return list::<TRUSTED, i32>(f, o, None, *child, window!()),
+        ) => return list::<TRUSTED, i32>(f, o, None, *child, window!(), cache),
         (
             A::LargeList(f),
             C::List {
@@ -506,7 +510,7 @@ fn convert<const TRUSTED: bool>(
                 sizes: None,
                 child,
             },
-        ) => return list::<TRUSTED, i64>(f, o, None, *child, window!()),
+        ) => return list::<TRUSTED, i64>(f, o, None, *child, window!(), cache),
         (
             A::ListView(f),
             C::List {
@@ -514,7 +518,7 @@ fn convert<const TRUSTED: bool>(
                 sizes: Some(Offsets::I32(s)),
                 child,
             },
-        ) => return list::<TRUSTED, i32>(f, o, Some(s), *child, window!()),
+        ) => return list::<TRUSTED, i32>(f, o, Some(s), *child, window!(), cache),
         (
             A::LargeListView(f),
             C::List {
@@ -522,14 +526,18 @@ fn convert<const TRUSTED: bool>(
                 sizes: Some(Offsets::I64(s)),
                 child,
             },
-        ) => return list::<TRUSTED, i64>(f, o, Some(s), *child, window!()),
+        ) => return list::<TRUSTED, i64>(f, o, Some(s), *child, window!(), cache),
         (A::FixedSizeList(field, n), C::FixedSizeList { size, child })
             if usize::try_from(*n) == Ok(size) =>
         {
             let offset = offset.checked_mul(size).ok_or_else(invalid)?;
             let count = len.checked_mul(size).ok_or_else(invalid)?;
-            let child =
-                convert::<TRUSTED>(child.slice(offset, count)?, field.data_type(), remaining)?;
+            let child = convert::<TRUSTED>(
+                child.slice(offset, count)?,
+                field.data_type(),
+                remaining,
+                cache,
+            )?;
             let array = if TRUSTED && (field.is_nullable() || child.logical_null_count() == 0) {
                 debug_assert!(
                     FixedSizeListArray::try_new_with_length(
@@ -558,7 +566,12 @@ fn convert<const TRUSTED: bool>(
                 .into_iter()
                 .zip(fields.iter())
                 .map(|(child, field)| {
-                    convert::<TRUSTED>(child.slice(offset, len)?, field.data_type(), remaining)
+                    convert::<TRUSTED>(
+                        child.slice(offset, len)?,
+                        field.data_type(),
+                        remaining,
+                        cache,
+                    )
                 })
                 .collect::<Result<Vec<_>>>()?;
             let array = if TRUSTED
@@ -597,7 +610,7 @@ fn convert<const TRUSTED: bool>(
             },
         ) => {
             let offsets = offsets::<TRUSTED, i32>(o, offset, len)?;
-            let entries = convert::<TRUSTED>(*child, field.data_type(), remaining)?;
+            let entries = convert::<TRUSTED>(*child, field.data_type(), remaining, cache)?;
             let entries = entries
                 .as_any()
                 .downcast_ref::<StructArray>()
@@ -629,8 +642,8 @@ fn convert<const TRUSTED: bool>(
             Arc::new(array)
         }
         (A::Dictionary(kt, vt), C::Dictionary { keys, values }) => {
-            let values = Arc::try_unwrap(values).unwrap_or_else(|values| values.clone_pinned());
-            return dictionary::<TRUSTED>(*keys, values, kt, vt, window!());
+            let values = cache.values::<TRUSTED>(values, vt, remaining)?;
+            return dictionary::<TRUSTED>(*keys, values, kt, window!());
         }
         (
             A::RunEndEncoded(ends_field, values_field),
@@ -639,8 +652,8 @@ fn convert<const TRUSTED: bool>(
                 values,
             },
         ) if nulls.is_none() => {
-            let ends = convert::<TRUSTED>(*ends, ends_field.data_type(), remaining)?;
-            let values = convert::<TRUSTED>(*values, values_field.data_type(), remaining)?;
+            let ends = convert::<TRUSTED>(*ends, ends_field.data_type(), remaining, cache)?;
+            let values = convert::<TRUSTED>(*values, values_field.data_type(), remaining, cache)?;
             macro_rules! run {
                 ($t:ty) => {
                     return run_ends(
@@ -668,18 +681,24 @@ fn convert<const TRUSTED: bool>(
 
 /// Converts a column to Arrow, validating its data and retaining its buffers.
 pub fn column_to_arrow(column: IrColumn, data_type: &A) -> Result<ArrayRef> {
-    convert::<false>(column, data_type, MAX_TYPE_DEPTH)
+    convert::<false>(
+        column,
+        data_type,
+        MAX_TYPE_DEPTH,
+        &mut DictionaryCache::default(),
+    )
 }
 
 /// Converts a batch to Arrow, validating its data and retaining its buffers.
 pub fn batch_to_arrow(batch: IrBatch) -> Result<RecordBatch> {
     let schema = schema_to_arrow(batch.schema())?;
-    batch_with_schema::<false>(batch, schema)
+    batch_with_schema::<false>(batch, schema, &mut DictionaryCache::default())
 }
 
 fn batch_with_schema<const TRUSTED: bool>(
     batch: IrBatch,
     schema: SchemaRef,
+    cache: &mut DictionaryCache,
 ) -> Result<RecordBatch> {
     let (_, columns, row_count) = batch.into_parts();
     if columns.len() != schema.fields().len() {
@@ -688,7 +707,7 @@ fn batch_with_schema<const TRUSTED: bool>(
     let columns = columns
         .into_iter()
         .zip(schema.fields())
-        .map(|(column, field)| convert::<TRUSTED>(column, field.data_type(), MAX_TYPE_DEPTH))
+        .map(|(column, field)| convert::<TRUSTED>(column, field.data_type(), MAX_TYPE_DEPTH, cache))
         .collect::<Result<Vec<_>>>()?;
     if TRUSTED {
         debug_assert!(
@@ -785,7 +804,15 @@ mod tests {
         )
         .unwrap();
         let field = Arc::new(arrow_schema::Field::new("element", A::Null, false));
-        assert!(convert::<true>(column, &A::List(field), MAX_TYPE_DEPTH).is_err());
+        assert!(
+            convert::<true>(
+                column,
+                &A::List(field),
+                MAX_TYPE_DEPTH,
+                &mut DictionaryCache::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]

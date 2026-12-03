@@ -14,6 +14,7 @@ rust-version = { workspace = true }
 par1-format = { workspace = true }
 par1-ir = { workspace = true }
 par1-writer = { workspace = true, optional = true }
+bytes = { version = "1.10", default-features = false, features = ["std"] }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-data = { workspace = true }
@@ -37,7 +38,6 @@ flate2-rust_backend = ["par1-writer?/flate2-rust_backend"]
 flate2-zlib-rs = ["par1-writer?/flate2-zlib-rs"]
 
 [dev-dependencies]
-bytes = { version = "1.10", default-features = false, features = ["std"] }
 parquet = { workspace = true, features = ["arrow"] }
 # Path-only (no version) so that `cargo package` strips it: `par1-compat`
 # depends on this crate, and a versioned dev-dependency would leave no
