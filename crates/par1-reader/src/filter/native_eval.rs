@@ -3,12 +3,12 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{BitChunks, get_bit};
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{ColumnData as C, Scalar, Values};
+use par1_ir::column::{ColumnData as C, Offsets, Scalar, Values};
 use par1_ir::schema::DataType;
 use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls, Mask};
 
-use super::compile::{CompiledColumnPredicate, FloatPred, OrdPred, TypedPredicate};
-use super::eval::{comparison_word, eval_bytes_pred, match_ord, scale_ord_pred_days_to_ms};
+use super::compile::{BytesPred, CompiledColumnPredicate, FloatPred, OrdPred, TypedPredicate};
+use super::eval::{comparison_word, match_ord, scale_ord_pred_days_to_ms};
 use super::{IrBatchEvaluator, IrColumnEvaluator};
 use crate::metadata::value_types::F16;
 
@@ -97,62 +97,74 @@ impl LeafWindow<'_> {
     }
 }
 
+/// Evaluates a callback on `start..start + len`, with `ancestor` in that
+/// window's coordinates. A proper slice or an ancestor mask with nulls needs
+/// shared input storage: the callback gets a shallow column with its own
+/// window and validity, leaving the decoder's original column intact.
 pub(crate) fn eval_column_evaluator(
     column: &IrColumn,
     data_type: &DataType,
+    start: usize,
+    len: usize,
     ancestor: Option<Mask<'_>>,
     evaluator: &dyn IrColumnEvaluator,
 ) -> Result<Bitmap> {
-    // If ancestors mask this leaf, expose that fact to the callback as
-    // validity while preserving the original value buffers for later output.
-    let effective = ancestor
-        .filter(|v| v.null_count() != 0)
-        .filter(|_| !matches!(column.data(), C::Null))
-        .map(|v| apply_ancestor(column, v))
-        .transpose()?;
+    let own = validity(column, start, len)?;
+    if ancestor.is_some_and(|v| v.len() != len) {
+        return Err(layout_error());
+    }
+    let ancestor = ancestor.filter(|v| v.null_count() != 0);
+    let overlay = ancestor.filter(|_| !matches!(column.data(), C::Null));
+    let effective = if start != 0 || len != column.len() || overlay.is_some() {
+        let shared = column.clone_shared();
+        debug_assert!(
+            shared.is_ok(),
+            "callback window input must have shared storage"
+        );
+        let window = shared?.slice(start, len)?;
+        Some(match overlay {
+            Some(v) => apply_ancestor(window, v)?,
+            None => window,
+        })
+    } else {
+        None
+    };
     let pass = evaluator.evaluate(effective.as_ref().unwrap_or(column), data_type)?;
-    check_mask_len(&pass, column.len())?;
+    check_mask_len(&pass, len)?;
     let fill = if evaluator.null_matches() {
         u64::MAX
     } else {
         0
     };
     if matches!(column.data(), C::Dictionary { .. }) {
-        let is_null = eval_predicate(
-            column,
-            0,
-            column.len(),
-            ancestor,
-            &TypedPredicate::IsNull,
-            false,
-        )?;
+        let is_null = eval_predicate(column, start, len, ancestor, &TypedPredicate::IsNull, false)?;
         if is_null.count_set() == 0 {
             return Ok(pass);
         }
         return Ok(pack_words(
-            column.len(),
+            len,
             words(Some(pass.mask()))
                 .zip(words(Some(is_null.mask())))
                 .map(|(p, n)| (p & !n) | (fill & n)),
         ));
     }
     if matches!(column.data(), C::Null) {
-        return Ok(constant(column.len(), fill != 0));
+        return Ok(constant(len, fill != 0));
     }
     let valid = Validity {
-        own: validity(column, 0, column.len())?,
+        own,
         ancestor,
         null_allowed: fill != 0,
     };
     if valid.own.is_none() && valid.ancestor.is_none() {
         Ok(pass)
     } else {
-        Ok(valid.apply(column.len(), words(Some(pass.mask()))))
+        Ok(valid.apply(len, words(Some(pass.mask()))))
     }
 }
 
-fn apply_ancestor(column: &IrColumn, ancestor: Mask<'_>) -> Result<IrColumn> {
-    let (data, offset, len, own) = column.clone_shared()?.into_parts();
+fn apply_ancestor(column: IrColumn, ancestor: Mask<'_>) -> Result<IrColumn> {
+    let (data, offset, len, own) = column.into_parts();
     let valid = Validity {
         own: own.as_ref().map(IrNulls::mask),
         ancestor: Some(ancestor),
@@ -372,6 +384,167 @@ fn eval_float<T: PartialOrd, U: Copy>(
     }
 }
 
+fn empty_comparison(pred: &BytesPred) -> Option<bool> {
+    match pred {
+        BytesPred::Eq(bytes) if bytes.is_empty() => Some(true),
+        BytesPred::NotEq(bytes) if bytes.is_empty() => Some(false),
+        _ => None,
+    }
+}
+
+fn eval_offsets<O: Copy + PartialEq + TryInto<usize>>(
+    offsets: &[O],
+    values: &[u8],
+    valid: Validity<'_>,
+    pred: &BytesPred,
+) -> Result<Bitmap> {
+    let len = offsets.len() - 1;
+    let (starts, ends) = (&offsets[..len], &offsets[1..]);
+    if let Some(want_empty) = empty_comparison(pred) {
+        return Ok(valid.apply(
+            len,
+            (0..len).step_by(64).map(|start| {
+                let end = (start + 64).min(len);
+                starts[start..end]
+                    .iter()
+                    .zip(&ends[start..end])
+                    .enumerate()
+                    .fold(0, |w, (i, (lo, hi))| {
+                        w | (u64::from((lo == hi) == want_empty) << i)
+                    })
+            }),
+        ));
+    }
+    eval_bytes(len, valid, pred, |i| {
+        let start = starts[i].try_into().map_err(|_| layout_error())?;
+        let end = ends[i].try_into().map_err(|_| layout_error())?;
+        values.get(start..end).ok_or_else(layout_error)
+    })
+}
+
+fn eval_views(
+    views: &[u128],
+    buffers: &[Values<u8>],
+    valid: Validity<'_>,
+    pred: &BytesPred,
+) -> Result<Bitmap> {
+    if let Some(want_empty) = empty_comparison(pred) {
+        return Ok(compare_words(views, valid, |v| {
+            (v as u32 == 0) == want_empty
+        }));
+    }
+    eval_bytes(views.len(), valid, pred, |i| {
+        let view = &views[i];
+        let len = *view as u32 as usize;
+        if len <= 12 {
+            #[cfg(target_endian = "little")]
+            return Ok(&Scalar::as_bytes(std::slice::from_ref(view))[4..4 + len]);
+            #[cfg(target_endian = "big")]
+            return Ok(ViewBytes::Inline(view.to_le_bytes(), len));
+        }
+        let buffer = ((*view >> 64) as u32) as usize;
+        let start = ((*view >> 96) as u32) as usize;
+        let end = start.checked_add(len).ok_or_else(layout_error)?;
+        let b = buffers
+            .get(buffer)
+            .and_then(|v| v.bytes().get(start..end))
+            .ok_or_else(layout_error)?;
+        #[cfg(target_endian = "big")]
+        let b = ViewBytes::Borrowed(b);
+        Ok(b)
+    })
+}
+
+#[cfg(target_endian = "big")]
+enum ViewBytes<'a> {
+    Inline([u8; 16], usize),
+    Borrowed(&'a [u8]),
+}
+
+#[cfg(target_endian = "big")]
+impl AsRef<[u8]> for ViewBytes<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Inline(view, len) => &view[4..4 + *len],
+            Self::Borrowed(bytes) => bytes,
+        }
+    }
+}
+
+fn eval_bytes<T: AsRef<[u8]>>(
+    len: usize,
+    valid: Validity<'_>,
+    pred: &BytesPred,
+    get: impl Fn(usize) -> Result<T>,
+) -> Result<Bitmap> {
+    // Dispatch once per column window. Each predicate runs a word loop
+    // specialized for the storage layout and the comparison.
+    macro_rules! compare {
+        ($test:expr) => {
+            eval_byte_matches(len, valid, |i| Ok(($test)(get(i)?.as_ref())))
+        };
+    }
+    match pred {
+        BytesPred::Eq(rhs) => compare!(|b: &[u8]| b == rhs.as_ref()),
+        BytesPred::NotEq(rhs) => compare!(|b: &[u8]| b != rhs.as_ref()),
+        BytesPred::StartsWith(prefix) => compare!(|b: &[u8]| b.starts_with(prefix)),
+        BytesPred::EndsWith(suffix) => compare!(|b: &[u8]| b.ends_with(suffix)),
+        BytesPred::In(set) => {
+            compare!(|b: &[u8]| set.binary_search_by(|v| v.as_ref().cmp(b)).is_ok())
+        }
+        BytesPred::NotIn(set) => {
+            compare!(|b: &[u8]| set.binary_search_by(|v| v.as_ref().cmp(b)).is_err())
+        }
+        BytesPred::Range { lower, upper } => compare!(|b: &[u8]| {
+            lower.as_ref().is_none_or(|(lo, inc)| {
+                if *inc {
+                    b >= lo.as_ref()
+                } else {
+                    b > lo.as_ref()
+                }
+            }) && upper.as_ref().is_none_or(|(hi, inc)| {
+                if *inc {
+                    b <= hi.as_ref()
+                } else {
+                    b < hi.as_ref()
+                }
+            })
+        }),
+    }
+}
+
+#[inline]
+fn eval_byte_matches(
+    len: usize,
+    valid: Validity<'_>,
+    matches: impl Fn(usize) -> Result<bool>,
+) -> Result<Bitmap> {
+    let mut builder = BitBufferBuilder::new(len);
+    let null_fill = if valid.null_allowed { u64::MAX } else { 0 };
+    for (start, valid) in (0..len).step_by(64).zip(valid.words()) {
+        let count = (len - start).min(64);
+        let bits = u64::MAX >> (64 - count);
+        let valid = valid & bits;
+        let mut word = 0;
+        if valid == bits {
+            for i in 0..count {
+                word |= u64::from(matches(start + i)?) << i;
+            }
+        } else {
+            // A null slot need not have a readable offset or view. Visit
+            // only the live positions and fill the nulls in one operation.
+            let mut active = valid;
+            while active != 0 {
+                let i = active.trailing_zeros();
+                active &= active - 1;
+                word |= u64::from(matches(start + i as usize)?) << i;
+            }
+        }
+        builder.append_word(word | (!valid & null_fill), count);
+    }
+    Ok(builder.finish_bitmap())
+}
+
 fn eval_predicate(
     column: &IrColumn,
     start: usize,
@@ -436,45 +609,35 @@ fn eval_predicate(
         (P::Float64(p), C::Float64(v)) => eval_float(slice(v, offset, len)?, valid, p, |x| x),
         (P::Decimal128(p), C::Decimal128(v)) => lanes!(v, p),
         (P::Decimal256(p), C::Decimal256(v)) => lanes!(v, p),
-        (P::Bytes(p), C::Binary { offsets, values }) => valid.rows(len, |i| {
-            let at = offset + i;
-            let b = offsets.get(at)?.ok_or_else(layout_error)?;
-            let e = offsets.get(at + 1)?.ok_or_else(layout_error)?;
-            Ok(eval_bytes_pred(
-                values.bytes().get(b..e).ok_or_else(layout_error)?,
-                p,
-            ))
-        })?,
+        (P::Bytes(p), C::Binary { offsets, values }) => {
+            let size = len.checked_add(1).ok_or_else(layout_error)?;
+            let values = values.bytes();
+            match offsets {
+                Offsets::I32(o) => eval_offsets(slice(o, offset, size)?, values, valid, p)?,
+                Offsets::I64(o) => eval_offsets(slice(o, offset, size)?, values, valid, p)?,
+            }
+        }
         (P::Bytes(p), C::View { views, buffers }) => {
-            let views = slice(views, offset, len)?;
-            valid.rows(len, |i| {
-                let bits = views[i].to_le_bytes();
-                let n = u32::from_le_bytes(bits[..4].try_into().unwrap()) as usize;
-                let value = if n <= 12 {
-                    &bits[4..4 + n]
-                } else {
-                    let buffer = u32::from_le_bytes(bits[8..12].try_into().unwrap()) as usize;
-                    let at = u32::from_le_bytes(bits[12..].try_into().unwrap()) as usize;
-                    let end = at.checked_add(n).ok_or_else(layout_error)?;
-                    buffers
-                        .get(buffer)
-                        .and_then(|b| b.bytes().get(at..end))
-                        .ok_or_else(layout_error)?
-                };
-                Ok(eval_bytes_pred(value, p))
+            eval_views(slice(views, offset, len)?, buffers, valid, p)?
+        }
+        (P::Bytes(p), C::FixedSizeBinary { width, values }) => {
+            if let Some(want_empty) = empty_comparison(p) {
+                let pass = (u64::from((*width == 0) == want_empty)).wrapping_neg();
+                return Ok(valid.apply(len, std::iter::repeat(pass)));
+            }
+            let values = values.bytes();
+            eval_bytes(len, valid, p, |i| {
+                let at = (offset + i) * width;
+                Ok(&values[at..at + width])
             })?
         }
-        (P::Bytes(p), C::FixedSizeBinary { width, values }) => valid.rows(len, |i| {
-            let at = (offset + i) * width;
-            Ok(eval_bytes_pred(&values.bytes()[at..at + width], p))
-        })?,
         (P::Bytes(p), C::DayTime(v)) => {
             let values = slice(v, offset, len)?;
-            valid.rows(len, |i| {
+            eval_bytes(len, valid, p, |i| {
                 let mut bytes = [0; 8];
                 bytes[..4].copy_from_slice(&values[i].days.to_le_bytes());
                 bytes[4..].copy_from_slice(&values[i].milliseconds.to_le_bytes());
-                Ok(eval_bytes_pred(&bytes, p))
+                Ok(bytes)
             })?
         }
         _ => return Err(layout_error()),
@@ -588,6 +751,100 @@ mod tests {
     }
 
     #[test]
+    fn byte_lanes_use_windowed_words_for_empty_and_nonempty_comparisons() {
+        use bytes::Bytes;
+        use par1_kernel::plain::decode_bytes::view_of;
+
+        let pattern: [&[u8]; 4] = [b"", b"x", b"long non-inline value", b"xyz"];
+        let rows = 180;
+        let mut ends = vec![0];
+        let mut values = Vec::new();
+        let mut views = Vec::new();
+        for i in 0..rows {
+            let value = pattern[i % pattern.len()];
+            views.push(view_of(value, 0, values.len() as u32));
+            values.extend_from_slice(value);
+            ends.push(values.len() as i32);
+        }
+        let layouts = [
+            C::Binary {
+                offsets: Offsets::I32(Values::Owned(ends.clone())),
+                values: Values::Owned(values.clone()),
+            },
+            C::Binary {
+                offsets: Offsets::I64(Values::Owned(ends.into_iter().map(i64::from).collect())),
+                values: Values::Owned(values.clone()),
+            },
+            C::View {
+                views: Values::Owned(views),
+                buffers: vec![Values::Owned(values)],
+            },
+        ];
+        for layout in layouts {
+            let own = bits((0..156).map(|i| i % 11 != 0)).slice(4, 151).unwrap();
+            let ancestor = bits((0..154).map(|i| i % 7 != 0)).slice(9, 141).unwrap();
+            let col = IrColumn::new(layout, 9, 151, Some(IrNulls::from_valid_bits(own))).unwrap();
+            for pred in [
+                BytesPred::Eq(Bytes::new()),
+                BytesPred::NotEq(Bytes::new()),
+                BytesPred::StartsWith(Bytes::from_static(b"x")),
+            ] {
+                for null_passes in [false, true] {
+                    let pass = eval_predicate(
+                        &col,
+                        5,
+                        141,
+                        Some(ancestor.mask()),
+                        &TypedPredicate::Bytes(pred.clone()),
+                        null_passes,
+                    )
+                    .unwrap();
+                    let expected = (0..141)
+                        .map(|i| {
+                            if (i + 9) % 11 == 0 || (i + 9) % 7 == 0 {
+                                return null_passes;
+                            }
+                            let v = pattern[(i + 14) % pattern.len()];
+                            match &pred {
+                                BytesPred::Eq(_) => v.is_empty(),
+                                BytesPred::NotEq(_) => !v.is_empty(),
+                                BytesPred::StartsWith(_) => v.starts_with(b"x"),
+                                _ => unreachable!(),
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(actual(&pass), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_binary_respects_empty_fast_path_and_nonempty_windows() {
+        use bytes::Bytes;
+        let col = IrColumn::new(
+            C::FixedSizeBinary {
+                width: 2,
+                values: Values::Owned(b"aaaaabbbcc".to_vec()),
+            },
+            1,
+            4,
+            valid([true, false, true, true]),
+        )
+        .unwrap();
+        let eq = TypedPredicate::Bytes(BytesPred::Eq(Bytes::new()));
+        assert_eq!(
+            actual(&eval_predicate(&col, 1, 3, None, &eq, true).unwrap()),
+            [true, false, false]
+        );
+        let prefix = TypedPredicate::Bytes(BytesPred::StartsWith(Bytes::from_static(b"b")));
+        assert_eq!(
+            actual(&eval_predicate(&col, 1, 3, None, &prefix, false).unwrap()),
+            [false, true, false]
+        );
+    }
+
+    #[test]
     fn struct_windows_accumulate_offsets_and_parent_validity() {
         let leaf = IrColumn::new(C::Int32(Values::Owned((10..20).collect())), 1, 7, None).unwrap();
         let inner = IrColumn::new(
@@ -621,6 +878,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(actual(&nulls), [true, true, false]);
+
+        let outer = outer.into_shared();
+        let view = struct_leaf(&outer, &[0, 0]).unwrap();
+        let C::Int32(backing) = view.column.data() else {
+            unreachable!()
+        };
+        let before = backing.as_slice().unwrap().as_ptr() as usize;
+        let callback = |input: &IrColumn, ty: &DataType| {
+            assert_eq!(*ty, DataType::Int32);
+            let C::Int32(v) = input.data() else {
+                unreachable!()
+            };
+            assert_eq!(v.as_slice().unwrap().as_ptr() as usize, before);
+            assert_eq!(
+                &v.as_slice().unwrap()[input.offset()..input.offset() + input.len()],
+                [14, 15, 16]
+            );
+            let own = input.nulls().unwrap().mask();
+            assert_eq!(
+                (0..input.len())
+                    .map(|i| own.is_valid(i))
+                    .collect::<Vec<_>>(),
+                [false, false, true]
+            );
+            Ok(constant(input.len(), true))
+        };
+        let pass = eval_column_evaluator(
+            view.column,
+            &DataType::Int32,
+            view.start,
+            view.len,
+            view.ancestor_mask(),
+            &callback,
+        )
+        .unwrap();
+        assert_eq!(actual(&pass), [false, false, true]);
     }
 
     #[test]
@@ -672,7 +965,8 @@ mod tests {
             );
             Ok(constant(input.len(), true))
         };
-        let pass = eval_column_evaluator(&col, &dtype, Some(ancestor.mask()), &callback).unwrap();
+        let pass =
+            eval_column_evaluator(&col, &dtype, 0, 4, Some(ancestor.mask()), &callback).unwrap();
         assert_eq!(actual(&pass), [false, false, false, true]);
     }
 
@@ -723,11 +1017,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            actual(&eval_column_evaluator(&col, &DataType::Date64, None, &Select).unwrap()),
+            actual(&eval_column_evaluator(&col, &DataType::Date64, 0, 2, None, &Select).unwrap()),
             [false, true]
         );
         let short = |_: &IrColumn, _: &DataType| Ok(constant(1, true));
-        assert!(eval_column_evaluator(&col, &DataType::Date64, None, &short).is_err());
+        assert!(eval_column_evaluator(&col, &DataType::Date64, 0, 2, None, &short).is_err());
         let batch = IrBatch::with_schema(Schema::new(vec![]), vec![], 2).unwrap();
         let short = |_: &IrBatch| Ok(constant(1, true));
         assert!(eval_batch_evaluator(&batch, &short).is_err());
