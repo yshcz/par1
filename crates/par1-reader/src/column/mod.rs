@@ -1,25 +1,25 @@
-//! Decoding of one column chunk into Arrow arrays: [`FlatLeafDecoder`] and
+//! Decoding a column chunk into native buffers: [`FlatLeafDecoder`] and
 //! [`NestedLeafDecoder`].
 //!
 //! The reader walks the pages of a chunk held in memory ([`page`]), decodes
 //! the definition levels and the values of each data page straight into the
 //! buffers of the batch being built ([`value`]), with one [`ValueDecoder`]
-//! implementation per kind of Arrow array ([`fixed`](mod@fixed), [`bytes`],
-//! and [`dict`] around another for an Arrow dictionary), and hands out the
-//! batch as an array.
+//! implementation per storage family ([`fixed`](mod@fixed), [`bytes`],
+//! and [`dict`] around another for dictionaries), and returns an
+//! [`IrColumn`].
 //!
 //! A flat leaf (no repetition, a maximum definition level of 0 or 1) is
-//! read by a [`FlatLeafDecoder`] ([`flat_leaf`]) into its arrays; a leaf of
+//! read by a [`FlatLeafDecoder`] ([`flat_leaf`]) into a column; a leaf of
 //! a nested field by a [`NestedLeafDecoder`] ([`nested_leaf`]) into its
-//! levels and the array of its slots, from which `crate::nested` assembles
+//! levels and value slots, from which `crate::nested` assembles
 //! the field. Both read every encoding
 //! of values the format defines for the physical type of the column but
 //! ALP: PLAIN, dictionary (`PLAIN_DICTIONARY`, `RLE_DICTIONARY`), boolean
 //! `RLE`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`,
 //! `DELTA_BYTE_ARRAY` and `BYTE_STREAM_SPLIT`, mixed freely in a chunk,
-//! into every target the column can be read as, an Arrow dictionary of one
-//! of those too. ALP and a boolean dictionary page (but into an Arrow
-//! dictionary of booleans) are [`ParquetError::NYI`]; an encoding the
+//! into every target the column can be read as, including dictionary
+//! targets. ALP and decoding a physical boolean dictionary page are
+//! [`ParquetError::NYI`]; an encoding the
 //! format does not allow for the physical type is an error of the file.
 
 mod bytes;

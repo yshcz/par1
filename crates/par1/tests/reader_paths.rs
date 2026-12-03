@@ -99,6 +99,8 @@ fn reader_arrow_signatures() {
     let _: fn(&mut reader::RowGroupDecoder) -> NextBatch = reader::RowGroupDecoder::next;
     let _: fn(&mut reader::FileDecoder) -> DecodeBatch = reader::FileDecoder::poll_batch;
     let _: fn(&reader::ReaderMetadata) -> &SchemaRef = metadata::ReaderMetadata::arrow_schema;
+    let _: fn(&reader::ReaderMetadata, SchemaRef) -> reader::Result<reader::ReaderMetadata> =
+        metadata::ReaderMetadata::with_requested_schema;
     let _: fn(&reader::LeafMapping, usize) -> Option<&FieldRef> =
         metadata::LeafMapping::arrow_field_for_leaf;
     let _: fn(BooleanBuffer) -> reader::RowSelection = selection::RowSelection::from_mask;
