@@ -4,8 +4,10 @@
 //! Canonical extension types (JSON, UUID), Variant, File, and geospatial
 //! logical types are not mapped.
 
+#[cfg(any(feature = "ipc", test))]
 use std::sync::Arc;
 
+#[cfg(feature = "ipc")]
 use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
 use arrow_schema::{DataType, Field, Schema, TimeUnit as ArrowTimeUnit};
 use par1_format::errors::{ParquetError, Result};
@@ -398,7 +400,18 @@ fn decimal_length_from_precision(precision: u8) -> i32 {
 /// field takes its values' type, nullable when the runs or the values are),
 /// and so is a dictionary of a nested type; dictionaries of other types are
 /// kept.
+///
+/// Without the `ipc` feature, this leaves `key_value_metadata` unchanged.
+/// Callers must remove or replace any stale embedded schema themselves. If
+/// none is present, readers reconstruct the Arrow schema from the Parquet
+/// schema alone, so field ids, extension types, dictionary fields, and
+/// schema metadata can be lost on a round trip.
 pub fn embed_arrow_schema(schema: &Schema, key_value_metadata: &mut Option<Vec<KeyValue>>) {
+    embed_arrow_schema_impl(schema, key_value_metadata);
+}
+
+#[cfg(feature = "ipc")]
+fn embed_arrow_schema_impl(schema: &Schema, key_value_metadata: &mut Option<Vec<KeyValue>>) {
     let metadata = key_value_metadata.get_or_insert_with(Vec::new);
     if let Some(i) = metadata
         .iter()
@@ -409,7 +422,11 @@ pub fn embed_arrow_schema(schema: &Schema, key_value_metadata: &mut Option<Vec<K
     metadata.push(encoded_arrow_schema(schema));
 }
 
+#[cfg(not(feature = "ipc"))]
+fn embed_arrow_schema_impl(_schema: &Schema, _key_value_metadata: &mut Option<Vec<KeyValue>>) {}
+
 /// The key-value pair that [`embed_arrow_schema`] appends.
+#[cfg(feature = "ipc")]
 fn encoded_arrow_schema(schema: &Schema) -> KeyValue {
     let normalized;
     let schema = if schema
@@ -446,6 +463,7 @@ fn encoded_arrow_schema(schema: &Schema) -> KeyValue {
 
 /// Whether `data_type` has run-end encoding, or a dictionary of a nested
 /// type, at any depth.
+#[cfg(feature = "ipc")]
 fn needs_metadata_normalization(data_type: &DataType) -> bool {
     match data_type {
         DataType::RunEndEncoded(_, _) => true,
@@ -465,6 +483,7 @@ fn needs_metadata_normalization(data_type: &DataType) -> bool {
 
 /// `field` without the run-end encoding and nested dictionaries that the
 /// Parquet reader does not rebuild.
+#[cfg(feature = "ipc")]
 fn normalize_metadata_field(field: &Field) -> Field {
     match field.data_type() {
         DataType::RunEndEncoded(_, values) => {
@@ -496,6 +515,7 @@ fn normalize_metadata_field(field: &Field) -> Field {
     }
 }
 
+#[cfg(feature = "ipc")]
 fn normalize_metadata_children(data_type: &DataType) -> DataType {
     let normalize = |field: &Field| Arc::new(normalize_metadata_field(field));
     match data_type {
@@ -513,6 +533,7 @@ fn normalize_metadata_children(data_type: &DataType) -> DataType {
 }
 
 /// Base64 of `bytes` with the standard alphabet and `=` padding (RFC 4648).
+#[cfg(any(feature = "ipc", test))]
 pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -536,8 +557,12 @@ pub(crate) mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use arrow_schema::{Fields, IntervalUnit, UnionFields, UnionMode};
-    use parquet::arrow::{ArrowSchemaConverter, add_encoded_arrow_schema_to_metadata};
+    use parquet::arrow::ArrowSchemaConverter;
+    #[cfg(feature = "ipc")]
+    use parquet::arrow::add_encoded_arrow_schema_to_metadata;
+    #[cfg(feature = "ipc")]
     use parquet::file::metadata::KeyValue as PqKeyValue;
+    #[cfg(feature = "ipc")]
     use parquet::file::properties::WriterProperties;
     use parquet::schema::types::{SchemaDescriptor as PqSchemaDescriptor, Type as PqType};
 
@@ -698,6 +723,7 @@ pub(crate) mod tests {
         ok
     }
 
+    #[cfg(feature = "ipc")]
     fn parquet_encoded(schema: &Schema, existing: Option<Vec<PqKeyValue>>) -> Vec<PqKeyValue> {
         let mut props = WriterProperties::builder()
             .set_key_value_metadata(existing)
@@ -706,6 +732,7 @@ pub(crate) mod tests {
         props.key_value_metadata().cloned().unwrap_or_default()
     }
 
+    #[cfg(feature = "ipc")]
     fn check_encoded(schema: &Schema) {
         let ours = encoded_arrow_schema(schema);
         let theirs = parquet_encoded(schema, None);
@@ -713,6 +740,9 @@ pub(crate) mod tests {
         assert_eq!(ours.key, theirs[0].key);
         assert_eq!(ours.value, theirs[0].value, "embedded schema of {schema:?}");
     }
+
+    #[cfg(not(feature = "ipc"))]
+    fn check_encoded(_schema: &Schema) {}
 
     /// A xorshift generator, so that the generated schemas are the same on
     /// every run.
@@ -1130,6 +1160,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "ipc")]
     #[test]
     fn embedded_schema_matches_parquet() {
         let dictionary =

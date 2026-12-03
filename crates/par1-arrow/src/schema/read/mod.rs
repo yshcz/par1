@@ -69,7 +69,9 @@ pub const MAX_NESTING_DEPTH: usize = 256;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArrowSchemaOptions {
     /// Follow the Arrow schema embedded under `ARROW:schema`, where it fits
-    /// the Parquet schema (default: `true`).
+    /// the Parquet schema (default: `true`). Decoding needs the `ipc`
+    /// feature (enabled by default); without it, the embedded schema is
+    /// ignored.
     pub use_embedded_arrow_schema: bool,
     /// Read strings and binaries as `Utf8View` and `BinaryView`, after the
     /// embedded schema (default: `false`). Dictionaries are kept.
@@ -551,8 +553,9 @@ impl ArrowSchemaMapping {
 /// is `key_value_metadata`.
 ///
 /// The Arrow schema's metadata is the key-value metadata that has a value,
-/// without `ARROW:schema` (the last pair wins a repeated key), and the
-/// embedded schema's metadata for the keys the file does not have.
+/// without `ARROW:schema` (the last pair with a value wins a repeated
+/// key), and the embedded schema's metadata for keys the file does not
+/// have.
 ///
 /// The schema comes from a file: errors on a `LIST` or `MAP` group of the
 /// wrong shape (other than the specification's backward-compatible ones),
@@ -564,15 +567,21 @@ pub fn parquet_to_arrow(
     key_value_metadata: Option<&[KeyValue]>,
     options: &ArrowSchemaOptions,
 ) -> Result<ArrowSchemaMapping> {
-    let mut metadata: HashMap<String, String> = key_value_metadata
-        .unwrap_or_default()
+    let key_values = key_value_metadata.unwrap_or_default();
+    let mut metadata: HashMap<String, String> = key_values
         .iter()
+        .filter(|kv| kv.key != ARROW_SCHEMA_META_KEY)
         .filter_map(|kv| Some((kv.key.clone(), kv.value.clone()?)))
         .collect();
-    let embedded = metadata
-        .remove(ARROW_SCHEMA_META_KEY)
-        .filter(|_| options.use_embedded_arrow_schema)
-        .and_then(|value| decode_arrow_schema(&value).ok());
+    let embedded = if cfg!(feature = "ipc") && options.use_embedded_arrow_schema {
+        key_values
+            .iter()
+            .rfind(|kv| kv.key == ARROW_SCHEMA_META_KEY && kv.value.is_some())
+            .and_then(|kv| kv.value.as_deref())
+            .and_then(|value| decode_arrow_schema(value).ok())
+    } else {
+        None
+    };
     if let Some(embedded) = &embedded {
         for (key, value) in embedded.metadata() {
             metadata.entry(key.clone()).or_insert_with(|| value.clone());

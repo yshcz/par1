@@ -16,8 +16,12 @@ use parquet::schema::parser::parse_message_type;
 
 use super::primitive::is_dictionary_value;
 use super::*;
-use crate::schema::tests::{Rng, leaf_types, random_schema};
-use crate::schema::{PARQUET_FIELD_ID_META_KEY, arrow_to_parquet_schema, embed_arrow_schema};
+#[cfg(feature = "ipc")]
+use crate::schema::arrow_to_parquet_schema;
+use crate::schema::tests::Rng;
+#[cfg(feature = "ipc")]
+use crate::schema::tests::{leaf_types, random_schema};
+use crate::schema::{PARQUET_FIELD_ID_META_KEY, embed_arrow_schema};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -192,6 +196,7 @@ fn types(mapping: &ArrowSchemaMapping) -> Vec<DataType> {
 // ---------------------------------------------------------------------------
 // Differential tests over generated Arrow schemas
 
+#[cfg(feature = "ipc")]
 /// The leaf types of the writer's tests that are valid Arrow types (not a
 /// `Decimal256` of more than 76 digits).
 fn valid_leaf_types() -> Vec<DataType> {
@@ -201,6 +206,7 @@ fn valid_leaf_types() -> Vec<DataType> {
         .collect()
 }
 
+#[cfg(feature = "ipc")]
 #[test]
 fn generated_schemas_match_arrow_rs() {
     let leaves = valid_leaf_types();
@@ -231,6 +237,7 @@ fn generated_schemas_match_arrow_rs() {
     assert!(hinted > 600, "{hinted}");
 }
 
+#[cfg(feature = "ipc")]
 #[test]
 fn every_leaf_type_round_trips_through_the_embedded_schema() {
     // With the embedded schema, a file written from an Arrow schema reads
@@ -681,6 +688,7 @@ fn contradictory_group_annotations_are_errors() {
 // ---------------------------------------------------------------------------
 // The embedded schema
 
+#[cfg(feature = "ipc")]
 fn embedded(schema: &Schema) -> Vec<KeyValue> {
     let mut kv = None;
     embed_arrow_schema(schema, &mut kv);
@@ -716,6 +724,81 @@ fn absent_or_undecodable_embedded_schema_gives_the_defaults() {
     assert!(theirs(&parquet, Some(&kv)).is_err());
 }
 
+#[cfg(feature = "ipc")]
+#[test]
+fn trailing_valueless_schema_keeps_the_last_value_bearing_hint() {
+    let parquet = descriptor("message m { optional binary s (STRING); }");
+    let mut kv = embedded(&Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+    kv.extend(embedded(&Schema::new(vec![Field::new(
+        "s",
+        DataType::LargeUtf8,
+        true,
+    )])));
+    kv.push(KeyValue::new(ARROW_SCHEMA_META_KEY.to_string(), None));
+
+    let mapping = parquet_to_arrow(&parquet, Some(&kv), &ArrowSchemaOptions::default()).unwrap();
+    assert_eq!(types(&mapping), [DataType::LargeUtf8]);
+    assert!(
+        !mapping
+            .schema()
+            .metadata()
+            .contains_key(ARROW_SCHEMA_META_KEY)
+    );
+}
+
+#[cfg(feature = "ipc")]
+#[test]
+fn malformed_last_schema_does_not_use_an_earlier_hint() {
+    let parquet = descriptor("message m { optional binary s (STRING); }");
+    let mut kv = embedded(&Schema::new(vec![Field::new(
+        "s",
+        DataType::LargeUtf8,
+        true,
+    )]));
+    kv.push(KeyValue::new(
+        ARROW_SCHEMA_META_KEY.to_string(),
+        "not base64!".to_string(),
+    ));
+
+    let mapping = parquet_to_arrow(&parquet, Some(&kv), &ArrowSchemaOptions::default()).unwrap();
+    assert_eq!(types(&mapping), [DataType::Utf8]);
+    assert!(
+        !mapping
+            .schema()
+            .metadata()
+            .contains_key(ARROW_SCHEMA_META_KEY)
+    );
+}
+
+#[cfg(not(feature = "ipc"))]
+#[test]
+fn without_ipc_the_embedded_schema_is_ignored() {
+    let value = crate::schema::base64_encode(b"not an IPC message");
+    let kv = vec![KeyValue::new(
+        ARROW_SCHEMA_META_KEY.to_string(),
+        value.clone(),
+    )];
+    let parquet = descriptor("message m { optional int32 a; }");
+    let mapping = parquet_to_arrow(&parquet, Some(&kv), &ArrowSchemaOptions::default()).unwrap();
+    assert_eq!(types(&mapping), [DataType::Int32]);
+    assert!(mapping.schema().metadata().is_empty());
+    for input in [value.as_str(), "not base64!"] {
+        let error = decode_arrow_schema(input).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                par1_format::errors::ParquetError::General(ref reason)
+                    if reason == "The embedded Arrow schema needs the `ipc` feature"
+            ),
+            "{error}"
+        );
+    }
+    let mut metadata = Some(kv.clone());
+    embed_arrow_schema(&Schema::empty(), &mut metadata);
+    assert_eq!(metadata, Some(kv));
+}
+
+#[cfg(feature = "ipc")]
 #[test]
 fn inconsistent_embedded_schema_is_ignored_where_it_does_not_fit() {
     let parquet = descriptor(
@@ -806,6 +889,7 @@ fn inconsistent_embedded_schema_is_ignored_where_it_does_not_fit() {
     assert!(theirs(&parquet, Some(&kv)).is_err());
 }
 
+#[cfg(feature = "ipc")]
 #[test]
 fn embedded_metadata_does_not_override_the_file() {
     let parquet = descriptor("message m { optional int32 a; }");
@@ -830,6 +914,7 @@ fn embedded_metadata_does_not_override_the_file() {
     assert!(!metadata.contains_key("ARROW:schema"));
 }
 
+#[cfg(feature = "ipc")]
 #[test]
 fn embedded_schema_hints_types() {
     use DataType::*;
@@ -873,6 +958,7 @@ fn embedded_schema_hints_types() {
 // ---------------------------------------------------------------------------
 // Options
 
+#[cfg(feature = "ipc")]
 #[test]
 fn options_choose_types() {
     use DataType::*;
@@ -1465,6 +1551,7 @@ fn projections_of_maps_keep_the_key_and_prune_the_value() {
 // ---------------------------------------------------------------------------
 // Hostile schemas
 
+#[cfg(feature = "ipc")]
 fn nested_structs(depth: usize, repetition: Repetition) -> SchemaDescriptor {
     let mut node: Type = PrimitiveType::builder("leaf", PhysicalType::INT32)
         .build()
@@ -1487,6 +1574,7 @@ fn nested_structs(depth: usize, repetition: Repetition) -> SchemaDescriptor {
     .unwrap()
 }
 
+#[cfg(feature = "ipc")]
 #[test]
 fn deep_schemas_are_errors_not_overflows() {
     // On a thread of the default test stack (2 MiB).
@@ -1708,6 +1796,7 @@ fn random_parquet_schemas_match_arrow_rs_or_differ_on_purpose() {
     );
 }
 
+#[cfg(feature = "ipc")]
 #[test]
 fn any_embedded_schema_keeps_the_structure() {
     // The embedded schema of another Arrow schema: never a failure, never a
@@ -1737,6 +1826,7 @@ fn any_embedded_schema_keeps_the_structure() {
     }
 }
 
+#[cfg(feature = "ipc")]
 #[test]
 fn corrupt_embedded_schemas_are_ignored() {
     // Every prefix and random bit flips of the IPC bytes of a nested
@@ -1866,6 +1956,7 @@ fn out_of_scope_annotations_read_as_their_storage() {
 // ---------------------------------------------------------------------------
 // Lossy targets and requested structs
 
+#[cfg(feature = "ipc")]
 /// The lossy part of the first leaf of `mapping`, in pre-order.
 fn first_lossy(mapping: &ArrowSchemaMapping) -> Option<LossyTarget> {
     fn first(node: &ParquetField) -> &ParquetField {
@@ -1879,6 +1970,7 @@ fn first_lossy(mapping: &ArrowSchemaMapping) -> Option<LossyTarget> {
     first(&mapping.fields()[0]).lossy()
 }
 
+#[cfg(feature = "ipc")]
 #[test]
 fn lossy_targets_are_marked_per_leaf() {
     use DataType::*;
@@ -2286,6 +2378,7 @@ fn levels_of_the_shapes_that_differ_from_arrow_rs() {
 // ---------------------------------------------------------------------------
 // The bounds of the embedded schema
 
+#[cfg(feature = "ipc")]
 /// The number of fields of `fields` and under them.
 fn count_fields(fields: &Fields) -> usize {
     fields
@@ -2300,6 +2393,7 @@ fn count_fields(fields: &Fields) -> usize {
 /// An IPC `Schema` message of one struct field whose `fan_out` children are
 /// all the same table, `depth` levels down, and whose fields all share one
 /// name of `name_len` bytes.
+#[cfg(feature = "ipc")]
 fn shared_table_message(fan_out: usize, depth: usize, name_len: usize) -> Vec<u8> {
     use arrow_ipc::{
         Endianness, FieldArgs, Int, IntArgs, Message, MessageArgs, MessageHeader, MetadataVersion,
@@ -2364,6 +2458,7 @@ fn shared_table_message(fan_out: usize, depth: usize, name_len: usize) -> Vec<u8
 }
 
 /// `message` as the value of `ARROW:schema`.
+#[cfg(feature = "ipc")]
 fn framed_value(message: &[u8]) -> String {
     let mut framed = vec![0xFF; 4];
     framed.extend_from_slice(&u32::try_from(message.len()).unwrap().to_le_bytes());
@@ -2371,6 +2466,7 @@ fn framed_value(message: &[u8]) -> String {
     crate::schema::base64_encode(&framed)
 }
 
+#[cfg(feature = "ipc")]
 #[test]
 fn shared_tables_in_the_embedded_schema_are_ignored() {
     // A struct of fan-out 10 and depth 4 whose children are one table: with
@@ -2408,6 +2504,7 @@ fn shared_tables_in_the_embedded_schema_are_ignored() {
     }
 }
 
+#[cfg(feature = "ipc")]
 #[test]
 fn wide_embedded_schemas_decode() {
     // The shapes with the most tables and verified bytes per byte: many

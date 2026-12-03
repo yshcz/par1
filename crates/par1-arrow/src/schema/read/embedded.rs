@@ -1,10 +1,14 @@
 //! Decoding the Arrow schema a writer embeds under
 //! [`ARROW_SCHEMA_META_KEY`](crate::schema::ARROW_SCHEMA_META_KEY).
+//!
+//! Decoding an IPC message needs the `ipc` feature (enabled by default).
 
 use arrow_schema::Schema;
+#[cfg(feature = "ipc")]
 use flatbuffers::VerifierOptions;
 use par1_format::errors::{ParquetError, Result};
 
+#[cfg(feature = "ipc")]
 use super::MAX_NESTING_DEPTH;
 
 fn general(message: String) -> ParquetError {
@@ -25,11 +29,13 @@ fn general(message: String) -> ParquetError {
 /// (measured over wide and deep schemas of every shape), and by count a
 /// writer that packs the smallest fields as tightly as the format allows,
 /// all sharing one vtable, under 3 times.
+#[cfg(feature = "ipc")]
 const APPARENT_SIZE_PER_BYTE: usize = 8;
 
 /// The fewest bytes of the message per table it visits. A table starts with
 /// a 4-byte aligned offset to its vtable, so a message that shares nothing
 /// has at most one table per 4 bytes (arrow-rs writes one per 19 or more).
+#[cfg(feature = "ipc")]
 const BYTES_PER_TABLE: usize = 4;
 
 /// The deepest nesting of flatbuffer tables. A Parquet schema within
@@ -38,11 +44,13 @@ const BYTES_PER_TABLE: usize = 4;
 /// structs), below the message and the schema tables and above the type of
 /// a leaf, its dictionary encoding and the dictionary's index type (or a
 /// metadata pair).
+#[cfg(feature = "ipc")]
 const MAX_TABLE_DEPTH: usize = 2 * MAX_NESTING_DEPTH + 8;
 
 /// The verifier limits for a message of `len` bytes: work in proportion to
 /// the bytes present, and the depth an embedded schema of a convertible
 /// Parquet schema can have.
+#[cfg(feature = "ipc")]
 fn verifier_options(len: usize) -> VerifierOptions {
     VerifierOptions {
         max_depth: MAX_TABLE_DEPTH,
@@ -64,9 +72,29 @@ fn verifier_options(len: usize) -> VerifierOptions {
 /// convertible Parquet schema can be, or that would expand beyond a small
 /// multiple of its size (tables or strings shared by several offsets, which
 /// no writer of Arrow schemas produces).
+///
+/// Decoding needs the `ipc` feature (enabled by default). Without it,
+/// every input, including malformed base64, returns a feature error
+/// without attempting to decode the value.
 pub fn decode_arrow_schema(value: &str) -> Result<Schema> {
-    let bytes = base64_decode(value)?;
-    let message = match bytes.as_slice() {
+    #[cfg(feature = "ipc")]
+    {
+        let bytes = base64_decode(value)?;
+        decode_ipc_schema(&bytes)
+    }
+    #[cfg(not(feature = "ipc"))]
+    {
+        let _ = value;
+        Err(general(
+            "The embedded Arrow schema needs the `ipc` feature".to_string(),
+        ))
+    }
+}
+
+/// Decodes the IPC `Schema` message `bytes`.
+#[cfg(feature = "ipc")]
+fn decode_ipc_schema(bytes: &[u8]) -> Result<Schema> {
+    let message = match bytes {
         [0xFF, 0xFF, 0xFF, 0xFF, a, b, c, d, rest @ ..]
             if u32::from_le_bytes([*a, *b, *c, *d]) as usize <= rest.len() =>
         {
@@ -92,6 +120,7 @@ pub fn decode_arrow_schema(value: &str) -> Result<Schema> {
 
 /// Decodes base64 of the standard alphabet (RFC 4648), with or without `=`
 /// padding.
+#[cfg(any(feature = "ipc", test))]
 pub(super) fn base64_decode(text: &str) -> Result<Vec<u8>> {
     let text = text.as_bytes();
     let text = text
