@@ -173,14 +173,33 @@ used_underscore_items = "allow"
 verbose_bit_mask = "allow"
 wildcard_imports = "allow"
 
-# The tests are randomized and differential, and dominated by the time of
-# unoptimized code: some optimization makes them several times faster. Debug
-# assertions and overflow checks stay on.
+# Optimize dependencies, kernels, codecs, format, arrow adapters, and the
+# writer so randomized and differential tests stay fast and deep-schema
+# recursion fits on default test stacks, while keeping the large reader test
+# suite at opt-level = 0 for fast compiles. Line tables keep panic backtraces
+# readable without full DWARF bloat.
 [profile.dev]
-opt-level = 1
+opt-level = 0
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
+debug = 0
+
+[profile.dev.package.par1-kernel]
+opt-level = 2
+
+[profile.dev.package.par1-compress]
+opt-level = 2
+
+[profile.dev.package.par1-format]
+opt-level = 1
+
+[profile.dev.package.par1-arrow]
+opt-level = 1
+
+[profile.dev.package.par1-writer]
+opt-level = 1
 
 [profile.profiling]
 inherits = "release"

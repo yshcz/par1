@@ -10,11 +10,6 @@
 //! - `NaN` fails `Eq`, `Range`, `In`, and `IsNull`, and passes `NotEq`,
 //!   `NotIn`, and `IsNotNull`.
 
-#![expect(
-    dead_code,
-    reason = "shared integration-test reference evaluator; individual test binaries use subsets of its helpers"
-)]
-
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;

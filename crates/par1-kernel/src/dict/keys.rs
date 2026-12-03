@@ -230,14 +230,20 @@ mod tests {
             // Under Miri each call length in turn, so that round 9 takes 300
             // indices of 31 bits in one call, two blocks of `unpack_wide`
             let n = [1, 7, 64, 256, 1000][or_miri(rng.random_range(0..5), round % 5)];
-            check::<u8>(&stream, bit_width, &values, len, n);
-            check::<i8>(&stream, bit_width, &values, len, n);
-            check::<u16>(&stream, bit_width, &values, len, n);
-            check::<i16>(&stream, bit_width, &values, len, n);
-            check::<u32>(&stream, bit_width, &values, len, n);
-            check::<i32>(&stream, bit_width, &values, len, n);
-            check::<u64>(&stream, bit_width, &values, len, n);
-            check::<i64>(&stream, bit_width, &values, len, n);
+            // Under Miri check half the key widths per round so every key type
+            // still runs across both short and wide-block streams.
+            if !cfg!(miri) || round % 2 == 0 {
+                check::<u8>(&stream, bit_width, &values, len, n);
+                check::<i16>(&stream, bit_width, &values, len, n);
+                check::<u32>(&stream, bit_width, &values, len, n);
+                check::<i64>(&stream, bit_width, &values, len, n);
+            }
+            if !cfg!(miri) || round % 2 == 1 {
+                check::<i8>(&stream, bit_width, &values, len, n);
+                check::<u16>(&stream, bit_width, &values, len, n);
+                check::<i32>(&stream, bit_width, &values, len, n);
+                check::<u64>(&stream, bit_width, &values, len, n);
+            }
         }
     }
 

@@ -358,10 +358,18 @@ pub(crate) mod tests {
     pub(in crate::page_header) const COUNTS: [u32; 8] =
         [0, 1, 63, 64, 8192, 1 << 20, 1 << 27, i32::MAX as u32];
 
-    /// A zeroed body of `len` bytes; large ones are never touched, so the
-    /// allocator can leave them unmapped.
+    /// A zeroed body of `len` bytes, sliced from one shared allocation so
+    /// repeated large-header tests do not churn allocator mappings.
     pub(in crate::page_header) fn body(len: usize) -> Bytes {
-        Bytes::from(vec![0u8; len])
+        const SHARED_LEN: usize = 1 << 27;
+        static ZEROS: std::sync::OnceLock<Bytes> = std::sync::OnceLock::new();
+        if len <= SHARED_LEN {
+            ZEROS
+                .get_or_init(|| Bytes::from(vec![0u8; SHARED_LEN]))
+                .slice(..len)
+        } else {
+            Bytes::from(vec![0u8; len])
+        }
     }
 
     pub(in crate::page_header) fn statistics() -> Vec<PqStatistics> {

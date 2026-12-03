@@ -4,7 +4,7 @@
 //! across `ParquetReader`, `FileDecoder::poll_batch`,
 //! `FileDecoder::poll_row_group`, and mixed hand-off.
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

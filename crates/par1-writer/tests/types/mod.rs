@@ -1,8 +1,5 @@
 //! Arrow data types, input representations, and byte statistics integration tests.
 
-#[path = "../helpers/mod.rs"]
-mod helpers;
-
 mod bool_flba;
 mod byte_buffers;
 mod byte_statistics;
@@ -12,5 +9,9 @@ mod dictionary_input;
 mod ree_nullable_values;
 mod representation;
 mod roundtrip;
+#[expect(
+    clippy::module_inception,
+    reason = "preserves the original types/types.rs layout in the unified binary"
+)]
 mod types;
 mod widths;
