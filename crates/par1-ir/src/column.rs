@@ -213,6 +213,21 @@ impl IrNulls {
         }
     }
 
+    /// Makes the bitmap storage shareable without copying it.
+    #[must_use]
+    pub fn into_shared(mut self) -> Self {
+        self.bits = self.bits.into_shared();
+        self
+    }
+
+    /// Shares the bitmap storage. Returns an error if the bitmap is owned.
+    pub fn clone_shared(&self) -> Result<Self> {
+        Ok(Self {
+            bits: self.bits.clone_shared()?,
+            ..*self
+        })
+    }
+
     /// Narrows the logical window without copying the bitmap.
     pub fn slice(mut self, start: usize, len: usize) -> Result<Self> {
         self.mask().window(start, len)?;
@@ -369,6 +384,24 @@ pub struct IrColumn {
 }
 
 impl IrColumn {
+    /// Makes this column's backing buffers shareable without copying values.
+    #[must_use]
+    pub fn into_shared(mut self) -> Self {
+        self.data = self.data.into_shared();
+        self.nulls = self.nulls.map(IrNulls::into_shared);
+        self
+    }
+
+    /// Shares this column's buffers, including validity and child buffers.
+    /// Returns an error if any of those buffers still has owned storage.
+    pub fn clone_shared(&self) -> Result<Self> {
+        Ok(Self {
+            data: self.data.clone_shared()?,
+            nulls: self.nulls.as_ref().map(IrNulls::clone_shared).transpose()?,
+            ..*self
+        })
+    }
+
     /// Builds a column, checking that the logical window fits its buffers.
     /// Offsets, keys, and view contents are not validated here.
     pub fn new(
