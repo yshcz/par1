@@ -52,6 +52,7 @@ pub(crate) fn validate(data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_sizes::{lengths, or_miri};
 
     fn compare(data: &[u8]) {
         let expected = std::str::from_utf8(data).is_ok();
@@ -91,9 +92,11 @@ mod tests {
             .cycle()
             .take(4200)
             .collect();
-        for offset in [0, 1, 2, 3, 7, 15, 16, 31] {
+        let offsets = or_miri(&[0, 1, 2, 3, 7, 15, 16, 31][..], &[0, 1, 15, 16, 31][..]);
+        let long = or_miri(4095..=4100, 4096..=4096);
+        for &offset in offsets {
             let ascii = [b'_'; 4200];
-            for len in (0..=130).chain(4095..=4100) {
+            for len in lengths(0..=130).into_iter().chain(long.clone()) {
                 compare(&ascii[offset..offset + len]);
                 // Unaligned starts and ends may cut a character.
                 compare(&mixed[offset..offset + len]);
@@ -137,7 +140,7 @@ mod tests {
             &[0xF4, 0x8F, 0xBF, 0xBF],
         ];
         for value in cases {
-            for offset in 0..96 {
+            for offset in lengths(0..96) {
                 let mut data = [b'x'; 100];
                 let end = offset + value.len();
                 data[offset..end].copy_from_slice(value);
@@ -149,22 +152,37 @@ mod tests {
 
     #[test]
     fn all_adjacent_byte_pairs_match_std_across_vector_boundaries() {
+        const MIRI_BYTES: [u8; 16] = [
+            0x00, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc2, 0xe0, 0xed, 0xf0, 0xf4,
+            0xf5, 0xff,
+        ];
+        fn check_pair(data: &mut [u8; 128], cut: usize, first: u8, second: u8) {
+            data[cut - 1..cut + 1].copy_from_slice(&[first, second]);
+            data[cut + 1..cut + 3].fill(b'a');
+            compare(data);
+            // Also complete the scalar when testing a possible 3- or
+            // 4-byte lead. This catches falsely rejected second bytes.
+            let suffix = match first {
+                0xe0..=0xef => [0x80, b'a'],
+                0xf0..=0xff => [0x80; 2],
+                _ => return,
+            };
+            data[cut + 1..cut + 3].copy_from_slice(&suffix);
+            compare(data);
+        }
         let mut data = [b'a'; 128];
-        for cut in [16, 32, 48, 64] {
-            for pair in 0..=u16::MAX {
-                let [first, second] = pair.to_le_bytes();
-                data[cut - 1..cut + 1].copy_from_slice(&[first, second]);
-                data[cut + 1..cut + 3].fill(b'a');
-                compare(&data);
-                // Also complete the scalar when testing a possible 3- or
-                // 4-byte lead. This catches falsely rejected second bytes.
-                let suffix = match first {
-                    0xe0..=0xef => [0x80, b'a'],
-                    0xf0..=0xff => [0x80; 2],
-                    _ => continue,
-                };
-                data[cut + 1..cut + 3].copy_from_slice(&suffix);
-                compare(&data);
+        for &cut in or_miri(&[16, 32, 48, 64][..], &[16, 32, 64][..]) {
+            if cfg!(miri) {
+                for first in MIRI_BYTES {
+                    for second in MIRI_BYTES {
+                        check_pair(&mut data, cut, first, second);
+                    }
+                }
+            } else {
+                for pair in 0..=u16::MAX {
+                    let [first, second] = pair.to_le_bytes();
+                    check_pair(&mut data, cut, first, second);
+                }
             }
             data[cut - 1..cut + 3].fill(b'a');
         }
@@ -206,14 +224,14 @@ mod tests {
         #[repr(align(64))]
         struct Aligned([u8; 256]);
 
-        for offset in 0..64 {
+        for offset in lengths(0..64) {
             let mut data = Aligned([b'a'; 256]);
             let input = &mut data.0[offset..offset + 128];
             // These 4-byte scalars cross both 16- and 64-byte boundaries.
             for scalar in input[1..].as_chunks_mut::<4>().0 {
                 scalar.copy_from_slice("🦀".as_bytes());
             }
-            for len in 0..128 {
+            for len in lengths(0..128) {
                 compare(&input[..len]);
             }
         }
