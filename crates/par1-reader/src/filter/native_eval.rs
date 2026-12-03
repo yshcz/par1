@@ -823,38 +823,41 @@ mod tests {
         ];
         for layout in layouts {
             let own = bits((0..156).map(|i| i % 11 != 0)).slice(4, 151).unwrap();
-            let ancestor = bits((0..154).map(|i| i % 7 != 0)).slice(9, 141).unwrap();
+            let ancestor = bits((0..154).map(|i| i % 7 != 0));
             let col = IrColumn::new(layout, 9, 151, Some(IrNulls::from_valid_bits(own))).unwrap();
-            for pred in [
-                BytesPred::Eq(Bytes::new()),
-                BytesPred::NotEq(Bytes::new()),
-                BytesPred::StartsWith(Bytes::from_static(b"x")),
-            ] {
-                for null_passes in [false, true] {
-                    let pass = eval_predicate(
-                        &col,
-                        5,
-                        141,
-                        Some(ancestor.mask()),
-                        &TypedPredicate::Bytes(pred.clone()),
-                        null_passes,
-                    )
-                    .unwrap();
-                    let expected = (0..141)
-                        .map(|i| {
-                            if (i + 9) % 11 == 0 || (i + 9) % 7 == 0 {
-                                return null_passes;
-                            }
-                            let v = pattern[(i + 14) % pattern.len()];
-                            match &pred {
-                                BytesPred::Eq(_) => v.is_empty(),
-                                BytesPred::NotEq(_) => !v.is_empty(),
-                                BytesPred::StartsWith(_) => v.starts_with(b"x"),
-                                _ => unreachable!(),
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    assert_eq!(actual(&pass), expected);
+            for len in [128, 141] {
+                let mask = ancestor.mask().window(9, len).unwrap();
+                for pred in [
+                    BytesPred::Eq(Bytes::new()),
+                    BytesPred::NotEq(Bytes::new()),
+                    BytesPred::StartsWith(Bytes::from_static(b"x")),
+                ] {
+                    for null_passes in [false, true] {
+                        let pass = eval_predicate(
+                            &col,
+                            5,
+                            len,
+                            Some(mask),
+                            &TypedPredicate::Bytes(pred.clone()),
+                            null_passes,
+                        )
+                        .unwrap();
+                        let expected = (0..len)
+                            .map(|i| {
+                                if (i + 9) % 11 == 0 || (i + 9) % 7 == 0 {
+                                    return null_passes;
+                                }
+                                let v = pattern[(i + 14) % pattern.len()];
+                                match &pred {
+                                    BytesPred::Eq(_) => v.is_empty(),
+                                    BytesPred::NotEq(_) => !v.is_empty(),
+                                    BytesPred::StartsWith(_) => v.starts_with(b"x"),
+                                    _ => unreachable!(),
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(actual(&pass), expected);
+                    }
                 }
             }
         }
