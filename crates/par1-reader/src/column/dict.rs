@@ -59,9 +59,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use arrow_array::ArrayRef;
 use arrow_schema::DataType;
-use par1_arrow::convert::ArrowColumnConverter;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::bit::UnalignedBitChunk;
@@ -366,7 +364,6 @@ pub(super) struct DictFamily<F: ValueDecoder> {
     /// The slots to reserve room for once the kind of the batch is known.
     reserve: usize,
     value_type: IrType,
-    converter: ArrowColumnConverter,
     /// The column and the target, for errors.
     what: Arc<str>,
     interner: Interner,
@@ -402,11 +399,9 @@ impl<F: ValueDecoder> DictFamily<F> {
         inner: F,
         keys: KeyBuf,
         value_type: IrType,
-        target: DataType,
         short_reads: bool,
         what: Arc<str>,
     ) -> Self {
-        let converter = ArrowColumnConverter::new(target);
         Self {
             inner,
             keys,
@@ -421,7 +416,6 @@ impl<F: ValueDecoder> DictFamily<F> {
             slots: None,
             reserve: 0,
             value_type,
-            converter,
             what,
             interner: Interner::default(),
         }
@@ -1432,23 +1426,16 @@ impl<F: ValueDecoder> ValueDecoder for DictFamily<F> {
         )
     }
 
-    fn adapt(&mut self, column: IrColumn) -> Result<ArrayRef> {
-        // SAFETY: page decoding checks each selected key against the page
-        // dictionary. Interned keys select the values gathered for them;
-        // null keys are ignored, and key zero of a required slot has a default.
-        unsafe { self.converter.convert_trusted(column) }
-    }
-
     fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
         self.finish_batch(len, nulls)
     }
 
-    fn dictionary_array(
+    fn dictionary_column(
         &mut self,
         body: &PageBuffer,
         n: usize,
-    ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
-        self.inner.dictionary_array(body, n)
+    ) -> Result<Option<(IrColumn, Option<Lossy>)>> {
+        self.inner.dictionary_column(body, n)
     }
 
     fn dictionary_indices_mut<'a, 'b>(

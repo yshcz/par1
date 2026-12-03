@@ -2331,13 +2331,13 @@ mod tests {
                             .map(|v| v.plain_bytes())
                             .eq(scalar.iter().map(|v| v.plain_bytes()))
                     );
-                    let (n, nulls) = scalar_batch.take();
+                    let (n, nulls) = scalar_batch.take_ir();
                     assert_eq!(n, sel.selected());
                     assert!(
                         (start..start + PAGE_ROWS)
                             .filter(|&i| selected(i))
                             .map(valid)
-                            .eq((0..n).map(|i| nulls.as_ref().is_none_or(|n| n.is_valid(i))))
+                            .eq((0..n).map(|i| nulls.as_ref().is_none_or(|n| n.mask().is_valid(i))))
                     );
                 }
                 if start + PAGE_ROWS == ROWS && body.len() > 1 {
@@ -2367,10 +2367,13 @@ mod tests {
                     assert!(matches!(outcome, Err(ParquetError::EOF(_))));
                 }
             }
-            let (len, nulls) = batch.take();
+            let (len, nulls) = batch.take_ir();
             assert_eq!(len, mask.selected());
             for (out, row) in (0..ROWS).filter(|&i| selected(i)).enumerate() {
-                assert_eq!(nulls.as_ref().is_none_or(|n| n.is_valid(out)), valid(row));
+                assert_eq!(
+                    nulls.as_ref().is_none_or(|n| n.mask().is_valid(out)),
+                    valid(row)
+                );
                 let expected = if valid(row) { value(row) } else { P::default() };
                 assert_eq!(fixed.values[out].plain_bytes(), expected.plain_bytes());
             }

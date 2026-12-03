@@ -3,14 +3,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef};
-use arrow_buffer::bit_chunk_iterator::BitChunks;
-use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_schema::DataType;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
+use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::column::{ColumnData as C, Offsets, Values};
+use par1_ir::{Bitmap, IrColumn};
 use par1_kernel::bitpack::{low_bits, read_u64_le, unpack};
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::{HybridDecoder, Run};
@@ -38,14 +38,11 @@ pub(crate) enum DictEvalMode {
 pub(crate) enum DictFilterOutcome {
     /// Evaluated the predicate on the next `mask.len()` rows (advancing the
     /// reader cursor by `mask.len()`), without materializing a column array.
-    Evaluated(BooleanBuffer),
+    Evaluated(Bitmap),
     /// Evaluated the predicate on the next `mask.len()` rows while decoding
     /// their output array in a single pass (advancing the reader cursor by
     /// `mask.len()`).
-    EvaluatedWithArray {
-        array: ArrayRef,
-        mask: BooleanBuffer,
-    },
+    EvaluatedWithArray { array: IrColumn, mask: Bitmap },
     /// Dictionary evaluation did not apply; zero rows were consumed and the
     /// caller should fall back to standard row-level evaluation.
     Fallback,
@@ -86,32 +83,17 @@ impl DictFilterCache {
             .saturating_add(dict_len.div_ceil(64) * size_of::<u64>())
     }
 
-    /// Builds a [`DictFilterCache`] from a per-dictionary-entry `BooleanBuffer`.
-    fn from_mask(buf: &BooleanBuffer, null_matches: bool) -> Self {
+    /// Builds a [`DictFilterCache`] from a per-entry predicate bitmap.
+    fn from_mask(buf: &Bitmap, null_matches: bool) -> Self {
         let dict_len = buf.len();
         let mut mask = vec![0u64; dict_len.div_ceil(64)];
         let mut match_count = 0usize;
         let mut single_hit: Option<u32> = None;
 
-        let chunks = buf.bit_chunks();
-        for (word_idx, word) in chunks.iter().enumerate() {
-            mask[word_idx] = word;
-            let ones = word.count_ones() as usize;
-            if ones > 0 {
-                if match_count == 0 && ones == 1 {
-                    single_hit = u32::try_from(word_idx * 64 + word.trailing_zeros() as usize).ok();
-                } else {
-                    single_hit = None;
-                }
-                match_count += ones;
-            }
-        }
-        let rem = chunks.remainder_len();
-        if rem > 0 {
-            let tail_mask = (1u64 << rem) - 1;
-            let word = chunks.remainder_bits() & tail_mask;
-            let word_idx = mask.len() - 1;
-            mask[word_idx] = word;
+        let window = buf.mask();
+        let chunks = BitChunks::new(window.bytes(), window.offset(), window.len());
+        for (word_idx, (slot, word)) in mask.iter_mut().zip(chunks.iter_padded()).enumerate() {
+            *slot = word;
             let ones = word.count_ones() as usize;
             if ones > 0 {
                 if match_count == 0 && ones == 1 {
@@ -142,7 +124,7 @@ impl DictFilterCache {
     }
 }
 
-/// Cached dictionary page state, decoded Arrow array, and per-filter bitsets
+/// Cached dictionary page state, decoded native column, and per-filter bitsets
 /// for dictionary-level filter evaluation.
 pub(in super::super) struct DictEvalState {
     /// Decompressed PLAIN body of the dictionary page kept only while
@@ -151,14 +133,66 @@ pub(in super::super) struct DictEvalState {
     body: Option<PageBuffer>,
     /// Number of entries in the dictionary page.
     len: usize,
-    /// Decoded dictionary array for filter pre-evaluation.
-    array: ArrayRef,
+    /// Decoded dictionary values for filter pre-evaluation.
+    array: IrColumn,
     /// Bytes charged for the array, excluding any buffer backed by input.
     array_bytes: usize,
     /// Extra allocation held by `body` but not by `array`.
     body_bytes: usize,
     /// Cached masks for static filters.
     cache: HashMap<DictFilterKey, Arc<DictFilterCache>>,
+}
+
+fn retained_dictionary_bytes(column: &IrColumn, body: &PageBuffer) -> (usize, bool) {
+    fn capacity<T>(values: &Values<T>) -> usize {
+        match values {
+            Values::Owned(v) => v.capacity() * size_of::<T>(),
+            Values::Shared(v) => v.allocation_size(),
+        }
+    }
+    let mut shares_body = false;
+    let bytes = match column.data() {
+        C::Null => 0,
+        C::Boolean(v) | C::UInt8(v) | C::FixedSizeBinary { values: v, .. } => capacity(v),
+        C::Int8(v) => capacity(v),
+        C::Int16(v) => capacity(v),
+        C::Int32(v) | C::YearMonth(v) => capacity(v),
+        C::Int64(v) => capacity(v),
+        C::UInt16(v) | C::Float16(v) => capacity(v),
+        C::UInt32(v) => capacity(v),
+        C::UInt64(v) => capacity(v),
+        C::Float32(v) => capacity(v),
+        C::Float64(v) => capacity(v),
+        C::Decimal128(v) => capacity(v),
+        C::Decimal256(v) => capacity(v),
+        C::DayTime(v) => capacity(v),
+        C::MonthDayNano(v) => capacity(v),
+        C::Binary { offsets, values } => {
+            capacity(values)
+                + match offsets {
+                    Offsets::I32(v) => capacity(v),
+                    Offsets::I64(v) => capacity(v),
+                }
+        }
+        C::View { views, buffers } => {
+            let mut bytes = capacity(views) + buffers.capacity() * size_of::<Values<u8>>();
+            for v in buffers {
+                let data = v.bytes();
+                if !data.is_empty() && data.as_ptr() == body.as_ptr() && data.len() == body.len() {
+                    if !shares_body {
+                        bytes = bytes.saturating_add(body.capacity());
+                    }
+                    shares_body = true;
+                } else {
+                    bytes = bytes.saturating_add(capacity(v));
+                }
+            }
+            bytes
+        }
+        // Column decoders can only produce primitive dictionary values.
+        _ => return (usize::MAX, false),
+    };
+    (bytes.saturating_add(size_of::<IrColumn>()), shares_body)
 }
 
 impl DictEvalState {
@@ -227,7 +261,7 @@ fn eval_dense_keys(
     count: usize,
     cache: &DictFilterCache,
     scratch_keys: &mut Vec<u32>,
-    out: &mut BooleanBufferBuilder,
+    out: &mut BitBufferBuilder,
 ) -> Result<()> {
     let mut left = count;
     let bit_width = indices.bit_width();
@@ -311,8 +345,8 @@ fn eval_dict_keys(
     cache: &DictFilterCache,
     scratch_validity: &mut BitBufferBuilder,
     scratch_keys: &mut Vec<u32>,
-    scratch_dense: &mut BooleanBufferBuilder,
-    out: &mut BooleanBufferBuilder,
+    scratch_dense: &mut BitBufferBuilder,
+    out: &mut BitBufferBuilder,
 ) -> Result<usize> {
     if !nullable {
         eval_dense_keys(indices, n, cache, scratch_keys, out)?;
@@ -428,7 +462,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         null_matches: bool,
         active_rows: usize,
         dict_budget_bytes: usize,
-        eval: &mut dyn FnMut(&ArrayRef) -> Result<BooleanBuffer>,
+        eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<Option<Arc<DictFilterCache>>> {
         if self.dictionary.eval_disabled {
             return Ok(None);
@@ -470,24 +504,14 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             // Leave the pending header in place until ordinary decode can use
             // it, including when this attempt rejects the opened body.
             let body = self.pages.dictionary_eval_body(&header.body)?;
-            let Some((array, None)) = self.values.dictionary_array(&body, dict_len)? else {
+            let Some((array, None)) = self.values.dictionary_column(&body, dict_len)? else {
                 self.dictionary.eval_disabled = true;
                 return Ok(None);
             };
             // View arrays can share the dictionary body. Count a decompressed
             // allocation once, and never charge a slice of the existing input.
-            let data = array.to_data();
-            let backing = data
-                .buffers()
-                .iter()
-                .find(|b| !b.is_empty() && b.as_ptr() == body.as_ptr() && b.len() == body.len());
-            let mut array_bytes = array.get_array_memory_size();
-            if let Some(backing) = backing {
-                array_bytes = array_bytes
-                    .saturating_sub(backing.capacity())
-                    .saturating_add(body.capacity());
-            }
-            let body_bytes = if keep_body && backing.is_none() && decompressed_size.is_some() {
+            let (array_bytes, shares_body) = retained_dictionary_bytes(&array, &body);
+            let body_bytes = if keep_body && !shares_body && decompressed_size.is_some() {
                 body.capacity()
             } else {
                 0
@@ -495,7 +519,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             let state = DictEvalState {
                 body: keep_body.then_some(body),
                 len: dict_len,
-                array,
+                array: array.into_shared(),
                 array_bytes,
                 body_bytes,
                 cache: HashMap::new(),
@@ -518,11 +542,15 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         }
         let arr = &eval_state.array;
         let buf = if arr.is_empty() {
-            BooleanBuffer::new_unset(0)
+            BitBufferBuilder::new(0).finish_bitmap()
         } else {
             eval(arr)?
         };
-        debug_assert_eq!(buf.len(), arr.len());
+        if buf.len() != arr.len() {
+            return Err(ParquetError::General(
+                "dictionary predicate returned a mask of the wrong length".into(),
+            ));
+        }
         let entry = Arc::new(DictFilterCache::from_mask(&buf, null_matches));
         eval_state.cache.insert(key.clone(), Arc::clone(&entry));
         Ok(Some(entry))
@@ -540,7 +568,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         null_matches: bool,
         active_rows: usize,
         dict_budget_bytes: usize,
-        eval: &mut dyn FnMut(&ArrayRef) -> Result<BooleanBuffer>,
+        eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<DictFilterOutcome> {
         let mut n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
         if mode == DictEvalMode::MaterializeOutput {
@@ -607,7 +635,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             return Ok(DictFilterOutcome::Fallback);
         };
 
-        let mut out = BooleanBufferBuilder::new(n);
+        let mut out = BitBufferBuilder::new(n);
         let mut done = 0usize;
         let mut materialized = false;
         let mut reserved_for_batch = false;
@@ -913,12 +941,12 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             return Ok(DictFilterOutcome::Fallback);
         }
         self.rows_left -= done as u64;
-        let mask = out.finish();
+        let mask = out.finish_bitmap();
         debug_assert_eq!(mask.len(), done);
         if materialized {
-            let (len, nulls) = self.batch.take();
+            let (len, nulls) = self.batch.take_ir();
             debug_assert_eq!(len, done);
-            let array = self.values.finish(len, nulls)?;
+            let array = self.values.finish_ir(len, nulls)?;
             Ok(DictFilterOutcome::EvaluatedWithArray { array, mask })
         } else {
             Ok(DictFilterOutcome::Evaluated(mask))
@@ -933,16 +961,16 @@ mod tests {
     #[test]
     fn dict_filter_cache_handles_zero_single_multi_and_wide_masks() {
         // Empty dictionary
-        let empty = DictFilterCache::from_mask(&BooleanBuffer::new_unset(0), false);
+        let empty = DictFilterCache::from_mask(&BitBufferBuilder::new(0).finish_bitmap(), false);
         assert_eq!(empty.dict_len, 0);
         assert_eq!(empty.match_count, 0);
         assert_eq!(empty.single_hit, None);
         assert!(!empty.null_matches);
 
         // Zero matches across >64 entries with tail bits
-        let mut b = BooleanBufferBuilder::new(131);
+        let mut b = BitBufferBuilder::new(131);
         b.append_n(131, false);
-        let zero = DictFilterCache::from_mask(&b.finish(), true);
+        let zero = DictFilterCache::from_mask(&b.finish_bitmap(), true);
         assert_eq!(zero.dict_len, 131);
         assert_eq!(zero.match_count, 0);
         assert_eq!(zero.single_hit, None);
@@ -951,12 +979,19 @@ mod tests {
             assert!(!zero.matches_key(i));
         }
 
+        // A full word has no tail slot to store.
+        let mut full = BitBufferBuilder::new(64);
+        full.append_n(64, true);
+        let full = DictFilterCache::from_mask(&full.finish_bitmap(), false);
+        assert_eq!(full.match_count, 64);
+        assert_eq!(full.mask, [u64::MAX]);
+
         // Single hit in tail word (index 130)
-        let mut b = BooleanBufferBuilder::new(131);
+        let mut b = BitBufferBuilder::new(131);
         for i in 0..131 {
             b.append(i == 130);
         }
-        let single = DictFilterCache::from_mask(&b.finish(), false);
+        let single = DictFilterCache::from_mask(&b.finish_bitmap(), false);
         assert_eq!(single.match_count, 1);
         assert_eq!(single.single_hit, Some(130));
         assert!(single.matches_key(130));
@@ -964,11 +999,11 @@ mod tests {
         assert!(!single.matches_key(129));
 
         // Multiple hits across full and tail words
-        let mut b = BooleanBufferBuilder::new(131);
+        let mut b = BitBufferBuilder::new(131);
         for i in 0..131 {
             b.append(i == 3 || i == 64 || i == 130);
         }
-        let multi = DictFilterCache::from_mask(&b.finish(), false);
+        let multi = DictFilterCache::from_mask(&b.finish_bitmap(), false);
         assert_eq!(multi.match_count, 3);
         assert_eq!(multi.single_hit, None);
         for i in 0..131u32 {
@@ -980,7 +1015,6 @@ mod tests {
     fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
         use std::cell::Cell;
 
-        use arrow_array::Int32Array;
         use arrow_schema::DataType;
         use bytes::Bytes;
         use par1_compress::{Compressor, Decompressor};
@@ -1076,7 +1110,7 @@ mod tests {
             target_type: DataType::Int32,
         };
         let entry_bytes = DictFilterCache::entry_bytes(3);
-        let mut never_eval = |_: &ArrayRef| -> Result<BooleanBuffer> {
+        let mut never_eval = |_: &IrColumn| -> Result<Bitmap> {
             panic!("cache hit or budget rejection must not invoke the evaluator");
         };
 
@@ -1110,15 +1144,23 @@ mod tests {
         // entry's worth of spare space even after handing off the body.
         let mut filtered = make_leaf();
         let eval_calls = Cell::new(0);
-        let budget = arr.get_array_memory_size() + dict_body.len() + entry_bytes;
-        let eval = |dict: &ArrayRef, value| {
+        let body = PageBuffer::from_vec(dict_body.clone());
+        let (decoded, _) = make_leaf()
+            .values
+            .dictionary_column(&body, 3)
+            .unwrap()
+            .unwrap();
+        let budget = retained_dictionary_bytes(&decoded, &body).0 + dict_body.len() + entry_bytes;
+        let eval = |dict: &IrColumn, value| {
             eval_calls.set(eval_calls.get() + 1);
-            let ints = dict.as_any().downcast_ref::<Int32Array>().unwrap();
-            let mut b = BooleanBufferBuilder::new(ints.len());
-            for i in 0..ints.len() {
-                b.append(ints.value(i) == value);
+            let C::Int32(ints) = dict.data() else {
+                panic!("expected Int32 dictionary")
+            };
+            let mut b = BitBufferBuilder::new(dict.len());
+            for &v in &ints.as_slice()?[dict.offset()..dict.offset() + dict.len()] {
+                b.append(v == value);
             }
-            Ok(b.finish())
+            Ok(b.finish_bitmap())
         };
         let out0 = filtered
             .eval_dict_filter_rows(
@@ -1131,7 +1173,7 @@ mod tests {
                 &mut |dict| eval(dict, 20),
             )
             .unwrap();
-        assert!(matches!(out0, DictFilterOutcome::Evaluated(ref m) if m.count_set_bits() == 2));
+        assert!(matches!(out0, DictFilterOutcome::Evaluated(ref m) if m.count_set() == 2));
         assert_eq!(eval_calls.get(), 1);
         let state = filtered.dictionary.eval.as_ref().unwrap();
         assert!(state.body.is_some());
@@ -1166,7 +1208,7 @@ mod tests {
                 &mut never_eval,
             )
             .unwrap();
-        assert!(matches!(out1, DictFilterOutcome::Evaluated(ref m) if m.count_set_bits() == 2));
+        assert!(matches!(out1, DictFilterOutcome::Evaluated(ref m) if m.count_set() == 2));
 
         // Repeat the miss on the next page and compare ordinary fallback
         // rows with the same rows from the unfiltered decode.
@@ -1209,7 +1251,7 @@ mod tests {
         assert!(matches!(
             out2,
             DictFilterOutcome::EvaluatedWithArray { ref array, ref mask }
-            if array.len() == 2 && mask.count_set_bits() == 2
+            if array.len() == 2 && mask.count_set() == 2
         ));
         assert_eq!(eval_calls.get(), 2);
     }

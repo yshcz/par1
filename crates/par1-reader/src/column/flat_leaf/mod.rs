@@ -8,12 +8,11 @@ mod select;
 pub(super) use dict_eval::DictEvalState;
 pub(crate) use dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome};
 
-use arrow_array::ArrayRef;
-use arrow_buffer::bit_chunk_iterator::{BitChunks, UnalignedBitChunk};
-use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
+use par1_ir::Bitmap;
 use par1_ir::IrColumn;
+use par1_ir::bit::{BitChunks, UnalignedBitChunk};
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::ColumnData;
 use par1_kernel::bitpack::low_bits;
@@ -39,7 +38,7 @@ pub(super) trait FlatLeafDecode: Send {
     /// Evaluates `IsNull` (`keep_nulls = true`) or `IsNotNull`
     /// (`keep_nulls = false`) on the next `n` rows without decoding values,
     /// advancing the cursor by the returned mask's length.
-    fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<BooleanBuffer>;
+    fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap>;
     /// Evaluates a predicate over the chunk's dictionary page on the next
     /// dictionary-encoded rows (up to `n`).
     #[expect(
@@ -54,7 +53,7 @@ pub(super) trait FlatLeafDecode: Send {
         null_matches: bool,
         active_rows: usize,
         dict_budget_bytes: usize,
-        eval: &mut dyn FnMut(&ArrayRef) -> Result<BooleanBuffer>,
+        eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<DictFilterOutcome>;
     fn rows_left(&self) -> u64;
     /// Returns and resets page-level counters accumulated since the last call.
@@ -222,7 +221,7 @@ fn append_null_eval(
     n: usize,
     keep_nulls: bool,
     scratch: &mut BitBufferBuilder,
-    out: &mut BooleanBufferBuilder,
+    out: &mut BitBufferBuilder,
 ) -> Result<usize> {
     scratch.truncate(0);
     let nulls = levels.decode_validity(n, scratch)?;
@@ -265,7 +264,7 @@ pub(super) struct FlatLeaf<F: ValueDecoder> {
     /// Scratch buffer for unpacked dictionary indices during key evaluation.
     scratch_keys: Vec<u32>,
     /// Scratch buffer for dense dictionary evaluation results on nullable pages.
-    scratch_dense: BooleanBufferBuilder,
+    scratch_dense: BitBufferBuilder,
     batch: Batch,
     /// The rows of the chunk not read or skipped yet, per the footer.
     rows_left: u64,
@@ -289,7 +288,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             next_id: 0,
             scratch: BitBufferBuilder::new(0),
             scratch_keys: Vec::new(),
-            scratch_dense: BooleanBufferBuilder::new(0),
+            scratch_dense: BitBufferBuilder::new(0),
             batch: Batch::default(),
             rows_left: rows,
             cursor_row: 0,
@@ -776,9 +775,9 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         Ok(done)
     }
 
-    fn eval_nulls_rows(&mut self, n: usize, keep_nulls: bool) -> Result<BooleanBuffer> {
+    fn eval_nulls_rows(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
         let n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
-        let mut out = BooleanBufferBuilder::new(n);
+        let mut out = BitBufferBuilder::new(n);
         let mut done = 0usize;
         while done < n {
             if let Some(fp) = self.fast_page.as_mut() {
@@ -972,7 +971,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             )));
         }
         self.rows_left -= done as u64;
-        Ok(out.finish())
+        Ok(out.finish_bitmap())
     }
 }
 
@@ -989,7 +988,7 @@ impl<F: ValueDecoder> FlatLeafDecode for FlatLeaf<F> {
         self.skip_rows(n)
     }
 
-    fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<BooleanBuffer> {
+    fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
         self.eval_nulls_rows(n, keep_nulls)
     }
 
@@ -1001,7 +1000,7 @@ impl<F: ValueDecoder> FlatLeafDecode for FlatLeaf<F> {
         null_matches: bool,
         active_rows: usize,
         dict_budget_bytes: usize,
-        eval: &mut dyn FnMut(&ArrayRef) -> Result<BooleanBuffer>,
+        eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<DictFilterOutcome> {
         self.eval_dict_filter_rows(
             n,
@@ -1160,11 +1159,11 @@ impl FlatLeafDecode for NullFlatLeaf {
         self.advance(n, true)
     }
 
-    fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<BooleanBuffer> {
+    fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
         let rows = self.advance(n, true)?;
-        let mut out = BooleanBufferBuilder::new(rows);
+        let mut out = BitBufferBuilder::new(rows);
         out.append_n(rows, keep_nulls);
-        Ok(out.finish())
+        Ok(out.finish_bitmap())
     }
 
     fn eval_dict_filter(
@@ -1175,7 +1174,7 @@ impl FlatLeafDecode for NullFlatLeaf {
         _null_matches: bool,
         _active_rows: usize,
         _dict_budget_bytes: usize,
-        _eval: &mut dyn FnMut(&ArrayRef) -> Result<BooleanBuffer>,
+        _eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<DictFilterOutcome> {
         Ok(DictFilterOutcome::Fallback)
     }

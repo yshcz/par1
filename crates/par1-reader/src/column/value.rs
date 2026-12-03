@@ -3,15 +3,12 @@
 
 use std::sync::Arc;
 
-use arrow_array::ArrayRef;
-use arrow_buffer::bit_chunk_iterator::BitChunks;
-use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow_schema::DataType;
-use par1_arrow::convert::ArrowColumnConverter;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
 use par1_ir::Mask;
+use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::ColumnData;
 use par1_ir::{IrColumn, IrNulls};
@@ -490,27 +487,6 @@ fn rows_for(bits: &[u8], len: usize, t: usize) -> usize {
     len
 }
 
-/// Takes the packed bits as an Arrow buffer without copying them.
-/// Moves an Arrow validity buffer into IR while leaf callers still use Arrow.
-pub(super) fn native_nulls(nulls: Option<NullBuffer>) -> Result<Option<par1_ir::IrNulls>> {
-    nulls
-        .map(|nulls| {
-            let (offset, len, count) = (nulls.offset(), nulls.len(), nulls.null_count());
-            let bits = bytes::Bytes::from(nulls.into_inner().into_inner());
-            Ok(par1_ir::IrNulls::new(
-                par1_ir::column::Values::Shared(bits.into()),
-                offset,
-                len,
-                Some(count),
-            )?)
-        })
-        .transpose()
-}
-
-pub(super) fn finish_bits(bits: BitBufferBuilder) -> BooleanBuffer {
-    let (bytes, len) = bits.finish();
-    BooleanBuffer::new(Buffer::from_vec(bytes), 0, len)
-}
 /// The validity of the batch being built, made only once a null comes.
 #[derive(Default)]
 pub(super) struct Batch {
@@ -608,19 +584,6 @@ impl Batch {
         });
         (len, validity)
     }
-
-    pub(super) fn take(&mut self) -> (usize, Option<NullBuffer>) {
-        let len = std::mem::take(&mut self.len);
-        let nulls = std::mem::take(&mut self.nulls);
-        let validity = self.validity.take().map(|b| {
-            let b = finish_bits(b);
-            debug_assert_eq!(b.len(), len);
-            debug_assert_eq!(b.len() - b.count_set_bits(), nulls);
-            // SAFETY: `nulls` counts the unset bits appended to the builder
-            unsafe { NullBuffer::new_unchecked(b, nulls) }
-        });
-        (len, validity)
-    }
 }
 
 /// The most rows a read reserves room for before decoding them.
@@ -712,30 +675,8 @@ pub(super) trait ValueDecoder: Send + 'static {
     /// The Arrow type of columns returned by this decoder's native finish.
     fn arrow_type(&self) -> DataType;
 
-    /// Adapts a completed column to the existing Arrow read interface.
-    fn adapt(&mut self, column: IrColumn) -> Result<ArrayRef> {
-        // SAFETY: implementations finish checked values and offsets into
-        // columns of the declared layout, with matching validity.
-        unsafe { ArrowColumnConverter::new(self.arrow_type()).convert_trusted(column) }
-    }
-
     /// Takes the batch of `len` slots, leaving the buffers empty.
     fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn>;
-
-    fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        let column = self.finish_ir(len, native_nulls(nulls)?)?;
-        self.adapt(column)
-    }
-
-    fn dictionary_array(
-        &mut self,
-        body: &PageBuffer,
-        n: usize,
-    ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
-        self.dictionary_column(body, n)?
-            .map(|(column, lossy)| Ok((self.adapt(column)?, lossy)))
-            .transpose()
-    }
 
     /// The `n` PLAIN values of `body` and entries that must not be returned.
     /// Returns `None` when the values cannot fit one column. The decoder
