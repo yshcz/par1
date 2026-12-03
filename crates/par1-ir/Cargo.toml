@@ -12,6 +12,8 @@ rust-version = { workspace = true }
 
 [dependencies]
 par1-format = { workspace = true }
+# Zero-copy byte buffers of the write path and of string views.
+bytes = { version = "1.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }

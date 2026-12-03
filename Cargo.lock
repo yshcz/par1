@@ -927,6 +927,7 @@ dependencies = [
 name = "par1-ir"
 version = "0.0.1"
 dependencies = [
+ "bytes",
  "par1-format",
  "rand",
 ]
