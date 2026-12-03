@@ -178,7 +178,7 @@ pub(crate) fn compact_shared_column(
     if column.len() != sel.len() {
         return Err(invalid_layout());
     }
-    if sel.is_empty() && !sel.is_all() {
+    if sel.is_empty() {
         return Ok(IrColumn::new_empty(ty)?);
     }
     compact_column(column.clone_shared()?, ty, sel)
@@ -607,6 +607,161 @@ mod tests {
         WindowSelection::from_boolean_buffer(&BooleanBuffer::from(keep))
     }
 
+    fn ir_validity(bits: &[bool]) -> IrNulls {
+        let mut builder = BitBufferBuilder::new(bits.len());
+        builder.append_slice(bits);
+        IrNulls::from_valid_bits(builder.finish_bitmap())
+    }
+
+    fn ir_i32(values: Vec<i32>) -> IrColumn {
+        let len = values.len();
+        IrColumn::new(C::Int32(Values::Owned(values)), 0, len, None).unwrap()
+    }
+
+    #[test]
+    fn ir_compact_boolean_and_struct_keep_separate_validity() {
+        use par1_ir::schema::Field;
+
+        let bits: Vec<_> = (0..141).map(|i| i % 3 == 1).collect();
+        let mut builder = BitBufferBuilder::new(bits.len());
+        builder.append_slice(&bits);
+        let child_nulls: Vec<_> = (0..137).map(|i| i % 5 != 2).collect();
+        let child = IrColumn::new(
+            C::Boolean(Values::Owned(builder.into_vec())),
+            4,
+            133,
+            Some(ir_validity(&child_nulls).slice(3, 133).unwrap()),
+        )
+        .unwrap();
+        let parent_nulls: Vec<_> = (0..140).map(|i| i % 7 != 3).collect();
+        let source = IrColumn::new(
+            C::Struct(vec![child]),
+            2,
+            130,
+            Some(ir_validity(&parent_nulls).slice(9, 130).unwrap()),
+        )
+        .unwrap();
+        let ty = D::Struct(vec![Field::new("flag", D::Boolean, true)]);
+        let pick = selection((0..130).map(|i| i % 4 != 1).collect());
+        let out = compact_column(source, &ty, &pick).unwrap();
+        let C::Struct(children) = out.data() else {
+            panic!("expected struct")
+        };
+        let C::Boolean(values) = children[0].data() else {
+            panic!("expected Boolean")
+        };
+        let parent_valid = out.nulls().unwrap().mask();
+        let child_valid = children[0].nulls().unwrap().mask();
+        for (output, input) in pick.selected_indices().enumerate() {
+            assert_eq!(
+                par1_ir::bit::get_bit(values.bytes(), output),
+                bits[6 + input]
+            );
+            assert_eq!(parent_valid.is_valid(output), parent_nulls[9 + input]);
+            assert_eq!(child_valid.is_valid(output), child_nulls[5 + input]);
+        }
+    }
+
+    #[test]
+    fn ir_compact_list_views_and_fixed_size_lists_follow_child_windows() {
+        use par1_ir::schema::Field;
+
+        let pick = selection(vec![true, false, true]);
+        let field = Box::new(Field::new("item", D::Int32, true));
+        let fixed = IrColumn::new(
+            C::FixedSizeList {
+                size: 2,
+                child: Box::new(ir_i32((0..8).collect())),
+            },
+            1,
+            3,
+            None,
+        )
+        .unwrap();
+        let fixed = compact_column(fixed, &D::FixedSizeList(field.clone(), 2), &pick).unwrap();
+        let C::FixedSizeList { child, .. } = fixed.data() else {
+            panic!("expected fixed-size list")
+        };
+        let C::Int32(values) = child.data() else {
+            panic!("expected Int32")
+        };
+        assert_eq!(values.as_slice().unwrap(), &[2, 3, 6, 7]);
+
+        let views = IrColumn::new(
+            C::List {
+                offsets: Offsets::I32(Values::Owned(vec![0, 3, 0, 2])),
+                sizes: Some(Offsets::I32(Values::Owned(vec![1, 2, 1, 3]))),
+                child: Box::new(ir_i32((0..5).collect())),
+            },
+            1,
+            3,
+            None,
+        )
+        .unwrap();
+        let views = compact_column(views, &D::ListView(field), &pick).unwrap();
+        let C::List {
+            offsets,
+            sizes,
+            child,
+        } = views.data()
+        else {
+            panic!("expected list view")
+        };
+        assert_eq!(offsets.get(1).unwrap(), Some(2));
+        assert_eq!(sizes.as_ref().unwrap().get(1).unwrap(), Some(3));
+        let C::Int32(values) = child.data() else {
+            panic!("expected Int32")
+        };
+        assert_eq!(values.as_slice().unwrap(), &[3, 4, 2, 3, 4]);
+    }
+
+    #[test]
+    fn ir_compact_map_rebases_a_sliced_parent_and_keeps_nulls() {
+        use par1_ir::schema::Field;
+
+        let entries_ty = D::Struct(vec![
+            Field::new("key", D::Int32, false),
+            Field::new("value", D::Int32, true),
+        ]);
+        let ty = D::Map(Box::new(Field::new("entries", entries_ty, false)), false);
+        let entries = IrColumn::new(
+            C::Struct(vec![ir_i32((0..7).collect()), ir_i32((10..17).collect())]),
+            1,
+            6,
+            None,
+        )
+        .unwrap();
+        let map = IrColumn::new(
+            C::List {
+                offsets: Offsets::I32(Values::Owned(vec![0, 1, 3, 4, 6])),
+                sizes: None,
+                child: Box::new(entries),
+            },
+            1,
+            3,
+            Some(ir_validity(&[true, true, false])),
+        )
+        .unwrap();
+        let out = compact_column(map, &ty, &selection(vec![true, false, true])).unwrap();
+        out.validate_layout(&ty).unwrap();
+        assert!(!out.nulls().unwrap().mask().is_valid(1));
+        let C::List { offsets, child, .. } = out.data() else {
+            panic!("expected map")
+        };
+        assert!(
+            (0..3)
+                .map(|i| offsets.get(i).unwrap().unwrap())
+                .eq([0, 2, 4])
+        );
+        let C::Struct(entries) = child.data() else {
+            panic!("expected entries")
+        };
+        let C::Int32(keys) = entries[0].data() else {
+            panic!("expected keys")
+        };
+        assert_eq!(keys.as_slice().unwrap(), &[2, 3, 5, 6]);
+    }
+
     #[test]
     fn ir_scalar_compaction_keeps_bits_and_independent_validity_offset() {
         let floats: Vec<_> = (0..160)
@@ -675,6 +830,12 @@ mod tests {
         let empty = compact_shared_column(&run, &D::Int64, &WindowSelection::None(2)).unwrap();
         assert!(empty.is_empty());
         empty.validate_layout(&D::Int64).unwrap();
+        let owned = IrColumn::new_empty(&D::Int64).unwrap();
+        assert!(
+            compact_shared_column(&owned, &D::Int64, &WindowSelection::All(0))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -781,19 +942,19 @@ mod tests {
             },
             1,
             5,
-            None,
+            Some(ir_validity(&[true, false, true, false, true])),
         )
         .unwrap();
-        let fields = vec![Field::new("dict", ty, false)];
+        let fields = vec![Field::new("dict", ty, true)];
         let record = IrColumn::new(C::Struct(vec![dictionary]), 1, 4, None).unwrap();
         let child = Box::new(record);
         let lists = IrColumn::new(
             C::List {
-                offsets: Offsets::I32(Values::Owned(vec![0, 1, 2, 4])),
+                offsets: Offsets::I32(Values::Owned(vec![0, 0, 1, 2, 4])),
                 sizes: None,
                 child,
             },
-            0,
+            1,
             3,
             None,
         )
@@ -820,6 +981,13 @@ mod tests {
             panic!("expected dictionary")
         };
         assert!(Arc::ptr_eq(actual, &values));
+        assert!(children[0].nulls().is_none());
+        let validity = keys.nulls().unwrap().mask();
+        assert!(
+            (0..3)
+                .map(|i| validity.is_valid(i))
+                .eq([false, false, true])
+        );
         let C::UInt8(keys) = keys.data() else {
             panic!("expected keys")
         };
