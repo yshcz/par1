@@ -1,16 +1,7 @@
-//! Small-batch coalescing for native columns and Arrow arrays.
+//! Small-batch coalescing for native columns.
 
 use std::sync::Arc;
 
-use arrow_array::cast::AsArray;
-use arrow_array::types::*;
-use arrow_array::{
-    Array, ArrayRef, DictionaryArray, NullArray, PrimitiveArray, RecordBatch, RecordBatchOptions,
-    StructArray, downcast_dictionary_array, make_array,
-};
-use arrow_buffer::{ArrowNativeType, BooleanBufferBuilder, NullBuffer};
-use arrow_data::transform::MutableArrayData;
-use arrow_schema::{DataType, SchemaRef};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::{ColumnData as C, Offsets, Scalar, Values};
@@ -29,8 +20,76 @@ fn sum_rows(lengths: impl IntoIterator<Item = usize>) -> Result<usize> {
     })
 }
 
+/// Estimates retained buffer bytes in a batch without scanning its rows.
+/// As with the array-size budget, a shared allocation is charged to each
+/// column that retains it. This is conservative across coalesced windows.
+pub(crate) fn retained_batch_bytes(batch: &IrBatch) -> usize {
+    sum_bytes(batch.columns().iter().map(retained_column_bytes))
+}
+
+fn sum_bytes(counts: impl Iterator<Item = usize>) -> usize {
+    counts.fold(0, usize::saturating_add)
+}
+
+fn values_bytes<T>(values: &Values<T>) -> usize {
+    match values {
+        Values::Owned(v) => v.capacity().saturating_mul(size_of::<T>()),
+        Values::Shared(b) => b.allocation_size(),
+    }
+}
+
+fn offsets_bytes(offsets: &Offsets) -> usize {
+    match offsets {
+        Offsets::I32(v) => values_bytes(v),
+        Offsets::I64(v) => values_bytes(v),
+    }
+}
+
+fn retained_column_bytes(col: &IrColumn) -> usize {
+    let bytes = match col.data() {
+        C::Null => 0,
+        C::Boolean(v) | C::UInt8(v) | C::FixedSizeBinary { values: v, .. } => values_bytes(v),
+        C::Int8(v) => values_bytes(v),
+        C::Int16(v) => values_bytes(v),
+        C::Int32(v) | C::YearMonth(v) => values_bytes(v),
+        C::Int64(v) => values_bytes(v),
+        C::UInt16(v) | C::Float16(v) => values_bytes(v),
+        C::UInt32(v) => values_bytes(v),
+        C::UInt64(v) => values_bytes(v),
+        C::Float32(v) => values_bytes(v),
+        C::Float64(v) => values_bytes(v),
+        C::Decimal128(v) => values_bytes(v),
+        C::Decimal256(v) => values_bytes(v),
+        C::DayTime(v) => values_bytes(v),
+        C::MonthDayNano(v) => values_bytes(v),
+        C::Binary { offsets, values } => {
+            offsets_bytes(offsets).saturating_add(values_bytes(values))
+        }
+        C::View { views, buffers } => {
+            values_bytes(views).saturating_add(sum_bytes(buffers.iter().map(values_bytes)))
+        }
+        C::Struct(children) => sum_bytes(children.iter().map(retained_column_bytes)),
+        C::List {
+            offsets,
+            sizes,
+            child,
+        } => offsets_bytes(offsets)
+            .saturating_add(sizes.as_ref().map_or(0, offsets_bytes))
+            .saturating_add(retained_column_bytes(child)),
+        C::FixedSizeList { child, .. } => retained_column_bytes(child),
+        C::Dictionary { keys, values } => {
+            retained_column_bytes(keys).saturating_add(retained_column_bytes(values))
+        }
+        C::RunEndEncoded { run_ends, values } => {
+            retained_column_bytes(run_ends).saturating_add(retained_column_bytes(values))
+        }
+    };
+    bytes
+        .saturating_add(size_of::<IrColumn>())
+        .saturating_add(col.nulls().map_or(0, |n| values_bytes(n.bits())))
+}
+
 /// Concatenates batches without duplicating a single batch's owned buffers.
-#[cfg_attr(not(test), expect(dead_code))] // Used when the row-group decoder produces native batches.
 pub(crate) fn concat_ir_batches(
     schema: &Arc<Schema>,
     mut batches: Vec<IrBatch>,
@@ -488,12 +547,10 @@ where
 
 /// Running representability bounds for native coalescing. Each check walks
 /// only the incoming batch's column tree, not its rows or earlier batches.
-#[cfg_attr(not(test), expect(dead_code))] // Used when the decoder produces native batches.
 pub(crate) struct IrCoalesceBudget {
     columns: Vec<IrBudget>,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl IrCoalesceBudget {
     pub(crate) fn new(first: &IrBatch) -> Result<Self> {
         let columns = first
@@ -742,396 +799,6 @@ fn offset_max(offsets: &Offsets) -> usize {
         Offsets::I32(_) => <i32 as Offset>::MAX_OFFSET,
         Offsets::I64(_) => <i64 as Offset>::MAX_OFFSET,
     }
-}
-
-/// Running totals that decide whether one more batch can join the batches
-/// already accumulated for coalescing without overflowing 32-bit offsets
-/// (`Utf8`/`Binary`/`List`/`Map`) or the key range of a `Dictionary` with
-/// 8- or 16-bit keys (including inside nested containers).
-///
-/// Built from the first accumulated batch and updated with each batch that
-/// joins, so each check costs one pass over the incoming batch's column
-/// tree instead of a rescan of everything accumulated so far.
-pub(crate) struct CoalesceBudget {
-    columns: Vec<Budget>,
-}
-
-impl CoalesceBudget {
-    pub(crate) fn new(first: &RecordBatch) -> Self {
-        Self {
-            columns: first
-                .columns()
-                .iter()
-                .map(|c| Budget::new(c.as_ref()))
-                .collect(),
-        }
-    }
-
-    /// Whether `next` can be coalesced with every batch added so far.
-    pub(crate) fn admits(&self, next: &RecordBatch) -> bool {
-        self.columns
-            .iter()
-            .zip(next.columns())
-            .all(|(budget, col)| budget.admits(col.as_ref()))
-    }
-
-    /// Records `next` as accumulated. Call only after [`Self::admits`].
-    pub(crate) fn add(&mut self, next: &RecordBatch) {
-        for (budget, col) in self.columns.iter_mut().zip(next.columns()) {
-            budget.add(col.as_ref());
-        }
-    }
-}
-
-enum Budget {
-    /// No limit applies to this array or anything under it.
-    Unbounded,
-    /// Bounded offsets spanning `total` child items, with the child's own
-    /// budget for lists and maps.
-    Offsets {
-        total: usize,
-        max: usize,
-        child: Option<Box<Budget>>,
-    },
-    /// A dictionary whose keys address at most `max_keys` values. While
-    /// every batch shares `values`, the batches keep sharing one dictionary
-    /// and no limit applies.
-    Dictionary {
-        max_keys: usize,
-        values: ArrayRef,
-        shared: bool,
-        total: usize,
-    },
-    Struct(Vec<Budget>),
-    /// `LargeList`/`FixedSizeList`: only the values carry a limit.
-    Values(Box<Budget>),
-}
-
-impl Budget {
-    fn new(array: &dyn Array) -> Self {
-        Self::new_weighted(array, 1)
-    }
-
-    fn new_weighted(array: &dyn Array, weight: usize) -> Self {
-        match array.data_type() {
-            DataType::Utf8 | DataType::Binary => Self::Offsets {
-                total: offsets_span(array).saturating_mul(weight),
-                max: i32::MAX as usize,
-                child: None,
-            },
-            DataType::List(_)
-            | DataType::Map(_, _)
-            | DataType::ListView(_)
-            | DataType::LargeListView(_) => Self::Offsets {
-                total: offsets_span(array).saturating_mul(weight),
-                max: if matches!(array.data_type(), DataType::LargeListView(_)) {
-                    <i64 as Offset>::MAX_OFFSET
-                } else {
-                    i32::MAX as usize
-                },
-                child: Some(Box::new(Self::new_weighted(
-                    nested_values(array),
-                    child_weight(array, weight),
-                ))),
-            },
-            DataType::Dictionary(key_type, _) => {
-                let max_keys = match key_type.as_ref() {
-                    DataType::Int8 => i8::MAX as usize,
-                    DataType::UInt8 => u8::MAX as usize,
-                    DataType::Int16 => i16::MAX as usize,
-                    DataType::UInt16 => u16::MAX as usize,
-                    _ => return Self::Unbounded,
-                };
-                let values = Arc::clone(array.as_any_dictionary().values());
-                Self::Dictionary {
-                    max_keys,
-                    total: values.len().saturating_mul(weight),
-                    values,
-                    shared: true,
-                }
-            }
-            DataType::Struct(_) => Self::Struct(
-                array
-                    .as_any()
-                    .downcast_ref::<StructArray>()
-                    .expect("StructArray downcast")
-                    .columns()
-                    .iter()
-                    .map(|c| Self::new_weighted(c.as_ref(), weight))
-                    .collect(),
-            ),
-            DataType::LargeList(_) | DataType::FixedSizeList(_, _) => {
-                Self::Values(Box::new(Self::new_weighted(nested_values(array), weight)))
-            }
-            _ => Self::Unbounded,
-        }
-    }
-
-    fn admits(&self, next: &dyn Array) -> bool {
-        self.admits_weighted(next, 1)
-    }
-
-    fn admits_weighted(&self, next: &dyn Array, weight: usize) -> bool {
-        match self {
-            Self::Unbounded => true,
-            Self::Offsets { total, max, child } => {
-                total.saturating_add(offsets_span(next).saturating_mul(weight)) <= *max
-                    && child.as_ref().is_none_or(|c| {
-                        c.admits_weighted(nested_values(next), child_weight(next, weight))
-                    })
-            }
-            Self::Dictionary {
-                max_keys,
-                values,
-                shared,
-                total,
-            } => {
-                let next_values = next.as_any_dictionary().values();
-                (*shared && Arc::ptr_eq(values, next_values))
-                    || total.saturating_add(next_values.len().saturating_mul(weight)) <= *max_keys
-            }
-            Self::Struct(children) => {
-                let next = next
-                    .as_any()
-                    .downcast_ref::<StructArray>()
-                    .expect("StructArray downcast");
-                children
-                    .iter()
-                    .zip(next.columns())
-                    .all(|(c, col)| c.admits_weighted(col.as_ref(), weight))
-            }
-            Self::Values(child) => child.admits_weighted(nested_values(next), weight),
-        }
-    }
-
-    fn add(&mut self, next: &dyn Array) {
-        self.add_weighted(next, 1);
-    }
-
-    fn add_weighted(&mut self, next: &dyn Array, weight: usize) {
-        match self {
-            Self::Unbounded => {}
-            Self::Offsets { total, child, .. } => {
-                *total = total.saturating_add(offsets_span(next).saturating_mul(weight));
-                if let Some(c) = child {
-                    c.add_weighted(nested_values(next), child_weight(next, weight));
-                }
-            }
-            Self::Dictionary {
-                values,
-                shared,
-                total,
-                ..
-            } => {
-                let next_values = next.as_any_dictionary().values();
-                *shared = *shared && Arc::ptr_eq(values, next_values);
-                *total = total.saturating_add(next_values.len().saturating_mul(weight));
-            }
-            Self::Struct(children) => {
-                let next = next
-                    .as_any()
-                    .downcast_ref::<StructArray>()
-                    .expect("StructArray downcast");
-                for (c, col) in children.iter_mut().zip(next.columns()) {
-                    c.add_weighted(col.as_ref(), weight);
-                }
-            }
-            Self::Values(child) => child.add_weighted(nested_values(next), weight),
-        }
-    }
-}
-
-/// The Arrow array transform copies one child range per list view. Each
-/// range may cover the entire child, including when views overlap.
-fn child_weight(array: &dyn Array, weight: usize) -> usize {
-    match array.data_type() {
-        DataType::ListView(_) | DataType::LargeListView(_) => weight.saturating_mul(array.len()),
-        _ => weight,
-    }
-}
-
-/// Number of child items spanned by adjacent offsets, or an upper bound
-/// on the number copied by the Arrow array transform for a list view.
-fn offsets_span(array: &dyn Array) -> usize {
-    let offsets: &[i32] = match array.data_type() {
-        DataType::Utf8 => array.as_string::<i32>().value_offsets(),
-        DataType::Binary => array.as_binary::<i32>().value_offsets(),
-        DataType::List(_) => array.as_list::<i32>().value_offsets(),
-        DataType::Map(_, _) => array.as_map().value_offsets(),
-        DataType::ListView(_) | DataType::LargeListView(_) => {
-            return child_weight(array, 1).saturating_mul(nested_values(array).len());
-        }
-        _ => unreachable!("offsets_span on {}", array.data_type()),
-    };
-    offsets
-        .last()
-        .zip(offsets.first())
-        .map_or(0, |(&end, &start)| (end - start).max(0) as usize)
-}
-
-/// The child array of a list, list view, or map (its entries struct).
-fn nested_values(array: &dyn Array) -> &dyn Array {
-    match array.data_type() {
-        DataType::List(_) => array.as_list::<i32>().values().as_ref(),
-        DataType::LargeList(_) => array.as_list::<i64>().values().as_ref(),
-        DataType::ListView(_) => array
-            .as_any()
-            .downcast_ref::<arrow_array::ListViewArray>()
-            .expect("ListViewArray downcast")
-            .values()
-            .as_ref(),
-        DataType::LargeListView(_) => array
-            .as_any()
-            .downcast_ref::<arrow_array::LargeListViewArray>()
-            .expect("LargeListViewArray downcast")
-            .values()
-            .as_ref(),
-        DataType::FixedSizeList(_, _) => array.as_fixed_size_list().values().as_ref(),
-        DataType::Map(_, _) => array.as_map().entries(),
-        _ => unreachable!("nested_values on {}", array.data_type()),
-    }
-}
-
-/// Concatenates one or more [`RecordBatch`]es sharing `schema` into a single
-/// [`RecordBatch`].
-pub(crate) fn concat_record_batches(
-    schema: &SchemaRef,
-    batches: &[RecordBatch],
-) -> Result<RecordBatch> {
-    debug_assert!(!batches.is_empty());
-    if batches.len() == 1 {
-        return Ok(batches[0].clone());
-    }
-    if schema.fields().is_empty() {
-        let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        let options = RecordBatchOptions::new().with_row_count(Some(total));
-        return RecordBatch::try_new_with_options(Arc::clone(schema), Vec::new(), &options)
-            .map_err(|e| ParquetError::General(format!("Cannot assemble record batch: {e}")));
-    }
-    let mut columns = Vec::with_capacity(schema.fields().len());
-    for c in 0..schema.fields().len() {
-        let parts: Vec<ArrayRef> = batches.iter().map(|b| Arc::clone(b.column(c))).collect();
-        columns.push(concat_arrays(&parts)?);
-    }
-    RecordBatch::try_new(Arc::clone(schema), columns)
-        .map_err(|e| ParquetError::General(format!("Cannot assemble record batch: {e}")))
-}
-
-/// Concatenates one or more arrays of identical data type.
-fn concat_arrays(arrays: &[ArrayRef]) -> Result<ArrayRef> {
-    if arrays.len() == 1 {
-        return Ok(Arc::clone(&arrays[0]));
-    }
-    match arrays[0].data_type() {
-        DataType::Null => {
-            let total: usize = arrays.iter().map(|a| a.len()).sum();
-            Ok(Arc::new(NullArray::new(total)))
-        }
-        DataType::Struct(fields) => {
-            let total: usize = arrays.iter().map(|a| a.len()).sum();
-            let any_nulls = arrays.iter().any(|a| a.nulls().is_some());
-            let nulls = any_nulls.then(|| {
-                let mut b = BooleanBufferBuilder::new(total);
-                for a in arrays {
-                    match a.nulls() {
-                        Some(n) => b.append_buffer(n.inner()),
-                        None => b.append_n(a.len(), true),
-                    }
-                }
-                NullBuffer::new(b.finish())
-            });
-            let mut children = Vec::with_capacity(fields.len());
-            for c in 0..fields.len() {
-                let parts: Vec<ArrayRef> = arrays
-                    .iter()
-                    .map(|a| {
-                        Arc::clone(
-                            a.as_any()
-                                .downcast_ref::<StructArray>()
-                                .expect("StructArray downcast")
-                                .column(c),
-                        )
-                    })
-                    .collect();
-                children.push(concat_arrays(&parts)?);
-            }
-            let out = StructArray::try_new(fields.clone(), children, nulls)
-                .map_err(|e| ParquetError::General(format!("Cannot concat StructArray: {e}")))?;
-            Ok(Arc::new(out))
-        }
-        DataType::Dictionary(_, _) => {
-            let first = &arrays[0];
-            downcast_dictionary_array! {
-                first => concat_dict(first, arrays),
-                _ => unreachable!("matched a dictionary type"),
-            }
-        }
-        _ => {
-            let array_data: Vec<_> = arrays.iter().map(|a| a.to_data()).collect();
-            let refs: Vec<&_> = array_data.iter().collect();
-            let total: usize = arrays.iter().map(|a| a.len()).sum();
-            let mut mutable = MutableArrayData::try_new(refs, false, total)
-                .map_err(|e| ParquetError::General(format!("Cannot concat arrays: {e}")))?;
-            for (idx, a) in arrays.iter().enumerate() {
-                mutable
-                    .try_extend(idx, 0, a.len())
-                    .map_err(|e| ParquetError::General(format!("Cannot concat arrays: {e}")))?;
-            }
-            Ok(make_array(mutable.freeze()))
-        }
-    }
-}
-
-/// Concatenates `arrays`, dictionaries of the key type of `first`, their
-/// first element.
-fn concat_dict<K: ArrowDictionaryKeyType>(
-    first: &DictionaryArray<K>,
-    arrays: &[ArrayRef],
-) -> Result<ArrayRef> {
-    let dicts: Vec<&DictionaryArray<K>> = arrays.iter().map(|a| a.as_dictionary()).collect();
-    let shared = dicts
-        .iter()
-        .all(|d| Arc::ptr_eq(d.values(), first.values()));
-    if shared {
-        let key_parts: Vec<ArrayRef> = dicts
-            .iter()
-            .map(|d| Arc::new(d.keys().clone()) as ArrayRef)
-            .collect();
-        let keys_ref = concat_arrays(&key_parts)?;
-        let keys = keys_ref
-            .as_any()
-            .downcast_ref::<PrimitiveArray<K>>()
-            .expect("PrimitiveArray downcast")
-            .clone();
-        let out = DictionaryArray::<K>::try_new(keys, Arc::clone(dicts[0].values()))
-            .map_err(|e| ParquetError::General(format!("Cannot concat DictionaryArray: {e}")))?;
-        return Ok(Arc::new(out));
-    }
-
-    let total_rows: usize = dicts.iter().map(|d| d.len()).sum();
-    let val_parts: Vec<ArrayRef> = dicts.iter().map(|d| Arc::clone(d.values())).collect();
-    let combined_values = concat_arrays(&val_parts)?;
-
-    let mut keys: Vec<Option<K::Native>> = Vec::with_capacity(total_rows);
-    let mut val_offset = 0usize;
-    for d in &dicts {
-        for i in 0..d.len() {
-            if d.is_null(i) {
-                keys.push(None);
-            } else {
-                let k = d.keys().value(i).as_usize() + val_offset;
-                let native = K::Native::from_usize(k).ok_or_else(|| {
-                    ParquetError::General(format!("Dictionary key {k} overflows key type"))
-                })?;
-                keys.push(Some(native));
-            }
-        }
-        val_offset += d.values().len();
-    }
-    let key_array = PrimitiveArray::<K>::from_iter(keys);
-    let out = DictionaryArray::<K>::try_new(key_array, combined_values)
-        .map_err(|e| ParquetError::General(format!("Cannot concat DictionaryArray: {e}")))?;
-    Ok(Arc::new(out))
 }
 
 #[cfg(test)]
@@ -1477,97 +1144,5 @@ mod ir_tests {
         assert!(budget.admits(&last_two));
         budget.add(&last_two).unwrap();
         assert!(!budget.admits(&last_two));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use arrow_array::{Int32Array, StringArray, UInt8Array};
-
-    #[test]
-    fn compact_arrow_list_view_budget_bounds_overlap_and_nested_offsets() {
-        use arrow_array::{LargeListViewArray, ListArray, ListViewArray};
-        use arrow_buffer::OffsetBuffer;
-
-        let leaf = Arc::new(Field::new("null", DataType::Null, true));
-        let width = i32::MAX / 2 + 1;
-        let child: ArrayRef = Arc::new(NullArray::new(width as usize));
-        let view = ListViewArray::new(
-            Arc::clone(&leaf),
-            vec![0].into(),
-            vec![width].into(),
-            Arc::clone(&child),
-            None,
-        );
-        let budget = Budget::new(&view);
-        assert!(!budget.admits(&view));
-
-        let lists = ListArray::new(leaf, OffsetBuffer::new(vec![0, width].into()), child, None);
-        let field = Arc::new(Field::new("list", lists.data_type().clone(), false));
-        let lists: ArrayRef = Arc::new(lists);
-        let view = LargeListViewArray::new(field, vec![0].into(), vec![1].into(), lists, None);
-        let budget = Budget::new(&view);
-        // The outer i64 offsets fit, but the child's i32 offsets cannot.
-        assert!(!budget.admits(&view));
-    }
-    use arrow_schema::{Field, Schema};
-
-    use super::*;
-
-    fn dict_batch(keys: UInt8Array, values: &ArrayRef) -> RecordBatch {
-        let dict: ArrayRef =
-            Arc::new(DictionaryArray::<UInt8Type>::try_new(keys, Arc::clone(values)).unwrap());
-        let wrapped: ArrayRef = Arc::new(StructArray::from(vec![(
-            Arc::new(Field::new("d", dict.data_type().clone(), false)),
-            Arc::clone(&dict),
-        )]));
-        let schema = Schema::new(vec![
-            Field::new("d", dict.data_type().clone(), false),
-            Field::new("s", wrapped.data_type().clone(), false),
-        ]);
-        RecordBatch::try_new(Arc::new(schema), vec![dict, wrapped]).unwrap()
-    }
-
-    fn values(n: usize) -> ArrayRef {
-        Arc::new(StringArray::from_iter_values((0..n).map(|i| i.to_string())))
-    }
-
-    #[test]
-    fn budget_tracks_small_dictionary_keys_across_batches() {
-        let keys = || UInt8Array::from(vec![0u8, 0]);
-        let shared = values(200);
-        let first = dict_batch(keys(), &shared);
-        let mut budget = CoalesceBudget::new(&first);
-
-        // A distinct dictionary must fit the key range together with every
-        // value accumulated so far: 200 + 55 fits a `u8` key, one more not.
-        assert!(budget.admits(&dict_batch(keys(), &values(55))));
-        assert!(!budget.admits(&dict_batch(keys(), &values(56))));
-
-        // Batches sharing one dictionary never run out of keys, but they
-        // still count against a later distinct one.
-        for _ in 0..3 {
-            let next = dict_batch(keys(), &shared);
-            assert!(budget.admits(&next));
-            budget.add(&next);
-        }
-        assert!(!budget.admits(&dict_batch(keys(), &values(1))));
-        budget.add(&dict_batch(keys(), &values(1)));
-        assert!(!budget.admits(&dict_batch(keys(), &shared)));
-    }
-
-    #[test]
-    fn budget_ignores_unbounded_columns() {
-        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
-        let batch = |n: i32| {
-            RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![Arc::new(Int32Array::from_iter_values(0..n))],
-            )
-            .unwrap()
-        };
-        let mut budget = CoalesceBudget::new(&batch(10));
-        budget.add(&batch(1000));
-        assert!(budget.admits(&batch(1000)));
     }
 }

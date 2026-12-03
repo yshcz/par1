@@ -8,9 +8,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arrow_array::RecordBatch;
-use arrow_array::RecordBatchOptions;
 use arrow_schema::{DataType, SchemaRef};
-use par1_arrow::{convert::ArrowColumnConverter, type_from_arrow_checked};
+use par1_arrow::{convert::ArrowBatchConverter, type_from_arrow_checked};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::RowGroupMetaData;
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
@@ -21,7 +20,7 @@ use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls};
 use super::adaptive::{
     AdaptiveFeedback, ColdFilterKey, FilterFeedback, cold_filter_keys, rank_adaptive_filters,
 };
-use super::compact::{CoalesceBudget, concat_record_batches};
+use super::compact::{IrCoalesceBudget, concat_ir_batches, retained_batch_bytes};
 use super::ranges::pages_for_row_range;
 use super::{DecodeMetrics, FilterMetrics, RowGroupReport};
 use crate::column::{
@@ -481,6 +480,7 @@ pub(crate) struct RowGroupPlan {
     pub(crate) row_group: usize,
     pub(crate) selection: RowSelection,
     pub(crate) schema: SchemaRef,
+    pub(crate) ir_schema: Arc<IrSchema>,
     pub(crate) columns: Arc<[DecodeColumn]>,
     pub(crate) output_columns: usize,
     pub(crate) chunks: HashMap<usize, RowGroupChunk>,
@@ -584,8 +584,9 @@ pub struct RowGroupDecoder {
     state: Columns,
     /// Ready batches buffered from coalescing overflow or pre-resolution for
     /// `poll_row_group()`, paired with the RG-local cursor after each batch.
-    ready_batches: VecDeque<(RecordBatch, usize)>,
-    output_converters: Vec<ArrowColumnConverter>,
+    ready_batches: VecDeque<(IrBatch, usize)>,
+    ir_schema: Arc<IrSchema>,
+    arrow_converter: Option<ArrowBatchConverter>,
     /// Compressed bytes held by this decoder, for memory accounting.
     chunk_bytes: u64,
     /// Validated `OffsetIndex`es of active indexed leaves so window extraction
@@ -657,10 +658,7 @@ impl RowGroupDecoder {
             &plan.chunks,
         );
         let window_rows = plan.window_rows.max(1);
-        let output_converters = plan.columns[..plan.output_columns]
-            .iter()
-            .map(|col| ArrowColumnConverter::new(col.data_type.clone()))
-            .collect();
+
         Self {
             row_group: plan.row_group,
             row_range,
@@ -699,7 +697,8 @@ impl RowGroupDecoder {
             },
             state: Columns::Chunks(plan.chunks),
             ready_batches: VecDeque::new(),
-            output_converters,
+            ir_schema: plan.ir_schema,
+            arrow_converter: None,
             chunk_bytes,
             leaf_page_indexes: plan.leaf_page_indexes,
             payload_page_trackers,
@@ -753,6 +752,9 @@ impl RowGroupDecoder {
         let mut decoder = Self::new_plan(RowGroupPlan {
             row_group: 0,
             selection: RowSelection::all(len),
+            ir_schema: Arc::new(
+                par1_arrow::schema_from_arrow(&schema).expect("native test schema"),
+            ),
             schema,
             columns,
             output_columns: col_count,
@@ -891,7 +893,7 @@ impl RowGroupDecoder {
     pub(crate) fn ready_rows(&self) -> usize {
         self.ready_batches
             .iter()
-            .map(|(b, _)| b.num_rows())
+            .map(|(b, _)| b.row_count())
             .sum::<usize>()
             + self.carried_proj_none_rows
     }
@@ -1010,11 +1012,11 @@ impl RowGroupDecoder {
                 if keep == 0 {
                     break;
                 }
-                if batch.num_rows() <= keep {
-                    keep -= batch.num_rows();
+                if batch.row_count() <= keep {
+                    keep -= batch.row_count();
                     trimmed.push_back((batch, end_pos));
                 } else {
-                    trimmed.push_back((batch.slice(0, keep), end_pos));
+                    trimmed.push_back((batch.slice(0, keep).expect("trim fits batch"), end_pos));
                     keep = 0;
                 }
             }
@@ -1049,7 +1051,7 @@ impl RowGroupDecoder {
     /// offset/limit to `FileDecoder`.
     pub(crate) fn resolve_remaining_for_handoff(&mut self) -> Result<()> {
         let mut resolved = VecDeque::new();
-        while let Some(batch_res) = self.next() {
+        while let Some(batch_res) = self.next_ir_batch() {
             let batch = batch_res?;
             resolved.push_back((batch, self.emitted_rg_end));
         }
@@ -1325,14 +1327,26 @@ impl RowGroupDecoder {
     }
 
     /// Pops the next buffered ready batch, updating emission counters.
-    pub(crate) fn pop_ready_batch(&mut self) -> Option<RecordBatch> {
-        let (batch, rg_end) = self.ready_batches.pop_front()?;
-        let rows = batch.num_rows();
+    pub(crate) fn pop_ready_batch(&mut self) -> Result<Option<RecordBatch>> {
+        let Some((batch, rg_end)) = self.ready_batches.pop_front() else {
+            return Ok(None);
+        };
+        let rows = batch.row_count();
         self.rows_emitted += rows;
         self.total_emitted_ever += rows;
         self.emitted_rg_end = self.emitted_rg_end.max(rg_end);
         self.metrics.rows_emitted += rows as u64;
-        Some(batch)
+        self.arrow_batch(batch).map(Some)
+    }
+
+    fn arrow_batch(&mut self, batch: IrBatch) -> Result<RecordBatch> {
+        let converter = match &mut self.arrow_converter {
+            Some(converter) => converter,
+            slot @ None => slot.insert(ArrowBatchConverter::try_new(Arc::clone(&self.ir_schema))?),
+        };
+        // SAFETY: emission validates row counts and required fields; decoding
+        // and compaction preserve validated offsets, UTF-8, and keys.
+        unsafe { converter.convert_trusted(batch) }
     }
 
     /// Pulls the next window for incremental `FilterFirst` execution (skipping
@@ -1561,38 +1575,36 @@ impl RowGroupDecoder {
 
         let batch = self.emit_window(win, &emit_sel, skip_off, take_n, survivors)?;
 
-        let out = if batch.num_rows() > self.batch_size {
-            let head = batch.slice(0, self.batch_size);
-            let tail = batch.slice(self.batch_size, batch.num_rows() - self.batch_size);
+        let out = if batch.row_count() > self.batch_size {
+            let (head, tail) = split_batch(batch, self.batch_size)?;
             self.ready_batches.push_back((tail, window_rg_end));
             head
         } else {
             batch
         };
-        let rows = out.num_rows();
+        let rows = out.row_count();
         self.rows_emitted += rows;
         self.total_emitted_ever += rows;
         self.emitted_rg_end = self.emitted_rg_end.max(window_rg_end);
         self.metrics.rows_emitted += rows as u64;
-        Ok(Some(out))
+        self.arrow_batch(out).map(Some)
     }
 
-    /// Takes decoded columns, compacts them once, and adapts the selected
-    /// windows to the current Arrow batch boundary.
+    /// Takes decoded columns and compacts them once into a native batch.
     fn emit_window(
-        &mut self,
+        &self,
         win: PendingWindow,
         selection: &WindowSelection,
         skip: usize,
         take: usize,
         survivors: usize,
-    ) -> Result<RecordBatch> {
-        let mut arrays = Vec::with_capacity(self.output_columns);
-        for ((slot, column), converter) in win
+    ) -> Result<IrBatch> {
+        let mut columns = Vec::with_capacity(self.output_columns);
+        for (slot, column) in win
             .live_columns
             .into_iter()
-            .zip(self.columns.iter())
-            .zip(&mut self.output_converters)
+            .zip(&*self.columns)
+            .take(self.output_columns)
         {
             let column = match slot {
                 LiveColumn::Materialized(col) => compact_column(col, &column.ir_type, selection)?,
@@ -1604,11 +1616,9 @@ impl RowGroupDecoder {
                     unreachable!("output column decoded before emission")
                 }
             };
-            // SAFETY: decoded columns are validated and compaction preserves
-            // their values, offsets, and dictionary bounds.
-            arrays.push(unsafe { converter.convert_trusted(column)? });
+            columns.push(column);
         }
-        RecordBatch::try_new(Arc::clone(&self.schema), arrays).map_err(arrow_error)
+        checked_batch(&self.ir_schema, columns, take)
     }
 
     /// Emits a single coalesced 0-column batch for `Projection::None` after
@@ -1621,15 +1631,12 @@ impl RowGroupDecoder {
         if rows == 0 {
             return Ok(None);
         }
-        let options = RecordBatchOptions::new().with_row_count(Some(rows));
-        let batch =
-            RecordBatch::try_new_with_options(Arc::clone(&self.schema), Vec::new(), &options)
-                .map_err(arrow_error)?;
+        let batch = IrBatch::new(Arc::clone(&self.ir_schema), Vec::new(), rows)?;
         self.rows_emitted += rows;
         self.total_emitted_ever += rows;
         self.emitted_rg_end = self.emitted_rg_end.max(rg_end);
         self.metrics.rows_emitted += rows as u64;
-        Ok(Some(batch))
+        self.arrow_batch(batch).map(Some)
     }
 
     /// Keeps the supplied bounds, preserving filter progress in any tail.
@@ -1730,10 +1737,10 @@ impl RowGroupDecoder {
         self.trim_payload_window(win, start..end);
     }
 
-    /// Produces the next non-empty [`RecordBatch`] (coalescing small surviving
+    /// Produces the next non-empty [`IrBatch`] (coalescing small surviving
     /// windows up to `self.batch_size`), or `Ok(None)` when the row group or
     /// `limit_remaining` is exhausted.
-    fn next_batch(&mut self) -> Result<Option<(RecordBatch, usize)>> {
+    fn next_batch(&mut self) -> Result<Option<(IrBatch, usize)>> {
         if let Some(ready) = self.ready_batches.pop_front() {
             return Ok(Some(ready));
         }
@@ -1741,13 +1748,7 @@ impl RowGroupDecoder {
             if self.carried_proj_none_rows > 0 {
                 let rows = std::mem::take(&mut self.carried_proj_none_rows);
                 let rg_end = self.carried_proj_none_rg_end.max(self.orig_rg_cursor);
-                let options = RecordBatchOptions::new().with_row_count(Some(rows));
-                let batch = RecordBatch::try_new_with_options(
-                    Arc::clone(&self.schema),
-                    Vec::new(),
-                    &options,
-                )
-                .map_err(arrow_error)?;
+                let batch = IrBatch::new(Arc::clone(&self.ir_schema), Vec::new(), rows)?;
                 return Ok(Some((batch, rg_end)));
             }
             return Ok(None);
@@ -1776,15 +1777,12 @@ impl RowGroupDecoder {
                 return Ok(None);
             }
             self.metrics.rows_decoded += take as u64;
-            let options = RecordBatchOptions::new().with_row_count(Some(total_rows));
-            let batch =
-                RecordBatch::try_new_with_options(Arc::clone(&self.schema), Vec::new(), &options)
-                    .map_err(arrow_error)?;
+            let batch = IrBatch::new(Arc::clone(&self.ir_schema), Vec::new(), total_rows)?;
             return Ok(Some((batch, self.row_range.end)));
         }
 
-        let mut accum: Vec<RecordBatch> = Vec::new();
-        let mut budget: Option<CoalesceBudget> = None;
+        let mut accum: Vec<IrBatch> = Vec::new();
+        let mut budget: Option<IrCoalesceBudget> = None;
         let mut accum_rows = 0usize;
         let mut accum_bytes = 0usize;
         let mut accum_rg_end = self.orig_rg_cursor.max(self.carried_proj_none_rg_end);
@@ -1875,10 +1873,9 @@ impl RowGroupDecoder {
 
             // Fast path: full-size or single-shot unfiltered batch -> return
             // immediately without copying.
-            if accum.is_empty() && (batch.num_rows() >= self.batch_size || !self.dynamic) {
-                if batch.num_rows() > self.batch_size {
-                    let head = batch.slice(0, self.batch_size);
-                    let tail = batch.slice(self.batch_size, batch.num_rows() - self.batch_size);
+            if accum.is_empty() && (batch.row_count() >= self.batch_size || !self.dynamic) {
+                if batch.row_count() > self.batch_size {
+                    let (head, tail) = split_batch(batch, self.batch_size)?;
                     self.ready_batches.push_back((tail, window_rg_end));
                     return Ok(Some((head, window_rg_end)));
                 }
@@ -1886,7 +1883,7 @@ impl RowGroupDecoder {
             }
 
             // Coalesce small surviving windows up to `self.batch_size` / `self.batch_bytes`.
-            let batch_mem = batch.get_array_memory_size();
+            let batch_mem = retained_batch_bytes(&batch);
             if let Some(budget) = &budget
                 && (!budget.admits(&batch)
                     || accum_bytes.saturating_add(batch_mem) > self.batch_bytes)
@@ -1894,19 +1891,18 @@ impl RowGroupDecoder {
                 self.ready_batches.push_back((batch, window_rg_end));
                 break;
             }
-            if accum_rows + batch.num_rows() <= self.batch_size {
-                accum_rows += batch.num_rows();
+            if accum_rows + batch.row_count() <= self.batch_size {
+                accum_rows += batch.row_count();
                 accum_bytes = accum_bytes.saturating_add(batch_mem);
                 accum_rg_end = window_rg_end;
                 match &mut budget {
-                    Some(budget) => budget.add(&batch),
-                    None => budget = Some(CoalesceBudget::new(&batch)),
+                    Some(budget) => budget.add(&batch)?,
+                    None => budget = Some(IrCoalesceBudget::new(&batch)?),
                 }
                 accum.push(batch);
             } else {
                 let need = self.batch_size - accum_rows;
-                let head = batch.slice(0, need);
-                let tail = batch.slice(need, batch.num_rows() - need);
+                let (head, tail) = split_batch(batch, need)?;
                 accum_rg_end = window_rg_end;
                 accum.push(head);
                 self.ready_batches.push_back((tail, window_rg_end));
@@ -1918,17 +1914,14 @@ impl RowGroupDecoder {
             if proj_none_rows == 0 {
                 return Ok(None);
             }
-            let options = RecordBatchOptions::new().with_row_count(Some(proj_none_rows));
-            let batch =
-                RecordBatch::try_new_with_options(Arc::clone(&self.schema), Vec::new(), &options)
-                    .map_err(arrow_error)?;
+            let batch = IrBatch::new(Arc::clone(&self.ir_schema), Vec::new(), proj_none_rows)?;
             return Ok(Some((batch, accum_rg_end)));
         }
 
         if accum.is_empty() {
             return Ok(None);
         }
-        let combined = concat_record_batches(&self.schema, &accum)?;
+        let combined = concat_ir_batches(&self.ir_schema, accum)?;
         Ok(Some((combined, accum_rg_end)))
     }
 
@@ -2991,10 +2984,13 @@ fn checked_batch(schema: &Arc<IrSchema>, columns: Vec<IrColumn>, len: usize) -> 
     Ok(IrBatch::new(Arc::clone(schema), columns, len)?)
 }
 
-/// An Arrow error assembling a batch: arrays that do not fit the schema
-/// (nulls in a column whose field is not nullable).
-fn arrow_error(e: arrow_schema::ArrowError) -> ParquetError {
-    ParquetError::General(format!("Cannot assemble a record batch: {e}"))
+fn split_batch(batch: IrBatch, at: usize) -> Result<(IrBatch, IrBatch)> {
+    let (schema, cols, rows) = batch.into_parts();
+    let (heads, tails) = cols.into_iter().map(|col| split_column(col, at)).unzip();
+    Ok((
+        IrBatch::new(Arc::clone(&schema), heads, at)?,
+        IrBatch::new(schema, tails, rows - at)?,
+    ))
 }
 
 /// The error of a column chunk that ends before the rows its footer gives.
@@ -3005,12 +3001,8 @@ fn chunk_ended(column: &DecodeColumn, row_group: usize) -> ParquetError {
     ))
 }
 
-/// Yields the row group's batches, in row order. After an error it yields
-/// nothing more.
-impl Iterator for RowGroupDecoder {
-    type Item = Result<RecordBatch>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl RowGroupDecoder {
+    fn next_ir_batch(&mut self) -> Option<Result<IrBatch>> {
         if self.is_done() {
             return None;
         }
@@ -3027,7 +3019,7 @@ impl Iterator for RowGroupDecoder {
         self.drain_page_metrics();
         match result {
             Ok(Some((batch, rg_end))) => {
-                let rows = batch.num_rows();
+                let rows = batch.row_count();
                 self.rows_emitted += rows;
                 self.total_emitted_ever += rows;
                 self.emitted_rg_end = self.emitted_rg_end.max(rg_end);
@@ -3040,5 +3032,20 @@ impl Iterator for RowGroupDecoder {
                 Some(Err(e))
             }
         }
+    }
+}
+
+/// Yields the row group's batches in row order.
+impl Iterator for RowGroupDecoder {
+    type Item = Result<RecordBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let result = self
+            .next_ir_batch()?
+            .and_then(|batch| self.arrow_batch(batch));
+        if result.is_err() {
+            self.state = Columns::Failed;
+        }
+        Some(result)
     }
 }
