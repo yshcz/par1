@@ -24,10 +24,12 @@
 
 use arrow_array::ArrayRef;
 use arrow_buffer::NullBuffer;
+use arrow_schema::DataType;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::buffer::SharedBuffer;
 use par1_ir::column::Values as Storage;
+use par1_ir::{IrColumn, IrNulls};
 use par1_kernel::dict::gather::{OffsetDictionary, ViewDictionary};
 use par1_kernel::plain::decode_bytes::{Taken, each, view_of};
 use par1_kernel::rle::HybridDecoder;
@@ -262,8 +264,12 @@ impl<O: ByteOffset> ValueDecoder for LossyOffsets<O> {
         self.inner.skip(values, n)
     }
 
-    fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        self.inner.finish(len, nulls)
+    fn arrow_type(&self) -> DataType {
+        self.inner.arrow_type()
+    }
+
+    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+        self.inner.finish_ir(len, nulls)
     }
 
     fn dictionary_indices_mut<'a, 'b>(
@@ -275,11 +281,11 @@ impl<O: ByteOffset> ValueDecoder for LossyOffsets<O> {
         }
     }
 
-    fn dictionary_array(
+    fn dictionary_column(
         &mut self,
         body: &PageBuffer,
         n: usize,
-    ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
+    ) -> Result<Option<(IrColumn, Option<Lossy>)>> {
         let saved = self.inner.max_bytes;
         self.inner.max_bytes = usize::MAX;
         let res = (|| {
@@ -295,10 +301,10 @@ impl<O: ByteOffset> ValueDecoder for LossyOffsets<O> {
             };
             let taken = self.dense(&mut values, &page, n)?;
             if taken < n {
-                let _ = self.finish(taken, None);
+                let _ = self.finish_ir(taken, None);
                 return Ok(None);
             }
-            Ok(Some((self.finish(n, None)?, None)))
+            Ok(Some((self.finish_ir(n, None)?, None)))
         })();
         self.inner.max_bytes = saved;
         res
@@ -650,8 +656,12 @@ impl ValueDecoder for LossyViews {
         self.inner.skip(values, n)
     }
 
-    fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        self.inner.finish(len, nulls)
+    fn arrow_type(&self) -> DataType {
+        self.inner.arrow_type()
+    }
+
+    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+        self.inner.finish_ir(len, nulls)
     }
 
     fn finish_selected(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
@@ -667,11 +677,11 @@ impl ValueDecoder for LossyViews {
         }
     }
 
-    fn dictionary_array(
+    fn dictionary_column(
         &mut self,
         body: &PageBuffer,
         n: usize,
-    ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
+    ) -> Result<Option<(IrColumn, Option<Lossy>)>> {
         let saved = self.inner.max_built;
         self.inner.max_built = MAX_BUILT_BYTES;
         let res = (|| {
@@ -687,10 +697,10 @@ impl ValueDecoder for LossyViews {
             };
             let taken = self.dense(&mut values, &page, n)?;
             if taken < n {
-                let _ = self.finish(taken, None);
+                let _ = self.finish_ir(taken, None);
                 return Ok(None);
             }
-            Ok(Some((self.finish(n, None)?, None)))
+            Ok(Some((self.finish_ir(n, None)?, None)))
         })();
         self.inner.max_built = saved;
         res

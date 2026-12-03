@@ -10,7 +10,6 @@ pub(super) use lossy::{LossyOffsets, LossyViews};
 use arrow_array::ArrayRef;
 use arrow_buffer::NullBuffer;
 use arrow_schema::DataType;
-use par1_arrow::convert::ArrowColumnConverter;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
@@ -555,17 +554,6 @@ pub(super) struct Offsets<O: ByteOffset> {
 }
 
 impl<O: ByteOffset> Offsets<O> {
-    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
-        let offsets = fit(std::mem::replace(&mut self.offsets, vec![O::ZERO]));
-        let values = fit(std::mem::take(&mut self.values));
-        debug_assert_eq!(offsets.len(), len + 1);
-        let data = ColumnData::Binary {
-            offsets: O::storage(offsets),
-            values: Storage::Owned(values),
-        };
-        Ok(IrColumn::new(data, 0, len, nulls)?)
-    }
-
     pub(super) fn new(utf8: bool) -> Self {
         Self::with_max_bytes(utf8, usize::MAX)
     }
@@ -788,13 +776,19 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
         skip_values(values, n)
     }
 
-    fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        let column = self.finish_ir(len, super::value::native_nulls(nulls)?)?;
-        let mut converter = ArrowColumnConverter::new(O::data_type(self.utf8));
-        // SAFETY: the kernels append monotonic in-bounds offsets, including
-        // empty null slots. Strings are checked or substituted on decode;
-        // dictionary copies preserve them. The validity count is retained.
-        unsafe { converter.convert_trusted(column) }
+    fn arrow_type(&self) -> DataType {
+        O::data_type(self.utf8)
+    }
+
+    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+        let offsets = fit(std::mem::replace(&mut self.offsets, vec![O::ZERO]));
+        let values = fit(std::mem::take(&mut self.values));
+        debug_assert_eq!(offsets.len(), len + 1);
+        let data = ColumnData::Binary {
+            offsets: O::storage(offsets),
+            values: Storage::Owned(values),
+        };
+        Ok(IrColumn::new(data, 0, len, nulls)?)
     }
 
     fn dictionary_indices_mut<'a, 'b>(
@@ -806,11 +800,11 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
         }
     }
 
-    fn dictionary_array(
+    fn dictionary_column(
         &mut self,
         body: &PageBuffer,
         n: usize,
-    ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
+    ) -> Result<Option<(IrColumn, Option<Lossy>)>> {
         let saved = self.max_bytes;
         self.max_bytes = usize::MAX;
         let res = (|| {
@@ -826,10 +820,10 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
             };
             let taken = self.dense(&mut values, &page, n)?;
             if taken < n {
-                let _ = self.finish(taken, None);
+                let _ = self.finish_ir(taken, None);
                 return Ok(None);
             }
-            Ok(Some((self.finish(n, None)?, None)))
+            Ok(Some((self.finish_ir(n, None)?, None)))
         })();
         self.max_bytes = saved;
         res
@@ -933,25 +927,6 @@ pub(super) struct Views {
 }
 
 impl Views {
-    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
-        let views = fit(std::mem::take(&mut self.views));
-        if let Some(index) = self.built_index.take() {
-            let built = Storage::Owned(fit(std::mem::take(&mut self.built)));
-            if let Some(slot) = self.buffers.get_mut(index as usize) {
-                *slot = built;
-            }
-        }
-        let buffers = std::mem::take(&mut self.buffers);
-        self.page = None;
-        self.dict_shift = None;
-        debug_assert_eq!(views.len(), len);
-        let data = ColumnData::View {
-            views: Storage::Owned(views),
-            buffers,
-        };
-        Ok(IrColumn::new(data, 0, len, nulls)?)
-    }
-
     pub(super) fn new(utf8: bool) -> Self {
         Self::with_max_built(utf8, MAX_BUILT_BYTES)
     }
@@ -1315,18 +1290,31 @@ impl ValueDecoder for Views {
         skip_values(values, n)
     }
 
-    fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        let column = self.finish_ir(len, super::value::native_nulls(nulls)?)?;
-        let target = if self.utf8 {
+    fn arrow_type(&self) -> DataType {
+        if self.utf8 {
             DataType::Utf8View
         } else {
             DataType::BinaryView
+        }
+    }
+
+    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+        let views = fit(std::mem::take(&mut self.views));
+        if let Some(index) = self.built_index.take() {
+            let built = Storage::Owned(fit(std::mem::take(&mut self.built)));
+            if let Some(slot) = self.buffers.get_mut(index as usize) {
+                *slot = built;
+            }
+        }
+        let buffers = std::mem::take(&mut self.buffers);
+        self.page = None;
+        self.dict_shift = None;
+        debug_assert_eq!(views.len(), len);
+        let data = ColumnData::View {
+            views: Storage::Owned(views),
+            buffers,
         };
-        let mut converter = ArrowColumnConverter::new(target);
-        // SAFETY: each view covers a whole decoded (or substituted) value;
-        // dictionary and selective decoding retain its referenced buffer and
-        // adjust view indices when buffers are remapped. Null views are empty.
-        unsafe { converter.convert_trusted(column) }
+        Ok(IrColumn::new(data, 0, len, nulls)?)
     }
 
     fn finish_selected(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
@@ -1343,11 +1331,11 @@ impl ValueDecoder for Views {
         }
     }
 
-    fn dictionary_array(
+    fn dictionary_column(
         &mut self,
         body: &PageBuffer,
         n: usize,
-    ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
+    ) -> Result<Option<(IrColumn, Option<Lossy>)>> {
         let saved = self.max_built;
         self.max_built = MAX_BUILT_BYTES;
         let res = (|| {
@@ -1363,10 +1351,10 @@ impl ValueDecoder for Views {
             };
             let taken = self.dense(&mut values, &page, n)?;
             if taken < n {
-                let _ = self.finish(taken, None);
+                let _ = self.finish_ir(taken, None);
                 return Ok(None);
             }
-            Ok(Some((self.finish(n, None)?, None)))
+            Ok(Some((self.finish_ir(n, None)?, None)))
         })();
         self.max_built = saved;
         res

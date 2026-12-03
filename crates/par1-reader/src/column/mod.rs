@@ -739,7 +739,8 @@ trait Make: Sized {
         let make = DictMake {
             make: self,
             keys,
-            value: value.clone(),
+            value: par1_arrow::type_from_arrow_checked(value)?,
+            target: target.clone(),
             what: what.into(),
         };
         select(make, column, value, utf8, None)
@@ -791,7 +792,8 @@ impl Make for Nested {
 struct DictMake<M> {
     make: M,
     keys: KeyBuf,
-    value: DataType,
+    value: par1_ir::schema::DataType,
+    target: DataType,
     /// The column and the target, for errors.
     what: std::sync::Arc<str>,
 }
@@ -801,7 +803,14 @@ impl<M: Make> Make for DictMake<M> {
     const SHORT_READS: bool = M::SHORT_READS;
 
     fn values<F: ValueDecoder>(self, values: F) -> Self::Out {
-        let dict = DictFamily::new(values, self.keys, &self.value, M::SHORT_READS, self.what);
+        let dict = DictFamily::new(
+            values,
+            self.keys,
+            self.value,
+            self.target,
+            M::SHORT_READS,
+            self.what,
+        );
         self.make.values(dict)
     }
 
