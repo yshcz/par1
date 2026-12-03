@@ -37,12 +37,11 @@ See the [API documentation](https://docs.rs/par1) for examples and the full API.
 
 ## Features
 
-par1 writes Arrow record batches to Parquet files and reads them back. Most Arrow types and most of the Parquet format work in both directions: flat and nested columns, Data Page v1 and v2, the standard encodings, and all six compression codecs.
+par1 reads and writes Parquet files using native columnar batches. Optional Arrow adapters read and write Arrow record batches. Both paths support flat and nested columns, Data Page v1 and v2, standard encodings, and six compression codecs. The reader supports row filters and pruning by statistics, page index, and Bloom filter.
 
 What does not work yet:
 
-- Row filters, and pruning by statistics, page index or Bloom filter when reading (the writer does write all three).
-- Asynchronous I/O.
+- A built-in async reader driver. Callers can drive the decoder's I/O requests with their own runtime.
 - Parquet Modular Encryption.
 - The ALP encoding.
 - `Union` columns, and reading into `RunEndEncoded` arrays (the writer accepts them).
@@ -54,9 +53,18 @@ For code that already holds arrow-rs's `parquet` types, the opt-in `compat` feat
 
 ## Usage
 
+No Cargo features are enabled by default. Enable `reader` and/or `writer` for native batches (`par1::ir::IrBatch`), and `codecs` or an individual codec for compression. Native entry points are under `par1::reader` and `par1::writer` and remain native when another dependency enables Arrow.
+
 ```toml
 [dependencies]
-par1 = { path = "crates/par1" }
+par1 = { path = "crates/par1", features = ["reader", "writer", "codecs"] }
+```
+
+For Arrow record batches, enable `arrow` with the desired `reader` or `writer` feature. `full` enables both, plus Arrow and the bundled codecs; it does not enable `compat`.
+
+```toml
+[dependencies]
+par1 = { path = "crates/par1", features = ["full"] }
 arrow-array = "60.2"
 arrow-schema = "60.2"
 ```
@@ -67,7 +75,7 @@ use std::sync::Arc;
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
-use par1::ParquetWriter;
+use par1::arrow::writer::ParquetWriter;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let schema = Arc::new(Schema::new(vec![
@@ -103,7 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Writer
 
-`parquet::arrow::ArrowWriter` and `par1::ParquetWriter` each write one batch, as 4 row groups, into a pre-reserved `Vec<u8>`.
+`parquet::arrow::ArrowWriter` and `par1::arrow::writer::ParquetWriter` each write one batch, as 4 row groups, into a pre-reserved `Vec<u8>`.
 
 | Case | Description | `parquet` 60.2.0 | `par1` | Ratio |
 |---|---|---:|---:|---:|
@@ -136,7 +144,7 @@ With compression:
 
 ### Reader
 
-`ParquetRecordBatchReader` and `par1::ParquetReader` each read a file written by `parquet`'s writer, in batches of 8,192 rows, parsing the footer in every run. The last four cases are written with dictionaries disabled and the named encoding.
+`ParquetRecordBatchReader` and `par1::arrow::reader::ParquetReader` each read a file written by `parquet`'s writer, in batches of 8,192 rows, parsing the footer in every run. The last four cases are written with dictionaries disabled and the named encoding.
 
 | Case | Description | `parquet` 60.2.0 | `par1` | Ratio |
 |---|---|---:|---:|---:|

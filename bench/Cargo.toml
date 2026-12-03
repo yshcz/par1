@@ -9,8 +9,8 @@ rust-version = { workspace = true }
 publish = false
 
 [dev-dependencies]
-par1 = { version = "0.0.1", path = "../crates/par1", default-features = false, features = ["arrow", "reader", "writer", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
-par1-compress = { workspace = true, features = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
+par1 = { path = "../crates/par1", features = ["full"] }
+par1-compress = { workspace = true, features = ["codecs"] }
 par1-kernel = { workspace = true }
 par1-format = { workspace = true }
 par1-writer = { workspace = true, features = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }

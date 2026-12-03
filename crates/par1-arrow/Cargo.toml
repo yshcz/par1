@@ -10,6 +10,9 @@ keywords = { workspace = true }
 edition = { workspace = true }
 rust-version = { workspace = true }
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 par1-format = { workspace = true }
 par1-ir = { workspace = true }
@@ -26,9 +29,11 @@ arrow-schema = { workspace = true }
 flatbuffers = { version = "25.2.10", default-features = false, optional = true }
 
 [features]
+default = []
+full = ["ipc", "reader", "writer", "codecs"]
+codecs = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
 # Embed an Arrow schema in written files and decode one embedded in a file
 # being read.
-default = ["ipc", "reader", "writer", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
 ipc = ["dep:arrow-ipc", "dep:flatbuffers"]
 reader = ["dep:par1-reader"]
 writer = ["dep:par1-writer"]

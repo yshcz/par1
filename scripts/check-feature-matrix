@@ -39,22 +39,29 @@ check_native_graph() {
 for package in par1-ir par1-kernel par1-writer par1-reader; do
     check_native_graph -p "$package" --all-features
 done
-check_native_graph -p par1 --no-default-features --features reader,writer
-check_native_graph -p par1 --no-default-features --features reader,writer,snap,brotli,lz4,zstd,flate2-rust_backend,flate2-zlib-rs
+check_native_graph -p par1
+check_native_graph -p par1 --features reader,writer
+check_native_graph -p par1 --features reader,writer,codecs
+check_native_graph -p par1 --features reader,writer,codecs,flate2-rust_backend
 
-cargo check --locked --lib -p par1
+check_variants() {
+    local package=$1 features
+    shift
+    cargo check --locked --lib -p "$package"
+    for features in "$@"; do
+        cargo check --locked --lib -p "$package" --features "$features"
+    done
+}
+
+check_variants par1 reader writer reader,writer reader,writer,codecs \
+    arrow arrow,reader arrow,writer full compat
 cargo check --locked --lib -p par1 --all-features
-cargo check --locked --lib -p par1 --no-default-features
-for features in reader writer reader,writer arrow arrow,reader arrow,writer compat \
-    reader,writer,snap reader,writer,flate2-rust_backend reader,writer,flate2-zlib-rs; do
-    cargo check --locked --lib -p par1 --no-default-features --features "$features"
+check_variants par1-arrow reader reader,ipc reader,snap writer codecs full
+for package in par1-reader par1-writer par1-compress par1-compat; do
+    check_variants "$package" codecs
 done
 
-cargo check --locked --lib -p par1-reader --no-default-features
-cargo check --locked --lib -p par1-reader --all-features
-cargo check --locked --lib -p par1-arrow --no-default-features
-for features in reader reader,ipc reader,snap writer writer,snap; do
-    cargo check --locked --lib -p par1-arrow --no-default-features --features "$features"
+# Check package tests in isolation, without workspace-wide feature unification.
+for package in par1 par1-arrow par1-reader par1-writer par1-compress par1-compat; do
+    cargo check --locked --all-targets -p "$package" --no-default-features
 done
-cargo check --locked --lib -p par1-arrow --all-features
-cargo check --locked --lib -p par1-compat --no-default-features

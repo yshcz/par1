@@ -1,7 +1,7 @@
 //! Decoding the Arrow schema a writer embeds under
 //! [`ARROW_SCHEMA_META_KEY`](crate::schema::ARROW_SCHEMA_META_KEY).
 //!
-//! Decoding an IPC message needs the `ipc` feature (enabled by default).
+//! Decoding an IPC message needs the `ipc` feature.
 
 use arrow_schema::Schema;
 #[cfg(feature = "ipc")]
@@ -73,7 +73,7 @@ fn verifier_options(len: usize) -> VerifierOptions {
 /// multiple of its size (tables or strings shared by several offsets, which
 /// no writer of Arrow schemas produces).
 ///
-/// Decoding needs the `ipc` feature (enabled by default). Without it,
+/// Decoding needs the `ipc` feature. Without it,
 /// every input, including malformed base64, returns a feature error
 /// without attempting to decode the value.
 pub fn decode_arrow_schema(value: &str) -> Result<Schema> {

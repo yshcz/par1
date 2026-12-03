@@ -1,13 +1,11 @@
 //! The reader's public paths agree at the crate root and in its submodules.
 
-#![cfg(all(feature = "reader", feature = "arrow"))]
+#![cfg(feature = "reader")]
 
 use std::fs::File;
 
-use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
-use arrow_buffer::BooleanBuffer;
-use arrow_schema::{FieldRef, SchemaRef};
-use par1::reader::{self, decoder, filter, io, metadata, pruning, selection, settings};
+use par1::ir::{Bitmap, IrBatch, IrColumn, Mask};
+use par1::reader;
 
 // These assignments check identity as well as whether each path resolves.
 macro_rules! same_types {
@@ -26,8 +24,9 @@ macro_rules! same_traits {
     }};
 }
 
-#[test]
-fn reader_module_paths() {
+macro_rules! check_module_paths {
+    ($column_evaluator:ident, $batch_evaluator:ident) => {{
+    use reader::{decoder, filter, io, metadata, pruning, selection, settings};
     same_types!(reader, reader::reader; FileDecoderBuilder);
     let _: Option<reader::ParquetReader<File>> = None::<reader::reader::ParquetReader<File>>;
 
@@ -40,7 +39,7 @@ fn reader_module_paths() {
     same_types!(reader, filter;
         ColumnPredicate, ColumnTarget, Filter, FilterOrder, ScalarValue,
     );
-    same_traits!(reader, filter; ArrayEvaluator, BatchEvaluator, DynamicColumnFilter);
+    same_traits!(reader, filter; $column_evaluator, $batch_evaluator, DynamicColumnFilter);
 
     same_types!(reader, io;
         IoBudget, IoHints, IoIntent, IoRequest, IoScheduler, PhysicalRead, PhysicalReadId,
@@ -68,30 +67,62 @@ fn reader_module_paths() {
 
     same_types!(reader, selection; RowSelection, RowSelector);
     same_types!(reader, settings; FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn);
+    }};
+}
+
+#[test]
+fn native_reader_module_paths() {
+    check_module_paths!(IrColumnEvaluator, IrBatchEvaluator);
 }
 
 #[test]
 fn reader_root_paths() {
     same_types!(par1, reader;
-        ColumnPredicate, ColumnTarget, DecodeMetrics, FetchPolicy, FieldMatching, FileDecoder,
+        BloomFilterLoader, ColumnPredicate, ColumnTarget, DecodeMetrics, FetchPolicy, FieldMatching, FileDecoder,
         FileDecoderBuilder, Filter, FilterMetrics, FilterOrder, IoBudget, IoHints, IoIntent,
         IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder, OpenConfig,
         PageIndexLoader, PageIndexPolicy, ParquetError, ParquetPageIndex, PhysicalRead,
         PhysicalReadId, Projection, PruningOptions, RangeKind, ReaderMetadata, RequestId,
         RowGroupDecoder, RowGroupReport, RowGroupSpec, RowSelection, RowSelector, ScalarValue,
-        SchemaOptions, SkipReason, Utf8Mode, VirtualColumn,
+        SchemaOptions, SkipReason, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
     );
     same_traits!(par1, reader;
-        ArrayEvaluator, AsyncReadAt, BatchEvaluator, DynamicColumnFilter, PageIndexProvider, ReadAt,
+        AsyncReadAt, DynamicColumnFilter, IrColumnEvaluator, IrBatchEvaluator, PageIndexProvider, ReadAt,
     );
     let _: par1::Result<()> = reader::Result::Ok(());
     let _: Option<par1::IoFuture<u64>> = None::<reader::IoFuture<u64>>;
     let _: Option<par1::ParquetReader<File>> = None::<reader::ParquetReader<File>>;
     let _: Option<par1::PollDecode<()>> = None::<reader::PollDecode<()>>;
+    let _: Option<par1::StatisticsConverter<'_>> = None::<reader::StatisticsConverter<'_>>;
 }
 
 #[test]
+fn reader_native_signatures() {
+    use par1::ir::schema::Schema;
+
+    type Reader = par1::ParquetReader<File>;
+    type DecodeBatch = par1::Result<par1::PollDecode<IrBatch>>;
+    type NextBatch = Option<par1::Result<IrBatch>>;
+    let _: fn(&mut Reader) -> NextBatch = Reader::next;
+    let _: fn(&mut par1::RowGroupDecoder) -> NextBatch = par1::RowGroupDecoder::next_batch;
+    let _: fn(&mut par1::FileDecoder) -> DecodeBatch = par1::FileDecoder::poll_batch;
+    let _: fn(&par1::ReaderMetadata, &Schema) -> par1::Result<par1::ReaderMetadata> =
+        par1::ReaderMetadata::with_requested_schema;
+    let _: fn(Mask<'_>) -> par1::RowSelection = par1::RowSelection::from_mask;
+    let _: fn(&par1::RowSelection) -> Bitmap = par1::RowSelection::to_mask;
+    let _: fn(&par1::StatisticsConverter<'_>, &[usize]) -> par1::Result<IrColumn> =
+        |stats, row_groups| stats.row_group_mins(row_groups);
+}
+
+#[cfg(feature = "arrow")]
+#[test]
 fn reader_arrow_signatures() {
+    use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
+    use arrow_buffer::BooleanBuffer;
+    use arrow_schema::{FieldRef, SchemaRef};
+    use par1::arrow::reader::{self, filter, metadata, pruning, selection};
+
+    check_module_paths!(ArrayEvaluator, BatchEvaluator);
     type Reader = reader::ParquetReader<File>;
     type DecodeBatch = reader::Result<reader::PollDecode<RecordBatch>>;
     type NextBatch = Option<reader::Result<RecordBatch>>;

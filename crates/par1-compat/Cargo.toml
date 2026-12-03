@@ -28,12 +28,13 @@ parquet = { workspace = true, features = ["arrow", "encryption"] }
 
 [dev-dependencies]
 arrow = { workspace = true }
+par1-arrow = { workspace = true, features = ["codecs"] }
 # `parquet`'s reader decodes compressed pages in tests only.
 parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
 
 [features]
-# The codecs of `par1-writer`, all enabled by default as there.
-default = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
+default = []
+codecs = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
 # Enable Snappy
 snap = ["par1-arrow/snap"]
 # Enable Brotli

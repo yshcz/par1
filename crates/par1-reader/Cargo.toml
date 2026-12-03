@@ -32,6 +32,7 @@ arrow-buffer = { workspace = true }
 arrow-data = { workspace = true }
 arrow-schema = { workspace = true }
 # The reference reader and writer of the comparison tests.
+par1-compress = { workspace = true, features = ["codecs"] }
 parquet = { workspace = true, features = ["arrow"] }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng"] }
 
@@ -41,8 +42,8 @@ rand = { version = "0.10", default-features = false, features = ["std", "std_rng
 parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
 
 [features]
-# All codecs enabled by default.
-default = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
+default = []
+codecs = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
 # Enable Snappy
 snap = ["par1-compress/snap"]
 # Enable Brotli

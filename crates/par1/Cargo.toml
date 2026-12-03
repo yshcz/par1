@@ -31,8 +31,10 @@ arrow-schema = { workspace = true }
 bytes = { version = "1.10", default-features = false, features = ["std"] }
 
 [features]
-default = ["arrow", "writer", "reader", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
-# Use Arrow arrays and schemas in the enabled reader and writer APIs.
+default = []
+full = ["reader", "writer", "codecs", "arrow"]
+codecs = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
+# Enable the Arrow adapter module (`par1::arrow`).
 arrow = ["dep:par1-arrow", "par1-arrow/ipc"]
 # Enable the Parquet writer
 writer = ["dep:par1-writer", "par1-arrow?/writer"]

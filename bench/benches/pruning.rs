@@ -50,11 +50,14 @@ use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group};
-use par1::{
-    BloomFilterProperties, ColumnPath, ColumnPredicate, ColumnTarget, Compression, DecodeMetrics,
-    EnabledStatistics, Encoding, FetchPolicy, FileDecoderBuilder, Filter, OpenConfig,
-    PageIndexPolicy, ParquetWriter, Projection, PruningOptions, ReaderMetadata, ScalarValue,
-    SchemaOptions, WriterProperties,
+use par1::arrow::reader::{
+    ColumnPredicate, ColumnTarget, DecodeMetrics, FetchPolicy, FileDecoderBuilder, Filter,
+    OpenConfig, PageIndexPolicy, Projection, PruningOptions, ReaderMetadata, ScalarValue,
+    SchemaOptions,
+};
+use par1::arrow::writer::{
+    BloomFilterProperties, ColumnPath, Compression, EnabledStatistics, Encoding, ParquetWriter,
+    WriterProperties,
 };
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
@@ -159,7 +162,7 @@ struct RunTelemetry {
     io: IoCounters,
     /// Logical read rounds executed before the first non-empty batch arrived.
     first_batch_rounds: u64,
-    /// Decoder counters reported by [`par1::ParquetReader::metrics`].
+    /// Decoder counters reported by [`ParquetReader::metrics`].
     decode: DecodeMetrics,
 }
 
