@@ -62,8 +62,8 @@
 
 use std::mem::MaybeUninit;
 
-use arrow_array::OffsetSizeTrait;
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::Offset;
 
 use super::decode::DeltaBitPackDecoder;
 use crate::buffers::{append_prefixed, append_two, offset_room, reserve};
@@ -106,7 +106,7 @@ fn starts_char(data: &[u8], i: usize) -> bool {
 /// Whether `data`, the values appended from offset `base`, is valid UTF-8
 /// and every value of it starts at a character boundary, given the offsets
 /// of the value starts.
-fn utf8_values<O: OffsetSizeTrait>(data: &[u8], base: usize, starts: &[O]) -> bool {
+fn utf8_values<O: Offset>(data: &[u8], base: usize, starts: &[O]) -> bool {
     data.is_ascii() || (utf8::validate(data) && starts_at_boundaries(data, base, starts))
 }
 
@@ -180,7 +180,7 @@ fn prefix_view(v: u128, p: usize, data: &[u8]) -> (u128, bool) {
 /// Checks that `offsets` ends at `values.len()`, or is empty and then gets
 /// that offset first, and reserves room for `n` more. Returns the length of
 /// `offsets` on entry and that of `values`.
-fn start_offsets<O: OffsetSizeTrait>(
+fn start_offsets<O: Offset>(
     offsets: &mut Vec<O>,
     values: &[u8],
     n: usize,
@@ -189,7 +189,7 @@ fn start_offsets<O: OffsetSizeTrait>(
     if offsets.last().is_some_and(|o| o.as_usize() != base) {
         return Err(ParquetError::InvalidInput(format!(
             "offsets end at {:?}, not at the {base} bytes of values",
-            offsets.last()
+            offsets.last().map(|o| o.as_usize())
         )));
     }
     let Some(first) = O::from_usize(base) else {
@@ -412,7 +412,7 @@ impl<'a> DeltaLengthDecoder<'a> {
     /// value. Returns the values and the bytes taken; the block that does
     /// not fit, and the rest, are left to [`Self::walk`], as is an error.
     #[inline(always)]
-    fn offset_blocks<O: OffsetSizeTrait>(
+    fn offset_blocks<O: Offset>(
         &mut self,
         n: usize,
         room: usize,
@@ -473,7 +473,7 @@ impl<'a> DeltaLengthDecoder<'a> {
     ///
     /// `offsets` ends with `values.len()`, or is empty, and then gets that
     /// offset first. An error leaves the decoder as it was.
-    pub fn decode_offsets<O: OffsetSizeTrait>(
+    pub fn decode_offsets<O: Offset>(
         &mut self,
         n: usize,
         utf8: bool,
@@ -484,7 +484,7 @@ impl<'a> DeltaLengthDecoder<'a> {
         self.restoring(|d| d.offsets(n, utf8, max_bytes, offsets, values))
     }
 
-    fn offsets<O: OffsetSizeTrait>(
+    fn offsets<O: Offset>(
         &mut self,
         n: usize,
         utf8: bool,
@@ -770,7 +770,7 @@ impl<'a> DeltaByteArrayDecoder<'a> {
     /// values buffer, as many as fit, as
     /// [`DeltaLengthDecoder::decode_offsets`] does. An error leaves the
     /// decoder as it was.
-    pub fn decode_offsets<O: OffsetSizeTrait>(
+    pub fn decode_offsets<O: Offset>(
         &mut self,
         n: usize,
         utf8: bool,
@@ -781,7 +781,7 @@ impl<'a> DeltaByteArrayDecoder<'a> {
         self.restoring(|d| d.offsets(n, utf8, max_bytes, offsets, values))
     }
 
-    fn offsets<O: OffsetSizeTrait>(
+    fn offsets<O: Offset>(
         &mut self,
         n: usize,
         utf8: bool,
@@ -1114,7 +1114,7 @@ mod tests {
             }
         }
 
-        fn offsets<O: OffsetSizeTrait>(
+        fn offsets<O: Offset>(
             &mut self,
             n: usize,
             utf8: bool,

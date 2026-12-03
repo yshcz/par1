@@ -26,6 +26,7 @@ use arrow_array::{ArrayRef, OffsetSizeTrait};
 use arrow_buffer::{Buffer, NullBuffer};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
+use par1_ir::buffer::SharedBuffer;
 use par1_kernel::dict::gather::{OffsetDictionary, ViewDictionary};
 use par1_kernel::plain::decode_bytes::{Taken, each, view_of};
 use par1_kernel::rle::HybridDecoder;
@@ -75,7 +76,7 @@ fn write_replaced(value: &[u8], len: usize, out: &mut Vec<u8>) -> Result<()> {
 /// Appends `value`, replaced, to the offsets and values of an array if its
 /// values then end within `limit` bytes, at most the largest offset of `O`;
 /// returns whether it did.
-pub(super) fn push_replaced<O: OffsetSizeTrait>(
+pub(super) fn push_replaced<O: OffsetSizeTrait + par1_ir::Offset>(
     offsets: &mut Vec<O>,
     values: &mut Vec<u8>,
     value: &[u8],
@@ -88,7 +89,7 @@ pub(super) fn push_replaced<O: OffsetSizeTrait>(
     reserve(offsets, 1)?;
     write_replaced(value, len, values)?;
     // At most `limit`, which `O` holds
-    offsets.push(O::usize_as(values.len()));
+    offsets.push(<O as par1_ir::Offset>::usize_as(values.len()));
     Ok(true)
 }
 
@@ -117,12 +118,12 @@ fn each_value<D>(
 
 /// Strings as offsets `O` into one values buffer, with invalid UTF-8
 /// replaced.
-pub(in crate::column) struct LossyOffsets<O: OffsetSizeTrait> {
+pub(in crate::column) struct LossyOffsets<O: OffsetSizeTrait + par1_ir::Offset> {
     /// The string family, which reads a call of valid values.
     inner: Offsets<O>,
 }
 
-impl<O: OffsetSizeTrait> LossyOffsets<O> {
+impl<O: OffsetSizeTrait + par1_ir::Offset> LossyOffsets<O> {
     pub(in crate::column) fn new() -> Self {
         Self::with_max_bytes(usize::MAX)
     }
@@ -153,7 +154,9 @@ impl<O: OffsetSizeTrait> LossyOffsets<O> {
             ..
         } = &mut self.inner;
         let slots = offsets.len() - 1;
-        let limit = (*max_bytes).min(MAX_BUILT_BYTES).min(max_offset::<O>());
+        let limit = (*max_bytes)
+            .min(MAX_BUILT_BYTES)
+            .min(<O as par1_ir::Offset>::MAX_OFFSET);
         let Some(taken) = each_value(values, n, |_, v| push_replaced(offsets, bytes, v, limit))
         else {
             // The values of the dictionary were replaced already
@@ -166,7 +169,7 @@ impl<O: OffsetSizeTrait> LossyOffsets<O> {
         let mut len = 0;
         let one = each_value(values, 1, |_, v| {
             len = replaced_len(v);
-            push_replaced(offsets, bytes, v, max_offset::<O>())
+            push_replaced(offsets, bytes, v, <O as par1_ir::Offset>::MAX_OFFSET)
         });
         match one {
             Some(Ok(0)) => Err(overflow(len, "offsets of the array")),
@@ -189,11 +192,11 @@ impl<O: OffsetSizeTrait> LossyOffsets<O> {
                 "dictionary of {n} values overflows 32-bit offsets once invalid UTF-8 is replaced"
             )));
         }
-        OffsetDictionary::try_new(offsets, Buffer::from_vec(values))
+        OffsetDictionary::try_new(offsets, bytes::Bytes::from(values))
     }
 }
 
-impl<O: OffsetSizeTrait> ValueDecoder for LossyOffsets<O> {
+impl<O: OffsetSizeTrait + par1_ir::Offset> ValueDecoder for LossyOffsets<O> {
     type Dict = OffsetDictionary<i32>;
     type Encoded<'a> = Indices<'a, OffsetDictionary<i32>>;
     type Other<'a> = ByteValues<'a>;
@@ -333,7 +336,9 @@ impl<O: OffsetSizeTrait> ValueDecoder for LossyOffsets<O> {
             } else {
                 write_replaced(slice, len, &mut inner.values)?;
             }
-            inner.offsets.push(O::usize_as(inner.values.len()));
+            inner
+                .offsets
+                .push(<O as par1_ir::Offset>::usize_as(inner.values.len()));
             Ok(DictEmit::Continue)
         };
 
@@ -568,9 +573,9 @@ impl LossyViews {
             Ok(true)
         })?;
         debug_assert_eq!(taken, n);
-        let mut buffers = vec![Buffer::from_vec(repaired)];
+        let mut buffers = vec![SharedBuffer::from(bytes::Bytes::from(repaired))];
         if in_page {
-            buffers.push(page.clone());
+            buffers.push(SharedBuffer::from(bytes::Bytes::from(page.clone())));
         }
         ViewDictionary::try_new(views, buffers)
     }

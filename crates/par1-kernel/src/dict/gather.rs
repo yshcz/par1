@@ -24,9 +24,9 @@
 
 use std::mem::MaybeUninit;
 
-use arrow_array::OffsetSizeTrait;
-use arrow_buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::Offset;
+use par1_ir::buffer::SharedBuffer;
 
 #[cfg(target_arch = "x86_64")]
 use crate::bitpack::avx2::{self, MAX_WIDTH};
@@ -612,16 +612,15 @@ pub fn decode_dict_fixed(
 /// buffers `buffers`, whose views are checked once.
 #[derive(Debug, Clone)]
 pub struct ViewDictionary {
-    views: ScalarBuffer<u128>,
-    buffers: Vec<Buffer>,
+    views: Vec<u128>,
+    buffers: Vec<SharedBuffer>,
 }
 
 impl ViewDictionary {
     /// The dictionary of `views` into `buffers`, or an error unless every view
     /// is valid for an Arrow view array: an inline view has zeros past its
     /// value, and a long one lies within its buffer and starts with its prefix.
-    pub fn try_new(views: impl Into<ScalarBuffer<u128>>, buffers: Vec<Buffer>) -> Result<Self> {
-        let views = views.into();
+    pub fn try_new(views: Vec<u128>, buffers: Vec<SharedBuffer>) -> Result<Self> {
         for (i, &v) in views.iter().enumerate() {
             let len = v as u32;
             let ok = if len <= 12 {
@@ -630,7 +629,7 @@ impl ViewDictionary {
                 let (b, at) = ((v >> 64) as u32 as usize, (v >> 96) as u32 as usize);
                 buffers
                     .get(b)
-                    .and_then(|buf| buf.get(at..at.checked_add(len as usize)?))
+                    .and_then(|buf| buf.bytes().get(at..at.checked_add(len as usize)?))
                     .is_some_and(|value| value[..4] == ((v >> 32) as u32).to_le_bytes())
             };
             if !ok {
@@ -654,12 +653,17 @@ impl ViewDictionary {
     }
 
     /// Arrow view descriptors for each dictionary entry.
-    pub fn views(&self) -> &ScalarBuffer<u128> {
+    pub fn views(&self) -> &[u128] {
         &self.views
     }
 
+    /// Takes ownership of the descriptors and their shared data buffers.
+    pub fn into_parts(self) -> (Vec<u128>, Vec<SharedBuffer>) {
+        (self.views, self.buffers)
+    }
+
     /// The data buffers the views point into.
-    pub fn buffers(&self) -> &[Buffer] {
+    pub fn buffers(&self) -> &[SharedBuffer] {
         &self.buffers
     }
 }
@@ -721,21 +725,20 @@ pub fn decode_dict_views_spaced(
 /// A dictionary of byte array values, `values[offsets[i]..offsets[i + 1]]`,
 /// whose offsets are checked once.
 #[derive(Debug, Clone)]
-pub struct OffsetDictionary<O: OffsetSizeTrait> {
-    offsets: OffsetBuffer<O>,
-    values: Buffer,
+pub struct OffsetDictionary<O: Offset> {
+    offsets: Vec<O>,
+    values: SharedBuffer,
     /// The length of every value, if they all have the same, of at least
     /// one byte.
     width: Option<usize>,
 }
 
-impl<O: OffsetSizeTrait> OffsetDictionary<O> {
+impl<O: Offset> OffsetDictionary<O> {
     /// The dictionary of `offsets` into `values`, such as those
     /// [`crate::plain::decode_bytes::decode_offsets`] decodes from a dictionary
     /// page, or an error unless there is at least one offset and the offsets
     /// ascend within `values`.
-    pub fn try_new(offsets: impl Into<ScalarBuffer<O>>, values: impl Into<Buffer>) -> Result<Self> {
-        let offsets = offsets.into();
+    pub fn try_new(offsets: Vec<O>, values: impl Into<SharedBuffer>) -> Result<Self> {
         let values = values.into();
         // A negative offset is above any length as a `usize`
         let first = match &*offsets {
@@ -752,8 +755,7 @@ impl<O: OffsetSizeTrait> OffsetDictionary<O> {
             ));
         }
         Ok(Self {
-            // SAFETY: the offsets are not empty, ascend and are not negative
-            offsets: unsafe { OffsetBuffer::new_unchecked(offsets) },
+            offsets,
             values,
             width: (equal && first > 0).then_some(first),
         })
@@ -770,13 +772,18 @@ impl<O: OffsetSizeTrait> OffsetDictionary<O> {
     }
 
     /// Offset buffer delimiting each dictionary entry in [`Self::values`].
-    pub fn offsets(&self) -> &OffsetBuffer<O> {
+    pub fn offsets(&self) -> &[O] {
         &self.offsets
     }
 
     /// Concatenated raw bytes of all dictionary entries.
-    pub fn values(&self) -> &Buffer {
-        &self.values
+    pub fn values(&self) -> &[u8] {
+        self.values.bytes()
+    }
+
+    /// Takes ownership of the offsets and their shared data buffer.
+    pub fn into_parts(self) -> (Vec<O>, SharedBuffer) {
+        (self.offsets, self.values)
     }
 
     /// The offsets and the values, as slices that a loop keeps in registers
@@ -785,7 +792,7 @@ impl<O: OffsetSizeTrait> OffsetDictionary<O> {
     fn parts(&self) -> Parts<'_, O> {
         Parts {
             offsets: &self.offsets,
-            values: &self.values,
+            values: self.values.bytes(),
         }
     }
 
@@ -795,9 +802,10 @@ impl<O: OffsetSizeTrait> OffsetDictionary<O> {
     pub fn to_views(&self) -> Result<ViewDictionary> {
         let mut views = Vec::new();
         reserve(&mut views, self.len())?;
+        let values = self.values();
         for w in self.offsets.windows(2) {
             let (start, end) = (w[0].as_usize(), w[1].as_usize());
-            let v = &self.values[start..end];
+            let v = &values[start..end];
             let view = if v.len() <= 12 {
                 let mut b = [0u8; 16];
                 b[..4].copy_from_slice(&(v.len() as u32).to_le_bytes());
@@ -815,7 +823,7 @@ impl<O: OffsetSizeTrait> OffsetDictionary<O> {
             views.push(view);
         }
         Ok(ViewDictionary {
-            views: views.into(),
+            views,
             buffers: vec![self.values.clone()],
         })
     }
@@ -828,7 +836,7 @@ struct Parts<'a, O> {
     values: &'a [u8],
 }
 
-impl<O: OffsetSizeTrait> Parts<'_, O> {
+impl<O: Offset> Parts<'_, O> {
     fn len(&self) -> usize {
         self.offsets.len() - 1
     }
@@ -868,7 +876,7 @@ impl<O: OffsetSizeTrait> Parts<'_, O> {
 ///
 /// `offsets` ends with `values.len()`, or is empty, and then gets that offset
 /// first.
-pub fn gather_bytes<D: OffsetSizeTrait, O: OffsetSizeTrait>(
+pub fn gather_bytes<D: Offset, O: Offset>(
     dict: &OffsetDictionary<D>,
     indices: &[u32],
     max_bytes: usize,
@@ -893,7 +901,7 @@ pub fn gather_bytes<D: OffsetSizeTrait, O: OffsetSizeTrait>(
 /// `FIXED_LEN_BYTE_ARRAY` dictionary ([`decode_dict_fixed`], for the widths
 /// it gathers as arrays) and offsets a multiple of `width` apart. `None`
 /// when it does not apply, and nothing changed.
-fn decode_equal_width<D: OffsetSizeTrait, O: OffsetSizeTrait>(
+fn decode_equal_width<D: Offset, O: Offset>(
     indices: &mut HybridDecoder<'_>,
     dict: &OffsetDictionary<D>,
     width: usize,
@@ -914,7 +922,7 @@ fn decode_equal_width<D: OffsetSizeTrait, O: OffsetSizeTrait>(
     reserve(offsets, n.saturating_add(usize::from(had == 0)))?;
     // The values of the dictionary back to back, from its first offset
     let start = dict.offsets[0].as_usize();
-    let bytes = &dict.values[start..start + dict.len() * width];
+    let bytes = &dict.values()[start..start + dict.len() * width];
     decode_dict_fixed(indices, bytes, width, n, values)?;
     if had == 0 {
         offsets.push(O::usize_as(base));
@@ -928,7 +936,7 @@ fn decode_equal_width<D: OffsetSizeTrait, O: OffsetSizeTrait>(
 /// to an offsets buffer and a values buffer, as many as fit, as
 /// [`gather_bytes`] does, and returns their number. The indices not taken are
 /// left in `indices`.
-pub fn decode_dict_bytes<D: OffsetSizeTrait, O: OffsetSizeTrait>(
+pub fn decode_dict_bytes<D: Offset, O: Offset>(
     indices: &mut HybridDecoder<'_>,
     dict: &OffsetDictionary<D>,
     n: usize,
@@ -959,7 +967,7 @@ pub fn decode_dict_bytes<D: OffsetSizeTrait, O: OffsetSizeTrait>(
 /// The CPU has AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn gather_dict_bytes_avx2<D: OffsetSizeTrait, O: OffsetSizeTrait>(
+unsafe fn gather_dict_bytes_avx2<D: Offset, O: Offset>(
     indices: &mut HybridDecoder<'_>,
     dict: Parts<'_, D>,
     n: usize,
@@ -972,7 +980,7 @@ unsafe fn gather_dict_bytes_avx2<D: OffsetSizeTrait, O: OffsetSizeTrait>(
 
 /// [`decode_dict_bytes`] a value at a time, for any dictionary.
 #[inline(always)]
-fn gather_dict_bytes<D: OffsetSizeTrait, O: OffsetSizeTrait>(
+fn gather_dict_bytes<D: Offset, O: Offset>(
     indices: &mut HybridDecoder<'_>,
     dict: Parts<'_, D>,
     n: usize,
@@ -1036,6 +1044,7 @@ mod tests {
     use crate::spread::tests::random_validity;
     use crate::test_sizes::{StdRng, lengths, or_miri, random_bytes};
     use arrow_array::{Array, BinaryArray, BinaryViewArray};
+    use arrow_buffer::{Buffer, OffsetBuffer};
     use rand::prelude::*;
 
     fn random_indices(rng: &mut StdRng, n: usize, dict: usize) -> Vec<u32> {
@@ -1169,7 +1178,7 @@ mod tests {
     }
 
     /// The values of a view array.
-    fn view_values(views: &[u128], buffers: &[Buffer]) -> Vec<Vec<u8>> {
+    fn view_values(views: &[u128], buffers: &[impl AsRef<[u8]>]) -> Vec<Vec<u8>> {
         views
             .iter()
             .map(|&v| {
@@ -1178,13 +1187,13 @@ mod tests {
                     v.to_le_bytes()[4..4 + len].to_vec()
                 } else {
                     let (b, at) = ((v >> 64) as u32 as usize, (v >> 96) as u32 as usize);
-                    buffers[b][at..at + len].to_vec()
+                    buffers[b].as_ref()[at..at + len].to_vec()
                 }
             })
             .collect()
     }
 
-    fn offset_values<O: OffsetSizeTrait>(offsets: &[O], values: &[u8]) -> Vec<Vec<u8>> {
+    fn offset_values<O: Offset>(offsets: &[O], values: &[u8]) -> Vec<Vec<u8>> {
         offsets
             .windows(2)
             .map(|w| values[w[0].as_usize()..w[1].as_usize()].to_vec())
@@ -1373,7 +1382,7 @@ mod tests {
             // Views to views, shifted past other buffers of the output
             let shift = rng.random_range(0..3);
             let mut buffers = vec![Buffer::from_vec(vec![0u8; 3]); shift as usize];
-            buffers.extend_from_slice(views_dict.buffers());
+            buffers.extend(views_dict.buffers().iter().map(|b| Buffer::from(b.bytes())));
             let mut views = Vec::new();
             gather_views(&views_dict, &indices, shift, &mut views).unwrap();
             assert_eq!(view_values(&views, &buffers), want);
@@ -1784,7 +1793,7 @@ mod tests {
 
         // Views out of their buffers, with a wrong prefix or padding, and buffer
         // indices that overflow
-        let buffer = Buffer::from(values.to_vec());
+        let buffer = SharedBuffer::from_vec(values.to_vec());
         let long = |len: u128, b: u128, at: u128, head: &[u8; 4]| {
             len | (u128::from(u32::from_le_bytes(*head)) << 32) | (b << 64) | (at << 96)
         };
@@ -1819,6 +1828,22 @@ mod tests {
     }
 
     #[test]
+    fn dictionary_parts_keep_their_allocations() {
+        let values = vec![b'x'; 13];
+        let offsets = vec![0i32, 13];
+        let (values_ptr, offsets_ptr) = (values.as_ptr(), offsets.as_ptr());
+        let dict = OffsetDictionary::try_new(offsets, values).unwrap();
+        let views = dict.to_views().unwrap();
+        let views_ptr = views.views().as_ptr();
+        let (views, buffers) = views.into_parts();
+        let (offsets, values) = dict.into_parts();
+        assert_eq!(offsets_ptr, offsets.as_ptr());
+        assert_eq!(values_ptr, values.bytes().as_ptr());
+        assert_eq!(views_ptr, views.as_ptr());
+        assert_eq!(values_ptr, buffers[0].bytes().as_ptr());
+    }
+
+    #[test]
     fn page_dictionary_to_views() {
         let dict = [b"short".to_vec(), b"a much longer value".to_vec(), vec![]];
         let mut page = Vec::new();
@@ -1829,7 +1854,9 @@ mod tests {
         let mut dict_views = Vec::new();
         decode_views(&page, 3, true, 0, 0, &mut dict_views).unwrap();
         let page = Buffer::from(page);
-        let dict_views = ViewDictionary::try_new(dict_views, vec![page.clone()]).unwrap();
+        let dict_views =
+            ViewDictionary::try_new(dict_views, vec![SharedBuffer::from_vec(page.to_vec())])
+                .unwrap();
         let mut views = Vec::new();
         gather_views(&dict_views, &[1, 0, 2, 1], 4, &mut views).unwrap();
         let empty = Buffer::from_vec(Vec::<u8>::new());
