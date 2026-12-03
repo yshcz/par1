@@ -443,6 +443,264 @@ where
     Ok(IrColumn::new(wrap(Values::Owned(keys)), 0, len, valid)?)
 }
 
+/// Running representability bounds for native coalescing. Each check walks
+/// only the incoming batch's column tree, not its rows or earlier batches.
+#[cfg_attr(not(test), expect(dead_code))] // Used when the decoder produces native batches.
+pub(crate) struct IrCoalesceBudget {
+    columns: Vec<IrBudget>,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl IrCoalesceBudget {
+    pub(crate) fn new(first: &IrBatch) -> Result<Self> {
+        let columns = first
+            .columns()
+            .iter()
+            .map(|col| IrBudget::new(IrWindow::whole(col)))
+            .collect::<Result<_>>()?;
+        Ok(Self { columns })
+    }
+
+    pub(crate) fn admits(&self, next: &IrBatch) -> bool {
+        self.columns.len() == next.num_columns()
+            && self
+                .columns
+                .iter()
+                .zip(next.columns())
+                .all(|(budget, col)| budget.admits(IrWindow::whole(col)).unwrap_or(false))
+    }
+
+    /// Records an admitted batch in the running totals.
+    pub(crate) fn add(&mut self, next: &IrBatch) -> Result<()> {
+        if self.columns.len() != next.num_columns() {
+            return Err(invalid_ir_concat());
+        }
+        for (budget, col) in self.columns.iter_mut().zip(next.columns()) {
+            budget.add(IrWindow::whole(col))?;
+        }
+        Ok(())
+    }
+}
+
+struct IrBudget {
+    total: usize,
+    max: usize,
+    dictionary: Option<(Arc<IrColumn>, bool)>,
+    children: Vec<Self>,
+}
+
+impl IrBudget {
+    fn new(window: IrWindow<'_>) -> Result<Self> {
+        let (charge, children) = window.measure()?;
+        Ok(Self {
+            total: charge.used,
+            max: charge.max,
+            dictionary: charge.dictionary.map(|values| (Arc::clone(values), true)),
+            children: children.iter().map(Self::new).collect::<Result<_>>()?,
+        })
+    }
+
+    fn admits(&self, window: IrWindow<'_>) -> Result<bool> {
+        let (charge, children) = window.measure()?;
+        if let (Some((first, true)), Some(next)) = (&self.dictionary, charge.dictionary)
+            && Arc::ptr_eq(first, next)
+        {
+            return Ok(true);
+        }
+        if self
+            .total
+            .checked_add(charge.used)
+            .is_none_or(|total| total > self.max)
+        {
+            return Ok(false);
+        }
+        let children = children.iter();
+        if children.len() != self.children.len() {
+            return Ok(false);
+        }
+        for (budget, child) in self.children.iter().zip(children) {
+            if !budget.admits(child)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn add(&mut self, window: IrWindow<'_>) -> Result<()> {
+        let (charge, children) = window.measure()?;
+        self.total = self.total.saturating_add(charge.used);
+        if let Some((first, shared)) = &mut self.dictionary {
+            *shared &= charge
+                .dictionary
+                .is_some_and(|next| Arc::ptr_eq(first, next));
+        }
+        let children = children.iter();
+        if children.len() != self.children.len() {
+            return Err(invalid_ir_concat());
+        }
+        for (budget, child) in self.children.iter_mut().zip(children) {
+            budget.add(child)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct IrWindow<'a> {
+    column: &'a IrColumn,
+    start: usize,
+    len: usize,
+}
+
+struct IrCharge<'a> {
+    used: usize,
+    max: usize,
+    dictionary: Option<&'a Arc<IrColumn>>,
+}
+
+struct IrChildren<'a> {
+    single: Option<IrWindow<'a>>,
+    fields: &'a [IrColumn],
+    start: usize,
+    len: usize,
+}
+
+impl<'a> IrChildren<'a> {
+    fn iter(&self) -> impl ExactSizeIterator<Item = IrWindow<'a>> + use<'a> {
+        let Self {
+            single,
+            fields,
+            start,
+            len,
+        } = *self;
+        (0..fields.len() + usize::from(single.is_some())).map(move |i| match single {
+            Some(child) => child,
+            None => IrWindow {
+                column: &fields[i],
+                start,
+                len,
+            },
+        })
+    }
+}
+
+impl<'a> IrWindow<'a> {
+    fn whole(column: &'a IrColumn) -> Self {
+        Self {
+            column,
+            start: 0,
+            len: column.len(),
+        }
+    }
+
+    fn measure(self) -> Result<(IrCharge<'a>, IrChildren<'a>)> {
+        if self
+            .start
+            .checked_add(self.len)
+            .is_none_or(|end| end > self.column.len())
+        {
+            return Err(invalid_ir_concat());
+        }
+        let start = self.column.offset() + self.start;
+        let end = start + self.len;
+        let mut charge = IrCharge {
+            used: 0,
+            max: usize::MAX,
+            dictionary: None,
+        };
+        let mut children = IrChildren {
+            single: None,
+            fields: &[],
+            start,
+            len: self.len,
+        };
+        let offset_span = |offsets: &Offsets| {
+            let first = read_offset(offsets, start)?;
+            let last = read_offset(offsets, end)?;
+            Ok::<_, ParquetError>((
+                first,
+                last.checked_sub(first).ok_or_else(invalid_ir_concat)?,
+            ))
+        };
+        match self.column.data() {
+            C::Binary { offsets, .. } => {
+                charge.used = offset_span(offsets)?.1;
+                charge.max = offset_max(offsets);
+            }
+            C::List {
+                offsets,
+                sizes: None,
+                child,
+            } => {
+                let (start, len) = offset_span(offsets)?;
+                charge.used = len;
+                charge.max = offset_max(offsets);
+                children.single = Some(IrWindow {
+                    column: child,
+                    start,
+                    len,
+                });
+            }
+            C::List {
+                offsets,
+                sizes: Some(_),
+                child,
+            } => {
+                // Views need not be ordered or disjoint. Concatenation keeps
+                // the source child once and rebases every view into that copy.
+                let len = if self.len == 0 { 0 } else { child.len() };
+                charge.used = len;
+                charge.max = offset_max(offsets);
+                children.single = Some(IrWindow {
+                    column: child,
+                    start: 0,
+                    len,
+                });
+            }
+            C::FixedSizeList { child, size } => {
+                let start = start.checked_mul(*size).ok_or_else(invalid_ir_concat)?;
+                let len = self.len.checked_mul(*size).ok_or_else(invalid_ir_concat)?;
+                children.single = Some(IrWindow {
+                    column: child,
+                    start,
+                    len,
+                });
+            }
+            C::Struct(fields) => children.fields = fields,
+            C::Dictionary { keys, values } => {
+                charge.used = values.len();
+                charge.max = Self::key_capacity(keys.data())?;
+                charge.dictionary = Some(values);
+                children.single = Some(IrWindow::whole(values));
+            }
+            _ => {}
+        }
+        Ok((charge, children))
+    }
+
+    fn key_capacity(keys: &C) -> Result<usize> {
+        let max = match keys {
+            C::Int8(_) => i8::MAX as u64,
+            C::Int16(_) => i16::MAX as u64,
+            C::Int32(_) => i32::MAX as u64,
+            C::Int64(_) => i64::MAX as u64,
+            C::UInt8(_) => u8::MAX as u64,
+            C::UInt16(_) => u16::MAX as u64,
+            C::UInt32(_) => u32::MAX as u64,
+            C::UInt64(_) => u64::MAX,
+            _ => return Err(invalid_ir_concat()),
+        };
+        Ok(usize::try_from(max).unwrap_or(usize::MAX).saturating_add(1))
+    }
+}
+
+fn offset_max(offsets: &Offsets) -> usize {
+    match offsets {
+        Offsets::I32(_) => <i32 as Offset>::MAX_OFFSET,
+        Offsets::I64(_) => <i64 as Offset>::MAX_OFFSET,
+    }
+}
+
 /// Running totals that decide whether one more batch can join the batches
 /// already accumulated for coalescing without overflowing 32-bit offsets
 /// (`Utf8`/`Binary`/`List`/`Map`) or the key range of a `Dictionary` with
@@ -485,10 +743,11 @@ impl CoalesceBudget {
 enum Budget {
     /// No limit applies to this array or anything under it.
     Unbounded,
-    /// 32-bit offsets spanning `total` child items, with the child's own
-    /// budget for `List`/`Map` values.
+    /// Bounded offsets spanning `total` child items, with the child's own
+    /// budget for lists and maps.
     Offsets {
         total: usize,
+        max: usize,
         child: Option<Box<Budget>>,
     },
     /// A dictionary whose keys address at most `max_keys` values. While
@@ -507,14 +766,30 @@ enum Budget {
 
 impl Budget {
     fn new(array: &dyn Array) -> Self {
+        Self::new_weighted(array, 1)
+    }
+
+    fn new_weighted(array: &dyn Array, weight: usize) -> Self {
         match array.data_type() {
             DataType::Utf8 | DataType::Binary => Self::Offsets {
-                total: offsets_span(array),
+                total: offsets_span(array).saturating_mul(weight),
+                max: i32::MAX as usize,
                 child: None,
             },
-            DataType::List(_) | DataType::Map(_, _) => Self::Offsets {
-                total: offsets_span(array),
-                child: Some(Box::new(Self::new(nested_values(array)))),
+            DataType::List(_)
+            | DataType::Map(_, _)
+            | DataType::ListView(_)
+            | DataType::LargeListView(_) => Self::Offsets {
+                total: offsets_span(array).saturating_mul(weight),
+                max: if matches!(array.data_type(), DataType::LargeListView(_)) {
+                    <i64 as Offset>::MAX_OFFSET
+                } else {
+                    i32::MAX as usize
+                },
+                child: Some(Box::new(Self::new_weighted(
+                    nested_values(array),
+                    child_weight(array, weight),
+                ))),
             },
             DataType::Dictionary(key_type, _) => {
                 let max_keys = match key_type.as_ref() {
@@ -527,7 +802,7 @@ impl Budget {
                 let values = Arc::clone(array.as_any_dictionary().values());
                 Self::Dictionary {
                     max_keys,
-                    total: values.len(),
+                    total: values.len().saturating_mul(weight),
                     values,
                     shared: true,
                 }
@@ -539,22 +814,28 @@ impl Budget {
                     .expect("StructArray downcast")
                     .columns()
                     .iter()
-                    .map(|c| Self::new(c.as_ref()))
+                    .map(|c| Self::new_weighted(c.as_ref(), weight))
                     .collect(),
             ),
             DataType::LargeList(_) | DataType::FixedSizeList(_, _) => {
-                Self::Values(Box::new(Self::new(nested_values(array))))
+                Self::Values(Box::new(Self::new_weighted(nested_values(array), weight)))
             }
             _ => Self::Unbounded,
         }
     }
 
     fn admits(&self, next: &dyn Array) -> bool {
+        self.admits_weighted(next, 1)
+    }
+
+    fn admits_weighted(&self, next: &dyn Array, weight: usize) -> bool {
         match self {
             Self::Unbounded => true,
-            Self::Offsets { total, child } => {
-                i32::try_from(total.saturating_add(offsets_span(next))).is_ok()
-                    && child.as_ref().is_none_or(|c| c.admits(nested_values(next)))
+            Self::Offsets { total, max, child } => {
+                total.saturating_add(offsets_span(next).saturating_mul(weight)) <= *max
+                    && child.as_ref().is_none_or(|c| {
+                        c.admits_weighted(nested_values(next), child_weight(next, weight))
+                    })
             }
             Self::Dictionary {
                 max_keys,
@@ -564,7 +845,7 @@ impl Budget {
             } => {
                 let next_values = next.as_any_dictionary().values();
                 (*shared && Arc::ptr_eq(values, next_values))
-                    || total.saturating_add(next_values.len()) <= *max_keys
+                    || total.saturating_add(next_values.len().saturating_mul(weight)) <= *max_keys
             }
             Self::Struct(children) => {
                 let next = next
@@ -574,19 +855,23 @@ impl Budget {
                 children
                     .iter()
                     .zip(next.columns())
-                    .all(|(c, col)| c.admits(col.as_ref()))
+                    .all(|(c, col)| c.admits_weighted(col.as_ref(), weight))
             }
-            Self::Values(child) => child.admits(nested_values(next)),
+            Self::Values(child) => child.admits_weighted(nested_values(next), weight),
         }
     }
 
     fn add(&mut self, next: &dyn Array) {
+        self.add_weighted(next, 1);
+    }
+
+    fn add_weighted(&mut self, next: &dyn Array, weight: usize) {
         match self {
             Self::Unbounded => {}
-            Self::Offsets { total, child } => {
-                *total = total.saturating_add(offsets_span(next));
+            Self::Offsets { total, child, .. } => {
+                *total = total.saturating_add(offsets_span(next).saturating_mul(weight));
                 if let Some(c) = child {
-                    c.add(nested_values(next));
+                    c.add_weighted(nested_values(next), child_weight(next, weight));
                 }
             }
             Self::Dictionary {
@@ -597,7 +882,7 @@ impl Budget {
             } => {
                 let next_values = next.as_any_dictionary().values();
                 *shared = *shared && Arc::ptr_eq(values, next_values);
-                *total = total.saturating_add(next_values.len());
+                *total = total.saturating_add(next_values.len().saturating_mul(weight));
             }
             Self::Struct(children) => {
                 let next = next
@@ -605,22 +890,34 @@ impl Budget {
                     .downcast_ref::<StructArray>()
                     .expect("StructArray downcast");
                 for (c, col) in children.iter_mut().zip(next.columns()) {
-                    c.add(col.as_ref());
+                    c.add_weighted(col.as_ref(), weight);
                 }
             }
-            Self::Values(child) => child.add(nested_values(next)),
+            Self::Values(child) => child.add_weighted(nested_values(next), weight),
         }
     }
 }
 
-/// Number of child items the 32-bit offsets of a `Utf8`, `Binary`, `List`
-/// or `Map` array span.
+/// The Arrow array transform copies one child range per list view. Each
+/// range may cover the entire child, including when views overlap.
+fn child_weight(array: &dyn Array, weight: usize) -> usize {
+    match array.data_type() {
+        DataType::ListView(_) | DataType::LargeListView(_) => weight.saturating_mul(array.len()),
+        _ => weight,
+    }
+}
+
+/// Number of child items spanned by adjacent offsets, or an upper bound
+/// on the number copied by the Arrow array transform for a list view.
 fn offsets_span(array: &dyn Array) -> usize {
     let offsets: &[i32] = match array.data_type() {
         DataType::Utf8 => array.as_string::<i32>().value_offsets(),
         DataType::Binary => array.as_binary::<i32>().value_offsets(),
         DataType::List(_) => array.as_list::<i32>().value_offsets(),
         DataType::Map(_, _) => array.as_map().value_offsets(),
+        DataType::ListView(_) | DataType::LargeListView(_) => {
+            return child_weight(array, 1).saturating_mul(nested_values(array).len());
+        }
         _ => unreachable!("offsets_span on {}", array.data_type()),
     };
     offsets
@@ -629,12 +926,23 @@ fn offsets_span(array: &dyn Array) -> usize {
         .map_or(0, |(&end, &start)| (end - start).max(0) as usize)
 }
 
-/// The child array of a `List`, `LargeList`, `FixedSizeList` or `Map`
-/// (its entries struct).
+/// The child array of a list, list view, or map (its entries struct).
 fn nested_values(array: &dyn Array) -> &dyn Array {
     match array.data_type() {
         DataType::List(_) => array.as_list::<i32>().values().as_ref(),
         DataType::LargeList(_) => array.as_list::<i64>().values().as_ref(),
+        DataType::ListView(_) => array
+            .as_any()
+            .downcast_ref::<arrow_array::ListViewArray>()
+            .expect("ListViewArray downcast")
+            .values()
+            .as_ref(),
+        DataType::LargeListView(_) => array
+            .as_any()
+            .downcast_ref::<arrow_array::LargeListViewArray>()
+            .expect("LargeListViewArray downcast")
+            .values()
+            .as_ref(),
         DataType::FixedSizeList(_, _) => array.as_fixed_size_list().values().as_ref(),
         DataType::Map(_, _) => array.as_map().entries(),
         _ => unreachable!("nested_values on {}", array.data_type()),
@@ -852,7 +1160,13 @@ mod ir_tests {
         let values = dict_values(vec![15; 128]);
         let make = || batch(dict_type(), tiny_dict(Arc::clone(&values), vec![127], None));
         let first = make();
+        let mut budget = IrCoalesceBudget::new(&first).unwrap();
         let second = make();
+        assert!(budget.admits(&second));
+        budget.add(&second).unwrap();
+        assert!(budget.admits(&make()));
+        let other = batch(dict_type(), tiny_dict(dict_values(vec![35]), vec![0], None));
+        assert!(!budget.admits(&other));
         let schema = Arc::clone(first.schema_arc());
         let result = concat_ir_batches(&schema, vec![first, second]).unwrap();
         let C::Dictionary {
@@ -888,6 +1202,7 @@ mod ir_tests {
             vec![0, -127, 0],
             Some(IrNulls::new(Values::Owned(vec![0b101]), 0, 3, Some(1)).unwrap()),
         );
+        assert!(IrCoalesceBudget::new(&first).unwrap().admits(&second));
         let schema = Arc::clone(first.schema_arc());
         let result = concat_ir_batches(&schema, vec![first, second]).unwrap();
         let C::List { offsets, child, .. } = result.columns()[0].data() else {
@@ -907,11 +1222,116 @@ mod ir_tests {
         };
         assert_eq!(data.as_slice().unwrap(), &[10, 20, 30]);
     }
+
+    #[test]
+    fn compact_coalesce_views_charge_actual_retained_children() {
+        let make = |large: bool, child_len: usize| {
+            let item = Box::new(IrField::new("item", D::Null, true));
+            let ty = if large {
+                D::LargeListView(item)
+            } else {
+                D::ListView(item)
+            };
+            let lane = |v: Vec<i32>| {
+                if large {
+                    Offsets::I64(Values::Owned(v.into_iter().map(i64::from).collect()))
+                } else {
+                    Offsets::I32(Values::Owned(v))
+                }
+            };
+            let list = C::List {
+                offsets: lane(vec![2, 0, 2]),
+                sizes: Some(lane(vec![2, 1, 2])),
+                child: Box::new(IrColumn::new(C::Null, 0, child_len, None).unwrap()),
+            };
+            batch(ty, IrColumn::new(list, 0, 3, None).unwrap())
+        };
+        let first = make(false, i32::MAX as usize - 5);
+        let second = make(false, 5);
+        let mut budget = IrCoalesceBudget::new(&first).unwrap();
+        assert!(budget.admits(&second));
+        budget.add(&second).unwrap();
+        assert!(!budget.admits(&second));
+
+        for large in [false, true] {
+            let first = make(large, 4);
+            let second = make(large, 5);
+            assert!(IrCoalesceBudget::new(&first).unwrap().admits(&second));
+            let schema = Arc::clone(first.schema_arc());
+            let batch = concat_ir_batches(&schema, vec![first, second]).unwrap();
+            let C::List {
+                offsets,
+                sizes,
+                child,
+            } = batch.columns()[0].data()
+            else {
+                panic!("expected view")
+            };
+            assert_eq!(child.len(), 9);
+            assert!(
+                (0..6)
+                    .map(|i| offsets.get(i).unwrap().unwrap())
+                    .eq([2, 0, 2, 6, 4, 6])
+            );
+            let sizes = sizes.as_ref().unwrap();
+            assert!(
+                (0..6)
+                    .map(|i| sizes.get(i).unwrap().unwrap())
+                    .eq([2, 1, 2, 2, 1, 2])
+            );
+        }
+    }
+
+    #[test]
+    fn compact_coalesce_list_budgets_charge_only_the_active_child_window() {
+        let make = |offsets, start| {
+            let ty = D::List(Box::new(IrField::new("item", D::Null, true)));
+            let list = C::List {
+                offsets: Offsets::I32(Values::Owned(offsets)),
+                sizes: None,
+                child: Box::new(IrColumn::new(C::Null, 0, i32::MAX as usize, None).unwrap()),
+            };
+            batch(ty, IrColumn::new(list, start, 1, None).unwrap())
+        };
+        let first = make(vec![0, i32::MAX - 2], 0);
+        let last_two = make(vec![0, i32::MAX - 2, i32::MAX], 1);
+        let mut budget = IrCoalesceBudget::new(&first).unwrap();
+        assert!(budget.admits(&last_two));
+        budget.add(&last_two).unwrap();
+        assert!(!budget.admits(&last_two));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use arrow_array::{Int32Array, StringArray, UInt8Array};
+
+    #[test]
+    fn compact_arrow_list_view_budget_bounds_overlap_and_nested_offsets() {
+        use arrow_array::{LargeListViewArray, ListArray, ListViewArray};
+        use arrow_buffer::OffsetBuffer;
+
+        let leaf = Arc::new(Field::new("null", DataType::Null, true));
+        let width = i32::MAX / 2 + 1;
+        let child: ArrayRef = Arc::new(NullArray::new(width as usize));
+        let view = ListViewArray::new(
+            Arc::clone(&leaf),
+            vec![0].into(),
+            vec![width].into(),
+            Arc::clone(&child),
+            None,
+        );
+        let budget = Budget::new(&view);
+        assert!(!budget.admits(&view));
+
+        let lists = ListArray::new(leaf, OffsetBuffer::new(vec![0, width].into()), child, None);
+        let field = Arc::new(Field::new("list", lists.data_type().clone(), false));
+        let lists: ArrayRef = Arc::new(lists);
+        let view = LargeListViewArray::new(field, vec![0].into(), vec![1].into(), lists, None);
+        let budget = Budget::new(&view);
+        // The outer i64 offsets fit, but the child's i32 offsets cannot.
+        assert!(!budget.admits(&view));
+    }
     use arrow_schema::{Field, Schema};
 
     use super::*;
