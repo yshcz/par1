@@ -7,6 +7,7 @@
 use crate::buffer::SharedBuffer;
 use crate::error::{IrError, Result};
 use crate::mask::Mask;
+use crate::schema::{DataType, IntervalUnit};
 
 /// Storage for contiguous values in native byte order.
 #[derive(Debug)]
@@ -226,7 +227,9 @@ impl Offsets {
 /// Physical layouts for columns decoded or accepted by the Parquet codecs.
 ///
 /// [`IrColumn::new`] checks buffer lengths and alignment.
-/// Producers must also ensure semantic invariants such as monotone offsets, valid keys, valid byte
+/// [`IrBatch::validate_layout`](crate::batch::IrBatch::validate_layout)
+/// checks storage against the schema. Producers must also ensure
+/// semantic invariants such as monotone offsets, valid keys, valid byte
 /// views, and UTF-8 when required. Consumers must not rely on length or
 /// layout checks alone to justify unchecked access.
 #[derive(Debug)]
@@ -363,6 +366,140 @@ impl IrColumn {
             len,
             nulls,
         })
+    }
+
+    pub(crate) fn validate_layout(&self, data_type: &DataType) -> Result<()> {
+        use ColumnData as C;
+        use DataType as T;
+        use Offsets::{I32, I64};
+
+        match (data_type, &self.data) {
+            (T::Null, C::Null)
+            | (T::Boolean, C::Boolean(_))
+            | (T::Int8, C::Int8(_))
+            | (T::Int16, C::Int16(_))
+            | (T::Int32 | T::Date32 | T::Time32(_) | T::Decimal32(..), C::Int32(_))
+            | (
+                T::Int64
+                | T::Date64
+                | T::Time64(_)
+                | T::Timestamp(..)
+                | T::Duration(_)
+                | T::Decimal64(..),
+                C::Int64(_),
+            )
+            | (T::UInt8, C::UInt8(_))
+            | (T::UInt16, C::UInt16(_))
+            | (T::UInt32, C::UInt32(_))
+            | (T::UInt64, C::UInt64(_))
+            | (T::Float16, C::Float16(_))
+            | (T::Float32, C::Float32(_))
+            | (T::Float64, C::Float64(_))
+            | (T::Decimal128(..), C::Decimal128(_))
+            | (T::Decimal256(..), C::Decimal256(_))
+            | (T::Interval(IntervalUnit::YearMonth), C::YearMonth(_))
+            | (T::Interval(IntervalUnit::DayTime), C::DayTime(_))
+            | (T::Interval(IntervalUnit::MonthDayNano), C::MonthDayNano(_))
+            | (
+                T::Binary | T::Utf8,
+                C::Binary {
+                    offsets: I32(_), ..
+                },
+            )
+            | (
+                T::LargeBinary | T::LargeUtf8,
+                C::Binary {
+                    offsets: I64(_), ..
+                },
+            )
+            | (T::BinaryView | T::Utf8View, C::View { .. }) => Ok(()),
+            (T::FixedSizeBinary(expected), C::FixedSizeBinary { width, .. })
+                if usize::try_from(*expected) == Ok(*width) =>
+            {
+                Ok(())
+            }
+            (T::FixedSizeList(field, expected), C::FixedSizeList { size, child })
+                if usize::try_from(*expected) == Ok(*size) =>
+            {
+                child.validate_layout(field.data_type())
+            }
+            (T::Struct(fields), C::Struct(children)) => {
+                if fields.len() != children.len() {
+                    return Err(IrError::Invalid("struct child count does not match schema"));
+                }
+                for (field, child) in fields.iter().zip(children) {
+                    child.validate_layout(field.data_type())?;
+                }
+                Ok(())
+            }
+            (
+                T::List(field),
+                C::List {
+                    offsets: I32(_),
+                    sizes: None,
+                    child,
+                },
+            )
+            | (
+                T::LargeList(field),
+                C::List {
+                    offsets: I64(_),
+                    sizes: None,
+                    child,
+                },
+            )
+            | (
+                T::ListView(field),
+                C::List {
+                    offsets: I32(_),
+                    sizes: Some(I32(_)),
+                    child,
+                },
+            )
+            | (
+                T::LargeListView(field),
+                C::List {
+                    offsets: I64(_),
+                    sizes: Some(I64(_)),
+                    child,
+                },
+            ) => child.validate_layout(field.data_type()),
+            (
+                T::Map(entries, _),
+                C::List {
+                    offsets: I32(_),
+                    sizes: None,
+                    child,
+                },
+            ) if matches!(entries.data_type(), T::Struct(fields) if fields.len() == 2) => {
+                child.validate_layout(entries.data_type())
+            }
+            (T::Dictionary(key, value), C::Dictionary { keys, values })
+                if matches!(
+                    key.as_ref(),
+                    T::Int8
+                        | T::Int16
+                        | T::Int32
+                        | T::Int64
+                        | T::UInt8
+                        | T::UInt16
+                        | T::UInt32
+                        | T::UInt64
+                ) =>
+            {
+                keys.validate_layout(key)?;
+                values.validate_layout(value)
+            }
+            (T::RunEndEncoded(end, value), C::RunEndEncoded { run_ends, values })
+                if matches!(end.data_type(), T::Int16 | T::Int32 | T::Int64) =>
+            {
+                run_ends.validate_layout(end.data_type())?;
+                values.validate_layout(value.data_type())
+            }
+            _ => Err(IrError::Invalid(
+                "column storage does not match schema type",
+            )),
+        }
     }
 
     /// Physical storage, including any values outside the logical window.
