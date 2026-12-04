@@ -14,9 +14,8 @@ rust-version = { workspace = true }
 all-features = true
 
 [dependencies]
-par1-arrow = { workspace = true }
+par1-arrow = { workspace = true, features = ["ipc", "writer"] }
 par1-format = { workspace = true }
-par1-writer = { workspace = true }
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 # The `Bytes` of `parquet`'s `ChunkReader`, for `append_to_row_group`.
@@ -36,17 +35,17 @@ parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zli
 # The codecs of `par1-writer`, all enabled by default as there.
 default = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
 # Enable Snappy
-snap = ["par1-writer/snap"]
+snap = ["par1-arrow/snap"]
 # Enable Brotli
-brotli = ["par1-writer/brotli"]
+brotli = ["par1-arrow/brotli"]
 # Enable LZ4 and LZ4_RAW
-lz4 = ["par1-writer/lz4"]
+lz4 = ["par1-arrow/lz4"]
 # Enable ZSTD
-zstd = ["par1-writer/zstd"]
+zstd = ["par1-arrow/zstd"]
 # Enable GZIP with flate2's default Rust backend
-flate2-rust_backend = ["par1-writer/flate2-rust_backend"]
+flate2-rust_backend = ["par1-arrow/flate2-rust_backend"]
 # Enable GZIP with flate2's zlib-rs backend
-flate2-zlib-rs = ["par1-writer/flate2-zlib-rs"]
+flate2-zlib-rs = ["par1-arrow/flate2-zlib-rs"]
 
 [lints]
 workspace = true

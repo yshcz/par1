@@ -13,8 +13,8 @@ use arrow::datatypes::*;
 use bytes::Bytes;
 use helpers::*;
 use invariants::raw::{self, RawPage};
-use par1_writer::Encoding as NativeEncoding;
-use par1_writer::{
+use par1_arrow::writer::Encoding as NativeEncoding;
+use par1_arrow::writer::{
     ColumnPath, Compression, GzipLevel, ParquetWriter, WriterProperties, WriterVersion, ZstdLevel,
 };
 use parquet::basic::{Encoding, PageType};

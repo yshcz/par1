@@ -4,10 +4,7 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{Field, Schema as ArrowSchema};
-use par1_arrow::{
-    InputAdapter, LeafColumn, schema_from_arrow as ir_schema,
-    type_from_arrow_checked as ir_data_type,
-};
+use par1_arrow::writer::{InputAdapter, LeafColumn, ir_data_type, ir_schema};
 use par1_ir::IrBatch;
 use par1_ir::schema::Schema;
 

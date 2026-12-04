@@ -161,7 +161,7 @@ fn a_batch_is_cut_to_its_shortest_column() {
 /// request/prefetch tests, plus the full decoded batches.
 fn two_rg_file() -> (Bytes, Vec<RecordBatch>) {
     use arrow_array::Int64Array;
-    use par1_writer::{ParquetWriter, WriterProperties};
+    use par1_arrow::writer::{ParquetWriter, WriterProperties};
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -240,7 +240,7 @@ fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
 #[test]
 fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
     use arrow_array::{BooleanArray, Int32Array};
-    use par1_writer::{EnabledStatistics, ParquetWriter, WriterProperties};
+    use par1_arrow::writer::{EnabledStatistics, ParquetWriter, WriterProperties};
 
     use super::{HeadState, PollDecode};
     use crate::filter::{ColumnPredicate, ColumnTarget, Filter, ScalarValue};
@@ -722,9 +722,9 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use arrow_array::{BooleanArray, Int32Array, Int64Array};
+    use par1_arrow::writer::{ParquetWriter, WriterProperties};
     use par1_format::metadata::{ColumnChunkMetaData, PageEncodingStats, RowGroupMetaData};
     use par1_format::types::{Encoding, PageType};
-    use par1_writer::{ParquetWriter, WriterProperties};
 
     use super::FilterMetrics;
     use super::adaptive::{AdaptiveFeedback, cold_filter_keys, rank_adaptive_filters};

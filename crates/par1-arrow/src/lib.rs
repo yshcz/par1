@@ -12,13 +12,11 @@ pub mod dict_input;
 pub mod leaf;
 pub mod nested;
 pub mod schema;
+#[cfg(feature = "writer")]
+pub mod writer;
 
-#[path = "writer/input.rs"]
-mod input;
-pub use input::InputAdapter;
-
+#[cfg(any(test, feature = "writer"))]
 mod arrow_to_ir;
-pub use arrow_to_ir::{field_from_arrow, schema_from_arrow, type_from_arrow_checked};
 #[cfg(test)]
 mod convert;
 
@@ -28,7 +26,7 @@ pub use nested::Levels;
 /// Borrows a validity mask from Arrow, omitting an absent or all-valid bitmap.
 /// Use [`par1_ir::Mask::window`] to select rows relative to the array.
 #[must_use]
-pub fn mask(nulls: Option<&arrow_buffer::NullBuffer>) -> Option<par1_ir::Mask<'_>> {
+pub(crate) fn mask(nulls: Option<&arrow_buffer::NullBuffer>) -> Option<par1_ir::Mask<'_>> {
     nulls.filter(|n| n.null_count() != 0).map(|n| {
         par1_ir::Mask::with_valid(n.validity(), n.offset(), n.len(), n.len() - n.null_count())
             .expect("Arrow null buffer bounds match its bitmap")

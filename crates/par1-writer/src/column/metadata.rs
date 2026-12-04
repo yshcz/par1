@@ -376,7 +376,7 @@ mod tests {
     use rand::{RngExt, SeedableRng};
 
     use super::*;
-    use crate::native::FileWriter;
+    use crate::FileWriter;
     use crate::properties::{WriterProperties, WriterVersion};
     use crate::test_input;
 

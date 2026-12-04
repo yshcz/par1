@@ -2,7 +2,7 @@
 //! and par1's writers with `parquet`'s types in their signatures.
 //!
 //! par1's types live in [`par1_format`] and its writer in
-//! [`par1_writer`]; this crate is the only one of par1 that depends
+//! [`par1_arrow::writer`]; this crate is the only one of par1 that depends
 //! on `parquet`. It serves code that holds `parquet`'s types: to convert
 //! metadata, schemas, statistics, bloom filters and writer properties either
 //! way, and to write files with par1 where `parquet::arrow::ArrowWriter`
@@ -18,7 +18,7 @@
 //! physical type is `physical_type_*` and a schema node `schema_type_*`, to
 //! tell the two `Type`s apart. The functions live in modules named after
 //! those of [`par1_format`] (and [`properties`] after
-//! `par1_writer::properties`) and are all re-exported here.
+//! `par1_arrow::writer::properties`) and are all re-exported here.
 //!
 //! Inputs are taken by reference unless they are `Copy` (errors move). A
 //! conversion that can fail returns the native
@@ -37,7 +37,7 @@
 //!
 //! [`ArrowWriter`], [`ArrowWriterOptions`], [`FileWriter`],
 //! [`ColumnEncoder`] and [`EncodedChunk`] have the API of the writers of
-//! `par1_writer` with `parquet`'s types: they take
+//! `par1_arrow::writer` with `parquet`'s types: they take
 //! `parquet::file::properties::WriterProperties` and `parquet`'s schema, and
 //! return `parquet`'s errors and metadata. They write the same bytes as the
 //! native writers given the converted properties.
@@ -135,7 +135,7 @@
 //! # Features
 //!
 //! The codec features (`snap`, `brotli`, `lz4`, `zstd`,
-//! `flate2-rust_backend`, `flate2-zlib-rs`) are those of `par1_writer`,
+//! `flate2-rust_backend`, `flate2-zlib-rs`) are those of `par1_arrow::writer`,
 //! forwarded, all but `flate2-rust_backend` on by default. `parquet` is always
 //! built with its `encryption` feature, so that the encryption settings of
 //! `parquet`'s writer properties are seen and rejected rather than dropped.
@@ -157,7 +157,7 @@ pub use bloom_filter::*;
 pub use column::{ColumnEncoder, EncodedChunk};
 pub use errors::*;
 pub use metadata::*;
-pub use par1_arrow::LeafColumn;
+pub use par1_arrow::writer::LeafColumn;
 pub use properties::*;
 pub use schema::*;
 pub use statistics::*;

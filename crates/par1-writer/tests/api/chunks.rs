@@ -678,9 +678,9 @@ fn many_row_groups_and_columns() {
 /// chunk of another column of its own.
 #[test]
 fn native_file_writer_rejects_chunks_of_other_columns() {
-    use par1_writer::{ColumnEncoder as Encoder, FileWriter as Writer};
+    use par1_arrow::writer::{ColumnEncoder as Encoder, FileWriter as Writer};
 
-    let mismatch = |r: par1_writer::Result<()>| match r {
+    let mismatch = |r: par1_arrow::writer::Result<()>| match r {
         Err(e) => assert!(e.to_string().contains("column descriptor mismatch"), "{e}"),
         Ok(()) => panic!("appended a chunk of another column"),
     };
@@ -718,7 +718,7 @@ fn native_file_writer_rejects_chunks_of_other_columns() {
     let mut out = Vec::new();
     let mut writer = Writer::try_new(&mut out, Arc::clone(&schema), None).unwrap();
     let encoders = writer.column_encoders().unwrap();
-    let props = par1_writer::WriterProperties::default();
+    let props = par1_arrow::writer::WriterProperties::default();
     let chunk_of = |i: usize| {
         let array: ArrayRef = match i {
             0 => Arc::new(Int32Array::from(vec![1, 2, 3])),

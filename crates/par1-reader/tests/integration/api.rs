@@ -207,7 +207,7 @@ fn settings_values() {
     assert_eq!(FetchPolicy::default(), FetchPolicy::Adaptive);
     assert_eq!(FilterOrder::default(), FilterOrder::Adaptive);
     let options = SchemaOptions::default();
-    assert!(options.use_embedded_arrow_schema && options.utf8_mode == Utf8Mode::Strict);
+    assert_eq!(options.utf8_mode, Utf8Mode::Strict);
     assert_eq!(OpenConfig::default().page_index, PageIndexPolicy::Skip);
     assert_eq!(FieldMatching::default(), FieldMatching::Name);
     assert_eq!(

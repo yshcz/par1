@@ -13,6 +13,7 @@ rust-version = { workspace = true }
 [dependencies]
 par1-format = { workspace = true }
 par1-ir = { workspace = true }
+par1-writer = { workspace = true, optional = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-data = { workspace = true }
@@ -25,8 +26,15 @@ flatbuffers = { version = "25.2.10", default-features = false, optional = true }
 [features]
 # Embed an Arrow schema in written files and decode one embedded in a file
 # being read.
-default = ["ipc"]
+default = ["ipc", "writer", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
 ipc = ["dep:arrow-ipc", "dep:flatbuffers"]
+writer = ["dep:par1-writer"]
+snap = ["par1-writer?/snap"]
+brotli = ["par1-writer?/brotli"]
+lz4 = ["par1-writer?/lz4"]
+zstd = ["par1-writer?/zstd"]
+flate2-rust_backend = ["par1-writer?/flate2-rust_backend"]
+flate2-zlib-rs = ["par1-writer?/flate2-zlib-rs"]
 
 [dev-dependencies]
 bytes = { version = "1.10", default-features = false, features = ["std"] }

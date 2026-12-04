@@ -1,23 +1,30 @@
 //! Parquet writers and column encoders that accept Arrow input.
 
+mod input;
+
 use std::io::Write;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
 
-use par1_arrow::leaf::{incompatible, types_compatible};
-use par1_arrow::schema::{arrow_to_parquet_schema, embed_arrow_schema};
+use crate::leaf::{incompatible, types_compatible};
+use crate::schema::depth::check_depth;
+use crate::schema::{arrow_to_parquet_schema, embed_arrow_schema};
 
-use crate::native as par1_writer;
-use crate::{
-    ColumnDescriptor, EncodedChunk, KeyValue, ParquetError, ParquetMetaData, Result,
-    RowGroupMetaData, SchemaDescriptor, WriterProperties,
-};
-use par1_arrow::InputAdapter;
-use par1_arrow::{
-    LeafColumn, field_from_arrow as ir_field, schema_from_arrow as ir_schema,
+pub use crate::LeafColumn;
+pub use crate::arrow_to_ir::{
+    field_from_arrow as ir_field, schema_from_arrow as ir_schema,
     type_from_arrow_checked as ir_data_type,
+};
+pub use input::InputAdapter;
+pub use par1_writer::properties;
+pub use par1_writer::{
+    BloomFilterPosition, BloomFilterProperties, BloomFilterPropertiesBuilder, BrotliLevel,
+    ColumnCloseResult, ColumnDescriptor, ColumnPath, Compression, CompressionCodec,
+    DeltaBinaryPackedEncoderOptions, EnabledStatistics, EncodedChunk, Encoding, GzipLevel,
+    KeyValue, ParquetError, ParquetMetaData, Result, RowGroupMetaData, SchemaDescriptor,
+    SortingColumn, WriterProperties, WriterPropertiesBuilder, WriterVersion, ZstdLevel,
 };
 
 /// Options for Arrow writers beyond [`WriterProperties`].
@@ -68,9 +75,12 @@ impl ParquetWriterOptions {
         }
     }
 
-    pub(crate) fn for_ir(self, schema: &Schema) -> Result<par1_writer::ParquetWriterOptions> {
+    fn for_ir(self, schema: &Schema) -> Result<par1_writer::ParquetWriterOptions> {
         let parquet = match self.schema_descr {
-            Some(parquet) => parquet,
+            Some(parquet) => {
+                check_depth(schema.fields().iter().map(|f| f.data_type()))?;
+                parquet
+            }
             None => arrow_to_parquet_schema(
                 schema,
                 self.properties.coerce_types(),
@@ -258,6 +268,7 @@ impl<W: Write> ParquetWriter<W> {
         self.inner.into_inner()
     }
 }
+
 /// Assembles a Parquet file from independently encoded column chunks.
 /// See [`par1_writer::FileWriter`] for the row-group protocol.
 pub struct FileWriter<W: Write>(par1_writer::FileWriter<W>);
@@ -378,6 +389,7 @@ impl ColumnEncoder {
         descr: Arc<ColumnDescriptor>,
         props: &WriterProperties,
     ) -> Result<Self> {
+        check_depth([field.data_type()])?;
         par1_writer::ColumnEncoder::try_new(&ir_field(field)?, descr, props).map(Self::from_ir)
     }
 
@@ -391,6 +403,7 @@ impl ColumnEncoder {
         parquet: &SchemaDescriptor,
         props: &WriterProperties,
     ) -> Result<Vec<Self>> {
+        check_depth(schema.fields().iter().map(|f| f.data_type()))?;
         Ok(
             par1_writer::ColumnEncoder::try_new_for_schema(&ir_schema(schema)?, parquet, props)?
                 .into_iter()
@@ -417,20 +430,19 @@ impl ColumnEncoder {
                 self.column_descr().path()
             )));
         }
-        let (ty, array) = if crate::leaf::logical_type(&ir_data_type(leaf.data_type())?)
-            == &par1_ir::schema::DataType::Null
-        {
-            let data = par1_ir::column::ColumnData::Null;
-            (
-                par1_ir::schema::DataType::Null,
-                par1_ir::IrColumn::new(data, 0, leaf.array().len(), None)?,
-            )
-        } else {
-            (
-                ir_data_type(leaf.array().data_type())?,
-                self.input.column(leaf.array().as_ref())?,
-            )
-        };
+        let (ty, array) =
+            if crate::dict_input::logical_type(leaf.data_type()) == &arrow_schema::DataType::Null {
+                let data = par1_ir::column::ColumnData::Null;
+                (
+                    par1_ir::schema::DataType::Null,
+                    par1_ir::IrColumn::new(data, 0, leaf.array().len(), None)?,
+                )
+            } else {
+                (
+                    ir_data_type(leaf.array().data_type())?,
+                    self.input.column(leaf.array().as_ref())?,
+                )
+            };
         let leaf = if let Some(levels) = leaf.levels() {
             let (levels, rows) = levels.to_compact_ir(array.len(), leaf.array().nulls())?;
             par1_writer::IrLeaf::try_project(ty, &array, Arc::new(levels), rows)?
@@ -457,5 +469,41 @@ impl ColumnEncoder {
     /// Recycles buffers from a consumed chunk.
     pub fn recycle(&mut self, chunk: EncodedChunk) {
         self.inner.recycle(chunk);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::depth::MAX_TYPE_DEPTH;
+    use arrow_schema::DataType;
+
+    #[test]
+    fn writer_constructors_reject_over_depth_schemas() {
+        let mut ty = DataType::Int32;
+        for _ in 0..MAX_TYPE_DEPTH {
+            ty = DataType::List(Arc::new(Field::new("item", ty, false)));
+        }
+        let schema = Arc::new(Schema::new(vec![Field::new("a", ty, false)]));
+        let shallow = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let descr = arrow_to_parquet_schema(&shallow, false, None).unwrap();
+        let props = WriterProperties::default();
+        let explicit = || ParquetWriterOptions::new().with_parquet_schema(descr.clone());
+        let mut sink = Vec::new();
+        for error in [
+            ParquetWriter::try_new(&mut sink, Arc::clone(&schema), None).unwrap_err(),
+            ParquetWriter::try_new_with_options(&mut sink, Arc::clone(&schema), explicit())
+                .unwrap_err(),
+            FileWriter::try_new(&mut sink, Arc::clone(&schema), None).unwrap_err(),
+            FileWriter::try_new_with_options(&mut sink, Arc::clone(&schema), explicit())
+                .unwrap_err(),
+            ColumnEncoder::try_new(schema.field(0), Arc::clone(descr.column(0)), &props)
+                .unwrap_err(),
+            ColumnEncoder::try_new_for_schema(&schema, &descr, &props).unwrap_err(),
+        ] {
+            assert!(matches!(error, ParquetError::InvalidInput(_)), "{error}");
+            assert!(error.to_string().contains("nested deeper"), "{error}");
+        }
+        assert!(sink.is_empty());
     }
 }

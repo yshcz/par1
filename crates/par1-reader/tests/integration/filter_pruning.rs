@@ -2421,11 +2421,12 @@ fn post_handoff_dynamic_filter_generation_bump_invalidates_stale_adaptive_prior(
 
 fn write_par1_rgs_with_props(
     batches: &[RecordBatch],
-    props: par1_writer::WriterProperties,
+    props: par1_arrow::writer::WriterProperties,
 ) -> Bytes {
     let mut out = Vec::new();
     let mut writer =
-        par1_writer::ParquetWriter::try_new(&mut out, batches[0].schema(), Some(props)).unwrap();
+        par1_arrow::writer::ParquetWriter::try_new(&mut out, batches[0].schema(), Some(props))
+            .unwrap();
     for batch in batches {
         writer.write(batch).unwrap();
     }
@@ -2478,7 +2479,7 @@ fn sv_str(s: &str) -> ScalarValue {
 #[cfg(feature = "snap")]
 #[test]
 fn dict_zero_match_skips_whole_pages_without_decompression_or_crc() {
-    use par1_writer::{
+    use par1_arrow::writer::{
         Compression as WCompression, EnabledStatistics as WStats, WriterProperties as WProps,
     };
 
@@ -2581,7 +2582,7 @@ fn dict_zero_match_skips_whole_pages_without_decompression_or_crc() {
     )
     .unwrap();
     let v2_props = WProps::builder()
-        .set_writer_version(par1_writer::WriterVersion::PARQUET_2_0)
+        .set_writer_version(par1_arrow::writer::WriterVersion::PARQUET_2_0)
         .set_compression(WCompression::SNAPPY)
         .set_dictionary_enabled(true)
         .set_page_checksum_enabled(true)
@@ -3456,7 +3457,7 @@ fn dynamic_filter_generation_bump_and_dictionary_budget_fail_open() {
 #[cfg(feature = "snap")]
 #[test]
 fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
-    use par1_writer::{
+    use par1_arrow::writer::{
         Compression as WCompression, EnabledStatistics as WStats, WriterProperties as WProps,
         WriterVersion as WVer,
     };

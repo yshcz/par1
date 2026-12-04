@@ -1,4 +1,4 @@
-//! Writer properties of `par1_writer::properties` and
+//! Writer properties of `par1_arrow::writer::properties` and
 //! `parquet::file::properties`.
 //!
 //! Neither crate lists the columns that have settings of their own: both
@@ -34,11 +34,11 @@
 //!   keep `parquet`'s `parquet-rs version 60.2.0`, and the reverse keeps
 //!   par1's text.
 
-use par1_format::errors::{ParquetError, Result};
-use par1_writer::properties::{
+use par1_arrow::writer::properties::{
     BloomFilterPosition, BloomFilterProperties, DEFAULT_STATISTICS_ENABLED,
     DeltaBinaryPackedEncoderOptions, EnabledStatistics, WriterProperties, WriterVersion,
 };
+use par1_format::errors::{ParquetError, Result};
 use parquet::file::properties as pq;
 use parquet::schema::types as pqt;
 

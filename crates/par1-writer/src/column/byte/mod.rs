@@ -751,8 +751,13 @@ mod tests {
                 .build();
 
             let mut file = Vec::new();
-            let mut writer = crate::ParquetWriter::try_new(&mut file, schema, Some(props)).unwrap();
-            writer.write(&batch).unwrap();
+            let mut writer = crate::ParquetWriter::try_new(
+                &mut file,
+                crate::test_input::schema(&schema),
+                Some(props),
+            )
+            .unwrap();
+            writer.write(&crate::test_input::batch(&batch)).unwrap();
             writer.close().unwrap();
 
             let options =
@@ -866,7 +871,11 @@ mod tests {
             .collect();
 
         let array = StringArray::from(values);
-        let array = Arc::new(par1_arrow::InputAdapter::default().column(&array).unwrap());
+        let array = Arc::new(
+            par1_arrow::writer::InputAdapter::default()
+                .column(&array)
+                .unwrap(),
+        );
 
         for encoding in [
             Encoding::PLAIN,
