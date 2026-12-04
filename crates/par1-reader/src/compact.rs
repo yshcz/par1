@@ -15,9 +15,9 @@ use arrow_data::transform::MutableArrayData;
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{ColumnData as C, Scalar, Values};
+use par1_ir::column::{ColumnData as C, Offsets, Scalar, Values};
 use par1_ir::schema::DataType as D;
-use par1_ir::{IrColumn, IrNulls};
+use par1_ir::{IrColumn, IrNulls, Offset};
 use par1_kernel::bitpack::low_bits;
 use par1_kernel::validity::compact_copy_into;
 
@@ -103,6 +103,53 @@ pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) ->
                 values: Values::Owned(out),
             }
         }
+        C::Binary { offsets, values } => match offsets {
+            Offsets::I32(offsets) => {
+                let (offsets, values) = compact_ir_bytes(&offsets, &values, offset, sel)?;
+                C::Binary {
+                    offsets: Offsets::I32(offsets),
+                    values,
+                }
+            }
+            Offsets::I64(offsets) => {
+                let (offsets, values) = compact_ir_bytes(&offsets, &values, offset, sel)?;
+                C::Binary {
+                    offsets: Offsets::I64(offsets),
+                    values,
+                }
+            }
+        },
+        C::View { views, buffers } => C::View {
+            views: compact_lanes(&views, offset..end, sel)?,
+            buffers,
+        },
+        C::Struct(children) => {
+            let D::Struct(fields) = ty else {
+                return Err(invalid_layout());
+            };
+            if children.len() != fields.len() {
+                return Err(invalid_layout());
+            }
+            let children = children
+                .into_iter()
+                .zip(fields)
+                .map(|(child, field)| {
+                    compact_column(child.slice(offset, len)?, field.data_type(), sel)
+                })
+                .collect::<Result<_>>()?;
+            C::Struct(children)
+        }
+        C::Dictionary { keys, values } => {
+            let D::Dictionary(key, _) = ty else {
+                return Err(invalid_layout());
+            };
+            let keys = compact_column(keys.slice(offset, len)?, key, sel)?;
+            // The consumed column transfers its dictionary handle unchanged.
+            C::Dictionary {
+                keys: Box::new(keys),
+                values,
+            }
+        }
         data => {
             let column = IrColumn::new(data, offset, len, nulls)?.into_shared();
             let spans: Vec<_> = sel
@@ -165,6 +212,62 @@ fn compact_lanes<T: Scalar>(
         &mut out,
     );
     Ok(Values::Owned(out))
+}
+
+type CompactedBytes<O> = (Values<O>, Values<u8>);
+
+fn compact_ir_bytes<O: Offset + Scalar>(
+    offsets: &Values<O>,
+    values: &Values<u8>,
+    offset: usize,
+    sel: &WindowSelection,
+) -> Result<CompactedBytes<O>>
+where
+    usize: TryFrom<O>,
+{
+    let offsets = offsets.as_slice()?;
+    let values = values.bytes();
+    let read = |index| {
+        offsets
+            .get(index)
+            .copied()
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or_else(invalid_layout)
+    };
+    let mut total = 0usize;
+    for run in sel.iter_runs() {
+        let start = read(offset + run.start)?;
+        let end = read(offset + run.end)?;
+        let bytes = values.get(start..end).ok_or_else(invalid_layout)?;
+        total = total.checked_add(bytes.len()).ok_or_else(invalid_layout)?;
+    }
+    O::try_from_usize(total)?;
+    let mut rebased = Vec::new();
+    let mut out = Vec::new();
+    reserve_compact(
+        &mut rebased,
+        sel.selected_count()
+            .checked_add(1)
+            .ok_or_else(invalid_layout)?,
+    )?;
+    reserve_compact(&mut out, total)?;
+    rebased.push(O::ZERO);
+    for run in sel.iter_runs() {
+        let start = read(offset + run.start)?;
+        let end = read(offset + run.end)?;
+        let base = out.len();
+        out.extend_from_slice(&values[start..end]);
+        let mut previous = start;
+        for i in offset + run.start + 1..=offset + run.end {
+            let next = read(i)?;
+            if !(previous..=end).contains(&next) {
+                return Err(invalid_layout());
+            }
+            rebased.push(O::usize_as(base + (next - start)));
+            previous = next;
+        }
+    }
+    Ok((Values::Owned(rebased), Values::Owned(out)))
 }
 
 /// Compacts validity independently of the value window. Drops an all-valid
@@ -601,6 +704,127 @@ mod tests {
         };
         assert_eq!(values.bytes(), b"234589");
         assert!(actual.nulls().is_none());
+    }
+
+    #[test]
+    fn ir_bytes_rebase_multiple_runs_of_a_sliced_column() {
+        for offsets in [
+            Offsets::I32(Values::Owned(vec![0, 1, 3, 3, 6, 8, 9])),
+            Offsets::I64(Values::Owned(vec![0, 1, 3, 3, 6, 8, 9])),
+        ] {
+            let large = matches!(offsets, Offsets::I64(_));
+            let ty = if large { D::LargeBinary } else { D::Binary };
+            let column = IrColumn::new(
+                C::Binary {
+                    offsets,
+                    values: Values::Owned(b"abcdefghi".to_vec()),
+                },
+                1,
+                5,
+                None,
+            )
+            .unwrap();
+            let selected = selection(vec![true, true, false, true, true]);
+            let actual = compact_column(column, &ty, &selected).unwrap();
+            let C::Binary { offsets, values } = actual.data() else {
+                panic!("expected bytes")
+            };
+            assert_eq!(matches!(offsets, Offsets::I64(_)), large);
+            assert_eq!(values.bytes(), b"bcghi");
+            assert!(
+                (0..5)
+                    .map(|i| offsets.get(i).unwrap().unwrap())
+                    .eq([0, 2, 2, 4, 5])
+            );
+        }
+    }
+
+    #[test]
+    fn ir_view_compaction_keeps_owned_external_payload() {
+        let buffer = b"fourteen bytes".to_vec();
+        let ptr = buffer.as_ptr();
+        let view = buffer.len() as u128 | (u128::from(u32::from_le_bytes(*b"four")) << 32);
+        let column = IrColumn::new(
+            C::View {
+                views: Values::Owned(vec![0, view, 0, view]),
+                buffers: vec![Values::Owned(buffer)],
+            },
+            1,
+            3,
+            None,
+        )
+        .unwrap();
+        let actual =
+            compact_column(column, &D::Utf8View, &selection(vec![true, false, true])).unwrap();
+        let C::View { views, buffers } = actual.data() else {
+            panic!("expected views")
+        };
+        assert_eq!(views.as_slice().unwrap(), &[view, view]);
+        assert_eq!(buffers[0].bytes().as_ptr(), ptr);
+    }
+
+    #[test]
+    fn ir_compact_nested_dictionary_retains_values_identity() {
+        use par1_ir::schema::Field;
+
+        let ty = D::Dictionary(Box::new(D::UInt8), Box::new(D::Int32));
+        let values = Arc::new(
+            IrColumn::new(C::Int32(Values::Owned(vec![15, 25])), 0, 2, None)
+                .unwrap()
+                .into_shared(),
+        );
+        let keys =
+            IrColumn::new(C::UInt8(Values::Owned(vec![0, 1, 0, 1, 0, 1])), 0, 6, None).unwrap();
+        let dictionary = IrColumn::new(
+            C::Dictionary {
+                keys: Box::new(keys),
+                values: Arc::clone(&values),
+            },
+            1,
+            5,
+            None,
+        )
+        .unwrap();
+        let fields = vec![Field::new("dict", ty, false)];
+        let record = IrColumn::new(C::Struct(vec![dictionary]), 1, 4, None).unwrap();
+        let child = Box::new(record);
+        let lists = IrColumn::new(
+            C::List {
+                offsets: Offsets::I32(Values::Owned(vec![0, 1, 2, 4])),
+                sizes: None,
+                child,
+            },
+            0,
+            3,
+            None,
+        )
+        .unwrap();
+        let ty = D::List(Box::new(Field::new("item", D::Struct(fields), false)));
+        let actual = compact_column(lists, &ty, &selection(vec![true, false, true])).unwrap();
+        actual.validate_layout(&ty).unwrap();
+        let C::List { offsets, child, .. } = actual.data() else {
+            panic!("expected list")
+        };
+        assert!(
+            (0..3)
+                .map(|i| offsets.get(i).unwrap().unwrap())
+                .eq([0, 1, 3])
+        );
+        let C::Struct(children) = child.data() else {
+            panic!("expected struct")
+        };
+        let C::Dictionary {
+            keys,
+            values: actual,
+        } = children[0].data()
+        else {
+            panic!("expected dictionary")
+        };
+        assert!(Arc::ptr_eq(actual, &values));
+        let C::UInt8(keys) = keys.data() else {
+            panic!("expected keys")
+        };
+        assert_eq!(keys.as_slice().unwrap(), &[0, 0, 1]);
     }
 
     #[test]
