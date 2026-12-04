@@ -291,6 +291,32 @@ impl<T, B: StableSlice> PinnedSlice<T, B> {
         let value = build(slice)?;
         Ok(Self { value, owner })
     }
+
+    /// Transforms `T` into `U` while keeping the same backing `owner`, ensuring
+    /// `T` (and any intermediate `U`) always drops before `owner` even on error
+    /// or unwind.
+    ///
+    /// # Safety
+    /// `map` must not allow the `&'static [u8]` slice (or any borrow derived
+    /// from it or from `T`) to escape outside the returned `U`.
+    pub(in super::super) unsafe fn try_map<U, E>(
+        self,
+        map: impl FnOnce(T, &'static [u8]) -> std::result::Result<U, E>,
+    ) -> std::result::Result<PinnedSlice<U, B>, E> {
+        // Bind `owner` before `value` so reverse local drop order drops `value`
+        // (and anything inside `map`) before `owner`.
+        let owner = self.owner;
+        let value = self.value;
+        // SAFETY: `owner` implements `StableSlice` and outlives `value`, `map`,
+        // and the returned `PinnedSlice<U, B>`; caller guarantees no borrow
+        // escapes outside `U`.
+        let slice: &'static [u8] = unsafe { &*std::ptr::from_ref::<[u8]>(owner.as_stable_slice()) };
+        let mapped = map(value, slice)?;
+        Ok(PinnedSlice {
+            value: mapped,
+            owner,
+        })
+    }
 }
 
 impl<T, B> PinnedSlice<T, B> {
@@ -303,6 +329,12 @@ impl<T, B> PinnedSlice<T, B> {
     #[inline]
     pub(in super::super) fn get(&self) -> &T {
         &self.value
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in super::super) fn owner(&self) -> &B {
+        &self.owner
     }
 
     #[inline]

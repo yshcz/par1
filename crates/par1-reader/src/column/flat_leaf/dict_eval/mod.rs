@@ -20,9 +20,12 @@ use par1_kernel::bitpack::{low_bits, read_u64_le, unpack};
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::{HybridDecoder, Run};
 
-use super::super::page::{DataHeader, DataKind, PageBuffer};
-use super::super::value::{MAX_RESERVE, ValueDecoder, known, rest};
-use super::{FastPage, FlatLeaf, decode_page_levels};
+use super::super::page::{DataHeader, DataKind, PageBuffer, PinnedPage};
+use super::super::value::{MAX_RESERVE, ValueDecoder, ViewPackMode, known, rest};
+use super::FlatLeaf;
+use super::page_decoder::{
+    DictKeysDecoders, PageDecoder, PageStage, decode_page_levels, validate_sparse_location,
+};
 
 /// How a dictionary-filter evaluation interacts with value decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,42 +356,42 @@ fn eval_dict_keys(
 }
 
 impl<F: ValueDecoder> FlatLeaf<F> {
-    /// Loads a dictionary-encoded data page into [`FastPage::DictKeys`]
+    /// Loads a dictionary-encoded data page into [`PageStage::DictKeysOpened`]
     /// without decoding the value decoder's own dictionary representation.
     fn load_dict_keys_only(&mut self, header: DataHeader, rows_consumed: usize) -> Result<()> {
-        debug_assert!(self.page.is_none() && self.fast_page.is_none());
+        debug_assert!(self.page.is_none());
         let buffer = self.pages.body(&header.body)?;
-        // SAFETY: `buffer` moves into `FastPage::DictKeys.buffer` (last
-        // field), keeping its heap bytes pinned while `levels` and `indices`
-        // borrow it.
-        let data: &'static [u8] = unsafe { &*std::ptr::from_ref::<[u8]>(buffer.as_slice()) };
-        let (mut levels, values_start) = decode_page_levels(&header, data, self.nullable)?;
-        let section = rest(data, values_start);
-        let mut indices = HybridDecoder::dictionary_indices(section)?;
-        let values_consumed = if rows_consumed > 0 {
-            let dense = if self.nullable {
-                levels.count_max(rows_consumed)?
-            } else {
-                rows_consumed
-            };
-            if dense > 0 {
-                indices.skip(dense)?;
-            }
-            dense
-        } else {
-            0
+        let mut values_start = 0usize;
+        let mut values_consumed = 0usize;
+        // SAFETY: `levels` and `indices` only borrow from `data` and stay
+        // inside `DictKeysDecoders`, which drops strictly before `buffer`.
+        let pinned = unsafe {
+            PinnedPage::try_new(buffer, |data| {
+                let (mut levels, start) = decode_page_levels(&header, data, self.nullable)?;
+                values_start = start;
+                let section = rest(data, values_start);
+                let mut indices = HybridDecoder::dictionary_indices(section)?;
+                if rows_consumed > 0 {
+                    let dense = if self.nullable {
+                        levels.count_max(rows_consumed)?
+                    } else {
+                        rows_consumed
+                    };
+                    if dense > 0 {
+                        indices.skip(dense)?;
+                    }
+                    values_consumed = dense;
+                }
+                Ok::<_, ParquetError>(DictKeysDecoders { levels, indices })
+            })?
         };
-        let rows_left = header.rows.saturating_sub(rows_consumed);
-        self.fast_page = Some(FastPage::DictKeys {
+        self.page = Some(PageDecoder::dict_keys_opened(
             header,
-            levels,
-            indices,
+            pinned,
             rows_consumed,
-            rows_left,
             values_consumed,
             values_start,
-            buffer,
-        });
+        ));
         Ok(())
     }
 
@@ -520,28 +523,18 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         // Verify the current (or next) page is dictionary-encoded before
         // touching or decompressing the dictionary page.
         loop {
-            if let Some(fp) = &self.fast_page {
-                if fp.rows_left() == 0 {
-                    if let Some(FastPage::Header {
-                        count_as_skipped: true,
-                        ..
-                    }) = self.fast_page.take()
-                    {
-                        self.pages.record_page_skipped();
-                    }
-                    continue;
-                }
-                if !is_dict_encoding(fp.header().encoding) {
-                    return Ok(DictFilterOutcome::Fallback);
-                }
-                break;
+            if self.retire_page_if_empty()? {
+                continue;
             }
             if let Some(page) = self.page.as_mut() {
-                if page.rows_left == 0 {
-                    self.page = None;
-                    continue;
+                if let Some(header) = page.unmaterialized_header() {
+                    if !is_dict_encoding(header.encoding) {
+                        return Ok(DictFilterOutcome::Fallback);
+                    }
+                    break;
                 }
-                if F::dictionary_indices_mut(&mut page.values).is_none() {
+                let data = page.as_materialized_mut().expect("checked");
+                if F::dictionary_indices_mut(data.values_mut()).is_none() {
                     return Ok(DictFilterOutcome::Fallback);
                 }
                 break;
@@ -549,14 +542,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             let Some(header) = self.next_data_page()? else {
                 return Ok(DictFilterOutcome::Fallback);
             };
-            if let Some(loc) = header.location
-                && loc.first_row_index != self.cursor_row
-            {
-                return Err(ParquetError::General(format!(
-                    "sparse page {} starts at row {}, expected row {}",
-                    loc.page_ordinal, loc.first_row_index, self.cursor_row
-                )));
-            }
+            validate_sparse_location(&header, self.cursor_row)?;
             if header.rows == 0 {
                 continue;
             }
@@ -580,55 +566,55 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         let mut reserved_for_batch = false;
 
         while done < n {
-            if self.fast_page.is_some() {
-                let left = self.fast_page.as_ref().map_or(0, FastPage::rows_left);
-                if left == 0 {
-                    if let Some(FastPage::Header {
-                        count_as_skipped: true,
-                        ..
-                    }) = self.fast_page.take()
-                    {
-                        self.pages.record_page_skipped();
-                    }
-                    continue;
-                }
-                let enc = self.fast_page.as_ref().expect("checked").header().encoding;
-                if !is_dict_encoding(enc) {
-                    break;
-                }
-                match self.fast_page.as_mut().expect("checked") {
-                    FastPage::Header {
-                        header,
-                        rows_consumed,
-                        rows_left,
-                        count_as_skipped,
-                    } => {
-                        let can_skip =
-                            !materialized && can_whole_page_skip(self.nullable, header, &cache);
-                        if can_skip {
-                            let k = (n - done).min(*rows_left);
-                            out.append_n(k, false);
-                            *rows_consumed += k;
-                            *rows_left -= k;
-                            done += k;
-                            self.cursor_row += k as u64;
-                            if *rows_left == 0 {
-                                let record = *count_as_skipped;
-                                self.fast_page = None;
-                                if record {
-                                    self.pages.record_page_skipped();
+            if self.retire_page_if_empty()? {
+                continue;
+            }
+            if let Some(header) = self
+                .page
+                .as_ref()
+                .and_then(PageDecoder::unmaterialized_header)
+                && !is_dict_encoding(header.encoding)
+            {
+                break;
+            }
+            if self.page.is_some() {
+                let page_rows = self.page.as_ref().expect("checked").rows_left();
+                let is_mat = self.page.as_ref().expect("checked").is_materialized();
+                if !is_mat {
+                    let stage_kind = match &self.page.as_ref().expect("checked").stage {
+                        PageStage::Parsed { header, .. }
+                        | PageStage::LevelsOpened { header, .. } => {
+                            let can_skip =
+                                !materialized && can_whole_page_skip(self.nullable, header, &cache);
+                            if can_skip {
+                                let k = (n - done).min(page_rows);
+                                out.append_n(k, false);
+                                let page = self.page.as_mut().expect("checked");
+                                if let PageStage::LevelsOpened { levels, .. } = &mut page.stage
+                                    && k < page_rows
+                                    && self.nullable
+                                {
+                                    levels.get_mut().skip(k)?;
                                 }
+                                page.advance(k);
+                                done += k;
+                                self.cursor_row += k as u64;
+                                self.retire_page_if_empty()?;
+                                continue;
                             }
-                            continue;
+                            0u8
                         }
+                        PageStage::DictKeysOpened { .. } => 1u8,
+                        PageStage::Materialized(_) => unreachable!(),
+                    };
+                    if stage_kind == 0 {
                         match mode {
                             DictEvalMode::SkipOnly => break,
                             DictEvalMode::FilterOnly => {
-                                let Some(FastPage::Header {
-                                    header,
-                                    rows_consumed,
-                                    ..
-                                }) = self.fast_page.take()
+                                let page = self.page.take().expect("checked");
+                                let rows_consumed = page.rows_consumed;
+                                let (PageStage::Parsed { header, .. }
+                                | PageStage::LevelsOpened { header, .. }) = page.stage
                                 else {
                                     unreachable!()
                                 };
@@ -639,81 +625,36 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                                 if done > 0 && !materialized {
                                     break;
                                 }
-                                self.materialize_fast_page()?;
+                                self.materialize_page()?;
                                 continue;
                             }
                         }
                     }
-                    FastPage::V2Levels {
-                        header,
-                        levels,
-                        rows_consumed,
-                        rows_left,
-                        ..
-                    } => {
-                        let can_skip =
-                            !materialized && can_whole_page_skip(self.nullable, header, &cache);
-                        if can_skip {
-                            let k = (n - done).min(*rows_left);
-                            out.append_n(k, false);
-                            if k == *rows_left {
-                                self.fast_page = None;
-                            } else {
-                                if self.nullable {
-                                    levels.skip(k)?;
-                                }
-                                *rows_consumed += k;
-                                *rows_left -= k;
-                            }
-                            done += k;
-                            self.cursor_row += k as u64;
-                            continue;
-                        }
-                        match mode {
-                            DictEvalMode::SkipOnly => break,
-                            DictEvalMode::FilterOnly => {
-                                let Some(FastPage::V2Levels {
-                                    header,
-                                    rows_consumed,
-                                    ..
-                                }) = self.fast_page.take()
-                                else {
-                                    unreachable!()
-                                };
-                                self.load_dict_keys_only(header, rows_consumed)?;
-                                continue;
-                            }
-                            DictEvalMode::MaterializeOutput => {
-                                if done > 0 && !materialized {
-                                    break;
-                                }
-                                self.materialize_fast_page()?;
-                                continue;
-                            }
-                        }
-                    }
-                    FastPage::DictKeys {
-                        levels,
-                        indices,
-                        rows_consumed,
-                        rows_left,
-                        values_consumed,
-                        ..
-                    } => match mode {
+                    match mode {
                         DictEvalMode::SkipOnly => break,
                         DictEvalMode::MaterializeOutput => {
                             if done > 0 && !materialized {
                                 break;
                             }
-                            self.materialize_fast_page()?;
+                            self.materialize_page()?;
                             continue;
                         }
                         DictEvalMode::FilterOnly => {
-                            let k = (n - done).min(*rows_left);
+                            let k = (n - done).min(page_rows);
+                            let page = self.page.as_mut().expect("checked");
+                            let PageStage::DictKeysOpened {
+                                pinned,
+                                values_consumed,
+                                ..
+                            } = &mut page.stage
+                            else {
+                                unreachable!()
+                            };
+                            let dk = pinned.get_mut();
                             let valid = eval_dict_keys(
                                 self.nullable,
-                                levels,
-                                indices,
+                                &mut dk.levels,
+                                &mut dk.indices,
                                 k,
                                 &cache,
                                 &mut self.scratch,
@@ -721,30 +662,21 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                                 &mut self.scratch_dense,
                                 &mut out,
                             )?;
-                            *rows_consumed += k;
-                            *rows_left -= k;
                             *values_consumed += valid;
+                            page.advance(k);
                             done += k;
                             self.cursor_row += k as u64;
-                            if *rows_left == 0 {
-                                self.fast_page = None;
-                            }
+                            self.retire_page_if_empty()?;
                             continue;
                         }
-                    },
+                    }
                 }
-            }
 
-            if self.page.is_some() {
-                let page_rows = self.page.as_ref().map_or(0, |p| p.rows_left);
-                if page_rows == 0 {
-                    self.page = None;
-                    continue;
-                }
                 let is_dict_page = self
                     .page
                     .as_mut()
-                    .and_then(|p| F::dictionary_indices_mut(&mut p.values))
+                    .and_then(PageDecoder::as_materialized_mut)
+                    .and_then(|p| F::dictionary_indices_mut(p.values_mut()))
                     .is_some();
                 if !is_dict_page || mode == DictEvalMode::SkipOnly {
                     break;
@@ -755,10 +687,13 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                     DictEvalMode::FilterOnly => {
                         let k = (n - done).min(page_rows);
                         let page = self.page.as_mut().expect("checked");
-                        let indices = F::dictionary_indices_mut(&mut page.values).expect("checked");
+                        let data = page.as_materialized_mut().expect("checked");
+                        let decoders = data.pinned.get_mut();
+                        let indices =
+                            F::dictionary_indices_mut(&mut decoders.values).expect("checked");
                         eval_dict_keys(
                             self.nullable,
-                            &mut page.levels,
+                            &mut decoders.levels,
                             indices,
                             k,
                             &cache,
@@ -767,12 +702,10 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                             &mut self.scratch_dense,
                             &mut out,
                         )?;
-                        page.rows_left -= k;
+                        page.advance(k);
                         done += k;
                         self.cursor_row += k as u64;
-                        if page.rows_left == 0 {
-                            self.page = None;
-                        }
+                        self.retire_page_if_empty()?;
                     }
                     DictEvalMode::MaterializeOutput => {
                         if done > 0 && !materialized {
@@ -787,11 +720,13 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                         let want = (n - done).min(page_rows);
                         let (mut eval_levels, mut eval_indices) = {
                             let page = self.page.as_mut().expect("checked");
+                            let data = page.as_materialized_mut().expect("checked");
+                            let decoders = data.pinned.get_mut();
                             let indices =
-                                F::dictionary_indices_mut(&mut page.values).expect("checked");
-                            (page.levels.clone(), indices.clone())
+                                F::dictionary_indices_mut(&mut decoders.values).expect("checked");
+                            (decoders.levels.clone(), indices.clone())
                         };
-                        let got = self.read_page(want)?;
+                        let got = self.read_page(want, ViewPackMode::Default)?;
                         if got == 0 {
                             break;
                         }
@@ -809,9 +744,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                         materialized = true;
                         done += got;
                         self.cursor_row += got as u64;
-                        if self.page.as_ref().is_some_and(|p| p.rows_left == 0) {
-                            self.page = None;
-                        }
+                        self.retire_page_if_empty()?;
                         if got < want {
                             break;
                         }
@@ -823,14 +756,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             let Some(header) = self.next_data_page()? else {
                 break;
             };
-            if let Some(loc) = header.location
-                && loc.first_row_index != self.cursor_row
-            {
-                return Err(ParquetError::General(format!(
-                    "sparse page {} starts at row {}, expected row {}",
-                    loc.page_ordinal, loc.first_row_index, self.cursor_row
-                )));
-            }
+            validate_sparse_location(&header, self.cursor_row)?;
             if header.rows == 0 {
                 continue;
             }
@@ -849,12 +775,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                     self.cursor_row += header.rows as u64;
                     self.pages.record_page_skipped();
                 } else {
-                    self.fast_page = Some(FastPage::Header {
-                        rows_left: header.rows,
-                        header,
-                        rows_consumed: 0,
-                        count_as_skipped: true,
-                    });
+                    self.page = Some(PageDecoder::parsed(header, 0, true));
                 }
                 continue;
             }

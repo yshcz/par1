@@ -1,13 +1,15 @@
-//! Flat leaf decoder for Arrow `DataType::Null` columns.
+//! Top-level flat leaf reader for `Null`-typed columns ([`NullFlatLeaf`]).
 
-use par1_format::errors::{ParquetError, Result};
+use par1_format::errors::Result;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::ColumnData;
 use par1_ir::schema::DataType;
 use par1_ir::{Bitmap, IrColumn};
 
 use super::super::page::{DataHeader, Page, PageMetrics, Pages, SparsePage};
-use super::{DictEvalMode, DictFilterKey, DictFilterOutcome, FlatLeafDecode};
+use super::FlatLeafDecode;
+use super::dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome};
+use super::page_decoder::sparse_page_mismatch;
 use crate::selection::WindowSelection;
 
 /// The reader of a top-level flat leaf read as `Null`: it counts rows, and
@@ -57,10 +59,7 @@ impl NullFlatLeaf {
                             && loc.first_row_index > self.cursor_row
                         {
                             if !skipping {
-                                return Err(ParquetError::General(format!(
-                                    "sparse page {} starts at row {}, expected row {}",
-                                    loc.page_ordinal, loc.first_row_index, self.cursor_row
-                                )));
+                                return Err(sparse_page_mismatch(loc, self.cursor_row));
                             }
                             let gap = usize::try_from(loc.first_row_index - self.cursor_row)
                                 .unwrap_or(usize::MAX);
