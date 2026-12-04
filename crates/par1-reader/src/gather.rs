@@ -124,6 +124,8 @@ fn scalars<T: Scalar + Default>(
 
 trait GatherOffset: Offset + Scalar {
     fn values(offsets: &Offsets) -> Result<&[Self]>;
+
+    fn checked_usize(self) -> Result<usize>;
 }
 
 macro_rules! gather_offset {
@@ -134,6 +136,10 @@ macro_rules! gather_offset {
                     return Err(invalid());
                 };
                 Ok(values.as_slice()?)
+            }
+
+            fn checked_usize(self) -> Result<usize> {
+                usize::try_from(self).map_err(|_| invalid())
             }
         }
     };
@@ -159,8 +165,8 @@ fn binary_source<O: GatherOffset>(span: Span<'_>) -> Result<Option<BinarySource<
     let offsets = O::values(offsets)?
         .get(start..=start + span.len)
         .ok_or_else(invalid)?;
-    let first = offsets[0].as_usize();
-    let last = offsets[span.len].as_usize();
+    let first = offsets[0].checked_usize()?;
+    let last = offsets[span.len].checked_usize()?;
     let data = values.bytes().get(first..last).ok_or_else(invalid)?;
     Ok(Some(BinarySource {
         offsets,
@@ -191,18 +197,39 @@ fn binary<O: GatherOffset>(spans: &[Span<'_>], len: usize) -> Result<(Vec<O>, Va
         }) = binary_source::<O>(span)?
         {
             values.extend_from_slice(data);
-            // Decoder offsets are monotone and fit the checked byte span.
-            debug_assert!(source_offsets.windows(2).all(|w| w[0] <= w[1]));
-            offsets.extend(
-                source_offsets[1..]
-                    .iter()
-                    .map(|&o| O::usize_as(base + (o.as_usize() - first))),
-            );
+            append_rebased_offsets(
+                &mut offsets,
+                source_offsets,
+                &source_offsets[1..],
+                first,
+                base,
+            )?;
         } else {
             offsets.resize(offsets.len() + span.len, O::usize_as(base));
         }
     }
     Ok((offsets, Values::Owned(values)))
+}
+
+/// Checks signed offsets as they are rebased, without a branch per value.
+fn append_rebased_offsets<O: GatherOffset>(
+    out: &mut Vec<O>,
+    source: &[O],
+    entries: &[O],
+    first: usize,
+    base: usize,
+) -> Result<()> {
+    let mut previous = source[0];
+    let last = source[source.len() - 1];
+    let mut valid = true;
+    out.extend(entries.iter().map(|&offset| {
+        valid &= (previous <= offset) & (offset <= last);
+        previous = offset;
+        // Checked endpoints guarantee that valid offsets fit. Invalid
+        // offsets may wrap here, but are never returned to the caller.
+        O::usize_as(base.wrapping_add(offset.as_usize().wrapping_sub(first)))
+    }));
+    if valid { Ok(()) } else { Err(invalid()) }
 }
 
 /// Gathers views with shared backing buffers, reusing each referenced buffer.
@@ -411,28 +438,25 @@ fn list<O: GatherOffset>(
                 for (&offset, &size) in source_offsets.iter().zip(source_sizes) {
                     offsets.push(O::usize_as(at));
                     sizes.push(size);
-                    let size = size.as_usize();
+                    let size = size.checked_usize()?;
                     at = at.checked_add(size).ok_or_else(invalid)?;
                     O::try_from_usize(at)?;
-                    push_child_span(&mut child_spans, child, offset.as_usize(), size)?;
+                    if size != 0 {
+                        push_child_span(&mut child_spans, child, offset.checked_usize()?, size)?;
+                    }
                 }
             }
             None if !view => {
                 let source = source_offsets.get(start..=end).ok_or_else(invalid)?;
-                let first = source[0].as_usize();
+                let first = source[0].checked_usize()?;
                 let count = source[span.len]
-                    .as_usize()
+                    .checked_usize()?
                     .checked_sub(first)
                     .ok_or_else(invalid)?;
                 let next = at.checked_add(count).ok_or_else(invalid)?;
                 O::try_from_usize(next)?;
                 push_child_span(&mut child_spans, child, first, count)?;
-                debug_assert!(source.windows(2).all(|w| w[0] <= w[1]));
-                offsets.extend(
-                    source[..span.len]
-                        .iter()
-                        .map(|&o| O::usize_as(at + (o.as_usize() - first))),
-                );
+                append_rebased_offsets(&mut offsets, source, &source[..span.len], first, at)?;
                 at = next;
             }
             _ => return Err(invalid()),
@@ -856,6 +880,177 @@ mod tests {
         ];
         let error = gather(&D::Binary, false, &spans).unwrap_err();
         assert!(error.to_string().contains("offset"), "{error}");
+    }
+
+    #[test]
+    fn rejects_bad_interior_offsets_even_with_valid_endpoints() {
+        for bad in [vec![0, 2, 1, 3], vec![0, -1, 1, 3], vec![0, 4, 2, 3]] {
+            let binary = IrColumn::new(
+                C::Binary {
+                    offsets: offsets32(bad.clone()),
+                    values: Values::Owned(b"abc".to_vec()),
+                },
+                0,
+                3,
+                None,
+            )
+            .unwrap();
+            let child = IrColumn::new(C::Int32(Values::Owned(vec![1, 2, 3])), 0, 3, None).unwrap();
+            let list = IrColumn::new(
+                C::List {
+                    offsets: offsets32(bad),
+                    sizes: None,
+                    child: Box::new(child),
+                },
+                0,
+                3,
+                None,
+            )
+            .unwrap();
+            let list_ty = D::List(Box::new(Field::new("item", D::Int32, false)));
+            for (ty, column) in [(D::Binary, binary), (list_ty, list)] {
+                assert!(
+                    gather(
+                        &ty,
+                        false,
+                        &[Span {
+                            source: Some((&column, 0)),
+                            len: 3
+                        }]
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gathers_sliced_binary_spans_at_both_offset_widths() {
+        for large in [false, true] {
+            let offsets = vec![0, 1, 3, 3, 6, 8];
+            let (ty, offsets) = if large {
+                (
+                    D::LargeBinary,
+                    offsets64(offsets.into_iter().map(i64::from).collect()),
+                )
+            } else {
+                (D::Binary, offsets32(offsets))
+            };
+            let source = IrColumn::new(
+                C::Binary {
+                    offsets,
+                    values: Values::Owned(b"abcdefgh".to_vec()),
+                },
+                1,
+                4,
+                None,
+            )
+            .unwrap();
+            let out = gather(
+                &ty,
+                true,
+                &[
+                    Span {
+                        source: Some((&source, 2)),
+                        len: 2,
+                    },
+                    Span {
+                        source: None,
+                        len: 1,
+                    },
+                    Span {
+                        source: Some((&source, 0)),
+                        len: 2,
+                    },
+                ],
+            )
+            .unwrap();
+            let C::Binary { offsets, values } = out.data() else {
+                panic!("expected binary")
+            };
+            assert_eq!(matches!(offsets, Offsets::I64(_)), large);
+            assert!(
+                (0..6)
+                    .map(|i| offsets.get(i).unwrap().unwrap())
+                    .eq([0, 3, 5, 5, 7, 7])
+            );
+            assert_eq!(values.bytes(), b"defghbc");
+            assert!(!out.nulls().unwrap().mask().is_valid(2));
+        }
+    }
+
+    #[test]
+    fn gathers_list_views_and_large_list_spans_in_requested_order() {
+        let field = Box::new(Field::new("item", D::Int32, false));
+        for (ty, offsets, sizes, expected_offsets, expected_values) in [
+            (
+                D::LargeList(field.clone()),
+                offsets64(vec![0, 1, 3, 3, 5, 6]),
+                None,
+                vec![0, 2, 3, 5, 5],
+                vec![3, 4, 5, 1, 2],
+            ),
+            (
+                D::ListView(field),
+                offsets32(vec![0, 4, 0, 3, 2]),
+                Some(offsets32(vec![1, 2, 2, 1, 2])),
+                vec![0, 1, 3, 5],
+                vec![3, 2, 3, 4, 5, 0, 1],
+            ),
+        ] {
+            let child =
+                IrColumn::new(C::Int32(Values::Owned((0..6).collect())), 0, 6, None).unwrap();
+            let source = IrColumn::new(
+                C::List {
+                    offsets,
+                    sizes,
+                    child: Box::new(child),
+                },
+                1,
+                4,
+                None,
+            )
+            .unwrap();
+            let out = gather(
+                &ty,
+                false,
+                &[
+                    Span {
+                        source: Some((&source, 2)),
+                        len: 2,
+                    },
+                    Span {
+                        source: Some((&source, 0)),
+                        len: 2,
+                    },
+                ],
+            )
+            .unwrap();
+            let C::List {
+                offsets,
+                sizes,
+                child,
+            } = out.data()
+            else {
+                panic!("expected list")
+            };
+            assert!(
+                (0..expected_offsets.len())
+                    .map(|i| offsets.get(i).unwrap().unwrap())
+                    .eq(expected_offsets)
+            );
+            if let Some(sizes) = sizes {
+                assert!(
+                    (0..4)
+                        .map(|i| sizes.get(i).unwrap().unwrap())
+                        .eq([1, 2, 2, 2])
+                );
+            }
+            let C::Int32(values) = child.data() else {
+                panic!("expected Int32")
+            };
+            assert_eq!(values.as_slice().unwrap(), expected_values);
+        }
     }
 
     #[test]

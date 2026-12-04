@@ -96,7 +96,7 @@ pub(crate) fn concat_ir_batches(
 ) -> Result<IrBatch> {
     if batches
         .iter()
-        .any(|batch| batch.schema() != schema.as_ref())
+        .any(|batch| !Arc::ptr_eq(batch.schema_arc(), schema) && batch.schema() != schema.as_ref())
     {
         return Err(invalid_ir_concat());
     }
@@ -891,6 +891,93 @@ mod ir_tests {
             panic!("expected keys")
         };
         assert_eq!(keys.as_slice().unwrap(), &[127, 127]);
+    }
+
+    #[test]
+    fn compact_coalesce_distinct_dictionary_disables_shared_bypass() {
+        let values = dict_values(vec![15; 64]);
+        let same = || batch(dict_type(), tiny_dict(Arc::clone(&values), vec![63], None));
+        let mut budget = IrCoalesceBudget::new(&same()).unwrap();
+        assert!(budget.admits(&same()));
+        let different = batch(
+            dict_type(),
+            tiny_dict(dict_values(vec![15; 64]), vec![63], None),
+        );
+        assert!(budget.admits(&different));
+        budget.add(&different).unwrap();
+        assert!(!budget.admits(&same()));
+    }
+
+    #[test]
+    fn compact_views_and_i32_offsets_across_sparse_and_dense_words() {
+        use par1_kernel::plain::decode_bytes::view_of;
+
+        use crate::compact::compact_column;
+        use crate::selection::WindowSelection;
+
+        let pattern: [&[u8]; 4] = [b"", b"a", b"external view value", b"abc"];
+        let mut bytes = Vec::new();
+        let mut offsets = vec![0];
+        let mut views = Vec::new();
+        for i in 0..160 {
+            let value = pattern[i % pattern.len()];
+            views.push(view_of(value, 0, bytes.len() as u32));
+            bytes.extend_from_slice(value);
+            offsets.push(bytes.len() as i32);
+        }
+        let mut keep = BitBufferBuilder::new(140);
+        keep.append_slice(
+            &(0..140)
+                .map(|i| match i {
+                    0..64 => i % 11 == 0,
+                    64..128 => i % 7 != 0,
+                    _ => i % 2 == 0,
+                })
+                .collect::<Vec<_>>(),
+        );
+        let selection = WindowSelection::from_mask(keep.finish_bitmap().mask());
+        let source = IrColumn::new(
+            C::Binary {
+                offsets: Offsets::I32(Values::Owned(offsets)),
+                values: Values::Owned(bytes.clone()),
+            },
+            5,
+            140,
+            None,
+        )
+        .unwrap();
+        let backing = Values::Owned(bytes).into_shared();
+        let ptr = backing.bytes().as_ptr();
+        let view_column = IrColumn::new(
+            C::View {
+                views: Values::Owned(views.clone()),
+                buffers: vec![backing],
+            },
+            5,
+            140,
+            None,
+        )
+        .unwrap();
+        let binary = compact_column(source, &D::Binary, &selection).unwrap();
+        let views_out = compact_column(view_column, &D::BinaryView, &selection).unwrap();
+        let C::View {
+            views: out,
+            buffers,
+        } = views_out.data()
+        else {
+            panic!("expected views")
+        };
+        assert_eq!(buffers[0].bytes().as_ptr(), ptr);
+        let C::Binary { offsets, values } = binary.data() else {
+            panic!("expected binary")
+        };
+        for (output, input) in selection.selected_indices().enumerate() {
+            let input = input + 5;
+            assert_eq!(out.as_slice().unwrap()[output], views[input]);
+            let start = offsets.get(output).unwrap().unwrap();
+            let end = offsets.get(output + 1).unwrap().unwrap();
+            assert_eq!(&values.bytes()[start..end], pattern[input % pattern.len()]);
+        }
     }
 
     #[test]
