@@ -580,7 +580,7 @@ fn value_encoder(
             Box::new(BoolEncoder::try_new(descr, props)?)
         }
         (None, PhysicalType::FIXED_LEN_BYTE_ARRAY) => {
-            Box::new(FlbaEncoder::try_new(data_type, descr, props).ok_or_else(nyi)?)
+            Box::new(FlbaEncoder::try_new(&native_type, descr, props).ok_or_else(nyi)?)
         }
         (None, _) => primitive::try_new(&native_type, descr, props).ok_or_else(nyi)?,
     };
@@ -590,30 +590,6 @@ fn value_encoder(
     }
 
     Ok(encoder)
-}
-
-/// Selects a window of an Arrow bitmap, omitting null-free input.
-fn mask_window(
-    nulls: Option<&arrow_buffer::NullBuffer>,
-    offset: usize,
-    len: usize,
-) -> par1_format::errors::Result<Option<par1_ir::Mask<'_>>> {
-    Ok(par1_arrow::mask(nulls)
-        .map(|m| m.window(offset, len))
-        .transpose()?)
-}
-
-/// As `mask_window`, with the count already determined by the page planner.
-fn known_mask_window(
-    nulls: Option<&arrow_buffer::NullBuffer>,
-    offset: usize,
-    len: usize,
-    valid: usize,
-) -> par1_format::errors::Result<Option<par1_ir::Mask<'_>>> {
-    Ok(par1_arrow::mask(nulls)
-        .filter(|_| valid != len)
-        .map(|m| m.window_with_valid(offset, len, valid))
-        .transpose()?)
 }
 
 #[cfg(test)]

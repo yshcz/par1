@@ -27,7 +27,7 @@ use super::dictionary::{AbandonPolicy, Dictionary};
 use super::encoding::{PageCut, delta_layout, fallback_encoding};
 use super::input::{invalid, known_mask_window, mask_window, valid_values, validity, window};
 use super::values::{
-    Decision, PageStats, Step, ValueEncoder, ValuesPage, page_row_limit, plain_page_rows,
+    AppendFn, Decision, PageStats, Step, ValueEncoder, ValuesPage, page_row_limit, plain_page_rows,
 };
 use super::{PreparedInput, Segment};
 use crate::properties::{EnabledStatistics, WriterProperties};
@@ -41,8 +41,6 @@ use par1_kernel::validity::{compact_into, prefix_with_values, valid_runs};
 /// Probe length, in buckets, that signals colliding input, abandoning the
 /// dictionary. The table picks new hash multipliers first.
 const MAX_PROBE_LEN: usize = 32;
-
-type AppendFn = fn(&IrColumn, usize, usize, usize, &mut Vec<u8>) -> Result<()>;
 
 /// Returns the valid physical values of `array[offset..offset + len]`: the
 /// array's own values if they need no conversion and the range has no nulls,

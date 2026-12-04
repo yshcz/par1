@@ -1,4 +1,4 @@
-//! The PLAIN `FIXED_LEN_BYTE_ARRAY` values of Arrow arrays: fixed-size binary
+//! The PLAIN `FIXED_LEN_BYTE_ARRAY` values of input columns: fixed-size binary
 //! as is, decimals as big-endian two's complement truncated to the column's
 //! length, `Float16` as its little-endian bits, and intervals as 12 bytes of
 //! months, days and milliseconds.
@@ -6,29 +6,27 @@
 //! Conversions are monomorphized per value length, so that each value is a
 //! byte swap and fixed-size stores.
 
-use arrow_array::types::{
-    Decimal128Type, Decimal256Type, Float16Type, IntervalDayTimeType, IntervalYearMonthType,
-};
-use arrow_array::{Array, ArrowPrimitiveType, FixedSizeBinaryArray, PrimitiveArray};
-use arrow_buffer::NullBuffer;
-use arrow_schema::{DataType, IntervalUnit};
 use par1_format::errors::Result;
+use par1_ir::column::{ColumnData, Scalar, Values};
+use par1_ir::schema::{DataType, IntervalUnit};
+use par1_ir::{IrColumn, Mask};
 
 use par1_kernel::plain::encode_mapped;
 use par1_kernel::validity::valid_runs;
 
-use super::super::values::{AppendFn, downcast};
-use crate::column::known_mask_window;
+use super::super::input::{invalid, known_mask_window, validity, window};
+
+use super::super::values::AppendFn;
 
 /// Returns the PLAIN values of `array[offset..offset + len]`, which has no
 /// nulls, if the array stores them as they are.
-pub(crate) type BorrowFn = for<'a> fn(&'a dyn Array, usize, usize) -> Result<&'a [u8]>;
+pub(crate) type BorrowFn = for<'a> fn(&'a IrColumn, usize, usize) -> Result<&'a [u8]>;
 
 /// Returns the values of `array[offset..offset + len]` of a 16-byte decimal
 /// array, as `i128`s.
-pub(crate) type NativeFn = for<'a> fn(&'a dyn Array, usize, usize) -> Result<&'a [i128]>;
+pub(crate) type NativeFn = for<'a> fn(&'a IrColumn, usize, usize) -> Result<&'a [i128]>;
 
-/// How to read one Arrow type into values of `width` bytes.
+/// How to read one input type into values of `width` bytes.
 #[derive(Clone, Copy)]
 pub(crate) struct FlbaInput {
     pub(crate) append: AppendFn,
@@ -107,95 +105,89 @@ impl FlbaInput {
     }
 }
 
-fn native_decimal128(array: &dyn Array, offset: usize, len: usize) -> Result<&[i128]> {
-    Ok(&downcast_primitive::<Decimal128Type>(array)?.values()[offset..offset + len])
+fn native_decimal128(array: &IrColumn, offset: usize, len: usize) -> Result<&[i128]> {
+    let ColumnData::Decimal128(values) = array.data() else {
+        return Err(invalid("Decimal128"));
+    };
+    Ok(&window(values, array)?[offset..offset + len])
 }
 
-fn downcast_primitive<T: ArrowPrimitiveType>(array: &dyn Array) -> Result<&PrimitiveArray<T>> {
-    downcast::<PrimitiveArray<T>>(array, T::DATA_TYPE)
+fn downcast_fsb(array: &IrColumn) -> Result<(usize, &Values<u8>)> {
+    match array.data() {
+        ColumnData::FixedSizeBinary { width, values } => Ok((*width, values)),
+        _ => Err(invalid("FixedSizeBinary")),
+    }
 }
 
-fn downcast_fsb(array: &dyn Array) -> Result<&FixedSizeBinaryArray> {
-    downcast::<FixedSizeBinaryArray>(array, "FixedSizeBinary")
+/// Width of a fixed-size binary column.
+pub(crate) fn fsb_width(array: &IrColumn) -> Result<usize> {
+    Ok(downcast_fsb(array)?.0)
 }
 
-/// The value length of `array`, which must be a `FixedSizeBinary` array.
-pub(crate) fn fsb_width(array: &dyn Array) -> Result<usize> {
-    Ok(downcast_fsb(array)?.value_length() as usize)
-}
-
-fn borrow_fsb(array: &dyn Array, offset: usize, len: usize) -> Result<&[u8]> {
-    let a = downcast_fsb(array)?;
-    let w = a.value_length() as usize;
-    Ok(&a.value_data()[offset * w..(offset + len) * w])
+fn borrow_fsb(array: &IrColumn, offset: usize, len: usize) -> Result<&[u8]> {
+    let (width, values) = downcast_fsb(array)?;
+    let start = (array.offset() + offset) * width;
+    values
+        .bytes()
+        .get(start..start + len * width)
+        .ok_or_else(|| invalid("fixed-size binary values in range"))
 }
 
 fn append_fsb(
-    array: &dyn Array,
+    array: &IrColumn,
     offset: usize,
     len: usize,
     valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let a = downcast_fsb(array)?;
-    let w = a.value_length() as usize;
-    let data = a.value_data();
-
-    match a.nulls() {
-        Some(n) if valid < len => {
-            for (s, e) in valid_runs(known_mask_window(Some(n), offset, len, valid)?, len) {
-                out.extend_from_slice(&data[(offset + s) * w..(offset + e) * w]);
-            }
-        }
-        _ => out.extend_from_slice(&data[offset * w..(offset + len) * w]),
+    let (width, _) = downcast_fsb(array)?;
+    let bytes = borrow_fsb(array, offset, len)?;
+    let data = bytes;
+    let selection = known_mask_window(validity(array), offset, len, valid)?;
+    for (s, e) in valid_runs(selection, len) {
+        out.extend_from_slice(&data[s * width..e * width]);
     }
-
     Ok(())
 }
 
-fn borrow_f16(array: &dyn Array, offset: usize, len: usize) -> Result<&[u8]> {
-    let bytes = downcast_primitive::<Float16Type>(array)?
-        .values()
-        .inner()
-        .as_slice();
-    Ok(&bytes[offset * 2..(offset + len) * 2])
+fn borrow_f16(array: &IrColumn, offset: usize, len: usize) -> Result<&[u8]> {
+    let ColumnData::Float16(values) = array.data() else {
+        return Err(invalid("Float16"));
+    };
+    let values = &window(values, array)?[offset..offset + len];
+    Ok(Scalar::as_bytes(values))
 }
 
 fn append_f16(
-    array: &dyn Array,
+    array: &IrColumn,
     offset: usize,
     len: usize,
     valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let a = downcast_primitive::<Float16Type>(array)?;
-    let slice = &a.values()[offset..offset + len];
-
-    match a.nulls() {
-        Some(n) if valid < len => {
-            let selection = known_mask_window(Some(n), offset, len, valid)?;
-            encode_mapped(slice, selection, out, |v| v.to_le_bytes());
-        }
-        _ => {
-            #[cfg(target_endian = "little")]
-            {
-                use arrow_buffer::ToByteSlice;
-                out.extend_from_slice(slice.to_byte_slice());
-            }
-
-            #[cfg(not(target_endian = "little"))]
-            encode_mapped(slice, None, out, |v| v.to_le_bytes());
-        }
+    let ColumnData::Float16(values) = array.data() else {
+        return Err(invalid("Float16"));
+    };
+    if valid == len && cfg!(target_endian = "little") {
+        out.extend_from_slice(borrow_f16(array, offset, len)?);
+        return Ok(());
     }
-
-    Ok(())
+    append_fixed(
+        validity(array),
+        window(values, array)?,
+        offset,
+        len,
+        valid,
+        out,
+        u16::to_le_bytes,
+    )
 }
 
 /// Appends the `W` bytes of `bytes(v)` for each valid value `v` of
 /// `values[offset..offset + len]`, of which `valid` are valid, to `out`.
 #[inline(always)]
 fn append_fixed<T: Copy, const W: usize>(
-    nulls: Option<&NullBuffer>,
+    nulls: Option<Mask<'_>>,
     values: &[T],
     offset: usize,
     len: usize,
@@ -209,61 +201,104 @@ fn append_fixed<T: Copy, const W: usize>(
 }
 
 fn append_decimal128<const W: usize>(
-    array: &dyn Array,
+    array: &IrColumn,
     offset: usize,
     len: usize,
     valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let a = downcast_primitive::<Decimal128Type>(array)?;
-    append_fixed::<_, W>(a.nulls(), a.values(), offset, len, valid, out, |v| {
-        // Keep the low `W` bytes (values exceeding the precision truncate).
-        v.to_be_bytes()[16 - W..].try_into().unwrap()
-    })
+    let ColumnData::Decimal128(values) = array.data() else {
+        return Err(invalid("Decimal128"));
+    };
+    append_fixed::<_, W>(
+        validity(array),
+        window(values, array)?,
+        offset,
+        len,
+        valid,
+        out,
+        |v| {
+            // Keep the low `W` bytes (values exceeding the precision truncate).
+            v.to_be_bytes()[16 - W..].try_into().unwrap()
+        },
+    )
 }
 
 fn append_decimal256<const W: usize>(
-    array: &dyn Array,
+    array: &IrColumn,
     offset: usize,
     len: usize,
     valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let a = downcast_primitive::<Decimal256Type>(array)?;
-    append_fixed::<_, W>(a.nulls(), a.values(), offset, len, valid, out, |v| {
-        v.to_be_bytes()[32 - W..].try_into().unwrap()
-    })
+    let ColumnData::Decimal256(values) = array.data() else {
+        return Err(invalid("Decimal256"));
+    };
+    append_fixed::<_, W>(
+        validity(array),
+        window(values, array)?,
+        offset,
+        len,
+        valid,
+        out,
+        |v| {
+            let mut bytes = [0; 32];
+            bytes[..16].copy_from_slice(&v.high.to_be_bytes());
+            bytes[16..].copy_from_slice(&v.low.to_be_bytes());
+            bytes[32 - W..].try_into().unwrap()
+        },
+    )
 }
 
 fn append_year_month(
-    array: &dyn Array,
+    array: &IrColumn,
     offset: usize,
     len: usize,
     valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let a = downcast_primitive::<IntervalYearMonthType>(array)?;
-    append_fixed(a.nulls(), a.values(), offset, len, valid, out, |v| {
-        let mut dst = [0u8; 12];
-        dst[..4].copy_from_slice(&v.to_le_bytes());
-        dst
-    })
+    let ColumnData::YearMonth(values) = array.data() else {
+        return Err(invalid("YearMonth"));
+    };
+    append_fixed(
+        validity(array),
+        window(values, array)?,
+        offset,
+        len,
+        valid,
+        out,
+        |v| {
+            let mut dst = [0u8; 12];
+            dst[..4].copy_from_slice(&v.to_le_bytes());
+            dst
+        },
+    )
 }
 
 fn append_day_time(
-    array: &dyn Array,
+    array: &IrColumn,
     offset: usize,
     len: usize,
     valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let a = downcast_primitive::<IntervalDayTimeType>(array)?;
-    append_fixed(a.nulls(), a.values(), offset, len, valid, out, |v| {
-        let mut dst = [0u8; 12];
-        dst[4..8].copy_from_slice(&v.days.to_le_bytes());
-        dst[8..].copy_from_slice(&v.milliseconds.to_le_bytes());
-        dst
-    })
+    let ColumnData::DayTime(values) = array.data() else {
+        return Err(invalid("DayTime"));
+    };
+    append_fixed(
+        validity(array),
+        window(values, array)?,
+        offset,
+        len,
+        valid,
+        out,
+        |v| {
+            let mut dst = [0u8; 12];
+            dst[4..8].copy_from_slice(&v.days.to_le_bytes());
+            dst[8..].copy_from_slice(&v.milliseconds.to_le_bytes());
+            dst
+        },
+    )
 }
 
 #[cfg(test)]
@@ -271,6 +306,7 @@ mod tests {
     use super::*;
     use arrow_array::{Decimal128Array, Decimal256Array};
     use arrow_buffer::i256;
+    use par1_arrow::InputAdapter;
 
     #[test]
     fn decimal_lengths() {
@@ -301,6 +337,9 @@ mod tests {
         ];
         let array = Decimal128Array::from(values.to_vec());
         let wide = Decimal256Array::from(values.map(i256::from_i128).to_vec());
+        let mut input = InputAdapter::default();
+        let array = input.column(&array).unwrap();
+        let wide = input.column(&wide).unwrap();
 
         for w in 1..=16 {
             let mut out = vec![];
