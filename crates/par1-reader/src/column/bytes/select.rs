@@ -127,15 +127,15 @@ fn select_plain_bytes_inner(
         for i in 0..width {
             let is_valid = ((v_word >> i) & 1) != 0;
             let is_sel = ((w >> i) & 1) != 0;
-            if validate_utf8 && !is_sel {
-                pending.flush(data)?;
-            }
             if !is_valid {
                 if is_sel {
                     let _ = emit(None)?;
                     out_count += 1;
                 }
                 continue;
+            }
+            if validate_utf8 && !is_sel {
+                pending.flush(data)?;
             }
             let hdr = data.get(*pos..*pos + 4).ok_or_else(|| {
                 ParquetError::EOF("PLAIN byte array truncated in length prefix".to_string())
@@ -152,16 +152,17 @@ fn select_plain_bytes_inner(
                 *pos = val_end;
                 continue;
             }
-            let run_start = if validate_utf8 && len & 0x8080_8080 != 0 {
-                pending.flush(data)?;
-                val_start
-            } else {
-                *pos
-            };
+            let prefix_pos = *pos;
             match emit(Some((val_start, &data[val_start..val_end])))? {
                 DictEmit::Continue => {
                     if validate_utf8 {
-                        pending.extend(run_start, val_end);
+                        pending.push(
+                            data,
+                            prefix_pos,
+                            val_start,
+                            val_end,
+                            (len & 0x8080_8080) != 0,
+                        )?;
                     }
                     *pos = val_end;
                     out_valid_word |= 1u64 << out_count;

@@ -41,7 +41,8 @@ use par1_kernel::levels::{LevelDecoder, count_eq, mask};
 
 use super::page::{DataHeader, DataKind, PageMetrics, Pages, PinnedPage, SparsePage, v2_levels};
 use super::value::{
-    Batch, Dictionary, PageCtx, Slots, ValueDecoder, Values, known, next_data_page, rest, values_of,
+    Batch, Dictionary, PageCtx, Slots, ValueDecoder, Values, ViewPackMode, known, next_data_page,
+    rest, values_of,
 };
 
 /// The levels decoded at a time.
@@ -1462,6 +1463,7 @@ fn take_values<F: ValueDecoder>(
         values_start: page.values_start,
         id: page.id,
         rows_left: page.buffered + page.levels_left,
+        pack_mode: ViewPackMode::Default,
     };
     if valid == slots {
         let t = family.dense(&mut decoders.values, &ctx, slots)?;

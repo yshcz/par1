@@ -1,8 +1,9 @@
-//! Offset-buffered byte-array decoders (`Utf8`, `Binary`, `LargeUtf8`, `LargeBinary`).
+//! Offset-encoded byte-array decoder ([`Offsets`]) for `Utf8`, `Binary`,
+//! `LargeUtf8`, and `LargeBinary`.
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
-use par1_ir::column::{ColumnData, IrColumn, IrNulls, Values as Storage};
+use par1_ir::column::{ColumnData, IrColumn, IrNulls, Offsets as IrOffsets, Values as Storage};
 use par1_kernel::dict::gather::{OffsetDictionary, decode_dict_bytes};
 use par1_kernel::plain::decode_bytes::decode_offsets;
 use par1_kernel::rle::HybridDecoder;
@@ -12,13 +13,36 @@ use par1_kernel::utf8::validate_run;
 use super::super::page::PageBuffer;
 use super::super::value::{
     ByteValues, DictEmit, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage, Slots,
-    ValueDecoder, Values, indices, reserve, rest, select_dict_indices,
+    ValueDecoder, Values, ViewPackMode, indices, reserve, rest, select_dict_indices,
 };
-use super::utf8_run::Utf8Check;
+use super::select::{select_delta_bytes, select_plain_bytes};
+use super::utf8_run::invalid_utf8;
 use super::{
-    ByteOffset, COPY_SLACK, MAX_BUILT_BYTES, MAX_GUESS_BYTES, fit, invalid_utf8, max_offset,
-    page_supply, rows_taken, select_delta_bytes, select_plain_bytes, skip_values, takes_one,
+    COPY_SLACK, MAX_BUILT_BYTES, MAX_GUESS_BYTES, Utf8Check, fit, page_supply, rows_taken,
+    skip_values, takes_one,
 };
+
+pub(in super::super) trait ByteOffset: par1_ir::Offset {
+    fn storage(offsets: Vec<Self>) -> IrOffsets;
+}
+
+impl ByteOffset for i32 {
+    fn storage(offsets: Vec<Self>) -> IrOffsets {
+        IrOffsets::I32(Storage::Owned(offsets))
+    }
+}
+
+impl ByteOffset for i64 {
+    fn storage(offsets: Vec<Self>) -> IrOffsets {
+        IrOffsets::I64(Storage::Owned(offsets))
+    }
+}
+
+/// Largest offset `O` can represent.
+#[inline]
+pub(super) fn max_offset<O: par1_ir::Offset>() -> usize {
+    O::MAX_OFFSET
+}
 
 /// Byte arrays as offsets `O` into one values buffer. With `utf8`, every
 /// value is checked to be UTF-8, once, by the kernel that reads it from the
@@ -27,7 +51,7 @@ pub(in super::super) struct Offsets<O: ByteOffset> {
     /// Starts with 0, and ends with `values.len()`.
     pub(super) offsets: Vec<O>,
     pub(super) values: Vec<u8>,
-    pub(super) utf8: bool,
+    utf8: bool,
     /// The most bytes of values in a batch, besides the limit of `O`.
     pub(super) max_bytes: usize,
 }
@@ -49,7 +73,7 @@ impl<O: ByteOffset> Offsets<O> {
     }
 
     /// The bytes of built values the batch has room for.
-    pub(super) fn built_room(&self) -> usize {
+    fn built_room(&self) -> usize {
         MAX_BUILT_BYTES.saturating_sub(self.values.len())
     }
 
@@ -68,7 +92,7 @@ impl<O: ByteOffset> Offsets<O> {
     }
 
     /// Appends the next of `n` values, as many as fit `room` bytes.
-    pub(super) fn append(
+    fn append(
         &mut self,
         values: &mut Values<'_, Indices<'_, OffsetDictionary<i32>>, ByteValues<'_>>,
         n: usize,
@@ -297,6 +321,7 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
                 values_start: 0,
                 id: u64::MAX,
                 rows_left: n,
+                pack_mode: ViewPackMode::Default,
             };
             let taken = self.dense(&mut values, &page, n)?;
             if taken < n {

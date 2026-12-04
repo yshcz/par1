@@ -155,6 +155,17 @@ impl Drop for PooledPage {
     }
 }
 
+/// `vec`, all of it, as bytes that return the allocation to `pool` once the
+/// last slice of them drops.
+pub(in super::super) fn pooled_bytes(vec: Vec<u8>, pool: &Arc<PagePool>) -> Bytes {
+    let len = vec.len();
+    Bytes::from_owner(PooledPage {
+        vec,
+        len,
+        pool: Arc::downgrade(pool),
+    })
+}
+
 /// Page bytes and the capacity of their decompression allocation, if any.
 #[derive(Debug, Clone)]
 pub(in super::super) struct PageBuffer {

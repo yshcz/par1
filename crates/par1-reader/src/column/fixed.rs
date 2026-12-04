@@ -31,8 +31,8 @@ use par1_kernel::validity::compact_copy_into;
 use super::page::PageBuffer;
 use super::value::{
     Batch, ByteValues, DictEmit, DictionaryCtx, FlbaValues, Indices, IntValues, Lossy, Never,
-    PageCtx, SelectCtx, SelectPage, Slots, ValueDecoder, Values, indices, reserve, rest,
-    select_dict_indices,
+    PageCtx, SelectCtx, SelectPage, Slots, ValueDecoder, Values, ViewPackMode, indices, reserve,
+    rest, select_dict_indices,
 };
 #[cfg(target_endian = "little")]
 use crate::compact::for_each_selected_validity;
@@ -2104,6 +2104,7 @@ impl ValueDecoder for FixedBinary {
                 values_start: 0,
                 id: u64::MAX,
                 rows_left: n,
+                pack_mode: ViewPackMode::Default,
             };
             let taken = self.dense(&mut values, &page, n)?;
             if taken < n {
@@ -2273,6 +2274,7 @@ mod tests {
                                 values_start: 1,
                                 id: start as u64,
                                 rows_left: PAGE_ROWS,
+                                pack_mode: ViewPackMode::Default,
                             },
                             sel: &mask.subslice(start, PAGE_ROWS),
                             scratch: &mut scratch,
@@ -2351,6 +2353,7 @@ mod tests {
                                 values_start: 1,
                                 id: start as u64,
                                 rows_left: PAGE_ROWS,
+                                pack_mode: ViewPackMode::Default,
                             },
                             sel: &mask.subslice(start, PAGE_ROWS),
                             scratch: &mut scratch,

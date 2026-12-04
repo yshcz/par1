@@ -5,7 +5,9 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrColumn;
 use par1_ir::schema::DataType;
 
-use super::super::value::{MAX_RESERVE, PageCtx, SelectCtx, SelectPage, ValueDecoder};
+use super::super::value::{
+    MAX_RESERVE, PageCtx, SelectCtx, SelectPage, ValueDecoder, ViewPackMode,
+};
 use super::{FastPage, FlatLeaf};
 use crate::compact::compact_column;
 use crate::selection::{MaskSlice, WindowSelection};
@@ -271,11 +273,17 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                     ..
                 } = self;
                 let page = page.as_mut().expect("loaded above");
+                let pack_mode = if page_mask.selected() * 2 >= page.rows_left {
+                    ViewPackMode::ZeroCopy
+                } else {
+                    ViewPackMode::DirectPack
+                };
                 let page_ctx = PageCtx {
                     buffer: &page.buffer,
                     values_start: page.values_start,
                     id: page.id,
                     rows_left: page.rows_left,
+                    pack_mode,
                 };
                 let mut select_ctx = SelectCtx {
                     nullable: *nullable,

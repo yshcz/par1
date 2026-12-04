@@ -3,22 +3,23 @@
 //! `Utf8View` and `BinaryView`), and their forms that replace invalid
 //! UTF-8 ([`lossy`]).
 
+mod compact;
 mod lossy;
 mod offsets;
 mod select;
 #[cfg(test)]
 mod tests;
-mod utf8_run;
+pub(super) mod utf8_run;
 mod views;
 
 pub(super) use lossy::{LossyOffsets, LossyViews};
-pub(super) use offsets::Offsets;
-pub(super) use select::{select_delta_bytes, select_plain_bytes};
+use offsets::max_offset;
+pub(super) use offsets::{ByteOffset, Offsets};
+use select::{select_delta_bytes, select_plain_bytes};
 pub(super) use views::Views;
 
 use par1_compress::MAX_PAGE_LEN;
-use par1_format::errors::{ParquetError, Result};
-use par1_ir::column::{Offsets as IrOffsets, Values as Storage};
+use par1_format::errors::Result;
 use par1_kernel::plain::decode_bytes::skip;
 
 use super::value::{ByteValues, Indices, Slots, Values, rest};
@@ -113,28 +114,19 @@ pub(super) fn any_long(views: &[u128]) -> bool {
         .fold(false, |long, &v| long | ((v as u32) > 12))
 }
 
-pub(super) trait ByteOffset: par1_ir::Offset {
-    fn storage(offsets: Vec<Self>) -> IrOffsets;
+#[derive(Clone, Copy)]
+enum Utf8Check {
+    None,
+    Immediate,
+    Run,
 }
 
-impl ByteOffset for i32 {
-    fn storage(offsets: Vec<Self>) -> IrOffsets {
-        IrOffsets::I32(Storage::Owned(offsets))
+impl Utf8Check {
+    fn immediate(utf8: bool) -> Self {
+        if utf8 { Self::Immediate } else { Self::None }
     }
-}
 
-impl ByteOffset for i64 {
-    fn storage(offsets: Vec<Self>) -> IrOffsets {
-        IrOffsets::I64(Storage::Owned(offsets))
+    fn run(utf8: bool) -> Self {
+        if utf8 { Self::Run } else { Self::None }
     }
-}
-
-/// Largest offset `O` can represent.
-#[inline]
-pub(super) fn max_offset<O: par1_ir::Offset>() -> usize {
-    O::MAX_OFFSET
-}
-
-pub(super) fn invalid_utf8() -> ParquetError {
-    ParquetError::General("invalid UTF-8 in string column".to_string())
 }

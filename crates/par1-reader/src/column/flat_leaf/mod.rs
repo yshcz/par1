@@ -26,8 +26,8 @@ use par1_kernel::rle::HybridDecoder;
 
 use super::page::{DataHeader, DataKind, PageBuffer, PageMetrics, Pages, SparsePage, v2_levels};
 use super::value::{
-    Batch, Dictionary, MAX_RESERVE, PageCtx, Slots, ValueDecoder, Values, known, next_data_page,
-    rest, values_of,
+    Batch, Dictionary, MAX_RESERVE, PageCtx, Slots, ValueDecoder, Values, ViewPackMode, known,
+    next_data_page, rest, values_of,
 };
 use crate::selection::WindowSelection;
 
@@ -509,6 +509,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             values_start: page.values_start,
             id: page.id,
             rows_left: page.rows_left,
+            pack_mode: ViewPackMode::Default,
         };
 
         if !*nullable {
