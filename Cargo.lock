@@ -831,6 +831,7 @@ name = "par1"
 version = "0.0.1"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "arrow-schema",
  "par1-arrow",
  "par1-compat",

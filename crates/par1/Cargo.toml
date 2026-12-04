@@ -26,6 +26,7 @@ par1-compat = { workspace = true, optional = true }
 
 [dev-dependencies]
 arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
 
 [features]
