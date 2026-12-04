@@ -22,7 +22,6 @@
 //! that passes the offsets alone is an error. Every buffer grows by a size
 //! known before it is reserved.
 
-use arrow_schema::DataType;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::buffer::SharedBuffer;
@@ -260,10 +259,6 @@ impl<O: ByteOffset> ValueDecoder for LossyOffsets<O> {
         n: usize,
     ) -> Result<()> {
         self.inner.skip(values, n)
-    }
-
-    fn arrow_type(&self) -> DataType {
-        self.inner.arrow_type()
     }
 
     fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
@@ -652,10 +647,6 @@ impl ValueDecoder for LossyViews {
         n: usize,
     ) -> Result<()> {
         self.inner.skip(values, n)
-    }
-
-    fn arrow_type(&self) -> DataType {
-        self.inner.arrow_type()
     }
 
     fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {

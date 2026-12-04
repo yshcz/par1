@@ -6,8 +6,6 @@ use std::fmt::Write as _;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use arrow_buffer::bit_chunk_iterator::BitChunks;
-use arrow_schema::DataType;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
@@ -1177,15 +1175,10 @@ pub(super) struct Fixed<K: Plain> {
     nullable_plain: Vec<K::T>,
     scratch: Scratch,
     layout: fn(Storage<K::T>) -> ColumnData,
-    data_type: DataType,
 }
 
 impl<K: Plain> Fixed<K> {
-    pub(super) fn new(
-        kind: K,
-        layout: fn(Storage<K::T>) -> ColumnData,
-        data_type: &DataType,
-    ) -> Self {
+    pub(super) fn new(kind: K, layout: fn(Storage<K::T>) -> ColumnData) -> Self {
         Self {
             kind,
             values: Vec::new(),
@@ -1193,7 +1186,6 @@ impl<K: Plain> Fixed<K> {
             nullable_plain: Vec::new(),
             scratch: Scratch::default(),
             layout,
-            data_type: data_type.clone(),
         }
     }
 }
@@ -1296,10 +1288,6 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
             Values::Other(d) => self.kind.skip_other(d, n)?,
         }
         Ok(())
-    }
-
-    fn arrow_type(&self) -> DataType {
-        self.data_type.clone()
     }
 
     fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
@@ -1824,10 +1812,6 @@ impl ValueDecoder for Bool {
         Ok(())
     }
 
-    fn arrow_type(&self) -> DataType {
-        DataType::Boolean
-    }
-
     fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
         let (values, written) = std::mem::take(&mut self.values).finish();
         debug_assert_eq!(written, len);
@@ -1889,7 +1873,7 @@ fn deposit_bits_with(
     out: &mut BitBufferBuilder,
     deposit: impl Fn(u64, u64) -> u64,
 ) {
-    let chunks = BitChunks::new(slots.bits, 0, slots.len);
+    let chunks = IrBitChunks::new(slots.bits, 0, slots.len);
     let words = chunks.iter().map(|w| (w, 64)).chain(std::iter::once((
         chunks.remainder_bits(),
         chunks.remainder_len(),
@@ -2066,10 +2050,6 @@ impl ValueDecoder for FixedBinary {
         Ok(())
     }
 
-    fn arrow_type(&self) -> DataType {
-        DataType::FixedSizeBinary(self.width as i32)
-    }
-
     fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
         let values = Storage::Owned(std::mem::take(&mut self.values));
         Ok(IrColumn::new(
@@ -2211,7 +2191,6 @@ mod tests {
     use super::*;
 
     fn check_native_plain_selection<P>(
-        data_type: &DataType,
         layout: fn(Storage<P>) -> ColumnData,
         value: impl Fn(usize) -> P,
     ) where
@@ -2248,7 +2227,7 @@ mod tests {
             ));
             let mask = selection.as_mask_slice().unwrap();
             let valid = |i: usize| (i * 23 + 3) % 100 >= null_percent;
-            let mut fixed = Fixed::new(Native::new(), layout, data_type);
+            let mut fixed = Fixed::new(Native::new(), layout);
             fixed.reserve(mask.selected()).unwrap();
             let mut batch = Batch::default();
             let mut scratch = BitBufferBuilder::new(0);
@@ -2346,7 +2325,7 @@ mod tests {
                         data: &body.as_slice()[..body.len() - 1],
                         pos: 1,
                     };
-                    let mut empty = Fixed::new(Native::new(), layout, data_type);
+                    let mut empty = Fixed::new(Native::new(), layout);
                     let outcome = empty.select_page(
                         &mut truncated,
                         &mut SelectCtx {
@@ -2382,13 +2361,11 @@ mod tests {
 
     #[test]
     fn native_plain_selection_appends_across_unaligned_pages() {
-        check_native_plain_selection(&DataType::Int32, ColumnData::Int32, |i| {
-            (i as i32).wrapping_mul(-1729)
-        });
-        check_native_plain_selection(&DataType::Int64, ColumnData::Int64, |i| {
+        check_native_plain_selection(ColumnData::Int32, |i| (i as i32).wrapping_mul(-1729));
+        check_native_plain_selection(ColumnData::Int64, |i| {
             (i as i64).wrapping_mul(-0x1234_5678_9876)
         });
-        check_native_plain_selection(&DataType::Float64, ColumnData::Float64, |i| {
+        check_native_plain_selection(ColumnData::Float64, |i| {
             f64::from_bits(match i % 5 {
                 0 => 0,
                 1 => 0x7FF0_0000_0000_0042,

@@ -15,6 +15,7 @@ use par1_ir::IrColumn;
 use par1_ir::bit::{BitChunks, UnalignedBitChunk};
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::ColumnData;
+use par1_ir::schema::DataType;
 use par1_kernel::bitpack::low_bits;
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
@@ -33,7 +34,11 @@ use crate::selection::WindowSelection;
 pub(super) trait FlatLeafDecode: Send {
     fn read(&mut self, n: usize) -> Result<IrColumn>;
     /// Selectively reads `sel`, returning the selected rows and consumed prefix.
-    fn read_selected(&mut self, sel: &WindowSelection) -> Result<(IrColumn, usize)>;
+    fn read_selected(
+        &mut self,
+        sel: &WindowSelection,
+        data_type: &DataType,
+    ) -> Result<(IrColumn, usize)>;
     fn skip(&mut self, n: usize) -> Result<usize>;
     /// Evaluates `IsNull` (`keep_nulls = true`) or `IsNotNull`
     /// (`keep_nulls = false`) on the next `n` rows without decoding values,
@@ -980,8 +985,12 @@ impl<F: ValueDecoder> FlatLeafDecode for FlatLeaf<F> {
         self.read_rows(n)
     }
 
-    fn read_selected(&mut self, sel: &WindowSelection) -> Result<(IrColumn, usize)> {
-        self.read_selected_rows(sel)
+    fn read_selected(
+        &mut self,
+        sel: &WindowSelection,
+        data_type: &DataType,
+    ) -> Result<(IrColumn, usize)> {
+        self.read_selected_rows(sel, data_type)
     }
 
     fn skip(&mut self, n: usize) -> Result<usize> {
@@ -1142,7 +1151,7 @@ impl FlatLeafDecode for NullFlatLeaf {
         Ok(IrColumn::new(ColumnData::Null, 0, rows, None)?)
     }
 
-    fn read_selected(&mut self, sel: &WindowSelection) -> Result<(IrColumn, usize)> {
+    fn read_selected(&mut self, sel: &WindowSelection, _: &DataType) -> Result<(IrColumn, usize)> {
         let consumed = self.advance(sel.len(), sel.is_empty())?;
         let selected = if consumed == sel.len() {
             sel.selected_count()

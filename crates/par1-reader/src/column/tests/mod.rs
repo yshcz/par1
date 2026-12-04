@@ -41,7 +41,13 @@ impl TestChunk {
         target: &arrow_schema::DataType,
         options: &ChunkOptions,
     ) -> Result<FlatLeafDecoder> {
-        FlatLeafDecoder::try_new(data, &self.column, &self.meta, target, options)
+        FlatLeafDecoder::try_new(
+            data,
+            &self.column,
+            &self.meta,
+            &par1_arrow::type_from_arrow_checked(target)?,
+            options,
+        )
     }
 }
 
@@ -114,7 +120,10 @@ pub(super) fn compare_reader(
     exact: bool,
 ) -> usize {
     let target = expected.data_type();
-    assert_eq!(reader.data_type(), target);
+    assert_eq!(
+        reader.data_type(),
+        &par1_arrow::type_from_arrow_checked(target).unwrap()
+    );
     assert_eq!(reader.rows_left(), rows as u64);
     let mut row = 0;
     let mut compared = 0;
@@ -263,7 +272,7 @@ pub(crate) fn byte_limited_reader(
         )),
         other => panic!("{other}"),
     };
-    FlatLeafDecoder::from_inner(inner, target)
+    FlatLeafDecoder::from_inner(inner, &par1_arrow::type_from_arrow_checked(target).unwrap())
 }
 
 /// [`byte_limited_reader`] of strings with invalid UTF-8 replaced, into
@@ -299,7 +308,7 @@ pub(crate) fn lossy_limited_reader(
         )),
         other => panic!("{other}"),
     };
-    FlatLeafDecoder::from_inner(inner, target)
+    FlatLeafDecoder::from_inner(inner, &par1_arrow::type_from_arrow_checked(target).unwrap())
 }
 
 /// Reads the whole chunk with random batches, for malformed input: returns

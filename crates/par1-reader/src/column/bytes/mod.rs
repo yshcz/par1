@@ -7,7 +7,6 @@ mod lossy;
 
 pub(super) use lossy::{LossyOffsets, LossyViews};
 
-use arrow_schema::DataType;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
@@ -121,34 +120,17 @@ fn any_long(views: &[u128]) -> bool {
 
 pub(super) trait ByteOffset: par1_ir::Offset {
     fn storage(offsets: Vec<Self>) -> IrOffsets;
-    fn data_type(utf8: bool) -> DataType;
 }
 
 impl ByteOffset for i32 {
     fn storage(offsets: Vec<Self>) -> IrOffsets {
         IrOffsets::I32(Storage::Owned(offsets))
     }
-
-    fn data_type(utf8: bool) -> DataType {
-        if utf8 {
-            DataType::Utf8
-        } else {
-            DataType::Binary
-        }
-    }
 }
 
 impl ByteOffset for i64 {
     fn storage(offsets: Vec<Self>) -> IrOffsets {
         IrOffsets::I64(Storage::Owned(offsets))
-    }
-
-    fn data_type(utf8: bool) -> DataType {
-        if utf8 {
-            DataType::LargeUtf8
-        } else {
-            DataType::LargeBinary
-        }
     }
 }
 
@@ -774,10 +756,6 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
         skip_values(values, n)
     }
 
-    fn arrow_type(&self) -> DataType {
-        O::data_type(self.utf8)
-    }
-
     fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
         let offsets = fit(std::mem::replace(&mut self.offsets, vec![O::ZERO]));
         let values = fit(std::mem::take(&mut self.values));
@@ -1286,14 +1264,6 @@ impl ValueDecoder for Views {
         n: usize,
     ) -> Result<()> {
         skip_values(values, n)
-    }
-
-    fn arrow_type(&self) -> DataType {
-        if self.utf8 {
-            DataType::Utf8View
-        } else {
-            DataType::BinaryView
-        }
     }
 
     fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {

@@ -233,7 +233,7 @@ fn page_sizes_of_the_footer_are_not_trusted() {
         chunk.data.clone(),
         &chunk.column,
         &meta,
-        &DataType::Utf8,
+        &par1_ir::schema::DataType::Utf8,
         &ChunkOptions::default(),
     )
     .unwrap();

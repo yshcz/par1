@@ -59,7 +59,6 @@
 
 use std::sync::{Arc, OnceLock};
 
-use arrow_schema::DataType;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::bit::UnalignedBitChunk;
@@ -171,8 +170,8 @@ macro_rules! with_keys {
 impl KeyBuf {
     /// The buffer of keys of `key`; `None` if it is not an Arrow
     /// dictionary key type.
-    pub(super) fn new(key: &DataType) -> Option<Self> {
-        use DataType as D;
+    pub(super) fn new(key: &IrType) -> Option<Self> {
+        use IrType as D;
         Some(match key {
             D::Int8 => Self::I8(Vec::new()),
             D::Int16 => Self::I16(Vec::new()),
@@ -275,19 +274,6 @@ impl KeyBuf {
             v.extend(ids.iter().map(|&i| <K as Key>::from_index(i)));
         });
         Ok(())
-    }
-
-    fn arrow_type(&self) -> DataType {
-        match self {
-            Self::I8(_) => DataType::Int8,
-            Self::I16(_) => DataType::Int16,
-            Self::I32(_) => DataType::Int32,
-            Self::I64(_) => DataType::Int64,
-            Self::U8(_) => DataType::UInt8,
-            Self::U16(_) => DataType::UInt16,
-            Self::U32(_) => DataType::UInt32,
-            Self::U64(_) => DataType::UInt64,
-        }
     }
 
     /// Moves checked keys into a dictionary column, clearing the key buffer.
@@ -1416,13 +1402,6 @@ impl<F: ValueDecoder> ValueDecoder for DictFamily<F> {
             values,
             |_, ix| ix.indices.skip(n),
             |s, v| s.inner.skip(v, n),
-        )
-    }
-
-    fn arrow_type(&self) -> DataType {
-        DataType::Dictionary(
-            Box::new(self.keys.arrow_type()),
-            Box::new(self.inner.arrow_type()),
         )
     }
 

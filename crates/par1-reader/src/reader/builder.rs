@@ -432,7 +432,7 @@ impl FileDecoderBuilder {
                 Bytes::new(),
                 &descriptor,
                 &probe,
-                field.data_type(),
+                &par1_arrow::type_from_arrow_checked(field.data_type())?,
                 &options,
             )
             .map_err(named)?;

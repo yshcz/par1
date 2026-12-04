@@ -236,7 +236,7 @@ fn reader_of(
         Bytes::from(data),
         &column(),
         &meta,
-        target,
+        &par1_arrow::type_from_arrow_checked(target)?,
         &ChunkOptions::default(),
         shape(),
     )
