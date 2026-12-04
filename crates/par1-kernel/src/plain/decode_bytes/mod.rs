@@ -20,7 +20,10 @@
 //!   whose separators are ASCII characters is a sequence of valid values, as
 //!   an ASCII byte can neither continue nor start a multi-byte character
 //!   that spans it, so no boundary checks are needed. A prefix with a byte of
-//!   128 or more ends the run; such a value is long anyway.
+//!   128 or more (of a value of at least 128 bytes) is masked out as ASCII
+//!   ([`utf8::validate_masked_u32`]), so that a run is validated in one pass
+//!   per `UTF8_CHUNK` values rather than one per such value, which a URL
+//!   column has every few values.
 
 use std::mem::MaybeUninit;
 
@@ -31,6 +34,9 @@ use super::decode::{DecimalNative, decimal_error, decimal_from_be};
 use crate::buffers::{ByteOut, reserve};
 use crate::utf8;
 
+#[cfg(test)]
+mod tests;
+
 /// The values a call decoded, and the bytes of the input they took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Taken {
@@ -38,6 +44,21 @@ pub struct Taken {
     pub values: usize,
     /// The bytes of the input, length prefixes included.
     pub bytes: usize,
+}
+
+/// Summary of decoding all complete PLAIN byte-array views available in an
+/// input buffer prefix via [`decode_views_available`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AvailableViews {
+    /// Number of complete values decoded.
+    pub values: usize,
+    /// Input bytes consumed (length prefixes included).
+    pub bytes: usize,
+    /// Whether any decoded value exceeded 12 bytes (referencing the page buffer).
+    pub any_long: bool,
+    /// Bytes needed starting at `bytes` to complete the next value (`4`, `4 + len`,
+    /// or `usize::MAX` on overflow), or `0` if all requested values were decoded.
+    pub next_needed: usize,
 }
 
 fn eof(n: usize, len: usize) -> ParquetError {
@@ -163,10 +184,40 @@ fn decode_offsets_with<O: Offset>(
         }
         let k = left.min(EQUAL_BLOCK);
         for _ in 0..k {
-            let (start, len) = page.next().ok_or_else(|| eof(n, input.len()))?;
-            if !out.push(&input[start..], len)? {
-                stop = Some(start - 4);
-                break 'values;
+            let Some((start, len)) = page.next() else {
+                if utf8 && !out.surely_ascii() {
+                    let (base, data, starts) = out.appended();
+                    if !data.is_ascii()
+                        && (!utf8::validate(data) || !starts_at_boundaries(data, base, starts))
+                    {
+                        return Err(invalid_utf8());
+                    }
+                }
+                return Err(eof(n, input.len()));
+            };
+            match out.push(&input[start..], len) {
+                Ok(true) => {}
+                Ok(false) => {
+                    stop = Some(start - 4);
+                    break 'values;
+                }
+                Err(err) => {
+                    if utf8 {
+                        if !out.surely_ascii() {
+                            let (base, data, starts) = out.appended();
+                            if !data.is_ascii()
+                                && (!utf8::validate(data)
+                                    || !starts_at_boundaries(data, base, starts))
+                            {
+                                return Err(invalid_utf8());
+                            }
+                        }
+                        if !utf8::validate_run(&input[start..start + len]) {
+                            return Err(invalid_utf8());
+                        }
+                    }
+                    return Err(err);
+                }
             }
         }
         left -= k;
@@ -232,10 +283,10 @@ pub(crate) fn starts_at_boundaries<O: Offset>(data: &[u8], base: usize, starts: 
     })
 }
 
-/// The 16-byte inline view of a value of at most 12 bytes, whose length
-/// prefix is at `pos` of `input`.
+/// The 16-byte inline view of a value of at most 12 bytes, whose 4-byte
+/// little-endian length prefix starts at `pos` of `input`.
 #[inline(always)]
-fn inline_view(input: &[u8], pos: usize, len: usize) -> u128 {
+pub fn inline_view(input: &[u8], pos: usize, len: usize) -> u128 {
     debug_assert!(len <= 12);
     match input.get(pos..).and_then(|b| b.first_chunk::<16>()) {
         // The prefix and value in place are the view, masked past the value
@@ -255,7 +306,7 @@ fn inline_view(input: &[u8], pos: usize, len: usize) -> u128 {
 /// The 16-byte view of a value of more than 12 bytes, `value`, at
 /// offset `at` of buffer `buffer`.
 #[inline(always)]
-pub(crate) fn long_view(value: &[u8], buffer: u32, at: u32) -> u128 {
+pub fn long_view(value: &[u8], buffer: u32, at: u32) -> u128 {
     let head = value.first_chunk::<4>().copied().unwrap_or_default();
     (value.len() as u32 as u128)
         | ((u32::from_le_bytes(head) as u128) << 32)
@@ -324,6 +375,30 @@ pub fn decode_views(
     decode_views_long(input, n, utf8, buffer, base, views).map(|(bytes, _)| bytes)
 }
 
+/// On a truncated PLAIN `BYTE_ARRAY` page (`n > input.len() / 4`), validates
+/// UTF-8 of all complete values before the truncation point so an earlier
+/// invalid UTF-8 value takes precedence over `EOF` without reserving `n` slots.
+#[cold]
+#[inline(never)]
+pub fn check_truncated_plain_utf8(input: &[u8], n: usize) -> Result<()> {
+    let mut cur = 0usize;
+    for _ in 0..n {
+        let Some(hdr) = input.get(cur..cur + 4) else {
+            break;
+        };
+        let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let start = cur + 4;
+        let Some(end) = start.checked_add(len).filter(|&e| e <= input.len()) else {
+            break;
+        };
+        if !utf8::validate_run(&input[start..end]) {
+            return Err(invalid_utf8());
+        }
+        cur = end;
+    }
+    Ok(())
+}
+
 /// [`decode_views`], which also returns whether a value of more than 12
 /// bytes was among the values, that is whether a view points into `buffer`.
 pub fn decode_views_long(
@@ -335,48 +410,249 @@ pub fn decode_views_long(
     views: &mut Vec<u128>,
 ) -> Result<(usize, bool)> {
     if n > input.len() / 4 {
+        if utf8 {
+            check_truncated_plain_utf8(input, n)?;
+        }
         return Err(eof(n, input.len()));
     }
     reserve(views, n)?;
     let dst = &mut views.spare_capacity_mut()[..n];
     let mut page = Values::new(input);
-    let mut run = 0;
     let mut long = false;
     // Blocks of short values of one length first, then the rest one at a
     // time
     let (k, pos) = inline_blocks(input, page.pos, dst);
     page.pos = pos;
-    for d in &mut dst[k..] {
-        let pos = page.pos;
-        let (start, len) = page.next().ok_or_else(|| eof(n, input.len()))?;
-        long |= len > 12;
-        let view = if len <= 12 {
-            inline_view(input, pos, len)
-        } else {
-            let at = base
-                .checked_add(start)
-                .and_then(|a| u32::try_from(a).ok())
-                .ok_or_else(|| {
-                    ParquetError::General(format!(
-                        "byte array value at {base} + {start} past the u32 offsets of views"
-                    ))
-                })?;
-            long_view(&input[start..start + len], buffer, at)
-        };
-        d.write(view);
-        if utf8 && (len as u32) & 0x8080_8080 != 0 {
-            if !utf8::validate_run(&input[run..pos]) {
+    let rest = &mut dst[k..];
+    if !utf8 {
+        for d in rest {
+            let (view, len) = next_view(&mut page, input, n, buffer, base)?;
+            long |= len > 12;
+            d.write(view);
+        }
+    } else {
+        // The values from `run` on, up to `UTF8_CHUNK` at a time, are
+        // validated in one pass, masking out length prefixes that have a byte
+        // of 128 or more: sorted offsets from `run`.
+        let mut masked_prefixes = [0usize; UTF8_CHUNK];
+        let mut run = 0;
+        for chunk in rest.chunks_mut(UTF8_CHUNK) {
+            let mut nm = 0;
+            for d in chunk {
+                let pos = page.pos;
+                let (view, len) = match next_view(&mut page, input, n, buffer, base) {
+                    Ok(v) => v,
+                    // An invalid value before cannot hide behind a later
+                    // framing error
+                    Err(e) => {
+                        if !utf8::validate_masked_u32(&input[run..pos], &masked_prefixes[..nm])
+                            || (page.pos > pos && !utf8::validate_run(&input[pos + 4..page.pos]))
+                        {
+                            return Err(invalid_utf8());
+                        }
+                        return Err(e);
+                    }
+                };
+                long |= len > 12;
+                d.write(view);
+                masked_prefixes[nm] = pos - run;
+                nm += usize::from((len as u32) & 0x8080_8080 != 0);
+            }
+            if !utf8::validate_masked_u32(&input[run..page.pos], &masked_prefixes[..nm]) {
                 return Err(invalid_utf8());
             }
-            run = start;
+            run = page.pos;
         }
-    }
-    if utf8 && !utf8::validate_run(&input[run..page.pos]) {
-        return Err(invalid_utf8());
+        // The values of the blocks, when they are all there is
+        if !utf8::validate_run(&input[run..page.pos]) {
+            return Err(invalid_utf8());
+        }
     }
     // SAFETY: the loop initialized `n` views after the length
     unsafe { views.set_len(views.len() + n) };
     Ok((page.pos, long))
+}
+
+/// Decodes as many complete PLAIN byte-array values as fit in `input`, up to
+/// `max_values`, appending their views to `views` and returning an
+/// [`AvailableViews`] summary.
+///
+/// `input` starts at offset `base` of data buffer `buffer`. On any error
+/// (`invalid_utf8` or `u32` view offset overflow), `views` is left unchanged.
+pub fn decode_views_available(
+    input: &[u8],
+    max_values: usize,
+    utf8: bool,
+    buffer: u32,
+    base: usize,
+    views: &mut Vec<u128>,
+) -> Result<AvailableViews> {
+    if max_values == 0 {
+        return Ok(AvailableViews {
+            values: 0,
+            bytes: 0,
+            any_long: false,
+            next_needed: 0,
+        });
+    }
+    let cap = max_values.min(input.len() / 4);
+    if cap == 0 {
+        return Ok(AvailableViews {
+            values: 0,
+            bytes: 0,
+            any_long: false,
+            next_needed: 4,
+        });
+    }
+    reserve(views, cap)?;
+    let dst = &mut views.spare_capacity_mut()[..cap];
+    let (k, mut pos) = inline_blocks(input, 0, dst);
+    let mut written = k;
+    let mut long = false;
+    let mut next_needed = 0usize;
+
+    if !utf8 {
+        for d in &mut dst[k..] {
+            let Some(prefix) = input.get(pos..).and_then(<[u8]>::first_chunk::<4>) else {
+                next_needed = 4;
+                break;
+            };
+            let len = u32::from_le_bytes(*prefix) as usize;
+            let start = pos + 4;
+            let Some(end) = start.checked_add(len) else {
+                next_needed = usize::MAX;
+                break;
+            };
+            if end > input.len() {
+                next_needed = 4usize.saturating_add(len);
+                break;
+            }
+            let view = view_from_plain(input, pos, start, len, buffer, base)?;
+            long |= len > 12;
+            d.write(view);
+            pos = end;
+            written += 1;
+        }
+    } else {
+        let mut masked_prefixes = [0usize; UTF8_CHUNK];
+        let mut run = 0usize;
+        'chunks: for chunk in dst[k..].chunks_mut(UTF8_CHUNK) {
+            let mut nm = 0usize;
+            for d in chunk {
+                let Some(prefix) = input.get(pos..).and_then(<[u8]>::first_chunk::<4>) else {
+                    next_needed = 4;
+                    if !utf8::validate_masked_u32(&input[run..pos], &masked_prefixes[..nm]) {
+                        return Err(invalid_utf8());
+                    }
+                    run = pos;
+                    break 'chunks;
+                };
+                let len_u32 = u32::from_le_bytes(*prefix);
+                let len = len_u32 as usize;
+                let start = pos + 4;
+                let Some(end) = start.checked_add(len) else {
+                    if !utf8::validate_masked_u32(&input[run..pos], &masked_prefixes[..nm]) {
+                        return Err(invalid_utf8());
+                    }
+                    run = pos;
+                    next_needed = usize::MAX;
+                    break 'chunks;
+                };
+                if end > input.len() {
+                    if !utf8::validate_masked_u32(&input[run..pos], &masked_prefixes[..nm]) {
+                        return Err(invalid_utf8());
+                    }
+                    run = pos;
+                    next_needed = 4usize.saturating_add(len);
+                    break 'chunks;
+                }
+                let view = match view_from_plain(input, pos, start, len, buffer, base) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if !utf8::validate_masked_u32(&input[run..pos], &masked_prefixes[..nm])
+                            || !utf8::validate_run(&input[start..end])
+                        {
+                            return Err(invalid_utf8());
+                        }
+                        return Err(err);
+                    }
+                };
+                long |= len > 12;
+                d.write(view);
+                masked_prefixes[nm] = pos - run;
+                nm += usize::from(len_u32 & 0x8080_8080 != 0);
+                pos = end;
+                written += 1;
+            }
+            if !utf8::validate_masked_u32(&input[run..pos], &masked_prefixes[..nm]) {
+                return Err(invalid_utf8());
+            }
+            run = pos;
+        }
+        if run < pos && !utf8::validate_run(&input[run..pos]) {
+            return Err(invalid_utf8());
+        }
+    }
+
+    if written < max_values && next_needed == 0 {
+        next_needed = 4;
+    }
+
+    // SAFETY: `inline_blocks` initialized `0..k` and the loop initialized
+    // `k..written`, so `views.len()..views.len() + written` are initialized.
+    unsafe { views.set_len(views.len() + written) };
+    Ok(AvailableViews {
+        values: written,
+        bytes: pos,
+        any_long: long,
+        next_needed,
+    })
+}
+
+/// Values of [`decode_views_long`] validated as UTF-8 in one pass: about
+/// 24 KiB of values of 90 bytes, which stay in the L1 cache between the
+/// views and the check.
+const UTF8_CHUNK: usize = 256;
+
+/// Builds a view for one already-framed PLAIN value at `input[start..start + len]`
+/// whose 4-byte prefix starts at `pos`.
+#[inline(always)]
+fn view_from_plain(
+    input: &[u8],
+    pos: usize,
+    start: usize,
+    len: usize,
+    buffer: u32,
+    base: usize,
+) -> Result<u128> {
+    if len <= 12 {
+        Ok(inline_view(input, pos, len))
+    } else {
+        let at = base
+            .checked_add(start)
+            .and_then(|a| u32::try_from(a).ok())
+            .ok_or_else(|| {
+                ParquetError::General(format!(
+                    "byte array value at {base} + {start} past the u32 offsets of views"
+                ))
+            })?;
+        Ok(long_view(&input[start..start + len], buffer, at))
+    }
+}
+
+/// The view of the next of `n` values of `page`, and its length.
+#[inline(always)]
+fn next_view(
+    page: &mut Values<'_>,
+    input: &[u8],
+    n: usize,
+    buffer: u32,
+    base: usize,
+) -> Result<(u128, usize)> {
+    let pos = page.pos;
+    let (start, len) = page.next().ok_or_else(|| eof(n, input.len()))?;
+    let view = view_from_plain(input, pos, start, len, buffer, base)?;
+    Ok((view, len))
 }
 
 /// Writes the inline views of the values from `pos` of `input` to `dst`,
@@ -438,6 +714,3 @@ pub fn decode_decimals<T: DecimalNative>(
     unsafe { out.set_len(out.len() + n) };
     Ok(page.pos)
 }
-
-#[cfg(test)]
-mod tests;

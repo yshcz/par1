@@ -221,6 +221,49 @@ fn hostile_utf8() {
     }
 }
 
+/// Runs of values across the chunks that [`decode_views_long`]
+/// validates in one pass, whose lengths of 128 bytes and more have
+/// prefixes with bytes of 128 or more (the masked prefixes of the pass): valid
+/// runs, and one invalid value placed before, at and after a chunk
+/// boundary, or split by a long value's prefix.
+#[test]
+fn utf8_chunks_with_long_values() {
+    let mut rng = StdRng::seed_from_u64(13);
+    const LENGTHS: [usize; 9] = [0, 12, 13, 127, 128, 191, 192, 255, 384];
+    let text = "é€😀a".repeat(120);
+    let valid = |rng: &mut StdRng| {
+        let len = LENGTHS[rng.random_range(0..LENGTHS.len())];
+        let bytes = &text.as_bytes()[..len];
+        // Replace a character cut at the end with ASCII
+        let whole = std::str::from_utf8(bytes).map_or_else(|e| e.valid_up_to(), |_| len);
+        let mut v = bytes[..whole].to_vec();
+        v.resize(len, b'a');
+        v
+    };
+    for n in [1, 255, 256, 257, or_miri(600, 300)] {
+        for _ in 0..or_miri(6, 1) {
+            let mut values: Vec<Vec<u8>> = (0..n).map(|_| valid(&mut rng)).collect();
+            check(&values, &mut rng);
+            for at in [0, n / 2, 254, 255, 256, n - 1] {
+                let Some(v) = values.get_mut(at) else {
+                    continue;
+                };
+                let keep = v.clone();
+                // A lead with nothing after it, at the end of the value,
+                // before the next prefix
+                v.push(0xe2);
+                check(&values, &mut rng);
+                // A stray continuation at the start of the value
+                let mut stray = vec![0xac];
+                stray.extend_from_slice(&keep);
+                values[at] = stray;
+                check(&values, &mut rng);
+                values[at] = keep;
+            }
+        }
+    }
+}
+
 /// Runs of values of one length, which [`decode_offsets`] takes a block
 /// at a time: of every short length and a few long ones, valid or not,
 /// broken by a value of another length, and stopped by a limit.
@@ -693,4 +736,145 @@ fn errors_leave_outputs_unchanged() {
     let (mut offsets, mut values) = (Vec::<i32>::new(), Vec::new());
     assert!(decode_offsets(&page, 2, true, usize::MAX, &mut offsets, &mut values).is_err());
     assert!(offsets.is_empty() && values.is_empty());
+}
+
+#[test]
+fn decode_views_available_matches_decode_views_long_across_tile_cuts() {
+    let mut vals: Vec<Vec<u8>> = Vec::new();
+    // Equal-length inline block (hits `inline_blocks`), mixed short/long
+    // ASCII + multi-byte UTF-8, and a > 4 KiB value straddling tiles.
+    for _ in 0..40 {
+        vals.push(b"abc12345".to_vec());
+    }
+    for i in 0..400usize {
+        let s = match i % 5 {
+            0 => String::new(),
+            1 => format!("s{i}"),
+            2 => format!("https://example.com/item/{i}?q=caf\u{00E9}"),
+            3 => "tile-boundary-segment-".repeat(12),
+            _ => format!("utf8-\u{1F600}-{i}-long-view-value"),
+        };
+        vals.push(s.into_bytes());
+    }
+    vals.push("huge-value-".repeat(500).into_bytes());
+
+    let page = page_of(&vals);
+    let base = 128usize;
+    let buf_idx = 3u32;
+
+    for utf8 in [false, true] {
+        let mut expected = Vec::new();
+        let (exp_bytes, exp_long) =
+            decode_views_long(&page, vals.len(), utf8, buf_idx, base, &mut expected).unwrap();
+        assert_eq!(exp_bytes, page.len());
+
+        for step in [1usize, 7, 16, 63, 64, 512, 4096] {
+            let mut got = Vec::new();
+            let mut pos = 0usize;
+            let mut avail_end = 0usize;
+            let mut rem = vals.len();
+            let mut any_long = false;
+            while rem > 0 {
+                if avail_end <= pos {
+                    avail_end = (avail_end + step).min(page.len());
+                }
+                let avail = decode_views_available(
+                    &page[pos..avail_end],
+                    rem,
+                    utf8,
+                    buf_idx,
+                    base + pos,
+                    &mut got,
+                )
+                .unwrap();
+                pos += avail.bytes;
+                any_long |= avail.any_long;
+                rem -= avail.values;
+                if rem > 0 {
+                    let abs_need = pos + avail.next_needed;
+                    assert!(abs_need <= page.len());
+                    avail_end = abs_need.max(avail_end + step).min(page.len());
+                } else {
+                    assert_eq!(avail.next_needed, 0);
+                }
+            }
+            assert_eq!(pos, page.len());
+            assert_eq!(any_long, exp_long);
+            assert_eq!(got, expected, "utf8={utf8} step={step}");
+        }
+    }
+
+    // Invalid UTF-8 leaves `views` unchanged.
+    let bad = page_of(&[b"valid".to_vec(), vec![0xFF, 0xFE], b"tail".to_vec()]);
+    let mut views = vec![99u128];
+    assert!(decode_views_available(&bad, 3, true, 0, 0, &mut views).is_err());
+    assert_eq!(views, [99u128]);
+}
+
+#[test]
+fn utf8_error_precedes_truncation_and_offset_overflow() {
+    fn assert_utf8_err(err: ParquetError) {
+        match err {
+            ParquetError::General(msg) => {
+                assert_eq!(msg, "invalid UTF-8 in a byte array value")
+            }
+            other => panic!("expected invalid UTF-8 error, got {other:?}"),
+        }
+    }
+
+    // 1. `decode_views_long` when `n > input.len() / 4`: invalid UTF-8 in
+    //    value 0 (or after a valid value) must precede `EOF`.
+    let bad_first = page_of(&[b"bad-\xff-utf8".to_vec()]);
+    let mut views = Vec::new();
+    assert_utf8_err(decode_views_long(&bad_first, 100, true, 0, 0, &mut views).unwrap_err());
+    assert!(views.is_empty());
+
+    let bad_second = page_of(&[b"valid-first-value".to_vec(), b"second-\xfe".to_vec()]);
+    assert_utf8_err(decode_views_long(&bad_second, 50, true, 0, 0, &mut views).unwrap_err());
+    assert!(views.is_empty());
+
+    // When all complete values before truncation are valid UTF-8, `EOF` wins.
+    let good_short = page_of(&[b"valid-only".to_vec()]);
+    assert!(matches!(
+        decode_views_long(&good_short, 50, true, 0, 0, &mut views),
+        Err(ParquetError::EOF(_))
+    ));
+
+    // 2. Invalid UTF-8 before a `u32` view-offset overflow must precede the
+    //    overflow error in both `decode_views_long` and `decode_views_available`.
+    let bad_then_long = page_of(&[b"bad\xff".to_vec(), b"0123456789abcdef".to_vec()]);
+    let overflow_base = u32::MAX as usize - 6;
+    assert_utf8_err(
+        decode_views_long(&bad_then_long, 2, true, 0, overflow_base, &mut views).unwrap_err(),
+    );
+    assert_utf8_err(
+        decode_views_available(&bad_then_long, 2, true, 0, overflow_base, &mut views).unwrap_err(),
+    );
+
+    // 3. Invalid UTF-8 on the `u32`-overflowing value itself must also
+    //    precede the offset-overflow error.
+    let overflow_bad = page_of(&[b"0123456789abc\xffef".to_vec()]);
+    assert_utf8_err(
+        decode_views_long(&overflow_bad, 1, true, 0, u32::MAX as usize, &mut views).unwrap_err(),
+    );
+    assert_utf8_err(
+        decode_views_available(&overflow_bad, 1, true, 0, u32::MAX as usize, &mut views)
+            .unwrap_err(),
+    );
+
+    // 4. `decode_offsets` must also report invalid UTF-8 in already-buffered
+    //    values before returning `EOF` on a truncated page.
+    for bad in [&bad_first, &bad_second] {
+        let mut offsets = Vec::<i32>::new();
+        let mut values = Vec::new();
+        assert_utf8_err(
+            decode_offsets(bad, 50, true, usize::MAX, &mut offsets, &mut values).unwrap_err(),
+        );
+    }
+    let mut offsets = Vec::<i32>::new();
+    let mut values = Vec::new();
+    assert!(matches!(
+        decode_offsets(&good_short, 50, true, usize::MAX, &mut offsets, &mut values),
+        Err(ParquetError::EOF(_))
+    ));
 }
