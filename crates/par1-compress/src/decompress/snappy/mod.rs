@@ -129,6 +129,22 @@ pub(super) fn decompress_with<const UNROLL: usize, const DEFER: bool>(
     fill_with::<UNROLL, DEFER>(&input[preamble..], &mut r, &mut w, dst, dst.len())
 }
 
+/// Resumably decodes raw Snappy tokens from `src` (already past the preamble)
+/// into `dst` until at least `target` bytes are written (`*w >= target`) or
+/// `src` is exhausted.
+///
+/// On return, `dst[..*w]` holds decoded, initialized bytes. On error, any byte
+/// past `*w` (or within previously initialized scratch) may be uninitialized.
+pub(super) fn fill(
+    src: &[u8],
+    r: &mut usize,
+    w: &mut usize,
+    dst: &mut [MaybeUninit<u8>],
+    target: usize,
+) -> Result<(), String> {
+    fill_with::<2, false>(src, r, w, dst, target)
+}
+
 #[inline(always)]
 fn fill_with<const UNROLL: usize, const DEFER: bool>(
     src: &[u8],
