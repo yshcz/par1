@@ -775,6 +775,7 @@ fn keys_then_values_in_a_leaf_copy_no_value_per_slot() {
                 .with_batch_size(8192)
                 .build_reader(file.clone())
                 .unwrap()
+                .map(|batch| batch.and_then(par1_arrow::convert::batch_to_arrow))
                 .collect::<Result<_, _>>()
                 .unwrap();
             let most = crate::column::dict::most_built();

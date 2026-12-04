@@ -138,12 +138,12 @@ fn a_batch_is_cut_to_its_shortest_column() {
                 .collect();
             let task = RowGroupDecoder::with_readers(
                 range.clone(),
-                Arc::clone(&schema),
+                Arc::new(par1_arrow::schema_from_arrow(&schema).unwrap()),
                 columns.into(),
                 readers,
                 batch_size,
             );
-            let batches: Vec<RecordBatch> = task.map(Result::unwrap).collect();
+            let batches = as_arrow_batches(task);
             let mut at = 0;
             let mut short = 0;
             for batch in &batches {
@@ -163,6 +163,13 @@ fn a_batch_is_cut_to_its_shortest_column() {
             }
         }
     }
+}
+
+fn as_arrow_batches(rg: super::RowGroupDecoder) -> Vec<RecordBatch> {
+    let mut convert =
+        par1_arrow::convert::ArrowBatchConverter::try_new(Arc::clone(rg.schema())).unwrap();
+    rg.map(|batch| convert.convert(batch.unwrap()).unwrap())
+        .collect()
 }
 
 /// A 2-row-group, 3-column (`id`, `a`, `b`) Parquet file for `FileDecoder`
@@ -228,9 +235,9 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
         .with_batch_size(7)
         .build_reader(file)
         .unwrap();
-    let schema = Arc::clone(reader.ir_schema());
+    let schema = Arc::clone(reader.schema());
     let mut seen = Vec::new();
-    while let Some(batch) = reader.next_ir_batch() {
+    for batch in reader.by_ref() {
         let batch = batch.unwrap();
         assert!(Arc::ptr_eq(&schema, batch.schema_arc()));
         let values = batch.column(0).unwrap();
@@ -277,7 +284,7 @@ fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
         let mut emitted = 0;
         loop {
             match decoder.poll_batch().unwrap() {
-                PollDecode::Ready(batch) => emitted += batch.num_rows(),
+                PollDecode::Ready(batch) => emitted += batch.row_count(),
                 PollDecode::NeedIo => {
                     let mut requests = Vec::new();
                     decoder.drain_requests(&mut requests);
@@ -362,7 +369,7 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
     loop {
         match decoder.poll_batch().unwrap() {
             PollDecode::Ready(batch) => {
-                assert_eq!(batch.num_rows(), 2);
+                assert_eq!(batch.row_count(), 2);
                 break;
             }
             PollDecode::NeedIo => {
@@ -468,7 +475,7 @@ fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() 
     let PollDecode::Ready(rg) = decoder.poll_row_group().unwrap() else {
         panic!("expected Ready after upgraded Required request completed");
     };
-    let got: Vec<RecordBatch> = rg.map(Result::unwrap).collect();
+    let got = as_arrow_batches(rg);
     assert_eq!(got, vec![expected[0].clone()]);
 
     // 2. Real SyncDispatcher + IoScheduler with `max_buffered_bytes = 0`
@@ -488,7 +495,7 @@ fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() 
         match decoder.poll_batch().unwrap() {
             PollDecode::Ready(b) => {
                 dispatcher.progressed();
-                batches.push(b);
+                batches.push(par1_arrow::convert::batch_to_arrow(b).unwrap());
             }
             PollDecode::RowGroupSkipped { .. } => dispatcher.progressed(),
             PollDecode::NeedIo => dispatcher.round(&file, &mut decoder).unwrap(),
@@ -551,7 +558,7 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
     let PollDecode::Ready(rg) = decoder.poll_row_group().unwrap() else {
         panic!("expected Ready after failed prefetch upgraded to Required");
     };
-    let got: Vec<RecordBatch> = rg.map(Result::unwrap).collect();
+    let got = as_arrow_batches(rg);
     assert_eq!(got, vec![expected[0].clone()]);
 
     // 2. Declined Required still fails the read immediately and on next poll.
@@ -731,7 +738,7 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     let PollDecode::Ready(rg) = decoder.poll_row_group().unwrap() else {
         panic!("expected Ready for plan_idx=1");
     };
-    let got1: Vec<RecordBatch> = rg.map(Result::unwrap).collect();
+    let got1 = as_arrow_batches(rg);
     assert_eq!(got1, vec![expected[1].clone()]);
 
     // Occurrence 2 (plan_idx = 2, row_group = 1): independent plan_idx=2, fail
@@ -767,7 +774,7 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     let PollDecode::Ready(rg) = decoder.poll_row_group().unwrap() else {
         panic!("expected Ready for plan_idx=2");
     };
-    let got2: Vec<RecordBatch> = rg.map(Result::unwrap).collect();
+    let got2 = as_arrow_batches(rg);
     assert_eq!(got2, vec![expected[1].clone()]);
     assert!(matches!(
         decoder.poll_row_group().unwrap(),

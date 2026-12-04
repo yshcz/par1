@@ -1,8 +1,7 @@
 //! Core read execution engine: [`FileDecoder`] orchestrates row-group plans,
 //! pruning stages (statistics, bloom filters, page index), and logical
 //! byte-range requests ([`IoRequest`]), while [`RowGroupDecoder`] decodes one
-//! row group from owned column-chunk or sparse-page bytes into Arrow
-//! [`RecordBatch`]es.
+//! row group from owned column-chunk or sparse-page bytes into [`IrBatch`]es.
 //!
 //! # Execution model
 //!
@@ -26,10 +25,7 @@ use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
 use bytes::Bytes;
-use par1_arrow::convert::ArrowBatchConverter;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrBatch;
 use par1_ir::schema::Schema as IrSchema;
@@ -358,9 +354,7 @@ enum FilterFirstBatchStep {
 #[derive(Debug)]
 pub struct FileDecoder {
     metadata: ReaderMetadata,
-    schema: SchemaRef,
-    ir_schema: Arc<IrSchema>,
-    arrow_converter: Option<ArrowBatchConverter>,
+    schema: Arc<IrSchema>,
     settings: ReadSettings,
     /// Storage hints used when `settings.io_hints` is `None`.
     default_io_hints: IoHints,
@@ -416,8 +410,7 @@ impl FileDecoder {
     )]
     pub(crate) fn new(
         metadata: ReaderMetadata,
-        schema: SchemaRef,
-        ir_schema: Arc<IrSchema>,
+        schema: Arc<IrSchema>,
         settings: ReadSettings,
         columns: Arc<[DecodeColumn]>,
         output_columns: usize,
@@ -450,8 +443,6 @@ impl FileDecoder {
             adaptive: AdaptiveFeedback::default(),
             metadata,
             schema,
-            ir_schema,
-            arrow_converter: None,
             settings,
             columns,
             output_columns,
@@ -485,14 +476,9 @@ impl FileDecoder {
         self.settings.io_hints.unwrap_or(self.default_io_hints)
     }
 
-    /// The schema of the batches the read returns.
-    pub fn schema(&self) -> &SchemaRef {
+    /// The schema of the batches returned by [`Self::poll_batch`].
+    pub fn schema(&self) -> &Arc<IrSchema> {
         &self.schema
-    }
-
-    /// The native schema of the batches returned by [`Self::poll_ir_batch`].
-    pub fn ir_schema(&self) -> &Arc<IrSchema> {
-        &self.ir_schema
     }
 
     /// The metadata of the file read.
@@ -801,40 +787,14 @@ impl FileDecoder {
     }
 
     /// Advances the read and decodes the next batch in place.
-    pub fn poll_batch(&mut self) -> Result<PollDecode<RecordBatch>> {
-        match self.poll_ir_batch()? {
-            PollDecode::Ready(batch) => {
-                let result = self.arrow_batch(batch);
-                self.guard(result).map(PollDecode::Ready)
-            }
-            PollDecode::RowGroupSkipped { row_group, reason } => {
-                Ok(PollDecode::RowGroupSkipped { row_group, reason })
-            }
-            PollDecode::NeedIo => Ok(PollDecode::NeedIo),
-            PollDecode::Finished => Ok(PollDecode::Finished),
-        }
-    }
-
-    fn arrow_batch(&mut self, batch: IrBatch) -> Result<RecordBatch> {
-        let converter = match &mut self.arrow_converter {
-            Some(converter) => converter,
-            slot @ None => slot.insert(ArrowBatchConverter::try_new(Arc::clone(&self.ir_schema))?),
-        };
-        // SAFETY: row-group assembly validates required fields and shape;
-        // native decoding and compaction preserve validated value layouts.
-        unsafe { converter.convert_trusted(batch) }
-    }
-
-    /// Advances the read and returns the next native batch. This drives the
-    /// same requests, pruning, and row accounting as [`Self::poll_batch`].
-    pub fn poll_ir_batch(&mut self) -> Result<PollDecode<IrBatch>> {
+    pub fn poll_batch(&mut self) -> Result<PollDecode<IrBatch>> {
         loop {
             self.check_failed()?;
             if let Some(rg) = &mut self.current {
                 if rg.is_dynamic() {
                     rg.sync_budget(self.offset_left, self.limit_left);
                 }
-                let next = rg.next_ir_batch();
+                let next = rg.next_batch();
                 if rg.is_dynamic() {
                     self.offset_left = rg.offset_remaining();
                     self.limit_left = rg.limit_remaining();
@@ -2021,7 +1981,6 @@ impl FileDecoder {
                 row_group,
                 selection,
                 schema: Arc::clone(&self.schema),
-                ir_schema: Arc::clone(&self.ir_schema),
                 columns: Arc::clone(&self.columns),
                 output_columns: self.output_columns,
                 chunks: HashMap::new(),
@@ -2788,7 +2747,6 @@ impl FileDecoder {
             row_group,
             selection,
             schema: Arc::clone(&self.schema),
-            ir_schema: Arc::clone(&self.ir_schema),
             columns: Arc::clone(&self.columns),
             output_columns: self.output_columns,
             chunks,

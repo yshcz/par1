@@ -206,7 +206,6 @@ impl FileDecoderBuilder {
             &resolved.mapping
         };
         let ir_schema = Arc::clone(projection.schema());
-        let arrow_schema = par1_arrow::convert::schema_to_arrow(&ir_schema)?;
         self.check_supported()?;
         if self.settings.batch_size == 0 {
             return Err(ParquetError::InvalidInput(
@@ -244,7 +243,6 @@ impl FileDecoderBuilder {
         let plan = self.plan()?;
         Ok(FileDecoder::new(
             self.metadata,
-            arrow_schema,
             ir_schema,
             self.settings,
             columns.into(),

@@ -25,14 +25,14 @@
 //! # Example
 //!
 //! ```no_run
-//! use arrow_array::RecordBatch;
+//! use par1_ir::IrBatch;
 //! use par1_reader::{FileDecoderBuilder, OpenConfig, ParquetReader, Projection, ReaderMetadata, Result};
 //!
 //! # fn main() -> Result<()> {
 //! # let path = "data.parquet";
 //! // Read every column of every row.
 //! for batch in ParquetReader::open(std::fs::File::open(path)?)? {
-//!     let batch: RecordBatch = batch?;
+//!     let batch: IrBatch = batch?;
 //! }
 //!
 //! // Open metadata once, then project two columns with offset and limit.
@@ -44,7 +44,7 @@
 //!     .with_limit(1000)
 //!     .build_reader(file)?;
 //! for batch in reader {
-//!     let batch: RecordBatch = batch?;
+//!     let batch: IrBatch = batch?;
 //! }
 //! # Ok(())
 //! # }
