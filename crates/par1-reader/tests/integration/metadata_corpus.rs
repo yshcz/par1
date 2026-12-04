@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_schema::{Fields, Schema};
 use bytes::Bytes;
-use par1_reader::{IoHints, OpenConfig, ReadAt, ReaderMetadata};
+use par1_reader::arrow::{IoHints, OpenConfig, ReadAt, ReaderMetadata};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 
 /// The environment variable naming the corpus directory.

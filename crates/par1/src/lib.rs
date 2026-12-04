@@ -234,7 +234,7 @@ pub use par1_format as format;
 pub use par1_ir as ir;
 pub use par1_kernel as kernel;
 #[cfg(feature = "reader")]
-pub use par1_reader as reader;
+pub use par1_reader::arrow as reader;
 #[cfg(feature = "writer")]
 pub use par1_writer as native_writer;
 
@@ -254,7 +254,7 @@ pub use writer::{
 #[cfg(feature = "reader")]
 // `StatisticsConverter`, `StatisticsTrustPolicy`, `BloomFilterLoader`, and
 // `check_bloom_filter` are not built yet: they are in the `reader` module only.
-pub use par1_reader::{
+pub use reader::{
     ArrayEvaluator, AsyncReadAt, BatchEvaluator, ColumnPredicate, ColumnTarget, DecodeMetrics,
     DynamicColumnFilter, FetchPolicy, FieldMatching, FileDecoder, FileDecoderBuilder, Filter,
     FilterMetrics, FilterOrder, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,

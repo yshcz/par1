@@ -13,7 +13,7 @@ use arrow_array::*;
 use arrow_buffer::{Buffer, IntervalDayTime, NullBuffer, ScalarBuffer, i256};
 use arrow_schema::{DataType, Field, IntervalUnit, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
-use par1_reader::*;
+use par1_reader::arrow::*;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};

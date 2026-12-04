@@ -30,8 +30,8 @@ use par1_format::page_header::{
 };
 use par1_format::schema::ColumnPath;
 use par1_format::types::{BoundaryOrder, CompressionCodec, Encoding};
+use par1_reader::arrow::*;
 use par1_reader::io::IoHints;
-use par1_reader::*;
 
 // ---------------------------------------------------------------------------
 // Recording ReadAt source and helper drivers

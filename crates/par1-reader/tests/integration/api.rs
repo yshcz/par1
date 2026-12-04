@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_schema::DataType;
 use bytes::Bytes;
-use par1_reader::*;
+use par1_reader::arrow::*;
 
 /// Every column of every row.
 fn read_all(path: &Path) -> Result<usize> {
