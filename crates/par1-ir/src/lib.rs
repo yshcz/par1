@@ -41,6 +41,7 @@ pub mod error;
 mod int256;
 pub mod levels;
 pub mod mask;
+mod null_column;
 pub mod offset;
 pub mod schema;
 mod storage;
