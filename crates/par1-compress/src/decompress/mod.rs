@@ -20,6 +20,22 @@ mod snappy;
 #[cfg(feature = "zstd")]
 mod zstd;
 
+/// The variants of the Snappy decoder's main loop, for benchmarks.
+#[cfg(all(feature = "snap", feature = "test-utils"))]
+pub mod snappy_variants {
+    use std::mem::MaybeUninit;
+
+    /// Decodes a raw Snappy block into all of `dst` as the decoder does,
+    /// with `UNROLL` elements per bounds check of its main loop, and each
+    /// element's move deferred to the next one if `DEFER`.
+    pub fn decompress<const UNROLL: usize, const DEFER: bool>(
+        input: &[u8],
+        dst: &mut [MaybeUninit<u8>],
+    ) -> Result<(), String> {
+        super::snappy::decompress_with::<UNROLL, DEFER>(input, dst)
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
