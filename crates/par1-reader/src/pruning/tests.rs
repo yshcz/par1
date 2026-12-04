@@ -2,10 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
-use arrow_array::{
-    Array, BooleanArray, Date64Array, Decimal128Array, Float32Array, Int32Array, StringArray,
-    UInt8Array, UInt32Array, UInt64Array,
-};
+use arrow_array::BooleanArray;
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use par1_format::metadata::{
@@ -18,12 +15,55 @@ use par1_format::types::{
     BoundaryOrder, ColumnOrder, ConvertedType, DecimalType, IntType, LogicalType, Repetition,
     SortOrder, Type as PhysicalType,
 };
+use par1_ir::IrColumn;
+use par1_ir::column::ColumnData as C;
 
 use super::stats::{
     PruningResult, RowGroupStatsOutcome, eval_row_group_stats, eval_stats_predicate, next_prefix,
 };
 use super::trust::{resolve_page_stats, resolve_row_group_stats};
 use super::{StatisticsConverter, StatisticsTrustPolicy};
+
+fn stat_slots<T>(column: &IrColumn, value: impl Fn(usize) -> T) -> Vec<Option<T>> {
+    let valid = column.nulls().map(par1_ir::IrNulls::mask);
+    (0..column.len())
+        .map(|i| {
+            valid
+                .is_none_or(|m| m.is_valid(i))
+                .then(|| value(column.offset() + i))
+        })
+        .collect()
+}
+
+macro_rules! stat_lanes {
+    ($column:expr, $variant:ident) => {{
+        let col = &$column;
+        let C::$variant(values) = col.data() else {
+            panic!("wrong statistics storage")
+        };
+        let values = values.as_slice().unwrap();
+        stat_slots(col, |i| values[i])
+    }};
+}
+
+fn stat_flags(column: &IrColumn) -> Vec<Option<bool>> {
+    let C::Boolean(bits) = column.data() else {
+        panic!("wrong Boolean storage")
+    };
+    stat_slots(column, |i| par1_ir::bit::get_bit(bits.bytes(), i))
+}
+
+fn stat_strings(column: &IrColumn) -> Vec<Option<&str>> {
+    let C::Binary { offsets, values } = column.data() else {
+        panic!("wrong UTF-8 storage")
+    };
+    stat_slots(column, |i| {
+        let start = offsets.get(i).unwrap().unwrap();
+        let end = offsets.get(i + 1).unwrap().unwrap();
+        std::str::from_utf8(&values.bytes()[start..end]).unwrap()
+    })
+}
+
 use crate::filter::compile::{CompileContext, CompiledFilter, CompiledFilters, F16};
 use crate::filter::{
     ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter, FilterOrder, ScalarValue,
@@ -231,8 +271,8 @@ fn parquet_686_legacy_decimal_flba_distrusted() {
     assert!(!conv.min_max_trusted());
     let mins = conv.row_group_mins(&[0]).unwrap();
     let maxes = conv.row_group_maxes(&[0]).unwrap();
-    assert_eq!(mins.null_count(), 1);
-    assert_eq!(maxes.null_count(), 1);
+    assert_eq!(crate::gather::null_count(&mins), 1);
+    assert_eq!(crate::gather::null_count(&maxes), 1);
 
     // Pruning must stay Partial (never exclude based on distrusted legacy decimal bounds).
     let res = eval_single_predicate(
@@ -297,18 +337,13 @@ fn parquet_686_legacy_signed_int32_trusted_while_unsigned_requires_eq() {
     let s_conv = StatisticsConverter::for_name(&meta, "s").unwrap();
     assert!(s_conv.min_max_trusted());
     let s_mins = s_conv.row_group_mins(&[0, 1]).unwrap();
-    assert_eq!(
-        s_mins.as_any().downcast_ref::<Int32Array>().unwrap(),
-        &Int32Array::from(vec![Some(10), Some(10)])
-    );
+    assert_eq!(stat_lanes!(s_mins, Int32), [Some(10), Some(10)]);
 
     // Unsigned deprecated stats: RG 0 (`min != max`) is NULL, RG 1 (`min == max`) is trusted (PARQUET-1026).
     let u_conv = StatisticsConverter::for_name(&meta, "u").unwrap();
     assert!(u_conv.min_max_trusted());
     let u_mins = u_conv.row_group_mins(&[0, 1]).unwrap();
-    let u_mins = u_mins.as_any().downcast_ref::<UInt32Array>().unwrap();
-    assert!(u_mins.is_null(0));
-    assert_eq!(u_mins.value(1), 42);
+    assert_eq!(stat_lanes!(u_mins, UInt32), [None, Some(42)]);
 }
 
 #[test]
@@ -336,11 +371,14 @@ fn parquet_251_blocks_corrupt_writer_before_parquet_1026_and_preserves_null_coun
     );
     let conv_spec = StatisticsConverter::try_new(&corrupt_meta, 0).unwrap();
     assert!(!conv_spec.min_max_trusted());
-    assert_eq!(conv_spec.row_group_mins(&[0]).unwrap().null_count(), 1);
+    assert_eq!(
+        crate::gather::null_count(&conv_spec.row_group_mins(&[0]).unwrap()),
+        1
+    );
     // Null count is preserved even when min/max are dropped.
     assert_eq!(
-        conv_spec.row_group_null_counts(&[0]).unwrap(),
-        UInt64Array::from(vec![Some(0)])
+        stat_lanes!(conv_spec.row_group_null_counts(&[0]).unwrap(), UInt64),
+        [Some(0)]
     );
     assert_eq!(
         eval_single_predicate(
@@ -369,14 +407,8 @@ fn parquet_251_blocks_corrupt_writer_before_parquet_1026_and_preserves_null_coun
     let conv_ignore = conv_spec.with_trust_policy(StatisticsTrustPolicy::IgnoreWriterWorkarounds);
     assert!(conv_ignore.min_max_trusted());
     assert_eq!(
-        conv_ignore
-            .row_group_mins(&[0])
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap()
-            .value(0),
-        "same"
+        stat_strings(&conv_ignore.row_group_mins(&[0]).unwrap()),
+        [Some("same")]
     );
     assert_eq!(
         eval_single_predicate(
@@ -485,7 +517,10 @@ fn parquet_1026_never_trusts_undefined_sort_order_columns() {
             .unwrap()
             .with_trust_policy(StatisticsTrustPolicy::IgnoreWriterWorkarounds);
         assert!(!conv.min_max_trusted());
-        assert_eq!(conv.row_group_mins(&[0]).unwrap().null_count(), 1);
+        assert_eq!(
+            crate::gather::null_count(&conv.row_group_mins(&[0]).unwrap()),
+            1
+        );
     }
 }
 
@@ -536,8 +571,14 @@ fn footer_column_orders_required_for_modern_stats_and_column_index() {
 
         let conv = StatisticsConverter::try_new(&meta, 0).unwrap();
         assert!(!conv.min_max_trusted());
-        assert_eq!(conv.row_group_mins(&[0]).unwrap().null_count(), 1);
-        assert_eq!(conv.page_mins(0).unwrap().unwrap().null_count(), 1);
+        assert_eq!(
+            crate::gather::null_count(&conv.row_group_mins(&[0]).unwrap()),
+            1
+        );
+        assert_eq!(
+            crate::gather::null_count(&conv.page_mins(0).unwrap().unwrap()),
+            1
+        );
         assert_eq!(
             eval_single_predicate(
                 &meta,
@@ -562,8 +603,14 @@ fn footer_column_orders_required_for_modern_stats_and_column_index() {
     .with_page_index(pi);
     let conv = StatisticsConverter::try_new(&ok_meta, 0).unwrap();
     assert!(conv.min_max_trusted());
-    assert_eq!(conv.row_group_mins(&[0]).unwrap().null_count(), 0);
-    assert_eq!(conv.page_mins(0).unwrap().unwrap().null_count(), 0);
+    assert_eq!(
+        crate::gather::null_count(&conv.row_group_mins(&[0]).unwrap()),
+        0
+    );
+    assert_eq!(
+        crate::gather::null_count(&conv.page_mins(0).unwrap().unwrap()),
+        0
+    );
     assert_eq!(
         eval_single_predicate(
             &ok_meta,
@@ -617,12 +664,24 @@ fn invalid_flba_length_and_inverted_min_max_are_discarded() {
     );
 
     let flba_conv = StatisticsConverter::for_name(&meta, "flba").unwrap();
-    assert_eq!(flba_conv.row_group_mins(&[0]).unwrap().null_count(), 1);
-    assert_eq!(flba_conv.row_group_maxes(&[0]).unwrap().null_count(), 1);
+    assert_eq!(
+        crate::gather::null_count(&flba_conv.row_group_mins(&[0]).unwrap()),
+        1
+    );
+    assert_eq!(
+        crate::gather::null_count(&flba_conv.row_group_maxes(&[0]).unwrap()),
+        1
+    );
 
     let x_conv = StatisticsConverter::for_name(&meta, "x").unwrap();
-    assert_eq!(x_conv.row_group_mins(&[0]).unwrap().null_count(), 1);
-    assert_eq!(x_conv.row_group_maxes(&[0]).unwrap().null_count(), 1);
+    assert_eq!(
+        crate::gather::null_count(&x_conv.row_group_mins(&[0]).unwrap()),
+        1
+    );
+    assert_eq!(
+        crate::gather::null_count(&x_conv.row_group_maxes(&[0]).unwrap()),
+        1
+    );
 }
 
 #[test]
@@ -653,21 +712,8 @@ fn empty_byte_array_decimal_decodes_as_zero_without_panic() {
     let conv = StatisticsConverter::try_new(&meta, 0).unwrap();
     let mins = conv.row_group_mins(&[0]).unwrap();
     let maxes = conv.row_group_maxes(&[0]).unwrap();
-    assert_eq!(
-        mins.as_any()
-            .downcast_ref::<Decimal128Array>()
-            .unwrap()
-            .value(0),
-        0
-    );
-    assert_eq!(
-        maxes
-            .as_any()
-            .downcast_ref::<Decimal128Array>()
-            .unwrap()
-            .value(0),
-        5
-    );
+    assert_eq!(stat_lanes!(mins, Decimal128), [Some(0)]);
+    assert_eq!(stat_lanes!(maxes, Decimal128), [Some(5)]);
     assert_eq!(
         eval_single_predicate(
             &meta,
@@ -914,21 +960,21 @@ fn float_type_defined_order_zero_widening_exactness_and_nan_discard() {
     let conv = StatisticsConverter::try_new(&meta, 0).unwrap();
     let mins = conv.row_group_mins(&[0, 1]).unwrap();
     let maxes = conv.row_group_maxes(&[0, 1]).unwrap();
-    let mins = mins.as_any().downcast_ref::<Float32Array>().unwrap();
-    let maxes = maxes.as_any().downcast_ref::<Float32Array>().unwrap();
+    let mins = stat_lanes!(mins, Float32);
+    let maxes = stat_lanes!(maxes, Float32);
 
     // +0.0 min widened to -0.0; -0.0 max widened to +0.0.
-    assert!(mins.value(0).is_sign_negative() && mins.value(0) == 0.0);
-    assert!(maxes.value(0).is_sign_positive() && maxes.value(0) == 0.0);
+    assert!(mins[0].is_some_and(|v| v.is_sign_negative() && v == 0.0));
+    assert!(maxes[0].is_some_and(|v| v.is_sign_positive() && v == 0.0));
     // NaN bound discarded.
-    assert!(mins.is_null(1));
-    assert!(maxes.is_null(1));
+    assert!(mins[1].is_none());
+    assert!(maxes[1].is_none());
 
     // Exactness: synthesized min demotes Some(true) -> Some(false); absent raw max stays NULL.
     let min_exact = conv.row_group_is_min_exact(&[0, 1]).unwrap();
     let max_exact = conv.row_group_is_max_exact(&[0, 1]).unwrap();
-    assert_eq!(min_exact, BooleanArray::from(vec![Some(false), None]));
-    assert_eq!(max_exact, BooleanArray::from(vec![None, None]));
+    assert_eq!(stat_flags(&min_exact), [Some(false), None]);
+    assert_eq!(stat_flags(&max_exact), [None, None]);
 
     // [NaN, NULL] + IsNotNull -> Partial; Eq(5.0) -> AllExcluded; NotEq(5.0) -> Partial.
     assert_eq!(
@@ -1291,14 +1337,7 @@ fn float16_non_representable_and_int32_wrapping_to_uint8() {
     );
     let conv = StatisticsConverter::try_new(&wrapped_meta, 0).unwrap();
     let maxes = conv.row_group_maxes(&[0]).unwrap();
-    assert_eq!(maxes.data_type(), &DataType::UInt8);
-    assert!(
-        maxes
-            .as_any()
-            .downcast_ref::<UInt8Array>()
-            .unwrap()
-            .is_null(0)
-    );
+    assert_eq!(stat_lanes!(maxes, UInt8), [None]);
 }
 
 #[test]
@@ -1484,6 +1523,10 @@ fn statistics_converter_rg_and_page_arrays() {
     assert!(StatisticsConverter::for_name(&meta, "missing").is_err());
     let dict_conv = StatisticsConverter::for_name(&meta, "dict_str").unwrap();
     assert_eq!(dict_conv.leaf_index(), 0);
+    assert!(matches!(
+        dict_conv.field().data_type(),
+        par1_ir::schema::DataType::Dictionary(..)
+    ));
     assert!(dict_conv.row_group_mins(&[5]).is_err());
     assert!(dict_conv.page_mins(5).is_err());
     assert!(dict_conv.page_mins(0).unwrap().is_none());
@@ -1491,45 +1534,49 @@ fn statistics_converter_rg_and_page_arrays() {
 
     // Dictionary unwrapping to Utf8.
     let mins = dict_conv.row_group_mins(&[1, 0]).unwrap();
-    assert_eq!(mins.data_type(), &DataType::Utf8);
-    assert_eq!(
-        mins.as_any().downcast_ref::<StringArray>().unwrap(),
-        &StringArray::from(vec![Some("gamma"), Some("alpha")])
-    );
+    mins.validate_layout(&par1_ir::schema::DataType::Utf8)
+        .unwrap();
+    assert_eq!(stat_strings(&mins), [Some("gamma"), Some("alpha")]);
 
     // Null counts: default NULL for missing vs 0 with `missing_null_counts_as_zero`.
     assert_eq!(
-        dict_conv.row_group_null_counts(&[0, 1]).unwrap(),
-        UInt64Array::from(vec![Some(2), None])
+        stat_lanes!(dict_conv.row_group_null_counts(&[0, 1]).unwrap(), UInt64),
+        [Some(2), None]
     );
     assert_eq!(
-        dict_conv
-            .with_missing_null_counts_as_zero(true)
-            .row_group_null_counts(&[0, 1])
-            .unwrap(),
-        UInt64Array::from(vec![Some(2), Some(0)])
+        stat_lanes!(
+            dict_conv
+                .with_missing_null_counts_as_zero(true)
+                .row_group_null_counts(&[0, 1])
+                .unwrap(),
+            UInt64
+        ),
+        [Some(2), Some(0)]
     );
 
     // Distinct counts & raw exactness (NULL where Thrift flag absent).
     assert_eq!(
-        dict_conv.row_group_distinct_counts(&[0, 1]).unwrap(),
-        UInt64Array::from(vec![Some(5), None])
+        stat_lanes!(
+            dict_conv.row_group_distinct_counts(&[0, 1]).unwrap(),
+            UInt64
+        ),
+        [Some(5), None]
     );
     assert_eq!(
-        dict_conv.row_group_is_min_exact(&[0, 1]).unwrap(),
-        BooleanArray::from(vec![Some(true), None])
+        stat_flags(&dict_conv.row_group_is_min_exact(&[0, 1]).unwrap()),
+        [Some(true), None]
     );
     assert_eq!(
-        dict_conv.row_group_is_max_exact(&[0, 1]).unwrap(),
-        BooleanArray::from(vec![Some(false), None])
+        stat_flags(&dict_conv.row_group_is_max_exact(&[0, 1]).unwrap()),
+        [Some(false), None]
     );
 
     // Date32 -> Date64 scaling by 86_400_000 ms/day.
     let date_conv = StatisticsConverter::for_name(&meta, "d").unwrap();
     let d_mins = date_conv.row_group_mins(&[0, 1]).unwrap();
     assert_eq!(
-        d_mins.as_any().downcast_ref::<Date64Array>().unwrap(),
-        &Date64Array::from(vec![Some(86_400_000), Some(864_000_000)])
+        stat_lanes!(d_mins, Int64),
+        [Some(86_400_000), Some(864_000_000)]
     );
 
     // Attach page indexes and verify page_* accessors (including a null page).
@@ -1550,21 +1597,15 @@ fn statistics_converter_rg_and_page_arrays() {
     let p_conv = StatisticsConverter::for_name(&meta_with_pi, "dict_str").unwrap();
     let p_mins = p_conv.page_mins(0).unwrap().unwrap();
     let p_maxes = p_conv.page_maxes(0).unwrap().unwrap();
+    assert_eq!(stat_strings(&p_mins), [Some("aa"), None, Some("ba")]);
+    assert_eq!(stat_strings(&p_maxes), [Some("az"), None, Some("bz")]);
     assert_eq!(
-        p_mins.as_any().downcast_ref::<StringArray>().unwrap(),
-        &StringArray::from(vec![Some("aa"), None, Some("ba")])
+        stat_lanes!(p_conv.page_null_counts(0).unwrap().unwrap(), UInt64),
+        [Some(1), Some(4), Some(0)]
     );
     assert_eq!(
-        p_maxes.as_any().downcast_ref::<StringArray>().unwrap(),
-        &StringArray::from(vec![Some("az"), None, Some("bz")])
-    );
-    assert_eq!(
-        p_conv.page_null_counts(0).unwrap().unwrap(),
-        UInt64Array::from(vec![Some(1), Some(4), Some(0)])
-    );
-    assert_eq!(
-        p_conv.page_row_counts(0).unwrap().unwrap(),
-        UInt64Array::from(vec![Some(3), Some(4), Some(3)])
+        stat_lanes!(p_conv.page_row_counts(0).unwrap().unwrap(), UInt64),
+        [Some(3), Some(4), Some(3)]
     );
 
     // Direct resolve_page_stats check on null page.

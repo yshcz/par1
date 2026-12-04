@@ -1,6 +1,6 @@
 //! Metadata-based pruning helpers for callers implementing custom row-group
-//! or page skipping: converting Parquet min/max/null statistics into Arrow
-//! arrays ([`StatisticsConverter`], [`StatisticsTrustPolicy`]) and probing
+//! or page skipping: converting Parquet min/max/null statistics into native
+//! columns ([`StatisticsConverter`], [`StatisticsTrustPolicy`]) and probing
 //! Split Block Bloom Filters ([`check_bloom_filter`]).
 
 pub(crate) mod bloom;
@@ -12,11 +12,6 @@ pub(crate) mod trust;
 #[cfg(test)]
 mod tests;
 
-use arrow_array::cast::AsArray;
-use arrow_array::types::UInt64Type;
-use arrow_array::{ArrayRef, BooleanArray, UInt64Array};
-use arrow_schema::{DataType, FieldRef};
-use par1_arrow::convert::column_to_arrow;
 use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
@@ -54,25 +49,6 @@ fn counts_column(counts: Vec<Option<u64>>) -> Result<IrColumn> {
     )?)
 }
 
-fn arrow_counts(col: IrColumn) -> Result<UInt64Array> {
-    Ok(column_to_arrow(col, &DataType::UInt64)?
-        .as_primitive::<UInt64Type>()
-        .clone())
-}
-
-fn arrow_exactness(col: IrColumn) -> Result<BooleanArray> {
-    Ok(column_to_arrow(col, &DataType::Boolean)?
-        .as_boolean()
-        .clone())
-}
-
-fn arrow_value_type(mut data_type: &DataType) -> &DataType {
-    while let DataType::Dictionary(_, value) = data_type {
-        data_type = value;
-    }
-    data_type
-}
-
 /// Which min/max statistics a [`StatisticsConverter`] trusts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -86,19 +62,18 @@ pub enum StatisticsTrustPolicy {
     IgnoreWriterWorkarounds,
 }
 
-/// Turns the statistics of one leaf column into Arrow arrays, one entry per
+/// Turns the statistics of one leaf column into native columns, one entry per
 /// row group or page, for a caller's own pruning.
 ///
 /// Min and max values are returned as NULL wherever the file omits them,
 /// records them with an untrusted or undefined column order, or fails the
 /// configured [`StatisticsTrustPolicy`]. For `Dictionary(K, V)` columns,
-/// min/max arrays use the value type `V`.
+/// min/max columns use the value type `V`.
 #[derive(Debug, Clone, Copy)]
 pub struct StatisticsConverter<'a> {
     metadata: &'a ReaderMetadata,
     leaf: usize,
-    field: &'a FieldRef,
-    ir_field: &'a IrField,
+    field: &'a IrField,
     policy: StatisticsTrustPolicy,
     missing_null_counts_as_zero: bool,
 }
@@ -109,7 +84,7 @@ impl<'a> StatisticsConverter<'a> {
     pub fn try_new(metadata: &'a ReaderMetadata, leaf_index: usize) -> Result<Self> {
         let field = metadata
             .leaf_mapping()
-            .arrow_field_for_leaf(leaf_index)
+            .field_for_leaf(leaf_index)
             .ok_or_else(|| {
                 ParquetError::InvalidInput(format!("The file has no leaf column {leaf_index}"))
             })?;
@@ -117,16 +92,12 @@ impl<'a> StatisticsConverter<'a> {
             metadata,
             leaf: leaf_index,
             field,
-            ir_field: metadata
-                .leaf_mapping()
-                .field_for_leaf(leaf_index)
-                .expect("matched native leaf"),
             policy: StatisticsTrustPolicy::default(),
             missing_null_counts_as_zero: false,
         })
     }
 
-    /// A converter for the flat top-level column `name` of the Arrow schema
+    /// A converter for the flat top-level column `name` of the schema
     /// (see [`LeafMapping::leaf_for_name`](crate::LeafMapping::leaf_for_name)). Fails if there is none.
     pub fn for_name(metadata: &'a ReaderMetadata, name: &str) -> Result<Self> {
         let leaf = metadata.leaf_mapping().leaf_for_name(name).ok_or_else(|| {
@@ -154,23 +125,18 @@ impl<'a> StatisticsConverter<'a> {
         self.leaf
     }
 
-    /// The Arrow field the statistics are typed as.
-    pub fn arrow_field(&self) -> &'a FieldRef {
+    /// The native field the statistics are typed as. Dictionary bounds
+    /// use its value type, not the dictionary key type.
+    pub fn field(&self) -> &'a IrField {
         self.field
     }
 
-    /// The native field the statistics are typed as. Dictionary bounds
-    /// use its value type, not the dictionary key type.
-    pub fn ir_field(&self) -> &'a IrField {
-        self.ir_field
-    }
-
     fn ir_value_type(&self) -> &IrType {
-        unwrap_dictionary_value(self.ir_field.data_type())
+        unwrap_dictionary_value(self.field.data_type())
     }
 
     /// Whether this column's min/max statistics are trusted under the
-    /// policy; if not, the min/max arrays are all NULL.
+    /// policy; if not, the min/max columns are all NULL.
     pub fn min_max_trusted(&self) -> bool {
         let parquet = self.metadata.parquet_metadata();
         let descr = self.metadata.parquet_schema().column(self.leaf);
@@ -185,40 +151,19 @@ impl<'a> StatisticsConverter<'a> {
 
     /// The minimum of each of `row_groups`, in that order; NULL where
     /// unknown or untrusted.
-    pub fn row_group_mins(&self, row_groups: &[usize]) -> Result<ArrayRef> {
-        column_to_arrow(
-            self.row_group_mins_ir(row_groups)?,
-            arrow_value_type(self.field.data_type()),
-        )
-    }
-
-    /// Native minimum for each requested row group, or a null bound.
-    pub fn row_group_mins_ir(&self, row_groups: &[usize]) -> Result<IrColumn> {
+    pub fn row_group_mins(&self, row_groups: &[usize]) -> Result<IrColumn> {
         self.row_group_bounds(row_groups, true)
     }
 
     /// The maximum of each of `row_groups`, in that order; NULL where
     /// unknown or untrusted.
-    pub fn row_group_maxes(&self, row_groups: &[usize]) -> Result<ArrayRef> {
-        column_to_arrow(
-            self.row_group_maxes_ir(row_groups)?,
-            arrow_value_type(self.field.data_type()),
-        )
-    }
-
-    /// Native maximum for each requested row group, or a null bound.
-    pub fn row_group_maxes_ir(&self, row_groups: &[usize]) -> Result<IrColumn> {
+    pub fn row_group_maxes(&self, row_groups: &[usize]) -> Result<IrColumn> {
         self.row_group_bounds(row_groups, false)
     }
 
     /// The null count of each of `row_groups`; NULL where unknown (or `0` when
     /// [`Self::with_missing_null_counts_as_zero`] is `true`).
-    pub fn row_group_null_counts(&self, row_groups: &[usize]) -> Result<UInt64Array> {
-        arrow_counts(self.row_group_null_counts_ir(row_groups)?)
-    }
-
-    /// Native `UInt64` null counts for the requested row groups.
-    pub fn row_group_null_counts_ir(&self, row_groups: &[usize]) -> Result<IrColumn> {
+    pub fn row_group_null_counts(&self, row_groups: &[usize]) -> Result<IrColumn> {
         let mut counts = Vec::with_capacity(row_groups.len());
         for &rg in row_groups {
             let rg_meta = self.row_group(rg)?;
@@ -234,12 +179,7 @@ impl<'a> StatisticsConverter<'a> {
     }
 
     /// The distinct count of each of `row_groups`; NULL where unknown.
-    pub fn row_group_distinct_counts(&self, row_groups: &[usize]) -> Result<UInt64Array> {
-        arrow_counts(self.row_group_distinct_counts_ir(row_groups)?)
-    }
-
-    /// Native `UInt64` distinct counts for the requested row groups.
-    pub fn row_group_distinct_counts_ir(&self, row_groups: &[usize]) -> Result<IrColumn> {
+    pub fn row_group_distinct_counts(&self, row_groups: &[usize]) -> Result<IrColumn> {
         let mut counts = Vec::with_capacity(row_groups.len());
         for &rg in row_groups {
             let rg_meta = self.row_group(rg)?;
@@ -255,62 +195,31 @@ impl<'a> StatisticsConverter<'a> {
 
     /// Whether the minimum of each of `row_groups` is a value of the column
     /// (not a bound); NULL where unknown or untrusted.
-    pub fn row_group_is_min_exact(&self, row_groups: &[usize]) -> Result<BooleanArray> {
-        arrow_exactness(self.row_group_is_min_exact_ir(row_groups)?)
-    }
-
-    /// Native Boolean exactness flags for row-group minimums.
-    pub fn row_group_is_min_exact_ir(&self, row_groups: &[usize]) -> Result<IrColumn> {
+    pub fn row_group_is_min_exact(&self, row_groups: &[usize]) -> Result<IrColumn> {
         self.row_group_exactness(row_groups, true)
     }
 
     /// Whether the maximum of each of `row_groups` is a value of the column
     /// (not a bound); NULL where unknown or untrusted.
-    pub fn row_group_is_max_exact(&self, row_groups: &[usize]) -> Result<BooleanArray> {
-        arrow_exactness(self.row_group_is_max_exact_ir(row_groups)?)
-    }
-
-    /// Native Boolean exactness flags for row-group maximums.
-    pub fn row_group_is_max_exact_ir(&self, row_groups: &[usize]) -> Result<IrColumn> {
+    pub fn row_group_is_max_exact(&self, row_groups: &[usize]) -> Result<IrColumn> {
         self.row_group_exactness(row_groups, false)
     }
 
     /// The minimum of each page of `row_group`, from the page index; `None`
     /// without one.
-    pub fn page_mins(&self, row_group: usize) -> Result<Option<ArrayRef>> {
-        self.page_mins_ir(row_group)?
-            .map(|col| column_to_arrow(col, arrow_value_type(self.field.data_type())))
-            .transpose()
-    }
-
-    /// Native minimums from the row group's page index, if present.
-    pub fn page_mins_ir(&self, row_group: usize) -> Result<Option<IrColumn>> {
+    pub fn page_mins(&self, row_group: usize) -> Result<Option<IrColumn>> {
         self.page_bounds(row_group, true)
     }
 
     /// The maximum of each page of `row_group`, from the page index; `None`
     /// without one.
-    pub fn page_maxes(&self, row_group: usize) -> Result<Option<ArrayRef>> {
-        self.page_maxes_ir(row_group)?
-            .map(|col| column_to_arrow(col, arrow_value_type(self.field.data_type())))
-            .transpose()
-    }
-
-    /// Native maximums from the row group's page index, if present.
-    pub fn page_maxes_ir(&self, row_group: usize) -> Result<Option<IrColumn>> {
+    pub fn page_maxes(&self, row_group: usize) -> Result<Option<IrColumn>> {
         self.page_bounds(row_group, false)
     }
 
     /// The null count of each page of `row_group`, from the page index;
     /// `None` without one.
-    pub fn page_null_counts(&self, row_group: usize) -> Result<Option<UInt64Array>> {
-        self.page_null_counts_ir(row_group)?
-            .map(arrow_counts)
-            .transpose()
-    }
-
-    /// Native `UInt64` null counts from the page index, if present.
-    pub fn page_null_counts_ir(&self, row_group: usize) -> Result<Option<IrColumn>> {
+    pub fn page_null_counts(&self, row_group: usize) -> Result<Option<IrColumn>> {
         let _ = self.row_group(row_group)?;
         let Some(ci) = self
             .metadata
@@ -336,14 +245,7 @@ impl<'a> StatisticsConverter<'a> {
 
     /// The row count of each page of `row_group`, from the offset index;
     /// `None` without one.
-    pub fn page_row_counts(&self, row_group: usize) -> Result<Option<UInt64Array>> {
-        self.page_row_counts_ir(row_group)?
-            .map(arrow_counts)
-            .transpose()
-    }
-
-    /// Native `UInt64` row counts from the offset index, if present.
-    pub fn page_row_counts_ir(&self, row_group: usize) -> Result<Option<IrColumn>> {
+    pub fn page_row_counts(&self, row_group: usize) -> Result<Option<IrColumn>> {
         let rg_meta = self.row_group(row_group)?;
         let Some(oi) = self
             .metadata

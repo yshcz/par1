@@ -76,14 +76,14 @@ impl<'a> StatisticsConverter<'a> {
     /// The minimum of each of `row_groups`, in that order; NULL where
     /// unknown or untrusted.
     pub fn row_group_mins(&self, row_groups: &[usize]) -> Result<ArrayRef> {
-        let column = self.inner.row_group_mins_ir(row_groups)?;
+        let column = self.inner.row_group_mins(row_groups)?;
         column_to_arrow(column, self.value_type())
     }
 
     /// The maximum of each of `row_groups`, in that order; NULL where
     /// unknown or untrusted.
     pub fn row_group_maxes(&self, row_groups: &[usize]) -> Result<ArrayRef> {
-        let column = self.inner.row_group_maxes_ir(row_groups)?;
+        let column = self.inner.row_group_maxes(row_groups)?;
         column_to_arrow(column, self.value_type())
     }
 
@@ -97,7 +97,7 @@ impl<'a> StatisticsConverter<'a> {
 
     /// The null count of each of `row_groups`; NULL where unknown.
     pub fn row_group_null_counts(&self, row_groups: &[usize]) -> Result<UInt64Array> {
-        let column = self.inner.row_group_null_counts_ir(row_groups)?;
+        let column = self.inner.row_group_null_counts(row_groups)?;
         column_to_arrow(column, &DataType::UInt64)?
             .as_any()
             .downcast_ref::<UInt64Array>()
@@ -107,7 +107,7 @@ impl<'a> StatisticsConverter<'a> {
 
     /// The distinct count of each of `row_groups`; NULL where unknown.
     pub fn row_group_distinct_counts(&self, row_groups: &[usize]) -> Result<UInt64Array> {
-        let column = self.inner.row_group_distinct_counts_ir(row_groups)?;
+        let column = self.inner.row_group_distinct_counts(row_groups)?;
         column_to_arrow(column, &DataType::UInt64)?
             .as_any()
             .downcast_ref::<UInt64Array>()
@@ -118,7 +118,7 @@ impl<'a> StatisticsConverter<'a> {
     /// Whether the minimum of each of `row_groups` is a value of the column
     /// (not a bound); NULL where unknown.
     pub fn row_group_is_min_exact(&self, row_groups: &[usize]) -> Result<BooleanArray> {
-        let column = self.inner.row_group_is_min_exact_ir(row_groups)?;
+        let column = self.inner.row_group_is_min_exact(row_groups)?;
         column_to_arrow(column, &DataType::Boolean)?
             .as_any()
             .downcast_ref::<BooleanArray>()
@@ -129,7 +129,7 @@ impl<'a> StatisticsConverter<'a> {
     /// Whether the maximum of each of `row_groups` is a value of the column
     /// (not a bound); NULL where unknown.
     pub fn row_group_is_max_exact(&self, row_groups: &[usize]) -> Result<BooleanArray> {
-        let column = self.inner.row_group_is_max_exact_ir(row_groups)?;
+        let column = self.inner.row_group_is_max_exact(row_groups)?;
         column_to_arrow(column, &DataType::Boolean)?
             .as_any()
             .downcast_ref::<BooleanArray>()
@@ -141,7 +141,7 @@ impl<'a> StatisticsConverter<'a> {
     /// without one.
     pub fn page_mins(&self, row_group: usize) -> Result<Option<ArrayRef>> {
         self.inner
-            .page_mins_ir(row_group)?
+            .page_mins(row_group)?
             .map(|column| column_to_arrow(column, self.value_type()))
             .transpose()
     }
@@ -150,7 +150,7 @@ impl<'a> StatisticsConverter<'a> {
     /// without one.
     pub fn page_maxes(&self, row_group: usize) -> Result<Option<ArrayRef>> {
         self.inner
-            .page_maxes_ir(row_group)?
+            .page_maxes(row_group)?
             .map(|column| column_to_arrow(column, self.value_type()))
             .transpose()
     }
@@ -159,7 +159,7 @@ impl<'a> StatisticsConverter<'a> {
     /// `None` without one.
     pub fn page_null_counts(&self, row_group: usize) -> Result<Option<UInt64Array>> {
         self.inner
-            .page_null_counts_ir(row_group)?
+            .page_null_counts(row_group)?
             .map(|column| {
                 column_to_arrow(column, &DataType::UInt64)?
                     .as_any()
@@ -174,7 +174,7 @@ impl<'a> StatisticsConverter<'a> {
     /// `None` without one.
     pub fn page_row_counts(&self, row_group: usize) -> Result<Option<UInt64Array>> {
         self.inner
-            .page_row_counts_ir(row_group)?
+            .page_row_counts(row_group)?
             .map(|column| {
                 column_to_arrow(column, &DataType::UInt64)?
                     .as_any()
