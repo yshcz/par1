@@ -5,9 +5,9 @@
 //!    inspected for statistics, page-index, bloom-filter, and dictionary
 //!    pruning as well as decode-time filtering.
 //! 2. **Opaque single-column evaluators** ([`IrColumnEvaluator`]) — evaluated per
-//!    decoded column array.
+//!    decoded column.
 //! 3. **Multi-column evaluators** ([`IrBatchEvaluator`]) — evaluated over
-//!    assembled record batches.
+//!    assembled batches.
 //!
 //! [`DynamicColumnFilter`] adds single-column predicates that tighten during a
 //! read (for example, top-K or hash-join pushdown). Query engines translate
@@ -15,9 +15,7 @@
 //! instance can be shared across [`RowGroupDecoder`](crate::RowGroupDecoder)s.
 
 pub(crate) mod compile;
-#[cfg(test)]
-mod eval;
-pub(crate) mod native_eval;
+pub(crate) mod eval;
 
 #[cfg(test)]
 mod tests;
@@ -38,7 +36,7 @@ use crate::settings::Projection;
 pub enum ColumnTarget {
     /// A Parquet leaf column by index.
     Leaf(usize),
-    /// A flat top-level column by its name in the Arrow schema of the read
+    /// A flat top-level column by its name in the output schema of the read
     /// (the Parquet name, unless a requested schema renamed it), as
     /// [`LeafMapping::leaf_for_name`](crate::LeafMapping::leaf_for_name)
     /// finds it.

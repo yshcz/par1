@@ -1,5 +1,5 @@
-//! Changing the Arrow types of a default [`ParquetField`] tree: to the
-//! types an embedded Arrow schema hints at and the options choose
+//! Changing the types of a default [`ParquetField`] tree: to the
+//! types a schema hint or the mapping options choose
 //! ([`apply_hints`]), or to the types of a requested schema
 //! ([`retarget_fields`]). Neither changes the structure or the levels.
 
@@ -27,7 +27,7 @@ impl Context<'_> {
     fn column(&self, leaf: usize) -> Result<&ColumnDescriptor> {
         self.columns.get(leaf).map(Arc::as_ref).ok_or_else(|| {
             ParquetError::General(format!(
-                "The Arrow tree has a leaf {leaf} the schema has not"
+                "The assembly tree contains leaf {leaf}, which is absent from the schema"
             ))
         })
     }
@@ -156,7 +156,7 @@ fn apply_hint(
         ParquetFieldKind::Map { key, value } => {
             let DataType::Map(base_entries, _) = base.data_type() else {
                 return Err(ParquetError::General(format!(
-                    "The Arrow tree has a map '{}' of type {}",
+                    "The assembly tree has a map '{}' of type {}",
                     base.name(),
                     base.data_type()
                 )));

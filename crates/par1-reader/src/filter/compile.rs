@@ -276,7 +276,7 @@ pub(crate) enum TypedPredicate {
     Int32(OrdPred<i32>),
     /// Signed 64-bit integer (also `INT64 -> Date64`, `Time64`, `Timestamp`, `Duration`).
     Int64(OrdPred<i64>),
-    /// `INT32 DATE` read as Arrow `Date64`: bounds are stored in exact physical
+    /// `INT32 DATE` read as `Date64`: bounds are stored in exact physical
     /// `i32` days for direct stats/page-index/bloom pruning, and scaled by
     /// `MS_PER_DAY` during residual evaluation on `Date64Array`.
     Date64FromDays(OrdPred<i32>),
@@ -803,7 +803,7 @@ pub(crate) fn resolve_target(
         ColumnTarget::Leaf(idx) => {
             if mapping.field_for_leaf(*idx).is_none() {
                 return Err(ParquetError::InvalidInput(format!(
-                    "Filter target leaf {idx} is not in the Arrow schema (of {} Parquet leaves)",
+                    "Filter target leaf {idx} is not in the output schema (of {} Parquet leaves)",
                     mapping.num_parquet_leaves()
                 )));
             }
@@ -917,7 +917,7 @@ pub(crate) fn resolve_target(
     }
 
     let root_index = mapping.root_for_leaf(leaf).ok_or_else(|| {
-        ParquetError::InvalidInput(format!("Leaf column {leaf} is not in the Arrow schema"))
+        ParquetError::InvalidInput(format!("Leaf column {leaf} is not in the output schema"))
     })?;
     let root_field = &mapping.fields()[root_index];
     let leaf_field = find_struct_leaf(root_field, leaf, &mut Vec::new()).ok_or_else(|| {
@@ -1338,7 +1338,7 @@ fn bind_predicate(
         }
         DataType::Interval(IntervalUnit::DayTime) => bind_bytes(predicate, null_allowed, Some(8)),
         other => Err(ParquetError::InvalidInput(format!(
-            "ColumnPredicate is not supported for Arrow column type {other:?}"
+            "ColumnPredicate is not supported for column type {other:?}"
         ))),
     }
 }

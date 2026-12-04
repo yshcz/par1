@@ -1,26 +1,24 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arrow_array::*;
-use arrow_buffer::{BooleanBuffer, NullBuffer, i256};
-use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use par1_format::errors::ParquetError;
 use par1_format::schema::{SchemaDescriptor, Type as SchemaType};
 use par1_format::types::{
     ConvertedType, GeometryType, IntType, LogicalType, Repetition, Type as PhysicalType,
 };
-use par1_ir::schema::{FieldMatching, TimeUnit};
+use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::column::{ColumnData as C, Int256, Offsets, Scalar, Values};
+use par1_ir::schema::{DataType, Field, FieldMatching, Schema, TimeUnit};
+use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls};
 
 use super::compile::{
     CompileContext, CompiledFilter, CompiledFilters, F16, MS_PER_DAY_I64, OrdPred,
     PruningCapabilities, TypedPredicate, compile_column_predicate, find_struct_leaf,
     resolve_target,
 };
-use super::eval::ArrayEvaluator;
 use super::eval::{
-    eval_array_evaluator, eval_batch_evaluator, eval_column_predicate, eval_dynamic_snapshot,
-    extract_struct_leaf_and_nulls,
+    eval_batch_evaluator, eval_column as eval_column_predicate, eval_column_evaluator, struct_leaf,
 };
 use super::*;
 use crate::schema::{SchemaMapping, SchemaOptions, parquet_to_requested, parquet_to_schema};
@@ -37,8 +35,7 @@ fn make_schema(fields: Vec<SchemaType>) -> (SchemaDescriptor, SchemaMapping) {
 }
 
 fn requested_mapping(descr: &SchemaDescriptor, schema: &Schema) -> SchemaMapping {
-    let schema = par1_arrow::schema_from_arrow(schema).unwrap();
-    parquet_to_requested(descr, &schema, FieldMatching::Name).unwrap()
+    parquet_to_requested(descr, schema, FieldMatching::Name).unwrap()
 }
 
 fn prim(
@@ -66,8 +63,60 @@ fn prim(
     SchemaType::Primitive(Arc::new(b.build().unwrap()))
 }
 
-fn bools(buf: &BooleanBuffer) -> Vec<bool> {
-    buf.iter().collect()
+fn bits(values: impl IntoIterator<Item = bool>) -> Bitmap {
+    let mut bits = BitBufferBuilder::new(0);
+    for value in values {
+        bits.append(value);
+    }
+    bits.finish_bitmap()
+}
+
+fn bools(buf: &Bitmap) -> Vec<bool> {
+    let mask = buf.mask();
+    (0..mask.len()).map(|i| mask.is_valid(i)).collect()
+}
+
+fn lanes<T: Scalar + Default>(values: &[Option<T>], data: impl FnOnce(Values<T>) -> C) -> IrColumn {
+    let validity = values
+        .iter()
+        .any(Option::is_none)
+        .then(|| IrNulls::from_valid_bits(bits(values.iter().map(Option::is_some))));
+    let slots = Values::Owned(values.iter().map(|v| v.unwrap_or_default()).collect());
+    IrColumn::new(data(slots), 0, values.len(), validity).unwrap()
+}
+
+fn strings(values: &[Option<&str>]) -> IrColumn {
+    let mut offsets = vec![0];
+    let mut bytes = Vec::new();
+    for value in values {
+        bytes.extend_from_slice(value.unwrap_or_default().as_bytes());
+        offsets.push(i32::try_from(bytes.len()).unwrap());
+    }
+    let validity = values
+        .iter()
+        .any(Option::is_none)
+        .then(|| IrNulls::from_valid_bits(bits(values.iter().map(Option::is_some))));
+    IrColumn::new(
+        C::Binary {
+            offsets: Offsets::I32(Values::Owned(offsets)),
+            values: Values::Owned(bytes),
+        },
+        0,
+        values.len(),
+        validity,
+    )
+    .unwrap()
+}
+
+fn eval_dynamic_snapshot(
+    column: &IrColumn,
+    filter: &CompiledFilter,
+    predicate: Option<&ColumnPredicate>,
+) -> Result<Bitmap> {
+    let Some(snapshot) = filter.compile_dynamic_snapshot(predicate)? else {
+        return Ok(bits(std::iter::repeat_n(true, column.len())));
+    };
+    eval_column_predicate(column, None, &snapshot)
 }
 
 // ---------------------------------------------------------------------------
@@ -119,7 +168,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     assert!(!compiled_false.passes_null());
 
     // Evaluate both against [0, NULL, 255, NULL].
-    let arr = UInt8Array::from(vec![Some(0), None, Some(255), None]);
+    let arr = lanes(&[Some(0), None, Some(255), None], C::UInt8);
     assert_eq!(
         bools(&eval_column_predicate(&arr, None, &compiled_true).unwrap()),
         vec![false, true, false, true]
@@ -183,7 +232,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     )
     .unwrap();
     assert_eq!(eq_7.capabilities, PruningCapabilities::NONE);
-    let arr2 = UInt8Array::from(vec![Some(0), Some(7), None]);
+    let arr2 = lanes(&[Some(0), Some(7), None], C::UInt8);
     assert_eq!(
         bools(&eval_column_predicate(&arr2, None, &eq_7).unwrap()),
         vec![false, true, false]
@@ -232,7 +281,10 @@ fn float_sql_semantics_f16_f32_f64() {
 
     // f64: [-0.0, +0.0, NaN, 5.0, NULL]
     let t64 = resolve_target(&ctx, &ColumnTarget::Name("f64".into())).unwrap();
-    let arr64 = Float64Array::from(vec![Some(-0.0), Some(0.0), Some(f64::NAN), Some(5.0), None]);
+    let arr64 = lanes(
+        &[Some(-0.0), Some(0.0), Some(f64::NAN), Some(5.0), None],
+        C::Float64,
+    );
 
     let eval64 = |pred: ColumnPredicate, null_allowed: bool| {
         let c =
@@ -339,7 +391,13 @@ fn float_sql_semantics_f16_f32_f64() {
 
     // Exhaustive Float16 Range check against ALL 65,536 f16 bit patterns!
     let all_f16: Vec<F16> = (0u16..=u16::MAX).map(F16::from_bits).collect();
-    let all_f16_arr = Float16Array::from_iter_values((0u16..=u16::MAX).map(half::f16::from_bits));
+    let all_f16_arr = IrColumn::new(
+        C::Float16(Values::Owned((0u16..=u16::MAX).collect())),
+        0,
+        65536,
+        None,
+    )
+    .unwrap();
 
     type FloatRangeBound = (Option<(f64, bool)>, Option<(f64, bool)>);
     let probe_bounds: &[FloatRangeBound] = &[
@@ -382,7 +440,7 @@ fn float_sql_semantics_f16_f32_f64() {
                 lo_ok && hi_ok
             };
             assert_eq!(
-                actual.value(i),
+                actual.mask().is_valid(i),
                 expected,
                 "f16 bits=0x{:04x} (val={vf}) mismatch for range lo={lo:?}, hi={hi:?}, compiled={:?}",
                 v.to_bits(),
@@ -497,7 +555,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
 
     // Residual eval on post-replacement strings: [U+10000, U+FFFD, U+80000] + x < U+10000
     // MUST match the middle U+FFFD row!
-    let replaced = StringArray::from(vec![Some("\u{10000}"), Some("\u{FFFD}"), Some("\u{80000}")]);
+    let replaced = strings(&[Some("\u{10000}"), Some("\u{FFFD}"), Some("\u{80000}")]);
     assert_eq!(
         bools(&eval_column_predicate(&replaced, None, &range_rep).unwrap()),
         vec![false, true, false]
@@ -594,9 +652,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
     assert!(!eq_empty_zero.capabilities.can_prune_bloom);
     assert!(eq_empty_zero.capabilities.can_prune_stats_eq);
 
-    let d128_arr = Decimal128Array::from(vec![Some(-128), Some(0), Some(128), None])
-        .with_precision_and_scale(30, 2)
-        .unwrap();
+    let d128_arr = lanes(&[Some(-128), Some(0), Some(128), None], C::Decimal128);
     assert_eq!(
         bools(&eval_column_predicate(&d128_arr, None, &eq_empty_zero).unwrap()),
         vec![false, true, false, false]
@@ -621,7 +677,10 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
 
     // Decimal256 on FLBA: Bloom IS allowed; supports Int128 and 32-byte BE.
     let t_flba = resolve_target(&ctx, &ColumnTarget::Name("d_flba".into())).unwrap();
-    let huge: i256 = i256::from_i128(1) << 200;
+    let huge = Int256 {
+        low: 0,
+        high: 1 << 72,
+    };
     let eq_256 = compile_column_predicate(
         &t_flba,
         descr.column(1),
@@ -633,9 +692,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
     )
     .unwrap();
     assert!(eq_256.capabilities.can_prune_bloom);
-    let d256_arr = Decimal256Array::from(vec![Some(i256::ZERO), Some(huge), None])
-        .with_precision_and_scale(60, 4)
-        .unwrap();
+    let d256_arr = lanes(&[Some(Int256::ZERO), Some(huge), None], C::Decimal256);
     assert_eq!(
         bools(&eval_column_predicate(&d256_arr, None, &eq_256).unwrap()),
         vec![false, true, false]
@@ -651,9 +708,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         false,
     )
     .unwrap();
-    let d32_arr = Decimal32Array::from(vec![Some(-1), Some(0), Some(1)])
-        .with_precision_and_scale(7, 2)
-        .unwrap();
+    let d32_arr = lanes(&[Some(-1), Some(0), Some(1)], C::Int32);
     assert_eq!(
         bools(&eval_column_predicate(&d32_arr, None, &c32).unwrap()),
         vec![false, true, false]
@@ -668,9 +723,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         false,
     )
     .unwrap();
-    let d64_arr = Decimal64Array::from(vec![Some(-1), Some(0), Some(1)])
-        .with_precision_and_scale(15, 3)
-        .unwrap();
+    let d64_arr = lanes(&[Some(-1), Some(0), Some(1)], C::Int64);
     assert_eq!(
         bools(&eval_column_predicate(&d64_arr, None, &c64).unwrap()),
         vec![true, false, false]
@@ -720,14 +773,17 @@ fn date64_from_int32_days_and_int64_ms() {
 
     let t_days = resolve_target(&ctx, &ColumnTarget::Name("d_from_i32".into())).unwrap();
     // Days: -2, -1, 0, +1, +2, NULL
-    let arr = Date64Array::from(vec![
-        Some(-2 * MS_PER_DAY_I64),
-        Some(-MS_PER_DAY_I64),
-        Some(0),
-        Some(MS_PER_DAY_I64),
-        Some(2 * MS_PER_DAY_I64),
-        None,
-    ]);
+    let arr = lanes(
+        &[
+            Some(-2 * MS_PER_DAY_I64),
+            Some(-MS_PER_DAY_I64),
+            Some(0),
+            Some(MS_PER_DAY_I64),
+            Some(2 * MS_PER_DAY_I64),
+            None,
+        ],
+        C::Int64,
+    );
 
     // Non-multiple of MS_PER_DAY: Eq(-1) folds to AlwaysFalse (or IsNull when null_allowed=true).
     let eq_neg1 = compile_column_predicate(
@@ -851,7 +907,7 @@ fn date64_from_int32_days_and_int64_ms() {
     )
     .unwrap();
     assert_eq!(eq_i64.predicate, TypedPredicate::Int64(OrdPred::Eq(-1)));
-    let arr_ms = Date64Array::from(vec![Some(-1), Some(0), None]);
+    let arr_ms = lanes(&[Some(-1), Some(0), None], C::Int64);
     assert_eq!(
         bools(&eval_column_predicate(&arr_ms, None, &eq_i64).unwrap()),
         vec![true, false, false]
@@ -987,18 +1043,16 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
     // FieldId resolution also finds the same leaf.
     assert_eq!(resolve_target(&ctx, &ColumnTarget::FieldId(42)).unwrap(), t);
 
-    // Build StructArray: row 0 valid {x: 0}, row 1 NULL (child slot 0), row 2 valid {x: 5}.
-    let fields = Fields::from(vec![Arc::new(Field::new("x", DataType::Int32, false))]);
-    let s_arr: ArrayRef = Arc::new(
-        StructArray::try_new(
-            fields,
-            vec![Arc::new(Int32Array::from(vec![0, 0, 5]))],
-            Some(NullBuffer::from(vec![true, false, true])),
-        )
-        .unwrap(),
-    );
-    let (leaf_arr, ancestor_nulls) = extract_struct_leaf_and_nulls(&s_arr, &struct_path).unwrap();
-    assert!(ancestor_nulls.is_some());
+    // Row 1 is null in the parent, even though its child holds a zero.
+    let s = IrColumn::new(
+        C::Struct(vec![lanes(&[Some(0), Some(0), Some(5)], C::Int32)]),
+        0,
+        3,
+        Some(IrNulls::from_valid_bits(bits([true, false, true]))),
+    )
+    .unwrap();
+    let leaf = struct_leaf(&s, &struct_path).unwrap();
+    assert!(leaf.ancestor_mask().is_some());
 
     // s.x == 0 (null_allowed = false) -> row 1 (s = NULL, slot 0) is FALSE!
     let eq0 = compile_column_predicate(
@@ -1009,32 +1063,23 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
         false,
     )
     .unwrap();
-    assert_eq!(
-        bools(&eval_column_predicate(leaf_arr.as_ref(), ancestor_nulls.as_ref(), &eq0).unwrap()),
-        vec![true, false, false]
-    );
+    assert_eq!(bools(&leaf.eval(&eq0).unwrap()), vec![true, false, false]);
 
     // s.x IS NULL -> row 1 is TRUE!
     let is_null =
         compile_column_predicate(&t, descr.column(0), false, &ColumnPredicate::IsNull, false)
             .unwrap();
     assert_eq!(
-        bools(
-            &eval_column_predicate(leaf_arr.as_ref(), ancestor_nulls.as_ref(), &is_null).unwrap()
-        ),
+        bools(&leaf.eval(&is_null).unwrap()),
         vec![false, true, false]
     );
 
-    // Original buffers untouched: child still has no null buffer and slot 1 is still 0.
-    assert!(leaf_arr.nulls().is_none());
-    assert_eq!(
-        leaf_arr
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .unwrap()
-            .value(1),
-        0
-    );
+    // The child's original storage is unchanged.
+    assert!(leaf.column.nulls().is_none());
+    let C::Int32(values) = leaf.column.data() else {
+        panic!("expected INT32")
+    };
+    assert_eq!(values.as_slice().unwrap()[1], 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1145,40 +1190,31 @@ fn repeated_leaf_and_invalid_targets_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// 9. DictionaryArray, ArrayEvaluator, BatchEvaluator, DynamicColumn, FilterOrder::Fixed
+// 9. Dictionary values, opaque callbacks, dynamic predicates, and fixed order
 
 struct Mod2Eval {
     allow_null: bool,
     wrong_len: bool,
 }
 
-impl ArrayEvaluator for Mod2Eval {
-    fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray> {
-        if self.wrong_len {
-            return Ok(BooleanArray::from(vec![true]));
-        }
-        let a = values.as_any().downcast_ref::<Int32Array>().unwrap();
-        Ok((0..a.len())
-            .map(|i| {
-                if a.is_null(i) || a.value(i) == 99 {
-                    None
-                } else {
-                    Some(a.value(i) % 2 == 0)
-                }
-            })
-            .collect())
-    }
-
-    fn null_matches(&self) -> bool {
-        self.allow_null
-    }
+fn int32_pass(column: &IrColumn, passes: impl Fn(i32) -> bool) -> Result<Bitmap> {
+    let C::Int32(values) = column.data() else {
+        panic!("expected INT32")
+    };
+    let values = values.as_slice()?;
+    let validity = column.nulls().map(IrNulls::mask);
+    Ok(bits((0..column.len()).map(|i| {
+        validity.is_none_or(|mask| mask.is_valid(i)) && passes(values[column.offset() + i])
+    })))
 }
 
 impl IrColumnEvaluator for Mod2Eval {
-    fn evaluate(&self, values: &IrColumn, ty: &par1_ir::schema::DataType) -> Result<Bitmap> {
-        use par1_arrow::convert::{boolean_array_to_bitmap, column_to_arrow, type_to_arrow};
-        let arrow = column_to_arrow(values.clone_shared()?, &type_to_arrow(ty)?)?;
-        boolean_array_to_bitmap(&ArrayEvaluator::evaluate(self, arrow.as_ref())?)
+    fn evaluate(&self, values: &IrColumn, ty: &DataType) -> Result<Bitmap> {
+        assert_eq!(*ty, DataType::Int32);
+        if self.wrong_len {
+            return Ok(bits([true]));
+        }
+        int32_pass(values, |value| value != 99 && value % 2 == 0)
     }
 
     fn null_matches(&self) -> bool {
@@ -1243,7 +1279,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         utf8_replace: false,
     };
 
-    // DictionaryArray with null key AND null dictionary value + ancestor null.
+    // A null key, a null dictionary value, and a null ancestor.
     let t_s = resolve_target(&ctx, &ColumnTarget::Name("s".into())).unwrap();
     let pred_sw = compile_column_predicate(
         &t_s,
@@ -1253,12 +1289,21 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         false,
     )
     .unwrap();
-    let dict_vals = Arc::new(StringArray::from(vec![Some("alpha"), Some("beta"), None]));
-    let dict_keys = Int32Array::from(vec![Some(0), Some(1), Some(2), None, Some(0)]);
-    let dict_arr = DictionaryArray::try_new(dict_keys, dict_vals).unwrap();
-    let ancestor = NullBuffer::from(vec![true, true, true, true, false]);
+    let dict_vals = Arc::new(strings(&[Some("alpha"), Some("beta"), None]));
+    let dict_keys = lanes(&[Some(0), Some(1), Some(2), None, Some(0)], C::Int32);
+    let dict_arr = IrColumn::new(
+        C::Dictionary {
+            keys: Box::new(dict_keys),
+            values: dict_vals,
+        },
+        0,
+        5,
+        None,
+    )
+    .unwrap();
+    let ancestor = bits([true, true, true, true, false]);
     assert_eq!(
-        bools(&eval_column_predicate(&dict_arr, Some(&ancestor), &pred_sw).unwrap()),
+        bools(&eval_column_predicate(&dict_arr, Some(ancestor.mask()), &pred_sw).unwrap()),
         vec![true, false, false, false, false]
     );
     let pred_is_null = compile_column_predicate(
@@ -1270,44 +1315,38 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     )
     .unwrap();
     assert_eq!(
-        bools(&eval_column_predicate(&dict_arr, Some(&ancestor), &pred_is_null).unwrap()),
+        bools(&eval_column_predicate(&dict_arr, Some(ancestor.mask()), &pred_is_null).unwrap()),
         vec![false, false, true, true, true]
     );
 
-    // ArrayEvaluator: null_matches true/false, NULL bool -> false, length mismatch error.
-    let x_arr: ArrayRef = Arc::new(Int32Array::from(vec![Some(2), Some(99), None, Some(4)]));
-    let ancestor_x = NullBuffer::from(vec![true, true, true, false]);
-    assert_eq!(
-        bools(
-            &eval_array_evaluator(
-                &x_arr,
-                Some(&ancestor_x),
-                &Mod2Eval {
-                    allow_null: false,
-                    wrong_len: false
-                }
-            )
-            .unwrap()
-        ),
-        vec![true, false, false, false]
-    );
-    assert_eq!(
-        bools(
-            &eval_array_evaluator(
-                &x_arr,
-                Some(&ancestor_x),
-                &Mod2Eval {
-                    allow_null: true,
-                    wrong_len: false
-                }
-            )
-            .unwrap()
-        ),
-        vec![true, false, true, true]
-    );
+    // The core overrides callback pass bits at logical nulls and checks length.
+    let x = lanes(&[Some(2), Some(99), None, Some(4)], C::Int32).into_shared();
+    let ancestor_x = bits([true, true, true, false]);
+    for (allow_null, expected) in [
+        (false, [true, false, false, false]),
+        (true, [true, false, true, true]),
+    ] {
+        let evaluator = Mod2Eval {
+            allow_null,
+            wrong_len: false,
+        };
+        let pass = eval_column_evaluator(
+            &x,
+            &DataType::Int32,
+            0,
+            4,
+            Some(ancestor_x.mask()),
+            &evaluator,
+        )
+        .unwrap();
+        assert_eq!(bools(&pass), expected);
+    }
     assert!(matches!(
-        eval_array_evaluator(
-            &x_arr,
+        eval_column_evaluator(
+            &x,
+            &DataType::Int32,
+            0,
+            4,
             None,
             &Mod2Eval {
                 allow_null: false,
@@ -1317,23 +1356,18 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         Err(ParquetError::InvalidInput(_))
     ));
 
-    // BatchEvaluator: NULL bool -> false, length mismatch error.
-    let batch = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)])),
-        vec![Arc::clone(&x_arr)],
+    let batch = IrBatch::with_schema(
+        Schema::new(vec![Field::new("x", DataType::Int32, true)]),
+        vec![x.clone_shared().unwrap()],
+        4,
     )
     .unwrap();
-    let batch_ok = |b: &RecordBatch| {
-        let a = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
-        Ok((0..a.len())
-            .map(|i| a.is_valid(i).then(|| a.value(i) >= 4))
-            .collect())
-    };
+    let batch_ok = |b: &IrBatch| int32_pass(b.column(0).unwrap(), |i| i >= 4);
     assert_eq!(
         bools(&eval_batch_evaluator(&batch, &batch_ok).unwrap()),
-        vec![false, true, false, true]
+        [false, true, false, true]
     );
-    let batch_bad = |_b: &RecordBatch| Ok(BooleanArray::from(vec![true]));
+    let batch_bad = |_: &IrBatch| Ok(bits([true]));
     assert!(matches!(
         eval_batch_evaluator(&batch, &batch_bad),
         Err(ParquetError::InvalidInput(_))
@@ -1349,17 +1383,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         &[
             Filter::Batch {
                 projection: Projection::names(["x"]),
-                evaluator: Arc::new(move |batch: &IrBatch| {
-                    use par1_arrow::convert::{batch_to_arrow, boolean_array_to_bitmap};
-                    let columns = batch
-                        .columns()
-                        .iter()
-                        .map(IrColumn::clone_shared)
-                        .collect::<par1_ir::Result<_>>()?;
-                    let batch =
-                        IrBatch::new(Arc::clone(batch.schema_arc()), columns, batch.row_count())?;
-                    boolean_array_to_bitmap(&batch_ok(&batch_to_arrow(batch)?)?)
-                }),
+                evaluator: Arc::new(batch_ok),
             },
             Filter::Column {
                 target: ColumnTarget::Name("x".into()),
@@ -1399,24 +1423,6 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         compiled.filters()[2],
         CompiledFilter::DynamicColumn { id: 2, .. }
     ));
-    use par1_ir::bitmap::BitBufferBuilder;
-    use par1_ir::column::{ColumnData, Values};
-    use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls};
-    let mut valid = BitBufferBuilder::new(4);
-    valid.append_slice(&[true, true, false, true]);
-    let native = IrColumn::new(
-        ColumnData::Int32(Values::Owned(vec![2, 99, 0, 4])),
-        0,
-        4,
-        Some(IrNulls::from_valid_bits(valid.finish_bitmap())),
-    )
-    .unwrap()
-    .into_shared();
-    let native_bools = |pass: Bitmap| {
-        (0..pass.len())
-            .map(|i| pass.mask().is_valid(i))
-            .collect::<Vec<_>>()
-    };
     if let CompiledFilter::Batch {
         evaluator,
         projection,
@@ -1425,14 +1431,12 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     {
         let batch = IrBatch::new(
             Arc::clone(projection.schema()),
-            vec![native.clone_shared().unwrap()],
+            vec![x.clone_shared().unwrap()],
             4,
         )
         .unwrap();
         assert_eq!(
-            native_bools(
-                super::native_eval::eval_batch_evaluator(&batch, evaluator.as_ref()).unwrap()
-            ),
+            bools(&eval_batch_evaluator(&batch, evaluator.as_ref()).unwrap()),
             vec![false, true, false, true]
         );
     } else {
@@ -1443,16 +1447,9 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     } = &compiled.filters()[3]
     {
         assert_eq!(
-            native_bools(
-                super::native_eval::eval_column_evaluator(
-                    &native,
-                    &target.data_type,
-                    0,
-                    4,
-                    None,
-                    evaluator.as_ref()
-                )
-                .unwrap()
+            bools(
+                &eval_column_evaluator(&x, &target.data_type, 0, 4, None, evaluator.as_ref())
+                    .unwrap()
             ),
             vec![true, false, false, true]
         );
@@ -1462,31 +1459,21 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
 
     // Dynamic snapshot evaluation: None passes all; Some(Eq(2)) rejects NULLs (no null_allowed).
     assert_eq!(
-        bools(&eval_dynamic_snapshot(x_arr.as_ref(), None, &compiled.filters()[2], None).unwrap()),
+        bools(&eval_dynamic_snapshot(&x, &compiled.filters()[2], None).unwrap()),
         vec![true, true, true, true]
     );
     assert_eq!(
         bools(
-            &eval_dynamic_snapshot(
-                x_arr.as_ref(),
-                None,
-                &compiled.filters()[2],
-                dyn_source.current().as_ref()
-            )
-            .unwrap()
+            &eval_dynamic_snapshot(&x, &compiled.filters()[2], dyn_source.current().as_ref())
+                .unwrap()
         ),
         vec![true, false, false, false]
     );
     // Dynamic IsNull still passes NULLs!
     assert_eq!(
         bools(
-            &eval_dynamic_snapshot(
-                x_arr.as_ref(),
-                None,
-                &compiled.filters()[2],
-                Some(&ColumnPredicate::IsNull)
-            )
-            .unwrap()
+            &eval_dynamic_snapshot(&x, &compiled.filters()[2], Some(&ColumnPredicate::IsNull))
+                .unwrap()
         ),
         vec![false, false, true, false]
     );

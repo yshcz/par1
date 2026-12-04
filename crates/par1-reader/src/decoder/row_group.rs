@@ -29,9 +29,7 @@ use crate::filter::FilterOrder;
 use crate::filter::compile::{
     CompiledColumnPredicate, CompiledFilter, CompiledFilters, TypedPredicate,
 };
-use crate::filter::native_eval::{
-    eval_batch_evaluator, eval_column, eval_column_evaluator, struct_leaf,
-};
+use crate::filter::eval::{eval_batch_evaluator, eval_column, eval_column_evaluator, struct_leaf};
 use crate::metadata::validate::ValidatedOffsetIndex;
 use crate::nested::{BatchBudget, NestedDecoder, NestedField, plan_rows};
 use crate::selection::{OwnedSelectionCursor, RowSelection, WindowSelection};
@@ -2948,7 +2946,7 @@ fn checked_batch(schema: &Arc<IrSchema>, columns: Vec<IrColumn>, len: usize) -> 
     for (field, column) in schema.fields().iter().zip(&columns) {
         if !field.is_nullable() && crate::gather::null_count(column) != 0 {
             return Err(ParquetError::General(format!(
-                "Cannot assemble a record batch: Column '{}' is declared as non-nullable but contains null values",
+                "Cannot assemble a batch: Column '{}' is declared as non-nullable but contains null values",
                 field.name()
             )));
         }

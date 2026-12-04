@@ -27,7 +27,7 @@ use crate::selection::RowSelection;
 /// struct reads the struct with those children only. Naming any leaf of a
 /// map reads all of its key, and of its value the leaves named (all of the
 /// value when only leaves of the key are named): a map is not read without
-/// its keys. A name, path, id or index that selects nothing the Arrow schema
+/// its keys. A name, path, id or index that selects nothing the output schema
 /// reads fails the build, naming it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -39,7 +39,7 @@ pub enum Projection {
     /// The read yields one batch of no columns per row group, whatever the
     /// batch size (see [`FileDecoder`](crate::FileDecoder)).
     None,
-    /// Top-level fields of the Arrow schema by name (the Parquet names,
+    /// Top-level fields of the output schema by name (the Parquet names,
     /// unless a requested schema renamed them).
     Names(Vec<String>),
     /// Fields by Parquet path, one name per level (safe for names that
@@ -51,7 +51,7 @@ pub enum Projection {
     /// Parquet leaf columns by index, as resolved by
     /// [`LeafMapping::resolve_projection`](crate::LeafMapping::resolve_projection).
     Leaves(Vec<usize>),
-    /// Top-level fields of the Arrow schema by index.
+    /// Top-level fields of the output schema by index.
     Roots(Vec<usize>),
 }
 
@@ -106,13 +106,13 @@ impl Projection {
     }
 }
 
-/// A [`Projection`] resolved against the Arrow schema of a file: the leaves
+/// A [`Projection`] resolved against the output schema of a file: the leaves
 /// to decode, and the projected schema with its assembly trees.
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedProjection {
     /// The leaf columns to decode, sorted, without repeats.
     pub(crate) leaves: Vec<usize>,
-    /// The projected Arrow schema and one assembly tree per field of it.
+    /// The projected schema and one assembly tree per field of it.
     pub(crate) mapping: crate::schema::SchemaMapping,
 }
 
@@ -123,7 +123,7 @@ impl ResolvedProjection {
     }
 }
 
-/// Resolves `projection` against `mapping`, the Arrow schema of a read of
+/// Resolves `projection` against `mapping`, the output schema of a read of
 /// every column.
 ///
 /// The projected schema is always in schema order, whatever the order of
@@ -134,19 +134,19 @@ impl ResolvedProjection {
 /// whole once any leaf of the map is selected (and the whole value when
 /// none of its leaves is).
 ///
-/// - [`Projection::Names`] are the names of top-level fields of the Arrow
+/// - [`Projection::Names`] are the names of top-level fields of the output
 ///   schema (the Parquet names, unless a requested schema renamed them); a
 ///   name that several fields of a corrupt schema have selects them all.
 /// - [`Projection::Paths`] are Parquet paths (the `list` and `element`
 ///   levels of a list included); a path to a group selects the leaves under
-///   it that the Arrow schema reads.
+///   it that the output schema reads.
 /// - [`Projection::FieldIds`] are Parquet field ids of leaves or groups,
-///   with the leaves under them that the Arrow schema reads.
+///   with the leaves under them that the output schema reads.
 /// - [`Projection::Leaves`] are Parquet leaf indices, and
-///   [`Projection::Roots`] indices of top-level fields of the Arrow schema.
+///   [`Projection::Roots`] indices of top-level fields of the output schema.
 ///
 /// Fails, naming it, on a name, path, id, leaf or root that does not exist
-/// or that selects no leaf the Arrow schema reads.
+/// or that selects no leaf the output schema reads.
 pub(crate) fn resolve_projection(
     mapping: &crate::schema::SchemaMapping,
     projection: &Projection,

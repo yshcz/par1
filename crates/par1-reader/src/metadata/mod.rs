@@ -360,6 +360,9 @@ impl ReaderMetadata {
     /// [`IoHints::footer_prefetch`](crate::IoHints::footer_prefetch). The
     /// reads go through an
     /// [`IoScheduler`](crate::IoScheduler) with the source's hints.
+    ///
+    /// Embedded `ARROW:schema` metadata is ignored. To apply an explicit
+    /// schema hint, call [`Self::with_schema_hint`] on the opened metadata.
     pub fn open<R: ReadAt + ?Sized>(source: &R, options: OpenConfig) -> Result<Self> {
         let file_size = match options.file_size {
             Some(size) => size,
