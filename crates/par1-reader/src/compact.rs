@@ -1,4 +1,4 @@
-//! Compact Arrow arrays and validity buffers to the selected rows.
+//! Compact decoded columns and validity buffers to the selected rows.
 
 use std::sync::Arc;
 
@@ -14,10 +14,200 @@ use arrow_buffer::{
 use arrow_data::transform::MutableArrayData;
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::column::{ColumnData as C, Scalar, Values};
+use par1_ir::schema::DataType as D;
+use par1_ir::{IrColumn, IrNulls};
 use par1_kernel::bitpack::low_bits;
 use par1_kernel::validity::compact_copy_into;
 
+use crate::gather::{Span, gather};
 use crate::selection::{MaskSlice, WindowSelection};
+
+fn invalid_layout() -> ParquetError {
+    ParquetError::General("column layout does not match compaction".into())
+}
+
+fn single_run(sel: &WindowSelection) -> Option<std::ops::Range<usize>> {
+    let mut runs = sel.iter_runs();
+    let first = runs.next()?;
+    runs.next().is_none().then_some(first)
+}
+
+/// Moves a decoded column into selected-row order, retaining its backing
+/// allocations when all rows or a single contiguous run are selected.
+#[cfg_attr(not(test), expect(dead_code))] // The native decoder will call this after migration.
+pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) -> Result<IrColumn> {
+    if column.len() != sel.len() {
+        return Err(invalid_layout());
+    }
+    if sel.is_all() {
+        return Ok(column);
+    }
+    if sel.is_empty() {
+        return Ok(IrColumn::new_empty(ty)?);
+    }
+    if let Some(run) = single_run(sel) {
+        return Ok(column.slice(run.start, run.len())?);
+    }
+
+    let (data, offset, len, nulls) = column.into_parts();
+    let end = offset + len;
+    macro_rules! compact {
+        ($kind:ident, $values:expr) => {
+            C::$kind(compact_lanes($values, offset..end, sel)?)
+        };
+    }
+    let data = match data {
+        C::Null => C::Null,
+        C::Boolean(values) => {
+            let bits = par1_ir::bit::BitChunks::new(values.bytes(), offset, len);
+            C::Boolean(Values::Owned(
+                pack_selected_bits(bits.iter_padded(), sel)?.into_vec(),
+            ))
+        }
+        C::Int8(v) => compact!(Int8, &v),
+        C::Int16(v) => compact!(Int16, &v),
+        C::Int32(v) => compact!(Int32, &v),
+        C::Int64(v) => compact!(Int64, &v),
+        C::UInt8(v) => compact!(UInt8, &v),
+        C::UInt16(v) => compact!(UInt16, &v),
+        C::UInt32(v) => compact!(UInt32, &v),
+        C::UInt64(v) => compact!(UInt64, &v),
+        C::Float16(v) => compact!(Float16, &v),
+        C::Float32(v) => compact!(Float32, &v),
+        C::Float64(v) => compact!(Float64, &v),
+        C::Decimal128(v) => compact!(Decimal128, &v),
+        C::Decimal256(v) => compact!(Decimal256, &v),
+        C::YearMonth(v) => compact!(YearMonth, &v),
+        C::DayTime(v) => compact!(DayTime, &v),
+        C::MonthDayNano(v) => compact!(MonthDayNano, &v),
+        C::FixedSizeBinary { width, values } => {
+            let count = sel
+                .selected_count()
+                .checked_mul(width)
+                .ok_or_else(invalid_layout)?;
+            let mut out = Vec::new();
+            reserve_compact(&mut out, count)?;
+            for run in sel.iter_runs() {
+                let start = (offset + run.start)
+                    .checked_mul(width)
+                    .ok_or_else(invalid_layout)?;
+                let end = (offset + run.end)
+                    .checked_mul(width)
+                    .ok_or_else(invalid_layout)?;
+                out.extend_from_slice(values.bytes().get(start..end).ok_or_else(invalid_layout)?);
+            }
+            C::FixedSizeBinary {
+                width,
+                values: Values::Owned(out),
+            }
+        }
+        data => {
+            let column = IrColumn::new(data, offset, len, nulls)?.into_shared();
+            let spans: Vec<_> = sel
+                .iter_runs()
+                .map(|run| Span {
+                    source: Some((&column, run.start)),
+                    len: run.len(),
+                })
+                .collect();
+            return gather(ty, true, &spans);
+        }
+    };
+    let nulls = nulls
+        .map(|n| compact_ir_nulls(n, sel))
+        .transpose()?
+        .flatten();
+    Ok(IrColumn::new(data, 0, sel.selected_count(), nulls)?)
+}
+
+/// Compacts a borrowed column without requiring any deep buffer clones.
+#[cfg_attr(not(test), expect(dead_code))] // The native decoder will call this after migration.
+pub(crate) fn compact_shared_column(
+    column: &IrColumn,
+    ty: &D,
+    sel: &WindowSelection,
+) -> Result<IrColumn> {
+    if column.len() != sel.len() {
+        return Err(invalid_layout());
+    }
+    if sel.is_empty() && !sel.is_all() {
+        return Ok(IrColumn::new_empty(ty)?);
+    }
+    compact_column(column.clone_shared()?, ty, sel)
+}
+
+fn reserve_compact<T>(out: &mut Vec<T>, len: usize) -> Result<()> {
+    out.try_reserve_exact(len).map_err(|error| {
+        ParquetError::General(format!("cannot allocate compacted values: {error}"))
+    })
+}
+
+fn compact_lanes<T: Scalar>(
+    values: &Values<T>,
+    window: std::ops::Range<usize>,
+    sel: &WindowSelection,
+) -> Result<Values<T>> {
+    let mut out = Vec::new();
+    reserve_compact(&mut out, sel.selected_count())?;
+    #[cfg(target_endian = "little")]
+    let mask = sel.as_mask_slice().expect("scattered selection");
+    #[cfg(target_endian = "little")]
+    let chunks = mask.bit_chunks();
+    #[cfg(not(target_endian = "little"))]
+    let bitmap = sel.to_mask();
+    #[cfg(not(target_endian = "little"))]
+    let chunks = par1_ir::bit::BitChunks::new(bitmap.mask().bytes(), 0, bitmap.len());
+    compact_copy_into(
+        values.as_slice()?.get(window).ok_or_else(invalid_layout)?,
+        &chunks,
+        &mut out,
+    );
+    Ok(Values::Owned(out))
+}
+
+/// Compacts validity independently of the value window. Drops an all-valid
+/// result and keeps a single selected run in the original allocation.
+pub(crate) fn compact_ir_nulls(nulls: IrNulls, sel: &WindowSelection) -> Result<Option<IrNulls>> {
+    if nulls.len() != sel.len() {
+        return Err(invalid_layout());
+    }
+    if sel.is_empty() || nulls.mask().known_valid_count() == Some(nulls.len()) {
+        return Ok(None);
+    }
+    if sel.is_all() {
+        return Ok((nulls.null_count() != 0).then_some(nulls));
+    }
+    if let Some(run) = single_run(sel) {
+        let nulls = nulls.slice(run.start, run.len())?;
+        return Ok((nulls.null_count() != 0).then_some(nulls));
+    }
+    let mask = nulls.mask();
+    let chunks = par1_ir::bit::BitChunks::new(mask.bytes(), mask.offset(), mask.len());
+    let builder = pack_selected_bits(chunks.iter_padded(), sel)?;
+    let (bits, len) = builder.finish();
+    let null_count = len - par1_ir::bit::count_set_bits(&bits, 0, len);
+    if null_count == 0 {
+        return Ok(None);
+    }
+    Ok(Some(IrNulls::new(
+        Values::Owned(bits),
+        0,
+        len,
+        Some(null_count),
+    )?))
+}
+
+fn pack_selected_bits(
+    words: impl Iterator<Item = u64>,
+    sel: &WindowSelection,
+) -> Result<BitBufferBuilder> {
+    let mut builder = BitBufferBuilder::try_with_capacity(sel.selected_count())?;
+    let keep = sel.as_mask_slice().expect("scattered selection");
+    for_each_selected_word(&keep, words, |word, width| builder.append_word(word, width));
+    Ok(builder)
+}
 
 /// Compacts `array` (length `sel.len()`) down to the `sel.selected_count()`
 /// rows marked selected in `sel`, preserving original value bit patterns
@@ -263,13 +453,21 @@ pub(crate) fn compact_null_buffer(nulls: &NullBuffer, sel: &WindowSelection) -> 
 pub(crate) fn for_each_selected_validity(
     mask: &MaskSlice<'_>,
     validity: &BitChunks<'_>,
-    mut emit: impl FnMut(u64, usize),
+    emit: impl FnMut(u64, usize),
 ) {
     debug_assert_eq!(
         mask.len(),
         validity.chunk_len() * 64 + validity.remainder_len()
     );
-    for (row, valid) in (0..mask.len()).step_by(64).zip(validity.iter_padded()) {
+    for_each_selected_word(mask, validity.iter_padded(), emit);
+}
+
+fn for_each_selected_word(
+    mask: &MaskSlice<'_>,
+    words: impl Iterator<Item = u64>,
+    mut emit: impl FnMut(u64, usize),
+) {
+    for (row, valid) in (0..mask.len()).step_by(64).zip(words) {
         let (keep, width) = mask.word_at(row);
         if keep == 0 {
             continue;
@@ -305,6 +503,104 @@ mod tests {
 
     fn selection(keep: Vec<bool>) -> WindowSelection {
         WindowSelection::from_boolean_buffer(&BooleanBuffer::from(keep))
+    }
+
+    #[test]
+    fn ir_scalar_compaction_keeps_bits_and_independent_validity_offset() {
+        let floats: Vec<_> = (0..160)
+            .map(|i| {
+                f32::from_bits(match i % 3 {
+                    0 => 0x8000_0000,
+                    1 => 0x7fc0_0000 | i,
+                    _ => i,
+                })
+            })
+            .collect();
+        let mut bits = BitBufferBuilder::new(150);
+        bits.append_slice(&(0..150).map(|i| i % 5 != 0).collect::<Vec<_>>());
+        let nulls = IrNulls::from_valid_bits(bits.finish_bitmap().slice(11, 133).unwrap());
+        let keep = selection((0..133).map(|i| i % 3 != 1).collect());
+        let expected: Vec<_> = keep.selected_indices().collect();
+        let source = IrColumn::new(
+            C::Float32(Values::Owned(floats.clone())),
+            7,
+            133,
+            Some(nulls),
+        )
+        .unwrap();
+        let actual = compact_column(source, &D::Float32, &keep).unwrap();
+        let C::Float32(values) = actual.data() else {
+            panic!("not Float32")
+        };
+        assert!(
+            values
+                .as_slice()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(expected.iter().map(|i| floats[i + 7].to_bits()))
+        );
+        let mask = actual.nulls().unwrap().mask();
+        assert!(
+            expected
+                .iter()
+                .enumerate()
+                .all(|(out, i)| mask.is_valid(out) == ((i + 11) % 5 != 0))
+        );
+    }
+
+    #[test]
+    fn ir_compaction_moves_or_shares_single_runs() {
+        let values = vec![7i64, 8, 9, 10, 11];
+        let ptr = values.as_ptr();
+        let source = IrColumn::new(C::Int64(Values::Owned(values)), 1, 4, None).unwrap();
+        let all = compact_column(source, &D::Int64, &WindowSelection::All(4)).unwrap();
+        let sel = selection(vec![false, true, true, false]);
+        assert!(compact_shared_column(&all, &D::Int64, &sel).is_err());
+        let run = compact_column(all, &D::Int64, &sel).unwrap();
+        assert_eq!(run.offset(), 2);
+        let C::Int64(values) = run.data() else {
+            panic!("not Int64")
+        };
+        assert_eq!(values.as_slice().unwrap().as_ptr(), ptr);
+        let run = run.into_shared();
+        let smaller =
+            compact_shared_column(&run, &D::Int64, &selection(vec![true, false])).unwrap();
+        let C::Int64(Values::Shared(values)) = smaller.data() else {
+            panic!("not shared Int64")
+        };
+        assert_eq!(values.bytes().as_ptr(), ptr.cast());
+        let empty = compact_shared_column(&run, &D::Int64, &WindowSelection::None(2)).unwrap();
+        assert!(empty.is_empty());
+        empty.validate_layout(&D::Int64).unwrap();
+    }
+
+    #[test]
+    fn ir_fixed_binary_uses_selected_runs_and_drops_unselected_nulls() {
+        let mut bits = BitBufferBuilder::new(8);
+        bits.append_slice(&[true, false, true, true, false, true]);
+        let nulls = IrNulls::from_valid_bits(bits.finish_bitmap().slice(2, 4).unwrap());
+        let column = IrColumn::new(
+            C::FixedSizeBinary {
+                width: 2,
+                values: Values::Owned(b"0123456789".to_vec()),
+            },
+            1,
+            4,
+            Some(nulls),
+        )
+        .unwrap();
+        let actual = compact_column(
+            column,
+            &D::FixedSizeBinary(2),
+            &selection(vec![true, true, false, true]),
+        )
+        .unwrap();
+        let C::FixedSizeBinary { values, .. } = actual.data() else {
+            panic!("not fixed binary")
+        };
+        assert_eq!(values.bytes(), b"234589");
+        assert!(actual.nulls().is_none());
     }
 
     #[test]
