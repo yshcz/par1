@@ -251,6 +251,7 @@ impl Remap {
         )
     }
 
+    #[cfg(test)]
     #[expect(clippy::too_many_arguments, reason = "same as map, plus sizing")]
     pub(crate) fn map_within(
         &mut self,
