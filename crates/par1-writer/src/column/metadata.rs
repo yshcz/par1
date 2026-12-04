@@ -430,10 +430,11 @@ mod tests {
             let s = encoder.chunk.settings();
 
             for leaf in LeafColumn::compute(&field, &array).unwrap() {
+                let input = encoder.check(&leaf).unwrap();
                 let mut row = 0;
                 while row < leaf.len() {
                     let end = (row + rng.random_range(1..300)).min(leaf.len());
-                    encoder.write_range(&leaf, row, end).unwrap();
+                    encoder.write_range(&leaf, &input, row, end).unwrap();
                     row = end;
                     let page = &encoder.page;
 

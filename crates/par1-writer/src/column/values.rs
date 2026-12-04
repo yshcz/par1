@@ -86,8 +86,12 @@ pub(crate) struct ValuesPage {
 /// The values of one leaf column: page sizing, dictionary decisions, value
 /// encoding and statistics.
 pub(crate) trait ValueEncoder: Send + std::fmt::Debug {
+    fn uses_native_input(&self) -> bool {
+        false
+    }
+
     /// Returns an error unless `array` is valid input for this encoder.
-    fn check_array(&mut self, array: &dyn Array) -> Result<()>;
+    fn check_array(&mut self, array: &super::PreparedInput) -> Result<()>;
 
     /// The most rows of the next page.
     fn page_rows(&self) -> usize;
@@ -97,7 +101,13 @@ pub(crate) trait ValueEncoder: Send + std::fmt::Debug {
     ///
     /// With `force`, takes all of them, past any limit: the rest of a row of
     /// a nested column, as pages end only between rows.
-    fn step(&mut self, array: &dyn Array, offset: usize, rows: usize, force: bool) -> Result<Step>;
+    fn step(
+        &mut self,
+        array: &super::PreparedInput,
+        offset: usize,
+        rows: usize,
+        force: bool,
+    ) -> Result<Step>;
 
     /// Bits of each PLAIN-encoded value for fixed-width values written
     /// PLAIN, else 0, for estimating the size of pages of nested columns.

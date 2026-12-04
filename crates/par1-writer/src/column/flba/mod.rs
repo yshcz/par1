@@ -573,7 +573,8 @@ impl FlbaEncoder {
 }
 
 impl ValueEncoder for FlbaEncoder {
-    fn check_array(&mut self, array: &dyn Array) -> Result<()> {
+    fn check_array(&mut self, array: &super::PreparedInput) -> Result<()> {
+        let array = array.as_ref();
         let array = match is_keyed(array) {
             false => array,
             true => downcast_keyed(array)?.values().as_ref(),
@@ -603,7 +604,14 @@ impl ValueEncoder for FlbaEncoder {
         }
     }
 
-    fn step(&mut self, array: &dyn Array, offset: usize, rows: usize, force: bool) -> Result<Step> {
+    fn step(
+        &mut self,
+        array: &super::PreparedInput,
+        offset: usize,
+        rows: usize,
+        force: bool,
+    ) -> Result<Step> {
+        let array = array.as_ref();
         if self.dict.is_fallback() {
             return match self.fallback {
                 Fallback::Delta { .. } => self.delta_step(array, offset, rows, force),
