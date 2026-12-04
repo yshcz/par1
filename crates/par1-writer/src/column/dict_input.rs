@@ -1,11 +1,15 @@
 //! Remapping normalized dictionary input to the Parquet dictionary.
 
 use super::input::{dictionary_values, invalid, validity, window};
-use par1_format::errors::Result;
+use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::SharedBuffer;
 use par1_ir::column::{ColumnData, Offsets, Values};
+use par1_ir::mask::valid_runs;
 use par1_ir::schema::DataType;
 use par1_ir::{IrColumn, Mask};
+
+const UNMAPPED: u32 = u32::MAX;
+const PENDING: u32 = u32::MAX - 1;
 
 pub(crate) fn keyed_values(mut data_type: &DataType) -> (&DataType, bool) {
     static INT32: DataType = DataType::Int32;
@@ -184,6 +188,174 @@ impl Cached {
     }
 }
 
+/// Parquet keys for the input dictionary's entries.
+#[derive(Debug, Default)]
+pub(crate) struct Remap {
+    dictionary: Cached,
+    table: Vec<u32>,
+    lens: Vec<u32>,
+    keys: Vec<u32>,
+    pending: Vec<u32>,
+    interned: Vec<u32>,
+}
+
+impl Remap {
+    pub(crate) fn clear(&mut self) {
+        self.dictionary.clear();
+        self.table.clear();
+        self.lens.clear();
+    }
+
+    fn load(&mut self, values: &IrColumn) {
+        if !self.dictionary.is_of(values) {
+            self.table.clear();
+            self.lens.clear();
+        }
+        self.table.resize(values.len(), UNMAPPED);
+    }
+
+    pub(crate) fn map(
+        &mut self,
+        array: KeyedInput<'_>,
+        start: usize,
+        len: usize,
+        out: &mut Vec<u32>,
+        intern: impl FnOnce(&[u32], &mut Vec<u32>) -> Result<()>,
+    ) -> Result<()> {
+        self.load(array.values);
+        let validity = array
+            .nulls
+            .map(|mask| mask.window(start, len))
+            .transpose()?;
+        let keys = valid_keys(&array.keys[start..start + len], validity, &mut self.keys);
+        let table = self.table.as_slice();
+        let at = out.len();
+
+        let mut missing = false;
+        out.extend(keys.iter().map(|&k| {
+            let p = table[k as usize];
+            missing |= p == UNMAPPED;
+            p
+        }));
+        if !missing {
+            return Ok(());
+        }
+        intern_missing(
+            &mut self.table,
+            &mut self.pending,
+            &mut self.interned,
+            keys,
+            at,
+            out,
+            intern,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "same as map, plus sizing")]
+    pub(crate) fn map_within(
+        &mut self,
+        array: KeyedInput<'_>,
+        start: usize,
+        len: usize,
+        budget: usize,
+        entry_len: impl Fn(usize) -> u32,
+        out: &mut Vec<u32>,
+        intern: impl FnOnce(&[u32], &mut Vec<u32>) -> Result<()>,
+    ) -> Result<Option<usize>> {
+        let values = array.values;
+        self.load(values);
+        if self.lens.len() != values.len() {
+            self.lens.clear();
+            self.lens.extend((0..values.len()).map(entry_len));
+        }
+        let validity = array
+            .nulls
+            .map(|mask| mask.window(start, len))
+            .transpose()?;
+        let keys = valid_keys(&array.keys[start..start + len], validity, &mut self.keys);
+        let (table, lens) = (self.table.as_slice(), self.lens.as_slice());
+        let at = out.len();
+        let (mut missing, mut total) = (false, 0);
+        out.resize(at + keys.len(), 0);
+        for (o, &k) in out[at..].iter_mut().zip(keys) {
+            let p = table[k as usize];
+            missing |= p == UNMAPPED;
+            total += lens[k as usize] as usize;
+            *o = p;
+        }
+        if total > budget {
+            out.truncate(at);
+            return Ok(None);
+        }
+        if missing {
+            intern_missing(
+                &mut self.table,
+                &mut self.pending,
+                &mut self.interned,
+                keys,
+                at,
+                out,
+                intern,
+            )?;
+        }
+        Ok(Some(total))
+    }
+}
+
+fn intern_missing(
+    table: &mut [u32],
+    pending: &mut Vec<u32>,
+    interned: &mut Vec<u32>,
+    keys: &[u32],
+    at: usize,
+    out: &mut Vec<u32>,
+    intern: impl FnOnce(&[u32], &mut Vec<u32>) -> Result<()>,
+) -> Result<()> {
+    pending.clear();
+    for &k in keys {
+        let p = &mut table[k as usize];
+        if *p == UNMAPPED {
+            *p = PENDING;
+            pending.push(k);
+        }
+    }
+    interned.clear();
+    let result = intern(pending, interned);
+    if result.is_err() || interned.len() != pending.len() {
+        for &k in pending.iter() {
+            table[k as usize] = UNMAPPED;
+        }
+        out.truncate(at);
+        return result.and(Err(ParquetError::General(
+            "dictionary entries interned partly".to_string(),
+        )));
+    }
+    for (&k, &p) in pending.iter().zip(interned.iter()) {
+        table[k as usize] = p;
+    }
+    for (o, &k) in out[at..].iter_mut().zip(keys) {
+        *o = table[k as usize];
+    }
+    Ok(())
+}
+
+fn valid_keys<'a>(
+    keys: &'a [u32],
+    validity: Option<Mask<'_>>,
+    scratch: &'a mut Vec<u32>,
+) -> &'a [u32] {
+    match validity {
+        None => keys,
+        Some(validity) => {
+            scratch.clear();
+            for (start, end) in valid_runs(Some(validity), keys.len()) {
+                scratch.extend_from_slice(&keys[start..end]);
+            }
+            scratch
+        }
+    }
+}
+
 #[cfg(test)]
 mod cache_tests {
     use super::*;
@@ -232,5 +404,66 @@ mod cache_tests {
         assert_eq!(input.keys, &[1, 0]);
         assert_eq!(input.values.len(), 2);
         assert!(input.nulls.is_none());
+    }
+}
+
+#[cfg(test)]
+mod remap_tests {
+    use super::*;
+    use par1_ir::IrNulls;
+
+    #[test]
+    fn budget_rejection_keeps_output_and_reuses_cached_keys() {
+        let values = IrColumn::new(
+            ColumnData::UInt8(Values::Shared(SharedBuffer::from_vec(vec![10, 11, 12]))),
+            0,
+            3,
+            None,
+        )
+        .unwrap();
+        let keys = IrColumn::new(
+            ColumnData::UInt32(Values::Owned(vec![2, 0, 1, 2])),
+            0,
+            4,
+            None,
+        )
+        .unwrap();
+        let nulls = IrNulls::new(Values::Owned(vec![0b1101]), 0, 4, Some(1)).unwrap();
+        let column = IrColumn::new(
+            ColumnData::Dictionary {
+                keys: Box::new(keys),
+                values: Box::new(values),
+            },
+            0,
+            4,
+            Some(nulls),
+        )
+        .unwrap();
+        let input = downcast_keyed(&column).unwrap();
+        let mut remap = Remap::default();
+        let mut out = vec![19];
+        assert_eq!(
+            remap
+                .map_within(input, 0, 4, 5, |_| 2, &mut out, |_, _| unreachable!())
+                .unwrap(),
+            None
+        );
+        assert_eq!(out, [19]);
+        let intern = |entries: &[u32], keys: &mut Vec<u32>| {
+            assert_eq!(entries, [2, 1]);
+            keys.extend([7, 8]);
+            Ok(())
+        };
+        assert_eq!(
+            remap
+                .map_within(input, 0, 4, 6, |_| 2, &mut out, intern)
+                .unwrap(),
+            Some(6)
+        );
+        remap
+            .map(input, 2, 2, &mut out, |_, _| unreachable!())
+            .unwrap();
+        assert_eq!(out, [19, 7, 8, 7, 8, 7]);
+        remap.clear();
     }
 }
