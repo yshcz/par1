@@ -802,7 +802,7 @@ fn arrow_rs_file(batch: &RecordBatch) -> Bytes {
 
 /// The tree of field `index` of a read of `metadata`.
 fn nested_field(metadata: &ReaderMetadata, index: usize) -> NestedField {
-    NestedField::new(&metadata.leaf_mapping().arrow_mapping().fields()[index]).unwrap()
+    NestedField::new(&metadata.leaf_mapping().mapping().fields()[index]).unwrap()
 }
 
 /// The reader of field `index` of `file`, row group 0, as the decoder

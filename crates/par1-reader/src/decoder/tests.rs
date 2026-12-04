@@ -109,7 +109,11 @@ fn a_batch_is_cut_to_its_shortest_column() {
                 .iter()
                 .zip(schema.fields())
                 .map(|(chunk, field)| {
-                    DecodeColumn::flat(0, Arc::clone(&chunk.column), field.data_type().clone())
+                    DecodeColumn::flat(
+                        0,
+                        Arc::clone(&chunk.column),
+                        par1_arrow::type_from_arrow_checked(field.data_type()).unwrap(),
+                    )
                 })
                 .collect();
             let readers: Vec<FlatLeafDecoder> = chunks
@@ -125,7 +129,11 @@ fn a_batch_is_cut_to_its_shortest_column() {
                         &ChunkOptions::default(),
                     )
                     .unwrap(),
-                    limit => byte_limited_reader(chunk, &column.data_type, limit),
+                    limit => byte_limited_reader(
+                        chunk,
+                        &par1_arrow::convert::type_to_arrow(&column.ir_type).unwrap(),
+                        limit,
+                    ),
                 })
                 .collect();
             let task = RowGroupDecoder::with_readers(
