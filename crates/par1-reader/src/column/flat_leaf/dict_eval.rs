@@ -1060,7 +1060,9 @@ mod tests {
 
         // 1. Unfiltered read must NOT populate `dictionary.eval` (no pinned body).
         let mut unfiltered = make_leaf();
-        let arr = unfiltered.read_rows(8).unwrap();
+        let to_arrow =
+            |column| par1_arrow::convert::column_to_arrow(column, &DataType::Int32).unwrap();
+        let arr = to_arrow(unfiltered.read_rows(8).unwrap());
         assert_eq!(arr.len(), 8);
         assert!(unfiltered.dictionary.decoded.is_some());
         assert!(unfiltered.dictionary.eval.is_none());
@@ -1099,7 +1101,10 @@ mod tests {
         assert!(rejected.dictionary.pending.is_some());
         assert!(rejected.dictionary.eval.is_none());
         assert_eq!(rejected.pages.kept_capacity(), 0);
-        assert_eq!(rejected.read_rows(8).unwrap().to_data(), arr.to_data());
+        assert_eq!(
+            to_arrow(rejected.read_rows(8).unwrap()).to_data(),
+            arr.to_data()
+        );
 
         // Allow the array, body, and one entry, with less than a second
         // entry's worth of spare space even after handing off the body.
@@ -1180,7 +1185,7 @@ mod tests {
             DictFilterOutcome::Fallback
         ));
         assert_eq!(
-            filtered.read_rows(2).unwrap().to_data(),
+            to_arrow(filtered.read_rows(2).unwrap()).to_data(),
             arr.slice(4, 2).to_data()
         );
         assert!(filtered.dictionary.decoded.is_some());

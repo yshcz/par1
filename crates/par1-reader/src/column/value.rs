@@ -597,6 +597,18 @@ impl Batch {
         Ok(b.try_reserve(n)?)
     }
 
+    pub(super) fn take_ir(&mut self) -> (usize, Option<IrNulls>) {
+        let len = std::mem::take(&mut self.len);
+        let nulls = std::mem::take(&mut self.nulls);
+        let validity = self.validity.take().map(|b| {
+            let (bits, written) = b.finish();
+            debug_assert_eq!(written, len);
+            IrNulls::new(par1_ir::column::Values::Owned(bits), 0, len, Some(nulls))
+                .expect("count and width match the constructed bitmap")
+        });
+        (len, validity)
+    }
+
     pub(super) fn take(&mut self) -> (usize, Option<NullBuffer>) {
         let len = std::mem::take(&mut self.len);
         let nulls = std::mem::take(&mut self.nulls);
@@ -777,8 +789,8 @@ pub(super) trait ValueDecoder: Send + 'static {
     }
 
     /// Finishes a selective batch (e.g. compacting sparse byte-view buffers).
-    fn finish_selected(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        self.finish(len, nulls)
+    fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+        self.finish_ir(len, nulls)
     }
 }
 

@@ -672,13 +672,13 @@ fn a_reader_is_spent_after_an_error() {
 struct Panics;
 
 impl super::super::flat_leaf::FlatLeafDecode for Panics {
-    fn read(&mut self, _: usize) -> Result<ArrayRef> {
+    fn read(&mut self, _: usize) -> Result<par1_ir::IrColumn> {
         panic!("read")
     }
     fn read_selected(
         &mut self,
         _: &crate::selection::WindowSelection,
-    ) -> Result<(ArrayRef, usize)> {
+    ) -> Result<(par1_ir::IrColumn, usize)> {
         panic!("read_selected")
     }
     fn skip(&mut self, _: usize) -> Result<usize> {

@@ -8,14 +8,14 @@ mod select;
 pub(super) use dict_eval::DictEvalState;
 pub(crate) use dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome};
 
-use std::sync::Arc;
-
-use arrow_array::{ArrayRef, NullArray};
+use arrow_array::ArrayRef;
 use arrow_buffer::bit_chunk_iterator::{BitChunks, UnalignedBitChunk};
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
+use par1_ir::IrColumn;
 use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::column::ColumnData;
 use par1_kernel::bitpack::low_bits;
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
@@ -32,10 +32,9 @@ use crate::selection::WindowSelection;
 /// The operations of a top-level flat leaf column reader, whatever its
 /// [`ValueDecoder`].
 pub(super) trait FlatLeafDecode: Send {
-    fn read(&mut self, n: usize) -> Result<ArrayRef>;
-    /// Selectively reads `sel`, returning
-    /// `(array_of_selected_rows_in_consumed_prefix, consumed_window_rows)`.
-    fn read_selected(&mut self, sel: &WindowSelection) -> Result<(ArrayRef, usize)>;
+    fn read(&mut self, n: usize) -> Result<IrColumn>;
+    /// Selectively reads `sel`, returning the selected rows and consumed prefix.
+    fn read_selected(&mut self, sel: &WindowSelection) -> Result<(IrColumn, usize)>;
     fn skip(&mut self, n: usize) -> Result<usize>;
     /// Evaluates `IsNull` (`keep_nulls = true`) or `IsNotNull`
     /// (`keep_nulls = false`) on the next `n` rows without decoding values,
@@ -574,11 +573,11 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         Ok(done + rows)
     }
 
-    fn read_rows(&mut self, n: usize) -> Result<ArrayRef> {
+    fn read_rows(&mut self, n: usize) -> Result<IrColumn> {
         self.read_rows_with(n, false)
     }
 
-    fn read_rows_with(&mut self, n: usize, compact_views: bool) -> Result<ArrayRef> {
+    fn read_rows_with(&mut self, n: usize, compact_views: bool) -> Result<IrColumn> {
         let n = n
             .min(usize::try_from(self.rows_left).unwrap_or(usize::MAX))
             .min(self.values.max_rows());
@@ -629,12 +628,12 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             )));
         }
         self.rows_left -= done as u64;
-        let (len, nulls) = self.batch.take();
+        let (len, nulls) = self.batch.take_ir();
         debug_assert_eq!(len, done);
         if compact_views {
-            self.values.finish_selected(len, nulls)
+            self.values.finish_selected_ir(len, nulls)
         } else {
-            self.values.finish(len, nulls)
+            self.values.finish_ir(len, nulls)
         }
     }
 
@@ -978,11 +977,11 @@ impl<F: ValueDecoder> FlatLeaf<F> {
 }
 
 impl<F: ValueDecoder> FlatLeafDecode for FlatLeaf<F> {
-    fn read(&mut self, n: usize) -> Result<ArrayRef> {
+    fn read(&mut self, n: usize) -> Result<IrColumn> {
         self.read_rows(n)
     }
 
-    fn read_selected(&mut self, sel: &WindowSelection) -> Result<(ArrayRef, usize)> {
+    fn read_selected(&mut self, sel: &WindowSelection) -> Result<(IrColumn, usize)> {
         self.read_selected_rows(sel)
     }
 
@@ -1139,19 +1138,22 @@ impl NullFlatLeaf {
 }
 
 impl FlatLeafDecode for NullFlatLeaf {
-    fn read(&mut self, n: usize) -> Result<ArrayRef> {
+    fn read(&mut self, n: usize) -> Result<IrColumn> {
         let rows = self.advance(n, false)?;
-        Ok(Arc::new(NullArray::new(rows)))
+        Ok(IrColumn::new(ColumnData::Null, 0, rows, None)?)
     }
 
-    fn read_selected(&mut self, sel: &WindowSelection) -> Result<(ArrayRef, usize)> {
+    fn read_selected(&mut self, sel: &WindowSelection) -> Result<(IrColumn, usize)> {
         let consumed = self.advance(sel.len(), sel.is_empty())?;
         let selected = if consumed == sel.len() {
             sel.selected_count()
         } else {
             sel.slice(0, consumed).selected_count()
         };
-        Ok((Arc::new(NullArray::new(selected)), consumed))
+        Ok((
+            IrColumn::new(ColumnData::Null, 0, selected, None)?,
+            consumed,
+        ))
     }
 
     fn skip(&mut self, n: usize) -> Result<usize> {

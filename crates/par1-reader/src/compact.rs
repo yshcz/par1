@@ -36,7 +36,6 @@ fn single_run(sel: &WindowSelection) -> Option<std::ops::Range<usize>> {
 
 /// Moves a decoded column into selected-row order, retaining its backing
 /// allocations when all rows or a single contiguous run are selected.
-#[cfg_attr(not(test), expect(dead_code))] // The native decoder will call this after migration.
 pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) -> Result<IrColumn> {
     if column.len() != sel.len() {
         return Err(invalid_layout());
