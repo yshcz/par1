@@ -4,6 +4,8 @@
 //! allocations. Shared buffers can refer to external input without copying.
 //! The logical data type and child field metadata live in the schema.
 
+use std::sync::Arc;
+
 use crate::buffer::SharedBuffer;
 use crate::error::{IrError, Result};
 use crate::mask::Mask;
@@ -362,8 +364,8 @@ pub enum ColumnData {
     Dictionary {
         /// One integer key per backing row, with its own optional validity.
         keys: Box<IrColumn>,
-        /// Values indexed by the keys.
-        values: Box<IrColumn>,
+        /// Values indexed by the keys, shared by columns with the same dictionary.
+        values: Arc<IrColumn>,
     },
     /// Runs of repeated values, accepted as writer input.
     RunEndEncoded {

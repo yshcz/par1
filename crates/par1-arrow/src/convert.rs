@@ -629,7 +629,8 @@ fn convert<const TRUSTED: bool>(
             Arc::new(array)
         }
         (A::Dictionary(kt, vt), C::Dictionary { keys, values }) => {
-            return dictionary::<TRUSTED>(*keys, *values, kt, vt, window!());
+            let values = Arc::try_unwrap(values).unwrap_or_else(|values| values.clone_pinned());
+            return dictionary::<TRUSTED>(*keys, values, kt, vt, window!());
         }
         (
             A::RunEndEncoded(ends_field, values_field),
@@ -785,6 +786,39 @@ mod tests {
         .unwrap();
         let field = Arc::new(arrow_schema::Field::new("element", A::Null, false));
         assert!(convert::<true>(column, &A::List(field), MAX_TYPE_DEPTH).is_err());
+    }
+
+    #[test]
+    fn dictionary_conversion_pins_multiply_owned_values_without_copying() {
+        let data = vec![10, 20, 30];
+        let ptr = data.as_ptr().wrapping_add(1);
+        let values = Arc::new(IrColumn::new(C::Int32(Values::Owned(data)), 1, 2, None).unwrap());
+        let keys = IrColumn::new(C::UInt8(Values::Owned(vec![1, 0])), 0, 2, None).unwrap();
+        let column = IrColumn::new(
+            C::Dictionary {
+                keys: Box::new(keys),
+                values: Arc::clone(&values),
+            },
+            0,
+            2,
+            None,
+        )
+        .unwrap();
+        let ty = A::Dictionary(Box::new(A::UInt8), Box::new(A::Int32));
+        let array = column_to_arrow(column, &ty).unwrap();
+        drop(values);
+        let dict = array
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt8Type>>()
+            .unwrap();
+        let values = dict
+            .values()
+            .as_any()
+            .downcast_ref::<PrimitiveArray<Int32Type>>()
+            .unwrap();
+        assert_eq!(dict.keys().values().as_ref(), &[1, 0]);
+        assert_eq!(values.values().as_ref(), &[20, 30]);
+        assert_eq!(values.values().as_ptr(), ptr);
     }
 
     #[test]

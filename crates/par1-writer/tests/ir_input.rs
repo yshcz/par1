@@ -47,7 +47,7 @@ fn leaf_rejects_key_outside_the_dictionary() {
     let values = IrColumn::new(ColumnData::Int32(Values::Owned(vec![42])), 0, 1, None).unwrap();
     let dictionary = ColumnData::Dictionary {
         keys: Box::new(keys),
-        values: Box::new(values),
+        values: Arc::new(values),
     };
     let column = IrColumn::new(dictionary, 1, 1, None).unwrap();
     let ty = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int32));
@@ -118,7 +118,7 @@ fn cached_counts_in_dictionary_values_are_checked() {
     let keys = IrColumn::new(ColumnData::UInt32(Values::Owned(vec![1])), 0, 1, None).unwrap();
     let dictionary = ColumnData::Dictionary {
         keys: Box::new(keys),
-        values: Box::new(values),
+        values: Arc::new(values),
     };
     let column = IrColumn::new(dictionary, 0, 1, None).unwrap();
     assert!(IrLeaf::try_new(ty, column.clone(), None).is_err());
