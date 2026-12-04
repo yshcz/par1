@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use arrow_array::*;
+use arrow_buffer::i256;
 use arrow_schema::{ArrowError, DataType, TimeUnit};
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
@@ -250,7 +251,7 @@ fn eval_non_null(compiled: &CompiledColumnPredicate, stats: &ResolvedStats<'_>) 
             i64::try_from(v.as_decimal()?.to_i128()?).ok()
         }),
         TypedPredicate::Decimal128(p) => ord(p, stats, caps, |v| v.as_decimal()?.to_i128()),
-        TypedPredicate::Decimal256(p) => ord(p, stats, caps, StatValueRef::as_decimal),
+        TypedPredicate::Decimal256(p) => ord(p, stats, caps, decimal_for_arrow),
         TypedPredicate::Float16(p) => float(p, stats, caps, StatValueRef::as_f16),
         TypedPredicate::Float32(p) => float(p, stats, caps, StatValueRef::as_f32),
         TypedPredicate::Float64(p) => float(p, stats, caps, StatValueRef::as_f64),
@@ -550,6 +551,12 @@ fn eval_bytes_non_null(
 // ---------------------------------------------------------------------------
 // Arrow array builder for `StatisticsConverter`
 
+// The current compiled predicate and public array still use Arrow decimals.
+fn decimal_for_arrow(value: StatValueRef<'_>) -> Option<i256> {
+    let v = value.as_decimal()?;
+    Some(i256::from_parts(v.low, v.high))
+}
+
 /// Converts a slice of validated [`StatValueRef`]s into an Arrow array of
 /// `arrow_type` (unwrapping `Dictionary(_, value_type)` to `value_type`).
 pub(crate) fn convert_stat_values(
@@ -663,7 +670,7 @@ pub(crate) fn convert_stat_values(
                 .map_err(arrow_error)?,
         ),
         DataType::Decimal256(p, s) => Arc::new(
-            collect!(Decimal256Array, StatValueRef::as_decimal)
+            collect!(Decimal256Array, decimal_for_arrow)
                 .with_precision_and_scale(*p, *s)
                 .map_err(arrow_error)?,
         ),
