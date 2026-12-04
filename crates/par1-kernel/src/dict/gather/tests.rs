@@ -882,4 +882,242 @@ fn errors_leave_outputs_unchanged() {
     let mut stale = vec![0i32, 5];
     assert!(gather_bytes(&bytes, &[0], usize::MAX, &mut stale, &mut b).is_err());
     assert_eq!((o, b, stale), (vec![0, 1], vec![9], vec![0, 5]));
+
+    let mut sel_out = vec![99u64];
+    let mask = [u64::MAX; 4];
+    assert!(select_dict_dense(&mut fresh(), &fixed, &mask, 0, 18, &mut sel_out).is_err());
+    assert!(select_dict_dense(&mut fresh(), &fixed, &mask, 250, 20, &mut sel_out).is_err());
+    assert!(select_dict_dense(&mut fresh(), &fixed, &mask, 0, 100, &mut sel_out).is_err());
+    assert_eq!(sel_out, [99]);
+
+    let mut sel_views = vec![7u128];
+    assert!(
+        select_dict_views_dense(&mut fresh(), &views, 3, &mask, 0, 18, &mut sel_views).is_err()
+    );
+    assert_eq!(sel_views, [7]);
+}
+
+/// Reference mask-driven dictionary selection for differential testing.
+fn reference_select<T: Copy>(
+    keys: &[u32],
+    dict: &[T],
+    mask_words: &[u64],
+    bit_offset: usize,
+    len: usize,
+) -> Vec<T> {
+    let mut out = Vec::new();
+    for i in 0..len {
+        let bit = bit_offset + i;
+        if (mask_words[bit / 64] >> (bit % 64)) & 1 != 0 {
+            out.push(dict[keys[i] as usize]);
+        }
+    }
+    out
+}
+
+fn make_mask(rng: &mut StdRng, bits: usize, density_pct: u8, pad_words: usize) -> Vec<u64> {
+    let mut words = vec![0u64; bits.div_ceil(64) + pad_words];
+    for i in 0..bits {
+        let set = match density_pct {
+            0 => false,
+            100 => true,
+            p => rng.random_range(0..100) < p,
+        };
+        if set {
+            words[i / 64] |= 1u64 << (i % 64);
+        }
+    }
+    words
+}
+
+#[test]
+fn select_dict_dense_matches_reference_across_widths_densities_and_offsets() {
+    let mut rng = StdRng::seed_from_u64(0x5e1e_c700_d1c7);
+
+    // Cover every bit width 0..=32, mixed RLE + bit-packed runs, sparse/dense
+    // transitions, tail slop (exact end of stream with 0 slop), and unaligned offsets.
+    for bit_width in 0u8..=32 {
+        let dict_len = if bit_width == 0 {
+            1usize
+        } else {
+            (1usize << bit_width.min(9)).min(512)
+        };
+        let dict: Vec<u64> = (0..dict_len).map(|i| (i as u64) * 37 + 11).collect();
+        let mut keys = Vec::with_capacity(600);
+        // Leading RLE run
+        keys.extend(std::iter::repeat_n(0u32, 37));
+        // Bit-packed random region
+        for _ in 0..271 {
+            keys.push(rng.random_range(0..dict_len as u32));
+        }
+        // Middle RLE run
+        let rle_val = (dict_len - 1) as u32;
+        keys.extend(std::iter::repeat_n(rle_val, 83));
+        // Trailing bit-packed region reaching exact stream end (0 tail slop)
+        for _ in 0..149 {
+            keys.push(rng.random_range(0..dict_len as u32));
+        }
+
+        let mut encoded = Vec::new();
+        encode_hybrid(&keys, bit_width, &mut encoded).unwrap();
+
+        for density in [0u8, 2, 10, 25, 55, 100] {
+            for bit_offset in [0usize, 1, 7, 19, 63, 64, 71] {
+                let mask_words = make_mask(&mut rng, bit_offset + keys.len(), density, 1);
+                let expected = reference_select(&keys, &dict, &mask_words, bit_offset, keys.len());
+                let mut dec = HybridDecoder::new(&encoded, bit_width).unwrap();
+                let mut out = Vec::new();
+                let n = select_dict_dense(
+                    &mut dec,
+                    &dict,
+                    &mask_words,
+                    bit_offset,
+                    keys.len(),
+                    &mut out,
+                )
+                .unwrap();
+                assert_eq!(n, expected.len());
+                assert_eq!(
+                    out, expected,
+                    "mismatch width={bit_width} density={density} offset={bit_offset}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn select_dict_dense_mixed_sparse_dense_words_and_large_dict_prefetch() {
+    let mut rng = StdRng::seed_from_u64(0x1a9e_d1c7);
+    // Large dictionary (> 128 KiB) to exercise distance-8 prefetching.
+    let dict_len = 24_000usize;
+    let dict: Vec<u64> = (0..dict_len)
+        .map(|i| (i as u64).wrapping_mul(0x9e37_79b9))
+        .collect();
+    let bit_width = crate::rle::key_bit_width(dict_len);
+    let len = 4096usize;
+    let keys: Vec<u32> = (0..len)
+        .map(|i| {
+            if (512..700).contains(&i) {
+                12_345
+            } else {
+                rng.random_range(0..dict_len as u32)
+            }
+        })
+        .collect();
+    let mut encoded = Vec::new();
+    encode_hybrid(&keys, bit_width, &mut encoded).unwrap();
+
+    // Construct a mask alternating 0-words, sparse words (1..=12), dense words
+    // (13..=63), and all-1 words across 64 words.
+    let mut mask_words = vec![0u64; len / 64 + 1];
+    for (wi, slot) in mask_words.iter_mut().take(len / 64).enumerate() {
+        *slot = match wi % 5 {
+            0 => 0,
+            1 => 0x0001_0008_0020_0005, // 5 bits (sparse)
+            2 => 0x0FFF_0000_0000_0000, // 12 bits (sparse boundary)
+            3 => 0x00FF_FFFF_0000_000F, // 28 bits (dense)
+            _ => u64::MAX,              // 64 bits (all-1 dense)
+        };
+    }
+
+    for bit_offset in [0usize, 5, 37] {
+        let expected = reference_select(&keys, &dict, &mask_words, bit_offset, len);
+        let mut dec = HybridDecoder::new(&encoded, bit_width).unwrap();
+        let mut out = Vec::new();
+        let written =
+            select_dict_dense(&mut dec, &dict, &mask_words, bit_offset, len, &mut out).unwrap();
+        assert_eq!(written, expected.len());
+        assert_eq!(out, expected);
+    }
+
+    // Verify ViewDictionary both unshifted (shift=0) and shifted (shift=5).
+    let values: Vec<Vec<u8>> = (0..300)
+        .map(|i| {
+            if i % 3 == 0 {
+                format!("s{i}").into_bytes()
+            } else {
+                format!("longer_string_entry_{i:06}_payload").into_bytes()
+            }
+        })
+        .collect();
+    let views = offset_dict(&values, 0).to_views().unwrap();
+    let v_bw = crate::rle::key_bit_width(views.len());
+    let v_keys: Vec<u32> = (0..1024)
+        .map(|i| {
+            if (100..220).contains(&i) {
+                7
+            } else {
+                rng.random_range(0..views.len() as u32)
+            }
+        })
+        .collect();
+    let mut v_enc = Vec::new();
+    encode_hybrid(&v_keys, v_bw, &mut v_enc).unwrap();
+    for shift in [0u32, 5] {
+        let mut dec = HybridDecoder::new(&v_enc, v_bw).unwrap();
+        let mut out = Vec::new();
+        let n = select_dict_views_dense(&mut dec, &views, shift, &mask_words, 3, 1024, &mut out)
+            .unwrap();
+        let expected_raw = reference_select(&v_keys, views.views(), &mask_words, 3, 1024);
+        let expected: Vec<u128> = expected_raw
+            .into_iter()
+            .map(|v| {
+                if v as u32 > 12 {
+                    v + (u128::from(shift) << 64)
+                } else {
+                    v
+                }
+            })
+            .collect();
+        assert_eq!(n, expected.len());
+        assert_eq!(out, expected);
+    }
+}
+
+#[test]
+fn select_dict_dense_ignores_unselected_oob_and_errors_on_selected_oob() {
+    let dict = [100u32, 200, 300];
+    // Index 3 is out of range for `dict` (len 3), placed in both RLE and
+    // bit-packed regions.
+    let mut keys = vec![0u32; 256];
+    for (i, k) in keys.iter_mut().enumerate() {
+        *k = (i % 3) as u32;
+    }
+    // Unselected OOB in a dense word (word 0) and sparse word (word 1) and RLE tail.
+    keys[5] = 3;
+    keys[70] = 3;
+    keys.extend(std::iter::repeat_n(3u32, 32)); // RLE run of OOB index 3
+
+    let mut encoded = Vec::new();
+    encode_hybrid(&keys, 2, &mut encoded).unwrap();
+
+    // Word 0: dense (30 bits set, bit 5 CLEAR).
+    // Word 1: sparse (4 bits set, bit 6 CLEAR -> global 70 CLEAR).
+    // Word 2..4: dense, all valid. Word 4 bits 0..32 (RLE OOB): all CLEAR.
+    let mask_ok = [
+        0x0000_0000_FFFF_FFDF_u64, // 31 bits set, bit 5 clear (dense)
+        0x0000_0000_0000_000F_u64, // 4 bits set, bit 6 clear (sparse)
+        u64::MAX,
+        u64::MAX,
+        0u64, // RLE OOB unselected
+    ];
+    let mut dec = HybridDecoder::new(&encoded, 2).unwrap();
+    let mut out = Vec::new();
+    let got = select_dict_dense(&mut dec, &dict, &mask_ok, 0, keys.len(), &mut out).unwrap();
+    assert_eq!(got, 31 + 4 + 64 + 64);
+    assert_eq!(out.len(), got);
+
+    // Selecting OOB in dense word, sparse word, or RLE run MUST error and leave `out` untouched.
+    for bad_bit in [5usize, 70, 260] {
+        let mut bad_mask = mask_ok;
+        bad_mask[bad_bit / 64] |= 1u64 << (bad_bit % 64);
+        let mut dec = HybridDecoder::new(&encoded, 2).unwrap();
+        let mut buf = vec![42u32];
+        assert!(
+            select_dict_dense(&mut dec, &dict, &bad_mask, 0, keys.len(), &mut buf).is_err(),
+            "expected error when OOB bit {bad_bit} is selected"
+        );
+        assert_eq!(buf, [42]);
+    }
 }

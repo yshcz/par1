@@ -703,6 +703,20 @@ pub fn unpack_max_in_stream(
     unpack_vec::<true>(bit_width, slice, offset, n, out)
 }
 
+/// Unpacks `out.len()` values of `bit_width` bits from `slice` starting at
+/// value index `offset` into `out` and returns their maximum, using AVX2 over
+/// `slice.stream()` when available and 16 bytes of slack follow.
+#[inline]
+pub(crate) fn unpack_stream_max(
+    bit_width: u8,
+    slice: BitPackedSlice<'_>,
+    offset: usize,
+    out: &mut [u32],
+) -> u32 {
+    // SAFETY: `unpack_stream_uninit` writes an initialized `u32` into every slot.
+    u32::unpack_stream_uninit::<true>(bit_width, slice, offset, unsafe { as_uninit(out) })
+}
+
 /// [`unpack_max_in_stream`], which returns the maximum only if `MAX` (else 0).
 #[inline]
 fn unpack_vec<const MAX: bool>(

@@ -295,10 +295,10 @@ pub(super) fn gather_dict_bytes<D: Offset, O: Offset>(
                 }
             }
             Run::BitPacked { data, offset, len } => {
+                let bytes = data.data();
                 'blocks: while done < len {
                     let block = &mut block[..(len - done).min(BLOCK)];
-                    let max =
-                        unpack_into::<u32, true>(bit_width, data.data(), offset + done, block);
+                    let max = unpack_into::<u32, true>(bit_width, bytes, offset + done, block);
                     check_max(max, dict.len())?;
                     for &i in &*block {
                         // SAFETY: every index is at most `max`, the largest

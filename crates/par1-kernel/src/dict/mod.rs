@@ -2,12 +2,14 @@
 //! and the keys of a dictionary array from dictionary indices ([`keys`]).
 
 pub mod bytes;
+pub mod filter;
 pub mod fixed;
 pub mod gather;
 pub mod hash;
 pub mod keys;
 
 pub use bytes::ByteDictionary;
+pub use filter::{match_keys_bitset64, match_keys_bitset64_words};
 pub use fixed::{Bits, FixedDictionary, FixedValue};
 
 /// Hints that `*p` will be read soon.
