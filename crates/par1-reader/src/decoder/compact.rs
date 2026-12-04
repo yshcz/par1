@@ -183,6 +183,25 @@ fn concat_ir_spans(ty: &D, spans: &[Span<'_>]) -> Result<IrColumn> {
         D::ListView(field) => concat_ir_lists::<i32>(field, true, spans, len, Offsets::I32)?,
         D::LargeListView(field) => concat_ir_lists::<i64>(field, true, spans, len, Offsets::I64)?,
         D::BinaryView | D::Utf8View => return concat_ir_views(spans, len),
+        D::Binary | D::Utf8 => {
+            // Check capacity from the endpoints before touching payloads.
+            let mut total = 0usize;
+            for part in spans {
+                let (column, start) = part.source.expect("validated span");
+                let C::Binary { offsets, .. } = column.data() else {
+                    return Err(invalid_ir_concat());
+                };
+                let start = column.offset() + start;
+                let first = read_offset(offsets, start)?;
+                let last = read_offset(offsets, start + part.len)?;
+                total = sum_rows([
+                    total,
+                    last.checked_sub(first).ok_or_else(invalid_ir_concat)?,
+                ])?;
+            }
+            i32::try_from_usize(total)?;
+            return gather(ty, true, spans);
+        }
         _ => return gather(ty, true, spans),
     };
     Ok(IrColumn::new(
@@ -312,7 +331,7 @@ fn concat_ir_views(spans: &[Span<'_>], len: usize) -> Result<IrColumn> {
                     id
                 } else {
                     let new = u32::try_from(buffers.len()).map_err(|_| invalid_ir_concat())?;
-                    buffers.push(backing[index].clone());
+                    buffers.push(backing[index].clone_shared()?);
                     *id = Some(new);
                     new
                 };
@@ -346,12 +365,13 @@ fn concat_ir_dict(key: &D, value: &D, spans: &[Span<'_>], len: usize) -> Result<
     }
     let first = dicts[0];
     let shared = dicts.iter().all(|values| Arc::ptr_eq(first, values));
-    let (keys, values, validity) = if shared {
-        (
-            gather(key, true, &key_spans)?,
-            Arc::clone(first),
-            concat_ir_validity(spans, len)?,
-        )
+    let (keys, values) = if shared {
+        let keys = gather(key, true, &key_spans)?;
+        let keys = match concat_ir_validity(spans, len)? {
+            Some(outer) => fold_dict_validity(keys, outer)?,
+            None => keys,
+        };
+        (keys, Arc::clone(first))
     } else {
         let value_spans: Vec<_> = dicts.iter().map(|v| span(v, 0, v.len())).collect();
         let values = concat_ir_spans(value, &value_spans)?.into_shared();
@@ -381,7 +401,7 @@ fn concat_ir_dict(key: &D, value: &D, spans: &[Span<'_>], len: usize) -> Result<
             D::UInt64 => remap!(UInt64, u64),
             _ => return Err(invalid_ir_concat()),
         };
-        (keys, Arc::new(values), None)
+        (keys, Arc::new(values))
     };
     Ok(IrColumn::new(
         C::Dictionary {
@@ -390,8 +410,31 @@ fn concat_ir_dict(key: &D, value: &D, spans: &[Span<'_>], len: usize) -> Result<
         },
         0,
         len,
-        validity,
+        None,
     )?)
+}
+
+fn fold_dict_validity(keys: IrColumn, outer: IrNulls) -> Result<IrColumn> {
+    let (data, offset, len, inner) = keys.into_parts();
+    let validity = if let Some(inner) = inner {
+        use par1_ir::bit::BitChunks;
+
+        // Gather already put both windows into output row order. Intersect
+        // them word by word so validity lives only on the resulting keys.
+        fn chunks(mask: par1_ir::Mask<'_>) -> BitChunks<'_> {
+            BitChunks::new(mask.bytes(), mask.offset(), mask.len())
+        }
+        let outer = chunks(outer.mask());
+        let inner = chunks(inner.mask());
+        let mut bits = BitBufferBuilder::try_with_capacity(len)?;
+        for (i, (outer, inner)) in outer.iter_padded().zip(inner.iter_padded()).enumerate() {
+            bits.append_word(outer & inner, (len - i * 64).min(64));
+        }
+        IrNulls::from_valid_bits(bits.finish_bitmap())
+    } else {
+        outer
+    };
+    Ok(IrColumn::new(data, offset, len, Some(validity))?)
 }
 
 fn remap_ir_keys<K: Scalar + Default + TryFrom<usize>>(
@@ -1184,6 +1227,141 @@ mod ir_tests {
     }
 
     #[test]
+    fn compact_concat_dictionary_puts_outer_and_key_nulls_on_keys() {
+        let values = dict_values(vec![10, 20]);
+        let mask = |byte| IrNulls::new(Values::Owned(vec![byte]), 1, 3, None).unwrap();
+        for shared in [false, true] {
+            let make = |values, key_valid, outer_valid| {
+                let dict = tiny_dict(values, vec![0, 1, 1], Some(mask(key_valid)));
+                let (data, offset, len, _) = dict.into_parts();
+                batch(
+                    dict_type(),
+                    IrColumn::new(data, offset, len, Some(mask(outer_valid))).unwrap(),
+                )
+            };
+            let a = make(Arc::clone(&values), 0b1110, 0b1010);
+            let b = make(
+                if shared {
+                    Arc::clone(&values)
+                } else {
+                    dict_values(vec![30, 40])
+                },
+                0b1100,
+                0b0110,
+            );
+            let schema = Arc::clone(a.schema_arc());
+            let out = concat_ir_batches(&schema, vec![a, b]).unwrap();
+            let column = &out.columns()[0];
+            assert!(column.nulls().is_none());
+            let C::Dictionary {
+                keys,
+                values: actual,
+            } = column.data()
+            else {
+                panic!("expected dictionary")
+            };
+            assert_eq!(Arc::ptr_eq(actual, &values), shared);
+            let validity = keys.nulls().unwrap().mask();
+            assert!(
+                (0..6)
+                    .map(|i| validity.is_valid(i))
+                    .eq([true, false, true, false, true, false])
+            );
+            let C::Int8(data) = keys.data() else {
+                panic!("expected Int8")
+            };
+            let data = data.as_slice().unwrap();
+            assert_eq!(
+                [data[0], data[2], data[4]],
+                [0, 1, if shared { 1 } else { 3 }]
+            );
+        }
+    }
+
+    #[test]
+    fn compact_concat_rejects_key_and_byte_offset_overflow() {
+        let first = batch(
+            dict_type(),
+            tiny_dict(dict_values(vec![0; 128]), vec![127], None),
+        );
+        let second = batch(dict_type(), tiny_dict(dict_values(vec![1]), vec![0], None));
+        let schema = Arc::clone(first.schema_arc());
+        let error = concat_ir_batches(&schema, vec![first, second]).unwrap_err();
+        assert!(matches!(error, ParquetError::InvalidInput(s) if s.contains("key 128 overflows")));
+
+        // Endpoints are sufficient to reject the combined size; no 2 GiB
+        // backing buffer is needed to exercise the checked offset path.
+        let bytes = |end| {
+            batch(
+                D::Binary,
+                IrColumn::new(
+                    C::Binary {
+                        offsets: Offsets::I32(Values::Owned(vec![0, end])),
+                        values: Values::Owned(Vec::new()),
+                    },
+                    0,
+                    1,
+                    None,
+                )
+                .unwrap(),
+            )
+        };
+        let first = bytes(i32::MAX);
+        let second = bytes(1);
+        assert!(!IrCoalesceBudget::new(&first).unwrap().admits(&second));
+        let schema = Arc::clone(first.schema_arc());
+        let error = concat_ir_batches(&schema, vec![first, second]).unwrap_err();
+        assert!(
+            matches!(error, ParquetError::InvalidInput(s) if s.contains("exceeds the 32-bit offset type"))
+        );
+    }
+
+    #[test]
+    fn compact_concat_dictionary_views_requires_shared_backing() {
+        let ty = D::Dictionary(Box::new(D::Int8), Box::new(D::Utf8View));
+        let make = |shared: bool| {
+            let backing = Values::Owned(b"long view value".to_vec());
+            let view =
+                backing.bytes().len() as u128 | (u128::from(u32::from_le_bytes(*b"long")) << 32);
+            let backing = if shared {
+                backing.into_shared()
+            } else {
+                backing
+            };
+            let ptr = backing.bytes().as_ptr();
+            let values = IrColumn::new(
+                C::View {
+                    views: Values::Owned(vec![view]),
+                    buffers: vec![backing],
+                },
+                0,
+                1,
+                None,
+            )
+            .unwrap();
+            (
+                batch(ty.clone(), tiny_dict(Arc::new(values), vec![0], None)),
+                ptr,
+            )
+        };
+        let (a, _) = make(false);
+        let (b, _) = make(true);
+        let schema = Arc::clone(a.schema_arc());
+        assert!(concat_ir_batches(&schema, vec![a, b]).is_err());
+        let (a, a_ptr) = make(true);
+        let (b, b_ptr) = make(true);
+        let out = concat_ir_batches(&schema, vec![a, b]).unwrap();
+        let C::Dictionary { values, .. } = out.columns()[0].data() else {
+            panic!("expected dictionary")
+        };
+        let C::View { buffers, .. } = values.data() else {
+            panic!("expected views")
+        };
+        assert_eq!(buffers[0].bytes().as_ptr(), a_ptr);
+        assert_eq!(buffers[1].bytes().as_ptr(), b_ptr);
+    }
+
+    #[test]
     fn compact_concat_nested_dictionary_remaps_only_valid_keys() {
         let make = |values, keys, validity| {
             let dictionary = tiny_dict(dict_values(values), keys, validity);
@@ -1240,11 +1418,11 @@ mod ir_tests {
                 }
             };
             let list = C::List {
-                offsets: lane(vec![2, 0, 2]),
-                sizes: Some(lane(vec![2, 1, 2])),
+                offsets: lane(vec![1, 2, 0, 2, 1]),
+                sizes: Some(lane(vec![1, 2, 1, 2, 1])),
                 child: Box::new(IrColumn::new(C::Null, 0, child_len, None).unwrap()),
             };
-            batch(ty, IrColumn::new(list, 0, 3, None).unwrap())
+            batch(ty, IrColumn::new(list, 1, 3, None).unwrap())
         };
         let first = make(false, i32::MAX as usize - 5);
         let second = make(false, 5);
