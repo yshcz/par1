@@ -292,7 +292,7 @@ fn eval_dense_keys(
                 while pos < len {
                     let chunk = (len - pos).min(DICT_KEY_CHUNK);
                     scratch_keys.clear();
-                    unpack(bit_width, data, offset + pos, chunk, scratch_keys)?;
+                    unpack(bit_width, data.data(), offset + pos, chunk, scratch_keys)?;
                     let max_key = scratch_keys.iter().copied().fold(0u32, u32::max);
                     if max_key as usize >= cache.dict_len {
                         return Err(ParquetError::General(format!(

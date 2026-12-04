@@ -232,7 +232,7 @@ fn decode_to<S: Source + ?Sized>(
     let mut block = [0u32; BLOCK];
     let mut rest = dst;
     while !rest.is_empty() {
-        let Some((run, stream)) = indices.next_run_in_stream(rest.len())? else {
+        let Some(run) = indices.next_run(rest.len())? else {
             return Err(eof(n));
         };
 
@@ -243,8 +243,8 @@ fn decode_to<S: Source + ?Sized>(
             Run::BitPacked { data, offset, .. } => with_bit_width!(
                 bit_width,
                 [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32],
-                W => gather_packed::<W, S>(data, stream, offset, dict, &mut block, d)?,
-                _ => gather_blocks(bit_width, data, offset, dict, &mut block, d)?
+                W => gather_packed::<W, S>(data.data(), data.stream(), offset, dict, &mut block, d)?,
+                _ => gather_blocks(bit_width, data.data(), offset, dict, &mut block, d)?
             ),
         }
 
