@@ -260,18 +260,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reuses_the_translated_schema_for_batches_with_the_same_arrow_schema() {
-        use arrow_array::Int32Array;
-        let values: Arc<dyn Array> = Arc::new(Int32Array::from(vec![Some(7), None]));
-        let batch = RecordBatch::try_from_iter([("id", values)]).unwrap();
-        let mut adapter = InputAdapter::default();
-        let first = adapter.batch(&batch).unwrap();
-        let second = adapter.batch(&batch).unwrap();
-        assert_eq!(first.row_count(), 2);
-        assert!(Arc::ptr_eq(first.schema_arc(), second.schema_arc()));
-    }
-
-    #[test]
     fn sliced_views_and_payload_buffers_are_pinned() {
         use arrow_array::StringViewArray;
         let array = StringViewArray::from(vec![

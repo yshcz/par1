@@ -9,14 +9,6 @@
 //! are the inner keys of the outer keys. Booleans, one bit each, are
 //! gathered into a `BooleanArray` instead.
 //!
-//! A column that uses its Parquet dictionary interns each entry of the
-//! Arrow dictionary the first time a row refers to it, never the entries no
-//! row refers to, and maps the keys of the rows through a table of the
-//! Parquet keys of the entries ([`Remap`]), which lasts as long as the
-//! Parquet dictionary does and the input arrays share their Arrow
-//! dictionary. Pages in another encoding take the entries of the rows'
-//! keys instead.
-
 use std::sync::Arc;
 
 use arrow_array::types::{RunEndIndexType, UInt32Type};
@@ -25,20 +17,12 @@ use arrow_array::{
     downcast_dictionary_array, downcast_run_array,
 };
 use arrow_buffer::{ArrowNativeType, BooleanBuffer, NullBuffer, ScalarBuffer};
-use arrow_data::ArrayData;
 use arrow_schema::DataType;
 use par1_format::errors::{ParquetError, Result};
 
-use par1_ir::Mask;
 use par1_ir::mask::valid_runs;
 
 use crate::mask;
-
-/// A table entry of an Arrow dictionary entry not interned yet.
-const UNMAPPED: u32 = u32::MAX;
-
-/// A table entry of an Arrow dictionary entry being interned.
-const PENDING: u32 = u32::MAX - 1;
 
 /// The type of the values of `data_type`, through dictionaries and run-end
 /// encoding.
@@ -79,25 +63,6 @@ pub fn check_flat(data_type: &DataType) -> Result<()> {
     }
 
     Ok(())
-}
-
-/// The type of the values of arrays of `data_type`, and whether [`normalize`]
-/// makes them dictionary arrays of them.
-pub fn keyed_values(data_type: &DataType) -> (&DataType, bool) {
-    static INT32: DataType = DataType::Int32;
-    let (mut values, mut layers) = (data_type, false);
-
-    loop {
-        match values {
-            DataType::Dictionary(_, v) => values = v,
-            DataType::RunEndEncoded(_, v) => values = v.data_type(),
-            DataType::Null => return (&INT32, layers),
-            DataType::Boolean => return (values, false),
-            d => return (d, layers),
-        }
-
-        layers = true;
-    }
 }
 
 /// Whether the values of a dictionary of `values` are normalized by
@@ -417,22 +382,9 @@ fn check_keys<K: ArrowNativeType>(
     Ok(())
 }
 
-/// Whether the normalized leaf `array` is a dictionary array.
-pub fn is_keyed(array: &dyn Array) -> bool {
-    array.as_any().is::<DictionaryArray<UInt32Type>>()
-}
-
-/// The state `slot` keeps for dictionary input, made on first use, if
-/// `array` is a dictionary array.
-pub fn keyed_state<'a, T: Default>(
-    slot: &'a mut Option<Box<T>>,
-    array: &dyn Array,
-) -> Option<&'a mut T> {
-    is_keyed(array).then(|| &mut **slot.get_or_insert_with(Box::default))
-}
-
 /// Downcasts the normalized leaf `array` to its dictionary array.
-pub fn downcast_keyed(array: &dyn Array) -> Result<&DictionaryArray<UInt32Type>> {
+#[cfg(test)]
+fn downcast_keyed(array: &dyn Array) -> Result<&DictionaryArray<UInt32Type>> {
     array
         .as_any()
         .downcast_ref::<DictionaryArray<UInt32Type>>()
@@ -444,263 +396,11 @@ pub fn downcast_keyed(array: &dyn Array) -> Result<&DictionaryArray<UInt32Type>>
         })
 }
 
-/// Whether `a` and `b` are the same Arrow dictionary: the same buffers.
-fn same_dictionary(a: &ArrayData, b: &dyn Array) -> bool {
-    let b = b.to_data();
-    a.len() == b.len() && a.offset() == b.offset() && a.ptr_eq(&b) && same_lengths(a, &b)
-}
-
-/// Whether the buffers of `a` and `b`, of their nulls and of their children
-/// have the same lengths: [`ArrayData::ptr_eq`] compares only where they
-/// start, and a shorter slice of a checked buffer is not checked.
-fn same_lengths(a: &ArrayData, b: &ArrayData) -> bool {
-    let nulls = |d: &ArrayData| d.nulls().map(|n| (n.offset(), n.len(), n.buffer().len()));
-
-    a.buffers().len() == b.buffers().len()
-        && a.buffers()
-            .iter()
-            .zip(b.buffers())
-            .all(|(x, y)| x.len() == y.len())
-        && nulls(a) == nulls(b)
-        && a.child_data().len() == b.child_data().len()
-        && a.child_data()
-            .iter()
-            .zip(b.child_data())
-            .all(|(x, y)| x.len() == y.len() && x.offset() == y.offset() && same_lengths(x, y))
-}
-
-/// A cache of something computed from an Arrow dictionary, kept while the
-/// input arrays share their dictionary.
-#[derive(Debug, Default)]
-pub struct Cached {
-    /// Keeps the buffers alive, so that their addresses identify them.
-    of: Option<ArrayData>,
-}
-
-impl Cached {
-    /// Whether the cache is of `values`; if not, it is of `values` from now
-    /// on and the caller computes it again.
-    pub fn is_of(&mut self, values: &dyn Array) -> bool {
-        if self.of.as_ref().is_some_and(|d| same_dictionary(d, values)) {
-            return true;
-        }
-        self.of = Some(values.to_data());
-        false
-    }
-
-    /// Drops the cached dictionary reference.
-    pub fn clear(&mut self) {
-        self.of = None;
-    }
-}
-
-/// The Parquet dictionary keys of the entries of an Arrow dictionary.
-#[derive(Debug, Default)]
-pub struct Remap {
-    dictionary: Cached,
-    table: Vec<u32>,
-    /// The lengths of the entries for [`Self::map_within`], once computed
-    /// for the dictionary.
-    lens: Vec<u32>,
-    /// The keys of the valid rows of a step, if it has nulls.
-    keys: Vec<u32>,
-    /// Entries to intern, and their Parquet keys.
-    pending: Vec<u32>,
-    interned: Vec<u32>,
-}
-
-impl Remap {
-    /// Forgets the Parquet keys, as the Parquet dictionary was cleared.
-    pub fn clear(&mut self) {
-        self.dictionary.clear();
-        self.table.clear();
-        self.lens.clear();
-    }
-
-    /// Makes the table that of the entries `values`.
-    fn load(&mut self, values: &dyn Array) {
-        if !self.dictionary.is_of(values) {
-            self.table.clear();
-            self.lens.clear();
-        }
-
-        self.table.resize(values.len(), UNMAPPED);
-    }
-
-    /// Appends to `out` the Parquet keys of the valid rows `start..start +
-    /// len` of `array`, interning the entries not interned yet with
-    /// `intern`, which appends the Parquet keys of the entries it is given
-    /// to its `Vec`.
-    pub fn map(
-        &mut self,
-        array: &DictionaryArray<UInt32Type>,
-        start: usize,
-        len: usize,
-        out: &mut Vec<u32>,
-        intern: impl FnOnce(&[u32], &mut Vec<u32>) -> Result<()>,
-    ) -> Result<()> {
-        self.load(array.values().as_ref());
-        let validity = mask(array.nulls())
-            .map(|m| m.window(start, len))
-            .transpose()?;
-        let keys = valid_keys(
-            &array.keys().values()[start..start + len],
-            validity,
-            &mut self.keys,
-        );
-        let table = self.table.as_slice();
-        let at = out.len();
-
-        // Keys were checked against the dictionary when the leaf was made
-        let mut missing = false;
-        out.extend(keys.iter().map(|&k| {
-            let p = table[k as usize];
-            missing |= p == UNMAPPED;
-            p
-        }));
-
-        if !missing {
-            return Ok(());
-        }
-
-        let (pending, interned) = (&mut self.pending, &mut self.interned);
-        intern_missing(&mut self.table, pending, interned, keys, at, out, intern)
-    }
-
-    /// [`Self::map`] if the lengths of the entries of these rows add up to
-    /// at most `budget`, returning their total; else `None`, leaving `out`
-    /// and the table as they were. `entry_len(i)` is the length of the entry
-    /// `i`, taken once per Arrow dictionary.
-    #[expect(clippy::too_many_arguments, reason = "map's, and the lengths")]
-    pub fn map_within(
-        &mut self,
-        array: &DictionaryArray<UInt32Type>,
-        start: usize,
-        len: usize,
-        budget: usize,
-        entry_len: impl Fn(usize) -> u32,
-        out: &mut Vec<u32>,
-        intern: impl FnOnce(&[u32], &mut Vec<u32>) -> Result<()>,
-    ) -> Result<Option<usize>> {
-        let values = array.values();
-        self.load(values.as_ref());
-
-        if self.lens.len() != values.len() {
-            self.lens.clear();
-            self.lens.extend((0..values.len()).map(entry_len));
-        }
-
-        let validity = mask(array.nulls())
-            .map(|m| m.window(start, len))
-            .transpose()?;
-        let keys = valid_keys(
-            &array.keys().values()[start..start + len],
-            validity,
-            &mut self.keys,
-        );
-        let (table, lens) = (self.table.as_slice(), self.lens.as_slice());
-        let at = out.len();
-
-        // Keys were checked against the dictionary when the leaf was made
-        let (mut missing, mut total) = (false, 0);
-        out.resize(at + keys.len(), 0);
-
-        for (o, &k) in out[at..].iter_mut().zip(keys) {
-            let p = table[k as usize];
-            missing |= p == UNMAPPED;
-            total += lens[k as usize] as usize;
-            *o = p;
-        }
-
-        if total > budget {
-            out.truncate(at);
-            return Ok(None);
-        }
-
-        if missing {
-            let (pending, interned) = (&mut self.pending, &mut self.interned);
-            intern_missing(&mut self.table, pending, interned, keys, at, out, intern)?;
-        }
-
-        Ok(Some(total))
-    }
-}
-
-/// Interns the entries of `keys` that `table` does not map yet with
-/// `intern` (see [`Remap::map`]), and writes the Parquet keys of `keys` to
-/// `out[at..]`. On an error, `out` is truncated to `at` and the table left
-/// as it was.
-fn intern_missing(
-    table: &mut [u32],
-    pending: &mut Vec<u32>,
-    interned: &mut Vec<u32>,
-    keys: &[u32],
-    at: usize,
-    out: &mut Vec<u32>,
-    intern: impl FnOnce(&[u32], &mut Vec<u32>) -> Result<()>,
-) -> Result<()> {
-    pending.clear();
-
-    for &k in keys {
-        let p = &mut table[k as usize];
-        if *p == UNMAPPED {
-            *p = PENDING;
-            pending.push(k);
-        }
-    }
-
-    interned.clear();
-    let result = intern(pending, interned);
-
-    if result.is_err() || interned.len() != pending.len() {
-        for &k in pending.iter() {
-            table[k as usize] = UNMAPPED;
-        }
-
-        out.truncate(at);
-        return result.and(Err(ParquetError::General(
-            "dictionary entries interned partly".to_string(),
-        )));
-    }
-
-    for (&k, &p) in pending.iter().zip(interned.iter()) {
-        table[k as usize] = p;
-    }
-
-    for (o, &k) in out[at..].iter_mut().zip(keys) {
-        *o = table[k as usize];
-    }
-
-    Ok(())
-}
-
-/// The valid keys: the input slice without nulls, else gathered in `scratch`.
-pub(crate) fn valid_keys<'a>(
-    keys: &'a [u32],
-    validity: Option<Mask<'_>>,
-    scratch: &'a mut Vec<u32>,
-) -> &'a [u32] {
-    match validity {
-        None => keys,
-        Some(validity) => {
-            scratch.clear();
-            for (s, e) in valid_runs(Some(validity), keys.len()) {
-                scratch.extend_from_slice(&keys[s..e]);
-            }
-            scratch
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use arrow_array::cast::AsArray;
     use arrow_array::{Int8Array, Int64Array, StringArray};
-
-    fn dictionary(keys: &[Option<u32>], values: &ArrayRef) -> DictionaryArray<UInt32Type> {
-        DictionaryArray::try_new(UInt32Array::from(keys.to_vec()), ArrayRef::clone(values)).unwrap()
-    }
 
     #[test]
     fn normalized_keys_and_logical_nulls() {
@@ -745,36 +445,6 @@ mod tests {
     }
 
     #[test]
-    fn entries_are_interned_once_when_first_referred_to() {
-        let values: ArrayRef = Arc::new(Int64Array::from(vec![10, 11, 12, 13]));
-        let mut remap = Remap::default();
-        let mut interned = vec![];
-        let mut next = 0;
-        let mut out = vec![];
-        let mut run = |remap: &mut Remap, keys: &[Option<u32>], out: &mut Vec<u32>| {
-            let a = dictionary(keys, &values);
-
-            remap
-                .map(&a, 0, keys.len(), out, |entries, keys| {
-                    for &e in entries {
-                        interned.push(e);
-                        keys.push(next);
-                        next += 1;
-                    }
-
-                    Ok(())
-                })
-                .unwrap();
-        };
-
-        run(&mut remap, &[Some(2), None, Some(2), Some(0)], &mut out);
-        run(&mut remap, &[Some(0), Some(3), Some(2)], &mut out);
-        assert_eq!(out, [0, 0, 1, 1, 2, 0]);
-        drop(run);
-        assert_eq!(interned, [2, 0, 3]);
-    }
-
-    #[test]
     fn keys_of_every_width_are_checked_at_valid_rows_only() {
         use arrow_array::{Int16Array, Int32Array, UInt8Array, UInt64Array};
         let values: ArrayRef = Arc::new(Int64Array::from(vec![10, 11, 12]));
@@ -816,32 +486,5 @@ mod tests {
                 assert_eq!(d.logical_null_count(), 1, "{} {bad}", array.data_type());
             }
         }
-    }
-
-    #[test]
-    fn mapping_within_a_budget_is_all_or_nothing() {
-        let values: ArrayRef = Arc::new(StringArray::from(vec!["aaa", "b", "cc", "dddd"]));
-        let a = dictionary(&[Some(3), None, Some(1), Some(3), Some(2)], &values);
-        let len = |i: usize| [3, 1, 2, 4][i];
-        let mut remap = Remap::default();
-        let mut out = vec![7];
-        let mut calls = 0;
-        let mut intern = |entries: &[u32], keys: &mut Vec<u32>| {
-            calls += 1;
-            keys.extend(entries.iter().map(|&e| 100 + e));
-            Ok(())
-        };
-
-        let over = remap.map_within(&a, 0, 5, 10, len, &mut out, &mut intern);
-        assert_eq!(over.unwrap(), None);
-        assert_eq!(out, [7]);
-        let within = remap.map_within(&a, 0, 5, 11, len, &mut out, &mut intern);
-        assert_eq!(within.unwrap(), Some(11));
-        assert_eq!(out, [7, 103, 101, 103, 102]);
-        let sliced = remap.map_within(&a, 3, 2, 6, len, &mut out, &mut intern);
-        assert_eq!(sliced.unwrap(), Some(6));
-        assert_eq!(out[5..], [103, 102]);
-        drop(intern);
-        assert_eq!(calls, 1);
     }
 }

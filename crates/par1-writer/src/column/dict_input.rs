@@ -352,57 +352,6 @@ fn valid_keys<'a>(
 }
 
 #[cfg(test)]
-mod cache_tests {
-    use super::*;
-
-    #[test]
-    fn pins_only_the_same_dictionary_window() {
-        let data = SharedBuffer::from_vec(vec![10, 11, 12]);
-        let wrap =
-            |data| IrColumn::new(ColumnData::UInt8(Values::Shared(data)), 0, 2, None).unwrap();
-        let first = wrap(data.slice(0..2));
-        let shifted = wrap(data.slice(1..3));
-        let mut cache = Cached::default();
-        assert!(!cache.is_of(&first));
-        assert!(cache.is_of(&first));
-        assert!(!cache.is_of(&shifted));
-        cache.clear();
-        assert!(!cache.is_of(&shifted));
-    }
-
-    #[test]
-    fn borrows_normalized_dictionary_keys_and_validity() {
-        let schema = DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::UInt8));
-        assert_eq!(keyed_values(&schema), (&DataType::UInt8, true));
-        let values = IrColumn::new(
-            ColumnData::UInt8(Values::Shared(SharedBuffer::from_vec(vec![10, 11]))),
-            0,
-            2,
-            None,
-        )
-        .unwrap();
-        let keys =
-            IrColumn::new(ColumnData::UInt32(Values::Owned(vec![0, 1, 0])), 0, 3, None).unwrap();
-        let array = IrColumn::new(
-            ColumnData::Dictionary {
-                keys: Box::new(keys),
-                values: Box::new(values),
-            },
-            1,
-            2,
-            None,
-        )
-        .unwrap();
-        let mut state: Option<Box<u32>> = None;
-        assert!(keyed_state(&mut state, &array).is_some());
-        let input = downcast_keyed(&array).unwrap();
-        assert_eq!(input.keys, &[1, 0]);
-        assert_eq!(input.values.len(), 2);
-        assert!(input.nulls.is_none());
-    }
-}
-
-#[cfg(test)]
 mod remap_tests {
     use super::*;
     use par1_ir::IrNulls;
