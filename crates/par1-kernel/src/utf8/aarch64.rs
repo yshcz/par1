@@ -33,26 +33,7 @@ fn load(block: &[u8; 64]) -> Block {
 
 #[inline]
 fn load_tail(tail: &[u8]) -> Block {
-    let mut padded = [0; 64];
-    // Use constant-size copies (the two ranges may overlap within the
-    // source or within the destination) to keep this out of libc memcpy.
-    macro_rules! copy_ends {
-        ($n:expr) => {{
-            let (_, end) = tail.split_last_chunk::<$n>().unwrap();
-            padded[..$n].copy_from_slice(&tail[..$n]);
-            padded[tail.len() - $n..tail.len()].copy_from_slice(end);
-        }};
-    }
-    match tail.len() {
-        32..=63 => copy_ends!(32),
-        16..=31 => copy_ends!(16),
-        8..=15 => copy_ends!(8),
-        4..=7 => copy_ends!(4),
-        2..=3 => copy_ends!(2),
-        1 => padded[0] = tail[0],
-        _ => unreachable!("expected a nonempty tail shorter than 64 bytes"),
-    }
-    load(&padded)
+    load(&super::pad_tail(tail))
 }
 
 #[inline]
@@ -168,6 +149,88 @@ pub(super) unsafe fn validate_neon(data: &[u8]) -> bool {
             return vmaxvq_u8(vorrq_u8(error, check_block(prev, block, tables))) == 0;
         }
         // An all-ASCII tail cannot complete a scalar; use the EOF check below.
+    }
+    vmaxvq_u8(vorrq_u8(error, incomplete(prev))) == 0
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn mask_u32_neon(
+    [mut a, mut b, mut c, mut d]: Block,
+    masked: &[usize],
+    next: &mut usize,
+    base: usize,
+) -> Block {
+    let end = base + 64;
+    #[inline(always)]
+    fn keep(at: usize) -> Block {
+        let p = super::U32_KEEP_MASK[at..at + 64].as_ptr();
+        // SAFETY: NEON is enabled and all four 16-byte loads fit inside U32_KEEP_MASK[at..at+64].
+        unsafe {
+            [
+                vld1q_u8(p),
+                vld1q_u8(p.add(16)),
+                vld1q_u8(p.add(32)),
+                vld1q_u8(p.add(48)),
+            ]
+        }
+    }
+    let at = |offset: usize| end.saturating_sub(offset).min(68);
+    let i = *next;
+    let mut last = masked.get(i).copied().unwrap_or(usize::MAX);
+    let [k0, k1, k2, k3] = keep(at(last));
+    a = vandq_u8(a, k0);
+    b = vandq_u8(b, k1);
+    c = vandq_u8(c, k2);
+    d = vandq_u8(d, k3);
+    let mut j = i + usize::from(last < end);
+    while let Some(&offset) = masked.get(j)
+        && offset < end
+    {
+        let [k0, k1, k2, k3] = keep(at(offset));
+        a = vandq_u8(a, k0);
+        b = vandq_u8(b, k1);
+        c = vandq_u8(c, k2);
+        d = vandq_u8(d, k3);
+        last = offset;
+        j += 1;
+    }
+    let reaches = end.saturating_sub(last).wrapping_sub(1) < 3;
+    *next = j - usize::from(reaches);
+    [a, b, c, d]
+}
+
+/// Validates UTF-8 across the unmasked spans of `data` outside sorted 4-byte
+/// `masked` offsets.
+///
+/// # Safety
+/// The CPU must support NEON.
+#[inline(never)]
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn validate_masked_u32_neon(data: &[u8], masked: &[usize]) -> bool {
+    let (blocks, tail) = data.as_chunks::<64>();
+    let tables = load_tables();
+    let zero = vdupq_n_u8(0);
+    let mut error = zero;
+    let mut prev = zero;
+    let mut next = 0usize;
+    let mut base = 0usize;
+    for block in blocks {
+        let cleared = mask_u32_neon(load(block), masked, &mut next, base);
+        base += 64;
+        if is_ascii(cleared) {
+            error = vorrq_u8(error, incomplete(prev));
+            prev = zero;
+        } else {
+            error = vorrq_u8(error, check_block(prev, cleared, tables));
+            prev = cleared[3];
+        }
+    }
+    if !tail.is_empty() {
+        let cleared = mask_u32_neon(load_tail(tail), masked, &mut next, base);
+        if !is_ascii(cleared) {
+            return vmaxvq_u8(vorrq_u8(error, check_block(prev, cleared, tables))) == 0;
+        }
     }
     vmaxvq_u8(vorrq_u8(error, incomplete(prev))) == 0
 }
