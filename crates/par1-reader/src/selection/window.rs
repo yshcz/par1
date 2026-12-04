@@ -1,18 +1,21 @@
 //! Micro-level bitmask selection ([`WindowSelection`]) and streaming cursors
 //! ([`OwnedSelectionCursor`]) for row-window execution.
 //!
-//! Kept alongside [`RowSelection`] in `selection/`: depends only on `std` and
-//! `arrow_buffer`.
-
 use std::ops::Range;
 
 use arrow_buffer::BooleanBuffer;
 #[cfg(any(test, not(target_endian = "little")))]
-use arrow_buffer::Buffer;
+use par1_ir::Bitmap;
+use par1_ir::Mask;
+use par1_ir::bit::BitChunks;
+#[cfg(any(test, not(target_endian = "little")))]
+use par1_ir::bitmap::BitBufferBuilder;
 #[cfg(target_endian = "little")]
-use arrow_buffer::ToByteSlice;
+use par1_ir::column::Scalar;
+#[cfg(any(test, not(target_endian = "little")))]
+use par1_ir::column::Values;
 
-use super::{RowSelection, RowSelector};
+use super::{RowSelection, RowSelector, mask_from_arrow};
 
 /// Bitmask with the lowest `bits` bits set (`0 < bits < 64`).
 #[inline]
@@ -121,20 +124,26 @@ impl WindowSelection {
         }
     }
 
-    /// Builds a `WindowSelection` from an Arrow [`BooleanBuffer`].
+    /// Adapts an Arrow selection used by legacy decoder tests.
+    #[cfg(test)]
     pub(crate) fn from_boolean_buffer(mask: &BooleanBuffer) -> Self {
+        Self::from_mask(mask_from_arrow(mask))
+    }
+
+    /// Builds a window from the logical bits of a borrowed mask.
+    pub(crate) fn from_mask(mask: Mask<'_>) -> Self {
         let len = mask.len();
         if len == 0 {
             return Self::None(0);
         }
-        let selected = mask.count_set_bits();
+        let selected = mask.valid_count();
         if selected == 0 {
             return Self::None(len);
         }
         if selected == len {
             return Self::All(len);
         }
-        let chunks = mask.bit_chunks();
+        let chunks = BitChunks::new(mask.bytes(), mask.offset(), len);
         let mut words = Vec::with_capacity(len.div_ceil(64));
         words.extend(chunks.iter());
         let rem = chunks.remainder_len();
@@ -198,9 +207,14 @@ impl WindowSelection {
         }
     }
 
+    /// Intersects with a window-local Arrow selection.
+    pub(crate) fn and_mask(&mut self, mask: &BooleanBuffer) {
+        self.and_ir_mask(mask_from_arrow(mask));
+    }
+
     /// Intersects `self` in-place with a window-local `mask` of length
     /// `self.len()`.
-    pub(crate) fn and_mask(&mut self, mask: &BooleanBuffer) {
+    pub(crate) fn and_ir_mask(&mut self, mask: Mask<'_>) {
         assert_eq!(
             mask.len(),
             self.len(),
@@ -209,14 +223,14 @@ impl WindowSelection {
         match self {
             Self::None(_) => {}
             Self::All(_) => {
-                *self = Self::from_boolean_buffer(mask);
+                *self = Self::from_mask(mask);
             }
             Self::Mask {
                 words,
                 len,
                 selected,
             } => {
-                let chunks = mask.bit_chunks();
+                let chunks = BitChunks::new(mask.bytes(), mask.offset(), *len);
                 let mut new_selected = 0usize;
                 for (w, m) in words.iter_mut().zip(chunks.iter()) {
                     *w &= m;
@@ -237,10 +251,15 @@ impl WindowSelection {
         }
     }
 
+    /// Intersects with a rank-relative Arrow selection.
+    pub(crate) fn and_relative(&mut self, relative: &BooleanBuffer) {
+        self.and_ir_relative(mask_from_arrow(relative));
+    }
+
     /// Intersects `self` in-place with `relative`, where `relative` has length
     /// `self.selected_count()` and bit `k` corresponds to the `k`-th currently
     /// selected row of `self`.
-    pub(crate) fn and_relative(&mut self, relative: &BooleanBuffer) {
+    pub(crate) fn and_ir_relative(&mut self, relative: Mask<'_>) {
         assert_eq!(
             relative.len(),
             self.selected_count(),
@@ -249,14 +268,14 @@ impl WindowSelection {
         match self {
             Self::None(_) => {}
             Self::All(_) => {
-                *self = Self::from_boolean_buffer(relative);
+                *self = Self::from_mask(relative);
             }
             Self::Mask {
                 words,
                 len,
                 selected,
             } => {
-                let rel_selected = relative.count_set_bits();
+                let rel_selected = relative.valid_count();
                 if rel_selected == 0 {
                     *self = Self::None(*len);
                     return;
@@ -274,7 +293,7 @@ impl WindowSelection {
                     let mut keep = 0u64;
                     while w != 0 {
                         let bit = w.trailing_zeros();
-                        if relative.value(rel_idx) {
+                        if relative.is_valid(rel_idx) {
                             keep |= 1u64 << bit;
                             new_selected += 1;
                         }
@@ -410,21 +429,32 @@ impl WindowSelection {
         }
     }
 
-    /// Converts this window selection into a [`BooleanBuffer`] of length
-    /// `self.len()`.
+    /// Adapts the packed window for callers still reading Arrow masks.
     #[cfg(any(test, not(target_endian = "little")))]
     pub(crate) fn to_boolean_buffer(&self) -> BooleanBuffer {
-        match self {
-            Self::All(n) => BooleanBuffer::new_set(*n),
-            Self::None(n) => BooleanBuffer::new_unset(*n),
-            Self::Mask { words, len, .. } => {
-                let mut bytes = Vec::with_capacity(words.len() * 8);
-                for &w in words {
-                    bytes.extend_from_slice(&w.to_le_bytes());
-                }
-                BooleanBuffer::new(Buffer::from_vec(bytes), 0, *len)
+        super::bitmap_to_arrow(self.to_mask())
+    }
+
+    /// Packs the window in little-endian bit order on any target.
+    #[cfg(any(test, not(target_endian = "little")))]
+    pub(crate) fn to_mask(&self) -> Bitmap {
+        let bytes = match self {
+            Self::All(n) | Self::None(n) => {
+                let mut builder = BitBufferBuilder::new(*n);
+                builder.append_n(*n, matches!(self, Self::All(_)));
+                builder.into_vec()
             }
-        }
+            Self::Mask { words, .. } => {
+                let mut bytes = Vec::with_capacity(words.len() * 8);
+                for &word in words {
+                    bytes.extend_from_slice(&word.to_le_bytes());
+                }
+                bytes.truncate(self.len().div_ceil(8));
+                bytes
+            }
+        };
+        Bitmap::new_trusted(Values::Owned(bytes), 0, self.len(), self.selected_count())
+            .expect("window fits its bitmap")
     }
 
     /// Returns a window of the same length keeping only selected rows in
@@ -514,11 +544,12 @@ pub(crate) struct MaskSlice<'a> {
 }
 
 impl MaskSlice<'_> {
-    /// Views these native words in Arrow's little-endian bit order.
+    /// Borrows the words directly on targets where native byte order matches
+    /// the little-endian bitmap layout.
     #[cfg(target_endian = "little")]
     #[inline]
-    pub(crate) fn bit_chunks(&self) -> par1_ir::bit::BitChunks<'_> {
-        par1_ir::bit::BitChunks::new(self.words.to_byte_slice(), self.bit_offset, self.len)
+    pub(crate) fn bit_chunks(&self) -> BitChunks<'_> {
+        BitChunks::new(Scalar::as_bytes(self.words), self.bit_offset, self.len)
     }
 
     /// Total rows in this slice.
