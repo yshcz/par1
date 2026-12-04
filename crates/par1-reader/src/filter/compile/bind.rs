@@ -2,6 +2,7 @@
 //! column types (booleans, integers, dates, decimals, and byte arrays).
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
@@ -9,6 +10,7 @@ use par1_format::types::Type as PhysicalType;
 use par1_ir::column::Int256;
 use par1_ir::schema::{DataType, IntervalUnit};
 
+use super::super::pattern::{CompiledContains, LoweredLike, compile_like};
 use super::super::{ColumnPredicate, ScalarValue};
 use super::bind_float::{bind_float16, bind_float32, bind_float64};
 use super::{BytesPred, MS_PER_DAY, OrdPred, TypedPredicate};
@@ -188,16 +190,18 @@ pub(super) fn bind_predicate(
             |v| v,
             TypedPredicate::Decimal256,
         ),
-        DataType::Utf8
-        | DataType::LargeUtf8
-        | DataType::Utf8View
-        | DataType::Binary
-        | DataType::LargeBinary
-        | DataType::BinaryView => bind_bytes(predicate, null_allowed, None),
-        DataType::FixedSizeBinary(width) => {
-            bind_bytes(predicate, null_allowed, usize::try_from(*width).ok())
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            bind_bytes(predicate, null_allowed, None, true)
         }
-        DataType::Interval(IntervalUnit::DayTime) => bind_bytes(predicate, null_allowed, Some(8)),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+            bind_bytes(predicate, null_allowed, None, false)
+        }
+        DataType::FixedSizeBinary(width) => {
+            bind_bytes(predicate, null_allowed, usize::try_from(*width).ok(), false)
+        }
+        DataType::Interval(IntervalUnit::DayTime) => {
+            bind_bytes(predicate, null_allowed, Some(8), false)
+        }
         other => Err(ParquetError::InvalidInput(format!(
             "ColumnPredicate is not supported for column type {other:?}"
         ))),
@@ -265,11 +269,14 @@ fn bind_bool(predicate: &ColumnPredicate, null_allowed: bool) -> Result<TypedPre
                 _ => unreachable!(),
             }
         }
-        ColumnPredicate::StartsWith(_) | ColumnPredicate::EndsWith(_) => {
-            Err(ParquetError::InvalidInput(
-                "StartsWith/EndsWith is only valid on string or binary columns".to_string(),
-            ))
-        }
+        ColumnPredicate::StartsWith(_)
+        | ColumnPredicate::EndsWith(_)
+        | ColumnPredicate::Contains(_)
+        | ColumnPredicate::NotContains(_)
+        | ColumnPredicate::Like { .. } => Err(ParquetError::InvalidInput(
+            "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
+                .to_string(),
+        )),
         ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
     }
 }
@@ -363,11 +370,14 @@ fn bind_int_domain<T: Ord + Copy>(
             Ok(OrdPred::of_set(vals, negated)
                 .map_or_else(|| null_fold_no_points(negated, null_allowed), wrap))
         }
-        ColumnPredicate::StartsWith(_) | ColumnPredicate::EndsWith(_) => {
-            Err(ParquetError::InvalidInput(
-                "StartsWith/EndsWith is only valid on string or binary columns".to_string(),
-            ))
-        }
+        ColumnPredicate::StartsWith(_)
+        | ColumnPredicate::EndsWith(_)
+        | ColumnPredicate::Contains(_)
+        | ColumnPredicate::NotContains(_)
+        | ColumnPredicate::Like { .. } => Err(ParquetError::InvalidInput(
+            "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
+                .to_string(),
+        )),
         ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
     }
 }
@@ -466,17 +476,20 @@ fn bind_date64_from_days(
                 TypedPredicate::Date64FromDays,
             ))
         }
-        ColumnPredicate::StartsWith(_) | ColumnPredicate::EndsWith(_) => {
-            Err(ParquetError::InvalidInput(
-                "StartsWith/EndsWith is only valid on string or binary columns".to_string(),
-            ))
-        }
+        ColumnPredicate::StartsWith(_)
+        | ColumnPredicate::EndsWith(_)
+        | ColumnPredicate::Contains(_)
+        | ColumnPredicate::NotContains(_)
+        | ColumnPredicate::Like { .. } => Err(ParquetError::InvalidInput(
+            "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
+                .to_string(),
+        )),
         ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
     }
 }
 
 // ---------------------------------------------------------------------------
-// Float16 / Float32 / Float64 binding (SQL float semantics, exact f16/f32 rounding)
+// Decimal32 / 64 / 128 / 256 binding (Int32/64/128 + signed BE Bytes, b"" == 0)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecimalScalar {
@@ -600,11 +613,14 @@ fn bind_decimal_domain<T: Ord + Copy>(
             Ok(OrdPred::of_set(vals, negated)
                 .map_or_else(|| null_fold_no_points(negated, null_allowed), wrap))
         }
-        ColumnPredicate::StartsWith(_) | ColumnPredicate::EndsWith(_) => {
-            Err(ParquetError::InvalidInput(
-                "StartsWith/EndsWith is only valid on string or binary columns".to_string(),
-            ))
-        }
+        ColumnPredicate::StartsWith(_)
+        | ColumnPredicate::EndsWith(_)
+        | ColumnPredicate::Contains(_)
+        | ColumnPredicate::NotContains(_)
+        | ColumnPredicate::Like { .. } => Err(ParquetError::InvalidInput(
+            "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
+                .to_string(),
+        )),
         ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
     }
 }
@@ -625,6 +641,7 @@ fn bind_bytes(
     predicate: &ColumnPredicate,
     null_allowed: bool,
     fixed_width: Option<usize>,
+    utf8: bool,
 ) -> Result<TypedPredicate> {
     match predicate {
         ColumnPredicate::Eq(s) => {
@@ -708,9 +725,95 @@ fn bind_bytes(
                 Ok(TypedPredicate::Bytes(BytesPred::EndsWith(suffix.clone())))
             }
         }
+        ColumnPredicate::Contains(needle) => {
+            if needle.is_empty() {
+                Ok(null_fold_non_null_tautology(null_allowed))
+            } else if fixed_width.is_some_and(|w| needle.len() > w) {
+                Ok(null_fold_empty(null_allowed))
+            } else {
+                Ok(TypedPredicate::Bytes(BytesPred::Contains(
+                    CompiledContains::new(needle.clone()),
+                )))
+            }
+        }
+        ColumnPredicate::NotContains(needle) => {
+            if needle.is_empty() {
+                Ok(null_fold_empty(null_allowed))
+            } else if fixed_width.is_some_and(|w| needle.len() > w) {
+                Ok(null_fold_non_null_tautology(null_allowed))
+            } else {
+                Ok(TypedPredicate::Bytes(BytesPred::NotContains(
+                    CompiledContains::new(needle.clone()),
+                )))
+            }
+        }
+        ColumnPredicate::Like {
+            pattern,
+            escape,
+            negated,
+        } => {
+            let negated = *negated;
+            match compile_like(pattern, *escape, negated, utf8)? {
+                LoweredLike::MatchAll => Ok(if negated {
+                    null_fold_empty(null_allowed)
+                } else {
+                    null_fold_non_null_tautology(null_allowed)
+                }),
+                LoweredLike::Exact(b) => {
+                    if fixed_width.is_some_and(|w| b.len() != w) {
+                        Ok(if negated {
+                            null_fold_non_null_tautology(null_allowed)
+                        } else {
+                            null_fold_empty(null_allowed)
+                        })
+                    } else if negated {
+                        Ok(TypedPredicate::Bytes(BytesPred::NotEq(b)))
+                    } else {
+                        Ok(TypedPredicate::Bytes(BytesPred::Eq(b)))
+                    }
+                }
+                LoweredLike::Prefix(prefix) => {
+                    debug_assert!(!negated && !prefix.is_empty());
+                    if fixed_width.is_some_and(|w| prefix.len() > w) {
+                        Ok(null_fold_empty(null_allowed))
+                    } else {
+                        Ok(TypedPredicate::Bytes(BytesPred::StartsWith(prefix)))
+                    }
+                }
+                LoweredLike::Suffix(suffix) => {
+                    debug_assert!(!negated && !suffix.is_empty());
+                    if fixed_width.is_some_and(|w| suffix.len() > w) {
+                        Ok(null_fold_empty(null_allowed))
+                    } else {
+                        Ok(TypedPredicate::Bytes(BytesPred::EndsWith(suffix)))
+                    }
+                }
+                LoweredLike::Substring(compiled) => {
+                    if fixed_width.is_some_and(|w| compiled.needle.len() > w) {
+                        Ok(if negated {
+                            null_fold_non_null_tautology(null_allowed)
+                        } else {
+                            null_fold_empty(null_allowed)
+                        })
+                    } else if negated {
+                        Ok(TypedPredicate::Bytes(BytesPred::NotContains(compiled)))
+                    } else {
+                        Ok(TypedPredicate::Bytes(BytesPred::Contains(compiled)))
+                    }
+                }
+                LoweredLike::General(compiled) => {
+                    if fixed_width.is_some_and(|w| !compiled.can_match_fixed_width(w)) {
+                        Ok(if negated {
+                            null_fold_non_null_tautology(null_allowed)
+                        } else {
+                            null_fold_empty(null_allowed)
+                        })
+                    } else {
+                        Ok(TypedPredicate::Bytes(BytesPred::Like(Arc::new(compiled))))
+                    }
+                }
+            }
+        }
         ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Same-column discrete OrdPred intersection

@@ -20,6 +20,7 @@ use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_ir::column::Int256;
 use par1_ir::schema::{DataType, LossyTarget};
 
+use super::pattern::{CompiledContains, CompiledLike};
 use super::{
     ColumnPredicate, DynamicColumnFilter, Filter, FilterOrder, IrBatchEvaluator, IrColumnEvaluator,
 };
@@ -141,7 +142,7 @@ impl<T> OrdPred<T> {
     /// `x IN values`, or `x NOT IN values` when `negated`, of sorted and
     /// deduplicated `values`: an `Eq` or `NotEq` of one value, and `None` of
     /// no value (see [`null_fold_no_points`]).
-    fn of_set(mut values: Vec<T>, negated: bool) -> Option<Self> {
+    pub(super) fn of_set(mut values: Vec<T>, negated: bool) -> Option<Self> {
         Some(match (values.len(), negated) {
             (0, _) => return None,
             (1, false) => Self::Eq(values.pop()?),
@@ -193,7 +194,7 @@ impl<T> FloatPred<T> {
     /// `x IN values`, or `x NOT IN values` when `negated`, of sorted and
     /// deduplicated `values`: an `Eq` or `NotEq` of one value, and `None` of
     /// no value (see [`null_fold_no_points`]).
-    fn of_set(mut values: Vec<T>, negated: bool) -> Option<Self> {
+    pub(super) fn of_set(mut values: Vec<T>, negated: bool) -> Option<Self> {
         Some(match (values.len(), negated) {
             (0, _) => return None,
             (1, false) => Self::Eq(values.pop()?),
@@ -236,11 +237,18 @@ pub(crate) enum BytesPred {
     StartsWith(Bytes),
     /// `x.ends_with(suffix)` (non-empty suffix).
     EndsWith(Bytes),
+    /// `x` contains `needle` (non-empty needle).
+    Contains(CompiledContains),
+    /// `x` does not contain `needle` (non-empty needle).
+    NotContains(CompiledContains),
+    /// General SQL `LIKE` / `NOT LIKE` pattern that did not fold to an exact,
+    /// prefix, suffix, or substring predicate.
+    Like(Arc<CompiledLike>),
 }
 
 impl BytesPred {
     /// [`OrdPred::of_set`] of byte strings.
-    fn of_set(mut values: Vec<Bytes>, negated: bool) -> Option<Self> {
+    pub(super) fn of_set(mut values: Vec<Bytes>, negated: bool) -> Option<Self> {
         Some(match (values.len(), negated) {
             (0, _) => return None,
             (1, false) => Self::Eq(values.pop()?),
@@ -362,19 +370,6 @@ impl CompiledColumnPredicate {
             TypedPredicate::AlwaysTrue | TypedPredicate::IsNull => true,
             TypedPredicate::AlwaysFalse | TypedPredicate::IsNotNull => false,
             _ => self.null_allowed,
-        }
-    }
-
-    pub(super) fn folded(
-        target: ResolvedTarget,
-        predicate: TypedPredicate,
-        null_allowed: bool,
-    ) -> Self {
-        Self {
-            target,
-            predicate,
-            null_allowed,
-            capabilities: PruningCapabilities::NONE,
         }
     }
 }
@@ -676,6 +671,3 @@ fn merge_static(filters: &[CompiledFilter], skip: &[bool]) -> Vec<CompiledColumn
     }
     out
 }
-
-// ---------------------------------------------------------------------------
-// Target resolution & nested target policy

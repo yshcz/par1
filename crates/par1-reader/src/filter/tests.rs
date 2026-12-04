@@ -13,7 +13,7 @@ use par1_ir::schema::{DataType, Field, FieldMatching, Schema, TimeUnit};
 use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls};
 
 use super::compile::{
-    CompileContext, CompiledFilter, CompiledFilters, F16, MS_PER_DAY_I64, OrdPred,
+    BytesPred, CompileContext, CompiledFilter, CompiledFilters, F16, MS_PER_DAY_I64, OrdPred,
     PruningCapabilities, TypedPredicate, compile_column_predicate, find_struct_leaf,
     resolve_target,
 };
@@ -1658,4 +1658,276 @@ fn range_validates_upper_even_when_lower_folds_empty() {
     let merged = eq_10.intersect(&range_0_20).unwrap();
     assert_eq!(merged.predicate, TypedPredicate::Int32(OrdPred::Eq(10)));
     assert!(merged.capabilities.can_prune_bloom);
+}
+
+#[test]
+fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
+    let (descr, mapping) = make_schema(vec![
+        prim(
+            "s",
+            Repetition::OPTIONAL,
+            PhysicalType::BYTE_ARRAY,
+            Some(LogicalType::String),
+            None,
+            None,
+            None,
+        ),
+        prim(
+            "b",
+            Repetition::OPTIONAL,
+            PhysicalType::BYTE_ARRAY,
+            None,
+            None,
+            None,
+            None,
+        ),
+        prim(
+            "fx",
+            Repetition::OPTIONAL,
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            None,
+            None,
+            Some(4),
+            None,
+        ),
+        prim(
+            "i",
+            Repetition::OPTIONAL,
+            PhysicalType::INT32,
+            None,
+            None,
+            None,
+            None,
+        ),
+    ]);
+    let ctx = CompileContext {
+        parquet_schema: &descr,
+        mapping: &mapping,
+        utf8_replace: false,
+    };
+
+    let t_s = resolve_target(&ctx, &ColumnTarget::Name("s".into())).unwrap();
+    let t_b = resolve_target(&ctx, &ColumnTarget::Name("b".into())).unwrap();
+    let t_fx = resolve_target(&ctx, &ColumnTarget::Name("fx".into())).unwrap();
+    let t_i = resolve_target(&ctx, &ColumnTarget::Name("i".into())).unwrap();
+
+    // Empty Contains / NotContains fold to IsNotNull / AlwaysTrue / AlwaysFalse / IsNull.
+    let c_empty = compile_column_predicate(
+        &t_s,
+        descr.column(t_s.leaf),
+        false,
+        &ColumnPredicate::Contains(Bytes::new()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(c_empty.predicate, TypedPredicate::IsNotNull);
+
+    let nc_empty = compile_column_predicate(
+        &t_s,
+        descr.column(t_s.leaf),
+        false,
+        &ColumnPredicate::NotContains(Bytes::new()),
+        true,
+    )
+    .unwrap();
+    assert_eq!(nc_empty.predicate, TypedPredicate::IsNull);
+
+    // LIKE '%google%' -> Contains("google") with value pruning disabled.
+    let like_contains = compile_column_predicate(
+        &t_s,
+        descr.column(t_s.leaf),
+        false,
+        &ColumnPredicate::Like {
+            pattern: Bytes::from_static(b"%google%"),
+            escape: Some(b'\\'),
+            negated: false,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(matches!(
+        like_contains.predicate,
+        TypedPredicate::Bytes(BytesPred::Contains(ref c)) if c.needle.as_ref() == b"google"
+    ));
+    assert_eq!(like_contains.capabilities, PruningCapabilities::NONE);
+
+    // NOT LIKE '%google%' -> NotContains("google") with value pruning disabled.
+    let nlike_contains = compile_column_predicate(
+        &t_s,
+        descr.column(t_s.leaf),
+        false,
+        &ColumnPredicate::Like {
+            pattern: Bytes::from_static(b"%google%"),
+            escape: Some(b'\\'),
+            negated: true,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(matches!(
+        nlike_contains.predicate,
+        TypedPredicate::Bytes(BytesPred::NotContains(ref c)) if c.needle.as_ref() == b"google"
+    ));
+    assert_eq!(nlike_contains.capabilities, PruningCapabilities::NONE);
+
+    // LIKE 'abc%' lowers to StartsWith with order pruning preserved.
+    let like_prefix = compile_column_predicate(
+        &t_s,
+        descr.column(t_s.leaf),
+        false,
+        &ColumnPredicate::Like {
+            pattern: Bytes::from_static(b"abc%"),
+            escape: Some(b'\\'),
+            negated: false,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        like_prefix.predicate,
+        TypedPredicate::Bytes(BytesPred::StartsWith(Bytes::from_static(b"abc")))
+    );
+    assert!(like_prefix.capabilities.can_prune_stats_order);
+
+    // LIKE 'exact' lowers to Eq with full eq + order + bloom pruning.
+    let like_exact = compile_column_predicate(
+        &t_s,
+        descr.column(t_s.leaf),
+        false,
+        &ColumnPredicate::Like {
+            pattern: Bytes::from_static(b"exact"),
+            escape: Some(b'\\'),
+            negated: false,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        like_exact.predicate,
+        TypedPredicate::Bytes(BytesPred::Eq(Bytes::from_static(b"exact")))
+    );
+    assert!(like_exact.capabilities.can_prune_stats_eq);
+    assert!(like_exact.capabilities.can_prune_bloom);
+
+    // FixedSizeBinary folds impossible widths.
+    let fx_too_long = compile_column_predicate(
+        &t_fx,
+        descr.column(t_fx.leaf),
+        false,
+        &ColumnPredicate::Contains(Bytes::from_static(b"12345")),
+        false,
+    )
+    .unwrap();
+    assert_eq!(fx_too_long.predicate, TypedPredicate::AlwaysFalse);
+
+    let fx_not_too_long = compile_column_predicate(
+        &t_fx,
+        descr.column(t_fx.leaf),
+        false,
+        &ColumnPredicate::NotContains(Bytes::from_static(b"12345")),
+        false,
+    )
+    .unwrap();
+    assert_eq!(fx_not_too_long.predicate, TypedPredicate::IsNotNull);
+
+    // Binary allows arbitrary raw bytes in LIKE; UTF-8 rejects invalid UTF-8 pattern.
+    assert!(
+        compile_column_predicate(
+            &t_b,
+            descr.column(t_b.leaf),
+            false,
+            &ColumnPredicate::Like {
+                pattern: Bytes::from_static(b"%\xff_%"),
+                escape: None,
+                negated: false,
+            },
+            false,
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        compile_column_predicate(
+            &t_s,
+            descr.column(t_s.leaf),
+            false,
+            &ColumnPredicate::Like {
+                pattern: Bytes::from_static(b"%\xff%"),
+                escape: Some(b'\\'),
+                negated: false,
+            },
+            false,
+        ),
+        Err(ParquetError::InvalidInput(_))
+    ));
+
+    // Non-bytes columns reject Contains / NotContains / Like.
+    for pred in [
+        ColumnPredicate::Contains(Bytes::from_static(b"a")),
+        ColumnPredicate::NotContains(Bytes::from_static(b"a")),
+        ColumnPredicate::Like {
+            pattern: Bytes::from_static(b"%a%"),
+            escape: Some(b'\\'),
+            negated: false,
+        },
+    ] {
+        assert!(matches!(
+            compile_column_predicate(&t_i, descr.column(t_i.leaf), false, &pred, false),
+            Err(ParquetError::InvalidInput(_))
+        ));
+    }
+
+    // FixedSizeBinary(4) LIKE lowering & impossible-width folding.
+    let fx_like = |pattern: &'static [u8], escape: Option<u8>, negated: bool| {
+        compile_column_predicate(
+            &t_fx,
+            descr.column(t_fx.leaf),
+            false,
+            &ColumnPredicate::Like {
+                pattern: Bytes::from_static(pattern),
+                escape,
+                negated,
+            },
+            false,
+        )
+        .unwrap()
+        .predicate
+    };
+    assert_eq!(
+        fx_like(b"abcd", Some(b'\\'), false),
+        TypedPredicate::Bytes(BytesPred::Eq(Bytes::from_static(b"abcd")))
+    );
+    assert_eq!(
+        fx_like(b"abc", Some(b'\\'), false),
+        TypedPredicate::AlwaysFalse
+    );
+    assert_eq!(
+        fx_like(b"abc", Some(b'\\'), true),
+        TypedPredicate::IsNotNull
+    );
+    assert_eq!(
+        fx_like(b"ab%", Some(b'\\'), false),
+        TypedPredicate::Bytes(BytesPred::StartsWith(Bytes::from_static(b"ab")))
+    );
+    assert_eq!(
+        fx_like(b"abcde%", Some(b'\\'), false),
+        TypedPredicate::AlwaysFalse
+    );
+    assert_eq!(
+        fx_like(b"%cd", Some(b'\\'), false),
+        TypedPredicate::Bytes(BytesPred::EndsWith(Bytes::from_static(b"cd")))
+    );
+    assert_eq!(
+        fx_like(b"%abcde", Some(b'\\'), false),
+        TypedPredicate::AlwaysFalse
+    );
+    assert_eq!(fx_like(b"a_b", None, false), TypedPredicate::AlwaysFalse);
+    assert_eq!(fx_like(b"a_b", None, true), TypedPredicate::IsNotNull);
+    assert!(matches!(
+        fx_like(b"a_cd", None, false),
+        TypedPredicate::Bytes(BytesPred::Like(_))
+    ));
+    assert!(matches!(
+        fx_like(b"%_%", None, false),
+        TypedPredicate::Bytes(BytesPred::Like(_))
+    ));
 }

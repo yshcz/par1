@@ -13,6 +13,9 @@ use super::{
     TypedPredicate,
 };
 
+// ---------------------------------------------------------------------------
+// Target resolution & nested target policy
+
 /// Resolves `target` against `ctx`, rejecting missing/ambiguous targets and
 /// repeated leaves (`max_rep_level > 0`) with [`ParquetError::InvalidInput`].
 pub(crate) fn resolve_target(
@@ -323,7 +326,10 @@ fn compute_capabilities(
     // Predicate-specific restrictions on byte predicates.
     if let TypedPredicate::Bytes(bp) = typed {
         match bp {
-            BytesPred::EndsWith(_) => {
+            BytesPred::EndsWith(_)
+            | BytesPred::Contains(_)
+            | BytesPred::NotContains(_)
+            | BytesPred::Like(_) => {
                 return PruningCapabilities::NONE;
             }
             BytesPred::StartsWith(_) => {

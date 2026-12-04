@@ -333,12 +333,69 @@ fn scale_ord_pred_days_to_ms(pred: &OrdPred<i32>) -> OrdPred<i64> {
     }
 }
 
+/// Packs 64 `0`/`1` flags into a 64-bit little-endian bitmask.
+#[inline]
+pub(crate) fn pack_flags64(flags: &[u8; 64]) -> u64 {
+    debug_assert!(flags.iter().all(|&b| b <= 1));
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{
+            __m128i, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_setzero_si128,
+        };
+        // SAFETY: SSE2 is baseline on x86_64 and `flags` is 64 readable bytes;
+        // `_mm_loadu_si128` permits unaligned loads.
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "_mm_loadu_si128 explicitly supports unaligned addresses"
+        )]
+        unsafe {
+            let zero = _mm_setzero_si128();
+            let ptr = flags.as_ptr().cast::<__m128i>();
+            let m0 = _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128(ptr), zero)) as u32 as u64;
+            let m1 =
+                _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128(ptr.add(1)), zero)) as u32 as u64;
+            let m2 =
+                _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128(ptr.add(2)), zero)) as u32 as u64;
+            let m3 =
+                _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128(ptr.add(3)), zero)) as u32 as u64;
+            m0 | (m1 << 16) | (m2 << 32) | (m3 << 48)
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        pack_flags64_portable(flags)
+    }
+}
+
+#[cfg(any(test, not(target_arch = "x86_64")))]
+#[inline]
+fn pack_flags64_portable(flags: &[u8; 64]) -> u64 {
+    const MAGIC: u64 = 0x0102_0408_1020_4080;
+    let mut word = 0u64;
+    let (chunks, _) = flags.as_chunks::<8>();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let bits = u64::from_le_bytes(*chunk).wrapping_mul(MAGIC) >> 56;
+        word |= bits << (i * 8);
+    }
+    word
+}
+
+#[inline]
+fn comparison_word64<T: Copy>(block: &[T; 64], matches: &impl Fn(T) -> bool) -> u64 {
+    let mut flags = [0u8; 64];
+    for (flag, &v) in flags.iter_mut().zip(block.iter()) {
+        *flag = u8::from(matches(v));
+    }
+    pack_flags64(&flags)
+}
+
 #[inline]
 fn comparison_word<T: Copy>(values: &[T], matches: &impl Fn(T) -> bool) -> u64 {
-    values
-        .iter()
-        .enumerate()
-        .fold(0, |word, (i, &v)| word | (u64::from(matches(v)) << i))
+    let mut flags = [0u8; 64];
+    for (flag, &v) in flags.iter_mut().zip(values.iter()) {
+        *flag = u8::from(matches(v));
+    }
+    pack_flags64(&flags)
 }
 
 #[inline]
@@ -390,7 +447,7 @@ fn compare_words<T: Copy>(
         values.len(),
         blocks
             .iter()
-            .map(|block| comparison_word(block, &matches))
+            .map(|block| comparison_word64(block, &matches))
             .chain((!tail.is_empty()).then(|| comparison_word(tail, &matches))),
     )
 }
@@ -446,13 +503,15 @@ fn eval_offsets<O: Copy + PartialEq + TryInto<usize>>(
             len,
             (0..len).step_by(64).map(|start| {
                 let end = (start + 64).min(len);
-                starts[start..end]
-                    .iter()
+                let mut flags = [0u8; 64];
+                for ((flag, lo), hi) in flags
+                    .iter_mut()
+                    .zip(&starts[start..end])
                     .zip(&ends[start..end])
-                    .enumerate()
-                    .fold(0, |w, (i, (lo, hi))| {
-                        w | (u64::from((lo == hi) == want_empty) << i)
-                    })
+                {
+                    *flag = u8::from((lo == hi) == want_empty);
+                }
+                pack_flags64(&flags)
             }),
         ));
     }
@@ -530,6 +589,9 @@ fn eval_bytes<T: AsRef<[u8]>>(
         BytesPred::NotEq(rhs) => compare!(|b: &[u8]| b != rhs.as_ref()),
         BytesPred::StartsWith(prefix) => compare!(|b: &[u8]| b.starts_with(prefix)),
         BytesPred::EndsWith(suffix) => compare!(|b: &[u8]| b.ends_with(suffix)),
+        BytesPred::Contains(c) => compare!(|b: &[u8]| c.matches(b)),
+        BytesPred::NotContains(c) => compare!(|b: &[u8]| !c.matches(b)),
+        BytesPred::Like(like) => compare!(|b: &[u8]| like.matches(b)),
         BytesPred::In(set) => {
             compare!(|b: &[u8]| set.binary_search_by(|v| v.as_ref().cmp(b)).is_ok())
         }
@@ -667,9 +729,16 @@ fn eval_predicate(
                 return Ok(valid.apply(len, std::iter::repeat(pass)));
             }
             let values = values.bytes();
+            let total_end = offset
+                .checked_add(len)
+                .and_then(|end_row| end_row.checked_mul(*width))
+                .ok_or_else(layout_error)?;
+            if total_end > values.len() {
+                return Err(layout_error());
+            }
             eval_bytes(len, valid, p, |i| {
                 let at = (offset + i) * width;
-                Ok(&values[at..at + width])
+                values.get(at..at + width).ok_or_else(layout_error)
             })?
         }
         (P::Bytes(p), C::DayTime(v)) => {
@@ -1245,5 +1314,28 @@ mod tests {
         let batch = IrBatch::with_schema(Schema::new(vec![]), vec![], 2).unwrap();
         let short = |_: &IrBatch| Ok(constant(1, true));
         assert!(eval_batch_evaluator(&batch, &short).is_err());
+    }
+
+    #[test]
+    fn pack_flags64_matches_bit_by_bit() {
+        for byte in 0u8..=255 {
+            let mut flags = [0u8; 64];
+            let mut expected = 0u64;
+            for (i, flag) in flags.iter_mut().enumerate() {
+                let b = (byte >> (i % 8)) & 1;
+                *flag = b;
+                expected |= u64::from(b) << i;
+            }
+            assert_eq!(pack_flags64(&flags), expected, "byte={byte:#04x}");
+            assert_eq!(pack_flags64_portable(&flags), expected, "byte={byte:#04x}");
+        }
+        // Single-bit positions and alternating patterns.
+        for bit in 0..64 {
+            let mut flags = [0u8; 64];
+            flags[bit] = 1;
+            let expected = 1u64 << bit;
+            assert_eq!(pack_flags64(&flags), expected, "bit={bit}");
+            assert_eq!(pack_flags64_portable(&flags), expected, "bit={bit}");
+        }
     }
 }

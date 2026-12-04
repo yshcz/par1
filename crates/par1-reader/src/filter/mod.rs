@@ -16,6 +16,7 @@
 
 pub(crate) mod compile;
 pub(crate) mod eval;
+pub(crate) mod pattern;
 
 #[cfg(test)]
 mod tests;
@@ -104,6 +105,26 @@ pub enum ColumnPredicate {
     StartsWith(Bytes),
     /// The bytes of the value end with these.
     EndsWith(Bytes),
+    /// The bytes of the value contain this substring.
+    Contains(Bytes),
+    /// The bytes of the value do not contain this substring.
+    NotContains(Bytes),
+    /// The value matches (or, when `negated`, does not match) a SQL `LIKE`
+    /// pattern where `%` matches zero or more elements, `_` matches one
+    /// Unicode scalar value on UTF-8 columns or one byte on binary columns,
+    /// and an optional `escape` byte quotes the following element.
+    ///
+    /// UTF-8 columns require an ASCII `escape` byte (`< 0x80`); binary columns
+    /// accept any byte. A trailing `escape` byte at the end of `pattern`
+    /// matches itself literally.
+    Like {
+        /// Raw pattern bytes.
+        pattern: Bytes,
+        /// Optional escape byte (for example, `Some(b'\\')`).
+        escape: Option<u8>,
+        /// Whether the match result is inverted (`NOT LIKE`).
+        negated: bool,
+    },
 }
 
 /// An opaque predicate on a native column. The type is the resolved field
