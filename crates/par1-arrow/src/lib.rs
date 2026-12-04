@@ -14,6 +14,10 @@ pub mod nested;
 pub mod schema;
 
 #[cfg(test)]
+#[path = "writer/input.rs"]
+mod input;
+
+#[cfg(test)]
 mod arrow_to_ir;
 #[cfg(test)]
 mod convert;
