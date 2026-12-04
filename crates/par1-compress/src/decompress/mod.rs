@@ -15,6 +15,8 @@ mod brotli;
 mod gzip;
 #[cfg(feature = "lz4")]
 mod lz4;
+#[cfg(feature = "snap")]
+mod snappy;
 #[cfg(feature = "zstd")]
 mod zstd;
 
@@ -34,7 +36,7 @@ mod tests;
 ///
 /// | codec     | writes the page into the destination           | allocates per call        |
 /// |-----------|------------------------------------------------|---------------------------|
-/// | `SNAPPY`  | after zero-filling it                          | nothing                   |
+/// | `SNAPPY`  | uninitialised, no zero-fill                    | nothing                   |
 /// | `ZSTD`    | uninitialised, no zero-fill                    | nothing after warm-up     |
 /// | `LZ4_RAW` | after zero-filling it                          | nothing                   |
 /// | `LZ4`     | after zero-filling it                          | nothing                   |
@@ -43,9 +45,10 @@ mod tests;
 ///
 /// The zero-fill covers only the bytes past the high-water mark of a
 /// [`SegmentBuf`], and none of an initialized `&mut [u8]` given to
-/// [`Self::decompress_into`]. It is unavoidable in safe code: `snap`,
-/// `lz4_flex` and `brotli` only write into `&mut [u8]`. zstd and `flate2`'s
-/// `decompress_uninit` write into uninitialised memory.
+/// [`Self::decompress_into`]. It is unavoidable in safe code: `lz4_flex`
+/// and `brotli` only write into `&mut [u8]`. zstd, `flate2`'s
+/// `decompress_uninit` and this crate's Snappy decoder write into
+/// uninitialised memory.
 ///
 /// [^miniz]: With miniz_oxide as its backend, `flate2`'s
 /// `decompress_uninit` zero-fills all the output space of every call; the
@@ -100,7 +103,7 @@ pub struct Decompressor {
 
 enum Codec {
     #[cfg(feature = "snap")]
-    Snappy(snap::raw::Decoder),
+    Snappy,
     #[cfg(feature = "zstd")]
     Zstd(::zstd::bulk::Decompressor<'static>),
     #[cfg(feature = "lz4")]
@@ -293,7 +296,7 @@ impl Decompressor {
 
         let recorded: std::result::Result<(), String> = match self.inner {
             #[cfg(feature = "snap")]
-            Codec::Snappy(_) => check_snappy_len(input, len),
+            Codec::Snappy => check_snappy_len(input, len),
             #[cfg(feature = "zstd")]
             Codec::Zstd(_) => zstd::check_zstd_len(input, len),
             #[cfg(feature = "lz4")]
@@ -319,7 +322,7 @@ impl Decompressor {
         match self.inner {
             // A copy of at most 64 bytes takes at least 3 bytes.
             #[cfg(feature = "snap")]
-            Codec::Snappy(_) => Some(22),
+            Codec::Snappy => Some(22),
             // A block of at most 128 KiB takes at least 4 bytes (an RLE
             // block); zstd rejects longer blocks.
             #[cfg(feature = "zstd")]
@@ -338,7 +341,7 @@ impl Decompressor {
     }
 
     #[cfg_attr(
-        not(any(feature = "snap", feature = "zstd", feature = "flate2")),
+        not(any(feature = "zstd", feature = "flate2")),
         expect(
             clippy::needless_pass_by_ref_mut,
             reason = "the enabled codecs keep no state between pages"
@@ -353,7 +356,7 @@ impl Decompressor {
 
         let result: std::result::Result<(), String> = match self.inner {
             #[cfg(feature = "snap")]
-            Codec::Snappy(ref mut decoder) => decompress_snappy(decoder, input, dst),
+            Codec::Snappy => decompress_snappy(input, dst),
             #[cfg(feature = "zstd")]
             Codec::Zstd(ref mut context) => zstd::decompress_zstd(context, input, dst),
             #[cfg(feature = "lz4")]
@@ -443,19 +446,14 @@ impl<'a> Dst<'a> {
     /// # Safety
     ///
     /// The first `n` bytes must be initialized.
-    #[cfg(any(feature = "zstd", feature = "flate2"))]
+    #[cfg(any(feature = "snap", feature = "zstd", feature = "flate2"))]
     unsafe fn assume_init(&mut self, n: usize) {
         self.init = self.init.max(n.min(self.buf.len()));
     }
 
     /// The first `n` bytes (at most the length), zero-filling those not yet
     /// initialized.
-    #[cfg(any(
-        feature = "snap",
-        feature = "lz4",
-        feature = "flate2",
-        feature = "brotli"
-    ))]
+    #[cfg(any(feature = "lz4", feature = "flate2", feature = "brotli"))]
     fn init_to(&mut self, n: usize) -> &mut [u8] {
         let n = n.min(self.buf.len());
         if self.init < n {
@@ -499,7 +497,7 @@ fn take_array<const N: usize>(input: &mut &[u8]) -> std::result::Result<[u8; N],
 
 #[cfg(feature = "snap")]
 fn snappy() -> Result<Codec> {
-    Ok(Codec::Snappy(snap::raw::Decoder::new()))
+    Ok(Codec::Snappy)
 }
 
 #[cfg(not(feature = "snap"))]
@@ -510,7 +508,7 @@ fn snappy() -> Result<Codec> {
 /// The preamble of a Snappy stream is its uncompressed length.
 #[cfg(feature = "snap")]
 fn check_snappy_len(input: &[u8], len: usize) -> std::result::Result<(), String> {
-    let preamble = snap::raw::decompress_len(input).map_err(|e| e.to_string())?;
+    let (preamble, _) = snappy::read_preamble(input)?;
     if preamble != len {
         return Err(format!("the stream holds {preamble} bytes"));
     }
@@ -518,23 +516,26 @@ fn check_snappy_len(input: &[u8], len: usize) -> std::result::Result<(), String>
     Ok(())
 }
 
-/// Called after [`check_snappy_len`].
+/// Decodes a raw Snappy block into all of `dst`, without zero-filling it.
 #[cfg(feature = "snap")]
-fn decompress_snappy(
-    decoder: &mut snap::raw::Decoder,
-    input: &[u8],
-    dst: &mut Dst<'_>,
-) -> std::result::Result<(), String> {
-    let len = dst.len();
-    let written = decoder
-        .decompress(input, dst.init_to(len))
-        .map_err(|e| e.to_string())?;
-
-    if written != len {
-        return Err(format!("decompresses to {written} bytes"));
+fn decompress_snappy(input: &[u8], dst: &mut Dst<'_>) -> std::result::Result<(), String> {
+    match snappy::decompress(input, dst.buf) {
+        Ok(()) => {
+            // SAFETY: a successful decode initializes all of the space.
+            unsafe { dst.assume_init(dst.len()) };
+            Ok(())
+        }
+        Err(message) => {
+            // The decoder's wide moves past its output may have copied
+            // uninitialised bytes of the space into the initialized prefix
+            // the caller relies on: fill it again. A space that was wholly
+            // initialized only ever had initialized bytes copied into it.
+            if !dst.is_init() {
+                dst.buf[..dst.init].fill(MaybeUninit::new(0));
+            }
+            Err(message)
+        }
     }
-
-    Ok(())
 }
 
 #[cfg(feature = "zstd")]
