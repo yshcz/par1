@@ -62,6 +62,8 @@ pub mod metadata;
 mod nested;
 pub mod pruning;
 pub mod reader;
+#[cfg(test)]
+mod schema;
 pub mod selection;
 pub mod settings;
 
