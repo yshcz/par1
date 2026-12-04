@@ -57,6 +57,8 @@ mod column;
 mod compact;
 pub mod decoder;
 pub mod filter;
+#[cfg(test)]
+mod gather;
 pub mod io;
 pub mod metadata;
 mod nested;
