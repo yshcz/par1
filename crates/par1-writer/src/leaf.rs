@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{count_set_bits, get_bit, set_bit};
-use par1_ir::column::{ColumnData, Values};
-use par1_ir::levels::Levels;
+use par1_ir::column::{ColumnData, Offsets, Values};
+use par1_ir::levels::{Layer, Levels, MAX_LEVEL};
 use par1_ir::mask::valid_runs;
-use par1_ir::schema::{DataType, Field};
-use par1_ir::{IrColumn, IrNulls};
+use par1_ir::schema::{DataType, Field, Schema};
+use par1_ir::{IrBatch, IrColumn, IrNulls};
 
 use crate::column::input::{invalid, window};
 
@@ -513,6 +513,299 @@ fn normalize(column: IrColumn) -> Result<IrColumn> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Ancestor<'a> {
+    column: &'a IrColumn,
+    field: &'a Field,
+    repeated: bool,
+    nullable: bool,
+}
+
+pub(crate) fn compute_leaves(schema: &Schema, batch: &IrBatch) -> Result<Vec<IrLeaf>> {
+    let mut leaves = Vec::new();
+    let mut path = Vec::new();
+    for ((expected, actual), column) in schema
+        .fields()
+        .iter()
+        .zip(batch.schema().fields())
+        .zip(batch.columns())
+    {
+        collect(
+            column,
+            expected,
+            actual,
+            batch.row_count(),
+            false,
+            &mut path,
+            &mut leaves,
+        )?;
+    }
+    Ok(leaves)
+}
+
+fn collect<'a>(
+    column: &'a IrColumn,
+    expected: &'a Field,
+    actual: &'a Field,
+    rows: usize,
+    map_entries: bool,
+    path: &mut Vec<Ancestor<'a>>,
+    leaves: &mut Vec<IrLeaf>,
+) -> Result<()> {
+    let expected_type = expected.data_type();
+    let actual_type = actual.data_type();
+    let nullable = !map_entries && expected.is_nullable();
+    match (expected_type, actual_type, column.data()) {
+        (DataType::Struct(e), DataType::Struct(a), ColumnData::Struct(children)) => {
+            path.push(Ancestor {
+                column,
+                field: expected,
+                repeated: false,
+                nullable,
+            });
+            for ((e, a), child) in e.iter().zip(a).zip(children) {
+                collect(child, e, a, rows, false, path, leaves)?;
+            }
+            path.pop();
+        }
+        (DataType::Map(e, _), DataType::Map(a, _), ColumnData::List { child, .. }) => {
+            path.push(Ancestor {
+                column,
+                field: expected,
+                repeated: true,
+                nullable,
+            });
+            collect(child, e, a, rows, true, path, leaves)?;
+            path.pop();
+        }
+        (_, _, ColumnData::List { child, .. } | ColumnData::FixedSizeList { child, .. }) => {
+            let e = expected_type
+                .list_element()
+                .ok_or_else(|| invalid("list field"))?;
+            let a = actual_type
+                .list_element()
+                .ok_or_else(|| invalid("list field"))?;
+            path.push(Ancestor {
+                column,
+                field: expected,
+                repeated: true,
+                nullable,
+            });
+            collect(child, e, a, rows, false, path, leaves)?;
+            path.pop();
+        }
+        _ => {
+            let nullable = nullable || encoded_nullable(expected_type);
+            if path.is_empty() {
+                let leaf = IrLeaf {
+                    array: Arc::new(normalize(column.clone())?),
+                    data_type: actual_type.clone(),
+                    levels: None,
+                };
+                leaves.push(leaf);
+            } else {
+                leaves.push(nested_leaf(
+                    column,
+                    actual_type,
+                    expected,
+                    nullable,
+                    path,
+                    rows,
+                )?);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn child_range(node: Ancestor<'_>, row: usize) -> Result<std::ops::Range<usize>> {
+    let at = node.column.offset() + row;
+    let (start, end, len) = match node.column.data() {
+        ColumnData::List {
+            offsets,
+            sizes,
+            child,
+        } => {
+            let start = offsets
+                .get(at)?
+                .ok_or_else(|| invalid("valid list offset"))?;
+            let end = if let Some(sizes) = sizes {
+                let size = sizes.get(at)?.ok_or_else(|| invalid("valid list size"))?;
+                start.checked_add(size)
+            } else {
+                offsets.get(at + 1)?
+            };
+            (start, end, child.len())
+        }
+        ColumnData::FixedSizeList { size, child } => {
+            (at * size, (at + 1).checked_mul(*size), child.len())
+        }
+        _ => return Err(invalid("list storage")),
+    };
+    let end = end
+        .filter(|&end| start <= end && end <= len)
+        .ok_or_else(|| invalid("child range within the list values"))?;
+    Ok(start..end)
+}
+
+struct Gathered<'a> {
+    leaf: &'a IrColumn,
+    field: &'a Field,
+    nullable: bool,
+    def: Vec<u8>,
+    rep: Vec<u8>,
+    slots: Vec<Option<usize>>,
+    flat: bool,
+}
+
+impl Gathered<'_> {
+    fn push(&mut self, def: u8, rep: u8, slot: Option<usize>) -> Result<()> {
+        self.def.push(def);
+        self.rep.push(rep);
+        if self.flat {
+            self.slots.push(slot);
+        } else if let Some(slot) = slot {
+            self.slots.push(Some(slot));
+        }
+        Ok(())
+    }
+
+    fn row(
+        &mut self,
+        path: &[Ancestor<'_>],
+        row: usize,
+        def: u8,
+        rep: u8,
+        depth: u8,
+    ) -> Result<()> {
+        if let Some((&node, rest)) = path.split_first() {
+            if !valid(node.column, row) {
+                if !node.nullable {
+                    return Err(null_in_required(node.field));
+                }
+                return self.push(def, rep, None);
+            }
+            let def = def + u8::from(node.nullable);
+            if node.repeated {
+                let range = child_range(node, row)?;
+                if range.is_empty() {
+                    return self.push(def, rep, None);
+                }
+                for (i, slot) in range.enumerate() {
+                    self.row(
+                        rest,
+                        slot,
+                        def + 1,
+                        if i == 0 { rep } else { depth + 1 },
+                        depth + 1,
+                    )?;
+                }
+                Ok(())
+            } else {
+                self.row(rest, node.column.offset() + row, def, rep, depth)
+            }
+        } else {
+            if row >= self.leaf.len() {
+                return Err(invalid("leaf window covering all reached slots"));
+            }
+            let slot = value_row(self.leaf, row)?;
+            if !self.nullable && slot.is_none() {
+                return Err(null_in_required(self.field));
+            }
+            self.push(def + u8::from(slot.is_some() && self.nullable), rep, slot)
+        }
+    }
+}
+
+fn null_in_required(field: &Field) -> ParquetError {
+    ParquetError::InvalidInput(format!(
+        "Column '{}' is declared as non-nullable but contains null values",
+        field.name()
+    ))
+}
+
+fn nested_leaf(
+    column: &IrColumn,
+    actual: &DataType,
+    expected: &Field,
+    nullable: bool,
+    path: &[Ancestor<'_>],
+    rows: usize,
+) -> Result<IrLeaf> {
+    let max_rep = path.iter().filter(|node| node.repeated).count();
+    let max_def =
+        max_rep + path.iter().filter(|node| node.nullable).count() + usize::from(nullable);
+    if max_def > usize::from(MAX_LEVEL) {
+        return Err(invalid("supported nesting depth"));
+    }
+    let flat = max_rep == 0 && max_def <= 1;
+    let values = terminal(column);
+    let mut gathered = Gathered {
+        leaf: column,
+        field: expected,
+        nullable,
+        def: Vec::new(),
+        rep: Vec::new(),
+        slots: Vec::new(),
+        flat,
+    };
+    let mut starts = Vec::with_capacity(rows + 1);
+    for row in 0..rows {
+        starts.push(
+            i64::try_from(gathered.slots.len()).map_err(|_| invalid("supported leaf length"))?,
+        );
+        gathered.row(path, row, 0, 0, 0)?;
+    }
+    let len = gathered.slots.len();
+    starts.push(i64::try_from(len).map_err(|_| invalid("supported leaf length"))?);
+    let first = gathered.slots.first().and_then(|at| *at).unwrap_or(0);
+    let values = if matches!(values.data(), ColumnData::Null) {
+        null_int32(len)?
+    } else if flat
+        && !matches!(
+            column.data(),
+            ColumnData::Dictionary { .. } | ColumnData::RunEndEncoded { .. }
+        )
+    {
+        // Struct-only paths preserve row order, even when a parent null
+        // hides a child value. Replace validity without gathering values.
+        let first = path.iter().map(|node| node.column.offset()).sum::<usize>();
+        let (layout, offset, _, _) = values.clone().into_parts();
+        let nulls = bitmap(len, |row| gathered.slots[row].is_some())?;
+        IrColumn::new(layout, offset + first, len, nulls)?
+    } else if gathered
+        .slots
+        .iter()
+        .enumerate()
+        .all(|(i, &at)| at == Some(first + i))
+    {
+        let (layout, offset, _, _) = values.clone().into_parts();
+        IrColumn::new(layout, offset + first, len, None)?
+    } else {
+        projected(column, &gathered.slots)?
+    };
+    let levels = if flat {
+        None
+    } else {
+        let offsets = Arc::new(Offsets::I64(Values::Owned(starts)));
+        let rep = (max_rep != 0).then(|| Arc::new(gathered.rep));
+        Some(Arc::new(Levels::new(
+            gathered.def,
+            rep,
+            max_def as u8,
+            max_rep as u8,
+            rows,
+            vec![Layer::List(offsets)],
+            0,
+        )?))
+    };
+    Ok(IrLeaf {
+        array: Arc::new(values),
+        data_type: actual.clone(),
+        levels,
+    })
+}
+
 #[cfg(test)]
 mod normalization_tests {
     use super::*;
@@ -552,7 +845,6 @@ mod normalization_tests {
 mod tests {
     use super::*;
     use par1_ir::buffer::SharedBuffer;
-    use par1_ir::levels::Layer;
 
     #[test]
     fn compact_projection_of_a_contiguous_range_keeps_the_pin() {
@@ -614,5 +906,37 @@ mod tests {
             Box::new(Field::new("values", DataType::Int32, true)),
         );
         assert!(encoded_nullable(&run));
+    }
+
+    #[test]
+    fn nested_leaf_levels_distinguish_null_lists_empty_lists_and_slots() {
+        let values = IrColumn::new(
+            ColumnData::Int32(Values::Owned(vec![7, 0, 9])),
+            0,
+            3,
+            bitmap(3, |i| i != 1).unwrap(),
+        )
+        .unwrap();
+        let list_type = DataType::List(Box::new(Field::new("element", DataType::Int32, true)));
+        let schema = Arc::new(Schema::new(vec![Field::new("items", list_type, true)]));
+        let list = IrColumn::new(
+            ColumnData::List {
+                offsets: Offsets::I32(Values::Owned(vec![0, 2, 2, 2, 3])),
+                sizes: None,
+                child: Box::new(values),
+            },
+            0,
+            4,
+            bitmap(4, |i| i != 1).unwrap(),
+        )
+        .unwrap();
+        let batch = IrBatch::new(Arc::clone(&schema), vec![list], 4).unwrap();
+        let leaves = compute_leaves(&schema, &batch).unwrap();
+        let leaf = &leaves[0];
+        let levels = leaf.levels().unwrap();
+        assert_eq!(leaf.len(), 4);
+        assert_eq!(leaf.array().len(), 2);
+        assert_eq!(levels.def, [3, 2, 0, 1, 3]);
+        assert_eq!(levels.rep().unwrap(), &[0, 1, 0, 0, 0]);
     }
 }
