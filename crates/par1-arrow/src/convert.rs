@@ -4,18 +4,21 @@ use std::sync::Arc;
 
 use arrow_array::types::*;
 use arrow_array::{
-    ArrayRef, BooleanArray, FixedSizeBinaryArray, GenericByteArray, GenericByteViewArray,
-    NullArray, OffsetSizeTrait, PrimitiveArray,
+    Array, ArrayRef, BooleanArray, DictionaryArray, FixedSizeBinaryArray, FixedSizeListArray,
+    GenericByteArray, GenericByteViewArray, GenericListArray, GenericListViewArray, MapArray,
+    NullArray, OffsetSizeTrait, PrimitiveArray, RunArray, StructArray,
 };
 use arrow_buffer::{
     ArrowNativeType, BooleanBuffer, Buffer, IntervalDayTime, IntervalMonthDayNano, NullBuffer,
-    OffsetBuffer, ScalarBuffer, i256,
+    OffsetBuffer, RunEndBuffer, ScalarBuffer, i256,
 };
-use arrow_schema::{ArrowError, DataType as A, IntervalUnit, TimeUnit};
+use arrow_schema::{ArrowError, DataType as A, FieldRef, IntervalUnit, TimeUnit};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::SharedBuffer;
 use par1_ir::column::{ColumnData as C, DayTime, Int256, MonthDayNano, Offsets, Scalar, Values};
 use par1_ir::{IrColumn, IrNulls};
+
+use crate::schema::depth::{MAX_TYPE_DEPTH, next_depth};
 
 fn arrow_error(error: ArrowError) -> ParquetError {
     ParquetError::General(error.to_string())
@@ -175,12 +178,178 @@ fn view_array<const TRUSTED: bool, T: ByteViewType>(
     Ok(Arc::new(array))
 }
 
-fn convert<const TRUSTED: bool>(column: IrColumn, data_type: &A) -> Result<ArrayRef> {
+struct Window {
+    remaining: usize,
+    offset: usize,
+    len: usize,
+    nulls: Option<NullBuffer>,
+}
+
+fn list<const TRUSTED: bool, O: OffsetSizeTrait>(
+    field: &FieldRef,
+    offsets: Values<O>,
+    sizes: Option<Values<O>>,
+    child: IrColumn,
+    window: Window,
+) -> Result<ArrayRef> {
+    let Window {
+        remaining,
+        offset,
+        len,
+        nulls,
+    } = window;
+    let values = convert::<TRUSTED>(child, field.data_type(), remaining)?;
+    if let Some(sizes) = sizes {
+        let offsets = scalar(buffer(offsets), offset, len)?;
+        let sizes = scalar(buffer(sizes), offset, len)?;
+        let array = if TRUSTED && (field.is_nullable() || values.logical_null_count() == 0) {
+            debug_assert!(
+                GenericListViewArray::<O>::try_new(
+                    Arc::clone(field),
+                    offsets.clone(),
+                    sizes.clone(),
+                    Arc::clone(&values),
+                    nulls.clone()
+                )
+                .is_ok()
+            );
+            // SAFETY: offsets and lengths come from the same validated
+            // runs of definition/repetition levels that produced `values`;
+            // required fields have no logical nulls.
+            unsafe {
+                GenericListViewArray::<O>::new_unchecked(
+                    Arc::clone(field),
+                    offsets,
+                    sizes,
+                    values,
+                    nulls,
+                )
+            }
+        } else {
+            GenericListViewArray::<O>::try_new(Arc::clone(field), offsets, sizes, values, nulls)
+                .map_err(arrow_error)?
+        };
+        return Ok(Arc::new(array));
+    }
+    let offsets = self::offsets::<TRUSTED, O>(offsets, offset, len)?;
+    let array = if TRUSTED && (field.is_nullable() || values.logical_null_count() == 0) {
+        debug_assert!(
+            GenericListArray::<O>::try_new(
+                Arc::clone(field),
+                offsets.clone(),
+                Arc::clone(&values),
+                nulls.clone()
+            )
+            .is_ok()
+        );
+        // SAFETY: nested assembly checks the final offset against the child
+        // length and constructs all preceding offsets monotonically;
+        // required fields have no logical nulls.
+        unsafe { GenericListArray::<O>::new_unchecked(Arc::clone(field), offsets, values, nulls) }
+    } else {
+        GenericListArray::<O>::try_new(Arc::clone(field), offsets, values, nulls)
+            .map_err(arrow_error)?
+    };
+    Ok(Arc::new(array))
+}
+
+fn dictionary<const TRUSTED: bool>(
+    keys: IrColumn,
+    values: IrColumn,
+    key_type: &A,
+    value_type: &A,
+    window: Window,
+) -> Result<ArrayRef> {
+    let Window {
+        remaining,
+        offset,
+        len,
+        nulls,
+    } = window;
+    let (keys, offset, _, key_nulls) = keys.slice(offset, len)?.into_parts();
+    if nulls.is_some() && key_nulls.is_some() {
+        return Err(invalid());
+    }
+    let nulls = nulls.or_else(|| key_nulls.map(validity::<TRUSTED>));
+    let values = convert::<TRUSTED>(values, value_type, remaining)?;
+    macro_rules! dict {
+        ($k:ty, $v:expr) => {{
+            let keys = primitive::<TRUSTED, $k>(key_type, buffer($v), offset, len, nulls)?;
+            let array = if TRUSTED {
+                debug_assert!(
+                    DictionaryArray::<$k>::try_new(keys.clone(), Arc::clone(&values)).is_ok()
+                );
+                // SAFETY: decoded keys were checked against their dictionary;
+                // keys produced by interning/gathering index the gathered values.
+                unsafe { DictionaryArray::<$k>::new_unchecked(keys, values) }
+            } else {
+                DictionaryArray::<$k>::try_new(keys, values).map_err(arrow_error)?
+            };
+            Ok(Arc::new(array))
+        }};
+    }
+    match keys {
+        C::Int8(v) => dict!(Int8Type, v),
+        C::Int16(v) => dict!(Int16Type, v),
+        C::Int32(v) => dict!(Int32Type, v),
+        C::Int64(v) => dict!(Int64Type, v),
+        C::UInt8(v) => dict!(UInt8Type, v),
+        C::UInt16(v) => dict!(UInt16Type, v),
+        C::UInt32(v) => dict!(UInt32Type, v),
+        C::UInt64(v) => dict!(UInt64Type, v),
+        _ => Err(invalid()),
+    }
+}
+
+fn run_ends<T: RunEndIndexType>(
+    data_type: &A,
+    ends: &PrimitiveArray<T>,
+    values: &dyn Array,
+    offset: usize,
+    len: usize,
+) -> Result<ArrayRef> {
+    let checked = RunArray::<T>::try_new(ends, values).map_err(arrow_error)?;
+    if offset
+        .checked_add(len)
+        .is_none_or(|end| end > checked.len())
+    {
+        return Err(invalid());
+    }
+    let A::RunEndEncoded(ends_field, value_field) = data_type else {
+        return Err(invalid());
+    };
+    if ends_field.is_nullable() || (!value_field.is_nullable() && values.null_count() > 0) {
+        return Err(invalid());
+    }
+    let runs: RunEndBuffer<T::Native> = checked.run_ends().slice(offset, len);
+    // SAFETY: the checked run array established positive, increasing run
+    // ends and the matching value count; only the logical window changed.
+    Ok(Arc::new(unsafe {
+        RunArray::<T>::new_unchecked(data_type.clone(), runs, Arc::clone(checked.values()))
+    }))
+}
+
+fn convert<const TRUSTED: bool>(
+    column: IrColumn,
+    data_type: &A,
+    remaining: usize,
+) -> Result<ArrayRef> {
+    let remaining = next_depth(remaining)?;
     let (data, offset, len, nulls) = column.into_parts();
     let nulls = nulls.map(validity::<TRUSTED>);
     macro_rules! prim {
         ($t:ty, $v:expr) => {
             Arc::new(primitive::<TRUSTED, $t>(data_type, $v, offset, len, nulls)?)
+        };
+    }
+    macro_rules! window {
+        () => {
+            Window {
+                remaining,
+                offset,
+                len,
+                nulls,
+            }
         };
     }
     let array: ArrayRef = match (data_type, data) {
@@ -320,6 +489,175 @@ fn convert<const TRUSTED: bool>(column: IrColumn, data_type: &A) -> Result<Array
             };
             Arc::new(array)
         }
+        (
+            A::List(f),
+            C::List {
+                offsets: Offsets::I32(o),
+                sizes: None,
+                child,
+            },
+        ) => return list::<TRUSTED, i32>(f, o, None, *child, window!()),
+        (
+            A::LargeList(f),
+            C::List {
+                offsets: Offsets::I64(o),
+                sizes: None,
+                child,
+            },
+        ) => return list::<TRUSTED, i64>(f, o, None, *child, window!()),
+        (
+            A::ListView(f),
+            C::List {
+                offsets: Offsets::I32(o),
+                sizes: Some(Offsets::I32(s)),
+                child,
+            },
+        ) => return list::<TRUSTED, i32>(f, o, Some(s), *child, window!()),
+        (
+            A::LargeListView(f),
+            C::List {
+                offsets: Offsets::I64(o),
+                sizes: Some(Offsets::I64(s)),
+                child,
+            },
+        ) => return list::<TRUSTED, i64>(f, o, Some(s), *child, window!()),
+        (A::FixedSizeList(field, n), C::FixedSizeList { size, child })
+            if usize::try_from(*n) == Ok(size) =>
+        {
+            let offset = offset.checked_mul(size).ok_or_else(invalid)?;
+            let count = len.checked_mul(size).ok_or_else(invalid)?;
+            let child =
+                convert::<TRUSTED>(child.slice(offset, count)?, field.data_type(), remaining)?;
+            let array = if TRUSTED && (field.is_nullable() || child.logical_null_count() == 0) {
+                debug_assert!(
+                    FixedSizeListArray::try_new_with_length(
+                        Arc::clone(field),
+                        *n,
+                        Arc::clone(&child),
+                        nulls.clone(),
+                        len
+                    )
+                    .is_ok()
+                );
+                // SAFETY: assembly checked every list size, inserting valid
+                // default elements where padding a non-nullable child; the
+                // check above excludes unmasked logical nulls.
+                unsafe {
+                    FixedSizeListArray::new_unchecked(Arc::clone(field), *n, child, nulls, len)
+                }
+            } else {
+                FixedSizeListArray::try_new_with_length(Arc::clone(field), *n, child, nulls, len)
+                    .map_err(arrow_error)?
+            };
+            Arc::new(array)
+        }
+        (A::Struct(fields), C::Struct(children)) if fields.len() == children.len() => {
+            let children = children
+                .into_iter()
+                .zip(fields.iter())
+                .map(|(child, field)| {
+                    convert::<TRUSTED>(child.slice(offset, len)?, field.data_type(), remaining)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let array = if TRUSTED
+                && fields
+                    .iter()
+                    .zip(&children)
+                    .all(|(field, child)| field.is_nullable() || child.logical_null_count() == 0)
+            {
+                debug_assert!(
+                    StructArray::try_new_with_length(
+                        fields.clone(),
+                        children.clone(),
+                        nulls.clone(),
+                        len
+                    )
+                    .is_ok()
+                );
+                // SAFETY: assembly checks child lengths and supplies required
+                // child defaults at slots masked by a null ancestor;
+                // required fields have no logical nulls.
+                unsafe {
+                    StructArray::new_unchecked_with_length(fields.clone(), children, nulls, len)
+                }
+            } else {
+                StructArray::try_new_with_length(fields.clone(), children, nulls, len)
+                    .map_err(arrow_error)?
+            };
+            Arc::new(array)
+        }
+        (
+            A::Map(field, sorted),
+            C::List {
+                offsets: Offsets::I32(o),
+                sizes: None,
+                child,
+            },
+        ) => {
+            let offsets = offsets::<TRUSTED, i32>(o, offset, len)?;
+            let entries = convert::<TRUSTED>(*child, field.data_type(), remaining)?;
+            let entries = entries
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(invalid)?
+                .clone();
+            let array = if TRUSTED
+                && !field.is_nullable()
+                && entries.fields().first().is_some_and(|f| !f.is_nullable())
+            {
+                debug_assert!(
+                    MapArray::try_new(
+                        Arc::clone(field),
+                        offsets.clone(),
+                        entries.clone(),
+                        nulls.clone(),
+                        *sorted
+                    )
+                    .is_ok()
+                );
+                // SAFETY: assembly validates entry lengths and rejects null
+                // keys; neither the entries field nor key field is nullable.
+                unsafe {
+                    MapArray::new_unchecked(Arc::clone(field), offsets, entries, nulls, *sorted)
+                }
+            } else {
+                MapArray::try_new(Arc::clone(field), offsets, entries, nulls, *sorted)
+                    .map_err(arrow_error)?
+            };
+            Arc::new(array)
+        }
+        (A::Dictionary(kt, vt), C::Dictionary { keys, values }) => {
+            return dictionary::<TRUSTED>(*keys, *values, kt, vt, window!());
+        }
+        (
+            A::RunEndEncoded(ends_field, values_field),
+            C::RunEndEncoded {
+                run_ends: ends,
+                values,
+            },
+        ) if nulls.is_none() => {
+            let ends = convert::<TRUSTED>(*ends, ends_field.data_type(), remaining)?;
+            let values = convert::<TRUSTED>(*values, values_field.data_type(), remaining)?;
+            macro_rules! run {
+                ($t:ty) => {
+                    return run_ends(
+                        data_type,
+                        ends.as_any()
+                            .downcast_ref::<PrimitiveArray<$t>>()
+                            .ok_or_else(invalid)?,
+                        values.as_ref(),
+                        offset,
+                        len,
+                    )
+                };
+            }
+            match ends_field.data_type() {
+                A::Int16 => run!(Int16Type),
+                A::Int32 => run!(Int32Type),
+                A::Int64 => run!(Int64Type),
+                _ => return Err(invalid()),
+            }
+        }
         _ => return Err(invalid()),
     };
     Ok(array)
@@ -327,7 +665,7 @@ fn convert<const TRUSTED: bool>(column: IrColumn, data_type: &A) -> Result<Array
 
 /// Converts a column to Arrow, validating its data and retaining its buffers.
 pub fn column_to_arrow(column: IrColumn, data_type: &A) -> Result<ArrayRef> {
-    convert::<false>(column, data_type)
+    convert::<false>(column, data_type, MAX_TYPE_DEPTH)
 }
 
 #[cfg(test)]
@@ -377,6 +715,24 @@ mod tests {
         let array = array.as_any().downcast_ref::<BinaryArray>().unwrap();
         assert_eq!(array.value(0), b"xyz");
         assert_eq!(array.values().as_ptr(), ptr);
+    }
+
+    #[test]
+    fn decoded_required_children_still_check_logical_nulls() {
+        let child = IrColumn::new(C::Null, 0, 1, None).unwrap();
+        let column = IrColumn::new(
+            C::List {
+                offsets: Offsets::I32(Values::Owned(vec![0, 1])),
+                sizes: None,
+                child: Box::new(child),
+            },
+            0,
+            1,
+            None,
+        )
+        .unwrap();
+        let field = Arc::new(arrow_schema::Field::new("element", A::Null, false));
+        assert!(convert::<true>(column, &A::List(field), MAX_TYPE_DEPTH).is_err());
     }
 
     #[test]
