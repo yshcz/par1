@@ -9,7 +9,7 @@
 # Host layout & behavior:
 #   - Finds or creates a single tagged instance (`PAR1_EC2_TAG_KEY=PAR1_EC2_TAG_VALUE`);
 #     `up` and `down` are idempotent
-#   - Uses an encrypted gp3 root volume (persists ~/.cargo, sccache, ~/datasets across stops)
+#   - Uses an encrypted gp3 root volume (persists ~/.cargo, sccache, ~/bench-data across stops)
 #   - Connects via SSM Session Manager and SSH-over-SSM (no inbound ports, IMDSv2)
 #   - Schedules OS shutdown after PAR1_EC2_IDLE_MINS of inactivity (stops instance)
 #   - Syncs the current git worktree (or PAR1_EC2_LOCAL_DIR, or the repo root)
@@ -17,7 +17,8 @@
 # Workflow:
 #   1. First-time check (optional, no resources created):
 #        ./scripts/ec2-bench up --dry-run
-#   2. Start or reuse the host (first boot installs rustup/toolchain/perf/sccache):
+#   2. Start or reuse the host (first boot installs rustup/toolchain/perf/sccache;
+#      ensures external bench-data files are cached on EBS):
 #        ./scripts/ec2-bench up
 #   3. Iterate locally, then sync & run benchmarks/profiling on the same running host
 #      (pin single-thread runs with `taskset -c 0`; compare before/after in one session):
@@ -25,7 +26,7 @@
 #          'taskset -c 0 env PAR1_BEST=5 PAR1_BENCH_CASES=str_c4k_l32 cargo bench --bench reader'
 #      Repeat step 3 as needed; each `run` resets the idle shutdown timer.
 #      Use `run --no-sync -- <cmd>` to re-run without syncing, or `ssh` for an interactive shell.
-#   4. Clean remote target/ (keeps ~/.cargo, sccache, ~/datasets) and stop the host:
+#   4. Clean remote target/ (keeps ~/.cargo, sccache, ~/bench-data) and stop the host:
 #        ./scripts/ec2-bench down --clean
 #   5. Change instance type (e.g. c6a.2xlarge -> c7a.2xlarge for AVX-512):
 #        ./scripts/ec2-bench down
@@ -34,8 +35,9 @@
 #        ./scripts/ec2-bench destroy --yes
 #
 # Usage:
-#   ./scripts/ec2-bench up [--dry-run]
+#   ./scripts/ec2-bench up [--dry-run] [--skip-bench-data]
 #   ./scripts/ec2-bench status
+#   ./scripts/ec2-bench bench-data [fetch-bench-data args...]
 #   ./scripts/ec2-bench sync
 #   ./scripts/ec2-bench run [--no-sync] [--meta] -- <command...>
 #   ./scripts/ec2-bench ssh
@@ -44,15 +46,16 @@
 #   ./scripts/ec2-bench destroy --yes [--purge-iam]
 #
 # Environment overrides:
-#   PAR1_EC2_LOCAL_DIR   Local worktree to sync (default: current git toplevel or repo root)
-#   PAR1_EC2_REGION      AWS region (default: us-east-1)
-#   PAR1_EC2_TYPE        EC2 instance type (default: c6a.2xlarge)
-#   PAR1_EC2_VOLUME_GB   Root gp3 EBS size in GiB (default: 50)
-#   PAR1_EC2_TAG_KEY     Discovery tag key (default: par1-bench)
-#   PAR1_EC2_TAG_VALUE   Discovery tag value (default: x86_64)
-#   PAR1_EC2_IDLE_MINS   Auto-shutdown idle timeout in minutes (default: 180)
-#   PAR1_EC2_REMOTE_DIR  Remote workspace dir (default: /home/ubuntu/par1)
-#   PAR1_EC2_TARGET_DIR  Remote cargo target dir (default: /home/ubuntu/par1-target)
+#   PAR1_EC2_LOCAL_DIR      Local worktree to sync (default: current git toplevel or repo root)
+#   PAR1_EC2_REGION         AWS region (default: us-east-1)
+#   PAR1_EC2_TYPE           EC2 instance type (default: c6a.2xlarge)
+#   PAR1_EC2_VOLUME_GB      Root gp3 EBS size in GiB (default: 50)
+#   PAR1_EC2_TAG_KEY        Discovery tag key (default: par1-bench)
+#   PAR1_EC2_TAG_VALUE      Discovery tag value (default: x86_64)
+#   PAR1_EC2_IDLE_MINS      Auto-shutdown idle timeout in minutes (default: 180)
+#   PAR1_EC2_REMOTE_DIR     Remote workspace dir (default: /home/ubuntu/par1)
+#   PAR1_EC2_TARGET_DIR     Remote cargo target dir (default: /home/ubuntu/par1-target)
+#   PAR1_EC2_BENCH_DATA_DIR Remote bench-data dir (default: /home/ubuntu/bench-data)
 
 set -euo pipefail
 
@@ -90,8 +93,9 @@ TAG_KEY="${PAR1_EC2_TAG_KEY:-par1-bench}"
 TAG_VALUE="${PAR1_EC2_TAG_VALUE:-x86_64}"
 IDLE_MINS="${PAR1_EC2_IDLE_MINS:-180}"
 REMOTE_USER="${PAR1_EC2_USER:-ubuntu}"
-REMOTE_DIR="${PAR1_EC2_REMOTE_DIR:-/home/ubuntu/par1}"
-REMOTE_TARGET_DIR="${PAR1_EC2_TARGET_DIR:-/home/ubuntu/par1-target}"
+REMOTE_DIR="${PAR1_EC2_REMOTE_DIR:-/home/${REMOTE_USER}/par1}"
+REMOTE_TARGET_DIR="${PAR1_EC2_TARGET_DIR:-/home/${REMOTE_USER}/par1-target}"
+REMOTE_BENCH_DATA_DIR="${PAR1_EC2_BENCH_DATA_DIR:-/home/${REMOTE_USER}/bench-data}"
 
 ROLE_NAME="${PAR1_EC2_ROLE:-par1-bench-ssm-role}"
 PROFILE_NAME="${PAR1_EC2_PROFILE:-par1-bench-ssm-profile}"
@@ -275,12 +279,12 @@ sysctl -w kernel.perf_event_paranoid=-1 || true
 sysctl -w kernel.kptr_restrict=0 || true
 printf 'kernel.perf_event_paranoid=-1\nkernel.kptr_restrict=0\n' > /etc/sysctl.d/99-par1-perf.conf
 
-# Prepare workspace, target, cache, and datasets directories
+# Prepare workspace, target, cache, and bench-data directories
 install -d -o ${REMOTE_USER} -g ${REMOTE_USER} \
     "${REMOTE_DIR}" \
     "${REMOTE_TARGET_DIR}" \
     "/home/${REMOTE_USER}/.cache/sccache" \
-    "/home/${REMOTE_USER}/datasets"
+    "${REMOTE_BENCH_DATA_DIR}"
 
 # Install rustup + repo toolchain as ${REMOTE_USER}
 su - "${REMOTE_USER}" -c '
@@ -309,6 +313,7 @@ su - "${REMOTE_USER}" -c '
 cat > /etc/profile.d/par1-bench.sh <<'PROFILE'
 export PATH="\$HOME/.cargo/bin:\$PATH"
 export CARGO_TARGET_DIR="${REMOTE_TARGET_DIR}"
+export PAR1_BENCH_DATA_DIR="${REMOTE_BENCH_DATA_DIR}"
 export SCCACHE_DIR="\$HOME/.cache/sccache"
 export SCCACHE_CACHE_SIZE="10G"
 if command -v sccache >/dev/null 2>&1; then
@@ -394,6 +399,38 @@ arm_idle_shutdown_ssm() {
         "sudo shutdown -c >/dev/null 2>&1 || true; sudo shutdown -h +${IDLE_MINS} 'par1-bench idle auto-shutdown'" >/dev/null
 }
 
+ensure_remote_bench_data() {
+    local instance_id="$1"
+    shift || true
+
+    local fetch_script="${REPO_ROOT}/scripts/fetch-bench-data"
+    if [[ ! -f "${fetch_script}" ]]; then
+        fetch_script="${SCRIPT_DIR}/fetch-bench-data"
+    fi
+    [[ -f "${fetch_script}" ]] || die "fetch-bench-data script not found at ${fetch_script}"
+
+    local script_b64
+    script_b64="$(base64 < "${fetch_script}" | tr -d '\r\n')"
+
+    local quoted_args=""
+    local arg
+    for arg in "$@"; do
+        quoted_args+=" $(printf '%q' "${arg}")"
+    done
+
+    log "Ensuring remote bench-data in ${REMOTE_BENCH_DATA_DIR} on ${instance_id}..."
+    ssm_shell "${instance_id}" "
+        set -eu
+        install -d -o '${REMOTE_USER}' -g '${REMOTE_USER}' '${REMOTE_BENCH_DATA_DIR}'
+        tmp_script=\"\$(mktemp)\"
+        trap 'rm -f \"\${tmp_script}\"' EXIT
+        printf '%s' '${script_b64}' | base64 -d > \"\${tmp_script}\"
+        chmod 0755 \"\${tmp_script}\"
+        sudo -u '${REMOTE_USER}' bash \"\${tmp_script}\" --dir '${REMOTE_BENCH_DATA_DIR}'${quoted_args}
+    "
+    log "Remote bench-data ready (${REMOTE_BENCH_DATA_DIR})."
+}
+
 wait_bootstrap_ready() {
     local instance_id="$1"
     log "Waiting for first-boot toolchain setup (/var/lib/par1-bench-ready)..."
@@ -465,14 +502,16 @@ require_running_instance() {
 
 cmd_up() {
     local dry_run=0
+    local skip_bench_data=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --dry-run) dry_run=1; shift ;;
+            --skip-bench-data) skip_bench_data=1; shift ;;
             *) die "unknown option for up: $1" ;;
         esac
     done
 
-    local info id state itype az newly_created=0
+    local info id state itype az
     info="$(find_instance)"
 
     if [[ -n "${info}" ]]; then
@@ -562,18 +601,27 @@ cmd_up() {
         rm -f "${ud_file}"
         trap - EXIT
 
-        newly_created=1
+        itype="${INSTANCE_TYPE}"
         log "Created instance ${id}; waiting for running..."
         aws_ec2 ec2 wait instance-running --instance-ids "${id}"
     fi
 
     wait_ssm_online "${id}"
-    if [[ "${newly_created}" -eq 1 ]]; then
-        wait_bootstrap_ready "${id}"
-    fi
+    wait_bootstrap_ready "${id}"
     arm_idle_shutdown_ssm "${id}"
+    if [[ "${skip_bench_data}" -eq 0 ]]; then
+        ensure_remote_bench_data "${id}"
+    fi
 
-    log "Ready: ${id} (${REGION}, ${INSTANCE_TYPE}, auto-shutdown in ${IDLE_MINS}m)"
+    log "Ready: ${id} (${REGION}, ${itype}, auto-shutdown in ${IDLE_MINS}m)"
+}
+
+cmd_bench_data() {
+    local info id state itype az
+    info="$(require_running_instance)"
+    IFS=$'\t' read -r id state itype az <<< "${info}"
+    arm_idle_shutdown_ssm "${id}"
+    ensure_remote_bench_data "${id}" "$@"
 }
 
 cmd_status() {
@@ -648,16 +696,18 @@ cmd_run() {
     local remote_b64
     remote_b64="$(printf '%s' "${remote_cmd}" | base64 | tr -d '\r\n')"
 
-    ssh -F "${ssh_cfg}" "${id}" bash -s -- "${IDLE_MINS}" "${REMOTE_DIR}" "${print_meta}" "${itype}" "${REGION}" "${remote_b64}" <<'REMOTE_EOF'
+    ssh -F "${ssh_cfg}" "${id}" bash -s -- "${IDLE_MINS}" "${REMOTE_DIR}" "${REMOTE_BENCH_DATA_DIR}" "${print_meta}" "${itype}" "${REGION}" "${remote_b64}" <<'REMOTE_EOF'
 set -euo pipefail
 idle_mins="$1"
 remote_dir="$2"
-print_meta="$3"
-itype="$4"
-region="$5"
-remote_b64="$6"
+bench_data_dir="$3"
+print_meta="$4"
+itype="$5"
+region="$6"
+remote_b64="$7"
 
 [ -f /etc/profile.d/par1-bench.sh ] && source /etc/profile.d/par1-bench.sh
+export PAR1_BENCH_DATA_DIR="${bench_data_dir}"
 sudo shutdown -c >/dev/null 2>&1 || true
 sudo shutdown -h +"${idle_mins}" "par1-bench idle auto-shutdown" >/dev/null 2>&1 || true
 
@@ -686,7 +736,7 @@ cmd_ssh() {
     push_ssh_key "${id}" "${az}"
     ssh_cfg="$(write_ssh_config)"
     exec ssh -F "${ssh_cfg}" -t "${id}" \
-        "sudo shutdown -c >/dev/null 2>&1 || true; sudo shutdown -h +${IDLE_MINS} 'par1-bench idle auto-shutdown' >/dev/null 2>&1 || true; cd '${REMOTE_DIR}' && exec bash -l"
+        "sudo shutdown -c >/dev/null 2>&1 || true; sudo shutdown -h +${IDLE_MINS} 'par1-bench idle auto-shutdown' >/dev/null 2>&1 || true; export PAR1_BENCH_DATA_DIR='${REMOTE_BENCH_DATA_DIR}'; cd '${REMOTE_DIR}' && exec bash -l"
 }
 
 cmd_clean() {
@@ -694,7 +744,7 @@ cmd_clean() {
     info="$(require_running_instance)"
     IFS=$'\t' read -r id state itype az <<< "${info}"
 
-    log "Cleaning remote target dir (${REMOTE_TARGET_DIR}) on ${id} (keeping cargo/sccache/datasets)..."
+    log "Cleaning remote target dir (${REMOTE_TARGET_DIR}) on ${id} (keeping cargo/sccache/bench-data)..."
     ssm_shell "${id}" "
         set -eu
         sudo shutdown -c >/dev/null 2>&1 || true
@@ -798,14 +848,15 @@ main() {
     local sub="${1:-help}"
     shift || true
     case "${sub}" in
-        up)      cmd_up "$@" ;;
-        status)  cmd_status "$@" ;;
-        sync)    cmd_sync "$@" ;;
-        run)     cmd_run "$@" ;;
-        ssh)     cmd_ssh "$@" ;;
-        clean)   cmd_clean "$@" ;;
-        down)    cmd_down "$@" ;;
-        destroy) cmd_destroy "$@" ;;
+        up)         cmd_up "$@" ;;
+        status)     cmd_status "$@" ;;
+        bench-data) cmd_bench_data "$@" ;;
+        sync)       cmd_sync "$@" ;;
+        run)        cmd_run "$@" ;;
+        ssh)        cmd_ssh "$@" ;;
+        clean)      cmd_clean "$@" ;;
+        down)       cmd_down "$@" ;;
+        destroy)    cmd_destroy "$@" ;;
         -h|--help|help) usage ;;
         *) die "unknown subcommand '${sub}'. Run '$0 --help'." ;;
     esac

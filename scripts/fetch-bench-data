@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# Fetch and verify external benchmark data files for par1.
+#
+# Usage:
+#   ./scripts/fetch-bench-data [--dir <path>] [--check] [dataset...]
+#   ./scripts/fetch-bench-data --list
+#
+# Environment:
+#   PAR1_BENCH_DATA_DIR  Destination root directory
+#                        (default: ${XDG_CACHE_HOME:-$HOME/.cache}/par1/bench-data)
+#
+# Datasets:
+#   clickbench  ClickBench hits_1.parquet (1M rows, 105 columns, ~166 MiB)
+
+set -euo pipefail
+
+if [[ -n "${PAR1_BENCH_DATA_DIR:-}" ]]; then
+    BENCH_DATA_DIR="${PAR1_BENCH_DATA_DIR}"
+elif [[ -n "${XDG_CACHE_HOME:-}" ]]; then
+    BENCH_DATA_DIR="${XDG_CACHE_HOME}/par1/bench-data"
+elif [[ -n "${HOME:-}" ]]; then
+    BENCH_DATA_DIR="${HOME}/.cache/par1/bench-data"
+else
+    BENCH_DATA_DIR=""
+fi
+CHECK_ONLY=0
+LIST_ONLY=0
+
+ALL_DATASETS=(clickbench)
+CURRENT_TMP=""
+
+cleanup_tmp() {
+    if [[ -n "${CURRENT_TMP}" ]]; then
+        rm -f "${CURRENT_TMP}"
+        CURRENT_TMP=""
+    fi
+}
+trap cleanup_tmp EXIT
+
+log() {
+    printf '[fetch-bench-data] %s\n' "$*" >&2
+}
+
+die() {
+    printf '[fetch-bench-data] ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+# Prints "<relpath>\t<url>\t<sha256>" for a dataset name.
+dataset_spec() {
+    case "$1" in
+        clickbench)
+            printf '%s\t%s\t%s\n' \
+                "clickbench/hits_1.parquet" \
+                "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_1.parquet" \
+                "04f5af123af25d9a6e65584b8fd166fb9b651da11c777ed51379a79bcd52bee3"
+            ;;
+        *)
+            die "unknown dataset: $1 (available: ${ALL_DATASETS[*]})"
+            ;;
+    esac
+}
+
+sha256_file() {
+    local path="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "${path}" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "${path}" | awk '{print $1}'
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c '
+import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as f:
+    for chunk in iter(lambda: f.read(1 << 20), b""):
+        h.update(chunk)
+print(h.hexdigest())
+' "${path}"
+    else
+        die "no SHA-256 tool found (need sha256sum, shasum, or python3)"
+    fi
+}
+
+download_file() {
+    local url="$1"
+    local dest="$2"
+
+    if command -v curl >/dev/null 2>&1; then
+        curl --proto '=https' --tlsv1.2 -fSL --retry 3 --retry-delay 2 -o "${dest}" "${url}"
+    elif command -v wget >/dev/null 2>&1; then
+        wget --https-only --tries=3 -O "${dest}" "${url}"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c '
+import shutil, sys, urllib.request
+url, dest = sys.argv[1], sys.argv[2]
+with urllib.request.urlopen(url, timeout=60) as resp, open(dest, "wb") as out:
+    shutil.copyfileobj(resp, out, length=1 << 20)
+' "${url}" "${dest}"
+    else
+        die "no downloader found (need curl, wget, or python3)"
+    fi
+}
+
+verify_parquet_magic() {
+    local path="$1"
+    python3 -c '
+import os, sys
+p = sys.argv[1]
+size = os.path.getsize(p)
+if size < 12:
+    sys.exit(1)
+with open(p, "rb") as f:
+    head = f.read(4)
+    f.seek(-4, os.SEEK_END)
+    tail = f.read(4)
+if head != b"PAR1" or tail != b"PAR1":
+    sys.exit(1)
+' "${path}" 2>/dev/null || return 1
+}
+
+fetch_one() {
+    local name="$1"
+    local spec relpath url expected_sha
+    spec="$(dataset_spec "${name}")"
+    IFS=$'\t' read -r relpath url expected_sha <<< "${spec}"
+
+    local dest="${BENCH_DATA_DIR}/${relpath}"
+    local dest_dir
+    dest_dir="$(dirname "${dest}")"
+
+    if [[ -f "${dest}" ]]; then
+        local actual_sha
+        actual_sha="$(sha256_file "${dest}")"
+        if [[ "${actual_sha}" == "${expected_sha}" ]]; then
+            log "ok (cached): ${name} -> ${dest}"
+            return 0
+        fi
+        if [[ "${CHECK_ONLY}" -eq 1 ]]; then
+            die "${name} checksum mismatch at ${dest} (expected ${expected_sha}, got ${actual_sha})"
+        fi
+        log "Checksum mismatch for existing ${dest} (got ${actual_sha}); re-downloading..."
+    elif [[ "${CHECK_ONLY}" -eq 1 ]]; then
+        die "${name} missing at ${dest}"
+    fi
+
+    mkdir -p "${dest_dir}"
+    local tmp
+    tmp="$(mktemp "${dest}.part.XXXXXX")"
+    CURRENT_TMP="${tmp}"
+
+    log "Downloading ${name} from ${url}..."
+    if ! download_file "${url}" "${tmp}"; then
+        die "failed to download ${name} from ${url}"
+    fi
+
+    local actual_sha
+    actual_sha="$(sha256_file "${tmp}")"
+    if [[ "${actual_sha}" != "${expected_sha}" ]]; then
+        die "${name} checksum mismatch after download (expected ${expected_sha}, got ${actual_sha})"
+    fi
+
+    if command -v python3 >/dev/null 2>&1; then
+        verify_parquet_magic "${tmp}" || die "${name} is not a valid Parquet file (missing PAR1 magic)"
+    fi
+
+    mv -f "${tmp}" "${dest}"
+    CURRENT_TMP=""
+    log "ok (downloaded): ${name} -> ${dest}"
+}
+
+usage() {
+    awk 'NR > 1 { if (/^#/) { sub(/^# ?/, ""); print } else exit }' "$0"
+}
+
+main() {
+    local targets=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --dir)
+                [[ $# -ge 2 && -n "$2" ]] || die "--dir requires a non-empty path argument"
+                BENCH_DATA_DIR="$2"
+                shift 2
+                ;;
+            --check)
+                CHECK_ONLY=1
+                shift
+                ;;
+            --list)
+                LIST_ONLY=1
+                shift
+                ;;
+            -h|--help|help)
+                usage
+                exit 0
+                ;;
+            -*)
+                die "unknown option: $1"
+                ;;
+            *)
+                targets+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    [[ -n "${BENCH_DATA_DIR}" ]] || die "benchmark data directory is empty; pass --dir <path> or set PAR1_BENCH_DATA_DIR / HOME"
+
+    if [[ "${LIST_ONLY}" -eq 1 ]]; then
+        local name spec relpath url expected_sha
+        for name in "${ALL_DATASETS[@]}"; do
+            spec="$(dataset_spec "${name}")"
+            IFS=$'\t' read -r relpath url expected_sha <<< "${spec}"
+            printf '%s\t%s\t%s\t%s\n' "${name}" "${BENCH_DATA_DIR}/${relpath}" "${expected_sha}" "${url}"
+        done
+        exit 0
+    fi
+
+    if [[ "${#targets[@]}" -eq 0 ]]; then
+        targets=("${ALL_DATASETS[@]}")
+    fi
+
+    local name
+    for name in "${targets[@]}"; do
+        fetch_one "${name}"
+    done
+}
+
+main "$@"
