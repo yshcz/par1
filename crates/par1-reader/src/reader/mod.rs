@@ -16,6 +16,9 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use par1_format::errors::Result;
+use par1_ir::IrBatch;
+use par1_ir::schema::Schema as IrSchema;
+use std::sync::Arc;
 
 use crate::decoder::{DecodeMetrics, FileDecoder, PollDecode};
 use crate::io::{IoBudget, IoRequest, ReadAt, RequestId, Requester, SyncDispatcher};
@@ -90,6 +93,11 @@ impl<R: ReadAt> ParquetReader<R> {
         self.decoder.schema()
     }
 
+    /// The native schema of the batches returned by [`Self::next_ir_batch`].
+    pub fn ir_schema(&self) -> &Arc<IrSchema> {
+        self.decoder.ir_schema()
+    }
+
     /// The metadata of the file.
     pub fn metadata(&self) -> &ReaderMetadata {
         self.decoder.metadata()
@@ -105,9 +113,17 @@ impl<R: ReadAt> ParquetReader<R> {
         self.source
     }
 
-    fn step(&mut self) -> Result<Option<RecordBatch>> {
+    /// Reads the next native batch using the same cursor as the Arrow iterator.
+    pub fn next_ir_batch(&mut self) -> Option<Result<IrBatch>> {
+        self.next_with(FileDecoder::poll_ir_batch)
+    }
+
+    fn step<T>(
+        &mut self,
+        poll: fn(&mut FileDecoder) -> Result<PollDecode<T>>,
+    ) -> Result<Option<T>> {
         loop {
-            match self.decoder.poll_batch()? {
+            match poll(&mut self.decoder)? {
                 PollDecode::Ready(batch) => {
                     self.dispatcher.progressed();
                     return Ok(Some(batch));
@@ -118,19 +134,26 @@ impl<R: ReadAt> ParquetReader<R> {
             }
         }
     }
+
+    fn next_with<T>(
+        &mut self,
+        poll: fn(&mut FileDecoder) -> Result<PollDecode<T>>,
+    ) -> Option<Result<T>> {
+        if self.done {
+            return None;
+        }
+        let next = self.step(poll).transpose();
+        if !matches!(next, Some(Ok(_))) {
+            self.done = true;
+        }
+        next
+    }
 }
 
 impl<R: ReadAt> Iterator for ParquetReader<R> {
     type Item = Result<RecordBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let next = self.step().transpose();
-        if !matches!(next, Some(Ok(_))) {
-            self.done = true;
-        }
-        next
+        self.next_with(FileDecoder::poll_batch)
     }
 }

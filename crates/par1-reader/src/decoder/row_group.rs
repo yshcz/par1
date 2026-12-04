@@ -809,6 +809,11 @@ impl RowGroupDecoder {
         &self.schema
     }
 
+    /// The native schema of the batches returned by [`Self::next_ir_batch`].
+    pub fn ir_schema(&self) -> &Arc<IrSchema> {
+        &self.ir_schema
+    }
+
     /// An estimate of this decoder's peak working memory in bytes: its chunks,
     /// and a batch of every column at the chunk's average decoded row size.
     pub fn estimated_memory_bytes(&self) -> usize {
@@ -1327,16 +1332,14 @@ impl RowGroupDecoder {
     }
 
     /// Pops the next buffered ready batch, updating emission counters.
-    pub(crate) fn pop_ready_batch(&mut self) -> Result<Option<RecordBatch>> {
-        let Some((batch, rg_end)) = self.ready_batches.pop_front() else {
-            return Ok(None);
-        };
+    pub(crate) fn pop_ready_batch(&mut self) -> Option<IrBatch> {
+        let (batch, rg_end) = self.ready_batches.pop_front()?;
         let rows = batch.row_count();
         self.rows_emitted += rows;
         self.total_emitted_ever += rows;
         self.emitted_rg_end = self.emitted_rg_end.max(rg_end);
         self.metrics.rows_emitted += rows as u64;
-        self.arrow_batch(batch).map(Some)
+        Some(batch)
     }
 
     fn arrow_batch(&mut self, batch: IrBatch) -> Result<RecordBatch> {
@@ -1543,12 +1546,12 @@ impl RowGroupDecoder {
     }
 
     /// Materializes `OutputOnly` columns for `win`, commits offset/limit,
-    /// compacts output arrays once, and emits a [`RecordBatch`] (pushing any
+    /// compacts output columns once, and emits an [`IrBatch`] (pushing any
     /// overflow slice to `ready_batches`).
     pub(crate) fn materialize_window_payload(
         &mut self,
         mut win: PendingWindow,
-    ) -> Result<Option<RecordBatch>> {
+    ) -> Result<Option<IrBatch>> {
         if self.output_columns > 0 {
             self.ensure_output_columns_decoded(&mut win)?;
         }
@@ -1587,7 +1590,7 @@ impl RowGroupDecoder {
         self.total_emitted_ever += rows;
         self.emitted_rg_end = self.emitted_rg_end.max(window_rg_end);
         self.metrics.rows_emitted += rows as u64;
-        self.arrow_batch(out).map(Some)
+        Ok(Some(out))
     }
 
     /// Takes decoded columns and compacts them once into a native batch.
@@ -1627,7 +1630,7 @@ impl RowGroupDecoder {
         &mut self,
         rows: usize,
         rg_end: usize,
-    ) -> Result<Option<RecordBatch>> {
+    ) -> Result<Option<IrBatch>> {
         if rows == 0 {
             return Ok(None);
         }
@@ -1636,7 +1639,7 @@ impl RowGroupDecoder {
         self.total_emitted_ever += rows;
         self.emitted_rg_end = self.emitted_rg_end.max(rg_end);
         self.metrics.rows_emitted += rows as u64;
-        self.arrow_batch(batch).map(Some)
+        Ok(Some(batch))
     }
 
     /// Keeps the supplied bounds, preserving filter progress in any tail.
@@ -3002,7 +3005,9 @@ fn chunk_ended(column: &DecodeColumn, row_group: usize) -> ParquetError {
 }
 
 impl RowGroupDecoder {
-    fn next_ir_batch(&mut self) -> Option<Result<IrBatch>> {
+    /// Yields the next native batch in row order. The Arrow iterator and
+    /// this method advance the same row-group cursor.
+    pub fn next_ir_batch(&mut self) -> Option<Result<IrBatch>> {
         if self.is_done() {
             return None;
         }
