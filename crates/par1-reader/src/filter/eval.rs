@@ -180,7 +180,9 @@ pub(crate) fn eval_column_predicate(
             eval_ord_prim::<UInt64Type>(array, ancestor_nulls, null_allowed, pred)
         }
         (TypedPredicate::Float16(pred), DataType::Float16) => {
-            eval_float_prim::<Float16Type>(array, ancestor_nulls, null_allowed, pred)
+            eval_float_prim_as::<Float16Type, _>(array, ancestor_nulls, null_allowed, pred, |v| {
+                crate::metadata::value_types::F16::from_bits(v.to_bits())
+            })
         }
         (TypedPredicate::Float32(pred), DataType::Float32) => {
             eval_float_prim::<Float32Type>(array, ancestor_nulls, null_allowed, pred)
@@ -639,6 +641,22 @@ where
     T: ArrowPrimitiveType,
     T::Native: PartialOrd,
 {
+    eval_float_prim_as::<T, _>(
+        array,
+        ancestor_nulls,
+        null_allowed,
+        pred,
+        std::convert::identity,
+    )
+}
+
+fn eval_float_prim_as<T: ArrowPrimitiveType, F: Copy + PartialOrd>(
+    array: &dyn Array,
+    ancestor_nulls: Option<&NullBuffer>,
+    null_allowed: bool,
+    pred: &FloatPred<F>,
+    convert: impl Fn(T::Native) -> F,
+) -> Result<BooleanBuffer> {
     let a = array
         .as_any()
         .downcast_ref::<PrimitiveArray<T>>()
@@ -650,33 +668,40 @@ where
         null_allowed,
     };
     Ok(match pred {
-        FloatPred::Eq(rhs) => eval_words(values, nulls, |v| v == *rhs),
-        FloatPred::NotEq(rhs) => eval_words(values, nulls, |v| v != *rhs),
+        FloatPred::Eq(rhs) => eval_words(values, nulls, |v| convert(v) == *rhs),
+        FloatPred::NotEq(rhs) => eval_words(values, nulls, |v| convert(v) != *rhs),
         // An ordered comparison fails for NaN even when the other bound is absent.
         FloatPred::Range { lower, upper } => match (lower, upper) {
-            (Some((lo, true)), Some((hi, true))) => {
-                eval_words(values, nulls, |v| (v >= *lo) & (v <= *hi))
-            }
-            (Some((lo, true)), Some((hi, false))) => {
-                eval_words(values, nulls, |v| (v >= *lo) & (v < *hi))
-            }
-            (Some((lo, false)), Some((hi, true))) => {
-                eval_words(values, nulls, |v| (v > *lo) & (v <= *hi))
-            }
-            (Some((lo, false)), Some((hi, false))) => {
-                eval_words(values, nulls, |v| (v > *lo) & (v < *hi))
-            }
-            (Some((lo, true)), None) => eval_words(values, nulls, |v| v >= *lo),
-            (Some((lo, false)), None) => eval_words(values, nulls, |v| v > *lo),
-            (None, Some((hi, true))) => eval_words(values, nulls, |v| v <= *hi),
-            (None, Some((hi, false))) => eval_words(values, nulls, |v| v < *hi),
-            (None, None) => eval_words(values, nulls, |v| v.partial_cmp(&v).is_some()),
+            (Some((lo, true)), Some((hi, true))) => eval_words(values, nulls, |v| {
+                let v = convert(v);
+                (v >= *lo) & (v <= *hi)
+            }),
+            (Some((lo, true)), Some((hi, false))) => eval_words(values, nulls, |v| {
+                let v = convert(v);
+                (v >= *lo) & (v < *hi)
+            }),
+            (Some((lo, false)), Some((hi, true))) => eval_words(values, nulls, |v| {
+                let v = convert(v);
+                (v > *lo) & (v <= *hi)
+            }),
+            (Some((lo, false)), Some((hi, false))) => eval_words(values, nulls, |v| {
+                let v = convert(v);
+                (v > *lo) & (v < *hi)
+            }),
+            (Some((lo, true)), None) => eval_words(values, nulls, |v| convert(v) >= *lo),
+            (Some((lo, false)), None) => eval_words(values, nulls, |v| convert(v) > *lo),
+            (None, Some((hi, true))) => eval_words(values, nulls, |v| convert(v) <= *hi),
+            (None, Some((hi, false))) => eval_words(values, nulls, |v| convert(v) < *hi),
+            (None, None) => eval_words(values, nulls, |v| {
+                let v = convert(v);
+                v.partial_cmp(&v).is_some()
+            }),
         },
         FloatPred::In(set) => eval_rows(a.len(), a.nulls(), ancestor_nulls, null_allowed, |i| {
-            set.contains(&values[i])
+            set.contains(&convert(values[i]))
         }),
         FloatPred::NotIn(set) => eval_rows(a.len(), a.nulls(), ancestor_nulls, null_allowed, |i| {
-            !set.contains(&values[i])
+            !set.contains(&convert(values[i]))
         }),
     })
 }
@@ -834,7 +859,8 @@ mod tests {
     use super::*;
     use bytes::Bytes;
 
-    use crate::filter::compile::{F16, PruningCapabilities, ResolvedTarget};
+    use crate::filter::compile::{PruningCapabilities, ResolvedTarget};
+    use half::f16 as F16;
 
     #[test]
     fn byte_masks_match_row_evaluation_on_sliced_arrays() {

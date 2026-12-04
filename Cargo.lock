@@ -957,6 +957,7 @@ dependencies = [
  "arrow-schema",
  "bytes",
  "crc32fast",
+ "half",
  "par1-arrow",
  "par1-compress",
  "par1-format",
