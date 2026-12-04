@@ -9,6 +9,8 @@ mod chunk;
 mod dictionary;
 mod encoding;
 mod flba;
+#[cfg(test)]
+pub(crate) mod input;
 mod metadata;
 mod nested_write;
 mod page;

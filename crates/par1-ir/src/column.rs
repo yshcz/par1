@@ -10,7 +10,7 @@ use crate::mask::Mask;
 use crate::schema::{DataType, IntervalUnit};
 
 /// Storage for contiguous values in native byte order.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Values<T> {
     /// Values owned by the decoder.
     Owned(Vec<T>),
@@ -126,7 +126,7 @@ impl Values<u8> {
 }
 
 /// A validity bitmap, with its own bit offset independent of the values.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct IrNulls {
     bits: Values<u8>,
     offset: usize,
@@ -202,7 +202,7 @@ impl IrNulls {
 }
 
 /// Signed offset vectors for variable-width values and lists.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Offsets {
     /// 32-bit offsets.
     I32(Values<i32>),
@@ -241,7 +241,7 @@ impl Offsets {
 /// semantic invariants such as monotone offsets, valid keys, valid byte
 /// views, and UTF-8 when required. Consumers must not rely on length or
 /// layout checks alone to justify unchecked access.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ColumnData {
     /// An all-null column, with no buffers.
     Null,
@@ -336,7 +336,7 @@ pub enum ColumnData {
 }
 
 /// A column composed of its backing storage and a logical row window.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct IrColumn {
     data: ColumnData,
     offset: usize,
