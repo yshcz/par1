@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Verify the normal dependency boundary and compile supported library features.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+export LC_ALL=C
+
+if (( $# != 0 )); then
+    printf 'Usage: %s\n' "$0" >&2
+    exit 2
+fi
+
+normal_packages() {
+    local edges=$1
+    shift
+    cargo tree --locked --edges "$edges" --target all --prefix none \
+        --format '{p}' --color never "$@" | awk '{ print $1, $2 }' | sort -u
+}
+
+check_native_graph() {
+    local packages unexpected without_macros
+    # Test/dev dependencies may use Arrow. Check normal edges only, including
+    # dependencies selected on targets other than the host.
+    packages=$(normal_packages normal "$@")
+    unexpected=$(awk '$1 ~ /^(arrow$|arrow-|par1-arrow$)/' <<< "$packages")
+    if [[ -n "$unexpected" ]]; then
+        printf 'Unexpected Arrow dependencies for %s:\n%s\n' "$*" "$unexpected" >&2
+        return 1
+    fi
+    without_macros=$(normal_packages normal,no-proc-macro "$@")
+    if [[ "$packages" != "$without_macros" ]]; then
+        unexpected=$(comm -23 <(printf '%s\n' "$packages") <(printf '%s\n' "$without_macros"))
+        printf 'Unexpected proc-macro dependency branches for %s:\n%s\n' "$*" "$unexpected" >&2
+        return 1
+    fi
+}
+
+for package in par1-ir par1-kernel par1-writer par1-reader; do
+    check_native_graph -p "$package" --all-features
+done
+check_native_graph -p par1 --no-default-features --features reader,writer
+check_native_graph -p par1 --no-default-features --features reader,writer,snap,brotli,lz4,zstd,flate2-rust_backend,flate2-zlib-rs
+
+cargo check --locked --lib -p par1
+cargo check --locked --lib -p par1 --all-features
+cargo check --locked --lib -p par1 --no-default-features
+for features in reader writer reader,writer arrow arrow,reader arrow,writer compat \
+    reader,writer,snap reader,writer,flate2-rust_backend reader,writer,flate2-zlib-rs; do
+    cargo check --locked --lib -p par1 --no-default-features --features "$features"
+done
+
+cargo check --locked --lib -p par1-reader --no-default-features
+cargo check --locked --lib -p par1-reader --all-features
+cargo check --locked --lib -p par1-arrow --no-default-features
+for features in reader reader,ipc reader,snap writer writer,snap; do
+    cargo check --locked --lib -p par1-arrow --no-default-features --features "$features"
+done
+cargo check --locked --lib -p par1-arrow --all-features
+cargo check --locked --lib -p par1-compat --no-default-features

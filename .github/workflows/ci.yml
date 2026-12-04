@@ -36,6 +36,8 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked
+      - name: Check native dependency graphs and feature combinations
+        run: scripts/check-feature-matrix
       - name: Docs
         run: cargo doc --workspace --no-deps --locked
       - name: Typos
@@ -70,6 +72,8 @@ jobs:
       # skip compiling par1-bench here since it contains no unit or doc tests.
       - name: Tests
         run: cargo nextest run --workspace --exclude par1-bench --locked --no-fail-fast
+      - name: Native facade test
+        run: cargo test --locked -p par1 --no-default-features --features reader,writer --test native_read
       # nextest does not run doc tests.
       - name: Doc tests
         run: cargo test --workspace --exclude par1-bench --locked --doc
