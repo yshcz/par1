@@ -12,12 +12,7 @@ thread_local! {
 }
 
 /// Called by [`Dst::init_to`] with the bytes it zero-fills.
-#[cfg(any(
-    feature = "snap",
-    feature = "lz4",
-    feature = "flate2",
-    feature = "brotli"
-))]
+#[cfg(any(feature = "lz4", feature = "flate2", feature = "brotli"))]
 pub(super) fn count_zeroed(n: usize) {
     ZEROED.with(|z| z.set(z.get() + n));
 }
