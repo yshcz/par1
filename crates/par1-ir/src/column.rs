@@ -200,6 +200,19 @@ impl IrNulls {
         (self.bits, self.offset, self.len, self.null_count)
     }
 
+    /// Uses the bitmap's set bits as validity, without copying.
+    #[must_use]
+    pub fn from_valid_bits(bitmap: crate::Bitmap) -> Self {
+        let null_count = bitmap.mask().known_valid_count().map(|n| bitmap.len() - n);
+        let (bits, offset, len) = bitmap.into_parts();
+        Self {
+            bits,
+            offset,
+            len,
+            null_count,
+        }
+    }
+
     /// Narrows the logical window without copying the bitmap.
     pub fn slice(mut self, start: usize, len: usize) -> Result<Self> {
         self.mask().window(start, len)?;
