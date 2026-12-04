@@ -53,6 +53,8 @@
 //! [Apache Parquet]: https://parquet.apache.org/
 //! [Apache Arrow]: https://arrow.apache.org/
 
+#[doc(hidden)]
+pub mod arrow;
 mod column;
 mod compact;
 pub mod decoder;
