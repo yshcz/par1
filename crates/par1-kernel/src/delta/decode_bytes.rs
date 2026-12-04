@@ -1,9 +1,9 @@
 //! `DELTA_LENGTH_BYTE_ARRAY` and `DELTA_BYTE_ARRAY` decoding of byte arrays,
 //! under the [decoding contract](crate#decoding-contract).
 //!
-//! Both decoders read a page `n` values at a time, into the buffers of the
-//! same Arrow arrays as [`crate::plain::decode_bytes`]: offsets and values,
-//! with a byte limit and the number of values taken; views; and decimals.
+//! Both decoders read `n` values at a time into the same buffers as
+//! [`crate::plain::decode_bytes`]: offsets and bytes, byte views, or
+//! decimal values.
 //! [`DeltaByteArrayDecoder`] also reads `FIXED_LEN_BYTE_ARRAY` values.
 //!
 //! The lengths of the values ([`DeltaBitPackDecoder`] streams, which other
@@ -110,7 +110,7 @@ fn utf8_values<O: Offset>(data: &[u8], base: usize, starts: &[O]) -> bool {
     data.is_ascii() || (utf8::validate(data) && starts_at_boundaries(data, base, starts))
 }
 
-/// The 16-byte Arrow view of a value of at most 12 bytes, `len`, which
+/// The 16-byte inline view of a value of at most 12 bytes, `len`, which
 /// `block` holds at its start and may follow with more bytes: one load when
 /// `block` has 16 bytes.
 #[inline(always)]
@@ -464,12 +464,10 @@ impl<'a> DeltaLengthDecoder<'a> {
         r
     }
 
-    /// Appends the next of the `n` values to an Arrow offsets buffer and
-    /// values buffer (`Binary`, `Utf8`, and their `Large` forms), as many as
-    /// fit: at most `max_bytes` bytes of values in all, and offsets that fit
-    /// `O`. Returns the number of values taken, fewer than `n` only if the
-    /// next one does not fit; an error if the values run out first. With
-    /// `utf8`, returns an error unless every value taken is valid UTF-8.
+    /// Appends up to `n` values to offsets and a values buffer, capped
+    /// by `max_bytes` and the largest offset `O` can hold. Returns the
+    /// count taken (fewer than `n` if the next value does not fit).
+    /// Errors if values run out first or `utf8` rejects a value.
     ///
     /// `offsets` ends with `values.len()`, or is empty, and then gets that
     /// offset first. An error leaves the decoder as it was.
@@ -526,9 +524,8 @@ impl<'a> DeltaLengthDecoder<'a> {
         Ok(taken)
     }
 
-    /// Appends the Arrow views (`BinaryView`, `Utf8View`) of the next `n`
-    /// values to `views`. With `utf8`, returns an error unless every value is
-    /// valid UTF-8.
+    /// Appends byte views of the next `n` values. With `utf8`, errors
+    /// unless every value is valid UTF-8.
     ///
     /// The input given to [`Self::try_new`] is the bytes from offset `base`
     /// of the data buffer `buffer` of the array: values of more than 12 bytes
@@ -766,8 +763,7 @@ impl<'a> DeltaByteArrayDecoder<'a> {
         r
     }
 
-    /// Appends the next of the `n` values to an Arrow offsets buffer and
-    /// values buffer, as many as fit, as
+    /// Appends up to `n` values to offsets and a values buffer, as
     /// [`DeltaLengthDecoder::decode_offsets`] does. An error leaves the
     /// decoder as it was.
     pub fn decode_offsets<O: Offset>(
@@ -844,10 +840,9 @@ impl<'a> DeltaByteArrayDecoder<'a> {
         Ok(taken)
     }
 
-    /// Appends the Arrow views (`BinaryView`, `Utf8View`) of the next of the
-    /// `n` values to `views`, as many as fit: at most `max_bytes` bytes
-    /// appended to `data` in all. Returns the number of values taken, fewer
-    /// than `n` only if the next one does not fit; an error if the values
+    /// Appends up to `n` byte views, with at most `max_bytes` bytes
+    /// appended to `data`. Returns the count taken (fewer than `n` if
+    /// the next value does not fit); an error if the values
     /// run out first. With `utf8`, returns an error unless every value taken
     /// is valid UTF-8.
     ///

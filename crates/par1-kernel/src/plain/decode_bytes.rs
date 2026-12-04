@@ -93,12 +93,10 @@ pub(crate) fn is_utf8(b: &[u8]) -> bool {
 }
 
 /// Appends the next of the `n` PLAIN byte array values at the front of
-/// `input` to an Arrow offsets buffer and values buffer (`Binary`, `Utf8`,
-/// and their `Large` forms), as many as fit: at most `max_bytes` bytes of
-/// values in all, and offsets that fit `O`. Returns the number of values
-/// taken, fewer than `n` only if the next one does not fit, and the bytes of
-/// `input` they took. With `utf8`, returns an error unless every value taken
-/// is valid UTF-8.
+/// `input` to offsets and a values buffer, up to `max_bytes` bytes of
+/// values and the largest offset `O` holds. Returns the values taken
+/// (fewer than `n` if the next does not fit) and the bytes consumed.
+/// With `utf8`, errors unless each value taken is valid UTF-8.
 ///
 /// `offsets` ends with `values.len()`, or is empty, and then gets that
 /// offset first.
@@ -234,8 +232,8 @@ pub(crate) fn starts_at_boundaries<O: Offset>(data: &[u8], base: usize, starts: 
     })
 }
 
-/// The 16-byte Arrow view of a value of at most 12 bytes, whose prefix is at
-/// `pos` of `input`.
+/// The 16-byte inline view of a value of at most 12 bytes, whose length
+/// prefix is at `pos` of `input`.
 #[inline(always)]
 fn inline_view(input: &[u8], pos: usize, len: usize) -> u128 {
     debug_assert!(len <= 12);
@@ -254,7 +252,7 @@ fn inline_view(input: &[u8], pos: usize, len: usize) -> u128 {
     }
 }
 
-/// The 16-byte Arrow view of a value of more than 12 bytes, `value`, at
+/// The 16-byte view of a value of more than 12 bytes, `value`, at
 /// offset `at` of buffer `buffer`.
 #[inline(always)]
 pub(crate) fn long_view(value: &[u8], buffer: u32, at: u32) -> u128 {
@@ -265,10 +263,9 @@ pub(crate) fn long_view(value: &[u8], buffer: u32, at: u32) -> u128 {
         | ((at as u128) << 96)
 }
 
-/// The Arrow view (`BinaryView`, `Utf8View`) of `value`: inline if it has
-/// at most 12 bytes, else pointing at offset `at` of buffer `buffer`, where
-/// the caller keeps its bytes. A value of more than `u32::MAX` bytes has no
-/// view: the caller checks the length.
+/// The byte view of `value`: inline up to 12 bytes, otherwise pointing
+/// to offset `at` of `buffer`, where the caller keeps the bytes. The
+/// caller checks that the length fits in `u32`.
 pub fn view_of(value: &[u8], buffer: u32, at: u32) -> u128 {
     match value.len() {
         0..=12 => {
@@ -309,14 +306,13 @@ pub fn each(
     Ok(taken)
 }
 
-/// Appends the Arrow views (`BinaryView`, `Utf8View`) of the `n` PLAIN byte
-/// array values at the front of `input` to `views`, and returns the number of
-/// bytes consumed. With `utf8`, returns an error unless every value is valid
-/// UTF-8.
+/// Appends byte views of the first `n` PLAIN byte array values in
+/// `input` to `views` and returns the bytes consumed. With `utf8`,
+/// errors unless every value is valid UTF-8.
 ///
-/// `input` is the bytes from offset `base` of the data buffer `buffer` of the
-/// array: values of more than 12 bytes point there, and shorter ones are
-/// inlined. Returns an error if such a value starts past `u32::MAX`.
+/// `input` starts at offset `base` of the data buffer `buffer`. Views
+/// refer to values longer than 12 bytes there. Returns an error if one
+/// starts past `u32::MAX`.
 pub fn decode_views(
     input: &[u8],
     n: usize,

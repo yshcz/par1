@@ -18,20 +18,15 @@ mod sealed {
 
 /// An `i32` or an `i64` offset.
 ///
-/// Values are non-negative for every offset the crate builds. [`Self::usize_as`]
-/// casts without a check, like `ArrowNativeType::usize_as`; callers that take
-/// a length from untrusted input use [`Self::try_from_usize`].
+/// The crate builds only non-negative offsets. [`Self::usize_as`] casts
+/// without a check; use [`Self::try_from_usize`] for untrusted lengths.
 pub trait Offset: sealed::Sealed + Copy + Ord + Default + Send + Sync + 'static {
     /// Whether the offset is 64 bits wide.
     const IS_LARGE: bool;
-    /// The prefix Arrow gives the types (`Large` for 64-bit offsets).
-    const PREFIX: &'static str;
     /// The width of the offset in bytes.
     const BYTES: usize;
     /// The largest offset the type holds.
     const MAX_OFFSET: usize;
-    /// The largest length the type holds; the same as [`Self::MAX_OFFSET`].
-    const MAX_LEN: usize;
     /// The offset zero.
     const ZERO: Self;
 
@@ -71,10 +66,8 @@ pub trait Offset: sealed::Sealed + Copy + Ord + Default + Send + Sync + 'static 
 
 impl Offset for i32 {
     const IS_LARGE: bool = false;
-    const PREFIX: &'static str = "";
     const BYTES: usize = 4;
     const MAX_OFFSET: usize = i32::MAX as usize;
-    const MAX_LEN: usize = i32::MAX as usize;
     const ZERO: Self = 0;
 
     #[inline]
@@ -112,10 +105,8 @@ impl Offset for i32 {
 
 impl Offset for i64 {
     const IS_LARGE: bool = true;
-    const PREFIX: &'static str = "Large";
     const BYTES: usize = 8;
     const MAX_OFFSET: usize = i64::MAX as usize;
-    const MAX_LEN: usize = i64::MAX as usize;
     const ZERO: Self = 0;
 
     #[inline]
@@ -177,9 +168,7 @@ mod tests {
             assert!(!i32::IS_LARGE);
             assert!(i64::IS_LARGE);
         }
-        assert_eq!(i32::PREFIX, "");
-        assert_eq!(i64::PREFIX, "Large");
-        assert_eq!(i32::MAX_LEN, i32::MAX as usize);
+        assert_eq!(i32::MAX_OFFSET, i32::MAX as usize);
         assert_eq!(i64::MAX_OFFSET, i64::MAX as usize);
     }
 
