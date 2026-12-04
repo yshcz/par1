@@ -64,7 +64,7 @@ fn xxh32_matches_the_reference() {
     ];
 
     for (input, seed, expected) in cases {
-        assert_eq!(xxh32(input, seed), expected, "{input:?} {seed:#x}");
+        assert_eq!(lz4::xxh32(input, seed), expected, "{input:?} {seed:#x}");
     }
 }
 
@@ -95,12 +95,12 @@ fn lz4_block_len_agrees_with_lz4_flex() {
         for end in 0..=block.len().min(300) {
             let prefix = &block[..end];
             if let Ok(n) = lz4_flex::block::decompress_into(prefix, &mut out) {
-                assert_eq!(lz4_block_len(prefix), Ok(n), "{prefix:?}");
+                assert_eq!(lz4::lz4_block_len(prefix), Ok(n), "{prefix:?}");
             }
         }
 
         if let Ok(n) = lz4_flex::block::decompress_into(block, &mut out) {
-            assert_eq!(lz4_block_len(block), Ok(n));
+            assert_eq!(lz4::lz4_block_len(block), Ok(n));
         }
     }
 }
@@ -155,7 +155,7 @@ fn gzip_both_ways(input: &[u8], len: usize) -> [(Option<Vec<u8>>, usize); 2] {
         let mut out = Vec::<u8>::with_capacity(len);
         zeroed_by(|| {
             let mut dst = Dst::uninit(&mut out.spare_capacity_mut()[..len]);
-            decompress_gzip(&mut inflate, input, &mut dst, uninit)
+            gzip::decompress_gzip(&mut inflate, input, &mut dst, uninit)
                 .ok()
                 .map(|()| dst.into_init().to_vec())
         })
