@@ -413,3 +413,47 @@ fn hidden_values_do_not_reach_dictionary_statistics_or_bloom() {
         );
     }
 }
+
+#[test]
+fn packed_fills_match_scalar_levels() {
+    use super::{REACHED, fill_aligned, fill_dense_reached, spread_bits};
+    use par1_ir::Mask;
+
+    let bytes = [
+        0xd9, 0xf8, 0x6b, 0x0d, 0x41, 0xf3, 0xbd, 0x72, 0x09, 0xc8, 0x7e, 0xb6,
+    ];
+    for offset in 0..8 {
+        for len in 0..=88 {
+            let bits = Mask::new(&bytes, offset, len).unwrap();
+            for levels in [[0, 1], [17, REACHED], [253, 254]] {
+                let level = |i| levels[usize::from(bits.is_valid(i))];
+                let expected: Vec<_> = (0..len).map(level).collect();
+                assert_eq!(spread_bits(bits, levels), expected);
+
+                let mut aligned: Vec<_> = (0..len)
+                    .map(|i| if i % 7 < 3 { REACHED } else { 1 })
+                    .collect();
+                fill_aligned(&mut aligned, bits, levels);
+                assert!(
+                    aligned
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &a)| a == if i % 7 < 3 { level(i) } else { 1 })
+                );
+
+                let mut dense = Vec::new();
+                let mut reference = Vec::new();
+                for i in 0..len {
+                    if i % 17 == 0 {
+                        dense.extend_from_slice(&[1; 9]);
+                        reference.extend_from_slice(&[1; 9]);
+                    }
+                    dense.push(REACHED);
+                    reference.push(level(i));
+                }
+                fill_dense_reached(&mut dense, bits, levels);
+                assert_eq!(dense, reference);
+            }
+        }
+    }
+}

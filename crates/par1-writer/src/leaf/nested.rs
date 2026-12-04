@@ -111,32 +111,25 @@ impl Frontier {
     /// Updates reached entries only. The `slot` coordinate is relative to
     /// the physical window, not the number of entries in the level stream.
     fn fill_reached(&mut self, levels: [u8; 2], valid: Mask<'_>) {
-        let reach = self.reach.clone();
-        let reach = reach.as_deref().map(IrNulls::mask);
-        let len = self.len();
-        let def = Arc::make_mut(
-            self.def
-                .get_or_insert_with(|| Arc::new(vec![REACHED; self.entries])),
-        );
+        let reach = self.reach.as_deref().map(IrNulls::mask);
+        let Some(def) = &mut self.def else {
+            debug_assert!(self.aligned && reach.is_none());
+            self.def = Some(Arc::new(spread_bits(valid, levels)));
+            return;
+        };
+        let def = Arc::make_mut(def);
         if self.aligned {
-            let chunks = BitChunks::new(valid.bytes(), valid.offset(), valid.len());
-            for (def, word) in def.chunks_mut(64).zip(chunks.iter_padded()) {
-                for (i, d) in def.iter_mut().enumerate() {
-                    *d = if *d == REACHED {
-                        levels[((word >> i) & 1) as usize]
-                    } else {
-                        *d
-                    };
-                }
-            }
-        } else {
-            let mut slots = (0..len).filter(|&slot| reach.is_none_or(|m| m.is_valid(slot)));
+            fill_aligned(def, valid, levels);
+        } else if let Some(reach) = reach {
+            let mut slots = (0..valid.len()).filter(|&slot| reach.is_valid(slot));
             for d in def.iter_mut().filter(|d| **d == REACHED) {
                 let slot = slots.next().expect("each reached entry has a slot");
                 *d = levels[usize::from(valid.is_valid(slot))];
             }
             #[cfg(debug_assertions)]
             assert_eq!(slots.next(), None);
+        } else {
+            fill_dense_reached(def, valid, levels);
         }
     }
 
@@ -236,9 +229,19 @@ impl Frontier {
             reached += size;
         };
         if self.def.is_none() {
-            for slot in 0..self.len() {
-                let size = at(slot + 1) - at(slot);
-                count(size & usize::from(valid.is_none_or(|m| m.is_valid(slot))).wrapping_neg());
+            let mut first = start;
+            if let Some(valid) = valid {
+                for slot in 0..self.len() {
+                    let last = at(slot + 1);
+                    count((last - first) & usize::from(valid.is_valid(slot)).wrapping_neg());
+                    first = last;
+                }
+            } else {
+                for slot in 0..self.len() {
+                    let last = at(slot + 1);
+                    count(last - first);
+                    first = last;
+                }
             }
         } else {
             self.for_entries(|_, slot| {
@@ -263,29 +266,42 @@ impl Frontier {
         };
         let rep_in = self.rep.as_deref();
         let mut pos = 0;
-        let mut emit = |entry: usize, slot: Option<usize>| {
-            let (size, stop) = match slot {
-                None => (
-                    0,
-                    self.def.as_ref().expect("entry ended at an ancestor")[entry],
-                ),
-                Some(i) if valid.is_some_and(|m| !m.is_valid(i)) => (0, self.level),
-                Some(i) => (at(i + 1) - at(i), self.level + u8::from(nullable)),
-            };
-            rep[pos] = rep_in.map_or(0, |r| r[entry]);
-            if size == 0
-                && let Some(def) = &mut def
-            {
-                def[pos] = stop;
+        let empty_def = self.level + u8::from(nullable);
+        match (self.def.as_deref(), def.as_deref_mut()) {
+            (None, None) => {
+                let mut first = start;
+                for i in 0..self.len() {
+                    let last = at(i + 1);
+                    rep[pos] = rep_in.map_or(0, |r| r[i]);
+                    pos += last - first;
+                    first = last;
+                }
             }
-            pos += size.max(1);
-        };
-        if self.def.is_none() {
-            for i in 0..self.len() {
-                emit(i, Some(i));
+            (None, Some(def)) => {
+                let ends_def = [REACHED, self.level, empty_def];
+                let mut first = start;
+                for i in 0..self.len() {
+                    let last = at(i + 1);
+                    let valid = valid.is_none_or(|m| m.is_valid(i));
+                    let size = (last - first) & usize::from(valid).wrapping_neg();
+                    let ends = usize::from(size == 0);
+                    rep[pos] = rep_in.map_or(0, |r| r[i]);
+                    def[pos] = ends_def[ends << usize::from(valid)];
+                    pos += size.max(1);
+                    first = last;
+                }
             }
-        } else {
-            self.for_entries(&mut emit);
+            (Some(parent_def), Some(def)) => self.for_entries(|entry, slot| {
+                let (size, stop) = match slot {
+                    None => (0, parent_def[entry]),
+                    Some(i) if valid.is_some_and(|m| !m.is_valid(i)) => (0, self.level),
+                    Some(i) => (at(i + 1) - at(i), empty_def),
+                };
+                rep[pos] = rep_in.map_or(0, |r| r[entry]);
+                def[pos] = if size == 0 { stop } else { REACHED };
+                pos += size.max(1);
+            }),
+            (Some(_), None) => unreachable!("stopped ancestors leave definition entries"),
         }
         debug_assert_eq!(pos, out_len);
         let reach = if reached == end - start {
@@ -321,6 +337,7 @@ impl Frontier {
         })
     }
 
+    #[inline(always)]
     fn for_entries(&self, mut f: impl FnMut(usize, Option<usize>)) {
         let def = self.def.as_deref().expect("filtered entries");
         if self.aligned {
@@ -386,15 +403,21 @@ impl Frontier {
             } else {
                 self.fill_reached([level, max_def], valid.expect("nulls in reached slots"));
             }
-            let levels = Levels::new(
-                Arc::unwrap_or_clone(self.def.expect("filled definition levels")),
-                self.rep,
-                max_def,
-                self.rep_level,
-                self.rows,
-                self.layers,
-                0,
-            )?;
+            // SAFETY: the planner checked level bounds (`<= MAX_LEVEL`),
+            // emitted one `rep == 0` entry per root row with `def.len() == rep.len()`,
+            // validated non-negative monotone list layers over their window,
+            // and rebased every list layer so mapping row `0` yields `base == 0`.
+            let levels = unsafe {
+                Levels::new_unchecked(
+                    Arc::unwrap_or_clone(self.def.expect("filled definition levels")),
+                    self.rep,
+                    max_def,
+                    self.rep_level,
+                    self.rows,
+                    self.layers,
+                    0,
+                )
+            };
             debug_assert_spaced(&levels, valid, column.len());
             Some(Arc::new(levels))
         };
@@ -404,6 +427,131 @@ impl Frontier {
             levels,
         })
     }
+}
+
+/// Each bit of the index as a byte of 0 or 1 (least significant first).
+static SPREAD: [u64; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let mut bit = 0;
+        while bit < 8 {
+            table[i] |= (((i >> bit) & 1) as u64) << (bit * 8);
+            bit += 1;
+        }
+        i += 1;
+    }
+    table
+};
+
+const ONE_PER_BYTE: u64 = 0x0101_0101_0101_0101;
+
+const _: () = assert!(REACHED == u8::MAX);
+
+/// A byte of all ones for each `REACHED` lane, without cross-byte carries.
+#[inline]
+fn reached_bytes(levels: u64) -> u64 {
+    const LOW: u64 = ONE_PER_BYTE * 0x7f;
+    let x = !levels;
+    let high = !(((x & LOW) + LOW) | x | LOW);
+    (high >> 7) * 0xff
+}
+
+/// Byte lanes start at `levels[0]`; add the difference at each set bit.
+/// The result stays within each byte even when the reached marker is used.
+#[inline]
+fn spread(byte: u8, base: u64, delta: u64) -> u64 {
+    base + SPREAD[usize::from(byte)] * delta
+}
+
+fn spread_bits(bits: Mask<'_>, levels: [u8; 2]) -> Vec<u8> {
+    debug_assert!(levels[0] <= levels[1]);
+    let base = u64::from(levels[0]) * ONE_PER_BYTE;
+    let delta = u64::from(levels[1] - levels[0]);
+    let chunks = BitChunks::new(bits.bytes(), bits.offset(), bits.len());
+    let mut out = Vec::with_capacity(bits.len());
+    for word in &chunks {
+        for byte in word.to_le_bytes() {
+            out.extend_from_slice(&spread(byte, base, delta).to_le_bytes());
+        }
+    }
+    let rem = chunks.remainder_bits();
+    for i in 0..chunks.remainder_len() {
+        out.push(levels[((rem >> i) & 1) as usize]);
+    }
+    out
+}
+
+fn fill_aligned(def: &mut [u8], bits: Mask<'_>, levels: [u8; 2]) {
+    debug_assert!(levels[0] <= levels[1]);
+    debug_assert_eq!(def.len(), bits.len());
+    let base = u64::from(levels[0]) * ONE_PER_BYTE;
+    let delta = u64::from(levels[1] - levels[0]);
+    let chunks = BitChunks::new(bits.bytes(), bits.offset(), bits.len());
+    let (words, tail) = def.as_chunks_mut::<64>();
+    for (dst, word) in words.iter_mut().zip(chunks.iter()) {
+        for (d, byte) in dst
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(word.to_le_bytes())
+        {
+            let before = u64::from_le_bytes(*d);
+            let reached = reached_bytes(before);
+            let after = spread(byte, base, delta);
+            *d = ((before & !reached) | (after & reached)).to_le_bytes();
+        }
+    }
+    let rem = chunks.remainder_bits();
+    for (i, d) in tail.iter_mut().enumerate() {
+        *d = if *d == REACHED {
+            levels[((rem >> i) & 1) as usize]
+        } else {
+            *d
+        };
+    }
+}
+
+/// Like `fill_aligned`, but stopped entries do not consume a physical bit.
+fn fill_dense_reached(def: &mut [u8], bits: Mask<'_>, levels: [u8; 2]) {
+    debug_assert!(levels[0] <= levels[1]);
+    let next8 = |index| {
+        let at = |i| bits.bytes().get(i).copied().unwrap_or(0);
+        let bit = bits.offset() + index;
+        (u16::from_le_bytes([at(bit / 8), at(bit / 8 + 1)]) >> (bit % 8)) as u8
+    };
+    let base = u64::from(levels[0]) * ONE_PER_BYTE;
+    let delta = u64::from(levels[1] - levels[0]);
+    let (chunks, tail) = def.as_chunks_mut::<8>();
+    let mut index = 0;
+    for chunk in chunks {
+        match reached_bytes(u64::from_le_bytes(*chunk)) {
+            0 => (),
+            u64::MAX => {
+                *chunk = spread(next8(index), base, delta).to_le_bytes();
+                index += 8;
+            }
+            _ => {
+                let byte = next8(index);
+                let mut used = 0;
+                for d in chunk {
+                    let reached = *d == REACHED;
+                    *d = if reached {
+                        levels[usize::from((byte >> used) & 1)]
+                    } else {
+                        *d
+                    };
+                    used += usize::from(reached);
+                }
+                index += used;
+            }
+        }
+    }
+    for d in tail.iter_mut().filter(|d| **d == REACHED) {
+        *d = levels[usize::from(bits.is_valid(index))];
+        index += 1;
+    }
+    debug_assert_eq!(index, bits.len());
 }
 
 /// The loss of reached bits and, when necessary, their AND with validity.
