@@ -269,7 +269,8 @@ mod private {
     }
 }
 
-/// A decoded decimal: `i32`, `i64`, `i128`, or 32 sign-extended big-endian bytes.
+/// A decoded decimal: `i32`, `i64`, `i128`, native 256-bit limbs, or 32
+/// sign-extended big-endian bytes.
 pub trait DecimalNative: private::Decimal + Copy + Default + 'static {}
 
 /// The most bytes a decimal value may take, here and in the readers: twice
@@ -390,6 +391,24 @@ impl private::Decimal for [u8; 32] {
         let mut bytes = [sign; 32];
         bytes[32 - b.len()..].copy_from_slice(b);
         bytes
+    }
+
+    fn decode_be(input: &[u8], n: usize, width: usize, out: &mut Vec<Self>) -> Result<usize> {
+        decode_wide(input, n, width, out)
+    }
+}
+
+impl DecimalNative for par1_ir::column::Int256 {}
+
+impl private::Decimal for par1_ir::column::Int256 {
+    #[inline]
+    fn from_be_tail(b: &[u8]) -> Self {
+        let bytes = <[u8; 32] as private::Decimal>::from_be_tail(b);
+        let (high, low) = bytes.split_at(16);
+        Self {
+            low: u128::from_be_bytes(low.try_into().expect("16 bytes")),
+            high: i128::from_be_bytes(high.try_into().expect("16 bytes")),
+        }
     }
 
     fn decode_be(input: &[u8], n: usize, width: usize, out: &mut Vec<Self>) -> Result<usize> {

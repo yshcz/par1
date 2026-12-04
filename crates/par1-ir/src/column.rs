@@ -25,7 +25,16 @@ mod sealed {
 /// Scalar representations with no padding or invalid bit patterns.
 ///
 /// This trait is sealed so shared bytes can be reinterpreted as these values.
-pub trait Scalar: sealed::Sealed + Copy + Send + Sync + 'static {}
+pub trait Scalar: sealed::Sealed + Copy + Send + Sync + 'static {
+    /// Borrows the initialized bytes of `values` in native byte order.
+    #[inline]
+    #[must_use]
+    fn as_bytes(values: &[Self]) -> &[u8] {
+        // SAFETY: Scalar is sealed to padding-free types. The byte
+        // slice covers only initialized bytes and keeps the lifetime.
+        unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)) }
+    }
+}
 
 macro_rules! scalars {
     ($($t:ty),+ $(,)?) => {$(
@@ -35,7 +44,7 @@ macro_rules! scalars {
 }
 
 /// A signed 256-bit integer, as a low unsigned and a high signed limb.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct Int256 {
     /// Low 128 bits.
@@ -45,7 +54,7 @@ pub struct Int256 {
 }
 
 /// A calendar interval of days and milliseconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct DayTime {
     /// Days.
@@ -55,7 +64,7 @@ pub struct DayTime {
 }
 
 /// A calendar interval of months, days, and nanoseconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct MonthDayNano {
     /// Months.
@@ -638,6 +647,19 @@ mod tests {
         assert_eq!(nulls.null_count(), 1);
         assert!(!nulls.mask().is_valid(0));
         assert!(nulls.mask().is_valid(1));
+    }
+
+    #[test]
+    fn scalar_bytes_borrow_only_the_slice_window() {
+        let values = [8, -13, 42, 99_i32];
+        let window = &values[1..3];
+        let bytes = Scalar::as_bytes(window);
+        assert_eq!(bytes.as_ptr(), window.as_ptr().cast());
+        assert_eq!(
+            bytes,
+            [values[1].to_ne_bytes(), values[2].to_ne_bytes()].concat()
+        );
+        assert!(Scalar::as_bytes(&values[1..1]).is_empty());
     }
 
     #[test]
