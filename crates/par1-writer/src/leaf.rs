@@ -1,5 +1,7 @@
 //! Leaf preparation and definition and repetition levels for columnar input.
 
+mod nested;
+
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
@@ -535,24 +537,50 @@ struct Ancestor<'a> {
 
 pub(crate) fn compute_leaves(schema: &Schema, batch: &IrBatch) -> Result<Vec<IrLeaf>> {
     let mut leaves = Vec::new();
-    let mut path = Vec::new();
     for ((expected, actual), column) in schema
         .fields()
         .iter()
         .zip(batch.schema().fields())
         .zip(batch.columns())
     {
-        collect(
-            column,
-            expected,
-            actual,
-            batch.row_count(),
-            false,
-            &mut path,
-            &mut leaves,
-        )?;
+        if has_list_view(actual.data_type()) {
+            // List views may reorder or duplicate their backing slots.
+            // Such a subtree needs the checked indexed planner.
+            collect(
+                column,
+                expected,
+                actual,
+                batch.row_count(),
+                false,
+                &mut Vec::new(),
+                &mut leaves,
+            )?;
+        } else if matches!(
+            column.data(),
+            ColumnData::Struct(_) | ColumnData::List { .. } | ColumnData::FixedSizeList { .. }
+        ) {
+            nested::visit_root(column, expected, actual, batch.row_count(), &mut leaves)?;
+        } else {
+            let column = column.clone_shared().unwrap_or_else(|_| column.clone());
+            leaves.push(IrLeaf {
+                array: Arc::new(normalize(column)?),
+                data_type: actual.data_type().clone(),
+                levels: None,
+            });
+        }
     }
     Ok(leaves)
+}
+
+fn has_list_view(ty: &DataType) -> bool {
+    match ty {
+        DataType::ListView(_) | DataType::LargeListView(_) => true,
+        DataType::Struct(fields) => fields.iter().any(|f| has_list_view(f.data_type())),
+        DataType::Map(field, _) => has_list_view(field.data_type()),
+        ty => ty
+            .list_element()
+            .is_some_and(|f| has_list_view(f.data_type())),
+    }
 }
 
 fn collect<'a>(
