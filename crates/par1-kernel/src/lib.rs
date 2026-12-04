@@ -27,6 +27,8 @@
 //!   level decoding to levels, validity and counts
 //!   ([`levels::LevelDecoder`]), and the kernels that assemble nested
 //!   columns from decoded levels ([`levels::nested`]).
+//! - [`utf8`]: SIMD UTF-8 validation (with 4-byte masked `u32` spans) and
+//!   two-byte anchor-pair / substring search helpers.
 //!
 //! # Decoding contract
 //!
