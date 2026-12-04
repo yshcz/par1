@@ -7,7 +7,7 @@ pub mod write;
 
 #[cfg(test)]
 #[path = "../reader/schema.rs"]
-mod native_schema;
+pub(crate) mod native_schema;
 
 pub use read::{
     ArrowSchemaMapping, ArrowSchemaOptions, FieldMatching, Int96Timestamp, LossyTarget,

@@ -6,19 +6,21 @@ use arrow_array::types::*;
 use arrow_array::{
     Array, ArrayRef, BooleanArray, DictionaryArray, FixedSizeBinaryArray, FixedSizeListArray,
     GenericByteArray, GenericByteViewArray, GenericListArray, GenericListViewArray, MapArray,
-    NullArray, OffsetSizeTrait, PrimitiveArray, RunArray, StructArray,
+    NullArray, OffsetSizeTrait, PrimitiveArray, RecordBatch, RecordBatchOptions, RunArray,
+    StructArray,
 };
 use arrow_buffer::{
     ArrowNativeType, BooleanBuffer, Buffer, IntervalDayTime, IntervalMonthDayNano, NullBuffer,
     OffsetBuffer, RunEndBuffer, ScalarBuffer, i256,
 };
-use arrow_schema::{ArrowError, DataType as A, FieldRef, IntervalUnit, TimeUnit};
+use arrow_schema::{ArrowError, DataType as A, FieldRef, IntervalUnit, SchemaRef, TimeUnit};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::SharedBuffer;
 use par1_ir::column::{ColumnData as C, DayTime, Int256, MonthDayNano, Offsets, Scalar, Values};
-use par1_ir::{IrColumn, IrNulls};
+use par1_ir::{IrBatch, IrColumn, IrNulls};
 
 use crate::schema::depth::{MAX_TYPE_DEPTH, next_depth};
+use crate::schema::native_schema::schema_to_arrow;
 
 fn arrow_error(error: ArrowError) -> ParquetError {
     ParquetError::General(error.to_string())
@@ -668,11 +670,61 @@ pub fn column_to_arrow(column: IrColumn, data_type: &A) -> Result<ArrayRef> {
     convert::<false>(column, data_type, MAX_TYPE_DEPTH)
 }
 
+/// Converts a batch to Arrow, validating its data and retaining its buffers.
+pub fn batch_to_arrow(batch: IrBatch) -> Result<RecordBatch> {
+    let schema = schema_to_arrow(batch.schema())?;
+    batch_with_schema::<false>(batch, schema)
+}
+
+fn batch_with_schema<const TRUSTED: bool>(
+    batch: IrBatch,
+    schema: SchemaRef,
+) -> Result<RecordBatch> {
+    let (_, columns, row_count) = batch.into_parts();
+    if columns.len() != schema.fields().len() {
+        return Err(invalid());
+    }
+    let columns = columns
+        .into_iter()
+        .zip(schema.fields())
+        .map(|(column, field)| convert::<TRUSTED>(column, field.data_type(), MAX_TYPE_DEPTH))
+        .collect::<Result<Vec<_>>>()?;
+    if TRUSTED {
+        debug_assert!(
+            RecordBatch::try_new_with_options(
+                Arc::clone(&schema),
+                columns.clone(),
+                &RecordBatchOptions::new().with_row_count(Some(row_count))
+            )
+            .is_ok()
+        );
+        // SAFETY: reader batches validate shape and required top-level
+        // columns; conversion uses the corresponding projected schema.
+        Ok(unsafe { RecordBatch::new_unchecked(schema, columns, row_count) })
+    } else {
+        RecordBatch::try_new_with_options(
+            schema,
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(row_count)),
+        )
+        .map_err(arrow_error)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use arrow_array::{BinaryArray, Decimal256Array};
 
     use super::*;
+
+    #[test]
+    fn preserves_row_count_in_an_empty_projection() {
+        let schema = Arc::new(par1_ir::schema::Schema::new(vec![]));
+        let batch = IrBatch::new(schema, vec![], 7).unwrap();
+        let converted = batch_to_arrow(batch).unwrap();
+        assert_eq!(converted.num_columns(), 0);
+        assert_eq!(converted.num_rows(), 7);
+    }
 
     #[test]
     fn decimal_limb_conversion_keeps_a_sliced_allocation() {
