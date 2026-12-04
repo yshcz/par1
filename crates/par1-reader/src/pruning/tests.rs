@@ -1515,7 +1515,9 @@ fn statistics_converter_rg_and_page_arrays() {
         ),
         Field::new("d", DataType::Date64, true),
     ]));
-    let meta = base_meta.with_requested_schema(requested).unwrap();
+    let meta = base_meta
+        .with_requested_schema(&par1_arrow::schema_from_arrow(&requested).unwrap())
+        .unwrap();
 
     // Error handling for invalid leaf / name / row group.
     assert!(StatisticsConverter::try_new(&meta, 99).is_err());
@@ -2708,7 +2710,9 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         arrow_schema::DataType::Timestamp(arrow_schema::TimeUnit::Second, None),
         true,
     )]));
-    let ts_meta = ts_meta.with_requested_schema(requested_ts_schema).unwrap();
+    let ts_meta = ts_meta
+        .with_requested_schema(&par1_arrow::schema_from_arrow(&requested_ts_schema).unwrap())
+        .unwrap();
     let ts_parquet = ts_meta.parquet_metadata();
 
     let mut ts_sbbf = Sbbf::new_with_ndv_fpp(100, 0.001).unwrap();
@@ -3972,7 +3976,7 @@ fn page_index_boundary_order_corrupt_and_guard_fallbacks() {
         &dec_in_range,
     );
     let dec_meta = dec_meta
-        .with_requested_schema(Arc::clone(&dec_req_schema))
+        .with_requested_schema(&par1_arrow::schema_from_arrow(&dec_req_schema).unwrap())
         .unwrap();
     assert_bsearch_matches_linear(
         &dec_meta,
@@ -4014,7 +4018,9 @@ fn page_index_boundary_order_corrupt_and_guard_fallbacks() {
         BoundaryOrder::ASCENDING,
         &dec_overflow,
     );
-    let dec_ov_meta = dec_ov_meta.with_requested_schema(dec_req_schema).unwrap();
+    let dec_ov_meta = dec_ov_meta
+        .with_requested_schema(&par1_arrow::schema_from_arrow(&dec_req_schema).unwrap())
+        .unwrap();
     assert_bsearch_matches_linear(
         &dec_ov_meta,
         &dec_ov_voi,

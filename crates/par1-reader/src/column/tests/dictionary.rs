@@ -768,7 +768,7 @@ fn keys_then_values_in_a_leaf_copy_no_value_per_slot() {
             )]));
             let metadata = ReaderMetadata::open(&file, OpenConfig::default())
                 .unwrap()
-                .with_requested_schema(schema)
+                .with_requested_schema(&par1_arrow::schema_from_arrow(&schema).unwrap())
                 .unwrap();
             let _ = crate::column::dict::most_built();
             let batches: Vec<_> = crate::FileDecoderBuilder::new(metadata)

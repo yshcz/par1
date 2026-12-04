@@ -7,24 +7,9 @@ pub(crate) use window::{MaskSlice, OwnedSelectionCursor, WindowSelection};
 
 use std::ops::Range;
 
-#[cfg(test)]
-use arrow_buffer::{BooleanBuffer, Buffer};
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::Values;
 use par1_ir::{Bitmap, Mask};
-
-#[cfg(test)]
-fn mask_from_arrow(mask: &BooleanBuffer) -> Mask<'_> {
-    Mask::new(mask.values(), mask.offset(), mask.len()).expect("Arrow bitmap bounds")
-}
-
-#[cfg(test)]
-fn bitmap_to_arrow(bitmap: Bitmap) -> BooleanBuffer {
-    let (Values::Owned(bits), offset, len) = bitmap.into_parts() else {
-        unreachable!("selection owns its packed bitmap");
-    };
-    BooleanBuffer::new(Buffer::from_vec(bits), offset, len)
-}
 
 /// One run of a [`RowSelection`]: `count` rows, skipped or selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

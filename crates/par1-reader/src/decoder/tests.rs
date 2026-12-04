@@ -208,7 +208,7 @@ fn two_rg_file() -> (Bytes, Vec<RecordBatch>) {
 
 #[test]
 fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
-    use crate::{ColumnTarget, FileDecoderBuilder, IrFilter, Projection, ReaderMetadata};
+    use crate::{ColumnTarget, FileDecoderBuilder, Filter, Projection, ReaderMetadata};
     use par1_ir::bitmap::BitBufferBuilder;
     use par1_ir::column::ColumnData;
     use par1_ir::schema::DataType as IrType;
@@ -228,7 +228,7 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
     };
     let mut reader = FileDecoderBuilder::new(meta)
         .with_projection(Projection::names(["id"]))
-        .with_ir_filter(IrFilter::ColumnEval {
+        .with_filter(Filter::ColumnEval {
             target: ColumnTarget::Name("id".into()),
             evaluator: Arc::new(evaluator),
         })

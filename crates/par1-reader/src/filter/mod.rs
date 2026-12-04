@@ -200,10 +200,6 @@ pub enum Filter {
     },
 }
 
-/// Transitional name for the native filter.
-#[doc(hidden)]
-pub type IrFilter = Filter;
-
 impl fmt::Debug for Filter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

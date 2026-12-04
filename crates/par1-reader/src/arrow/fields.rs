@@ -100,12 +100,15 @@ pub struct OpenConfig {
 impl From<SchemaOptions> for par1_reader::SchemaOptions {
     fn from(options: SchemaOptions) -> Self {
         Self {
-            // The adapter applies the hint after opening native metadata.
-            use_embedded_arrow_schema: false,
             force_view_types: options.force_view_types,
             binary_as_string: options.binary_as_string,
             utf8_mode: options.utf8_mode,
-            int96_time_unit: options.int96_time_unit,
+            int96_time_unit: match options.int96_time_unit {
+                TimeUnit::Second => par1_ir::schema::TimeUnit::Second,
+                TimeUnit::Millisecond => par1_ir::schema::TimeUnit::Millisecond,
+                TimeUnit::Microsecond => par1_ir::schema::TimeUnit::Microsecond,
+                TimeUnit::Nanosecond => par1_ir::schema::TimeUnit::Nanosecond,
+            },
             int96_timezone: options.int96_timezone,
             field_matching: options.field_matching,
         }
@@ -283,7 +286,7 @@ impl ReaderMetadata {
             )),
             other => other,
         })?;
-        Self::from_native(self.native.with_requested_ir_schema(&requested)?)
+        Self::from_native(self.native.with_requested_schema(&requested)?)
     }
 
     /// The size in bytes of the file.
