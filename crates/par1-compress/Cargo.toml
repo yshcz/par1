@@ -34,7 +34,8 @@ par1-compat = { path = "../par1-compat", default-features = false }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
 
 [features]
-default = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
+default = []
+codecs = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
 # Enable LZ4 and LZ4_RAW
 lz4 = ["dep:lz4_flex"]
 # Enable ZSTD

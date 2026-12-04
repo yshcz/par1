@@ -454,13 +454,7 @@ impl Pages {
 
     /// Appends one data page to a [`PageSource::Sparse`] reader, keeping the
     /// reader and its reusable decompression buffer alive across windows.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by single-page sparse tests; multi-page uses extend_pages"
-        )
-    )]
+    #[cfg(all(test, feature = "snap"))]
     pub(crate) fn push_page(&mut self, page: SparsePage) {
         match &mut self.source {
             PageSource::Sparse { pages, .. } => pages.push_back(page),
@@ -1171,6 +1165,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "snap")]
     fn dict_page(values: &[i32], codec: Compression, crc: Option<u32>) -> Vec<u8> {
         use par1_format::page_header::{DictionaryPageHeader, write_dictionary_page_header};
         let raw = plain(values);
@@ -1235,6 +1230,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "snap")]
     fn v2_page_with_counts(
         num_values: u32,
         num_nulls: i32,

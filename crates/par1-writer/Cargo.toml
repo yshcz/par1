@@ -31,7 +31,7 @@ arrow-schema = { workspace = true }
 par1-arrow = { path = "../par1-arrow", default-features = false, features = ["ipc", "writer"] }
 bytes = { version = "1.1", default-features = false, features = ["std"] }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
-par1-compress = { workspace = true, features = ["test-utils"] }
+par1-compress = { workspace = true, features = ["test-utils", "codecs"] }
 # `parquet`'s signatures for the writers, so that tests can drive them and
 # `parquet`'s writer with the same properties. Path-only (no version) so that
 # `cargo package` strips it: `par1-compat` depends on this crate, and a
@@ -41,8 +41,8 @@ par1-compat = { path = "../par1-compat", default-features = false }
 parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd", "crc"] }
 
 [features]
-# All codecs enabled by default.
-default = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
+default = []
+codecs = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
 # Enable Snappy
 snap = ["par1-compress/snap"]
 # Enable Brotli

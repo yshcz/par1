@@ -29,10 +29,12 @@ use arrow_array::{
 use arrow_schema::{ArrowError, Field, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
-use par1::{
-    ColumnPath, ColumnPredicate, ColumnTarget, Compression, DecodeMetrics, EnabledStatistics,
-    Encoding, FetchPolicy, FileDecoderBuilder, Filter, OpenConfig, PageIndexPolicy, ParquetWriter,
-    Projection, ReadAt, ReaderMetadata, ScalarValue, WriterProperties,
+use par1::arrow::reader::{
+    ColumnPredicate, ColumnTarget, DecodeMetrics, FetchPolicy, FileDecoderBuilder, Filter,
+    OpenConfig, PageIndexPolicy, Projection, ReadAt, ReaderMetadata, ScalarValue,
+};
+use par1::arrow::writer::{
+    ColumnPath, Compression, EnabledStatistics, Encoding, ParquetWriter, WriterProperties,
 };
 use par1_format::types::PageType;
 use parquet::DecodeResult;

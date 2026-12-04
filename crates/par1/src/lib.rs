@@ -11,9 +11,37 @@
 //! along with writer wrappers using `parquet`'s types (converting only at file
 //! and row-group boundaries, never per batch or value).
 //!
-//! # Writing record batches
+//! # Writing native batches
 //!
-//! [`ParquetWriter`] writes [`RecordBatch`]es sequentially to any
+//! With `writer` and `snap`, write [`ir::IrBatch`] values directly:
+//!
+//! ```
+//! # #[cfg(all(feature = "writer", feature = "snap"))]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use std::sync::Arc;
+//! use par1::ir::{IrBatch, IrColumn};
+//! use par1::ir::column::{ColumnData, Values};
+//! use par1::ir::schema::{DataType, Field, Schema};
+//! use par1::writer::{Compression, ParquetWriter, WriterProperties};
+//!
+//! let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+//! let column = IrColumn::new(ColumnData::Int64(Values::Owned(vec![1, 2, 3])), 0, 3, None)?;
+//! let batch = IrBatch::new(Arc::clone(&schema), vec![column], 3)?;
+//! let props = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
+//! let mut file = Vec::new();
+//! let mut writer = ParquetWriter::try_new(&mut file, schema, Some(props))?;
+//! writer.write(&batch)?;
+//! assert_eq!(writer.close()?.file_metadata.num_rows, 3);
+//! # Ok(())
+//! # }
+//! # #[cfg(not(all(feature = "writer", feature = "snap")))]
+//! # fn main() {}
+//! ```
+//!
+//! # Writing Arrow record batches
+//!
+//! With `arrow` and `writer`, `arrow::writer::ParquetWriter` writes
+//! [`RecordBatch`]es sequentially to any
 //! [`std::io::Write`] sink and splits row groups according to
 //! [`WriterProperties`] (compression, encodings, Data Page v1/v2, statistics,
 //! Page Indexes, Bloom Filters, and optional per-page CRC-32 checksums).
@@ -25,7 +53,7 @@
 //!
 //! use arrow_array::{Int64Array, RecordBatch, StringArray};
 //! use arrow_schema::{DataType, Field, Schema};
-//! use par1::{Compression, ParquetWriter, WriterProperties};
+//! use par1::arrow::writer::{Compression, ParquetWriter, WriterProperties};
 //!
 //! let schema = Arc::new(Schema::new(vec![
 //!     Field::new("id", DataType::Int64, false),
@@ -58,8 +86,8 @@
 //!
 //! # Encoding columns in parallel
 //!
-//! [`ParquetWriter`] encodes one column after another. To encode columns on
-//! several threads, use [`FileWriter`], which only assembles the file and
+//! Both writers encode one column after another. To encode Arrow columns on
+//! several threads, use `arrow::writer::FileWriter`, which assembles the file and
 //! leaves the encoding to the caller:
 //!
 //! - Once per file, take one [`ColumnEncoder`] per leaf column from
@@ -67,7 +95,7 @@
 //!   encoder reuses its buffers and remembers from one row group to the next
 //!   whether dictionary encoding paid off for its column.
 //! - For each batch, split every column into its leaves with
-//!   [`LeafColumn::compute`] and pass each leaf to the encoder of that
+//!   `arrow::LeafColumn::compute` and pass each leaf to the encoder of that
 //!   column. Encoders are independent and `Send`.
 //! - For each row group, take the [`EncodedChunk`] of every encoder, append
 //!   the chunks in column order, and hand each chunk back to its encoder.
@@ -81,7 +109,7 @@
 //! # use std::sync::Arc;
 //! # use arrow_array::{Int64Array, RecordBatch, StringArray};
 //! # use arrow_schema::{DataType, Field, Schema};
-//! use par1::{FileWriter, LeafColumn};
+//! use par1::arrow::{LeafColumn, writer::FileWriter};
 //!
 //! # let schema = Arc::new(Schema::new(vec![
 //! #     Field::new("id", DataType::Int64, false),
@@ -141,16 +169,29 @@
 //! # fn main() {}
 //! ```
 //!
-//! # Reading record batches
+//! # Reading native or Arrow batches
 //!
-//! [`ParquetReader`] (with the `reader` feature) reads a file from a
-//! [`ReadAt`] source (a [`std::fs::File`], `bytes::Bytes`, ...) as an
-//! iterator of [`RecordBatch`]es:
+//! [`ParquetReader`] (with `reader`) drives a [`ReadAt`] source as an
+//! iterator of [`ir::IrBatch`] values:
+//!
+//! ```no_run
+//! # #[cfg(feature = "reader")]
+//! # fn main() -> par1::Result<()> {
+//! for batch in par1::reader::ParquetReader::open(std::fs::File::open("data.parquet")?)? {
+//!     println!("{} rows", batch?.row_count());
+//! }
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "reader"))]
+//! # fn main() {}
+//! ```
+//!
+//! With `arrow` and `reader`, use the separate adapter for [`RecordBatch`]es:
 //!
 //! ```no_run
 //! # #[cfg(all(feature = "arrow", feature = "reader"))]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! for batch in par1::ParquetReader::open(std::fs::File::open("data.parquet")?)? {
+//! for batch in par1::arrow::reader::ParquetReader::open(std::fs::File::open("data.parquet")?)? {
 //!     let batch = batch?;
 //!     println!("{} rows", batch.num_rows());
 //! }
@@ -167,11 +208,9 @@
 //! with their own I/O loop can drive it directly and decode each
 //! [`RowGroupDecoder`] on demand.
 //!
-//! Filters, virtual columns, and settings not built yet return
-//! [`ParquetError::NYI`] when the read is built, and unsupported encodings
-//! (such as `ALP`) when decoded. The statistics converter and the bloom filter
-//! loader and probe are not built yet either: they are in the `reader` module
-//! only, not at the root.
+//! The reader supports filter pushdown and row-group and page pruning.
+//! Virtual columns return [`ParquetError::NYI`] when configured; unsupported
+//! encodings such as `ALP` return it when decoded.
 //!
 //! # Unsupported input
 //!
@@ -185,8 +224,10 @@
 //!   ([`ParquetWriter`], [`FileWriter`], [`ColumnEncoder`]).
 //! - [`reader`]: runtime-agnostic Parquet decoder and synchronous reader
 //!   ([`ParquetReader`], [`FileDecoder`], [`RowGroupDecoder`]).
-//! - [`arrow`]: bidirectional Arrow ↔ Parquet schema conversion, nested level
-//!   computation, and leaf column splitting.
+//! - [`arrow`]: Arrow reader and writer adapters (`arrow::reader`,
+//!   `arrow::writer`), bidirectional Arrow ↔ Parquet schema conversion, nested
+//!   level computation, and leaf column splitting.
+//! - [`ir`]: native columnar batch, column, schema, and bitmap types.
 //! - [`kernel`]: encoding, decoding, compaction, dictionary, and byte
 //!   statistics kernels (`PLAIN`, `RLE`, bit packing, `DELTA_*`,
 //!   `BYTE_STREAM_SPLIT`).
@@ -199,22 +240,24 @@
 //!
 //! # Feature flags
 //!
-//! | Feature | Default | Enables |
-//! |---|---|---|
-//! | `arrow` | yes | Arrow types in the enabled reader and writer APIs; without it, use native [`ir`] schemas and batches |
-//! | `writer` | yes | The writer: `ParquetWriter`, `FileWriter`, `ColumnEncoder`, `EncodedChunk`, `WriterProperties` |
-//! | `reader` | yes | The reader: `ParquetReader`, `ReaderMetadata`, `FileDecoderBuilder`, `FileDecoder`, `RowGroupDecoder` |
-//! | `snap` | yes | `SNAPPY` |
-//! | `zstd` | yes | `ZSTD` |
-//! | `lz4` | yes | `LZ4_RAW` and `LZ4` |
-//! | `brotli` | yes | `BROTLI` |
-//! | `flate2-zlib-rs` | yes | `GZIP`, with the `zlib-rs` backend of `flate2` |
-//! | `flate2-rust_backend` | no | `GZIP`, with the Rust backend of `flate2` |
-//! | `compat` | no | The `compat` module and a dependency on `parquet`; implies `arrow` and `writer` |
+//! No features are enabled by default. `format`, `ir`, `kernel`, and
+//! `compress` are always available. Features only add APIs: enabling `arrow`
+//! never changes the types under `reader`, `writer`, or the crate root.
 //!
-//! Native callers should use `native_reader` and `native_writer` to keep
-//! their APIs stable if another dependency enables `arrow` through Cargo
-//! feature unification.
+//! | Feature | Enables |
+//! |---|---|
+//! | `full` | `reader`, `writer`, `codecs`, and `arrow`; excludes `compat` |
+//! | `reader` | Native file, metadata, and row-group reader APIs |
+//! | `writer` | Native sequential and column-parallel writer APIs |
+//! | `arrow` | Arrow schema and batch conversion; adds `arrow::reader` or `arrow::writer` with the corresponding feature |
+//! | `codecs` | `snap`, `brotli`, `lz4`, `zstd`, and `flate2-zlib-rs` |
+//! | `snap` | `SNAPPY` |
+//! | `zstd` | `ZSTD` |
+//! | `lz4` | `LZ4_RAW` and `LZ4` |
+//! | `brotli` | `BROTLI` |
+//! | `flate2-zlib-rs` | `GZIP` with the `zlib-rs` backend |
+//! | `flate2-rust_backend` | `GZIP` with the Rust backend |
+//! | `compat` | The `compat` module and a dependency on `parquet`; implies `arrow` and `writer` |
 //!
 //! Writing or reading with a codec whose feature is disabled returns an
 //! error. Encryption is not implemented yet.
@@ -230,12 +273,8 @@
     allow(rustdoc::broken_intra_doc_links)
 )]
 
-#[cfg(all(feature = "reader", feature = "arrow"))]
-pub use par1_arrow::reader;
-#[cfg(all(feature = "writer", feature = "arrow"))]
-pub use par1_arrow::writer;
 #[cfg(feature = "arrow")]
-pub use par1_arrow::{self as arrow, LeafColumn};
+pub use par1_arrow as arrow;
 #[cfg(feature = "compat")]
 pub use par1_compat as compat;
 pub use par1_compress as compress;
@@ -244,40 +283,34 @@ pub use par1_format::errors::{ParquetError, Result};
 pub use par1_ir as ir;
 pub use par1_kernel as kernel;
 #[cfg(feature = "reader")]
-pub use par1_reader as native_reader;
-#[cfg(all(feature = "reader", not(feature = "arrow")))]
 pub use par1_reader as reader;
 #[cfg(feature = "writer")]
-pub use par1_writer as native_writer;
-#[cfg(all(feature = "writer", not(feature = "arrow")))]
-pub use par1_writer::{self as writer, IrLeaf};
+pub use par1_writer as writer;
 // The writer and the types of the format that its API takes and returns.
 #[cfg(feature = "writer")]
 pub use writer::{
     BloomFilterPosition, BloomFilterProperties, BloomFilterPropertiesBuilder, BrotliLevel,
     ColumnCloseResult, ColumnDescriptor, ColumnEncoder, ColumnPath, Compression, CompressionCodec,
     DeltaBinaryPackedEncoderOptions, EnabledStatistics, EncodedChunk, Encoding, FileWriter,
-    GzipLevel, KeyValue, ParquetMetaData, ParquetWriter, ParquetWriterOptions, RowGroupMetaData,
-    SchemaDescriptor, SortingColumn, WriterProperties, WriterPropertiesBuilder, WriterVersion,
-    ZstdLevel,
+    GzipLevel, IrLeaf, KeyValue, ParquetMetaData, ParquetWriter, ParquetWriterOptions,
+    RowGroupMetaData, SchemaDescriptor, SortingColumn, WriterProperties, WriterPropertiesBuilder,
+    WriterVersion, ZstdLevel,
 };
 // The reader.
-#[cfg(all(feature = "reader", feature = "arrow"))]
-pub use reader::{ArrayEvaluator, BatchEvaluator};
 #[cfg(feature = "reader")]
 pub use reader::{
-    AsyncReadAt, ColumnPredicate, ColumnTarget, DecodeMetrics, DynamicColumnFilter, FetchPolicy,
-    FieldMatching, FileDecoder, FileDecoderBuilder, Filter, FilterMetrics, FilterOrder, IoBudget,
-    IoFuture, IoHints, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder,
-    OpenConfig, PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetPageIndex,
-    ParquetReader, PhysicalRead, PhysicalReadId, PollDecode, Projection, PruningOptions, RangeKind,
-    ReadAt, ReaderMetadata, RequestId, RowGroupDecoder, RowGroupReport, RowGroupSpec, RowSelection,
-    RowSelector, ScalarValue, SchemaOptions, SkipReason, Utf8Mode, VirtualColumn,
+    AsyncReadAt, BloomFilterLoader, ColumnPredicate, ColumnTarget, DecodeMetrics,
+    DynamicColumnFilter, FetchPolicy, FieldMatching, FileDecoder, FileDecoderBuilder, Filter,
+    FilterMetrics, FilterOrder, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,
+    IrBatchEvaluator, IrColumnEvaluator, LeafMapping, MemoryUsage, MetadataDecoder, OpenConfig,
+    PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetPageIndex, ParquetReader,
+    PhysicalRead, PhysicalReadId, PollDecode, Projection, PruningOptions, RangeKind, ReadAt,
+    ReaderMetadata, RequestId, RowGroupDecoder, RowGroupReport, RowGroupSpec, RowSelection,
+    RowSelector, ScalarValue, SchemaOptions, SkipReason, StatisticsConverter,
+    StatisticsTrustPolicy, Utf8Mode, VirtualColumn, check_bloom_filter,
 };
-#[cfg(all(feature = "reader", not(feature = "arrow")))]
-pub use reader::{IrBatchEvaluator, IrColumnEvaluator};
 
-#[cfg(all(test, feature = "writer", feature = "arrow"))]
+#[cfg(all(test, feature = "writer"))]
 mod tests {
     use std::sync::Arc;
 
@@ -285,7 +318,7 @@ mod tests {
 
     /// Every par1 type in a signature of the writer's API is named at the
     /// root: each method is coerced to a function pointer whose type names
-    /// them through `crate::`. Arrow's types are left to inference (`_`).
+    /// them through `crate::`.
     #[test]
     fn root_names_the_writer_api() {
         type Props = WriterProperties;
@@ -353,7 +386,7 @@ mod tests {
             ParquetWriter::try_new_with_options;
         let _: fn(&ParquetWriter<Sink>) -> &[RowGroupMetaData] = ParquetWriter::flushed_row_groups;
         let _: fn(&mut ParquetWriter<Sink>, KeyValue) = ParquetWriter::append_key_value_metadata;
-        let _: fn(&mut ParquetWriter<Sink>, &_) -> Result<()> = ParquetWriter::write;
+        let _: fn(&mut ParquetWriter<Sink>, &ir::IrBatch) -> Result<()> = ParquetWriter::write;
         let _: fn(&mut ParquetWriter<Sink>) -> Result<ParquetMetaData> = ParquetWriter::finish;
         let _: fn(ParquetWriter<Sink>) -> Result<ParquetMetaData> = ParquetWriter::close;
         let _: fn(ParquetWriter<Sink>) -> Result<Sink> = ParquetWriter::into_inner;
@@ -374,7 +407,7 @@ mod tests {
         let _: fn(&_, &SchemaDescriptor, &Props) -> Result<Vec<ColumnEncoder>> =
             ColumnEncoder::try_new_for_schema;
         let _: fn(&ColumnEncoder) -> &Arc<ColumnDescriptor> = ColumnEncoder::column_descr;
-        let _: fn(&mut ColumnEncoder, &LeafColumn) -> Result<()> = ColumnEncoder::write;
+        let _: fn(&mut ColumnEncoder, &IrLeaf) -> Result<()> = ColumnEncoder::write;
         let _: fn(&mut ColumnEncoder) -> Result<EncodedChunk> = ColumnEncoder::finish_chunk;
         let _: fn(&mut ColumnEncoder, EncodedChunk) = ColumnEncoder::recycle;
 
@@ -382,17 +415,30 @@ mod tests {
         let _: fn(&EncodedChunk) -> Option<&ColumnCloseResult> = EncodedChunk::close_result;
         let _: fn(&mut EncodedChunk) -> Result<ColumnCloseResult> = EncodedChunk::take_close;
 
-        // `LeafColumn`
-        let _: fn(&_, &_) -> Result<Vec<LeafColumn>> = LeafColumn::compute;
-        let _: fn(&LeafColumn) -> Option<&Arc<arrow::Levels>> = LeafColumn::levels;
-
         // The descriptor through a re-exported module.
         let _: fn(&Arc<ColumnDescriptor>) -> &format::schema::ColumnDescriptor = |d| d;
         let _: Option<ParquetError> = None;
     }
+
+    #[cfg(feature = "arrow")]
+    #[test]
+    fn arrow_writer_api_is_separate() {
+        use arrow_array::RecordBatch;
+        use arrow_schema::SchemaRef;
+
+        use crate::arrow::{LeafColumn, Levels, writer as adapter};
+        type ArrowWriter = adapter::ParquetWriter<Vec<u8>>;
+        let _: fn(Vec<u8>, SchemaRef, Option<WriterProperties>) -> Result<ArrowWriter> =
+            ArrowWriter::try_new;
+        let _: fn(&mut ArrowWriter, &RecordBatch) -> Result<()> = ArrowWriter::write;
+        let _: fn(&mut adapter::ColumnEncoder, &LeafColumn) -> Result<()> =
+            adapter::ColumnEncoder::write;
+        let _: fn(&_, &_) -> Result<Vec<LeafColumn>> = LeafColumn::compute;
+        let _: fn(&LeafColumn) -> Option<&Arc<Levels>> = LeafColumn::levels;
+    }
 }
 
-#[cfg(all(test, feature = "reader", feature = "arrow"))]
+#[cfg(all(test, feature = "reader"))]
 mod reader_tests {
     use std::fs::File;
 
@@ -464,7 +510,7 @@ mod reader_tests {
 
         // Filters and pruning.
         let _: Option<(ColumnTarget, ColumnPredicate, ScalarValue)> = None;
-        let _: Option<(&dyn ArrayEvaluator, &dyn BatchEvaluator)> = None;
+        let _: Option<(&dyn IrColumnEvaluator, &dyn IrBatchEvaluator)> = None;
         let _: Option<(&dyn DynamicColumnFilter, &dyn PageIndexProvider)> = None;
         type Targets<'a> = &'a [(usize, usize)];
         let _: fn(&ReaderMetadata, Targets, bool, bool) -> Result<PageIndexLoader> =

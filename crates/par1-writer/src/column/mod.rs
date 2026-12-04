@@ -574,6 +574,13 @@ mod tests {
     use arrow_array::{ArrayRef, Int64Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use bytes::Bytes;
+    #[cfg(any(
+        feature = "snap",
+        feature = "zstd",
+        feature = "lz4",
+        feature = "flate2",
+        feature = "brotli"
+    ))]
     use par1_format::types::Compression;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 

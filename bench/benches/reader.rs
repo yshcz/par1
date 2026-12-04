@@ -1,5 +1,5 @@
 //! Reads one file per case with `parquet`'s
-//! `ParquetRecordBatchReader` (`<case>/old`) and `par1::ParquetReader`
+//! `ParquetRecordBatchReader` (`<case>/old`) and `par1::arrow::reader::ParquetReader`
 //! (`<case>/new`), the mirror of the `writer` benchmark: the same cases,
 //! data and environment variables, plus the cases of `common/encoded.rs`
 //! (DELTA and BYTE_STREAM_SPLIT pages, which `parquet`'s writer writes only
@@ -37,7 +37,7 @@ use std::sync::{Mutex, PoisonError};
 use arrow_array::RecordBatch;
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group};
-use par1::{FileDecoderBuilder, OpenConfig, ParquetReader, ReaderMetadata};
+use par1::arrow::reader::{FileDecoderBuilder, OpenConfig, ParquetReader, ReaderMetadata};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Encoding;
 use parquet::file::properties::WriterProperties as OldProperties;

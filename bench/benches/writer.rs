@@ -1,5 +1,5 @@
 //! Writes one `RecordBatch` per case with `parquet::arrow::ArrowWriter`
-//! (`<case>/old`) and `par1::ParquetWriter` (`<case>/new`), with
+//! (`<case>/old`) and `par1::arrow::writer::ParquetWriter` (`<case>/new`), with
 //! default `WriterProperties` (see below), into a pre-reserved `Vec<u8>`.
 //! Each writer is given its own crate's `WriterProperties`, built once from
 //! the same settings; the files differ in `created_by` (`parquet-rs version
@@ -26,7 +26,8 @@ use std::hint::black_box;
 
 use arrow_array::RecordBatch;
 use criterion::{Criterion, Throughput, criterion_group};
-use par1::{ParquetError, ParquetWriter, WriterProperties};
+use par1::ParquetError;
+use par1::arrow::writer::{ParquetWriter, WriterProperties};
 use parquet::file::properties::WriterProperties as OldProperties;
 
 use common::{cases, props, rows, selected};

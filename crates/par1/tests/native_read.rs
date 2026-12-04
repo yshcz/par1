@@ -1,6 +1,6 @@
-//! A native write and filtered read through the facade, without Arrow enabled.
+//! A native write and filtered read independently of the Arrow feature.
 
-#![cfg(all(feature = "reader", feature = "writer", not(feature = "arrow")))]
+#![cfg(all(feature = "reader", feature = "writer"))]
 
 use std::sync::Arc;
 

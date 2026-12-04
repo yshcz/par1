@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 use bytes::Bytes;
-use par1::{IoHints, ReadAt};
+use par1::arrow::reader::{IoHints, ReadAt};
 
 /// Snapshot of the I/O counters of a [`CountingRemoteSource`].
 #[derive(Debug, Clone, Copy, Default)]

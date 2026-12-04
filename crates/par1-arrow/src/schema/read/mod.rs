@@ -71,7 +71,7 @@ pub const MAX_NESTING_DEPTH: usize = 256;
 pub struct ArrowSchemaOptions {
     /// Follow the Arrow schema embedded under `ARROW:schema`, where it fits
     /// the Parquet schema (default: `true`). Decoding needs the `ipc`
-    /// feature (enabled by default); without it, the embedded schema is
+    /// feature; without it, the embedded schema is
     /// ignored.
     pub use_embedded_arrow_schema: bool,
     /// Read strings and binaries as `Utf8View` and `BinaryView`, after the

@@ -35,11 +35,11 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --all-features --locked
       - name: Check native dependency graphs and feature combinations
         run: scripts/check-feature-matrix
       - name: Docs
-        run: cargo doc --workspace --no-deps --locked
+        run: cargo doc --workspace --no-deps --all-features --locked
       - name: Typos
         uses: crate-ci/typos@276087d9a4f06398b3e04825487805e2d7375888  # v1.52.2
 
@@ -71,9 +71,11 @@ jobs:
       # Benchmarks are type-checked and linted by Clippy in the lint job;
       # skip compiling par1-bench here since it contains no unit or doc tests.
       - name: Tests
-        run: cargo nextest run --workspace --exclude par1-bench --locked --no-fail-fast
+        run: cargo nextest run --workspace --exclude par1-bench --all-features --locked --no-fail-fast
       - name: Native facade test
-        run: cargo test --locked -p par1 --no-default-features --features reader,writer --test native_read
+        run: cargo test --locked -p par1 --features reader,writer --test native_read
       # nextest does not run doc tests.
       - name: Doc tests
-        run: cargo test --workspace --exclude par1-bench --locked --doc
+        run: |
+          cargo test --workspace --exclude par1-bench --all-features --locked --doc
+          cargo test --locked -p par1 --features reader,writer --doc
