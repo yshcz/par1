@@ -5,7 +5,6 @@
 //! validation, so it depends only on `par1_format` and `arrow_buffer`,
 //! and on no other module of this crate.
 
-use arrow_buffer::i256;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{ConvertedType, LogicalType, Type as PhysicalType};
 use std::cmp::Ordering;
@@ -146,32 +145,6 @@ pub(crate) fn is_float_column(descr: &ColumnDescriptor) -> bool {
 pub(crate) fn is_decimal_column(descr: &ColumnDescriptor) -> bool {
     matches!(descr.logical_type(), Some(LogicalType::Decimal(_)))
         || descr.converted_type() == Some(ConvertedType::DECIMAL)
-}
-
-/// Decodes a signed two's-complement big-endian byte slice into `i256`.
-///
-/// An empty byte slice represents `0` (guarding against `bytes[0]` panics on
-/// empty `BYTE_ARRAY` decimals). Returns `None` if the value overflows `i256`.
-pub(crate) fn decode_be_signed_i256(bytes: &[u8]) -> Option<i256> {
-    if bytes.is_empty() {
-        return Some(i256::ZERO);
-    }
-    let negative = (bytes[0] & 0x80) != 0;
-    let pad = if negative { 0xFF } else { 0x00 };
-    let mut start = 0;
-    while start + 1 < bytes.len()
-        && bytes[start] == pad
-        && ((bytes[start + 1] & 0x80) != 0) == negative
-    {
-        start += 1;
-    }
-    let trimmed = &bytes[start..];
-    if trimmed.len() > 32 {
-        return None;
-    }
-    let mut buf = [pad; 32];
-    buf[32 - trimmed.len()..].copy_from_slice(trimmed);
-    Some(i256::from_be_bytes(buf))
 }
 
 #[cfg(test)]

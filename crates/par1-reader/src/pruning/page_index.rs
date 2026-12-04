@@ -634,10 +634,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     return None;
                 }
                 search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::Decimal(d) => {
-                        let (low, high) = v.to_parts();
-                        d.cmp(&Int256 { low, high })
-                    }
+                    StatValueRef::Decimal(d) => d.cmp(v),
                     _ => unreachable!("validated Decimal256 bounds"),
                 });
             }

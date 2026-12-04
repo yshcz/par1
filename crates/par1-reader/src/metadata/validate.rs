@@ -14,7 +14,9 @@ use par1_format::metadata::{ColumnChunkMetaData, ColumnIndex, FileMetaData, Offs
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{ColumnOrder, ConvertedType, SortOrder, Type as PhysicalType};
 
-use super::value_types::{F16, decode_be_signed_i256, is_decimal_column, is_float_column};
+use par1_ir::column::Int256;
+
+use super::value_types::{F16, is_decimal_column, is_float_column};
 
 /// Validated metadata for one data page in an [`OffsetIndex`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,7 +396,7 @@ fn validate_non_float_page_bounds(
         }
         PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY => {
             if is_decimal {
-                match (decode_be_signed_i256(min_b), decode_be_signed_i256(max_b)) {
+                match (Int256::from_be_signed(min_b), Int256::from_be_signed(max_b)) {
                     (Some(mn), Some(mx)) => mn <= mx,
                     _ => false,
                 }
