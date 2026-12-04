@@ -1535,12 +1535,12 @@ mod tests {
                 let (took, pos, values, mut batch) =
                     scan(&data, 3, &keep, nullable.then_some(def.as_slice()), true).unwrap();
                 assert_eq!((took, pos), (count, data.len()));
-                let (slots, validity) = batch.take();
+                let (slots, validity) = batch.take_ir();
                 assert_eq!(slots, expected.len());
                 assert_eq!(values, expected);
                 for (i, value) in expected.iter().enumerate() {
                     assert_eq!(
-                        validity.as_ref().is_none_or(|v| v.is_valid(i)),
+                        validity.as_ref().is_none_or(|v| v.mask().is_valid(i)),
                         value.is_some()
                     );
                 }
@@ -1682,9 +1682,11 @@ mod tests {
             }
             assert_eq!(result.unwrap(), 2);
             assert_eq!(pos, second);
-            let (n, validity) = batch.take();
+            let (n, validity) = batch.take_ir();
             assert_eq!(n, 2);
-            assert_eq!(validity.unwrap().iter().collect::<Vec<_>>(), [true, false]);
+            let validity = validity.unwrap();
+            assert!(validity.mask().is_valid(0));
+            assert!(!validity.mask().is_valid(1));
             let keep = selection(&[true, false, true]);
             let mask = keep.as_mask_slice().unwrap();
             let mut seen = Vec::new();

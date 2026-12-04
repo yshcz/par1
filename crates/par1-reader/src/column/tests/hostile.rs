@@ -684,8 +684,8 @@ impl super::super::flat_leaf::FlatLeafDecode for Panics {
     fn skip(&mut self, _: usize) -> Result<usize> {
         Ok(0)
     }
-    fn eval_nulls(&mut self, _: usize, _: bool) -> Result<arrow_buffer::BooleanBuffer> {
-        Ok(arrow_buffer::BooleanBuffer::new_unset(0))
+    fn eval_nulls(&mut self, _: usize, _: bool) -> Result<par1_ir::Bitmap> {
+        Ok(par1_ir::bitmap::BitBufferBuilder::new(0).finish_bitmap())
     }
     fn eval_dict_filter(
         &mut self,
@@ -695,7 +695,7 @@ impl super::super::flat_leaf::FlatLeafDecode for Panics {
         _: bool,
         _: usize,
         _: usize,
-        _: &mut dyn FnMut(&ArrayRef) -> Result<arrow_buffer::BooleanBuffer>,
+        _: &mut dyn FnMut(&par1_ir::IrColumn) -> Result<par1_ir::Bitmap>,
     ) -> Result<super::super::flat_leaf::DictFilterOutcome> {
         Ok(super::super::flat_leaf::DictFilterOutcome::Fallback)
     }

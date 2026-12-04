@@ -36,14 +36,16 @@ pub(crate) mod tests;
 use arrow_array::ArrayRef;
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
-use par1_arrow::convert::ArrowColumnConverter;
+use par1_arrow::convert::{
+    ArrowColumnConverter, bitmap_to_boolean_buffer, boolean_buffer_to_bitmap,
+};
 use par1_compress::{Decompressor, MAX_PAGE_LEN};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::ColumnChunkMetaData;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{CompressionCodec, Type as PhysicalType};
-use par1_ir::IrColumn;
 use par1_ir::column::{ColumnData, Int256, MonthDayNano};
+use par1_ir::{Bitmap, IrColumn};
 use par1_kernel::plain::decode::{Int96Unit, MAX_DECIMAL_LEN};
 
 use bytes::{LossyOffsets, LossyViews, Offsets, Views};
@@ -52,7 +54,17 @@ use fixed::{
     Bool, ByteDecimal, Cast, DayTime, Fixed, FixedBinary, FixedMap, FlbaDecimal, Int96, NarrowI64,
     NarrowInterval, Native, YearMonth, interval_parts,
 };
-pub(crate) use flat_leaf::{DictEvalMode, DictFilterKey, DictFilterOutcome};
+pub(crate) use flat_leaf::{DictEvalMode, DictFilterKey, DictFilterOutcome as IrDictFilterOutcome};
+
+/// Arrow adaptation of a native dictionary filter outcome.
+pub(crate) enum DictFilterOutcome {
+    Evaluated(BooleanBuffer),
+    EvaluatedWithArray {
+        array: ArrayRef,
+        mask: BooleanBuffer,
+    },
+    Fallback,
+}
 use flat_leaf::{FlatLeaf, FlatLeafDecode, NullFlatLeaf};
 pub(crate) use nested_leaf::{LeafBatch, LeafLevels, LeafShape, LevelCost, Limit};
 use nested_leaf::{NestedLeaf, NestedLeafDecode};
@@ -446,6 +458,11 @@ impl FlatLeafDecoder {
     /// Evaluates `IsNull` (`keep_nulls = true`) or `IsNotNull` (`keep_nulls = false`)
     /// on the next `n` rows without decoding values.
     pub(crate) fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<BooleanBuffer> {
+        self.eval_nulls_ir(n, keep_nulls)
+            .map(bitmap_to_boolean_buffer)
+    }
+
+    pub(crate) fn eval_nulls_ir(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
         self.guard(|inner| inner.eval_nulls(n, keep_nulls))
     }
 
@@ -465,6 +482,49 @@ impl FlatLeafDecoder {
         dict_budget_bytes: usize,
         eval: &mut dyn FnMut(&ArrayRef) -> Result<BooleanBuffer>,
     ) -> Result<DictFilterOutcome> {
+        let outcome = self.eval_dict_filter_ir(
+            n,
+            mode,
+            key,
+            null_matches,
+            active_rows,
+            dict_budget_bytes,
+            &mut |column| {
+                let mut converter = ArrowColumnConverter::new(key.target_type.clone());
+                // SAFETY: the dictionary was decoded into the requested value
+                // type with checked offsets, UTF-8, views, and validity.
+                let array = unsafe { converter.convert_trusted(column.clone_shared()?) }?;
+                boolean_buffer_to_bitmap(&eval(&array)?)
+            },
+        )?;
+        Ok(match outcome {
+            IrDictFilterOutcome::Evaluated(mask) => {
+                DictFilterOutcome::Evaluated(bitmap_to_boolean_buffer(mask))
+            }
+            IrDictFilterOutcome::EvaluatedWithArray { array, mask } => {
+                DictFilterOutcome::EvaluatedWithArray {
+                    array: self.adapt(array)?,
+                    mask: bitmap_to_boolean_buffer(mask),
+                }
+            }
+            IrDictFilterOutcome::Fallback => DictFilterOutcome::Fallback,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal decoder boundary for predicate evaluation"
+    )]
+    pub(crate) fn eval_dict_filter_ir(
+        &mut self,
+        n: usize,
+        mode: DictEvalMode,
+        key: &DictFilterKey,
+        null_matches: bool,
+        active_rows: usize,
+        dict_budget_bytes: usize,
+        eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
+    ) -> Result<IrDictFilterOutcome> {
         self.guard(|inner| {
             inner.eval_dict_filter(
                 n,
@@ -763,7 +823,6 @@ trait Make: Sized {
             make: self,
             keys,
             value: par1_arrow::type_from_arrow_checked(value)?,
-            target: target.clone(),
             what: what.into(),
         };
         select(make, column, value, utf8, None)
@@ -816,7 +875,6 @@ struct DictMake<M> {
     make: M,
     keys: KeyBuf,
     value: par1_ir::schema::DataType,
-    target: DataType,
     /// The column and the target, for errors.
     what: std::sync::Arc<str>,
 }
@@ -826,14 +884,7 @@ impl<M: Make> Make for DictMake<M> {
     const SHORT_READS: bool = M::SHORT_READS;
 
     fn values<F: ValueDecoder>(self, values: F) -> Self::Out {
-        let dict = DictFamily::new(
-            values,
-            self.keys,
-            self.value,
-            self.target,
-            M::SHORT_READS,
-            self.what,
-        );
+        let dict = DictFamily::new(values, self.keys, self.value, M::SHORT_READS, self.what);
         self.make.values(dict)
     }
 
