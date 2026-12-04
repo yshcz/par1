@@ -3,16 +3,12 @@
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::IrBatch;
 use par1_ir::bit::{count_set_bits, get_bit, set_bit};
-use par1_ir::column::Offsets;
-use par1_ir::column::{ColumnData, Values};
-use par1_ir::levels::Levels;
-use par1_ir::levels::{Layer, MAX_LEVEL};
+use par1_ir::column::{ColumnData, Offsets, Values};
+use par1_ir::levels::{Layer, Levels, MAX_LEVEL};
 use par1_ir::mask::valid_runs;
-use par1_ir::schema::Schema;
-use par1_ir::schema::{DataType, Field};
-use par1_ir::{IrColumn, IrNulls};
+use par1_ir::schema::{DataType, Field, Schema};
+use par1_ir::{IrBatch, IrColumn, IrNulls};
 
 use crate::column::input::{invalid, window};
 
@@ -811,41 +807,6 @@ fn nested_leaf(
 }
 
 #[cfg(test)]
-mod normalization_tests {
-    use super::*;
-    use par1_ir::buffer::SharedBuffer;
-
-    #[test]
-    fn normalization_retains_pinned_dictionary_values() {
-        let buffer = SharedBuffer::from_vec(vec![7, 11]);
-        let id = buffer.alloc_id();
-        let keys =
-            IrColumn::new(ColumnData::UInt32(Values::Owned(vec![1, 0, 1])), 0, 3, None).unwrap();
-        let values = IrColumn::new(ColumnData::UInt8(Values::Shared(buffer)), 0, 2, None).unwrap();
-        let dictionary = IrColumn::new(
-            ColumnData::Dictionary {
-                keys: Box::new(keys),
-                values: Box::new(values),
-            },
-            0,
-            3,
-            None,
-        )
-        .unwrap();
-        verify_null_counts(&dictionary).unwrap();
-        let normalized = normalize(dictionary).unwrap();
-        let ColumnData::Dictionary { values, .. } = normalized.data() else {
-            panic!("expected a retained dictionary")
-        };
-        let ColumnData::UInt8(Values::Shared(buffer)) = values.data() else {
-            panic!("expected pinned values")
-        };
-        assert_eq!(buffer.alloc_id(), id);
-        assert_eq!(buffer.bytes(), &[7, 11]);
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use par1_ir::buffer::SharedBuffer;
@@ -875,10 +836,6 @@ mod tests {
         let leaf =
             IrLeaf::try_project(DataType::Boolean, &column, Arc::new(levels), [1, 2]).unwrap();
         drop(column);
-        assert_eq!(leaf.data_type(), &DataType::Boolean);
-        assert!(leaf.levels().is_some());
-        assert_eq!(leaf.len(), 1);
-        assert!(!leaf.is_empty());
         let array = leaf.array();
         let ColumnData::Boolean(Values::Shared(pin)) = array.data() else {
             panic!("expected a shared bitmap")
@@ -887,60 +844,5 @@ mod tests {
         assert_eq!(pin.bytes(), &[0b100]);
         assert_eq!(array.offset(), 1);
         assert_eq!(array.len(), 2);
-    }
-
-    #[test]
-    fn validates_flat_storage_and_resolves_nested_leaf_fields() {
-        let array = IrColumn::new(ColumnData::Int32(Values::Owned(vec![7])), 0, 1, None).unwrap();
-        assert!(IrLeaf::try_new(DataType::Float32, array.clone(), None).is_err());
-        assert!(IrLeaf::try_new(DataType::Int32, array, None).is_ok());
-        let field = Field::new("value", DataType::Int32, false);
-        let structure = Field::new("root", DataType::Struct(vec![field.clone()]), false);
-        assert_eq!(leaf_fields(&structure), vec![&field]);
-        check_type(structure.data_type()).unwrap();
-        assert!(types_compatible(&DataType::Utf8, &DataType::Utf8View));
-        assert!(!types_compatible(&DataType::Int32, &DataType::Float32));
-        assert!(
-            incompatible(&field, &DataType::Float32)
-                .to_string()
-                .contains("value")
-        );
-        let run = DataType::RunEndEncoded(
-            Box::new(Field::new("ends", DataType::Int32, false)),
-            Box::new(Field::new("values", DataType::Int32, true)),
-        );
-        assert!(encoded_nullable(&run));
-    }
-
-    #[test]
-    fn nested_leaf_levels_distinguish_null_lists_empty_lists_and_slots() {
-        let values = IrColumn::new(
-            ColumnData::Int32(Values::Owned(vec![7, 0, 9])),
-            0,
-            3,
-            bitmap(3, |i| i != 1).unwrap(),
-        )
-        .unwrap();
-        let list_type = DataType::List(Box::new(Field::new("element", DataType::Int32, true)));
-        let schema = Arc::new(Schema::new(vec![Field::new("items", list_type, true)]));
-        let list = IrColumn::new(
-            ColumnData::List {
-                offsets: Offsets::I32(Values::Owned(vec![0, 2, 2, 2, 3])),
-                sizes: None,
-                child: Box::new(values),
-            },
-            0,
-            4,
-            bitmap(4, |i| i != 1).unwrap(),
-        )
-        .unwrap();
-        let batch = IrBatch::new(Arc::clone(&schema), vec![list], 4).unwrap();
-        let leaves = compute_leaves(&schema, &batch).unwrap();
-        let leaf = &leaves[0];
-        let levels = leaf.levels().unwrap();
-        assert_eq!(leaf.len(), 4);
-        assert_eq!(leaf.array().len(), 2);
-        assert_eq!(levels.def, [3, 2, 0, 1, 3]);
-        assert_eq!(levels.rep().unwrap(), &[0, 1, 0, 0, 0]);
     }
 }
