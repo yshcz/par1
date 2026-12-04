@@ -66,7 +66,21 @@ fn layout_buffer<T: Scalar>(values: Values<T>) -> Buffer {
     }
 }
 
+#[inline]
 fn scalar<T: ArrowNativeType>(
+    values: Values<T>,
+    offset: usize,
+    len: usize,
+) -> Result<ScalarBuffer<T>> {
+    match values {
+        Values::Owned(values) if offset == 0 && len == values.len() => {
+            Ok(ScalarBuffer::from(values))
+        }
+        values => scalar_from_buffer(buffer(values), offset, len),
+    }
+}
+
+fn scalar_from_buffer<T: ArrowNativeType>(
     values: Buffer,
     offset: usize,
     len: usize,
@@ -105,11 +119,7 @@ fn offsets<const TRUSTED: bool, O: OffsetSizeTrait>(
     offset: usize,
     len: usize,
 ) -> Result<OffsetBuffer<O>> {
-    let values = scalar::<O>(
-        buffer(values),
-        offset,
-        len.checked_add(1).ok_or_else(invalid)?,
-    )?;
+    let values = scalar(values, offset, len.checked_add(1).ok_or_else(invalid)?)?;
     if !TRUSTED && (values[0] < O::default() || values.windows(2).any(|w| w[0] > w[1])) {
         return Err(invalid());
     }
@@ -121,15 +131,13 @@ fn offsets<const TRUSTED: bool, O: OffsetSizeTrait>(
 
 fn primitive<const TRUSTED: bool, T: ArrowPrimitiveType>(
     data_type: &A,
-    values: Buffer,
-    offset: usize,
+    values: ScalarBuffer<T::Native>,
     len: usize,
     nulls: Option<NullBuffer>,
 ) -> Result<PrimitiveArray<T>> {
     if !PrimitiveArray::<T>::is_compatible(data_type) {
         return Err(invalid());
     }
-    let values = scalar(values, offset, len)?;
     let array = if TRUSTED {
         debug_assert_eq!(values.len(), len);
         debug_assert!(nulls.as_ref().is_none_or(|n| n.len() == len));
@@ -171,7 +179,7 @@ fn view_array<const TRUSTED: bool, T: ByteViewType>(
     len: usize,
     nulls: Option<NullBuffer>,
 ) -> Result<ArrayRef> {
-    let views = scalar(buffer(views), offset, len)?;
+    let views = scalar(views, offset, len)?;
     let buffers: Arc<[Buffer]> = buffers.into_iter().map(buffer).collect();
     let array = if TRUSTED {
         debug_assert!(
@@ -210,8 +218,8 @@ fn list<const TRUSTED: bool, O: OffsetSizeTrait>(
     } = window;
     let values = convert::<TRUSTED>(child, field.data_type(), remaining, cache)?;
     if let Some(sizes) = sizes {
-        let offsets = scalar(buffer(offsets), offset, len)?;
-        let sizes = scalar(buffer(sizes), offset, len)?;
+        let offsets = scalar(offsets, offset, len)?;
+        let sizes = scalar(sizes, offset, len)?;
         let array = if TRUSTED && (field.is_nullable() || values.logical_null_count() == 0) {
             debug_assert!(
                 GenericListViewArray::<O>::try_new(
@@ -279,7 +287,7 @@ fn dictionary<const TRUSTED: bool>(
     let nulls = nulls.or_else(|| key_nulls.map(validity::<TRUSTED>));
     macro_rules! dict {
         ($k:ty, $v:expr) => {{
-            let keys = primitive::<TRUSTED, $k>(key_type, buffer($v), offset, len, nulls)?;
+            let keys = primitive::<TRUSTED, $k>(key_type, scalar($v, offset, len)?, len, nulls)?;
             let array = if TRUSTED {
                 debug_assert!(
                     DictionaryArray::<$k>::try_new(keys.clone(), Arc::clone(&values)).is_ok()
@@ -344,8 +352,21 @@ fn convert<const TRUSTED: bool>(
     let (data, offset, len, nulls) = column.into_parts();
     let nulls = nulls.map(validity::<TRUSTED>);
     macro_rules! prim {
+        ($t:ty, buffer = $v:expr) => {
+            Arc::new(primitive::<TRUSTED, $t>(
+                data_type,
+                scalar_from_buffer($v, offset, len)?,
+                len,
+                nulls,
+            )?)
+        };
         ($t:ty, $v:expr) => {
-            Arc::new(primitive::<TRUSTED, $t>(data_type, $v, offset, len, nulls)?)
+            Arc::new(primitive::<TRUSTED, $t>(
+                data_type,
+                scalar($v, offset, len)?,
+                len,
+                nulls,
+            )?)
         };
     }
     macro_rules! window {
@@ -371,22 +392,22 @@ fn convert<const TRUSTED: bool>(
             };
             Arc::new(array)
         }
-        (A::Int8, C::Int8(v)) => prim!(Int8Type, buffer(v)),
-        (A::Int16, C::Int16(v)) => prim!(Int16Type, buffer(v)),
-        (A::Int32, C::Int32(v)) => prim!(Int32Type, buffer(v)),
-        (A::Int64, C::Int64(v)) => prim!(Int64Type, buffer(v)),
-        (A::UInt8, C::UInt8(v)) => prim!(UInt8Type, buffer(v)),
-        (A::UInt16, C::UInt16(v)) => prim!(UInt16Type, buffer(v)),
-        (A::UInt32, C::UInt32(v)) => prim!(UInt32Type, buffer(v)),
-        (A::UInt64, C::UInt64(v)) => prim!(UInt64Type, buffer(v)),
-        (A::Float16, C::Float16(v)) => prim!(Float16Type, buffer(v)),
-        (A::Float32, C::Float32(v)) => prim!(Float32Type, buffer(v)),
-        (A::Float64, C::Float64(v)) => prim!(Float64Type, buffer(v)),
-        (A::Date32, C::Int32(v)) => prim!(Date32Type, buffer(v)),
-        (A::Date64, C::Int64(v)) => prim!(Date64Type, buffer(v)),
-        (A::Decimal32(..), C::Int32(v)) => prim!(Decimal32Type, buffer(v)),
-        (A::Decimal64(..), C::Int64(v)) => prim!(Decimal64Type, buffer(v)),
-        (A::Decimal128(..), C::Decimal128(v)) => prim!(Decimal128Type, buffer(v)),
+        (A::Int8, C::Int8(v)) => prim!(Int8Type, v),
+        (A::Int16, C::Int16(v)) => prim!(Int16Type, v),
+        (A::Int32, C::Int32(v)) => prim!(Int32Type, v),
+        (A::Int64, C::Int64(v)) => prim!(Int64Type, v),
+        (A::UInt8, C::UInt8(v)) => prim!(UInt8Type, v),
+        (A::UInt16, C::UInt16(v)) => prim!(UInt16Type, v),
+        (A::UInt32, C::UInt32(v)) => prim!(UInt32Type, v),
+        (A::UInt64, C::UInt64(v)) => prim!(UInt64Type, v),
+        (A::Float16, C::Float16(v)) => prim!(Float16Type, buffer = buffer(v)),
+        (A::Float32, C::Float32(v)) => prim!(Float32Type, v),
+        (A::Float64, C::Float64(v)) => prim!(Float64Type, v),
+        (A::Date32, C::Int32(v)) => prim!(Date32Type, v),
+        (A::Date64, C::Int64(v)) => prim!(Date64Type, v),
+        (A::Decimal32(..), C::Int32(v)) => prim!(Decimal32Type, v),
+        (A::Decimal64(..), C::Int64(v)) => prim!(Decimal64Type, v),
+        (A::Decimal128(..), C::Decimal128(v)) => prim!(Decimal128Type, v),
         (A::Decimal256(..), C::Decimal256(v)) => {
             // Both layouts are repr(C), with an unsigned low limb followed
             // by a signed high limb. No byte swap or allocation retyping.
@@ -396,10 +417,10 @@ fn convert<const TRUSTED: bool>(
                 assert!(std::mem::offset_of!(Int256, low) == 0);
                 assert!(std::mem::offset_of!(Int256, high) == size_of::<u128>());
             }
-            prim!(Decimal256Type, layout_buffer(v))
+            prim!(Decimal256Type, buffer = layout_buffer(v))
         }
         (A::Interval(IntervalUnit::YearMonth), C::YearMonth(v)) => {
-            prim!(IntervalYearMonthType, buffer(v))
+            prim!(IntervalYearMonthType, v)
         }
         (A::Interval(IntervalUnit::DayTime), C::DayTime(v)) => {
             const {
@@ -410,7 +431,7 @@ fn convert<const TRUSTED: bool>(
                         == std::mem::offset_of!(IntervalDayTime, milliseconds)
                 );
             }
-            prim!(IntervalDayTimeType, layout_buffer(v))
+            prim!(IntervalDayTimeType, buffer = layout_buffer(v))
         }
         (A::Interval(IntervalUnit::MonthDayNano), C::MonthDayNano(v)) => {
             const {
@@ -425,23 +446,23 @@ fn convert<const TRUSTED: bool>(
                         == std::mem::offset_of!(IntervalMonthDayNano, nanoseconds)
                 );
             }
-            prim!(IntervalMonthDayNanoType, layout_buffer(v))
+            prim!(IntervalMonthDayNanoType, buffer = layout_buffer(v))
         }
-        (A::Time32(TimeUnit::Second), C::Int32(v)) => prim!(Time32SecondType, buffer(v)),
-        (A::Time32(TimeUnit::Millisecond), C::Int32(v)) => prim!(Time32MillisecondType, buffer(v)),
-        (A::Time64(TimeUnit::Microsecond), C::Int64(v)) => prim!(Time64MicrosecondType, buffer(v)),
-        (A::Time64(TimeUnit::Nanosecond), C::Int64(v)) => prim!(Time64NanosecondType, buffer(v)),
+        (A::Time32(TimeUnit::Second), C::Int32(v)) => prim!(Time32SecondType, v),
+        (A::Time32(TimeUnit::Millisecond), C::Int32(v)) => prim!(Time32MillisecondType, v),
+        (A::Time64(TimeUnit::Microsecond), C::Int64(v)) => prim!(Time64MicrosecondType, v),
+        (A::Time64(TimeUnit::Nanosecond), C::Int64(v)) => prim!(Time64NanosecondType, v),
         (A::Duration(unit), C::Int64(v)) => match unit {
-            TimeUnit::Second => prim!(DurationSecondType, buffer(v)),
-            TimeUnit::Millisecond => prim!(DurationMillisecondType, buffer(v)),
-            TimeUnit::Microsecond => prim!(DurationMicrosecondType, buffer(v)),
-            TimeUnit::Nanosecond => prim!(DurationNanosecondType, buffer(v)),
+            TimeUnit::Second => prim!(DurationSecondType, v),
+            TimeUnit::Millisecond => prim!(DurationMillisecondType, v),
+            TimeUnit::Microsecond => prim!(DurationMicrosecondType, v),
+            TimeUnit::Nanosecond => prim!(DurationNanosecondType, v),
         },
         (A::Timestamp(unit, _), C::Int64(v)) => match unit {
-            TimeUnit::Second => prim!(TimestampSecondType, buffer(v)),
-            TimeUnit::Millisecond => prim!(TimestampMillisecondType, buffer(v)),
-            TimeUnit::Microsecond => prim!(TimestampMicrosecondType, buffer(v)),
-            TimeUnit::Nanosecond => prim!(TimestampNanosecondType, buffer(v)),
+            TimeUnit::Second => prim!(TimestampSecondType, v),
+            TimeUnit::Millisecond => prim!(TimestampMillisecondType, v),
+            TimeUnit::Microsecond => prim!(TimestampMicrosecondType, v),
+            TimeUnit::Nanosecond => prim!(TimestampNanosecondType, v),
         },
         (
             A::Binary,
@@ -736,6 +757,20 @@ mod tests {
     use arrow_array::{BinaryArray, Decimal256Array};
 
     use super::*;
+
+    #[test]
+    fn scalar_owned_window_keeps_the_original_values_allocation() {
+        for (offset, len) in [(0, 4), (0, 0), (1, 2)] {
+            let source = vec![1i64, 2, 3, 4];
+            let ptr = source[offset..].as_ptr();
+            let want = source[offset..offset + len].to_vec();
+            let array = scalar(Values::Owned(source), offset, len).unwrap();
+            assert_eq!(array.as_ptr(), ptr);
+            assert_eq!(array.as_ref(), want);
+        }
+        let empty = scalar(Values::Owned(Vec::<i64>::new()), 0, 0).unwrap();
+        assert!(empty.is_empty());
+    }
 
     #[test]
     fn preserves_row_count_in_an_empty_projection() {

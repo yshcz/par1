@@ -278,7 +278,16 @@ impl FileDecoderBuilder {
     /// Builds a pull-driven file decoder.
     pub fn build(self) -> Result<FileDecoder> {
         let native = self.native.build()?;
-        let converter = ArrowBatchConverter::try_new(Arc::clone(native.schema()))?;
+        // An unprojected read retains the native metadata's schema. Its
+        // Arrow counterpart was already assembled when opening that metadata.
+        let converter = if Arc::ptr_eq(native.schema(), self.metadata.native.schema()) {
+            ArrowBatchConverter::with_schemas(
+                Arc::clone(native.schema()),
+                Arc::clone(self.metadata.arrow_schema()),
+            )
+        } else {
+            ArrowBatchConverter::try_new(Arc::clone(native.schema()))?
+        };
         Ok(FileDecoder {
             native,
             metadata: self.metadata,
@@ -468,5 +477,79 @@ impl<R: ReadAt> Iterator for ParquetReader<R> {
         });
         self.done = result.is_err();
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Int32Array, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+
+    #[test]
+    fn unprojected_reader_shares_the_schema_of_its_metadata() {
+        let file_schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let mut file = Vec::new();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&file_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![42])),
+                Arc::new(StringArray::from(vec!["text"])),
+            ],
+        )
+        .unwrap();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut file, file_schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let file = Bytes::from(file);
+        let original = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let requested = original
+            .with_requested_schema(Arc::new(Schema::new(vec![Field::new(
+                "s",
+                DataType::Utf8View,
+                true,
+            )])))
+            .unwrap();
+        assert!(!Arc::ptr_eq(
+            original.arrow_schema(),
+            requested.arrow_schema()
+        ));
+        for metadata in [original, requested] {
+            let expected = Arc::clone(metadata.arrow_schema());
+            let builder = FileDecoderBuilder::new(metadata.clone());
+            let reader = builder.clone().build_reader(file.clone()).unwrap();
+            assert!(Arc::ptr_eq(&expected, reader.schema()));
+            let mut decoder = builder.build().unwrap();
+            let row_group = loop {
+                match decoder.poll_row_group().unwrap() {
+                    PollDecode::Ready(row_group) => break row_group,
+                    PollDecode::NeedIo => {
+                        let mut requests = Vec::new();
+                        decoder.drain_requests(&mut requests);
+                        assert!(!requests.is_empty());
+                        for request in requests {
+                            let start = usize::try_from(request.range.start).unwrap();
+                            let end = usize::try_from(request.range.end).unwrap();
+                            decoder
+                                .complete(request.id, file.slice(start..end))
+                                .unwrap();
+                        }
+                    }
+                    other => panic!("expected a row group, got {other:?}"),
+                }
+            };
+            assert!(Arc::ptr_eq(&expected, row_group.schema()));
+            let projected = FileDecoderBuilder::new(metadata)
+                .with_projection(Projection::None)
+                .build()
+                .unwrap();
+            assert!(projected.schema().fields().is_empty());
+            assert!(!Arc::ptr_eq(&expected, projected.schema()));
+        }
     }
 }
