@@ -6,9 +6,8 @@
 
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, FieldRef};
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::schema::Schema;
+use par1_ir::schema::{DataType, Field, Schema};
 
 use crate::selection::RowSelection;
 /// The columns of the file a read decodes.
@@ -235,20 +234,20 @@ fn read_leaves(
 pub enum VirtualColumn {
     /// The 0-based row number in the file, a non-null `Int64` column. The
     /// field may carry metadata of the caller's (an extension type).
-    RowNumber(FieldRef),
+    RowNumber(Field),
     /// The 0-based row group index, a non-null `Int32` column.
-    RowGroupIndex(FieldRef),
+    RowGroupIndex(Field),
 }
 
 impl VirtualColumn {
     /// [`VirtualColumn::RowNumber`] named `name`.
     pub fn row_number(name: impl Into<String>) -> Self {
-        Self::RowNumber(Arc::new(Field::new(name, DataType::Int64, false)))
+        Self::RowNumber(Field::new(name, DataType::Int64, false))
     }
 
     /// [`VirtualColumn::RowGroupIndex`] named `name`.
     pub fn row_group_index(name: impl Into<String>) -> Self {
-        Self::RowGroupIndex(Arc::new(Field::new(name, DataType::Int32, false)))
+        Self::RowGroupIndex(Field::new(name, DataType::Int32, false))
     }
 }
 

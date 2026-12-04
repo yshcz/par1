@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use arrow_array::RecordBatch;
-use arrow_schema::{Fields, Schema};
+use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use par1_arrow::schema_from_arrow;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};

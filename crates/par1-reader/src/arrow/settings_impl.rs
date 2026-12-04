@@ -1,15 +1,55 @@
 //! Arrow-specific read options and callback types.
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use arrow_buffer::BooleanBuffer;
+use arrow_schema::{DataType, Field, FieldRef};
 use par1_arrow::convert::bitmap_to_boolean_buffer;
+use par1_ir::schema::{DataType as IrType, Field as IrField};
 
 use super::RowSelector;
 use crate as par1_reader;
 
 pub use crate::filter::{ArrayEvaluator, BatchEvaluator, Filter};
-pub use crate::settings::VirtualColumn;
+
+/// A column supplied by the reader rather than read from the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VirtualColumn {
+    /// The 0-based row number in the file, a non-null `Int64` column.
+    RowNumber(FieldRef),
+    /// The 0-based row group index, a non-null `Int32` column.
+    RowGroupIndex(FieldRef),
+}
+
+impl VirtualColumn {
+    /// Names a virtual row-number column.
+    pub fn row_number(name: impl Into<String>) -> Self {
+        Self::RowNumber(Arc::new(Field::new(name, DataType::Int64, false)))
+    }
+
+    /// Names a virtual row-group index column.
+    pub fn row_group_index(name: impl Into<String>) -> Self {
+        Self::RowGroupIndex(Arc::new(Field::new(name, DataType::Int32, false)))
+    }
+}
+
+impl From<VirtualColumn> for par1_reader::settings::VirtualColumn {
+    fn from(value: VirtualColumn) -> Self {
+        // The two virtual columns have fixed physical types; retain the
+        // caller's name, nullability and extension metadata.
+        let field = |field: &Field, ty| {
+            IrField::new(field.name(), ty, field.is_nullable())
+                .with_metadata(field.metadata().clone())
+        };
+        match value {
+            VirtualColumn::RowNumber(arrow) => Self::RowNumber(field(&arrow, IrType::Int64)),
+            VirtualColumn::RowGroupIndex(arrow) => {
+                Self::RowGroupIndex(field(&arrow, IrType::Int32))
+            }
+        }
+    }
+}
 
 /// A row selection with Arrow bitmap helpers.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -92,12 +132,12 @@ impl RowSelection {
     pub fn from_mask(mask: BooleanBuffer) -> Self {
         let mask = par1_ir::Mask::new(mask.values(), mask.offset(), mask.len())
             .expect("Arrow bitmap bounds");
-        Self(par1_reader::RowSelection::from_ir_mask(mask))
+        Self(par1_reader::RowSelection::from_mask(mask))
     }
 
     /// One bit per row, set where selected.
     pub fn to_mask(&self) -> BooleanBuffer {
-        bitmap_to_boolean_buffer(self.0.to_ir_mask())
+        bitmap_to_boolean_buffer(self.0.to_mask())
     }
 }
 

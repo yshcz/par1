@@ -7,15 +7,18 @@ pub(crate) use window::{MaskSlice, OwnedSelectionCursor, WindowSelection};
 
 use std::ops::Range;
 
+#[cfg(test)]
 use arrow_buffer::{BooleanBuffer, Buffer};
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::Values;
 use par1_ir::{Bitmap, Mask};
 
+#[cfg(test)]
 fn mask_from_arrow(mask: &BooleanBuffer) -> Mask<'_> {
     Mask::new(mask.values(), mask.offset(), mask.len()).expect("Arrow bitmap bounds")
 }
 
+#[cfg(test)]
 fn bitmap_to_arrow(bitmap: Bitmap) -> BooleanBuffer {
     let (Values::Owned(bits), offset, len) = bitmap.into_parts() else {
         unreachable!("selection owns its packed bitmap");
@@ -99,13 +102,8 @@ impl RowSelection {
         s
     }
 
-    /// The rows set in `mask`, out of `mask.len()`.
-    pub fn from_mask(mask: BooleanBuffer) -> Self {
-        Self::from_ir_mask(mask_from_arrow(&mask))
-    }
-
-    /// The rows set in a borrowed native mask, in its logical bit window.
-    pub fn from_ir_mask(mask: Mask<'_>) -> Self {
+    /// The rows set in `mask`, in its logical bit window.
+    pub fn from_mask(mask: Mask<'_>) -> Self {
         let mut s = Self::default();
         let mut at = 0;
         for (start, end) in mask.valid_runs() {
@@ -208,13 +206,8 @@ impl RowSelection {
         self.selectors.iter().copied()
     }
 
-    /// One bit per row covered, set where selected.
-    pub fn to_mask(&self) -> BooleanBuffer {
-        bitmap_to_arrow(self.to_ir_mask())
-    }
-
     /// Packs one bit per row covered, set where selected.
-    pub fn to_ir_mask(&self) -> Bitmap {
+    pub fn to_mask(&self) -> Bitmap {
         let mut builder = BitBufferBuilder::new(self.total);
         for run in &self.selectors {
             builder.append_n(run.count, !run.skip);
