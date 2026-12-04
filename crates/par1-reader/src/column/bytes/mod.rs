@@ -7,18 +7,16 @@ mod lossy;
 
 pub(super) use lossy::{LossyOffsets, LossyViews};
 
-use std::sync::Arc;
-
-use arrow_array::types::{BinaryViewType, StringViewType};
-use arrow_array::{
-    ArrayRef, GenericBinaryArray, GenericByteViewArray, GenericStringArray, OffsetSizeTrait,
-};
-use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow_array::ArrayRef;
+use arrow_buffer::NullBuffer;
+use arrow_schema::DataType;
+use par1_arrow::convert::ArrowColumnConverter;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::buffer::SharedBuffer;
+use par1_ir::column::{ColumnData, IrColumn, IrNulls, Offsets as IrOffsets, Values as Storage};
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::dict::gather::{
     OffsetDictionary, ViewDictionary, decode_dict_bytes, decode_dict_views,
@@ -124,13 +122,43 @@ fn any_long(views: &[u128]) -> bool {
         .fold(false, |long, &v| long | ((v as u32) > 12))
 }
 
+pub(super) trait ByteOffset: par1_ir::Offset {
+    fn storage(offsets: Vec<Self>) -> IrOffsets;
+    fn data_type(utf8: bool) -> DataType;
+}
+
+impl ByteOffset for i32 {
+    fn storage(offsets: Vec<Self>) -> IrOffsets {
+        IrOffsets::I32(Storage::Owned(offsets))
+    }
+
+    fn data_type(utf8: bool) -> DataType {
+        if utf8 {
+            DataType::Utf8
+        } else {
+            DataType::Binary
+        }
+    }
+}
+
+impl ByteOffset for i64 {
+    fn storage(offsets: Vec<Self>) -> IrOffsets {
+        IrOffsets::I64(Storage::Owned(offsets))
+    }
+
+    fn data_type(utf8: bool) -> DataType {
+        if utf8 {
+            DataType::LargeUtf8
+        } else {
+            DataType::LargeBinary
+        }
+    }
+}
+
 /// Largest offset `O` can represent.
 #[inline]
-pub(super) fn max_offset<O: OffsetSizeTrait>() -> usize {
-    match O::IS_LARGE {
-        true => usize::try_from(i64::MAX).unwrap_or(usize::MAX),
-        false => i32::MAX as usize,
-    }
+pub(super) fn max_offset<O: par1_ir::Offset>() -> usize {
+    O::MAX_OFFSET
 }
 
 fn invalid_utf8() -> ParquetError {
@@ -517,7 +545,7 @@ pub(super) fn select_delta_bytes(
 /// Byte arrays as offsets `O` into one values buffer. With `utf8`, every
 /// value is checked to be UTF-8, once, by the kernel that reads it from the
 /// page.
-pub(super) struct Offsets<O: OffsetSizeTrait + par1_ir::Offset> {
+pub(super) struct Offsets<O: ByteOffset> {
     /// Starts with 0, and ends with `values.len()`.
     offsets: Vec<O>,
     values: Vec<u8>,
@@ -526,7 +554,18 @@ pub(super) struct Offsets<O: OffsetSizeTrait + par1_ir::Offset> {
     max_bytes: usize,
 }
 
-impl<O: OffsetSizeTrait + par1_ir::Offset> Offsets<O> {
+impl<O: ByteOffset> Offsets<O> {
+    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+        let offsets = fit(std::mem::replace(&mut self.offsets, vec![O::ZERO]));
+        let values = fit(std::mem::take(&mut self.values));
+        debug_assert_eq!(offsets.len(), len + 1);
+        let data = ColumnData::Binary {
+            offsets: O::storage(offsets),
+            values: Storage::Owned(values),
+        };
+        Ok(IrColumn::new(data, 0, len, nulls)?)
+    }
+
     pub(super) fn new(utf8: bool) -> Self {
         Self::with_max_bytes(utf8, usize::MAX)
     }
@@ -665,7 +704,7 @@ impl<O: OffsetSizeTrait + par1_ir::Offset> Offsets<O> {
     }
 }
 
-impl<O: OffsetSizeTrait + par1_ir::Offset> ValueDecoder for Offsets<O> {
+impl<O: ByteOffset> ValueDecoder for Offsets<O> {
     type Dict = OffsetDictionary<i32>;
     type Encoded<'a> = Indices<'a, OffsetDictionary<i32>>;
     type Other<'a> = ByteValues<'a>;
@@ -750,38 +789,12 @@ impl<O: OffsetSizeTrait + par1_ir::Offset> ValueDecoder for Offsets<O> {
     }
 
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        let offsets = fit(std::mem::replace(&mut self.offsets, vec![O::ZERO]));
-        let values = Buffer::from_vec(fit(std::mem::take(&mut self.values)));
-        debug_assert_eq!(offsets.len(), len + 1);
-        // SAFETY: the offsets start at 0 and ascend within the values: each
-        // kernel that appends a value (the `decode_offsets` of PLAIN and the
-        // DELTA decoders, `decode_dict_bytes`) appends the offset of its
-        // end, and `spread_offsets_in_place` and `Self::nulls` only repeat
-        // offsets
-        let offsets = unsafe { OffsetBuffer::new_unchecked(ScalarBuffer::from(offsets)) };
-        if !self.utf8 {
-            debug_assert!(
-                GenericBinaryArray::<O>::try_new(offsets.clone(), values.clone(), nulls.clone())
-                    .is_ok()
-            );
-            // SAFETY: the offsets are valid as above, and any bytes are a
-            // binary value
-            let array = unsafe { GenericBinaryArray::<O>::new_unchecked(offsets, values, nulls) };
-            return Ok(Arc::new(array));
-        }
-
-        debug_assert!(
-            GenericStringArray::<O>::try_new(offsets.clone(), values.clone(), nulls.clone())
-                .is_ok()
-        );
-        // SAFETY: every value is valid UTF-8: the `decode_offsets` kernels
-        // with `utf8` checked each value they took from a data page or from
-        // the dictionary page (`Self::dictionary`), `LossyOffsets` appends
-        // values it replaced (`lossy::push_replaced`), and
-        // `decode_dict_bytes` copies whole values of a dictionary of either;
-        // null slots are empty. The offsets are valid as above.
-        let array = unsafe { GenericStringArray::<O>::new_unchecked(offsets, values, nulls) };
-        Ok(Arc::new(array))
+        let column = self.finish_ir(len, super::value::native_nulls(nulls)?)?;
+        let mut converter = ArrowColumnConverter::new(O::data_type(self.utf8));
+        // SAFETY: the kernels append monotonic in-bounds offsets, including
+        // empty null slots. Strings are checked or substituted on decode;
+        // dictionary copies preserve them. The validity count is retained.
+        unsafe { converter.convert_trusted(column) }
     }
 
     fn dictionary_indices_mut<'a, 'b>(
@@ -903,7 +916,7 @@ impl<O: OffsetSizeTrait + par1_ir::Offset> ValueDecoder for Offsets<O> {
 /// page. The array keeps a buffer only if a value points into it.
 pub(super) struct Views {
     views: Vec<u128>,
-    buffers: Vec<Buffer>,
+    buffers: Vec<Storage<u8>>,
     /// The page whose buffer is in `buffers`, and its index.
     page: Option<(u64, u32)>,
     /// The index of the first dictionary buffer in `buffers`, once added.
@@ -920,6 +933,25 @@ pub(super) struct Views {
 }
 
 impl Views {
+    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+        let views = fit(std::mem::take(&mut self.views));
+        if let Some(index) = self.built_index.take() {
+            let built = Storage::Owned(fit(std::mem::take(&mut self.built)));
+            if let Some(slot) = self.buffers.get_mut(index as usize) {
+                *slot = built;
+            }
+        }
+        let buffers = std::mem::take(&mut self.buffers);
+        self.page = None;
+        self.dict_shift = None;
+        debug_assert_eq!(views.len(), len);
+        let data = ColumnData::View {
+            views: Storage::Owned(views),
+            buffers,
+        };
+        Ok(IrColumn::new(data, 0, len, nulls)?)
+    }
+
     pub(super) fn new(utf8: bool) -> Self {
         Self::with_max_built(utf8, MAX_BUILT_BYTES)
     }
@@ -960,7 +992,8 @@ impl Views {
         let start = self.views.len();
         let long = decode(&mut self.views, index)?;
         if !kept && long.unwrap_or_else(|| any_long(&self.views[start..])) {
-            self.buffers.push(Buffer::from(page.buffer.bytes()));
+            self.buffers
+                .push(Storage::Shared(page.buffer.bytes().into()));
             self.page = Some((page.id, index));
         }
         Ok(())
@@ -973,7 +1006,7 @@ impl Views {
             return Ok(index);
         }
         let index = self.next_buffer()?;
-        self.buffers.push(Buffer::from_vec(Vec::<u8>::new()));
+        self.buffers.push(Storage::Owned(Vec::new()));
         self.built_index = Some(index);
         Ok(index)
     }
@@ -994,12 +1027,8 @@ impl Views {
             return Ok(shift);
         }
         let shift = self.next_buffer()?;
-        for buffer in dict.buffers() {
-            let bytes = buffer.as_bytes_if_bytes().ok_or_else(|| {
-                ParquetError::General("dictionary buffer is not backed by bytes".to_string())
-            })?;
-            self.buffers.push(Buffer::from(bytes));
-        }
+        self.buffers
+            .extend(dict.buffers().iter().cloned().map(Storage::Shared));
         self.dict_shift = Some(shift);
         Ok(shift)
     }
@@ -1025,7 +1054,8 @@ impl Views {
             return Ok(idx);
         }
         let idx = self.next_buffer()?;
-        self.buffers.push(Buffer::from(page.buffer.bytes()));
+        self.buffers
+            .push(Storage::Shared(page.buffer.bytes().into()));
         self.page = Some((page.id, idx));
         Ok(idx)
     }
@@ -1099,7 +1129,7 @@ impl Views {
             return Ok(());
         }
         if let Some(index) = self.built_index.take() {
-            let built = Buffer::from_vec(fit(std::mem::take(&mut self.built)));
+            let built = Storage::Owned(fit(std::mem::take(&mut self.built)));
             if let Some(slot) = self.buffers.get_mut(index as usize) {
                 *slot = built;
             }
@@ -1112,25 +1142,26 @@ impl Views {
                 retained[buf_idx] = retained[buf_idx].saturating_add(len);
             }
         }
-        let any_sparse = self
-            .buffers
-            .iter()
-            .enumerate()
-            .any(|(i, buf)| retained[i].saturating_mul(4) < buf.len().saturating_mul(3));
+        let any_sparse =
+            self.buffers.iter().enumerate().any(|(i, buf)| {
+                retained[i].saturating_mul(4) < buf.bytes().len().saturating_mul(3)
+            });
         if !any_sparse {
             return Ok(());
         }
 
         let mut is_dense = vec![false; self.buffers.len()];
         let mut remap = vec![0u32; self.buffers.len()];
-        let mut new_buffers: Vec<Buffer> = Vec::new();
+        let mut new_buffers = Vec::new();
         let mut sparse_total = 0usize;
-        for (i, buf) in self.buffers.iter().enumerate() {
-            if retained[i] > 0 && retained[i].saturating_mul(4) >= buf.len().saturating_mul(3) {
+        for (i, buf) in self.buffers.iter_mut().enumerate() {
+            if retained[i] > 0
+                && retained[i].saturating_mul(4) >= buf.bytes().len().saturating_mul(3)
+            {
                 is_dense[i] = true;
                 remap[i] = u32::try_from(new_buffers.len())
                     .map_err(|_| ParquetError::General("too many view buffers".to_string()))?;
-                new_buffers.push(buf.clone());
+                new_buffers.push(std::mem::replace(buf, Storage::Owned(Vec::new())));
             } else {
                 sparse_total = sparse_total.saturating_add(retained[i]);
             }
@@ -1154,9 +1185,9 @@ impl Views {
                 *v = (*v & !(0xFFFF_FFFFu128 << 64)) | (u128::from(new_idx) << 64);
             } else {
                 let old_off = (*v >> 96) as u32 as usize;
-                let slice = &self.buffers[old_idx].as_slice()[old_off..old_off + len];
+                let slice = &self.buffers[old_idx].bytes()[old_off..old_off + len];
                 if compact_data.len().saturating_add(len) > u32::MAX as usize {
-                    new_buffers.push(Buffer::from_vec(std::mem::take(&mut compact_data)));
+                    new_buffers.push(Storage::Owned(std::mem::take(&mut compact_data)));
                     compact_buf_idx = u32::try_from(new_buffers.len())
                         .map_err(|_| ParquetError::General("too many view buffers".to_string()))?;
                 }
@@ -1167,7 +1198,7 @@ impl Views {
         }
 
         if !compact_data.is_empty() {
-            new_buffers.push(Buffer::from_vec(compact_data));
+            new_buffers.push(Storage::Owned(compact_data));
         }
         self.buffers = new_buffers;
         self.page = None;
@@ -1285,60 +1316,17 @@ impl ValueDecoder for Views {
     }
 
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        let views = ScalarBuffer::from(fit(std::mem::take(&mut self.views)));
-        if let Some(index) = self.built_index.take() {
-            let built = Buffer::from_vec(fit(std::mem::take(&mut self.built)));
-            if let Some(slot) = self.buffers.get_mut(index as usize) {
-                *slot = built;
-            }
-        }
-        let buffers: Arc<[Buffer]> = std::mem::take(&mut self.buffers).into();
-        self.page = None;
-        self.dict_shift = None;
-        debug_assert_eq!(views.len(), len);
-        if !self.utf8 {
-            debug_assert!(
-                GenericByteViewArray::<BinaryViewType>::try_new(
-                    views.clone(),
-                    Arc::clone(&buffers),
-                    nulls.clone()
-                )
-                .is_ok()
-            );
-            // SAFETY: every view is valid for the buffers: `decode_views`
-            // made the views of a page from the values in its buffer, at
-            // the index of `Self::dense`, and the buffer is at that index
-            // whenever a view points into it (an inline view points
-            // nowhere), and so for `DeltaLengthDecoder::decode_views`;
-            // `DeltaByteArrayDecoder::decode_views` made views into
-            // `built`, which is at their index once a value is in it;
-            // `ViewDictionary::try_new` checked the views of the
-            // dictionary for its buffers, which `decode_dict_views` shifts
-            // to their index in `buffers`; null slots are the empty view
-            let array = unsafe {
-                GenericByteViewArray::<BinaryViewType>::new_unchecked(views, buffers, nulls)
-            };
-            return Ok(Arc::new(array));
-        }
-
-        debug_assert!(
-            GenericByteViewArray::<StringViewType>::try_new(
-                views.clone(),
-                Arc::clone(&buffers),
-                nulls.clone()
-            )
-            .is_ok()
-        );
-        // SAFETY: the views are valid for the buffers, as above (and for the
-        // views `LossyViews` makes, which point into the page or `built` as
-        // those of the kernels do), and every value is valid UTF-8: the
-        // `decode_views` kernels with `utf8` checked the values of the data
-        // pages and of the dictionary page (`Self::dictionary`), whose views
-        // `decode_dict_views` copies, and `LossyViews` makes views of valid
-        // or replaced values only
-        let array =
-            unsafe { GenericByteViewArray::<StringViewType>::new_unchecked(views, buffers, nulls) };
-        Ok(Arc::new(array))
+        let column = self.finish_ir(len, super::value::native_nulls(nulls)?)?;
+        let target = if self.utf8 {
+            DataType::Utf8View
+        } else {
+            DataType::BinaryView
+        };
+        let mut converter = ArrowColumnConverter::new(target);
+        // SAFETY: each view covers a whole decoded (or substituted) value;
+        // dictionary and selective decoding retain its referenced buffer and
+        // adjust view indices when buffers are remapped. Null views are empty.
+        unsafe { converter.convert_trusted(column) }
     }
 
     fn finish_selected(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
