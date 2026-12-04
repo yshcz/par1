@@ -54,6 +54,7 @@ use par1_format::metadata::KeyValue;
 use par1_format::schema::SchemaDescriptor;
 
 pub use embedded::decode_arrow_schema;
+pub use par1_ir::schema::FieldMatching;
 
 use crate::schema::ARROW_SCHEMA_META_KEY;
 use lookup::LeafLookup;
@@ -107,31 +108,6 @@ pub struct Int96Timestamp {
     pub unit: TimeUnit,
     /// The timezone of the Arrow type; the values are not shifted.
     pub timezone: Option<Arc<str>>,
-}
-
-/// How the fields of a requested schema find their Parquet fields, at every
-/// level of structs. List elements and map keys and values match by their
-/// place.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum FieldMatching {
-    /// By name.
-    #[default]
-    Name,
-    /// By the `PARQUET:field_id` metadata of the requested field and the
-    /// field id of the Parquet field.
-    FieldId,
-    /// By position among the fields that have a leaf.
-    Position,
-}
-
-impl FieldMatching {
-    fn describe(self) -> &'static str {
-        match self {
-            Self::Name => "name",
-            Self::FieldId => "field id",
-            Self::Position => "position",
-        }
-    }
 }
 
 /// One Arrow field and how a decoder assembles it from Parquet leaf
