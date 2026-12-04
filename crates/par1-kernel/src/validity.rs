@@ -1,76 +1,9 @@
 //! Validity bitmap runs and branchless compaction kernels.
 
-use arrow_buffer::NullBuffer;
-use arrow_buffer::bit_iterator::BitSliceIterator;
 use par1_ir::Mask;
 use par1_ir::bit::BitChunks;
-
-/// The runs of valid rows of `offset..offset + len`, relative to `offset`.
-pub enum Runs<'a> {
-    /// All rows are valid; yields a single `(0, len)` run when non-empty.
-    All(Option<(usize, usize)>),
-    /// Validity comes from a bitmap, yielded as contiguous valid ranges.
-    Some(BitSliceIterator<'a>),
-}
-
-impl Iterator for Runs<'_> {
-    type Item = (usize, usize);
-
-    #[inline]
-    fn next(&mut self) -> Option<(usize, usize)> {
-        match self {
-            Self::All(run) => run.take(),
-            Self::Some(iter) => iter.next(),
-        }
-    }
-}
-
-/// Returns an iterator over contiguous `(start, end)` runs of valid rows in
-/// `offset..offset + len`, with indices relative to `offset`.
-pub fn valid_runs(nulls: Option<&NullBuffer>, offset: usize, len: usize) -> Runs<'_> {
-    match nulls {
-        Some(n) if n.null_count() > 0 => Runs::Some(BitSliceIterator::new(
-            n.validity(),
-            n.offset() + offset,
-            len,
-        )),
-        _ => Runs::All((len > 0).then_some((0, len))),
-    }
-}
-
-/// The longest prefix of the rows `offset..offset + rows` with at most
-/// `max_values` valid values, as `(rows, valid_values)`. It ends right before
-/// the first valid value past `max_values`, so it includes the nulls in
-/// front of that value.
-pub fn prefix_with_values(
-    nulls: Option<&NullBuffer>,
-    offset: usize,
-    rows: usize,
-    max_values: usize,
-) -> (usize, usize) {
-    let Some(nulls) = nulls.filter(|n| n.null_count() > 0) else {
-        let n = rows.min(max_values);
-        return (n, n);
-    };
-
-    let start = nulls.offset() + offset;
-    let valid = nulls.buffer().count_set_bits_offset(start, rows);
-
-    if valid <= max_values {
-        return (rows, valid);
-    }
-
-    let mut taken = 0;
-    for (s, e) in BitSliceIterator::new(nulls.validity(), start, rows) {
-        if taken + (e - s) > max_values {
-            return (s + (max_values - taken), max_values);
-        }
-        taken += e - s;
-    }
-
-    // Not reached: the runs hold `valid > max_values` values
-    (rows, taken)
-}
+pub use par1_ir::bit::Runs;
+pub use par1_ir::mask::{prefix_with_values, valid_runs};
 
 /// Appends `map(v)` for each valid value `v` of `values` to `out`, in order.
 ///
@@ -565,51 +498,6 @@ pub(crate) mod tests {
             *v = rng.random_bool(0.5);
         }
         valid
-    }
-
-    #[test]
-    fn valid_runs_matches_bits() {
-        let nulls = NullBuffer::from(vec![
-            true, true, false, true, false, false, true, true, true,
-        ]);
-
-        let runs: Vec<_> = valid_runs(Some(&nulls), 1, 7).collect();
-        assert_eq!(runs, vec![(0, 1), (2, 3), (5, 7)]);
-    }
-
-    #[test]
-    fn plan_matches_reference() {
-        let mut rng = StdRng::seed_from_u64(1);
-        for _ in 0..or_miri(3000, 60) {
-            let n = rng.random_range(0..80);
-            let density = [0.0, 0.3, 0.9, 1.0][rng.random_range(0..4)];
-            let valid: Vec<bool> = (0..n).map(|_| !rng.random_bool(density)).collect();
-            let nulls = NullBuffer::from(valid.clone());
-            let offset = rng.random_range(0..=n);
-            let rows = rng.random_range(0..=n - offset);
-            let max_values = rng.random_range(0..50);
-            let (mut r, mut v) = (0, 0);
-
-            for &is_valid in &valid[offset..offset + rows] {
-                if is_valid {
-                    if v == max_values {
-                        break;
-                    }
-                    v += 1;
-                }
-
-                r += 1;
-            }
-
-            assert_eq!(
-                prefix_with_values(Some(&nulls), offset, rows, max_values),
-                (r, v)
-            );
-
-            if !valid.contains(&false) {
-                assert_eq!(prefix_with_values(None, offset, rows, max_values), (r, v));
-            }
-        }
     }
 
     pub(crate) fn bitmap(values: &[bool]) -> par1_ir::bitmap::BitBufferBuilder {

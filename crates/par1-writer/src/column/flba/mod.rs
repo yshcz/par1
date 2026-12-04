@@ -33,6 +33,7 @@ use super::values::{
     Decision, PageStats, Step, ValueEncoder, ValuesPage, page_row_limit, plain_page_rows,
     valid_values,
 };
+use crate::column::mask_window;
 use crate::properties::{EnabledStatistics, WriterProperties};
 use crate::stats::{IndexOrder, bytes_greater};
 use dict::{FlbaDictionary, max_probe_len};
@@ -144,16 +145,17 @@ impl Keyed {
         len: usize,
         width: usize,
         out: &mut Vec<u8>,
-    ) {
+    ) -> Result<()> {
         let keys = &array.keys().values()[offset..offset + len];
         let entries = self.physical.as_slice();
 
-        for (s, e) in valid_runs(array.nulls(), offset, len) {
+        for (s, e) in valid_runs(mask_window(array.nulls(), offset, len)?, len) {
             for &k in &keys[s..e] {
                 let at = k as usize * width;
                 out.extend_from_slice(&entries[at..at + width]);
             }
         }
+        Ok(())
     }
 }
 
@@ -286,7 +288,7 @@ impl FlbaEncoder {
             let array = downcast_keyed(array)?;
             keyed.load(array, input)?;
             scratch.clear();
-            keyed.gather(array, offset, rows, width, scratch);
+            keyed.gather(array, offset, rows, width, scratch)?;
             return Ok(scratch.as_slice());
         }
 
@@ -313,7 +315,7 @@ impl FlbaEncoder {
         {
             if order == Order::Float16 {
                 self.scratch.clear();
-                keyed.gather(array, offset, rows, width, &mut self.scratch);
+                keyed.gather(array, offset, rows, width, &mut self.scratch)?;
                 self.page_nans += min_max(&self.scratch, width, &mut self.page);
             } else {
                 // The min and max of the page's distinct keys, once it is complete
@@ -420,7 +422,8 @@ impl FlbaEncoder {
         };
 
         let cap = if force { usize::MAX } else { cut.step_values() };
-        let (rows, values) = prefix_with_values(array.nulls(), offset, rows, cap);
+        let (rows, values) =
+            prefix_with_values(mask_window(array.nulls(), offset, rows)?, rows, cap);
 
         if rows == 0 {
             return Ok(Step::FlushPage);
@@ -476,7 +479,7 @@ impl FlbaEncoder {
                         Some(keyed) => {
                             let array = downcast_keyed(array)?;
                             keyed.load(array, self.input)?;
-                            keyed.gather(array, s.offset, s.len, self.config.width, out);
+                            keyed.gather(array, s.offset, s.len, self.config.width, out)?;
                         }
                     }
                 }
@@ -620,8 +623,7 @@ impl ValueEncoder for FlbaEncoder {
         }
 
         let (rows, values) = prefix_with_values(
-            array.nulls(),
-            offset,
+            mask_window(array.nulls(), offset, limits.rows)?,
             limits.rows,
             limits.values.min(by_bytes),
         );

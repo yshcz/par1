@@ -11,6 +11,7 @@ use par1_format::errors::{ParquetError, Result};
 
 use super::super::bloom::ChunkHashes;
 pub(crate) use super::super::dictionary::Limits;
+use crate::column::mask_window;
 use par1_arrow::dict_input::Remap;
 use par1_kernel::dict::ByteDictionary;
 use par1_kernel::plain::bytes::{
@@ -179,7 +180,7 @@ pub(crate) trait ByteSource<'a>: Copy {
         keys: &mut Vec<u32>,
         gather: &mut Gather,
     ) -> Result<Planned> {
-        let p = plan(self, nulls, offset, limits);
+        let p = plan(self, nulls, offset, limits)?;
 
         if p.rows > 0 {
             let nulls = nulls.filter(|_| p.values < p.rows);
@@ -221,7 +222,8 @@ pub(crate) trait ByteSource<'a>: Copy {
         len: usize,
         hashes: &mut ChunkHashes,
     ) -> Result<()> {
-        let rows = valid_runs(nulls, start, len).flat_map(|(s, e)| start + s..start + e);
+        let rows = valid_runs(mask_window(nulls, start, len)?, len)
+            .flat_map(|(s, e)| start + s..start + e);
         hashes.insert_bytes(rows.map(|i| self.value(i)))
     }
 }
@@ -301,7 +303,7 @@ impl<'a, O: par1_ir::Offset> ByteSource<'a> for Offsets<'a, O> {
         let offsets = self.offsets.get(..len + 1).ok_or_else(|| {
             ParquetError::General("byte array offsets shorter than the array".to_string())
         })?;
-        check_array_offsets(offsets, self.data, nulls)
+        check_array_offsets(offsets, self.data, mask_window(nulls, 0, len)?)
     }
 
     #[inline]
@@ -353,7 +355,7 @@ impl<'a, O: par1_ir::Offset> ByteSource<'a> for Offsets<'a, O> {
         match self.gather_pairs(nulls, start, len, &mut gather.pairs) {
             Some(base) => dict.intern_pairs(&gather.pairs, &self.data[base..], keys),
             None => {
-                for (s, e) in valid_runs(Some(nulls), start, len) {
+                for (s, e) in valid_runs(mask_window(Some(nulls), start, len)?, len) {
                     let window = &self.offsets[start + s..=start + e];
                     dict.intern_offsets(window, self.data, keys)?;
                 }
@@ -407,7 +409,7 @@ impl<'a, O: par1_ir::Offset> ByteSource<'a> for Offsets<'a, O> {
             Some(nulls) => match self.gather_pairs(nulls, start, len, &mut gather.pairs) {
                 Some(base) => (&self.data[base..], Some(gather.pairs.as_slice())),
                 None => {
-                    for (s, e) in valid_runs(Some(nulls), start, len) {
+                    for (s, e) in valid_runs(mask_window(Some(nulls), start, len)?, len) {
                         if stats {
                             add_min_max(self.data, encode_min_max(window(s, e), self.data, out)?);
                         } else {
@@ -582,7 +584,7 @@ impl<'a> ByteSource<'a> for Views<'a> {
         mut acc: Option<&mut Option<Extremes<'a>>>,
         _gather: &mut Gather,
     ) -> Result<()> {
-        for (s, e) in valid_runs(nulls, start, len) {
+        for (s, e) in valid_runs(mask_window(nulls, start, len)?, len) {
             let (s, e) = (start + s, start + e);
             encode_views(
                 &self.views[s..e],
@@ -606,8 +608,8 @@ fn encode_each<'a, S: ByteSource<'a>>(
     len: usize,
     out: &mut Vec<u8>,
     mut acc: Option<&mut Option<Extremes<'a>>>,
-) {
-    for (s, e) in valid_runs(nulls, start, len) {
+) -> Result<()> {
+    for (s, e) in valid_runs(mask_window(nulls, start, len)?, len) {
         let (s, e) = (start + s, start + e);
         out.reserve(src.data_len(s, e) + LEN_PREFIX * (e - s));
 
@@ -627,6 +629,7 @@ fn encode_each<'a, S: ByteSource<'a>>(
             *first = ext;
         }
     }
+    Ok(())
 }
 
 /// The values of a dictionary array (see [`dict_input`](par1_arrow::dict_input)):
@@ -711,7 +714,11 @@ impl<'a, S: ByteSource<'a>> ByteSource<'a> for Keyed<'a, S> {
         keys: &mut Vec<u32>,
         gather: &mut Gather,
     ) -> Result<Planned> {
-        let (rows, values) = prefix_with_values(nulls, offset, limits.rows, limits.values);
+        let (rows, values) = prefix_with_values(
+            mask_window(nulls, offset, limits.rows)?,
+            limits.rows,
+            limits.values,
+        );
         let budget = limits.bytes.checked_sub(LEN_PREFIX * values);
 
         if rows > 0
@@ -742,7 +749,7 @@ impl<'a, S: ByteSource<'a>> ByteSource<'a> for Keyed<'a, S> {
             }
         }
 
-        let p = plan(self, nulls, offset, limits);
+        let p = plan(self, nulls, offset, limits)?;
 
         if p.rows > 0 {
             self.intern_valid(dict, None, offset, p.rows, keys, gather)?;
@@ -775,8 +782,7 @@ impl<'a, S: ByteSource<'a>> ByteSource<'a> for Keyed<'a, S> {
         acc: Option<&mut Option<Extremes<'a>>>,
         _gather: &mut Gather,
     ) -> Result<()> {
-        encode_each(self, nulls, start, len, out, acc);
-        Ok(())
+        encode_each(self, nulls, start, len, out, acc)
     }
 }
 
@@ -796,19 +802,19 @@ pub(crate) fn plan<'a, S: ByteSource<'a>>(
     nulls: Option<&NullBuffer>,
     offset: usize,
     limits: Limits,
-) -> Planned {
+) -> Result<Planned> {
     let mut p = Planned {
         rows: limits.rows,
         values: 0,
         bytes: 0,
     };
 
-    for (s, e) in valid_runs(nulls, offset, limits.rows) {
+    for (s, e) in valid_runs(mask_window(nulls, offset, limits.rows)?, limits.rows) {
         let allowed = limits.values - p.values;
 
         if allowed == 0 {
             p.rows = s;
-            return p;
+            return Ok(p);
         }
 
         let end = e.min(s.saturating_add(allowed));
@@ -829,11 +835,11 @@ pub(crate) fn plan<'a, S: ByteSource<'a>>(
 
         if s + n < e {
             p.rows = s + n;
-            return p;
+            return Ok(p);
         }
     }
 
-    p
+    Ok(p)
 }
 
 #[cfg(test)]
@@ -978,9 +984,9 @@ mod tests {
 
             let expected = reference(&lens[offset..], limits);
             let src = Offsets::new(array.value_offsets(), array.value_data());
-            assert_eq!(plan(&src, array.nulls(), offset, limits), expected);
+            assert_eq!(plan(&src, array.nulls(), offset, limits).unwrap(), expected);
             let src = Views::new(views.views(), views.data_buffers());
-            assert_eq!(plan(&src, views.nulls(), offset, limits), expected);
+            assert_eq!(plan(&src, views.nulls(), offset, limits).unwrap(), expected);
         }
     }
 }

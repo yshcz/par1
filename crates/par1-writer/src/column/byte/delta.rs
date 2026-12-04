@@ -13,6 +13,7 @@ use par1_format::types::Encoding;
 use super::super::encoding::{PageCut, delta_layout, fallback_encoding};
 use super::input::{ByteSource, Gather, Keyed, Offsets, Views};
 use super::stats::ByteMinMax;
+use crate::column::mask_window;
 use crate::properties::WriterProperties;
 use par1_kernel::delta::{DeltaByteArrayEncoder, DeltaLengthEncoder};
 use par1_kernel::stats::Extremes;
@@ -122,8 +123,8 @@ pub(crate) trait DeltaSource<'a>: ByteSource<'a> {
         start: usize,
         len: usize,
         acc: &mut Option<Extremes<'a>>,
-    ) {
-        for (s, e) in valid_runs(nulls, start, len) {
+    ) -> Result<()> {
+        for (s, e) in valid_runs(mask_window(nulls, start, len)?, len) {
             let (s, e) = (start + s, start + e);
             let ext = acc.get_or_insert_with(|| Extremes::new(self.value(s)));
             let mut x = *ext;
@@ -133,6 +134,7 @@ pub(crate) trait DeltaSource<'a>: ByteSource<'a> {
 
             *ext = x;
         }
+        Ok(())
     }
 }
 
@@ -153,7 +155,7 @@ impl<'a, O: par1_ir::Offset> DeltaSource<'a> for Offsets<'a, O> {
 
         match self.gather_pairs(nulls, start, len, &mut gather.pairs) {
             Some(base) => encoder.put_pairs(staged, &gather.pairs, &self.data[base..]),
-            None => valid_runs(Some(nulls), start, len)
+            None => valid_runs(mask_window(Some(nulls), start, len)?, len)
                 .try_for_each(|(s, e)| encoder.put(staged, window(s, e), self.data)),
         }
     }
@@ -186,9 +188,8 @@ impl<'a, O: par1_ir::Offset> DeltaSource<'a> for Offsets<'a, O> {
                 false => encoder.put_lengths_pairs(out, &gather.pairs, &data[base..]),
                 true => encoder.put_bytes_pairs(out, &gather.pairs, &data[base..]),
             },
-            None => {
-                valid_runs(Some(nulls), start, len).try_for_each(|(s, e)| window(encoder, s, e))
-            }
+            None => valid_runs(mask_window(Some(nulls), start, len)?, len)
+                .try_for_each(|(s, e)| window(encoder, s, e)),
         }
     }
 }
@@ -203,7 +204,7 @@ impl<'a> DeltaSource<'a> for Views<'a> {
         len: usize,
         _gather: &mut Gather,
     ) -> Result<()> {
-        valid_runs(nulls, start, len).try_for_each(|(s, e)| {
+        valid_runs(mask_window(nulls, start, len)?, len).try_for_each(|(s, e)| {
             encoder.put_slices(staged, (start + s..start + e).map(|i| self.value(i)))
         })
     }
@@ -218,7 +219,7 @@ impl<'a> DeltaSource<'a> for Views<'a> {
         len: usize,
         _gather: &mut Gather,
     ) -> Result<()> {
-        valid_runs(nulls, start, len).try_for_each(|(s, e)| {
+        valid_runs(mask_window(nulls, start, len)?, len).try_for_each(|(s, e)| {
             let values = (start + s..start + e).map(|i| self.value(i));
             match bytes {
                 false => encoder.put_lengths_slices(out, values),
@@ -238,7 +239,7 @@ impl<'a, S: ByteSource<'a>> DeltaSource<'a> for Keyed<'a, S> {
         len: usize,
         _gather: &mut Gather,
     ) -> Result<()> {
-        valid_runs(nulls, start, len).try_for_each(|(s, e)| {
+        valid_runs(mask_window(nulls, start, len)?, len).try_for_each(|(s, e)| {
             encoder.put_slices(staged, (start + s..start + e).map(|i| self.value(i)))
         })
     }
@@ -253,7 +254,7 @@ impl<'a, S: ByteSource<'a>> DeltaSource<'a> for Keyed<'a, S> {
         len: usize,
         _gather: &mut Gather,
     ) -> Result<()> {
-        valid_runs(nulls, start, len).try_for_each(|(s, e)| {
+        valid_runs(mask_window(nulls, start, len)?, len).try_for_each(|(s, e)| {
             let values = (start + s..start + e).map(|i| self.value(i));
             match bytes {
                 false => encoder.put_lengths_slices(out, values),

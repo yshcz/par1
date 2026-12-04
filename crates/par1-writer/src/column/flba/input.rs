@@ -143,7 +143,7 @@ fn append_fsb(
 
     match a.nulls() {
         Some(n) if valid < len => {
-            for (s, e) in valid_runs(Some(n), offset, len) {
+            for (s, e) in valid_runs(known_mask_window(Some(n), offset, len, valid)?, len) {
                 out.extend_from_slice(&data[(offset + s) * w..(offset + e) * w]);
             }
         }
