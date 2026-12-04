@@ -57,7 +57,6 @@ mod column;
 mod compact;
 pub mod decoder;
 pub mod filter;
-#[cfg_attr(not(test), expect(dead_code))] // Nested assembly will use gather's null counter.
 mod gather;
 pub mod io;
 pub mod metadata;

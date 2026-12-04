@@ -6,11 +6,8 @@ use std::fmt::Write as _;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use arrow_array::ArrayRef;
-use arrow_buffer::NullBuffer;
 use arrow_buffer::bit_chunk_iterator::BitChunks;
 use arrow_schema::DataType;
-use par1_arrow::convert::column_to_arrow;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
@@ -1199,17 +1196,6 @@ impl<K: Plain> Fixed<K> {
             data_type: data_type.clone(),
         }
     }
-
-    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
-        let values = std::mem::take(&mut self.values);
-        debug_assert_eq!(values.len(), len);
-        Ok(IrColumn::new(
-            (self.layout)(Storage::Owned(values)),
-            0,
-            len,
-            nulls,
-        )?)
-    }
 }
 
 impl<K: Plain> ValueDecoder for Fixed<K> {
@@ -1312,18 +1298,28 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         Ok(())
     }
 
-    fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        let column = self.finish_ir(len, super::value::native_nulls(nulls)?)?;
-        column_to_arrow(column, &self.data_type)
+    fn arrow_type(&self) -> DataType {
+        self.data_type.clone()
     }
 
-    fn dictionary_array(
+    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+        let values = std::mem::take(&mut self.values);
+        debug_assert_eq!(values.len(), len);
+        Ok(IrColumn::new(
+            (self.layout)(Storage::Owned(values)),
+            0,
+            len,
+            nulls,
+        )?)
+    }
+
+    fn dictionary_column(
         &mut self,
         body: &PageBuffer,
         n: usize,
-    ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
+    ) -> Result<Option<(IrColumn, Option<Lossy>)>> {
         let lossy = self.kind.decode_dictionary(body, n, &mut self.values)?;
-        Ok(Some((self.finish(n, None)?, lossy)))
+        Ok(Some((self.finish_ir(n, None)?, lossy)))
     }
 
     fn dictionary_indices_mut<'a, 'b>(
@@ -1828,16 +1824,19 @@ impl ValueDecoder for Bool {
         Ok(())
     }
 
-    fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
+    fn arrow_type(&self) -> DataType {
+        DataType::Boolean
+    }
+
+    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
         let (values, written) = std::mem::take(&mut self.values).finish();
         debug_assert_eq!(written, len);
-        let column = IrColumn::new(
+        Ok(IrColumn::new(
             ColumnData::Boolean(Storage::Owned(values)),
             0,
             len,
-            super::value::native_nulls(nulls)?,
-        )?;
-        column_to_arrow(column, &DataType::Boolean)
+            nulls,
+        )?)
     }
 }
 
@@ -2067,20 +2066,21 @@ impl ValueDecoder for FixedBinary {
         Ok(())
     }
 
-    fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
+    fn arrow_type(&self) -> DataType {
+        DataType::FixedSizeBinary(self.width as i32)
+    }
+
+    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
         let values = Storage::Owned(std::mem::take(&mut self.values));
-        let width = i32::try_from(self.width)
-            .map_err(|_| ParquetError::General(format!("values of {} bytes", self.width)))?;
-        let column = IrColumn::new(
+        Ok(IrColumn::new(
             ColumnData::FixedSizeBinary {
                 width: self.width,
                 values,
             },
             0,
             len,
-            super::value::native_nulls(nulls)?,
-        )?;
-        column_to_arrow(column, &DataType::FixedSizeBinary(width))
+            nulls,
+        )?)
     }
 
     fn dictionary_indices_mut<'a, 'b>(
@@ -2092,11 +2092,11 @@ impl ValueDecoder for FixedBinary {
         }
     }
 
-    fn dictionary_array(
+    fn dictionary_column(
         &mut self,
         body: &PageBuffer,
         n: usize,
-    ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
+    ) -> Result<Option<(IrColumn, Option<Lossy>)>> {
         let saved = self.max_bytes;
         self.max_bytes = FIXED_BINARY_BATCH_BYTES;
         let res = (|| {
@@ -2112,10 +2112,10 @@ impl ValueDecoder for FixedBinary {
             };
             let taken = self.dense(&mut values, &page, n)?;
             if taken < n {
-                let _ = self.finish(taken, None);
+                let _ = self.finish_ir(taken, None);
                 return Ok(None);
             }
-            Ok(Some((self.finish(n, None)?, None)))
+            Ok(Some((self.finish_ir(n, None)?, None)))
         })();
         self.max_bytes = saved;
         res

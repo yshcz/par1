@@ -3,14 +3,18 @@
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, NullArray};
+use arrow_array::ArrayRef;
 use arrow_buffer::bit_chunk_iterator::BitChunks;
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
+use arrow_schema::DataType;
+use par1_arrow::convert::ArrowColumnConverter;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
 use par1_ir::Mask;
 use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::column::ColumnData;
+use par1_ir::{IrColumn, IrNulls};
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
 use par1_kernel::delta::{
@@ -693,18 +697,42 @@ pub(super) trait ValueDecoder: Send + 'static {
         n: usize,
     ) -> Result<()>;
 
-    /// Takes the batch of `len` slots as an array, leaving the buffers empty.
-    fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef>;
+    /// The Arrow type of columns returned by this decoder's native finish.
+    fn arrow_type(&self) -> DataType;
 
-    /// The `n` PLAIN values of the dictionary page `body` as one array, for
-    /// a column read as an Arrow dictionary, and the entries that a read
-    /// must not return; `None` if the values do not fit one array. The
-    /// decoder holds no slot before, and holds none after.
+    /// Adapts a completed column to the existing Arrow read interface.
+    fn adapt(&mut self, column: IrColumn) -> Result<ArrayRef> {
+        // SAFETY: implementations finish checked values and offsets into
+        // columns of the declared layout, with matching validity.
+        unsafe { ArrowColumnConverter::new(self.arrow_type()).convert_trusted(column) }
+    }
+
+    /// Takes the batch of `len` slots, leaving the buffers empty.
+    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn>;
+
+    fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
+        let column = self.finish_ir(len, native_nulls(nulls)?)?;
+        self.adapt(column)
+    }
+
     fn dictionary_array(
         &mut self,
         body: &PageBuffer,
         n: usize,
     ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
+        self.dictionary_column(body, n)?
+            .map(|(column, lossy)| Ok((self.adapt(column)?, lossy)))
+            .transpose()
+    }
+
+    /// The `n` PLAIN values of `body` and entries that must not be returned.
+    /// Returns `None` when the values cannot fit one column. The decoder
+    /// holds no slot before or after this call.
+    fn dictionary_column(
+        &mut self,
+        body: &PageBuffer,
+        n: usize,
+    ) -> Result<Option<(IrColumn, Option<Lossy>)>> {
         let mut values = Values::Plain {
             data: body.as_slice(),
             pos: 0,
@@ -718,10 +746,10 @@ pub(super) trait ValueDecoder: Send + 'static {
         let taken = self.dense(&mut values, &page, n)?;
         if taken < n {
             // The bytes are not kept: they do not fit one array
-            let _ = self.finish(taken, None);
+            let _ = self.finish_ir(taken, None);
             return Ok(None);
         }
-        Ok(Some((self.finish(n, None)?, None)))
+        Ok(Some((self.finish_ir(n, None)?, None)))
     }
 
     /// Mutable access to the dictionary index decoder when `values` is a
@@ -939,8 +967,12 @@ impl ValueDecoder for NullValues {
         Ok(())
     }
 
-    fn finish(&mut self, len: usize, _nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        Ok(Arc::new(NullArray::new(len)))
+    fn arrow_type(&self) -> DataType {
+        DataType::Null
+    }
+
+    fn finish_ir(&mut self, len: usize, _nulls: Option<IrNulls>) -> Result<IrColumn> {
+        Ok(IrColumn::new(ColumnData::Null, 0, len, None)?)
     }
 }
 
