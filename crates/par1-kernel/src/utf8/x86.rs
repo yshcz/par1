@@ -95,7 +95,7 @@ macro_rules! validate_blocks {
 
         if !tail.is_empty() {
             // Padding with ASCII cannot make an unfinished scalar valid.
-            let block = $load(&pad_tail(tail));
+            let block = $load(&super::pad_tail(tail));
             if !$ascii(block) {
                 $(
                     errors = $or(errors, $check(block[$lane], prev));
@@ -110,31 +110,6 @@ macro_rules! validate_blocks {
         let errors = $or(errors, $pending(prev));
         $testz(errors, errors) != 0
     }};
-}
-
-// Copy each nonempty remainder with at most two fixed-width moves. The
-// moves overlap in the middle and never touch the zero padding. With fixed
-// widths, LLVM can inline the copies without spilling live SIMD state.
-#[inline]
-fn pad_tail(tail: &[u8]) -> [u8; 64] {
-    #[inline(always)]
-    fn copy_ends<const WIDTH: usize>(dst: &mut [u8; 64], src: &[u8]) {
-        let last = src.len() - WIDTH;
-        dst[..WIDTH].copy_from_slice(&src[..WIDTH]);
-        dst[last..src.len()].copy_from_slice(&src[last..]);
-    }
-
-    let mut padded = [0; 64];
-    match tail.len() {
-        32..=63 => copy_ends::<32>(&mut padded, tail),
-        16..=31 => copy_ends::<16>(&mut padded, tail),
-        8..=15 => copy_ends::<8>(&mut padded, tail),
-        4..=7 => copy_ends::<4>(&mut padded, tail),
-        2..=3 => copy_ends::<2>(&mut padded, tail),
-        1 => padded[0] = tail[0],
-        _ => debug_assert!(tail.is_empty()),
-    }
-    padded
 }
 
 // A lead in one of the last three positions is incomplete when its code
@@ -239,6 +214,106 @@ fn skip_ascii_prefix_avx2(data: &[u8]) -> &[u8] {
         return unchecked;
     }
     data
+}
+
+/// Clears the bytes of `block`, the 64 bytes from `base`, covered by 4-byte
+/// `u32` spans starting at `masked[*next..]`, and advances `next` to the first
+/// offset that may overlap the next block.
+///
+/// The first offset is applied without a branch, as a keep-all mask when it
+/// lies beyond the block: in a page, masked offsets are the prefixes of values
+/// of 128 bytes or more, so at most one starts in a block and whether one does
+/// is taken at random. Further offsets in the block take a loop.
+///
+/// Offsets are expected sorted (unsorted ones may be left uncleared); every
+/// mask read stays within [`super::U32_KEEP_MASK`] whatever the positions.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn mask_u32_avx2(
+    [mut a, mut b]: [__m256i; 2],
+    masked: &[usize],
+    next: &mut usize,
+    base: usize,
+) -> [__m256i; 2] {
+    let end = base + 64;
+    #[inline(always)]
+    fn keep(at: usize) -> [__m256i; 2] {
+        let p = super::U32_KEEP_MASK[at..at + 64].as_ptr();
+        // SAFETY: both 32-byte loads are within the 64 bytes from `p`
+        unsafe {
+            [
+                _mm256_loadu_si256(p.cast()),
+                _mm256_loadu_si256(p.add(32).cast()),
+            ]
+        }
+    }
+    // From `end.saturating_sub(offset)`: 0 for a span at or beyond `end`
+    // (reading `U32_KEEP_MASK[0..64]`, all `0xff`), 1 to 64 for one starting in
+    // the block, 65 to 67 for one reaching in from before, and 68 on
+    // (`U32_KEEP_MASK[68..132]`, all `0xff`) for an earlier span. Past the last
+    // offset, `usize::MAX` yields 0 and keeps the block whole without wraparound.
+    let at = |offset: usize| end.saturating_sub(offset).min(68);
+    let i = *next;
+    let mut last = masked.get(i).copied().unwrap_or(usize::MAX);
+    let [lo, hi] = keep(at(last));
+    a = _mm256_and_si256(a, lo);
+    b = _mm256_and_si256(b, hi);
+    let mut j = i + usize::from(last < end);
+    while let Some(&offset) = masked.get(j)
+        && offset < end
+    {
+        let [lo, hi] = keep(at(offset));
+        a = _mm256_and_si256(a, lo);
+        b = _mm256_and_si256(b, hi);
+        last = offset;
+        j += 1;
+    }
+    // The last masked span that starts in the block may reach into the next
+    // one; of sorted fixed-width spans, it reaches the farthest. That is when
+    // it starts 1 to 3 bytes before the end, one compare without a branch.
+    let reaches = end.saturating_sub(last).wrapping_sub(1) < 3;
+    *next = j - usize::from(reaches);
+    [a, b]
+}
+
+/// Whether `data` is valid UTF-8 once each 4-byte `u32` from a position in
+/// `masked` is treated as ASCII. `masked` must be sorted for that answer;
+/// unsorted, the call is still memory safe.
+///
+/// # Safety
+/// The CPU must support AVX2.
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn validate_masked_u32_avx2(data: &[u8], masked: &[usize]) -> bool {
+    let (blocks, tail) = data.as_chunks::<64>();
+    let mut prev = _mm256_setzero_si256();
+    let mut errors = _mm256_setzero_si256();
+    let mut next = 0usize;
+    let mut base = 0usize;
+    for block in blocks {
+        let [a, b] = mask_u32_avx2(load_avx2(block), masked, &mut next, base);
+        base += 64;
+        if ascii_avx2([a, b]) {
+            // ASCII cannot finish a pending sequence
+            errors = _mm256_or_si256(errors, pending_avx2(prev));
+            prev = _mm256_setzero_si256();
+        } else {
+            errors = _mm256_or_si256(errors, check_avx2(a, prev));
+            errors = _mm256_or_si256(errors, check_avx2(b, a));
+            prev = b;
+        }
+    }
+    if !tail.is_empty() {
+        // Padding with ASCII cannot make an unfinished scalar valid
+        let [a, b] = mask_u32_avx2(load_avx2(&super::pad_tail(tail)), masked, &mut next, base);
+        if !ascii_avx2([a, b]) {
+            errors = _mm256_or_si256(errors, check_avx2(a, prev));
+            errors = _mm256_or_si256(errors, check_avx2(b, a));
+            prev = b;
+        }
+    }
+    let errors = _mm256_or_si256(errors, pending_avx2(prev));
+    _mm256_testz_si256(errors, errors) != 0
 }
 
 #[inline]
