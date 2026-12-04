@@ -788,28 +788,30 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
 fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use arrow_array::{BooleanArray, Int32Array, Int64Array};
+    use arrow_array::{Int32Array, Int64Array};
     use par1_arrow::writer::{ParquetWriter, WriterProperties};
     use par1_format::metadata::{ColumnChunkMetaData, PageEncodingStats, RowGroupMetaData};
     use par1_format::types::{Encoding, PageType};
+    use par1_ir::bitmap::BitBufferBuilder;
+    use par1_ir::schema::DataType as IrType;
+    use par1_ir::{Bitmap, IrBatch, IrColumn};
 
     use super::FilterMetrics;
     use super::adaptive::{AdaptiveFeedback, cold_filter_keys, rank_adaptive_filters};
     use crate::filter::compile::{CompileContext, CompiledFilters};
     use crate::filter::{
-        ArrayEvaluator, ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter, FilterOrder,
+        ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter, FilterOrder, IrColumnEvaluator,
         ScalarValue,
     };
     use crate::metadata::{OpenConfig, ReaderMetadata};
     use crate::settings::Projection;
 
     struct DummyArrayEval;
-    impl ArrayEvaluator for DummyArrayEval {
-        fn evaluate(
-            &self,
-            values: &dyn arrow_array::Array,
-        ) -> par1_format::errors::Result<BooleanArray> {
-            Ok(BooleanArray::from(vec![true; values.len()]))
+    impl IrColumnEvaluator for DummyArrayEval {
+        fn evaluate(&self, values: &IrColumn, _: &IrType) -> par1_format::errors::Result<Bitmap> {
+            let mut mask = BitBufferBuilder::new(values.len());
+            mask.append_n(values.len(), true);
+            Ok(mask.finish_bitmap())
         }
     }
 
@@ -889,7 +891,11 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
         // id 0: Batch (tier 5)
         Filter::Batch {
             projection: Projection::names(["fixed_small", "varlen_plain"]),
-            evaluator: Arc::new(|b: &RecordBatch| Ok(BooleanArray::from(vec![true; b.num_rows()]))),
+            evaluator: Arc::new(|batch: &IrBatch| {
+                let mut mask = BitBufferBuilder::new(batch.row_count());
+                mask.append_n(batch.row_count(), true);
+                Ok(mask.finish_bitmap())
+            }),
         },
         // id 1: ColumnEval (tier 4)
         Filter::ColumnEval {

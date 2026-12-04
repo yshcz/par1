@@ -69,14 +69,15 @@ mod schema;
 pub mod selection;
 pub mod settings;
 
+pub use arrow::{ArrayEvaluator, BatchEvaluator};
 pub use column::Utf8Mode;
 pub use decoder::{
     DecodeMetrics, FileDecoder, FilterMetrics, MemoryUsage, PollDecode, RowGroupDecoder,
     RowGroupReport, SkipReason,
 };
 pub use filter::{
-    ArrayEvaluator, BatchEvaluator, ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter,
-    FilterOrder, IrBatchEvaluator, IrColumnEvaluator, IrFilter, ScalarValue,
+    ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter, FilterOrder, IrBatchEvaluator,
+    IrColumnEvaluator, IrFilter, ScalarValue,
 };
 pub use io::{
     AsyncReadAt, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler, PhysicalRead,

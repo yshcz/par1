@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
-use arrow_array::BooleanArray;
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use par1_format::metadata::{
@@ -1758,8 +1757,10 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         all_match_filters[0].clone(),
         Filter::Batch {
             projection: Projection::names(["b"]),
-            evaluator: Arc::new(|batch: &arrow_array::RecordBatch| {
-                Ok(BooleanArray::from(vec![true; batch.num_rows()]))
+            evaluator: Arc::new(|batch: &par1_ir::IrBatch| {
+                let mut mask = par1_ir::bitmap::BitBufferBuilder::new(batch.row_count());
+                mask.append_n(batch.row_count(), true);
+                Ok(mask.finish_bitmap())
             }),
         },
     ];

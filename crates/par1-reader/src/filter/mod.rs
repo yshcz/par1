@@ -4,9 +4,9 @@
 //! 1. **Structured single-column predicates** ([`ColumnPredicate`]) —
 //!    inspected for statistics, page-index, bloom-filter, and dictionary
 //!    pruning as well as decode-time filtering.
-//! 2. **Opaque single-column evaluators** ([`ArrayEvaluator`]) — evaluated per
+//! 2. **Opaque single-column evaluators** ([`IrColumnEvaluator`]) — evaluated per
 //!    decoded column array.
-//! 3. **Multi-column evaluators** ([`BatchEvaluator`]) — evaluated over
+//! 3. **Multi-column evaluators** ([`IrBatchEvaluator`]) — evaluated over
 //!    assembled record batches.
 //!
 //! [`DynamicColumnFilter`] adds single-column predicates that tighten during a
@@ -14,7 +14,6 @@
 //! their own expressions into these `Send + Sync` evaluators so one filter
 //! instance can be shared across [`RowGroupDecoder`](crate::RowGroupDecoder)s.
 
-mod arrow_eval;
 pub(crate) mod compile;
 #[cfg(test)]
 mod eval;
@@ -26,7 +25,6 @@ mod tests;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow_array::{Array, BooleanArray, RecordBatch};
 use bytes::Bytes;
 use par1_format::errors::Result;
 use par1_ir::schema::DataType;
@@ -110,42 +108,6 @@ pub enum ColumnPredicate {
     EndsWith(Bytes),
 }
 
-/// An opaque predicate on one column (a regular expression, a UDF).
-///
-/// On a dictionary-encoded column chunk the reader evaluates it once on the
-/// dictionary and maps the keys through the result, and skips pages none of
-/// whose keys pass. Dyn-compatible.
-pub trait ArrayEvaluator: Send + Sync {
-    /// Evaluates the predicate on `values`; the mask has `values.len()`
-    /// entries, and a NULL entry counts as `false`.
-    fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray>;
-
-    /// Whether a NULL value passes; the default is `false`, as in SQL.
-    fn null_matches(&self) -> bool {
-        false
-    }
-}
-
-/// An opaque predicate on several columns, evaluated on each decoded window
-/// of rows before the other columns are decoded. Dyn-compatible.
-///
-/// Implemented for closures of the same signature.
-pub trait BatchEvaluator: Send + Sync {
-    /// Evaluates the predicate on `batch`, which holds the columns of the
-    /// filter's projection in schema order; the mask has
-    /// `batch.num_rows()` entries, and a NULL entry counts as `false`.
-    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray>;
-}
-
-impl<F> BatchEvaluator for F
-where
-    F: Fn(&RecordBatch) -> Result<BooleanArray> + Send + Sync,
-{
-    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray> {
-        self(batch)
-    }
-}
-
 /// An opaque predicate on a native column. The type is the resolved field
 /// type, including logical metadata not carried by the buffers themselves.
 pub trait IrColumnEvaluator: Send + Sync {
@@ -202,57 +164,10 @@ pub trait DynamicColumnFilter: Send + Sync {
     fn current(&self) -> Option<ColumnPredicate>;
 }
 
-/// One filter of a read; a row is returned if it passes every filter.
+/// One filter of a read. A row must pass all registered filters.
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum Filter {
-    /// A predicate the reader understands on one column.
-    Column {
-        /// The column.
-        target: ColumnTarget,
-        /// The predicate.
-        predicate: ColumnPredicate,
-        /// Whether a NULL value passes too (`x IS NULL OR ...`).
-        null_allowed: bool,
-    },
-    /// An opaque predicate on one column.
-    ColumnEval {
-        /// The column.
-        target: ColumnTarget,
-        /// The predicate.
-        evaluator: Arc<dyn ArrayEvaluator>,
-    },
-    /// A predicate on one column that changes during the read.
-    DynamicColumn {
-        /// The column.
-        target: ColumnTarget,
-        /// The predicate's source.
-        source: Arc<dyn DynamicColumnFilter>,
-    },
-    /// An opaque predicate on several columns.
-    Batch {
-        /// The columns the evaluator sees.
-        projection: Projection,
-        /// The predicate.
-        evaluator: Arc<dyn BatchEvaluator>,
-    },
-    #[doc(hidden)]
-    IrColumnEval {
-        target: ColumnTarget,
-        evaluator: Arc<dyn IrColumnEvaluator>,
-    },
-    #[doc(hidden)]
-    IrBatch {
-        projection: Projection,
-        evaluator: Arc<dyn IrBatchEvaluator>,
-    },
-}
-
-/// One filter producing native bitmap results. All registered filters are
-/// combined, regardless of whether they were registered through Arrow or IR.
-#[derive(Clone)]
-#[non_exhaustive]
-pub enum IrFilter {
     /// A structured predicate eligible for reader pushdown.
     Column {
         /// The column.
@@ -285,30 +200,9 @@ pub enum IrFilter {
     },
 }
 
-impl From<IrFilter> for Filter {
-    fn from(filter: IrFilter) -> Self {
-        match filter {
-            IrFilter::Column {
-                target,
-                predicate,
-                null_allowed,
-            } => Self::Column {
-                target,
-                predicate,
-                null_allowed,
-            },
-            IrFilter::ColumnEval { target, evaluator } => Self::IrColumnEval { target, evaluator },
-            IrFilter::DynamicColumn { target, source } => Self::DynamicColumn { target, source },
-            IrFilter::Batch {
-                projection,
-                evaluator,
-            } => Self::IrBatch {
-                projection,
-                evaluator,
-            },
-        }
-    }
-}
+/// Transitional name for the native filter.
+#[doc(hidden)]
+pub type IrFilter = Filter;
 
 impl fmt::Debug for Filter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -323,7 +217,7 @@ impl fmt::Debug for Filter {
                 .field("predicate", predicate)
                 .field("null_allowed", null_allowed)
                 .finish(),
-            Self::ColumnEval { target, .. } | Self::IrColumnEval { target, .. } => f
+            Self::ColumnEval { target, .. } => f
                 .debug_struct("ColumnEval")
                 .field("target", target)
                 .finish_non_exhaustive(),
@@ -332,7 +226,7 @@ impl fmt::Debug for Filter {
                 .field("target", target)
                 .field("generation", &source.generation())
                 .finish_non_exhaustive(),
-            Self::Batch { projection, .. } | Self::IrBatch { projection, .. } => f
+            Self::Batch { projection, .. } => f
                 .debug_struct("Batch")
                 .field("projection", projection)
                 .finish_non_exhaustive(),

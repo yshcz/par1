@@ -22,6 +22,7 @@ use super::eval::{
     extract_struct_leaf_and_nulls,
 };
 use super::*;
+use crate::arrow::{ArrayEvaluator, Filter as ArrowFilter};
 use crate::schema::{SchemaMapping, SchemaOptions, parquet_to_requested, parquet_to_schema};
 use crate::settings::Projection;
 
@@ -1091,13 +1092,14 @@ fn repeated_leaf_and_invalid_targets_rejected() {
             predicate: ColumnPredicate::IsNull,
             null_allowed: false,
         },
-        Filter::ColumnEval {
+        ArrowFilter::ColumnEval {
             target: ColumnTarget::Leaf(0),
             evaluator: Arc::new(Mod2Eval {
                 allow_null: false,
                 wrong_len: false,
             }),
-        },
+        }
+        .into(),
         Filter::DynamicColumn {
             target: ColumnTarget::Leaf(0),
             source: Arc::new(StubDynamic {
@@ -1334,10 +1336,11 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     let compiled = CompiledFilters::compile(
         &ctx,
         &[
-            Filter::Batch {
+            ArrowFilter::Batch {
                 projection: Projection::names(["x"]),
                 evaluator: Arc::new(batch_ok),
-            },
+            }
+            .into(),
             Filter::Column {
                 target: ColumnTarget::Name("x".into()),
                 predicate: ColumnPredicate::IsNotNull,
@@ -1347,13 +1350,14 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
                 target: ColumnTarget::Name("x".into()),
                 source: Arc::clone(&dyn_source) as Arc<dyn DynamicColumnFilter>,
             },
-            Filter::ColumnEval {
+            ArrowFilter::ColumnEval {
                 target: ColumnTarget::Name("x".into()),
                 evaluator: Arc::new(Mod2Eval {
                     allow_null: false,
                     wrong_len: false,
                 }),
-            },
+            }
+            .into(),
         ],
         FilterOrder::Fixed,
     )

@@ -1,16 +1,137 @@
 //! Arrow-specific read options and callback types.
 
-use std::{ops::Range, sync::Arc};
+use std::{fmt, ops::Range, sync::Arc};
 
+use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, Field, FieldRef};
 use par1_arrow::convert::bitmap_to_boolean_buffer;
 use par1_ir::schema::{DataType as IrType, Field as IrField};
 
-use super::RowSelector;
+use super::{
+    ColumnPredicate, ColumnTarget, DynamicColumnFilter, Projection, Result, RowSelector, eval,
+};
 use crate as par1_reader;
 
-pub use crate::filter::{ArrayEvaluator, BatchEvaluator, Filter};
+/// An opaque predicate over an Arrow column or its dictionary values.
+pub trait ArrayEvaluator: Send + Sync {
+    /// Returns one bit per input row; a NULL mask entry does not pass.
+    fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray>;
+
+    /// Whether a NULL input value passes. Defaults to false.
+    fn null_matches(&self) -> bool {
+        false
+    }
+}
+
+/// An opaque predicate over projected Arrow columns in schema order.
+pub trait BatchEvaluator: Send + Sync {
+    /// Returns one bit per input row; a NULL mask entry does not pass.
+    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray>;
+}
+
+impl<F> BatchEvaluator for F
+where
+    F: Fn(&RecordBatch) -> Result<BooleanArray> + Send + Sync,
+{
+    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray> {
+        self(batch)
+    }
+}
+
+/// An Arrow caller's filter. A row must pass all registered filters.
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum Filter {
+    /// A structured predicate on one column.
+    Column {
+        /// The column.
+        target: ColumnTarget,
+        /// The predicate.
+        predicate: ColumnPredicate,
+        /// Whether NULL values also pass.
+        null_allowed: bool,
+    },
+    /// An opaque predicate on one column.
+    ColumnEval {
+        /// The column.
+        target: ColumnTarget,
+        /// The predicate.
+        evaluator: Arc<dyn ArrayEvaluator>,
+    },
+    /// A predicate on one column that can tighten during the read.
+    DynamicColumn {
+        /// The column.
+        target: ColumnTarget,
+        /// The predicate source.
+        source: Arc<dyn DynamicColumnFilter>,
+    },
+    /// An opaque predicate over a projection.
+    Batch {
+        /// The columns supplied to the evaluator.
+        projection: Projection,
+        /// The predicate.
+        evaluator: Arc<dyn BatchEvaluator>,
+    },
+}
+
+impl From<Filter> for par1_reader::filter::Filter {
+    fn from(filter: Filter) -> Self {
+        match filter {
+            Filter::Column {
+                target,
+                predicate,
+                null_allowed,
+            } => Self::Column {
+                target,
+                predicate,
+                null_allowed,
+            },
+            Filter::ColumnEval { target, evaluator } => Self::ColumnEval {
+                target,
+                evaluator: eval::column_evaluator(evaluator),
+            },
+            Filter::DynamicColumn { target, source } => Self::DynamicColumn { target, source },
+            Filter::Batch {
+                projection,
+                evaluator,
+            } => Self::Batch {
+                projection,
+                evaluator: eval::batch_evaluator(evaluator),
+            },
+        }
+    }
+}
+
+impl fmt::Debug for Filter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Column {
+                target,
+                predicate,
+                null_allowed,
+            } => f
+                .debug_struct("Column")
+                .field("target", target)
+                .field("predicate", predicate)
+                .field("null_allowed", null_allowed)
+                .finish(),
+            Self::ColumnEval { target, .. } => f
+                .debug_struct("ColumnEval")
+                .field("target", target)
+                .finish_non_exhaustive(),
+            Self::DynamicColumn { target, source } => f
+                .debug_struct("DynamicColumn")
+                .field("target", target)
+                .field("generation", &source.generation())
+                .finish_non_exhaustive(),
+            Self::Batch { projection, .. } => f
+                .debug_struct("Batch")
+                .field("projection", projection)
+                .finish_non_exhaustive(),
+        }
+    }
+}
 
 /// A column supplied by the reader rather than read from the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
