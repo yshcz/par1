@@ -14,13 +14,10 @@
 //! their own expressions into these `Send + Sync` evaluators so one filter
 //! instance can be shared across [`RowGroupDecoder`](crate::RowGroupDecoder)s.
 
+mod arrow_eval;
 pub(crate) mod compile;
+#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) mod eval;
-// The Arrow row-group pipeline remains in use until native columns are wired in.
-#[expect(
-    dead_code,
-    reason = "native residuals are exercised before the pipeline conversion"
-)]
 pub(crate) mod native_eval;
 
 #[cfg(test)]

@@ -33,12 +33,11 @@ mod value;
 #[cfg(test)]
 pub(crate) mod tests;
 
+#[cfg(test)]
 use arrow_array::ArrayRef;
-use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
-use par1_arrow::convert::{
-    ArrowColumnConverter, bitmap_to_boolean_buffer, boolean_buffer_to_bitmap,
-};
+#[cfg(test)]
+use par1_arrow::convert::ArrowColumnConverter;
 use par1_compress::{Decompressor, MAX_PAGE_LEN};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::ColumnChunkMetaData;
@@ -56,15 +55,6 @@ use fixed::{
 };
 pub(crate) use flat_leaf::{DictEvalMode, DictFilterKey, DictFilterOutcome as IrDictFilterOutcome};
 
-/// Arrow adaptation of a native dictionary filter outcome.
-pub(crate) enum DictFilterOutcome {
-    Evaluated(BooleanBuffer),
-    EvaluatedWithArray {
-        array: ArrayRef,
-        mask: BooleanBuffer,
-    },
-    Fallback,
-}
 use flat_leaf::{FlatLeaf, FlatLeafDecode, NullFlatLeaf};
 pub(crate) use nested_leaf::{LeafBatch, LeafLevels, LeafShape, LevelCost, Limit};
 use nested_leaf::{NestedLeaf, NestedLeafDecode};
@@ -267,6 +257,7 @@ impl Default for ChunkOptions {
 pub(crate) struct FlatLeafDecoder {
     inner: Box<dyn FlatLeafDecode>,
     data_type: DataType,
+    #[cfg(test)]
     converter: ArrowColumnConverter,
     /// Set during a call, cleared when it succeeds.
     spent: bool,
@@ -382,6 +373,7 @@ impl FlatLeafDecoder {
         Self {
             inner,
             data_type: data_type.clone(),
+            #[cfg(test)]
             converter: ArrowColumnConverter::new(data_type.clone()),
             spent: false,
         }
@@ -420,6 +412,7 @@ impl FlatLeafDecoder {
     /// bytes), or, for an Arrow dictionary, where the pages change from
     /// dictionary-encoded ones to others or back; the next read goes on
     /// from there.
+    #[cfg(test)]
     pub(crate) fn read(&mut self, n: usize) -> Result<ArrayRef> {
         let column = self.read_ir(n)?;
         self.adapt(column)
@@ -429,6 +422,7 @@ impl FlatLeafDecoder {
         self.guard(|inner| inner.read(n))
     }
 
+    #[cfg(test)]
     fn adapt(&mut self, column: IrColumn) -> Result<ArrayRef> {
         self.spent = true;
         // SAFETY: leaf decoders validate UTF-8, offsets, view ranges and
@@ -438,13 +432,7 @@ impl FlatLeafDecoder {
         Ok(array)
     }
 
-    /// Selectively reads `sel`, returning
-    /// `(array_of_selected_rows_in_consumed_prefix, consumed_window_rows)`.
-    pub(crate) fn read_selected(&mut self, sel: &WindowSelection) -> Result<(ArrayRef, usize)> {
-        let (column, consumed) = self.read_selected_ir(sel)?;
-        Ok((self.adapt(column)?, consumed))
-    }
-
+    /// Selectively reads `sel`, returning selected values and consumed rows.
     pub(crate) fn read_selected_ir(&mut self, sel: &WindowSelection) -> Result<(IrColumn, usize)> {
         self.guard(|inner| inner.read_selected(sel))
     }
@@ -457,60 +445,12 @@ impl FlatLeafDecoder {
 
     /// Evaluates `IsNull` (`keep_nulls = true`) or `IsNotNull` (`keep_nulls = false`)
     /// on the next `n` rows without decoding values.
-    pub(crate) fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<BooleanBuffer> {
-        self.eval_nulls_ir(n, keep_nulls)
-            .map(bitmap_to_boolean_buffer)
-    }
-
     pub(crate) fn eval_nulls_ir(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
         self.guard(|inner| inner.eval_nulls(n, keep_nulls))
     }
 
     /// Attempts dictionary-level predicate evaluation on the next dictionary-encoded
     /// rows (up to `n`).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal decoder entry point avoiding intermediate struct overhead"
-    )]
-    pub(crate) fn eval_dict_filter(
-        &mut self,
-        n: usize,
-        mode: DictEvalMode,
-        key: &DictFilterKey,
-        null_matches: bool,
-        active_rows: usize,
-        dict_budget_bytes: usize,
-        eval: &mut dyn FnMut(&ArrayRef) -> Result<BooleanBuffer>,
-    ) -> Result<DictFilterOutcome> {
-        let outcome = self.eval_dict_filter_ir(
-            n,
-            mode,
-            key,
-            null_matches,
-            active_rows,
-            dict_budget_bytes,
-            &mut |column| {
-                let mut converter = ArrowColumnConverter::new(key.target_type.clone());
-                // SAFETY: the dictionary was decoded into the requested value
-                // type with checked offsets, UTF-8, views, and validity.
-                let array = unsafe { converter.convert_trusted(column.clone_shared()?) }?;
-                boolean_buffer_to_bitmap(&eval(&array)?)
-            },
-        )?;
-        Ok(match outcome {
-            IrDictFilterOutcome::Evaluated(mask) => {
-                DictFilterOutcome::Evaluated(bitmap_to_boolean_buffer(mask))
-            }
-            IrDictFilterOutcome::EvaluatedWithArray { array, mask } => {
-                DictFilterOutcome::EvaluatedWithArray {
-                    array: self.adapt(array)?,
-                    mask: bitmap_to_boolean_buffer(mask),
-                }
-            }
-            IrDictFilterOutcome::Fallback => DictFilterOutcome::Fallback,
-        })
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "internal decoder boundary for predicate evaluation"

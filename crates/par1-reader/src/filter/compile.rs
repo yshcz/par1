@@ -18,8 +18,8 @@ use par1_ir::column::Int256;
 use par1_ir::schema::{DataType, IntervalUnit, LossyTarget, ParquetField, ParquetFieldKind};
 
 use super::{
-    ArrayEvaluator, BatchEvaluator, ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter,
-    FilterOrder, ScalarValue,
+    ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter, FilterOrder, IrBatchEvaluator,
+    IrColumnEvaluator, ScalarValue,
 };
 use crate::schema::SchemaMapping;
 use crate::settings::{ResolvedProjection, resolve_projection};
@@ -508,7 +508,7 @@ pub(crate) enum CompiledFilter {
         /// Resolved single-column target.
         target: ResolvedTarget,
         /// Caller evaluator.
-        evaluator: Arc<dyn ArrayEvaluator>,
+        evaluator: Arc<dyn IrColumnEvaluator>,
     },
     /// Dynamic single-column predicate evaluated via per-boundary snapshots.
     DynamicColumn {
@@ -530,7 +530,7 @@ pub(crate) enum CompiledFilter {
         /// Resolved projection the evaluator receives.
         projection: ResolvedProjection,
         /// Caller evaluator.
-        evaluator: Arc<dyn BatchEvaluator>,
+        evaluator: Arc<dyn IrBatchEvaluator>,
     },
 }
 
@@ -670,10 +670,14 @@ impl CompiledFilters {
                 }
                 Filter::ColumnEval { target, evaluator } => {
                     let resolved = resolve_target(ctx, target)?;
+                    let evaluator = super::arrow_eval::column_evaluator(
+                        Arc::clone(evaluator),
+                        &resolved.data_type,
+                    )?;
                     compiled.push(CompiledFilter::ColumnEval {
                         id,
                         target: resolved,
-                        evaluator: Arc::clone(evaluator),
+                        evaluator,
                     });
                 }
                 Filter::DynamicColumn { target, source } => {
@@ -692,10 +696,14 @@ impl CompiledFilters {
                     evaluator,
                 } => {
                     let resolved = resolve_projection(ctx.mapping, projection)?;
+                    let evaluator = super::arrow_eval::batch_evaluator(
+                        Arc::clone(evaluator),
+                        Arc::clone(resolved.schema()),
+                    )?;
                     compiled.push(CompiledFilter::Batch {
                         id,
                         projection: resolved,
-                        evaluator: Arc::clone(evaluator),
+                        evaluator,
                     });
                 }
             }

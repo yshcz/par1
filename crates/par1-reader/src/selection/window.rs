@@ -3,6 +3,7 @@
 //!
 use std::ops::Range;
 
+#[cfg(test)]
 use arrow_buffer::BooleanBuffer;
 #[cfg(any(test, not(target_endian = "little")))]
 use par1_ir::Bitmap;
@@ -15,7 +16,9 @@ use par1_ir::column::Scalar;
 #[cfg(any(test, not(target_endian = "little")))]
 use par1_ir::column::Values;
 
-use super::{RowSelection, RowSelector, mask_from_arrow};
+#[cfg(test)]
+use super::mask_from_arrow;
+use super::{RowSelection, RowSelector};
 
 /// Bitmask with the lowest `bits` bits set (`0 < bits < 64`).
 #[inline]
@@ -208,6 +211,7 @@ impl WindowSelection {
     }
 
     /// Intersects with a window-local Arrow selection.
+    #[cfg(test)]
     pub(crate) fn and_mask(&mut self, mask: &BooleanBuffer) {
         self.and_ir_mask(mask_from_arrow(mask));
     }
@@ -252,6 +256,7 @@ impl WindowSelection {
     }
 
     /// Intersects with a rank-relative Arrow selection.
+    #[cfg(test)]
     pub(crate) fn and_relative(&mut self, relative: &BooleanBuffer) {
         self.and_ir_relative(mask_from_arrow(relative));
     }
