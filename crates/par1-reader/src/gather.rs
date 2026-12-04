@@ -1,5 +1,6 @@
 //! Gather decoded values and insert padding without constructing arrays in an adapter.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
@@ -65,42 +66,115 @@ fn words(mask: Mask<'_>) -> impl Iterator<Item = u64> + '_ {
     })
 }
 
-fn validity(spans: &[Span<'_>], len: usize, nullable: bool) -> Result<Option<IrNulls>> {
-    let count: usize = spans
-        .iter()
-        .map(|s| match s.source {
-            Some((column, start)) => column.nulls().map_or(0, |n| {
-                n.mask()
-                    .window(start, s.len)
-                    .expect("source window was checked")
-                    .null_count()
-            }),
-            None if nullable => s.len,
-            None => 0,
+/// Copies and counts validity together. Short source spans share a pending
+/// output word instead of each growing and updating the bitmap builder.
+struct Validity {
+    bits: BitBufferBuilder,
+    pending: u64,
+    width: usize,
+    nulls: usize,
+}
+
+impl Validity {
+    fn new(len: usize) -> Result<Self> {
+        Ok(Self {
+            bits: BitBufferBuilder::try_with_capacity(len)?,
+            pending: 0,
+            width: 0,
+            nulls: 0,
         })
-        .sum();
-    if count == 0 {
-        return Ok(None);
     }
-    let mut bits = BitBufferBuilder::try_with_capacity(len)?;
-    for span in spans {
-        match span
-            .source
-            .and_then(|(column, start)| column.nulls().map(|n| (n.mask(), start)))
-        {
-            Some((mask, start)) => {
-                bits.try_append_bitmap(mask.bytes(), mask.offset() + start, span.len)?
-            }
-            None => bits.try_append_n(span.len, span.source.is_some() || !nullable)?,
+
+    fn append(&mut self, word: u64, width: usize) {
+        let room = 64 - self.width;
+        self.pending |= word << self.width;
+        if width < room {
+            self.width += width;
+        } else {
+            self.flush(64);
+            self.pending = if width == room { 0 } else { word >> room };
+            self.width = width - room;
         }
     }
-    let (bits, len) = bits.finish();
-    Ok(Some(IrNulls::new(
-        Values::Owned(bits),
-        0,
-        len,
-        Some(count),
-    )?))
+
+    fn flush(&mut self, width: usize) {
+        self.nulls += width - self.pending.count_ones() as usize;
+        self.bits.append_word(self.pending, width);
+    }
+
+    // The source run has already been checked against its column's window.
+    fn copy(&mut self, mask: Mask<'_>, start: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let offset = mask.offset() + start;
+        let bytes = mask.bytes();
+        if len <= 8 {
+            let at = offset / 8;
+            let shift = offset % 8;
+            let mut word = u64::from(bytes[at]);
+            if shift + len > 8 {
+                word |= u64::from(bytes[at + 1]) << 8;
+            }
+            self.append((word >> shift) & low_bits(len as u32), len);
+            return;
+        }
+        let chunks = BitChunks::new(bytes, offset, len);
+        for word in &chunks {
+            self.append(word, 64);
+        }
+        let tail = chunks.remainder_len();
+        if tail != 0 {
+            self.append(chunks.remainder_bits(), tail);
+        }
+    }
+
+    fn fill(&mut self, len: usize, valid: bool) {
+        for start in (0..len).step_by(64) {
+            let width = (len - start).min(64);
+            self.append(if valid { low_bits(width as u32) } else { 0 }, width);
+        }
+    }
+
+    fn finish(mut self) -> Result<Option<IrNulls>> {
+        if self.width > 0 {
+            self.flush(self.width);
+        }
+        if self.nulls == 0 {
+            return Ok(None);
+        }
+        let (bits, len) = self.bits.finish();
+        Ok(Some(IrNulls::new(
+            Values::Owned(bits),
+            0,
+            len,
+            Some(self.nulls),
+        )?))
+    }
+}
+
+pub(crate) fn gather_validity(
+    spans: &[Span<'_>],
+    len: usize,
+    nullable: bool,
+) -> Result<Option<IrNulls>> {
+    if !spans
+        .iter()
+        .any(|s| s.source.map_or(nullable, |(c, _)| c.nulls().is_some()))
+    {
+        return Ok(None);
+    }
+    let mut bits = Validity::new(len)?;
+    for span in spans {
+        match span.source {
+            Some((column, start)) => match column.nulls() {
+                Some(nulls) => bits.copy(nulls.mask(), start, span.len),
+                None => bits.fill(span.len, true),
+            },
+            None => bits.fill(span.len, !nullable),
+        }
+    }
+    bits.finish()
 }
 
 fn scalars<T: Scalar + Default>(
@@ -122,7 +196,7 @@ fn scalars<T: Scalar + Default>(
     Ok(Values::Owned(out))
 }
 
-trait GatherOffset: Offset + Scalar {
+pub(crate) trait GatherOffset: Offset + Scalar {
     fn values(offsets: &Offsets) -> Result<&[Self]>;
 
     fn checked_usize(self) -> Result<usize>;
@@ -448,16 +522,8 @@ fn list<O: GatherOffset>(
             }
             None if !view => {
                 let source = source_offsets.get(start..=end).ok_or_else(invalid)?;
-                let first = source[0].checked_usize()?;
-                let count = source[span.len]
-                    .checked_usize()?
-                    .checked_sub(first)
-                    .ok_or_else(invalid)?;
-                let next = at.checked_add(count).ok_or_else(invalid)?;
-                O::try_from_usize(next)?;
-                push_child_span(&mut child_spans, child, first, count)?;
-                append_rebased_offsets(&mut offsets, source, &source[..span.len], first, at)?;
-                at = next;
+                let range = append_list_offsets(&mut offsets, source, child.len(), &mut at)?;
+                push_child_span(&mut child_spans, child, range.start, range.len())?;
             }
             _ => return Err(invalid()),
         }
@@ -471,6 +537,202 @@ fn list<O: GatherOffset>(
         sizes: view.then(|| offsets_type(sizes)),
         child: Box::new(child),
     })
+}
+
+/// Appends a run of ordinary list offsets, returning its child range. The
+/// terminal offset bounds the signed rebase loop and the output offset type.
+pub(crate) fn append_list_offsets<O: GatherOffset>(
+    offsets: &mut Vec<O>,
+    source: &[O],
+    child_len: usize,
+    base: &mut usize,
+) -> Result<Range<usize>> {
+    let (&last, entries) = source.split_last().ok_or_else(invalid)?;
+    let first = source[0].checked_usize()?;
+    let last = last.checked_usize()?;
+    if first > last || last > child_len {
+        return Err(invalid());
+    }
+    let next = base.checked_add(last - first).ok_or_else(invalid)?;
+    O::try_from_usize(next)?;
+    if entries.len() == 1 {
+        // A singleton contains only the two endpoints checked above.
+        offsets.push(O::usize_as(*base));
+    } else {
+        append_rebased_offsets(offsets, source, entries, first, *base)?;
+    }
+    *base = next;
+    Ok(first..last)
+}
+
+pub(crate) struct ListSelection<O> {
+    pub(crate) offsets: Vec<O>,
+    pub(crate) child_runs: Vec<Range<usize>>,
+    pub(crate) child_len: usize,
+}
+
+/// Plans an ordinary list selection against one borrowed offset window.
+/// Parent runs are streamed, and adjacent nonempty child runs merge.
+/// Parent validity is independent of offsets, so null lists keep their
+/// physical child ranges just like valid lists.
+pub(crate) fn list_ranges<O: GatherOffset>(
+    source: &[O],
+    child_len: usize,
+    selected: usize,
+    runs: impl Iterator<Item = Range<usize>>,
+) -> Result<ListSelection<O>> {
+    let mut offsets = Vec::new();
+    reserve(&mut offsets, selected.checked_add(1).ok_or_else(invalid)?)?;
+    let mut children: Vec<Range<usize>> = Vec::new();
+    let mut base = 0;
+    for run in runs {
+        let source = source.get(run.start..=run.end).ok_or_else(invalid)?;
+        let range = append_list_offsets(&mut offsets, source, child_len, &mut base)?;
+        if range.is_empty() {
+            continue;
+        }
+        if let Some(last) = children.last_mut()
+            && last.end == range.start
+        {
+            last.end = range.end;
+        } else {
+            children
+                .try_reserve(1)
+                .map_err(|e| ParquetError::General(e.to_string()))?;
+            children.push(range);
+        }
+    }
+    offsets.push(O::usize_as(base));
+    Ok(ListSelection {
+        offsets,
+        child_runs: children,
+        child_len: base,
+    })
+}
+
+/// Copies lanes and validity in the same traversal of one source's ranges.
+fn gather_child_lanes<T: Scalar>(
+    values: &[T],
+    validity: Option<Mask<'_>>,
+    runs: &[Range<usize>],
+    len: usize,
+) -> Result<(Values<T>, Option<IrNulls>)> {
+    let mut out = Vec::new();
+    reserve(&mut out, len)?;
+    let mut copy = |run: &Range<usize>| -> Result<()> {
+        out.extend_from_slice(values.get(run.clone()).ok_or_else(invalid)?);
+        Ok(())
+    };
+    let nulls = if let Some(mask) = validity {
+        let mut valid = Validity::new(len)?;
+        for run in runs {
+            copy(run)?;
+            valid.copy(mask, run.start, run.len());
+        }
+        valid.finish()?
+    } else {
+        for run in runs {
+            copy(run)?;
+        }
+        None
+    };
+    Ok((Values::Owned(out), nulls))
+}
+
+/// Gathers the ordinary list's translated child ranges from a single column.
+/// Scalar children have one typed slice and one validity window for all runs.
+pub(crate) fn gather_child(
+    child: IrColumn,
+    field: &Field,
+    runs: &[Range<usize>],
+    len: usize,
+) -> Result<IrColumn> {
+    if runs.is_empty() {
+        return Ok(IrColumn::new_empty(field.data_type())?);
+    }
+    let offset = child.offset();
+    let validity = child.nulls().map(IrNulls::mask);
+    macro_rules! lanes {
+        ($kind:ident, $values:expr) => {{
+            child.validate_layout(field.data_type())?;
+            let slice = $values
+                .as_slice()?
+                .get(offset..offset + child.len())
+                .ok_or_else(invalid)?;
+            let (values, nulls) = gather_child_lanes(slice, validity, runs, len)?;
+            return Ok(IrColumn::new(C::$kind(values), 0, len, nulls)?);
+        }};
+    }
+    match child.data() {
+        C::Int8(v) => lanes!(Int8, v),
+        C::Int16(v) => lanes!(Int16, v),
+        C::Int32(v) => lanes!(Int32, v),
+        C::Int64(v) => lanes!(Int64, v),
+        C::UInt8(v) => lanes!(UInt8, v),
+        C::UInt16(v) => lanes!(UInt16, v),
+        C::UInt32(v) => lanes!(UInt32, v),
+        C::UInt64(v) => lanes!(UInt64, v),
+        C::Float16(v) => lanes!(Float16, v),
+        C::Float32(v) => lanes!(Float32, v),
+        C::Float64(v) => lanes!(Float64, v),
+        C::Decimal128(v) => lanes!(Decimal128, v),
+        C::Decimal256(v) => lanes!(Decimal256, v),
+        C::YearMonth(v) => lanes!(YearMonth, v),
+        C::DayTime(v) => lanes!(DayTime, v),
+        C::MonthDayNano(v) => lanes!(MonthDayNano, v),
+        _ => {}
+    }
+    let child = share_view_backing(child)?;
+    let mut spans = Vec::new();
+    reserve(&mut spans, runs.len())?;
+    spans.extend(runs.iter().map(|run| Span {
+        source: Some((&child, run.start)),
+        len: run.len(),
+    }));
+    gather(field.data_type(), field.is_nullable(), &spans)
+}
+
+// Only view payloads need shared owners when the output retains input
+// buffers. Other storage can be borrowed directly throughout gather.
+pub(crate) fn share_view_backing(column: IrColumn) -> Result<IrColumn> {
+    if !matches!(
+        column.data(),
+        C::View { .. } | C::Struct(_) | C::List { .. } | C::FixedSizeList { .. }
+    ) {
+        return Ok(column);
+    }
+    let (data, offset, len, nulls) = column.into_parts();
+    let data = match data {
+        C::View { views, mut buffers } => {
+            for buffer in &mut buffers {
+                if matches!(buffer, Values::Owned(_)) {
+                    *buffer = std::mem::replace(buffer, Values::Owned(Vec::new())).into_shared();
+                }
+            }
+            C::View { views, buffers }
+        }
+        C::Struct(children) => C::Struct(
+            children
+                .into_iter()
+                .map(share_view_backing)
+                .collect::<Result<_>>()?,
+        ),
+        C::List {
+            offsets,
+            sizes,
+            child,
+        } => C::List {
+            offsets,
+            sizes,
+            child: Box::new(share_view_backing(*child)?),
+        },
+        C::FixedSizeList { size, child } => C::FixedSizeList {
+            size,
+            child: Box::new(share_view_backing(*child)?),
+        },
+        _ => unreachable!("not a view or container"),
+    };
+    Ok(IrColumn::new(data, offset, len, nulls)?)
 }
 
 fn push_child_span<'a>(
@@ -690,7 +952,7 @@ pub(crate) fn gather(ty: &D, nullable: bool, spans: &[Span<'_>]) -> Result<IrCol
     let nulls = if matches!(data, C::Null | C::Dictionary { .. }) {
         None
     } else {
-        validity(spans, len, nullable)?
+        gather_validity(spans, len, nullable)?
     };
     Ok(IrColumn::new(data, 0, len, nulls)?)
 }
@@ -706,6 +968,24 @@ pub(crate) fn offsets64(values: Vec<i64>) -> Offsets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_offset_rebase_rejects_malformed_runs_and_overflow() {
+        let mut output = Vec::new();
+        for source in [[-1, 0, 1], [0, -1, 1], [0, 3, 2], [3, 4, 2], [0, 2, 4]] {
+            let mut base = 0;
+            assert!(append_list_offsets(&mut output, &source, 3, &mut base).is_err());
+            assert_eq!(base, 0);
+            output.clear();
+        }
+        let mut base = i32::MAX as usize - 1;
+        assert!(append_list_offsets(&mut output, &[0i32, 2], 2, &mut base).is_err());
+        assert!(output.is_empty());
+        let range = append_list_offsets(&mut output, &[1i32, 1, 2], 2, &mut base).unwrap();
+        assert_eq!(range, 1..2);
+        assert_eq!(output, [i32::MAX - 1; 2]);
+        assert_eq!(base, i32::MAX as usize);
+    }
 
     #[test]
     fn gathers_a_sliced_scalar_window_with_nullable_padding() {
