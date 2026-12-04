@@ -6,17 +6,20 @@ use std::fmt::Write as _;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use arrow_array::types::ArrowPrimitiveType;
-use arrow_array::{ArrayRef, BooleanArray, FixedSizeBinaryArray, PrimitiveArray};
+use arrow_array::ArrayRef;
+use arrow_buffer::NullBuffer;
 use arrow_buffer::bit_chunk_iterator::BitChunks;
-use arrow_buffer::{ArrowNativeType, Buffer, IntervalDayTime, NullBuffer, ScalarBuffer, i256};
 use arrow_schema::DataType;
+use par1_arrow::convert::column_to_arrow;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::Mask;
 use par1_ir::bit::BitChunks as IrBitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::column::{
+    ColumnData, DayTime as IrDayTime, IrColumn, IrNulls, Scalar, Values as Storage,
+};
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
 use par1_kernel::delta::DeltaByteArrayDecoder;
@@ -53,16 +56,12 @@ fn fixed_len(input: &[u8], n: usize, width: usize) -> Result<usize> {
         .ok_or_else(|| eof(n, width, input.len()))
 }
 
-fn arrow_error(e: arrow_schema::ArrowError) -> ParquetError {
-    ParquetError::General(e.to_string())
-}
-
 /// The decoding of one physical type to the values of an Arrow array:
 /// PLAIN, and the DELTA encodings and BYTE_STREAM_SPLIT the type allows.
 /// The dictionary of a column is PLAIN values, decoded by the same methods.
 pub(super) trait Plain: Send + Sync + 'static {
     /// The value in the array.
-    type T: ArrowNativeType;
+    type T: Scalar + Default;
 
     /// Appends the `n` values at the front of `input` to `out`, and returns
     /// the bytes they took.
@@ -391,7 +390,7 @@ impl<P> Native<P> {
     }
 }
 
-impl<P: Stored + ArrowNativeType> Plain for Native<P> {
+impl<P: Stored + Scalar + Default> Plain for Native<P> {
     type T = P;
     type Other<'a> = P::Other<'a>;
     const SELECT_OTHER: bool = P::SELECT_OTHER;
@@ -466,7 +465,7 @@ impl<P, F> Cast<P, F> {
 impl<P, T, F> Plain for Cast<P, F>
 where
     P: Stored,
-    T: ArrowNativeType,
+    T: Scalar + Default,
     F: Fn(P) -> T + Copy + Send + Sync + 'static,
 {
     type T = T;
@@ -744,7 +743,7 @@ impl Plain for Int96 {
 /// arrow-rs reads them).
 pub(super) trait IntervalParts: Send + Sync + 'static {
     /// The value in the array.
-    type T: ArrowNativeType;
+    type T: Scalar + Default;
     /// The parts it drops, for errors.
     const DROPPED: &'static str;
     /// The parts it keeps.
@@ -788,13 +787,13 @@ impl IntervalParts for YearMonth {
 pub(super) struct DayTime;
 
 impl IntervalParts for DayTime {
-    type T = IntervalDayTime;
+    type T = IrDayTime;
     const DROPPED: &'static str = "months";
 
     #[inline(always)]
-    fn keep(b: [u8; 12]) -> IntervalDayTime {
-        let (_, days, millis) = interval_parts(b);
-        IntervalDayTime::new(days, millis)
+    fn keep(b: [u8; 12]) -> IrDayTime {
+        let (_, days, milliseconds) = interval_parts(b);
+        IrDayTime { days, milliseconds }
     }
 
     #[inline(always)]
@@ -973,50 +972,6 @@ fn decimal_overflow<T>(what: &str, value: &[u8]) -> ParquetError {
     ))
 }
 
-/// Decodes the kernel's decimal representation into the Arrow native type.
-trait ArrowDecimal: ArrowNativeType {
-    type Wire: DecimalNative;
-
-    fn decode_wire<R>(
-        out: &mut Vec<Self>,
-        decode: impl FnOnce(&mut Vec<Self::Wire>) -> Result<R>,
-    ) -> Result<R>;
-}
-
-macro_rules! native_decimals {
-    ($($t:ty),*) => {$(
-        impl ArrowDecimal for $t {
-            type Wire = Self;
-
-            fn decode_wire<R>(
-                out: &mut Vec<Self>,
-                decode: impl FnOnce(&mut Vec<Self>) -> Result<R>,
-            ) -> Result<R> {
-                decode(out)
-            }
-        }
-    )*};
-}
-
-native_decimals!(i32, i64, i128);
-
-impl ArrowDecimal for i256 {
-    type Wire = [u8; 32];
-
-    fn decode_wire<R>(
-        out: &mut Vec<Self>,
-        decode: impl FnOnce(&mut Vec<Self::Wire>) -> Result<R>,
-    ) -> Result<R> {
-        let mut bytes = Vec::new();
-        let result = decode(&mut bytes)?;
-        out.try_reserve(bytes.len()).map_err(|e| {
-            ParquetError::General(format!("cannot allocate Decimal256 values: {e}"))
-        })?;
-        out.extend(bytes.into_iter().map(i256::from_be_bytes));
-        Ok(result)
-    }
-}
-
 /// `FIXED_LEN_BYTE_ARRAY` decimals of `width` bytes; one wider than `T`
 /// whose extra bytes are not sign extension is an error that names it.
 pub(super) struct FlbaDecimal<T> {
@@ -1036,19 +991,16 @@ impl<T> FlbaDecimal<T> {
     }
 }
 
-impl<T: ArrowDecimal> Plain for FlbaDecimal<T> {
+impl<T: DecimalNative + Scalar> Plain for FlbaDecimal<T> {
     type T = T;
 
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<T>) -> Result<usize> {
-        T::decode_wire(out, |wire| {
-            plain::decode_decimal(input, n, self.width, wire)
-        })
-        .map_err(|e| {
+        plain::decode_decimal(input, n, self.width, out).map_err(|e| {
             let mut one = Vec::new();
             input
                 .chunks_exact(self.width)
                 .take(n)
-                .find(|v| plain::decode_decimal::<T::Wire>(v, 1, self.width, &mut one).is_err())
+                .find(|v| plain::decode_decimal::<T>(v, 1, self.width, &mut one).is_err())
                 .map_or(e, |v| decimal_overflow::<T>(&self.what, v))
         })
     }
@@ -1079,7 +1031,8 @@ impl<T: ArrowDecimal> Plain for FlbaDecimal<T> {
                     self.decode(b, k, out).map(drop)
                 })
             }
-            FlbaValues::Split(d) => T::decode_wire(out, |wire| d.decode_decimal(n, wire))
+            FlbaValues::Split(d) => d
+                .decode_decimal(n, out)
                 .map_err(|e| decimal_error(&self.what, e)),
         }
     }
@@ -1099,7 +1052,7 @@ pub(super) struct FixedMap<const W: usize, F>(pub(super) F);
 
 impl<const W: usize, T, F> Plain for FixedMap<W, F>
 where
-    T: ArrowNativeType,
+    T: Scalar + Default,
     F: Fn([u8; W]) -> T + Copy + Send + Sync + 'static,
 {
     type T = T;
@@ -1160,11 +1113,11 @@ impl<T> ByteDecimal<T> {
     }
 }
 
-impl<T: ArrowDecimal> Plain for ByteDecimal<T> {
+impl<T: DecimalNative + Scalar> Plain for ByteDecimal<T> {
     type T = T;
 
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<T>) -> Result<usize> {
-        T::decode_wire(out, |wire| decode_bytes::decode_decimals(input, n, wire)).map_err(|e| {
+        decode_bytes::decode_decimals(input, n, out).map_err(|e| {
             // The value that does not fit, read one at a time
             let mut one = Vec::new();
             let mut pos = 0;
@@ -1173,7 +1126,7 @@ impl<T: ArrowDecimal> Plain for ByteDecimal<T> {
                 let Ok(len) = decode_bytes::skip(value, 1) else {
                     break;
                 };
-                if decode_bytes::decode_decimals::<T::Wire>(value, 1, &mut one).is_err() {
+                if decode_bytes::decode_decimals::<T>(value, 1, &mut one).is_err() {
                     let bytes = value.get(4..len).unwrap_or_default();
                     return decimal_overflow::<T>(&self.what, bytes);
                 }
@@ -1200,10 +1153,10 @@ impl<T: ArrowDecimal> Plain for ByteDecimal<T> {
         out: &mut Vec<T>,
         _scratch: &mut Scratch,
     ) -> Result<()> {
-        T::decode_wire(out, |wire| match values {
-            ByteValues::Length(d) => d.decode_decimals(n, wire),
-            ByteValues::Bytes(d) => d.decode_decimals(n, wire),
-        })
+        match values {
+            ByteValues::Length(d) => d.decode_decimals(n, out),
+            ByteValues::Bytes(d) => d.decode_decimals(n, out),
+        }
         .map_err(|e| decimal_error(&self.what, e))
     }
 
@@ -1219,45 +1172,47 @@ pub(super) struct FixedDict<T> {
     lossy: Option<Lossy>,
 }
 
-/// A primitive array of `A`, whose values `K` decodes: its `T` has the
-/// layout of `A::Native` (it is the same type, but for `Float16`, decoded
-/// as its `u16` bits).
-pub(super) struct Fixed<K: Plain, A> {
+/// A fixed-width column whose values `K` decodes.
+pub(super) struct Fixed<K: Plain> {
     kind: K,
     values: Vec<K::T>,
     #[cfg(target_endian = "little")]
     nullable_plain: Vec<K::T>,
     scratch: Scratch,
+    layout: fn(Storage<K::T>) -> ColumnData,
     data_type: DataType,
-    _a: PhantomData<fn() -> A>,
 }
 
-impl<K: Plain, A: ArrowPrimitiveType> Fixed<K, A> {
-    /// The family of `data_type`, which must be one of `A`.
-    pub(super) fn try_new(kind: K, data_type: &DataType) -> Result<Self> {
-        const {
-            assert!(size_of::<K::T>() == size_of::<A::Native>());
-            assert!(align_of::<K::T>() == align_of::<A::Native>());
-        };
-        if !PrimitiveArray::<A>::is_compatible(data_type) {
-            return Err(ParquetError::General(format!(
-                "{data_type} is not an array of {}",
-                A::DATA_TYPE
-            )));
-        }
-        Ok(Self {
+impl<K: Plain> Fixed<K> {
+    pub(super) fn new(
+        kind: K,
+        layout: fn(Storage<K::T>) -> ColumnData,
+        data_type: &DataType,
+    ) -> Self {
+        Self {
             kind,
             values: Vec::new(),
             #[cfg(target_endian = "little")]
             nullable_plain: Vec::new(),
             scratch: Scratch::default(),
+            layout,
             data_type: data_type.clone(),
-            _a: PhantomData,
-        })
+        }
+    }
+
+    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+        let values = std::mem::take(&mut self.values);
+        debug_assert_eq!(values.len(), len);
+        Ok(IrColumn::new(
+            (self.layout)(Storage::Owned(values)),
+            0,
+            len,
+            nulls,
+        )?)
     }
 }
 
-impl<K: Plain, A: ArrowPrimitiveType> ValueDecoder for Fixed<K, A> {
+impl<K: Plain> ValueDecoder for Fixed<K> {
     type Dict = FixedDict<K::T>;
     type Encoded<'a> = Indices<'a, FixedDict<K::T>>;
     type Other<'a> = K::Other<'a>;
@@ -1358,14 +1313,8 @@ impl<K: Plain, A: ArrowPrimitiveType> ValueDecoder for Fixed<K, A> {
     }
 
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        let values = std::mem::take(&mut self.values);
-        debug_assert_eq!(values.len(), len);
-        // `try_new` checked that `K::T` has the layout of `A::Native`, whose
-        // every bit pattern is a value
-        let values = ScalarBuffer::<A::Native>::new(Buffer::from_vec(values), 0, len);
-        let array = PrimitiveArray::<A>::try_new(values, nulls).map_err(arrow_error)?;
-        // `try_new` checked that the type is one of `A`
-        Ok(Arc::new(array.with_data_type(self.data_type.clone())))
+        let column = self.finish_ir(len, super::value::native_nulls(nulls)?)?;
+        column_to_arrow(column, &self.data_type)
     }
 
     fn dictionary_array(
@@ -1503,7 +1452,7 @@ impl<K: Plain, A: ArrowPrimitiveType> ValueDecoder for Fixed<K, A> {
     }
 }
 
-impl<K: Plain, A: ArrowPrimitiveType> Fixed<K, A> {
+impl<K: Plain> Fixed<K> {
     #[cfg(target_endian = "little")]
     fn skip_nullable_plain(
         &self,
@@ -1880,9 +1829,15 @@ impl ValueDecoder for Bool {
     }
 
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        let values = super::value::finish_bits(std::mem::take(&mut self.values));
-        debug_assert_eq!(values.len(), len);
-        Ok(Arc::new(BooleanArray::new(values, nulls)))
+        let (values, written) = std::mem::take(&mut self.values).finish();
+        debug_assert_eq!(written, len);
+        let column = IrColumn::new(
+            ColumnData::Boolean(Storage::Owned(values)),
+            0,
+            len,
+            super::value::native_nulls(nulls)?,
+        )?;
+        column_to_arrow(column, &DataType::Boolean)
     }
 }
 
@@ -2113,12 +2068,19 @@ impl ValueDecoder for FixedBinary {
     }
 
     fn finish(&mut self, len: usize, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
-        let values = Buffer::from_vec(std::mem::take(&mut self.values));
+        let values = Storage::Owned(std::mem::take(&mut self.values));
         let width = i32::try_from(self.width)
             .map_err(|_| ParquetError::General(format!("values of {} bytes", self.width)))?;
-        let array = FixedSizeBinaryArray::try_new_with_len(width, values, nulls, len)
-            .map_err(arrow_error)?;
-        Ok(Arc::new(array))
+        let column = IrColumn::new(
+            ColumnData::FixedSizeBinary {
+                width: self.width,
+                values,
+            },
+            0,
+            len,
+            super::value::native_nulls(nulls)?,
+        )?;
+        column_to_arrow(column, &DataType::FixedSizeBinary(width))
     }
 
     fn dictionary_indices_mut<'a, 'b>(
@@ -2248,10 +2210,12 @@ fn spread_fixed(values: &mut Vec<u8>, start: usize, width: usize, slots: &Slots<
 mod tests {
     use super::*;
 
-    fn check_native_plain_selection<A, P>(value: impl Fn(usize) -> P)
-    where
-        A: ArrowPrimitiveType<Native = P>,
-        P: Stored + ArrowNativeType,
+    fn check_native_plain_selection<P>(
+        data_type: &DataType,
+        layout: fn(Storage<P>) -> ColumnData,
+        value: impl Fn(usize) -> P,
+    ) where
+        P: Stored + Scalar + Default,
         P::PlainBytes: std::fmt::Debug + Eq + AsRef<[u8]>,
     {
         use arrow_buffer::BooleanBuffer;
@@ -2284,7 +2248,7 @@ mod tests {
             ));
             let mask = selection.as_mask_slice().unwrap();
             let valid = |i: usize| (i * 23 + 3) % 100 >= null_percent;
-            let mut fixed = Fixed::<Native<P>, A>::try_new(Native::new(), &A::DATA_TYPE).unwrap();
+            let mut fixed = Fixed::new(Native::new(), layout, data_type);
             fixed.reserve(mask.selected()).unwrap();
             let mut batch = Batch::default();
             let mut scratch = BitBufferBuilder::new(0);
@@ -2382,8 +2346,7 @@ mod tests {
                         data: &body.as_slice()[..body.len() - 1],
                         pos: 1,
                     };
-                    let mut empty =
-                        Fixed::<Native<P>, A>::try_new(Native::new(), &A::DATA_TYPE).unwrap();
+                    let mut empty = Fixed::new(Native::new(), layout, data_type);
                     let outcome = empty.select_page(
                         &mut truncated,
                         &mut SelectCtx {
@@ -2416,13 +2379,13 @@ mod tests {
 
     #[test]
     fn native_plain_selection_appends_across_unaligned_pages() {
-        use arrow_array::types::{Float64Type, Int32Type, Int64Type};
-
-        check_native_plain_selection::<Int32Type, _>(|i| (i as i32).wrapping_mul(-1729));
-        check_native_plain_selection::<Int64Type, _>(|i| {
+        check_native_plain_selection(&DataType::Int32, ColumnData::Int32, |i| {
+            (i as i32).wrapping_mul(-1729)
+        });
+        check_native_plain_selection(&DataType::Int64, ColumnData::Int64, |i| {
             (i as i64).wrapping_mul(-0x1234_5678_9876)
         });
-        check_native_plain_selection::<Float64Type, _>(|i| {
+        check_native_plain_selection(&DataType::Float64, ColumnData::Float64, |i| {
             f64::from_bits(match i % 5 {
                 0 => 0,
                 1 => 0x7FF0_0000_0000_0042,

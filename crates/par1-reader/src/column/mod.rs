@@ -34,21 +34,21 @@ mod value;
 pub(crate) mod tests;
 
 use arrow_array::ArrayRef;
-use arrow_array::types::*;
-use arrow_buffer::{BooleanBuffer, IntervalMonthDayNano, i256};
+use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use par1_compress::{Decompressor, MAX_PAGE_LEN};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::ColumnChunkMetaData;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{CompressionCodec, Type as PhysicalType};
+use par1_ir::column::{ColumnData, Int256, MonthDayNano};
 use par1_kernel::plain::decode::{Int96Unit, MAX_DECIMAL_LEN};
 
 use bytes::{LossyOffsets, LossyViews, Offsets, Views};
 use dict::{DictFamily, KeyBuf};
 use fixed::{
     Bool, ByteDecimal, Cast, DayTime, Fixed, FixedBinary, FixedMap, FlbaDecimal, Int96, NarrowI64,
-    NarrowInterval, Native, Plain, YearMonth, interval_parts,
+    NarrowInterval, Native, YearMonth, interval_parts,
 };
 pub(crate) use flat_leaf::{DictEvalMode, DictFilterKey, DictFilterOutcome};
 use flat_leaf::{FlatLeaf, FlatLeafDecode, NullFlatLeaf};
@@ -836,35 +836,9 @@ fn select<M: Make>(
     use DataType as D;
     use PhysicalType as P;
 
-    // A primitive array of `$arrow` whose values `$kind` decodes.
     macro_rules! fixed {
-        ($kind:expr, $arrow:ty) => {
-            fixed::<_, $arrow, _>(make, $kind, target)
-        };
-    }
-    // The same, for the four units of a timestamp or duration.
-    macro_rules! by_unit {
-        ($unit:expr, $kind:expr, [$s:ty, $ms:ty, $us:ty, $ns:ty]) => {
-            match $unit {
-                TimeUnit::Second => fixed!($kind, $s),
-                TimeUnit::Millisecond => fixed!($kind, $ms),
-                TimeUnit::Microsecond => fixed!($kind, $us),
-                TimeUnit::Nanosecond => fixed!($kind, $ns),
-            }
-        };
-    }
-    macro_rules! timestamp {
-        ($unit:expr, $kind:expr) => {
-            by_unit!(
-                $unit,
-                $kind,
-                [
-                    TimestampSecondType,
-                    TimestampMillisecondType,
-                    TimestampMicrosecondType,
-                    TimestampNanosecondType
-                ]
-            )
+        ($kind:expr, $layout:ident) => {
+            Ok(make.values(Fixed::new($kind, ColumnData::$layout, target)))
         };
     }
 
@@ -897,66 +871,47 @@ fn select<M: Make>(
 
         (P::BOOLEAN, D::Boolean) => Ok(make.values(Bool::new())),
 
-        (P::INT32, D::Int32) => fixed!(Native::<i32>::new(), Int32Type),
-        (P::INT32, D::UInt32) => fixed!(Native::<u32>::new(), UInt32Type),
-        (P::INT32, D::Date32) => fixed!(Native::<i32>::new(), Date32Type),
-        (P::INT32, D::Time32(TimeUnit::Second)) => fixed!(Native::<i32>::new(), Time32SecondType),
-        (P::INT32, D::Time32(TimeUnit::Millisecond)) => {
-            fixed!(Native::<i32>::new(), Time32MillisecondType)
+        (
+            P::INT32,
+            D::Int32
+            | D::Date32
+            | D::Time32(TimeUnit::Second | TimeUnit::Millisecond)
+            | D::Decimal32(..),
+        ) => fixed!(Native::<i32>::new(), Int32),
+        (P::INT32, D::UInt32) => fixed!(Native::<u32>::new(), UInt32),
+        (P::INT32, D::Int8) => fixed!(Cast::new(|v: i32| v as i8), Int8),
+        (P::INT32, D::Int16) => fixed!(Cast::new(|v: i32| v as i16), Int16),
+        (P::INT32, D::UInt8) => fixed!(Cast::new(|v: i32| v as u8), UInt8),
+        (P::INT32, D::UInt16) => fixed!(Cast::new(|v: i32| v as u16), UInt16),
+        (P::INT32, D::Int64 | D::Timestamp(..) | D::Decimal64(..)) => {
+            fixed!(Cast::new(|v: i32| i64::from(v)), Int64)
         }
-        (P::INT32, D::Decimal32(_, _)) => fixed!(Native::<i32>::new(), Decimal32Type),
-        (P::INT32, D::Int8) => fixed!(Cast::new(|v: i32| v as i8), Int8Type),
-        (P::INT32, D::Int16) => fixed!(Cast::new(|v: i32| v as i16), Int16Type),
-        (P::INT32, D::UInt8) => fixed!(Cast::new(|v: i32| v as u8), UInt8Type),
-        (P::INT32, D::UInt16) => fixed!(Cast::new(|v: i32| v as u16), UInt16Type),
-        (P::INT32, D::Int64) => fixed!(Cast::new(|v: i32| i64::from(v)), Int64Type),
-        (P::INT32, D::Date64) => {
-            fixed!(Cast::new(|v: i32| i64::from(v) * 86_400_000), Date64Type)
+        (P::INT32, D::Date64) => fixed!(Cast::new(|v: i32| i64::from(v) * 86_400_000), Int64),
+        (P::INT32, D::Decimal128(..)) => fixed!(Cast::new(|v: i32| i128::from(v)), Decimal128),
+        (P::INT32, D::Decimal256(..)) => {
+            fixed!(Cast::new(|v: i32| Int256::from_i128(v.into())), Decimal256)
         }
-        (P::INT32, D::Timestamp(unit, _)) => timestamp!(unit, Cast::new(|v: i32| i64::from(v))),
-        (P::INT32, D::Decimal64(_, _)) => fixed!(Cast::new(|v: i32| i64::from(v)), Decimal64Type),
-        (P::INT32, D::Decimal128(_, _)) => {
-            fixed!(Cast::new(|v: i32| i128::from(v)), Decimal128Type)
-        }
-        (P::INT32, D::Decimal256(_, _)) => fixed!(
-            Cast::new(|v: i32| i256::from_i128(v.into())),
-            Decimal256Type
-        ),
 
-        (P::INT64, D::Int64) => fixed!(Native::<i64>::new(), Int64Type),
-        (P::INT64, D::UInt64) => fixed!(Native::<u64>::new(), UInt64Type),
-        (P::INT64, D::Date64) => fixed!(Native::<i64>::new(), Date64Type),
-        (P::INT64, D::Time64(TimeUnit::Microsecond)) => {
-            fixed!(Native::<i64>::new(), Time64MicrosecondType)
+        (
+            P::INT64,
+            D::Int64
+            | D::Date64
+            | D::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)
+            | D::Timestamp(..)
+            | D::Duration(_)
+            | D::Decimal64(..),
+        ) => fixed!(Native::<i64>::new(), Int64),
+        (P::INT64, D::UInt64) => fixed!(Native::<u64>::new(), UInt64),
+        (P::INT64, D::Decimal32(..)) => fixed!(NarrowI64::new(what()), Int32),
+        (P::INT64, D::Decimal128(..)) => fixed!(Cast::new(|v: i64| i128::from(v)), Decimal128),
+        (P::INT64, D::Decimal256(..)) => {
+            fixed!(Cast::new(|v: i64| Int256::from_i128(v.into())), Decimal256)
         }
-        (P::INT64, D::Time64(TimeUnit::Nanosecond)) => {
-            fixed!(Native::<i64>::new(), Time64NanosecondType)
-        }
-        (P::INT64, D::Timestamp(unit, _)) => timestamp!(unit, Native::<i64>::new()),
-        (P::INT64, D::Duration(unit)) => by_unit!(
-            unit,
-            Native::<i64>::new(),
-            [
-                DurationSecondType,
-                DurationMillisecondType,
-                DurationMicrosecondType,
-                DurationNanosecondType
-            ]
-        ),
-        (P::INT64, D::Decimal32(_, _)) => fixed!(NarrowI64::new(what()), Decimal32Type),
-        (P::INT64, D::Decimal64(_, _)) => fixed!(Native::<i64>::new(), Decimal64Type),
-        (P::INT64, D::Decimal128(_, _)) => {
-            fixed!(Cast::new(|v: i64| i128::from(v)), Decimal128Type)
-        }
-        (P::INT64, D::Decimal256(_, _)) => fixed!(
-            Cast::new(|v: i64| i256::from_i128(v.into())),
-            Decimal256Type
-        ),
 
-        (P::INT96, D::Timestamp(unit, _)) => timestamp!(unit, Int96(int96_unit(*unit))),
+        (P::INT96, D::Timestamp(unit, _)) => fixed!(Int96(int96_unit(*unit)), Int64),
 
-        (P::FLOAT, D::Float32) => fixed!(Native::<f32>::new(), Float32Type),
-        (P::DOUBLE, D::Float64) => fixed!(Native::<f64>::new(), Float64Type),
+        (P::FLOAT, D::Float32) => fixed!(Native::<f32>::new(), Float32),
+        (P::DOUBLE, D::Float64) => fixed!(Native::<f64>::new(), Float64),
 
         (P::BYTE_ARRAY, D::Utf8) => Ok(match utf8 {
             Utf8Mode::Strict => make.values(match max_batch_bytes {
@@ -1001,16 +956,16 @@ fn select<M: Make>(
             None => Views::new(false),
         })),
         (P::BYTE_ARRAY, D::Decimal32(_, _)) => {
-            fixed!(ByteDecimal::<i32>::new(what()), Decimal32Type)
+            fixed!(ByteDecimal::<i32>::new(what()), Int32)
         }
         (P::BYTE_ARRAY, D::Decimal64(_, _)) => {
-            fixed!(ByteDecimal::<i64>::new(what()), Decimal64Type)
+            fixed!(ByteDecimal::<i64>::new(what()), Int64)
         }
         (P::BYTE_ARRAY, D::Decimal128(_, _)) => {
-            fixed!(ByteDecimal::<i128>::new(what()), Decimal128Type)
+            fixed!(ByteDecimal::<i128>::new(what()), Decimal128)
         }
         (P::BYTE_ARRAY, D::Decimal256(_, _)) => {
-            fixed!(ByteDecimal::<i256>::new(what()), Decimal256Type)
+            fixed!(ByteDecimal::<Int256>::new(what()), Decimal256)
         }
 
         (P::FIXED_LEN_BYTE_ARRAY, D::FixedSizeBinary(w))
@@ -1022,49 +977,44 @@ fn select<M: Make>(
             }))
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Float16) if width()? == 2 => {
-            fixed!(Native::<u16>::new(), Float16Type)
+            fixed!(Native::<u16>::new(), Float16)
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal32(_, _)) => {
-            fixed!(
-                FlbaDecimal::<i32>::new(decimal_width()?, what()),
-                Decimal32Type
-            )
+            fixed!(FlbaDecimal::<i32>::new(decimal_width()?, what()), Int32)
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal64(_, _)) => {
-            fixed!(
-                FlbaDecimal::<i64>::new(decimal_width()?, what()),
-                Decimal64Type
-            )
+            fixed!(FlbaDecimal::<i64>::new(decimal_width()?, what()), Int64)
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal128(_, _)) => {
             fixed!(
                 FlbaDecimal::<i128>::new(decimal_width()?, what()),
-                Decimal128Type
+                Decimal128
             )
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal256(_, _)) => {
             fixed!(
-                FlbaDecimal::<i256>::new(decimal_width()?, what()),
-                Decimal256Type
+                FlbaDecimal::<Int256>::new(decimal_width()?, what()),
+                Decimal256
             )
         }
         // Months, days and milliseconds, little-endian, as arrow-rs reads
         // them (as `i32`); `YearMonth` and `DayTime` fail on a value whose
         // other parts are not zero
         (P::FIXED_LEN_BYTE_ARRAY, D::Interval(unit)) if width()? == 12 => match unit {
-            IntervalUnit::YearMonth => fixed!(
-                NarrowInterval::<YearMonth>::new(what()),
-                IntervalYearMonthType
-            ),
+            IntervalUnit::YearMonth => fixed!(NarrowInterval::<YearMonth>::new(what()), YearMonth),
             IntervalUnit::DayTime => {
-                fixed!(NarrowInterval::<DayTime>::new(what()), IntervalDayTimeType)
+                fixed!(NarrowInterval::<DayTime>::new(what()), DayTime)
             }
             IntervalUnit::MonthDayNano => fixed!(
                 FixedMap::<12, _>(|b: [u8; 12]| {
                     let (months, days, millis) = interval_parts(b);
-                    IntervalMonthDayNano::new(months, days, i64::from(millis) * 1_000_000)
+                    MonthDayNano {
+                        months,
+                        days,
+                        nanoseconds: i64::from(millis) * 1_000_000,
+                    }
                 }),
-                IntervalMonthDayNanoType
+                MonthDayNano
             ),
         },
 
@@ -1083,13 +1033,4 @@ fn int96_unit(unit: TimeUnit) -> Int96Unit {
         TimeUnit::Microsecond => Int96Unit::Microsecond,
         TimeUnit::Nanosecond => Int96Unit::Nanosecond,
     }
-}
-
-/// The reader of a primitive array of `A`, whose values `kind` decodes.
-fn fixed<K: Plain, A: ArrowPrimitiveType, M: Make>(
-    make: M,
-    kind: K,
-    target: &DataType,
-) -> Result<M::Out> {
-    Ok(make.values(Fixed::<K, A>::try_new(kind, target)?))
 }

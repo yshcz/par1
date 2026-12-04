@@ -487,6 +487,22 @@ fn rows_for(bits: &[u8], len: usize, t: usize) -> usize {
 }
 
 /// Takes the packed bits as an Arrow buffer without copying them.
+/// Moves an Arrow validity buffer into IR while leaf callers still use Arrow.
+pub(super) fn native_nulls(nulls: Option<NullBuffer>) -> Result<Option<par1_ir::IrNulls>> {
+    nulls
+        .map(|nulls| {
+            let (offset, len, count) = (nulls.offset(), nulls.len(), nulls.null_count());
+            let bits = bytes::Bytes::from(nulls.into_inner().into_inner());
+            Ok(par1_ir::IrNulls::new(
+                par1_ir::column::Values::Shared(bits.into()),
+                offset,
+                len,
+                Some(count),
+            )?)
+        })
+        .transpose()
+}
+
 pub(super) fn finish_bits(bits: BitBufferBuilder) -> BooleanBuffer {
     let (bytes, len) = bits.finish();
     BooleanBuffer::new(Buffer::from_vec(bytes), 0, len)
