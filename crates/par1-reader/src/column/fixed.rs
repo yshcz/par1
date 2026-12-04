@@ -77,7 +77,7 @@ pub(super) trait Plain: Send + Sync + 'static {
         out: &mut Vec<Self::T>,
     ) -> Result<usize> {
         let start = out.len();
-        let bytes = self.decode(input, validity.valid(), out)?;
+        let bytes = self.decode(input, validity.valid_count(), out)?;
         spread_in_place(out, start, validity)?;
         Ok(bytes)
     }
@@ -580,7 +580,7 @@ impl Plain for NarrowI64 {
         validity: &Mask<'_>,
         out: &mut Vec<i32>,
     ) -> Result<usize> {
-        self.check(input, validity.valid())?;
+        self.check(input, validity.valid_count())?;
         plain::decode_map_spaced(input, validity, out, |v: i64| v as i32)
     }
 
@@ -1323,7 +1323,7 @@ impl<K: Plain, A: ArrowPrimitiveType> ValueDecoder for Fixed<K, A> {
             }
             Values::Encoded(Indices { indices, dict }) => {
                 if let Some(lossy) = &dict.lossy {
-                    lossy.check_next(indices, validity.valid(), &mut self.scratch.indices)?;
+                    lossy.check_next(indices, validity.valid_count(), &mut self.scratch.indices)?;
                 }
                 decode_dict_spaced(indices, &dict.values, &validity, &mut self.values)?;
             }

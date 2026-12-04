@@ -164,7 +164,7 @@ pub fn decode_map<P: PlainValue, T>(
 /// Appends one value per slot of `validity` to `out`: `f(v)` of the next
 /// PLAIN value `v` of `P` from the front of `input` at a valid slot, and
 /// `T::default()` at a null slot. Returns the number of bytes consumed, those
-/// of `validity.valid()` values.
+/// of `validity.valid_count()` values.
 #[inline]
 pub fn decode_map_spaced<P: PlainValue, T: Copy + Default>(
     input: &[u8],
@@ -173,7 +173,7 @@ pub fn decode_map_spaced<P: PlainValue, T: Copy + Default>(
     f: impl Fn(P) -> T,
 ) -> Result<usize> {
     let validity = &exact_mask(validity)?;
-    let bytes = bytes_of(input, validity.valid(), size_of::<P::PlainBytes>())?;
+    let bytes = bytes_of(input, validity.valid_count(), size_of::<P::PlainBytes>())?;
     let len = validity.len();
     reserve(out, len)?;
     let src = input.as_ptr();
@@ -196,7 +196,7 @@ pub fn decode_spaced<T: PlainValue + Default>(
     {
         const { assert!(size_of::<T>() == size_of::<T::PlainBytes>()) };
         let validity = &exact_mask(validity)?;
-        let bytes = bytes_of(input, validity.valid(), size_of::<T>())?;
+        let bytes = bytes_of(input, validity.valid_count(), size_of::<T>())?;
         let len = validity.len();
         reserve(out, len)?;
         let dst = out.spare_capacity_mut().as_mut_ptr().cast::<T>();
@@ -754,7 +754,7 @@ mod tests {
             let n = rng.random_range(0..400);
             let (bits, shift, valid) = random_validity(&mut rng, n);
             let validity = Mask::new(&bits, shift, n).unwrap();
-            let dense: Vec<i32> = (0..validity.valid()).map(|_| rng.random()).collect();
+            let dense: Vec<i32> = (0..validity.valid_count()).map(|_| rng.random()).collect();
             let page = encoded(&dense);
             let mut out = vec![3i64];
             let used = decode_map_spaced(&page, &validity, &mut out, |v: i32| v as i64).unwrap();

@@ -1,5 +1,5 @@
 //! Dictionary gather: the values of a decoded dictionary page selected by the
-//! indices of a data page, appended to the buffers of an Arrow array, under the
+//! indices of a data page, appended to column buffers under the
 //! [decoding contract](crate#decoding-contract).
 //!
 //! The fused kernels [`decode_dict`], [`decode_dict_spaced`],
@@ -14,9 +14,9 @@
 //! A dictionary of fixed-width values is a slice. A dictionary of byte arrays
 //! is checked once, when it is built from the dictionary page: an
 //! [`OffsetDictionary`], offsets into one values buffer, gathers to offsets and
-//! values by copying the bytes, and a [`ViewDictionary`], Arrow views into data
-//! buffers, gathers to views by copying 16 bytes a value. A gather to offsets
-//! takes as many values as fit a byte limit and the offset type, so that a
+//! values by copying bytes. A [`ViewDictionary`] holds views into data
+//! buffers and gathers by copying 16 bytes a value. A gather to offsets
+//! takes as many values as fit a byte limit and the offset type, so a
 //! reader can cut batches by size.
 //!
 //! An RLE run of a few bytes selects up to `2^31 - 1` values, so callers bound
@@ -438,11 +438,11 @@ where
     while at < len {
         let part = validity.window(at, (len - at).min(SPACED_BLOCK))?;
         let part = exact_mask(&part)?;
-        let block = &mut block[..part.valid()];
+        let block = &mut block[..part.valid_count()];
         decode_checked_block(indices, dict.len(), block)?;
         // SAFETY: `dst` is writable for the `len` slots after the reserve, of
         // which `part` covers `at..at + part.len()`; `scatter` reads indices
-        // below `part.valid() == block.len()`, each below `dict.len()`
+        // below `part.valid_count() == block.len()`, each within `dict`
         unsafe {
             scatter(&part, dst.add(at), |k| {
                 dict.get_unchecked(*block.get_unchecked(k))
@@ -481,11 +481,11 @@ where
     while at < len {
         let part = validity.window(at, (len - at).min(SPACED_BLOCK))?;
         let part = exact_mask(&part)?;
-        let dense = &mut buf[..part.valid()];
+        let dense = &mut buf[..part.valid_count()];
         decode_to(indices, dict, dense)?;
         // SAFETY: `dst` is writable for the `len` slots, of which `part`
         // covers `at..at + part.len()`; `decode_to` wrote the
-        // `part.valid()` dense values
+        // `part.valid_count()` dense values
         unsafe { crate::spread::scatter_dense(&part, dst.add(at), dense.as_ptr().cast()) };
         at += part.len();
     }
@@ -605,8 +605,7 @@ pub fn decode_dict_fixed(
     }
 }
 
-/// A dictionary of byte array values, the Arrow views `views` into the data
-/// buffers `buffers`, whose views are checked once.
+/// A dictionary of byte arrays stored as validated views into buffers.
 #[derive(Debug, Clone)]
 pub struct ViewDictionary {
     views: Vec<u128>,
@@ -614,9 +613,9 @@ pub struct ViewDictionary {
 }
 
 impl ViewDictionary {
-    /// The dictionary of `views` into `buffers`, or an error unless every view
-    /// is valid for an Arrow view array: an inline view has zeros past its
-    /// value, and a long one lies within its buffer and starts with its prefix.
+    /// Builds a dictionary of `views` into `buffers`. Inline views must
+    /// have zeros past the value. Long views must fit in their buffer
+    /// and start with the stored prefix.
     pub fn try_new(views: Vec<u128>, buffers: Vec<SharedBuffer>) -> Result<Self> {
         for (i, &v) in views.iter().enumerate() {
             let len = v as u32;
@@ -649,7 +648,7 @@ impl ViewDictionary {
         self.views.is_empty()
     }
 
-    /// Arrow view descriptors for each dictionary entry.
+    /// Byte view descriptors for each dictionary entry.
     pub fn views(&self) -> &[u128] {
         &self.views
     }
@@ -1138,7 +1137,7 @@ mod tests {
             let (bits, shift, valid) = random_validity(&mut rng, n);
             let validity = Mask::new(&bits, shift, n).unwrap();
             let dict: Vec<u128> = (0..rng.random_range(1..50)).map(|_| rng.random()).collect();
-            let indices = random_indices(&mut rng, validity.valid(), dict.len());
+            let indices = random_indices(&mut rng, validity.valid_count(), dict.len());
             let want = model(&dict, &indices, Some(&valid));
             let mut out = vec![9];
             gather_spaced(&dict, &indices, &validity, &mut out).unwrap();
@@ -1394,7 +1393,7 @@ mod tests {
             let len = rng.random_range(0..600);
             let (bits, off, valid) = random_validity(&mut rng, len);
             let validity = Mask::new(&bits, off, len).unwrap();
-            let indices = random_indices(&mut rng, validity.valid(), dict.len());
+            let indices = random_indices(&mut rng, validity.valid_count(), dict.len());
             let (stream, bit_width) = encoded(&indices, dict.len());
             let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
             let mut views = Vec::new();
@@ -1562,7 +1561,7 @@ mod tests {
                         // At most `k <= n - pos` valid slots
                         let (vbits, voff, valid) = random_validity(&mut rng, k);
                         let validity = Mask::new(&vbits, voff, k).unwrap();
-                        let k = validity.valid();
+                        let k = validity.valid_count();
                         let window = &values[pos..pos + k];
                         let mut out = Vec::new();
                         let r = decode_dict_spaced(&mut probe, &fixed, &validity, &mut out);

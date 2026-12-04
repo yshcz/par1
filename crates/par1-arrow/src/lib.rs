@@ -38,7 +38,7 @@ mod tests {
         let nulls = NullBuffer::from(vec![true, false, true, true, false, true]);
         let nulls = nulls.slice(1, 5);
         let mask = mask(Some(&nulls)).unwrap();
-        assert_eq!(mask.known_valid(), Some(3));
+        assert_eq!(mask.known_valid_count(), Some(3));
         let window = mask.window(1, 3).unwrap();
         assert_eq!(window.valid_runs().collect::<Vec<_>>(), [(0, 2)]);
         assert!(mask.window(4, 2).is_err());

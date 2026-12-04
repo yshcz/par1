@@ -170,7 +170,7 @@ fn encode_compacted<T: Copy, O: Bytes, const COPY: bool>(
 ) {
     assert_eq!(selection.len(), values.len(), "selection length mismatch");
     let chunks = BitChunks::new(selection.bytes(), selection.offset(), selection.len());
-    let valid = selection.valid();
+    let valid = selection.valid_count();
     let bytes = valid
         .checked_mul(size_of::<O>())
         .expect("the selected values fit a buffer");

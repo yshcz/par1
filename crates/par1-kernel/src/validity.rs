@@ -25,7 +25,7 @@ pub fn compact_into<T: Copy, O: Copy>(
         Some(mask) => {
             assert_eq!(mask.len(), values.len(), "selection length mismatch");
             let chunks = BitChunks::new(mask.bytes(), mask.offset(), mask.len());
-            let valid = mask.valid();
+            let valid = mask.valid_count();
             out.reserve(valid);
             let dst = out.spare_capacity_mut().as_mut_ptr().cast::<O>();
             // SAFETY: the reserve makes `dst` writable for the `valid` set bits
