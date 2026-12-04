@@ -955,7 +955,7 @@ mod tests {
                 decode_views(input, whole, true, 0, 0, &mut views).unwrap(),
                 ends[whole]
             );
-            let mut decimals: Vec<i256> = Vec::new();
+            let mut decimals: Vec<[u8; 32]> = Vec::new();
             assert!(decode_decimals(input, whole + 1, &mut decimals).is_err());
             assert!(decimals.is_empty());
         }
@@ -1063,9 +1063,9 @@ mod tests {
                 Some(w) => {
                     assert_eq!(decode_decimals(&page, 1, &mut out).unwrap(), page.len());
                     assert_eq!(out, [*w]);
-                    let mut wide: Vec<i256> = Vec::new();
+                    let mut wide: Vec<[u8; 32]> = Vec::new();
                     decode_decimals(&page, 1, &mut wide).unwrap();
-                    assert_eq!(wide, [i256::from_i128(*w)]);
+                    assert_eq!(wide, [i256::from_i128(*w).to_be_bytes()]);
                     // Into `i64` and `i32` exactly when the value fits
                     let mut small: Vec<i64> = vec![3];
                     match i64::try_from(*w) {

@@ -11,13 +11,13 @@ edition = { workspace = true }
 rust-version = { workspace = true }
 
 [dependencies]
-arrow-buffer = { workspace = true }
 par1-format = { workspace = true }
 par1-ir = { workspace = true }
 twox-hash = { workspace = true }
 
 [dev-dependencies]
 arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
 
 [lints]

@@ -526,7 +526,6 @@ mod tests {
     use crate::byte_stream_split::ByteStreamSplitEncoder;
     use crate::plain::decode as plain;
     use crate::test_sizes::{StdRng, or_miri, random_bytes};
-    use arrow_buffer::i256;
     use rand::prelude::*;
 
     fn encode(flat: &[u8], width: usize) -> Vec<u8> {
@@ -689,9 +688,9 @@ mod tests {
             } else {
                 assert_eq!(got, [1]);
             }
-            let mut wide: Vec<i256> = Vec::new();
+            let mut wide: Vec<[u8; 32]> = Vec::new();
             let mut d = ByteStreamSplitDecoder::try_new(&page, width).unwrap();
-            let mut want: Vec<i256> = Vec::new();
+            let mut want: Vec<[u8; 32]> = Vec::new();
             if width <= 32 {
                 d.decode_decimal(n, &mut wide).unwrap();
                 plain::decode_decimal(&flat, n, width, &mut want).unwrap();

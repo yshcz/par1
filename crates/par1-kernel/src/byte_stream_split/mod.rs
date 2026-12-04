@@ -4,7 +4,7 @@
 
 pub mod decode;
 
-use arrow_buffer::{ArrowNativeType, ToByteSlice};
+use crate::plain::PlainValue;
 use par1_format::errors::{ParquetError, Result};
 
 pub use decode::ByteStreamSplitDecoder;
@@ -104,23 +104,15 @@ impl ByteStreamSplitEncoder {
     }
 
     /// Appends `values`, whose type has the width of the encoder.
-    pub fn put_values<T: ArrowNativeType>(&mut self, out: &mut [u8], values: &[T]) -> Result<()> {
+    pub fn put_values<T: PlainValue>(&mut self, out: &mut [u8], values: &[T]) -> Result<()> {
         if size_of::<T>() != self.width {
             return Err(width_mismatch(self.width, size_of::<T>()));
         }
 
-        #[cfg(target_endian = "little")]
-        {
-            self.put(out, values.to_byte_slice())
-        }
-
-        #[cfg(not(target_endian = "little"))]
-        {
-            let _ = values.to_byte_slice();
-            Err(ParquetError::NYI(
-                "BYTE_STREAM_SPLIT on big-endian targets".to_string(),
-            ))
-        }
+        let bytes = T::le_slice(values).ok_or_else(|| {
+            ParquetError::NYI("BYTE_STREAM_SPLIT on big-endian targets".to_string())
+        })?;
+        self.put(out, bytes)
     }
 
     /// Appends `map(v)`, the little-endian bytes of a value, for each of
