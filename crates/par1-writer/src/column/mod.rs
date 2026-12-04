@@ -22,7 +22,6 @@ mod values;
 
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef};
 use arrow_schema::{DataType, Field, Schema};
 use par1_arrow::InputAdapter;
 use par1_arrow::LeafColumn;
@@ -127,40 +126,13 @@ impl OpenPage {
 
 /// A leaf with its original slot coordinates in both representations.
 #[derive(Debug, Clone)]
-pub(crate) struct PreparedInput {
-    arrow: ArrayRef,
-    native: Option<Arc<IrColumn>>,
-}
-
-impl AsRef<dyn Array> for PreparedInput {
-    fn as_ref(&self) -> &(dyn Array + 'static) {
-        self.arrow.as_ref()
-    }
-}
-
-impl std::ops::Deref for PreparedInput {
-    type Target = dyn Array;
-
-    fn deref(&self) -> &Self::Target {
-        self.as_ref()
-    }
-}
-
-impl PreparedInput {
-    fn native(&self) -> Result<&IrColumn> {
-        self.native.as_deref().ok_or_else(invalid_native_input)
-    }
-}
-
-fn invalid_native_input() -> ParquetError {
-    ParquetError::General("the encoder did not prepare native leaf storage".to_owned())
-}
+pub(crate) struct PreparedInput(Arc<IrColumn>);
 
 /// Rows (for nested columns: leaf slots) `offset..offset + len` of `array`,
 /// `nulls` of them null (not written).
 #[derive(Debug)]
 struct Segment {
-    array: PreparedInput,
+    array: Arc<IrColumn>,
     offset: usize,
     len: usize,
     nulls: usize,
@@ -169,7 +141,7 @@ struct Segment {
 /// The rows `rows` of a nested leaf, at its levels `levels`.
 #[derive(Debug)]
 struct LevelSpan {
-    array: PreparedInput,
+    array: Arc<IrColumn>,
     levels: Arc<Levels>,
     rows: std::ops::Range<usize>,
     level_range: std::ops::Range<usize>,
@@ -271,10 +243,10 @@ impl ColumnEncoder {
     ) -> Result<()> {
         self.check_usable()?;
         let result = match leaf.levels() {
-            None => self.write_rows(array, start, end),
+            None => self.write_rows(&array.0, start, end),
             Some(levels) => {
                 let level = levels.level(start);
-                self.write_nested(array, levels, start, end, level)
+                self.write_nested(&array.0, levels, start, end, level)
             }
         };
 
@@ -293,7 +265,7 @@ impl ColumnEncoder {
         Ok(())
     }
 
-    fn write_rows(&mut self, array: &PreparedInput, mut offset: usize, end: usize) -> Result<()> {
+    fn write_rows(&mut self, array: &Arc<IrColumn>, mut offset: usize, end: usize) -> Result<()> {
         while offset < end {
             let page_rows = self.values.page_rows();
             let cap = (end - offset).min(page_rows - self.page.rows);
@@ -403,17 +375,9 @@ impl ColumnEncoder {
         }
 
         // Type errors surface here rather than when the page is encoded.
-        let native = self
-            .values
-            .uses_native_input()
-            .then(|| self.input_adapter.column(array).map(Arc::new))
-            .transpose()?;
-        let prepared = PreparedInput {
-            arrow: Arc::clone(leaf.array()),
-            native,
-        };
-        self.values.check_array(&prepared)?;
-        Ok(prepared)
+        let native = self.input_adapter.column(array)?;
+        self.values.check_array(&native)?;
+        Ok(PreparedInput(Arc::new(native)))
     }
 
     /// Estimated encoded size of the current chunk, including buffered rows.
@@ -641,7 +605,7 @@ mod tests {
         let mut columns = writer.column_encoders().unwrap();
         let column = &mut columns[0];
         let prepared = column.check(leaf).unwrap();
-        assert_ne!(prepared.native().unwrap().offset(), 0);
+        assert_ne!(prepared.0.offset(), 0);
         writer.start_row_group().unwrap();
         for (start, end) in [(0, 1), (1, 3), (3, 4)] {
             column.write_range(leaf, &prepared, start, end).unwrap();

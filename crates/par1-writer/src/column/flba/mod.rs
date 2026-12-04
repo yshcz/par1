@@ -23,6 +23,7 @@ use par1_format::types::{Encoding, LogicalType};
 use par1_ir::IrColumn;
 use par1_ir::schema::DataType;
 
+use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
 use super::byte::stats::{ByteMinMax, Order, truncate_max, truncate_min, truncated_statistics};
 use super::dict_input::{
@@ -30,11 +31,10 @@ use super::dict_input::{
 };
 use super::dictionary::{AbandonPolicy, Dictionary};
 use super::encoding::{PageCut, delta_layout, fallback_encoding};
-use super::input::{mask_window, valid_values, validity};
+use super::input::{Borrowed, mask_window, valid_values, validity};
 use super::values::{
     Decision, PageStats, Step, ValueEncoder, ValuesPage, page_row_limit, plain_page_rows,
 };
-use super::{PreparedInput, Segment};
 use crate::properties::{EnabledStatistics, WriterProperties};
 use crate::stats::{IndexOrder, bytes_greater};
 use dict::{FlbaDictionary, max_probe_len};
@@ -287,7 +287,7 @@ impl FlbaEncoder {
         }
 
         match input.borrow {
-            Some(borrow) if values == rows => borrow(array, offset, rows),
+            Some(borrow) if values == rows => Ok(borrow(array, offset, rows)?.bytes()),
             _ => {
                 scratch.clear();
                 (input.append)(array, offset, rows, values, scratch)?;
@@ -466,7 +466,7 @@ impl FlbaEncoder {
                 let start = out.len();
 
                 for s in segments {
-                    let (array, values) = (s.array.native()?, s.len - s.nulls);
+                    let (array, values) = (s.array.as_ref(), s.len - s.nulls);
 
                     match keyed_state(&mut self.keyed, array) {
                         None => (self.input.append)(array, s.offset, s.len, values, out)?,
@@ -497,7 +497,7 @@ impl FlbaEncoder {
                 }
 
                 for s in segments {
-                    let (array, values) = (s.array.native()?, s.len - s.nulls);
+                    let (array, values) = (s.array.as_ref(), s.len - s.nulls);
                     let bytes = Self::plain_values(
                         self.input,
                         keyed_state(&mut self.keyed, array),
@@ -567,12 +567,7 @@ impl FlbaEncoder {
 }
 
 impl ValueEncoder for FlbaEncoder {
-    fn uses_native_input(&self) -> bool {
-        true
-    }
-
-    fn check_array(&mut self, array: &PreparedInput) -> Result<()> {
-        let array = array.native()?;
+    fn check_array(&mut self, array: &IrColumn) -> Result<()> {
         let array = match is_keyed(array) {
             false => array,
             true => downcast_keyed(array)?.values,
@@ -602,14 +597,7 @@ impl ValueEncoder for FlbaEncoder {
         }
     }
 
-    fn step(
-        &mut self,
-        array: &PreparedInput,
-        offset: usize,
-        rows: usize,
-        force: bool,
-    ) -> Result<Step> {
-        let array = array.native()?;
+    fn step(&mut self, array: &IrColumn, offset: usize, rows: usize, force: bool) -> Result<Step> {
         if self.dict.is_fallback() {
             return match self.fallback {
                 Fallback::Delta { .. } => self.delta_step(array, offset, rows, force),
@@ -667,7 +655,7 @@ impl ValueEncoder for FlbaEncoder {
             }
             _ => {
                 let bytes = match self.input.borrow {
-                    Some(borrow) if !has_nulls => borrow(array, offset, rows)?,
+                    Some(borrow) if !has_nulls => borrow(array, offset, rows)?.bytes(),
                     _ => {
                         self.scratch.clear();
                         (self.input.append)(array, offset, rows, values, &mut self.scratch)?;
@@ -771,7 +759,7 @@ impl ValueEncoder for FlbaEncoder {
         &mut self,
         segments: &'a [Segment],
         null_count: usize,
-    ) -> Result<Option<(&'a [u8], ValuesPage)>> {
+    ) -> Result<Option<(Borrowed<'a>, ValuesPage)>> {
         if !self.dict.is_fallback() || !matches!(self.fallback, Fallback::Plain) {
             return Ok(None);
         }
@@ -784,21 +772,21 @@ impl ValueEncoder for FlbaEncoder {
             return Ok(None);
         };
 
-        if s.nulls > 0 || is_keyed(s.array.native()?) {
+        if s.nulls > 0 || is_keyed(s.array.as_ref()) {
             return Ok(None);
         }
 
-        let bytes = borrow(s.array.native()?, s.offset, s.len)?;
+        let bytes = borrow(s.array.as_ref(), s.offset, s.len)?;
         self.dict.fallback_page_written();
 
         if let Some((min_max, _)) = self.min_max
             && self.config.statistics != EnabledStatistics::None
         {
-            self.page_nans = min_max(bytes, self.config.width, &mut self.page);
+            self.page_nans = min_max(bytes.bytes(), self.config.width, &mut self.page);
         }
 
         if let Some(hashes) = &mut self.hashes {
-            hashes.insert_fixed(bytes, self.config.width)?;
+            hashes.insert_fixed(bytes.bytes(), self.config.width)?;
         }
 
         let stats = self.page_stats(null_count as u64);

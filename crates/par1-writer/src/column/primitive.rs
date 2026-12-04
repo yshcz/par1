@@ -19,17 +19,21 @@ use par1_ir::IrColumn;
 use par1_ir::column::{ColumnData, Int256, Scalar, Values};
 use par1_ir::schema::{DataType, TimeUnit};
 
+use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
 use super::dict_input::{
     Cached, KeyedInput, Remap, downcast_keyed, is_keyed, keyed_state, keyed_values,
 };
 use super::dictionary::{AbandonPolicy, Dictionary};
 use super::encoding::{PageCut, delta_layout, fallback_encoding};
-use super::input::{invalid, known_mask_window, mask_window, valid_values, validity, window};
+#[cfg(target_endian = "little")]
+use super::input::borrow;
+use super::input::{
+    Borrowed, invalid, known_mask_window, mask_window, valid_values, validity, window,
+};
 use super::values::{
     AppendFn, Decision, PageStats, Step, ValueEncoder, ValuesPage, page_row_limit, plain_page_rows,
 };
-use super::{PreparedInput, Segment};
 use crate::properties::{EnabledStatistics, WriterProperties};
 use crate::stats::{IndexOrder, MinMax, StatsValue, le_order};
 use par1_kernel::byte_stream_split::ByteStreamSplitEncoder;
@@ -51,7 +55,7 @@ pub(crate) type GatherFn<P> =
 
 /// Returns the PLAIN bytes of `array[offset..offset + len]`, which has no
 /// nulls, if the array stores them as they are.
-type BorrowFn = for<'a> fn(&'a IrColumn, usize, usize) -> Result<Option<&'a [u8]>>;
+type BorrowFn = for<'a> fn(&'a IrColumn, usize, usize) -> Result<Option<Borrowed<'a>>>;
 
 /// The kernels reading one input type into physical values `P`.
 #[derive(Clone, Copy)]
@@ -506,7 +510,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
                 let values_start = out.len();
 
                 for s in segments {
-                    let (array, values) = (s.array.native()?, s.len - s.nulls);
+                    let (array, values) = (s.array.as_ref(), s.len - s.nulls);
 
                     match keyed_state(&mut self.keyed, array) {
                         None => (self.kernels.append)(array, s.offset, s.len, values, out)?,
@@ -533,7 +537,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
                 split.begin(out, values);
 
                 for s in segments {
-                    let (array, has_nulls) = (s.array.native()?, s.nulls > 0);
+                    let (array, has_nulls) = (s.array.as_ref(), s.nulls > 0);
                     let keyed = keyed_state(&mut self.keyed, array);
                     let scratch = &mut self.scratch;
                     let physical = Self::gather_rows(
@@ -579,12 +583,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
 }
 
 impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
-    fn uses_native_input(&self) -> bool {
-        true
-    }
-
-    fn check_array(&mut self, array: &PreparedInput) -> Result<()> {
-        let array = array.native()?;
+    fn check_array(&mut self, array: &IrColumn) -> Result<()> {
         let array = match is_keyed(array) {
             false => array,
             true => downcast_keyed(array)?.values,
@@ -600,14 +599,7 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
         }
     }
 
-    fn step(
-        &mut self,
-        array: &PreparedInput,
-        offset: usize,
-        rows: usize,
-        force: bool,
-    ) -> Result<Step> {
-        let array = array.native()?;
+    fn step(&mut self, array: &IrColumn, offset: usize, rows: usize, force: bool) -> Result<Step> {
         if self.dict.is_fallback() {
             return match self.fallback {
                 Fallback::Delta { .. } => self.delta_step(array, offset, rows, force),
@@ -742,7 +734,7 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
         &mut self,
         segments: &'a [Segment],
         null_count: usize,
-    ) -> Result<Option<(&'a [u8], ValuesPage)>> {
+    ) -> Result<Option<(Borrowed<'a>, ValuesPage)>> {
         if !self.dict.is_fallback() || !matches!(self.fallback, Fallback::Plain) {
             return Ok(None);
         }
@@ -755,22 +747,22 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
             return Ok(None);
         };
 
-        if s.nulls > 0 || is_keyed(s.array.native()?) {
+        if s.nulls > 0 || is_keyed(s.array.as_ref()) {
             return Ok(None);
         }
 
-        let Some(bytes) = borrow(s.array.native()?, s.offset, s.len)? else {
+        let Some(bytes) = borrow(s.array.as_ref(), s.offset, s.len)? else {
             return Ok(None);
         };
         self.dict.fallback_page_written();
 
         if let Some(hashes) = &mut self.hashes {
-            hashes.insert_fixed(bytes, P::WIDTH)?;
+            hashes.insert_fixed(bytes.bytes(), P::WIDTH)?;
         }
 
         let stats = match self.config.statistics {
             EnabledStatistics::None => None,
-            _ => P::min_max(bytes, self.config.unsigned)
+            _ => P::min_max(bytes.bytes(), self.config.unsigned)
                 .map(|m| self.page_stats(m, null_count as u64)),
         };
 
@@ -975,11 +967,10 @@ fn borrow_native<S: InputPrimitive>(
     array: &IrColumn,
     offset: usize,
     len: usize,
-) -> Result<Option<&[u8]>> {
+) -> Result<Option<Borrowed<'_>>> {
     let width = size_of::<S::Native>();
     let start = (array.offset() + offset) * width;
-    let values = S::values(array)?.as_slice()?;
-    Ok(Scalar::as_bytes(values).get(start..start + len * width))
+    Ok(borrow(S::values(array)?, start..start + len * width))
 }
 
 /// The kernels of an Arrow type whose values are physical values.
@@ -1146,13 +1137,9 @@ mod tests {
     /// dictionary ended up hashed.
     fn intern(e: &mut PrimitiveEncoder<i64>, values: &[i64]) -> bool {
         let arrow = std::sync::Arc::new(arrow_array::Int64Array::from(values.to_vec()));
-        let native = par1_arrow::InputAdapter::default()
+        let array = par1_arrow::InputAdapter::default()
             .column(arrow.as_ref())
             .unwrap();
-        let array = PreparedInput {
-            arrow,
-            native: Some(std::sync::Arc::new(native)),
-        };
         let mut offset = 0;
         while offset < values.len() {
             match e

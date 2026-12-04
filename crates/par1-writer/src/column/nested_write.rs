@@ -71,7 +71,7 @@ impl ColumnEncoder {
     /// row `row` starts at level `level`.
     pub(super) fn write_nested(
         &mut self,
-        array: &super::PreparedInput,
+        array: &Arc<par1_ir::IrColumn>,
         levels: &Arc<Levels>,
         mut row: usize,
         end: usize,
@@ -247,7 +247,7 @@ impl ColumnEncoder {
     /// the leaf slots `slots`, `written` of which are valid, to the open page.
     fn take(
         &mut self,
-        array: &super::PreparedInput,
+        array: &Arc<par1_ir::IrColumn>,
         levels: &Arc<Levels>,
         rows: std::ops::Range<usize>,
         level_range: std::ops::Range<usize>,

@@ -13,6 +13,7 @@ use par1_ir::IrColumn;
 
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
+use super::input::Borrowed;
 use crate::properties::WriterProperties;
 use crate::stats::IndexOrder;
 
@@ -73,12 +74,8 @@ pub(crate) struct ValuesPage {
 /// The values of one leaf column: page sizing, dictionary decisions, value
 /// encoding and statistics.
 pub(crate) trait ValueEncoder: Send + std::fmt::Debug {
-    fn uses_native_input(&self) -> bool {
-        false
-    }
-
     /// Returns an error unless `array` is valid input for this encoder.
-    fn check_array(&mut self, array: &super::PreparedInput) -> Result<()>;
+    fn check_array(&mut self, array: &IrColumn) -> Result<()>;
 
     /// The most rows of the next page.
     fn page_rows(&self) -> usize;
@@ -88,13 +85,7 @@ pub(crate) trait ValueEncoder: Send + std::fmt::Debug {
     ///
     /// With `force`, takes all of them, past any limit: the rest of a row of
     /// a nested column, as pages end only between rows.
-    fn step(
-        &mut self,
-        array: &super::PreparedInput,
-        offset: usize,
-        rows: usize,
-        force: bool,
-    ) -> Result<Step>;
+    fn step(&mut self, array: &IrColumn, offset: usize, rows: usize, force: bool) -> Result<Step>;
 
     /// Bits of each PLAIN-encoded value for fixed-width values written
     /// PLAIN, else 0, for estimating the size of pages of nested columns.
@@ -156,7 +147,7 @@ pub(crate) trait ValueEncoder: Send + std::fmt::Debug {
         &mut self,
         _segments: &'a [Segment],
         _null_count: usize,
-    ) -> Result<Option<(&'a [u8], ValuesPage)>> {
+    ) -> Result<Option<(Borrowed<'a>, ValuesPage)>> {
         Ok(None)
     }
 

@@ -7,20 +7,20 @@
 //! byte swap and fixed-size stores.
 
 use par1_format::errors::Result;
-use par1_ir::column::{ColumnData, Scalar, Values};
+use par1_ir::column::{ColumnData, Values};
 use par1_ir::schema::{DataType, IntervalUnit};
 use par1_ir::{IrColumn, Mask};
 
 use par1_kernel::plain::encode_mapped;
 use par1_kernel::validity::valid_runs;
 
-use super::super::input::{invalid, known_mask_window, validity, window};
-
+use super::super::input::{Borrowed, borrow, borrow_bytes, invalid, validity, window};
 use super::super::values::AppendFn;
+use crate::column::input::known_mask_window;
 
 /// Returns the PLAIN values of `array[offset..offset + len]`, which has no
 /// nulls, if the array stores them as they are.
-pub(crate) type BorrowFn = for<'a> fn(&'a IrColumn, usize, usize) -> Result<&'a [u8]>;
+pub(crate) type BorrowFn = for<'a> fn(&'a IrColumn, usize, usize) -> Result<Borrowed<'a>>;
 
 /// Returns the values of `array[offset..offset + len]` of a 16-byte decimal
 /// array, as `i128`s.
@@ -124,13 +124,10 @@ pub(crate) fn fsb_width(array: &IrColumn) -> Result<usize> {
     Ok(downcast_fsb(array)?.0)
 }
 
-fn borrow_fsb(array: &IrColumn, offset: usize, len: usize) -> Result<&[u8]> {
+fn borrow_fsb(array: &IrColumn, offset: usize, len: usize) -> Result<Borrowed<'_>> {
     let (width, values) = downcast_fsb(array)?;
     let start = (array.offset() + offset) * width;
-    values
-        .bytes()
-        .get(start..start + len * width)
-        .ok_or_else(|| invalid("fixed-size binary values in range"))
+    Ok(borrow_bytes(values, start..start + len * width))
 }
 
 fn append_fsb(
@@ -142,7 +139,7 @@ fn append_fsb(
 ) -> Result<()> {
     let (width, _) = downcast_fsb(array)?;
     let bytes = borrow_fsb(array, offset, len)?;
-    let data = bytes;
+    let data = bytes.bytes();
     let selection = known_mask_window(validity(array), offset, len, valid)?;
     for (s, e) in valid_runs(selection, len) {
         out.extend_from_slice(&data[s * width..e * width]);
@@ -150,12 +147,18 @@ fn append_fsb(
     Ok(())
 }
 
-fn borrow_f16(array: &IrColumn, offset: usize, len: usize) -> Result<&[u8]> {
+fn borrow_f16(array: &IrColumn, offset: usize, len: usize) -> Result<Borrowed<'_>> {
     let ColumnData::Float16(values) = array.data() else {
         return Err(invalid("Float16"));
     };
+    let start = (array.offset() + offset) * 2;
+    if let Some(bytes) = borrow(values, start..start + 2 * len) {
+        return Ok(bytes);
+    }
     let values = &window(values, array)?[offset..offset + len];
-    Ok(Scalar::as_bytes(values))
+    // SAFETY: Every byte of a u16 is initialized, and byte alignment is 1.
+    let (_, bytes, _) = unsafe { values.align_to::<u8>() };
+    Ok(Borrowed::Owned(bytes))
 }
 
 fn append_f16(
@@ -169,7 +172,7 @@ fn append_f16(
         return Err(invalid("Float16"));
     };
     if valid == len && cfg!(target_endian = "little") {
-        out.extend_from_slice(borrow_f16(array, offset, len)?);
+        out.extend_from_slice(borrow_f16(array, offset, len)?.bytes());
         return Ok(());
     }
     append_fixed(
