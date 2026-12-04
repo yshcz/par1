@@ -3,17 +3,13 @@
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
-#[cfg(test)]
 use par1_ir::IrBatch;
 use par1_ir::bit::{count_set_bits, get_bit, set_bit};
-#[cfg(test)]
 use par1_ir::column::Offsets;
 use par1_ir::column::{ColumnData, Values};
 use par1_ir::levels::Levels;
-#[cfg(test)]
 use par1_ir::levels::{Layer, MAX_LEVEL};
 use par1_ir::mask::valid_runs;
-#[cfg(test)]
 use par1_ir::schema::Schema;
 use par1_ir::schema::{DataType, Field};
 use par1_ir::{IrColumn, IrNulls};
@@ -104,7 +100,6 @@ impl IrLeaf {
     }
 
     /// Whether the leaf has no top-level rows.
-    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -171,7 +166,6 @@ pub(crate) fn logical_type(mut ty: &DataType) -> &DataType {
     }
 }
 
-#[cfg(test)]
 fn encoded_nullable(mut ty: &DataType) -> bool {
     loop {
         match ty {
@@ -523,7 +517,6 @@ fn normalize(column: IrColumn) -> Result<IrColumn> {
     }
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy)]
 struct Ancestor<'a> {
     column: &'a IrColumn,
@@ -532,7 +525,6 @@ struct Ancestor<'a> {
     nullable: bool,
 }
 
-#[cfg(test)]
 pub(crate) fn compute_leaves(schema: &Schema, batch: &IrBatch) -> Result<Vec<IrLeaf>> {
     let mut leaves = Vec::new();
     let mut path = Vec::new();
@@ -555,7 +547,6 @@ pub(crate) fn compute_leaves(schema: &Schema, batch: &IrBatch) -> Result<Vec<IrL
     Ok(leaves)
 }
 
-#[cfg(test)]
 fn collect<'a>(
     column: &'a IrColumn,
     expected: &'a Field,
@@ -631,7 +622,6 @@ fn collect<'a>(
     Ok(())
 }
 
-#[cfg(test)]
 fn child_range(node: Ancestor<'_>, row: usize) -> Result<std::ops::Range<usize>> {
     let at = node.column.offset() + row;
     let (start, end, len) = match node.column.data() {
@@ -662,7 +652,6 @@ fn child_range(node: Ancestor<'_>, row: usize) -> Result<std::ops::Range<usize>>
     Ok(start..end)
 }
 
-#[cfg(test)]
 struct Gathered<'a> {
     leaf: &'a IrColumn,
     field: &'a Field,
@@ -673,7 +662,6 @@ struct Gathered<'a> {
     flat: bool,
 }
 
-#[cfg(test)]
 impl Gathered<'_> {
     fn push(&mut self, def: u8, rep: u8, slot: Option<usize>) -> Result<()> {
         self.def.push(def);
@@ -733,7 +721,6 @@ impl Gathered<'_> {
     }
 }
 
-#[cfg(test)]
 fn null_in_required(field: &Field) -> ParquetError {
     ParquetError::InvalidInput(format!(
         "Column '{}' is declared as non-nullable but contains null values",
@@ -741,7 +728,6 @@ fn null_in_required(field: &Field) -> ParquetError {
     ))
 }
 
-#[cfg(test)]
 fn nested_leaf(
     column: &IrColumn,
     actual: &DataType,

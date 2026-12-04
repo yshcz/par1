@@ -60,12 +60,12 @@
 mod column;
 mod leaf;
 pub mod properties;
-#[cfg(test)]
 mod schema;
 mod stats;
 mod writer;
 
 pub use column::{ColumnEncoder, EncodedChunk};
+pub use leaf::IrLeaf;
 pub use par1_arrow::LeafColumn;
 pub use properties::{
     BloomFilterPosition, BloomFilterProperties, BloomFilterPropertiesBuilder,
