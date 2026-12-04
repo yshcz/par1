@@ -30,6 +30,82 @@ fn write_par1(batches: &[RecordBatch], props: WriterProperties) -> Bytes {
     Bytes::from(out)
 }
 
+#[test]
+fn dictionary_values_keep_identity_across_filtered_coalesced_batches() {
+    use arrow_array::types::Int8Type;
+
+    const ROWS: usize = 192;
+    const BATCH_SIZE: usize = 17;
+    let dictionary = DictionaryArray::<Int8Type>::try_new(
+        Int8Array::from_iter_values((0..ROWS).map(|i| (i % 3) as i8)),
+        Arc::new(StringArray::from(vec!["red", "green", "blue"])),
+    )
+    .unwrap();
+    let keep = BooleanArray::from_iter((0..ROWS).map(|i| Some(i % 2 == 0)));
+    let input = RecordBatch::try_from_iter([
+        ("keep", Arc::new(keep) as ArrayRef),
+        ("color", Arc::new(dictionary) as ArrayRef),
+    ])
+    .unwrap();
+    let file = write_par1(
+        &[input],
+        WriterProperties::builder()
+            .set_max_row_group_row_count(Some(ROWS))
+            .set_data_page_row_count_limit(16)
+            .set_dictionary_enabled(true)
+            .build(),
+    );
+    let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    assert_eq!(metadata.parquet_metadata().row_groups.len(), 1);
+    let reader = FileDecoderBuilder::new(metadata)
+        .with_projection(Projection::names(["color"]))
+        .with_filter(Filter::Column {
+            target: ColumnTarget::Name("keep".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Bool(true)),
+            null_allowed: false,
+        })
+        .with_batch_size(BATCH_SIZE)
+        .with_window_bytes(1)
+        .build_reader(file)
+        .unwrap();
+    let batches = reader.collect::<Result<Vec<_>>>().unwrap();
+    assert_eq!(batches.len(), (ROWS / 2).div_ceil(BATCH_SIZE));
+    assert_eq!(
+        batches[0].num_rows(),
+        BATCH_SIZE,
+        "one-row windows should coalesce"
+    );
+    let mut previous = None;
+    let mut colors = Vec::new();
+    for batch in &batches {
+        let dict = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int8Type>>()
+            .unwrap();
+        if let Some(previous) = previous {
+            assert!(Arc::ptr_eq(previous, dict.values()));
+        }
+        previous = Some(dict.values());
+        let values = dict
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        colors.extend(
+            dict.keys()
+                .values()
+                .iter()
+                .map(|&key| values.value(usize::try_from(key).unwrap())),
+        );
+    }
+    let expected = (0..ROWS)
+        .step_by(2)
+        .map(|i| ["red", "green", "blue"][i % 3])
+        .collect::<Vec<_>>();
+    assert_eq!(colors, expected);
+}
+
 fn drive_decoder(mut dec: FileDecoder, file: &Bytes) -> Vec<RecordBatch> {
     let mut batches = Vec::new();
     let mut reqs = Vec::new();

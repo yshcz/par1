@@ -28,6 +28,7 @@ par1-compat = { workspace = true, optional = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
+bytes = { version = "1.10", default-features = false, features = ["std"] }
 
 [features]
 default = ["arrow", "writer", "reader", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
