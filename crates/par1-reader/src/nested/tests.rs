@@ -1071,6 +1071,15 @@ fn deep_lists(depth: usize, k: usize, large: bool) -> ArrayRef {
 /// bounds the arrays, within a few percent at any depth.
 #[test]
 fn estimates_bound_the_arrays_at_any_depth() {
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(estimates_bound_the_arrays_at_any_depth_inner)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn estimates_bound_the_arrays_at_any_depth_inner() {
     for (depth, large) in [(1, false), (40, false), (120, true)] {
         let k = 2000;
         let column = deep_lists(depth, k, large);

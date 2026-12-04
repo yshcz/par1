@@ -17,8 +17,7 @@ pub mod schema;
 pub mod writer;
 
 mod arrow_to_ir;
-
-pub use arrow_to_ir::{schema_from_arrow, type_from_arrow_checked};
+pub use arrow_to_ir::{schema_from_arrow, schema_hint, type_from_arrow_checked};
 
 pub use leaf::LeafColumn;
 pub use nested::Levels;

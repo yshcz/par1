@@ -9,11 +9,17 @@ use crate::schema::depth::{MAX_TYPE_DEPTH, next_depth};
 #[derive(Clone, Copy)]
 enum Policy {
     Strict,
+    Hint,
 }
 
 /// Translates an Arrow schema to IR without touching any column data.
 pub fn schema_from_arrow(schema: &ArrowSchema) -> Result<Schema> {
     translate_schema(schema, Policy::Strict)
+}
+
+/// Translates a schema hint, leaving unsupported annotations unspecified.
+pub fn schema_hint(schema: &ArrowSchema) -> Result<Schema> {
+    translate_schema(schema, Policy::Hint)
 }
 
 fn translate_schema(schema: &ArrowSchema, policy: Policy) -> Result<Schema> {
@@ -112,6 +118,7 @@ fn translate_type(data: &A, policy: Policy, remaining: usize) -> Result<I> {
         ),
         A::RunEndEncoded(ends, values) => I::RunEndEncoded(child(ends)?, child(values)?),
         A::Union(..) => match policy {
+            Policy::Hint => I::Null,
             Policy::Strict => {
                 return Err(ParquetError::NYI(
                     "Arrow union types cannot be translated to IR".to_owned(),
