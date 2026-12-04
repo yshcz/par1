@@ -6,9 +6,10 @@
 
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, FieldRef, SchemaRef};
-use par1_arrow::schema::{ArrowSchemaMapping, ParquetField};
+use arrow_schema::{DataType, Field, FieldRef};
+use par1_arrow::schema::ArrowSchemaMapping;
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::schema::Schema;
 
 use crate::selection::RowSelection;
 /// The columns of the file a read decodes.
@@ -114,18 +115,23 @@ pub(crate) struct ResolvedProjection {
     /// The leaf columns to decode, sorted, without repeats.
     pub(crate) leaves: Vec<usize>,
     /// The projected Arrow schema and one assembly tree per field of it.
-    pub(crate) mapping: ArrowSchemaMapping,
+    pub(crate) mapping: crate::schema::SchemaMapping,
 }
 
 impl ResolvedProjection {
-    /// The projected Arrow schema.
-    pub(crate) fn schema(&self) -> &SchemaRef {
-        self.mapping.schema()
+    /// The schema and assembly trees for the current Arrow column boundary.
+    pub(crate) fn arrow_mapping(&self) -> Result<ArrowSchemaMapping> {
+        ArrowSchemaMapping::from_native(
+            self.schema(),
+            self.mapping.fields(),
+            self.mapping.num_parquet_leaves(),
+            Arc::clone(self.mapping.lookup()),
+        )
     }
 
-    /// One assembly tree per field of [`Self::schema`].
-    pub(crate) fn fields(&self) -> &[ParquetField] {
-        self.mapping.fields()
+    /// The projected native schema.
+    pub(crate) fn schema(&self) -> &Arc<Schema> {
+        self.mapping.schema()
     }
 }
 
@@ -154,7 +160,7 @@ impl ResolvedProjection {
 /// Fails, naming it, on a name, path, id, leaf or root that does not exist
 /// or that selects no leaf the Arrow schema reads.
 pub(crate) fn resolve_projection(
-    mapping: &ArrowSchemaMapping,
+    mapping: &crate::schema::SchemaMapping,
     projection: &Projection,
 ) -> Result<ResolvedProjection> {
     let projected = match projection {
@@ -215,7 +221,11 @@ pub(crate) fn resolve_projection(
 
 /// Appends to `out` the leaves of `found` that `mapping` reads; whether
 /// there was one.
-fn read_leaves(mapping: &ArrowSchemaMapping, found: Vec<usize>, out: &mut Vec<usize>) -> bool {
+fn read_leaves(
+    mapping: &crate::schema::SchemaMapping,
+    found: Vec<usize>,
+    out: &mut Vec<usize>,
+) -> bool {
     let before = out.len();
     out.extend(
         found

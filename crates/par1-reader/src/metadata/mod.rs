@@ -98,6 +98,11 @@ impl LeafMapping {
         &self.arrow_mapping
     }
 
+    /// The mapped native schema and assembly trees used by the planner.
+    pub(crate) fn mapping(&self) -> &SchemaMapping {
+        &self.mapping
+    }
+
     /// The heap bytes of the name lookup.
     pub(crate) fn lookup_heap_size(&self) -> usize {
         size_of_val(self.by_name.as_slice())
@@ -155,7 +160,7 @@ impl LeafMapping {
     /// also selects its whole key, and its whole value if no leaf of the
     /// value is selected.
     pub fn resolve_projection(&self, projection: &Projection) -> Result<Vec<usize>> {
-        Ok(resolve_projection(self.arrow_mapping(), projection)?.leaves)
+        Ok(resolve_projection(self.mapping(), projection)?.leaves)
     }
 }
 

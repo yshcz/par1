@@ -874,7 +874,7 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
 
     let ctx = CompileContext {
         parquet_schema: meta.parquet_schema(),
-        arrow_mapping: meta.leaf_mapping().arrow_mapping(),
+        mapping: meta.leaf_mapping().mapping(),
         utf8_replace: false,
     };
     let compiled = CompiledFilters::compile(&ctx, &filters, FilterOrder::Adaptive).unwrap();

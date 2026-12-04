@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use arrow_array::RecordBatch;
 use arrow_schema::{Fields, Schema};
 use bytes::Bytes;
+use par1_arrow::schema_from_arrow;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema_by_columns};
 
@@ -77,7 +78,7 @@ fn projected_schemas_match_arrow_rs() {
         let mut options = OpenConfig::default();
         options.schema.use_embedded_arrow_schema = embedded;
         let meta = ReaderMetadata::open(&file, options).unwrap();
-        let mapping = meta.leaf_mapping().arrow_mapping();
+        let mapping = meta.leaf_mapping().mapping();
         let theirs = ArrowReaderMetadata::load(
             &file,
             ArrowReaderOptions::new().with_skip_arrow_metadata(!embedded),
@@ -99,13 +100,16 @@ fn projected_schemas_match_arrow_rs() {
             let their_schema = parquet_to_arrow_schema_by_columns(descr, mask, kv).unwrap();
             assert_eq!(
                 resolved.schema().fields(),
-                their_schema.fields(),
+                schema_from_arrow(&their_schema).unwrap().fields(),
                 "{projection:?}"
             );
-            assert_eq!(resolved.schema().metadata(), meta.arrow_schema().metadata());
-            assert_eq!(resolved.fields().len(), resolved.schema().fields().len());
+            assert_eq!(resolved.schema().metadata(), meta.schema().metadata());
+            assert_eq!(
+                resolved.mapping.fields().len(),
+                resolved.schema().fields().len()
+            );
             let mut leaves = Vec::new();
-            for field in resolved.fields() {
+            for field in resolved.mapping.fields() {
                 field.leaves(&mut leaves);
             }
             assert_eq!(leaves, resolved.leaves);
@@ -153,14 +157,17 @@ fn projections_of_a_requested_schema() {
         meta.arrow_schema().field(1).clone(),
     ]));
     let meta = meta.with_requested_schema(requested).unwrap();
-    let mapping = meta.leaf_mapping().arrow_mapping();
+    let mapping = meta.leaf_mapping().mapping();
     let all = resolve_projection(mapping, &Projection::All).unwrap();
     assert_eq!(all.leaves, [1, 2, 3, 8]);
-    assert_eq!(all.schema(), meta.arrow_schema());
+    assert_eq!(all.schema(), meta.schema());
     // Roots are indices of the requested schema.
     let first = resolve_projection(mapping, &Projection::roots([0])).unwrap();
     assert_eq!(first.leaves, [8]);
-    assert_eq!(first.schema().field(0).data_type(), &DataType::Utf8View);
+    assert_eq!(
+        first.schema().field(0).unwrap().data_type(),
+        &par1_ir::schema::DataType::Utf8View
+    );
     assert!(resolve_projection(mapping, &Projection::roots([2])).is_err());
     assert!(resolve_projection(mapping, &Projection::names(["a"])).is_err());
     assert!(resolve_projection(mapping, &Projection::leaves([0])).is_err());

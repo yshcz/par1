@@ -2,8 +2,7 @@
 //! NULL-aware constant folding, and pruning-capability analysis for
 //! [`Filter`]s.
 //!
-//! Depends only on `par1_arrow`, `par1_format`, `arrow_array`,
-//! `arrow_buffer`, `arrow_schema`, `bytes`, `crate::settings`, and the value
+//! Uses native schema and projection mapping, and the value
 //! helpers of `crate::metadata::value_types` (never on the rest of `metadata`,
 //! nor on `pruning`, `column`, `nested`, or `decoder`).
 
@@ -11,18 +10,18 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow_schema::{DataType, IntervalUnit};
 use bytes::Bytes;
-use par1_arrow::schema::{ArrowSchemaMapping, LossyTarget, ParquetField, ParquetFieldKind};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_format::types::{ConvertedType, SortOrder, Type as PhysicalType};
 use par1_ir::column::Int256;
+use par1_ir::schema::{DataType, IntervalUnit, LossyTarget, ParquetField, ParquetFieldKind};
 
 use super::{
     ArrayEvaluator, BatchEvaluator, ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter,
     FilterOrder, ScalarValue,
 };
+use crate::schema::SchemaMapping;
 use crate::settings::{ResolvedProjection, resolve_projection};
 
 // The filter code names `F16` through this module.
@@ -39,8 +38,8 @@ pub(crate) const MS_PER_DAY_I64: i64 = 86_400_000;
 pub(crate) struct CompileContext<'a> {
     /// Parquet file schema descriptor.
     pub(crate) parquet_schema: &'a SchemaDescriptor,
-    /// Resolved Arrow schema mapping and assembly trees.
-    pub(crate) arrow_mapping: &'a ArrowSchemaMapping,
+    /// Resolved native schema mapping and assembly trees.
+    pub(crate) mapping: &'a SchemaMapping,
     /// `true` when `SchemaOptions::utf8_mode == Utf8Mode::Replace`.
     pub(crate) utf8_replace: bool,
 }
@@ -50,8 +49,8 @@ pub(crate) struct CompileContext<'a> {
 pub(crate) struct ResolvedTarget {
     /// Parquet leaf column index.
     pub(crate) leaf: usize,
-    /// Decoded Arrow data type of this leaf (may be `Dictionary(K, V)`).
-    pub(crate) arrow_type: DataType,
+    /// Decoded type of this leaf (may be `Dictionary(K, V)`).
+    pub(crate) data_type: DataType,
     /// Lossy target conversion marker from `ParquetField::lossy()`, if any.
     pub(crate) lossy: Option<LossyTarget>,
 }
@@ -61,7 +60,7 @@ impl ResolvedTarget {
     /// wrapper to `V`.
     #[inline]
     pub(crate) fn value_type(&self) -> &DataType {
-        unwrap_dictionary_value(&self.arrow_type)
+        unwrap_dictionary_value(&self.data_type)
     }
 }
 
@@ -692,7 +691,7 @@ impl CompiledFilters {
                     projection,
                     evaluator,
                 } => {
-                    let resolved = resolve_projection(ctx.arrow_mapping, projection)?;
+                    let resolved = resolve_projection(ctx.mapping, projection)?;
                     compiled.push(CompiledFilter::Batch {
                         id,
                         projection: resolved,
@@ -799,7 +798,7 @@ pub(crate) fn resolve_target(
     ctx: &CompileContext<'_>,
     target: &ColumnTarget,
 ) -> Result<ResolvedTarget> {
-    let mapping = ctx.arrow_mapping;
+    let mapping = ctx.mapping;
     let leaf = match target {
         ColumnTarget::Leaf(idx) => {
             if mapping.field_for_leaf(*idx).is_none() {
@@ -931,7 +930,7 @@ pub(crate) fn resolve_target(
 
     Ok(ResolvedTarget {
         leaf,
-        arrow_type: leaf_field.data_type().clone(),
+        data_type: leaf_field.data_type().clone(),
         lossy: leaf_field.lossy(),
     })
 }

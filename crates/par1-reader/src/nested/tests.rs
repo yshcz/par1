@@ -31,12 +31,12 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rand::prelude::*;
 
 use super::{BatchBudget, NestedDecoder, NestedField, plan_rows};
+use crate::FileDecoderBuilder;
 use crate::column::{
     ChunkMeta, ChunkOptions, LeafBatch, LeafLevels, LeafShape, LevelCost, Limit, NestedLeafDecoder,
     PAGE_BYTES, ROW_END_BITS,
 };
 use crate::metadata::{OpenConfig, ReaderMetadata};
-use crate::{FileDecoderBuilder, Projection};
 
 /// The leaf of `optional group l (LIST) { repeated group list { optional
 /// int32 element; } }`: definition level 3, repetition level 1, elements
@@ -792,12 +792,7 @@ fn arrow_rs_file(batch: &RecordBatch) -> Bytes {
 
 /// The tree of field `index` of a read of `metadata`.
 fn nested_field(metadata: &ReaderMetadata, index: usize) -> NestedField {
-    let projected = crate::settings::resolve_projection(
-        metadata.leaf_mapping().arrow_mapping(),
-        &Projection::All,
-    )
-    .unwrap();
-    NestedField::new(&projected.fields()[index]).unwrap()
+    NestedField::new(&metadata.leaf_mapping().arrow_mapping().fields()[index]).unwrap()
 }
 
 /// The reader of field `index` of `file`, row group 0, as the decoder

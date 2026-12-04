@@ -97,7 +97,6 @@ impl SchemaMapping {
     }
 
     /// The leaf columns this mapping reads, in schema order.
-    #[cfg_attr(not(test), expect(dead_code))] // Used by the native projection path once callers migrate.
     pub(crate) fn leaves(&self) -> Vec<usize> {
         let mut leaves = Vec::new();
         for field in &self.fields {
@@ -116,7 +115,6 @@ impl SchemaMapping {
 
     /// The leaves under the Parquet path `parts` (a leaf or a group), in
     /// schema order.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn leaves_for_path(&self, parts: &[&str]) -> Vec<usize> {
         self.lookup.leaves_for_path(parts)
     }
@@ -129,7 +127,6 @@ impl SchemaMapping {
 
     /// The leaves under the Parquet fields (leaves or groups) of field id
     /// `id`, in schema order.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn leaves_for_field_id(&self, id: i32) -> Vec<usize> {
         self.lookup.leaves_for_field_id(id)
     }
@@ -142,7 +139,6 @@ impl SchemaMapping {
 
     /// The index in [`Self::schema`] of the top-level field leaf `leaf`
     /// belongs to; `None` when this mapping does not read it.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn root_for_leaf(&self, leaf: usize) -> Option<usize> {
         self.leaf_info.get(leaf)?.as_ref().map(|(_, root)| *root)
     }
@@ -156,7 +152,6 @@ impl SchemaMapping {
     /// out. The schema keeps its metadata.
     ///
     /// Fails on a leaf this mapping does not read.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn project_leaves(&self, leaves: &[usize]) -> Result<Self> {
         let mut selected = vec![false; self.leaf_info.len()];
         for &leaf in leaves {
@@ -184,7 +179,6 @@ impl SchemaMapping {
     /// The mapping of the top-level fields at the indices `roots` of
     /// [`Self::schema`], in schema order (the order of `roots` and repeats
     /// do not matter). Fails on an index out of range.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn project_roots(&self, roots: &[usize]) -> Result<Self> {
         let mut selected = vec![false; self.fields.len()];
         for &root in roots {
