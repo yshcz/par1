@@ -17,12 +17,12 @@ use super::compile::{
     PruningCapabilities, TypedPredicate, compile_column_predicate, find_struct_leaf,
     resolve_target,
 };
+use super::eval::ArrayEvaluator;
 use super::eval::{
     eval_array_evaluator, eval_batch_evaluator, eval_column_predicate, eval_dynamic_snapshot,
     extract_struct_leaf_and_nulls,
 };
 use super::*;
-use crate::arrow::{ArrayEvaluator, Filter as ArrowFilter};
 use crate::schema::{SchemaMapping, SchemaOptions, parquet_to_requested, parquet_to_schema};
 use crate::settings::Projection;
 
@@ -1092,14 +1092,13 @@ fn repeated_leaf_and_invalid_targets_rejected() {
             predicate: ColumnPredicate::IsNull,
             null_allowed: false,
         },
-        ArrowFilter::ColumnEval {
+        Filter::ColumnEval {
             target: ColumnTarget::Leaf(0),
             evaluator: Arc::new(Mod2Eval {
                 allow_null: false,
                 wrong_len: false,
             }),
-        }
-        .into(),
+        },
         Filter::DynamicColumn {
             target: ColumnTarget::Leaf(0),
             source: Arc::new(StubDynamic {
@@ -1168,6 +1167,18 @@ impl ArrayEvaluator for Mod2Eval {
                 }
             })
             .collect())
+    }
+
+    fn null_matches(&self) -> bool {
+        self.allow_null
+    }
+}
+
+impl IrColumnEvaluator for Mod2Eval {
+    fn evaluate(&self, values: &IrColumn, ty: &par1_ir::schema::DataType) -> Result<Bitmap> {
+        use par1_arrow::convert::{boolean_array_to_bitmap, column_to_arrow, type_to_arrow};
+        let arrow = column_to_arrow(values.clone_shared()?, &type_to_arrow(ty)?)?;
+        boolean_array_to_bitmap(&ArrayEvaluator::evaluate(self, arrow.as_ref())?)
     }
 
     fn null_matches(&self) -> bool {
@@ -1336,11 +1347,20 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     let compiled = CompiledFilters::compile(
         &ctx,
         &[
-            ArrowFilter::Batch {
+            Filter::Batch {
                 projection: Projection::names(["x"]),
-                evaluator: Arc::new(batch_ok),
-            }
-            .into(),
+                evaluator: Arc::new(move |batch: &IrBatch| {
+                    use par1_arrow::convert::{batch_to_arrow, boolean_array_to_bitmap};
+                    let columns = batch
+                        .columns()
+                        .iter()
+                        .map(IrColumn::clone_shared)
+                        .collect::<par1_ir::Result<_>>()?;
+                    let batch =
+                        IrBatch::new(Arc::clone(batch.schema_arc()), columns, batch.row_count())?;
+                    boolean_array_to_bitmap(&batch_ok(&batch_to_arrow(batch)?)?)
+                }),
+            },
             Filter::Column {
                 target: ColumnTarget::Name("x".into()),
                 predicate: ColumnPredicate::IsNotNull,
@@ -1350,14 +1370,13 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
                 target: ColumnTarget::Name("x".into()),
                 source: Arc::clone(&dyn_source) as Arc<dyn DynamicColumnFilter>,
             },
-            ArrowFilter::ColumnEval {
+            Filter::ColumnEval {
                 target: ColumnTarget::Name("x".into()),
                 evaluator: Arc::new(Mod2Eval {
                     allow_null: false,
                     wrong_len: false,
                 }),
-            }
-            .into(),
+            },
         ],
         FilterOrder::Fixed,
     )

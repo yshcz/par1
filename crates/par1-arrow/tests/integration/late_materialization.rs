@@ -17,6 +17,7 @@ use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use common::reference_eval::{ReferenceQuery, assert_batches_eq_exact, evaluate_file};
+use par1_arrow::reader::*;
 use par1_arrow::writer::{
     BloomFilterPosition, BloomFilterProperties, EnabledStatistics, ParquetWriter, WriterProperties,
     WriterVersion,
@@ -30,8 +31,6 @@ use par1_format::page_header::{
 };
 use par1_format::schema::ColumnPath;
 use par1_format::types::{BoundaryOrder, CompressionCodec, Encoding};
-use par1_reader::arrow::*;
-use par1_reader::io::IoHints;
 
 // ---------------------------------------------------------------------------
 // Recording ReadAt source and helper drivers
@@ -586,7 +585,7 @@ fn filter_first_limits_required_payload_to_last_needed_survivor() {
                             assert_eq!(req.row_group, Some(0));
                             if req.column == Some(1)
                                 && req.intent == IoIntent::Required
-                                && req.kind == par1_reader::io::RangeKind::DataPage
+                                && req.kind == RangeKind::DataPage
                             {
                                 required_pages.push(req.page.unwrap());
                             }
@@ -770,14 +769,14 @@ fn payload_lookahead_honors_survivor_budget_and_stages_pages_in_order() {
         let mut requests = Vec::new();
         decoder.drain_requests(&mut requests);
         assert!(requests.iter().any(|r| r.column == Some(1)
-            && r.kind == par1_reader::io::RangeKind::DictionaryPage
+            && r.kind == RangeKind::DictionaryPage
             && r.intent == IoIntent::Required));
         let optional: Vec<_> = requests
             .iter()
             .filter(|r| r.intent == IoIntent::Prefetch)
             .map(|r| {
                 assert_eq!(r.column, Some(1));
-                assert_eq!(r.kind, par1_reader::io::RangeKind::DataPage);
+                assert_eq!(r.kind, RangeKind::DataPage);
                 let ord = r.page.unwrap();
                 let p = &index.page_locations[ord as usize];
                 assert_eq!(

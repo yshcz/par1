@@ -10,14 +10,14 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
+use par1_arrow::reader::{
+    FileDecoderBuilder, OpenConfig, ParquetError, ReaderMetadata, SchemaOptions,
+};
 use par1_format::metadata::{MetadataOptions, ParquetMetaData, read_file_metadata, write_footer};
 use par1_format::page_header::{
     DataPageV1Header, PageHeaderOptions, PageKind, read_page_header, write_data_page_v1_header,
 };
 use par1_format::types::{Encoding as ParEncoding, LogicalType, SortOrder};
-use par1_reader::arrow::{
-    FileDecoderBuilder, OpenConfig, ParquetError, ReaderMetadata, SchemaOptions,
-};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::arrow_writer::ArrowWriterOptions;

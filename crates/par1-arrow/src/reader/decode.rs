@@ -2,17 +2,16 @@
 
 use std::{io, ops::Range, sync::Arc};
 
+use crate::convert::ArrowBatchConverter;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
-use par1_arrow::convert::ArrowBatchConverter;
 
 use super::{
     DecodeMetrics, FetchPolicy, Filter, FilterOrder, IoHints, IoRequest, MemoryUsage, OpenConfig,
     PollDecode, Projection, PruningOptions, ReadAt, ReaderMetadata, RequestId, Result,
     RowGroupReport, RowGroupSpec, VirtualColumn,
 };
-use crate as par1_reader;
 
 /// A caller-driven decoder yielding Arrow batches or independent row groups.
 #[derive(Debug)]
@@ -336,7 +335,7 @@ impl FileDecoderBuilder {
 
     /// Adds a filter; a row is returned if it passes every filter.
     pub fn with_filter(mut self, filter: Filter) -> Self {
-        self.native = self.native.with_filter(filter.into());
+        self.native = self.native.with_filter(filter.into_native());
         self
     }
 
@@ -344,7 +343,7 @@ impl FileDecoderBuilder {
     pub fn with_filters(mut self, filters: impl IntoIterator<Item = Filter>) -> Self {
         self.native = self
             .native
-            .with_filters(filters.into_iter().map(Into::into));
+            .with_filters(filters.into_iter().map(Filter::into_native));
         self
     }
 

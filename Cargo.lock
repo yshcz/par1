@@ -857,8 +857,11 @@ dependencies = [
  "par1-compat",
  "par1-format",
  "par1-ir",
+ "par1-kernel",
+ "par1-reader",
  "par1-writer",
  "parquet",
+ "rand",
 ]
 
 [[package]]

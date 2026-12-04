@@ -15,7 +15,7 @@ rust-version = { workspace = true }
 all-features = true
 
 [dependencies]
-par1-arrow = { workspace = true, features = ["ipc"] }
+par1-arrow = { workspace = true, optional = true }
 par1-compress = { workspace = true }
 par1-kernel = { workspace = true }
 par1-format = { workspace = true }
@@ -30,11 +30,13 @@ arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
 
 [features]
-default = ["writer", "reader", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
+default = ["arrow", "writer", "reader", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
+# Use Arrow arrays and schemas in the enabled reader and writer APIs.
+arrow = ["dep:par1-arrow", "par1-arrow/ipc"]
 # Enable the Parquet writer
-writer = ["dep:par1-writer", "par1-arrow/writer"]
+writer = ["dep:par1-writer", "par1-arrow?/writer"]
 # Enable the Parquet reader
-reader = ["dep:par1-reader"]
+reader = ["dep:par1-reader", "par1-arrow?/reader"]
 # Enable Snappy compression
 snap = ["par1-compress/snap", "par1-writer?/snap", "par1-reader?/snap", "par1-compat?/snap"]
 # Enable Brotli compression
@@ -52,7 +54,7 @@ flate2-zlib-rs = ["par1-compress/flate2-zlib-rs", "par1-writer?/flate2-zlib-rs",
 # Without it nothing depends on `parquet`. `parquet` is built with its
 # `encryption` feature, so that converting its writer properties returns an
 # error for encryption settings (par1 does not encrypt).
-compat = ["writer", "dep:par1-compat"]
+compat = ["writer", "arrow", "dep:par1-compat"]
 
 [lints]
 workspace = true

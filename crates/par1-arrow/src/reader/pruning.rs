@@ -1,12 +1,11 @@
 //! Arrow-typed statistics helpers.
 
+use crate::convert::column_to_arrow;
 use arrow_array::{ArrayRef, BooleanArray, UInt64Array};
 use arrow_schema::{DataType, FieldRef};
-use par1_arrow::convert::column_to_arrow;
 
 use super::{ParquetError, ReaderMetadata, Result};
-use crate::pruning as par1_reader;
-pub use par1_reader::{StatisticsTrustPolicy, check_bloom_filter};
+pub use par1_reader::pruning::{StatisticsTrustPolicy, check_bloom_filter};
 
 fn wrong_type() -> ParquetError {
     ParquetError::General("unexpected statistics type".to_owned())

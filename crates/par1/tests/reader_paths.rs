@@ -1,6 +1,6 @@
 //! The reader's public paths agree at the crate root and in its submodules.
 
-#![cfg(feature = "reader")]
+#![cfg(all(feature = "reader", feature = "arrow"))]
 
 use std::fs::File;
 

@@ -87,10 +87,9 @@ fn metadata_accepts_the_deepest_supported_group_schemas() {
 fn metadata_accepts_the_deepest_supported_group_schemas_inner() {
     use std::sync::Arc;
 
-    use par1_arrow::schema::embed_arrow_schema;
     use par1_format::metadata::{FileMetaData, ParquetMetaData};
 
-    use crate::arrow::ReaderMetadata;
+    use crate::metadata::ReaderMetadata;
 
     fn nested_structs(depth: usize, repetition: Repetition) -> SchemaDescriptor {
         let mut node = PrimitiveType::builder("leaf", Physical::INT32)
@@ -121,51 +120,20 @@ fn metadata_accepts_the_deepest_supported_group_schemas_inner() {
         };
         let metadata = open(None);
         assert_eq!(
-            metadata
-                .leaf_mapping()
-                .arrow_field_for_leaf(0)
-                .unwrap()
-                .name(),
+            metadata.leaf_mapping().field_for_leaf(0).unwrap().name(),
             "leaf"
         );
-        let requested = Arc::clone(metadata.arrow_schema());
-        let remapped = metadata
-            .with_requested_schema(Arc::clone(&requested))
-            .unwrap();
-        assert_eq!(remapped.arrow_schema(), &requested);
+        let requested = metadata.schema();
+        let remapped = metadata.with_requested_schema(requested).unwrap();
+        assert_eq!(remapped.schema(), requested);
 
-        let mut hint = (*requested).clone();
-        hint.metadata.insert("test_hint", "present");
-        let mut kv = None;
-        embed_arrow_schema(&hint, &mut kv);
-        let hinted = open(kv);
-        assert_eq!(hinted.arrow_schema().as_ref(), &hint);
+        let hint = par1_ir::schema::Schema::new_with_metadata(
+            requested.fields().to_vec(),
+            [("test_hint".into(), "present".into())],
+        );
+        let hinted = metadata.with_schema_hint(&hint).unwrap();
+        assert_eq!(hinted.schema().as_ref(), &hint);
     }
-}
-
-#[test]
-fn requested_union_is_invalid_input() {
-    use std::sync::Arc;
-
-    use arrow_schema::{DataType, Field, Schema, UnionFields, UnionMode};
-    use par1_format::errors::ParquetError;
-    use par1_format::metadata::{FileMetaData, ParquetMetaData};
-
-    use crate::arrow::ReaderMetadata;
-
-    let file = FileMetaData::new(2, 0, None, None, Arc::new(nested_schema()), None);
-    let parquet = Arc::new(ParquetMetaData::new(file, Arc::from([])));
-    let metadata = ReaderMetadata::try_new(parquet, 100, Default::default()).unwrap();
-    let union = UnionFields::try_new([0], [Field::new("value", DataType::Binary, false)]).unwrap();
-    let requested = Arc::new(Schema::new(vec![Field::new(
-        "b",
-        DataType::Union(union, UnionMode::Dense),
-        false,
-    )]));
-    let error = metadata.with_requested_schema(requested).unwrap_err();
-    assert!(
-        matches!(error, ParquetError::InvalidInput(message) if message.contains("cannot be read from Parquet"))
-    );
 }
 
 fn nested_schema() -> SchemaDescriptor {

@@ -14,6 +14,7 @@ rust-version = { workspace = true }
 par1-format = { workspace = true }
 par1-ir = { workspace = true }
 par1-writer = { workspace = true, optional = true }
+par1-reader = { workspace = true, optional = true }
 bytes = { version = "1.10", default-features = false, features = ["std"] }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
@@ -27,22 +28,29 @@ flatbuffers = { version = "25.2.10", default-features = false, optional = true }
 [features]
 # Embed an Arrow schema in written files and decode one embedded in a file
 # being read.
-default = ["ipc", "writer", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
+default = ["ipc", "reader", "writer", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
 ipc = ["dep:arrow-ipc", "dep:flatbuffers"]
+reader = ["dep:par1-reader"]
 writer = ["dep:par1-writer"]
-snap = ["par1-writer?/snap"]
-brotli = ["par1-writer?/brotli"]
-lz4 = ["par1-writer?/lz4"]
-zstd = ["par1-writer?/zstd"]
-flate2-rust_backend = ["par1-writer?/flate2-rust_backend"]
-flate2-zlib-rs = ["par1-writer?/flate2-zlib-rs"]
+snap = ["par1-writer?/snap", "par1-reader?/snap"]
+brotli = ["par1-writer?/brotli", "par1-reader?/brotli"]
+lz4 = ["par1-writer?/lz4", "par1-reader?/lz4"]
+zstd = ["par1-writer?/zstd", "par1-reader?/zstd"]
+flate2-rust_backend = ["par1-writer?/flate2-rust_backend", "par1-reader?/flate2-rust_backend"]
+flate2-zlib-rs = ["par1-writer?/flate2-zlib-rs", "par1-reader?/flate2-zlib-rs"]
 
 [dev-dependencies]
-parquet = { workspace = true, features = ["arrow"] }
+par1-kernel = { workspace = true }
+parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng"] }
 # Path-only (no version) so that `cargo package` strips it: `par1-compat`
 # depends on this crate, and a versioned dev-dependency would leave no
 # publish order.
 par1-compat = { path = "../par1-compat", default-features = false }
+
+[[test]]
+name = "integration"
+required-features = ["reader", "writer", "ipc", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
 
 [lints]
 workspace = true

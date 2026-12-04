@@ -19,8 +19,8 @@ use arrow_array::*;
 use arrow_buffer::{ArrowNativeType, BooleanBufferBuilder, NullBuffer, NullBufferBuilder, i256};
 use arrow_data::transform::MutableArrayData;
 use arrow_schema::{DataType, Field, Fields, IntervalUnit, Schema, SchemaRef};
+use par1_arrow::reader::*;
 use par1_format::errors::{ParquetError, Result};
-use par1_reader::arrow::*;
 
 type F16 = <Float16Type as ArrowPrimitiveType>::Native;
 

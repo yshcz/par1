@@ -27,7 +27,7 @@ par1-format = { version = "0.0.1", path = "./crates/par1-format" }
 par1-ir = { version = "0.0.1", path = "./crates/par1-ir" }
 par1-kernel = { version = "0.0.1", path = "./crates/par1-kernel" }
 par1-compress = { version = "0.0.1", path = "./crates/par1-compress", default-features = false }
-par1-arrow = { version = "0.0.1", path = "./crates/par1-arrow" }
+par1-arrow = { version = "0.0.1", path = "./crates/par1-arrow", default-features = false }
 par1-writer = { version = "0.0.1", path = "./crates/par1-writer", default-features = false }
 par1-reader = { version = "0.0.1", path = "./crates/par1-reader", default-features = false }
 par1-compat = { version = "0.0.1", path = "./crates/par1-compat", default-features = false }
