@@ -7,7 +7,7 @@ mod delta;
 pub(crate) mod input;
 pub(crate) mod stats;
 
-use par1_format::errors::{ParquetError, Result};
+use par1_format::errors::Result;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::Statistics;
 use par1_format::types::{ConvertedType, Encoding, LogicalType};
@@ -243,8 +243,7 @@ impl ByteArrayEncoder {
                         if let Some(hashes) = &mut self.hashes {
                             src.insert_valid(nulls, seg.offset, seg.len, hashes)?;
                         }
-                        Ok::<_, ParquetError>(())
-                    })?;
+                    });
                 }
             }
             Fallback::Length(encoder) => {
@@ -265,8 +264,7 @@ impl ByteArrayEncoder {
                             if let Some(hashes) = self.hashes.as_mut().filter(|_| bytes) {
                                 src.insert_valid(nulls, o, l, hashes)?;
                             }
-                            Ok::<_, ParquetError>(())
-                        })?;
+                        });
                     }
                 }
 

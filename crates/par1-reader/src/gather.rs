@@ -703,14 +703,11 @@ pub(crate) fn share_view_backing(column: IrColumn) -> Result<IrColumn> {
     }
     let (data, offset, len, nulls) = column.into_parts();
     let data = match data {
-        C::View { views, mut buffers } => {
-            for buffer in &mut buffers {
-                if matches!(buffer, Values::Owned(_)) {
-                    *buffer = std::mem::replace(buffer, Values::Owned(Vec::new())).into_shared();
-                }
-            }
-            C::View { views, buffers }
-        }
+        // Collecting into the same element type reuses the vector in place.
+        C::View { views, buffers } => C::View {
+            views,
+            buffers: buffers.into_iter().map(Values::into_shared).collect(),
+        },
         C::Struct(children) => C::Struct(
             children
                 .into_iter()

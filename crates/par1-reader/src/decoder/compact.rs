@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::{ColumnData as C, Offsets, Scalar, Values};
 use par1_ir::schema::{DataType as D, Field as IrField, Schema};
 use par1_ir::{IrBatch, IrColumn, IrNulls, Offset};
@@ -412,7 +413,6 @@ fn fold_dict_validity(keys: IrColumn, outer: IrNulls) -> Result<IrColumn> {
     let (data, offset, len, inner) = keys.into_parts();
     let validity = if let Some(inner) = inner {
         use par1_ir::bit::BitChunks;
-        use par1_ir::bitmap::BitBufferBuilder;
 
         // Gather already put both windows into output row order. Intersect
         // them word by word so validity lives only on the resulting keys.
@@ -443,8 +443,6 @@ fn remap_ir_keys<K: Scalar + Default + TryFrom<usize>>(
 where
     usize: TryFrom<K>,
 {
-    use par1_ir::bitmap::BitBufferBuilder;
-
     let mut keys = Vec::with_capacity(len);
     let mut valid = BitBufferBuilder::try_with_capacity(len)?;
     let mut nulls = 0;
@@ -741,8 +739,6 @@ fn offset_max(offsets: &Offsets) -> usize {
 
 #[cfg(test)]
 mod ir_tests {
-    use par1_ir::bitmap::BitBufferBuilder;
-
     use super::*;
 
     fn batch(ty: D, column: IrColumn) -> IrBatch {

@@ -49,22 +49,19 @@ impl ByteKind {
 }
 
 /// Calls `$body` with `$src` bound to the borrowed byte source.
-/// `?` and `return` exit the macro's result in every arm, not the caller.
 macro_rules! with_source {
     ($array:expr, $src:ident => $body:expr) => {{
-        (|| {
-            use $crate::column::dict_input::{downcast_keyed, is_keyed};
-            let array = $array;
-            if is_keyed(array) {
-                let keyed = downcast_keyed(array)?;
-                with_source!(@plain keyed.values, inner => {
-                    let $src = $crate::column::byte::input::Keyed::new(keyed, inner);
-                    $body
-                })
-            } else {
-                with_source!(@plain array, $src => $body)
-            }
-        })()
+        use $crate::column::dict_input::{downcast_keyed, is_keyed};
+        let array = $array;
+        if is_keyed(array) {
+            let keyed = downcast_keyed(array)?;
+            with_source!(@plain keyed.values, inner => {
+                let $src = $crate::column::byte::input::Keyed::new(keyed, inner);
+                $body
+            })
+        } else {
+            with_source!(@plain array, $src => $body)
+        }
     }};
     (@plain $array:expr, $src:ident => $body:expr) => {{
         use $crate::column::byte::input::{Offsets, Views};
@@ -83,11 +80,9 @@ macro_rules! with_source {
                 $body
             }
             ColumnData::View { views, buffers } => {
-                let views = window(views, array)?;
-                par1_kernel::plain::bytes::with_view_slices(buffers, |buffers| {
-                    let $src = Views::new(views, buffers);
-                    $body
-                })
+                let buffers = par1_kernel::plain::bytes::ViewSlices::new(buffers);
+                let $src = Views::new(window(views, array)?, &buffers);
+                $body
             }
             _ => return Err(invalid("byte array")),
         }

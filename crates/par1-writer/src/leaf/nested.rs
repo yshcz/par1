@@ -27,7 +27,6 @@ struct Frontier {
     def: Option<Arc<Vec<u8>>>,
     rep: Option<Arc<Vec<u8>>>,
     reach: Option<Arc<IrNulls>>,
-    entries: usize,
     /// Each entry, including one stopped above, is at its own physical slot.
     aligned: bool,
     level: u8,
@@ -45,7 +44,6 @@ impl Frontier {
             def: None,
             rep: None,
             reach: None,
-            entries: rows,
             aligned: true,
             level: 0,
             rep_level: 0,
@@ -58,6 +56,11 @@ impl Frontier {
 
     fn len(&self) -> usize {
         self.end - self.start
+    }
+
+    /// Entries in the level streams: one per row until a list repeats them.
+    fn entries(&self) -> usize {
+        self.rep.as_ref().map_or(self.rows, |rep| rep.len())
     }
 
     fn deeper(&self, by: u8) -> Result<u8> {
@@ -326,7 +329,6 @@ impl Frontier {
             def: def.map(Arc::new),
             rep: Some(Arc::new(rep)),
             reach,
-            entries: out_len,
             aligned: reached == out_len && reached == end - start,
             level,
             rep_level,
@@ -398,7 +400,7 @@ impl Frontier {
                         *d = if *d == REACHED { max_def } else { *d };
                     }
                 } else {
-                    self.def = Some(Arc::new(vec![max_def; self.entries]));
+                    self.def = Some(Arc::new(vec![max_def; self.entries()]));
                 }
             } else {
                 self.fill_reached([level, max_def], valid.expect("nulls in reached slots"));
@@ -556,24 +558,24 @@ fn fill_dense_reached(def: &mut [u8], bits: Mask<'_>, levels: [u8; 2]) {
 
 /// The loss of reached bits and, when necessary, their AND with validity.
 fn intersect(reach: Option<Mask<'_>>, valid: Mask<'_>) -> Result<(Option<IrNulls>, usize)> {
-    let mut bits = BitBufferBuilder::try_with_capacity(valid.len())?;
+    let len = valid.len();
+    let mut bits = BitBufferBuilder::try_with_capacity(len)?;
     let mut count = 0;
-    let valid_words = BitChunks::new(valid.bytes(), valid.offset(), valid.len());
+    let valid_words = BitChunks::new(valid.bytes(), valid.offset(), len);
     let reach_chunks = reach.map(|m| BitChunks::new(m.bytes(), m.offset(), m.len()));
     let reach_words = reach_chunks
         .iter()
         .flat_map(BitChunks::iter_padded)
         .chain(std::iter::repeat(u64::MAX));
-    for (at, (valid, reach)) in (0..valid.len())
+    for (at, (valid, reach)) in (0..len)
         .step_by(64)
         .zip(valid_words.iter_padded().zip(reach_words))
     {
-        let width = (valid_words.chunk_len() * 64 + valid_words.remainder_len() - at).min(64);
+        let width = (len - at).min(64);
         let kept = valid & reach & low_bits(width as u32);
         count += kept.count_ones() as usize;
         bits.append_word(kept, width);
     }
-    let len = valid.len();
     let lost = reach.map_or(len, |m| m.valid_count()) - count;
     let mask = (count != len)
         .then(|| IrNulls::new(Values::Owned(bits.into_vec()), 0, len, Some(len - count)))
@@ -649,8 +651,15 @@ fn visit(
     match (expected.data_type(), actual.data_type(), column.data()) {
         (D::Struct(e), D::Struct(a), C::Struct(children)) => {
             frontier.apply_struct(column, expected, !entries && expected.is_nullable())?;
-            for ((e, a), child) in e.iter().zip(a).zip(children) {
+            // The last child takes the frontier, so a sole or final leaf can
+            // rewrite its definition levels in place instead of copying them.
+            let mut fields = e.iter().zip(a).zip(children);
+            let last = fields.next_back();
+            for ((e, a), child) in fields {
                 visit(child, e, a, false, frontier.clone(), leaves)?;
+            }
+            if let Some(((e, a), child)) = last {
+                visit(child, e, a, false, frontier, leaves)?;
             }
         }
         (

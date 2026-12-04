@@ -5,7 +5,7 @@ use super::hash::{
     short_words_unchecked, view_inline_words,
 };
 use super::prefetch;
-use crate::plain::bytes::{Pairs, Spans, Window, check_offsets, check_pairs, with_view_slices};
+use crate::plain::bytes::{Pairs, Spans, ViewSlices, Window, check_offsets, check_pairs};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Offset;
 
@@ -694,9 +694,7 @@ impl ByteDictionary {
         buffers: &[impl AsRef<[u8]>],
         keys: &mut Vec<u32>,
     ) -> Result<()> {
-        with_view_slices(buffers, |slices| {
-            self.intern_view_slices(views, slices, keys)
-        })
+        self.intern_view_slices(views, &ViewSlices::new(buffers), keys)
     }
 
     /// Interns views using an already resolved table of backing slices.

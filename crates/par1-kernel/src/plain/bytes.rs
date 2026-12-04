@@ -496,28 +496,49 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8>(
     })
 }
 
-/// Borrows one stable byte slice per buffer for the duration of `f`.
-/// The table has its own lifetime independently of the payload slices.
-#[inline]
-pub fn with_view_slices<'data, T: AsRef<[u8]>, R>(
-    buffers: &'data [T],
-    f: impl FnOnce(&[&'data [u8]]) -> R,
-) -> R {
-    // A few dozen buffers are typical. Keep that table on the stack, but
-    // retain support for arbitrarily many buffers without copying payloads.
-    const INLINE_BUFFERS: usize = 32;
-    if buffers.is_empty() {
-        return f(&[]);
-    }
-    if buffers.len() <= INLINE_BUFFERS {
-        let mut slices = [&[][..]; INLINE_BUFFERS];
-        let slices = &mut slices[..buffers.len()];
-        for (slice, buffer) in slices.iter_mut().zip(buffers) {
-            *slice = buffer.as_ref();
+// A few dozen buffers are typical. Keep that table on the stack, but
+// retain support for arbitrarily many buffers without copying payloads.
+const INLINE_VIEW_BUFFERS: usize = 32;
+
+/// One stable byte slice per view buffer, each resolved once through
+/// `AsRef`. Dereferences to the slice table; the table borrows only the
+/// buffers, so payload slices outlive it.
+pub struct ViewSlices<'data> {
+    inline: [&'data [u8]; INLINE_VIEW_BUFFERS],
+    heap: Vec<&'data [u8]>,
+    len: usize,
+}
+
+impl<'data> ViewSlices<'data> {
+    /// Resolves each of `buffers` once.
+    #[inline]
+    pub fn new<T: AsRef<[u8]>>(buffers: &'data [T]) -> Self {
+        let mut table = Self {
+            inline: [&[]; INLINE_VIEW_BUFFERS],
+            heap: Vec::new(),
+            len: buffers.len(),
+        };
+        if buffers.len() <= INLINE_VIEW_BUFFERS {
+            for (slice, buffer) in table.inline.iter_mut().zip(buffers) {
+                *slice = buffer.as_ref();
+            }
+        } else {
+            table.heap = buffers.iter().map(AsRef::as_ref).collect();
         }
-        f(slices)
-    } else {
-        f(&buffers.iter().map(AsRef::as_ref).collect::<Vec<_>>())
+        table
+    }
+}
+
+impl<'data> std::ops::Deref for ViewSlices<'data> {
+    type Target = [&'data [u8]];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        if self.len <= INLINE_VIEW_BUFFERS {
+            &self.inline[..self.len]
+        } else {
+            &self.heap
+        }
     }
 }
 
@@ -707,9 +728,8 @@ mod tests {
             let view_bytes = view.to_le_bytes();
             let mut out = Vec::new();
             let mut acc = None;
-            with_view_slices(&buffers, |slices| {
-                encode_views(&[view], &view_bytes, slices, &mut out, Some(&mut acc));
-            });
+            let slices = ViewSlices::new(&buffers);
+            encode_views(&[view], &view_bytes, &slices, &mut out, Some(&mut acc));
             assert!(buffers.iter().all(|b| b.0.get() == 1));
             assert_eq!(decode(&out), [b"first storage".to_vec()]);
             let extrema = acc.unwrap();
