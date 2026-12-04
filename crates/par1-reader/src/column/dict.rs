@@ -777,7 +777,7 @@ impl<F: ValueDecoder> DictFamily<F> {
         // under a null struct, and the padding the assembly of a field adds
         // to a batch of none) hold key 0, which must select a value: the
         // inner family's default when the batch has no value of its own
-        let values = if nulls.is_none() && values.is_empty() {
+        let values = if len > 0 && nulls.is_none() && values.is_empty() {
             self.inner.nulls(1)?;
             Arc::new(self.inner.finish_ir(1, None)?.into_shared())
         } else {
