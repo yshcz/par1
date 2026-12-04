@@ -7,6 +7,67 @@ use par1_format::errors::{ParquetError, Result};
 
 use crate::buffers::{as_uninit, reserve};
 
+/// A bit-packed byte slice paired with any trailing slack bytes from the same
+/// backing stream.
+///
+/// By construction, [`Self::data`] is always the prefix
+/// `&self.stream()[..self.len()]`, so word-wide and SIMD unpackers can safely
+/// read into [`Self::stream`] past the end of [`Self::data`] without runtime
+/// pointer-equality checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitPackedSlice<'a> {
+    backing: &'a [u8],
+    data_len: usize,
+}
+
+impl<'a> BitPackedSlice<'a> {
+    /// Wraps `data` with no trailing overread slack.
+    #[inline(always)]
+    pub const fn new(data: &'a [u8]) -> Self {
+        Self {
+            backing: data,
+            data_len: data.len(),
+        }
+    }
+
+    /// Wraps the first `data_len` bytes of `backing` as the exact bit-packed
+    /// payload while keeping `backing` available for bounded word/SIMD reads.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `data_len > backing.len()`.
+    #[inline(always)]
+    pub const fn from_stream(backing: &'a [u8], data_len: usize) -> Self {
+        assert!(data_len <= backing.len(), "data_len exceeds backing stream");
+        Self { backing, data_len }
+    }
+
+    /// The exact bytes covering the bit-packed run (`&self.stream()[..self.len()]`).
+    #[inline(always)]
+    pub fn data(self) -> &'a [u8] {
+        &self.backing[..self.data_len]
+    }
+
+    /// The backing stream starting at the same address as [`Self::data`],
+    /// including any trailing slack bytes.
+    #[inline(always)]
+    pub const fn stream(self) -> &'a [u8] {
+        self.backing
+    }
+
+    /// Exact byte length of [`Self::data`].
+    #[inline(always)]
+    pub const fn len(self) -> usize {
+        self.data_len
+    }
+
+    /// Whether [`Self::data`] is empty.
+    #[inline(always)]
+    pub const fn is_empty(self) -> bool {
+        self.data_len == 0
+    }
+}
+
 /// The low `n` bits set, all 64 if `n >= 64`.
 #[inline(always)]
 pub fn low_bits(n: u32) -> u64 {
@@ -233,6 +294,19 @@ pub(crate) trait Lane: Copy {
         offset: usize,
         out: &mut [MaybeUninit<Self>],
     ) -> u32;
+
+    /// [`Self::unpack_uninit`] over a [`BitPackedSlice`]: a kernel may read
+    /// words of `slice.stream()` past `slice.data()`, using only the bits of
+    /// `slice.data()`.
+    #[inline]
+    fn unpack_stream_uninit<const MAX: bool>(
+        bit_width: u8,
+        slice: BitPackedSlice<'_>,
+        offset: usize,
+        out: &mut [MaybeUninit<Self>],
+    ) -> u32 {
+        Self::unpack_uninit::<MAX>(bit_width, slice.data(), offset, out)
+    }
 }
 
 /// [`Lane::unpack_uninit`] into initialized elements.
@@ -277,6 +351,64 @@ impl Lane for u32 {
             }
         )
     }
+
+    /// On x86_64 with AVX2, the whole groups of 32 values of up to
+    /// [`avx2::MAX_WIDTH`] bits unpack 8 at a time, with their maximum in
+    /// the same pass, when `slice.stream()` has the 16 bytes past them that
+    /// the loads read; the rest as [`Self::unpack_uninit`] does.
+    #[inline]
+    fn unpack_stream_uninit<const MAX: bool>(
+        bit_width: u8,
+        slice: BitPackedSlice<'_>,
+        offset: usize,
+        out: &mut [MaybeUninit<Self>],
+    ) -> u32 {
+        #[cfg(target_arch = "x86_64")]
+        if (1..=avx2::MAX_WIDTH).contains(&usize::from(bit_width)) {
+            return with_bit_width!(
+                bit_width,
+                [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25],
+                W => unpack_stream_w::<W, MAX>(slice, offset, out),
+                _ => Self::unpack_uninit::<MAX>(bit_width, slice.data(), offset, out)
+            );
+        }
+        Self::unpack_uninit::<MAX>(bit_width, slice.data(), offset, out)
+    }
+}
+
+/// [`Lane::unpack_stream_uninit`] of `u32` values at a bit width `W` of 1 to
+/// [`avx2::MAX_WIDTH`]: [`unpack_uninit_w`], with the whole groups unpacked
+/// by [`avx2::unpack_uninit`] when the CPU has AVX2 and `slice.stream()` has
+/// the bytes its loads read.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn unpack_stream_w<const W: usize, const MAX: bool>(
+    slice: BitPackedSlice<'_>,
+    offset: usize,
+    out: &mut [MaybeUninit<u32>],
+) -> u32 {
+    let data = slice.data();
+    let stream = slice.stream();
+    let w = Whole32::new::<W>(data, offset, out.len());
+    let (head_out, rest) = out.split_at_mut(w.head);
+    let (blocks, tail) = rest.split_at_mut(32 * w.groups);
+    let mut max = unpack_chunks_w::<W, u32, MAX>(data, offset, head_out);
+    if !blocks.is_empty() {
+        // The first group starts at value `offset + head`, a multiple of 8,
+        // at byte `(offset + head) / 8 * W` of `data`: `BitPackedSlice`
+        // guarantees `data` is the front of `stream`, so AVX2 overreads read
+        // only from `stream`.
+        let first = (offset + w.head) / 8 * W;
+        max = max.max(if avx2::unpacks(stream, first, W, blocks.len()) {
+            // SAFETY: AVX2 is available, and `stream` has the
+            // `blocks.len() / 8 * W` bytes of the groups from `first` on and
+            // 16 more.
+            unsafe { avx2::unpack_uninit::<W, MAX>(stream[first..].as_ptr(), blocks) }
+        } else {
+            unpack_groups_w::<W, u32, MAX>(&w, blocks)
+        });
+    }
+    max.max(unpack_chunks_w::<W, u32, MAX>(data, w.tail_offset, tail))
 }
 
 impl Lane for u8 {
@@ -412,7 +544,19 @@ fn unpack_uninit_w<const W: usize, T: Lane, const MAX: bool>(
     let w = Whole32::new::<W>(data, offset, out.len());
     let (head_out, rest) = out.split_at_mut(w.head);
     let (blocks, tail) = rest.split_at_mut(32 * w.groups);
-    let mut max = unpack_chunks_w::<W, T, MAX>(data, offset, head_out);
+    let max = unpack_chunks_w::<W, T, MAX>(data, offset, head_out);
+    let max = max.max(unpack_groups_w::<W, T, MAX>(&w, blocks));
+    max.max(unpack_chunks_w::<W, T, MAX>(data, w.tail_offset, tail))
+}
+
+/// Writes the `w.groups` whole groups of 32 values of `w` to `blocks`, of
+/// `32 * w.groups` elements, and returns their maximum if `MAX` (else 0).
+#[inline(always)]
+fn unpack_groups_w<const W: usize, T: Lane, const MAX: bool>(
+    w: &Whole32<'_>,
+    blocks: &mut [MaybeUninit<T>],
+) -> u32 {
+    debug_assert_eq!(blocks.len(), 32 * w.groups);
     for (dst, bytes) in blocks
         .as_chunks_mut::<32>()
         .0
@@ -421,6 +565,7 @@ fn unpack_uninit_w<const W: usize, T: Lane, const MAX: bool>(
     {
         unpack32_to::<W, T>(bytes, dst);
     }
+    let mut max = 0;
     if MAX {
         // In a pass of its own over the values written: kept out of the
         // unpacking, so that both loops vectorize
@@ -429,8 +574,7 @@ fn unpack_uninit_w<const W: usize, T: Lane, const MAX: bool>(
             max = max.max(unsafe { d.assume_init() }.to_u32());
         }
     }
-
-    max.max(unpack_chunks_w::<W, T, MAX>(data, w.tail_offset, tail))
+    max
 }
 
 /// How the values `offset..offset + n` of the `W`-bit values packed in a
@@ -542,6 +686,32 @@ pub fn unpack(
     n: usize,
     out: &mut Vec<u32>,
 ) -> Result<()> {
+    unpack_vec::<false>(bit_width, BitPackedSlice::new(data), offset, n, out).map(drop)
+}
+
+/// [`unpack`], which also returns the largest of the values appended (0 if
+/// `n` is 0), over a [`BitPackedSlice`] whose trailing slack words may be
+/// read past `slice.data()` for SIMD acceleration while only using the bits
+/// of the values in `slice.data()`.
+pub fn unpack_max_in_stream(
+    bit_width: u8,
+    slice: BitPackedSlice<'_>,
+    offset: usize,
+    n: usize,
+    out: &mut Vec<u32>,
+) -> Result<u32> {
+    unpack_vec::<true>(bit_width, slice, offset, n, out)
+}
+
+/// [`unpack_max_in_stream`], which returns the maximum only if `MAX` (else 0).
+#[inline]
+fn unpack_vec<const MAX: bool>(
+    bit_width: u8,
+    slice: BitPackedSlice<'_>,
+    offset: usize,
+    n: usize,
+    out: &mut Vec<u32>,
+) -> Result<u32> {
     if bit_width > 32 {
         return Err(ParquetError::General(format!(
             "invalid bit width {bit_width}"
@@ -552,20 +722,21 @@ pub fn unpack(
         .checked_add(n)
         .and_then(|end| packed_len(end, bit_width));
 
-    if end.is_none_or(|end| end > data.len()) {
+    if end.is_none_or(|end| end > slice.len()) {
         return Err(ParquetError::EOF(format!(
             "{n} bit-packed values from {offset} of {bit_width} bits overrun {} bytes",
-            data.len()
+            slice.len()
         )));
     }
 
     reserve(out, n)?;
     let len = out.len();
-    u32::unpack_uninit::<false>(bit_width, data, offset, &mut out.spare_capacity_mut()[..n]);
-    // SAFETY: `unpack_uninit` writes every element of the `n` after the first
-    // `len`, which the reserve made room for
+    let dst = &mut out.spare_capacity_mut()[..n];
+    let max = u32::unpack_stream_uninit::<MAX>(bit_width, slice, offset, dst);
+    // SAFETY: `unpack_stream_uninit` writes every element of the `n` after
+    // the first `len`, which the reserve made room for
     unsafe { out.set_len(len + n) };
-    Ok(())
+    Ok(max)
 }
 
 /// AVX2 unpacking of values of up to 25 bits, 8 at a time: the 4 bytes
@@ -580,6 +751,9 @@ pub(crate) mod avx2 {
         _mm256_set1_epi32, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srlv_epi32,
         _mm256_storeu_si256,
     };
+    use std::mem::MaybeUninit;
+
+    use crate::buffers::as_uninit;
 
     /// The widest values unpacked here, whose 4 bytes are within the 16
     /// loaded for their half.
@@ -668,20 +842,9 @@ pub(crate) mod avx2 {
     /// bytes of the values and 16 more.
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn unpack_max<const W: usize>(src: *const u8, block: &mut [u32]) -> u32 {
-        debug_assert!(block.len().is_multiple_of(8));
-        let out = block.as_mut_ptr();
-        let mut max = _mm256_setzero_si256();
-        // SAFETY: the caller's; value group `k` is `block[8 * k..8 * k + 8]`
-        unsafe {
-            for_each8::<W>(src, block.len() / 8, |k, v| {
-                max = _mm256_max_epu32(max, v);
-                _mm256_storeu_si256(out.add(8 * k).cast(), v);
-            });
-        }
-        let mut lanes = [0u32; 8];
-        // SAFETY: `lanes` is of 32 bytes
-        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), max) };
-        lanes.iter().fold(0, |m, &l| m.max(l))
+        // SAFETY: the caller's; `unpack_uninit` writes only initialized
+        // values
+        unsafe { unpack_uninit::<W, true>(src, as_uninit(block)) }
     }
 
     /// Writes the `out.len()` (a multiple of 8) values of `W` bits packed
@@ -692,14 +855,43 @@ pub(crate) mod avx2 {
     /// That of [`unpack_max`].
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn unpack_u32<const W: usize>(src: *const u8, out: &mut [u32]) {
+        // SAFETY: the caller's; `unpack_uninit` writes only initialized
+        // values
+        unsafe { unpack_uninit::<W, false>(src, as_uninit(out)) };
+    }
+
+    /// Writes the `out.len()` (a multiple of 8) values of `W` bits packed
+    /// from `src` on to `out`, every element of it, and returns their
+    /// maximum if `MAX` (else 0).
+    ///
+    /// # Safety
+    ///
+    /// That of [`unpack_max`].
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn unpack_uninit<const W: usize, const MAX: bool>(
+        src: *const u8,
+        out: &mut [MaybeUninit<u32>],
+    ) -> u32 {
         debug_assert!(out.len().is_multiple_of(8));
-        let dst = out.as_mut_ptr();
-        // SAFETY: the caller's; value group `k` is `out[8 * k..8 * k + 8]`
+        let dst = out.as_mut_ptr().cast::<u32>();
+        let mut max = _mm256_setzero_si256();
+        // SAFETY: the caller's; value group `k` is `out[8 * k..8 * k + 8]`,
+        // and `MaybeUninit<u32>` has the layout of `u32`
         unsafe {
             for_each8::<W>(src, out.len() / 8, |k, v| {
+                if MAX {
+                    max = _mm256_max_epu32(max, v);
+                }
                 _mm256_storeu_si256(dst.add(8 * k).cast(), v);
             });
         }
+        if !MAX {
+            return 0;
+        }
+        let mut lanes = [0u32; 8];
+        // SAFETY: `lanes` is of 32 bytes
+        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), max) };
+        lanes.iter().fold(0, |m, &l| m.max(l))
     }
 
     /// [`unpack_u32`] to 64-bit lanes.
@@ -857,6 +1049,101 @@ mod tests {
         let mut out = [7u8; 40];
         assert_eq!(unpack_into::<u8, true>(9, &[0xff; 9], 0, &mut out), 0);
         assert_eq!(out, [0; 40]);
+    }
+
+    /// Unpacking with the stream past the values, whose words a kernel may
+    /// read, gives the values and the maximum of unpacking without it, at
+    /// every width, start and length, and with 0 to 40 bytes after the
+    /// values (around the 16 that the AVX2 loads read past them). Bytes of
+    /// the stream past the values are set, so a value that took bits from
+    /// them would differ.
+    #[test]
+    fn unpack_in_stream_matches_reference() {
+        let mut rng = StdRng::seed_from_u64(5);
+        for bit_width in 0..=32u8 {
+            for _ in 0..or_miri(24, 2) {
+                let n = rng.random_range(0..or_miri(600, 120));
+                let offset = rng.random_range(0..64usize);
+                let bytes = packed_len(offset + n, bit_width).unwrap();
+                let slop = [0, 1, 15, 16, 17, 40][rng.random_range(0..6)];
+                let mut stream = random_bytes(&mut rng, bytes);
+                stream.extend(std::iter::repeat_n(0xff, slop));
+                let slice = BitPackedSlice::from_stream(&stream, bytes);
+                let data = slice.data();
+                let want: Vec<u32> = (offset..offset + n)
+                    .map(|i| reference(data, bit_width, i))
+                    .collect();
+                let want_max = want.iter().copied().max().unwrap_or(0);
+                let ctx = format!("w={bit_width} offset={offset} n={n} slop={slop}");
+
+                let mut out = vec![u32::MAX; n];
+                // SAFETY: `unpack_stream_uninit` writes only initialized values
+                let dst = unsafe { as_uninit(&mut out) };
+                let max = u32::unpack_stream_uninit::<true>(bit_width, slice, offset, dst);
+                assert_eq!(out, want, "{ctx}");
+                assert_eq!(max, want_max, "{ctx}");
+                out.fill(u32::MAX);
+                // SAFETY: as above
+                let dst = unsafe { as_uninit(&mut out) };
+                let max = u32::unpack_stream_uninit::<false>(bit_width, slice, offset, dst);
+                assert_eq!((out.as_slice(), max), (want.as_slice(), 0), "{ctx}");
+
+                let mut appended = vec![7];
+                let max = unpack_max_in_stream(bit_width, slice, offset, n, &mut appended).unwrap();
+                assert_eq!(appended[1..], want, "{ctx}");
+                assert_eq!(max, want_max, "{ctx}");
+                // Without slack (`BitPackedSlice::new(data)`), unpacking still matches.
+                let mut appended = Vec::new();
+                unpack_max_in_stream(
+                    bit_width,
+                    BitPackedSlice::new(data),
+                    offset,
+                    n,
+                    &mut appended,
+                )
+                .unwrap();
+                assert_eq!(appended, want, "{ctx}");
+            }
+        }
+
+        let mut out = Vec::new();
+        assert!(unpack_max_in_stream(33, BitPackedSlice::new(&[0; 8]), 0, 1, &mut out).is_err());
+        assert!(
+            unpack_max_in_stream(9, BitPackedSlice::from_stream(&[0; 40], 8), 0, 8, &mut out)
+                .is_err()
+        );
+        assert!(out.is_empty());
+    }
+
+    /// The AVX2 kernel against the portable one, whole groups of 8 at a time
+    /// from a byte, with exactly the 16 bytes past them it reads.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_unpack_uninit_matches_portable() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        fn check<const W: usize>(rng: &mut StdRng) {
+            for groups in [0, 1, 2, 3, 4, 31, 32, 33, 64] {
+                let n = 8 * groups;
+                let mut stream = random_bytes(rng, n / 8 * W);
+                stream.extend(std::iter::repeat_n(0xff, 16));
+                let want: Vec<u32> = (0..n).map(|i| reference(&stream, W as u8, i)).collect();
+                let mut out = vec![u32::MAX; n];
+                // SAFETY: AVX2 is available, `stream` has the `n / 8 * W`
+                // bytes of the values and 16 more, and `unpack_uninit`
+                // writes only initialized values
+                let max =
+                    unsafe { avx2::unpack_uninit::<W, true>(stream.as_ptr(), as_uninit(&mut out)) };
+                assert_eq!(out, want, "W={W} n={n}");
+                assert_eq!(max, want.iter().copied().max().unwrap_or(0), "W={W} n={n}");
+            }
+        }
+        let mut rng = StdRng::seed_from_u64(6);
+        macro_rules! all {
+            ($($w:literal)*) => { $(check::<$w>(&mut rng);)* };
+        }
+        all!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25);
     }
 
     #[test]

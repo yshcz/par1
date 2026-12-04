@@ -230,6 +230,33 @@ unsafe fn compact_word<T: Copy, O: Copy, const COPY: bool>(
         return unsafe { compact_exact(w, rows, dst, f) };
     }
 
+    // For 16-byte descriptors (e.g. Utf8View) with few contiguous runs, copy
+    // runs directly instead of 64 table-indexed moves.
+    if COPY && size_of::<T>() == 16 && size_of::<O>() == 16 && (w & !(w << 1)).count_ones() <= 8 {
+        let mut m = w;
+        let mut k = 0;
+        while m != 0 {
+            let start = m.trailing_zeros() as usize;
+            let shifted = m >> start;
+            let run = shifted.trailing_ones() as usize;
+            // SAFETY: `start + run <= 64`, `k + run <= 64`, `COPY` guarantees
+            // `f(v)` has the same bytes as `v` and `rows`/`dst` do not overlap.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    rows.as_ptr().add(start).cast::<u8>(),
+                    dst.add(k).cast::<u8>(),
+                    run * 16,
+                );
+            }
+            k += run;
+            if start + run >= 64 {
+                break;
+            }
+            m = (shifted >> run) << (start + run);
+        }
+        return k;
+    }
+
     // A shuffle per 4 values beats the table below for 4-byte values, but
     // not for 8-byte ones
     #[cfg(target_arch = "aarch64")]
@@ -573,5 +600,71 @@ pub(crate) mod tests {
         let mut unmasked = Vec::new();
         compact_into(&values[1..150], None, &mut unmasked, |v| v as i32);
         assert_eq!(unmasked, (1i32..150).collect::<Vec<_>>());
+    }
+
+    fn check_compaction_copy<const N: usize>(seed: u64) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        for _ in 0..or_miri(200, 12) {
+            let n = rng.random_range(or_miri(0..400, 128..260));
+            let shift = rng.random_range(0..64);
+            let valid = mixed_validity(&mut rng, n, shift);
+            let values: Vec<[u8; N]> = (0..n).map(|_| rng.random()).collect();
+            let bits = bitmap(&valid);
+            let offset = match rng.random_bool(0.5) {
+                true => shift.min(n),
+                false => rng.random_range(0..=n),
+            };
+            let len = rng.random_range(0..=n - offset);
+            let expected: Vec<[u8; N]> = (offset..offset + len)
+                .filter(|&i| valid[i])
+                .map(|i| values[i])
+                .collect();
+
+            let chunks = BitChunks::new(bits.as_slice(), offset, len);
+            let mut got = Vec::with_capacity(1 + expected.len());
+            got.push([9u8; N]);
+            let cap = got.capacity();
+            compact_copy_into(&values[offset..offset + len], &chunks, &mut got);
+            assert_eq!(got.capacity(), cap);
+            assert_eq!(got[0], [9u8; N]);
+            assert_eq!(&got[1..], expected);
+        }
+
+        // Long dense runs (including >= 64 elements with leading/trailing
+        // gaps and unaligned bit offsets) exercise the 16-byte run-copy path.
+        for offset in [0usize, 1, 7, 15, 31, 63] {
+            let total = offset + 220;
+            let mut valid = vec![false; total];
+            for b in &mut valid[offset + 10..offset + 90] {
+                *b = true;
+            }
+            for b in &mut valid[offset + 120..offset + 210] {
+                *b = true;
+            }
+            valid[offset + 100] = true;
+            let values: Vec<[u8; N]> = (0..total).map(|i| [(i & 0xFF) as u8; N]).collect();
+            let bits = bitmap(&valid);
+            let len = total - offset;
+            let chunks = BitChunks::new(bits.as_slice(), offset, len);
+            let expected: Vec<[u8; N]> = (offset..total)
+                .filter(|&i| valid[i])
+                .map(|i| values[i])
+                .collect();
+            let mut got = Vec::new();
+            compact_copy_into(&values[offset..total], &chunks, &mut got);
+            assert_eq!(got, expected, "N={N} offset={offset}");
+        }
+    }
+
+    #[test]
+    fn compaction_copy_matches_reference() {
+        check_compaction_copy::<1>(101);
+        check_compaction_copy::<2>(102);
+        check_compaction_copy::<4>(104);
+        check_compaction_copy::<8>(108);
+        check_compaction_copy::<9>(109);
+        check_compaction_copy::<12>(112);
+        check_compaction_copy::<16>(116);
+        check_compaction_copy::<32>(132);
     }
 }

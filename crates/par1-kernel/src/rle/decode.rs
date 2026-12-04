@@ -32,7 +32,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::UnalignedBitChunk;
 use par1_ir::bitmap::BitBufferBuilder;
 
-use crate::bitpack::{Lane, low_bits};
+use crate::bitpack::{BitPackedSlice, Lane, low_bits};
 use crate::buffers::reserve;
 
 /// The next values of a hybrid stream, as handed out by [`HybridDecoder::next_run`].
@@ -50,12 +50,15 @@ pub enum Run<'a> {
     /// at the decoder's bit width (at least 1) each, as [`crate::bitpack::unpack`]
     /// reads them.
     ///
-    /// `offset` is below 8, so at bit width 1 `data` is a bitmap and `offset` a
-    /// bit offset into it. `data` holds exactly the bytes up to the last value's
-    /// last bit: `ceil((offset + len) * bit_width / 8)`.
+    /// `offset` is below 8, so at bit width 1 `data.data()` is a bitmap and
+    /// `offset` a bit offset into it. `data.data()` holds exactly the bytes up
+    /// to the last value's last bit (`ceil((offset + len) * bit_width / 8)`),
+    /// while `data.stream()` carries any trailing slack bytes from the same
+    /// input stream for SIMD overreads.
     BitPacked {
-        /// The packed bytes, starting at the group of 8 values holding the first.
-        data: &'a [u8],
+        /// The packed bytes (plus trailing stream slack), starting at the group
+        /// of 8 values holding the first.
+        data: BitPackedSlice<'a>,
         /// The position of the first value in `data`.
         offset: usize,
         /// The number of values, at least 1.
@@ -300,16 +303,11 @@ impl<'a> HybridDecoder<'a> {
     /// next run if the current one is exhausted, or `None` at the end of the
     /// stream.
     ///
-    /// A `max` of 0 is an error, so that `None` always means the end.
-    pub fn next_run(&mut self, max: usize) -> Result<Option<Run<'a>>> {
-        Ok(self.next_run_in_stream(max)?.map(|(run, _)| run))
-    }
-
-    /// [`Self::next_run`], with the bytes of the stream from the start of the
-    /// `data` of a bit-packed run on (empty for an RLE run), of which `data`
-    /// is the front: words can be read from them past the end of `data`.
+    /// A `max` of 0 is an error, so that `None` always means the end. For a
+    /// [`Run::BitPacked`] run, `data` carries both the exact run slice and any
+    /// trailing slack bytes from the input stream.
     #[inline(always)]
-    pub(crate) fn next_run_in_stream(&mut self, max: usize) -> Result<Option<(Run<'a>, &'a [u8])>> {
+    pub fn next_run(&mut self, max: usize) -> Result<Option<Run<'a>>> {
         if max == 0 {
             return Err(ParquetError::InvalidInput(
                 "next run of at most 0 values".to_string(),
@@ -324,7 +322,7 @@ impl<'a> HybridDecoder<'a> {
                     value: self.rle_value,
                     len,
                 };
-                return Ok(Some((run, &[])));
+                return Ok(Some(run));
             }
 
             if self.packed_left > 0 {
@@ -333,16 +331,16 @@ impl<'a> HybridDecoder<'a> {
                 let pos = self.packed_pos;
 
                 // In bounds and without overflow: the bits of the run's values are
-                // all in `packed`, whose length in bits fits in `usize`
+                // all in `packed`, whose length in bits fits in `usize`.
                 let start = pos / 8 * w;
                 let end = ((pos + len) * w).div_ceil(8);
-                let data = self
-                    .packed
-                    .get(start..end)
-                    .ok_or_else(|| eof("a bit-packed run ends"))?;
+                if end > self.packed.len() {
+                    return Err(eof("a bit-packed run ends"));
+                }
 
-                // `packed` is the front of `packed_stream`
-                let stream = self.packed_stream.get(start..).unwrap_or_default();
+                // `packed` is the front of `packed_stream`, so `start <= end <= packed.len() <= packed_stream.len()`.
+                let stream = &self.packed_stream[start..];
+                let data = BitPackedSlice::from_stream(stream, end - start);
                 self.packed_pos += len;
                 self.packed_left -= len;
                 let run = Run::BitPacked {
@@ -350,7 +348,7 @@ impl<'a> HybridDecoder<'a> {
                     offset: pos % 8,
                     len,
                 };
-                return Ok(Some((run, stream)));
+                return Ok(Some(run));
             }
 
             if !self.load_run()? {
@@ -362,7 +360,7 @@ impl<'a> HybridDecoder<'a> {
     /// Consumes the next `n` values, of bit width 1, handing them to `to` in
     /// order, as runs of one value and as bits of the stream.
     ///
-    /// [`Self::next_run_in_stream`] in one loop over the run headers, which
+    /// [`Self::next_run`] in one loop over the run headers, which
     /// keeps the position in the stream in registers: the levels of a column
     /// with scattered nulls are mostly short runs.
     ///
@@ -383,12 +381,12 @@ impl<'a> HybridDecoder<'a> {
         let mut left = n;
         // The rest of a run already started
         while left > 0 && (self.rle_left > 0 || self.packed_left > 0) {
-            let Some((run, stream)) = self.next_run_in_stream(left)? else {
+            let Some(run) = self.next_run(left)? else {
                 return Err(eof_values(n));
             };
             match run {
                 Run::Rle { value, len } => to.fill(value != 0, len),
-                Run::BitPacked { offset, len, .. } => to.bits(stream, offset, len),
+                Run::BitPacked { data, offset, len } => to.bits(data.stream(), offset, len),
             }
             left -= run.len();
         }
@@ -555,7 +553,7 @@ impl<'a> HybridDecoder<'a> {
                     max = max.max(value);
                 }
                 Run::BitPacked { data, offset, .. } => {
-                    let m = T::unpack_uninit::<MAX>(self.bit_width, data, offset, d);
+                    let m = T::unpack_stream_uninit::<MAX>(self.bit_width, data, offset, d);
                     max = max.max(m);
                 }
             }
@@ -599,9 +597,10 @@ impl<'a> HybridDecoder<'a> {
                     ones += if value != 0 { len } else { 0 };
                 }
                 Run::BitPacked { data, offset, len } => {
-                    // `data` holds the `ceil((offset + len) / 8)` bytes both need
-                    out.append_packed_range(offset..offset + len, data);
-                    ones += UnalignedBitChunk::new(data, offset, len).count_ones();
+                    // `data.data()` holds the `ceil((offset + len) / 8)` bytes both need
+                    let bytes = data.data();
+                    out.append_packed_range(offset..offset + len, bytes);
+                    ones += UnalignedBitChunk::new(bytes, offset, len).count_ones();
                 }
             }
 
@@ -703,7 +702,7 @@ pub(crate) mod tests {
                         Some(data.len()),
                         crate::bitpack::packed_len(offset + len, bit_width)
                     );
-                    crate::bitpack::unpack(bit_width, data, offset, len, &mut out).unwrap();
+                    crate::bitpack::unpack(bit_width, data.data(), offset, len, &mut out).unwrap();
                 }
             }
         }
@@ -1384,8 +1383,14 @@ pub(crate) mod tests {
                                 }
                                 Run::BitPacked { data, offset, len } => {
                                     assert!(bit_width > 0);
-                                    crate::bitpack::unpack(bit_width, data, offset, len, &mut got)
-                                        .unwrap();
+                                    crate::bitpack::unpack(
+                                        bit_width,
+                                        data.data(),
+                                        offset,
+                                        len,
+                                        &mut got,
+                                    )
+                                    .unwrap();
                                 }
                             }
                         }
@@ -1451,8 +1456,7 @@ pub(crate) mod tests {
         assert!(HybridDecoder::dictionary_indices(&[33, 2, 5]).is_err());
     }
 
-    /// Contract A: on every error the outputs are as they were, and no count
-    /// panics.
+    /// On every error the outputs remain unchanged, and no count panics.
     #[test]
     fn errors_leave_outputs_unchanged() {
         let data = encoded(&[1, 2, 3, 4, 5, 6, 7, 0, 7, 7, 7], 3);

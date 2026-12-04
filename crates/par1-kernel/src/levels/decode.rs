@@ -230,7 +230,7 @@ impl<'a> LevelDecoder<'a> {
         let bit_width = decoder.bit_width();
         let mut left = n;
         while left > 0 {
-            let Some((run, stream)) = decoder.next_run_in_stream(left)? else {
+            let Some(run) = decoder.next_run(left)? else {
                 return Err(eof(left));
             };
 
@@ -243,15 +243,16 @@ impl<'a> LevelDecoder<'a> {
                     f(Piece::Const(value == u32::from(max), len));
                 }
                 // Levels of 1 bit cannot exceed the maximum of 1
-                Run::BitPacked { offset, len, .. } if bit_width == 1 => {
-                    f(Piece::Bits(stream, offset, len));
+                Run::BitPacked { data, offset, len } if bit_width == 1 => {
+                    f(Piece::Bits(data.stream(), offset, len));
                 }
                 Run::BitPacked { data, offset, len } => {
+                    let bytes = data.data();
                     let mut done = 0;
                     while done < len {
                         let k = (len - done).min(BLOCK);
                         let levels = &mut block[..k];
-                        let top = unpack_into::<u8, true>(bit_width, data, offset + done, levels);
+                        let top = unpack_into::<u8, true>(bit_width, bytes, offset + done, levels);
                         if top > u32::from(max) {
                             return Err(level_error(top, max));
                         }
