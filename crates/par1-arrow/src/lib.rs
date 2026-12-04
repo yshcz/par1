@@ -8,6 +8,7 @@
 //! - [`dict_input`]: Arrow `DictionaryArray` and `RunArray` normalization and
 //!   dictionary remapping caches.
 
+pub mod convert;
 pub mod dict_input;
 pub mod leaf;
 pub mod nested;
@@ -15,10 +16,9 @@ pub mod schema;
 #[cfg(feature = "writer")]
 pub mod writer;
 
-#[cfg(any(test, feature = "writer"))]
 mod arrow_to_ir;
-#[cfg(test)]
-mod convert;
+
+pub use arrow_to_ir::{schema_from_arrow, type_from_arrow_checked};
 
 pub use leaf::LeafColumn;
 pub use nested::Levels;

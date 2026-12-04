@@ -5,7 +5,6 @@ pub(crate) mod depth;
 pub mod read;
 pub mod write;
 
-#[cfg(test)]
 #[path = "../reader/schema.rs"]
 pub(crate) mod native_schema;
 
