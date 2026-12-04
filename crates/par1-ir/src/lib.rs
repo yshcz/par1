@@ -43,6 +43,7 @@ pub mod levels;
 pub mod mask;
 pub mod offset;
 pub mod schema;
+mod storage;
 
 pub use batch::IrBatch;
 pub use bitmap::Bitmap;
