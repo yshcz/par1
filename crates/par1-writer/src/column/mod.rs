@@ -571,22 +571,18 @@ fn value_encoder(
         ))
     };
 
-    let (values, _) = keyed_values(data_type);
+    let native_type = par1_arrow::type_from_arrow_checked(data_type)?;
+    let (values, _) = dict_input::keyed_values(&native_type);
     let mut encoder: Box<dyn ValueEncoder> = match (ByteKind::of(values), descr.physical_type()) {
         (Some(_), PhysicalType::BYTE_ARRAY) => Box::new(ByteArrayEncoder::try_new(descr, props)?),
         (Some(_), _) => return Err(nyi()),
-        (None, PhysicalType::BOOLEAN) if *values == DataType::Boolean => {
+        (None, PhysicalType::BOOLEAN) if *values == par1_ir::schema::DataType::Boolean => {
             Box::new(BoolEncoder::try_new(descr, props)?)
         }
         (None, PhysicalType::FIXED_LEN_BYTE_ARRAY) => {
             Box::new(FlbaEncoder::try_new(data_type, descr, props).ok_or_else(nyi)?)
         }
-        (None, _) => primitive::try_new(
-            &par1_arrow::type_from_arrow_checked(data_type)?,
-            descr,
-            props,
-        )
-        .ok_or_else(nyi)?,
+        (None, _) => primitive::try_new(&native_type, descr, props).ok_or_else(nyi)?,
     };
 
     if let Some(hashes) = ChunkHashes::try_new(props, descr.path())? {

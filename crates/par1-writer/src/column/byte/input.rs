@@ -1,18 +1,18 @@
-//! Borrowed access to the values of Arrow byte arrays, and the loops over runs
+//! Borrowed access to the values of byte arrays, and the loops over runs
 //! of valid values that plan, intern, PLAIN-encode and find the min / max of
 //! them. Every loop takes a whole run, so there is no per-value dispatch.
 
-use arrow_array::types::UInt32Type;
-use arrow_array::{Array, BinaryViewArray, DictionaryArray, GenericByteArray, StringViewArray};
-use arrow_buffer::bit_chunk_iterator::BitChunks;
-use arrow_buffer::{Buffer, NullBuffer, ToByteSlice};
-use arrow_schema::DataType;
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::Mask;
+use par1_ir::bit::BitChunks;
+use par1_ir::column::Values;
+use par1_ir::schema::DataType;
 
 use super::super::bloom::ChunkHashes;
+use super::super::dict_input::{KeyedInput, Remap};
 pub(crate) use super::super::dictionary::Limits;
-use crate::column::mask_window;
-use par1_arrow::dict_input::Remap;
+use super::super::input::validity;
+use crate::column::input::mask_window;
 use par1_kernel::dict::ByteDictionary;
 use par1_kernel::plain::bytes::{
     self, check_array_offsets, encode_min_max, encode_pairs, encode_pairs_min_max, encode_views,
@@ -23,7 +23,7 @@ use par1_kernel::validity::{prefix_with_values, valid_runs};
 /// Bytes of the PLAIN length prefix of each value.
 pub(crate) const LEN_PREFIX: usize = 4;
 
-/// Arrow types read by the byte array encoder.
+/// Types read by the byte array encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ByteKind {
     Utf8,
@@ -48,105 +48,53 @@ impl ByteKind {
     }
 }
 
-impl ByteKind {
-    /// The kind of `array`, or an error if it is not a byte array.
-    pub(crate) fn of_array(array: &dyn Array) -> Result<Self> {
-        Self::of(array.data_type()).ok_or_else(|| {
-            ParquetError::InvalidInput(format!(
-                "Incompatible type: column expects byte array values, got {}",
-                array.data_type()
-            ))
-        })
-    }
-}
-
-fn downcast<T: 'static>(array: &dyn Array, kind: ByteKind) -> Result<&T> {
-    super::super::values::downcast(array, format_args!("{kind:?}"))
-}
-
-/// Calls `$body` with `$src` bound to the [`ByteSource`] of `$array`, a
-/// byte array or a dictionary array of byte arrays (see [`Keyed`]),
-/// returning an error if the array has another type.
+/// Calls `$body` with `$src` bound to the borrowed byte source.
 macro_rules! with_source {
     ($array:expr, $src:ident => $body:expr) => {{
-        let array: &dyn arrow_array::Array = $array;
-        match array.as_any().downcast_ref::<arrow_array::DictionaryArray<arrow_array::types::UInt32Type>>() {
-            Some(keyed) => {
-                let values = keyed.values().as_ref();
-                let kind = $crate::column::byte::input::ByteKind::of_array(values)?;
-                with_source!(@kind kind, values, inner => {
-                    let $src = $crate::column::byte::input::Keyed::new(keyed, inner);
-                    $body
-                })
-            }
-            None => {
-                let kind = $crate::column::byte::input::ByteKind::of_array(array)?;
-                with_source!(@kind kind, array, $src => $body)
-            }
+        use $crate::column::dict_input::{downcast_keyed, is_keyed};
+        let array = $array;
+        if is_keyed(array) {
+            let keyed = downcast_keyed(array)?;
+            with_source!(@plain keyed.values, inner => {
+                let $src = $crate::column::byte::input::Keyed::new(keyed, inner);
+                $body
+            })
+        } else {
+            with_source!(@plain array, $src => $body)
         }
     }};
-    (@kind $kind:expr, $array:expr, $src:ident => $body:expr) => {{
-        use arrow_array::types::{GenericBinaryType, GenericStringType};
-        use $crate::column::byte::input::{ByteKind, Offsets, Views, downcast_bytes, downcast_view};
-        let kind: ByteKind = $kind;
-        let array: &dyn arrow_array::Array = $array;
-        match kind {
-            ByteKind::Utf8 => {
-                let a = downcast_bytes::<GenericStringType<i32>>(array, kind)?;
-                let $src = Offsets::new(a.value_offsets(), a.value_data());
+    (@plain $array:expr, $src:ident => $body:expr) => {{
+        use $crate::column::byte::input::{Offsets, Views};
+        use $crate::column::input::{invalid, window};
+        use par1_ir::column::{ColumnData, Offsets as IrOffsets};
+        let array = $array;
+        let start = array.offset();
+        let end = start + array.len();
+        match array.data() {
+            ColumnData::Binary { offsets: IrOffsets::I32(offsets), values } => {
+                let $src = Offsets::new(&offsets.as_slice()?[start..=end], values.bytes());
                 $body
             }
-            ByteKind::LargeUtf8 => {
-                let a = downcast_bytes::<GenericStringType<i64>>(array, kind)?;
-                let $src = Offsets::new(a.value_offsets(), a.value_data());
+            ColumnData::Binary { offsets: IrOffsets::I64(offsets), values } => {
+                let $src = Offsets::new(&offsets.as_slice()?[start..=end], values.bytes());
                 $body
             }
-            ByteKind::Binary => {
-                let a = downcast_bytes::<GenericBinaryType<i32>>(array, kind)?;
-                let $src = Offsets::new(a.value_offsets(), a.value_data());
+            ColumnData::View { views, buffers } => {
+                let $src = Views::new(window(views, array)?, buffers);
                 $body
             }
-            ByteKind::LargeBinary => {
-                let a = downcast_bytes::<GenericBinaryType<i64>>(array, kind)?;
-                let $src = Offsets::new(a.value_offsets(), a.value_data());
-                $body
-            }
-            ByteKind::Utf8View | ByteKind::BinaryView => {
-                let (views, buffers) = downcast_view(array, kind)?;
-                let $src = Views::new(views, buffers);
-                $body
-            }
+            _ => return Err(invalid("byte array")),
         }
     }};
 }
 pub(crate) use with_source;
-
-pub(crate) fn downcast_bytes<T: arrow_array::types::ByteArrayType>(
-    array: &dyn Array,
-    kind: ByteKind,
-) -> Result<&GenericByteArray<T>> {
-    downcast::<GenericByteArray<T>>(array, kind)
-}
-
-pub(crate) fn downcast_view(array: &dyn Array, kind: ByteKind) -> Result<(&[u128], &[Buffer])> {
-    Ok(match kind {
-        ByteKind::Utf8View => {
-            let a = downcast::<StringViewArray>(array, kind)?;
-            (a.views(), a.data_buffers())
-        }
-        _ => {
-            let a = downcast::<BinaryViewArray>(array, kind)?;
-            (a.views(), a.data_buffers())
-        }
-    })
-}
 
 /// The values of a byte array. Indices are rows of the array.
 pub(crate) trait ByteSource<'a>: Copy {
     /// Checks that every value of an array of `len` rows with validity
     /// `nulls` lies within the array's buffers, and that every valid value
     /// fits a PLAIN length.
-    fn validate(&self, len: usize, nulls: Option<&NullBuffer>) -> Result<()>;
+    fn validate(&self, len: usize, nulls: Option<Mask<'_>>) -> Result<()>;
 
     /// Total length of the values `start..end`.
     fn data_len(&self, start: usize, end: usize) -> usize;
@@ -162,7 +110,7 @@ pub(crate) trait ByteSource<'a>: Copy {
     fn intern_valid(
         &self,
         dict: &mut ByteDictionary,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         keys: &mut Vec<u32>,
@@ -174,7 +122,7 @@ pub(crate) trait ByteSource<'a>: Copy {
     fn plan_intern(
         &self,
         dict: &mut ByteDictionary,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         offset: usize,
         limits: Limits,
         keys: &mut Vec<u32>,
@@ -205,7 +153,7 @@ pub(crate) trait ByteSource<'a>: Copy {
     /// rows have nulls.
     fn encode_valid(
         &self,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         out: &mut Vec<u8>,
@@ -217,7 +165,7 @@ pub(crate) trait ByteSource<'a>: Copy {
     /// `hashes`. `nulls` is the array's validity if these rows have nulls.
     fn insert_valid(
         &self,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         hashes: &mut ChunkHashes,
@@ -245,7 +193,7 @@ pub(crate) struct Gather {
 /// Every row is written and the position advances by its validity bit, so the cost
 /// does not depend on how the nulls are spread.
 fn compact<T: Copy + Default>(
-    nulls: &NullBuffer,
+    nulls: Mask<'_>,
     start: usize,
     len: usize,
     out: &mut Vec<T>,
@@ -253,7 +201,7 @@ fn compact<T: Copy + Default>(
 ) {
     out.clear();
     out.resize(len, T::default());
-    let chunks = BitChunks::new(nulls.validity(), nulls.offset() + start, len);
+    let chunks = BitChunks::new(nulls.bytes(), nulls.offset() + start, len);
     let words = chunks.iter().map(|w| (w, 64));
     let last = (chunks.remainder_bits(), chunks.remainder_len());
     let (mut k, mut row) = (0, 0);
@@ -299,7 +247,7 @@ impl<'a, O: par1_ir::Offset> Offsets<'a, O> {
 }
 
 impl<'a, O: par1_ir::Offset> ByteSource<'a> for Offsets<'a, O> {
-    fn validate(&self, len: usize, nulls: Option<&NullBuffer>) -> Result<()> {
+    fn validate(&self, len: usize, nulls: Option<Mask<'_>>) -> Result<()> {
         let offsets = self.offsets.get(..len + 1).ok_or_else(|| {
             ParquetError::General("byte array offsets shorter than the array".to_string())
         })?;
@@ -342,7 +290,7 @@ impl<'a, O: par1_ir::Offset> ByteSource<'a> for Offsets<'a, O> {
     fn intern_valid(
         &self,
         dict: &mut ByteDictionary,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         keys: &mut Vec<u32>,
@@ -388,7 +336,7 @@ impl<'a, O: par1_ir::Offset> ByteSource<'a> for Offsets<'a, O> {
 
     fn encode_valid(
         &self,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         out: &mut Vec<u8>,
@@ -441,7 +389,7 @@ impl<O: par1_ir::Offset> Offsets<'_, O> {
     /// they do not fit `u32`.
     pub(super) fn gather_pairs(
         &self,
-        nulls: &NullBuffer,
+        nulls: Mask<'_>,
         start: usize,
         len: usize,
         pairs: &mut Vec<[u32; 2]>,
@@ -462,17 +410,18 @@ pub(crate) struct Views<'a> {
     pub(super) views: &'a [u128],
     /// `views` as bytes, where inline values live.
     view_bytes: &'a [u8],
-    buffers: &'a [Buffer],
+    buffers: &'a [Values<u8>],
 }
 
 /// Values up to this many bytes are stored in the view.
 const MAX_INLINE: usize = 12;
 
 impl<'a> Views<'a> {
-    pub(crate) fn new(views: &'a [u128], buffers: &'a [Buffer]) -> Self {
+    pub(crate) fn new(views: &'a [u128], buffers: &'a [Values<u8>]) -> Self {
         Self {
             views,
-            view_bytes: views.to_byte_slice(),
+            // SAFETY: u128 contains only initialized bytes, and u8 has alignment 1.
+            view_bytes: unsafe { views.align_to::<u8>() }.1,
             buffers,
         }
     }
@@ -484,7 +433,7 @@ impl<'a> Views<'a> {
 }
 
 impl<'a> ByteSource<'a> for Views<'a> {
-    fn validate(&self, len: usize, _nulls: Option<&NullBuffer>) -> Result<()> {
+    fn validate(&self, len: usize, _nulls: Option<Mask<'_>>) -> Result<()> {
         let views = self.views.get(..len).ok_or_else(|| {
             ParquetError::General("byte views shorter than the array".to_string())
         })?;
@@ -493,9 +442,11 @@ impl<'a> ByteSource<'a> for Views<'a> {
             len <= MAX_INLINE || {
                 let buffer = (v >> 64) as u32 as usize;
                 let offset = (v >> 96) as u32 as usize;
-                self.buffers
-                    .get(buffer)
-                    .is_some_and(|b| offset + len <= b.len())
+                self.buffers.get(buffer).is_some_and(|b| {
+                    offset
+                        .checked_add(len)
+                        .is_some_and(|end| end <= b.bytes().len())
+                })
             }
         });
 
@@ -536,14 +487,14 @@ impl<'a> ByteSource<'a> for Views<'a> {
         } else {
             let buffer = (view >> 64) as u32 as usize;
             let offset = (view >> 96) as u32 as usize;
-            &self.buffers[buffer][offset..offset + len]
+            &self.buffers[buffer].bytes()[offset..offset + len]
         }
     }
 
     fn intern_valid(
         &self,
         dict: &mut ByteDictionary,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         keys: &mut Vec<u32>,
@@ -577,7 +528,7 @@ impl<'a> ByteSource<'a> for Views<'a> {
 
     fn encode_valid(
         &self,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         out: &mut Vec<u8>,
@@ -603,7 +554,7 @@ impl<'a> ByteSource<'a> for Views<'a> {
 /// in one buffer.
 fn encode_each<'a, S: ByteSource<'a>>(
     src: &S,
-    nulls: Option<&NullBuffer>,
+    nulls: Option<Mask<'_>>,
     start: usize,
     len: usize,
     out: &mut Vec<u8>,
@@ -632,20 +583,20 @@ fn encode_each<'a, S: ByteSource<'a>>(
     Ok(())
 }
 
-/// The values of a dictionary array (see [`dict_input`](par1_arrow::dict_input)):
+/// The values of a dictionary array (see dictionary input):
 /// the entries of `values` that its keys refer to.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Keyed<'a, S> {
-    array: &'a DictionaryArray<UInt32Type>,
+    array: KeyedInput<'a>,
     keys: &'a [u32],
     pub(super) values: S,
 }
 
 impl<'a, S> Keyed<'a, S> {
-    pub(crate) fn new(array: &'a DictionaryArray<UInt32Type>, values: S) -> Self {
+    pub(crate) fn new(array: KeyedInput<'a>, values: S) -> Self {
         Self {
             array,
-            keys: array.keys().values(),
+            keys: array.keys,
             values,
         }
     }
@@ -653,9 +604,9 @@ impl<'a, S> Keyed<'a, S> {
 
 impl<'a, S: ByteSource<'a>> ByteSource<'a> for Keyed<'a, S> {
     /// The keys were checked when the leaf was made; the entries are.
-    fn validate(&self, _len: usize, _nulls: Option<&NullBuffer>) -> Result<()> {
-        let entries = self.array.values();
-        self.values.validate(entries.len(), entries.nulls())
+    fn validate(&self, _len: usize, _nulls: Option<Mask<'_>>) -> Result<()> {
+        let entries = self.array.values;
+        self.values.validate(entries.len(), validity(entries))
     }
 
     fn data_len(&self, start: usize, end: usize) -> usize {
@@ -687,7 +638,7 @@ impl<'a, S: ByteSource<'a>> ByteSource<'a> for Keyed<'a, S> {
     fn intern_valid(
         &self,
         dict: &mut ByteDictionary,
-        _nulls: Option<&NullBuffer>,
+        _nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         keys: &mut Vec<u32>,
@@ -708,7 +659,7 @@ impl<'a, S: ByteSource<'a>> ByteSource<'a> for Keyed<'a, S> {
     fn plan_intern(
         &self,
         dict: &mut ByteDictionary,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         offset: usize,
         limits: Limits,
         keys: &mut Vec<u32>,
@@ -775,7 +726,7 @@ impl<'a, S: ByteSource<'a>> ByteSource<'a> for Keyed<'a, S> {
 
     fn encode_valid(
         &self,
-        nulls: Option<&NullBuffer>,
+        nulls: Option<Mask<'_>>,
         start: usize,
         len: usize,
         out: &mut Vec<u8>,
@@ -799,7 +750,7 @@ pub(crate) struct Planned {
 /// before a value that does not fit includes the nulls in front of it.
 pub(crate) fn plan<'a, S: ByteSource<'a>>(
     src: &S,
-    nulls: Option<&NullBuffer>,
+    nulls: Option<Mask<'_>>,
     offset: usize,
     limits: Limits,
 ) -> Result<Planned> {
@@ -845,7 +796,22 @@ pub(crate) fn plan<'a, S: ByteSource<'a>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{BinaryArray, StringArray, StringViewArray};
+    use arrow_array::{Array, BinaryArray, StringArray, StringViewArray};
+    use par1_ir::buffer::SharedBuffer;
+
+    fn mask(array: &dyn Array) -> Option<Mask<'_>> {
+        array.nulls().filter(|n| n.null_count() != 0).map(|n| {
+            Mask::with_valid(n.validity(), n.offset(), n.len(), n.len() - n.null_count()).unwrap()
+        })
+    }
+
+    fn view_buffers(views: &StringViewArray) -> Vec<Values<u8>> {
+        views
+            .data_buffers()
+            .iter()
+            .map(|b| Values::Shared(SharedBuffer::from(b.as_slice().to_vec())))
+            .collect()
+    }
     use rand::prelude::*;
 
     /// Reference planner: one value at a time.
@@ -899,7 +865,7 @@ mod tests {
                 .map(String::as_str)
                 .collect();
 
-            let nulls = array.nulls().filter(|n| n.null_count() > 0);
+            let nulls = mask(&array);
 
             let src = Offsets::new(array.value_offsets(), array.value_data());
             let mut dict = ByteDictionary::new();
@@ -914,10 +880,11 @@ mod tests {
 
             let mut view_dict = ByteDictionary::new();
             let mut view_keys = Vec::new();
-            let vsrc = Views::new(views.views(), views.data_buffers());
+            let buffers = view_buffers(&views);
+            let vsrc = Views::new(views.views(), &buffers);
             vsrc.intern_valid(
                 &mut view_dict,
-                views.nulls().filter(|n| n.null_count() > 0),
+                mask(&views),
                 0,
                 len,
                 &mut view_keys,
@@ -984,9 +951,10 @@ mod tests {
 
             let expected = reference(&lens[offset..], limits);
             let src = Offsets::new(array.value_offsets(), array.value_data());
-            assert_eq!(plan(&src, array.nulls(), offset, limits).unwrap(), expected);
-            let src = Views::new(views.views(), views.data_buffers());
-            assert_eq!(plan(&src, views.nulls(), offset, limits).unwrap(), expected);
+            assert_eq!(plan(&src, mask(&array), offset, limits).unwrap(), expected);
+            let buffers = view_buffers(&views);
+            let src = Views::new(views.views(), &buffers);
+            assert_eq!(plan(&src, mask(&views), offset, limits).unwrap(), expected);
         }
     }
 }

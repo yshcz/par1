@@ -7,22 +7,22 @@ mod delta;
 pub(crate) mod input;
 pub(crate) mod stats;
 
-use arrow_array::DictionaryArray;
-use arrow_array::types::UInt32Type;
 use par1_format::errors::Result;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::Statistics;
 use par1_format::types::{ConvertedType, Encoding, LogicalType};
+use par1_ir::Mask;
 
-use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
+use super::dict_input::Cached;
 use super::dictionary::{AbandonPolicy, Dictionary};
+use super::input::{dictionary_values, validity};
 use super::values::{Decision, PageStats, Step, ValueEncoder, ValuesPage};
+use super::{PreparedInput, Segment};
 use crate::properties::{EnabledStatistics, WriterProperties};
 use crate::stats::{IndexOrder, bytes_greater};
 use delta::{DeltaSource, Fallback};
 use input::{ByteSource, Gather, LEN_PREFIX, Limits, plan, with_source};
-use par1_arrow::dict_input::Cached;
 use par1_kernel::dict::ByteDictionary;
 use par1_kernel::plain::bytes::PLAIN_SLACK;
 use par1_kernel::stats::{Extremes, prefix_key};
@@ -60,7 +60,7 @@ pub(crate) struct ByteArrayEncoder {
     extrema: KeyExtrema,
     chunk_min_max: ByteMinMax,
     gather: Gather,
-    /// The Arrow dictionary whose entries [`ValueEncoder::check_array`] checked last.
+    /// The input dictionary whose entries [`ValueEncoder::check_array`] checked last.
     checked_entries: Cached,
     hashes: Option<Box<ChunkHashes>>,
 }
@@ -102,7 +102,7 @@ impl ByteArrayEncoder {
     fn step_with<'a, S: DeltaSource<'a>>(
         &mut self,
         src: &S,
-        nulls: Option<&arrow_buffer::NullBuffer>,
+        nulls: Option<Mask<'_>>,
         offset: usize,
         rows: usize,
         force: bool,
@@ -167,7 +167,7 @@ impl ByteArrayEncoder {
     fn delta_step<'a, S: DeltaSource<'a>>(
         &mut self,
         src: &S,
-        nulls: Option<&arrow_buffer::NullBuffer>,
+        nulls: Option<Mask<'_>>,
         offset: usize,
         rows: usize,
         force: bool,
@@ -236,8 +236,8 @@ impl ByteArrayEncoder {
                 out.reserve(self.page_bytes + PLAIN_SLACK);
 
                 for seg in segments {
-                    let nulls = seg.array.nulls().filter(|_| seg.nulls > 0);
-                    with_source!(seg.array.as_ref(), src => {
+                    let nulls = validity(seg.array.native()?).filter(|_| seg.nulls > 0);
+                    with_source!(seg.array.native()?, src => {
                         let acc = want_stats.then_some(&mut acc);
                         src.encode_valid(nulls, seg.offset, seg.len, out, acc, &mut self.gather)?;
                         if let Some(hashes) = &mut self.hashes {
@@ -251,9 +251,9 @@ impl ByteArrayEncoder {
 
                 for bytes in [false, true] {
                     for seg in segments {
-                        let nulls = seg.array.nulls().filter(|_| seg.nulls > 0);
+                        let nulls = validity(seg.array.native()?).filter(|_| seg.nulls > 0);
 
-                        with_source!(seg.array.as_ref(), src => {
+                        with_source!(seg.array.native()?, src => {
                             let (o, l) = (seg.offset, seg.len);
                             src.put_length(encoder, out, bytes, nulls, o, l, &mut self.gather)?;
 
@@ -303,19 +303,21 @@ impl ByteArrayEncoder {
 
 impl ValueEncoder for ByteArrayEncoder {
     /// The entries of a dictionary are checked once while the input shares it.
-    fn check_array(&mut self, array: &super::PreparedInput) -> Result<()> {
-        let array = array.as_ref();
-        let Some(keyed) = array.as_any().downcast_ref::<DictionaryArray<UInt32Type>>() else {
-            return with_source!(array, src => src.validate(array.len(), array.nulls()));
-        };
+    fn uses_native_input(&self) -> bool {
+        true
+    }
 
-        let entries = keyed.values().as_ref();
+    fn check_array(&mut self, array: &PreparedInput) -> Result<()> {
+        let array = array.native()?;
+        let Some(entries) = dictionary_values(array) else {
+            return with_source!(array, src => src.validate(array.len(), validity(array)));
+        };
 
         if self.checked_entries.is_of(entries) {
             return Ok(());
         }
 
-        let result = with_source!(entries, src => src.validate(entries.len(), entries.nulls()));
+        let result = with_source!(entries, src => src.validate(entries.len(), validity(entries)));
 
         if result.is_err() {
             self.checked_entries.clear();
@@ -330,13 +332,13 @@ impl ValueEncoder for ByteArrayEncoder {
 
     fn step(
         &mut self,
-        array: &super::PreparedInput,
+        array: &PreparedInput,
         offset: usize,
         rows: usize,
         force: bool,
     ) -> Result<Step> {
-        let array = array.as_ref();
-        let nulls = array.nulls();
+        let array = array.native()?;
+        let nulls = validity(array);
         with_source!(array, src => self.step_with(&src, nulls, offset, rows, force))
     }
 
@@ -875,7 +877,16 @@ mod tests {
             .map(|i| (i % 3 != 0).then(|| format!("v{i:02}-{}", "x".repeat(i % 13))))
             .collect();
 
-        let array: ArrayRef = Arc::new(StringArray::from(values));
+        let arrow: ArrayRef = Arc::new(StringArray::from(values));
+        let native = Arc::new(
+            par1_arrow::InputAdapter::default()
+                .column(arrow.as_ref())
+                .unwrap(),
+        );
+        let array = super::PreparedInput {
+            arrow,
+            native: Some(Arc::clone(&native)),
+        };
 
         for encoding in [
             Encoding::PLAIN,
@@ -889,17 +900,7 @@ mod tests {
 
             for (offset, len) in [(0, 2), (1, 3), (5, 30), (0, 39)] {
                 let mut e = super::ByteArrayEncoder::try_new(&descr, &props).unwrap();
-                let Step::Took { rows, values } = e
-                    .step(
-                        &super::super::PreparedInput {
-                            arrow: Arc::clone(&array),
-                            native: None,
-                        },
-                        offset,
-                        len,
-                        false,
-                    )
-                    .unwrap()
+                let Step::Took { rows, values } = e.step(&array, offset, len, false).unwrap()
                 else {
                     panic!("{encoding}: no rows taken");
                 };
@@ -908,16 +909,13 @@ mod tests {
                 assert_eq!(
                     values,
                     (offset..offset + len)
-                        .filter(|&i| array.is_valid(i))
+                        .filter(|&i| super::validity(&native).is_none_or(|mask| mask.is_valid(i)))
                         .count()
                 );
                 let nulls = len - values;
 
                 let segment = Segment {
-                    array: super::super::PreparedInput {
-                        arrow: Arc::clone(&array),
-                        native: None,
-                    },
+                    array: array.clone(),
                     offset,
                     len,
                     nulls,
