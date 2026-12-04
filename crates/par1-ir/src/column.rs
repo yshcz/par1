@@ -377,7 +377,13 @@ impl IrColumn {
         })
     }
 
-    pub(crate) fn validate_layout(&self, data_type: &DataType) -> Result<()> {
+    /// Checks that the storage, including nested children, matches the type.
+    /// This does not validate element contents such as offsets or keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for storage that does not match `data_type`.
+    pub fn validate_layout(&self, data_type: &DataType) -> Result<()> {
         use ColumnData as C;
         use DataType as T;
         use Offsets::{I32, I64};
