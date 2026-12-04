@@ -39,7 +39,7 @@ use par1_ir::bitmap::BitBufferBuilder;
 use par1_kernel::levels::nested::{RepDecoder, SlotLevels, check_nesting, count_ge, slot_bits};
 use par1_kernel::levels::{LevelDecoder, count_eq, mask};
 
-use super::page::{DataHeader, DataKind, PageBuffer, PageMetrics, Pages, SparsePage, v2_levels};
+use super::page::{DataHeader, DataKind, PageMetrics, Pages, PinnedPage, SparsePage, v2_levels};
 use super::value::{
     Batch, Dictionary, PageCtx, Slots, ValueDecoder, Values, known, next_data_page, rest, values_of,
 };
@@ -236,14 +236,17 @@ pub(super) trait NestedLeafDecode: Send {
     fn ahead_buffer(&self) -> (usize, usize);
 }
 
-/// A data page loaded; see `flat_leaf::DataPage` for why the decoders may
-/// borrow `buffer`, the last field, with the `'static` lifetime (the same
-/// conditions hold here: the decoders are dropped first, are only replaced
-/// by clones taken from this same page, and no slice leaves the struct).
-struct LeafPage<F: ValueDecoder> {
+/// Decoders pinned inside a [`LeafPage`] alongside its backing [`PageBuffer`].
+struct LeafDecoders<F: ValueDecoder> {
     rep: RepDecoder<'static>,
     def: LevelDecoder<'static>,
     values: Values<'static, F::Encoded<'static>, F::Other<'static>>,
+}
+
+/// A data page loaded with its decoders pinned to its backing [`PageBuffer`]
+/// via [`PinnedPage`] so decoders always drop before the buffer.
+struct LeafPage<F: ValueDecoder> {
+    pinned: PinnedPage<LeafDecoders<F>>,
     /// The levels of the page not decoded yet.
     levels_left: usize,
     /// The levels of the page decoded ahead whose values are not read yet.
@@ -263,7 +266,6 @@ struct LeafPage<F: ValueDecoder> {
     /// Whether this page carries validated `OffsetIndex` bounds, so its final
     /// row can close at the end of the page without reading the next page.
     row_bounded: bool,
-    buffer: PageBuffer,
 }
 
 /// Where a row whole in the buffer ends: the position of the level after
@@ -766,71 +768,75 @@ impl<F: ValueDecoder> NestedLeaf<F> {
     /// The data page `header`, loaded.
     fn load(&mut self, header: &DataHeader) -> Result<LeafPage<F>> {
         let buffer = self.pages.body(&header.body)?;
-        // SAFETY: see `LeafPage`: `buffer` moves into the `LeafPage` that
-        // holds every decoder built from `data`
-        let data: &'static [u8] = unsafe { &*std::ptr::from_ref::<[u8]>(buffer.as_slice()) };
+        let body = match self.pages.decompresses(&header.body) {
+            true => buffer.capacity().max(buffer.len()),
+            false => 0,
+        };
         let (max_def, max_rep) = (self.shape.max_def, self.shape.max_rep());
         let encoding = |max: u8, code| match max {
             0 => Ok(Encoding::RLE),
             _ => known(code),
         };
+        let mut values_start = 0usize;
+        // SAFETY: `RepDecoder`, `LevelDecoder`, and `values_of` only store
+        // slices borrowed from `data` within `LeafDecoders`, never leaking the
+        // `'static` reference.
+        let pinned = unsafe {
+            PinnedPage::try_new(buffer, |data| {
+                let (rep, def, start) = match header.kind {
+                    DataKind::V1 {
+                        num_values,
+                        def_level_encoding,
+                        rep_level_encoding,
+                    } => {
+                        let n = num_values as usize;
+                        let rep_encoding = encoding(max_rep, rep_level_encoding)?;
+                        let (rep, after) = RepDecoder::v1(rep_encoding, data, max_rep, n)?;
+                        let def_encoding = encoding(max_def, def_level_encoding)?;
+                        let (def, after) = LevelDecoder::v1(def_encoding, after, max_def, n)?;
+                        (rep, def, data.len() - after.len())
+                    }
+                    DataKind::V2 {
+                        rep_levels_len,
+                        def_levels_len,
+                        ..
+                    } => {
+                        let (rep, def, end) = v2_levels(data, rep_levels_len, def_levels_len)?;
+                        (
+                            RepDecoder::rle(rep, max_rep)?,
+                            LevelDecoder::rle(def, max_def)?,
+                            end,
+                        )
+                    }
+                };
 
-        let (rep, def, values_start) = match header.kind {
-            DataKind::V1 {
-                num_values,
-                def_level_encoding,
-                rep_level_encoding,
-            } => {
-                let n = num_values as usize;
-                let rep_encoding = encoding(max_rep, rep_level_encoding)?;
-                let (rep, after) = RepDecoder::v1(rep_encoding, data, max_rep, n)?;
-                let def_encoding = encoding(max_def, def_level_encoding)?;
-                let (def, after) = LevelDecoder::v1(def_encoding, after, max_def, n)?;
-                (rep, def, data.len() - after.len())
-            }
-            DataKind::V2 {
-                rep_levels_len,
-                def_levels_len,
-                ..
-            } => {
-                let (rep, def, end) = v2_levels(data, rep_levels_len, def_levels_len)?;
-                (
-                    RepDecoder::rle(rep, max_rep)?,
-                    LevelDecoder::rle(def, max_def)?,
-                    end,
-                )
-            }
+                // Every indexed/sparse page of a repeated column must begin at
+                // a row boundary (`rep[0] == 0`); reject broken writers (e.g.
+                // mid-list continuation pages) before corrupting list offsets.
+                if max_rep > 0 && header.location.is_some() && header.rows > 0 {
+                    let mut first = Vec::with_capacity(1);
+                    rep.clone().decode(1, &mut first)?;
+                    if let Some(&r) = first.first().filter(|&&r| r != 0) {
+                        return Err(not_a_row_start(r));
+                    }
+                }
+
+                values_start = start;
+                let values = values_of(
+                    &self.family,
+                    header.encoding,
+                    rest(data, start),
+                    &mut self.dictionary,
+                    &mut self.pages,
+                )?;
+                Ok::<_, ParquetError>(LeafDecoders { rep, def, values })
+            })?
         };
-
-        // Every indexed/sparse page of a repeated column must begin at a row
-        // boundary (`rep[0] == 0`); reject broken writers (e.g. mid-list
-        // continuation pages) before corrupting list offsets.
-        if max_rep > 0 && header.location.is_some() && header.rows > 0 {
-            let mut first = Vec::with_capacity(1);
-            rep.clone().decode(1, &mut first)?;
-            if let Some(&r) = first.first().filter(|&&r| r != 0) {
-                return Err(not_a_row_start(r));
-            }
-        }
-
-        let values = values_of(
-            &self.family,
-            header.encoding,
-            rest(data, values_start),
-            &mut self.dictionary,
-            &mut self.pages,
-        )?;
         let id = self.next_id;
         self.next_id += 1;
-        let body = match self.pages.decompresses(&header.body) {
-            true => buffer.capacity().max(buffer.len()),
-            false => 0,
-        };
         let row_bounded = header.location.is_some();
         Ok(LeafPage {
-            rep,
-            def,
-            values,
+            pinned,
             levels_left: header.rows,
             buffered: 0,
             first: self.stream,
@@ -839,7 +845,6 @@ impl<F: ValueDecoder> NestedLeaf<F> {
             id,
             held: PAGE_BYTES + body as u64,
             row_bounded,
-            buffer,
         })
     }
 
@@ -929,8 +934,9 @@ impl<F: ValueDecoder> NestedLeaf<F> {
         };
         let k = page.levels_left.min(SCAN_BLOCK);
         let at = ahead.rep.len();
-        page.rep.decode(k, &mut ahead.rep)?;
-        page.def.decode(k, &mut ahead.def)?;
+        let decoders = page.pinned.get_mut();
+        decoders.rep.decode(k, &mut ahead.rep)?;
+        decoders.def.decode(k, &mut ahead.def)?;
         let rep = ahead.rep.get(at..).unwrap_or_default();
         let def = ahead.def.get(at..).unwrap_or_default();
         if *fresh && let Some(&first) = rep.first().filter(|&&r| r != 0) {
@@ -1102,7 +1108,8 @@ impl<F: ValueDecoder> NestedLeaf<F> {
                 false => {
                     let values = count_eq(def, self.shape.max_def);
                     if values > 0 {
-                        self.family.skip(&mut page.values, values)?;
+                        self.family
+                            .skip(&mut page.pinned.get_mut().values, values)?;
                     }
                     values
                 }
@@ -1213,18 +1220,19 @@ impl<F: ValueDecoder> NestedLeaf<F> {
             let Some(page) = self.loaded.front_mut() else {
                 return Ok((starts, false));
             };
+            let decoders = page.pinned.get_mut();
             if fresh {
                 let mut first = Vec::new();
-                page.rep.clone().decode(1, &mut first)?;
+                decoders.rep.clone().decode(1, &mut first)?;
                 if let Some(&r) = first.first().filter(|&&r| r != 0) {
                     return Err(not_a_row_start(r));
                 }
             }
-            let skip = page.rep.skip_rows(rows - starts, page.levels_left)?;
+            let skip = decoders.rep.skip_rows(rows - starts, page.levels_left)?;
             starts += skip.rows;
-            let values = page.def.count_max(skip.levels)?;
+            let values = decoders.def.count_max(skip.levels)?;
             if values > 0 {
-                self.family.skip(&mut page.values, values)?;
+                self.family.skip(&mut decoders.values, values)?;
             }
             page.levels_left -= skip.levels;
             self.stream += skip.levels as u64;
@@ -1324,7 +1332,7 @@ impl<F: ValueDecoder> NestedLeaf<F> {
             };
             let at = ahead.def.len();
             if max_def > 0 {
-                page.def.decode(take, &mut ahead.def)?;
+                page.pinned.get_mut().def.decode(take, &mut ahead.def)?;
             }
             let def = ahead.def.get(at..).unwrap_or_default();
             at_max += take_values(page, take, def, shape, family, batch, scratch)?;
@@ -1388,12 +1396,13 @@ impl<F: ValueDecoder> NestedLeaf<F> {
                 break;
             };
             let take = (n - rows).min(page.levels_left);
+            let decoders = page.pinned.get_mut();
             let values = match self.shape.max_def {
                 0 => take,
-                _ => page.def.count_max(take)?,
+                _ => decoders.def.count_max(take)?,
             };
             if values > 0 {
-                self.family.skip(&mut page.values, values)?;
+                self.family.skip(&mut decoders.values, values)?;
             }
             page.levels_left -= take;
             rows += take;
@@ -1447,14 +1456,15 @@ fn take_values<F: ValueDecoder>(
     }
     family.reserve(slots)?;
     batch.reserve(slots)?;
+    let (decoders, buffer) = page.pinned.split_mut();
     let ctx = PageCtx {
-        buffer: &page.buffer,
+        buffer,
         values_start: page.values_start,
         id: page.id,
         rows_left: page.buffered + page.levels_left,
     };
     if valid == slots {
-        let t = family.dense(&mut page.values, &ctx, slots)?;
+        let t = family.dense(&mut decoders.values, &ctx, slots)?;
         if t < slots {
             return Err(too_large(total));
         }
@@ -1468,7 +1478,7 @@ fn take_values<F: ValueDecoder>(
             len: slots,
             valid,
         };
-        let t = family.spaced(&mut page.values, &ctx, &bits)?;
+        let t = family.spaced(&mut decoders.values, &ctx, &bits)?;
         if t < slots {
             return Err(too_large(total));
         }

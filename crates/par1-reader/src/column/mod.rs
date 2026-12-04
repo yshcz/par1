@@ -61,7 +61,7 @@ use nested_leaf::{NestedLeaf, NestedLeafDecode};
 #[cfg(test)]
 pub(crate) use nested_leaf::{PAGE_BYTES, ROW_END_BITS};
 use page::Pages;
-pub(crate) use page::{PageMetrics, SparsePage};
+pub(crate) use page::{PageMetrics, PagePool, SparsePage};
 use value::{NullValues, ValueDecoder};
 
 use crate::selection::WindowSelection;
@@ -132,7 +132,7 @@ impl ChunkMeta {
 }
 
 /// How a column chunk is read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct ChunkOptions {
     /// Verify the CRC-32 of every page that has one before decoding it;
     /// a mismatch is [`ParquetError::ChecksumMismatch`]. Pages skipped
@@ -164,6 +164,8 @@ pub(crate) struct ChunkOptions {
     /// Optional per-batch value byte limit for flat variable-length / fixed-size
     /// binary columns (`None` uses the format/array maximum).
     pub(crate) max_batch_bytes: Option<usize>,
+    /// Optional reader-wide recycling pool for decompressed page buffers.
+    pub(crate) page_pool: Option<std::sync::Arc<PagePool>>,
 }
 
 /// The default of [`ChunkOptions::max_row_bytes`]: 1 GiB.
@@ -178,6 +180,7 @@ impl Default for ChunkOptions {
             max_row_bytes: DEFAULT_MAX_ROW_BYTES,
             v2_always_compressed: false,
             max_batch_bytes: None,
+            page_pool: None,
         }
     }
 }
@@ -344,7 +347,7 @@ impl FlatLeafDecoder {
                 ));
             }
         };
-        let pages = Pages::new_sparse(
+        let mut pages = Pages::new_sparse(
             dict_prefix,
             sparse_pages,
             Decompressor::try_new(chunk.codec)?,
@@ -352,6 +355,9 @@ impl FlatLeafDecoder {
             options.verify_checksums,
         )
         .with_v2_always_compressed(options.v2_always_compressed);
+        if let Some(pool) = &options.page_pool {
+            pages = pages.with_page_pool(std::sync::Arc::clone(pool));
+        }
         let make = Flat {
             pages,
             rows: chunk.num_rows,
@@ -517,7 +523,7 @@ impl FlatLeafDecoder {
 
 /// The pages of the chunk `data`.
 fn pages(data: ::bytes::Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Result<Pages> {
-    Ok(Pages::new(
+    let mut pages = Pages::new(
         data,
         chunk.file_offset,
         chunk.num_values,
@@ -525,7 +531,11 @@ fn pages(data: ::bytes::Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Res
         options.max_page_size,
         options.verify_checksums,
     )
-    .with_v2_always_compressed(options.v2_always_compressed))
+    .with_v2_always_compressed(options.v2_always_compressed);
+    if let Some(pool) = &options.page_pool {
+        pages = pages.with_page_pool(std::sync::Arc::clone(pool));
+    }
+    Ok(pages)
 }
 
 /// The reader of a leaf column chunk of a nested field, held in memory: its
@@ -627,7 +637,7 @@ impl NestedLeafDecoder {
                 column.path().parts().join(".")
             )));
         }
-        let pages = Pages::new_sparse(
+        let mut pages = Pages::new_sparse(
             dict_prefix,
             sparse_pages,
             Decompressor::try_new(chunk.codec)?,
@@ -635,6 +645,9 @@ impl NestedLeafDecoder {
             options.verify_checksums,
         )
         .with_v2_always_compressed(options.v2_always_compressed);
+        if let Some(pool) = &options.page_pool {
+            pages = pages.with_page_pool(std::sync::Arc::clone(pool));
+        }
         let make = Nested {
             pages,
             rows: chunk.num_rows,

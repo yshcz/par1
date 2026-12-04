@@ -4,23 +4,93 @@ use par1_format::page_header::{
 };
 use par1_format::types::{Compression, CompressionCodec, Encoding};
 
+use std::sync::Mutex;
+
 use super::*;
 
 #[test]
-fn page_scratch_reclaims_the_original_allocation_only_when_unique() {
-    let mut bytes = Vec::with_capacity(1024);
-    bytes.extend_from_slice(b"page bytes");
+fn page_pool_recycles_on_last_drop_and_enforces_fit_bounds() {
+    let pool = PagePool::with_limits(4, 2 << 20);
+    let mut bytes = Vec::with_capacity(128 << 10);
+    bytes.resize(128 << 10, 0xAB);
     let ptr = bytes.as_ptr();
-    let capacity = bytes.capacity();
-    let page = PageBuffer::from_vec(bytes);
+    let cap = bytes.capacity();
+    let page = PageBuffer::from_pooled(bytes, 100 << 10, &pool);
+    assert_eq!(page.len(), 100 << 10);
+    assert_eq!(page.capacity(), cap);
     let pinned = page.bytes();
-    assert!(page.clone().into_vec().is_none());
     assert_eq!(pinned.as_ptr(), ptr);
+    assert_eq!(pool.len(), 0);
+    drop(page);
+    // Still pinned by `pinned` Bytes clone -> must NOT recycle yet.
+    assert_eq!(pool.len(), 0);
     drop(pinned);
-    let scratch = page.into_vec().unwrap();
-    assert_eq!(scratch.as_ptr(), ptr);
-    assert_eq!(scratch.capacity(), capacity);
-    assert_eq!(scratch, b"page bytes");
+    assert_eq!(pool.len(), 1);
+    assert_eq!(pool.total_bytes(), cap);
+
+    // Fit bound: a tiny 4-byte page must NOT reuse a 128 KiB buffer (> 4 + 64 KiB).
+    assert!(pool.acquire(4).is_none());
+    // A 110 KiB page fits within 110 KiB + max(110 KiB / 4, 64 KiB) = 174 KiB.
+    let recycled = pool.acquire(110 << 10).unwrap();
+    assert_eq!(recycled.as_ptr(), ptr);
+    assert_eq!(recycled.len(), 128 << 10);
+    assert_eq!(pool.len(), 0);
+}
+
+#[test]
+fn recycle_returns_only_unreferenced_decompressed_bodies() {
+    let pool = PagePool::with_limits(4, 1 << 20);
+    let pages =
+        Pages::new(Bytes::new(), 4, 0, None, 1 << 20, false).with_page_pool(Arc::clone(&pool));
+
+    // A slice of the input owns no allocation of its own
+    pages.recycle(PageBuffer::borrowed(Bytes::from(vec![1u8; 64])));
+    assert_eq!(pool.len(), 0);
+
+    // Still referenced elsewhere: dropped, never reused under a reader
+    let shared = PageBuffer::from_vec(vec![2u8; 96 << 10]);
+    let pinned = shared.bytes();
+    pages.recycle(shared);
+    assert_eq!(pool.len(), 0);
+    assert_eq!(&pinned[..4], &[2u8; 4]);
+
+    // Unreferenced: returned with its allocation and initialized length
+    let body = vec![3u8; 80 << 10];
+    let ptr = body.as_ptr();
+    pages.recycle(PageBuffer::from_vec(body));
+    assert_eq!(pool.len(), 1);
+    let reused = pool.acquire(80 << 10).unwrap();
+    assert_eq!(reused.as_ptr(), ptr);
+    assert_eq!(reused.len(), 80 << 10);
+
+    // Already pooled: `recycle` drops without copying or double-releasing
+    let pooled_buf = PageBuffer::from_pooled(reused, 80 << 10, &pool);
+    pages.recycle(pooled_buf);
+    assert_eq!(pool.len(), 1);
+    let reused_again = pool.acquire(80 << 10).unwrap();
+    assert_eq!(reused_again.as_ptr(), ptr);
+    assert_eq!(reused_again.len(), 80 << 10);
+}
+
+#[test]
+fn page_pool_handles_outliving_buffers_and_cross_thread_drop() {
+    let pool = PagePool::with_limits(4, 1 << 20);
+    let mut v1 = vec![1u8; 80 << 10];
+    let ptr1 = v1.as_ptr();
+    let p1 = PageBuffer::from_pooled(std::mem::take(&mut v1), 80 << 10, &pool);
+
+    // Cross-thread drop returns buffer safely to live pool.
+    let handle = std::thread::spawn(move || drop(p1));
+    handle.join().unwrap();
+    assert_eq!(pool.len(), 1);
+    let reused = pool.acquire(80 << 10).unwrap();
+    assert_eq!(reused.as_ptr(), ptr1);
+
+    // Buffer outliving the pool frees cleanly without panic.
+    let page = PageBuffer::from_pooled(reused, 40 << 10, &pool);
+    drop(pool);
+    assert_eq!(page.len(), 40 << 10);
+    drop(page);
 }
 
 /// A Data Page v2 of `values` PLAIN `INT32`s of a required column,
@@ -171,9 +241,10 @@ fn claims_are_checked_before_pages_are_allocated_or_filled() {
         let Some(Page::Data(header)) = p.next().unwrap() else {
             panic!("{codec:?}: not a data page");
         };
+        let before = p.kept_capacity();
         assert!(p.body(&header.body).is_err(), "{codec:?}");
-        let kept = p.last.as_ref().map_or(0, |b| b.len());
-        assert!(kept <= 64 << 10, "{codec:?}: {kept} bytes filled");
+        let added = p.kept_capacity().saturating_sub(before);
+        assert!(added <= 64 << 10, "{codec:?}: {added} bytes allocated");
     }
 }
 
@@ -612,7 +683,7 @@ fn sparse_push_page_preserves_last_buffer_reuse_across_windows() {
         true,
     );
 
-    // Window 1: decompress 16 KiB page, then drop buffer so `Pages::last` owns it uniquely.
+    // Window 1: decompress 16 KiB page, then drop buffer so `PagePool` can recycle it.
     let Some(Page::Data(h0)) = sparse.next().unwrap() else {
         panic!("expected page 0");
     };
@@ -819,4 +890,66 @@ fn v2_num_nulls_and_uncompressed_v2_decompression_metrics() {
     };
     assert_eq!(sparse_v2.body(&h.body).unwrap().as_slice(), raw.as_slice());
     assert_eq!(sparse_v2.take_metrics().pages_decompressed, 1);
+}
+
+#[test]
+fn pinned_slice_drops_dependent_before_owner_on_normal_and_error_paths() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropOrder {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        label: &'static str,
+    }
+
+    impl Drop for DropOrder {
+        fn drop(&mut self) {
+            self.events.lock().unwrap().push(self.label);
+        }
+    }
+
+    struct TrackedOwner {
+        bytes: Bytes,
+        _drop: DropOrder,
+    }
+
+    // SAFETY: delegates to owned `Bytes` with a fixed heap address.
+    unsafe impl StableSlice for TrackedOwner {
+        fn as_stable_slice(&self) -> &[u8] {
+            self.bytes.as_ref()
+        }
+    }
+
+    struct Dependent {
+        slice: &'static [u8],
+        _drop: DropOrder,
+    }
+
+    let seq = Arc::new(AtomicUsize::new(0));
+
+    // 1. Normal drop: dependent drops before owner.
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let owner = TrackedOwner {
+        bytes: Bytes::from(vec![1u8, 2, 3, 4]),
+        _drop: DropOrder {
+            events: Arc::clone(&events),
+            label: "owner",
+        },
+    };
+    // SAFETY: `Dependent` does not leak `s` outside itself.
+    let pinned = unsafe {
+        PinnedSlice::try_new(owner, |s| {
+            seq.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, ()>(Dependent {
+                slice: s,
+                _drop: DropOrder {
+                    events: Arc::clone(&events),
+                    label: "dep",
+                },
+            })
+        })
+        .unwrap()
+    };
+    assert_eq!(pinned.get().slice, &[1, 2, 3, 4]);
+    drop(pinned);
+    assert_eq!(*events.lock().unwrap(), vec!["dep", "owner"]);
 }

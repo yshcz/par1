@@ -17,8 +17,6 @@
 mod adaptive;
 mod coalesce;
 mod filter_first;
-
-use filter_first::FilterFirstBatchStep;
 mod plan;
 mod ranges;
 mod row_group;
@@ -33,7 +31,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrBatch;
 use par1_ir::schema::Schema as IrSchema;
 
-use crate::column::ChunkOptions;
+use crate::column::{ChunkOptions, PagePool};
 use crate::filter::compile::CompiledFilters;
 use crate::filter::{Filter, FilterOrder};
 use crate::io::{IoHints, IoIntent, IoRequest, RangeKind, RequestId};
@@ -46,6 +44,7 @@ use crate::pruning::stats::{RowGroupStatsOutcome, eval_row_group_stats};
 use crate::selection::RowSelection;
 use crate::settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
 use adaptive::AdaptiveFeedback;
+use filter_first::FilterFirstBatchStep;
 use plan::{
     BloomStage, FetchAllStage, FetchSlot, FetchSlotKind, FilterFirstPhase, FilterFirstReqTarget,
     FilterFirstStage, HeadState, LeafTracker, PageIndexStage, RequestStage, SlotState,
@@ -54,7 +53,7 @@ use plan::{
 };
 use ranges::{chunk_range, pad_range};
 pub use row_group::RowGroupDecoder;
-use row_group::{ActiveFilters, RowGroupPlan};
+use row_group::{ActiveFilters, HandoffStats, RowGroupPlan};
 pub(crate) use row_group::{ColumnRole, DecodeColumn, DecodeLeaf, FilterBinding};
 
 /// Upper bound (16 MiB) on retained dictionary filter state per column.
@@ -122,8 +121,6 @@ pub enum SkipReason {
     StatsPruned,
     /// Its bloom filters prove that no row passes the filters.
     BloomPruned,
-    /// Its dictionaries prove that no row passes the filters.
-    DictionaryPruned,
     /// Its page index proves that no row passes the filters.
     PageIndexPruned,
     /// A dynamic filter, as it is now, rules every row out.
@@ -415,6 +412,7 @@ impl FileDecoder {
             utf8: metadata.schema_options().utf8_mode,
             max_row_bytes: settings.max_row_bytes,
             v2_always_compressed: writer.marks_compressed_v2_pages_uncompressed(),
+            page_pool: Some(PagePool::for_columns(columns.len())),
             ..ChunkOptions::default()
         };
         let pad_chunks = writer.omits_dictionary_header_from_chunk_size();
@@ -686,28 +684,11 @@ impl FileDecoder {
             if let Some(mut rg) = self.current.take() {
                 if !rg.is_done() {
                     let done = rg.hand_off();
-                    if let Some(ratio) = done.pages_survival_ratio {
-                        self.adaptive.record_survival_ratio(ratio);
+                    self.record_handoff_stats(done);
+                    if let Some(res) = self.finish_poll_row_group_handoff(rg, false)? {
+                        return Ok(res);
                     }
-                    if !done.filter_metrics.is_empty() {
-                        self.adaptive
-                            .record_filter_metrics(&done.filter_metrics, &done.filter_eval_rows);
-                    }
-                    self.metrics.add(&done.metrics);
-                    if rg.is_dynamic() && (self.offset_left > 0 || self.limit_left.is_some()) {
-                        rg.sync_budget(self.offset_left, self.limit_left);
-                        if let Err(e) = rg.resolve_remaining_for_handoff() {
-                            return self.guard(Err(e));
-                        }
-                        self.offset_left = rg.offset_remaining();
-                        self.limit_left = rg.limit_remaining();
-                        if rg.is_done() {
-                            self.record_rg_feedback(&rg);
-                            self.metrics.add(&rg.metrics());
-                            continue;
-                        }
-                    }
-                    return Ok(PollDecode::Ready(rg));
+                    continue;
                 }
                 self.record_rg_feedback(&rg);
                 self.metrics.add(&rg.metrics());
@@ -717,32 +698,11 @@ impl FileDecoder {
             if matches!(self.head, Some(HeadState::FilterFirst(_))) {
                 let handoff = self.step_filter_first_handoff();
                 match self.guard(handoff)? {
-                    PollDecode::Ready(mut rg) => {
-                        if rg.is_dynamic() && (self.offset_left > 0 || self.limit_left.is_some()) {
-                            rg.sync_budget(self.offset_left, self.limit_left);
-                            if let Err(e) = rg.resolve_remaining_for_handoff() {
-                                return self.guard(Err(e));
-                            }
-                            self.offset_left = rg.offset_remaining();
-                            self.limit_left = rg.limit_remaining();
-                            if rg.is_done() {
-                                let emitted_ever = rg.total_emitted_ever();
-                                let row_group = rg.row_group();
-                                let survivors = rg.total_survivors();
-                                self.record_rg_feedback(&rg);
-                                self.metrics.add(&rg.metrics());
-                                if emitted_ever == 0 {
-                                    let reason = if survivors > 0 {
-                                        SkipReason::OffsetSkipped
-                                    } else {
-                                        SkipReason::FilteredOut
-                                    };
-                                    return Ok(PollDecode::RowGroupSkipped { row_group, reason });
-                                }
-                                continue;
-                            }
+                    PollDecode::Ready(rg) => {
+                        if let Some(res) = self.finish_poll_row_group_handoff(rg, true)? {
+                            return Ok(res);
                         }
-                        return Ok(PollDecode::Ready(rg));
+                        continue;
                     }
                     other => return Ok(other),
                 }
@@ -750,31 +710,63 @@ impl FileDecoder {
 
             let step = self.advance(false);
             match self.guard(step)? {
-                PollDecode::Ready(mut rg) => {
-                    if rg.is_dynamic() && (self.offset_left > 0 || self.limit_left.is_some()) {
-                        rg.sync_budget(self.offset_left, self.limit_left);
-                        if let Err(e) = rg.resolve_remaining_for_handoff() {
-                            return self.guard(Err(e));
-                        }
-                        self.offset_left = rg.offset_remaining();
-                        self.limit_left = rg.limit_remaining();
-                        if rg.is_done() {
-                            let row_group = rg.row_group();
-                            let reason = if rg.total_survivors() > 0 {
-                                SkipReason::OffsetSkipped
-                            } else {
-                                SkipReason::FilteredOut
-                            };
-                            self.record_rg_feedback(&rg);
-                            self.metrics.add(&rg.metrics());
-                            return Ok(PollDecode::RowGroupSkipped { row_group, reason });
-                        }
+                PollDecode::Ready(rg) => {
+                    if let Some(res) = self.finish_poll_row_group_handoff(rg, true)? {
+                        return Ok(res);
                     }
-                    return Ok(PollDecode::Ready(rg));
                 }
                 other => return Ok(other),
             }
         }
+    }
+
+    /// Merges already-completed row-group handoff stats into adaptive feedback
+    /// and cumulative file metrics.
+    fn record_handoff_stats(&mut self, done: HandoffStats) {
+        if let Some(ratio) = done.pages_survival_ratio {
+            self.adaptive.record_survival_ratio(ratio);
+        }
+        if !done.filter_metrics.is_empty() {
+            self.adaptive
+                .record_filter_metrics(&done.filter_metrics, &done.filter_eval_rows);
+        }
+        self.metrics.add(&done.metrics);
+    }
+
+    /// Synchronizes global `offset`/`limit` into a handed-off dynamic
+    /// [`RowGroupDecoder`], returning `Ok(Some(poll))` when the caller should
+    /// return `poll` or `Ok(None)` when the exhausted row group should be
+    /// skipped silently and polling should continue to the next row group.
+    fn finish_poll_row_group_handoff(
+        &mut self,
+        mut rg: RowGroupDecoder,
+        report_skip_if_unemitted: bool,
+    ) -> Result<Option<PollDecode<RowGroupDecoder>>> {
+        if rg.is_dynamic() && (self.offset_left > 0 || self.limit_left.is_some()) {
+            rg.sync_budget(self.offset_left, self.limit_left);
+            if let Err(e) = rg.resolve_remaining_for_handoff() {
+                return self.guard(Err(e));
+            }
+            self.offset_left = rg.offset_remaining();
+            self.limit_left = rg.limit_remaining();
+            if rg.is_done() {
+                let emitted_ever = rg.total_emitted_ever();
+                let row_group = rg.row_group();
+                let survivors = rg.total_survivors();
+                self.record_rg_feedback(&rg);
+                self.metrics.add(&rg.metrics());
+                if report_skip_if_unemitted && emitted_ever == 0 {
+                    let reason = if survivors > 0 {
+                        SkipReason::OffsetSkipped
+                    } else {
+                        SkipReason::FilteredOut
+                    };
+                    return Ok(Some(PollDecode::RowGroupSkipped { row_group, reason }));
+                }
+                return Ok(None);
+            }
+        }
+        Ok(Some(PollDecode::Ready(rg)))
     }
 
     /// Advances the read and decodes the next batch in place.
@@ -1441,6 +1433,7 @@ impl FileDecoder {
         id
     }
 
+    /// Emits one [`FilterFirstStage`] request and registers its ownership.
     /// Advances the front row group through `Bloom` -> `PageIndex` ->
     /// `FetchAll` / `FilterFirst`.
     fn advance(&mut self, for_batch: bool) -> Result<PollDecode<RowGroupDecoder>> {
@@ -1936,7 +1929,7 @@ impl FileDecoder {
                 batch_size: eff_batch,
                 batch_bytes: self.settings.batch_bytes,
                 window_rows: win_rows,
-                options: self.chunk_options,
+                options: self.chunk_options.clone(),
                 active_filters,
                 offset_remaining: self.offset_left,
                 limit_remaining: self.limit_left,
@@ -2132,7 +2125,7 @@ impl FileDecoder {
             batch_size,
             batch_bytes: self.settings.batch_bytes,
             window_rows,
-            options: self.chunk_options,
+            options: self.chunk_options.clone(),
             active_filters,
             offset_remaining,
             limit_remaining,
