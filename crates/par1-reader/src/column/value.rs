@@ -20,7 +20,7 @@ use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
 
 use super::flat_leaf::DictEvalState;
-use super::page::{DataHeader, DictionaryHeader, Page, Pages};
+use super::page::{DataHeader, DictionaryHeader, Page, PageBuffer, Pages};
 use crate::selection::MaskSlice;
 
 /// The values section of a data page, with the position of the next value:
@@ -313,7 +313,10 @@ impl<'c, D> DictionaryCtx<'c, D> {
     /// The entries of the dictionary, decoded by `decode` from the PLAIN
     /// body of the dictionary page and its number of entries the first
     /// time; an error if the chunk has no dictionary page.
-    pub(super) fn get(self, decode: impl FnOnce(&Buffer, usize) -> Result<D>) -> Result<Arc<D>> {
+    pub(super) fn get(
+        self,
+        decode: impl FnOnce(&PageBuffer, usize) -> Result<D>,
+    ) -> Result<Arc<D>> {
         if let Some(dict) = &self.dictionary.decoded {
             return Ok(Arc::clone(dict));
         }
@@ -358,7 +361,7 @@ pub(super) fn indices<'a, D>(
     encoding: Encoding,
     section: &'a [u8],
     dictionary: DictionaryCtx<'_, D>,
-    decode: impl FnOnce(&Buffer, usize) -> Result<D>,
+    decode: impl FnOnce(&PageBuffer, usize) -> Result<D>,
 ) -> Option<Result<Indices<'a, D>>> {
     match encoding {
         Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY => {
@@ -426,7 +429,7 @@ impl Lossy {
 /// The page that values come from.
 pub(super) struct PageCtx<'a> {
     /// The body of the page, levels included.
-    pub(super) buffer: &'a Buffer,
+    pub(super) buffer: &'a PageBuffer,
     /// Where the values section starts in `buffer`.
     pub(super) values_start: usize,
     /// A number unique to the page among the pages of the chunk.
@@ -683,7 +686,7 @@ pub(super) trait ValueDecoder: Send + 'static {
     /// decoder holds no slot before, and holds none after.
     fn dictionary_array(
         &mut self,
-        body: &Buffer,
+        body: &PageBuffer,
         n: usize,
     ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
         let mut values = Values::Plain {

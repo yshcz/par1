@@ -62,7 +62,7 @@ use std::sync::{Arc, OnceLock};
 use arrow_array::types::*;
 use arrow_array::{Array, ArrayRef, DictionaryArray, PrimitiveArray, make_array, new_empty_array};
 use arrow_buffer::bit_chunk_iterator::UnalignedBitChunk;
-use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, Buffer, NullBuffer, ScalarBuffer};
+use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, NullBuffer, ScalarBuffer};
 use arrow_data::ArrayData;
 use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_schema::DataType;
@@ -79,6 +79,8 @@ use super::value::{
     ValueDecoder, Values, indices, select_dict_indices,
 };
 
+use super::page::PageBuffer;
+
 fn arrow_error(e: arrow_schema::ArrowError) -> ParquetError {
     ParquetError::General(e.to_string())
 }
@@ -86,7 +88,7 @@ fn arrow_error(e: arrow_schema::ArrowError) -> ParquetError {
 /// The dictionary page of a chunk: its PLAIN body and number of values, and
 /// its values once a page selects from them.
 pub(super) struct DictPage {
-    body: Buffer,
+    body: PageBuffer,
     len: usize,
     values: OnceLock<DictValues>,
 }
@@ -1386,7 +1388,7 @@ impl<F: ValueDecoder> ValueDecoder for DictFamily<F> {
 
     fn dictionary_array(
         &mut self,
-        body: &Buffer,
+        body: &PageBuffer,
         n: usize,
     ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
         self.inner.dictionary_array(body, n)

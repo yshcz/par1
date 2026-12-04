@@ -2,14 +2,59 @@
 //! checksummed and decompressed on demand.
 
 use std::collections::VecDeque;
+use std::ops::Deref;
 
-use arrow_buffer::Buffer;
 use bytes::Bytes;
 use par1_compress::Decompressor;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::{
     EncodingCode, PageHeader, PageHeaderOptions, PageKind, read_page_header,
 };
+
+/// Page bytes and the capacity of their decompression allocation, if any.
+#[derive(Debug, Clone)]
+pub(super) struct PageBuffer {
+    bytes: Bytes,
+    capacity: usize,
+}
+
+impl PageBuffer {
+    fn borrowed(bytes: Bytes) -> Self {
+        Self { bytes, capacity: 0 }
+    }
+
+    pub(super) fn from_vec(bytes: Vec<u8>) -> Self {
+        Self {
+            capacity: bytes.capacity(),
+            bytes: Bytes::from(bytes),
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub(super) fn bytes(&self) -> Bytes {
+        self.bytes.clone()
+    }
+
+    /// Move out scratch only when nothing else retains its bytes.
+    fn into_vec(self) -> Option<Vec<u8>> {
+        self.bytes.is_unique().then(|| self.bytes.into())
+    }
+}
+
+impl Deref for PageBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
 
 /// Page-level counters accumulated by [`Pages`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -178,7 +223,7 @@ pub(super) struct Pages {
     v2_always_compressed: bool,
     /// The body last decompressed, taken back as the next buffer once no
     /// array or page holds it any more.
-    last: Option<Buffer>,
+    last: Option<PageBuffer>,
     /// Pages decompressed via `Decompressor` since the last [`Self::take_metrics`].
     pages_decompressed: u64,
     /// Data pages completely skipped since the last [`Self::take_metrics`].
@@ -627,7 +672,7 @@ impl Pages {
     /// level-only readers can decode its uncompressed definition levels without
     /// decompressing its value payload, while still verifying CRC-32 when
     /// `verify_checksums` is enabled.
-    pub(super) fn v2_raw_body(&self, body: &Body) -> Result<Buffer> {
+    pub(super) fn v2_raw_body(&self, body: &Body) -> Result<PageBuffer> {
         if self.verify_checksums
             && let Some(expected) = body.crc
         {
@@ -640,7 +685,7 @@ impl Pages {
                 });
             }
         }
-        Ok(Buffer::from(body.bytes.clone()))
+        Ok(PageBuffer::borrowed(body.bytes.clone()))
     }
 
     /// Claimed size of the allocation needed to decompress `body`, or `None`
@@ -651,7 +696,7 @@ impl Pages {
 
     /// Opens a dictionary for filter evaluation without keeping its new
     /// allocation in the decompression scratch slot if evaluation rejects it.
-    pub(super) fn dictionary_eval_body(&mut self, body: &Body) -> Result<Buffer> {
+    pub(super) fn dictionary_eval_body(&mut self, body: &Body) -> Result<PageBuffer> {
         let result = self.body(body);
         if self.decompressed_size(body).is_some() {
             self.last = None;
@@ -665,7 +710,7 @@ impl Pages {
     /// The body of a Data Page v2 keeps its levels in front of its values,
     /// as in the file. An uncompressed body is a slice of the backing bytes,
     /// not a copy, and does not increment `pages_decompressed`.
-    pub(super) fn body(&mut self, body: &Body) -> Result<Buffer> {
+    pub(super) fn body(&mut self, body: &Body) -> Result<PageBuffer> {
         let raw: &[u8] = &body.bytes;
 
         if self.verify_checksums
@@ -682,7 +727,7 @@ impl Pages {
         }
 
         let Some(decompressor) = self.decompressor.as_mut().filter(|_| body.compressed) else {
-            return Ok(Buffer::from(body.bytes.clone()));
+            return Ok(PageBuffer::borrowed(body.bytes.clone()));
         };
 
         if body.uncompressed_size > self.max_page_size {
@@ -708,10 +753,11 @@ impl Pages {
         decompressor.check_claim(values, values_len)?;
 
         let len = body.uncompressed_size;
-        let mut out = match self.last.take().map(Buffer::into_vec::<u8>) {
-            Some(Ok(out)) => out,
-            _ => Vec::new(),
-        };
+        let mut out = self
+            .last
+            .take()
+            .and_then(PageBuffer::into_vec)
+            .unwrap_or_default();
         let decompressed = if !decompressor.bounds_claims() {
             // A claim the codec does not bound is not allocated: the page
             // grows as the stream fills it
@@ -737,7 +783,7 @@ impl Pages {
 
         // Kept for the next page even on an error, which may not end the
         // read
-        let buffer = Buffer::from_vec(out);
+        let buffer = PageBuffer::from_vec(out);
         self.last = Some(buffer.clone());
         decompressed.map(|()| {
             self.pages_decompressed = self.pages_decompressed.saturating_add(1);
@@ -749,7 +795,7 @@ impl Pages {
     /// tests.
     #[cfg(test)]
     pub(super) fn kept_capacity(&self) -> usize {
-        self.last.as_ref().map_or(0, Buffer::capacity)
+        self.last.as_ref().map_or(0, PageBuffer::capacity)
     }
 }
 
@@ -802,6 +848,23 @@ mod tests {
     use par1_format::types::{Compression, CompressionCodec, Encoding};
 
     use super::*;
+
+    #[test]
+    fn page_scratch_reclaims_the_original_allocation_only_when_unique() {
+        let mut bytes = Vec::with_capacity(1024);
+        bytes.extend_from_slice(b"page bytes");
+        let ptr = bytes.as_ptr();
+        let capacity = bytes.capacity();
+        let page = PageBuffer::from_vec(bytes);
+        let pinned = page.bytes();
+        assert!(page.clone().into_vec().is_none());
+        assert_eq!(pinned.as_ptr(), ptr);
+        drop(pinned);
+        let scratch = page.into_vec().unwrap();
+        assert_eq!(scratch.as_ptr(), ptr);
+        assert_eq!(scratch.capacity(), capacity);
+        assert_eq!(scratch, b"page bytes");
+    }
 
     /// A Data Page v2 of `values` PLAIN `INT32`s of a required column,
     /// compressed with `codec`, whose header says `is_compressed`.
@@ -952,7 +1015,7 @@ mod tests {
                 panic!("{codec:?}: not a data page");
             };
             assert!(p.body(&header.body).is_err(), "{codec:?}");
-            let kept = p.last.as_ref().map_or(0, Buffer::len);
+            let kept = p.last.as_ref().map_or(0, |b| b.len());
             assert!(kept <= 64 << 10, "{codec:?}: {kept} bytes filled");
         }
     }

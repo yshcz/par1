@@ -33,14 +33,13 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use arrow_array::ArrayRef;
-use arrow_buffer::Buffer;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_kernel::levels::nested::{RepDecoder, SlotLevels, check_nesting, count_ge, slot_bits};
 use par1_kernel::levels::{LevelDecoder, count_eq, mask};
 
-use super::page::{DataHeader, DataKind, PageMetrics, Pages, SparsePage, v2_levels};
+use super::page::{DataHeader, DataKind, PageBuffer, PageMetrics, Pages, SparsePage, v2_levels};
 use super::value::{
     Batch, Dictionary, PageCtx, Slots, ValueDecoder, Values, known, next_data_page, rest, values_of,
 };
@@ -264,7 +263,7 @@ struct LeafPage<F: ValueDecoder> {
     /// Whether this page carries validated `OffsetIndex` bounds, so its final
     /// row can close at the end of the page without reading the next page.
     row_bounded: bool,
-    buffer: Buffer,
+    buffer: PageBuffer,
 }
 
 /// Where a row whole in the buffer ends: the position of the level after

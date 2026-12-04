@@ -31,6 +31,7 @@ use par1_kernel::dict::gather::{OffsetDictionary, ViewDictionary};
 use par1_kernel::plain::decode_bytes::{Taken, each, view_of};
 use par1_kernel::rle::HybridDecoder;
 
+use super::super::page::PageBuffer;
 use super::super::value::{
     ByteValues, DictEmit, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage, Slots,
     ValueDecoder, Values, indices, reserve, rest,
@@ -179,7 +180,7 @@ impl<O: OffsetSizeTrait + par1_ir::Offset> LossyOffsets<O> {
     }
 
     /// The dictionary of the `n` PLAIN values of `page`, replaced.
-    fn dictionary(&self, page: &Buffer, n: usize) -> Result<OffsetDictionary<i32>> {
+    fn dictionary(&self, page: &PageBuffer, n: usize) -> Result<OffsetDictionary<i32>> {
         if let Ok(dict) = self.inner.dictionary(page, n) {
             return Ok(dict);
         }
@@ -274,7 +275,7 @@ impl<O: OffsetSizeTrait + par1_ir::Offset> ValueDecoder for LossyOffsets<O> {
 
     fn dictionary_array(
         &mut self,
-        body: &Buffer,
+        body: &PageBuffer,
         n: usize,
     ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
         let saved = self.inner.max_bytes;
@@ -484,7 +485,7 @@ impl LossyViews {
                         Some(index) => index,
                         None => {
                             let index = next(buffers)?;
-                            buffers.push(page.buffer.clone());
+                            buffers.push(Buffer::from(page.buffer.bytes()));
                             page_index = Some(index);
                             index
                         }
@@ -537,7 +538,7 @@ impl LossyViews {
     /// The dictionary of the `n` PLAIN values of `page`, replaced: valid
     /// values point into the page, replaced ones of more than 12 bytes into
     /// a buffer of the dictionary.
-    fn dictionary(&self, page: &Buffer, n: usize) -> Result<ViewDictionary> {
+    fn dictionary(&self, page: &PageBuffer, n: usize) -> Result<ViewDictionary> {
         if let Ok(dict) = self.inner.dictionary(page, n) {
             return Ok(dict);
         }
@@ -575,7 +576,7 @@ impl LossyViews {
         debug_assert_eq!(taken, n);
         let mut buffers = vec![SharedBuffer::from(bytes::Bytes::from(repaired))];
         if in_page {
-            buffers.push(SharedBuffer::from(bytes::Bytes::from(page.clone())));
+            buffers.push(SharedBuffer::from(page.bytes()));
         }
         ViewDictionary::try_new(views, buffers)
     }
@@ -666,7 +667,7 @@ impl ValueDecoder for LossyViews {
 
     fn dictionary_array(
         &mut self,
-        body: &Buffer,
+        body: &PageBuffer,
         n: usize,
     ) -> Result<Option<(ArrayRef, Option<Lossy>)>> {
         let saved = self.inner.max_built;
