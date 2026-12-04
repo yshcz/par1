@@ -1785,7 +1785,7 @@ impl ValueDecoder for Bool {
     ) -> Result<usize> {
         self.dense.truncate(0);
         decode_bools(values, slots.valid, &mut self.dense)?;
-        deposit_bits(self.dense.as_slice(), slots, &mut self.values);
+        deposit_bits(self.dense.as_slice(), slots, &mut self.values)?;
         Ok(slots.len)
     }
 
@@ -1826,14 +1826,13 @@ impl ValueDecoder for Bool {
 
 /// Appends one bit per slot of `slots` to `out`: the next bit of `dense`
 /// (from bit 0) at a valid slot, unset at a null one.
-fn deposit_bits(dense: &[u8], slots: &Slots<'_>, out: &mut BitBufferBuilder) {
+fn deposit_bits(dense: &[u8], slots: &Slots<'_>, out: &mut BitBufferBuilder) -> Result<()> {
     #[cfg(target_arch = "x86_64")]
     if par1_kernel::cpu::has_fast_bmi2() {
         // SAFETY: BMI2 is available
-        unsafe { deposit_bits_bmi2(dense, slots, out) };
-        return;
+        return unsafe { deposit_bits_bmi2(dense, slots, out) };
     }
-    deposit_bits_with(dense, slots, out, deposit_nibbles);
+    deposit_bits_with(dense, slots, out, deposit_nibbles)
 }
 
 /// [`deposit_bits`] with one `pdep` per mixed word.
@@ -1843,10 +1842,14 @@ fn deposit_bits(dense: &[u8], slots: &Slots<'_>, out: &mut BitBufferBuilder) {
 /// BMI2 is available.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2")]
-unsafe fn deposit_bits_bmi2(dense: &[u8], slots: &Slots<'_>, out: &mut BitBufferBuilder) {
+unsafe fn deposit_bits_bmi2(
+    dense: &[u8],
+    slots: &Slots<'_>,
+    out: &mut BitBufferBuilder,
+) -> Result<()> {
     deposit_bits_with(dense, slots, out, |src, word| {
         std::arch::x86_64::_pdep_u64(src, word)
-    });
+    })
 }
 
 /// The low bits of `src` deposited at the set bits of `word`, in order, a
@@ -1872,26 +1875,38 @@ fn deposit_bits_with(
     slots: &Slots<'_>,
     out: &mut BitBufferBuilder,
     deposit: impl Fn(u64, u64) -> u64,
-) {
+) -> Result<()> {
     let chunks = IrBitChunks::new(slots.bits, 0, slots.len);
-    let words = chunks.iter().map(|w| (w, 64)).chain(std::iter::once((
-        chunks.remainder_bits(),
-        chunks.remainder_len(),
-    )));
-    let mut k = 0;
-    for (word, width) in words {
-        let ones = word.count_ones() as usize;
-        if ones == width {
-            out.append_word(bits_at(dense, k), width);
-        } else if ones == 0 {
-            out.append_word(0, width);
-        } else {
-            // The next `ones` bits of `dense`, deposited at the set bits of
-            // the word
-            out.append_word(deposit(bits_at(dense, k), word), width);
+    let tail =
+        (chunks.remainder_len() != 0).then(|| (chunks.remainder_bits(), chunks.remainder_len()));
+    out.try_append_with(slots.len, |mut dst, lead| {
+        let mut k = 0;
+        let mut carry = 0;
+        for (word, width) in chunks.iter().map(|w| (w, 64)).chain(tail) {
+            let ones = word.count_ones() as usize;
+            let deposited = if ones == width {
+                bits_at(dense, k) & low_bits(width as u32)
+            } else if ones == 0 {
+                0
+            } else {
+                deposit(bits_at(dense, k), word)
+            };
+            let (bytes, rest) = dst.split_at_mut(dst.len().min(8));
+            let packed = (deposited << lead) | carry;
+            bytes.copy_from_slice(&packed.to_le_bytes()[..bytes.len()]);
+            dst = rest;
+            carry = if lead == 0 {
+                0
+            } else {
+                deposited >> (64 - lead)
+            };
+            k += ones;
         }
-        k += ones;
-    }
+        if let Some(last) = dst.first_mut() {
+            *last = carry as u8;
+        }
+        Ok(())
+    })
 }
 
 /// The 64 bits of `data` from bit `at` on, zeros past its end.
@@ -2408,7 +2423,7 @@ mod tests {
                 len,
                 valid: ones,
             };
-            deposit_bits(dense.as_slice(), &slots, &mut out);
+            deposit_bits(dense.as_slice(), &slots, &mut out).unwrap();
             let got = out;
             let mut it = values.iter();
             let want = valid.iter().map(|&v| v && *it.next().unwrap());

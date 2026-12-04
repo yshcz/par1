@@ -26,6 +26,7 @@ pub struct Mask<'a> {
 impl<'a> Mask<'a> {
     /// The `len` rows of `bits` from bit `offset` on, without a known valid
     /// count.
+    #[inline]
     pub fn new(bits: &'a [u8], offset: usize, len: usize) -> Result<Self> {
         let available = bits.len().saturating_mul(8);
         match offset.checked_add(len) {
@@ -41,6 +42,7 @@ impl<'a> Mask<'a> {
 
     /// As [`Self::new`], with `valid` rows of the window known to be valid.
     /// The count must match the bitmap and is not recomputed.
+    #[inline]
     pub fn with_valid(bits: &'a [u8], offset: usize, len: usize, valid: usize) -> Result<Self> {
         let mask = Self::new(bits, offset, len)?;
         if valid > len {
@@ -57,6 +59,7 @@ impl<'a> Mask<'a> {
     /// A full window preserves the mask's known valid count. A strict
     /// subwindow has no known count unless supplied through
     /// [`Self::window_with_valid`].
+    #[inline]
     pub fn window(&self, start: usize, len: usize) -> Result<Self> {
         if start == 0 && len == self.len {
             return Ok(*self);
@@ -74,6 +77,7 @@ impl<'a> Mask<'a> {
 
     /// As [`Self::window`], with `valid` rows of the window known to be
     /// valid.
+    #[inline]
     pub fn window_with_valid(&self, start: usize, len: usize, valid: usize) -> Result<Self> {
         let mask = self.window(start, len)?;
         if valid > len {
@@ -87,6 +91,7 @@ impl<'a> Mask<'a> {
 
     /// The number of valid rows, computed from the bitmap when the caller did
     /// not know it.
+    #[inline]
     #[must_use]
     pub fn valid_count(&self) -> usize {
         match self.valid {
@@ -96,6 +101,7 @@ impl<'a> Mask<'a> {
     }
 
     /// The number of null rows.
+    #[inline]
     #[must_use]
     pub fn null_count(&self) -> usize {
         self.len - self.valid_count()

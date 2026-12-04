@@ -119,7 +119,7 @@ pub const HEADROOM: usize = 8;
 /// after a raw store. Appending sets each newly logical bit to the requested
 /// value. Truncating to or below the current length clears the retained
 /// scratch and the unused bits in the last logical byte.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct BitBufferBuilder {
     data: Vec<u8>,
     len: usize,
@@ -135,26 +135,37 @@ impl std::fmt::Debug for BitBufferBuilder {
     }
 }
 
-impl Default for BitBufferBuilder {
-    fn default() -> Self {
-        Self::new(0)
+/// Restores the partial prefix and clears the tail on success, error, or
+/// unwind. The closure never sees bytes before the partial prefix.
+struct Append<'a> {
+    builder: &'a mut BitBufferBuilder,
+    start: usize,
+    prefix: u8,
+}
+
+impl Drop for Append<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let prefix_mask = low_bits((self.start % 8) as u32) as u8;
+        let first = &mut self.builder.data[self.start / 8];
+        *first = (*first & !prefix_mask) | self.prefix;
+        self.builder.truncate(self.builder.len);
     }
 }
 
 impl BitBufferBuilder {
     /// An empty builder with room for `capacity_bits` bits.
+    #[inline]
     pub fn new(capacity_bits: usize) -> Self {
         Self::try_with_capacity(capacity_bits).expect("cannot allocate bitmap")
     }
 
     /// [`Self::new`] that reports a failed allocation instead of panicking.
     pub fn try_with_capacity(capacity_bits: usize) -> Result<Self> {
-        let mut builder = Self {
-            data: Vec::new(),
-            len: 0,
-        };
-        builder.try_reserve(capacity_bits)?;
-        builder.data.resize(HEADROOM, 0);
+        let mut builder = Self::default();
+        if capacity_bits != 0 {
+            builder.try_reserve(capacity_bits)?;
+        }
         Ok(builder)
     }
 
@@ -176,10 +187,14 @@ impl BitBufferBuilder {
     #[inline]
     #[must_use]
     pub fn capacity(&self) -> usize {
-        (self.data.capacity() - HEADROOM).saturating_mul(8)
+        self.data
+            .capacity()
+            .saturating_sub(HEADROOM)
+            .saturating_mul(8)
     }
 
     /// The written bytes, rounded up to whole bytes, without headroom.
+    #[inline]
     pub fn as_slice(&self) -> &[u8] {
         &self.data[..bytes_for_bits(self.len)]
     }
@@ -188,6 +203,9 @@ impl BitBufferBuilder {
     /// A raw store must preserve any logical bits it does not intend to change.
     #[inline]
     pub fn as_slice_mut(&mut self) -> &mut [u8] {
+        if self.data.is_empty() {
+            self.data.resize(HEADROOM, 0);
+        }
         &mut self.data
     }
 
@@ -214,7 +232,11 @@ impl BitBufferBuilder {
     /// Reserves room for `additional` more bits, so that
     /// appending them will not grow the allocation. The logical and
     /// initialized lengths do not change.
+    #[inline]
     pub fn try_reserve(&mut self, additional: usize) -> Result<()> {
+        if additional == 0 {
+            return Ok(());
+        }
         let bits = self
             .len
             .checked_add(additional)
@@ -229,11 +251,13 @@ impl BitBufferBuilder {
     }
 
     /// [`Self::try_reserve`] that panics on a failed allocation.
+    #[inline]
     pub fn reserve(&mut self, additional: usize) {
         self.try_reserve(additional)
             .expect("cannot reserve bitmap bits");
     }
 
+    #[inline]
     fn try_ensure(&mut self, bits: usize) -> Result<()> {
         self.try_reserve(bits - self.len)?;
         self.data.resize(bytes_for_bits(bits) + HEADROOM, 0);
@@ -241,7 +265,11 @@ impl BitBufferBuilder {
     }
 
     /// Appends `value` `n` times.
+    #[inline]
     pub fn try_append_n(&mut self, n: usize, value: bool) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
         let start = self.len;
         let end = start
             .checked_add(n)
@@ -253,22 +281,62 @@ impl BitBufferBuilder {
     }
 
     /// [`Self::try_append_n`] that panics on a failed allocation.
+    #[inline]
     pub fn append_n(&mut self, n: usize, value: bool) {
         self.try_append_n(n, value)
             .expect("cannot append bitmap bits");
     }
 
     /// Appends one bit.
+    #[inline]
     pub fn try_append(&mut self, value: bool) -> Result<()> {
         self.try_append_n(1, value)
     }
 
     /// Appends one bit, panicking on a failed allocation.
+    #[inline]
     pub fn append(&mut self, value: bool) {
         self.try_append(value).expect("cannot append a bitmap bit");
     }
 
+    /// Reserves and writes `n` new bits in one operation. `write` receives
+    /// initialized bytes starting at the byte containing the first new bit,
+    /// and the offset of that bit within the byte. The closure must overwrite
+    /// all `n` bits, not just OR in the set bits: unwritten bits can retain
+    /// prior scratch contents. The builder preserves the earlier bits and
+    /// clears padding.
+    /// On an error or unwind, its logical contents and length are unchanged.
+    #[inline]
+    pub fn try_append_with<T, E: From<IrError>>(
+        &mut self,
+        n: usize,
+        write: impl FnOnce(&mut [u8], usize) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        if n == 0 {
+            return write(&mut [], 0);
+        }
+        let start = self.len;
+        let end = start
+            .checked_add(n)
+            .ok_or_else(|| IrError::count("bitmap append", n, usize::MAX - start))?;
+        self.try_ensure(end)?;
+        let at = start / 8;
+        let lead = start % 8;
+        let prefix = self.data[at] & low_bits(lead as u32) as u8;
+        let guard = Append {
+            builder: self,
+            start,
+            prefix,
+        };
+        let result = write(&mut guard.builder.data[at..bytes_for_bits(end)], lead);
+        if result.is_ok() {
+            guard.builder.len = end;
+        }
+        result
+    }
+
     /// Appends the `len` bits of `bits` from bit `offset` on.
+    #[inline]
     pub fn try_append_bitmap(&mut self, bits: &[u8], offset: usize, len: usize) -> Result<()> {
         let available = bits.len().saturating_mul(8);
         let end = offset
@@ -277,34 +345,31 @@ impl BitBufferBuilder {
         if end > available {
             return Err(IrError::bit_range("append_bitmap", offset, len, available));
         }
-        let new_len = self
-            .len
-            .checked_add(len)
-            .ok_or_else(|| IrError::count("bitmap append", len, usize::MAX - self.len))?;
-        self.try_ensure(new_len)?;
-        let mut written = 0;
-        while written < len {
-            let take = (len - written).min(64);
-            let chunks = crate::bit::BitChunks::new(bits, offset + written, take);
-            let word = if chunks.chunk_len() == 0 {
-                chunks.remainder_bits()
-            } else {
-                chunks.chunk(0)
-            };
-            self.write_word(word, take);
-            written += take;
+        if len == 0 {
+            return Ok(());
         }
-        Ok(())
+        let src = &bits[offset / 8..bytes_for_bits(end)];
+        let src_bit = offset % 8;
+        self.try_append_with(len, |dst, dst_bit| {
+            match dst_bit.cmp(&src_bit) {
+                std::cmp::Ordering::Equal => dst.copy_from_slice(src),
+                std::cmp::Ordering::Less => shift_words::<false>(src, dst, src_bit - dst_bit),
+                std::cmp::Ordering::Greater => shift_words::<true>(src, dst, dst_bit - src_bit),
+            }
+            Ok(())
+        })
     }
 
     /// [`Self::try_append_bitmap`] that panics on an invalid range or a failed
     /// allocation.
+    #[inline]
     pub fn append_bitmap(&mut self, bits: &[u8], offset: usize, len: usize) {
         self.try_append_bitmap(bits, offset, len)
             .expect("cannot append a bitmap");
     }
 
     /// Appends the bits in `range` of `bits`.
+    #[inline]
     pub fn append_packed_range(&mut self, range: std::ops::Range<usize>, bits: &[u8]) {
         assert!(range.start <= range.end, "reversed bitmap range");
         self.append_bitmap(bits, range.start, range.len());
@@ -312,6 +377,9 @@ impl BitBufferBuilder {
 
     /// Appends one bit of `values` per element.
     pub fn try_append_slice(&mut self, values: &[bool]) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
         let new_len = self
             .len
             .checked_add(values.len())
@@ -332,6 +400,7 @@ impl BitBufferBuilder {
     }
 
     /// The bits `start..end` of the data, which must be initialized.
+    #[inline]
     fn fill(&mut self, start: usize, end: usize, value: bool) {
         if start >= end {
             return;
@@ -373,11 +442,12 @@ impl BitBufferBuilder {
     }
 
     /// Appends the low `n` bits of `word`; `n` must be at most 64.
+    #[inline]
     pub fn append_word(&mut self, word: u64, n: usize) {
         assert!(n <= 64);
-        self.try_ensure(self.len.checked_add(n).expect("bitmap length overflow"))
-            .expect("cannot append bitmap word");
         if n != 0 {
+            self.try_ensure(self.len.checked_add(n).expect("bitmap length overflow"))
+                .expect("cannot append bitmap word");
             self.write_word(word, n);
         }
     }
@@ -385,11 +455,15 @@ impl BitBufferBuilder {
     /// Truncates the bitmap to `len` bits, zeroing the bits after it.
     ///
     /// A length past the written bits has no effect.
+    #[inline]
     pub fn truncate(&mut self, len: usize) {
         if len > self.len {
             return;
         }
         self.len = len;
+        if self.data.is_empty() {
+            return;
+        }
         let keep = bytes_for_bits(len);
         if !len.is_multiple_of(8) {
             self.data[keep - 1] &= low_bits((len % 8) as u32) as u8;
@@ -438,6 +512,30 @@ impl BitBufferBuilder {
     }
 }
 
+/// Copies a byte span with different source and destination bit alignments.
+/// Only the two ends can be partial; the caller restores the prefix and
+/// masks the tail after this copy.
+fn shift_words<const LEFT: bool>(mut src: &[u8], dst: &mut [u8], shift: usize) {
+    let mut carry = 0;
+    for out in dst.chunks_mut(8) {
+        let (word, rest) = if let Some((word, rest)) = src.split_first_chunk::<8>() {
+            (u64::from_le_bytes(*word), rest)
+        } else {
+            (crate::bit::read_u64_le(src, 0), &[][..])
+        };
+        let bits = if LEFT {
+            let bits = (word << shift) | carry;
+            carry = word >> (64 - shift);
+            bits
+        } else {
+            let next = rest.first().copied().map_or(0, u64::from);
+            (word >> shift) | (next << (64 - shift))
+        };
+        out.copy_from_slice(&bits.to_le_bytes()[..out.len()]);
+        src = rest;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -450,6 +548,80 @@ mod tests {
 
     use super::*;
     use rand::prelude::*;
+
+    #[test]
+    fn empty_builder_initializes_headroom_only_on_access() {
+        let mut bits = BitBufferBuilder::default();
+        assert!(bits.data.is_empty());
+        assert_eq!(bits.capacity(), 0);
+        bits.clear();
+        assert!(bits.data.is_empty());
+        assert_eq!(bits.as_slice_mut(), &[0; HEADROOM]);
+        assert!(bits.finish().0.is_empty());
+    }
+
+    #[test]
+    fn packed_copy_does_not_import_source_padding() {
+        let mut src = [0xff; 40];
+        for bit in [9, 10, 17, 65, 97, 151] {
+            crate::bit::set_bit(&mut src, bit, false);
+        }
+        for start in 8..16 {
+            for head in 0..8 {
+                for len in [1, 7, 16, 63, 64, 65, 128, 193] {
+                    let mut builder = BitBufferBuilder::new(head + len);
+                    builder.append_n(head, true);
+                    builder.as_slice_mut()[bytes_for_bits(head)..].fill(0xff);
+                    builder.try_append_bitmap(&src, start, len).unwrap();
+                    assert!(
+                        builder.iter().eq(std::iter::repeat_n(true, head)
+                            .chain((start..start + len).map(|i| crate::bit::get_bit(&src, i))))
+                    );
+                    let written = head + len;
+                    let bytes = bytes_for_bits(written);
+                    if !written.is_multiple_of(8) {
+                        assert_eq!(builder.as_slice()[bytes - 1] >> (written % 8), 0);
+                    }
+                    assert_eq!(&builder.as_slice_mut()[bytes..], &[0; HEADROOM]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_append_preserves_prefix_and_rolls_back_on_failure() {
+        let mut builder = BitBufferBuilder::new(0);
+        builder.append_slice(&[true, false, true]);
+        let scratch = builder.as_slice_mut();
+        let initialized = scratch.len();
+        scratch[1..].fill(0xff);
+        let fail = builder.try_append_with(65, |bytes, prefix| {
+            assert_eq!(prefix, 3);
+            bytes.fill(0xff);
+            Err::<(), _>(IrError::Invalid("aborted bitmap fill"))
+        });
+        assert!(fail.is_err());
+        assert_eq!(builder.len(), 3);
+        assert_eq!(builder.data.len(), initialized);
+        assert_eq!(builder.as_slice_mut()[1..], [0; HEADROOM]);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<()> = builder.try_append_with(10, |bytes, _| {
+                bytes.fill(0);
+                panic!("interrupted bitmap fill")
+            });
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(builder.as_slice(), &[0b101]);
+        assert_eq!(builder.len(), 3);
+        builder
+            .try_append_with(2, |bytes, prefix| -> Result<()> {
+                assert_eq!(prefix, 3);
+                bytes.fill(0xff);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(builder.as_slice(), &[0b11101]);
+    }
 
     #[test]
     fn bitmap_checks_window_and_known_count() {

@@ -96,6 +96,23 @@ scalars!(
 );
 
 impl<T: Scalar> Values<T> {
+    /// Number of complete scalar slots, without checking alignment or
+    /// rejecting trailing bytes on shared buffers. Use [`Self::as_slice`]
+    /// when interpreting the contents as scalars.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Owned(values) => values.len(),
+            Self::Shared(bytes) => bytes.len() / size_of::<T>(),
+        }
+    }
+
+    /// Whether the storage has no complete scalar slots.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Borrows the values, rejecting misaligned or partial shared scalars.
     #[inline]
     pub fn as_slice(&self) -> Result<&[T]> {

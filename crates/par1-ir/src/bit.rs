@@ -120,6 +120,7 @@ impl<'a> BitChunks<'a> {
     /// # Panics
     ///
     /// Panics if the range is past the end of `buffer`.
+    #[inline]
     pub fn new(buffer: &'a [u8], offset: usize, len: usize) -> Self {
         let end = offset
             .checked_add(len)
@@ -323,6 +324,7 @@ impl<'a> UnalignedBitChunk<'a> {
     /// # Panics
     ///
     /// Panics if the range is past the end of `buffer`.
+    #[inline]
     pub fn new(buffer: &'a [u8], offset: usize, len: usize) -> Self {
         assert!(
             offset
