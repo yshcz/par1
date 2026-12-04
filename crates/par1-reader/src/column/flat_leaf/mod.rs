@@ -3,7 +3,12 @@
 //! [`ValueDecoder`] that decodes values straight into the batch's buffers.
 
 mod dict_eval;
+mod null_leaf;
 mod select;
+#[cfg(test)]
+mod tests;
+
+pub(super) use null_leaf::NullFlatLeaf;
 
 pub(super) use dict_eval::DictEvalState;
 pub(crate) use dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome};
@@ -14,15 +19,12 @@ use par1_ir::Bitmap;
 use par1_ir::IrColumn;
 use par1_ir::bit::{BitChunks, UnalignedBitChunk};
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::ColumnData;
 use par1_ir::schema::DataType;
 use par1_kernel::bitpack::low_bits;
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
 
-use super::page::{
-    DataHeader, DataKind, Page, PageBuffer, PageMetrics, Pages, SparsePage, v2_levels,
-};
+use super::page::{DataHeader, DataKind, PageBuffer, PageMetrics, Pages, SparsePage, v2_levels};
 use super::value::{
     Batch, Dictionary, MAX_RESERVE, PageCtx, Slots, ValueDecoder, Values, known, next_data_page,
     rest, values_of,
@@ -1049,223 +1051,5 @@ impl<F: ValueDecoder> FlatLeafDecode for FlatLeaf<F> {
             }
             _ => None,
         }
-    }
-}
-
-/// The reader of a top-level flat leaf read as `Null`: it counts rows, and
-/// decompresses and decodes nothing.
-pub(super) struct NullFlatLeaf {
-    pages: Pages,
-    page_rows: usize,
-    rows_left: u64,
-    cursor_row: u64,
-    stashed: Option<DataHeader>,
-}
-
-impl NullFlatLeaf {
-    pub(super) fn new(pages: Pages, rows: u64) -> Self {
-        Self {
-            pages,
-            page_rows: 0,
-            rows_left: rows,
-            cursor_row: 0,
-            stashed: None,
-        }
-    }
-
-    fn next_data_page(&mut self) -> Result<Option<DataHeader>> {
-        if let Some(header) = self.stashed.take() {
-            return Ok(Some(header));
-        }
-        while let Some(page) = self.pages.next()? {
-            if let Page::Data(header) = page {
-                return Ok(Some(header));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Advances by at most `n` rows. When `skipping` is true, data pages
-    /// skipped whole without reading any of their rows are recorded in
-    /// `pages_skipped`; normal reads and partial skips are not.
-    fn advance(&mut self, n: usize, skipping: bool) -> Result<usize> {
-        let n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
-        let mut done = 0;
-        while done < n {
-            if self.page_rows == 0 {
-                match self.next_data_page()? {
-                    Some(header) => {
-                        if let Some(loc) = header.location
-                            && loc.first_row_index > self.cursor_row
-                        {
-                            if !skipping {
-                                return Err(ParquetError::General(format!(
-                                    "sparse page {} starts at row {}, expected row {}",
-                                    loc.page_ordinal, loc.first_row_index, self.cursor_row
-                                )));
-                            }
-                            let gap = usize::try_from(loc.first_row_index - self.cursor_row)
-                                .unwrap_or(usize::MAX);
-                            let rem = n - done;
-                            if gap >= rem {
-                                self.stashed = Some(header);
-                                done += rem;
-                                self.cursor_row += rem as u64;
-                                break;
-                            }
-                            done += gap;
-                            self.cursor_row = loc.first_row_index;
-                        }
-                        if skipping && header.rows <= n - done {
-                            done += header.rows;
-                            self.cursor_row += header.rows as u64;
-                            self.pages.record_page_skipped();
-                        } else {
-                            self.page_rows = header.rows;
-                        }
-                    }
-                    None => {
-                        if skipping && self.pages.is_sparse() {
-                            let rem = n - done;
-                            done += rem;
-                            self.cursor_row += rem as u64;
-                        }
-                        break;
-                    }
-                }
-                continue;
-            }
-            let k = (n - done).min(self.page_rows);
-            self.page_rows -= k;
-            done += k;
-            self.cursor_row += k as u64;
-        }
-        self.rows_left -= done as u64;
-        Ok(done)
-    }
-}
-
-impl FlatLeafDecode for NullFlatLeaf {
-    fn read(&mut self, n: usize) -> Result<IrColumn> {
-        let rows = self.advance(n, false)?;
-        Ok(IrColumn::new(ColumnData::Null, 0, rows, None)?)
-    }
-
-    fn read_selected(&mut self, sel: &WindowSelection, _: &DataType) -> Result<(IrColumn, usize)> {
-        let consumed = self.advance(sel.len(), sel.is_empty())?;
-        let selected = if consumed == sel.len() {
-            sel.selected_count()
-        } else {
-            sel.slice(0, consumed).selected_count()
-        };
-        Ok((
-            IrColumn::new(ColumnData::Null, 0, selected, None)?,
-            consumed,
-        ))
-    }
-
-    fn skip(&mut self, n: usize) -> Result<usize> {
-        self.advance(n, true)
-    }
-
-    fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
-        let rows = self.advance(n, true)?;
-        let mut out = BitBufferBuilder::new(rows);
-        out.append_n(rows, keep_nulls);
-        Ok(out.finish_bitmap())
-    }
-
-    fn eval_dict_filter(
-        &mut self,
-        _n: usize,
-        _mode: DictEvalMode,
-        _key: &DictFilterKey,
-        _null_matches: bool,
-        _active_rows: usize,
-        _dict_budget_bytes: usize,
-        _eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
-    ) -> Result<DictFilterOutcome> {
-        Ok(DictFilterOutcome::Fallback)
-    }
-
-    fn rows_left(&self) -> u64 {
-        self.rows_left
-    }
-
-    fn take_page_metrics(&mut self) -> PageMetrics {
-        self.pages.take_metrics()
-    }
-
-    fn push_sparse_pages(&mut self, pages: Vec<SparsePage>) {
-        self.pages.extend_pages(pages);
-    }
-
-    fn record_pages_skipped(&mut self, count: u64) {
-        self.pages.record_pages_skipped(count);
-    }
-
-    #[cfg(test)]
-    fn page_address(&self) -> Option<usize> {
-        None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn null_flat_leaf_counts_only_whole_page_skips() {
-        use bytes::Bytes;
-        use par1_format::page_header::{DataPageV1Header, write_data_page_v1_header};
-
-        let mut chunk_bytes = Vec::new();
-        for _ in 0..3 {
-            write_data_page_v1_header(
-                &mut chunk_bytes,
-                &DataPageV1Header {
-                    uncompressed_size: 4,
-                    compressed_size: 4,
-                    crc: None,
-                    num_values: 10,
-                    encoding: Encoding::PLAIN,
-                    def_level_encoding: Encoding::RLE,
-                    rep_level_encoding: Encoding::RLE,
-                    statistics: None,
-                },
-            )
-            .unwrap();
-            chunk_bytes.extend_from_slice(&[0u8; 4]);
-        }
-        let make = || {
-            let pages = Pages::new(
-                Bytes::from(chunk_bytes.clone()),
-                4,
-                30,
-                None,
-                1 << 20,
-                false,
-            );
-            NullFlatLeaf::new(pages, 30)
-        };
-
-        // Full read: never increments `pages_skipped`.
-        let mut full = make();
-        assert_eq!(full.read(30).unwrap().len(), 30);
-        assert_eq!(full.take_page_metrics(), PageMetrics::default());
-
-        // Partial skip of first page (< 10 rows) then read: still 0 skipped pages.
-        let mut partial = make();
-        assert_eq!(partial.skip(5).unwrap(), 5);
-        assert_eq!(partial.read(25).unwrap().len(), 25);
-        assert_eq!(partial.take_page_metrics(), PageMetrics::default());
-
-        // Skip 23 rows: skips pages 0 and 1 whole (2 skipped), partially skips page 2.
-        let mut whole = make();
-        assert_eq!(whole.skip(23).unwrap(), 23);
-        let m = whole.take_page_metrics();
-        assert_eq!((m.pages_decompressed, m.pages_skipped), (0, 2));
-        assert_eq!(whole.read(7).unwrap().len(), 7);
-        assert_eq!(whole.take_page_metrics(), PageMetrics::default());
     }
 }

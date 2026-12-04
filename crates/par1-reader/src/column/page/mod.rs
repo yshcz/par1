@@ -1,0 +1,837 @@
+//! The pages of a column chunk: their headers, in order, and their bodies,
+//! checksummed and decompressed on demand.
+
+use std::collections::VecDeque;
+use std::ops::Deref;
+
+use bytes::Bytes;
+use par1_compress::Decompressor;
+use par1_format::errors::{ParquetError, Result};
+use par1_format::page_header::{
+    EncodingCode, PageHeader, PageHeaderOptions, PageKind, read_page_header,
+};
+
+/// Page bytes and the capacity of their decompression allocation, if any.
+#[derive(Debug, Clone)]
+pub(super) struct PageBuffer {
+    bytes: Bytes,
+    capacity: usize,
+}
+
+impl PageBuffer {
+    fn borrowed(bytes: Bytes) -> Self {
+        Self { bytes, capacity: 0 }
+    }
+
+    pub(super) fn from_vec(bytes: Vec<u8>) -> Self {
+        Self {
+            capacity: bytes.capacity(),
+            bytes: Bytes::from(bytes),
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub(super) fn bytes(&self) -> Bytes {
+        self.bytes.clone()
+    }
+
+    /// Move out scratch only when nothing else retains its bytes.
+    fn into_vec(self) -> Option<Vec<u8>> {
+        self.bytes.is_unique().then(|| self.bytes.into())
+    }
+}
+
+impl Deref for PageBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+/// Page-level counters accumulated by [`Pages`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PageMetrics {
+    /// Pages decompressed via [`Decompressor`] (uncompressed pages excluded).
+    pub(crate) pages_decompressed: u64,
+    /// Data pages completely skipped without reading or decompressing their body.
+    pub(crate) pages_skipped: u64,
+}
+
+impl PageMetrics {
+    pub(crate) fn add(&mut self, other: Self) {
+        self.pages_decompressed = self
+            .pages_decompressed
+            .saturating_add(other.pages_decompressed);
+        self.pages_skipped = self.pages_skipped.saturating_add(other.pages_skipped);
+    }
+}
+
+/// `OffsetIndex` coordinates attached to a sparse data page's [`DataHeader`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PageLocationMeta {
+    /// Original ordinal of the data page in the column chunk's `OffsetIndex`.
+    pub(crate) page_ordinal: u32,
+    /// Row-group-local top-level starting row index (not a level count).
+    pub(crate) first_row_index: u64,
+    /// Number of top-level rows in this page.
+    pub(crate) row_count: u64,
+}
+
+/// One selected data page fed into [`PageSource::Sparse`] for incremental
+/// window decoding without holding the full column chunk.
+#[derive(Debug, Clone)]
+pub(crate) struct SparsePage {
+    /// Original ordinal of this page in the column chunk's `OffsetIndex`.
+    pub(crate) page_ordinal: u32,
+    /// File offset of the page header, for error reporting (e.g. CRC mismatch).
+    pub(crate) file_offset: u64,
+    /// Row-group-local top-level starting row index (not a level count).
+    pub(crate) first_row_index: u64,
+    /// Number of top-level rows in this page.
+    pub(crate) row_count: u64,
+    /// Local bytes of this page (header followed by body).
+    pub(crate) bytes: Bytes,
+}
+
+/// Where the body of a page is stored and how to verify and decompress it:
+/// what [`Pages::body`] needs.
+#[derive(Debug, Clone)]
+pub(super) struct Body {
+    /// The backing slice holding the raw (possibly compressed) page body.
+    bytes: Bytes,
+    /// The file offset of the page header, for error reporting.
+    file_offset: u64,
+    /// The claimed size of the body after decompression.
+    uncompressed_size: usize,
+    crc: Option<u32>,
+    /// Whether the chunk's codec applies (not to a Data Page v2 stored
+    /// uncompressed).
+    compressed: bool,
+    /// The bytes in front of the values that are never compressed: the
+    /// levels of a Data Page v2.
+    levels: usize,
+}
+
+/// A dictionary page.
+#[derive(Debug, Clone)]
+pub(super) struct DictionaryHeader {
+    pub(super) body: Body,
+    /// The entries of the dictionary.
+    pub(super) num_values: u32,
+    pub(super) encoding: EncodingCode,
+}
+
+/// The kind of a data page and the fields of its header that only it has.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum DataKind {
+    /// A Data Page v1: the levels are inside the (compressed) body.
+    V1 {
+        /// The levels of the page, as its header gives them.
+        num_values: u32,
+        def_level_encoding: EncodingCode,
+        rep_level_encoding: EncodingCode,
+    },
+    /// A Data Page v2: the levels come first, never compressed.
+    V2 {
+        rep_levels_len: usize,
+        def_levels_len: usize,
+        /// The values (levels) of the page, as its header gives them.
+        num_values: u32,
+        /// The rows of the page, as its header gives them: a page of a
+        /// column with repetition starts at a row and ends at its end.
+        num_rows: u32,
+        /// The nulls of the page, as its header gives them (`None` when
+        /// negative/unknown on the wire).
+        num_nulls: Option<u32>,
+    },
+}
+
+/// A data page.
+#[derive(Debug, Clone)]
+pub(super) struct DataHeader {
+    pub(super) body: Body,
+    /// The levels of the page that the chunk reads (its rows, for a flat
+    /// column): for contiguous full-chunk reads, clamped by `values_left` from
+    /// the footer; for sparse reads, the page header's `num_values`.
+    pub(super) rows: usize,
+    /// The encoding of the values.
+    pub(super) encoding: EncodingCode,
+    pub(super) kind: DataKind,
+    /// `OffsetIndex` coordinates for sparse pages; `None` for contiguous scans.
+    pub(super) location: Option<PageLocationMeta>,
+}
+
+/// A page that the reader decodes.
+#[derive(Debug, Clone)]
+pub(super) enum Page {
+    Dictionary(DictionaryHeader),
+    Data(DataHeader),
+}
+
+/// Backing source for [`Pages`], separating termination condition, byte
+/// slicing, and dictionary prefix scanning across full-chunk and sparse-page
+/// reads.
+enum PageSource {
+    /// Full column chunk scanned linearly from `pos = 0`; terminates when
+    /// `values_left` (the footer's level count) reaches 0.
+    Contiguous {
+        chunk: Bytes,
+        pos: usize,
+        file_offset: u64,
+        values_left: u64,
+    },
+    /// Selected dictionary prefix (if any) plus queued [`SparsePage`]s;
+    /// terminates when `pages` empties and supports incremental pushes across
+    /// windows without recreating [`Pages`].
+    Sparse {
+        /// `(bytes, pos, file_offset)` of the unscanned dictionary prefix.
+        dict_prefix: Option<(Bytes, usize, u64)>,
+        pages: VecDeque<SparsePage>,
+    },
+}
+
+/// The pages of one column chunk, backed by a [`PageSource`].
+///
+/// Every header is a claim, checked here before anything acts on it:
+/// - a body must lie within its backing slice;
+/// - contiguous reads stop once `values_left` reaches 0 (ignoring trailing
+///   values and erroring if bytes end first); sparse reads stop when their
+///   queued pages are exhausted without using `values_left`;
+/// - at most one dictionary page, before every data page;
+/// - a page is decompressed only up to `max_page_size` and the codec's
+///   expansion check.
+///
+/// Pages omitted from a sparse source are never parsed, decompressed, or
+/// checksummed.
+pub(super) struct Pages {
+    source: PageSource,
+    decompressor: Option<Decompressor>,
+    verify_checksums: bool,
+    max_page_size: usize,
+    data_seen: bool,
+    dictionary_seen: bool,
+    /// Whether the codec applies to every Data Page v2, whatever its
+    /// `is_compressed` says (see [`Self::with_v2_always_compressed`]).
+    v2_always_compressed: bool,
+    /// The body last decompressed, taken back as the next buffer once no
+    /// array or page holds it any more.
+    last: Option<PageBuffer>,
+    /// Pages decompressed via `Decompressor` since the last [`Self::take_metrics`].
+    pages_decompressed: u64,
+    /// Data pages completely skipped since the last [`Self::take_metrics`].
+    pages_skipped: u64,
+}
+
+impl std::fmt::Debug for Pages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("Pages");
+        match &self.source {
+            PageSource::Contiguous {
+                chunk,
+                pos,
+                values_left,
+                ..
+            } => {
+                s.field("source", &"Contiguous")
+                    .field("len", &chunk.len())
+                    .field("pos", pos)
+                    .field("values_left", values_left);
+            }
+            PageSource::Sparse { dict_prefix, pages } => {
+                s.field("source", &"Sparse")
+                    .field("has_dict_prefix", &dict_prefix.is_some())
+                    .field("queued_pages", &pages.len());
+            }
+        }
+        s.field("pages_decompressed", &self.pages_decompressed)
+            .field("pages_skipped", &self.pages_skipped)
+            .finish_non_exhaustive()
+    }
+}
+
+fn general(message: String) -> ParquetError {
+    ParquetError::General(message)
+}
+
+/// Scans `buf[pos..end_limit]` for a dictionary page, skipping `IndexPage`
+/// and unknown page types. Returns `Ok(None)` when the prefix is exhausted.
+fn next_prefix_dictionary(
+    buf: &Bytes,
+    pos: &mut usize,
+    end_limit: usize,
+    base_offset: u64,
+    data_seen: bool,
+    dictionary_seen: &mut bool,
+) -> Result<Option<DictionaryHeader>> {
+    while *pos < end_limit {
+        let rest = &buf[*pos..end_limit];
+        let (header, header_len) = read_page_header(rest, &PageHeaderOptions::new())?;
+        let header_at = *pos;
+        let header_offset = base_offset.saturating_add(header_at as u64);
+        let start = header_at + header_len;
+        let end = start
+            .checked_add(header.compressed_size)
+            .filter(|&end| end <= end_limit)
+            .ok_or_else(|| {
+                ParquetError::EOF(format!(
+                    "page at {header_offset} of {} bytes overruns the dictionary prefix of {end_limit} bytes",
+                    header.compressed_size
+                ))
+            })?;
+        *pos = end;
+
+        match header.kind {
+            PageKind::IndexPage | PageKind::Unknown(_) => {}
+            PageKind::DictionaryPage(d) => {
+                if data_seen || *dictionary_seen {
+                    return Err(general(format!(
+                        "dictionary page at {header_offset} after the first page of the column chunk"
+                    )));
+                }
+                *dictionary_seen = true;
+                return Ok(Some(DictionaryHeader {
+                    body: Body {
+                        bytes: buf.slice(start..end),
+                        file_offset: header_offset,
+                        uncompressed_size: header.uncompressed_size,
+                        crc: header.crc,
+                        compressed: true,
+                        levels: 0,
+                    },
+                    num_values: d.num_values,
+                    encoding: d.encoding,
+                }));
+            }
+            PageKind::DataPage(_) | PageKind::DataPageV2(_) => {
+                return Err(general(format!(
+                    "unexpected data page at {header_offset} before the first indexed data page"
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Builds a [`DataHeader`] from a parsed `DataPage` or `DataPageV2` header.
+fn data_header_from(
+    header: &PageHeader<'_>,
+    bytes: Bytes,
+    file_offset: u64,
+    rows: usize,
+    v2_always_compressed: bool,
+    location: Option<PageLocationMeta>,
+) -> Result<DataHeader> {
+    let make_body = |compressed, levels| Body {
+        bytes,
+        file_offset,
+        uncompressed_size: header.uncompressed_size,
+        crc: header.crc,
+        compressed,
+        levels,
+    };
+    match &header.kind {
+        PageKind::DataPage(d) => Ok(DataHeader {
+            body: make_body(true, 0),
+            rows,
+            encoding: d.encoding,
+            kind: DataKind::V1 {
+                num_values: d.num_values,
+                def_level_encoding: d.def_level_encoding,
+                rep_level_encoding: d.rep_level_encoding,
+            },
+            location,
+        }),
+        PageKind::DataPageV2(d) => {
+            let rep_levels_len = d.rep_levels_byte_len as usize;
+            let def_levels_len = d.def_levels_byte_len as usize;
+            Ok(DataHeader {
+                body: make_body(
+                    d.is_compressed || v2_always_compressed,
+                    rep_levels_len.saturating_add(def_levels_len),
+                ),
+                rows,
+                encoding: d.encoding,
+                kind: DataKind::V2 {
+                    rep_levels_len,
+                    def_levels_len,
+                    num_values: d.num_values,
+                    num_rows: d.num_rows,
+                    num_nulls: d.num_nulls,
+                },
+                location,
+            })
+        }
+        PageKind::DictionaryPage(_) => Err(general(format!(
+            "dictionary page at {file_offset} where a data page was expected"
+        ))),
+        PageKind::IndexPage | PageKind::Unknown(_) => Err(general(format!(
+            "non-data page at {file_offset} where a data page was expected"
+        ))),
+    }
+}
+
+impl Pages {
+    /// The pages of `chunk`, the bytes of a column chunk from its first page
+    /// on, at `file_offset` in the file, holding `num_values` values.
+    /// Bodies are decompressed by `decompressor` to at most `max_page_size`
+    /// bytes.
+    pub(super) fn new(
+        chunk: Bytes,
+        file_offset: u64,
+        num_values: u64,
+        decompressor: Option<Decompressor>,
+        max_page_size: usize,
+        verify_checksums: bool,
+    ) -> Self {
+        Self::with_source(
+            PageSource::Contiguous {
+                chunk,
+                pos: 0,
+                file_offset,
+                values_left: num_values,
+            },
+            decompressor,
+            max_page_size,
+            verify_checksums,
+        )
+    }
+
+    /// A sparse page source fed with an optional `(dict_prefix_bytes,
+    /// file_offset)` and an initial queue of [`SparsePage`]s. Additional
+    /// pages may be appended across windows with [`Self::push_page`] and
+    /// [`Self::extend_pages`], preserving [`Self::last`] buffer reuse.
+    pub(crate) fn new_sparse(
+        dict_prefix: Option<(Bytes, u64)>,
+        pages: VecDeque<SparsePage>,
+        decompressor: Option<Decompressor>,
+        max_page_size: usize,
+        verify_checksums: bool,
+    ) -> Self {
+        let dict_prefix = dict_prefix
+            .filter(|(bytes, _)| !bytes.is_empty())
+            .map(|(bytes, file_offset)| (bytes, 0, file_offset));
+        Self::with_source(
+            PageSource::Sparse { dict_prefix, pages },
+            decompressor,
+            max_page_size,
+            verify_checksums,
+        )
+    }
+
+    fn with_source(
+        source: PageSource,
+        decompressor: Option<Decompressor>,
+        max_page_size: usize,
+        verify_checksums: bool,
+    ) -> Self {
+        Self {
+            source,
+            decompressor,
+            verify_checksums,
+            max_page_size,
+            data_seen: false,
+            dictionary_seen: false,
+            v2_always_compressed: false,
+            last: None,
+            pages_decompressed: 0,
+            pages_skipped: 0,
+        }
+    }
+
+    /// Whether this source is backed by [`PageSource::Sparse`].
+    #[inline]
+    pub(super) fn is_sparse(&self) -> bool {
+        matches!(self.source, PageSource::Sparse { .. })
+    }
+
+    /// Appends one data page to a [`PageSource::Sparse`] reader, keeping the
+    /// reader and its reusable decompression buffer alive across windows.
+    #[cfg(all(test, feature = "snap"))]
+    pub(crate) fn push_page(&mut self, page: SparsePage) {
+        match &mut self.source {
+            PageSource::Sparse { pages, .. } => pages.push_back(page),
+            PageSource::Contiguous { .. } => panic!("Pages::push_page requires PageSource::Sparse"),
+        }
+    }
+
+    /// Appends multiple data pages to a [`PageSource::Sparse`] reader.
+    pub(crate) fn extend_pages(&mut self, more: impl IntoIterator<Item = SparsePage>) {
+        match &mut self.source {
+            PageSource::Sparse { pages, .. } => pages.extend(more),
+            PageSource::Contiguous { .. } => {
+                panic!("Pages::extend_pages requires PageSource::Sparse")
+            }
+        }
+    }
+
+    /// Records that a data page yielded by [`Self::next`] was completely
+    /// skipped without reading or decompressing its body.
+    #[inline]
+    pub(super) fn record_page_skipped(&mut self) {
+        self.pages_skipped = self.pages_skipped.saturating_add(1);
+    }
+
+    /// Records `count` data pages completely skipped without reading or
+    /// decompressing their bodies.
+    #[inline]
+    pub(crate) fn record_pages_skipped(&mut self, count: u64) {
+        self.pages_skipped = self.pages_skipped.saturating_add(count);
+    }
+
+    /// Returns and resets the page counters accumulated since the last call.
+    pub(crate) fn take_metrics(&mut self) -> PageMetrics {
+        PageMetrics {
+            pages_decompressed: std::mem::take(&mut self.pages_decompressed),
+            pages_skipped: std::mem::take(&mut self.pages_skipped),
+        }
+    }
+
+    /// Sets whether every Data Page v2 is decompressed with the chunk's
+    /// codec, even one whose header says it is stored uncompressed: for the
+    /// files of a writer that marks the pages it compresses as not
+    /// compressed, parquet-cpp before Arrow 3.0 (ARROW-10353), which
+    /// `WriterVersion::marks_compressed_v2_pages_uncompressed` recognizes
+    /// from `created_by`. Both choices are safe on any input: a body that is
+    /// not a stream of the codec fails to decompress.
+    pub(super) fn with_v2_always_compressed(mut self, always: bool) -> Self {
+        self.v2_always_compressed = always;
+        self
+    }
+
+    /// The header of the next dictionary or data page, or `None` once this
+    /// source is exhausted.
+    pub(super) fn next(&mut self) -> Result<Option<Page>> {
+        match &mut self.source {
+            PageSource::Contiguous {
+                chunk,
+                pos,
+                file_offset,
+                values_left,
+            } => loop {
+                if *values_left == 0 {
+                    return Ok(None);
+                }
+
+                let rest = chunk.get(*pos..).unwrap_or_default();
+                if rest.is_empty() {
+                    return Err(ParquetError::EOF(format!(
+                        "column chunk of {} bytes ends with {} of its values in no page",
+                        chunk.len(),
+                        *values_left
+                    )));
+                }
+
+                let (header, header_len) = read_page_header(rest, &PageHeaderOptions::new())?;
+                let header_at = *pos;
+                let header_offset = file_offset.saturating_add(header_at as u64);
+                // `read_page_header` consumed `header_len <= rest.len()` bytes
+                let start = *pos + header_len;
+                let end = start
+                    .checked_add(header.compressed_size)
+                    .filter(|&end| end <= chunk.len())
+                    .ok_or_else(|| {
+                        ParquetError::EOF(format!(
+                            "page at {header_offset} of {} bytes overruns the column chunk of {} bytes",
+                            header.compressed_size,
+                            chunk.len()
+                        ))
+                    })?;
+                *pos = end;
+
+                match &header.kind {
+                    PageKind::IndexPage | PageKind::Unknown(_) => {}
+                    PageKind::DictionaryPage(d) => {
+                        if self.data_seen || self.dictionary_seen {
+                            return Err(general(format!(
+                                "dictionary page at {header_offset} after the first page of the column chunk"
+                            )));
+                        }
+                        self.dictionary_seen = true;
+                        return Ok(Some(Page::Dictionary(DictionaryHeader {
+                            body: Body {
+                                bytes: chunk.slice(start..end),
+                                file_offset: header_offset,
+                                uncompressed_size: header.uncompressed_size,
+                                crc: header.crc,
+                                compressed: true,
+                                levels: 0,
+                            },
+                            num_values: d.num_values,
+                            encoding: d.encoding,
+                        })));
+                    }
+                    PageKind::DataPage(d) => {
+                        self.data_seen = true;
+                        let rows = claim_values(values_left, d.num_values);
+                        let data = data_header_from(
+                            &header,
+                            chunk.slice(start..end),
+                            header_offset,
+                            rows,
+                            self.v2_always_compressed,
+                            None,
+                        )?;
+                        return Ok(Some(Page::Data(data)));
+                    }
+                    PageKind::DataPageV2(d) => {
+                        self.data_seen = true;
+                        let rows = claim_values(values_left, d.num_values);
+                        let data = data_header_from(
+                            &header,
+                            chunk.slice(start..end),
+                            header_offset,
+                            rows,
+                            self.v2_always_compressed,
+                            None,
+                        )?;
+                        return Ok(Some(Page::Data(data)));
+                    }
+                }
+            },
+
+            PageSource::Sparse { dict_prefix, pages } => {
+                if let Some((buf, pos, base_offset)) = dict_prefix.as_mut() {
+                    let end_limit = buf.len();
+                    let dict = next_prefix_dictionary(
+                        buf,
+                        pos,
+                        end_limit,
+                        *base_offset,
+                        self.data_seen,
+                        &mut self.dictionary_seen,
+                    )?;
+                    if *pos >= end_limit {
+                        *dict_prefix = None;
+                    }
+                    if let Some(dict) = dict {
+                        return Ok(Some(Page::Dictionary(dict)));
+                    }
+                }
+
+                let Some(sp) = pages.pop_front() else {
+                    return Ok(None);
+                };
+                let (header, header_len) = read_page_header(&sp.bytes, &PageHeaderOptions::new())?;
+                let body_start = header_len;
+                let body_end = body_start
+                    .checked_add(header.compressed_size)
+                    .filter(|&end| end <= sp.bytes.len())
+                    .ok_or_else(|| {
+                        ParquetError::EOF(format!(
+                            "page at {} of {} bytes overruns sparse page buffer of {} bytes",
+                            sp.file_offset,
+                            header.compressed_size,
+                            sp.bytes.len()
+                        ))
+                    })?;
+                let num_values = match &header.kind {
+                    PageKind::DataPage(d) => d.num_values as usize,
+                    PageKind::DataPageV2(d) => d.num_values as usize,
+                    _ => 0,
+                };
+                let location = Some(PageLocationMeta {
+                    page_ordinal: sp.page_ordinal,
+                    first_row_index: sp.first_row_index,
+                    row_count: sp.row_count,
+                });
+                let data = data_header_from(
+                    &header,
+                    sp.bytes.slice(body_start..body_end),
+                    sp.file_offset,
+                    num_values,
+                    self.v2_always_compressed,
+                    location,
+                )?;
+                self.data_seen = true;
+                Ok(Some(Page::Data(data)))
+            }
+        }
+    }
+
+    /// Whether [`Self::body`] decompresses `body` into a buffer of its own,
+    /// rather than slicing the backing bytes.
+    pub(super) fn decompresses(&self, body: &Body) -> bool {
+        self.decompressor.is_some() && body.compressed
+    }
+
+    /// Returns the raw (un-decompressed) bytes of a Data Page v2 so
+    /// level-only readers can decode its uncompressed definition levels without
+    /// decompressing its value payload, while still verifying CRC-32 when
+    /// `verify_checksums` is enabled.
+    pub(super) fn v2_raw_body(&self, body: &Body) -> Result<PageBuffer> {
+        if self.verify_checksums
+            && let Some(expected) = body.crc
+        {
+            let actual = crc32fast::hash(&body.bytes);
+            if actual != expected {
+                return Err(ParquetError::ChecksumMismatch {
+                    offset: body.file_offset,
+                    expected,
+                    actual,
+                });
+            }
+        }
+        Ok(PageBuffer::borrowed(body.bytes.clone()))
+    }
+
+    /// Claimed size of the allocation needed to decompress `body`, or `None`
+    /// when opening it borrows the existing input bytes.
+    pub(super) fn decompressed_size(&self, body: &Body) -> Option<usize> {
+        (self.decompressor.is_some() && body.compressed).then_some(body.uncompressed_size)
+    }
+
+    /// Opens a dictionary for filter evaluation without keeping its new
+    /// allocation in the decompression scratch slot if evaluation rejects it.
+    pub(super) fn dictionary_eval_body(&mut self, body: &Body) -> Result<PageBuffer> {
+        let result = self.body(body);
+        if self.decompressed_size(body).is_some() {
+            self.last = None;
+        }
+        result
+    }
+
+    /// The body of the page `body` (read by [`Self::next`]), its checksum
+    /// verified if that is asked for and the page has one, decompressed.
+    ///
+    /// The body of a Data Page v2 keeps its levels in front of its values,
+    /// as in the file. An uncompressed body is a slice of the backing bytes,
+    /// not a copy, and does not increment `pages_decompressed`.
+    pub(super) fn body(&mut self, body: &Body) -> Result<PageBuffer> {
+        let raw: &[u8] = &body.bytes;
+
+        if self.verify_checksums
+            && let Some(expected) = body.crc
+        {
+            let actual = crc32fast::hash(raw);
+            if actual != expected {
+                return Err(ParquetError::ChecksumMismatch {
+                    offset: body.file_offset,
+                    expected,
+                    actual,
+                });
+            }
+        }
+
+        let Some(decompressor) = self.decompressor.as_mut().filter(|_| body.compressed) else {
+            return Ok(PageBuffer::borrowed(body.bytes.clone()));
+        };
+
+        if body.uncompressed_size > self.max_page_size {
+            return Err(general(format!(
+                "page at {} claims {} bytes uncompressed, more than the limit of {} bytes a page may take",
+                body.file_offset, body.uncompressed_size, self.max_page_size
+            )));
+        }
+
+        let levels = body.levels;
+        let (Some((level_bytes, values)), Some(values_len)) = (
+            raw.split_at_checked(levels),
+            body.uncompressed_size.checked_sub(levels),
+        ) else {
+            return Err(general(format!(
+                "levels of {levels} bytes exceed a page of {} bytes",
+                raw.len()
+            )));
+        };
+
+        // Before anything is allocated or filled for it, a claim the codec
+        // cannot make of the values is an error
+        decompressor.check_claim(values, values_len)?;
+
+        let len = body.uncompressed_size;
+        let mut out = self
+            .last
+            .take()
+            .and_then(PageBuffer::into_vec)
+            .unwrap_or_default();
+        let decompressed = if !decompressor.bounds_claims() {
+            // A claim the codec does not bound is not allocated: the page
+            // grows as the stream fills it
+            out.clear();
+            reserve_page(&mut out, levels).and_then(|()| {
+                out.extend_from_slice(level_bytes);
+                decompressor.decompress_checked(values, values_len, &mut out)
+            })
+        } else if len <= out.capacity() {
+            // The bytes of the last page are initialized: the codec writes
+            // over them, and only those past them are zero-filled
+            out.resize(len, 0);
+            let (front, rest) = out.split_at_mut(levels);
+            front.copy_from_slice(level_bytes);
+            decompressor.decompress_checked_into(values, rest)
+        } else {
+            out.clear();
+            reserve_page(&mut out, len).and_then(|()| {
+                out.extend_from_slice(level_bytes);
+                decompressor.decompress_checked(values, values_len, &mut out)
+            })
+        };
+
+        // Kept for the next page even on an error, which may not end the
+        // read
+        let buffer = PageBuffer::from_vec(out);
+        self.last = Some(buffer.clone());
+        decompressed.map(|()| {
+            self.pages_decompressed = self.pages_decompressed.saturating_add(1);
+            buffer
+        })
+    }
+
+    /// The capacity of the buffer the next page decompresses into, for
+    /// tests.
+    #[cfg(test)]
+    pub(super) fn kept_capacity(&self) -> usize {
+        self.last.as_ref().map_or(0, PageBuffer::capacity)
+    }
+}
+
+/// Counts `num_values` of a data page against `values_left`, returning how
+/// many the chunk reads (no more than it has left).
+fn claim_values(values_left: &mut u64, num_values: u32) -> usize {
+    let rows = u64::from(num_values).min(*values_left);
+    *values_left -= rows;
+    // At most `num_values`, a `u32`
+    rows as usize
+}
+
+/// Reserves exactly `len` more bytes of `out`, for a page.
+fn reserve_page(out: &mut Vec<u8>, len: usize) -> Result<()> {
+    out.try_reserve_exact(len)
+        .map_err(|e| general(format!("cannot allocate a page of {len} bytes: {e}")))
+}
+
+/// The level blocks at the front of the body `data` of a Data Page v2,
+/// whose header gives them `rep_len` and `def_len` bytes: the repetition
+/// levels, the definition levels, and where the values start.
+#[inline(always)]
+pub(super) fn v2_levels(
+    data: &[u8],
+    rep_len: usize,
+    def_len: usize,
+) -> Result<(&[u8], &[u8], usize)> {
+    let end = rep_len.checked_add(def_len);
+    // The definition levels first: once they are in `data`, so are the
+    // repetition levels before them, and a caller that does not use those
+    // checks nothing more
+    let levels = end.and_then(|end| {
+        let def = data.get(rep_len..end)?;
+        Some((data.get(..rep_len)?, def, end))
+    });
+    levels.ok_or_else(|| {
+        ParquetError::EOF(format!(
+            "levels of {rep_len} and {def_len} bytes overrun a page of {} bytes",
+            data.len()
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests;
