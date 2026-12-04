@@ -6,6 +6,8 @@ mod bloom;
 mod boolean;
 mod byte;
 mod chunk;
+#[cfg(test)]
+mod dict_input;
 mod dictionary;
 mod encoding;
 mod flba;

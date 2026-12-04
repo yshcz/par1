@@ -184,6 +184,11 @@ impl IrNulls {
         self.mask().null_count()
     }
 
+    /// The backing bitmap, before applying the logical bit window.
+    pub fn bits(&self) -> &Values<u8> {
+        &self.bits
+    }
+
     /// Moves out the bitmap, offset, length, and any known null count.
     pub fn into_parts(self) -> (Values<u8>, usize, usize, Option<usize>) {
         (self.bits, self.offset, self.len, self.null_count)
