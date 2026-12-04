@@ -2,7 +2,7 @@
 name = "par1-reader"
 version = { workspace = true }
 license = { workspace = true }
-description = "Apache Parquet reader producing Apache Arrow record batches"
+description = "Apache Parquet reader producing native columnar batches"
 repository = { workspace = true }
 documentation = "https://docs.rs/par1-reader"
 categories = { workspace = true }
