@@ -448,7 +448,7 @@ fn apply_ancestor_nulls(array: &ArrayRef, ancestor_nulls: Option<&NullBuffer>) -
     make_array(data)
 }
 
-fn scale_ord_pred_days_to_ms(pred: &OrdPred<i32>) -> OrdPred<i64> {
+pub(super) fn scale_ord_pred_days_to_ms(pred: &OrdPred<i32>) -> OrdPred<i64> {
     let scale = |d: i32| i64::from(d) * MS_PER_DAY_I64;
     match pred {
         OrdPred::Eq(d) => OrdPred::Eq(scale(*d)),
@@ -510,7 +510,7 @@ struct WordValidity<'a> {
 }
 
 #[inline]
-fn comparison_word<T: Copy>(values: &[T], matches: &impl Fn(T) -> bool) -> u64 {
+pub(super) fn comparison_word<T: Copy>(values: &[T], matches: &impl Fn(T) -> bool) -> u64 {
     values
         .iter()
         .enumerate()
@@ -576,7 +576,7 @@ fn apply_word_validity(words: &mut [u64], nulls: WordValidity<'_>, len: usize) {
 }
 
 #[inline]
-fn match_ord<T: Ord>(v: T, pred: &OrdPred<T>) -> bool {
+pub(super) fn match_ord<T: Ord>(v: T, pred: &OrdPred<T>) -> bool {
     match pred {
         OrdPred::Eq(rhs) => v == *rhs,
         OrdPred::NotEq(rhs) => v != *rhs,
@@ -710,7 +710,7 @@ fn eval_float_prim_as<T: ArrowPrimitiveType, F: Copy + PartialOrd>(
 // Bytes / Utf8 evaluator
 
 #[inline]
-fn eval_bytes_pred(val: &[u8], pred: &BytesPred) -> bool {
+pub(super) fn eval_bytes_pred(val: &[u8], pred: &BytesPred) -> bool {
     match pred {
         BytesPred::Eq(rhs) => val == rhs.as_ref(),
         BytesPred::NotEq(rhs) => val != rhs.as_ref(),
