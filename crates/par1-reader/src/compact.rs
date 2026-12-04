@@ -169,7 +169,7 @@ fn compact_values<T: ArrowNativeType>(values: &[T], sel: &WindowSelection) -> Sc
     #[cfg(not(target_endian = "little"))]
     let mask = sel.to_boolean_buffer();
     #[cfg(not(target_endian = "little"))]
-    let chunks = mask.bit_chunks();
+    let chunks = par1_ir::bit::BitChunks::new(mask.values(), mask.offset(), mask.len());
     compact_copy_into(values, &chunks, &mut out);
     ScalarBuffer::from(out)
 }

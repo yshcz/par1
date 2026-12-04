@@ -14,9 +14,11 @@ use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, IntervalUnit};
 use par1_format::errors::Result;
 
-use super::super::values::{AppendFn, downcast};
-use par1_kernel::plain::{Selection, encode_mapped};
+use par1_kernel::plain::encode_mapped;
 use par1_kernel::validity::valid_runs;
+
+use super::super::values::{AppendFn, downcast};
+use crate::column::known_mask_window;
 
 /// Returns the PLAIN values of `array[offset..offset + len]`, which has no
 /// nulls, if the array stores them as they are.
@@ -171,12 +173,8 @@ fn append_f16(
 
     match a.nulls() {
         Some(n) if valid < len => {
-            let selection = Selection {
-                nulls: n,
-                offset,
-                valid,
-            };
-            encode_mapped(slice, Some(selection), out, |v| v.to_le_bytes());
+            let selection = known_mask_window(Some(n), offset, len, valid)?;
+            encode_mapped(slice, selection, out, |v| v.to_le_bytes());
         }
         _ => {
             #[cfg(target_endian = "little")]
@@ -204,13 +202,10 @@ fn append_fixed<T: Copy, const W: usize>(
     valid: usize,
     out: &mut Vec<u8>,
     bytes: impl Fn(T) -> [u8; W],
-) {
-    let selection = nulls.filter(|_| valid < len).map(|nulls| Selection {
-        nulls,
-        offset,
-        valid,
-    });
+) -> Result<()> {
+    let selection = known_mask_window(nulls, offset, len, valid)?;
     encode_mapped(&values[offset..offset + len], selection, out, bytes);
+    Ok(())
 }
 
 fn append_decimal128<const W: usize>(
@@ -224,9 +219,7 @@ fn append_decimal128<const W: usize>(
     append_fixed::<_, W>(a.nulls(), a.values(), offset, len, valid, out, |v| {
         // Keep the low `W` bytes (values exceeding the precision truncate).
         v.to_be_bytes()[16 - W..].try_into().unwrap()
-    });
-
-    Ok(())
+    })
 }
 
 fn append_decimal256<const W: usize>(
@@ -239,9 +232,7 @@ fn append_decimal256<const W: usize>(
     let a = downcast_primitive::<Decimal256Type>(array)?;
     append_fixed::<_, W>(a.nulls(), a.values(), offset, len, valid, out, |v| {
         v.to_be_bytes()[32 - W..].try_into().unwrap()
-    });
-
-    Ok(())
+    })
 }
 
 fn append_year_month(
@@ -256,9 +247,7 @@ fn append_year_month(
         let mut dst = [0u8; 12];
         dst[..4].copy_from_slice(&v.to_le_bytes());
         dst
-    });
-
-    Ok(())
+    })
 }
 
 fn append_day_time(
@@ -274,9 +263,7 @@ fn append_day_time(
         dst[4..8].copy_from_slice(&v.days.to_le_bytes());
         dst[8..].copy_from_slice(&v.milliseconds.to_le_bytes());
         dst
-    });
-
-    Ok(())
+    })
 }
 
 #[cfg(test)]

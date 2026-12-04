@@ -32,10 +32,10 @@
 //! [`decode_map_spaced`] decodes straight into the slots of a nullable
 //! array, with `T::default()` at the null slots.
 
-use arrow_buffer::bit_chunk_iterator::BitChunks;
 use arrow_buffer::i256;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Mask;
+use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
 
 use super::PlainValue;
@@ -498,7 +498,7 @@ mod tests {
     use crate::test_sizes::{StdRng, or_miri, random_bytes};
     use rand::prelude::*;
 
-    fn encoded<T: PlainValue + arrow_buffer::ArrowNativeType>(values: &[T]) -> Vec<u8> {
+    fn encoded<T: PlainValue>(values: &[T]) -> Vec<u8> {
         let mut page = Vec::new();
         encode(values, None, &mut page);
         page
@@ -506,7 +506,7 @@ mod tests {
 
     fn check_round_trip<T>(seed: u64, value: impl Fn(&mut StdRng) -> T)
     where
-        T: PlainValue + arrow_buffer::ArrowNativeType + PartialEq + std::fmt::Debug,
+        T: PlainValue + PartialEq + std::fmt::Debug,
     {
         let mut rng = StdRng::seed_from_u64(seed);
         for _ in 0..or_miri(200, 8) {
