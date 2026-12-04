@@ -123,6 +123,19 @@ impl ArrowBatchConverter {
         })
     }
 
+    /// Reuses an Arrow schema already translated from `native`.
+    ///
+    /// The caller must pass the matching schema, including field and schema
+    /// metadata. A debug assertion checks that the two schemas agree.
+    pub fn with_schemas(native: Arc<Schema>, arrow: SchemaRef) -> Self {
+        debug_assert!(schema_to_arrow(&native).is_ok_and(|expected| expected == arrow));
+        Self {
+            native,
+            arrow,
+            cache: DictionaryCache::default(),
+        }
+    }
+
     /// Returns the cached Arrow schema used for every output batch.
     pub fn schema(&self) -> &SchemaRef {
         &self.arrow
