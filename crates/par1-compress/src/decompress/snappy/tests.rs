@@ -568,6 +568,60 @@ fn error_keeps_initialized_prefix() {
     }
 }
 
+/// Resumable `fill` matches one-shot decode across arbitrary tile steps and
+/// catches trailing/truncated corruption.
+#[test]
+fn fill_matches_one_shot_across_tile_sizes() {
+    let rng = Rng::new(37);
+    let mut encoder = snap::raw::Encoder::new();
+
+    let mut payloads = vec![vec![], vec![42], vec![b'z'; scale(80_000)]];
+    let mut text = Vec::new();
+    while text.len() < scale(96_000) {
+        text.extend_from_slice(b"https://example.org/search?q=parquet&p=");
+        text.extend_from_slice(rng.next().to_string().as_bytes());
+        text.push(b'\n');
+    }
+    payloads.push(text);
+    payloads.push(rng.bytes(scale(40_000)));
+
+    let steps = [1, 7, 16, 63, 64, 65, 128, 1024, 32_768];
+    for payload in &payloads {
+        let block = encoder.compress_vec(payload).unwrap();
+        let (len, preamble) = read_preamble(&block).unwrap();
+        assert_eq!(len, payload.len());
+        let body = &block[preamble..];
+
+        for &step in steps.iter().filter(|&&s| sample(s, &[1, 64, 1024, 32_768])) {
+            let mut out = vec![MaybeUninit::<u8>::uninit(); len];
+            let (mut r, mut w) = (0, 0);
+            let mut target = 0usize;
+            loop {
+                target = target.saturating_add(step).min(len);
+                fill(body, &mut r, &mut w, &mut out, target).unwrap();
+                assert!(w >= target);
+                assert!(w <= len);
+                // SAFETY: `fill` strictly initializes `out[..w]`.
+                let got = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), w) };
+                assert_eq!(got, &payload[..w], "step {step} w {w}");
+                if target == len {
+                    break;
+                }
+            }
+            assert_eq!(r, body.len());
+            assert_eq!(w, len);
+        }
+
+        // Trailing junk after an otherwise valid stream must be rejected once
+        // filled to `len`.
+        let mut with_junk = body.to_vec();
+        with_junk.push(0x00);
+        let mut out = vec![MaybeUninit::<u8>::uninit(); len];
+        let (mut r, mut w) = (0, 0);
+        assert!(fill(&with_junk, &mut r, &mut w, &mut out, len).is_err());
+    }
+}
+
 /// On x86_64 hosts with AVX2, `fast_loop_avx2` and `fast_loop_portable` must
 /// produce identical `(r, w)` and decoded bytes across all variants.
 #[cfg(target_arch = "x86_64")]

@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::CompressionCodec;
@@ -17,8 +18,11 @@ mod gzip;
 mod lz4;
 #[cfg(feature = "snap")]
 mod snappy;
+mod stream;
 #[cfg(feature = "zstd")]
 mod zstd;
+
+pub use stream::{StreamBuf, StreamState};
 
 /// The variants of the Snappy decoder's main loop, for benchmarks.
 #[cfg(all(feature = "snap", feature = "test-utils"))]
@@ -38,6 +42,10 @@ pub mod snappy_variants {
 
 #[cfg(test)]
 mod tests;
+
+/// Global monotonic counter assigning each [`Decompressor`] a unique ID so
+/// [`StreamState`] values can never be accepted by a different instance.
+static NEXT_DECOMPRESSOR_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A decompressor for one Parquet codec, created once per column chunk
 /// reader and reused for every page.
@@ -113,15 +121,17 @@ mod tests;
 ///   independent blocks, with their header, block and content checksums
 ///   verified.
 pub struct Decompressor {
+    id: u64,
     codec: CompressionCodec,
     inner: Codec,
+    stream_gen: u64,
 }
 
 enum Codec {
     #[cfg(feature = "snap")]
     Snappy,
     #[cfg(feature = "zstd")]
-    Zstd(::zstd::bulk::Decompressor<'static>),
+    Zstd(::zstd::zstd_safe::DCtx<'static>),
     #[cfg(feature = "lz4")]
     Lz4Raw,
     #[cfg(feature = "lz4")]
@@ -164,7 +174,12 @@ impl Decompressor {
             }
         };
 
-        Ok(Some(Self { codec, inner }))
+        Ok(Some(Self {
+            id: NEXT_DECOMPRESSOR_ID.fetch_add(1, Ordering::Relaxed),
+            codec,
+            inner,
+            stream_gen: 0,
+        }))
     }
 
     /// The codec.
@@ -202,6 +217,7 @@ impl Decompressor {
         // As `decompress_dst`: a values section may be absent
         #[cfg(feature = "brotli")]
         if matches!(self.inner, Codec::Brotli) && !(input.is_empty() && uncompressed_len == 0) {
+            self.stream_gen = self.stream_gen.wrapping_add(1);
             let start = out.len();
             let result = brotli::decompress_brotli_vec(input, uncompressed_len, out);
             if result.is_err() {
@@ -281,16 +297,9 @@ impl Decompressor {
         Ok(dst.into_init())
     }
 
-    /// Rejects a claimed length beyond [`MAX_PAGE_LEN`], beyond what the
-    /// codec can expand `input` to, or other than the size the stream
-    /// records (for `LZ4`, the sizes of each variant: some must hold
-    /// `len`): the check every decompression runs before it allocates or
-    /// fills anything. A caller that allocates or fills the destination
-    /// itself runs it first, then decompresses with a `_checked` method.
-    ///
-    /// A claim this accepts is bounded by the input unless the codec does
-    /// not [bound claims](Self::bounds_claims).
-    pub fn check_claim(&self, input: &[u8], len: usize) -> Result<()> {
+    /// Validates generic length and expansion ratio bounds before codec-specific
+    /// header inspection. Returns `Ok(true)` when `input` and `len` are both 0.
+    fn check_claim_bounds(&self, input: &[u8], len: usize) -> Result<bool> {
         if len > MAX_PAGE_LEN {
             return Err(ParquetError::General(format!(
                 "Cannot decompress a page of {len} bytes, more than the maximum of {MAX_PAGE_LEN}"
@@ -298,7 +307,7 @@ impl Decompressor {
         }
 
         if input.is_empty() && len == 0 {
-            return Ok(());
+            return Ok(true);
         }
 
         if let Some(ratio) = self.max_expansion()
@@ -310,11 +319,28 @@ impl Decompressor {
             ));
         }
 
+        Ok(false)
+    }
+
+    /// Rejects a claimed length beyond [`MAX_PAGE_LEN`], beyond what the
+    /// codec can expand `input` to, or other than the size the stream
+    /// records (for `LZ4`, the sizes of each variant: some must hold
+    /// `len`): the check every decompression runs before it allocates or
+    /// fills anything. A caller that allocates or fills the destination
+    /// itself runs it first, then decompresses with a `_checked` method.
+    ///
+    /// A claim this accepts is bounded by the input unless the codec does
+    /// not [bound claims](Self::bounds_claims).
+    pub fn check_claim(&self, input: &[u8], len: usize) -> Result<()> {
+        if self.check_claim_bounds(input, len)? {
+            return Ok(());
+        }
+
         let recorded: std::result::Result<(), String> = match self.inner {
             #[cfg(feature = "snap")]
             Codec::Snappy => check_snappy_len(input, len),
             #[cfg(feature = "zstd")]
-            Codec::Zstd(_) => zstd::check_zstd_len(input, len),
+            Codec::Zstd(_) => zstd::check_frames(input, len).map(|_| ()),
             #[cfg(feature = "lz4")]
             Codec::Lz4Hadoop => lz4::check_lz4_len(input, len),
             #[cfg(any(feature = "lz4", feature = "flate2", feature = "brotli"))]
@@ -357,13 +383,20 @@ impl Decompressor {
     }
 
     #[cfg_attr(
-        not(any(feature = "zstd", feature = "flate2")),
+        not(any(
+            feature = "snap",
+            feature = "zstd",
+            feature = "lz4",
+            feature = "flate2",
+            feature = "brotli"
+        )),
         expect(
             clippy::needless_pass_by_ref_mut,
-            reason = "the enabled codecs keep no state between pages"
+            reason = "no codecs enabled to write into `dst`"
         )
     )]
     fn decompress_dst(&mut self, input: &[u8], dst: &mut Dst<'_>) -> Result<()> {
+        self.stream_gen = self.stream_gen.wrapping_add(1);
         // A Data Page v2 whose values are all null may have no values
         // section at all.
         if input.is_empty() && dst.len() == 0 {
@@ -425,8 +458,10 @@ impl<'a> Dst<'a> {
         let len = buf.len();
 
         // SAFETY: `MaybeUninit<u8>` has the layout of `u8`. Only initialized
-        // bytes are ever written through a `Dst`: zeros by `init_to`, and
-        // decompressed bytes by the codec libraries given `uninit_mut`.
+        // bytes are ever written through a `Dst` whose bytes are all
+        // initialized: zeros by `init_to`, decompressed bytes by the codec
+        // libraries given `uninit_mut`, and by the Snappy decoder bytes it
+        // copies from the input or from this space.
         let buf = unsafe {
             std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<MaybeUninit<u8>>(), len)
         };
@@ -556,7 +591,9 @@ fn decompress_snappy(input: &[u8], dst: &mut Dst<'_>) -> std::result::Result<(),
 
 #[cfg(feature = "zstd")]
 fn zstd() -> Result<Codec> {
-    let context = ::zstd::bulk::Decompressor::new().map_err(crate::external)?;
+    let context = ::zstd::zstd_safe::DCtx::try_create().ok_or_else(|| {
+        ParquetError::General("Cannot allocate zstd decompression context".into())
+    })?;
     Ok(Codec::Zstd(context))
 }
 

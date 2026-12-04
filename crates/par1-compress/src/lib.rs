@@ -29,10 +29,10 @@ mod decompress;
 
 pub use buffer::SegmentBuf;
 pub use compress::Compressor;
-pub use decompress::Decompressor;
 #[cfg(all(feature = "snap", feature = "test-utils"))]
 #[doc(hidden)]
 pub use decompress::snappy_variants;
+pub use decompress::{Decompressor, StreamBuf, StreamState};
 
 /// The largest page body, compressed or not, that a page header can describe.
 pub const MAX_PAGE_LEN: usize = i32::MAX as usize;

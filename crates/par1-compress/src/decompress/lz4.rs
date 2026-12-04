@@ -1,7 +1,27 @@
 //! `LZ4_RAW` and deprecated `LZ4` (Hadoop framing, LZ4 frames, raw block)
-//! decompression.
+//! decompression, plus resumable raw-block streaming into uninitialized memory.
+
+use std::mem::MaybeUninit;
 
 use super::{Dst, take, take_array};
+
+/// Reads the length-extension bytes following a nibble of `15` in an LZ4
+/// sequence token, adding them to `base`.
+#[inline(always)]
+fn read_ext(src: &[u8], r: &mut usize, mut base: usize) -> Result<usize, String> {
+    loop {
+        let &byte = src
+            .get(*r)
+            .ok_or_else(|| "truncated LZ4 length extension".to_string())?;
+        *r += 1;
+        base = base
+            .checked_add(usize::from(byte))
+            .ok_or_else(|| "LZ4 length overflow".to_string())?;
+        if byte != 0xFF {
+            return Ok(base);
+        }
+    }
+}
 
 pub(super) fn decompress_lz4_raw(input: &[u8], dst: &mut [u8]) -> Result<(), String> {
     let written = lz4_flex::block::decompress_into(input, dst).map_err(|e| e.to_string())?;
@@ -9,6 +29,104 @@ pub(super) fn decompress_lz4_raw(input: &[u8], dst: &mut [u8]) -> Result<(), Str
         return Err(format!("decompresses to {written} bytes"));
     }
 
+    Ok(())
+}
+
+/// Resumable, zero-zero-fill raw LZ4 block decompressor writing directly into
+/// uninitialized memory.
+pub(super) fn fill_lz4_raw(
+    src: &[u8],
+    r: &mut usize,
+    w: &mut usize,
+    dst: &mut [MaybeUninit<u8>],
+    target: usize,
+) -> Result<(), String> {
+    let total = dst.len();
+    let target = target.min(total);
+
+    while (*w < target || (*w == total && *r < src.len())) && *r < src.len() {
+        let token = src[*r];
+        *r += 1;
+
+        let mut lit_len = usize::from(token >> 4);
+        if lit_len == 15 {
+            lit_len = read_ext(src, r, lit_len)?;
+        }
+
+        let lit_end_r = r
+            .checked_add(lit_len)
+            .filter(|&e| e <= src.len())
+            .ok_or_else(|| format!("a literal of {lit_len} bytes past the end"))?;
+        let lit_end_w = w
+            .checked_add(lit_len)
+            .filter(|&e| e <= total)
+            .ok_or_else(|| format!("a literal of {lit_len} bytes past the output"))?;
+        if lit_len > 0 {
+            // SAFETY: `src[*r..lit_end_r]` and `dst[*w..lit_end_w]` are both
+            // `lit_len` bytes long and non-overlapping.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr().add(*r),
+                    dst.as_mut_ptr().add(*w).cast::<u8>(),
+                    lit_len,
+                );
+            }
+            *r = lit_end_r;
+            *w = lit_end_w;
+        }
+
+        // The last sequence of an LZ4 block has literals only.
+        if *r == src.len() {
+            if *w != total {
+                return Err(format!("decompresses to {} bytes", *w));
+            }
+            return Ok(());
+        }
+
+        let off_bytes = src
+            .get(*r..*r + 2)
+            .ok_or_else(|| "truncated LZ4 match offset".to_string())?;
+        *r += 2;
+        let offset = usize::from(u16::from_le_bytes([off_bytes[0], off_bytes[1]]));
+        if offset == 0 || offset > *w {
+            return Err(format!("a copy from {offset} bytes back at byte {}", *w));
+        }
+
+        let mut match_len = usize::from(token & 0xF) + 4;
+        if token & 0xF == 0xF {
+            match_len = read_ext(src, r, match_len)?;
+        }
+        if *r == src.len() {
+            return Err("the block ends with a match".to_string());
+        }
+
+        let match_end_w = w
+            .checked_add(match_len)
+            .filter(|&e| e <= total)
+            .ok_or_else(|| format!("a match of {match_len} bytes past the output"))?;
+
+        let start = *w - offset;
+        if offset >= match_len {
+            dst.copy_within(start..start + match_len, *w);
+        } else if offset == 1 {
+            let val = dst[*w - 1];
+            dst[*w..match_end_w].fill(val);
+        } else {
+            // Seed one period of `offset` bytes, then double via `copy_within`.
+            dst.copy_within(start..*w, *w);
+            let mut copied = offset;
+            while copied < match_len {
+                let step = copied.min(match_len - copied);
+                dst.copy_within(*w..*w + step, *w + copied);
+                copied += step;
+            }
+        }
+        *w = match_end_w;
+    }
+
+    if *r == src.len() && *w != total {
+        return Err(format!("decompresses to {} bytes", *w));
+    }
     Ok(())
 }
 
@@ -85,44 +203,43 @@ fn holds(n: usize, len: usize, what: &str) -> Result<(), String> {
 /// The length a raw LZ4 block decompresses to, read from its sequences
 /// without decompressing it. It fails where `lz4_flex` fails for want of
 /// bytes; match offsets are left to `lz4_flex`.
-pub(super) fn lz4_block_len(mut input: &[u8]) -> Result<usize, String> {
-    /// The bytes that extend a length field of 15: their sum, up to and
-    /// including the first that is not 255.
-    fn extension(input: &mut &[u8]) -> Result<usize, String> {
-        let mut n = 0usize;
-        loop {
-            let [byte] = take_array(input)?;
-            n = n.saturating_add(usize::from(byte));
-            if byte != 0xFF {
-                return Ok(n);
-            }
-        }
-    }
-
+pub(super) fn lz4_block_len(input: &[u8]) -> Result<usize, String> {
+    let mut r = 0usize;
     let mut len = 0usize;
     loop {
-        let [token] = take_array(&mut input)?;
+        let &token = input
+            .get(r)
+            .ok_or_else(|| format!("1 bytes expected, {} left", input.len() - r))?;
+        r += 1;
+
         let mut literals = usize::from(token >> 4);
         if literals == 15 {
-            literals = literals.saturating_add(extension(&mut input)?);
+            literals = read_ext(input, &mut r, literals)?;
         }
 
-        take(&mut input, literals)?;
+        let lit_end = r
+            .checked_add(literals)
+            .filter(|&e| e <= input.len())
+            .ok_or_else(|| format!("{literals} bytes expected, {} left", input.len() - r))?;
+        r = lit_end;
         len = len.saturating_add(literals);
 
         // The last sequence has literals only.
-        if input.is_empty() {
+        if r == input.len() {
             return Ok(len);
         }
 
-        take_array::<2>(&mut input)?;
+        if input.len() - r < 2 {
+            return Err(format!("2 bytes expected, {} left", input.len() - r));
+        }
+        r += 2;
         let mut matched = usize::from(token & 0xF) + 4;
         if token & 0xF == 0xF {
-            matched = matched.saturating_add(extension(&mut input)?);
+            matched = read_ext(input, &mut r, matched)?;
         }
 
         len = len.saturating_add(matched);
-        if input.is_empty() {
+        if r == input.len() {
             return Err("the block ends with a match".to_string());
         }
     }
