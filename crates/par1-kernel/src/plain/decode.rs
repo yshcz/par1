@@ -35,11 +35,12 @@
 use arrow_buffer::bit_chunk_iterator::BitChunks;
 use arrow_buffer::i256;
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::Mask;
 use par1_ir::bitmap::BitBufferBuilder;
 
 use super::PlainValue;
 use crate::buffers::reserve;
-use crate::spread::{Validity, scatter, scatter_dense};
+use crate::spread::{exact_mask, scatter, scatter_dense};
 use crate::validity::{compact, count_set_bits};
 
 /// The number of bytes of `n` values of `width` bytes, or an error if
@@ -166,10 +167,11 @@ pub fn decode_map<P: PlainValue, T>(
 #[inline]
 pub fn decode_map_spaced<P: PlainValue, T: Copy + Default>(
     input: &[u8],
-    validity: &Validity<'_>,
+    validity: &Mask<'_>,
     out: &mut Vec<T>,
     f: impl Fn(P) -> T,
 ) -> Result<usize> {
+    let validity = &exact_mask(validity)?;
     let bytes = bytes_of(input, validity.valid(), size_of::<P::PlainBytes>())?;
     let len = validity.len();
     reserve(out, len)?;
@@ -186,12 +188,13 @@ pub fn decode_map_spaced<P: PlainValue, T: Copy + Default>(
 /// [`decode_map_spaced`] without a conversion.
 pub fn decode_spaced<T: PlainValue + Default>(
     input: &[u8],
-    validity: &Validity<'_>,
+    validity: &Mask<'_>,
     out: &mut Vec<T>,
 ) -> Result<usize> {
     #[cfg(target_endian = "little")]
     {
         const { assert!(size_of::<T>() == size_of::<T::PlainBytes>()) };
+        let validity = &exact_mask(validity)?;
         let bytes = bytes_of(input, validity.valid(), size_of::<T>())?;
         let len = validity.len();
         reserve(out, len)?;
@@ -718,7 +721,7 @@ mod tests {
         for _ in 0..or_miri(300, 12) {
             let n = rng.random_range(0..400);
             let (bits, shift, valid) = random_validity(&mut rng, n);
-            let validity = Validity::new(&bits, shift, n).unwrap();
+            let validity = Mask::new(&bits, shift, n).unwrap();
             let dense: Vec<i32> = (0..validity.valid()).map(|_| rng.random()).collect();
             let page = encoded(&dense);
             let mut out = vec![3i64];
@@ -898,10 +901,20 @@ mod tests {
     /// The decoding contract: on every error the outputs are as they were, and no count
     /// panics.
     #[test]
+    fn a_cached_count_cannot_authorize_spaced_reads() {
+        let input = 25i32.to_le_bytes();
+        let mask = Mask::with_valid(&[0b11], 0, 2, 1).unwrap();
+        let mut out = vec![7i32];
+        assert!(decode_spaced(&input, &mask, &mut out).is_err());
+        assert!(decode_map_spaced(&input, &mask, &mut out, |v: i32| v).is_err());
+        assert_eq!(out, [7]);
+    }
+
+    #[test]
     fn errors_leave_outputs_unchanged() {
         let page = [0u8; 50];
         let validity_bits = [0xffu8; 16];
-        let validity = Validity::new(&validity_bits, 0, 100).unwrap();
+        let validity = Mask::new(&validity_bits, 0, 100).unwrap();
         for n in [26, 51, usize::MAX / 16, usize::MAX / 4, usize::MAX] {
             let mut a = vec![1i64];
             assert!(decode::<i64>(&page, n, &mut a).is_err());

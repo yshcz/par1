@@ -611,6 +611,12 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn bitmap(values: &[bool]) -> par1_ir::bitmap::BitBufferBuilder {
+        let mut bits = par1_ir::bitmap::BitBufferBuilder::new(values.len());
+        bits.append_slice(values);
+        bits
+    }
+
     fn check_compaction<const N: usize>(seed: u64) {
         let mut rng = StdRng::seed_from_u64(seed);
         for _ in 0..or_miri(400, 2) {

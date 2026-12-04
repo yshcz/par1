@@ -9,6 +9,7 @@ use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
+use par1_ir::Mask;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
@@ -17,7 +18,6 @@ use par1_kernel::delta::{
 };
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
-use par1_kernel::spread::Validity;
 
 use super::flat_leaf::DictEvalState;
 use super::page::{DataHeader, DictionaryHeader, Page, Pages};
@@ -446,8 +446,12 @@ pub(super) struct Slots<'a> {
 
 impl Slots<'_> {
     /// The validity of the first `rows` slots.
-    pub(super) fn validity(&self, rows: usize) -> Result<Validity<'_>> {
-        Validity::new(self.bits, 0, rows.min(self.len))
+    pub(super) fn validity(&self, rows: usize) -> Result<Mask<'_>> {
+        if rows >= self.len {
+            Ok(Mask::with_valid(self.bits, 0, self.len, self.valid)?)
+        } else {
+            Ok(Mask::new(self.bits, 0, rows)?)
+        }
     }
 
     /// The number of slots before the slot of valid value `t`, that is the
