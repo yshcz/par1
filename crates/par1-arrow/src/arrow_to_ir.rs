@@ -25,6 +25,11 @@ fn translate_schema(schema: &ArrowSchema, policy: Policy) -> Result<Schema> {
     Ok(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
+/// Translates an Arrow field to IR.
+pub fn field_from_arrow(field: &ArrowField) -> Result<Field> {
+    translate_field(field, Policy::Strict, MAX_TYPE_DEPTH)
+}
+
 fn translate_field(field: &ArrowField, policy: Policy, remaining: usize) -> Result<Field> {
     Ok(Field::new(
         field.name(),

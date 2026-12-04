@@ -28,12 +28,12 @@ use super::dictionary::{AbandonPolicy, Dictionary};
 use super::encoding::{PageCut, delta_layout, fallback_encoding};
 #[cfg(target_endian = "little")]
 use super::input::borrow;
-use super::input::{
-    Borrowed, invalid, known_mask_window, mask_window, valid_values, validity, window,
-};
+use super::input::{Borrowed, invalid, validity, window};
 use super::values::{
     AppendFn, Decision, PageStats, Step, ValueEncoder, ValuesPage, page_row_limit, plain_page_rows,
+    valid_values,
 };
+use crate::column::{known_mask_window, mask_window};
 use crate::properties::{EnabledStatistics, WriterProperties};
 use crate::stats::{IndexOrder, MinMax, StatsValue, le_order};
 use par1_kernel::byte_stream_split::ByteStreamSplitEncoder;
@@ -1136,10 +1136,13 @@ mod tests {
     /// Steps through `values`, checking the keys, and returns whether the
     /// dictionary ended up hashed.
     fn intern(e: &mut PrimitiveEncoder<i64>, values: &[i64]) -> bool {
-        let arrow = std::sync::Arc::new(arrow_array::Int64Array::from(values.to_vec()));
-        let array = par1_arrow::InputAdapter::default()
-            .column(arrow.as_ref())
-            .unwrap();
+        let array = IrColumn::new(
+            ColumnData::Int64(Values::Owned(values.to_vec())),
+            0,
+            values.len(),
+            None,
+        )
+        .unwrap();
         let mut offset = 0;
         while offset < values.len() {
             match e

@@ -16,7 +16,7 @@ use par1_kernel::validity::valid_runs;
 
 use super::super::input::{Borrowed, borrow, borrow_bytes, invalid, validity, window};
 use super::super::values::AppendFn;
-use crate::column::input::known_mask_window;
+use crate::column::known_mask_window;
 
 /// Returns the PLAIN values of `array[offset..offset + len]`, which has no
 /// nulls, if the array stores them as they are.

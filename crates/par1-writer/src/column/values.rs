@@ -9,7 +9,7 @@ use par1_format::errors::Result;
 use par1_format::schema::ColumnPath;
 use par1_format::statistics::Statistics;
 use par1_format::types::Encoding;
-use par1_ir::IrColumn;
+use par1_ir::{IrColumn, Mask};
 
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
@@ -21,6 +21,18 @@ use crate::stats::IndexOrder;
 /// the page buffer `out`.
 pub(crate) type AppendFn =
     fn(array: &IrColumn, offset: usize, len: usize, valid: usize, out: &mut Vec<u8>) -> Result<()>;
+
+/// Counts valid values in `offset..offset + rows` when the step does not
+/// already determine the count while sizing or encoding the page.
+pub(crate) fn valid_values(nulls: Option<Mask<'_>>, offset: usize, rows: usize) -> usize {
+    nulls
+        .filter(|n| n.known_valid_count() != Some(n.len()))
+        .map_or(rows, |n| {
+            n.window(offset, rows)
+                .expect("validated column window")
+                .valid_count()
+        })
+}
 
 /// What a value encoder did with the rows it was offered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

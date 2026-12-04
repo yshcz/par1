@@ -13,7 +13,7 @@ use par1_ir::Mask;
 use super::super::encoding::{PageCut, delta_layout, fallback_encoding};
 use super::input::{ByteSource, Gather, Keyed, Offsets, Views};
 use super::stats::ByteMinMax;
-use crate::column::input::mask_window;
+use crate::column::mask_window;
 use crate::properties::WriterProperties;
 use par1_kernel::delta::{DeltaByteArrayEncoder, DeltaLengthEncoder};
 use par1_kernel::stats::Extremes;

@@ -89,7 +89,6 @@ impl Levels {
     /// # Errors
     ///
     /// Returns an error if the levels or validity do not match the slot ranges.
-    #[cfg(test)]
     pub fn to_compact_ir(
         &self,
         slots: usize,

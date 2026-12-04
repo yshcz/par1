@@ -15,7 +15,8 @@ use par1_format::file::{FileFramer, FramerOptions, State};
 use par1_format::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData};
 use par1_format::schema::SchemaDescriptor;
 
-use crate::column::{ColumnEncoder, EncodedChunk, PreparedInput};
+use crate::column::{ColumnEncoder, EncodedChunk};
+use crate::leaf::IrLeaf;
 use crate::properties::WriterProperties;
 
 /// Assembles a Parquet file from [`EncodedChunk`]s, one row group at a time.
@@ -479,7 +480,7 @@ impl<W: Write> ParquetWriter<W> {
 
     /// Returns the error writing `batch` would return before changing
     /// anything, if any, or else its leaves.
-    fn check_batch(&mut self, batch: &RecordBatch) -> Result<Vec<(LeafColumn, PreparedInput)>> {
+    fn check_batch(&mut self, batch: &RecordBatch) -> Result<Vec<IrLeaf>> {
         if batch.num_columns() != self.schema.fields().len() {
             return Err(ParquetError::InvalidInput(format!(
                 "Incompatible schema: writer has {} top-level fields but batch has {} columns",
@@ -492,10 +493,7 @@ impl<W: Write> ParquetWriter<W> {
         self.encoders
             .iter_mut()
             .zip(leaves)
-            .map(|(encoder, leaf)| {
-                let input = encoder.check(&leaf)?;
-                Ok((leaf, input))
-            })
+            .map(|(encoder, leaf)| encoder.check(&leaf))
             .collect()
     }
 
@@ -509,11 +507,7 @@ impl<W: Write> ParquetWriter<W> {
 
     /// [`Self::write`] for the `leaves` of a batch of `num_rows` rows that
     /// passed [`Self::check_batch`].
-    fn write_checked(
-        &mut self,
-        num_rows: usize,
-        leaves: &[(LeafColumn, PreparedInput)],
-    ) -> Result<()> {
+    fn write_checked(&mut self, num_rows: usize, leaves: &[IrLeaf]) -> Result<()> {
         let mut start = 0;
         while start < num_rows {
             let mut take = num_rows - start;
@@ -565,14 +559,9 @@ impl<W: Write> ParquetWriter<W> {
 
     /// Writes the rows `start..end` of the `leaves` of a batch that passed
     /// [`Self::check_batch`].
-    fn write_rows(
-        &mut self,
-        leaves: &[(LeafColumn, PreparedInput)],
-        start: usize,
-        end: usize,
-    ) -> Result<()> {
-        for (encoder, (leaf, input)) in self.encoders.iter_mut().zip(leaves) {
-            encoder.write_range(leaf, input, start, end)?;
+    fn write_rows(&mut self, leaves: &[IrLeaf], start: usize, end: usize) -> Result<()> {
+        for (encoder, leaf) in self.encoders.iter_mut().zip(leaves) {
+            encoder.write_range(leaf, start, end)?;
         }
         self.buffered_rows += end - start;
         Ok(())

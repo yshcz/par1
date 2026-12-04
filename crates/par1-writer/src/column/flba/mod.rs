@@ -31,10 +31,12 @@ use super::dict_input::{
 };
 use super::dictionary::{AbandonPolicy, Dictionary};
 use super::encoding::{PageCut, delta_layout, fallback_encoding};
-use super::input::{Borrowed, mask_window, valid_values, validity};
+use super::input::{Borrowed, validity};
 use super::values::{
     Decision, PageStats, Step, ValueEncoder, ValuesPage, page_row_limit, plain_page_rows,
+    valid_values,
 };
+use crate::column::mask_window;
 use crate::properties::{EnabledStatistics, WriterProperties};
 use crate::stats::{IndexOrder, bytes_greater};
 use dict::{FlbaDictionary, max_probe_len};

@@ -19,8 +19,10 @@ use par1_ir::column::{ColumnData, Values};
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
 use super::encoding::fallback_encoding;
-use super::input::{Borrowed, borrow, invalid, valid_values, validity};
-use super::values::{PageStats, Step, ValueEncoder, ValuesPage, page_row_limit, plain_page_rows};
+use super::input::{Borrowed, borrow, invalid, validity};
+use super::values::{
+    PageStats, Step, ValueEncoder, ValuesPage, page_row_limit, plain_page_rows, valid_values,
+};
 use crate::properties::{EnabledStatistics, WriterProperties};
 use crate::stats::{IndexOrder, bytes_greater};
 use par1_kernel::bitpack::low_bits;

@@ -6,7 +6,7 @@ mod bloom;
 mod boolean;
 mod byte;
 mod chunk;
-mod dict_input;
+pub(crate) mod dict_input;
 mod dictionary;
 mod encoding;
 mod flba;
@@ -22,17 +22,18 @@ mod values;
 
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, Schema};
-use par1_arrow::InputAdapter;
-use par1_arrow::LeafColumn;
-use par1_arrow::dict_input::keyed_values;
-use par1_arrow::leaf::{check_flat, check_type, incompatible, leaf_fields, types_compatible};
-use par1_arrow::nested::{Levels, MAX_LEVEL};
+use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
+use par1_arrow::{InputAdapter, LeafColumn};
+use par1_ir::levels::{Levels, MAX_LEVEL};
+use par1_ir::schema::{DataType, Field, Schema};
+use par1_ir::{IrColumn, Mask};
+
+use self::dict_input::keyed_values;
+use crate::leaf::{IrLeaf, check_flat, check_type, incompatible, leaf_fields, types_compatible};
 use par1_compress::SegmentBuf;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_format::types::Type as PhysicalType;
-use par1_ir::IrColumn;
 
 use crate::properties::WriterProperties;
 
@@ -50,7 +51,7 @@ use page::PageWriter;
 use store::ChunkStore;
 use values::{Decision, Step, ValueEncoder};
 
-/// Encodes the [`LeafColumn`]s of one Parquet leaf column into
+/// Encodes the `IrLeaf`s of one Parquet leaf column into
 /// [`EncodedChunk`]s, one per row group.
 ///
 /// An encoder is reused across row groups: [`Self::finish_chunk`] resets it
@@ -71,7 +72,7 @@ pub struct ColumnEncoder {
     /// For columns with repetition levels or definition levels above 1.
     nested: Option<NestedConfig>,
     values: Box<dyn ValueEncoder>,
-    input_adapter: InputAdapter,
+    input: InputAdapter,
     page: OpenPage,
     pages: PageWriter,
     store: ChunkStore,
@@ -124,10 +125,6 @@ impl OpenPage {
     }
 }
 
-/// A leaf with its original slot coordinates in both representations.
-#[derive(Debug, Clone)]
-pub(crate) struct PreparedInput(Arc<IrColumn>);
-
 /// Rows (for nested columns: leaf slots) `offset..offset + len` of `array`,
 /// `nulls` of them null (not written).
 #[derive(Debug)]
@@ -160,6 +157,14 @@ impl ColumnEncoder {
     /// Returns [`ParquetError::NYI`] for column types and [`WriterProperties`]
     /// this writer does not support yet.
     pub fn try_new(
+        field: &ArrowField,
+        descr: Arc<ColumnDescriptor>,
+        props: &WriterProperties,
+    ) -> Result<Self> {
+        Self::try_new_ir(&par1_arrow::field_from_arrow(field)?, descr, props)
+    }
+
+    pub(crate) fn try_new_ir(
         field: &Field,
         descr: Arc<ColumnDescriptor>,
         props: &WriterProperties,
@@ -177,7 +182,7 @@ impl ColumnEncoder {
             failed: false,
             descr,
             values,
-            input_adapter: InputAdapter::default(),
+            input: InputAdapter::default(),
             page: OpenPage::default(),
             pages,
             store: ChunkStore::default(),
@@ -187,21 +192,33 @@ impl ColumnEncoder {
     }
 
     /// Creates the encoders for every leaf column of `parquet`, which must be
-    /// the Parquet schema of `arrow`.
+    /// the Parquet schema of `schema`.
     pub fn try_new_for_schema(
-        arrow: &Schema,
+        schema: &ArrowSchema,
         parquet: &SchemaDescriptor,
         props: &WriterProperties,
     ) -> Result<Vec<Self>> {
-        for field in arrow.fields() {
+        Self::try_new_for_ir_schema(&par1_arrow::schema_from_arrow(schema)?, parquet, props)
+    }
+
+    pub(crate) fn try_new_for_ir_schema(
+        schema: &Schema,
+        parquet: &SchemaDescriptor,
+        props: &WriterProperties,
+    ) -> Result<Vec<Self>> {
+        for field in schema.fields() {
             check_type(field.data_type())?;
         }
 
-        let leaves: Vec<&Field> = arrow.fields().iter().flat_map(|f| leaf_fields(f)).collect();
+        let leaves: Vec<&Field> = schema
+            .fields()
+            .iter()
+            .flat_map(|f| leaf_fields(f))
+            .collect();
 
         if leaves.len() != parquet.num_columns() {
             return Err(ParquetError::General(format!(
-                "Arrow schema maps to {} leaf columns but Parquet schema has {}",
+                "Input schema maps to {} leaf columns but Parquet schema has {}",
                 leaves.len(),
                 parquet.num_columns()
             )));
@@ -210,7 +227,7 @@ impl ColumnEncoder {
         leaves
             .into_iter()
             .zip(parquet.columns())
-            .map(|(field, descr)| Self::try_new(field, Arc::clone(descr), props))
+            .map(|(field, descr)| Self::try_new_ir(field, Arc::clone(descr), props))
             .collect()
     }
 
@@ -229,24 +246,23 @@ impl ColumnEncoder {
     /// such as a decimal of another scale.
     pub fn write(&mut self, leaf: &LeafColumn) -> Result<()> {
         self.check_usable()?;
-        let array = self.check(leaf)?;
-        self.write_range(leaf, &array, 0, leaf.len())
+        let leaf = self.check(leaf)?;
+        self.write_checked(&leaf)
     }
 
-    /// Writes rows from a leaf and the storage returned by [`Self::check`].
-    pub(crate) fn write_range(
-        &mut self,
-        leaf: &LeafColumn,
-        array: &PreparedInput,
-        start: usize,
-        end: usize,
-    ) -> Result<()> {
+    /// [`Self::write`] for a `leaf` that passed [`Self::check`].
+    pub(crate) fn write_checked(&mut self, leaf: &IrLeaf) -> Result<()> {
+        self.write_range(leaf, 0, leaf.len())
+    }
+
+    /// Writes the rows `start..end` of a `leaf` that passed [`Self::check`].
+    pub(crate) fn write_range(&mut self, leaf: &IrLeaf, start: usize, end: usize) -> Result<()> {
         self.check_usable()?;
         let result = match leaf.levels() {
-            None => self.write_rows(&array.0, start, end),
+            None => self.write_rows(leaf.array(), start, end),
             Some(levels) => {
                 let level = levels.level(start);
-                self.write_nested(&array.0, levels, start, end, level)
+                self.write_nested(leaf.array(), levels, start, end, level)
             }
         };
 
@@ -269,7 +285,7 @@ impl ColumnEncoder {
         while offset < end {
             let page_rows = self.values.page_rows();
             let cap = (end - offset).min(page_rows - self.page.rows);
-            let (rows, values) = match self.values.step(array, offset, cap, false)? {
+            let (rows, values) = match self.values.step(array.as_ref(), offset, cap, false)? {
                 Step::Took { rows, values } => (rows, values),
                 Step::FlushPage => {
                     self.flush_page()?;
@@ -284,7 +300,7 @@ impl ColumnEncoder {
             let segment_nulls = rows - values;
 
             self.page.segments.push(Segment {
-                array: array.clone(),
+                array: Arc::clone(array),
                 offset,
                 len: rows,
                 nulls: segment_nulls,
@@ -342,16 +358,43 @@ impl ColumnEncoder {
         Ok(decision)
     }
 
-    /// Validates a leaf and prepares its storage for any number of ranges.
-    pub(crate) fn check(&mut self, leaf: &LeafColumn) -> Result<PreparedInput> {
-        let array = leaf.array().as_ref();
-
+    /// Returns the error [`Self::write`] would return for `leaf`, if any.
+    pub(crate) fn check(&mut self, leaf: &LeafColumn) -> Result<IrLeaf> {
         if let Some(error) = leaf.error() {
             return Err(ParquetError::InvalidInput(format!(
                 "{error} (column '{}')",
                 self.descr.path()
             )));
         }
+        let original = par1_arrow::type_from_arrow_checked(leaf.data_type())?;
+        let (ty, array) = if crate::leaf::logical_type(&original) == &DataType::Null {
+            (
+                DataType::Null,
+                IrColumn::new(
+                    par1_ir::column::ColumnData::Null,
+                    0,
+                    leaf.array().len(),
+                    None,
+                )?,
+            )
+        } else {
+            (
+                par1_arrow::type_from_arrow_checked(leaf.array().data_type())?,
+                self.input.column(leaf.array().as_ref())?,
+            )
+        };
+        let leaf = if let Some(levels) = leaf.levels() {
+            let (levels, rows) = levels.to_compact_ir(array.len(), leaf.array().nulls())?;
+            IrLeaf::try_project(ty, &array, Arc::new(levels), rows)?
+        } else {
+            IrLeaf::try_new(ty, array, None)?
+        };
+        self.check_ir(&leaf)?;
+        Ok(leaf)
+    }
+
+    pub(crate) fn check_ir(&mut self, leaf: &IrLeaf) -> Result<()> {
+        let array = leaf.array().as_ref();
 
         if !types_compatible(self.field.data_type(), leaf.data_type()) {
             return Err(incompatible(&self.field, leaf.data_type()));
@@ -367,7 +410,7 @@ impl ColumnEncoder {
             )));
         }
 
-        if !self.nullable && array.null_count() > 0 {
+        if !self.nullable && array.nulls().is_some_and(|nulls| nulls.null_count() > 0) {
             return Err(ParquetError::InvalidInput(format!(
                 "Column '{}' is declared as non-nullable but contains null values",
                 self.descr.path()
@@ -375,9 +418,7 @@ impl ColumnEncoder {
         }
 
         // Type errors surface here rather than when the page is encoded.
-        let native = self.input_adapter.column(array)?;
-        self.values.check_array(&native)?;
-        Ok(PreparedInput(Arc::new(native)))
+        self.values.check_array(array)
     }
 
     /// Estimated encoded size of the current chunk, including buffered rows.
@@ -535,18 +576,17 @@ fn value_encoder(
         ))
     };
 
-    let native_type = par1_arrow::type_from_arrow_checked(data_type)?;
-    let (values, _) = dict_input::keyed_values(&native_type);
+    let (values, _) = keyed_values(data_type);
     let mut encoder: Box<dyn ValueEncoder> = match (ByteKind::of(values), descr.physical_type()) {
         (Some(_), PhysicalType::BYTE_ARRAY) => Box::new(ByteArrayEncoder::try_new(descr, props)?),
         (Some(_), _) => return Err(nyi()),
-        (None, PhysicalType::BOOLEAN) if *values == par1_ir::schema::DataType::Boolean => {
+        (None, PhysicalType::BOOLEAN) if *values == DataType::Boolean => {
             Box::new(BoolEncoder::try_new(descr, props)?)
         }
         (None, PhysicalType::FIXED_LEN_BYTE_ARRAY) => {
-            Box::new(FlbaEncoder::try_new(&native_type, descr, props).ok_or_else(nyi)?)
+            Box::new(FlbaEncoder::try_new(data_type, descr, props).ok_or_else(nyi)?)
         }
-        (None, _) => primitive::try_new(&native_type, descr, props).ok_or_else(nyi)?,
+        (None, _) => primitive::try_new(data_type, descr, props).ok_or_else(nyi)?,
     };
 
     if let Some(hashes) = ChunkHashes::try_new(props, descr.path())? {
@@ -554,6 +594,31 @@ fn value_encoder(
     }
 
     Ok(encoder)
+}
+
+/// Selects a window of a validity bitmap, omitting null-free input.
+fn mask_window(
+    nulls: Option<Mask<'_>>,
+    offset: usize,
+    len: usize,
+) -> par1_format::errors::Result<Option<par1_ir::Mask<'_>>> {
+    Ok(nulls
+        .filter(|m| m.known_valid_count() != Some(m.len()))
+        .map(|m| m.window(offset, len))
+        .transpose()?)
+}
+
+/// As `mask_window`, with the count already determined by the page planner.
+fn known_mask_window(
+    nulls: Option<Mask<'_>>,
+    offset: usize,
+    len: usize,
+    valid: usize,
+) -> par1_format::errors::Result<Option<par1_ir::Mask<'_>>> {
+    Ok(nulls
+        .filter(|_| valid != len)
+        .map(|m| m.window_with_valid(offset, len, valid))
+        .transpose()?)
 }
 
 #[cfg(test)]
@@ -605,10 +670,10 @@ mod tests {
         let mut columns = writer.column_encoders().unwrap();
         let column = &mut columns[0];
         let prepared = column.check(leaf).unwrap();
-        assert_ne!(prepared.0.offset(), 0);
+        assert_eq!(prepared.array().len(), 4);
         writer.start_row_group().unwrap();
         for (start, end) in [(0, 1), (1, 3), (3, 4)] {
-            column.write_range(leaf, &prepared, start, end).unwrap();
+            column.write_range(&prepared, start, end).unwrap();
         }
         writer
             .append_chunk(&mut column.finish_chunk().unwrap())
@@ -748,7 +813,7 @@ mod tests {
 
         let segment_nulls: usize = page.segments.iter().map(|s| s.nulls).sum();
         let segment_values: usize = page.segments.iter().map(|s| s.len - s.nulls).sum();
-        assert_eq!(segment_nulls, 2);
+        assert_eq!(segment_nulls, 0);
         assert_eq!(segment_values, 2);
     }
 

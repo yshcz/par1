@@ -1,6 +1,7 @@
 //! Remapping normalized dictionary input to the Parquet dictionary.
 
 use super::input::{dictionary_values, invalid, validity, window};
+use super::mask_window;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::SharedBuffer;
 use par1_ir::column::{ColumnData, Offsets, Values};
@@ -223,10 +224,7 @@ impl Remap {
         intern: impl FnOnce(&[u32], &mut Vec<u32>) -> Result<()>,
     ) -> Result<()> {
         self.load(array.values);
-        let validity = array
-            .nulls
-            .map(|mask| mask.window(start, len))
-            .transpose()?;
+        let validity = mask_window(array.nulls, start, len)?;
         let keys = valid_keys(&array.keys[start..start + len], validity, &mut self.keys);
         let table = self.table.as_slice();
         let at = out.len();
@@ -268,10 +266,7 @@ impl Remap {
             self.lens.clear();
             self.lens.extend((0..values.len()).map(entry_len));
         }
-        let validity = array
-            .nulls
-            .map(|mask| mask.window(start, len))
-            .transpose()?;
+        let validity = mask_window(array.nulls, start, len)?;
         let keys = valid_keys(&array.keys[start..start + len], validity, &mut self.keys);
         let (table, lens) = (self.table.as_slice(), self.lens.as_slice());
         let at = out.len();

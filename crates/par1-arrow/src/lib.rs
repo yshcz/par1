@@ -18,7 +18,7 @@ mod input;
 pub use input::InputAdapter;
 
 mod arrow_to_ir;
-pub use arrow_to_ir::type_from_arrow_checked;
+pub use arrow_to_ir::{field_from_arrow, schema_from_arrow, type_from_arrow_checked};
 #[cfg(test)]
 mod convert;
 
