@@ -5,6 +5,7 @@
 
 pub(crate) mod bloom;
 pub(crate) mod page_index;
+mod stat_columns;
 pub(crate) mod stats;
 pub(crate) mod trust;
 
@@ -13,15 +14,31 @@ mod tests;
 
 use arrow_array::{ArrayRef, BooleanArray, UInt64Array};
 use arrow_schema::{DataType, FieldRef};
+use par1_arrow::{convert::column_to_arrow, type_from_arrow_checked};
 use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
+use par1_format::types::Type as PhysicalType;
+use par1_ir::column::ColumnData;
 
 use crate::filter::ScalarValue;
+use crate::filter::compile::unwrap_dictionary_value;
 use crate::metadata::ReaderMetadata;
 
-use self::stats::convert_stat_values;
-use self::trust::{column_min_max_trusted, resolve_page_stats, resolve_row_group_stats};
+use self::stat_columns::stat_column;
+use self::trust::{
+    StatValueRef, column_min_max_trusted, resolve_page_stats, resolve_row_group_stats,
+};
+
+fn convert_stat_values(
+    values: &[Option<StatValueRef<'_>>],
+    arrow_type: &DataType,
+    physical: PhysicalType,
+) -> Result<ArrayRef> {
+    let arrow_type = unwrap_dictionary_value(arrow_type);
+    let target = type_from_arrow_checked(arrow_type)?;
+    column_to_arrow(stat_column(values, &target, physical)?, arrow_type)
+}
 
 /// Which min/max statistics a [`StatisticsConverter`] trusts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -308,17 +325,17 @@ impl<'a> StatisticsConverter<'a> {
                 meta_flags.push((resolved.max_synthesized, stats.raw_max_is_exact()));
             }
         }
-        // Check exactness against the converted Arrow array so bounds that
-        // become NULL during Arrow conversion (e.g. invalid UTF-8 or
-        // out-of-range narrow integers) also report NULL exactness.
-        let converted =
-            convert_stat_values(&values, self.field.data_type(), descr.physical_type())?;
-        let is_null_type = matches!(converted.data_type(), DataType::Null);
+        // Bounds that cannot be materialized, such as out-of-range narrow
+        // integers and invalid UTF-8, also report NULL exactness.
+        let target = type_from_arrow_checked(unwrap_dictionary_value(self.field.data_type()))?;
+        let converted = stat_column(&values, &target, descr.physical_type())?;
+        let is_null_type = matches!(converted.data(), ColumnData::Null);
+        let validity = converted.nulls().map(par1_ir::IrNulls::mask);
         let flags: Vec<Option<bool>> = meta_flags
             .into_iter()
             .enumerate()
             .map(|(i, (synthesized, raw))| {
-                if is_null_type || converted.is_null(i) {
+                if is_null_type || validity.is_some_and(|v| !v.is_valid(i)) {
                     return None;
                 }
                 if synthesized { raw.map(|_| false) } else { raw }
