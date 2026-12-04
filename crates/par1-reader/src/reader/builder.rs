@@ -183,10 +183,14 @@ impl FileDecoderBuilder {
     /// a projected or filter column with levels deeper than 255, or virtual
     /// columns.
     pub fn build(self) -> Result<FileDecoder> {
-        let projection = if matches!(self.settings.projection, Projection::All) {
-            self.metadata.leaf_mapping().arrow_mapping().clone()
+        let (projection, ir_schema) = if matches!(self.settings.projection, Projection::All) {
+            (
+                self.metadata.leaf_mapping().arrow_mapping().clone(),
+                Arc::clone(self.metadata.schema()),
+            )
         } else {
-            self.resolve_projection()?.arrow_mapping()?
+            let resolved = self.resolve_projection()?;
+            (resolved.arrow_mapping()?, Arc::clone(resolved.schema()))
         };
         self.check_supported()?;
         if self.settings.batch_size == 0 {
@@ -226,6 +230,7 @@ impl FileDecoderBuilder {
         Ok(FileDecoder::new(
             self.metadata,
             Arc::clone(projection.schema()),
+            ir_schema,
             self.settings,
             columns.into(),
             output_columns,

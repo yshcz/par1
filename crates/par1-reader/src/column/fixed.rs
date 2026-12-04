@@ -1508,7 +1508,7 @@ impl<K: Plain> Fixed<K> {
             .kind
             .decode_spaced(rest(data, *pos), &validity, scratch)?;
         compact_copy_into(scratch, &sel.bit_chunks(), &mut self.values);
-        for_each_selected_validity(sel, &BitChunks::new(bits, 0, sel.len()), |word, n| {
+        for_each_selected_validity(sel, &IrBitChunks::new(bits, 0, sel.len()), |word, n| {
             ctx.batch.append_word(word, n);
         });
         Ok(())

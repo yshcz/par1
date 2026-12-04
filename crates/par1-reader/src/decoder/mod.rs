@@ -30,6 +30,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::schema::Schema as IrSchema;
 
 use crate::column::ChunkOptions;
 use crate::filter::compile::CompiledFilters;
@@ -356,6 +357,7 @@ enum FilterFirstBatchStep {
 pub struct FileDecoder {
     metadata: ReaderMetadata,
     schema: SchemaRef,
+    ir_schema: Arc<IrSchema>,
     settings: ReadSettings,
     /// Storage hints used when `settings.io_hints` is `None`.
     default_io_hints: IoHints,
@@ -412,6 +414,7 @@ impl FileDecoder {
     pub(crate) fn new(
         metadata: ReaderMetadata,
         schema: SchemaRef,
+        ir_schema: Arc<IrSchema>,
         settings: ReadSettings,
         columns: Arc<[DecodeColumn]>,
         output_columns: usize,
@@ -444,6 +447,7 @@ impl FileDecoder {
             adaptive: AdaptiveFeedback::default(),
             metadata,
             schema,
+            ir_schema,
             settings,
             columns,
             output_columns,
@@ -1982,6 +1986,7 @@ impl FileDecoder {
                 row_group,
                 selection,
                 schema: Arc::clone(&self.schema),
+                ir_schema: Arc::clone(&self.ir_schema),
                 columns: Arc::clone(&self.columns),
                 output_columns: self.output_columns,
                 chunks: HashMap::new(),
@@ -2371,7 +2376,7 @@ impl FileDecoder {
             };
             ff.rg.sync_budget(self.offset_left, self.limit_left);
 
-            if let Some(batch) = ff.rg.pop_ready_batch() {
+            if let Some(batch) = ff.rg.pop_ready_batch()? {
                 self.offset_left = ff.rg.offset_remaining();
                 self.limit_left = ff.rg.limit_remaining();
                 return Ok(FilterFirstBatchStep::Ready(batch));
@@ -2748,6 +2753,7 @@ impl FileDecoder {
             row_group,
             selection,
             schema: Arc::clone(&self.schema),
+            ir_schema: Arc::clone(&self.ir_schema),
             columns: Arc::clone(&self.columns),
             output_columns: self.output_columns,
             chunks,
