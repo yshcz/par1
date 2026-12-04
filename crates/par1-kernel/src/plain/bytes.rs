@@ -496,7 +496,32 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8>(
     })
 }
 
-/// Appends the PLAIN encoding of validated Arrow byte `views` to `out`, optionally
+/// Borrows one stable byte slice per buffer for the duration of `f`.
+/// The table has its own lifetime independently of the payload slices.
+#[inline]
+pub fn with_view_slices<'data, T: AsRef<[u8]>, R>(
+    buffers: &'data [T],
+    f: impl FnOnce(&[&'data [u8]]) -> R,
+) -> R {
+    // A few dozen buffers are typical. Keep that table on the stack, but
+    // retain support for arbitrarily many buffers without copying payloads.
+    const INLINE_BUFFERS: usize = 32;
+    if buffers.is_empty() {
+        return f(&[]);
+    }
+    if buffers.len() <= INLINE_BUFFERS {
+        let mut slices = [&[][..]; INLINE_BUFFERS];
+        let slices = &mut slices[..buffers.len()];
+        for (slice, buffer) in slices.iter_mut().zip(buffers) {
+            *slice = buffer.as_ref();
+        }
+        f(slices)
+    } else {
+        f(&buffers.iter().map(AsRef::as_ref).collect::<Vec<_>>())
+    }
+}
+
+/// Appends the PLAIN encoding of validated byte `views` to `out`, optionally
 /// updating running `acc` min/max statistics in the same pass.
 ///
 /// `view_bytes` must be the raw little-endian bytes of `views` (`view_bytes.len() == views.len() * 16`),
@@ -504,7 +529,7 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8>(
 pub fn encode_views<'a>(
     views: &[u128],
     view_bytes: &'a [u8],
-    buffers: &'a [impl AsRef<[u8]>],
+    buffers: &[&'a [u8]],
     out: &mut Vec<u8>,
     acc: Option<&mut Option<Extremes<'a>>>,
 ) {
@@ -557,7 +582,7 @@ pub fn encode_views<'a>(
 fn encode_views_impl<'a, const STATS: bool, const WIDTH: u8>(
     views: &[u128],
     view_bytes: &'a [u8],
-    buffers: &'a [impl AsRef<[u8]>],
+    buffers: &[&'a [u8]],
     out: &mut Vec<u8>,
     mut acc: Option<&mut Option<Extremes<'a>>>,
     total: usize,
@@ -572,17 +597,14 @@ fn encode_views_impl<'a, const STATS: bool, const WIDTH: u8>(
         } else {
             let buf_idx = (view >> 64) as u32 as usize;
             let off = (view >> 96) as u32 as usize;
-            &buffers[buf_idx].as_ref()[off..off + len]
+            &buffers[buf_idx][off..off + len]
         }
     };
 
-    // Use the same borrow to initialize statistics and to encode the first
-    // value: an `AsRef` implementation can return a different slice later.
-    let first_slice = STATS.then(|| view_slice(0, views[0], views[0] as u32 as usize));
-    let mut ext = if let Some(first_slice) = first_slice {
+    let mut ext = if STATS {
         *acc.as_deref_mut()
             .expect("STATS implies acc")
-            .get_or_insert_with(|| Extremes::new(first_slice))
+            .get_or_insert_with(|| Extremes::new(view_slice(0, views[0], views[0] as u32 as usize)))
     } else {
         Extremes::new(&[])
     };
@@ -612,9 +634,7 @@ fn encode_views_impl<'a, const STATS: bool, const WIDTH: u8>(
                 }
             }
         } else {
-            let slice = first_slice
-                .filter(|_| i == 0)
-                .unwrap_or_else(|| view_slice(i, view, len));
+            let slice = view_slice(i, view, len);
 
             // SAFETY: `o + 4 + len <= total`, so writing the 4-byte length and `len`
             // payload bytes stays strictly within `out`'s reserved spare capacity.
@@ -681,17 +701,21 @@ mod tests {
             }
         }
 
-        let buffers = [ChangingBuffer(Cell::new(0))];
-        let view = 13u128;
-        let view_bytes = view.to_le_bytes();
-        let mut out = Vec::new();
-        let mut acc = None;
-        encode_views(&[view], &view_bytes, &buffers, &mut out, Some(&mut acc));
-        assert_eq!(buffers[0].0.get(), 1);
-        assert_eq!(decode(&out), [b"first storage".to_vec()]);
-        let extrema = acc.unwrap();
-        assert_eq!(extrema.min, b"first storage");
-        assert_eq!(extrema.max, b"first storage");
+        for count in [1, 65] {
+            let buffers: Vec<_> = (0..count).map(|_| ChangingBuffer(Cell::new(0))).collect();
+            let view = u128::from(13u32) | (((count - 1) as u128) << 64);
+            let view_bytes = view.to_le_bytes();
+            let mut out = Vec::new();
+            let mut acc = None;
+            with_view_slices(&buffers, |slices| {
+                encode_views(&[view], &view_bytes, slices, &mut out, Some(&mut acc));
+            });
+            assert!(buffers.iter().all(|b| b.0.get() == 1));
+            assert_eq!(decode(&out), [b"first storage".to_vec()]);
+            let extrema = acc.unwrap();
+            assert_eq!(extrema.min, b"first storage");
+            assert_eq!(extrema.max, b"first storage");
+        }
     }
 
     /// Exact size of the PLAIN encoding of the values of an offsets window.
@@ -1022,10 +1046,15 @@ mod tests {
             let arr = BinaryViewArray::from_iter_values(values.iter());
             let mut out = vec![9, 8, 7];
             let mut acc = None;
+            let buffers: Vec<_> = arr
+                .data_buffers()
+                .iter()
+                .map(|buffer| buffer.as_slice())
+                .collect();
             encode_views(
                 arr.views(),
                 arr.views().to_byte_slice(),
-                arr.data_buffers(),
+                &buffers,
                 &mut out,
                 Some(&mut acc),
             );
@@ -1037,7 +1066,7 @@ mod tests {
             encode_views(
                 arr.views(),
                 arr.views().to_byte_slice(),
-                arr.data_buffers(),
+                &buffers,
                 &mut out_no_stats,
                 None,
             );

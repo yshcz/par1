@@ -194,7 +194,7 @@ impl<'a, O: par1_ir::Offset> DeltaSource<'a> for Offsets<'a, O> {
     }
 }
 
-impl<'a> DeltaSource<'a> for Views<'a> {
+impl<'a> DeltaSource<'a> for Views<'a, '_> {
     fn put_delta(
         &self,
         encoder: &mut DeltaByteArrayEncoder,

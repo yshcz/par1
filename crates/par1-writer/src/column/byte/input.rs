@@ -5,7 +5,7 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Mask;
 use par1_ir::bit::BitChunks;
-use par1_ir::column::Values;
+use par1_ir::column::Scalar;
 use par1_ir::schema::DataType;
 
 use super::super::bloom::ChunkHashes;
@@ -49,19 +49,22 @@ impl ByteKind {
 }
 
 /// Calls `$body` with `$src` bound to the borrowed byte source.
+/// `?` and `return` exit the macro's result in every arm, not the caller.
 macro_rules! with_source {
     ($array:expr, $src:ident => $body:expr) => {{
-        use $crate::column::dict_input::{downcast_keyed, is_keyed};
-        let array = $array;
-        if is_keyed(array) {
-            let keyed = downcast_keyed(array)?;
-            with_source!(@plain keyed.values, inner => {
-                let $src = $crate::column::byte::input::Keyed::new(keyed, inner);
-                $body
-            })
-        } else {
-            with_source!(@plain array, $src => $body)
-        }
+        (|| {
+            use $crate::column::dict_input::{downcast_keyed, is_keyed};
+            let array = $array;
+            if is_keyed(array) {
+                let keyed = downcast_keyed(array)?;
+                with_source!(@plain keyed.values, inner => {
+                    let $src = $crate::column::byte::input::Keyed::new(keyed, inner);
+                    $body
+                })
+            } else {
+                with_source!(@plain array, $src => $body)
+            }
+        })()
     }};
     (@plain $array:expr, $src:ident => $body:expr) => {{
         use $crate::column::byte::input::{Offsets, Views};
@@ -80,8 +83,11 @@ macro_rules! with_source {
                 $body
             }
             ColumnData::View { views, buffers } => {
-                let $src = Views::new(window(views, array)?, buffers);
-                $body
+                let views = window(views, array)?;
+                par1_kernel::plain::bytes::with_view_slices(buffers, |buffers| {
+                    let $src = Views::new(views, buffers);
+                    $body
+                })
             }
             _ => return Err(invalid("byte array")),
         }
@@ -406,22 +412,21 @@ impl<O: par1_ir::Offset> Offsets<'_, O> {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Views<'a> {
-    pub(super) views: &'a [u128],
+pub(crate) struct Views<'data, 'table> {
+    pub(super) views: &'data [u128],
     /// `views` as bytes, where inline values live.
-    view_bytes: &'a [u8],
-    buffers: &'a [Values<u8>],
+    view_bytes: &'data [u8],
+    buffers: &'table [&'data [u8]],
 }
 
 /// Values up to this many bytes are stored in the view.
 const MAX_INLINE: usize = 12;
 
-impl<'a> Views<'a> {
-    pub(crate) fn new(views: &'a [u128], buffers: &'a [Values<u8>]) -> Self {
+impl<'data, 'table> Views<'data, 'table> {
+    pub(crate) fn new(views: &'data [u128], buffers: &'table [&'data [u8]]) -> Self {
         Self {
             views,
-            // SAFETY: u128 contains only initialized bytes, and u8 has alignment 1.
-            view_bytes: unsafe { views.align_to::<u8>() }.1,
+            view_bytes: Scalar::as_bytes(views),
             buffers,
         }
     }
@@ -432,7 +437,7 @@ impl<'a> Views<'a> {
     }
 }
 
-impl<'a> ByteSource<'a> for Views<'a> {
+impl<'a> ByteSource<'a> for Views<'a, '_> {
     fn validate(&self, len: usize, _nulls: Option<Mask<'_>>) -> Result<()> {
         let views = self.views.get(..len).ok_or_else(|| {
             ParquetError::General("byte views shorter than the array".to_string())
@@ -442,11 +447,9 @@ impl<'a> ByteSource<'a> for Views<'a> {
             len <= MAX_INLINE || {
                 let buffer = (v >> 64) as u32 as usize;
                 let offset = (v >> 96) as u32 as usize;
-                self.buffers.get(buffer).is_some_and(|b| {
-                    offset
-                        .checked_add(len)
-                        .is_some_and(|end| end <= b.bytes().len())
-                })
+                self.buffers
+                    .get(buffer)
+                    .is_some_and(|b| offset.checked_add(len).is_some_and(|end| end <= b.len()))
             }
         });
 
@@ -487,7 +490,7 @@ impl<'a> ByteSource<'a> for Views<'a> {
         } else {
             let buffer = (view >> 64) as u32 as usize;
             let offset = (view >> 96) as u32 as usize;
-            &self.buffers[buffer].bytes()[offset..offset + len]
+            &self.buffers[buffer][offset..offset + len]
         }
     }
 
@@ -509,7 +512,7 @@ impl<'a> ByteSource<'a> for Views<'a> {
             }
         };
 
-        dict.intern_views(views, self.buffers, keys)
+        dict.intern_view_slices(views, self.buffers, keys)
     }
 
     fn intern_entries(
@@ -523,7 +526,7 @@ impl<'a> ByteSource<'a> for Views<'a> {
         gather
             .views
             .extend(entries.iter().map(|&k| self.views[k as usize]));
-        dict.intern_views(&gather.views, self.buffers, keys)
+        dict.intern_view_slices(&gather.views, self.buffers, keys)
     }
 
     fn encode_valid(
@@ -797,7 +800,7 @@ pub(crate) fn plan<'a, S: ByteSource<'a>>(
 mod tests {
     use super::*;
     use arrow_array::{Array, BinaryArray, StringArray, StringViewArray};
-    use par1_ir::buffer::SharedBuffer;
+    use rand::prelude::*;
 
     fn mask(array: &dyn Array) -> Option<Mask<'_>> {
         array.nulls().filter(|n| n.null_count() != 0).map(|n| {
@@ -805,14 +808,9 @@ mod tests {
         })
     }
 
-    fn view_buffers(views: &StringViewArray) -> Vec<Values<u8>> {
-        views
-            .data_buffers()
-            .iter()
-            .map(|b| Values::Shared(SharedBuffer::from(b.as_slice().to_vec())))
-            .collect()
+    fn view_buffers(views: &StringViewArray) -> Vec<&[u8]> {
+        views.data_buffers().iter().map(|b| b.as_slice()).collect()
     }
-    use rand::prelude::*;
 
     /// Reference planner: one value at a time.
     fn reference(lens: &[Option<usize>], limits: Limits) -> Planned {

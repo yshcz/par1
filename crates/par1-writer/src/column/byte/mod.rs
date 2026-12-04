@@ -7,7 +7,7 @@ mod delta;
 pub(crate) mod input;
 pub(crate) mod stats;
 
-use par1_format::errors::Result;
+use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::Statistics;
 use par1_format::types::{ConvertedType, Encoding, LogicalType};
@@ -243,7 +243,8 @@ impl ByteArrayEncoder {
                         if let Some(hashes) = &mut self.hashes {
                             src.insert_valid(nulls, seg.offset, seg.len, hashes)?;
                         }
-                    });
+                        Ok::<_, ParquetError>(())
+                    })?;
                 }
             }
             Fallback::Length(encoder) => {
@@ -264,7 +265,8 @@ impl ByteArrayEncoder {
                             if let Some(hashes) = self.hashes.as_mut().filter(|_| bytes) {
                                 src.insert_valid(nulls, o, l, hashes)?;
                             }
-                        });
+                            Ok::<_, ParquetError>(())
+                        })?;
                     }
                 }
 
@@ -694,6 +696,117 @@ mod tests {
     use rand::prelude::*;
 
     use crate::properties::WriterProperties;
+
+    #[test]
+    fn sliced_views_roundtrip_with_heap_slice_table_and_statistics() {
+        use arrow_array::builder::StringViewBuilder;
+        use arrow_schema::DataType;
+
+        for nullable in [false, true] {
+            let mut builder = StringViewBuilder::new().with_fixed_block_size(35);
+            let values: Vec<_> = (0..100)
+                .map(|i| {
+                    let len = [8, 12, 13, 32, 33][i % 5];
+                    (!nullable || i % 4 != 0)
+                        .then(|| char::from(b'a' + (i % 26) as u8).to_string().repeat(len))
+                })
+                .collect();
+            for value in &values {
+                builder.append_option(value.as_deref());
+            }
+            let expected = &values[1..99];
+            let view = builder.finish().slice(1, expected.len());
+            assert!(view.data_buffers().len() > 32);
+            let arrow_schema = Arc::new(Schema::new(vec![Field::new(
+                "v",
+                DataType::Utf8View,
+                nullable,
+            )]));
+            let batch =
+                RecordBatch::try_new(Arc::clone(&arrow_schema), vec![Arc::new(view)]).unwrap();
+            let native = crate::test_input::batch(&batch);
+            for dictionary in [false, true] {
+                let props = WriterProperties::builder()
+                    .set_dictionary_enabled(dictionary)
+                    .set_data_page_row_count_limit(11)
+                    .build();
+                let mut file = Vec::new();
+                let mut writer = crate::ParquetWriter::try_new(
+                    &mut file,
+                    Arc::clone(native.schema_arc()),
+                    Some(props),
+                )
+                .unwrap();
+                writer.write(&native).unwrap();
+                writer.close().unwrap();
+                let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(file)).unwrap();
+                let stats = builder
+                    .metadata()
+                    .row_group(0)
+                    .column(0)
+                    .statistics()
+                    .unwrap();
+                let values = expected.iter().flatten().map(|s| s.as_bytes());
+                assert_eq!(stats.min_bytes_opt(), values.clone().min());
+                assert_eq!(stats.max_bytes_opt(), values.max());
+                let read = builder.build().unwrap().next().unwrap().unwrap();
+                let actual = read
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                assert!(actual.iter().eq(expected.iter().map(Option::as_deref)));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_view_ranges_are_rejected_before_writing() {
+        use par1_ir::column::{ColumnData, Values};
+        use par1_ir::schema::{DataType, Field, Schema};
+        use par1_ir::{IrBatch, IrColumn};
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            DataType::BinaryView,
+            false,
+        )]));
+        let make = |view| {
+            let column = IrColumn::new(
+                ColumnData::View {
+                    views: Values::Owned(vec![view]),
+                    buffers: vec![Values::Owned(b"abcdefghijklmn".to_vec())],
+                },
+                0,
+                1,
+                None,
+            )
+            .unwrap();
+            IrBatch::new(Arc::clone(&schema), vec![column], 1).unwrap()
+        };
+        let mut file = Vec::new();
+        let mut writer =
+            crate::ParquetWriter::try_new(&mut file, Arc::clone(&schema), None).unwrap();
+        let before = writer.bytes_written();
+        let len = 13u128;
+        for view in [
+            len | (1 << 64),
+            len | (2 << 96),
+            15,
+            len | (u128::from(u32::MAX) << 96),
+        ] {
+            let error = writer.write(&make(view)).unwrap_err();
+            assert!(error.to_string().contains("invalid byte view"), "{error}");
+            assert_eq!(writer.bytes_written(), before);
+            assert_eq!(writer.in_progress_rows(), 0);
+        }
+        writer
+            .write(&make(
+                len | (u128::from(u32::from_le_bytes(*b"abcd")) << 32),
+            ))
+            .unwrap();
+        writer.close().unwrap();
+    }
 
     /// The boundary order of pages with these min and max values.
     fn order_of(pages: &[(Vec<u8>, Vec<u8>)]) -> BoundaryOrder {
