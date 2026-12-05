@@ -108,7 +108,12 @@ impl FlatLeafDecode for NullFlatLeaf {
         Ok(IrColumn::new(ColumnData::Null, 0, rows, None)?)
     }
 
-    fn read_selected(&mut self, sel: &WindowSelection, _: &DataType) -> Result<(IrColumn, usize)> {
+    fn read_selected(
+        &mut self,
+        sel: &WindowSelection,
+        _: &DataType,
+        _: bool,
+    ) -> Result<(IrColumn, usize)> {
         let consumed = self.advance(sel.len(), sel.is_empty())?;
         let selected = if consumed == sel.len() {
             sel.selected_count()

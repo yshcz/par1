@@ -2,6 +2,7 @@
 //! levels, validity, and filter/selection fast paths, generic over the
 //! [`ValueDecoder`] that decodes values straight into the batch's buffers.
 
+mod demand;
 mod dict_eval;
 mod null_eval;
 mod null_leaf;
@@ -44,6 +45,7 @@ pub(super) trait FlatLeafDecode: Send {
         &mut self,
         sel: &WindowSelection,
         data_type: &DataType,
+        compact_views: bool,
     ) -> Result<(IrColumn, usize)>;
     fn skip(&mut self, n: usize) -> Result<usize>;
     /// Evaluates `IsNull` (`keep_nulls = true`) or `IsNotNull`
@@ -718,8 +720,9 @@ impl<F: ValueDecoder> FlatLeafDecode for FlatLeaf<F> {
         &mut self,
         sel: &WindowSelection,
         data_type: &DataType,
+        compact_views: bool,
     ) -> Result<(IrColumn, usize)> {
-        self.read_selected_rows(sel, data_type)
+        self.read_selected_rows(sel, data_type, compact_views)
     }
 
     fn skip(&mut self, n: usize) -> Result<usize> {

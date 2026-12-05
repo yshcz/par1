@@ -645,5 +645,74 @@ fn window_selection_and_mask_and_relative_and_slice_model() {
         }
         assert!(!w.any_selected_in(len..len + 5));
         assert!(!w.any_selected_in(5..5));
+
+        if let Some(mask) = w.as_mask_slice() {
+            for &(off, slen) in &[
+                (0, len),
+                (0, 0),
+                (1, 63),
+                (1, 64),
+                (63, 2),
+                (63, 65),
+                (64, 64),
+                (len.saturating_sub(1), 5),
+            ] {
+                let sub = mask.subslice(off, slen);
+                let expected: Vec<Range<usize>> = w.slice(off, slen).iter_runs().collect();
+                let actual: Vec<Range<usize>> = sub.iter_runs().collect();
+                assert_eq!(actual, expected, "off={off} slen={slen}");
+                assert_eq!(
+                    mask.any_in(off, slen),
+                    !expected.is_empty(),
+                    "any_in off={off} slen={slen}"
+                );
+                let direct_runs: Vec<Range<usize>> = mask.runs_in(off, slen).collect();
+                assert_eq!(direct_runs, expected, "runs_in off={off} slen={slen}");
+            }
+        }
+    }
+}
+
+#[test]
+fn mask_slice_last_selected_and_truncate_model() {
+    let mut rng = Rng(303);
+    for len in [1usize, 2, 7, 63, 64, 65, 127, 128, 129, 257] {
+        for _ in 0..40 {
+            let mut bits: Vec<bool> = (0..len).map(|_| rng.below(5) == 0).collect();
+            if bits.iter().all(|&b| b) {
+                bits[0] = false;
+            }
+            if bits.iter().all(|&b| !b) {
+                bits[len / 2] = true;
+            }
+            let mut b = BitBufferBuilder::new(len);
+            b.append_slice(&bits);
+            let bm = b.finish_bitmap();
+            let ws = WindowSelection::from_mask(bm.mask());
+            let Some(ms) = ws.as_mask_slice() else {
+                continue;
+            };
+
+            let expected_last = bits.iter().rposition(|&x| x);
+            assert_eq!(ms.last_selected_row(), expected_last);
+
+            for _ in 0..10 {
+                let off = rng.below(len + 1);
+                let sub_len = rng.below(len - off + 5);
+                let actual_end = (off + sub_len).min(len);
+                let sub_bits = &bits[off..actual_end];
+                let exp = sub_bits.iter().rposition(|&x| x);
+                assert_eq!(ms.last_selected_in(off, sub_len), exp);
+
+                let sub = ms.subslice(off, sub_len);
+                assert_eq!(sub.last_selected_row(), exp);
+                if let Some(last) = exp {
+                    let trunc = sub.truncate_unselected_tail(last + 1);
+                    assert_eq!(trunc.len(), last + 1);
+                    assert_eq!(trunc.selected(), sub.selected());
+                    assert_eq!(trunc.last_selected_row(), Some(last));
+                }
+            }
+        }
     }
 }

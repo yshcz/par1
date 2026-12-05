@@ -3,7 +3,7 @@
 
 mod window;
 
-pub(crate) use window::{MaskSlice, OwnedSelectionCursor, WindowSelection};
+pub(crate) use window::{MaskSlice, MaskSliceRuns, OwnedSelectionCursor, WindowSelection};
 
 use std::ops::Range;
 
