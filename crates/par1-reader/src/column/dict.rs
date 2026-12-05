@@ -72,8 +72,8 @@ use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::spread_in_place;
 
 use super::value::{
-    DictEmit, Dictionary, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage, Slots,
-    ValueDecoder, Values, indices, select_dict_indices,
+    Dictionary, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage, Slots, ValueDecoder,
+    Values, indices, select_dict_indices_all,
 };
 
 use super::page::PageBuffer;
@@ -1445,15 +1445,17 @@ impl<F: ValueDecoder> ValueDecoder for DictFamily<F> {
                         return Ok(SelectPage::Handled { consumed_rows: 0 });
                     };
                     let consumed_rows = match kind {
-                        Kind::Keys => select_dict_indices(ctx, &mut ix.indices, dict.len, |key| {
-                            match key {
-                                None => self.keys.push_null()?,
-                                Some(k) => self.keys.push_index(k)?,
-                            }
-                            Ok(DictEmit::Continue)
-                        })?,
+                        Kind::Keys => select_dict_indices_all(
+                            ctx,
+                            &mut ix.indices,
+                            dict.len,
+                            |key| match key {
+                                None => self.keys.push_null(),
+                                Some(k) => self.keys.push_index(k),
+                            },
+                        )?,
                         Kind::Indices => {
-                            select_dict_indices(ctx, &mut ix.indices, dict.len, |key| {
+                            select_dict_indices_all(ctx, &mut ix.indices, dict.len, |key| {
                                 match key {
                                     None => {
                                         super::value::reserve(&mut self.indices, 1)?;
@@ -1465,7 +1467,7 @@ impl<F: ValueDecoder> ValueDecoder for DictFamily<F> {
                                         self.indices.push(k);
                                     }
                                 }
-                                Ok(DictEmit::Continue)
+                                Ok(())
                             })?
                         }
                         Kind::Values => unreachable!("enter_dict never returns Values"),

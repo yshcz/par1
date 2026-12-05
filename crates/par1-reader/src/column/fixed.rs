@@ -18,7 +18,9 @@ use par1_ir::column::{
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
 use par1_kernel::delta::DeltaByteArrayDecoder;
-use par1_kernel::dict::gather::{decode_dict, decode_dict_fixed, decode_dict_spaced};
+use par1_kernel::dict::gather::{
+    decode_dict, decode_dict_fixed, decode_dict_spaced, select_dict_dense,
+};
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::PlainValue;
 use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit, MAX_DECIMAL_LEN};
@@ -30,9 +32,9 @@ use par1_kernel::validity::compact_copy_into;
 
 use super::page::PageBuffer;
 use super::value::{
-    Batch, ByteValues, DictEmit, DictionaryCtx, FlbaValues, Indices, IntValues, Lossy, Never,
-    PageCtx, SelectCtx, SelectPage, Slots, ValueDecoder, Values, ViewPackMode, indices, reserve,
-    rest, select_dict_indices,
+    Batch, ByteValues, DictionaryCtx, FlbaValues, Indices, IntValues, Lossy, Never, PageCtx,
+    SelectCtx, SelectPage, Slots, ValueDecoder, Values, ViewPackMode, indices, reserve, rest,
+    select_dict_indices_all, select_dict_runs,
 };
 #[cfg(target_endian = "little")]
 use crate::compact::for_each_selected_validity;
@@ -1414,22 +1416,30 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                 Ok(SelectPage::Handled { consumed_rows })
             }
             Values::Encoded(Indices { indices, dict }) => {
-                reserve(&mut self.values, ctx.sel.selected())?;
-                let out = &mut self.values;
                 let dict_values = &dict.values;
-                let lossy = dict.lossy.as_ref();
-                let consumed_rows = select_dict_indices(ctx, indices, dict_values.len(), |key| {
-                    match key {
-                        None => out.push(K::T::default()),
-                        Some(k) => {
-                            if let Some(lossy) = lossy {
+                let consumed_rows = if let Some(lossy) = dict.lossy.as_ref() {
+                    reserve(&mut self.values, ctx.sel.selected())?;
+                    let out = &mut self.values;
+                    select_dict_indices_all(ctx, indices, dict_values.len(), |key| {
+                        match key {
+                            None => out.push(K::T::default()),
+                            Some(k) => {
                                 lossy.check(&[k])?;
+                                out.push(dict_values[k as usize]);
                             }
-                            out.push(dict_values[k as usize]);
                         }
-                    }
-                    Ok(DictEmit::Continue)
-                })?;
+                        Ok(())
+                    })?
+                } else {
+                    select_dict_runs(
+                        ctx,
+                        indices,
+                        &mut self.values,
+                        |idx, words, off, len, out| {
+                            select_dict_dense(idx, dict_values, words, off, len, out)
+                        },
+                    )?
+                };
                 Ok(SelectPage::Handled { consumed_rows })
             }
             Values::Other(values) if K::SELECT_OTHER => {
@@ -2193,7 +2203,7 @@ impl ValueDecoder for FixedBinary {
                 let bytes = self.bytes(ctx.sel.selected())?;
                 reserve(&mut self.values, bytes)?;
                 let out = &mut self.values;
-                let consumed_rows = select_dict_indices(ctx, indices, dict_len, |key| {
+                let consumed_rows = select_dict_indices_all(ctx, indices, dict_len, |key| {
                     match key {
                         None => out.resize(out.len() + width, 0),
                         Some(k) => {
@@ -2201,7 +2211,7 @@ impl ValueDecoder for FixedBinary {
                             out.extend_from_slice(&dict[off..off + width]);
                         }
                     }
-                    Ok(DictEmit::Continue)
+                    Ok(())
                 })?;
                 Ok(SelectPage::Handled { consumed_rows })
             }

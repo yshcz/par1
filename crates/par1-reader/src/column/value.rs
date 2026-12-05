@@ -429,19 +429,21 @@ impl Lossy {
     }
 }
 
-/// How a view decoder ([`super::bytes::Views`]) should own long (`> 12B`)
-/// string bytes for the current page read.
+/// How byte-view decoders own long (`> 12B`) string bytes for the current
+/// data page slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum ViewPackMode {
-    /// Register the page buffer zero-copy and let `finish_selected_ir` compact
-    /// it afterwards if sparse (the default for dense/nested/small reads).
+    /// Reference `page.buffer` directly; if `finish_selected_ir` runs later,
+    /// `compact_sparse_buffers` decides whether to retain or compact it.
     #[default]
     Default,
-    /// Explicitly keep the page buffer zero-copy without post-batch compaction
-    /// (dense slice or high-selectivity view read).
+    /// Page-lifetime zero-copy mode: reference `page.buffer` directly and mark
+    /// its slot kept so `compact_sparse_buffers` skips it without scanning or
+    /// copying.
     ZeroCopy,
-    /// Pack selected long strings straight into a pooled arena without ever
-    /// registering or retaining the page buffer.
+    /// Single-pass direct-pack mode: never register `page.buffer`; copy
+    /// surviving `> 12B` strings directly into a compact pooled arena while
+    /// L1-hot and mark that arena kept.
     DirectPack,
 }
 
@@ -456,7 +458,7 @@ pub(super) struct PageCtx<'a> {
     /// The rows of the page not read yet, those being decoded included: at
     /// least its values left.
     pub(super) rows_left: usize,
-    /// Ownership mode for long (`> 12B`) view strings on this page.
+    /// Byte-view buffer ownership strategy for this page slice.
     pub(super) pack_mode: ViewPackMode,
 }
 
@@ -796,6 +798,382 @@ pub(super) enum DictEmit {
     Stop,
 }
 
+/// Compresses the selected bits of `sel_word` (`sel_word & valid_word`) down
+/// to dense validity-index coordinates (`0..valid_word.count_ones()`).
+#[inline(always)]
+fn compress_selected_to_dense_portable(sel_word: u64, valid_word: u64) -> u64 {
+    let mut sv = sel_word & valid_word;
+    let mut dense_mask = 0u64;
+    while sv != 0 {
+        let tz = sv.trailing_zeros();
+        let dense_idx = (valid_word & ((1u64 << tz) - 1)).count_ones();
+        dense_mask |= 1u64 << dense_idx;
+        sv &= sv - 1;
+    }
+    dense_mask
+}
+
+/// [`select_dict_runs_nullable_with`] with one hardware `pext` per mixed-null
+/// word.
+///
+/// # Safety
+///
+/// BMI2 is available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+unsafe fn select_dict_runs_nullable_bmi2<T: Copy + Default>(
+    ctx: &mut SelectCtx<'_, '_>,
+    indices: &mut HybridDecoder<'_>,
+    out: &mut Vec<T>,
+    select_dense: impl FnMut(&mut HybridDecoder<'_>, &[u64], usize, usize, &mut Vec<T>) -> Result<usize>,
+) -> Result<usize> {
+    select_dict_runs_nullable_with(ctx, indices, out, select_dense, |sel, valid| {
+        std::arch::x86_64::_pext_u64(sel, valid)
+    })
+}
+
+/// Nullable loop of [`select_dict_runs`], parameterized over `compress` so
+/// BMI2 `pext` inlines directly into its `#[target_feature(enable = "bmi2")]`
+/// caller without per-word feature checks.
+#[inline(always)]
+fn select_dict_runs_nullable_with<T: Copy + Default>(
+    ctx: &mut SelectCtx<'_, '_>,
+    indices: &mut HybridDecoder<'_>,
+    out: &mut Vec<T>,
+    mut select_dense: impl FnMut(
+        &mut HybridDecoder<'_>,
+        &[u64],
+        usize,
+        usize,
+        &mut Vec<T>,
+    ) -> Result<usize>,
+    mut compress: impl FnMut(u64, u64) -> u64,
+) -> Result<usize> {
+    let total = ctx.sel.len();
+    let mut pos = 0usize;
+    while pos < total {
+        let mut zero_rows = 0usize;
+        while pos + zero_rows < total {
+            let (w, width) = ctx.sel.word_at(pos + zero_rows);
+            if w != 0 {
+                break;
+            }
+            zero_rows += width;
+        }
+        if zero_rows > 0 {
+            let valid = ctx.levels.count_max(zero_rows)?;
+            if valid > 0 {
+                indices.skip(valid)?;
+            }
+            pos += zero_rows;
+            if pos >= total {
+                break;
+            }
+        }
+
+        let rem = total - pos;
+        let all_valid = ctx.levels.skip_max_runs(rem)?;
+        if all_valid > 0 {
+            let emitted = select_dense(
+                indices,
+                ctx.sel.words(),
+                ctx.sel.bit_offset() + pos,
+                all_valid,
+                out,
+            )?;
+            if emitted > 0 {
+                ctx.batch.valid(emitted);
+            }
+            pos += all_valid;
+            continue;
+        }
+
+        let (w, width) = ctx.sel.word_at(pos);
+        ctx.scratch.truncate(0);
+        let nulls = ctx.levels.decode_validity(width, ctx.scratch)?;
+        let full_mask = low_bits(width as u32);
+        let v_word = if nulls == 0 {
+            full_mask
+        } else if nulls == width {
+            0
+        } else {
+            read_u64_le(ctx.scratch.as_slice(), 0) & full_mask
+        };
+        let valid = v_word.count_ones() as usize;
+        let sel_valid = w & v_word;
+        let sel_total = w.count_ones() as usize;
+        if sel_valid == 0 {
+            if valid > 0 {
+                indices.skip(valid)?;
+            }
+            out.resize(out.len() + sel_total, T::default());
+            ctx.batch.null(sel_total);
+            pos += width;
+            continue;
+        }
+        if v_word == full_mask {
+            let emitted = select_dense(indices, &[w], 0, width, out)?;
+            debug_assert_eq!(emitted, sel_total);
+            ctx.batch.valid(emitted);
+            pos += width;
+            continue;
+        }
+
+        let dense_mask = compress(w, v_word);
+        let start = out.len();
+        let k_valid = select_dense(indices, &[dense_mask], 0, valid, out)?;
+        debug_assert_eq!(k_valid, sel_valid.count_ones() as usize);
+        if k_valid == sel_total {
+            ctx.batch.valid(sel_total);
+        } else {
+            if let Err(e) = reserve(out, sel_total - k_valid) {
+                out.truncate(start);
+                return Err(e);
+            }
+            out.resize(start + sel_total, T::default());
+            let mut rem_w = w;
+            let mut out_idx = sel_total;
+            let mut vi = k_valid;
+            let mut out_valid_word = 0u64;
+            while rem_w != 0 {
+                let bit = rem_w.ilog2();
+                rem_w ^= 1u64 << bit;
+                out_idx -= 1;
+                if (v_word & (1u64 << bit)) != 0 {
+                    vi -= 1;
+                    out[start + out_idx] = out[start + vi];
+                    out_valid_word |= 1u64 << out_idx;
+                } else {
+                    out[start + out_idx] = T::default();
+                }
+            }
+            debug_assert_eq!(out_idx, 0);
+            debug_assert_eq!(vi, 0);
+            ctx.batch.append_word(out_valid_word, sel_total);
+        }
+        pos += width;
+    }
+    Ok(total)
+}
+
+/// Run-native dictionary selection driver for decoders that gather fixed-width
+/// or view values directly through a `par1_kernel` dense selector
+/// (`select_dict_dense` / `select_dict_views_dense`) without stopping
+/// mid-window.
+///
+/// - Non-nullable columns and all-valid definition-level RLE spans are passed
+///   whole to `select_dense`, avoiding chunking and unselected-key unpacking.
+/// - All-zero selection words are skipped via `LevelDecoder::count_max` +
+///   `HybridDecoder::skip`.
+/// - Mixed-null words compress selected valid rows into dense-index masks and
+///   scatter gathered values backward in-place with `T::default()` at null
+///   slots.
+pub(super) fn select_dict_runs<T: Copy + Default>(
+    ctx: &mut SelectCtx<'_, '_>,
+    indices: &mut HybridDecoder<'_>,
+    out: &mut Vec<T>,
+    mut select_dense: impl FnMut(
+        &mut HybridDecoder<'_>,
+        &[u64],
+        usize,
+        usize,
+        &mut Vec<T>,
+    ) -> Result<usize>,
+) -> Result<usize> {
+    let total = ctx.sel.len();
+    reserve(out, ctx.sel.selected())?;
+
+    if !ctx.nullable {
+        let emitted = select_dense(indices, ctx.sel.words(), ctx.sel.bit_offset(), total, out)?;
+        if emitted > 0 {
+            ctx.batch.valid(emitted);
+        }
+        return Ok(total);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if par1_kernel::cpu::has_fast_bmi2() {
+        // SAFETY: `has_fast_bmi2()` verified BMI2 support once for this call.
+        return unsafe { select_dict_runs_nullable_bmi2(ctx, indices, out, select_dense) };
+    }
+    select_dict_runs_nullable_with(
+        ctx,
+        indices,
+        out,
+        select_dense,
+        compress_selected_to_dense_portable,
+    )
+}
+
+/// Shared 64-bit word-mask dictionary selection driver for decoders that never
+/// stop mid-window (`Fixed`, `Flba`, `Views`, `Dict`):
+/// - Coalesces consecutive all-zero 64-bit mask words into one
+///   [`HybridDecoder::skip`].
+/// - Batches up to 16 consecutive non-zero mask words (1024 rows) when levels
+///   are non-nullable or in an all-valid RLE run via
+///   [`LevelDecoder::skip_max_runs`], unpacking keys once per chunk, iterating
+///   only set bits via `trailing_zeros` (or sequentially for dense words), and
+///   marking validity once per chunk.
+/// - Never clones `ctx.levels` or `indices`.
+pub(super) fn select_dict_indices_all(
+    ctx: &mut SelectCtx<'_, '_>,
+    indices: &mut HybridDecoder<'_>,
+    dict_len: usize,
+    mut emit: impl FnMut(Option<u32>) -> Result<()>,
+) -> Result<usize> {
+    const CHUNK_WORDS: usize = 16;
+
+    let total = ctx.sel.len();
+    let mut pos = 0usize;
+    while pos < total {
+        let mut zero_rows = 0usize;
+        while pos + zero_rows < total {
+            let (w, width) = ctx.sel.word_at(pos + zero_rows);
+            if w != 0 {
+                break;
+            }
+            zero_rows += width;
+        }
+        if zero_rows > 0 {
+            let valid = if ctx.nullable {
+                ctx.levels.count_max(zero_rows)?
+            } else {
+                zero_rows
+            };
+            if valid > 0 {
+                indices.skip(valid)?;
+            }
+            pos += zero_rows;
+            if pos >= total {
+                break;
+            }
+        }
+
+        let mut words = [(0u64, 0usize); CHUNK_WORDS];
+        let mut n_words = 0usize;
+        let mut chunk_rows = 0usize;
+        while n_words < CHUNK_WORDS && pos + chunk_rows < total {
+            let (w, width) = ctx.sel.word_at(pos + chunk_rows);
+            if w == 0 {
+                break;
+            }
+            words[n_words] = (w, width);
+            n_words += 1;
+            chunk_rows += width;
+        }
+        debug_assert!(n_words > 0 && chunk_rows > 0);
+
+        let all_valid_rows = if ctx.nullable {
+            ctx.levels.skip_max_runs(chunk_rows)?
+        } else {
+            chunk_rows
+        };
+
+        if all_valid_rows > 0 {
+            ctx.scratch_keys.clear();
+            indices.decode_checked(all_valid_rows, dict_len as u32, ctx.scratch_keys)?;
+            let mut base = 0usize;
+            let mut rem_rows = all_valid_rows;
+            let mut emitted = 0usize;
+            for &(w, width) in &words[..n_words] {
+                if rem_rows == 0 {
+                    break;
+                }
+                let take = width.min(rem_rows);
+                let full_mask = low_bits(take as u32);
+                let mut bits = w & full_mask;
+                if bits == full_mask {
+                    for &k in &ctx.scratch_keys[base..base + take] {
+                        emit(Some(k))?;
+                    }
+                    emitted += take;
+                } else {
+                    emitted += bits.count_ones() as usize;
+                    while bits != 0 {
+                        let i = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        emit(Some(ctx.scratch_keys[base + i]))?;
+                    }
+                }
+                base += take;
+                rem_rows -= take;
+            }
+            if emitted > 0 {
+                ctx.batch.valid(emitted);
+            }
+            pos += all_valid_rows;
+            continue;
+        }
+
+        // Nullable column with bit-packed levels or nulls starting at `pos`:
+        // handle one 64-row word.
+        let (w, width) = words[0];
+        ctx.scratch.truncate(0);
+        let nulls = ctx.levels.decode_validity(width, ctx.scratch)?;
+        let full_mask = low_bits(width as u32);
+        let v_word = if nulls == 0 {
+            full_mask
+        } else if nulls == width {
+            0
+        } else {
+            read_u64_le(ctx.scratch.as_slice(), 0) & full_mask
+        };
+        let valid = v_word.count_ones() as usize;
+        let sel_valid = w & v_word;
+        if sel_valid == 0 {
+            if valid > 0 {
+                indices.skip(valid)?;
+            }
+            let sel_count = w.count_ones() as usize;
+            for _ in 0..sel_count {
+                emit(None)?;
+            }
+            ctx.batch.null(sel_count);
+            pos += width;
+            continue;
+        }
+
+        ctx.scratch_keys.clear();
+        indices.decode_checked(valid, dict_len as u32, ctx.scratch_keys)?;
+
+        if v_word == full_mask {
+            let emitted = w.count_ones() as usize;
+            if w == full_mask {
+                for &k in &ctx.scratch_keys[..width] {
+                    emit(Some(k))?;
+                }
+            } else {
+                let mut bits = w;
+                while bits != 0 {
+                    let i = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    emit(Some(ctx.scratch_keys[i]))?;
+                }
+            }
+            ctx.batch.valid(emitted);
+        } else {
+            let mut val_idx = 0usize;
+            for row_in_word in 0..width {
+                let bit = 1u64 << row_in_word;
+                let is_valid = (v_word & bit) != 0;
+                if (w & bit) != 0 {
+                    if is_valid {
+                        emit(Some(ctx.scratch_keys[val_idx]))?;
+                    } else {
+                        emit(None)?;
+                    }
+                    ctx.batch.push_valid(is_valid);
+                }
+                if is_valid {
+                    val_idx += 1;
+                }
+            }
+        }
+        pos += width;
+    }
+    Ok(total)
+}
+
 /// Shared 64-bit word-mask dictionary selection driver:
 /// - Coalesces consecutive all-zero 64-bit mask words into one
 ///   [`HybridDecoder::skip`].
@@ -838,19 +1216,20 @@ pub(super) fn select_dict_indices(
 
         let (w, width) = ctx.sel.word_at(pos);
         debug_assert!(w != 0 && width > 0);
+        let full_mask = low_bits(width as u32);
         let saved_levels = ctx.nullable.then(|| ctx.levels.clone());
         let v_word = if ctx.nullable {
             ctx.scratch.truncate(0);
             let nulls = ctx.levels.decode_validity(width, ctx.scratch)?;
             if nulls == 0 {
-                low_bits(width as u32)
+                full_mask
             } else if nulls == width {
                 0
             } else {
-                read_u64_le(ctx.scratch.as_slice(), 0) & low_bits(width as u32)
+                read_u64_le(ctx.scratch.as_slice(), 0) & full_mask
             }
         } else {
-            low_bits(width as u32)
+            full_mask
         };
         let valid = v_word.count_ones() as usize;
         let sel_valid = w & v_word;
@@ -871,22 +1250,20 @@ pub(super) fn select_dict_indices(
         ctx.scratch_keys.clear();
         indices.decode_checked(valid, dict_len as u32, ctx.scratch_keys)?;
 
-        let mut val_idx = 0usize;
-        let mut row_in_word = 0usize;
-        while row_in_word < width {
-            let bit = 1u64 << row_in_word;
-            let is_valid = (v_word & bit) != 0;
-            if (w & bit) != 0 {
-                let key = if is_valid {
-                    Some(ctx.scratch_keys[val_idx])
-                } else {
-                    None
-                };
-                match emit(key)? {
+        if v_word == full_mask {
+            let mut bits = w;
+            let mut emitted = 0usize;
+            while bits != 0 {
+                let row_in_word = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                match emit(Some(ctx.scratch_keys[row_in_word]))? {
                     DictEmit::Continue => {
-                        ctx.batch.push_valid(is_valid);
+                        emitted += 1;
                     }
                     DictEmit::Stop => {
+                        if emitted > 0 {
+                            ctx.batch.valid(emitted);
+                        }
                         if let Some(mut sl) = saved_levels {
                             if row_in_word > 0 {
                                 sl.skip(row_in_word)?;
@@ -894,18 +1271,52 @@ pub(super) fn select_dict_indices(
                             *ctx.levels = sl;
                         }
                         let mut si = saved_indices;
-                        if val_idx > 0 {
-                            si.skip(val_idx)?;
+                        if row_in_word > 0 {
+                            si.skip(row_in_word)?;
                         }
                         *indices = si;
                         return Ok(pos + row_in_word);
                     }
                 }
             }
-            if is_valid {
-                val_idx += 1;
+            ctx.batch.valid(emitted);
+        } else {
+            let mut val_idx = 0usize;
+            let mut row_in_word = 0usize;
+            while row_in_word < width {
+                let bit = 1u64 << row_in_word;
+                let is_valid = (v_word & bit) != 0;
+                if (w & bit) != 0 {
+                    let key = if is_valid {
+                        Some(ctx.scratch_keys[val_idx])
+                    } else {
+                        None
+                    };
+                    match emit(key)? {
+                        DictEmit::Continue => {
+                            ctx.batch.push_valid(is_valid);
+                        }
+                        DictEmit::Stop => {
+                            if let Some(mut sl) = saved_levels {
+                                if row_in_word > 0 {
+                                    sl.skip(row_in_word)?;
+                                }
+                                *ctx.levels = sl;
+                            }
+                            let mut si = saved_indices;
+                            if val_idx > 0 {
+                                si.skip(val_idx)?;
+                            }
+                            *indices = si;
+                            return Ok(pos + row_in_word);
+                        }
+                    }
+                }
+                if is_valid {
+                    val_idx += 1;
+                }
+                row_in_word += 1;
             }
-            row_in_word += 1;
         }
         pos += width;
     }
@@ -989,5 +1400,50 @@ mod tests {
         assert_eq!(rows_for(&wide, 320, 0), 162);
         assert_eq!(rows_for(&wide, 320, 1), 264);
         assert_eq!(rows_for(&wide, 320, 2), 320);
+    }
+
+    #[test]
+    fn compress_selected_to_dense_matches_bit_by_bit() {
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "bmi2")]
+        unsafe fn compress_bmi2(sel: u64, valid: u64) -> u64 {
+            std::arch::x86_64::_pext_u64(sel, valid)
+        }
+
+        let cases = [
+            (0u64, 0u64),
+            (u64::MAX, u64::MAX),
+            (0b10011, 0b10110),
+            (0xAAAA_AAAA_AAAA_AAAA, 0x5555_5555_5555_5555),
+            (0xF0F0_F0F0_F0F0_F0F0, 0xFF00_FF00_FF00_FF00),
+            (0x8000_0000_0000_0001, 0x8000_0000_0000_0001),
+            (0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210),
+        ];
+        for (sel, valid) in cases {
+            let mut expected = 0u64;
+            let mut d = 0u32;
+            for bit in 0..64 {
+                if (valid >> bit) & 1 != 0 {
+                    if (sel >> bit) & 1 != 0 {
+                        expected |= 1u64 << d;
+                    }
+                    d += 1;
+                }
+            }
+            assert_eq!(
+                compress_selected_to_dense_portable(sel, valid),
+                expected,
+                "portable sel={sel:#x} valid={valid:#x}"
+            );
+            #[cfg(target_arch = "x86_64")]
+            if par1_kernel::cpu::has_fast_bmi2() {
+                // SAFETY: `has_fast_bmi2()` verified BMI2 support.
+                assert_eq!(
+                    unsafe { compress_bmi2(sel, valid) },
+                    expected,
+                    "bmi2 sel={sel:#x} valid={valid:#x}"
+                );
+            }
+        }
     }
 }
