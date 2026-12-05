@@ -750,48 +750,72 @@ pub fn eval_predicate_on_array(
         // Strings & binaries (including views and FixedSizeBinary): unsigned byte order.
         DataType::Utf8 => {
             let a = array.as_any().downcast_ref::<StringArray>().unwrap();
-            eval_bytes_col(len, ancestor_nulls, a, predicate, null_allowed, |i| {
+            eval_bytes_col(len, ancestor_nulls, a, predicate, null_allowed, true, |i| {
                 a.value(i).as_bytes()
             })
         }
         DataType::LargeUtf8 => {
             let a = array.as_any().downcast_ref::<LargeStringArray>().unwrap();
-            eval_bytes_col(len, ancestor_nulls, a, predicate, null_allowed, |i| {
+            eval_bytes_col(len, ancestor_nulls, a, predicate, null_allowed, true, |i| {
                 a.value(i).as_bytes()
             })
         }
         DataType::Utf8View => {
             let a = array.as_any().downcast_ref::<StringViewArray>().unwrap();
-            eval_bytes_col(len, ancestor_nulls, a, predicate, null_allowed, |i| {
+            eval_bytes_col(len, ancestor_nulls, a, predicate, null_allowed, true, |i| {
                 a.value(i).as_bytes()
             })
         }
         DataType::Binary => {
             let a = array.as_any().downcast_ref::<BinaryArray>().unwrap();
-            eval_bytes_col(len, ancestor_nulls, a, predicate, null_allowed, |i| {
-                a.value(i)
-            })
+            eval_bytes_col(
+                len,
+                ancestor_nulls,
+                a,
+                predicate,
+                null_allowed,
+                false,
+                |i| a.value(i),
+            )
         }
         DataType::LargeBinary => {
             let a = array.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
-            eval_bytes_col(len, ancestor_nulls, a, predicate, null_allowed, |i| {
-                a.value(i)
-            })
+            eval_bytes_col(
+                len,
+                ancestor_nulls,
+                a,
+                predicate,
+                null_allowed,
+                false,
+                |i| a.value(i),
+            )
         }
         DataType::BinaryView => {
             let a = array.as_any().downcast_ref::<BinaryViewArray>().unwrap();
-            eval_bytes_col(len, ancestor_nulls, a, predicate, null_allowed, |i| {
-                a.value(i)
-            })
+            eval_bytes_col(
+                len,
+                ancestor_nulls,
+                a,
+                predicate,
+                null_allowed,
+                false,
+                |i| a.value(i),
+            )
         }
         DataType::FixedSizeBinary(_) => {
             let a = array
                 .as_any()
                 .downcast_ref::<FixedSizeBinaryArray>()
                 .unwrap();
-            eval_bytes_col(len, ancestor_nulls, a, predicate, null_allowed, |i| {
-                a.value(i)
-            })
+            eval_bytes_col(
+                len,
+                ancestor_nulls,
+                a,
+                predicate,
+                null_allowed,
+                false,
+                |i| a.value(i),
+            )
         }
         DataType::Interval(IntervalUnit::YearMonth) => eval_int_prim::<IntervalYearMonthType>(
             array,
@@ -801,7 +825,7 @@ pub fn eval_predicate_on_array(
             i128::from,
         ),
         DataType::Interval(IntervalUnit::DayTime) => {
-            validate_bytes_pred(predicate)?;
+            validate_bytes_pred(predicate, false)?;
             let a = array
                 .as_any()
                 .downcast_ref::<IntervalDayTimeArray>()
@@ -815,7 +839,7 @@ pub fn eval_predicate_on_array(
                     let mut b = [0u8; 8];
                     b[..4].copy_from_slice(&v.days.to_le_bytes());
                     b[4..].copy_from_slice(&v.milliseconds.to_le_bytes());
-                    out.push(eval_bytes_pred(&b, predicate)?);
+                    out.push(eval_bytes_pred(&b, predicate, false)?);
                 }
             }
             Ok(out)
@@ -908,9 +932,13 @@ fn eval_ord_col<V: Ord>(
         ColumnPredicate::NotIn(vs) => {
             Parsed::NotIn(vs.iter().map(parse_scalar).collect::<Result<Vec<_>>>()?)
         }
-        ColumnPredicate::StartsWith(_) | ColumnPredicate::EndsWith(_) => {
+        ColumnPredicate::StartsWith(_)
+        | ColumnPredicate::EndsWith(_)
+        | ColumnPredicate::Contains(_)
+        | ColumnPredicate::NotContains(_)
+        | ColumnPredicate::Like { .. } => {
             return Err(ParquetError::InvalidInput(format!(
-                "StartsWith/EndsWith not valid for {:?}",
+                "string/binary predicate not valid for {:?}",
                 array.data_type()
             )));
         }
@@ -989,9 +1017,13 @@ fn eval_float_col(
         ColumnPredicate::NotIn(vs) => {
             ParsedFloat::NotIn(vs.iter().map(scalar_as_f64).collect::<Result<Vec<_>>>()?)
         }
-        ColumnPredicate::StartsWith(_) | ColumnPredicate::EndsWith(_) => {
+        ColumnPredicate::StartsWith(_)
+        | ColumnPredicate::EndsWith(_)
+        | ColumnPredicate::Contains(_)
+        | ColumnPredicate::NotContains(_)
+        | ColumnPredicate::Like { .. } => {
             return Err(ParquetError::InvalidInput(format!(
-                "StartsWith/EndsWith not valid for {:?}",
+                "string/binary predicate not valid for {:?}",
                 array.data_type()
             )));
         }
@@ -1140,9 +1172,13 @@ fn eval_decimal_col(
                 .map(scalar_as_decimal)
                 .collect::<Result<Vec<_>>>()?,
         ),
-        ColumnPredicate::StartsWith(_) | ColumnPredicate::EndsWith(_) => {
+        ColumnPredicate::StartsWith(_)
+        | ColumnPredicate::EndsWith(_)
+        | ColumnPredicate::Contains(_)
+        | ColumnPredicate::NotContains(_)
+        | ColumnPredicate::Like { .. } => {
             return Err(ParquetError::InvalidInput(format!(
-                "StartsWith/EndsWith not valid for {:?}",
+                "string/binary predicate not valid for {:?}",
                 array.data_type()
             )));
         }
@@ -1191,22 +1227,23 @@ fn eval_bytes_col<'a>(
     array: &'a dyn Array,
     predicate: &ColumnPredicate,
     null_allowed: bool,
+    utf8: bool,
     get: impl Fn(usize) -> &'a [u8],
 ) -> Result<Vec<bool>> {
     // Validate predicate scalar types eagerly even if `len == 0` or all nulls.
-    validate_bytes_pred(predicate)?;
+    validate_bytes_pred(predicate, utf8)?;
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
         if array.is_null(i) || ancestor_nulls.is_some_and(|n| n.is_null(i)) {
             out.push(null_allowed);
             continue;
         }
-        out.push(eval_bytes_pred(get(i), predicate)?);
+        out.push(eval_bytes_pred(get(i), predicate, utf8)?);
     }
     Ok(out)
 }
 
-fn validate_bytes_pred(predicate: &ColumnPredicate) -> Result<()> {
+fn validate_bytes_pred(predicate: &ColumnPredicate, utf8: bool) -> Result<()> {
     match predicate {
         ColumnPredicate::Eq(s) | ColumnPredicate::NotEq(s) => {
             scalar_as_bytes(s)?;
@@ -1224,7 +1261,26 @@ fn validate_bytes_pred(predicate: &ColumnPredicate) -> Result<()> {
                 scalar_as_bytes(s)?;
             }
         }
-        ColumnPredicate::StartsWith(_) | ColumnPredicate::EndsWith(_) => {}
+        ColumnPredicate::StartsWith(_)
+        | ColumnPredicate::EndsWith(_)
+        | ColumnPredicate::Contains(_)
+        | ColumnPredicate::NotContains(_) => {}
+        ColumnPredicate::Like {
+            pattern, escape, ..
+        } => {
+            if utf8 {
+                if escape.is_some_and(|e| e >= 0x80) {
+                    return Err(ParquetError::InvalidInput(
+                        "LIKE escape byte must be ASCII for UTF-8 columns".into(),
+                    ));
+                }
+                if std::str::from_utf8(pattern).is_err() {
+                    return Err(ParquetError::InvalidInput(
+                        "LIKE pattern must be valid UTF-8 for UTF-8 columns".into(),
+                    ));
+                }
+            }
+        }
         ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
         other => {
             return Err(ParquetError::InvalidInput(format!(
@@ -1235,7 +1291,7 @@ fn validate_bytes_pred(predicate: &ColumnPredicate) -> Result<()> {
     Ok(())
 }
 
-fn eval_bytes_pred(val: &[u8], predicate: &ColumnPredicate) -> Result<bool> {
+fn eval_bytes_pred(val: &[u8], predicate: &ColumnPredicate, utf8: bool) -> Result<bool> {
     Ok(match predicate {
         ColumnPredicate::Eq(s) => val == scalar_as_bytes(s)?,
         ColumnPredicate::NotEq(s) => val != scalar_as_bytes(s)?,
@@ -1270,6 +1326,13 @@ fn eval_bytes_pred(val: &[u8], predicate: &ColumnPredicate) -> Result<bool> {
         }
         ColumnPredicate::StartsWith(prefix) => val.starts_with(prefix.as_ref()),
         ColumnPredicate::EndsWith(suffix) => val.ends_with(suffix.as_ref()),
+        ColumnPredicate::Contains(needle) => ref_contains(val, needle.as_ref()),
+        ColumnPredicate::NotContains(needle) => !ref_contains(val, needle.as_ref()),
+        ColumnPredicate::Like {
+            pattern,
+            escape,
+            negated,
+        } => ref_like_matches(val, pattern.as_ref(), *escape, utf8) != *negated,
         ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
         other => {
             return Err(ParquetError::InvalidInput(format!(
@@ -1277,6 +1340,111 @@ fn eval_bytes_pred(val: &[u8], predicate: &ColumnPredicate) -> Result<bool> {
             )));
         }
     })
+}
+
+fn ref_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn ref_like_matches(haystack: &[u8], pattern: &[u8], escape: Option<u8>, utf8: bool) -> bool {
+    #[derive(Clone, Copy)]
+    enum Tok<T> {
+        Lit(T),
+        AnyZeroOrMore,
+        AnyOne,
+    }
+    fn dp_match<T: Eq + Copy>(s: &[T], toks: &[Tok<T>]) -> bool {
+        let mut prev = vec![false; s.len() + 1];
+        prev[0] = true;
+        for &tok in toks {
+            let mut next = vec![false; s.len() + 1];
+            match tok {
+                Tok::AnyZeroOrMore => {
+                    let mut seen = false;
+                    for j in 0..=s.len() {
+                        seen |= prev[j];
+                        next[j] = seen;
+                    }
+                }
+                Tok::AnyOne => {
+                    next[1..=s.len()].copy_from_slice(&prev[..s.len()]);
+                }
+                Tok::Lit(c) => {
+                    for j in 0..s.len() {
+                        if prev[j] && s[j] == c {
+                            next[j + 1] = true;
+                        }
+                    }
+                }
+            }
+            prev = next;
+        }
+        prev[s.len()]
+    }
+
+    if utf8 {
+        let s: Vec<char> = std::str::from_utf8(haystack)
+            .expect("UTF-8 column value")
+            .chars()
+            .collect();
+        let p_chars: Vec<char> = std::str::from_utf8(pattern)
+            .expect("validated UTF-8 pattern")
+            .chars()
+            .collect();
+        let esc = escape.map(char::from);
+        let mut toks = Vec::with_capacity(p_chars.len());
+        let mut i = 0;
+        while i < p_chars.len() {
+            let c = p_chars[i];
+            if esc == Some(c) {
+                i += 1;
+                if i < p_chars.len() {
+                    toks.push(Tok::Lit(p_chars[i]));
+                    i += 1;
+                } else {
+                    toks.push(Tok::Lit(c));
+                }
+            } else if c == '%' {
+                toks.push(Tok::AnyZeroOrMore);
+                i += 1;
+            } else if c == '_' {
+                toks.push(Tok::AnyOne);
+                i += 1;
+            } else {
+                toks.push(Tok::Lit(c));
+                i += 1;
+            }
+        }
+        dp_match(&s, &toks)
+    } else {
+        let mut toks = Vec::with_capacity(pattern.len());
+        let mut i = 0;
+        while i < pattern.len() {
+            let b = pattern[i];
+            if escape == Some(b) {
+                i += 1;
+                if i < pattern.len() {
+                    toks.push(Tok::Lit(pattern[i]));
+                    i += 1;
+                } else {
+                    toks.push(Tok::Lit(b));
+                }
+            } else if b == b'%' {
+                toks.push(Tok::AnyZeroOrMore);
+                i += 1;
+            } else if b == b'_' {
+                toks.push(Tok::AnyOne);
+                i += 1;
+            } else {
+                toks.push(Tok::Lit(b));
+                i += 1;
+            }
+        }
+        dp_match(haystack, &toks)
+    }
 }
 
 fn scalar_as_bool(s: &ScalarValue) -> Result<bool> {

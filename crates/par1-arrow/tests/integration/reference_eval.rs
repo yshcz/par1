@@ -1153,3 +1153,240 @@ fn broad_arrow_type_matrix_and_exact_comparison() {
     .unwrap();
     assert_eq!(collect_i32(&res_views.batches, 0), vec![Some(1)]);
 }
+
+#[test]
+fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
+    let schema = schema_of(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("sv", DataType::Utf8View, true),
+        Field::new("bv", DataType::BinaryView, true),
+        Field::new("fx", DataType::FixedSizeBinary(6), true),
+        Field::new(
+            "dict",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            true,
+        ),
+    ]);
+
+    let strings: Vec<Option<&str>> = vec![
+        Some(""),
+        Some("google"),
+        Some("https://www.google.com/search?q=1"),
+        Some("Привет Google headline"),
+        Some("a%b_c\\tail"),
+        Some("aébc漢"),
+        Some("line1\nline2_google"),
+        Some("foo123bar"),
+        Some("foo123baz"),
+        None,
+    ];
+    let binaries: Vec<Option<&[u8]>> = vec![
+        Some(b""),
+        Some(b"google"),
+        Some(b"xx\xffyy"),
+        Some("aéb".as_bytes()),
+        Some(b"a\xffb"),
+        Some(b"prefix_google_suffix"),
+        Some(b"012345"),
+        Some(b"foo%bar"),
+        Some(b"a_b"),
+        None,
+    ];
+    let fixed: Vec<Option<[u8; 6]>> = vec![
+        Some(*b"google"),
+        Some(*b"Google"),
+        Some(*b"a_bcde"),
+        Some(*b"123456"),
+        Some(*b"go_gle"),
+        Some(*b"xxgogl"),
+        Some(*b"abc\xffde"),
+        Some(*b"foobar"),
+        Some(*b"bazqux"),
+        None,
+    ];
+    let dict_vals = Arc::new(StringArray::from(vec![
+        Some("https://google.com"),
+        Some("https://example.org"),
+        Some("Привет Google"),
+        Some("a%b_c"),
+    ]));
+    let dict_keys = Int32Array::from(vec![
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(3),
+        None,
+        Some(0),
+        Some(2),
+        Some(1),
+        Some(3),
+        Some(0),
+    ]);
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from((0..10).collect::<Vec<i32>>())),
+            Arc::new(StringViewArray::from(strings)),
+            Arc::new(BinaryViewArray::from(binaries)),
+            Arc::new(
+                FixedSizeBinaryArray::try_from_sparse_iter_with_size(fixed.into_iter(), 6).unwrap(),
+            ),
+            Arc::new(DictionaryArray::try_new(dict_keys, dict_vals).unwrap()),
+        ],
+    )
+    .unwrap();
+
+    for dict_enabled in [false, true] {
+        let mut out = Vec::new();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(dict_enabled)
+            .build();
+        let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let file = Bytes::from(out);
+
+        let preds: Vec<(&str, ColumnPredicate)> = vec![
+            (
+                "sv",
+                ColumnPredicate::Contains(Bytes::from_static(b"google")),
+            ),
+            (
+                "sv",
+                ColumnPredicate::NotContains(Bytes::from_static(b"google")),
+            ),
+            ("sv", ColumnPredicate::Contains(Bytes::new())),
+            ("sv", ColumnPredicate::NotContains(Bytes::new())),
+            (
+                "sv",
+                ColumnPredicate::Like {
+                    pattern: Bytes::from_static(b"%google%"),
+                    escape: Some(b'\\'),
+                    negated: false,
+                },
+            ),
+            (
+                "sv",
+                ColumnPredicate::Like {
+                    pattern: Bytes::from_static(b"%Google%"),
+                    escape: Some(b'\\'),
+                    negated: true,
+                },
+            ),
+            (
+                "sv",
+                ColumnPredicate::Like {
+                    pattern: Bytes::from_static(b"a_b%c_"),
+                    escape: Some(b'\\'),
+                    negated: false,
+                },
+            ),
+            (
+                "sv",
+                ColumnPredicate::Like {
+                    pattern: Bytes::from_static(b"a\\%b\\_c\\\\tail"),
+                    escape: Some(b'\\'),
+                    negated: false,
+                },
+            ),
+            (
+                "sv",
+                ColumnPredicate::Like {
+                    pattern: Bytes::from_static(b"foo%bar"),
+                    escape: Some(b'\\'),
+                    negated: false,
+                },
+            ),
+            (
+                "sv",
+                ColumnPredicate::Like {
+                    pattern: Bytes::from_static(b"foo%bar"),
+                    escape: Some(b'\\'),
+                    negated: true,
+                },
+            ),
+            (
+                "sv",
+                ColumnPredicate::Like {
+                    pattern: Bytes::from_static(b"https://%"),
+                    escape: Some(b'\\'),
+                    negated: true,
+                },
+            ),
+            (
+                "bv",
+                ColumnPredicate::Like {
+                    pattern: Bytes::from_static(b"a_b"),
+                    escape: None,
+                    negated: false,
+                },
+            ),
+            (
+                "bv",
+                ColumnPredicate::Like {
+                    pattern: Bytes::from_static(b"%\xff%"),
+                    escape: None,
+                    negated: false,
+                },
+            ),
+            (
+                "fx",
+                ColumnPredicate::Like {
+                    pattern: Bytes::from_static(b"go_gle"),
+                    escape: None,
+                    negated: false,
+                },
+            ),
+            (
+                "fx",
+                ColumnPredicate::Contains(Bytes::from_static(b"too_long_needle")),
+            ),
+            (
+                "dict",
+                ColumnPredicate::Like {
+                    pattern: Bytes::from_static(b"%Google%"),
+                    escape: Some(b'\\'),
+                    negated: false,
+                },
+            ),
+            (
+                "dict",
+                ColumnPredicate::Like {
+                    pattern: Bytes::from_static(b"a\\%b\\_c"),
+                    escape: Some(b'\\'),
+                    negated: false,
+                },
+            ),
+        ];
+
+        for (col, pred) in preds {
+            for null_allowed in [false, true] {
+                let filter = Filter::Column {
+                    target: ColumnTarget::Name(col.into()),
+                    predicate: pred.clone(),
+                    null_allowed,
+                };
+                let meta = open_meta(&file);
+                let expected = evaluate_file(
+                    &file,
+                    &meta,
+                    &ReferenceQuery::new().with_filter(filter.clone()),
+                )
+                .unwrap();
+                let got: Vec<RecordBatch> = FileDecoderBuilder::new(meta)
+                    .with_filter(filter)
+                    .with_pruning(PruningOptions::DECODE_ONLY)
+                    .build_reader(file.clone())
+                    .unwrap()
+                    .collect::<Result<Vec<_>>>()
+                    .unwrap();
+                assert_batches_eq_exact(
+                    &got,
+                    &expected.batches,
+                    &format!("dict={dict_enabled} col={col} pred={pred:?} null={null_allowed}"),
+                );
+            }
+        }
+    }
+}
