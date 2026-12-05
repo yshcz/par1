@@ -757,6 +757,26 @@ pub(super) trait ValueDecoder: Send + 'static {
     fn as_views(&mut self) -> Option<&mut super::bytes::Views> {
         None
     }
+
+    /// Byte length of `valid_count` PLAIN values when fixed-width (or
+    /// bit-packed booleans), used to prefix-bound streaming decompression;
+    /// `None` for variable-length values.
+    fn plain_values_bytes(&self, _valid_count: usize) -> Option<usize> {
+        None
+    }
+
+    /// Whether decoding `selected` rows from a PLAIN page can end early before
+    /// consuming all requested rows (e.g. byte budget or offset overflow).
+    fn can_short_read_plain(&self, _selected: usize) -> bool {
+        true
+    }
+
+    /// Whether [`Self::select_page`] is guaranteed to handle a PLAIN page of
+    /// `rows` rows with `selected` selected rows without returning
+    /// [`SelectPage::Fallback`].
+    fn handles_plain_select(&self, _selected: usize, _rows: usize) -> bool {
+        false
+    }
 }
 
 /// Outcome of [`ValueDecoder::select_page`].

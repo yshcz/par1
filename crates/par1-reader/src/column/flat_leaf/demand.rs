@@ -108,6 +108,35 @@ impl<'a> PageDemand<'a> {
         self.span - self.dead_tail()
     }
 
+    /// Index (`0..span`) of the last selected row in this page slice, if any.
+    #[inline]
+    pub(super) fn last_selected_row(&self) -> Option<usize> {
+        match self.mask {
+            PageMask::Empty => None,
+            PageMask::All => self.span.checked_sub(1),
+            PageMask::Narrowed { active, dead_tail } => {
+                if dead_tail > 0 {
+                    Some(active.len() - 1)
+                } else {
+                    active.last_selected_row()
+                }
+            }
+            PageMask::Clustered { full, offset } => full.last_selected_in(offset, self.span),
+        }
+    }
+
+    /// Number of selected rows in this page slice, or `None` when popcount was
+    /// intentionally deferred for a clustered non-view scan.
+    #[inline]
+    pub(super) fn selected_count(&self) -> Option<usize> {
+        match self.mask {
+            PageMask::Empty => Some(0),
+            PageMask::All => Some(self.span),
+            PageMask::Narrowed { active, .. } => Some(active.selected()),
+            PageMask::Clustered { .. } => None,
+        }
+    }
+
     /// Chooses the byte-view packing mode for this page slice.
     #[inline]
     pub(super) fn view_pack_mode(
