@@ -1,8 +1,12 @@
 //! The pages of a column chunk: their headers, in order, and their bodies,
 //! checksummed and decompressed on demand.
 
+mod pool;
+#[cfg(test)]
+mod tests;
+
 use std::collections::VecDeque;
-use std::ops::Deref;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use par1_compress::Decompressor;
@@ -11,50 +15,10 @@ use par1_format::page_header::{
     EncodingCode, PageHeader, PageHeaderOptions, PageKind, read_page_header,
 };
 
-/// Page bytes and the capacity of their decompression allocation, if any.
-#[derive(Debug, Clone)]
-pub(super) struct PageBuffer {
-    bytes: Bytes,
-    capacity: usize,
-}
-
-impl PageBuffer {
-    fn borrowed(bytes: Bytes) -> Self {
-        Self { bytes, capacity: 0 }
-    }
-
-    pub(super) fn from_vec(bytes: Vec<u8>) -> Self {
-        Self {
-            capacity: bytes.capacity(),
-            bytes: Bytes::from(bytes),
-        }
-    }
-
-    pub(super) fn as_slice(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    pub(super) fn capacity(&self) -> usize {
-        self.capacity
-    }
-
-    pub(super) fn bytes(&self) -> Bytes {
-        self.bytes.clone()
-    }
-
-    /// Move out scratch only when nothing else retains its bytes.
-    fn into_vec(self) -> Option<Vec<u8>> {
-        self.bytes.is_unique().then(|| self.bytes.into())
-    }
-}
-
-impl Deref for PageBuffer {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
+pub(crate) use pool::PagePool;
+pub(super) use pool::{PageBuffer, PinnedPage};
+#[cfg(test)]
+use pool::{PinnedSlice, StableSlice};
 
 /// Page-level counters accumulated by [`Pages`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -221,9 +185,9 @@ pub(super) struct Pages {
     /// Whether the codec applies to every Data Page v2, whatever its
     /// `is_compressed` says (see [`Self::with_v2_always_compressed`]).
     v2_always_compressed: bool,
-    /// The body last decompressed, taken back as the next buffer once no
-    /// array or page holds it any more.
-    last: Option<PageBuffer>,
+    /// Recycling pool for decompressed page buffers (shared across the reader
+    /// when configured via [`Self::with_page_pool`]).
+    pool: Arc<PagePool>,
     /// Pages decompressed via `Decompressor` since the last [`Self::take_metrics`].
     pages_decompressed: u64,
     /// Data pages completely skipped since the last [`Self::take_metrics`].
@@ -406,8 +370,8 @@ impl Pages {
 
     /// A sparse page source fed with an optional `(dict_prefix_bytes,
     /// file_offset)` and an initial queue of [`SparsePage`]s. Additional
-    /// pages may be appended across windows with [`Self::push_page`] and
-    /// [`Self::extend_pages`], preserving [`Self::last`] buffer reuse.
+    /// pages may be appended across windows with [`Self::extend_pages`],
+    /// preserving [`PagePool`] buffer reuse.
     pub(crate) fn new_sparse(
         dict_prefix: Option<(Bytes, u64)>,
         pages: VecDeque<SparsePage>,
@@ -440,10 +404,16 @@ impl Pages {
             data_seen: false,
             dictionary_seen: false,
             v2_always_compressed: false,
-            last: None,
+            pool: PagePool::local(),
             pages_decompressed: 0,
             pages_skipped: 0,
         }
+    }
+
+    /// Shares `pool` for recycling decompressed page buffers across chunks.
+    pub(super) fn with_page_pool(mut self, pool: Arc<PagePool>) -> Self {
+        self.pool = pool;
+        self
     }
 
     /// Whether this source is backed by [`PageSource::Sparse`].
@@ -662,11 +632,8 @@ impl Pages {
         self.decompressor.is_some() && body.compressed
     }
 
-    /// Returns the raw (un-decompressed) bytes of a Data Page v2 so
-    /// level-only readers can decode its uncompressed definition levels without
-    /// decompressing its value payload, while still verifying CRC-32 when
-    /// `verify_checksums` is enabled.
-    pub(super) fn v2_raw_body(&self, body: &Body) -> Result<PageBuffer> {
+    /// Verifies `body`'s CRC-32 checksum when `verify_checksums` is enabled.
+    fn verify_crc(&self, body: &Body) -> Result<()> {
         if self.verify_checksums
             && let Some(expected) = body.crc
         {
@@ -679,58 +646,24 @@ impl Pages {
                 });
             }
         }
-        Ok(PageBuffer::borrowed(body.bytes.clone()))
+        Ok(())
     }
 
-    /// Claimed size of the allocation needed to decompress `body`, or `None`
-    /// when opening it borrows the existing input bytes.
-    pub(super) fn decompressed_size(&self, body: &Body) -> Option<usize> {
-        (self.decompressor.is_some() && body.compressed).then_some(body.uncompressed_size)
-    }
-
-    /// Opens a dictionary for filter evaluation without keeping its new
-    /// allocation in the decompression scratch slot if evaluation rejects it.
-    pub(super) fn dictionary_eval_body(&mut self, body: &Body) -> Result<PageBuffer> {
-        let result = self.body(body);
-        if self.decompressed_size(body).is_some() {
-            self.last = None;
-        }
-        result
-    }
-
-    /// The body of the page `body` (read by [`Self::next`]), its checksum
-    /// verified if that is asked for and the page has one, decompressed.
-    ///
-    /// The body of a Data Page v2 keeps its levels in front of its values,
-    /// as in the file. An uncompressed body is a slice of the backing bytes,
-    /// not a copy, and does not increment `pages_decompressed`.
-    pub(super) fn body(&mut self, body: &Body) -> Result<PageBuffer> {
-        let raw: &[u8] = &body.bytes;
-
-        if self.verify_checksums
-            && let Some(expected) = body.crc
-        {
-            let actual = crc32fast::hash(raw);
-            if actual != expected {
-                return Err(ParquetError::ChecksumMismatch {
-                    offset: body.file_offset,
-                    expected,
-                    actual,
-                });
-            }
-        }
-
-        let Some(decompressor) = self.decompressor.as_mut().filter(|_| body.compressed) else {
-            return Ok(PageBuffer::borrowed(body.bytes.clone()));
-        };
-
+    /// Verifies `body`'s CRC-32 checksum and `max_page_size` bound, then splits
+    /// any uncompressed Data Page v2 level prefix from its compressed values
+    /// payload.
+    fn validate_body_and_split_levels<'a>(
+        &self,
+        body: &'a Body,
+    ) -> Result<(&'a [u8], &'a [u8], usize)> {
+        self.verify_crc(body)?;
         if body.uncompressed_size > self.max_page_size {
             return Err(general(format!(
                 "page at {} claims {} bytes uncompressed, more than the limit of {} bytes a page may take",
                 body.file_offset, body.uncompressed_size, self.max_page_size
             )));
         }
-
+        let raw: &[u8] = &body.bytes;
         let levels = body.levels;
         let (Some((level_bytes, values)), Some(values_len)) = (
             raw.split_at_checked(levels),
@@ -741,55 +674,146 @@ impl Pages {
                 raw.len()
             )));
         };
+        Ok((level_bytes, values, values_len))
+    }
+
+    /// Returns the raw (un-decompressed) bytes of a Data Page v2 so
+    /// level-only readers can decode its uncompressed definition levels without
+    /// decompressing its value payload, while still verifying CRC-32 when
+    /// `verify_checksums` is enabled.
+    pub(super) fn v2_raw_body(&self, body: &Body) -> Result<PageBuffer> {
+        self.verify_crc(body)?;
+        Ok(PageBuffer::borrowed(body.bytes.clone()))
+    }
+
+    /// Claimed size of the allocation needed to decompress `body`, or `None`
+    /// when opening it borrows the existing input bytes.
+    pub(super) fn decompressed_size(&self, body: &Body) -> Option<usize> {
+        (self.decompressor.is_some() && body.compressed).then_some(body.uncompressed_size)
+    }
+
+    /// Opens a dictionary for filter evaluation without placing its allocation
+    /// in the shared recycling pool if evaluation rejects it.
+    pub(super) fn dictionary_eval_body(&mut self, body: &Body) -> Result<PageBuffer> {
+        self.body_inner(body, false)
+    }
+
+    /// Hands `buffer`, a decompressed body that nothing references any
+    /// more, back to the recycling pool, keeping its initialized length so
+    /// a later page of a similar size skips the allocation and zero-fill.
+    /// A body still shared, a slice of the input, or one already pooled
+    /// (which returns itself on its last drop) is just dropped.
+    pub(super) fn recycle(&self, buffer: PageBuffer) {
+        if buffer.pooled || buffer.capacity == 0 || !buffer.bytes.is_unique() {
+            return;
+        }
+        // Unique and backed by a `Vec`: taken back without a copy
+        let vec: Vec<u8> = buffer.bytes.into();
+        self.pool.release(vec);
+    }
+
+    /// The body of the page `body` (read by [`Self::next`]), its checksum
+    /// verified if that is asked for and the page has one, decompressed.
+    ///
+    /// The body of a Data Page v2 keeps its levels in front of its values,
+    /// as in the file. An uncompressed body is a slice of the backing bytes,
+    /// not a copy, and does not increment `pages_decompressed`.
+    pub(super) fn body(&mut self, body: &Body) -> Result<PageBuffer> {
+        self.body_inner(body, true)
+    }
+
+    fn body_inner(&mut self, body: &Body, pooled: bool) -> Result<PageBuffer> {
+        if self.decompressor.is_none() || !body.compressed {
+            self.verify_crc(body)?;
+            return Ok(PageBuffer::borrowed(body.bytes.clone()));
+        }
+
+        let (level_bytes, values, values_len) = self.validate_body_and_split_levels(body)?;
+        let levels = body.levels;
+        let decompressor = self
+            .decompressor
+            .as_mut()
+            .expect("decompressor checked above");
 
         // Before anything is allocated or filled for it, a claim the codec
         // cannot make of the values is an error
         decompressor.check_claim(values, values_len)?;
 
         let len = body.uncompressed_size;
-        let mut out = self
-            .last
-            .take()
-            .and_then(PageBuffer::into_vec)
-            .unwrap_or_default();
-        let decompressed = if !decompressor.bounds_claims() {
-            // A claim the codec does not bound is not allocated: the page
-            // grows as the stream fills it
-            out.clear();
-            reserve_page(&mut out, levels).and_then(|()| {
+        if !decompressor.bounds_claims() {
+            // A claim the codec does not bound is not allocated upfront: the
+            // page grows as the stream fills it.
+            let mut out = Vec::new();
+            let decompressed = reserve_page(&mut out, levels).and_then(|()| {
                 out.extend_from_slice(level_bytes);
                 decompressor.decompress_checked(values, values_len, &mut out)
-            })
-        } else if len <= out.capacity() {
-            // The bytes of the last page are initialized: the codec writes
-            // over them, and only those past them are zero-filled
-            out.resize(len, 0);
-            let (front, rest) = out.split_at_mut(levels);
+            });
+            match decompressed {
+                Ok(()) => {
+                    let out_len = out.len();
+                    let buffer = if pooled {
+                        PageBuffer::from_pooled(out, out_len, &self.pool)
+                    } else {
+                        PageBuffer::from_vec(out)
+                    };
+                    self.pages_decompressed = self.pages_decompressed.saturating_add(1);
+                    return Ok(buffer);
+                }
+                Err(err) => {
+                    if pooled && out.capacity() > 0 {
+                        self.pool.release(out);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let mut out = if pooled {
+            self.pool.acquire(len).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let decompressed = if len <= out.capacity() {
+            // Recycled buffer: keep its initialized high-water length in
+            // `out.len()`, only zero-filling if this page grows past it.
+            if out.len() < len {
+                out.resize(len, 0);
+            }
+            let (front, rest) = out[..len].split_at_mut(levels);
             front.copy_from_slice(level_bytes);
             decompressor.decompress_checked_into(values, rest)
         } else {
-            out.clear();
+            out = Vec::new();
             reserve_page(&mut out, len).and_then(|()| {
                 out.extend_from_slice(level_bytes);
                 decompressor.decompress_checked(values, values_len, &mut out)
             })
         };
 
-        // Kept for the next page even on an error, which may not end the
-        // read
-        let buffer = PageBuffer::from_vec(out);
-        self.last = Some(buffer.clone());
-        decompressed.map(|()| {
-            self.pages_decompressed = self.pages_decompressed.saturating_add(1);
-            buffer
-        })
+        match decompressed {
+            Ok(()) => {
+                let buffer = if pooled {
+                    PageBuffer::from_pooled(out, len, &self.pool)
+                } else {
+                    out.truncate(len);
+                    PageBuffer::from_vec(out)
+                };
+                self.pages_decompressed = self.pages_decompressed.saturating_add(1);
+                Ok(buffer)
+            }
+            Err(err) => {
+                if pooled && out.capacity() > 0 {
+                    self.pool.release(out);
+                }
+                Err(err)
+            }
+        }
     }
 
-    /// The capacity of the buffer the next page decompresses into, for
-    /// tests.
+    /// Total capacity currently held in this source's recycling pool, for tests.
     #[cfg(test)]
     pub(super) fn kept_capacity(&self) -> usize {
-        self.last.as_ref().map_or(0, PageBuffer::capacity)
+        self.pool.total_bytes()
     }
 }
 
@@ -832,6 +856,3 @@ pub(super) fn v2_levels(
         ))
     })
 }
-
-#[cfg(test)]
-mod tests;

@@ -325,6 +325,9 @@ impl<'c, D> DictionaryCtx<'c, D> {
         {
             let dict = Arc::new(decode(&body, len)?);
             self.dictionary.decoded = Some(Arc::clone(&dict));
+            // A dictionary that copied its entries out no longer needs the
+            // body, which filter evaluation allocated outside the pool
+            self.pages.recycle(body);
             return Ok(dict);
         }
         // Keep the lightweight header slice in `pending` (no extra heap

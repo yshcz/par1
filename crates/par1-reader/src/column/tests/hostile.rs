@@ -309,7 +309,7 @@ fn huge_claims_allocate_nothing() {
     };
     for (size, options) in [
         (i32::MAX as usize, ChunkOptions::default()),
-        ((1 << 20) + 1, limited),
+        ((1 << 20) + 1, limited.clone()),
         (1 << 19, limited),
         (1 << 19, ChunkOptions::default()),
     ] {
