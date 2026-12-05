@@ -1,0 +1,300 @@
+use super::cache::*;
+use super::*;
+
+#[test]
+fn dict_filter_cache_handles_zero_single_multi_and_wide_masks() {
+    // Empty dictionary
+    let empty = DictFilterCache::from_mask(&BitBufferBuilder::new(0).finish_bitmap(), false);
+    assert_eq!(empty.dict_len, 0);
+    assert_eq!(empty.match_count, 0);
+    assert_eq!(empty.single_hit, None);
+    assert!(!empty.null_matches);
+
+    // Zero matches across >64 entries with tail bits
+    let mut b = BitBufferBuilder::new(131);
+    b.append_n(131, false);
+    let zero = DictFilterCache::from_mask(&b.finish_bitmap(), true);
+    assert_eq!(zero.dict_len, 131);
+    assert_eq!(zero.match_count, 0);
+    assert_eq!(zero.single_hit, None);
+    assert!(zero.null_matches);
+    for i in 0..131 {
+        assert!(!zero.matches_key(i));
+    }
+
+    // A full word has no tail slot to store.
+    let mut full = BitBufferBuilder::new(64);
+    full.append_n(64, true);
+    let full = DictFilterCache::from_mask(&full.finish_bitmap(), false);
+    assert_eq!(full.match_count, 64);
+    assert_eq!(full.mask, [u64::MAX]);
+
+    // Single hit in tail word (index 130)
+    let mut b = BitBufferBuilder::new(131);
+    for i in 0..131 {
+        b.append(i == 130);
+    }
+    let single = DictFilterCache::from_mask(&b.finish_bitmap(), false);
+    assert_eq!(single.match_count, 1);
+    assert_eq!(single.single_hit, Some(130));
+    assert!(single.matches_key(130));
+    assert!(!single.matches_key(0));
+    assert!(!single.matches_key(129));
+
+    // Multiple hits across full and tail words
+    let mut b = BitBufferBuilder::new(131);
+    for i in 0..131 {
+        b.append(i == 3 || i == 64 || i == 130);
+    }
+    let multi = DictFilterCache::from_mask(&b.finish_bitmap(), false);
+    assert_eq!(multi.match_count, 3);
+    assert_eq!(multi.single_hit, None);
+    for i in 0..131u32 {
+        assert_eq!(multi.matches_key(i), matches!(i, 3 | 64 | 130));
+    }
+}
+
+#[test]
+fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
+    use std::cell::Cell;
+
+    use bytes::Bytes;
+    use par1_compress::{Compressor, Decompressor};
+    use par1_format::page_header::{
+        DataPageV1Header, DictionaryPageHeader, write_data_page_v1_header,
+        write_dictionary_page_header,
+    };
+    use par1_format::types::{Compression, CompressionCodec};
+    use par1_ir::column::ColumnData;
+
+    use super::super::super::fixed::{Fixed, Native};
+    use super::super::super::page::Pages;
+
+    // Build one dictionary page [10, 20, 30] and two RLE_DICTIONARY data pages
+    // (4 rows each, bit_width=2, RLE runs of index 1 and index 2).
+    let mut chunk_bytes = Vec::new();
+    let mut dict_body = Vec::new();
+    for v in [10i32, 20, 30] {
+        dict_body.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut compressor = Compressor::try_new(Compression::SNAPPY).unwrap().unwrap();
+    let mut compressed_dict = Vec::new();
+    compressor
+        .compress(&dict_body, &mut compressed_dict)
+        .unwrap();
+    write_dictionary_page_header(
+        &mut chunk_bytes,
+        &DictionaryPageHeader {
+            uncompressed_size: dict_body.len(),
+            compressed_size: compressed_dict.len(),
+            crc: None,
+            num_values: 3,
+            encoding: Encoding::PLAIN,
+            is_sorted: false,
+        },
+    )
+    .unwrap();
+    chunk_bytes.extend_from_slice(&compressed_dict);
+
+    for idx in [1u8, 2u8] {
+        // bit_width = 2, RLE header = (4 << 1) = 8, value = idx
+        let data_body = [2u8, 8u8, idx];
+        let mut compressed_data = Vec::new();
+        compressor
+            .compress(&data_body, &mut compressed_data)
+            .unwrap();
+        write_data_page_v1_header(
+            &mut chunk_bytes,
+            &DataPageV1Header {
+                uncompressed_size: data_body.len(),
+                compressed_size: compressed_data.len(),
+                crc: None,
+                num_values: 4,
+                encoding: Encoding::RLE_DICTIONARY,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            },
+        )
+        .unwrap();
+        chunk_bytes.extend_from_slice(&compressed_data);
+    }
+
+    let make_leaf = || {
+        let decompressor = Decompressor::try_new(CompressionCodec::SNAPPY).unwrap();
+        let pages = Pages::new(
+            Bytes::from(chunk_bytes.clone()),
+            4,
+            8,
+            decompressor,
+            1 << 20,
+            false,
+        );
+        let values = Fixed::new(Native::<i32>::new(), ColumnData::Int32);
+        FlatLeaf::new(pages, 8, false, values)
+    };
+
+    // 1. Unfiltered read must NOT populate `dictionary.eval` (no pinned body).
+    let mut unfiltered = make_leaf();
+    let to_arrow = |column| {
+        par1_arrow::convert::column_to_arrow(column, &arrow_schema::DataType::Int32).unwrap()
+    };
+    let arr = to_arrow(unfiltered.read_rows(8).unwrap());
+    assert_eq!(arr.len(), 8);
+    assert!(unfiltered.dictionary.decoded.is_some());
+    assert!(unfiltered.dictionary.eval.is_none());
+
+    let key0 = DictFilterKey {
+        filter_id: 0,
+        target_type: DataType::Int32,
+    };
+    let key1 = DictFilterKey {
+        filter_id: 1,
+        target_type: DataType::Int32,
+    };
+    let entry_bytes = DictFilterCache::entry_bytes(3);
+    let mut never_eval = |_: &IrColumn| -> Result<Bitmap> {
+        panic!("cache hit or budget rejection must not invoke the evaluator");
+    };
+
+    // Enough budget to open the body and build the array, but not enough
+    // to keep both together with the first entry. Ordinary decoding must
+    // still find the header, and the rejected body must not stay pinned.
+    let mut rejected = make_leaf();
+    assert!(matches!(
+        rejected
+            .eval_dict_filter_rows(
+                2,
+                DictEvalMode::FilterOnly,
+                &key0,
+                false,
+                2,
+                dict_body.len() + entry_bytes,
+                &mut never_eval
+            )
+            .unwrap(),
+        DictFilterOutcome::Fallback
+    ));
+    assert!(rejected.dictionary.pending.is_some());
+    assert!(rejected.dictionary.eval.is_none());
+    assert_eq!(rejected.pages.kept_capacity(), 0);
+    assert_eq!(
+        to_arrow(rejected.read_rows(8).unwrap()).to_data(),
+        arr.to_data()
+    );
+
+    // Allow the array, body, and one entry, with less than a second
+    // entry's worth of spare space even after handing off the body.
+    let mut filtered = make_leaf();
+    let eval_calls = Cell::new(0);
+    let body = PageBuffer::from_vec(dict_body.clone());
+    let (decoded, _) = make_leaf()
+        .values
+        .dictionary_column(&body, 3)
+        .unwrap()
+        .unwrap();
+    let budget = retained_dictionary_bytes(&decoded, &body).0 + dict_body.len() + entry_bytes;
+    let eval = |dict: &IrColumn, value| {
+        eval_calls.set(eval_calls.get() + 1);
+        let C::Int32(ints) = dict.data() else {
+            panic!("expected Int32 dictionary")
+        };
+        let mut b = BitBufferBuilder::new(dict.len());
+        for &v in &ints.as_slice()?[dict.offset()..dict.offset() + dict.len()] {
+            b.append(v == value);
+        }
+        Ok(b.finish_bitmap())
+    };
+    let out0 = filtered
+        .eval_dict_filter_rows(
+            2,
+            DictEvalMode::FilterOnly,
+            &key0,
+            false,
+            2,
+            budget,
+            &mut |dict| eval(dict, 20),
+        )
+        .unwrap();
+    assert!(matches!(out0, DictFilterOutcome::Evaluated(ref m) if m.count_set() == 2));
+    assert_eq!(eval_calls.get(), 1);
+    let state = filtered.dictionary.eval.as_ref().unwrap();
+    assert!(state.body.is_some());
+    assert!(state.body_bytes >= dict_body.len());
+    assert_eq!(state.cache.len(), 1);
+
+    // A distinct key does not fit. Rejection consumes no rows and keeps
+    // the original entry available for the second half of the same page.
+    assert!(matches!(
+        filtered
+            .eval_dict_filter_rows(
+                2,
+                DictEvalMode::FilterOnly,
+                &key1,
+                false,
+                2,
+                budget,
+                &mut never_eval
+            )
+            .unwrap(),
+        DictFilterOutcome::Fallback
+    ));
+    assert_eq!(filtered.dictionary.eval.as_ref().unwrap().cache.len(), 1);
+    let out1 = filtered
+        .eval_dict_filter_rows(
+            2,
+            DictEvalMode::FilterOnly,
+            &key0,
+            false,
+            2,
+            budget,
+            &mut never_eval,
+        )
+        .unwrap();
+    assert!(matches!(out1, DictFilterOutcome::Evaluated(ref m) if m.count_set() == 2));
+
+    // Repeat the miss on the next page and compare ordinary fallback
+    // rows with the same rows from the unfiltered decode.
+    assert!(matches!(
+        filtered
+            .eval_dict_filter_rows(
+                2,
+                DictEvalMode::FilterOnly,
+                &key1,
+                false,
+                2,
+                budget,
+                &mut never_eval
+            )
+            .unwrap(),
+        DictFilterOutcome::Fallback
+    ));
+    assert_eq!(
+        to_arrow(filtered.read_rows(2).unwrap()).to_data(),
+        arr.slice(4, 2).to_data()
+    );
+    assert!(filtered.dictionary.decoded.is_some());
+    let state = filtered.dictionary.eval.as_ref().unwrap();
+    assert!(state.body.is_none(), "ordinary decode must take the body");
+    assert_eq!(state.body_bytes, 0);
+
+    // With room for a second filter, materialize output while evaluating
+    // the new static mask on the rest of the page.
+    let out2 = filtered
+        .eval_dict_filter_rows(
+            2,
+            DictEvalMode::MaterializeOutput,
+            &key1,
+            false,
+            2,
+            1 << 20,
+            &mut |dict| eval(dict, 30),
+        )
+        .unwrap();
+    assert!(matches!(
+        out2,
+        DictFilterOutcome::EvaluatedWithArray { ref array, ref mask }
+        if array.len() == 2 && mask.count_set() == 2
+    ));
+    assert_eq!(eval_calls.get(), 2);
+}

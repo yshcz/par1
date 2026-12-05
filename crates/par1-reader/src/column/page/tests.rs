@@ -1,0 +1,822 @@
+use par1_compress::{Compressor, Decompressor};
+use par1_format::page_header::{
+    DataPageV1Header, DataPageV2Header, write_data_page_v1_header, write_data_page_v2_header,
+};
+use par1_format::types::{Compression, CompressionCodec, Encoding};
+
+use super::*;
+
+#[test]
+fn page_scratch_reclaims_the_original_allocation_only_when_unique() {
+    let mut bytes = Vec::with_capacity(1024);
+    bytes.extend_from_slice(b"page bytes");
+    let ptr = bytes.as_ptr();
+    let capacity = bytes.capacity();
+    let page = PageBuffer::from_vec(bytes);
+    let pinned = page.bytes();
+    assert!(page.clone().into_vec().is_none());
+    assert_eq!(pinned.as_ptr(), ptr);
+    drop(pinned);
+    let scratch = page.into_vec().unwrap();
+    assert_eq!(scratch.as_ptr(), ptr);
+    assert_eq!(scratch.capacity(), capacity);
+    assert_eq!(scratch, b"page bytes");
+}
+
+/// A Data Page v2 of `values` PLAIN `INT32`s of a required column,
+/// compressed with `codec`, whose header says `is_compressed`.
+fn v2_page(values: &[i32], codec: Compression, is_compressed: bool) -> Vec<u8> {
+    let plain: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut body = Vec::new();
+    match Compressor::try_new(codec).unwrap() {
+        Some(mut c) => c.compress(&plain, &mut body).unwrap(),
+        None => body.clone_from(&plain),
+    }
+    let n = u32::try_from(values.len()).unwrap();
+    let mut out = Vec::new();
+    write_data_page_v2_header(
+        &mut out,
+        &DataPageV2Header {
+            uncompressed_size: plain.len(),
+            compressed_size: body.len(),
+            crc: None,
+            num_values: n,
+            num_nulls: 0,
+            num_rows: n,
+            encoding: Encoding::PLAIN,
+            def_levels_byte_len: 0,
+            rep_levels_byte_len: 0,
+            is_compressed,
+            statistics: None,
+        },
+    )
+    .unwrap();
+    out.extend_from_slice(&body);
+    out
+}
+
+/// The pages of `chunk`, of `num_values` values in `codec`, of at most
+/// `max_page_size` bytes.
+fn pages(chunk: Vec<u8>, num_values: u64, codec: CompressionCodec, max: usize) -> Pages {
+    let decompressor = Decompressor::try_new(codec).unwrap();
+    Pages::new(Bytes::from(chunk), 4, num_values, decompressor, max, false)
+}
+
+/// The bodies of the data pages of `chunk`, of `num_values` values in
+/// `codec`.
+fn bodies(
+    chunk: Vec<u8>,
+    num_values: u64,
+    codec: CompressionCodec,
+    always: bool,
+) -> Result<Vec<Vec<u8>>> {
+    let mut pages = pages(chunk, num_values, codec, 1 << 20).with_v2_always_compressed(always);
+    let mut out = Vec::new();
+    while let Some(page) = pages.next()? {
+        if let Page::Data(header) = page {
+            out.push(pages.body(&header.body)?.to_vec());
+        }
+    }
+    Ok(out)
+}
+
+/// The codecs the crate is built with, as the writer takes them.
+fn codecs() -> Vec<Compression> {
+    [
+        Compression::SNAPPY,
+        Compression::GZIP(Default::default()),
+        Compression::BROTLI(Default::default()),
+        Compression::LZ4,
+        Compression::ZSTD(Default::default()),
+        Compression::LZ4_RAW,
+    ]
+    .into_iter()
+    .filter(|&c| Decompressor::try_new(c).is_ok())
+    .collect()
+}
+
+/// `plain` compressed with `codec`.
+fn compressed(codec: Compression, plain: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    Compressor::try_new(codec)
+        .unwrap()
+        .unwrap()
+        .compress(plain, &mut out)
+        .unwrap();
+    out
+}
+
+/// A Data Page v1 of `num_values` values, of the body `body` that claims
+/// `uncompressed` bytes.
+fn v1_page(num_values: u32, body: &[u8], uncompressed: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_data_page_v1_header(
+        &mut out,
+        &DataPageV1Header {
+            uncompressed_size: uncompressed,
+            compressed_size: body.len(),
+            crc: None,
+            num_values,
+            encoding: Encoding::PLAIN,
+            def_level_encoding: Encoding::RLE,
+            rep_level_encoding: Encoding::RLE,
+            statistics: None,
+        },
+    )
+    .unwrap();
+    out.extend_from_slice(body);
+    out
+}
+
+/// Finding: a page whose 6 bytes claimed 64 MiB uncompressed was
+/// allocated at 64 MiB before the codec's check of the claim rejected
+/// it; and a page claiming less than the buffer of the pages before it
+/// was zero-filled first. The claim is now checked first, for every
+/// codec, and the codec without a bound on its expansion (Brotli) grows
+/// the page as its stream fills it.
+#[test]
+fn claims_are_checked_before_pages_are_allocated_or_filled() {
+    let claim = 64 << 20;
+    let hostile = [0x1b, 0xff, 0xff, 0x7f, 0x40, 0x02];
+    for codec in codecs() {
+        let id = CompressionCodec::from(codec);
+        // The page alone: no buffer to reuse
+        let mut p = pages(v1_page(1, &hostile, claim), 1, id, 1 << 30);
+        let Some(Page::Data(header)) = p.next().unwrap() else {
+            panic!("{codec:?}: not a data page");
+        };
+        assert!(p.body(&header.body).is_err(), "{codec:?}");
+        assert!(
+            p.kept_capacity() <= 64 << 10,
+            "{codec:?}: {}",
+            p.kept_capacity()
+        );
+
+        // After a page of 1 MiB and one of 4 bytes, whose buffer is
+        // reused: a claim within it is not zero-filled
+        let big = vec![7u8; 1 << 20];
+        let chunk = [
+            v1_page(1, &compressed(codec, &big), big.len()),
+            v1_page(1, &compressed(codec, &[1, 2, 3, 4]), 4),
+            v1_page(1, &hostile, 1 << 20),
+        ]
+        .concat();
+        let mut p = pages(chunk, 3, id, 1 << 30);
+        for want in [big.len(), 4] {
+            let Some(Page::Data(header)) = p.next().unwrap() else {
+                panic!("{codec:?}: not a data page");
+            };
+            assert_eq!(p.body(&header.body).unwrap().len(), want, "{codec:?}");
+        }
+        let Some(Page::Data(header)) = p.next().unwrap() else {
+            panic!("{codec:?}: not a data page");
+        };
+        assert!(p.body(&header.body).is_err(), "{codec:?}");
+        let kept = p.last.as_ref().map_or(0, |b| b.len());
+        assert!(kept <= 64 << 10, "{codec:?}: {kept} bytes filled");
+    }
+}
+
+fn plain(values: &[i32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// parquet-cpp before Arrow 3.0 marked the Data Page v2 it compressed
+/// as not compressed (ARROW-10353): with the flag its pages decompress,
+/// and a page honestly stored uncompressed then fails.
+#[cfg(feature = "snap")]
+#[test]
+fn v2_pages_marked_uncompressed_by_old_parquet_cpp() {
+    let values: Vec<i32> = (0..100).map(|i| i % 7).collect();
+    let snappy = CompressionCodec::SNAPPY;
+    let lying = v2_page(&values, Compression::SNAPPY, false);
+    let n = values.len() as u64;
+    assert_eq!(
+        bodies(lying.clone(), n, snappy, true).unwrap(),
+        [plain(&values)]
+    );
+    // Read as the header says, the body is the Snappy stream.
+    let raw = bodies(lying, n, snappy, false).unwrap();
+    assert_ne!(raw, [plain(&values)]);
+
+    let honest = v2_page(&values, Compression::UNCOMPRESSED, false);
+    assert_eq!(
+        bodies(honest.clone(), n, snappy, false).unwrap(),
+        [plain(&values)]
+    );
+    assert!(bodies(honest.clone(), n, snappy, true).is_err());
+    // Without a codec the flag changes nothing.
+    let none = CompressionCodec::UNCOMPRESSED;
+    assert_eq!(bodies(honest, n, none, true).unwrap(), [plain(&values)]);
+}
+
+/// The bodies of pages of every size in turn, each decompressed into the
+/// buffer of the page before it once that is free (larger, smaller, or
+/// with levels in front), are those written, in every codec; and so on
+/// every prefix of the chunk, until it errs.
+#[test]
+fn reused_page_buffers_hold_each_page_exactly() {
+    for codec in codecs() {
+        reused_page_buffers_of(codec);
+    }
+}
+
+fn reused_page_buffers_of(codec: Compression) {
+    let page = |n: u32, levels: &[u8]| {
+        let values: Vec<i32> = (0..n).map(|i| i32::try_from(i * 31 + n).unwrap()).collect();
+        let plain = plain(&values);
+        let mut body = levels.to_vec();
+        body.extend_from_slice(&compressed(codec, &plain));
+        let mut out = Vec::new();
+        write_data_page_v2_header(
+            &mut out,
+            &DataPageV2Header {
+                uncompressed_size: levels.len() + plain.len(),
+                compressed_size: body.len(),
+                crc: None,
+                num_values: n,
+                num_nulls: 0,
+                num_rows: n,
+                encoding: Encoding::PLAIN,
+                def_levels_byte_len: u32::try_from(levels.len()).unwrap(),
+                rep_levels_byte_len: 0,
+                is_compressed: true,
+                statistics: None,
+            },
+        )
+        .unwrap();
+        out.extend_from_slice(&body);
+        let mut want = levels.to_vec();
+        want.extend_from_slice(&plain);
+        (out, want)
+    };
+    let shapes: [(u32, &[u8]); 6] = [
+        (300, &[]),
+        (10, &[7, 7, 7]),
+        (2000, &[1]),
+        (1, &[]),
+        (0, &[9, 8]),
+        (700, &[5; 40]),
+    ];
+    let (pages, want): (Vec<_>, Vec<_>) = shapes.iter().map(|&(n, l)| page(n, l)).unzip();
+    let rows: u64 = shapes.iter().map(|&(n, _)| u64::from(n)).sum();
+    let chunk = pages.concat();
+    let id = CompressionCodec::from(codec);
+    assert_eq!(
+        bodies(chunk.clone(), rows, id, false).unwrap(),
+        want,
+        "{codec:?}"
+    );
+    for len in 0..chunk.len() {
+        assert!(
+            bodies(chunk[..len].to_vec(), rows, id, false).is_err(),
+            "{codec:?} {len}"
+        );
+    }
+}
+
+/// A page header of type `page_type` of a body of `len` bytes, holding
+/// the struct of a Data Page v1 as well: a future page type may carry
+/// the struct of a known one.
+fn unknown_page(page_type: i32, len: usize) -> Vec<u8> {
+    let mut v1 = Vec::new();
+    write_data_page_v1_header(
+        &mut v1,
+        &DataPageV1Header {
+            uncompressed_size: len,
+            compressed_size: len,
+            crc: None,
+            num_values: 1000,
+            encoding: Encoding::PLAIN,
+            def_level_encoding: Encoding::RLE,
+            rep_level_encoding: Encoding::RLE,
+            statistics: None,
+        },
+    )
+    .unwrap();
+    // The header starts with the page type, field 1 (an i32, a zigzag
+    // varint of one byte for the small types here).
+    assert_eq!(v1.first(), Some(&0x15));
+    let zigzag = u8::try_from((page_type << 1) ^ (page_type >> 31)).unwrap();
+    v1[1] = zigzag;
+    v1.extend(std::iter::repeat_n(0xee, len));
+    v1
+}
+
+#[test]
+fn pages_of_unknown_types_and_index_pages_are_skipped() {
+    let none = CompressionCodec::UNCOMPRESSED;
+    let page = |values: &[i32]| v2_page(values, Compression::UNCOMPRESSED, true);
+    let chunk = [
+        unknown_page(1, 5),
+        page(&[1, 2]),
+        unknown_page(9, 0),
+        unknown_page(42, 17),
+        page(&[3]),
+        unknown_page(50, 3),
+    ]
+    .concat();
+    let got = bodies(chunk.clone(), 3, none, false).unwrap();
+    assert_eq!(got, [plain(&[1, 2]), plain(&[3])]);
+    // A chunk of only skipped pages holds none of its values.
+    let only = [unknown_page(42, 3), unknown_page(1, 3)].concat();
+    let e = bodies(only, 1, none, false).unwrap_err();
+    assert!(matches!(e, ParquetError::EOF(_)), "{e}");
+    // Every prefix of the chunk: an error or the pages, no panic.
+    for len in 0..chunk.len() {
+        let _ = bodies(chunk[..len].to_vec(), 3, none, false);
+    }
+}
+
+#[cfg(feature = "snap")]
+fn dict_page(values: &[i32], codec: Compression, crc: Option<u32>) -> Vec<u8> {
+    use par1_format::page_header::{DictionaryPageHeader, write_dictionary_page_header};
+    let raw = plain(values);
+    let body = match Compressor::try_new(codec).unwrap() {
+        Some(mut c) => {
+            let mut out = Vec::new();
+            c.compress(&raw, &mut out).unwrap();
+            out
+        }
+        None => raw.clone(),
+    };
+    let crc = crc.or_else(|| Some(crc32fast::hash(&body)));
+    let mut out = Vec::new();
+    write_dictionary_page_header(
+        &mut out,
+        &DictionaryPageHeader {
+            uncompressed_size: raw.len(),
+            compressed_size: body.len(),
+            crc,
+            num_values: values.len() as u32,
+            encoding: Encoding::PLAIN,
+            is_sorted: false,
+        },
+    )
+    .unwrap();
+    out.extend_from_slice(&body);
+    out
+}
+
+#[cfg(feature = "snap")]
+fn v1_page_with_crc(
+    num_values: u32,
+    raw: &[u8],
+    codec: Compression,
+    crc_override: Option<u32>,
+) -> Vec<u8> {
+    let body = match Compressor::try_new(codec).unwrap() {
+        Some(mut c) => {
+            let mut out = Vec::new();
+            c.compress(raw, &mut out).unwrap();
+            out
+        }
+        None => raw.to_vec(),
+    };
+    let crc = crc_override.or_else(|| Some(crc32fast::hash(&body)));
+    let mut out = Vec::new();
+    write_data_page_v1_header(
+        &mut out,
+        &DataPageV1Header {
+            uncompressed_size: raw.len(),
+            compressed_size: body.len(),
+            crc,
+            num_values,
+            encoding: Encoding::PLAIN,
+            def_level_encoding: Encoding::RLE,
+            rep_level_encoding: Encoding::RLE,
+            statistics: None,
+        },
+    )
+    .unwrap();
+    out.extend_from_slice(&body);
+    out
+}
+
+#[cfg(feature = "snap")]
+fn v2_page_with_counts(
+    num_values: u32,
+    num_nulls: i32,
+    num_rows: u32,
+    raw: &[u8],
+    codec: Compression,
+    is_compressed: bool,
+    crc_override: Option<u32>,
+) -> Vec<u8> {
+    use par1_format::thrift::StructWriter;
+    let body = match Compressor::try_new(codec).unwrap() {
+        Some(mut c) if is_compressed => {
+            let mut out = Vec::new();
+            c.compress(raw, &mut out).unwrap();
+            out
+        }
+        _ => raw.to_vec(),
+    };
+    let crc = crc_override.or_else(|| Some(crc32fast::hash(&body)));
+    let mut out = Vec::new();
+    let mut w = StructWriter::new(&mut out);
+    // PageType::DATA_PAGE_V2 = 3
+    w.i32(1, 3);
+    w.i32(2, raw.len() as i32);
+    w.i32(3, body.len() as i32);
+    if let Some(crc) = crc {
+        w.i32(4, crc as i32);
+    }
+    let mut v2 = w.begin_struct(8);
+    v2.i32(1, num_values as i32);
+    v2.i32(2, num_nulls);
+    v2.i32(3, num_rows as i32);
+    v2.i32(4, i32::from(Encoding::PLAIN));
+    v2.i32(5, 0);
+    v2.i32(6, 0);
+    v2.bool(7, is_compressed);
+    v2.end();
+    w.end();
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Compares contiguous and sparse reads of V1 and V2 chunks with a
+/// dictionary prefix containing an `IndexPage`.
+#[cfg(feature = "snap")]
+#[test]
+fn sparse_pages_match_contiguous_v1_v2_reads_with_dictionary_prefix() {
+    let chunk_start = 512u64;
+    // Repeated column layout: 5 pages with many levels per top-level row.
+    // Total levels = 40 + 120 + 15 + 200 + 60 = 435, total top-level rows = 15.
+    let specs: [(u32, u64, u32); 5] = [
+        (40, 0, 3),  // rows 0..3
+        (120, 3, 4), // rows 3..7
+        (15, 7, 1),  // rows 7..8
+        (200, 8, 4), // rows 8..12
+        (60, 12, 3), // rows 12..15
+    ];
+    let total_levels: u64 = specs.iter().map(|&(n, _, _)| u64::from(n)).sum();
+
+    for (is_v2, codec) in [
+        (false, Compression::SNAPPY),
+        (true, Compression::SNAPPY),
+        (true, Compression::UNCOMPRESSED),
+    ] {
+        let codec_id = CompressionCodec::from(codec);
+        let dict_raw = plain(&[10, 20, 30]);
+        let dict_bytes = dict_page(&[10, 20, 30], codec, None);
+        // Put an IndexPage before the dictionary inside `dict_prefix` to verify
+        // prefix scanning uses full header parsing.
+        let mut prefix = unknown_page(1, 5);
+        prefix.extend_from_slice(&dict_bytes);
+
+        let mut chunk_vec = prefix.clone();
+        let mut page_slices = Vec::new();
+        for (idx, &(num_values, _first_row, row_count)) in specs.iter().enumerate() {
+            let raw: Vec<u8> = (0..num_values as usize)
+                .map(|j| ((idx * 37 + j) & 0xff) as u8)
+                .collect();
+            let encoded = if is_v2 {
+                v2_page_with_counts(
+                    num_values,
+                    idx as i32,
+                    row_count,
+                    &raw,
+                    codec,
+                    codec != Compression::UNCOMPRESSED,
+                    None,
+                )
+            } else {
+                v1_page_with_crc(num_values, &raw, codec, None)
+            };
+            let offset = chunk_start + chunk_vec.len() as u64;
+            chunk_vec.extend_from_slice(&encoded);
+            page_slices.push((offset, Bytes::from(encoded)));
+        }
+
+        // Contiguous reads the dictionary and all five data pages.
+        let mut contig = Pages::new(
+            Bytes::from(chunk_vec),
+            chunk_start,
+            total_levels,
+            Decompressor::try_new(codec_id).unwrap(),
+            1 << 20,
+            true,
+        );
+        let Some(Page::Dictionary(c_dict)) = contig.next().unwrap() else {
+            panic!("expected dictionary page");
+        };
+        assert_eq!(
+            contig.body(&c_dict.body).unwrap().as_slice(),
+            dict_raw.as_slice()
+        );
+        let mut c_bodies = Vec::new();
+        for (num_values, _, _) in specs {
+            let Some(Page::Data(h)) = contig.next().unwrap() else {
+                panic!("expected contiguous data page");
+            };
+            assert_eq!(h.rows, num_values as usize);
+            assert!(h.location.is_none());
+            c_bodies.push(contig.body(&h.body).unwrap().to_vec());
+        }
+        assert!(contig.next().unwrap().is_none());
+        let c_metrics = contig.take_metrics();
+        assert_eq!(c_metrics.pages_skipped, 0);
+        assert_eq!(
+            c_metrics.pages_decompressed,
+            if codec == Compression::UNCOMPRESSED {
+                0
+            } else {
+                6
+            }
+        );
+
+        // Sparse receives the same dictionary prefix, but only pages 1 and 3.
+        let selected = [1, 3];
+        let sparse_pages = selected
+            .into_iter()
+            .map(|ord| {
+                let (_, first_row, row_count) = specs[ord];
+                let (offset, encoded) = &page_slices[ord];
+                SparsePage {
+                    page_ordinal: ord as u32,
+                    file_offset: *offset,
+                    first_row_index: first_row,
+                    row_count: u64::from(row_count),
+                    bytes: encoded.clone(),
+                }
+            })
+            .collect();
+        let mut sparse = Pages::new_sparse(
+            Some((Bytes::from(prefix), chunk_start)),
+            sparse_pages,
+            Decompressor::try_new(codec_id).unwrap(),
+            1 << 20,
+            true,
+        );
+        let Some(Page::Dictionary(s_dict)) = sparse.next().unwrap() else {
+            panic!("expected dictionary page from Sparse");
+        };
+        assert_eq!(
+            sparse.body(&s_dict.body).unwrap().as_slice(),
+            dict_raw.as_slice()
+        );
+        for ord in selected {
+            let Some(Page::Data(h)) = sparse.next().unwrap() else {
+                panic!("expected sparse data page {ord}");
+            };
+            let (num_values, first_row, row_count) = specs[ord];
+            assert_eq!(h.rows, num_values as usize);
+            assert_eq!(
+                h.location,
+                Some(PageLocationMeta {
+                    page_ordinal: ord as u32,
+                    first_row_index: first_row,
+                    row_count: u64::from(row_count),
+                })
+            );
+            assert_eq!(sparse.body(&h.body).unwrap().as_slice(), c_bodies[ord]);
+        }
+        assert!(sparse.next().unwrap().is_none());
+        let s_metrics = sparse.take_metrics();
+        assert_eq!(s_metrics.pages_skipped, 0);
+        assert_eq!(
+            s_metrics.pages_decompressed,
+            if codec == Compression::UNCOMPRESSED {
+                0
+            } else {
+                3
+            }
+        );
+    }
+}
+
+#[cfg(feature = "snap")]
+#[test]
+fn sparse_push_page_preserves_last_buffer_reuse_across_windows() {
+    let codec = Compression::SNAPPY;
+    let codec_id = CompressionCodec::SNAPPY;
+    let big_raw = vec![0x5au8; 16 * 1024];
+    let small1_raw = vec![0xa5u8; 2 * 1024];
+    let small2_raw = vec![0x3cu8; 4 * 1024];
+
+    let make_sp = |ord: u32, file_offset: u64, raw: &[u8]| SparsePage {
+        page_ordinal: ord,
+        file_offset,
+        first_row_index: u64::from(ord) * 100,
+        row_count: 100,
+        bytes: Bytes::from(v1_page_with_crc(100, raw, codec, None)),
+    };
+
+    let mut sparse = Pages::new_sparse(
+        None,
+        VecDeque::from([make_sp(0, 1000, &big_raw)]),
+        Decompressor::try_new(codec_id).unwrap(),
+        1 << 20,
+        true,
+    );
+
+    // Window 1: decompress 16 KiB page, then drop buffer so `Pages::last` owns it uniquely.
+    let Some(Page::Data(h0)) = sparse.next().unwrap() else {
+        panic!("expected page 0");
+    };
+    let b0 = sparse.body(&h0.body).unwrap();
+    assert_eq!(b0.as_slice(), big_raw.as_slice());
+    let ptr_after_w1 = b0.as_ptr() as usize;
+    drop(b0);
+    assert!(sparse.next().unwrap().is_none());
+    let cap_after_w1 = sparse.kept_capacity();
+    assert!(cap_after_w1 >= big_raw.len());
+
+    // Window 2: push_page + extend_pages on the same `Pages` instance reuses the allocation.
+    sparse.push_page(make_sp(1, 5000, &small1_raw));
+    sparse.extend_pages([make_sp(2, 9000, &small2_raw)]);
+
+    let Some(Page::Data(h1)) = sparse.next().unwrap() else {
+        panic!("expected page 1");
+    };
+    let b1 = sparse.body(&h1.body).unwrap();
+    assert_eq!(b1.as_slice(), small1_raw.as_slice());
+    assert_eq!(
+        b1.as_ptr() as usize,
+        ptr_after_w1,
+        "must reuse buffer across windows"
+    );
+    drop(b1);
+
+    let Some(Page::Data(h2)) = sparse.next().unwrap() else {
+        panic!("expected page 2");
+    };
+    let b2 = sparse.body(&h2.body).unwrap();
+    assert_eq!(b2.as_slice(), small2_raw.as_slice());
+    assert_eq!(
+        b2.as_ptr() as usize,
+        ptr_after_w1,
+        "must keep reusing buffer"
+    );
+    drop(b2);
+
+    assert!(sparse.next().unwrap().is_none());
+    assert_eq!(sparse.kept_capacity(), cap_after_w1);
+    sparse.record_pages_skipped(2);
+    let m = sparse.take_metrics();
+    assert_eq!((m.pages_decompressed, m.pages_skipped), (3, 2));
+    assert_eq!(sparse.take_metrics(), PageMetrics::default());
+}
+
+#[cfg(feature = "snap")]
+#[test]
+fn skipped_corrupt_crc_page_is_ignored_and_selected_reports_exact_file_offset() {
+    let chunk_start = 4096u64;
+    let codec = Compression::SNAPPY;
+    let codec_id = CompressionCodec::SNAPPY;
+    let p0 = v1_page_with_crc(10, &plain(&[1, 2, 3, 4]), codec, None);
+    // Page 1 has an intentionally wrong CRC.
+    let p1 = v1_page_with_crc(10, &plain(&[5, 6, 7, 8]), codec, Some(0xdead_beef));
+    let p2 = v1_page_with_crc(10, &plain(&[9, 10, 11, 12]), codec, None);
+
+    let p0_off = chunk_start;
+    let p1_off = p0_off + p0.len() as u64;
+    let p2_off = p1_off + p1.len() as u64;
+    let sparse_page = |page_ordinal, file_offset, bytes| SparsePage {
+        page_ordinal,
+        file_offset,
+        first_row_index: u64::from(page_ordinal) * 10,
+        row_count: 10,
+        bytes: Bytes::from(bytes),
+    };
+
+    // Supplying only pages 0 and 2 skips corrupt page 1 without error.
+    let mut skipped = Pages::new_sparse(
+        None,
+        VecDeque::from([sparse_page(0, p0_off, p0), sparse_page(2, p2_off, p2)]),
+        Decompressor::try_new(codec_id).unwrap(),
+        1 << 20,
+        true,
+    );
+    let mut decoded = Vec::new();
+    while let Some(Page::Data(h)) = skipped.next().unwrap() {
+        decoded.push(skipped.body(&h.body).unwrap().to_vec());
+    }
+    assert_eq!(decoded, [plain(&[1, 2, 3, 4]), plain(&[9, 10, 11, 12])]);
+    assert_eq!(skipped.take_metrics().pages_decompressed, 2);
+
+    // Supplying corrupt page 1 reports its exact file offset.
+    let mut sparse_bad = Pages::new_sparse(
+        None,
+        VecDeque::from([sparse_page(1, p1_off, p1)]),
+        Decompressor::try_new(codec_id).unwrap(),
+        1 << 20,
+        true,
+    );
+    let Some(Page::Data(h)) = sparse_bad.next().unwrap() else {
+        panic!("expected sparse page 1");
+    };
+    let err = sparse_bad.body(&h.body).unwrap_err();
+    assert!(
+        matches!(err, ParquetError::ChecksumMismatch { offset, expected: 0xdead_beef, .. } if offset == p1_off),
+        "unexpected error: {err:?}"
+    );
+
+    assert_eq!(sparse_bad.take_metrics().pages_decompressed, 0);
+}
+
+#[cfg(feature = "snap")]
+#[test]
+fn sparse_rejects_duplicate_dictionary_pages_in_prefix() {
+    let codec = Compression::SNAPPY;
+    let dup_dict = [dict_page(&[1], codec, None), dict_page(&[2], codec, None)].concat();
+    let mut dup = Pages::new_sparse(
+        Some((Bytes::from(dup_dict), 64)),
+        VecDeque::new(),
+        Decompressor::try_new(CompressionCodec::SNAPPY).unwrap(),
+        1 << 20,
+        false,
+    );
+    assert!(matches!(dup.next().unwrap(), Some(Page::Dictionary(_))));
+    assert!(dup.next().is_err(), "second dictionary page must error");
+}
+
+#[cfg(feature = "snap")]
+#[test]
+fn v2_num_nulls_and_uncompressed_v2_decompression_metrics() {
+    let raw = plain(&[1, 2, 3, 4]);
+    let p_zero = v2_page_with_counts(4, 0, 4, &raw, Compression::SNAPPY, true, None);
+    let p_seven = v2_page_with_counts(10, 7, 10, &raw, Compression::SNAPPY, false, None);
+    let p_neg = v2_page_with_counts(4, -1, 4, &raw, Compression::SNAPPY, true, None);
+    let chunk_start = 128u64;
+    let off0 = chunk_start;
+    let off1 = off0 + p_zero.len() as u64;
+    let off2 = off1 + p_seven.len() as u64;
+    let chunk = Bytes::from([p_zero.as_slice(), p_seven.as_slice(), p_neg.as_slice()].concat());
+
+    let check = |mut p: Pages| {
+        let mut nulls = Vec::new();
+        while let Some(Page::Data(h)) = p.next().unwrap() {
+            let DataKind::V2 { num_nulls, .. } = h.kind else {
+                panic!("expected V2");
+            };
+            nulls.push(num_nulls);
+            assert_eq!(p.body(&h.body).unwrap().as_slice(), raw.as_slice());
+        }
+        assert_eq!(nulls, [Some(0), Some(7), None]);
+        // Only p_zero and p_neg are compressed; p_seven has is_compressed=false.
+        assert_eq!(p.take_metrics().pages_decompressed, 2);
+    };
+
+    check(Pages::new(
+        chunk,
+        chunk_start,
+        18,
+        Decompressor::try_new(CompressionCodec::SNAPPY).unwrap(),
+        1 << 20,
+        true,
+    ));
+    check(Pages::new_sparse(
+        None,
+        VecDeque::from([
+            SparsePage {
+                page_ordinal: 0,
+                file_offset: off0,
+                first_row_index: 0,
+                row_count: 4,
+                bytes: Bytes::from(p_zero),
+            },
+            SparsePage {
+                page_ordinal: 1,
+                file_offset: off1,
+                first_row_index: 4,
+                row_count: 10,
+                bytes: Bytes::from(p_seven),
+            },
+            SparsePage {
+                page_ordinal: 2,
+                file_offset: off2,
+                first_row_index: 14,
+                row_count: 4,
+                bytes: Bytes::from(p_neg),
+            },
+        ]),
+        Decompressor::try_new(CompressionCodec::SNAPPY).unwrap(),
+        1 << 20,
+        true,
+    ));
+
+    // ARROW-10353 (`v2_always_compressed`) works identically on Sparse.
+    let lying = v2_page(&[1, 2, 3, 4], Compression::SNAPPY, false);
+    let mut sparse_v2 = Pages::new_sparse(
+        None,
+        VecDeque::from([SparsePage {
+            page_ordinal: 0,
+            file_offset: 256,
+            first_row_index: 0,
+            row_count: 4,
+            bytes: Bytes::from(lying),
+        }]),
+        Decompressor::try_new(CompressionCodec::SNAPPY).unwrap(),
+        1 << 20,
+        false,
+    )
+    .with_v2_always_compressed(true);
+    let Some(Page::Data(h)) = sparse_v2.next().unwrap() else {
+        panic!("expected lying V2 page");
+    };
+    assert_eq!(sparse_v2.body(&h.body).unwrap().as_slice(), raw.as_slice());
+    assert_eq!(sparse_v2.take_metrics().pages_decompressed, 1);
+}
