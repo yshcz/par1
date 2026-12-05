@@ -8,7 +8,8 @@ use par1_ir::schema::DataType;
 use super::super::value::{
     MAX_RESERVE, PageCtx, SelectCtx, SelectPage, ValueDecoder, ViewPackMode,
 };
-use super::{FastPage, FlatLeaf};
+use super::FlatLeaf;
+use super::page_decoder::{PageDecoder, validate_sparse_location};
 use crate::compact::compact_column;
 use crate::selection::{MaskSlice, WindowSelection};
 
@@ -92,23 +93,22 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             let mut run_done = 0usize;
             let run_len = run_end - run_start;
             while run_done < run_len {
-                if self.fast_page.is_some() {
-                    self.materialize_fast_page()?;
+                if self.retire_page_if_empty()? {
+                    continue;
+                }
+                if self
+                    .page
+                    .as_ref()
+                    .is_some_and(|page| !page.is_materialized())
+                {
+                    self.materialize_page()?;
+                    continue;
                 }
                 self.flush_deferred_value_skips()?;
-                let page_rows = self.page.as_ref().map_or(0, |p| p.rows_left);
-                if page_rows == 0 {
-                    self.page = None;
+                let Some(page_rows) = self.page.as_ref().map(PageDecoder::rows_left) else {
                     match self.next_data_page()? {
                         Some(header) => {
-                            if let Some(loc) = header.location
-                                && loc.first_row_index != self.cursor_row
-                            {
-                                return Err(ParquetError::General(format!(
-                                    "sparse page {} starts at row {}, expected row {}",
-                                    loc.page_ordinal, loc.first_row_index, self.cursor_row
-                                )));
-                            }
+                            validate_sparse_location(&header, self.cursor_row)?;
                             if header.rows == 0 {
                                 continue;
                             }
@@ -120,16 +120,14 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                         }
                     }
                     continue;
-                }
+                };
                 let want = (run_len - run_done).min(page_rows);
-                let got = self.read_page(want)?;
+                let got = self.read_page(want, ViewPackMode::Default)?;
                 run_done += got;
                 consumed += got;
                 self.cursor_row += got as u64;
                 self.rows_left -= got as u64;
-                if self.page.as_ref().is_some_and(|p| p.rows_left == 0) {
-                    self.page = None;
-                }
+                self.retire_page_if_empty()?;
                 if got < want {
                     short_read = true;
                     break 'runs;
@@ -167,19 +165,13 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         let mut consumed = 0usize;
 
         while consumed < total {
-            if let Some(fp) = &self.fast_page {
-                let fp_left = fp.rows_left();
-                if fp_left == 0 {
-                    if let Some(FastPage::Header {
-                        count_as_skipped: true,
-                        ..
-                    }) = self.fast_page.take()
-                    {
-                        self.pages.record_page_skipped();
-                    }
-                    continue;
-                }
-                let span = fp_left.min(total - consumed);
+            if self.retire_page_if_empty()? {
+                continue;
+            }
+            if let Some(page) = &self.page
+                && !page.is_materialized()
+            {
+                let span = page.rows_left().min(total - consumed);
                 if full_mask.subslice(consumed, span).is_empty() {
                     let s = self.skip_rows(span)?;
                     consumed += s;
@@ -188,12 +180,10 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                     }
                     continue;
                 }
-                self.materialize_fast_page()?;
+                self.materialize_page()?;
             }
 
-            let page_rows = self.page.as_ref().map_or(0, |p| p.rows_left);
-            if page_rows == 0 {
-                self.page = None;
+            let Some(page_rows) = self.page.as_ref().map(PageDecoder::rows_left) else {
                 let Some(header) = self.next_data_page()? else {
                     if self.pages.is_sparse()
                         && full_mask.subslice(consumed, total - consumed).is_empty()
@@ -248,7 +238,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                 }
                 self.load(&header)?;
                 continue;
-            }
+            };
 
             let span = page_rows.min(total - consumed);
             let page_mask = full_mask.subslice(consumed, span);
@@ -273,41 +263,42 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                     ..
                 } = self;
                 let page = page.as_mut().expect("loaded above");
-                let pack_mode = if page_mask.selected() * 2 >= page.rows_left {
+                let page_rows_left = page.rows_left();
+                let data = page.as_materialized_mut().expect("materialized above");
+                let pack_mode = if page_mask.selected() * 2 >= page_rows_left {
                     ViewPackMode::ZeroCopy
                 } else {
                     ViewPackMode::DirectPack
                 };
+                let (decoders, buffer) = data.pinned.split_mut();
                 let page_ctx = PageCtx {
-                    buffer: &page.buffer,
-                    values_start: page.values_start,
-                    id: page.id,
-                    rows_left: page.rows_left,
+                    buffer,
+                    values_start: data.values_start,
+                    id: data.id,
+                    rows_left: page_rows_left,
                     pack_mode,
                 };
                 let mut select_ctx = SelectCtx {
                     nullable: *nullable,
-                    levels: &mut page.levels,
+                    levels: &mut decoders.levels,
                     page: &page_ctx,
                     sel: &page_mask,
                     scratch,
                     scratch_keys,
                     batch,
                 };
-                decoder.select_page(&mut page.values, &mut select_ctx)?
+                decoder.select_page(&mut decoders.values, &mut select_ctx)?
             };
 
             match outcome {
                 SelectPage::Handled { consumed_rows } => {
                     if consumed_rows > 0 {
                         let page = self.page.as_mut().expect("loaded above");
-                        page.rows_left -= consumed_rows;
+                        page.advance(consumed_rows);
                         consumed += consumed_rows;
                         self.cursor_row += consumed_rows as u64;
                         self.rows_left -= consumed_rows as u64;
-                        if page.rows_left == 0 {
-                            self.page = None;
-                        }
+                        self.retire_page_if_empty()?;
                     }
                     if consumed_rows < span {
                         break;
@@ -328,13 +319,11 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                         }
                     }
                     let active_len = bounds.end - bounds.start;
-                    let got = self.read_page(active_len)?;
+                    let got = self.read_page(active_len, ViewPackMode::Default)?;
                     consumed += got;
                     self.cursor_row += got as u64;
                     self.rows_left -= got as u64;
-                    if self.page.as_ref().is_some_and(|p| p.rows_left == 0) {
-                        self.page = None;
-                    }
+                    self.retire_page_if_empty()?;
                     let (raw_len, nulls) = self.batch.take_ir();
                     debug_assert_eq!(raw_len, got);
                     let raw = self.values.finish_ir(raw_len, nulls)?;

@@ -3,39 +3,41 @@
 //! [`ValueDecoder`] that decodes values straight into the batch's buffers.
 
 mod dict_eval;
+mod null_eval;
 mod null_leaf;
+mod page_decoder;
 mod select;
 #[cfg(test)]
 mod tests;
 
-pub(super) use null_leaf::NullFlatLeaf;
-
 pub(super) use dict_eval::DictEvalState;
 pub(crate) use dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome};
+pub(super) use null_leaf::NullFlatLeaf;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::types::Encoding;
-use par1_ir::Bitmap;
-use par1_ir::IrColumn;
-use par1_ir::bit::{BitChunks, UnalignedBitChunk};
+use par1_ir::bit::UnalignedBitChunk;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::schema::DataType;
-use par1_kernel::bitpack::low_bits;
+use par1_ir::{Bitmap, IrColumn};
 use par1_kernel::levels::LevelDecoder;
-use par1_kernel::rle::HybridDecoder;
 
-use super::page::{DataHeader, DataKind, PageBuffer, PageMetrics, Pages, SparsePage, v2_levels};
+use super::page::{DataHeader, PageBuffer, PageMetrics, Pages, PinnedPage, SparsePage, v2_levels};
 use super::value::{
-    Batch, Dictionary, MAX_RESERVE, PageCtx, Slots, ValueDecoder, Values, ViewPackMode, known,
-    next_data_page, rest, values_of,
+    Batch, Dictionary, MAX_RESERVE, PageCtx, Slots, ValueDecoder, ViewPackMode, next_data_page,
+    rest, values_of,
 };
 use crate::selection::WindowSelection;
+use page_decoder::{
+    DataDecoders, DataPage, PageDecoder, PageStage, decode_page_levels, validate_sparse_location,
+};
 
 /// The operations of a top-level flat leaf column reader, whatever its
 /// [`ValueDecoder`].
 pub(super) trait FlatLeafDecode: Send {
     fn read(&mut self, n: usize) -> Result<IrColumn>;
     /// Selectively reads `sel`, returning the selected rows and consumed prefix.
+    /// With `compact_views`, view buffers the selected rows barely use are
+    /// compacted; without it they are shared as a dense read shares them.
     fn read_selected(
         &mut self,
         sel: &WindowSelection,
@@ -74,182 +76,136 @@ pub(super) trait FlatLeafDecode: Send {
     fn page_address(&self) -> Option<usize>;
 }
 
-/// The data page being read.
+/// Chooses how byte-view decoders own long (`> 12B`) string bytes for a data
+/// page slice of `consumed_in_page` rows (`selected_in_page` selected) out of
+/// `total_rows`.
 ///
-/// The decoders borrow the page body from `buffer`, the last field: the
-/// borrow is given the `'static` lifetime, which is sound because
-/// - the bytes of a [`PageBuffer`] are immutable, owned by `Bytes`, and
-///   never move while it lives; moving the `PageBuffer` (and this
-///   struct) does not move them;
-/// - `buffer` lives as long as the decoders, which are dropped before it
-///   (field order), and are only ever replaced by clones of themselves
-///   (taken for this same page) or together with the whole `DataPage`;
-/// - no slice of the page leaves this struct: the value decoders decode from
-///   it into their own buffers, and their functions are generic over the
-///   lifetime of [`Values`], so they cannot keep a borrow either.
-struct DataPage<F: ValueDecoder> {
-    /// The definition levels (none, at maximum level 0).
-    levels: LevelDecoder<'static>,
-    values: Values<'static, F::Encoded<'static>, F::Other<'static>>,
-    /// The levels (rows: the column is flat) of the page not read yet.
-    rows_left: usize,
-    values_start: usize,
-    id: u64,
-    /// Non-null values whose definition levels were consumed by `eval_nulls`
-    /// without advancing `values`; flushed before any value read or discarded
-    /// for free when the page ends.
-    deferred_value_skips: usize,
-    buffer: PageBuffer,
-}
-
-/// Active page state for non-materializing filter fast paths (`eval_nulls` and
-/// `eval_dict_filter`). Mutually exclusive with [`FlatLeaf::page`]; promoted
-/// to [`DataPage`] on demand via [`FlatLeaf::materialize_fast_page`] if a
-/// caller later reads values from the remainder of the page.
-///
-/// As in [`DataPage`], every `'static` decoder borrows from the `buffer` field
-/// declared last in its variant.
-enum FastPage {
-    /// Page whose body has neither been checksummed nor decompressed.
-    Header {
-        header: DataHeader,
-        rows_consumed: usize,
-        rows_left: usize,
-        /// Whether completing this page without decompressing should increment
-        /// `pages_skipped`.
-        count_as_skipped: bool,
-    },
-    /// Data Page v2 whose raw body was read (and checksummed if configured)
-    /// without decompressing the value payload, decoding only its uncompressed
-    /// definition levels.
-    V2Levels {
-        header: DataHeader,
-        levels: LevelDecoder<'static>,
-        rows_consumed: usize,
-        rows_left: usize,
-        #[cfg_attr(
-            not(test),
-            expect(dead_code, reason = "owns backing page bytes borrowed by levels")
-        )]
-        buffer: PageBuffer,
-    },
-    /// Dictionary-encoded page decompressed into `buffer` with its levels and
-    /// index stream ready, without decoding the value decoder's own dictionary.
-    DictKeys {
-        header: DataHeader,
-        levels: LevelDecoder<'static>,
-        indices: HybridDecoder<'static>,
-        rows_consumed: usize,
-        rows_left: usize,
-        values_consumed: usize,
-        values_start: usize,
-        buffer: PageBuffer,
-    },
-}
-
-impl FastPage {
-    fn header(&self) -> &DataHeader {
-        match self {
-            Self::Header { header, .. }
-            | Self::V2Levels { header, .. }
-            | Self::DictKeys { header, .. } => header,
-        }
+/// - Unfiltered / shared-view reads (`!compact_views`) use `Default` (zero-copy
+///   into `page.buffer`, skipping `compact_sparse_buffers` at batch finish).
+/// - Selective reads (`compact_views`) use `ZeroCopy` when the slice has at
+///   least 50% local density AND either continues a page already promoted to
+///   `shared_zero_copy`, covers at least half the page, covers at least a
+///   quarter of the page with `>= 1024` selected rows (e.g. a batch resuming
+///   into a new page), or selects at least `4096` rows (dense batches on pages
+///   with `> 16k` rows). Otherwise `DirectPack` copies surviving `> 12B`
+///   strings straight into a compact pooled arena in one pass without
+///   registering `page.buffer`.
+#[inline]
+pub(super) fn decide_view_pack_mode(
+    compact_views: bool,
+    selected_in_page: usize,
+    consumed_in_page: usize,
+    total_rows: usize,
+    shared_zero_copy: bool,
+) -> ViewPackMode {
+    if !compact_views {
+        return ViewPackMode::Default;
     }
-
-    fn rows_left(&self) -> usize {
-        match self {
-            Self::Header { rows_left, .. }
-            | Self::V2Levels { rows_left, .. }
-            | Self::DictKeys { rows_left, .. } => *rows_left,
-        }
-    }
-}
-
-/// Parses definition levels and value-section start offset from a decompressed
-/// flat data page body.
-fn decode_page_levels(
-    header: &DataHeader,
-    data: &'static [u8],
-    nullable: bool,
-) -> Result<(LevelDecoder<'static>, usize)> {
-    let max_def = u8::from(nullable);
-    match header.kind {
-        DataKind::V1 {
-            num_values,
-            def_level_encoding,
-            ..
-        } => {
-            let level_encoding = match max_def {
-                0 => Encoding::RLE,
-                _ => known(def_level_encoding)?,
-            };
-            let (levels, rest) =
-                LevelDecoder::v1(level_encoding, data, max_def, num_values as usize)?;
-            Ok((levels, data.len() - rest.len()))
-        }
-        DataKind::V2 {
-            rep_levels_len,
-            def_levels_len,
-            ..
-        } => {
-            let (_, def, end) = v2_levels(data, rep_levels_len, def_levels_len)?;
-            Ok((LevelDecoder::rle(def, max_def)?, end))
-        }
-    }
-}
-
-/// Returns whether a data page has a constant nullability result (`Some(true)`
-/// for all-null, `Some(false)` for all-non-null) known from header metadata
-/// alone, without reading or decompressing the page body.
-fn constant_page_nullability(nullable: bool, header: &DataHeader) -> Option<bool> {
-    if !nullable {
-        return Some(false);
-    }
-    match header.kind {
-        DataKind::V2 {
-            num_nulls: Some(0),
-            num_values,
-            ..
-        } if num_values as usize == header.rows => Some(false),
-        DataKind::V2 {
-            num_nulls: Some(nn),
-            num_values,
-            ..
-        } if nn == num_values && num_values as usize == header.rows => Some(true),
-        _ => None,
-    }
-}
-
-/// Decodes `n` definition levels and appends `IsNull` (`keep_nulls = true`) or
-/// `IsNotNull` (`keep_nulls = false`) bits to `out`, returning the count of
-/// non-null (valid) rows consumed.
-fn append_null_eval(
-    levels: &mut LevelDecoder<'_>,
-    n: usize,
-    keep_nulls: bool,
-    scratch: &mut BitBufferBuilder,
-    out: &mut BitBufferBuilder,
-) -> Result<usize> {
-    scratch.truncate(0);
-    let nulls = levels.decode_validity(n, scratch)?;
-    let valid = n - nulls;
-    if nulls == 0 {
-        out.append_n(n, !keep_nulls);
-    } else if valid == 0 {
-        out.append_n(n, keep_nulls);
-    } else if !keep_nulls {
-        out.append_packed_range(0..n, scratch.as_slice());
+    if selected_in_page.saturating_mul(2) >= consumed_in_page
+        && (shared_zero_copy
+            || consumed_in_page.saturating_mul(2) >= total_rows
+            || (consumed_in_page.saturating_mul(4) >= total_rows && selected_in_page >= 1024)
+            || selected_in_page >= 4096)
+    {
+        ViewPackMode::ZeroCopy
     } else {
-        let chunks = BitChunks::new(scratch.as_slice(), 0, n);
-        for w in &chunks {
-            out.append_word(!w, 64);
-        }
-        let rem = chunks.remainder_len();
-        if rem > 0 {
-            out.append_word(!chunks.remainder_bits() & low_bits(rem as u32), rem);
+        ViewPackMode::DirectPack
+    }
+}
+
+/// Reads `want` rows directly from a materialized [`PageDecoder`], returning
+/// how many rows were read (fewer only if offsets would overflow or a batch
+/// byte cap was reached).
+fn read_page_on<F: ValueDecoder>(
+    page: &mut PageDecoder<F>,
+    decoder: &mut F,
+    scratch: &mut BitBufferBuilder,
+    batch: &mut Batch,
+    nullable: bool,
+    want: usize,
+    pack_mode: ViewPackMode,
+) -> Result<usize> {
+    let total_rows = page.total_rows;
+    let rows_consumed = &mut page.rows_consumed;
+    let PageStage::Materialized(data) = &mut page.stage else {
+        return Ok(0);
+    };
+    let (decoders, buffer) = data.pinned.split_mut();
+    let mut ctx = PageCtx {
+        buffer,
+        values_start: data.values_start,
+        id: data.id,
+        rows_left: total_rows - *rows_consumed,
+        pack_mode,
+    };
+
+    if !nullable {
+        let t = decoder.dense(&mut decoders.values, &ctx, want)?;
+        *rows_consumed += t;
+        batch.valid(t);
+        return Ok(t);
+    }
+
+    // Rows in RLE runs of valid levels need no validity: they decode
+    // as a page without nulls
+    let saved = decoders.levels.clone();
+    let m = decoders.levels.skip_max_runs(want)?;
+    let mut done = 0;
+    if m > 0 {
+        let t = decoder.dense(&mut decoders.values, &ctx, m)?;
+        *rows_consumed += t;
+        batch.valid(t);
+        done = t;
+        if t < m {
+            decoders.levels = saved;
+            decoders.levels.skip(t)?;
+            return Ok(done);
         }
     }
-    Ok(valid)
+
+    let rest = want - m;
+    if rest == 0 {
+        return Ok(done);
+    }
+
+    ctx.rows_left = total_rows - *rows_consumed;
+    let saved = decoders.levels.clone();
+    scratch.truncate(0);
+    let nulls = decoders.levels.decode_validity(rest, scratch)?;
+    let valid = rest - nulls;
+    let rows = if nulls == 0 {
+        decoder.dense(&mut decoders.values, &ctx, rest)?
+    } else if valid == 0 {
+        decoder.nulls(rest)?;
+        rest
+    } else {
+        let slots = Slots {
+            bits: scratch.as_slice(),
+            len: rest,
+            valid,
+        };
+        decoder.spaced(&mut decoders.values, &ctx, &slots)?
+    };
+
+    if rows < rest {
+        decoders.levels = saved;
+        decoders.levels.skip(rows)?;
+    }
+    if nulls == 0 {
+        batch.valid(rows);
+    } else if valid == 0 {
+        batch.null(rows);
+    } else {
+        let bits = scratch.as_slice();
+        let valid = match rows == rest {
+            true => valid,
+            false => UnalignedBitChunk::new(bits, 0, rows).count_ones(),
+        };
+        batch.bits(bits, rows, valid);
+    }
+    *rows_consumed += rows;
+    debug_assert!(*rows_consumed <= total_rows);
+    Ok(done + rows)
 }
 
 /// The reader of a top-level flat leaf column chunk whose values `F` decodes.
@@ -261,10 +217,9 @@ pub(super) struct FlatLeaf<F: ValueDecoder> {
     /// Decoded when a dictionary-encoded page is first loaded (pages that
     /// are only skipped whole do not need it).
     dictionary: Dictionary<F::Dict>,
-    page: Option<DataPage<F>>,
-    /// Active non-materialized page state for `eval_nulls` / `eval_dict_filter`.
-    /// Mutually exclusive with `page`.
-    fast_page: Option<FastPage>,
+    /// Per-page decoder holding the currently open data page and its monotonic
+    /// late-materialization stage.
+    page: Option<PageDecoder<F>>,
     next_id: u64,
     /// The validity of the levels being decoded, reused.
     scratch: BitBufferBuilder,
@@ -291,7 +246,6 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             nullable,
             dictionary: Dictionary::new(),
             page: None,
-            fast_page: None,
             next_id: 0,
             scratch: BitBufferBuilder::new(0),
             scratch_keys: Vec::new(),
@@ -311,123 +265,126 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         next_data_page(&mut self.pages, &mut self.dictionary)
     }
 
-    /// Flushes any non-null value skips deferred by `eval_nulls` on the active
-    /// [`DataPage`].
-    fn flush_deferred_value_skips(&mut self) -> Result<()> {
-        if let Some(page) = self.page.as_mut()
-            && page.deferred_value_skips > 0
-        {
-            let skip = std::mem::take(&mut page.deferred_value_skips);
-            self.values.skip(&mut page.values, skip)?;
+    /// Retires the open [`PageDecoder`] if all of its rows have been consumed,
+    /// returning `Ok(true)` when an exhausted page was retired.
+    #[inline]
+    pub(super) fn retire_page_if_empty(&mut self) -> Result<bool> {
+        if self.page.as_ref().is_some_and(PageDecoder::is_exhausted) {
+            self.retire_page_now()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Immediately retires the open [`PageDecoder`], recording `pages_skipped`
+    /// for skipped `Parsed` pages and finishing any `Decompressing` stream that
+    /// requires full-stream verification.
+    pub(super) fn retire_page_now(&mut self) -> Result<()> {
+        if let Some(page) = self.page.take() {
+            page.finish(&mut self.pages)?;
         }
         Ok(())
     }
 
-    /// Promotes any active [`FastPage`] into `self.page` positioned at the
-    /// exact row cursor, reusing an already-decompressed `DictKeys` buffer
-    /// without re-decompressing it.
-    fn materialize_fast_page(&mut self) -> Result<()> {
-        let Some(fp) = self.fast_page.take() else {
+    /// Flushes any non-null value skips deferred by `eval_nulls` on the open
+    /// materialized [`DataPage`].
+    fn flush_deferred_value_skips(&mut self) -> Result<()> {
+        if let Some(data) = self
+            .page
+            .as_mut()
+            .and_then(PageDecoder::as_materialized_mut)
+            && data.deferred_value_skips > 0
+        {
+            let skip = std::mem::take(&mut data.deferred_value_skips);
+            self.values.skip(data.values_mut(), skip)?;
+        }
+        Ok(())
+    }
+
+    /// Promotes any non-materialized [`PageStage`] into
+    /// [`PageStage::Materialized`] positioned at the exact row cursor, reusing
+    /// an already-decompressed `DictKeysOpened` buffer without re-decompressing
+    /// it.
+    fn materialize_page(&mut self) -> Result<()> {
+        if self.page.as_ref().is_none_or(PageDecoder::is_materialized) {
             return Ok(());
-        };
-        match fp {
-            FastPage::Header {
-                header,
-                rows_consumed,
-                rows_left,
-                count_as_skipped,
-            } => {
-                if rows_left == 0 {
-                    if count_as_skipped {
-                        self.pages.record_page_skipped();
-                    }
-                    return Ok(());
-                }
+        }
+        if self.retire_page_if_empty()? {
+            return Ok(());
+        }
+        let page = self.page.take().expect("checked Some above");
+        let rows_consumed = page.rows_consumed;
+        match page.stage {
+            PageStage::Materialized(_) => unreachable!(),
+            PageStage::Parsed { header, .. } | PageStage::LevelsOpened { header, .. } => {
                 self.load(&header)?;
                 if rows_consumed > 0 {
-                    let page = self.page.as_mut().expect("load sets page");
+                    let loaded = self.page.as_mut().expect("load sets Materialized");
+                    let data = loaded
+                        .as_materialized_mut()
+                        .expect("load sets Materialized");
                     let dense = if self.nullable {
-                        page.levels.count_max(rows_consumed)?
+                        data.levels_mut().count_max(rows_consumed)?
                     } else {
                         rows_consumed
                     };
                     if dense > 0 {
-                        self.values.skip(&mut page.values, dense)?;
+                        self.values.skip(data.values_mut(), dense)?;
                     }
-                    page.rows_left = rows_left;
+                    loaded.advance(rows_consumed);
                 }
             }
-            FastPage::V2Levels {
+            PageStage::DictKeysOpened {
                 header,
-                rows_consumed,
-                rows_left,
-                ..
-            } => {
-                if rows_left == 0 {
-                    return Ok(());
-                }
-                self.load(&header)?;
-                if rows_consumed > 0 {
-                    let page = self.page.as_mut().expect("load sets page");
-                    let dense = if self.nullable {
-                        page.levels.count_max(rows_consumed)?
-                    } else {
-                        rows_consumed
-                    };
-                    if dense > 0 {
-                        self.values.skip(&mut page.values, dense)?;
-                    }
-                    page.rows_left = rows_left;
-                }
-            }
-            FastPage::DictKeys {
-                header,
-                levels,
-                indices,
-                rows_left,
+                pinned,
                 values_consumed,
                 values_start,
-                buffer,
-                ..
             } => {
-                if rows_left == 0 {
-                    return Ok(());
-                }
-                // SAFETY: `buffer` moves directly into `DataPage.buffer` below,
-                // keeping its heap bytes pinned for `levels` and `values`.
-                let data: &'static [u8] =
-                    unsafe { &*std::ptr::from_ref::<[u8]>(buffer.as_slice()) };
-                let section = rest(data, values_start);
-                let mut values = values_of(
-                    &self.values,
-                    header.encoding,
-                    section,
-                    &mut self.dictionary,
-                    &mut self.pages,
-                )?;
-                if let Some(val_indices) = F::dictionary_indices_mut(&mut values) {
-                    *val_indices = indices;
-                } else if values_consumed > 0 {
-                    self.values.skip(&mut values, values_consumed)?;
-                }
+                // SAFETY: `values_of` builds decoders borrowing only from
+                // `data` inside `DataDecoders`, never leaking the `'static`
+                // slice; `try_map` guarantees `dk` drops before the buffer even
+                // if `values_of` or `skip` returns an error.
+                let pinned = unsafe {
+                    pinned.try_map(|dk, data| {
+                        let section = rest(data, values_start);
+                        let mut values = values_of(
+                            &self.values,
+                            header.encoding,
+                            section,
+                            &mut self.dictionary,
+                            &mut self.pages,
+                        )?;
+                        if let Some(val_indices) = F::dictionary_indices_mut(&mut values) {
+                            *val_indices = dk.indices;
+                        } else if values_consumed > 0 {
+                            self.values.skip(&mut values, values_consumed)?;
+                        }
+                        Ok::<_, ParquetError>(DataDecoders {
+                            levels: dk.levels,
+                            values,
+                        })
+                    })?
+                };
                 let id = self.next_id;
                 self.next_id += 1;
-                self.page = Some(DataPage {
-                    levels,
-                    values,
-                    rows_left,
-                    values_start,
-                    id,
-                    deferred_value_skips: 0,
-                    buffer,
-                });
+                self.page = Some(PageDecoder::materialized(
+                    header.rows,
+                    rows_consumed,
+                    DataPage {
+                        pinned,
+                        values_start,
+                        id,
+                        deferred_value_skips: 0,
+                        shared_zero_copy: false,
+                    },
+                ));
             }
         }
         Ok(())
     }
 
     /// Loads a Data Page v2's uncompressed definition levels into
-    /// [`FastPage::V2Levels`] without decompressing its value payload.
+    /// [`PageStage::LevelsOpened`] without decompressing its value payload.
     fn load_v2_levels_only(
         &mut self,
         header: DataHeader,
@@ -435,64 +392,96 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         def_levels_len: usize,
         rows_consumed: usize,
     ) -> Result<()> {
-        debug_assert!(self.page.is_none() && self.fast_page.is_none());
+        debug_assert!(self.page.is_none());
         let buffer = self.pages.v2_raw_body(&header.body)?;
-        // SAFETY: `buffer` moves into `FastPage::V2Levels.buffer` (last
-        // field), keeping its heap bytes pinned while `levels` borrows it.
-        let data: &'static [u8] = unsafe { &*std::ptr::from_ref::<[u8]>(buffer.as_slice()) };
-        let (_, def, _) = v2_levels(data, rep_levels_len, def_levels_len)?;
-        let mut levels = LevelDecoder::rle(def, u8::from(self.nullable))?;
-        if rows_consumed > 0 && self.nullable {
-            levels.skip(rows_consumed)?;
-        }
-        let rows_left = header.rows.saturating_sub(rows_consumed);
-        self.fast_page = Some(FastPage::V2Levels {
-            header,
-            levels,
-            rows_consumed,
-            rows_left,
-            buffer,
-        });
+        let nullable = self.nullable;
+        // SAFETY: `LevelDecoder` only stores slices borrowed from `data` inside
+        // the returned `PinnedPage`, never leaking the `'static` reference.
+        let levels = unsafe {
+            PinnedPage::try_new(buffer, |data| {
+                let (_, def, _) = v2_levels(data, rep_levels_len, def_levels_len)?;
+                let mut levels = LevelDecoder::rle(def, u8::from(nullable))?;
+                if rows_consumed > 0 && nullable {
+                    levels.skip(rows_consumed)?;
+                }
+                Ok::<_, ParquetError>(levels)
+            })?
+        };
+        self.page = Some(PageDecoder::levels_opened(header, levels, rows_consumed));
         Ok(())
     }
 
-    /// Makes the data page `header` the current page.
+    /// Makes the data page `header` the current materialized page.
     fn load(&mut self, header: &DataHeader) -> Result<()> {
         self.page = None;
-        self.fast_page = None;
         let buffer = self.pages.body(&header.body)?;
-        // SAFETY: see `DataPage`: `buffer` moves into the `DataPage` that
-        // holds every decoder built from `data`
-        let data: &'static [u8] = unsafe { &*std::ptr::from_ref::<[u8]>(buffer.as_slice()) };
-        let (levels, values_start) = decode_page_levels(header, data, self.nullable)?;
+        self.load_buffer(header, buffer, header.rows, 0)
+    }
 
-        let section = rest(data, values_start);
-        let values = values_of(
-            &self.values,
-            header.encoding,
-            section,
-            &mut self.dictionary,
-            &mut self.pages,
-        )?;
-
+    /// Installs an already-decompressed (or prefix-decompressed) `buffer` as
+    /// the current [`PageStage::Materialized`] page exposing `total_rows` rows
+    /// with `rows_consumed` already consumed.
+    fn load_buffer(
+        &mut self,
+        header: &DataHeader,
+        buffer: PageBuffer,
+        total_rows: usize,
+        rows_consumed: usize,
+    ) -> Result<()> {
         let id = self.next_id;
         self.next_id += 1;
-        self.page = Some(DataPage {
-            levels,
-            values,
-            rows_left: header.rows,
-            values_start,
-            id,
-            deferred_value_skips: 0,
-            buffer,
-        });
+        self.load_buffer_with_id(header, buffer, total_rows, rows_consumed, id)
+    }
+
+    /// Installs `buffer` as the current [`PageStage::Materialized`] page using
+    /// an already-allocated page `id`.
+    pub(super) fn load_buffer_with_id(
+        &mut self,
+        header: &DataHeader,
+        buffer: PageBuffer,
+        total_rows: usize,
+        rows_consumed: usize,
+        id: u64,
+    ) -> Result<()> {
+        self.page = None;
+        let nullable = self.nullable;
+        let mut values_start = 0usize;
+        // SAFETY: `decode_page_levels` and `values_of` only store borrows of
+        // `data` inside `DataDecoders`, never leaking the `'static` slice.
+        let pinned = unsafe {
+            PinnedPage::try_new(buffer, |data| {
+                let (levels, start) = decode_page_levels(header, data, nullable)?;
+                values_start = start;
+                let section = rest(data, start);
+                let values = values_of(
+                    &self.values,
+                    header.encoding,
+                    section,
+                    &mut self.dictionary,
+                    &mut self.pages,
+                )?;
+                Ok::<_, ParquetError>(DataDecoders { levels, values })
+            })?
+        };
+
+        self.page = Some(PageDecoder::materialized(
+            total_rows,
+            rows_consumed,
+            DataPage {
+                pinned,
+                values_start,
+                id,
+                deferred_value_skips: 0,
+                shared_zero_copy: false,
+            },
+        ));
         Ok(())
     }
 
-    /// Reads `want` rows, at most those left in the current page, and
-    /// returns how many it read: fewer only if offsets would overflow or
+    /// Reads `want` rows, at most those left in the current materialized page,
+    /// and returns how many it read: fewer only if offsets would overflow or
     /// the batch reached its cap on value bytes.
-    fn read_page(&mut self, want: usize) -> Result<usize> {
+    pub(super) fn read_page(&mut self, want: usize, pack_mode: ViewPackMode) -> Result<usize> {
         let Self {
             page,
             values: decoder,
@@ -504,80 +493,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         let Some(page) = page.as_mut() else {
             return Ok(0);
         };
-        let mut ctx = PageCtx {
-            buffer: &page.buffer,
-            values_start: page.values_start,
-            id: page.id,
-            rows_left: page.rows_left,
-            pack_mode: ViewPackMode::Default,
-        };
-
-        if !*nullable {
-            let t = decoder.dense(&mut page.values, &ctx, want)?;
-            page.rows_left -= t;
-            batch.valid(t);
-            return Ok(t);
-        }
-
-        // Rows in RLE runs of valid levels need no validity: they decode
-        // as a page without nulls
-        let saved = page.levels.clone();
-        let m = page.levels.skip_max_runs(want)?;
-        let mut done = 0;
-        if m > 0 {
-            let t = decoder.dense(&mut page.values, &ctx, m)?;
-            page.rows_left -= t;
-            batch.valid(t);
-            done = t;
-            if t < m {
-                page.levels = saved;
-                page.levels.skip(t)?;
-                return Ok(done);
-            }
-        }
-
-        let rest = want - m;
-        if rest == 0 {
-            return Ok(done);
-        }
-
-        ctx.rows_left = page.rows_left;
-        let saved = page.levels.clone();
-        scratch.truncate(0);
-        let nulls = page.levels.decode_validity(rest, scratch)?;
-        let valid = rest - nulls;
-        let rows = if nulls == 0 {
-            decoder.dense(&mut page.values, &ctx, rest)?
-        } else if valid == 0 {
-            decoder.nulls(rest)?;
-            rest
-        } else {
-            let slots = Slots {
-                bits: scratch.as_slice(),
-                len: rest,
-                valid,
-            };
-            decoder.spaced(&mut page.values, &ctx, &slots)?
-        };
-
-        if rows < rest {
-            page.levels = saved;
-            page.levels.skip(rows)?;
-        }
-        if nulls == 0 {
-            batch.valid(rows);
-        } else if valid == 0 {
-            batch.null(rows);
-        } else {
-            let bits = scratch.as_slice();
-            let valid = match rows == rest {
-                true => valid,
-                false => UnalignedBitChunk::new(bits, 0, rows).count_ones(),
-            };
-            batch.bits(bits, rows, valid);
-        }
-        page.rows_left -= rows;
-        Ok(done + rows)
+        read_page_on(page, decoder, scratch, batch, *nullable, want, pack_mode)
     }
 
     fn read_rows(&mut self, n: usize) -> Result<IrColumn> {
@@ -595,23 +511,22 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         self.batch.capacity = reserve;
         let mut done = 0;
         while done < n {
-            if self.fast_page.is_some() {
-                self.materialize_fast_page()?;
+            if self.retire_page_if_empty()? {
+                continue;
+            }
+            if self
+                .page
+                .as_ref()
+                .is_some_and(|page| !page.is_materialized())
+            {
+                self.materialize_page()?;
+                continue;
             }
             self.flush_deferred_value_skips()?;
-            let page_rows = self.page.as_ref().map_or(0, |p| p.rows_left);
-            if page_rows == 0 {
-                self.page = None;
+            if self.page.is_none() {
                 match self.next_data_page()? {
                     Some(header) => {
-                        if let Some(loc) = header.location
-                            && loc.first_row_index != self.cursor_row
-                        {
-                            return Err(ParquetError::General(format!(
-                                "sparse page {} starts at row {}, expected row {}",
-                                loc.page_ordinal, loc.first_row_index, self.cursor_row
-                            )));
-                        }
+                        validate_sparse_location(&header, self.cursor_row)?;
                         self.load(&header)?;
                     }
                     None => break,
@@ -619,8 +534,24 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                 continue;
             }
 
-            let want = (n - done).min(page_rows);
-            let got = self.read_page(want)?;
+            let page = self.page.as_mut().expect("materialized above");
+            let want = (n - done).min(page.rows_left());
+            let total_rows = page.total_rows;
+            let pack_mode = {
+                let data = page.as_materialized_mut().expect("materialized above");
+                let mode = decide_view_pack_mode(
+                    compact_views,
+                    want,
+                    want,
+                    total_rows,
+                    data.shared_zero_copy,
+                );
+                if !compact_views || mode == ViewPackMode::ZeroCopy {
+                    data.shared_zero_copy = true;
+                }
+                mode
+            };
+            let got = self.read_page(want, pack_mode)?;
             done += got;
             self.cursor_row += got as u64;
             if got < want {
@@ -648,86 +579,49 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         let n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
         let mut done = 0;
         while done < n {
-            if let Some(fp) = self.fast_page.as_mut() {
-                let left = fp.rows_left();
-                if left == 0 {
-                    if let Some(FastPage::Header {
-                        count_as_skipped: true,
-                        ..
-                    }) = self.fast_page.take()
-                    {
-                        self.pages.record_page_skipped();
-                    }
-                    continue;
-                }
-                let k = (n - done).min(left);
-                match fp {
-                    FastPage::Header {
-                        rows_consumed,
-                        rows_left,
-                        count_as_skipped,
-                        ..
-                    } => {
-                        *rows_consumed += k;
-                        *rows_left -= k;
-                        let finished = *rows_left == 0;
-                        let record = *count_as_skipped;
-                        if finished {
-                            if record {
-                                self.pages.record_page_skipped();
-                            }
-                            self.fast_page = None;
+            if self.retire_page_if_empty()? {
+                continue;
+            }
+            if let Some(page) = self.page.as_mut()
+                && !page.is_materialized()
+            {
+                let rows_left = page.rows_left();
+                let k = (n - done).min(rows_left);
+                match &mut page.stage {
+                    PageStage::Parsed { .. } => {}
+                    PageStage::LevelsOpened { levels, .. } => {
+                        if k < rows_left && self.nullable {
+                            levels.get_mut().skip(k)?;
                         }
                     }
-                    FastPage::V2Levels {
-                        levels,
-                        rows_consumed,
-                        rows_left,
-                        ..
-                    } => {
-                        if k == *rows_left {
-                            self.fast_page = None;
-                        } else {
-                            if self.nullable {
-                                levels.skip(k)?;
-                            }
-                            *rows_consumed += k;
-                            *rows_left -= k;
-                        }
-                    }
-                    FastPage::DictKeys {
-                        levels,
-                        indices,
-                        rows_consumed,
-                        rows_left,
+                    PageStage::DictKeysOpened {
+                        pinned,
                         values_consumed,
                         ..
                     } => {
-                        if k == *rows_left {
-                            self.fast_page = None;
-                        } else {
+                        if k < rows_left {
+                            let dk = pinned.get_mut();
                             let dense = if self.nullable {
-                                levels.count_max(k)?
+                                dk.levels.count_max(k)?
                             } else {
                                 k
                             };
                             if dense > 0 {
-                                indices.skip(dense)?;
+                                dk.indices.skip(dense)?;
                             }
-                            *rows_consumed += k;
-                            *rows_left -= k;
                             *values_consumed += dense;
                         }
                     }
+                    PageStage::Materialized(_) => unreachable!(),
                 }
+                page.advance(k);
+                self.retire_page_if_empty()?;
                 done += k;
                 self.cursor_row += k as u64;
                 continue;
             }
 
-            let page_rows = self.page.as_ref().map_or(0, |p| p.rows_left);
-            if page_rows == 0 {
-                self.page = None;
+            if self.page.is_none() {
                 let Some(header) = self.next_data_page()? else {
                     if self.pages.is_sparse() {
                         let rem = n - done;
@@ -762,224 +656,29 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                 continue;
             }
 
-            let k = (n - done).min(page_rows);
+            let k = (n - done).min(self.page.as_ref().expect("checked").rows_left());
             self.flush_deferred_value_skips()?;
             let Some(page) = self.page.as_mut() else {
                 break;
             };
+            let Some(data) = page.as_materialized_mut() else {
+                break;
+            };
             let dense = match self.nullable {
-                true => page.levels.count_max(k)?,
+                true => data.levels_mut().count_max(k)?,
                 false => k,
             };
             if dense > 0 {
-                self.values.skip(&mut page.values, dense)?;
+                self.values.skip(data.values_mut(), dense)?;
             }
-            page.rows_left -= k;
+            page.advance(k);
             done += k;
             self.cursor_row += k as u64;
+            self.retire_page_if_empty()?;
         }
 
         self.rows_left -= done as u64;
         Ok(done)
-    }
-
-    fn eval_nulls_rows(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
-        let n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
-        let mut out = BitBufferBuilder::new(n);
-        let mut done = 0usize;
-        while done < n {
-            if let Some(fp) = self.fast_page.as_mut() {
-                if fp.rows_left() == 0 {
-                    if let Some(FastPage::Header {
-                        count_as_skipped: true,
-                        ..
-                    }) = self.fast_page.take()
-                    {
-                        self.pages.record_page_skipped();
-                    }
-                    continue;
-                }
-                match fp {
-                    FastPage::Header {
-                        header,
-                        rows_consumed,
-                        rows_left,
-                        count_as_skipped,
-                    } => {
-                        if let Some(all_null) = constant_page_nullability(self.nullable, header) {
-                            let bit = if all_null { keep_nulls } else { !keep_nulls };
-                            let k = (n - done).min(*rows_left);
-                            out.append_n(k, bit);
-                            *rows_consumed += k;
-                            *rows_left -= k;
-                            done += k;
-                            self.cursor_row += k as u64;
-                            if *rows_left == 0 {
-                                let record = *count_as_skipped;
-                                self.fast_page = None;
-                                if record {
-                                    self.pages.record_page_skipped();
-                                }
-                            }
-                            continue;
-                        }
-                        // Mixed-null page entered via a prior dict skip: promote
-                        // to V2LevelsOnly (no value decompression) or full DataPage.
-                        let Some(FastPage::Header {
-                            header,
-                            rows_consumed,
-                            rows_left,
-                            ..
-                        }) = self.fast_page.take()
-                        else {
-                            unreachable!()
-                        };
-                        if let DataKind::V2 {
-                            rep_levels_len,
-                            def_levels_len,
-                            ..
-                        } = header.kind
-                        {
-                            self.load_v2_levels_only(
-                                header,
-                                rep_levels_len,
-                                def_levels_len,
-                                rows_consumed,
-                            )?;
-                        } else {
-                            self.fast_page = Some(FastPage::Header {
-                                header,
-                                rows_consumed,
-                                rows_left,
-                                count_as_skipped: false,
-                            });
-                            self.materialize_fast_page()?;
-                        }
-                        continue;
-                    }
-                    FastPage::V2Levels {
-                        levels,
-                        rows_consumed,
-                        rows_left,
-                        ..
-                    } => {
-                        let k = (n - done).min(*rows_left);
-                        if !self.nullable {
-                            out.append_n(k, !keep_nulls);
-                        } else {
-                            append_null_eval(levels, k, keep_nulls, &mut self.scratch, &mut out)?;
-                        }
-                        *rows_consumed += k;
-                        *rows_left -= k;
-                        done += k;
-                        self.cursor_row += k as u64;
-                        if *rows_left == 0 {
-                            self.fast_page = None;
-                        }
-                        continue;
-                    }
-                    FastPage::DictKeys {
-                        levels,
-                        indices,
-                        rows_consumed,
-                        rows_left,
-                        values_consumed,
-                        ..
-                    } => {
-                        let k = (n - done).min(*rows_left);
-                        let valid = if !self.nullable {
-                            out.append_n(k, !keep_nulls);
-                            k
-                        } else {
-                            append_null_eval(levels, k, keep_nulls, &mut self.scratch, &mut out)?
-                        };
-                        if k < *rows_left && valid > 0 {
-                            indices.skip(valid)?;
-                        }
-                        *rows_consumed += k;
-                        *rows_left -= k;
-                        *values_consumed += valid;
-                        done += k;
-                        self.cursor_row += k as u64;
-                        if *rows_left == 0 {
-                            self.fast_page = None;
-                        }
-                        continue;
-                    }
-                }
-            }
-
-            if let Some(page) = self.page.as_mut() {
-                if page.rows_left == 0 {
-                    self.page = None;
-                    continue;
-                }
-                let k = (n - done).min(page.rows_left);
-                let valid = if !self.nullable {
-                    out.append_n(k, !keep_nulls);
-                    k
-                } else {
-                    append_null_eval(&mut page.levels, k, keep_nulls, &mut self.scratch, &mut out)?
-                };
-                page.deferred_value_skips += valid;
-                page.rows_left -= k;
-                done += k;
-                self.cursor_row += k as u64;
-                if page.rows_left == 0 {
-                    self.page = None;
-                }
-                continue;
-            }
-
-            let Some(header) = self.next_data_page()? else {
-                break;
-            };
-            if let Some(loc) = header.location
-                && loc.first_row_index != self.cursor_row
-            {
-                return Err(ParquetError::General(format!(
-                    "sparse page {} starts at row {}, expected row {}",
-                    loc.page_ordinal, loc.first_row_index, self.cursor_row
-                )));
-            }
-            if header.rows == 0 {
-                continue;
-            }
-            if let Some(all_null) = constant_page_nullability(self.nullable, &header) {
-                let bit = if all_null { keep_nulls } else { !keep_nulls };
-                if header.rows <= n - done {
-                    out.append_n(header.rows, bit);
-                    done += header.rows;
-                    self.cursor_row += header.rows as u64;
-                    self.pages.record_page_skipped();
-                } else {
-                    self.fast_page = Some(FastPage::Header {
-                        rows_left: header.rows,
-                        header,
-                        rows_consumed: 0,
-                        count_as_skipped: true,
-                    });
-                }
-            } else if let DataKind::V2 {
-                rep_levels_len,
-                def_levels_len,
-                ..
-            } = header.kind
-            {
-                self.load_v2_levels_only(header, rep_levels_len, def_levels_len, 0)?;
-            } else {
-                self.load(&header)?;
-            }
-        }
-
-        if done == 0 && n > 0 {
-            return Err(ParquetError::General(format!(
-                "column chunk read no row of the {} it has left",
-                self.rows_left
-            )));
-        }
-        self.rows_left -= done as u64;
-        Ok(out.finish_bitmap())
     }
 }
 
@@ -1043,14 +742,6 @@ impl<F: ValueDecoder> FlatLeafDecode for FlatLeaf<F> {
 
     #[cfg(test)]
     fn page_address(&self) -> Option<usize> {
-        if let Some(p) = &self.page {
-            return Some(p.buffer.as_ptr() as usize);
-        }
-        match &self.fast_page {
-            Some(FastPage::V2Levels { buffer, .. } | FastPage::DictKeys { buffer, .. }) => {
-                Some(buffer.as_ptr() as usize)
-            }
-            _ => None,
-        }
+        self.page.as_ref().and_then(PageDecoder::page_address)
     }
 }

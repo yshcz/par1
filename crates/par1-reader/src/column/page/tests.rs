@@ -952,4 +952,36 @@ fn pinned_slice_drops_dependent_before_owner_on_normal_and_error_paths() {
     assert_eq!(pinned.get().slice, &[1, 2, 3, 4]);
     drop(pinned);
     assert_eq!(*events.lock().unwrap(), vec!["dep", "owner"]);
+
+    // 2. `try_map` error path: old dependent drops before owner.
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let owner = TrackedOwner {
+        bytes: Bytes::from(vec![5u8, 6, 7, 8]),
+        _drop: DropOrder {
+            events: Arc::clone(&events),
+            label: "owner",
+        },
+    };
+    // SAFETY: `Dependent` does not leak `s` outside itself.
+    let pinned = unsafe {
+        PinnedSlice::try_new(owner, |s| {
+            Ok::<_, ()>(Dependent {
+                slice: s,
+                _drop: DropOrder {
+                    events: Arc::clone(&events),
+                    label: "dep1",
+                },
+            })
+        })
+        .unwrap()
+    };
+    // SAFETY: closure does not leak `s` or `dep.slice`.
+    let err: std::result::Result<PinnedSlice<Dependent, TrackedOwner>, &'static str> = unsafe {
+        pinned.try_map(|dep, s| {
+            assert_eq!(dep.slice, s);
+            Err("boom")
+        })
+    };
+    assert!(err.is_err());
+    assert_eq!(*events.lock().unwrap(), vec!["dep1", "owner"]);
 }

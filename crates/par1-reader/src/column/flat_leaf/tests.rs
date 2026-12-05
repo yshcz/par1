@@ -1,3 +1,5 @@
+use par1_format::types::Encoding;
+
 use super::*;
 
 #[test]
