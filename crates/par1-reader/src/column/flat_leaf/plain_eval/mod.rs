@@ -492,6 +492,13 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                         };
                         (end, 0)
                     } else {
+                        let ctx = PageCtx {
+                            buffer,
+                            values_start: data_page.values_start,
+                            id: data_page.id,
+                            rows_left: page_rows_left,
+                            pack_mode: ViewPackMode::Default,
+                        };
                         let supply =
                             page_supply(data.len().saturating_sub(*pos), k, page_rows_left);
                         let batch_start = batch.len();
@@ -502,7 +509,11 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                                 } else {
                                     supply.min(4096)
                                 };
-                                ChunkViewSink::DirectPack { views, est }
+                                ChunkViewSink::Adaptive {
+                                    views,
+                                    ctx: &ctx,
+                                    est,
+                                }
                             }
                             None => ChunkViewSink::None,
                         };

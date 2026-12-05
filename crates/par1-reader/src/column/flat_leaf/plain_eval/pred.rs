@@ -8,6 +8,7 @@ use par1_ir::bitmap::BitBufferBuilder;
 
 use super::super::super::page::DataHeader;
 use crate::filter::compile::BytesPred;
+use crate::filter::pattern::{CompiledLike, RarePair};
 
 #[cold]
 pub(super) fn truncated(len: usize) -> ParquetError {
@@ -35,6 +36,38 @@ pub(super) fn is_dense_survival_pred(pred: &BytesPred, want_empty_opt: Option<bo
                 | BytesPred::NotIn(_)
                 | BytesPred::Range { .. }
         )
+}
+
+pub(super) struct AnchorSpec<'a> {
+    pub(super) needle: &'a [u8],
+    pub(super) pair: RarePair,
+    pub(super) negated: bool,
+    pub(super) full_like: Option<&'a CompiledLike>,
+}
+
+#[inline]
+pub(super) fn anchor_spec(pred: &BytesPred) -> Option<AnchorSpec<'_>> {
+    match pred {
+        BytesPred::Contains(c) => Some(AnchorSpec {
+            needle: &c.needle,
+            pair: c.pair,
+            negated: false,
+            full_like: None,
+        }),
+        BytesPred::NotContains(c) => Some(AnchorSpec {
+            needle: &c.needle,
+            pair: c.pair,
+            negated: true,
+            full_like: None,
+        }),
+        BytesPred::Like(like) => like.anchor().map(|a| AnchorSpec {
+            needle: &a.needle,
+            pair: a.pair,
+            negated: like.negated,
+            full_like: Some(like.as_ref()),
+        }),
+        _ => None,
+    }
 }
 
 #[inline]
@@ -76,6 +109,19 @@ pub(super) fn count_valid_bits(valid: &[u8], start: usize, len: usize) -> usize 
         total += word.count_ones() as usize;
     }
     total + chunks.remainder_bits().count_ones() as usize
+}
+
+/// Reads `bits` (`<= 64`) validity bits from `valid` starting at 64-bit aligned
+/// `row_base`.
+#[inline]
+pub(super) fn load_valid_word64(valid: &[u8], row_base: usize, bits: usize) -> u64 {
+    debug_assert_eq!(row_base % 64, 0);
+    let byte_off = row_base / 8;
+    let byte_len = bits.div_ceil(8);
+    let mut buf = [0u8; 8];
+    buf[..byte_len].copy_from_slice(&valid[byte_off..byte_off + byte_len]);
+    let mask = u64::MAX >> (64 - bits);
+    u64::from_le_bytes(buf) & mask
 }
 
 /// Batches output mask bits and zero-gaps into 64-bit words before appending
