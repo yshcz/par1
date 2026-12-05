@@ -751,6 +751,12 @@ pub(super) trait ValueDecoder: Send + 'static {
     fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
         self.finish_ir(len, nulls)
     }
+
+    /// The decoder as the one of byte arrays read as views, for the paths
+    /// of a flat leaf that build views themselves.
+    fn as_views(&mut self) -> Option<&mut super::bytes::Views> {
+        None
+    }
 }
 
 /// Outcome of [`ValueDecoder::select_page`].

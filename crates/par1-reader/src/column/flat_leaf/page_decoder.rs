@@ -2,11 +2,14 @@
 //! stages ([`PageStage`]), and level-extraction helpers for [`FlatLeaf`].
 
 use par1_format::errors::{ParquetError, Result};
+use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
 
-use super::super::page::{DataHeader, DataKind, PageLocationMeta, Pages, PinnedPage, v2_levels};
+use super::super::page::{
+    DataHeader, DataKind, DecompressingPage, PageLocationMeta, Pages, PinnedPage, v2_levels,
+};
 use super::super::value::{ValueDecoder, Values, known};
 
 /// Decoders pinned inside a [`DataPage`], borrowing from its owning
@@ -301,6 +304,129 @@ pub(super) fn decode_page_levels(
         } => {
             let (_, def, end) = v2_levels(data, rep_levels_len, def_levels_len)?;
             Ok((LevelDecoder::rle(def, max_def)?, end))
+        }
+    }
+}
+
+/// Fills `stream` just far enough to cover a nullable Data Page v1's
+/// definition levels, returning `(level_encoding, level_end)` with
+/// `level_end <= stream.avail_len()`.
+fn decode_v1_level_bounds(
+    pages: &mut Pages,
+    stream: &mut DecompressingPage,
+    num_values: u32,
+    def_level_encoding: EncodingCode,
+) -> Result<(Encoding, usize)> {
+    let level_encoding = known(def_level_encoding)?;
+    let total_size = stream.uncompressed_size();
+    let tile_step = stream.preferred_tile_bytes().max(32 << 10);
+    let level_end = match level_encoding {
+        Encoding::RLE => {
+            if stream.avail_len() < 4 {
+                if total_size < 4 {
+                    return Err(ParquetError::EOF(
+                        "Data Page v1 RLE levels truncated in length prefix".to_string(),
+                    ));
+                }
+                pages.fill_decompressing_to(stream, tile_step.min(total_size))?;
+            }
+            let avail = stream.avail();
+            if avail.len() < 4 {
+                return Err(ParquetError::EOF(
+                    "Data Page v1 RLE levels truncated in length prefix".to_string(),
+                ));
+            }
+            let rle_len = u32::from_le_bytes([avail[0], avail[1], avail[2], avail[3]]) as usize;
+            let end = 4usize.checked_add(rle_len).ok_or_else(|| {
+                ParquetError::EOF("Data Page v1 RLE levels length overflow".to_string())
+            })?;
+            if end > total_size {
+                return Err(ParquetError::EOF(format!(
+                    "Data Page v1 RLE levels of {rle_len} bytes overrun page of {total_size} bytes"
+                )));
+            }
+            if end > stream.avail_len() {
+                pages.fill_decompressing_to(stream, end.max(tile_step).min(total_size))?;
+            }
+            if end > stream.avail_len() {
+                return Err(ParquetError::EOF(format!(
+                    "Data Page v1 RLE levels of {rle_len} bytes overrun page of {} bytes",
+                    stream.avail_len()
+                )));
+            }
+            end
+        }
+        #[expect(deprecated, reason = "BIT_PACKED is a valid v1 level encoding")]
+        Encoding::BIT_PACKED => {
+            let end = (num_values as usize).div_ceil(8);
+            if end > total_size {
+                return Err(ParquetError::EOF(format!(
+                    "Data Page v1 BIT_PACKED levels of {end} bytes overrun page of {total_size} bytes"
+                )));
+            }
+            if end > stream.avail_len() {
+                pages.fill_decompressing_to(stream, end.max(tile_step).min(total_size))?;
+            }
+            if end > stream.avail_len() {
+                return Err(ParquetError::EOF(format!(
+                    "Data Page v1 BIT_PACKED levels of {end} bytes overrun page of {} bytes",
+                    stream.avail_len()
+                )));
+            }
+            end
+        }
+        _ => 0,
+    };
+    Ok((level_encoding, level_end))
+}
+
+/// Decodes definition levels from an opened [`DecompressingPage`], filling only
+/// the level prefix bytes for Data Page v1 (Data Page v2 levels are already
+/// stored uncompressed at the front of `header.body`).
+///
+/// Copies Data Page v1 level bytes into `scratch_levels` so the returned
+/// [`LevelDecoder`] holds no borrow into `stream`, allowing callers to keep
+/// filling `stream` while advancing levels.
+pub(super) fn prepare_stream_levels<'a>(
+    pages: &mut Pages,
+    stream: &mut DecompressingPage,
+    header: &'a DataHeader,
+    nullable: bool,
+    scratch_levels: &'a mut Vec<u8>,
+) -> Result<(LevelDecoder<'a>, usize)> {
+    let max_def = u8::from(nullable);
+    match header.kind {
+        DataKind::V2 {
+            rep_levels_len,
+            def_levels_len,
+            ..
+        } => {
+            let (_, def, end) = v2_levels(header.body.raw_bytes(), rep_levels_len, def_levels_len)?;
+            if end > stream.uncompressed_size() {
+                return Err(ParquetError::EOF(format!(
+                    "levels of {rep_levels_len} and {def_levels_len} bytes overrun a page of {} bytes",
+                    stream.uncompressed_size()
+                )));
+            }
+            Ok((LevelDecoder::rle(def, max_def)?, end))
+        }
+        DataKind::V1 {
+            num_values,
+            def_level_encoding,
+            ..
+        } => {
+            if !nullable {
+                let (levels, _) = LevelDecoder::v1(Encoding::RLE, &[], 0, num_values as usize)?;
+                return Ok((levels, 0));
+            }
+            let (level_encoding, level_end) =
+                decode_v1_level_bounds(pages, stream, num_values, def_level_encoding)?;
+            scratch_levels.clear();
+            scratch_levels.extend_from_slice(&stream.avail()[..level_end]);
+            let (levels, rest) =
+                LevelDecoder::v1(level_encoding, scratch_levels, 1, num_values as usize)?;
+            let values_start = scratch_levels.len() - rest.len();
+            Ok((levels, values_start))
         }
     }
 }

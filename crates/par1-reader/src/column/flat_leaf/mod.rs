@@ -9,12 +9,14 @@ mod page_decoder;
 mod select;
 #[cfg(test)]
 mod tests;
+mod tiled_views;
 
 pub(super) use dict_eval::DictEvalState;
 pub(crate) use dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome};
 pub(super) use null_leaf::NullFlatLeaf;
 
 use par1_format::errors::{ParquetError, Result};
+use par1_format::types::Encoding;
 use par1_ir::bit::UnalignedBitChunk;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::schema::DataType;
@@ -227,6 +229,8 @@ pub(super) struct FlatLeaf<F: ValueDecoder> {
     scratch_keys: Vec<u32>,
     /// Scratch buffer for dense dictionary evaluation results on nullable pages.
     scratch_dense: BitBufferBuilder,
+    /// Scratch buffer copying v1 definition levels out of an active `DecompressingPage`.
+    scratch_levels: Vec<u8>,
     batch: Batch,
     /// The rows of the chunk not read or skipped yet, per the footer.
     rows_left: u64,
@@ -250,6 +254,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             scratch: BitBufferBuilder::new(0),
             scratch_keys: Vec::new(),
             scratch_dense: BitBufferBuilder::new(0),
+            scratch_levels: Vec::new(),
             batch: Batch::default(),
             rows_left: rows,
             cursor_row: 0,
@@ -527,6 +532,28 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                 match self.next_data_page()? {
                     Some(header) => {
                         validate_sparse_location(&header, self.cursor_row)?;
+                        let want = (n - done).min(header.rows);
+                        let can_stream_zero_copy = want > 0
+                            && header.encoding.known() == Some(Encoding::PLAIN)
+                            && self.values.as_views().is_some()
+                            && self.pages.supports_streaming(&header.body)
+                            && header.body.uncompressed_size() >= (128 << 10)
+                            && u32::try_from(header.body.uncompressed_size()).is_ok()
+                            && want.saturating_mul(3) >= header.rows
+                            && (!compact_views
+                                || decide_view_pack_mode(true, want, want, header.rows, false)
+                                    == ViewPackMode::ZeroCopy);
+                        if can_stream_zero_copy
+                            && self.read_plain_views_tiled_zero_copy(
+                                &header,
+                                want,
+                                compact_views,
+                            )?
+                        {
+                            done += want;
+                            self.cursor_row += want as u64;
+                            continue;
+                        }
                         self.load(&header)?;
                     }
                     None => break,

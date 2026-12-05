@@ -1,6 +1,7 @@
 //! The pages of a column chunk: their headers, in order, and their bodies,
 //! checksummed and decompressed on demand.
 
+mod decompressing;
 mod pool;
 #[cfg(test)]
 mod tests;
@@ -15,6 +16,7 @@ use par1_format::page_header::{
     EncodingCode, PageHeader, PageHeaderOptions, PageKind, read_page_header,
 };
 
+pub(super) use decompressing::DecompressingPage;
 pub(crate) use pool::PagePool;
 pub(super) use pool::{PageBuffer, PinnedPage, pooled_bytes};
 #[cfg(test)]
@@ -82,6 +84,18 @@ pub(super) struct Body {
     /// The bytes in front of the values that are never compressed: the
     /// levels of a Data Page v2.
     levels: usize,
+}
+
+impl Body {
+    #[inline]
+    pub(super) fn uncompressed_size(&self) -> usize {
+        self.uncompressed_size
+    }
+
+    #[inline]
+    pub(super) fn raw_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 /// A dictionary page.
