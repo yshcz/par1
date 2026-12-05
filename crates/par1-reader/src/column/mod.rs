@@ -53,6 +53,7 @@ use fixed::{
     Bool, ByteDecimal, Cast, DayTime, Fixed, FixedBinary, FixedMap, FlbaDecimal, Int96, NarrowI64,
     NarrowInterval, Native, YearMonth, interval_parts,
 };
+pub(crate) use flat_leaf::PlainEvalMode;
 pub(crate) use flat_leaf::{DictEvalMode, DictFilterKey, DictFilterOutcome as IrDictFilterOutcome};
 
 use flat_leaf::{FlatLeaf, FlatLeafDecode, NullFlatLeaf};
@@ -260,6 +261,10 @@ impl Default for ChunkOptions {
 pub(crate) struct FlatLeafDecoder {
     inner: Box<dyn FlatLeafDecode>,
     data_type: DataType,
+    /// For a `BYTE_ARRAY` column read as plain byte arrays (not a
+    /// dictionary, nor strings whose invalid UTF-8 is replaced), whether its
+    /// values are checked for UTF-8; `None` for any other column.
+    plain_bytes: Option<bool>,
     #[cfg(test)]
     converter: ArrowColumnConverter,
     /// Set during a call, cleared when it succeeds.
@@ -323,7 +328,9 @@ impl FlatLeafDecoder {
             options.utf8,
             options.max_batch_bytes,
         )?;
-        Ok(Self::from_inner(inner, data_type))
+        let mut reader = Self::from_inner(inner, data_type);
+        reader.plain_bytes = plain_bytes(column, data_type, options.utf8);
+        Ok(reader)
     }
 
     /// Creates a flat column reader backed by [`Pages::new_sparse`]. Additional
@@ -370,7 +377,9 @@ impl FlatLeafDecoder {
             options.utf8,
             options.max_batch_bytes,
         )?;
-        Ok(Self::from_inner(inner, data_type))
+        let mut reader = Self::from_inner(inner, data_type);
+        reader.plain_bytes = plain_bytes(column, data_type, options.utf8);
+        Ok(reader)
     }
 
     /// The reader of `inner`, into arrays of `data_type`.
@@ -378,6 +387,7 @@ impl FlatLeafDecoder {
         Self {
             inner,
             data_type: data_type.clone(),
+            plain_bytes: None,
             #[cfg(test)]
             converter: ArrowColumnConverter::new(
                 par1_arrow::convert::type_to_arrow(data_type)
@@ -454,6 +464,26 @@ impl FlatLeafDecoder {
         compact_views: bool,
     ) -> Result<(IrColumn, usize)> {
         self.guard(|inner, data_type| inner.read_selected(sel, data_type, compact_views))
+    }
+
+    /// Evaluates `pred` on the active rows of `sel` directly over `PLAIN`
+    /// byte-array pages and consumes the evaluated prefix, checking strings for
+    /// UTF-8 as a read would; a null row passes with `null_allowed`. Returns
+    /// `None`, having read no row, for a column of another type or a next page
+    /// of another encoding; otherwise returns the full-window mask of the rows
+    /// evaluated and, with [`PlainEvalMode::Select`] (views only), the view
+    /// column of the rows that pass.
+    pub(crate) fn eval_plain_bytes_ir(
+        &mut self,
+        sel: &WindowSelection,
+        pred: &crate::filter::compile::BytesPred,
+        null_allowed: bool,
+        mode: PlainEvalMode,
+    ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
+        let Some(utf8) = self.plain_bytes else {
+            return Ok(None);
+        };
+        self.guard(|inner, _| inner.eval_plain_bytes(sel, pred, null_allowed, utf8, mode))
     }
 
     /// Skips the next rows, at most `n`, and returns how many it skipped:
@@ -756,6 +786,23 @@ impl NestedLeafDecoder {
     /// Records pages omitted before reaching this reader.
     pub(crate) fn record_pages_skipped(&mut self, count: u64) {
         self.inner.record_pages_skipped(count);
+    }
+}
+
+/// Whether `column` read as `target` with `utf8` holds plain byte arrays
+/// whose `PLAIN` pages [`FlatLeafDecoder::eval_plain_bytes_ir`] can walk, and
+/// if so whether their values are checked for UTF-8. Replaced strings are
+/// left out: the decoder is the one to tell what a replaced value becomes.
+fn plain_bytes(column: &ColumnDescriptor, target: &DataType, utf8: Utf8Mode) -> Option<bool> {
+    if column.physical_type() != PhysicalType::BYTE_ARRAY {
+        return None;
+    }
+    match target {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            (utf8 == Utf8Mode::Strict).then_some(true)
+        }
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Some(false),
+        _ => None,
     }
 }
 

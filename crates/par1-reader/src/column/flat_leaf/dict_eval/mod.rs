@@ -354,6 +354,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                             continue;
                         }
                     },
+                    PageStage::Decompressing { .. } => break,
                     PageStage::Materialized(data) => {
                         let is_dict_page = F::dictionary_indices_mut(data.values_mut()).is_some();
                         if !is_dict_page || mode == DictEvalMode::SkipOnly {

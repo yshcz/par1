@@ -16,6 +16,7 @@ mod views;
 pub(super) use lossy::{LossyOffsets, LossyViews};
 use offsets::max_offset;
 pub(super) use offsets::{ByteOffset, Offsets};
+pub(super) use plain_source::skip_plain_bytes_streamed;
 pub(super) use select::select_plain_views_streamed;
 use select::{select_delta_bytes, select_plain_bytes};
 pub(super) use views::{PendingViewBuffer, Views};
@@ -27,10 +28,7 @@ use par1_kernel::plain::decode_bytes::skip;
 use super::value::{ByteValues, Indices, Slots, Values, rest};
 
 /// Skips `n` byte array values.
-pub(super) fn skip_values<D>(
-    values: &mut Values<'_, Indices<'_, D>, ByteValues<'_>>,
-    n: usize,
-) -> Result<()> {
+fn skip_values<D>(values: &mut Values<'_, Indices<'_, D>, ByteValues<'_>>, n: usize) -> Result<()> {
     match values {
         Values::Plain { data, pos } => *pos += skip(rest(data, *pos), n)?,
         Values::Encoded(Indices { indices, .. }) => indices.skip(n)?,
@@ -49,20 +47,20 @@ pub(super) fn skip_values<D>(
 ///
 /// For 32-bit offsets this is no bound beyond theirs; views of dictionary
 /// values point into the dictionary page and copy nothing.
-pub(super) const MAX_BUILT_BYTES: usize = MAX_PAGE_LEN;
+const MAX_BUILT_BYTES: usize = MAX_PAGE_LEN;
 
 /// Whether a call that took none of the `n` values it was asked for takes
 /// the next one whatever its size: when the batch, of `slots` slots, has
 /// none yet, so that a batch holds at least one value and every read makes
 /// progress. A batch with slots ends instead.
-pub(super) fn takes_one(taken: usize, n: usize, slots: usize) -> bool {
+fn takes_one(taken: usize, n: usize, slots: usize) -> bool {
     taken == 0 && n > 0 && slots == 0
 }
 
 /// The slots of `slots` that a call of [`ValueDecoder::spaced`] took, for the
 /// `taken` of their valid values its values call took: all of them, or
 /// those before the first value not taken.
-pub(super) fn rows_taken(slots: &Slots<'_>, taken: usize) -> usize {
+fn rows_taken(slots: &Slots<'_>, taken: usize) -> usize {
     match taken == slots.valid {
         true => slots.len,
         false => slots.rows_for(taken),
@@ -85,11 +83,11 @@ pub(super) fn page_supply(rest: usize, n: usize, rows: usize) -> usize {
 /// The most bytes a read of dictionary-encoded byte arrays reserves for
 /// their values, from the mean length of the dictionary's: beyond, the
 /// buffer grows with the values decoded.
-pub(super) const MAX_GUESS_BYTES: usize = 1 << 24;
+const MAX_GUESS_BYTES: usize = 1 << 24;
 
 /// The bytes past the values that the kernels may write to when they copy
 /// a short value (16 or 64 bytes at a time), and keep room for.
-pub(super) const COPY_SLACK: usize = 64;
+const COPY_SLACK: usize = 64;
 
 /// The room past its length that a buffer handed out in an array may keep:
 /// more, beyond its length again, and it is shrunk to its length.
@@ -100,7 +98,7 @@ const KEPT_ROOM: usize = 64 << 10;
 /// mean length of a dictionary's values, a share of a page, the rows asked
 /// for), which an array must not keep, while growth by doubling stays
 /// within it and is not copied again.
-pub(super) fn fit<T>(mut v: Vec<T>) -> Vec<T> {
+fn fit<T>(mut v: Vec<T>) -> Vec<T> {
     let room = (v.capacity() - v.len()).saturating_mul(size_of::<T>());
     if room > (v.len() * size_of::<T>()).saturating_add(KEPT_ROOM) {
         v.shrink_to_fit();
@@ -110,7 +108,7 @@ pub(super) fn fit<T>(mut v: Vec<T>) -> Vec<T> {
 
 /// Whether a view of `views` is of a value of more than 12 bytes, which
 /// points into a buffer.
-pub(super) fn any_long(views: &[u128]) -> bool {
+fn any_long(views: &[u128]) -> bool {
     views
         .iter()
         .fold(false, |long, &v| long | ((v as u32) > 12))

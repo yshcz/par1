@@ -1,6 +1,7 @@
 //! Unified per-page decoder ([`PageDecoder`]), monotonic late-materialization
 //! stages ([`PageStage`]), and level-extraction helpers for [`FlatLeaf`].
 
+use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
@@ -8,7 +9,8 @@ use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
 
 use super::super::page::{
-    DataHeader, DataKind, DecompressingPage, PageLocationMeta, Pages, PinnedPage, v2_levels,
+    DataHeader, DataKind, DecompressingPage, PageLocationMeta, Pages, PinnedPage, PinnedSlice,
+    v2_levels,
 };
 use super::super::value::{ValueDecoder, Values, known};
 
@@ -66,6 +68,69 @@ pub(super) struct DictKeysDecoders {
     pub(super) indices: HybridDecoder<'static>,
 }
 
+/// Definition-level decoder paired with its owning immutable [`Bytes`] storage
+/// inside [`PageStage::Decompressing`] so drop order is structurally
+/// guaranteed and no bare `'static` decoder escapes.
+pub(super) struct OwnedLevels(PinnedSlice<LevelDecoder<'static>, Bytes>);
+
+impl OwnedLevels {
+    fn empty(num_values: usize) -> Result<Self> {
+        // SAFETY: `LevelDecoder` only stores slices borrowed from `raw` and
+        // never leaks the `'static` reference outside `Self`.
+        let pinned = unsafe {
+            PinnedSlice::try_new(Bytes::new(), |raw| {
+                let (levels, _) = LevelDecoder::v1(Encoding::RLE, raw, 0, num_values)?;
+                Ok::<_, ParquetError>(levels)
+            })?
+        };
+        Ok(Self(pinned))
+    }
+
+    fn from_v1(bytes: Bytes, encoding: Encoding, num_values: usize) -> Result<(Self, usize)> {
+        let mut values_start = 0usize;
+        // SAFETY: `LevelDecoder` only stores slices borrowed from `raw` and
+        // never leaks the `'static` reference outside `Self`.
+        let pinned = unsafe {
+            PinnedSlice::try_new(bytes, |raw| {
+                let (levels, rest) = LevelDecoder::v1(encoding, raw, 1, num_values)?;
+                values_start = raw.len() - rest.len();
+                Ok::<_, ParquetError>(levels)
+            })?
+        };
+        Ok((Self(pinned), values_start))
+    }
+
+    fn from_v2(
+        bytes: Bytes,
+        rep_levels_len: usize,
+        def_levels_len: usize,
+        max_def: u8,
+        total_size: usize,
+    ) -> Result<(Self, usize)> {
+        let mut values_start = 0usize;
+        // SAFETY: `LevelDecoder` only stores slices borrowed from `raw` and
+        // never leaks the `'static` reference outside `Self`.
+        let pinned = unsafe {
+            PinnedSlice::try_new(bytes, |raw| {
+                let (_, def, end) = v2_levels(raw, rep_levels_len, def_levels_len)?;
+                if end > total_size {
+                    return Err(ParquetError::EOF(format!(
+                        "levels of {rep_levels_len} and {def_levels_len} bytes overrun a page of {total_size} bytes"
+                    )));
+                }
+                values_start = end;
+                LevelDecoder::rle(def, max_def)
+            })?
+        };
+        Ok((Self(pinned), values_start))
+    }
+
+    #[inline]
+    pub(super) fn decoder_mut(&mut self) -> &mut LevelDecoder<'static> {
+        self.0.get_mut()
+    }
+}
+
 /// Monotonic late-materialization stage of an open data page inside
 /// [`PageDecoder`].
 ///
@@ -95,6 +160,17 @@ pub(super) enum PageStage<F: ValueDecoder> {
         pinned: PinnedPage<DictKeysDecoders>,
         values_consumed: usize,
         values_start: usize,
+    },
+    /// Compressed `PLAIN` byte-array page being streamed in L2-hot tiles
+    /// without retaining a zero-copy page buffer. `levels` owns its backing
+    /// level bytes independently of `stream`.
+    Decompressing {
+        header: DataHeader,
+        stream: DecompressingPage,
+        levels: OwnedLevels,
+        values_start: usize,
+        val_pos: usize,
+        deferred_value_skips: usize,
     },
     /// Fully decompressed page with definition levels and value decoder
     /// materialized.
@@ -170,6 +246,28 @@ impl<F: ValueDecoder> PageDecoder<F> {
     }
 
     #[inline]
+    pub(super) fn decompressing(
+        header: DataHeader,
+        stream: DecompressingPage,
+        levels: OwnedLevels,
+        values_start: usize,
+    ) -> Self {
+        let total_rows = header.rows;
+        Self {
+            total_rows,
+            rows_consumed: 0,
+            stage: PageStage::Decompressing {
+                header,
+                stream,
+                levels,
+                values_start,
+                val_pos: values_start,
+                deferred_value_skips: 0,
+            },
+        }
+    }
+
+    #[inline]
     pub(super) fn materialized(total_rows: usize, rows_consumed: usize, data: DataPage<F>) -> Self {
         debug_assert!(rows_consumed <= total_rows);
         Self {
@@ -204,6 +302,11 @@ impl<F: ValueDecoder> PageDecoder<F> {
     }
 
     #[inline]
+    pub(super) fn is_decompressing(&self) -> bool {
+        matches!(self.stage, PageStage::Decompressing { .. })
+    }
+
+    #[inline]
     pub(super) fn as_materialized_mut(&mut self) -> Option<&mut DataPage<F>> {
         match &mut self.stage {
             PageStage::Materialized(data) => Some(data),
@@ -217,7 +320,8 @@ impl<F: ValueDecoder> PageDecoder<F> {
         match &self.stage {
             PageStage::Parsed { header, .. }
             | PageStage::LevelsOpened { header, .. }
-            | PageStage::DictKeysOpened { header, .. } => Some(header),
+            | PageStage::DictKeysOpened { header, .. }
+            | PageStage::Decompressing { header, .. } => Some(header),
             PageStage::Materialized(_) => None,
         }
     }
@@ -232,6 +336,11 @@ impl<F: ValueDecoder> PageDecoder<F> {
                 ..
             } => {
                 pages.record_page_skipped();
+            }
+            PageStage::Decompressing { mut stream, .. } => {
+                if stream.must_finish() {
+                    pages.finish_decompressing(&mut stream)?;
+                }
             }
             PageStage::Parsed {
                 count_as_skipped: false,
@@ -250,6 +359,7 @@ impl<F: ValueDecoder> PageDecoder<F> {
             PageStage::Materialized(p) => Some(p.buffer().as_ptr() as usize),
             PageStage::LevelsOpened { levels, .. } => Some(levels.owner().as_ptr() as usize),
             PageStage::DictKeysOpened { pinned, .. } => Some(pinned.owner().as_ptr() as usize),
+            PageStage::Decompressing { stream, .. } => Some(stream.avail().as_ptr() as usize),
             PageStage::Parsed { .. } => None,
         }
     }
@@ -427,6 +537,45 @@ pub(super) fn prepare_stream_levels<'a>(
                 LevelDecoder::v1(level_encoding, scratch_levels, 1, num_values as usize)?;
             let values_start = scratch_levels.len() - rest.len();
             Ok((levels, values_start))
+        }
+    }
+}
+
+/// Extracts definition levels of an opened [`DecompressingPage`] into an
+/// [`OwnedLevels`] handle disjoint from `stream` so
+/// [`PageStage::Decompressing`] can keep filling tiles across windows without
+/// aliasing `levels`.
+pub(super) fn extract_owned_stream_levels(
+    pages: &mut Pages,
+    stream: &mut DecompressingPage,
+    header: &DataHeader,
+    nullable: bool,
+) -> Result<(OwnedLevels, usize)> {
+    let max_def = u8::from(nullable);
+    match header.kind {
+        DataKind::V2 {
+            rep_levels_len,
+            def_levels_len,
+            ..
+        } => OwnedLevels::from_v2(
+            header.body.raw_bytes_owned(),
+            rep_levels_len,
+            def_levels_len,
+            max_def,
+            stream.uncompressed_size(),
+        ),
+        DataKind::V1 {
+            num_values,
+            def_level_encoding,
+            ..
+        } => {
+            if !nullable {
+                return Ok((OwnedLevels::empty(num_values as usize)?, 0));
+            }
+            let (level_encoding, level_end) =
+                decode_v1_level_bounds(pages, stream, num_values, def_level_encoding)?;
+            let levels_bytes = Bytes::copy_from_slice(&stream.avail()[..level_end]);
+            OwnedLevels::from_v1(levels_bytes, level_encoding, num_values as usize)
         }
     }
 }

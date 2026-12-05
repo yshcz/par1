@@ -163,6 +163,30 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                         self.retire_page_if_empty()?;
                         continue;
                     }
+                    PageStage::Decompressing {
+                        levels,
+                        deferred_value_skips,
+                        ..
+                    } => {
+                        let valid = if !self.nullable {
+                            out.append_n(k, !keep_nulls);
+                            k
+                        } else {
+                            append_null_eval(
+                                levels.decoder_mut(),
+                                k,
+                                keep_nulls,
+                                &mut self.scratch,
+                                &mut out,
+                            )?
+                        };
+                        *deferred_value_skips += valid;
+                        page.advance(k);
+                        done += k;
+                        self.cursor_row += k as u64;
+                        self.retire_page_if_empty()?;
+                        continue;
+                    }
                     PageStage::Materialized(data) => {
                         let valid = if !self.nullable {
                             out.append_n(k, !keep_nulls);

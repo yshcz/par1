@@ -49,6 +49,12 @@ impl PendingViewBuffer {
         self.index
     }
 
+    /// Whether any emitted view exceeded 12 bytes and references this buffer.
+    #[inline]
+    pub(in super::super) fn any_long(&self) -> bool {
+        self.any_long
+    }
+
     /// Marks whether a long (`> 12B`) view referencing this buffer was emitted.
     #[inline]
     pub(in super::super) fn record_long(&mut self, long: bool) {
@@ -203,7 +209,7 @@ impl Views {
     /// Commits a sealed [`PageBuffer`] for `pending` after tiled streaming
     /// finishes writing all bytes into it.
     ///
-    /// Registers `buffer` only when `pending` recorded a long view, verifying
+    /// Registers `buffer` only when `pending.any_long()` is true, verifying
     /// that its assigned slot matches `pending.index()`. Returns whether the
     /// buffer was registered.
     pub(in super::super) fn finish_pending_page_buffer(
@@ -227,6 +233,20 @@ impl Views {
         debug_assert_eq!(idx, pending.index);
         self.page = Some((page_id, idx));
         Ok(true)
+    }
+
+    /// Marks the currently registered page buffer for `page_id` as kept so
+    /// `compact_sparse_buffers` skips scanning and copying it at batch finish.
+    /// Returns `true` if `page_id` is registered in this batch's buffers.
+    pub(in super::super) fn mark_page_kept(&mut self, page_id: u64) -> bool {
+        if let Some((id, index)) = self.page
+            && id == page_id
+        {
+            self.mark_kept(index);
+            true
+        } else {
+            false
+        }
     }
 
     /// The index in `buffers` of the values built in `built`, which the
