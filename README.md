@@ -1,73 +1,82 @@
 # par1
 
-An alternative Apache Parquet implementation in Rust, compatible with `arrow-rs`.
+[![Crates.io](https://img.shields.io/crates/v/par1.svg)](https://crates.io/crates/par1)
+[![Documentation](https://docs.rs/par1/badge.svg)](https://docs.rs/par1)
+[![CI](https://github.com/yshcz/par1/actions/workflows/ci.yml/badge.svg)](https://github.com/yshcz/par1/actions/workflows/ci.yml)
+[![Miri](https://github.com/yshcz/par1/actions/workflows/miri.yml/badge.svg)](https://github.com/yshcz/par1/actions/workflows/miri.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE.txt)
+![MSRV](https://img.shields.io/badge/rustc-1.97+-blue.svg)
+
+par1 is an alternative Apache Parquet implementation in Rust.
+
+par1 is still in a very early stage and APIs may change, though it should cover most common Parquet workloads.
 
 See the [API documentation](https://docs.rs/par1) for examples and the full API.
 
-## Workspace Structure
-
-```text
-            ┌──────────────────────────────────────────┐
-            │                   par1                   │  Top-level facade
-            └────┬────────────────┬───────────────┬────┘
-                 │                │ (opt-in)      │
-                 │    ┌───────────▼───────────┐   │
-                 │    │      par1-compat      │   │
-                 │    │  arrow-rs `parquet`   │   │
-                 │    └───────────┬───────────┘   │
-                 │                │               │
-      ┌──────────▼────────────────▼──┐     ┌──────▼──────────────────┐
-      │         par1-writer          │     │       par1-reader       │
-      │    RecordBatch → Parquet     │     │   Parquet → RecordBatch │
-      └────┬────────┬────────┬───────┘     └────┬────────┬───────┬───┘
-           │        │        │                  │        │       │
-           │        │   ┌────▼──────────────────▼────┐   │       │
-           │        │   │         par1-arrow         │   │       │
-           │        │   │    Arrow ↔ Parquet map     │   │       │
-           │        │   └─────────────┬──────────────┘   │       │
-           │        │                 │                  │       │
-┌──────────▼──┐  ┌──▼─────────────────▼──┐  ┌────────────▼───────▼──┐
-│ par1-kernel │  │      par1-format      │  │     par1-compress     │
-│             │  │                       │  │                       │
-│ Encoding,   │  │ Schema, metadata,     │  │ SegmentBuf and page   │
-│ dict, stats │  │ Thrift R/W, framing   │  │ compression codecs    │
-│ & levels    │  │                       │  │                       │
-└─────────────┘  └───────────────────────┘  └───────────────────────┘
-```
-
 ## Features
 
-par1 reads and writes Parquet files using native columnar batches. Optional Arrow adapters read and write Arrow record batches. Both paths support flat and nested columns, Data Page v1 and v2, standard encodings, and six compression codecs. The reader supports row filters and pruning by statistics, page index, and Bloom filter.
-
-What does not work yet:
-
-- A built-in async reader driver. Callers can drive the decoder's I/O requests with their own runtime.
-- Parquet Modular Encryption.
-- The ALP encoding.
-- `Union` columns, and reading into `RunEndEncoded` arrays (the writer accepts them).
-- Content-defined chunking in the writer.
-
-`par1-format` can be used on its own to read and write Thrift metadata: footers, page headers, page indexes and Bloom filter headers.
-
-For code that already holds arrow-rs's `parquet` types, the opt-in `compat` feature converts `ParquetMetaData` (with statistics and page indexes), `SchemaDescriptor` and `WriterProperties` in both directions, and provides `ArrowWriter` and `FileWriter` that take `parquet`'s types.
+- **Format**
+  - [x] Flat and nested columns
+  - [x] Data Page v1 and v2
+  - [x] Standalone Thrift metadata reader/writer
+  - [x] Arrow-compatible native columnar representation (`IrBatch`) with optional `arrow-rs` adapters
+  - [x] Bidirectional type bridge with the `parquet` crate (opt-in `compat` feature)
+  - [ ] Variant, Geometry/Geography
+  - [ ] Parquet Modular Encryption
+- **Encodings**
+  - [x] `PLAIN`, `RLE_DICTIONARY`, `RLE`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT`
+  - [x] Uncompressed, Snappy, ZSTD, LZ4, LZ4_RAW, GZIP, Brotli
+  - [x] Runtime SIMD dispatch (AVX2/BMI2 on x86_64, NEON on aarch64)
+  - [ ] ALP floating-point encoding
+- **Reader**
+  - [x] Column projection (by name, path, or field ID)
+  - [x] Row-group and page pruning via statistics, `ColumnIndex`/`OffsetIndex`, and Bloom filters
+  - [x] Filter pushdown (equality, range, `IN`, `IS NULL`, `Contains`, `LIKE`, dictionary and raw `PLAIN` evaluation)
+  - [x] Late materialization and selective decoding (filter-first evaluation, dead-tail skipping, sparse view compaction)
+  - [x] Zero-copy `Utf8View`/`BinaryView` decoding, page buffer pooling, and tiled streaming decompression
+  - [x] Byte-budgeted batching and I/O prefetching
+  - [ ] Virtual columns (`row_number`, `row_group_index`)
+- **Writer**
+  - [x] Statistics, `ColumnIndex`/`OffsetIndex`, and Bloom filter generation
+  - [x] Column-level encoding API for parallel row-group encoding
+  - [x] Bulk nested level computation and vectorized encoding kernels
+  - [ ] Content-defined chunking (CDC)
+- **I/O**
+  - [x] Runtime-agnostic I/O scheduling with range coalescing and splitting
+  - [ ] Built-in async reader driver
+  - [ ] `object_store` integration
 
 ## Usage
 
-No Cargo features are enabled by default. Enable `reader` and/or `writer` for native batches (`par1::ir::IrBatch`), and `codecs` or an individual codec for compression. Native entry points are under `par1::reader` and `par1::writer` and remain native when another dependency enables Arrow.
+par1 exposes 12 additive Cargo features, with none enabled by default. Start from an empty default set and enable only what you need.
+
+| Feature | Description |
+|---|---|
+| `reader` | par1 native Parquet reader |
+| `writer` | par1 native Parquet writer |
+| `arrow` | Arrow interop |
+| `compat` | `parquet` crate interop (writer only for now; implies `writer` + `arrow`) |
+| `codecs` | All bundled codecs (`snap`, `zstd`, `lz4`, `brotli`, `flate2-zlib-rs`) |
+| `snap`, `zstd`, `lz4`, `brotli`, `flate2-zlib-rs`, `flate2-rust_backend` | Individual compression codecs |
+| `full` | `reader` + `writer` + `codecs` + `arrow` (excludes `compat`) |
+
+Native (`IrBatch`):
 
 ```toml
 [dependencies]
-par1 = { path = "crates/par1", features = ["reader", "writer", "codecs"] }
+par1 = { version = "0.0.1", features = ["reader", "writer", "codecs"] }
 ```
 
-For Arrow record batches, enable `arrow` with the desired `reader` or `writer` feature. `full` enables both, plus Arrow and the bundled codecs; it does not enable `compat`.
+Arrow (`RecordBatch`):
 
 ```toml
 [dependencies]
-par1 = { path = "crates/par1", features = ["full"] }
+par1 = { version = "0.0.1", features = ["full"] }
 arrow-array = "60.2"
 arrow-schema = "60.2"
 ```
+
+### Writing
 
 ```rust
 use std::fs::File;
@@ -99,117 +108,96 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## Single-Threaded Micro Benchmarks
+### Reading
 
-`par1` against `parquet` `60.2.0` (arrow-rs) on synthetic `RecordBatch` data. Each ratio is `parquet`'s time over `par1`'s.
+Read an entire file with defaults via `ParquetReader::open`, or configure projection and filter pushdown with `FileDecoderBuilder`:
 
-- Data: 4,194,304 rows per case, in memory.
-- Settings: default `WriterProperties` (Data Page v1, dictionary and statistics enabled).
-- Timing: one pinned core, the fastest of 7 runs that alternate between the two (`PAR1_BENCH_ROWS=4194304 PAR1_BEST=7`).
-- Host: AWS EC2 `c6a.2xlarge` (AMD EPYC 7R13), Ubuntu 24.04 x86_64.
-- Build: `rustc 1.100.0`, Cargo's default bench profile and `x86-64` target, glibc allocator.
+```rust
+use std::fs::File;
 
-### Writer
+use par1::arrow::reader::{
+    ColumnPredicate, ColumnTarget, FileDecoderBuilder, Filter, OpenConfig, Projection,
+    ReaderMetadata, ScalarValue,
+};
 
-`parquet::arrow::ArrowWriter` and `par1::arrow::writer::ParquetWriter` each write one batch, as 4 row groups, into a pre-reserved `Vec<u8>`.
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let file = File::open("example.parquet")?;
+    let metadata = ReaderMetadata::open(&file, OpenConfig::default())?;
+    let reader = FileDecoderBuilder::new(metadata)
+        .with_projection(Projection::Names(vec!["name".into()]))
+        .with_filter(Filter::Column {
+            target: ColumnTarget::Name("id".into()),
+            predicate: ColumnPredicate::Gt(ScalarValue::Int64(1)),
+            null_allowed: false,
+        })
+        .build_reader(file)?;
 
-| Case | Description | `parquet` 60.2.0 | `par1` | Ratio |
-|---|---|---:|---:|---:|
-| `i64_random` | Non-null random `Int64` | 29.61 ms | 4.96 ms | 5.97x |
-| `i64_random_null10` | Random `Int64`, 10% null | 49.96 ms | 5.58 ms | 8.95x |
-| `i64_card100` | `Int64`, 100 distinct values | 29.98 ms | 10.49 ms | 2.86x |
-| `i64_c64k_sparse` | Sparse `Int64`, 65,536 distinct values | 71.18 ms | 23.46 ms | 3.03x |
-| `f64_random_null10` | Random `Float64`, 10% null | 53.76 ms | 5.73 ms | 9.38x |
-| `primitive` | Multi-column nullable primitives | 461.34 ms | 32.36 ms | 14.26x |
-| `bool_random` | Non-null random `Boolean` | 14.05 ms | 0.16 ms | 87.81x |
-| `decimal128_random_null10` | Random `Decimal128`, 10% null | 152.05 ms | 15.01 ms | 10.13x |
-| `str_c4k_l32` | `Utf8`, 4,096 distinct 32B strings | 129.32 ms | 45.66 ms | 2.83x |
-| `str_uniq_l32` | `Utf8`, unique 32B strings | 87.57 ms | 29.11 ms | 3.01x |
-| `strview_c4k_l8` | `Utf8View`, 4,096 distinct 8B inline strings | 115.11 ms | 32.54 ms | 3.54x |
-| `strview_uniq_l32` | `Utf8View`, unique 32B strings | 91.76 ms | 36.79 ms | 2.49x |
-| `list_i64` | `List<Int64>`, 10% null lists and elements | 280.08 ms | 69.05 ms | 4.06x |
-| `struct_nullable` | Nullable `Struct<Int32, Int64, Float64>` | 249.30 ms | 27.67 ms | 9.01x |
-| `map_str_i64` | `Map<Utf8, Int64>`, 10% null maps and values | 930.18 ms | 226.75 ms | 4.10x |
+    for batch in reader {
+        let batch = batch?;
+        println!("{} rows", batch.num_rows());
+    }
+    Ok(())
+}
+```
 
-With compression:
+## Benchmarks
 
-| Case | Codec | `parquet` 60.2.0 | `par1` | Ratio |
-|---|---|---:|---:|---:|
-| `primitive` | Snappy | 498.94 ms | 56.11 ms | 8.89x |
-| `primitive` | ZSTD (default) | 578.39 ms | 133.17 ms | 4.34x |
-| `str_c4k_l32` | Snappy | 134.14 ms | 47.32 ms | 2.83x |
-| `str_c4k_l32` | ZSTD (default) | 134.42 ms | 50.77 ms | 2.65x |
-| `str_uniq_l32` | Snappy | 311.62 ms | 240.15 ms | 1.30x |
-| `str_uniq_l32` | ZSTD (default) | 348.13 ms | 274.36 ms | 1.27x |
+Single-threaded ClickBench benchmark comparing `ParquetReader` against `ParquetRecordBatchReader` (`parquet` 60.2.0).
 
-### Reader
+| Query | `parquet` 60.2.0 | `par1` | Ratio |
+|---|---:|---:|---:|
+| `Q0_wide` | 396.56 ms | 264.73 ms | 1.50x |
+| `Q0_narrow` | 63.60 ms | 45.64 ms | 1.39x |
+| `Q1` | 1.34 ms | 0.36 ms | 3.72x |
+| `Q10` | 5.76 ms | 2.85 ms | 2.02x |
+| `Q11` | 7.13 ms | 3.48 ms | 2.04x |
+| `Q12` | 22.33 ms | 10.72 ms | 2.08x |
+| `Q13` | 24.98 ms | 12.87 ms | 1.94x |
+| `Q14` | 23.83 ms | 11.92 ms | 2.00x |
+| `Q19` | 3.43 ms | 0.47 ms | 7.25x |
+| `Q20` | 120.73 ms | 42.54 ms | 2.84x |
+| `Q21` | 87.26 ms | 41.13 ms | 2.12x |
+| `Q22` | 136.94 ms | 47.32 ms | 2.89x |
+| `Q23` | 305.15 ms | 141.46 ms | 2.16x |
+| `Q24` | 28.00 ms | 14.66 ms | 1.91x |
+| `Q27` | 106.45 ms | 44.66 ms | 2.38x |
+| `Q28` | 102.00 ms | 45.94 ms | 2.22x |
+| `Q30` | 19.78 ms | 12.59 ms | 1.57x |
+| `Q36` | 23.70 ms | 10.82 ms | 2.19x |
+| `Q37` | 7.74 ms | 2.15 ms | 3.61x |
+| `Q38` | 12.33 ms | 5.92 ms | 2.08x |
+| `Q39` | 21.69 ms | 17.32 ms | 1.25x |
+| `Q40` | 6.28 ms | 1.95 ms | 3.22x |
+| `Q41` | 6.78 ms | 1.78 ms | 3.80x |
+| `Q42` | 5.43 ms | 1.73 ms | 3.14x |
+| **Geomean (24 queries)** | **24.36 ms** | **10.32 ms** | **2.36x** |
 
-`ParquetRecordBatchReader` and `par1::arrow::reader::ParquetReader` each read a file written by `parquet`'s writer, in batches of 8,192 rows, parsing the footer in every run. The last four cases are written with dictionaries disabled and the named encoding.
-
-| Case | Description | `parquet` 60.2.0 | `par1` | Ratio |
-|---|---|---:|---:|---:|
-| `i64_random` | Non-null random `Int64` | 2.57 ms | 1.82 ms | 1.41x |
-| `i64_random_null10` | Random `Int64`, 10% null | 12.54 ms | 4.13 ms | 3.04x |
-| `i64_card100` | `Int64`, 100 distinct values | 7.11 ms | 2.14 ms | 3.32x |
-| `i64_c64k_sparse` | Sparse `Int64`, 65,536 distinct values | 7.83 ms | 3.79 ms | 2.07x |
-| `f64_random_null10` | Random `Float64`, 10% null | 12.64 ms | 4.22 ms | 3.00x |
-| `primitive` | Multi-column nullable primitives | 64.20 ms | 25.39 ms | 2.53x |
-| `bool_random` | Non-null random `Boolean` | 1.28 ms | 0.17 ms | 7.53x |
-| `decimal128_random_null10` | Random `Decimal128`, 10% null | 27.07 ms | 9.49 ms | 2.85x |
-| `str_c4k_l32` | `Utf8`, 4,096 distinct 32B strings | 29.20 ms | 7.25 ms | 4.03x |
-| `str_uniq_l32` | `Utf8`, unique 32B strings | 23.77 ms | 12.58 ms | 1.89x |
-| `strview_c4k_l8` | `Utf8View`, 4,096 distinct 8B inline strings | 6.18 ms | 3.65 ms | 1.69x |
-| `strview_uniq_l32` | `Utf8View`, unique 32B strings | 15.32 ms | 15.33 ms | 1.00x |
-| `list_i64` | `List<Int64>`, 10% null lists and elements | 116.95 ms | 44.88 ms | 2.61x |
-| `struct_nullable` | Nullable `Struct<Int32, Int64, Float64>` | 44.86 ms | 21.72 ms | 2.07x |
-| `map_str_i64` | `Map<Utf8, Int64>`, 10% null maps and values | 242.38 ms | 89.94 ms | 2.69x |
-| `dbp_i64_sorted` | `DELTA_BINARY_PACKED` sorted `Int64` | 4.37 ms | 3.15 ms | 1.39x |
-| `dlba_str_varlen` | `DELTA_LENGTH_BYTE_ARRAY` variable-length `Utf8` | 16.77 ms | 14.85 ms | 1.13x |
-| `dba_str_urls_sorted` | `DELTA_BYTE_ARRAY` sorted URLs | 81.90 ms | 61.49 ms | 1.33x |
-| `bss_f64_random` | `BYTE_STREAM_SPLIT` random `Float64` | 4.58 ms | 1.61 ms | 2.84x |
-
-### Other Build Settings
-
-The tables above use Cargo's defaults. Under other build settings, applied to both libraries, the geometric mean of the ratios over the 15 writer cases and the 19 reader cases is:
-
-| Build | Writer | Reader |
-|---|---:|---:|
-| Default (tables above) | 6.11x | 2.26x |
-| Fat LTO, `codegen-units=1`, mimalloc | 6.16x | 2.25x |
-| `-C target-cpu=native` | 6.47x | 1.98x |
-
-mimalloc is the distribution's 2.1.2, preloaded with `LD_PRELOAD`. `native` enables AVX2 and BMI2 on this host: `par1` already selects those paths at run time in a default build, so in the reader `parquet` gains more from the flag (1.18x) than `par1` does (1.03x).
+- Dataset: ClickBench `hits_1.parquet` (1,000,000 rows, 105 columns, Snappy), read from an in-memory `Bytes` buffer with preloaded metadata, page indexes enabled, 8,192-row batches, and binary/string columns mapped to `Utf8View`.
+- Queries: the 22 filter-and-projection queries from `arrow-rs`'s `arrow_reader_clickbench` (`Q1`, `Q10`–`Q14`, `Q19`–`Q24`, `Q27`–`Q28`, `Q30`, `Q36`–`Q42`), plus unfiltered wide (`Q0_wide`, 105 columns) and narrow (`Q0_narrow`) projections.
+- Timing: one pinned core (`taskset -c 0`), fastest of 5 alternating runs (`PAR1_BEST=5`).
+- Host: AWS EC2 `c6a.2xlarge` (AMD EPYC 7R13), Ubuntu 24.04 x86_64, default Cargo bench profile (`x86-64` target, glibc allocator).
 
 ### Running Benchmarks
 
 ```bash
-# Criterion benchmarks
-cargo bench -p par1-bench --bench writer
-cargo bench -p par1-bench --bench reader
-cargo bench -p par1-bench --bench compress
-cargo bench -p par1-bench --bench encodings
-cargo bench -p par1-bench --bench kernels
-cargo bench -p par1-bench --bench fixed_dict
+# Fetch and verify hits_1.parquet
+./scripts/fetch-bench-data clickbench
 
-# Alternating best-of-N mode used for the tables above
-PAR1_BENCH_ROWS=4194304 PAR1_BEST=7 cargo bench -p par1-bench --bench writer
-PAR1_BENCH_ROWS=4194304 PAR1_BEST=7 cargo bench -p par1-bench --bench reader
-PAR1_BENCH_ROWS=4194304 PAR1_BEST=7 PAR1_BENCH_COMPRESSION=zstd cargo bench -p par1-bench --bench writer
+# Criterion mode
+cargo bench -p par1-bench --bench clickbench
 
-# Other build settings
-CARGO_PROFILE_BENCH_LTO=fat CARGO_PROFILE_BENCH_CODEGEN_UNITS=1 PAR1_BENCH_ROWS=4194304 PAR1_BEST=7 cargo bench -p par1-bench --bench reader
-RUSTFLAGS='-C target-cpu=native' PAR1_BENCH_ROWS=4194304 PAR1_BEST=7 cargo bench -p par1-bench --bench reader
+# Alternating best-of-N mode used for the table above
+PAR1_BEST=5 cargo bench -p par1-bench --bench clickbench
+
+# Filter to specific queries
+PAR1_BEST=5 PAR1_BENCH_CASES=Q0_wide,Q23,Q30 cargo bench -p par1-bench --bench clickbench
 ```
 
-The `writer` and `reader` benchmarks accept the following environment variables:
+`scripts/ec2-bench` provisions an on-demand x86_64 EC2 host in your AWS account (via SSM) and runs benchmarks pinned to one core:
 
-- `PAR1_BENCH_ROWS`: rows per case (default `1048576`).
-- `PAR1_BENCH_CASES`: comma-separated list of case names to run.
-- `PAR1_BENCH_COMPRESSION`: `uncompressed` (default), `snappy`, `zstd`, `lz4_raw`, `lz4`, `gzip`, or `brotli`.
-- `PAR1_BENCH_WRITER_VERSION`: `1` (default) or `2` (Data Page v2).
-- `PAR1_BEST`: bypasses Criterion and runs `parquet` and `par1` alternately `N` times, reporting the fastest run of each.
-
-`scripts/ec2-bench` provisions an on-demand x86_64 EC2 host in your AWS account (via SSM) and runs them pinned to one core: `./scripts/ec2-bench run -- 'taskset -c 0 env PAR1_BENCH_ROWS=4194304 PAR1_BEST=7 cargo bench -p par1-bench --bench reader'`.
+```bash
+./scripts/ec2-bench run -- 'taskset -c 0 env PAR1_BEST=5 cargo bench -p par1-bench --bench clickbench'
+```
 
 ## License
 

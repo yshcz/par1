@@ -1,5 +1,5 @@
-//! An [Apache Parquet] implementation in Rust with native columnar batches
-//! and optional [Apache Arrow] adapters.
+//! An [Apache Parquet] implementation in Rust with [Apache Arrow]-compatible
+//! columnar batches and optional `arrow-rs` adapters.
 //!
 //! `par1` provides a Parquet writer ([`ParquetWriter`], [`FileWriter`],
 //! [`ColumnEncoder`]) and a runtime-agnostic Parquet reader ([`ParquetReader`],
