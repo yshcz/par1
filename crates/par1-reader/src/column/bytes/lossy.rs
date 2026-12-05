@@ -31,6 +31,7 @@ use par1_kernel::dict::gather::{OffsetDictionary, ViewDictionary};
 use par1_kernel::plain::decode_bytes::{Taken, each, view_of};
 use par1_kernel::rle::HybridDecoder;
 
+use super::super::flat_leaf::DictSelectCtx;
 use super::super::page::PageBuffer;
 use super::super::value::{
     ByteValues, DictEmit, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage, Slots,
@@ -806,5 +807,17 @@ impl ValueDecoder for LossyViews {
             Values::Encoded(_) => unreachable!(),
         };
         Ok(SelectPage::Handled { consumed_rows })
+    }
+
+    fn supports_dict_select(&self) -> bool {
+        true
+    }
+
+    fn eval_select_dict_page<'a>(
+        &mut self,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        ctx: &mut DictSelectCtx<'_, '_>,
+    ) -> Result<bool> {
+        self.inner.eval_select_dict_page(values, ctx)
     }
 }

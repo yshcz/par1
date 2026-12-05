@@ -1,5 +1,25 @@
-use super::cache::*;
-use super::*;
+use std::cell::Cell;
+
+use bytes::Bytes;
+use par1_compress::{Compressor, Decompressor};
+use par1_format::errors::Result;
+use par1_format::page_header::{
+    DataPageV1Header, DictionaryPageHeader, write_data_page_v1_header, write_dictionary_page_header,
+};
+use par1_format::types::{Compression, CompressionCodec, Encoding};
+use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::column::{ColumnData as C, ColumnData};
+use par1_ir::schema::DataType;
+use par1_ir::{Bitmap, IrColumn};
+
+use super::super::super::fixed::{Fixed, Native};
+use super::super::super::page::{PageBuffer, Pages};
+use super::super::super::value::ValueDecoder;
+use super::super::FlatLeaf;
+use super::cache::{
+    DictEvalMode, DictFilterCache, DictFilterKey, DictFilterOutcome, retained_dictionary_bytes,
+};
+use super::scan::deposit_dense_to_rows_portable;
 
 #[test]
 fn dict_filter_cache_handles_zero_single_multi_and_wide_masks() {
@@ -56,20 +76,6 @@ fn dict_filter_cache_handles_zero_single_multi_and_wide_masks() {
 
 #[test]
 fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
-    use std::cell::Cell;
-
-    use bytes::Bytes;
-    use par1_compress::{Compressor, Decompressor};
-    use par1_format::page_header::{
-        DataPageV1Header, DictionaryPageHeader, write_data_page_v1_header,
-        write_dictionary_page_header,
-    };
-    use par1_format::types::{Compression, CompressionCodec};
-    use par1_ir::column::ColumnData;
-
-    use super::super::super::fixed::{Fixed, Native};
-    use super::super::super::page::Pages;
-
     // Build one dictionary page [10, 20, 30] and two RLE_DICTIONARY data pages
     // (4 rows each, bit_width=2, RLE runs of index 1 and index 2).
     let mut chunk_bytes = Vec::new();
@@ -277,13 +283,15 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     let state = filtered.dictionary.eval.as_ref().unwrap();
     assert!(state.body.is_none(), "ordinary decode must take the body");
     assert_eq!(state.body_bytes, 0);
+    // `FixedDict` copies the entries, so the body goes back to the pool
+    assert!(filtered.pages.kept_capacity() >= dict_body.len());
 
-    // With room for a second filter, materialize output while evaluating
+    // With room for a second filter, gather matching rows while evaluating
     // the new static mask on the rest of the page.
     let out2 = filtered
         .eval_dict_filter_rows(
             2,
-            DictEvalMode::MaterializeOutput,
+            DictEvalMode::Select,
             &key1,
             false,
             2,
@@ -293,8 +301,52 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
         .unwrap();
     assert!(matches!(
         out2,
-        DictFilterOutcome::EvaluatedWithArray { ref array, ref mask }
+        DictFilterOutcome::Selected { ref array, ref mask }
         if array.len() == 2 && mask.count_set() == 2
     ));
     assert_eq!(eval_calls.get(), 2);
+}
+
+#[test]
+fn deposit_dense_to_rows_matches_bit_by_bit() {
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "bmi2")]
+    unsafe fn deposit_bmi2(dense: u64, valid: u64) -> u64 {
+        std::arch::x86_64::_pdep_u64(dense, valid)
+    }
+
+    let cases = [
+        (0u64, 0u64),
+        (u64::MAX, u64::MAX),
+        (0b101, 0b10110),
+        (0x00FF_00FF_00FF_00FF, 0xAAAA_AAAA_AAAA_AAAA),
+        (0x8000_0000_0000_0001, 0x8000_0000_0000_0001),
+        (0x1357_9BDF_2468_ACE0, 0xF0F0_F0F0_0F0F_0F0F),
+    ];
+    for (dense, valid) in cases {
+        let mut expected = 0u64;
+        let mut d = 0u32;
+        for bit in 0..64 {
+            if (valid >> bit) & 1 != 0 {
+                if (dense >> d) & 1 != 0 {
+                    expected |= 1u64 << bit;
+                }
+                d += 1;
+            }
+        }
+        assert_eq!(
+            deposit_dense_to_rows_portable(dense, valid),
+            expected,
+            "portable dense={dense:#x} valid={valid:#x}"
+        );
+        #[cfg(target_arch = "x86_64")]
+        if par1_kernel::cpu::has_fast_bmi2() {
+            // SAFETY: `has_fast_bmi2()` verified BMI2 support.
+            assert_eq!(
+                unsafe { deposit_bmi2(dense, valid) },
+                expected,
+                "bmi2 dense={dense:#x} valid={valid:#x}"
+            );
+        }
+    }
 }

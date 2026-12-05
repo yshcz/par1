@@ -181,8 +181,14 @@ impl RowGroupDecoder {
             if allow_dictionary_cache && self.dictionary_pruning && !is_null_only {
                 let mode = if exclusive_filter_only {
                     DictEvalMode::FilterOnly
-                } else {
+                } else if matches!(win.sel, WindowSelection::All(_))
+                    && win.next_filter_pos + 1 == af.eval_order.len()
+                {
+                    DictEvalMode::Select
+                } else if win.sel.selected_count().saturating_mul(2) <= win.sel.len() {
                     DictEvalMode::SkipOnly
+                } else {
+                    DictEvalMode::PeekMask
                 };
                 if self.try_dict_filter(
                     win,
@@ -257,11 +263,13 @@ impl RowGroupDecoder {
             dict_budget,
             eval,
         )?;
-        let (live, mask) = match outcome {
-            IrDictFilterOutcome::Evaluated(mask) => (LiveColumn::Consumed, mask),
-            IrDictFilterOutcome::EvaluatedWithArray { array, mask } => (
-                Self::filter_column(&self.columns[col_idx], self.dynamic, array),
+        let (live, mask, peeked) = match outcome {
+            IrDictFilterOutcome::Evaluated(mask) => (LiveColumn::Consumed, mask, false),
+            IrDictFilterOutcome::Peeked(mask) => (LiveColumn::Undecoded, mask, true),
+            IrDictFilterOutcome::Selected { array, mask } => (
+                Self::filter_selected_column(&self.columns[col_idx], self.dynamic, array),
                 mask,
+                false,
             ),
             IrDictFilterOutcome::Fallback => return Ok(false),
         };
@@ -274,8 +282,13 @@ impl RowGroupDecoder {
         } else {
             rows_in
         };
-        win.live_columns[col_idx] = live;
         win.sel.and_mask(mask.mask());
+        if !peeked {
+            win.live_columns[col_idx] = match live {
+                LiveColumn::Selected(_) if win.sel.is_empty() => LiveColumn::Consumed,
+                other => other,
+            };
+        }
         self.record_window_sample(win, filter_id, rows_in, rows_eval, start);
         Ok(true)
     }
@@ -446,8 +459,12 @@ impl RowGroupDecoder {
                         let mode =
                             if self.is_exclusive_filter_only(col_idx, af, win.next_filter_pos) {
                                 DictEvalMode::FilterOnly
+                            } else if matches!(win.sel, WindowSelection::All(_))
+                                && win.next_filter_pos + 1 == af.eval_order.len()
+                            {
+                                DictEvalMode::Select
                             } else {
-                                DictEvalMode::MaterializeOutput
+                                DictEvalMode::PeekMask
                             };
                         if self.try_dict_filter(
                             win,
@@ -579,6 +596,18 @@ impl RowGroupDecoder {
             LiveColumn::Materialized(data.into_shared())
         } else {
             LiveColumn::Materialized(data)
+        }
+    }
+
+    fn filter_selected_column(
+        column: &DecodeColumn,
+        filters_active: bool,
+        data: IrColumn,
+    ) -> LiveColumn {
+        if filters_active && column.share_for_callbacks {
+            LiveColumn::Selected(data.into_shared())
+        } else {
+            LiveColumn::Selected(data)
         }
     }
 }

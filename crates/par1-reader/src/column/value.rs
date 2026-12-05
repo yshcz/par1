@@ -19,7 +19,7 @@ use par1_kernel::delta::{
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
 
-use super::flat_leaf::DictEvalState;
+use super::flat_leaf::{DictEvalState, DictSelectCtx};
 use super::page::{DataHeader, DictionaryHeader, Page, PageBuffer, Pages};
 use crate::selection::MaskSlice;
 
@@ -731,6 +731,27 @@ pub(super) trait ValueDecoder: Send + 'static {
         _values: &'b mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
     ) -> Option<&'b mut HybridDecoder<'a>> {
         None
+    }
+
+    /// Whether [`Self::eval_select_dict_page`] supports fused single-pass
+    /// dictionary predicate evaluation and surviving-value gather.
+    fn supports_dict_select(&self) -> bool {
+        false
+    }
+
+    /// Evaluates the cached dictionary predicate on the next `ctx.rows` rows
+    /// of a dictionary-encoded `values` stream, appending the evaluation mask
+    /// to `ctx.out_mask` and gathering only surviving values directly into
+    /// `self` and `ctx.batch` in a single pass.
+    ///
+    /// Returns `Ok(true)` if handled, or `Ok(false)` with zero state modified
+    /// if this decoder or page does not support fused dictionary selection.
+    fn eval_select_dict_page<'a>(
+        &mut self,
+        _values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        _ctx: &mut DictSelectCtx<'_, '_>,
+    ) -> Result<bool> {
+        Ok(false)
     }
 
     /// Optional encoding-specialized scattered selective decode for
