@@ -2945,7 +2945,7 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         .set_data_page_row_count_limit(64)
         .set_statistics_enabled(EnabledStatistics::None)
         .build();
-    let bin_bytes = write_parquet_rgs_with_props(&[bin_batch], bin_props);
+    let bin_bytes = write_parquet_rgs_with_props(std::slice::from_ref(&bin_batch), bin_props);
     // Mark `txt` as LogicalType::String in the footer so Utf8Mode::Replace runs.
     let utf8_bad_bytes = rewrite_footer(&bin_bytes, |file_meta, _| {
         let mut fields = file_meta.schema_descr.root().fields().to_vec();
@@ -2965,7 +2965,7 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
     });
     let mut replace_cfg = OpenConfig::default();
     replace_cfg.schema.utf8_mode = Utf8Mode::Replace;
-    let replace_meta = ReaderMetadata::open(&utf8_bad_bytes, replace_cfg).unwrap();
+    let replace_meta = ReaderMetadata::open(&utf8_bad_bytes, replace_cfg.clone()).unwrap();
     let replace_filter = Filter::Column {
         target: ColumnTarget::Name("txt".into()),
         predicate: ColumnPredicate::Eq(sv_str("bad\u{FFFD}val")),
@@ -2984,6 +2984,65 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
             &[32, 100],
             "utf8_replace_dict_filter",
         );
+    }
+
+    // 4b. `ColumnPredicate::Like` under `Utf8Mode::Replace` on both dictionary
+    //     and PLAIN encodings must match post-replacement U+FFFD characters.
+    let plain_bin_props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(64)
+        .set_statistics_enabled(EnabledStatistics::None)
+        .build();
+    let plain_bin_bytes = write_parquet_rgs_with_props(&[bin_batch], plain_bin_props);
+    let utf8_bad_plain_bytes = rewrite_footer(&plain_bin_bytes, |file_meta, _| {
+        let mut fields = file_meta.schema_descr.root().fields().to_vec();
+        fields[0] = SchemaType::Primitive(Arc::new(
+            PrimitiveType::builder("txt", PhysicalType::BYTE_ARRAY)
+                .with_repetition(Repetition::OPTIONAL)
+                .with_logical_type(LogicalType::String)
+                .with_converted_type(ConvertedType::UTF8)
+                .build()
+                .unwrap(),
+        ));
+        let root = GroupType::builder(file_meta.schema_descr.root().name())
+            .with_fields(fields)
+            .build()
+            .unwrap();
+        file_meta.schema_descr = Arc::new(SchemaDescriptor::new(root));
+    });
+    let plain_replace_meta = ReaderMetadata::open(&utf8_bad_plain_bytes, replace_cfg).unwrap();
+    for (label, bytes, meta) in [
+        ("dict", &utf8_bad_bytes, &replace_meta),
+        ("plain", &utf8_bad_plain_bytes, &plain_replace_meta),
+    ] {
+        for (pat, negated) in [
+            (b"bad_val".as_slice(), false),
+            (b"%_val".as_slice(), false),
+            ("bad\u{FFFD}%".as_bytes(), false),
+            ("%\u{FFFD}%".as_bytes(), false),
+            (b"bad_val".as_slice(), true),
+        ] {
+            let query = ReferenceQuery {
+                projection: Projection::All,
+                filters: vec![Filter::Column {
+                    target: ColumnTarget::Name("txt".into()),
+                    predicate: ColumnPredicate::Like {
+                        pattern: Bytes::copy_from_slice(pat),
+                        escape: Some(b'\\'),
+                        negated,
+                    },
+                    null_allowed: false,
+                }],
+                ..Default::default()
+            };
+            assert_matches_reference(
+                bytes,
+                meta,
+                &query,
+                &[32, 100],
+                &format!("utf8_replace_like_{label}_neg{negated}"),
+            );
+        }
     }
 }
 
@@ -3535,7 +3594,7 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
     // 2. Data Page V2 optional column with 3 distinct page patterns:
     //    - Page 0 (rows 0..128): 0 nulls (num_nulls == 0) -> bypassed without decompression/CRC!
     //    - Page 1 (rows 128..256): all nulls (num_nulls == 128) -> bypassed without decompression/CRC!
-    //    - Page 2 (rows 256..384): mixed nulls -> V2LevelsOnly (0 value decompression!)
+    //    - Page 2 (rows 256..384): mixed nulls -> PageStage::LevelsOpened (0 value decompression!)
     let v2_n = 384usize;
     let opt_schema = schema_of(vec![
         Field::new("opt_col", DataType::Utf8, true),

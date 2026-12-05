@@ -106,7 +106,10 @@ fn dictionary_values_keep_identity_across_filtered_coalesced_batches() {
     assert_eq!(colors, expected);
 }
 
-fn drive_decoder(mut dec: FileDecoder, file: &Bytes) -> Vec<RecordBatch> {
+fn drive_decoder_with_metrics(
+    mut dec: FileDecoder,
+    file: &Bytes,
+) -> (Vec<RecordBatch>, DecodeMetrics) {
     let mut batches = Vec::new();
     let mut reqs = Vec::new();
     loop {
@@ -126,7 +129,12 @@ fn drive_decoder(mut dec: FileDecoder, file: &Bytes) -> Vec<RecordBatch> {
             PollDecode::Finished => break,
         }
     }
-    batches
+    let metrics = dec.metrics();
+    (batches, metrics)
+}
+
+fn drive_decoder(dec: FileDecoder, file: &Bytes) -> Vec<RecordBatch> {
+    drive_decoder_with_metrics(dec, file).0
 }
 
 fn build_all_encodings_batch(n: usize) -> RecordBatch {
@@ -1219,4 +1227,1208 @@ fn selective_decode_utf8_view_compacts_sparse_page_buffers() {
         .unwrap();
     let got_90 = drive_decoder(dec_90, &file);
     assert_batches_eq_exact(&got_90, &expected_90.batches, "scattered-90%");
+}
+
+/// A `Utf8View` column filtered by its own `<> ''` keeps the decoded
+/// dictionary's buffer when its dictionary keys are peeked at a low pass
+/// ratio, rather than copying the surviving strings of each batch, and
+/// matches the reference evaluator at low and high pass ratios, across
+/// dictionary-encoded pages and their `PLAIN` fallback.
+#[test]
+fn self_filtered_view_dictionary_keeps_shared_buffers() {
+    let n = 8192usize;
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "text",
+        DataType::Utf8View,
+        true,
+    )]));
+    let phrase = |k: usize| format!("phrase-{:02}-abcdefghij", k % 40);
+    let not_empty = Filter::Column {
+        target: ColumnTarget::Name("text".into()),
+        predicate: ColumnPredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
+        null_allowed: false,
+    };
+    let read = |file: &Bytes, label: &str| {
+        let meta = ReaderMetadata::open(file, OpenConfig::default()).unwrap();
+        let expected = evaluate_file(
+            file,
+            &meta,
+            &ReferenceQuery::new()
+                .with_projection(Projection::Names(vec!["text".into()]))
+                .with_filter(not_empty.clone()),
+        )
+        .unwrap();
+        let dec = FileDecoderBuilder::new(meta)
+            .with_projection(Projection::Names(vec!["text".into()]))
+            .with_filter(not_empty.clone())
+            .with_batch_size(512)
+            .build()
+            .unwrap();
+        let got = drive_decoder(dec, file);
+        assert_batches_eq_exact(&got, &expected.batches, label);
+        got
+    };
+
+    for (label, keep) in [
+        (
+            "low-pass",
+            (|i: usize| i.is_multiple_of(20)) as fn(usize) -> bool,
+        ),
+        ("high-pass", |i: usize| !i.is_multiple_of(20)),
+    ] {
+        let values = |i: usize| {
+            if i % 97 == 5 {
+                None
+            } else if keep(i) {
+                Some(phrase(i / 3))
+            } else {
+                Some(String::new())
+            }
+        };
+
+        // Every page dictionary-encoded: each long surviving value points
+        // into the one dictionary buffer of the row group.
+        let text: StringViewArray = (0..n).map(values).collect();
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(text)]).unwrap();
+        let file = write_par1(
+            &[batch],
+            WriterProperties::builder()
+                .set_dictionary_enabled(true)
+                .set_data_page_row_count_limit(700)
+                .set_max_row_group_row_count(Some(n))
+                .build(),
+        );
+        let got = read(&file, &format!("{label} dictionary"));
+        let mut buffers: Vec<*const u8> = got
+            .iter()
+            .flat_map(|b| {
+                let v = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .unwrap();
+                v.data_buffers()
+                    .iter()
+                    .map(|buf| buf.as_ptr())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        buffers.sort_unstable();
+        buffers.dedup();
+        // Many 512-row windows feed the output, each compacted on its own
+        // if compaction applied.
+        assert!(got.iter().map(RecordBatch::num_rows).sum::<usize>() > 300);
+        assert_eq!(
+            buffers.len(),
+            1,
+            "{label}: surviving dictionary strings must share the dictionary buffer"
+        );
+
+        // Unique values after the first half overflow the dictionary, so
+        // later pages fall back to PLAIN.
+        let text: StringViewArray = (0..n)
+            .map(|i| {
+                values(i).map(|v| match (i >= n / 2, v.is_empty()) {
+                    (true, false) => format!("unique-{i:05}-abcdefghij"),
+                    _ => v,
+                })
+            })
+            .collect();
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(text)]).unwrap();
+        let file = write_par1(
+            &[batch],
+            WriterProperties::builder()
+                .set_dictionary_enabled(true)
+                .set_dictionary_page_size_limit(2048)
+                .set_data_page_row_count_limit(700)
+                .set_max_row_group_row_count(Some(n))
+                .build(),
+        );
+        read(&file, &format!("{label} dictionary then PLAIN"));
+    }
+}
+
+/// `<> ''` and `= ''` on PLAIN string and binary pages, on a column only
+/// filtered and on one also output, match the reference evaluator with
+/// nulls and either null policy, and a strict string column still rejects
+/// invalid UTF-8 in any row the predicate evaluates, whatever its result.
+#[test]
+fn plain_empty_comparisons_match_reference_and_check_utf8() {
+    let n = 3000usize;
+    let write_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("s", DataType::Binary, true),
+    ]));
+    let value = |i: usize| -> Option<Vec<u8>> {
+        if i % 97 == 3 {
+            return None;
+        }
+        Some(match i % 8 {
+            0 => format!("value-{i:05}-with-a-long-payload").into_bytes(),
+            1 => "é".as_bytes().to_vec(),
+            2 if i.is_multiple_of(3) => vec![b'y'; 130],
+            _ => Vec::new(),
+        })
+    };
+    let write = |values: &[Option<Vec<u8>>]| {
+        let batch = RecordBatch::try_new(
+            Arc::clone(&write_schema),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..values.len() as i32)),
+                Arc::new(BinaryArray::from_opt_vec(
+                    values.iter().map(|v| v.as_deref()).collect(),
+                )),
+            ],
+        )
+        .unwrap();
+        write_par1(
+            &[batch],
+            WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .set_column_encoding(ColumnPath::from("s"), Encoding::PLAIN)
+                .set_data_page_row_count_limit(256)
+                .set_max_row_group_row_count(Some(values.len()))
+                .build(),
+        )
+    };
+    let open = |file: &Bytes, ty: &DataType| {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("s", ty.clone(), true),
+        ]));
+        ReaderMetadata::open(file, OpenConfig::default())
+            .unwrap()
+            .with_requested_schema(schema)
+            .unwrap()
+    };
+    let filter = |want_empty: bool, null_allowed: bool| {
+        let empty = ScalarValue::Bytes(Bytes::new());
+        Filter::Column {
+            target: ColumnTarget::Name("s".into()),
+            predicate: if want_empty {
+                ColumnPredicate::Eq(empty)
+            } else {
+                ColumnPredicate::NotEq(empty)
+            },
+            null_allowed,
+        }
+    };
+    let decoder = |meta: &ReaderMetadata, projection: &Projection, filter: &Filter| {
+        FileDecoderBuilder::new(meta.clone())
+            .with_projection(projection.clone())
+            .with_filter(filter.clone())
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_batch_size(256)
+    };
+    let filter_only = Projection::Names(vec!["id".into()]);
+    let with_output = Projection::Names(vec!["id".into(), "s".into()]);
+
+    let values: Vec<_> = (0..n).map(value).collect();
+    let file = write(&values);
+    for ty in [DataType::Utf8View, DataType::Utf8, DataType::BinaryView] {
+        let meta = open(&file, &ty);
+        for want_empty in [false, true] {
+            for null_allowed in [false, true] {
+                let filter = filter(want_empty, null_allowed);
+                for projection in [&filter_only, &with_output] {
+                    let label =
+                        format!("{ty} empty={want_empty} nulls={null_allowed} {projection:?}");
+                    let expected = evaluate_file(
+                        &file,
+                        &meta,
+                        &ReferenceQuery::new()
+                            .with_projection(projection.clone())
+                            .with_filter(filter.clone()),
+                    )
+                    .unwrap();
+                    let dec = decoder(&meta, projection, &filter).build().unwrap();
+                    let got = drive_decoder(dec, &file);
+                    assert_batches_eq_exact(&got, &expected.batches, &label);
+                    let dec = decoder(&meta, projection, &filter)
+                        .with_pruning(PruningOptions::default())
+                        .build()
+                        .unwrap();
+                    let got = drive_decoder(dec, &file);
+                    assert_batches_eq_exact(&got, &expected.batches, &format!("{label} pruned"));
+                }
+            }
+        }
+    }
+
+    // With a filter on `id` before or after it, in a fixed order, the
+    // string filter sees narrowed windows or is not the last to run.
+    let id_above = Filter::Column {
+        target: ColumnTarget::Name("id".into()),
+        predicate: ColumnPredicate::Range {
+            lower: Some((ScalarValue::Int32(1000), false)),
+            upper: None,
+        },
+        null_allowed: false,
+    };
+    let meta = open(&file, &DataType::Utf8View);
+    for want_empty in [false, true] {
+        let s_filter = filter(want_empty, false);
+        for filters in [
+            [id_above.clone(), s_filter.clone()],
+            [s_filter.clone(), id_above.clone()],
+        ] {
+            let label = format!("empty={want_empty} {filters:?}");
+            let expected = evaluate_file(
+                &file,
+                &meta,
+                &ReferenceQuery::new()
+                    .with_projection(with_output.clone())
+                    .with_filters(filters.clone()),
+            )
+            .unwrap();
+            let dec = FileDecoderBuilder::new(meta.clone())
+                .with_projection(with_output.clone())
+                .with_filters(filters)
+                .with_filter_order(FilterOrder::Fixed)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_batch_size(256)
+                .build()
+                .unwrap();
+            let got = drive_decoder(dec, &file);
+            assert_batches_eq_exact(&got, &expected.batches, &label);
+        }
+    }
+
+    // One invalid value late in the column, which `<> ''` keeps and
+    // `= ''` drops: a strict string read evaluates it either way.
+    let mut values = values;
+    values[2500] = Some(vec![b'b', b'a', b'd', 0xFF, 0xFE]);
+    let file = write(&values);
+    let meta = open(&file, &DataType::Utf8View);
+    for want_empty in [false, true] {
+        for projection in [&filter_only, &with_output] {
+            let mut reader = decoder(&meta, projection, &filter(want_empty, false))
+                .build_reader(&file)
+                .unwrap();
+            let error = reader
+                .find_map(Result::err)
+                .unwrap_or_else(|| panic!("empty={want_empty} {projection:?}: no error"));
+            assert!(
+                matches!(error, ParquetError::General(ref msg) if msg.starts_with("invalid UTF-8")),
+                "empty={want_empty} {projection:?}: {error}"
+            );
+        }
+    }
+    let meta = open(&file, &DataType::BinaryView);
+    let dec = decoder(&meta, &with_output, &filter(false, false))
+        .build()
+        .unwrap();
+    assert!(!drive_decoder(dec, &file).is_empty());
+}
+
+/// High-density clustered selective reads spanning multiple batches of a single
+/// `PLAIN` `Utf8View` page retain the shared page buffer zero-copy across
+/// batches (no per-batch compaction copy), while low-density selective reads
+/// direct-pack into exact surviving byte buffers.
+#[test]
+fn selective_decode_utf8_view_keeps_zero_copy_across_dense_page_batches() {
+    for nullable in [false, true] {
+        let n = 1200usize;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("keep_dense", DataType::Int32, false),
+            Field::new("text", DataType::Utf8View, nullable),
+        ]));
+        let pad = "p".repeat(160);
+        // Drop 1 row every 45 rows (~97.8% survival, avg_run >= 40 -> clustered).
+        let keep_dense: Int32Array = (0..n as i32).map(|i| i32::from(i % 45 != 44)).collect();
+        let text: StringViewArray = (0..n)
+            .map(|i| {
+                if nullable && i % 53 == 7 {
+                    None
+                } else {
+                    Some(format!("row-{i:04}-{pad}"))
+                }
+            })
+            .collect();
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(keep_dense), Arc::new(text)]).unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_data_page_size_limit(1024 * 1024)
+            .set_data_page_row_count_limit(n)
+            .set_max_row_group_row_count(Some(n))
+            .build();
+        let file = write_par1(&[batch], props);
+        let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let proj = Projection::Names(vec!["text".into()]);
+        let filter = Filter::Column {
+            target: ColumnTarget::Name("keep_dense".into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Int32(1)),
+            null_allowed: false,
+        };
+        let expected = evaluate_file(
+            &file,
+            &meta,
+            &ReferenceQuery::new()
+                .with_projection(proj.clone())
+                .with_filter(filter.clone()),
+        )
+        .unwrap();
+        // Batch 0 reads 800 / 1200 rows (>= 50% of page) and promotes the page
+        // to zero-copy; Batch 1 finishes the remaining 400 rows sharing the
+        // exact same backing buffer pointer.
+        let dec = FileDecoderBuilder::new(meta)
+            .with_projection(proj)
+            .with_filter(filter)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_batch_size(800)
+            .build()
+            .unwrap();
+        let got = drive_decoder(dec, &file);
+        assert_batches_eq_exact(&got, &expected.batches, &format!("nullable={nullable}"));
+        assert_eq!(got.len(), 2, "nullable={nullable}: expected 2 batches");
+        let ptrs: Vec<Vec<*const u8>> = got
+            .iter()
+            .map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .unwrap()
+                    .data_buffers()
+                    .iter()
+                    .map(|buf| buf.as_ptr())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            ptrs[0].len(),
+            1,
+            "nullable={nullable}: batch 0 buffer count"
+        );
+        assert_eq!(
+            ptrs[1].len(),
+            1,
+            "nullable={nullable}: batch 1 buffer count"
+        );
+        assert_eq!(
+            ptrs[0][0], ptrs[1][0],
+            "nullable={nullable}: batch 1 must share the zero-copy page buffer with batch 0"
+        );
+    }
+}
+
+/// Verifies single-pass `DictEvalMode::Select` and the `dict_len <= 64` LUT
+/// across `Fixed` (`Int32`) and `Utf8View` dictionary `FilterAndOutput`
+/// columns joined with `OutputOnly` columns: single-hit, `<= 64`-entry
+/// multi-hit, `> 64`-entry multi-hit, nullable `null_allowed` false/true,
+/// mixed whole-page zero-match skips, dictionary-to-PLAIN fallback, custom
+/// `ColumnEval`, and shared `Utf8View` dictionary buffer identity.
+#[test]
+fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
+    struct ContainsSubstr(&'static str);
+
+    impl ArrayEvaluator for ContainsSubstr {
+        fn evaluate(&self, values: &dyn Array) -> par1_format::errors::Result<BooleanArray> {
+            let views = values
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .expect("StringViewArray");
+            Ok(BooleanArray::from_iter((0..views.len()).map(|i| {
+                if views.is_null(i) {
+                    None
+                } else {
+                    Some(views.value(i).contains(self.0))
+                }
+            })))
+        }
+    }
+
+    for nullable in [false, true] {
+        let n = 6400usize;
+        let schema = Arc::new(Schema::new(vec![
+            // Small <= 64-entry dictionary string view column (like MobilePhoneModel).
+            Field::new("model", DataType::Utf8View, nullable),
+            // Small <= 64-entry dictionary integer column (like MobilePhone / RegionID).
+            Field::new("small_id", DataType::Int32, nullable),
+            // Wide > 64-entry dictionary integer column (200 distinct values).
+            Field::new("wide_id", DataType::Int32, nullable),
+            // OutputOnly high-cardinality payload column (like UserID).
+            Field::new("user_id", DataType::Int64, nullable),
+        ]));
+
+        // Put empty-only pages in the middle (`1000..2000`) so whole-page
+        // 0-match skips mix with matching pages in the same window.
+        let model: StringViewArray = (0..n)
+            .map(|i| {
+                if nullable && i % 41 == 3 {
+                    None
+                } else if (1000..2000).contains(&i) || i % 11 != 0 {
+                    Some(String::new())
+                } else {
+                    Some(format!("device-model-{:02}-long-suffix", (i / 11) % 45))
+                }
+            })
+            .collect();
+        let small_id: Int32Array = (0..n)
+            .map(|i| {
+                if nullable && i % 37 == 5 {
+                    None
+                } else if (2000..2600).contains(&i) {
+                    Some(0)
+                } else {
+                    Some(((i * 7) % 50) as i32)
+                }
+            })
+            .collect();
+        let wide_id: Int32Array = (0..n)
+            .map(|i| {
+                if nullable && i % 43 == 2 {
+                    None
+                } else {
+                    Some(((i * 13) % 200) as i32)
+                }
+            })
+            .collect();
+        let user_id: Int64Array = (0..n)
+            .map(|i| {
+                if nullable && i % 59 == 11 {
+                    None
+                } else {
+                    Some((i as i64) * 1000 + (i % 97) as i64)
+                }
+            })
+            .collect();
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(model),
+                Arc::new(small_id),
+                Arc::new(wide_id),
+                Arc::new(user_id),
+            ],
+        )
+        .unwrap();
+
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(true)
+            .set_data_page_row_count_limit(450)
+            .set_max_row_group_row_count(Some(n))
+            .build();
+        let file = write_par1(&[batch], props);
+
+        let filters: Vec<(&str, Filter, Projection)> = vec![
+            (
+                "view_not_empty_joined",
+                Filter::Column {
+                    target: ColumnTarget::Name("model".into()),
+                    predicate: ColumnPredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
+                    null_allowed: false,
+                },
+                Projection::Names(vec!["model".into(), "small_id".into(), "user_id".into()]),
+            ),
+            (
+                "view_not_empty_null_allowed",
+                Filter::Column {
+                    target: ColumnTarget::Name("model".into()),
+                    predicate: ColumnPredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
+                    null_allowed: true,
+                },
+                Projection::Names(vec!["model".into(), "user_id".into()]),
+            ),
+            (
+                "view_single_hit",
+                Filter::Column {
+                    target: ColumnTarget::Name("model".into()),
+                    predicate: ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(
+                        b"device-model-07-long-suffix",
+                    ))),
+                    null_allowed: false,
+                },
+                Projection::Names(vec!["model".into(), "user_id".into()]),
+            ),
+            (
+                "view_column_eval",
+                Filter::ColumnEval {
+                    target: ColumnTarget::Name("model".into()),
+                    evaluator: Arc::new(ContainsSubstr("model-1")),
+                },
+                Projection::Names(vec!["model".into(), "user_id".into()]),
+            ),
+            (
+                "fixed_small_multi_hit",
+                Filter::Column {
+                    target: ColumnTarget::Name("small_id".into()),
+                    predicate: ColumnPredicate::In(Arc::from([
+                        ScalarValue::Int32(3),
+                        ScalarValue::Int32(17),
+                        ScalarValue::Int32(49),
+                    ])),
+                    null_allowed: false,
+                },
+                Projection::Names(vec!["small_id".into(), "user_id".into()]),
+            ),
+            (
+                "fixed_small_single_hit_null_allowed",
+                Filter::Column {
+                    target: ColumnTarget::Name("small_id".into()),
+                    predicate: ColumnPredicate::Eq(ScalarValue::Int32(21)),
+                    null_allowed: true,
+                },
+                Projection::Names(vec!["small_id".into(), "user_id".into()]),
+            ),
+            (
+                "fixed_wide_multi_hit",
+                Filter::Column {
+                    target: ColumnTarget::Name("wide_id".into()),
+                    predicate: ColumnPredicate::Range {
+                        lower: Some((ScalarValue::Int32(175), false)),
+                        upper: None,
+                    },
+                    null_allowed: false,
+                },
+                Projection::Names(vec!["wide_id".into(), "user_id".into()]),
+            ),
+        ];
+
+        for (name, filter, proj) in filters {
+            let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+            let expected = evaluate_file(
+                &file,
+                &meta,
+                &ReferenceQuery::new()
+                    .with_projection(proj.clone())
+                    .with_filter(filter.clone()),
+            )
+            .unwrap();
+            let dec = FileDecoderBuilder::new(meta)
+                .with_projection(proj)
+                .with_filter(filter)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_batch_size(512)
+                .build()
+                .unwrap();
+            let got = drive_decoder(dec, &file);
+            assert_batches_eq_exact(
+                &got,
+                &expected.batches,
+                &format!("nullable={nullable} case={name}"),
+            );
+            if name == "view_not_empty_joined" {
+                let mut ptrs: Vec<*const u8> = got
+                    .iter()
+                    .flat_map(|b| {
+                        b.column(0)
+                            .as_any()
+                            .downcast_ref::<StringViewArray>()
+                            .unwrap()
+                            .data_buffers()
+                            .iter()
+                            .map(|buf| buf.as_ptr())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                ptrs.sort_unstable();
+                ptrs.dedup();
+                assert_eq!(
+                    ptrs.len(),
+                    1,
+                    "nullable={nullable}: joined Utf8View DictEvalMode::Select must share one dictionary buffer"
+                );
+            }
+        }
+    }
+
+    // Dictionary-to-PLAIN fallback mid-chunk on a FilterAndOutput Utf8View column.
+    let n = 3000usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("text", DataType::Utf8View, true),
+        Field::new("id", DataType::Int64, false),
+    ]));
+    let text: StringViewArray = (0..n)
+        .map(|i| {
+            if i < 1500 {
+                if i % 5 == 0 {
+                    Some(format!("dict-entry-{:02}-payload", i % 10))
+                } else {
+                    Some(String::new())
+                }
+            } else {
+                // Force dictionary overflow into PLAIN pages.
+                Some(format!("unique-plain-value-{i:06}-overflow-padding"))
+            }
+        })
+        .collect();
+    let id: Int64Array = (0..n as i64).collect();
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(text), Arc::new(id)]).unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(true)
+        .set_dictionary_page_size_limit(2048)
+        .set_data_page_row_count_limit(400)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let file = write_par1(&[batch], props);
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let proj = Projection::Names(vec!["text".into(), "id".into()]);
+    let filter = Filter::Column {
+        target: ColumnTarget::Name("text".into()),
+        predicate: ColumnPredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
+        null_allowed: false,
+    };
+    let expected = evaluate_file(
+        &file,
+        &meta,
+        &ReferenceQuery::new()
+            .with_projection(proj.clone())
+            .with_filter(filter.clone()),
+    )
+    .unwrap();
+    let dec = FileDecoderBuilder::new(meta)
+        .with_projection(proj)
+        .with_filter(filter)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_batch_size(512)
+        .build()
+        .unwrap();
+    let got = drive_decoder(dec, &file);
+    assert_batches_eq_exact(&got, &expected.batches, "dict_to_plain_fallback");
+}
+
+/// Multi-filter conjunctions decode trailing filter columns selectively once
+/// earlier filters narrow the window, keeping `LiveColumn::Selected` columns
+/// aligned across `Column`, `ColumnEval`, and `Batch` filters and skipping
+/// untouched pages on trailing columns without decompressing them.
+#[test]
+fn multi_filter_selected_aware_execution_matches_reference_and_skips_pages() {
+    struct ContainsEval(&'static str, bool);
+
+    impl ArrayEvaluator for ContainsEval {
+        fn evaluate(&self, values: &dyn Array) -> par1_format::errors::Result<BooleanArray> {
+            let views = values
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .expect("StringViewArray");
+            Ok(BooleanArray::from_iter((0..views.len()).map(|i| {
+                if views.is_null(i) {
+                    None
+                } else {
+                    let hit = views.value(i).contains(self.0);
+                    Some(if self.1 { !hit } else { hit })
+                }
+            })))
+        }
+    }
+
+    struct IdMatchesMod(i64);
+
+    impl BatchEvaluator for IdMatchesMod {
+        fn evaluate(&self, batch: &RecordBatch) -> par1_format::errors::Result<BooleanArray> {
+            let ids = batch
+                .column_by_name("user_id")
+                .expect("user_id column")
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64Array");
+            let phrases = batch
+                .column_by_name("phrase")
+                .expect("phrase column")
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .expect("StringViewArray");
+            Ok(BooleanArray::from_iter((0..batch.num_rows()).map(|i| {
+                if ids.is_null(i) || phrases.is_null(i) {
+                    None
+                } else {
+                    Some(ids.value(i) % self.0 == 0 && !phrases.value(i).is_empty())
+                }
+            })))
+        }
+    }
+
+    let n = 6000usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("phrase", DataType::Utf8View, true),
+        Field::new("title", DataType::Utf8View, true),
+        Field::new("url", DataType::Utf8View, true),
+        Field::new("user_id", DataType::Int64, false),
+    ]));
+    // ~10% non-empty `phrase`, only 12 rows match `title` containing "Google"
+    // clustered into 2 out of ~15 pages so most `url` pages are completely untouched.
+    let phrase: StringViewArray = (0..n)
+        .map(|i| {
+            if i % 97 == 3 {
+                None
+            } else if i % 10 == 0 {
+                Some(format!("query-term-{:04}-payload-text", i % 120))
+            } else {
+                Some(String::new())
+            }
+        })
+        .collect();
+    let title: StringViewArray = (0..n)
+        .map(|i| {
+            if i % 89 == 1 {
+                None
+            } else if matches!(i, 50 | 70 | 120 | 5100 | 5120 | 5180 | 5240) {
+                Some(format!("Привет Google headline #{i}"))
+            } else {
+                Some(format!("Кириллица обычный заголовок страницы #{i}"))
+            }
+        })
+        .collect();
+    let url: StringViewArray = (0..n)
+        .map(|i| {
+            if i == 70 || i == 5120 {
+                Some(format!("https://www.google.com/search?q={i}"))
+            } else {
+                Some(format!("https://example.org/article/path/{i:06}/details"))
+            }
+        })
+        .collect();
+    let user_id: Int64Array = (0..n as i64).collect();
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(phrase),
+            Arc::new(title),
+            Arc::new(url),
+            Arc::new(user_id),
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(400)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let file = write_par1(&[batch], props);
+
+    // 1. Q22-style 3-filter conjunction in Fixed order:
+    //    `phrase <> ''` (PlainEvalMode::Select -> LiveColumn::Selected)
+    //    -> `title LIKE '%Google%'` (Selected-aware ColumnEval, keeps Selected)
+    //    -> `url NOT LIKE '%google%'` (Selected-aware ColumnEval, skips untouched pages).
+    let proj = Projection::Names(vec![
+        "phrase".into(),
+        "title".into(),
+        "url".into(),
+        "user_id".into(),
+    ]);
+    let f_phrase = Filter::Column {
+        target: ColumnTarget::Name("phrase".into()),
+        predicate: ColumnPredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
+        null_allowed: false,
+    };
+    let f_title = Filter::ColumnEval {
+        target: ColumnTarget::Name("title".into()),
+        evaluator: Arc::new(ContainsEval("Google", false)),
+    };
+    let f_url = Filter::ColumnEval {
+        target: ColumnTarget::Name("url".into()),
+        evaluator: Arc::new(ContainsEval("google", true)),
+    };
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let expected = evaluate_file(
+        &file,
+        &meta,
+        &ReferenceQuery::new()
+            .with_projection(proj.clone())
+            .with_filter(f_phrase.clone())
+            .with_filter(f_title.clone())
+            .with_filter(f_url.clone()),
+    )
+    .unwrap();
+    let dec = FileDecoderBuilder::new(meta)
+        .with_projection(proj.clone())
+        .with_filter(f_phrase.clone())
+        .with_filter(f_title.clone())
+        .with_filter(f_url.clone())
+        .with_filter_order(FilterOrder::Fixed)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_batch_size(512)
+        .build()
+        .unwrap();
+    let (got, metrics) = drive_decoder_with_metrics(dec, &file);
+    assert_batches_eq_exact(&got, &expected.batches, "q22_fixed_selected_aware");
+    assert!(
+        metrics.pages_skipped > 0,
+        "expected untouched url pages to be skipped without decompression"
+    );
+
+    // 2. Repeated filter on the SAME Selected column + Batch filter referencing
+    //    both a Selected column (`phrase`) and an undecoded column (`user_id`).
+    let f_phrase2 = Filter::Column {
+        target: ColumnTarget::Name("phrase".into()),
+        predicate: ColumnPredicate::StartsWith(Bytes::from_static(b"query-term-00")),
+        null_allowed: false,
+    };
+    let f_batch = Filter::Batch {
+        projection: Projection::Names(vec!["user_id".into(), "phrase".into()]),
+        evaluator: Arc::new(IdMatchesMod(20)),
+    };
+    let meta2 = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let expected2 = evaluate_file(
+        &file,
+        &meta2,
+        &ReferenceQuery::new()
+            .with_projection(proj.clone())
+            .with_filter(f_phrase.clone())
+            .with_filter(f_phrase2.clone())
+            .with_filter(f_batch.clone()),
+    )
+    .unwrap();
+    let dec2 = FileDecoderBuilder::new(meta2)
+        .with_projection(proj)
+        .with_filter(f_phrase)
+        .with_filter(f_phrase2)
+        .with_filter(f_batch)
+        .with_filter_order(FilterOrder::Fixed)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_batch_size(512)
+        .build()
+        .unwrap();
+    let got2 = drive_decoder(dec2, &file);
+    assert_batches_eq_exact(&got2, &expected2.batches, "repeated_selected_and_batch");
+}
+
+#[test]
+fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
+    let n = 8000usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("phrase", DataType::Utf8View, true),
+        Field::new("title", DataType::Utf8View, true),
+        Field::new("url", DataType::Utf8View, true),
+        Field::new("gate", DataType::Int32, false),
+    ]));
+
+    let phrase: StringViewArray = (0..n)
+        .map(|i| {
+            if i % 101 == 7 {
+                None
+            } else if i % 8 == 0 {
+                Some(format!("search-phrase-{i:05}-padding-text"))
+            } else {
+                Some(String::new())
+            }
+        })
+        .collect();
+    let title: StringViewArray = (0..n)
+        .map(|i| {
+            if i % 113 == 5 {
+                None
+            } else if matches!(i, 40 | 80 | 120 | 7120 | 7160 | 7200) {
+                Some(format!("Привет Google headline #{i} with extra text"))
+            } else {
+                Some(format!("Кириллица обычный заголовок страницы #{i:06}"))
+            }
+        })
+        .collect();
+    let url: StringViewArray = (0..n)
+        .map(|i| {
+            if i % 131 == 9 {
+                None
+            } else if matches!(i, 80 | 512 | 2500 | 7120 | 7900) {
+                Some(format!(
+                    "https://www.google.com/search?q=par1&row={i:06}&pad=0123456789abcdef"
+                ))
+            } else {
+                // Include >= 128B URLs too so masked-prefix UTF-8 validation runs.
+                Some(format!(
+                    "https://example.org/long/article/path/{i:06}/segment/{}",
+                    "x".repeat(if i % 5 == 0 { 110 } else { 40 })
+                ))
+            }
+        })
+        .collect();
+    let gate: Int32Array = (0..n as i32)
+        .map(|i| i32::from((500..540).contains(&i)))
+        .collect();
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(phrase),
+            Arc::new(title),
+            Arc::new(url),
+            Arc::new(gate),
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(400)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let file = write_par1(&[batch], props);
+
+    // 1. Sparse URL LIKE '%google%' (FilterAndOutput): matches reference and
+    //    direct-packs surviving >12B URLs into tiny buffers (< 16 KiB total)
+    //    instead of pinning ~20 x 50 KiB page buffers.
+    let f_url_google = Filter::Column {
+        target: ColumnTarget::Name("url".into()),
+        predicate: ColumnPredicate::Like {
+            pattern: Bytes::from_static(b"%google%"),
+            escape: Some(b'\\'),
+            negated: false,
+        },
+        null_allowed: false,
+    };
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let expected = evaluate_file(
+        &file,
+        &meta,
+        &ReferenceQuery::new()
+            .with_projection(Projection::names(["url"]))
+            .with_filter(f_url_google.clone()),
+    )
+    .unwrap();
+    let dec = FileDecoderBuilder::new(meta)
+        .with_projection(Projection::names(["url"]))
+        .with_filter(f_url_google.clone())
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_batch_size(2048)
+        .build()
+        .unwrap();
+    let got = drive_decoder(dec, &file);
+    assert_batches_eq_exact(&got, &expected.batches, "sparse_url_like_google");
+    let mut retained_url_bytes = 0usize;
+    for b in &got {
+        let sv = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        for buf in sv.data_buffers().iter() {
+            retained_url_bytes += buf.len();
+        }
+    }
+    assert!(
+        retained_url_bytes < 16 * 1024,
+        "expected sparse URL LIKE survivors to direct-pack into < 16 KiB, retained {retained_url_bytes} bytes"
+    );
+
+    // 2. Consume-only (filter column not projected) + null_allowed = true.
+    let f_url_not_google_null = Filter::Column {
+        target: ColumnTarget::Name("url".into()),
+        predicate: ColumnPredicate::Like {
+            pattern: Bytes::from_static(b"%google%"),
+            escape: Some(b'\\'),
+            negated: true,
+        },
+        null_allowed: true,
+    };
+    let meta_c = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let expected_c = evaluate_file(
+        &file,
+        &meta_c,
+        &ReferenceQuery::new()
+            .with_projection(Projection::names(["gate"]))
+            .with_filter(f_url_not_google_null.clone()),
+    )
+    .unwrap();
+    let dec_c = FileDecoderBuilder::new(meta_c)
+        .with_projection(Projection::names(["gate"]))
+        .with_filter(f_url_not_google_null)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_batch_size(1024)
+        .build()
+        .unwrap();
+    let got_c = drive_decoder(dec_c, &file);
+    assert_batches_eq_exact(&got_c, &expected_c.batches, "consume_only_not_like_null");
+
+    // 3. Q22-style 3-filter first-class LIKE conjunction:
+    //    `phrase <> ''` -> `title LIKE '%Google%'` -> `url NOT LIKE '%google%'`
+    //    in both Fixed and Adaptive orders, skipping untouched url pages.
+    let f_phrase = Filter::Column {
+        target: ColumnTarget::Name("phrase".into()),
+        predicate: ColumnPredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
+        null_allowed: false,
+    };
+    let f_title = Filter::Column {
+        target: ColumnTarget::Name("title".into()),
+        predicate: ColumnPredicate::Like {
+            pattern: Bytes::from_static(b"%Google%"),
+            escape: Some(b'\\'),
+            negated: false,
+        },
+        null_allowed: false,
+    };
+    let f_url_not = Filter::Column {
+        target: ColumnTarget::Name("url".into()),
+        predicate: ColumnPredicate::Like {
+            pattern: Bytes::from_static(b"%google%"),
+            escape: Some(b'\\'),
+            negated: true,
+        },
+        null_allowed: false,
+    };
+    let proj_all = Projection::names(["phrase", "title", "url", "gate"]);
+    for order in [FilterOrder::Fixed, FilterOrder::Adaptive] {
+        let meta_q22 = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let exp_q22 = evaluate_file(
+            &file,
+            &meta_q22,
+            &ReferenceQuery::new()
+                .with_projection(proj_all.clone())
+                .with_filter(f_phrase.clone())
+                .with_filter(f_title.clone())
+                .with_filter(f_url_not.clone()),
+        )
+        .unwrap();
+        let dec_q22 = FileDecoderBuilder::new(meta_q22)
+            .with_projection(proj_all.clone())
+            .with_filter(f_phrase.clone())
+            .with_filter(f_title.clone())
+            .with_filter(f_url_not.clone())
+            .with_filter_order(order)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_batch_size(512)
+            .build()
+            .unwrap();
+        let (got_q22, metrics_q22) = drive_decoder_with_metrics(dec_q22, &file);
+        assert_batches_eq_exact(&got_q22, &exp_q22.batches, &format!("q22_{order:?}"));
+        assert!(
+            metrics_q22.pages_skipped > 0,
+            "order={order:?}: expected untouched pages to skip without decompression"
+        );
+    }
+
+    // 4. Clustered (>= 16 consecutive selected rows) narrowed selection into
+    //    PLAIN Contains filter (`gate == 1` selects 500..540).
+    let f_gate = Filter::Column {
+        target: ColumnTarget::Name("gate".into()),
+        predicate: ColumnPredicate::Eq(ScalarValue::Int32(1)),
+        null_allowed: false,
+    };
+    let meta_cl = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let exp_cl = evaluate_file(
+        &file,
+        &meta_cl,
+        &ReferenceQuery::new()
+            .with_projection(Projection::names(["url", "gate"]))
+            .with_filter(f_gate.clone())
+            .with_filter(f_url_google.clone()),
+    )
+    .unwrap();
+    let dec_cl = FileDecoderBuilder::new(meta_cl)
+        .with_projection(Projection::names(["url", "gate"]))
+        .with_filter(f_gate)
+        .with_filter(f_url_google.clone())
+        .with_filter_order(FilterOrder::Fixed)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_batch_size(1024)
+        .build()
+        .unwrap();
+    let got_cl = drive_decoder(dec_cl, &file);
+    assert_batches_eq_exact(&got_cl, &exp_cl.batches, "clustered_selected_plain_like");
+
+    // 5. Strict UTF-8 validation vs unselected invalid UTF-8 skip vs BinaryView
+    //    vs Utf8Mode::Replace.
+    let bin_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("raw", DataType::BinaryView, false),
+    ]));
+    let bin_batch = RecordBatch::try_new(
+        bin_schema,
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2])),
+            Arc::new(BinaryViewArray::from(vec![
+                b"https://www.google.com/valid".as_slice(),
+                b"bad_\xff_utf8_no_match".as_slice(),
+                b"https://example.org/ok".as_slice(),
+            ])),
+        ],
+    )
+    .unwrap();
+    let bin_file = write_par1(
+        &[bin_batch],
+        WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .build(),
+    );
+    let utf8_target = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("raw", DataType::Utf8View, false),
+    ]));
+    let f_raw_google = Filter::Column {
+        target: ColumnTarget::Name("raw".into()),
+        predicate: ColumnPredicate::Contains(Bytes::from_static(b"google")),
+        null_allowed: false,
+    };
+
+    // 5a. Strict Utf8View on all rows MUST fail on row 1's invalid UTF-8 even
+    //     though row 1 does not match "google".
+    let meta_strict = ReaderMetadata::open(&bin_file, OpenConfig::default())
+        .unwrap()
+        .with_requested_schema(utf8_target.clone())
+        .unwrap();
+    let strict_res: Result<Vec<RecordBatch>> = FileDecoderBuilder::new(meta_strict)
+        .with_filter(f_raw_google.clone())
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .build_reader(bin_file.clone())
+        .unwrap()
+        .collect();
+    assert!(
+        strict_res.is_err(),
+        "Strict Utf8View must fail on invalid UTF-8 in non-matching active row"
+    );
+
+    // 5b. Narrowed selection (`id != 1`) drops row 1 before evaluating `raw`,
+    //     so Strict Utf8View succeeds without validating unselected row 1.
+    let meta_narrow = ReaderMetadata::open(&bin_file, OpenConfig::default())
+        .unwrap()
+        .with_requested_schema(utf8_target.clone())
+        .unwrap();
+    let narrow_batches: Vec<RecordBatch> = FileDecoderBuilder::new(meta_narrow)
+        .with_filter(Filter::Column {
+            target: ColumnTarget::Name("id".into()),
+            predicate: ColumnPredicate::NotEq(ScalarValue::Int32(1)),
+            null_allowed: false,
+        })
+        .with_filter(f_raw_google.clone())
+        .with_filter_order(FilterOrder::Fixed)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .build_reader(bin_file.clone())
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        narrow_batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        1
+    );
+
+    // 5c. BinaryView succeeds on all rows including invalid UTF-8 row 1.
+    let meta_bin = ReaderMetadata::open(&bin_file, OpenConfig::default()).unwrap();
+    let bin_batches: Vec<RecordBatch> = FileDecoderBuilder::new(meta_bin)
+        .with_filter(f_raw_google.clone())
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .build_reader(bin_file.clone())
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        bin_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        1
+    );
+
+    // 5d. Utf8Mode::Replace succeeds on all rows and matches replacement char.
+    let mut cfg_rep = OpenConfig::default();
+    cfg_rep.schema.utf8_mode = Utf8Mode::Replace;
+    let meta_rep = ReaderMetadata::open(&bin_file, cfg_rep)
+        .unwrap()
+        .with_requested_schema(utf8_target)
+        .unwrap();
+    let rep_batches: Vec<RecordBatch> = FileDecoderBuilder::new(meta_rep)
+        .with_filter(Filter::Column {
+            target: ColumnTarget::Name("raw".into()),
+            predicate: ColumnPredicate::Contains(Bytes::from_static("\u{FFFD}".as_bytes())),
+            null_allowed: false,
+        })
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .build_reader(bin_file)
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        rep_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        1
+    );
 }
