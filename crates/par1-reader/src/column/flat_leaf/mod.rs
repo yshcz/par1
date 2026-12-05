@@ -12,8 +12,8 @@ mod select;
 mod tests;
 mod tiled_views;
 
-pub(super) use dict_eval::DictEvalState;
 pub(crate) use dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome};
+pub(super) use dict_eval::{DictEvalState, DictLookup, DictSelectCtx, eval_select_dict_rows};
 pub(super) use null_leaf::NullFlatLeaf;
 
 use par1_format::errors::{ParquetError, Result};

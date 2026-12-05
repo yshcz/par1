@@ -16,6 +16,7 @@ use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::spread_in_place;
 use par1_kernel::utf8::{validate_masked_u32, validate_run};
 
+use super::super::flat_leaf::{DictLookup, DictSelectCtx, eval_select_dict_rows};
 use super::super::page::{PageBuffer, PagePool, pooled_bytes};
 use super::super::value::{
     ByteValues, DictEmit, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage, Slots,
@@ -881,5 +882,51 @@ impl ValueDecoder for Views {
             }
         };
         Ok(SelectPage::Handled { consumed_rows })
+    }
+
+    fn supports_dict_select(&self) -> bool {
+        true
+    }
+
+    fn eval_select_dict_page<'a>(
+        &mut self,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        ctx: &mut DictSelectCtx<'_, '_>,
+    ) -> Result<bool> {
+        struct ShiftedViews<'a> {
+            views: &'a [u128],
+            shift_hi: u128,
+        }
+
+        impl DictLookup for ShiftedViews<'_> {
+            type Out = u128;
+
+            #[inline(always)]
+            fn len(&self) -> usize {
+                self.views.len()
+            }
+
+            #[inline(always)]
+            unsafe fn get_unchecked(&self, k: u32) -> u128 {
+                // SAFETY: as the caller guarantees
+                let v = *unsafe { self.views.get_unchecked(k as usize) };
+                if v as u32 > 12 { v + self.shift_hi } else { v }
+            }
+        }
+
+        let Values::Encoded(Indices { indices, dict }) = values else {
+            return Ok(false);
+        };
+        let shift = self.dict_buffers(dict)?;
+        if shift == 0 || dict.buffers().is_empty() {
+            eval_select_dict_rows(indices, dict.views(), &mut self.views, ctx)?;
+        } else {
+            let shifted = ShiftedViews {
+                views: dict.views(),
+                shift_hi: u128::from(shift) << 64,
+            };
+            eval_select_dict_rows(indices, &shifted, &mut self.views, ctx)?;
+        }
+        Ok(true)
     }
 }

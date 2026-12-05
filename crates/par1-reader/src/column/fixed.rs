@@ -30,6 +30,7 @@ use par1_kernel::spread::spread_in_place;
 #[cfg(target_endian = "little")]
 use par1_kernel::validity::compact_copy_into;
 
+use super::flat_leaf::{DictSelectCtx, eval_select_dict_rows};
 use super::page::PageBuffer;
 use super::value::{
     Batch, ByteValues, DictionaryCtx, FlbaValues, Indices, IntValues, Lossy, Never, PageCtx,
@@ -1457,6 +1458,25 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
             }
             Values::Other(_) => Ok(SelectPage::Fallback),
         }
+    }
+
+    fn supports_dict_select(&self) -> bool {
+        true
+    }
+
+    fn eval_select_dict_page<'a>(
+        &mut self,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        ctx: &mut DictSelectCtx<'_, '_>,
+    ) -> Result<bool> {
+        let Values::Encoded(Indices { indices, dict }) = values else {
+            return Ok(false);
+        };
+        if dict.lossy.is_some() {
+            return Ok(false);
+        }
+        eval_select_dict_rows(indices, dict.values.as_slice(), &mut self.values, ctx)?;
+        Ok(true)
     }
 }
 
