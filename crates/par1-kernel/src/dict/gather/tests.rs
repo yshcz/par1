@@ -936,7 +936,16 @@ fn select_dict_dense_matches_reference_across_widths_densities_and_offsets() {
 
     // Cover every bit width 0..=32, mixed RLE + bit-packed runs, sparse/dense
     // transitions, tail slop (exact end of stream with 0 slop), and unaligned offsets.
-    for bit_width in 0u8..=32 {
+    let widths = or_miri(
+        (0u8..=32).collect::<Vec<_>>(),
+        vec![0, 1, 2, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32],
+    );
+    let densities = or_miri(&[0u8, 2, 10, 25, 55, 100][..], &[0u8, 10, 55, 100][..]);
+    let offsets = or_miri(
+        &[0usize, 1, 7, 19, 63, 64, 71][..],
+        &[0usize, 7, 63, 64][..],
+    );
+    for bit_width in widths {
         let dict_len = if bit_width == 0 {
             1usize
         } else {
@@ -961,8 +970,8 @@ fn select_dict_dense_matches_reference_across_widths_densities_and_offsets() {
         let mut encoded = Vec::new();
         encode_hybrid(&keys, bit_width, &mut encoded).unwrap();
 
-        for density in [0u8, 2, 10, 25, 55, 100] {
-            for bit_offset in [0usize, 1, 7, 19, 63, 64, 71] {
+        for &density in densities {
+            for &bit_offset in offsets {
                 let mask_words = make_mask(&mut rng, bit_offset + keys.len(), density, 1);
                 let expected = reference_select(&keys, &dict, &mask_words, bit_offset, keys.len());
                 let mut dec = HybridDecoder::new(&encoded, bit_width).unwrap();
