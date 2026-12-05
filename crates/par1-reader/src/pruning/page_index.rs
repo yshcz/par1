@@ -22,8 +22,7 @@ use par1_format::types::BoundaryOrder;
 use par1_ir::column::Int256;
 
 use crate::filter::compile::{
-    BytesPred, CompiledColumnPredicate, CompiledFilter, CompiledFilters, F16, FloatPred, OrdPred,
-    TypedPredicate,
+    BytesPred, CompiledColumnPredicate, CompiledFilters, F16, FloatPred, OrdPred, TypedPredicate,
 };
 use crate::metadata::validate::{
     ValidatedOffsetIndex, chunk_range, pad_range, validate_column_index, validate_offset_index,
@@ -109,35 +108,19 @@ pub(crate) fn eval_page_index_with_provider(
     // Group active predicates by Parquet leaf index, distinguishing static
     // predicates from dynamic snapshots so `by_dynamic` is exact.
     let mut static_by_leaf: BTreeMap<usize, Vec<CompiledColumnPredicate>> = BTreeMap::new();
-    let mut dynamic_by_leaf: BTreeMap<usize, Vec<CompiledColumnPredicate>> = BTreeMap::new();
+    for compiled in compiled_filters.merged_static(skip_filter) {
+        static_by_leaf
+            .entry(compiled.target.leaf)
+            .or_default()
+            .push(compiled);
+    }
 
-    for cf in compiled_filters.filters() {
-        if skip_filter.get(cf.id()).copied().unwrap_or(false) {
-            continue;
-        }
-        match cf {
-            CompiledFilter::Column { compiled, .. } => {
-                let entry = static_by_leaf.entry(compiled.target.leaf).or_default();
-                if let Some(last) = entry.last_mut()
-                    && let Some(merged) = last.intersect(compiled)
-                {
-                    *last = merged;
-                } else {
-                    entry.push(compiled.clone());
-                }
-            }
-            CompiledFilter::DynamicColumn { target, source, .. } => {
-                if let Some(pred) = source.current()
-                    && let Ok(Some(compiled)) = cf.compile_dynamic_snapshot(Some(&pred))
-                {
-                    dynamic_by_leaf
-                        .entry(target.leaf)
-                        .or_default()
-                        .push(compiled);
-                }
-            }
-            CompiledFilter::ColumnEval { .. } | CompiledFilter::Batch { .. } => {}
-        }
+    let mut dynamic_by_leaf: BTreeMap<usize, Vec<CompiledColumnPredicate>> = BTreeMap::new();
+    for compiled in compiled_filters.dynamic_snapshots(skip_filter) {
+        dynamic_by_leaf
+            .entry(compiled.target.leaf)
+            .or_default()
+            .push(compiled);
     }
 
     let mut candidate_leaves: Vec<usize> = static_by_leaf
@@ -418,7 +401,12 @@ fn is_binary_search_candidate(pred: &CompiledColumnPredicate) -> bool {
             BytesPred::Eq(_) => caps.can_prune_stats_eq,
             BytesPred::Range { .. } | BytesPred::StartsWith(_) => true,
             BytesPred::In(set) => caps.can_prune_stats_eq && set.len() <= MAX_BINARY_SEARCH_IN_LEN,
-            BytesPred::NotEq(_) | BytesPred::NotIn(_) | BytesPred::EndsWith(_) => false,
+            BytesPred::NotEq(_)
+            | BytesPred::NotIn(_)
+            | BytesPred::EndsWith(_)
+            | BytesPred::Contains(_)
+            | BytesPred::NotContains(_)
+            | BytesPred::Like(_) => false,
         },
         TypedPredicate::AlwaysTrue
         | TypedPredicate::AlwaysFalse
@@ -730,7 +718,12 @@ pub(super) fn try_eval_predicate_binary_search(
                             cmp,
                         ));
                     }
-                    BytesPred::NotEq(_) | BytesPred::NotIn(_) | BytesPred::EndsWith(_) => {
+                    BytesPred::NotEq(_)
+                    | BytesPred::NotIn(_)
+                    | BytesPred::EndsWith(_)
+                    | BytesPred::Contains(_)
+                    | BytesPred::NotContains(_)
+                    | BytesPred::Like(_) => {
                         return None;
                     }
                 }

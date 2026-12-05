@@ -8,6 +8,9 @@ use super::super::{ColumnPredicate, ScalarValue};
 use super::bind::{bind_bound, null_fold_empty, null_fold_no_points, null_fold_non_null_tautology};
 use super::{F16, FloatPred, TypedPredicate};
 
+// ---------------------------------------------------------------------------
+// Float16 / Float32 / Float64 binding (SQL float semantics, exact f16/f32 rounding)
+
 fn scalar_as_f64(s: &ScalarValue) -> Result<f64> {
     match s {
         ScalarValue::Float32(v) => Ok(f64::from(*v)),
@@ -234,11 +237,14 @@ pub(super) fn bind_float16(
                 TypedPredicate::Float16,
             ))
         }
-        ColumnPredicate::StartsWith(_) | ColumnPredicate::EndsWith(_) => {
-            Err(ParquetError::InvalidInput(
-                "StartsWith/EndsWith is only valid on string or binary columns".to_string(),
-            ))
-        }
+        ColumnPredicate::StartsWith(_)
+        | ColumnPredicate::EndsWith(_)
+        | ColumnPredicate::Contains(_)
+        | ColumnPredicate::NotContains(_)
+        | ColumnPredicate::Like { .. } => Err(ParquetError::InvalidInput(
+            "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
+                .to_string(),
+        )),
         ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
     }
 }
@@ -378,11 +384,14 @@ pub(super) fn bind_float32(
                 TypedPredicate::Float32,
             ))
         }
-        ColumnPredicate::StartsWith(_) | ColumnPredicate::EndsWith(_) => {
-            Err(ParquetError::InvalidInput(
-                "StartsWith/EndsWith is only valid on string or binary columns".to_string(),
-            ))
-        }
+        ColumnPredicate::StartsWith(_)
+        | ColumnPredicate::EndsWith(_)
+        | ColumnPredicate::Contains(_)
+        | ColumnPredicate::NotContains(_)
+        | ColumnPredicate::Like { .. } => Err(ParquetError::InvalidInput(
+            "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
+                .to_string(),
+        )),
         ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
     }
 }
@@ -462,14 +471,14 @@ pub(super) fn bind_float64(
                 TypedPredicate::Float64,
             ))
         }
-        ColumnPredicate::StartsWith(_) | ColumnPredicate::EndsWith(_) => {
-            Err(ParquetError::InvalidInput(
-                "StartsWith/EndsWith is only valid on string or binary columns".to_string(),
-            ))
-        }
+        ColumnPredicate::StartsWith(_)
+        | ColumnPredicate::EndsWith(_)
+        | ColumnPredicate::Contains(_)
+        | ColumnPredicate::NotContains(_)
+        | ColumnPredicate::Like { .. } => Err(ParquetError::InvalidInput(
+            "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
+                .to_string(),
+        )),
         ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Decimal32 / 64 / 128 / 256 binding (Int32/64/128 + signed BE Bytes, b"" == 0)

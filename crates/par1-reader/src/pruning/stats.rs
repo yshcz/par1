@@ -537,6 +537,9 @@ fn eval_bytes_non_null(
             }
             (true, true)
         }
-        BytesPred::EndsWith(_) => (true, true),
+        BytesPred::EndsWith(_)
+        | BytesPred::Contains(_)
+        | BytesPred::NotContains(_)
+        | BytesPred::Like(_) => (true, true),
     }
 }

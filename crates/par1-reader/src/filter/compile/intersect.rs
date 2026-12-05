@@ -4,7 +4,9 @@
 use par1_ir::column::Int256;
 
 use super::bind::{null_fold_empty, null_fold_non_null_tautology};
-use super::{CompiledColumnPredicate, OrdPred, PruningCapabilities, TypedPredicate};
+use super::{
+    CompiledColumnPredicate, OrdPred, PruningCapabilities, ResolvedTarget, TypedPredicate,
+};
 
 impl CompiledColumnPredicate {
     /// Conjunction (`self AND other`) of two predicates on the **same leaf**,
@@ -127,7 +129,19 @@ impl CompiledColumnPredicate {
 
         None
     }
+
+    fn folded(target: ResolvedTarget, predicate: TypedPredicate, null_allowed: bool) -> Self {
+        Self {
+            target,
+            predicate,
+            null_allowed,
+            capabilities: PruningCapabilities::NONE,
+        }
+    }
 }
+
+// ---------------------------------------------------------------------------
+// Same-column discrete OrdPred intersection
 
 enum OrdMerge<T> {
     Empty,
