@@ -893,6 +893,181 @@ fn v2_num_nulls_and_uncompressed_v2_decompression_metrics() {
 }
 
 #[test]
+fn decompressing_page_fills_recycles_and_verifies_crc() {
+    let pool = PagePool::with_limits(4, 4 << 20);
+    let values: Vec<i32> = (0..20_000i32)
+        .map(|i| i.wrapping_mul(31) ^ 0x5A5A)
+        .collect();
+    let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    for (codec, codec_id) in [
+        (Compression::SNAPPY, CompressionCodec::SNAPPY),
+        (Compression::LZ4_RAW, CompressionCodec::LZ4_RAW),
+        (
+            Compression::ZSTD(Default::default()),
+            CompressionCodec::ZSTD,
+        ),
+    ] {
+        let mut body = Vec::new();
+        Compressor::try_new(codec)
+            .unwrap()
+            .unwrap()
+            .compress(&raw, &mut body)
+            .unwrap();
+        let crc = crc32fast::hash(&body);
+
+        let mut page_bytes = Vec::new();
+        write_data_page_v1_header(
+            &mut page_bytes,
+            &DataPageV1Header {
+                uncompressed_size: raw.len(),
+                compressed_size: body.len(),
+                crc: Some(crc),
+                num_values: values.len() as u32,
+                encoding: Encoding::PLAIN,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            },
+        )
+        .unwrap();
+        page_bytes.extend_from_slice(&body);
+
+        // 1. Fresh allocation: incremental fill + early drop recycles buffer.
+        let mut p = Pages::new(
+            Bytes::from(page_bytes.clone()),
+            0,
+            values.len() as u64,
+            Decompressor::try_new(codec_id).unwrap(),
+            1 << 20,
+            true,
+        )
+        .with_page_pool(Arc::clone(&pool));
+        let Some(Page::Data(h)) = p.next().unwrap() else {
+            panic!("expected data page");
+        };
+        assert!(p.supports_streaming(&h.body));
+        let mut page = p.begin_decompress(&h.body).unwrap().unwrap();
+        let got = p.fill_decompressing_to(&mut page, 4096).unwrap();
+        assert!(got >= 4096);
+        assert_eq!(&page.avail()[..got], &raw[..got]);
+        drop(page);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(p.take_metrics().pages_decompressed, 1);
+
+        // 2. Pooled buffer reuse: finish + seal into PageBuffer matches raw.
+        let mut p2 = Pages::new(
+            Bytes::from(page_bytes.clone()),
+            0,
+            values.len() as u64,
+            Decompressor::try_new(codec_id).unwrap(),
+            1 << 20,
+            true,
+        )
+        .with_page_pool(Arc::clone(&pool));
+        let Some(Page::Data(h2)) = p2.next().unwrap() else {
+            panic!("expected data page");
+        };
+        let mut page2 = p2.begin_decompress(&h2.body).unwrap().unwrap();
+        p2.finish_decompressing(&mut page2).unwrap();
+        let sealed = page2.into_page_buffer().unwrap();
+        assert_eq!(sealed.as_slice(), raw.as_slice());
+        drop(sealed);
+        assert_eq!(pool.len(), 1);
+
+        // 3. CRC mismatch rejected before allocating or filling.
+        let mut bad_bytes = page_bytes;
+        *bad_bytes.last_mut().unwrap() ^= 0x01;
+        let mut p_bad = Pages::new(
+            Bytes::from(bad_bytes),
+            0,
+            values.len() as u64,
+            Decompressor::try_new(codec_id).unwrap(),
+            1 << 20,
+            true,
+        )
+        .with_page_pool(Arc::clone(&pool));
+        let Some(Page::Data(h_bad)) = p_bad.next().unwrap() else {
+            panic!("expected data page");
+        };
+        assert!(matches!(
+            p_bad.begin_decompress(&h_bad.body),
+            Err(ParquetError::ChecksumMismatch { .. })
+        ));
+
+        // 4. Once `fill_decompressing_to` fails (including on a fresh buffer where
+        // LZ4_RAW/ZSTD partially write before failing), `avail()` stays
+        // in-bounds and subsequent fill/seal calls fail cleanly.
+        let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut fail_raw = Vec::with_capacity(300 << 10);
+        while fail_raw.len() < 300 << 10 {
+            fail_raw.extend_from_slice(b"page-stream-corruption-test-");
+            for _ in 0..2 {
+                rng_state = rng_state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                fail_raw.extend_from_slice(&rng_state.to_le_bytes());
+            }
+        }
+        fail_raw.truncate(300 << 10);
+        let mut corrupt_body = Vec::new();
+        Compressor::try_new(codec)
+            .unwrap()
+            .unwrap()
+            .compress(&fail_raw, &mut corrupt_body)
+            .unwrap();
+        if codec_id == CompressionCodec::ZSTD {
+            let at = corrupt_body.len() - 32;
+            for b in &mut corrupt_body[at..at + 16] {
+                *b ^= 0xFF;
+            }
+        } else {
+            corrupt_body.truncate(corrupt_body.len() - 8);
+        }
+        let fail_num_values = (fail_raw.len() / 4) as u32;
+        let mut bad_page = Vec::new();
+        write_data_page_v1_header(
+            &mut bad_page,
+            &DataPageV1Header {
+                uncompressed_size: fail_raw.len(),
+                compressed_size: corrupt_body.len(),
+                crc: None,
+                num_values: fail_num_values,
+                encoding: Encoding::PLAIN,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            },
+        )
+        .unwrap();
+        bad_page.extend_from_slice(&corrupt_body);
+        // Fresh pool so `!wholly_init` exercises `avail()` bounds on Err.
+        let fresh_pool = PagePool::for_columns(1);
+        let mut p_fail = Pages::new(
+            Bytes::from(bad_page),
+            0,
+            u64::from(fail_num_values),
+            Decompressor::try_new(codec_id).unwrap(),
+            1 << 20,
+            false,
+        )
+        .with_page_pool(fresh_pool);
+        let Some(Page::Data(h_fail)) = p_fail.next().unwrap() else {
+            panic!("expected data page");
+        };
+        let mut page_fail = p_fail.begin_decompress(&h_fail.body).unwrap().unwrap();
+        let before = p_fail.fill_decompressing_to(&mut page_fail, 4096).unwrap();
+        assert!(before >= 4096 && before < fail_raw.len());
+        assert!(p_fail.finish_decompressing(&mut page_fail).is_err());
+        assert!(page_fail.is_failed());
+        assert_eq!(page_fail.avail_len(), before);
+        assert_eq!(page_fail.avail(), &fail_raw[..before]);
+        assert!(p_fail.fill_decompressing_to(&mut page_fail, 4096).is_err());
+        assert!(page_fail.into_page_buffer().is_err());
+    }
+}
+
+#[test]
 fn pinned_slice_drops_dependent_before_owner_on_normal_and_error_paths() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

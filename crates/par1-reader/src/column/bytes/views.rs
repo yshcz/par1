@@ -25,6 +25,34 @@ use super::{
     KEPT_ROOM, MAX_BUILT_BYTES, any_long, fit, page_supply, rows_taken, skip_values, takes_one,
 };
 
+/// Reservation token tying a pre-reserved view buffer slot (`index`) to its
+/// eventual [`Views::finish_pending_page_buffer`] registration after tiled
+/// zero-copy streaming completes.
+///
+/// While a [`PendingViewBuffer`] is live, the caller emits views referencing
+/// [`Self::index`], records any long (`> 12B`) views via [`Self::record_long`],
+/// and passes the token to [`Views::finish_pending_page_buffer`] once the
+/// stream is sealed into a [`PageBuffer`].
+#[must_use = "pass PendingViewBuffer to Views::finish_pending_page_buffer after sealing"]
+pub(in super::super) struct PendingViewBuffer {
+    index: u32,
+    any_long: bool,
+}
+
+impl PendingViewBuffer {
+    /// Buffer index reserved for views emitted before the page buffer is sealed.
+    #[inline]
+    pub(in super::super) fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// Marks whether a long (`> 12B`) view referencing this buffer was emitted.
+    #[inline]
+    pub(in super::super) fn record_long(&mut self, long: bool) {
+        self.any_long |= long;
+    }
+}
+
 /// Byte arrays as views (`Utf8View` with `utf8`, `BinaryView`): values of
 /// more than 12 bytes point into the page buffers, and into the dictionary
 /// page. The array keeps a buffer only if a value points into it.
@@ -147,6 +175,57 @@ impl Views {
         Ok(())
     }
 
+    /// Whether this view decoder validates UTF-8.
+    #[inline]
+    pub(in super::super) fn is_utf8(&self) -> bool {
+        self.utf8
+    }
+
+    /// Direct mutable access to the view array for tiled in-place decoding.
+    #[inline]
+    pub(in super::super) fn views_mut(&mut self) -> &mut Vec<u128> {
+        &mut self.views
+    }
+
+    /// Reserves the buffer index that a tiled zero-copy page stream will
+    /// occupy once sealed, returning a [`PendingViewBuffer`] token.
+    #[inline]
+    pub(in super::super) fn begin_pending_page_buffer(&self) -> Result<PendingViewBuffer> {
+        Ok(PendingViewBuffer {
+            index: self.next_buffer()?,
+            any_long: false,
+        })
+    }
+
+    /// Commits a sealed [`PageBuffer`] for `pending` after tiled streaming
+    /// finishes writing all bytes into it.
+    ///
+    /// Registers `buffer` only when `pending` recorded a long view, verifying
+    /// that its assigned slot matches `pending.index()`. Returns whether the
+    /// buffer was registered.
+    pub(in super::super) fn finish_pending_page_buffer(
+        &mut self,
+        pending: PendingViewBuffer,
+        page_id: u64,
+        buffer: &PageBuffer,
+        keep: bool,
+    ) -> Result<bool> {
+        if !pending.any_long {
+            return Ok(false);
+        }
+        if self.buffers.len() != pending.index as usize {
+            return Err(ParquetError::General(format!(
+                "tiled view buffer index drifted: expected {}, current {}",
+                pending.index,
+                self.buffers.len()
+            )));
+        }
+        let idx = self.push_buffer(Storage::Shared(buffer.bytes().into()), keep)?;
+        debug_assert_eq!(idx, pending.index);
+        self.page = Some((page_id, idx));
+        Ok(true)
+    }
+
     /// The index in `buffers` of the values built in `built`, which the
     /// batch gets the first time.
     pub(super) fn built_buffer(&mut self) -> Result<u32> {
@@ -220,6 +299,12 @@ impl Views {
         self.packed.extend_from_slice(slice);
         self.views.push(view_of(slice, buf_idx, offset));
         Ok(())
+    }
+
+    /// Pre-reserves space for `additional` view slots.
+    #[inline]
+    pub(in super::super) fn reserve_views(&mut self, additional: usize) -> Result<()> {
+        reserve(&mut self.views, additional)
     }
 
     /// Appends one value in single-pass `DirectPack` mode: inline up to 12B,
@@ -486,6 +571,10 @@ impl ValueDecoder for Views {
     type Dict = ViewDictionary;
     type Encoded<'a> = Indices<'a, ViewDictionary>;
     type Other<'a> = ByteValues<'a>;
+
+    fn as_views(&mut self) -> Option<&mut Views> {
+        Some(self)
+    }
 
     fn encoded<'a>(
         &self,

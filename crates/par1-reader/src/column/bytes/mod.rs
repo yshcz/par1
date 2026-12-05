@@ -16,7 +16,7 @@ pub(super) use lossy::{LossyOffsets, LossyViews};
 use offsets::max_offset;
 pub(super) use offsets::{ByteOffset, Offsets};
 use select::{select_delta_bytes, select_plain_bytes};
-pub(super) use views::Views;
+pub(super) use views::{PendingViewBuffer, Views};
 
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::Result;
