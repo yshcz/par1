@@ -202,7 +202,7 @@ impl RowGroupDecoder {
 
     /// Commits the final survivor count after any window splitting and returns
     /// how many survivors to skip and emit.
-    pub(super) fn commit_window_survivors(&mut self, survivors: usize) -> (usize, usize) {
+    fn commit_window_survivors(&mut self, survivors: usize) -> (usize, usize) {
         self.total_survivors += survivors;
         self.handoff_survivors += survivors;
         let skip = self.offset_remaining.min(survivors);
@@ -268,7 +268,7 @@ impl RowGroupDecoder {
     }
 
     /// Takes decoded columns and compacts them once into a native batch.
-    pub(super) fn emit_window(
+    fn emit_window(
         &self,
         win: PendingWindow,
         selection: &WindowSelection,
@@ -317,7 +317,7 @@ impl RowGroupDecoder {
     }
 
     /// Keeps the supplied bounds, preserving filter progress in any tail.
-    pub(super) fn trim_payload_window(&mut self, win: &mut PendingWindow, bounds: Range<usize>) {
+    fn trim_payload_window(&mut self, win: &mut PendingWindow, bounds: Range<usize>) {
         let end = bounds.end - bounds.start;
         if bounds.start > 0 {
             self.trim_window_leading(win, bounds.start);
@@ -333,8 +333,11 @@ impl RowGroupDecoder {
 
     /// Trims `lead` leading unselected rows off `win`, advancing readers
     /// through the same accounting as an eliminated window.
-    pub(super) fn trim_window_leading(&mut self, win: &mut PendingWindow, lead: usize) {
+    fn trim_window_leading(&mut self, win: &mut PendingWindow, lead: usize) {
         debug_assert!(lead > 0 && lead < win.sel.len());
+        if win.peeked || win.live_columns.iter().any(|c| !c.is_undecoded()) {
+            self.metrics.rows_decoded += lead as u64;
+        }
         if let Columns::Open { pending_skips, .. } = &mut self.state {
             for (c, slot) in win.live_columns.iter_mut().enumerate() {
                 match slot {
@@ -361,7 +364,7 @@ impl RowGroupDecoder {
 
     /// Avoids planning/assembling rejected rows in nested payloads. Flat
     /// payload readers already take the selection directly.
-    pub(super) fn trim_nested_payload_window(&mut self, win: &mut PendingWindow) {
+    fn trim_nested_payload_window(&mut self, win: &mut PendingWindow) {
         if win.sel.is_all()
             || self.active_filters.is_none()
             || !self.columns[..self.output_columns]
@@ -408,9 +411,6 @@ impl RowGroupDecoder {
                 win.sel.len()
             }
         });
-        if start > 0 && win.live_columns.iter().any(|c| !c.is_undecoded()) {
-            self.metrics.rows_decoded += start as u64;
-        }
         self.trim_payload_window(win, start..end);
     }
 
@@ -506,6 +506,7 @@ impl RowGroupDecoder {
             // `offset_remaining`/`limit_remaining` so a short read in an
             // OutputOnly column splits `win` without double-counting.
             if self.output_columns > 0 {
+                self.join_following_windows(&mut win, self.batch_size.saturating_sub(accum_rows))?;
                 if self.dynamic {
                     self.truncate_terminal_payload_window(&mut win);
                 }
@@ -548,9 +549,9 @@ impl RowGroupDecoder {
 
             let batch = self.emit_window(win, &emit_sel, skip_off, take_n, survivors)?;
 
-            // Fast path: full-size or single-shot unfiltered batch -> return
-            // immediately without copying.
-            if accum.is_empty() && (batch.row_count() >= self.batch_size || !self.dynamic) {
+            // Fast path: full-size, near-full (> half batch_size), or single-shot
+            // unfiltered batch -> return immediately without split+concat copying.
+            if accum.is_empty() && (batch.row_count() > self.batch_size / 2 || !self.dynamic) {
                 if batch.row_count() > self.batch_size {
                     let (head, tail) = split_batch(batch, self.batch_size)?;
                     self.ready_batches.push_back((tail, window_rg_end));
@@ -604,7 +605,7 @@ impl RowGroupDecoder {
 
     /// Pops the next [`PendingWindow`] or pulls a new window from `self.cursor`
     /// (skipping leading unselected runs in O(1)).
-    pub(super) fn pop_or_take_window(&mut self, accum_rows: usize) -> Option<PendingWindow> {
+    fn pop_or_take_window(&mut self, accum_rows: usize) -> Option<PendingWindow> {
         let Columns::Open {
             pending_skips,
             pending_windows,
@@ -639,6 +640,13 @@ impl RowGroupDecoder {
             self.window_rows.max(1)
         };
         let rg_start = self.orig_rg_cursor;
+        Some(self.take_cursor_window(rg_start, max_len))
+    }
+
+    /// Takes the next window of at most `max_len` rows from `self.cursor`,
+    /// starting at the row-group-local row `rg_start`, with every column
+    /// undecoded and no filter run.
+    pub(super) fn take_cursor_window(&mut self, rg_start: usize, max_len: usize) -> PendingWindow {
         let sel = if self.leaf_page_indexes.is_empty() {
             self.cursor.take_window(max_len)
         } else {
@@ -649,7 +657,7 @@ impl RowGroupDecoder {
         };
         debug_assert_ne!(sel.len(), 0);
         let pre_filter_sel = (!self.payload_page_trackers.is_empty()).then(|| sel.clone());
-        Some(PendingWindow {
+        PendingWindow {
             rg_start,
             sel,
             pre_filter_sel,
@@ -657,18 +665,8 @@ impl RowGroupDecoder {
                 .map(|_| LiveColumn::Undecoded)
                 .collect(),
             next_filter_pos: 0,
-        })
-    }
-
-    /// Records evaluated (pre-filter) and surviving (post-filter) payload pages
-    /// for `win` once filter evaluation finishes, before `OFFSET`/`LIMIT`.
-    pub(super) fn record_payload_pages_for_window(&mut self, win: &mut PendingWindow) {
-        let Some(pre) = win.pre_filter_sel.take() else {
-            return;
-        };
-        for tracker in &mut self.payload_page_trackers {
-            tracker.record_evaluated(win.rg_start, &pre);
-            tracker.record_surviving(win.rg_start, &win.sel);
+            peeked: false,
+            shared_view_columns: Vec::new(),
         }
     }
 
@@ -686,7 +684,7 @@ impl RowGroupDecoder {
     /// Bounds a filtered window to the last survivor needed for OFFSET and
     /// LIMIT, before any payload fetch or decode. Keep the tail queued so a
     /// payload short read can split the retained prefix in the normal order.
-    pub(super) fn truncate_terminal_payload_window(&mut self, win: &mut PendingWindow) {
+    fn truncate_terminal_payload_window(&mut self, win: &mut PendingWindow) {
         let Some(limit) = self.limit_remaining.filter(|&limit| limit != 0) else {
             return;
         };
@@ -747,6 +745,8 @@ pub(super) fn split_window(
         pre_filter_sel: tail_pre_filter_sel,
         live_columns: tail_live,
         next_filter_pos: win.next_filter_pos,
+        peeked: win.peeked,
+        shared_view_columns: win.shared_view_columns.clone(),
     });
 }
 

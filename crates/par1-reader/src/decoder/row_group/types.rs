@@ -192,11 +192,11 @@ pub(crate) struct HandoffStats {
 /// filter evaluation (before `OFFSET`/`LIMIT`) and reset on mid-RG hand-off.
 #[derive(Debug)]
 pub(super) struct PayloadPageTracker {
-    pub(super) oi: ValidatedOffsetIndex,
+    oi: ValidatedOffsetIndex,
     pub(super) nested_min_page_rows: Option<usize>,
-    pub(super) highest_evaluated: Option<usize>,
+    highest_evaluated: Option<usize>,
     pub(super) evaluated_pages: usize,
-    pub(super) highest_touched: Option<usize>,
+    highest_touched: Option<usize>,
     pub(super) touched_pages: usize,
 }
 
@@ -252,7 +252,7 @@ impl PayloadPageTracker {
     }
 }
 
-pub(super) fn record_pages_in_window(
+fn record_pages_in_window(
     oi: &ValidatedOffsetIndex,
     rg_start: usize,
     sel: &WindowSelection,
@@ -393,20 +393,13 @@ impl LiveColumn {
     pub(super) fn is_undecoded(&self) -> bool {
         matches!(self, Self::Undecoded)
     }
-
-    #[inline]
-    pub(super) fn as_column(&self) -> Option<&IrColumn> {
-        match self {
-            Self::Materialized(arr) => Some(arr),
-            Self::Undecoded | Self::Selected(_) | Self::Consumed => None,
-        }
-    }
 }
 
 /// Tail of a window split by a column short read or nested batch budget.
 ///
 /// Invariant: for every column `c`, either `live_columns[c]` is
-/// [`LiveColumn::Materialized`] with `arr.len() == sel.len()` or
+/// [`LiveColumn::Materialized`] with `arr.len() == sel.len()`,
+/// [`LiveColumn::Selected`] with `arr.len() == sel.selected_count()`, or
 /// [`LiveColumn::Consumed`] (meaning `readers[c]` has already consumed past
 /// `sel` end), or [`LiveColumn::Undecoded`] (meaning `readers[c]` +
 /// `pending_skips[c]` is positioned at `sel` start).
@@ -423,6 +416,12 @@ pub(crate) struct PendingWindow {
     /// Position in `ActiveFilters::eval_order` to resume from (`usize::MAX` or
     /// `eval_order.len()` when all filters have already run on `sel`).
     pub(crate) next_filter_pos: usize,
+    /// Whether any non-consuming dictionary peek evaluated this window.
+    pub(super) peeked: bool,
+    /// Columns whose own filter peeked their dictionary keys instead of
+    /// decoding every row of the window. Their selective read keeps view
+    /// buffers shared, as the dense read it replaces would have.
+    pub(super) shared_view_columns: Vec<usize>,
 }
 
 /// What a [`RowGroupDecoder`] holds of its columns.

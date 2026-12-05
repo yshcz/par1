@@ -14,7 +14,7 @@ use super::plan::{
     FilterFirstPhase, FilterFirstReqTarget, HeadState, LeafTracker, RequestStage, SlotState,
 };
 use super::ranges::{page_byte_range, pages_for_row_range};
-use super::row_group::{self, WindowFilterStep};
+use super::row_group::{PendingWindow, WindowFilterStep};
 use super::{FileDecoder, Outstanding, PollDecode, RowGroupDecoder, SkipReason};
 
 /// Internal step result of advancing an active [`FilterFirstStage`](super::plan::FilterFirstStage)
@@ -514,7 +514,7 @@ impl FileDecoder {
     /// Runs [`RowGroupDecoder::run_filter_step`] on `win` (either evaluating
     /// remaining filters or trimming/splitting an already-filtered tail) and
     /// transitions `ff.phase`, issuing any needed payload I/O requests.
-    fn finish_filter_first_step(&mut self, mut win: row_group::PendingWindow) -> Result<()> {
+    fn finish_filter_first_step(&mut self, mut win: PendingWindow) -> Result<()> {
         let Some(HeadState::FilterFirst(ff)) = &mut self.head else {
             return Ok(());
         };
@@ -628,14 +628,7 @@ impl FileDecoder {
             ff.proj_none_rows = 0;
         }
         let done = ff.rg.hand_off();
-        if let Some(ratio) = done.pages_survival_ratio {
-            self.adaptive.record_survival_ratio(ratio);
-        }
-        if !done.filter_metrics.is_empty() {
-            self.adaptive
-                .record_filter_metrics(&done.filter_metrics, &done.filter_eval_rows);
-        }
-        self.metrics.add(&done.metrics);
+        self.record_handoff_stats(done);
         self.abandon_plan_requests(ff.plan_idx);
         self.pop_entry();
         Ok(PollDecode::Ready(ff.rg))

@@ -59,6 +59,15 @@ impl OwnedSelectionCursor {
         self.selectors.iter().skip(self.run_idx + 1).all(|r| r.skip)
     }
 
+    /// Whether the next row is selected, so that a window taken now starts
+    /// right here, with no leading skip.
+    #[inline]
+    pub(crate) fn next_row_selected(&self) -> bool {
+        self.selectors
+            .get(self.run_idx)
+            .is_some_and(|run| !run.skip && run.count > self.taken)
+    }
+
     /// Marks the entire remaining selection as consumed in O(1) without
     /// allocating a bitmask.
     #[inline]
