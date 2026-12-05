@@ -1,0 +1,374 @@
+//! Filter target resolution, nested struct-leaf lookup, and pruning-capability
+//! analysis.
+
+use par1_format::errors::{ParquetError, Result};
+use par1_format::schema::ColumnDescriptor;
+use par1_format::types::{ConvertedType, SortOrder, Type as PhysicalType};
+use par1_ir::schema::{DataType, ParquetField, ParquetFieldKind};
+
+use super::super::{ColumnPredicate, ColumnTarget};
+use super::bind::bind_predicate;
+use super::{
+    BytesPred, CompileContext, CompiledColumnPredicate, PruningCapabilities, ResolvedTarget,
+    TypedPredicate,
+};
+
+/// Resolves `target` against `ctx`, rejecting missing/ambiguous targets and
+/// repeated leaves (`max_rep_level > 0`) with [`ParquetError::InvalidInput`].
+pub(crate) fn resolve_target(
+    ctx: &CompileContext<'_>,
+    target: &ColumnTarget,
+) -> Result<ResolvedTarget> {
+    let mapping = ctx.mapping;
+    let leaf = match target {
+        ColumnTarget::Leaf(idx) => {
+            if mapping.field_for_leaf(*idx).is_none() {
+                return Err(ParquetError::InvalidInput(format!(
+                    "Filter target leaf {idx} is not in the output schema (of {} Parquet leaves)",
+                    mapping.num_parquet_leaves()
+                )));
+            }
+            *idx
+        }
+        ColumnTarget::Name(name) => {
+            let mut flat_matches = Vec::new();
+            let mut nested_match = false;
+            for field in mapping.fields() {
+                if field.field().name() == name {
+                    match field.kind() {
+                        ParquetFieldKind::Primitive { leaf } => flat_matches.push(*leaf),
+                        _ => nested_match = true,
+                    }
+                }
+            }
+            match flat_matches.as_slice() {
+                [leaf] => *leaf,
+                [] if nested_match => {
+                    return Err(ParquetError::InvalidInput(format!(
+                        "Filter target column {name:?} is a nested column; use ColumnTarget::Path \
+                         for struct leaves or Filter::Batch for List/Map columns"
+                    )));
+                }
+                [] => {
+                    return Err(ParquetError::InvalidInput(format!(
+                        "The schema has no flat column named {name:?}"
+                    )));
+                }
+                _ => {
+                    return Err(ParquetError::InvalidInput(format!(
+                        "Filter target column name {name:?} is ambiguous ({} matching columns)",
+                        flat_matches.len()
+                    )));
+                }
+            }
+        }
+        ColumnTarget::Path(path) => {
+            let parts: Vec<&str> = path.iter().map(String::as_str).collect();
+            let candidates: Vec<usize> = mapping
+                .leaves_for_path(&parts)
+                .into_iter()
+                .filter(|&leaf| mapping.root_for_leaf(leaf).is_some())
+                .collect();
+            let exact: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|&leaf| ctx.parquet_schema.column(leaf).path().parts() == parts.as_slice())
+                .collect();
+            match exact.as_slice() {
+                [leaf] => *leaf,
+                [] if !candidates.is_empty() => {
+                    return Err(ParquetError::InvalidInput(format!(
+                        "Filter target path {path:?} names a group, not a leaf column"
+                    )));
+                }
+                [] => {
+                    return Err(ParquetError::InvalidInput(format!(
+                        "The schema has no leaf column at path {path:?}"
+                    )));
+                }
+                _ => {
+                    return Err(ParquetError::InvalidInput(format!(
+                        "Filter target path {path:?} is ambiguous ({} matching leaves)",
+                        exact.len()
+                    )));
+                }
+            }
+        }
+        ColumnTarget::FieldId(id) => {
+            let candidates: Vec<usize> = mapping
+                .leaves_for_field_id(*id)
+                .into_iter()
+                .filter(|&leaf| mapping.root_for_leaf(leaf).is_some())
+                .collect();
+            let exact: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|&leaf| ctx.parquet_schema.column(leaf).primitive().field_id() == Some(*id))
+                .collect();
+            match exact.as_slice() {
+                [leaf] => *leaf,
+                [] if !candidates.is_empty() => {
+                    return Err(ParquetError::InvalidInput(format!(
+                        "Filter target field_id {id} names a group, not a leaf column"
+                    )));
+                }
+                [] => {
+                    return Err(ParquetError::InvalidInput(format!(
+                        "The schema has no leaf column with field_id {id}"
+                    )));
+                }
+                _ => {
+                    return Err(ParquetError::InvalidInput(format!(
+                        "Filter target field_id {id} is ambiguous ({} matching leaves)",
+                        exact.len()
+                    )));
+                }
+            }
+        }
+    };
+
+    let descriptor = ctx.parquet_schema.column(leaf);
+    if descriptor.max_rep_level() > 0 {
+        return Err(ParquetError::InvalidInput(format!(
+            "Single-column filter cannot target repeated leaf '{}' (max_rep_level = {}); \
+             use Filter::Batch over the assembled List/Map column instead",
+            descriptor.path(),
+            descriptor.max_rep_level()
+        )));
+    }
+
+    let root_index = mapping.root_for_leaf(leaf).ok_or_else(|| {
+        ParquetError::InvalidInput(format!("Leaf column {leaf} is not in the output schema"))
+    })?;
+    let root_field = &mapping.fields()[root_index];
+    let leaf_field = find_struct_leaf(root_field, leaf, &mut Vec::new()).ok_or_else(|| {
+        ParquetError::InvalidInput(format!(
+            "Single-column filter cannot target leaf '{}' inside a List/Map; \
+             use Filter::Batch over the assembled column instead",
+            descriptor.path()
+        ))
+    })?;
+
+    Ok(ResolvedTarget {
+        leaf,
+        data_type: leaf_field.data_type().clone(),
+        lossy: leaf_field.lossy(),
+    })
+}
+
+/// Finds the primitive field of `target_leaf` under `node`, walking through
+/// `Struct` ancestors only (a leaf inside a `List` or `Map` is not found), and
+/// leaves in `path` the child index of each `Struct` on the way to it.
+pub(crate) fn find_struct_leaf<'a>(
+    node: &'a ParquetField,
+    target_leaf: usize,
+    path: &mut Vec<usize>,
+) -> Option<&'a ParquetField> {
+    match node.kind() {
+        ParquetFieldKind::Primitive { leaf } => (*leaf == target_leaf).then_some(node),
+        ParquetFieldKind::Struct { children } => {
+            for (idx, child) in children.iter().enumerate() {
+                path.push(idx);
+                if let Some(found) = find_struct_leaf(child, target_leaf, path) {
+                    return Some(found);
+                }
+                path.pop();
+            }
+            None
+        }
+        ParquetFieldKind::List { .. } | ParquetFieldKind::Map { .. } => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ColumnPredicate compilation, domain binding, folding & capability guards
+
+/// Compiles `predicate` against `target` and `descriptor`, performing domain
+/// binding, NULL-aware constant folding, and pruning-capability analysis.
+pub(crate) fn compile_column_predicate(
+    target: &ResolvedTarget,
+    descriptor: &ColumnDescriptor,
+    utf8_replace: bool,
+    predicate: &ColumnPredicate,
+    null_allowed: bool,
+) -> Result<CompiledColumnPredicate> {
+    let val_ty = target.value_type();
+    let physical = descriptor.physical_type();
+
+    // Fast path for IsNull / IsNotNull (valid on every non-repeated leaf type).
+    match predicate {
+        ColumnPredicate::IsNull => {
+            let typed = if matches!(val_ty, DataType::Null) {
+                TypedPredicate::AlwaysTrue
+            } else {
+                TypedPredicate::IsNull
+            };
+            return Ok(CompiledColumnPredicate {
+                target: target.clone(),
+                predicate: typed,
+                null_allowed: false,
+                capabilities: PruningCapabilities::NONE,
+            });
+        }
+        ColumnPredicate::IsNotNull => {
+            let typed = if matches!(val_ty, DataType::Null) {
+                if null_allowed {
+                    TypedPredicate::AlwaysTrue
+                } else {
+                    TypedPredicate::AlwaysFalse
+                }
+            } else if null_allowed {
+                TypedPredicate::AlwaysTrue
+            } else {
+                TypedPredicate::IsNotNull
+            };
+            let is_always_true = matches!(typed, TypedPredicate::AlwaysTrue);
+            return Ok(CompiledColumnPredicate {
+                target: target.clone(),
+                predicate: typed,
+                null_allowed: is_always_true,
+                capabilities: PruningCapabilities::NONE,
+            });
+        }
+        _ => {}
+    }
+
+    // Bind scalar(s) to the target value domain with NULL-aware constant folding.
+    let typed = bind_predicate(val_ty, physical, predicate, null_allowed)?;
+
+    // Canonicalize null_allowed on folded terminal predicates.
+    let effective_null_allowed = match typed {
+        TypedPredicate::AlwaysTrue => true,
+        TypedPredicate::AlwaysFalse | TypedPredicate::IsNull | TypedPredicate::IsNotNull => false,
+        _ => null_allowed,
+    };
+
+    let capabilities = compute_capabilities(target, descriptor, utf8_replace, &typed);
+
+    Ok(CompiledColumnPredicate {
+        target: target.clone(),
+        predicate: typed,
+        null_allowed: effective_null_allowed,
+        capabilities,
+    })
+}
+
+/// Computes explicit pruning eligibility flags for a compiled predicate.
+fn compute_capabilities(
+    target: &ResolvedTarget,
+    descriptor: &ColumnDescriptor,
+    utf8_replace: bool,
+    typed: &TypedPredicate,
+) -> PruningCapabilities {
+    // Folded terminal predicates do not need value-based stats or Bloom pruning
+    // (IsNull/IsNotNull use null_count directly; AlwaysTrue/AlwaysFalse are constant).
+    if matches!(
+        typed,
+        TypedPredicate::AlwaysTrue
+            | TypedPredicate::AlwaysFalse
+            | TypedPredicate::IsNull
+            | TypedPredicate::IsNotNull
+    ) {
+        return PruningCapabilities::NONE;
+    }
+
+    let val_ty = target.value_type();
+    let physical = descriptor.physical_type();
+
+    // Lossy targets (INT96 sub-unit truncation, INTERVAL -> YearMonth/DayTime),
+    // INT96 (even Nanosecond), and SortOrder::UNDEFINED (GEOMETRY, GEOGRAPHY,
+    // VARIANT, INTERVAL, UNKNOWN) disable all value-based stats and Bloom pruning.
+    let is_lossy_or_undefined = target.lossy.is_some()
+        || physical == PhysicalType::INT96
+        || descriptor.sort_order() == SortOrder::UNDEFINED
+        || descriptor.converted_type() == Some(ConvertedType::INTERVAL);
+    if is_lossy_or_undefined {
+        return PruningCapabilities::NONE;
+    }
+
+    // Narrow integers backed by INT32 wrap out-of-range stored values to their
+    // low bits (e.g. INT32 256 -> UInt8 0), so preimages are not unique.
+    let is_wrapping_narrow_int = physical == PhysicalType::INT32
+        && matches!(
+            val_ty,
+            DataType::Int8 | DataType::Int16 | DataType::UInt8 | DataType::UInt16
+        );
+    if is_wrapping_narrow_int {
+        return PruningCapabilities::NONE;
+    }
+
+    let is_utf8_replace = utf8_replace
+        && matches!(
+            val_ty,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        );
+
+    let mut can_prune_stats_order = !is_utf8_replace;
+    let mut can_prune_stats_eq = true;
+
+    // Bloom filters apply only to Eq/In, and never to BOOLEAN or variable-length
+    // BYTE_ARRAY DECIMAL (multiple encodings of the same numeric value).
+    let is_variable_byte_array_decimal = physical == PhysicalType::BYTE_ARRAY
+        && matches!(
+            val_ty,
+            DataType::Decimal32(_, _)
+                | DataType::Decimal64(_, _)
+                | DataType::Decimal128(_, _)
+                | DataType::Decimal256(_, _)
+        );
+    let mut can_prune_bloom = physical != PhysicalType::BOOLEAN
+        && !is_variable_byte_array_decimal
+        && typed.point_count().is_some();
+
+    // Predicate-specific restrictions on byte predicates.
+    if let TypedPredicate::Bytes(bp) = typed {
+        match bp {
+            BytesPred::EndsWith(_) => {
+                return PruningCapabilities::NONE;
+            }
+            BytesPred::StartsWith(_) => {
+                can_prune_stats_eq = false;
+                can_prune_bloom = false;
+            }
+            BytesPred::Eq(b) | BytesPred::NotEq(b) => {
+                if is_utf8_replace && has_ambiguous_utf8_replace_preimage(b) {
+                    can_prune_stats_eq = false;
+                    can_prune_bloom = false;
+                }
+            }
+            BytesPred::In(vs) | BytesPred::NotIn(vs) => {
+                if is_utf8_replace && vs.iter().any(|b| has_ambiguous_utf8_replace_preimage(b)) {
+                    can_prune_stats_eq = false;
+                    can_prune_bloom = false;
+                }
+            }
+            BytesPred::Range { .. } => {
+                can_prune_stats_eq = false;
+                can_prune_bloom = false;
+            }
+        }
+    }
+
+    // `StartsWith`/`Range` don't use equality pruning, and `Eq`/`In` may still
+    // use order bounds (`v < min || v > max`), so keep `can_prune_stats_order`
+    // reflecting column order soundness (false for Utf8Mode::Replace).
+    if is_utf8_replace {
+        can_prune_stats_order = false;
+    }
+
+    PruningCapabilities {
+        can_prune_stats_order,
+        can_prune_stats_eq,
+        can_prune_bloom,
+    }
+}
+
+/// Under `Utf8Mode::Replace`, any invalid UTF-8 byte sequence is replaced by
+/// `U+FFFD`. A literal that contains `U+FFFD` (or is itself invalid UTF-8) has
+/// an ambiguous raw-byte preimage, so raw stats/Bloom cannot prove absence.
+fn has_ambiguous_utf8_replace_preimage(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.contains('\u{FFFD}'),
+        Err(_) => true,
+    }
+}
