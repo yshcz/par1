@@ -8,6 +8,8 @@ caf = "caf"
 
 [default.extend-identifiers]
 NDVs = "NDVs"
+# Upstream ClickBench hits_1.parquet schema spells this column with one 'f'.
+TraficSourceID = "TraficSourceID"
 
 [files]
 extend-exclude = [
