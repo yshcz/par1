@@ -1,19 +1,35 @@
-//! Selective row decoding for [`FlatLeaf`]: clustered run skipping/reading
-//! and scattered page-level selection via [`ValueDecoder::select_page`].
+//! Selective row decoding for [`FlatLeaf`]: clustered run skipping/reading,
+//! prefix-bounded PLAIN streaming, and scattered page-level selection via
+//! [`ValueDecoder::select_page`].
 
 use par1_format::errors::{ParquetError, Result};
+use par1_format::types::Encoding;
 use par1_ir::IrColumn;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::schema::DataType;
 
+use super::super::bytes::select_plain_views_streamed;
+use super::super::page::DataHeader;
 use super::super::value::{
     Batch, MAX_RESERVE, PageCtx, SelectCtx, SelectPage, ValueDecoder, ViewPackMode,
 };
 use super::demand::{PageDemand, PageMask};
-use super::page_decoder::{PageDecoder, PageStage, sparse_page_mismatch};
+use super::page_decoder::{PageDecoder, PageStage, prepare_stream_levels, sparse_page_mismatch};
 use super::{FlatLeaf, read_page_on};
 use crate::compact::compact_column;
 use crate::selection::{MaskSlice, MaskSliceRuns, WindowSelection};
+
+/// Result of attempting prefix-bounded streaming decode on a newly opened
+/// compressed `PLAIN` data page.
+enum PrefixStreamOutcome {
+    /// Whole page was consumed via streamed `DirectPack` views.
+    ConsumedWholePage,
+    /// Loaded a prefix-bounded [`PageStage::Materialized`] page with `dead_tail`
+    /// unselected trailing rows already truncated from the page buffer.
+    LoadedPrefix { dead_tail: usize },
+    /// Prefix streaming did not apply; caller should fall back to `load`.
+    NotApplicable,
+}
 
 /// Decodes selected runs (`avg_run >= 32`) directly against the materialized
 /// [`PageDecoder`], avoiding per-run [`FlatLeaf`] skip/read round-trips.
@@ -210,6 +226,131 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         }
     }
 
+    /// Attempts prefix-bounded streaming decompression when the window covers
+    /// a whole compressed `PLAIN` data page:
+    /// 1) `DirectPack` PLAIN `BYTE_ARRAY` views: fill cache-resident tiles and
+    ///    drop the stream immediately after `last_selected_row`.
+    /// 2) Fixed-width PLAIN with >= 10% dead tail: one-shot prefix
+    ///    `fill_decompressing_to(nb)` up to
+    ///    `values_start + plain_values_bytes(valid_prefix)` installed into
+    ///    [`PageStage::Materialized`].
+    fn try_prefix_stream_plain_page(
+        &mut self,
+        header: &DataHeader,
+        demand: &PageDemand<'_>,
+        need_view_pack_count: bool,
+        compact_views: bool,
+        clustered: bool,
+    ) -> Result<PrefixStreamOutcome> {
+        if !demand.is_page_tail
+            || header.encoding.known() != Some(Encoding::PLAIN)
+            || !self.pages.supports_streaming(&header.body)
+            || header.body.uncompressed_size() < (16 << 10)
+        {
+            return Ok(PrefixStreamOutcome::NotApplicable);
+        }
+
+        if need_view_pack_count {
+            if demand.view_pack_mode(compact_views, header.rows, false) != ViewPackMode::DirectPack
+            {
+                return Ok(PrefixStreamOutcome::NotApplicable);
+            }
+            let PageMask::Narrowed { active, .. } = demand.mask else {
+                // `All` over a whole page always selects `ZeroCopy`, and `Empty`
+                // was skipped before calling this helper.
+                return Ok(PrefixStreamOutcome::NotApplicable);
+            };
+            let Some(mut stream) = self.pages.begin_decompress(&header.body)? else {
+                return Ok(PrefixStreamOutcome::NotApplicable);
+            };
+            let Self {
+                pages,
+                values: decoder,
+                scratch,
+                scratch_levels,
+                batch,
+                nullable,
+                ..
+            } = self;
+            let (mut levels, values_start) =
+                prepare_stream_levels(pages, &mut stream, header, *nullable, scratch_levels)?;
+            let views = decoder.as_views().expect("checked above");
+            select_plain_views_streamed(
+                pages,
+                &mut stream,
+                views,
+                *nullable,
+                &mut levels,
+                values_start,
+                header.rows,
+                &active,
+                scratch,
+                batch,
+            )?;
+            if stream.must_finish() {
+                pages.finish_decompressing(&mut stream)?;
+            }
+            drop(stream);
+            return Ok(PrefixStreamOutcome::ConsumedWholePage);
+        }
+
+        if self.values.plain_values_bytes(1).is_none() {
+            return Ok(PrefixStreamOutcome::NotApplicable);
+        }
+        let need_rows = demand.last_selected_row().expect("non-empty") + 1;
+        let selected_est = demand.selected_count().unwrap_or(need_rows);
+        if need_rows >= header.rows
+            || need_rows.saturating_mul(10) >= header.rows.saturating_mul(9)
+            || self.values.can_short_read_plain(selected_est)
+            || (!clustered && !self.values.handles_plain_select(selected_est, need_rows))
+        {
+            return Ok(PrefixStreamOutcome::NotApplicable);
+        }
+
+        let Some(mut stream) = self.pages.begin_decompress(&header.body)? else {
+            return Ok(PrefixStreamOutcome::NotApplicable);
+        };
+        if stream.must_finish() {
+            self.pages.finish_decompressing(&mut stream)?;
+            let buf = stream.into_page_buffer()?;
+            self.load_buffer(header, buf, header.rows, 0)?;
+            return Ok(PrefixStreamOutcome::LoadedPrefix { dead_tail: 0 });
+        }
+
+        let (mut levels, values_start) = prepare_stream_levels(
+            &mut self.pages,
+            &mut stream,
+            header,
+            self.nullable,
+            &mut self.scratch_levels,
+        )?;
+        let valid_prefix = if self.nullable {
+            levels.count_max(need_rows)?
+        } else {
+            need_rows
+        };
+        let need_bytes = self
+            .values
+            .plain_values_bytes(valid_prefix)
+            .and_then(|vb| values_start.checked_add(vb));
+        match need_bytes {
+            Some(nb) if nb <= stream.uncompressed_size() => {
+                self.pages.fill_decompressing_to(&mut stream, nb)?;
+                let buf = stream.into_page_buffer()?;
+                self.load_buffer(header, buf, need_rows, 0)?;
+                Ok(PrefixStreamOutcome::LoadedPrefix {
+                    dead_tail: header.rows - need_rows,
+                })
+            }
+            _ => {
+                self.pages.finish_decompressing(&mut stream)?;
+                let buf = stream.into_page_buffer()?;
+                self.load_buffer(header, buf, header.rows, 0)?;
+                Ok(PrefixStreamOutcome::LoadedPrefix { dead_tail: 0 })
+            }
+        }
+    }
+
     /// Page-level selective decode for both clustered (`avg_run >= 32`,
     /// in-page run loop) and scattered (`avg_run < 32`, `select_page`) masks:
     /// skips whole unselected pages without decompression, chooses
@@ -302,8 +443,25 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                     break;
                 }
 
-                self.load(&header)?;
-                (demand, 0)
+                match self.try_prefix_stream_plain_page(
+                    &header,
+                    &demand,
+                    need_view_pack_count,
+                    compact_views,
+                    clustered,
+                )? {
+                    PrefixStreamOutcome::ConsumedWholePage => {
+                        consumed += header.rows;
+                        self.cursor_row += header.rows as u64;
+                        self.rows_left -= header.rows as u64;
+                        continue;
+                    }
+                    PrefixStreamOutcome::LoadedPrefix { dead_tail } => (demand, dead_tail),
+                    PrefixStreamOutcome::NotApplicable => {
+                        self.load(&header)?;
+                        (demand, 0)
+                    }
+                }
             } else {
                 let page_rows = self.page.as_ref().expect("materialized above").rows_left();
                 let span = page_rows.min(total - consumed);

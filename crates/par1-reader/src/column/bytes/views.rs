@@ -307,6 +307,34 @@ impl Views {
         reserve(&mut self.views, additional)
     }
 
+    /// Appends a pre-validated byte slice directly into `self.views` /
+    /// `self.packed` without registering a page buffer.
+    #[inline]
+    pub(in super::super) fn push_direct_pack_bytes(
+        &mut self,
+        slice: &[u8],
+        est: usize,
+    ) -> Result<()> {
+        if self.views.len() == self.views.capacity() {
+            reserve(&mut self.views, 1)?;
+        }
+        if slice.len() <= 12 {
+            self.views.push(view_of(slice, 0, 0));
+            return Ok(());
+        }
+        self.push_packed_long(slice, est)
+    }
+
+    /// Appends one null view placeholder (`0`).
+    #[inline]
+    pub(in super::super) fn push_null_view(&mut self) -> Result<()> {
+        if self.views.len() == self.views.capacity() {
+            reserve(&mut self.views, 1)?;
+        }
+        self.views.push(0);
+        Ok(())
+    }
+
     /// Appends one value in single-pass `DirectPack` mode: inline up to 12B,
     /// otherwise copied straight into the compact pooled arena without
     /// registering `page.buffer`.

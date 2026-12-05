@@ -6,7 +6,7 @@ use par1_ir::column::{ColumnData, Values as Storage};
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::decode_bytes::view_of;
 
-use super::super::page::PagePool;
+use super::super::page::{PagePool, Pages};
 use super::super::value::{Batch, DictEmit, ValueDecoder};
 use super::*;
 use crate::selection::WindowSelection;
@@ -474,4 +474,128 @@ fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() 
     // attempting a 4 GiB reservation.
     let mut views = Views::new(false);
     assert!(views.ensure_packed_room(u32::MAX as usize + 1, 0).is_err());
+}
+
+#[test]
+fn select_plain_views_streamed_corrupt_tail_and_utf8_precedence() {
+    use par1_compress::{Compressor, Decompressor};
+    use par1_format::page_header::{DataPageV1Header, write_data_page_v1_header};
+    use par1_format::types::{Compression, CompressionCodec, Encoding};
+    use par1_kernel::levels::LevelDecoder;
+
+    use super::super::page::Page;
+
+    let build_raw = |corrupt_first_utf8: bool| -> (Vec<u8>, usize) {
+        let mut raw = Vec::new();
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let rows = 6_000usize;
+        for i in 0..rows {
+            let mut s = if corrupt_first_utf8 && i == 2 {
+                b"invalid-utf8-\xff-in-first-tile-".to_vec()
+            } else {
+                format!("https://example.org/stream/row-{i:05}-").into_bytes()
+            };
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            s.extend_from_slice(format!("{state:016x}").as_bytes());
+            frame(&mut raw, &s);
+        }
+        (raw, rows)
+    };
+
+    for (codec, codec_id) in [
+        (Compression::LZ4_RAW, CompressionCodec::LZ4_RAW),
+        (
+            Compression::ZSTD(Default::default()),
+            CompressionCodec::ZSTD,
+        ),
+    ] {
+        for corrupt_first_utf8 in [false, true] {
+            let (raw, rows) = build_raw(corrupt_first_utf8);
+            let mut compressed = Vec::new();
+            Compressor::try_new(codec)
+                .unwrap()
+                .unwrap()
+                .compress(&raw, &mut compressed)
+                .unwrap();
+            if codec_id == CompressionCodec::ZSTD {
+                let at = compressed.len() - 32;
+                for b in &mut compressed[at..at + 16] {
+                    *b ^= 0xFF;
+                }
+            } else {
+                compressed.truncate(compressed.len() - 8);
+            }
+
+            let mut page_bytes = Vec::new();
+            write_data_page_v1_header(
+                &mut page_bytes,
+                &DataPageV1Header {
+                    uncompressed_size: raw.len(),
+                    compressed_size: compressed.len(),
+                    crc: None,
+                    num_values: rows as u32,
+                    encoding: Encoding::PLAIN,
+                    def_level_encoding: Encoding::RLE,
+                    rep_level_encoding: Encoding::RLE,
+                    statistics: None,
+                },
+            )
+            .unwrap();
+            page_bytes.extend_from_slice(&compressed);
+
+            // Fresh pool (`!wholly_init`) so a failed fill exercises
+            // `DecompressingPage::avail()` bounds without OOB panic.
+            let mut pages = Pages::new(
+                bytes::Bytes::from(page_bytes),
+                0,
+                rows as u64,
+                Decompressor::try_new(codec_id).unwrap(),
+                4 << 20,
+                false,
+            )
+            .with_page_pool(PagePool::for_columns(1));
+            let Some(Page::Data(header)) = pages.next().unwrap() else {
+                panic!("expected data page");
+            };
+            let mut stream = pages.begin_decompress(&header.body).unwrap().unwrap();
+            let mut mask_bits = BitBufferBuilder::new(rows);
+            // Select row 2 (in tile 1) and row `rows - 1` (forces filling
+            // into the corrupted tail).
+            let mut flags = vec![false; rows];
+            flags[2] = true;
+            flags[rows - 1] = true;
+            mask_bits.append_slice(&flags);
+            let bitmap = mask_bits.finish_bitmap();
+            let win_sel = crate::selection::WindowSelection::from_mask(bitmap.mask());
+            let sel = win_sel.as_mask_slice().unwrap();
+            let mut levels = LevelDecoder::rle(&[], 0).unwrap();
+            let mut views = Views::new(true);
+            let mut scratch = BitBufferBuilder::new(0);
+            let mut batch = Batch::default();
+
+            let err = select_plain_views_streamed(
+                &mut pages,
+                &mut stream,
+                &mut views,
+                false,
+                &mut levels,
+                0,
+                rows,
+                &sel,
+                &mut scratch,
+                &mut batch,
+            )
+            .unwrap_err();
+            if corrupt_first_utf8 {
+                assert_invalid_utf8(err);
+            } else {
+                assert!(
+                    matches!(err, ParquetError::General(ref m) if m.starts_with("Corrupt ")),
+                    "expected corrupt stream error for {codec:?}, got {err:?}"
+                );
+            }
+        }
+    }
 }

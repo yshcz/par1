@@ -47,6 +47,13 @@ impl DecompressingPage {
         self.buf.total_len()
     }
 
+    /// Whether the stream must be filled all the way to `uncompressed_size`
+    /// before treating the page as verified (e.g. ZSTD content checksum).
+    #[inline]
+    pub(in super::super) fn must_finish(&self) -> bool {
+        self.state.must_finish()
+    }
+
     /// Whether the entire page body has been decompressed and verified.
     #[inline]
     pub(in super::super) fn is_done(&self) -> bool {

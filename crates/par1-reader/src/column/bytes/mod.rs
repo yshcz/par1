@@ -6,6 +6,7 @@
 mod compact;
 mod lossy;
 mod offsets;
+pub(super) mod plain_source;
 mod select;
 #[cfg(test)]
 mod tests;
@@ -15,6 +16,7 @@ mod views;
 pub(super) use lossy::{LossyOffsets, LossyViews};
 use offsets::max_offset;
 pub(super) use offsets::{ByteOffset, Offsets};
+pub(super) use select::select_plain_views_streamed;
 use select::{select_delta_bytes, select_plain_bytes};
 pub(super) use views::{PendingViewBuffer, Views};
 
