@@ -429,6 +429,22 @@ impl Lossy {
     }
 }
 
+/// How a view decoder ([`super::bytes::Views`]) should own long (`> 12B`)
+/// string bytes for the current page read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ViewPackMode {
+    /// Register the page buffer zero-copy and let `finish_selected_ir` compact
+    /// it afterwards if sparse (the default for dense/nested/small reads).
+    #[default]
+    Default,
+    /// Explicitly keep the page buffer zero-copy without post-batch compaction
+    /// (dense slice or high-selectivity view read).
+    ZeroCopy,
+    /// Pack selected long strings straight into a pooled arena without ever
+    /// registering or retaining the page buffer.
+    DirectPack,
+}
+
 /// The page that values come from.
 pub(super) struct PageCtx<'a> {
     /// The body of the page, levels included.
@@ -440,6 +456,8 @@ pub(super) struct PageCtx<'a> {
     /// The rows of the page not read yet, those being decoded included: at
     /// least its values left.
     pub(super) rows_left: usize,
+    /// Ownership mode for long (`> 12B`) view strings on this page.
+    pub(super) pack_mode: ViewPackMode,
 }
 
 /// The validity of some slots of a page: bit `i` of `bits` is slot `i`, and
@@ -694,6 +712,7 @@ pub(super) trait ValueDecoder: Send + 'static {
             values_start: 0,
             id: u64::MAX,
             rows_left: n,
+            pack_mode: ViewPackMode::Default,
         };
         let taken = self.dense(&mut values, &page, n)?;
         if taken < n {

@@ -34,7 +34,7 @@ use par1_kernel::rle::HybridDecoder;
 use super::super::page::PageBuffer;
 use super::super::value::{
     ByteValues, DictEmit, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage, Slots,
-    ValueDecoder, Values, indices, reserve, rest,
+    ValueDecoder, Values, ViewPackMode, indices, reserve, rest,
 };
 use super::{
     ByteOffset, MAX_BUILT_BYTES, Offsets, Views, max_offset, select_delta_bytes,
@@ -291,6 +291,7 @@ impl<O: ByteOffset> ValueDecoder for LossyOffsets<O> {
                 values_start: 0,
                 id: u64::MAX,
                 rows_left: n,
+                pack_mode: ViewPackMode::Default,
             };
             let taken = self.dense(&mut values, &page, n)?;
             if taken < n {
@@ -617,7 +618,17 @@ impl ValueDecoder for LossyViews {
         page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize> {
-        match self.inner.dense(values, page, n) {
+        // Keep the strict attempt atomic so `replace` can re-read from the
+        // original cursor on invalid UTF-8 without leaving direct-packed bytes.
+        let strict_page = if page.pack_mode == ViewPackMode::DirectPack {
+            PageCtx {
+                pack_mode: ViewPackMode::Default,
+                ..*page
+            }
+        } else {
+            PageCtx { ..*page }
+        };
+        match self.inner.dense(values, &strict_page, n) {
             Ok(taken) => Ok(taken),
             Err(e) => self.replace(values, page, n, e),
         }
@@ -683,6 +694,7 @@ impl ValueDecoder for LossyViews {
                 values_start: 0,
                 id: u64::MAX,
                 rows_left: n,
+                pack_mode: ViewPackMode::Default,
             };
             let taken = self.dense(&mut values, &page, n)?;
             if taken < n {

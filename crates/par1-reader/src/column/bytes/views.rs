@@ -1,23 +1,28 @@
-//! View-buffered byte-array decoders (`Utf8View`, `BinaryView`).
+//! View-encoded byte-array decoder ([`Views`]) for `Utf8View` and `BinaryView`,
+//! including zero-copy page-buffer registration, [`PendingViewBuffer`]
+//! reservation tokens, and the `DirectPack` pooled arena.
+
+use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::buffer::SharedBuffer;
 use par1_ir::column::{ColumnData, IrColumn, IrNulls, Values as Storage};
 use par1_kernel::dict::gather::{ViewDictionary, decode_dict_views, decode_dict_views_spaced};
-use par1_kernel::plain::decode_bytes::{decode_views_long, view_of};
+use par1_kernel::plain::decode_bytes::{check_truncated_plain_utf8, decode_views_long, view_of};
 use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::spread_in_place;
-use par1_kernel::utf8::validate_run;
+use par1_kernel::utf8::{validate_masked_u32, validate_run};
 
-use super::super::page::PageBuffer;
+use super::super::page::{PageBuffer, PagePool, pooled_bytes};
 use super::super::value::{
     ByteValues, DictEmit, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage, Slots,
-    ValueDecoder, Values, indices, reserve, rest, select_dict_indices,
+    ValueDecoder, Values, ViewPackMode, indices, reserve, rest, select_dict_indices,
 };
+use super::select::{select_delta_bytes, select_plain_bytes};
+use super::utf8_run::invalid_utf8;
 use super::{
-    MAX_BUILT_BYTES, any_long, fit, invalid_utf8, rows_taken, select_delta_bytes,
-    select_plain_bytes, skip_values, takes_one,
+    KEPT_ROOM, MAX_BUILT_BYTES, any_long, fit, page_supply, rows_taken, skip_values, takes_one,
 };
 
 /// Byte arrays as views (`Utf8View` with `utf8`, `BinaryView`): values of
@@ -26,19 +31,31 @@ use super::{
 pub(in super::super) struct Views {
     pub(super) views: Vec<u128>,
     pub(super) buffers: Vec<Storage<u8>>,
+    /// Parallel to `buffers` when non-empty: buffers already approved for
+    /// zero-copy or direct-pack retention that `compact_sparse_buffers` skips.
+    pub(super) keep_buffers: Vec<bool>,
     /// The page whose buffer is in `buffers`, and its index.
     pub(super) page: Option<(u64, u32)>,
-    /// The index of the first dictionary buffer in `buffers`, once added.
+    /// The index of the first dictionary buffer in `buffers`, once added, and
+    /// how many buffers that dictionary added.
     pub(super) dict_shift: Option<u32>,
+    pub(super) dict_buf_count: usize,
     /// The values of more than 12 bytes of `DELTA_BYTE_ARRAY` pages, which
     /// are built rather than in a page, and the index in `buffers` that
     /// their views name, whose buffer is a placeholder until the batch is
     /// finished.
     pub(super) built: Vec<u8>,
     pub(super) built_index: Option<u32>,
+    /// Direct-packed long (`> 12B`) string arena for sparse selective scans,
+    /// sealed into `buffers[packed_index]` at batch finish (or on `u32` wrap).
+    packed: Vec<u8>,
+    packed_index: Option<u32>,
     /// The most bytes of `built` in a batch.
     pub(super) max_built: usize,
-    pub(super) utf8: bool,
+    utf8: bool,
+    /// The reader's page pool, which the buffers that compaction copies
+    /// surviving values into are taken from and returned to.
+    pub(super) pool: Option<Arc<PagePool>>,
 }
 
 impl Views {
@@ -52,39 +69,80 @@ impl Views {
         Self {
             views: Vec::new(),
             buffers: Vec::new(),
+            keep_buffers: Vec::new(),
             page: None,
             dict_shift: None,
+            dict_buf_count: 0,
             built: Vec::new(),
             built_index: None,
+            packed: Vec::new(),
+            packed_index: None,
             max_built,
             utf8,
+            pool: None,
         }
     }
 
-    pub(super) fn next_buffer(&self) -> Result<u32> {
+    /// The family whose compaction buffers come from, and return to, `pool`.
+    pub(in super::super) fn with_page_pool(mut self, pool: Option<Arc<PagePool>>) -> Self {
+        self.pool = pool;
+        self
+    }
+
+    fn next_buffer(&self) -> Result<u32> {
         u32::try_from(self.buffers.len())
             .map_err(|_| ParquetError::General("too many view buffers".to_string()))
+    }
+
+    #[inline]
+    pub(super) fn is_kept(&self, index: usize) -> bool {
+        self.keep_buffers.get(index).copied().unwrap_or(false)
+    }
+
+    fn mark_kept(&mut self, index: u32) {
+        let i = index as usize;
+        if self.keep_buffers.len() <= i {
+            self.keep_buffers.resize(i + 1, false);
+        }
+        self.keep_buffers[i] = true;
+    }
+
+    fn push_buffer(&mut self, storage: Storage<u8>, keep: bool) -> Result<u32> {
+        let idx = self.next_buffer()?;
+        if keep {
+            if self.keep_buffers.len() < self.buffers.len() {
+                self.keep_buffers.resize(self.buffers.len(), false);
+            }
+            self.keep_buffers.push(true);
+        } else if !self.keep_buffers.is_empty() {
+            self.keep_buffers.resize(self.buffers.len() + 1, false);
+        }
+        self.buffers.push(storage);
+        Ok(idx)
     }
 
     /// Appends the views that `decode` makes of values of `page`, to which
     /// it gives the index in `buffers` that the views of long values name:
     /// the page's, or the next, which the page then takes if one of them is
     /// long. `decode` returns whether one is, `None` if it does not tell.
-    pub(super) fn page_views(
+    pub(in super::super) fn page_views(
         &mut self,
         page: &PageCtx<'_>,
         decode: impl FnOnce(&mut Vec<u128>, u32) -> Result<Option<bool>>,
     ) -> Result<()> {
-        let (index, kept) = match self.page {
+        let keep = page.pack_mode == ViewPackMode::ZeroCopy;
+        let (index, registered) = match self.page {
             Some((id, index)) if id == page.id => (index, true),
             _ => (self.next_buffer()?, false),
         };
         let start = self.views.len();
         let long = decode(&mut self.views, index)?;
-        if !kept && long.unwrap_or_else(|| any_long(&self.views[start..])) {
-            self.buffers
-                .push(Storage::Shared(page.buffer.bytes().into()));
+        if !registered && long.unwrap_or_else(|| any_long(&self.views[start..])) {
+            let pushed = self.push_buffer(Storage::Shared(page.buffer.bytes().into()), keep)?;
+            debug_assert_eq!(pushed, index);
             self.page = Some((page.id, index));
+        } else if registered && keep {
+            self.mark_kept(index);
         }
         Ok(())
     }
@@ -95,10 +153,213 @@ impl Views {
         if let Some(index) = self.built_index {
             return Ok(index);
         }
-        let index = self.next_buffer()?;
-        self.buffers.push(Storage::Owned(Vec::new()));
+        let index = self.push_buffer(Storage::Owned(Vec::new()), false)?;
         self.built_index = Some(index);
         Ok(index)
+    }
+
+    /// Ensures `self.packed` has a kept buffer slot in `self.buffers` and room
+    /// for `need` additional bytes, acquiring a pooled arena on first use when
+    /// the estimated or requested size is at least 4 KiB.
+    pub(super) fn ensure_packed_room(&mut self, need: usize, est: usize) -> Result<u32> {
+        if u32::try_from(need).is_err() {
+            return Err(ParquetError::General(format!(
+                "packed view value of {need} bytes overflows u32"
+            )));
+        }
+        if self.packed_index.is_some() && self.packed.len().saturating_add(need) > u32::MAX as usize
+        {
+            self.seal_packed();
+        }
+        if let Some(idx) = self.packed_index {
+            reserve(&mut self.packed, need)?;
+            return Ok(idx);
+        }
+        let target = need.max(est).min(u32::MAX as usize);
+        if target >= 4096
+            && let Some(pool) = self.pool.as_ref()
+            && let Some(mut vec) = pool.acquire_within(target, target.saturating_mul(4) / 3)
+        {
+            vec.clear();
+            self.packed = vec;
+        } else {
+            let room = if target >= 4096 && self.pool.is_some() {
+                target.saturating_add(target / 8).min(u32::MAX as usize)
+            } else {
+                target
+            };
+            reserve(&mut self.packed, room)?;
+        }
+        let idx = self.push_buffer(Storage::Owned(Vec::new()), true)?;
+        self.packed_index = Some(idx);
+        Ok(idx)
+    }
+
+    /// Copies a `> 12B` value into the batch's direct-pack arena and pushes
+    /// its final view.
+    #[inline]
+    fn push_packed_long(&mut self, slice: &[u8], est: usize) -> Result<()> {
+        let len = slice.len();
+        if u32::try_from(len).is_err() {
+            return Err(ParquetError::General(format!(
+                "packed view value of {len} bytes overflows u32"
+            )));
+        }
+        let buf_idx = self.ensure_packed_room(len, est)?;
+        let start = self.packed.len();
+        let offset = u32::try_from(start)
+            .ok()
+            .filter(|_| {
+                start
+                    .checked_add(len)
+                    .is_some_and(|e| u32::try_from(e).is_ok())
+            })
+            .ok_or_else(|| {
+                ParquetError::General(format!("packed view value of {len} bytes overflows u32"))
+            })?;
+        self.packed.extend_from_slice(slice);
+        self.views.push(view_of(slice, buf_idx, offset));
+        Ok(())
+    }
+
+    /// Appends one value in single-pass `DirectPack` mode: inline up to 12B,
+    /// otherwise copied straight into the compact pooled arena without
+    /// registering `page.buffer`.
+    fn push_direct_pack_view(
+        &mut self,
+        slice: &[u8],
+        est: usize,
+        check_utf8: bool,
+    ) -> Result<DictEmit> {
+        if check_utf8 && std::str::from_utf8(slice).is_err() {
+            return Err(invalid_utf8());
+        }
+        reserve(&mut self.views, 1)?;
+        if slice.len() <= 12 {
+            self.views.push(view_of(slice, 0, 0));
+            return Ok(DictEmit::Continue);
+        }
+        self.push_packed_long(slice, est)?;
+        Ok(DictEmit::Continue)
+    }
+
+    /// Seals the current `self.packed` arena into its reserved slot in
+    /// `self.buffers`, shrinking oversized allocations and returning warm
+    /// oversized buffers to `self.pool` immediately.
+    pub(super) fn seal_packed(&mut self) {
+        let Some(index) = self.packed_index.take() else {
+            return;
+        };
+        let mut packed = std::mem::take(&mut self.packed);
+        let len = packed.len();
+        let cap = packed.capacity();
+        if cap.saturating_sub(len) > len.saturating_add(KEPT_ROOM) {
+            let mut exact = Vec::with_capacity(len);
+            exact.extend_from_slice(&packed);
+            if let Some(pool) = self.pool.as_ref()
+                && cap >= 4096
+            {
+                pool.release(packed);
+            }
+            packed = exact;
+        }
+        let storage = if let Some(pool) = self.pool.as_ref()
+            && packed.capacity() >= 4096
+        {
+            Storage::Shared(pooled_bytes(packed, pool).into())
+        } else {
+            Storage::Owned(packed)
+        };
+        if let Some(slot) = self.buffers.get_mut(index as usize) {
+            *slot = storage;
+        }
+    }
+
+    /// Decodes `n` consecutive PLAIN values starting at `*pos` of `data` in
+    /// L1-hot 256-value chunks, validating UTF-8 via `validate_masked_u32` and
+    /// copying `> 12B` strings straight into `self.packed` without registering
+    /// the page buffer.
+    pub(super) fn decode_plain_direct_pack(
+        &mut self,
+        data: &[u8],
+        pos: &mut usize,
+        n: usize,
+        page_rows_left: usize,
+    ) -> Result<()> {
+        const CHUNK: usize = 256;
+        let input = rest(data, *pos);
+        if n > input.len() / 4 {
+            if self.utf8 {
+                check_truncated_plain_utf8(input, n).map_err(|_| invalid_utf8())?;
+            }
+            return Err(ParquetError::EOF(format!(
+                "PLAIN byte array page ended before {n} values in {} bytes",
+                input.len()
+            )));
+        }
+        reserve(&mut self.views, n)?;
+        let est = page_supply(input.len(), n, page_rows_left);
+        let utf8 = self.utf8;
+        let mut cur = 0usize;
+        let mut left = n;
+        let mut spans = [(0usize, 0usize); CHUNK];
+        let mut masked_prefixes = [0usize; CHUNK];
+
+        while left > 0 {
+            let k = left.min(CHUNK);
+            let run = cur;
+            let mut nm = 0usize;
+            let mut chunk_long_bytes = 0usize;
+            for span in &mut spans[..k] {
+                let p = cur;
+                let Some(hdr) = input.get(p..p + 4) else {
+                    if utf8 && !validate_masked_u32(&input[run..p], &masked_prefixes[..nm]) {
+                        return Err(invalid_utf8());
+                    }
+                    return Err(ParquetError::EOF(
+                        "PLAIN byte array truncated in length prefix".to_string(),
+                    ));
+                };
+                let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+                let start = p + 4;
+                let Some(end) = start.checked_add(len).filter(|&e| e <= input.len()) else {
+                    if utf8 && !validate_masked_u32(&input[run..p], &masked_prefixes[..nm]) {
+                        return Err(invalid_utf8());
+                    }
+                    return Err(ParquetError::EOF(
+                        "PLAIN byte array value extends past end of page".to_string(),
+                    ));
+                };
+                *span = (start, len);
+                if len > 12 {
+                    chunk_long_bytes = chunk_long_bytes.saturating_add(len);
+                }
+                if utf8 {
+                    masked_prefixes[nm] = p - run;
+                    nm += usize::from((len as u32) & 0x8080_8080 != 0);
+                }
+                cur = end;
+            }
+            if utf8 && !validate_masked_u32(&input[run..cur], &masked_prefixes[..nm]) {
+                return Err(invalid_utf8());
+            }
+            if chunk_long_bytes > 0
+                && u32::try_from(self.packed.len().saturating_add(chunk_long_bytes)).is_ok()
+            {
+                self.ensure_packed_room(chunk_long_bytes, est)?;
+            }
+            for &(start, len) in &spans[..k] {
+                let slice = &input[start..start + len];
+                if len <= 12 {
+                    self.views.push(view_of(slice, 0, 0));
+                } else {
+                    self.push_packed_long(slice, est)?;
+                }
+            }
+            left -= k;
+        }
+        *pos += cur;
+        Ok(())
     }
 
     /// Spreads the `taken` views a [`ValueDecoder::spaced`] call appended after
@@ -117,14 +378,17 @@ impl Views {
 
     /// The index of the first buffer of `dict` in the batch, adding them
     /// first.
-    pub(super) fn dict_buffers(&mut self, dict: &ViewDictionary) -> Result<u32> {
+    fn dict_buffers(&mut self, dict: &ViewDictionary) -> Result<u32> {
         if let Some(shift) = self.dict_shift {
             return Ok(shift);
         }
         let shift = self.next_buffer()?;
-        self.buffers
-            .extend(dict.buffers().iter().cloned().map(Storage::Shared));
+        let dict_bufs = dict.buffers();
+        for buf in dict_bufs {
+            self.push_buffer(Storage::Shared(buf.clone()), false)?;
+        }
         self.dict_shift = Some(shift);
+        self.dict_buf_count = dict_bufs.len();
         Ok(shift)
     }
 
@@ -143,14 +407,16 @@ impl Views {
     /// Ensures `page.buffer` is registered in `self.buffers` and returns its
     /// buffer index.
     pub(in super::super) fn ensure_page_buffer(&mut self, page: &PageCtx<'_>) -> Result<u32> {
+        let keep = page.pack_mode == ViewPackMode::ZeroCopy;
         if let Some((id, idx)) = self.page
             && id == page.id
         {
+            if keep {
+                self.mark_kept(idx);
+            }
             return Ok(idx);
         }
-        let idx = self.next_buffer()?;
-        self.buffers
-            .push(Storage::Shared(page.buffer.bytes().into()));
+        let idx = self.push_buffer(Storage::Shared(page.buffer.bytes().into()), keep)?;
         self.page = Some((page.id, idx));
         Ok(idx)
     }
@@ -158,7 +424,7 @@ impl Views {
     /// Appends a value (validating UTF-8 when `check_utf8` is set) either
     /// inline, pointing into `page.buffer` (when `section_offset` is `Some`),
     /// or copied into `self.built` (when `section_offset` is `None`).
-    pub(super) fn push_strict_view(
+    fn push_strict_view(
         &mut self,
         page: &PageCtx<'_>,
         section_offset: Option<usize>,
@@ -214,92 +480,6 @@ impl Views {
             .push(view_of(&self.built[start..], buf_idx, offset));
         Ok(DictEmit::Continue)
     }
-
-    /// Compacts any backing buffer in `self.buffers` whose surviving long
-    /// (`> 12B`) view bytes are strictly less than 75% (`retained * 4 < buf.len() * 3`)
-    /// of the buffer's size, copying surviving long strings into a compact
-    /// buffer so low-selectivity views do not pin large page buffers.
-    pub(in super::super) fn compact_sparse_buffers(&mut self) -> Result<()> {
-        if self.buffers.is_empty() {
-            return Ok(());
-        }
-        if let Some(index) = self.built_index.take() {
-            let built = Storage::Owned(fit(std::mem::take(&mut self.built)));
-            if let Some(slot) = self.buffers.get_mut(index as usize) {
-                *slot = built;
-            }
-        }
-        let mut retained = vec![0usize; self.buffers.len()];
-        for &v in &self.views {
-            let len = v as u32 as usize;
-            if len > 12 {
-                let buf_idx = (v >> 64) as u32 as usize;
-                retained[buf_idx] = retained[buf_idx].saturating_add(len);
-            }
-        }
-        let any_sparse =
-            self.buffers.iter().enumerate().any(|(i, buf)| {
-                retained[i].saturating_mul(4) < buf.bytes().len().saturating_mul(3)
-            });
-        if !any_sparse {
-            return Ok(());
-        }
-
-        let mut is_dense = vec![false; self.buffers.len()];
-        let mut remap = vec![0u32; self.buffers.len()];
-        let mut new_buffers = Vec::new();
-        let mut sparse_total = 0usize;
-        for (i, buf) in self.buffers.iter_mut().enumerate() {
-            if retained[i] > 0
-                && retained[i].saturating_mul(4) >= buf.bytes().len().saturating_mul(3)
-            {
-                is_dense[i] = true;
-                remap[i] = u32::try_from(new_buffers.len())
-                    .map_err(|_| ParquetError::General("too many view buffers".to_string()))?;
-                new_buffers.push(std::mem::replace(buf, Storage::Owned(Vec::new())));
-            } else {
-                sparse_total = sparse_total.saturating_add(retained[i]);
-            }
-        }
-
-        let mut compact_data: Vec<u8> = Vec::new();
-        if sparse_total > 0 {
-            reserve(&mut compact_data, sparse_total.min(u32::MAX as usize))?;
-        }
-        let mut compact_buf_idx = u32::try_from(new_buffers.len())
-            .map_err(|_| ParquetError::General("too many view buffers".to_string()))?;
-
-        for v in &mut self.views {
-            let len = *v as u32 as usize;
-            if len <= 12 {
-                continue;
-            }
-            let old_idx = (*v >> 64) as u32 as usize;
-            if is_dense[old_idx] {
-                let new_idx = remap[old_idx];
-                *v = (*v & !(0xFFFF_FFFFu128 << 64)) | (u128::from(new_idx) << 64);
-            } else {
-                let old_off = (*v >> 96) as u32 as usize;
-                let slice = &self.buffers[old_idx].bytes()[old_off..old_off + len];
-                if compact_data.len().saturating_add(len) > u32::MAX as usize {
-                    new_buffers.push(Storage::Owned(std::mem::take(&mut compact_data)));
-                    compact_buf_idx = u32::try_from(new_buffers.len())
-                        .map_err(|_| ParquetError::General("too many view buffers".to_string()))?;
-                }
-                let new_off = compact_data.len() as u32;
-                compact_data.extend_from_slice(slice);
-                *v = view_of(slice, compact_buf_idx, new_off);
-            }
-        }
-
-        if !compact_data.is_empty() {
-            new_buffers.push(Storage::Owned(compact_data));
-        }
-        self.buffers = new_buffers;
-        self.page = None;
-        self.dict_shift = None;
-        Ok(())
-    }
 }
 
 impl ValueDecoder for Views {
@@ -335,12 +515,16 @@ impl ValueDecoder for Views {
         let utf8 = self.utf8;
         match values {
             Values::Plain { data, pos } => {
-                let (base, input) = (page.values_start + *pos, rest(data, *pos));
-                self.page_views(page, |views, index| {
-                    let (bytes, long) = decode_views_long(input, n, utf8, index, base, views)?;
-                    *pos += bytes;
-                    Ok(Some(long))
-                })?;
+                if page.pack_mode == ViewPackMode::DirectPack {
+                    self.decode_plain_direct_pack(data, pos, n, page.rows_left)?;
+                } else {
+                    let (base, input) = (page.values_start + *pos, rest(data, *pos));
+                    self.page_views(page, |views, index| {
+                        let (bytes, long) = decode_views_long(input, n, utf8, index, base, views)?;
+                        *pos += bytes;
+                        Ok(Some(long))
+                    })?;
+                }
             }
             Values::Encoded(Indices { indices, dict }) => {
                 let shift = self.dict_buffers(dict)?;
@@ -412,6 +596,7 @@ impl ValueDecoder for Views {
 
     fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
         let views = fit(std::mem::take(&mut self.views));
+        self.seal_packed();
         if let Some(index) = self.built_index.take() {
             let built = Storage::Owned(fit(std::mem::take(&mut self.built)));
             if let Some(slot) = self.buffers.get_mut(index as usize) {
@@ -424,8 +609,10 @@ impl ValueDecoder for Views {
             .into_iter()
             .map(Storage::into_shared)
             .collect();
+        self.keep_buffers.clear();
         self.page = None;
         self.dict_shift = None;
+        self.dict_buf_count = 0;
         debug_assert_eq!(views.len(), len);
         let data = ColumnData::View {
             views: Storage::Owned(views),
@@ -465,6 +652,7 @@ impl ValueDecoder for Views {
                 values_start: 0,
                 id: u64::MAX,
                 rows_left: n,
+                pack_mode: ViewPackMode::Default,
             };
             let taken = self.dense(&mut values, &page, n)?;
             if taken < n {
@@ -486,67 +674,97 @@ impl ValueDecoder for Views {
         let page = ctx.page;
         let utf8 = self.utf8;
         let consumed_rows = match values {
-            Values::Plain { data, pos } => select_plain_bytes(
-                ctx.nullable,
-                utf8,
-                ctx.levels,
-                data,
-                pos,
-                ctx.sel,
-                ctx.scratch,
-                ctx.batch,
-                |row| match row {
-                    None => {
-                        self.views.push(0);
-                        Ok(DictEmit::Continue)
-                    }
-                    Some((at, slice)) => self
-                        .push_strict_view(page, Some(at), slice, false)
-                        .map_err(|error| {
-                            // Views validate before attempting to reserve or append.
-                            if utf8 && !validate_run(slice) {
-                                invalid_utf8()
+            Values::Plain { data, pos } => {
+                let direct_pack = page.pack_mode == ViewPackMode::DirectPack;
+                let est = if direct_pack {
+                    page_supply(rest(data, *pos).len(), ctx.sel.selected(), page.rows_left)
+                } else {
+                    0
+                };
+                select_plain_bytes(
+                    ctx.nullable,
+                    utf8,
+                    ctx.levels,
+                    data,
+                    pos,
+                    ctx.sel,
+                    ctx.scratch,
+                    ctx.batch,
+                    |row| match row {
+                        None => {
+                            self.views.push(0);
+                            Ok(DictEmit::Continue)
+                        }
+                        Some((at, slice)) => {
+                            let res = if direct_pack {
+                                self.push_direct_pack_view(slice, est, false)
                             } else {
-                                error
-                            }
-                        }),
-                },
-            )?,
+                                self.push_strict_view(page, Some(at), slice, false)
+                            };
+                            res.map_err(|error| {
+                                // Views validate before attempting to reserve or append.
+                                if utf8 && !validate_run(slice) {
+                                    invalid_utf8()
+                                } else {
+                                    error
+                                }
+                            })
+                        }
+                    },
+                )?
+            }
             Values::Encoded(Indices { indices, dict }) => {
                 let shift = self.dict_buffers(dict)?;
+                let shift_hi = u128::from(shift) << 64;
                 let dict_views = dict.views();
-                let out_views = &mut self.views;
-                select_dict_indices(ctx, indices, dict.len(), |key| {
-                    match key {
-                        None => out_views.push(0),
+                select_dict_indices(ctx, indices, dict_views.len(), |key| {
+                    let v = match key {
+                        None => 0,
                         Some(k) => {
-                            let v = dict_views[k as usize];
-                            let shifted = if (v as u32) > 12 {
-                                v + (u128::from(shift) << 64)
-                            } else {
-                                v
-                            };
-                            out_views.push(shifted);
+                            let raw = dict_views[k as usize];
+                            if raw as u32 > 12 { raw + shift_hi } else { raw }
                         }
-                    }
+                    };
+                    self.views.push(v);
                     Ok(DictEmit::Continue)
                 })?
             }
-            Values::Other(d) => select_delta_bytes(
-                ctx.nullable,
-                ctx.levels,
-                d,
-                ctx.sel,
-                ctx.scratch,
-                ctx.batch,
-                |row| match row {
-                    None => {
-                        self.views.push(0);
-                        Ok(DictEmit::Continue)
-                    }
-                    Some((at_opt, slice)) => self.push_strict_view(page, at_opt, slice, utf8),
-                },
-            )?,
+            Values::Other(d) => {
+                let direct_pack = page.pack_mode == ViewPackMode::DirectPack;
+                let est = if direct_pack {
+                    page_supply(
+                        page.buffer
+                            .as_slice()
+                            .len()
+                            .saturating_sub(page.values_start),
+                        ctx.sel.selected(),
+                        page.rows_left,
+                    )
+                } else {
+                    0
+                };
+                select_delta_bytes(
+                    ctx.nullable,
+                    ctx.levels,
+                    d,
+                    ctx.sel,
+                    ctx.scratch,
+                    ctx.batch,
+                    |row| match row {
+                        None => {
+                            self.views.push(0);
+                            Ok(DictEmit::Continue)
+                        }
+                        Some((at_opt, slice)) => {
+                            if direct_pack && at_opt.is_some() {
+                                self.push_direct_pack_view(slice, est, utf8)
+                            } else {
+                                self.push_strict_view(page, at_opt, slice, utf8)
+                            }
+                        }
+                    },
+                )?
+            }
         };
         Ok(SelectPage::Handled { consumed_rows })
     }

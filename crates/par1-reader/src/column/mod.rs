@@ -762,6 +762,11 @@ trait Make: Sized {
     fn values<F: ValueDecoder>(self, values: F) -> Self::Out;
     /// The reader of a column read as `Null`.
     fn null(self) -> Self::Out;
+    /// The pool the reader's page buffers come from, for value decoders
+    /// that allocate buffers of the same kind.
+    fn page_pool(&self) -> Option<std::sync::Arc<PagePool>> {
+        None
+    }
     /// The reader of `column` read as `target`, `Dictionary(key, value)`.
     fn dictionary(
         self,
@@ -804,6 +809,10 @@ impl Make for Flat {
 
     fn null(self) -> Self::Out {
         Box::new(NullFlatLeaf::new(self.pages, self.rows))
+    }
+
+    fn page_pool(&self) -> Option<std::sync::Arc<PagePool>> {
+        Some(std::sync::Arc::clone(self.pages.pool()))
     }
 }
 
@@ -848,6 +857,10 @@ impl<M: Make> Make for DictMake<M> {
 
     fn null(self) -> Self::Out {
         self.values(NullValues)
+    }
+
+    fn page_pool(&self) -> Option<std::sync::Arc<PagePool>> {
+        self.make.page_pool()
     }
 
     fn dictionary(
@@ -983,19 +996,31 @@ fn select<M: Make>(
             None => Offsets::<i64>::new(false),
         })),
         (P::BYTE_ARRAY, D::Utf8View) => Ok(match utf8 {
-            Utf8Mode::Strict => make.values(match max_batch_bytes {
-                Some(limit) => Views::with_max_built(true, limit.min(MAX_PAGE_LEN)),
-                None => Views::new(true),
-            }),
+            Utf8Mode::Strict => {
+                let pool = make.page_pool();
+                make.values(
+                    match max_batch_bytes {
+                        Some(limit) => Views::with_max_built(true, limit.min(MAX_PAGE_LEN)),
+                        None => Views::new(true),
+                    }
+                    .with_page_pool(pool),
+                )
+            }
             Utf8Mode::Replace => make.values(match max_batch_bytes {
                 Some(limit) => LossyViews::with_max_built(limit.min(MAX_PAGE_LEN)),
                 None => LossyViews::new(),
             }),
         }),
-        (P::BYTE_ARRAY, D::BinaryView) => Ok(make.values(match max_batch_bytes {
-            Some(limit) => Views::with_max_built(false, limit.min(MAX_PAGE_LEN)),
-            None => Views::new(false),
-        })),
+        (P::BYTE_ARRAY, D::BinaryView) => {
+            let pool = make.page_pool();
+            Ok(make.values(
+                match max_batch_bytes {
+                    Some(limit) => Views::with_max_built(false, limit.min(MAX_PAGE_LEN)),
+                    None => Views::new(false),
+                }
+                .with_page_pool(pool),
+            ))
+        }
         (P::BYTE_ARRAY, D::Decimal32(_, _)) => {
             fixed!(ByteDecimal::<i32>::new(what()), Int32)
         }

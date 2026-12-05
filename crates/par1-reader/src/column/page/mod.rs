@@ -16,7 +16,7 @@ use par1_format::page_header::{
 };
 
 pub(crate) use pool::PagePool;
-pub(super) use pool::{PageBuffer, PinnedPage};
+pub(super) use pool::{PageBuffer, PinnedPage, pooled_bytes};
 #[cfg(test)]
 use pool::{PinnedSlice, StableSlice};
 
@@ -696,6 +696,11 @@ impl Pages {
     /// in the shared recycling pool if evaluation rejects it.
     pub(super) fn dictionary_eval_body(&mut self, body: &Body) -> Result<PageBuffer> {
         self.body_inner(body, false)
+    }
+
+    /// The pool decompressed bodies are taken from and returned to.
+    pub(super) fn pool(&self) -> &Arc<PagePool> {
+        &self.pool
     }
 
     /// Hands `buffer`, a decompressed body that nothing references any

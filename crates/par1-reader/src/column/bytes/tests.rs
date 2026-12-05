@@ -1,10 +1,16 @@
-use super::utf8_run::*;
+use std::sync::Arc;
+
+use par1_format::errors::{ParquetError, Result};
+use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::column::{ColumnData, Values as Storage};
+use par1_kernel::levels::LevelDecoder;
+use par1_kernel::plain::decode_bytes::view_of;
+
+use super::super::page::PagePool;
+use super::super::value::{Batch, DictEmit, ValueDecoder};
 use super::*;
-use crate::column::value::{Batch, DictEmit};
 use crate::selection::WindowSelection;
 use arrow_buffer::BooleanBuffer;
-use par1_ir::bitmap::BitBufferBuilder;
-use par1_kernel::levels::LevelDecoder;
 
 fn frame(out: &mut Vec<u8>, value: &[u8]) {
     out.extend_from_slice(&u32::try_from(value.len()).unwrap().to_le_bytes());
@@ -50,6 +56,85 @@ fn assert_invalid_utf8(error: ParquetError) {
     match error {
         ParquetError::General(s) => assert_eq!(s, "invalid UTF-8 in string column"),
         other => panic!("unexpected error: {other}"),
+    }
+}
+
+/// Views of every `step`-th 20-byte value of a 4096-value page, from
+/// one family that compacts into buffers of `pool`.
+fn sparse_views(pool: &Arc<PagePool>, step: usize, span: bool) -> (Views, Vec<Vec<u8>>) {
+    let value = |i: usize| format!("value-{i:05}-abcdefgh").into_bytes();
+    let mut page = Vec::new();
+    let mut views = Vec::new();
+    let mut kept = Vec::new();
+    for i in 0..4096 {
+        let at = u32::try_from(page.len()).unwrap();
+        page.extend_from_slice(&value(i));
+        // A dense run in the middle: its span is short enough to copy
+        // whole; otherwise the survivors are packed one by one
+        let keep = if span {
+            (1024..3584).contains(&i) && i % 5 != 0
+        } else {
+            i % step == 0
+        };
+        if keep {
+            views.push(view_of(&value(i), 0, at));
+            kept.push(value(i));
+        }
+    }
+    let mut family = Views::new(true).with_page_pool(Some(Arc::clone(pool)));
+    family.views = views;
+    family.buffers = vec![Storage::Owned(page)];
+    (family, kept)
+}
+
+fn view_values(family: &Views) -> Vec<Vec<u8>> {
+    family
+        .views
+        .iter()
+        .map(|&v| {
+            let buf = family.buffers[(v >> 64) as u32 as usize].bytes();
+            let at = (v >> 96) as u32 as usize;
+            buf[at..at + v as u32 as usize].to_vec()
+        })
+        .collect()
+}
+
+#[test]
+fn compaction_buffers_return_to_the_pool_within_the_retention_bound() {
+    for span in [false, true] {
+        let pool = PagePool::for_columns(1);
+        let (mut first, kept) = sparse_views(&pool, 20, span);
+        first.compact_sparse_buffers().unwrap();
+        assert_eq!(view_values(&first), kept, "span={span}");
+        let live: usize = kept.iter().map(Vec::len).sum();
+        let visible: usize = first.buffers.iter().map(|b| b.bytes().len()).sum();
+        assert!(
+            visible >= live && visible.saturating_mul(3) <= live.saturating_mul(4),
+            "span={span}: {visible} bytes kept for {live} live"
+        );
+        let arena = first.buffers[0].bytes().as_ptr();
+        assert_eq!(pool.len(), 0);
+
+        // Dropping the batch hands its buffer back, within the bound
+        drop(std::mem::take(&mut first.buffers));
+        assert_eq!(pool.len(), 1, "span={span}");
+        assert!(pool.total_bytes().saturating_mul(3) <= visible.saturating_mul(4));
+
+        // The next batch of the same shape reuses it
+        let (mut second, kept) = sparse_views(&pool, 20, span);
+        second.compact_sparse_buffers().unwrap();
+        assert_eq!(view_values(&second), kept, "span={span}");
+        assert_eq!(second.buffers[0].bytes().as_ptr(), arena, "span={span}");
+        assert_eq!(pool.len(), 0);
+        drop(second);
+
+        // A batch with far fewer survivors does not take a buffer that
+        // would keep more than 4/3 of its bytes
+        let (mut sparse, kept) = sparse_views(&pool, 400, false);
+        sparse.compact_sparse_buffers().unwrap();
+        assert_eq!(view_values(&sparse), kept, "span={span}");
+        assert_ne!(sparse.buffers[0].bytes().as_ptr(), arena, "span={span}");
+        assert_eq!(pool.len(), 1, "span={span}");
     }
 }
 
@@ -271,7 +356,15 @@ fn plain_utf8_stop_validates_accepted_values_and_rewinds_nullable_input() {
         )
         .unwrap_err();
         assert_invalid_utf8(err);
-        assert_eq!(seen, [Some((second + 4, b"\xc2".to_vec()))]);
+        // The unselected null at row 1 does not advance `pos`, so `b"\xc2"` and
+        // `b"last"` stay contiguous in one batched UTF-8 run validated on flush.
+        assert_eq!(
+            seen,
+            [
+                Some((second + 4, b"\xc2".to_vec())),
+                Some((second + 9, b"last".to_vec())),
+            ]
+        );
         let mut resumed = Vec::new();
         let rows = select_plain_bytes(
             true,
@@ -291,4 +384,94 @@ fn plain_utf8_stop_validates_accepted_values_and_rewinds_nullable_input() {
         assert_eq!((rows, pos), (3, data.len()));
         assert_eq!(resumed, [Some(b"\xc2".to_vec()), Some(b"last".to_vec())]);
     }
+}
+
+#[test]
+fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() {
+    let pool = PagePool::for_columns(1);
+    for count in [1usize, 255, 256, 257, 600] {
+        let mut data = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..count {
+            let len = [0, 5, 12, 13, 127, 128, 255, 256][i % 8];
+            let mut val = vec![b'a' + (i % 26) as u8; len];
+            if len >= 4 {
+                val[..2].copy_from_slice("é".as_bytes());
+                val[len - 2..].copy_from_slice("ß".as_bytes());
+            }
+            frame(&mut data, &val);
+            expected.push(val);
+        }
+        let mut views = Views::new(true).with_page_pool(Some(Arc::clone(&pool)));
+        let mut pos = 0;
+        views
+            .decode_plain_direct_pack(&data, &mut pos, count, count)
+            .unwrap();
+        assert_eq!(pos, data.len());
+        let col = views.finish_selected_ir(count, None).unwrap();
+        let ColumnData::View {
+            views: raw_views,
+            buffers,
+        } = col.data()
+        else {
+            panic!("expected views");
+        };
+        let raw_views = raw_views.as_slice().unwrap();
+        let mut live_long = 0usize;
+        for (i, &v) in raw_views.iter().enumerate() {
+            let len = v as u32 as usize;
+            let got = if len <= 12 {
+                v.to_le_bytes()[4..4 + len].to_vec()
+            } else {
+                live_long += len;
+                let bi = (v >> 64) as u32 as usize;
+                let off = (v >> 96) as u32 as usize;
+                buffers[bi].bytes()[off..off + len].to_vec()
+            };
+            assert_eq!(got, expected[i], "count={count} row={i}");
+        }
+        let buf_bytes: usize = buffers.iter().map(|b| b.bytes().len()).sum();
+        assert_eq!(buf_bytes, live_long, "count={count}");
+    }
+
+    // Split multi-byte UTF-8 across a high-byte length prefix must fail.
+    let mut head = vec![b'a'; 126];
+    head.extend_from_slice(&[0xE2, 0x82]);
+    let mut tail = vec![0xAC];
+    tail.extend_from_slice(&[b'b'; 127]);
+    let mut bad_split = Vec::new();
+    frame(&mut bad_split, &head);
+    frame(&mut bad_split, &tail);
+    let mut views = Views::new(true);
+    let mut pos = 0;
+    let err = views
+        .decode_plain_direct_pack(&bad_split, &mut pos, 2, 2)
+        .unwrap_err();
+    assert_invalid_utf8(err);
+
+    // Invalid UTF-8 earlier in a chunk takes precedence over a later truncation error.
+    let mut bad_before_eof = Vec::new();
+    frame(&mut bad_before_eof, b"invalid-\xff-bytes-long-value");
+    bad_before_eof.extend_from_slice(&10u32.to_le_bytes());
+    bad_before_eof.extend_from_slice(b"short");
+    let mut views = Views::new(true);
+    let mut pos = 0;
+    let err = views
+        .decode_plain_direct_pack(&bad_before_eof, &mut pos, 2, 2)
+        .unwrap_err();
+    assert_invalid_utf8(err);
+
+    // Even when `n > input.len() / 4` (truncated page claiming many rows),
+    // invalid UTF-8 in an earlier complete value must take precedence over EOF.
+    let mut views = Views::new(true);
+    let mut pos = 0;
+    let err = views
+        .decode_plain_direct_pack(&bad_before_eof, &mut pos, 1000, 1000)
+        .unwrap_err();
+    assert_invalid_utf8(err);
+
+    // Requesting a packed value larger than `u32::MAX` must error before
+    // attempting a 4 GiB reservation.
+    let mut views = Views::new(false);
+    assert!(views.ensure_packed_room(u32::MAX as usize + 1, 0).is_err());
 }
