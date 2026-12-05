@@ -187,6 +187,11 @@ impl FilterFeedback {
     pub(super) fn has_min_samples(&self) -> bool {
         self.rows_in >= MIN_ADAPTIVE_SAMPLES
     }
+
+    /// The fraction of input rows that passed, once any row was observed.
+    pub(super) fn pass_ratio(&self) -> Option<f64> {
+        (self.rows_in > 0.0).then(|| 1.0 - self.rows_dropped / self.rows_in)
+    }
 }
 
 /// Ranks filter indices (`0..cold_keys.len()`) for adaptive ordering:
@@ -247,7 +252,7 @@ fn cmp_filter_rank(
         .then_with(|| cold_keys[a].cmp(&cold_keys[b]))
 }
 
-/// Lock-free runtime feedback aggregated by [`FileDecoder`](super::FileDecoder)
+/// Runtime feedback aggregated by [`FileDecoder`](super::FileDecoder)
 /// across completed and reported row groups for adaptive fetching and ordering.
 #[derive(Debug, Default, Clone)]
 pub(super) struct AdaptiveFeedback {

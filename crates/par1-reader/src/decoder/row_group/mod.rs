@@ -4,6 +4,7 @@
 
 mod filter_exec;
 mod io_decode;
+mod join;
 mod types;
 mod window_state;
 
@@ -58,88 +59,88 @@ pub(super) const PROJECTION_NONE_FILTER_WINDOW: usize = 8192;
 /// one row is an error.
 #[derive(Debug)]
 pub struct RowGroupDecoder {
-    pub(super) row_group: usize,
+    row_group: usize,
     /// Bounding RG-local row span reported by [`Self::row_range`].
-    pub(super) row_range: Range<usize>,
+    row_range: Range<usize>,
     /// Row-group-local cursor of the next unfinalized window (coordinate 1).
-    pub(super) orig_rg_cursor: usize,
+    orig_rg_cursor: usize,
     /// Initial-selection rows finalized before `orig_rg_cursor` (coordinate 2).
-    pub(super) selected_ordinal: usize,
+    selected_ordinal: usize,
     /// Post-filter survivors consumed by global `offset` since hand-off
     /// (coordinate 3).
-    pub(super) offset_consumed: usize,
+    offset_consumed: usize,
     /// Rows yielded by [`Iterator::next`] since hand-off (coordinate 4).
-    pub(super) rows_emitted: usize,
+    rows_emitted: usize,
     /// Total rows emitted across the lifetime of this row group (not reset by
     /// `hand_off`, used by `FileDecoder` to distinguish 0-row filtered RGs).
-    pub(super) total_emitted_ever: usize,
+    total_emitted_ever: usize,
     /// Total post-filter surviving rows seen across this row group (used to
     /// distinguish `FilteredOut` from `OffsetSkipped`).
-    pub(super) total_survivors: usize,
+    total_survivors: usize,
     /// Post-filter surviving rows seen since hand-off (fallback numerator for
     /// `pages_survival_ratio` when no payload offset index is present).
-    pub(super) handoff_survivors: usize,
+    handoff_survivors: usize,
     /// RG-local cursor just past the last batch yielded to the caller.
-    pub(super) emitted_rg_end: usize,
+    emitted_rg_end: usize,
     /// Streaming cursor over the row group's initial [`RowSelection`].
-    pub(super) cursor: OwnedSelectionCursor,
+    cursor: OwnedSelectionCursor,
     /// Remaining global offset to consume inside this RG (0 for static RGs).
-    pub(super) offset_remaining: usize,
+    offset_remaining: usize,
     /// Remaining row limit for this RG (`None` if unbounded).
-    pub(super) limit_remaining: Option<usize>,
+    limit_remaining: Option<usize>,
     /// Whether this decoder runs row filters dynamically.
-    pub(super) dynamic: bool,
-    pub(super) active_filters: Option<ActiveFilters>,
+    dynamic: bool,
+    active_filters: Option<ActiveFilters>,
     /// Per-filter evaluation counters since hand-off, indexed by registration
     /// order (`0..num_filters`), reported in [`RowGroupReport::filter_metrics`].
-    pub(super) filter_metrics: Vec<FilterMetrics>,
+    filter_metrics: Vec<FilterMetrics>,
     /// Per-filter scanned row counts aligned with `filter_metrics`.
-    pub(super) filter_eval_rows: Vec<u64>,
+    filter_eval_rows: Vec<u64>,
     /// Intra-RG cumulative adaptive stats per filter (not reset on hand-off;
     /// reset per filter when a `DynamicColumnFilter` generation changes).
-    pub(super) rg_adaptive_stats: Vec<FilterFeedback>,
+    rg_adaptive_stats: Vec<FilterFeedback>,
     /// Last observed `DynamicColumnFilter::generation()` per filter index.
-    pub(super) dynamic_generations: Vec<Option<u64>>,
+    dynamic_generations: Vec<Option<u64>>,
     /// Number of filtered windows evaluated in this row group (controls
     /// periodic reordering cadence under [`FilterOrder::Adaptive`]).
-    pub(super) windows_evaluated: u64,
-    pub(super) schema: Arc<IrSchema>,
-    pub(super) estimated_memory_bytes: usize,
-    pub(super) metrics: DecodeMetrics,
-    pub(super) batch_size: usize,
-    pub(super) batch_bytes: usize,
-    pub(super) window_rows: usize,
-    pub(super) columns: Arc<[DecodeColumn]>,
+    windows_evaluated: u64,
+    schema: Arc<IrSchema>,
+    estimated_memory_bytes: usize,
+    metrics: DecodeMetrics,
+    batch_size: usize,
+    batch_bytes: usize,
+    window_rows: usize,
+    columns: Arc<[DecodeColumn]>,
     /// Number of output columns (`0..output_columns`); columns at
     /// `output_columns..` are `FilterOnly`.
-    pub(super) output_columns: usize,
+    output_columns: usize,
     /// Number of columns actually opened for this RG (`columns.len()` when
     /// `active_filters.is_some()`, else `output_columns`).
-    pub(super) active_columns: usize,
-    pub(super) options: ChunkOptions,
+    active_columns: usize,
+    options: ChunkOptions,
     state: Columns,
     /// Ready batches buffered from coalescing overflow or pre-resolution for
     /// `poll_row_group()`, paired with the RG-local cursor after each batch.
-    pub(super) ready_batches: VecDeque<(IrBatch, usize)>,
+    ready_batches: VecDeque<(IrBatch, usize)>,
 
     /// Compressed bytes held by this decoder, for memory accounting.
-    pub(super) chunk_bytes: u64,
+    chunk_bytes: u64,
     /// Validated `OffsetIndex`es of active indexed leaves so window extraction
     /// stops before any skipped run that omits a sparse page.
-    pub(super) leaf_page_indexes: Vec<ValidatedOffsetIndex>,
+    leaf_page_indexes: Vec<ValidatedOffsetIndex>,
     /// Per-leaf payload page survival trackers for
     /// [`RowGroupReport::pages_survival_ratio`].
     payload_page_trackers: Vec<PayloadPageTracker>,
     /// Accumulated `Projection::None` rows carried from earlier `FilterFirst`
     /// windows when handing off mid-RG to [`Iterator::next`].
-    pub(super) carried_proj_none_rows: usize,
+    carried_proj_none_rows: usize,
     /// RG-local cursor end corresponding to `carried_proj_none_rows`.
-    pub(super) carried_proj_none_rg_end: usize,
+    carried_proj_none_rg_end: usize,
     /// Whether dictionary-page filter pre-evaluation and whole-page skipping
     /// are enabled.
-    pub(super) dictionary_pruning: bool,
+    dictionary_pruning: bool,
     /// Memory budget (bytes) for dictionary-page filter pre-evaluation.
-    pub(super) dict_filter_budget: usize,
+    dict_filter_budget: usize,
 }
 
 impl RowGroupDecoder {
@@ -613,7 +614,7 @@ impl RowGroupDecoder {
 /// Computes the effective row cap per output batch from `batch_size` and
 /// `batch_bytes`, using footer uncompressed-size estimates across output leaves
 /// when available (always returning at least 1 row).
-pub(super) fn compute_effective_batch_rows(
+fn compute_effective_batch_rows(
     batch_size: usize,
     batch_bytes: usize,
     output_columns: usize,
@@ -641,11 +642,7 @@ pub(super) fn compute_effective_batch_rows(
     batch_size.min(by_bytes.max(1)).max(1)
 }
 
-pub(super) fn checked_batch(
-    schema: &Arc<IrSchema>,
-    columns: Vec<IrColumn>,
-    len: usize,
-) -> Result<IrBatch> {
+fn checked_batch(schema: &Arc<IrSchema>, columns: Vec<IrColumn>, len: usize) -> Result<IrBatch> {
     for (field, column) in schema.fields().iter().zip(&columns) {
         if !field.is_nullable() && crate::gather::null_count(column) != 0 {
             return Err(ParquetError::General(format!(
@@ -657,7 +654,7 @@ pub(super) fn checked_batch(
     Ok(IrBatch::new(Arc::clone(schema), columns, len)?)
 }
 
-pub(super) fn split_batch(batch: IrBatch, at: usize) -> Result<(IrBatch, IrBatch)> {
+fn split_batch(batch: IrBatch, at: usize) -> Result<(IrBatch, IrBatch)> {
     let (schema, cols, rows) = batch.into_parts();
     let (heads, tails) = cols.into_iter().map(|col| split_column(col, at)).unzip();
     Ok((
@@ -667,7 +664,7 @@ pub(super) fn split_batch(batch: IrBatch, at: usize) -> Result<(IrBatch, IrBatch
 }
 
 /// The error of a column chunk that ends before the rows its footer gives.
-pub(super) fn chunk_ended(column: &DecodeColumn, row_group: usize) -> ParquetError {
+fn chunk_ended(column: &DecodeColumn, row_group: usize) -> ParquetError {
     ParquetError::General(format!(
         "The column chunk of {} in row group {row_group} ends before its rows",
         column.name()

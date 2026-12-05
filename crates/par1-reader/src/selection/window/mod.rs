@@ -1,6 +1,9 @@
 //! Micro-level bitmask selection ([`WindowSelection`]) and streaming cursors
 //! ([`OwnedSelectionCursor`]) for row-window execution.
-//!
+
+mod cursor;
+mod mask_slice;
+
 use std::ops::Range;
 
 #[cfg(test)]
@@ -9,13 +12,9 @@ use arrow_buffer::BooleanBuffer;
 use par1_ir::Bitmap;
 use par1_ir::Mask;
 use par1_ir::bit::BitChunks;
-#[cfg(any(test, not(target_endian = "little")))]
 use par1_ir::bitmap::BitBufferBuilder;
 #[cfg(any(test, not(target_endian = "little")))]
 use par1_ir::column::Values;
-
-mod cursor;
-mod mask_slice;
 
 pub(crate) use cursor::OwnedSelectionCursor;
 pub(crate) use mask_slice::{MaskSlice, MaskSliceRuns};
@@ -61,7 +60,7 @@ pub(super) fn set_bit_range(words: &mut [u64], start: usize, count: usize) {
 /// Counts the number of maximal contiguous runs of `1` bits across `words`.
 ///
 /// Assumes any padding bits past `len` in the final word are zero.
-fn count_set_runs(words: &[u64]) -> usize {
+pub(super) fn count_set_runs(words: &[u64]) -> usize {
     let mut runs = 0usize;
     let mut prev_msb = 0u64;
     for &w in words {
@@ -246,6 +245,79 @@ impl WindowSelection {
                     *self = Self::None(*len);
                 } else {
                     *selected = new_selected;
+                }
+            }
+        }
+    }
+
+    /// Intersects `self` in-place with `mask` (length `self.len()`) and returns
+    /// the relative selection of length `old_selected_count` whose bit `k` is
+    /// set iff the `k`-th previously selected row survived `mask`.
+    pub(crate) fn and_mask_returning_relative(&mut self, mask: Mask<'_>) -> Self {
+        assert_eq!(
+            mask.len(),
+            self.len(),
+            "WindowSelection::and_mask_returning_relative length mismatch"
+        );
+        match self {
+            Self::None(_) => Self::None(0),
+            Self::All(_) => {
+                let next = Self::from_mask(mask);
+                *self = next.clone();
+                next
+            }
+            Self::Mask {
+                words,
+                len,
+                selected,
+            } => {
+                let prev_selected = *selected;
+                let mut rel_bits = BitBufferBuilder::new(prev_selected);
+                let chunks = BitChunks::new(mask.bytes(), mask.offset(), *len);
+                let mut new_selected = 0usize;
+                let mut apply_word = |w: &mut u64, m: u64| {
+                    let prev_w = *w;
+                    if prev_w == 0 {
+                        return;
+                    }
+                    let kept = prev_w & m;
+                    *w = kept;
+                    let prev_ones = prev_w.count_ones() as usize;
+                    if kept == prev_w {
+                        new_selected += prev_ones;
+                        rel_bits.append_n(prev_ones, true);
+                    } else if kept == 0 {
+                        rel_bits.append_n(prev_ones, false);
+                    } else {
+                        new_selected += kept.count_ones() as usize;
+                        let mut p = prev_w;
+                        let mut rel_word = 0u64;
+                        let mut rel_len = 0usize;
+                        while p != 0 {
+                            let tz = p.trailing_zeros();
+                            rel_word |= ((kept >> tz) & 1) << rel_len;
+                            rel_len += 1;
+                            p &= p - 1;
+                        }
+                        rel_bits.append_word(rel_word, rel_len);
+                    }
+                };
+                for (w, m) in words.iter_mut().zip(chunks.iter()) {
+                    apply_word(w, m);
+                }
+                let rem = chunks.remainder_len();
+                if rem > 0 {
+                    let last = words.last_mut().expect("non-empty mask words");
+                    apply_word(last, chunks.remainder_bits() & tail_mask(rem));
+                }
+                if new_selected == 0 {
+                    *self = Self::None(*len);
+                    Self::None(prev_selected)
+                } else if new_selected == prev_selected {
+                    Self::All(prev_selected)
+                } else {
+                    *selected = new_selected;
+                    Self::from_mask(rel_bits.finish_bitmap().mask())
                 }
             }
         }
@@ -470,6 +542,47 @@ impl WindowSelection {
             words[idx / 64] |= 1u64 << (idx % 64);
         }
         Self::from_words(words, len, keep)
+    }
+
+    /// Extends `self` with `other`, the window of the rows right after it.
+    pub(crate) fn append(&mut self, other: &Self) {
+        let (head_len, tail_len) = (self.len(), other.len());
+        let len = head_len + tail_len;
+        let selected = self.selected_count() + other.selected_count();
+        if selected == 0 {
+            *self = Self::None(len);
+            return;
+        }
+        if selected == len {
+            *self = Self::All(len);
+            return;
+        }
+        let mut words = match std::mem::replace(self, Self::None(0)) {
+            Self::Mask { words, .. } => words,
+            Self::All(n) => {
+                let mut words = vec![0u64; n.div_ceil(64)];
+                set_bit_range(&mut words, 0, n);
+                words
+            }
+            Self::None(n) => vec![0u64; n.div_ceil(64)],
+        };
+        words.resize(len.div_ceil(64), 0);
+        match other {
+            Self::All(n) => set_bit_range(&mut words, head_len, *n),
+            Self::None(_) => {}
+            Self::Mask { words: tail, .. } => {
+                let (base, shift) = (head_len / 64, head_len % 64);
+                for (i, &word) in tail.iter().enumerate() {
+                    words[base + i] |= word << shift;
+                    // Bits carried into the next word lie below `len`, as
+                    // the padding bits of `tail` are zero
+                    if shift != 0 && word >> (64 - shift) != 0 {
+                        words[base + i + 1] |= word >> (64 - shift);
+                    }
+                }
+            }
+        }
+        *self = Self::from_words(words, len, selected);
     }
 
     /// Returns the sub-window covering `offset..offset + len` in window-local

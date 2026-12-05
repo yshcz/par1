@@ -47,7 +47,7 @@ fn offsets_bytes(offsets: &Offsets) -> usize {
     }
 }
 
-fn retained_column_bytes(col: &IrColumn) -> usize {
+pub(crate) fn retained_column_bytes(col: &IrColumn) -> usize {
     let bytes = match col.data() {
         C::Null => 0,
         C::Boolean(v) | C::UInt8(v) | C::FixedSizeBinary { values: v, .. } => values_bytes(v),
@@ -89,6 +89,49 @@ fn retained_column_bytes(col: &IrColumn) -> usize {
     bytes
         .saturating_add(size_of::<IrColumn>())
         .saturating_add(col.nulls().map_or(0, |n| values_bytes(n.bits())))
+}
+
+/// Concatenates native columns of the same type without duplicating a single
+/// column's owned buffers.
+pub(crate) fn concat_ir_columns(ty: &D, mut columns: Vec<IrColumn>) -> Result<IrColumn> {
+    if columns.is_empty() {
+        return Ok(IrColumn::new_empty(ty)?);
+    }
+    if columns.len() == 1 {
+        return Ok(columns.pop().expect("one column"));
+    }
+    let parts: Vec<IrColumn> = columns
+        .into_iter()
+        .map(share_view_backing)
+        .collect::<Result<_>>()?;
+    let spans: Vec<_> = parts
+        .iter()
+        .map(|column| span(column, 0, column.len()))
+        .collect();
+    concat_ir_spans(ty, &spans)
+}
+
+/// Retained bytes added by `col`, counting each shared `View` backing buffer
+/// `(ptr, len)` at most once across `seen_view_bufs` so multiple joined windows
+/// referencing the same page or dictionary buffer are only charged once.
+pub(crate) fn unique_retained_column_bytes(
+    col: &IrColumn,
+    seen_view_bufs: &mut Vec<(*const u8, usize)>,
+) -> usize {
+    let C::View { views, buffers } = col.data() else {
+        return retained_column_bytes(col);
+    };
+    let mut bytes = values_bytes(views)
+        .saturating_add(size_of::<IrColumn>())
+        .saturating_add(col.nulls().map_or(0, |n| values_bytes(n.bits())));
+    for b in buffers {
+        let key = (b.bytes().as_ptr(), b.bytes().len());
+        if !seen_view_bufs.contains(&key) {
+            seen_view_bufs.push(key);
+            bytes = bytes.saturating_add(values_bytes(b));
+        }
+    }
+    bytes
 }
 
 /// Concatenates batches without duplicating a single batch's owned buffers.
@@ -305,7 +348,7 @@ fn concat_ir_lists<O: GatherOffset>(
 
 fn concat_ir_views(spans: &[Span<'_>], len: usize) -> Result<IrColumn> {
     let mut views = Vec::with_capacity(len);
-    let mut buffers = Vec::new();
+    let mut buffers: Vec<Values<u8>> = Vec::new();
     for part in spans.iter().filter(|part| part.len != 0) {
         let (column, start) = part.source.expect("validated span");
         let C::View {
@@ -316,8 +359,16 @@ fn concat_ir_views(spans: &[Span<'_>], len: usize) -> Result<IrColumn> {
             return Err(invalid_ir_concat());
         };
         let first = column.offset() + start;
+        let valid = column.nulls().map(IrNulls::mask);
         let mut mapped = vec![None; backing.len()];
-        for &view in &source.as_slice()?[first..first + part.len] {
+        for (row, &view) in source.as_slice()?[first..first + part.len]
+            .iter()
+            .enumerate()
+        {
+            if valid.is_some_and(|m| !m.is_valid(start + row)) {
+                views.push(0);
+                continue;
+            }
             let mut view = view;
             if view as u32 > 12 {
                 let index = (view >> 64) as u32 as usize;
@@ -325,8 +376,22 @@ fn concat_ir_views(spans: &[Span<'_>], len: usize) -> Result<IrColumn> {
                 let new = if let Some(id) = *id {
                     id
                 } else {
-                    let new = u32::try_from(buffers.len()).map_err(|_| invalid_ir_concat())?;
-                    buffers.push(backing[index].clone_shared()?);
+                    let src = backing[index].bytes();
+                    let key = (src.as_ptr(), src.len());
+                    let existing = buffers
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .take(16)
+                        .find(|(_, b)| (b.bytes().as_ptr(), b.bytes().len()) == key)
+                        .map(|(i, _)| i);
+                    let new = if let Some(i) = existing {
+                        u32::try_from(i).map_err(|_| invalid_ir_concat())?
+                    } else {
+                        let new = u32::try_from(buffers.len()).map_err(|_| invalid_ir_concat())?;
+                        buffers.push(backing[index].clone_shared()?);
+                        new
+                    };
                     *id = Some(new);
                     new
                 };
@@ -479,6 +544,24 @@ where
     }
     let valid = (nulls != 0).then(|| IrNulls::from_valid_bits(valid.finish_bitmap()));
     Ok(IrColumn::new(wrap(Values::Owned(keys)), 0, len, valid)?)
+}
+
+/// Running representability bound for coalescing a single column across
+/// joined windows.
+pub(crate) struct IrColumnBudget(IrBudget);
+
+impl IrColumnBudget {
+    pub(crate) fn new(first: &IrColumn) -> Result<Self> {
+        Ok(Self(IrBudget::new(IrWindow::whole(first))?))
+    }
+
+    pub(crate) fn admits(&self, next: &IrColumn) -> bool {
+        self.0.admits(IrWindow::whole(next)).unwrap_or(false)
+    }
+
+    pub(crate) fn add(&mut self, next: &IrColumn) -> Result<()> {
+        self.0.add(IrWindow::whole(next))
+    }
 }
 
 /// Running representability bounds for native coalescing. Each check walks
@@ -1234,5 +1317,119 @@ mod ir_tests {
         assert!(budget.admits(&last_two));
         budget.add(&last_two).unwrap();
         assert!(!budget.admits(&last_two));
+    }
+
+    #[test]
+    fn concat_and_compact_views_ignore_null_slots_and_keep_seen_buffers_zero_copy() {
+        fn long_view(bytes: &[u8], buf_idx: u32, off: u32) -> u128 {
+            let prefix = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+            u128::from(bytes.len() as u32)
+                | (u128::from(prefix) << 32)
+                | (u128::from(buf_idx) << 64)
+                | (u128::from(off) << 96)
+        }
+
+        // Build two backing buffers: one already seen (`seen_buf`, 4 KiB) and
+        // one sparse new buffer (`new_buf`, 16 KiB) with only one 20-byte string.
+        let mut seen_raw = vec![b'a'; 4096];
+        seen_raw[0..20].copy_from_slice(b"already-seen-string!");
+        let seen_buf = Values::Shared(bytes::Bytes::from(seen_raw).into());
+        let seen_key = (seen_buf.bytes().as_ptr(), seen_buf.bytes().len());
+
+        let mut new_raw = vec![b'b'; 16 * 1024];
+        new_raw[100..120].copy_from_slice(b"sparse-newly-loaded!");
+        let new_buf = Values::Shared(bytes::Bytes::from(new_raw).into());
+
+        // Row 0: valid view into `seen_buf`.
+        // Row 1: NULL with garbage `> 12B` view pointing to invalid buffer 99!
+        // Row 2: valid view into `new_buf`.
+        let garbage_null_view =
+            u128::from(8000u32) | (u128::from(99u32) << 64) | (u128::from(1234u32) << 96);
+        let views_vec = vec![
+            long_view(b"already-seen-string!", 0, 0),
+            garbage_null_view,
+            long_view(b"sparse-newly-loaded!", 1, 100),
+        ];
+        let mut valid_bits = BitBufferBuilder::new(3);
+        valid_bits.append_slice(&[true, false, true]);
+        let nulls = Some(IrNulls::from_valid_bits(valid_bits.finish_bitmap()));
+
+        let col = IrColumn::new(
+            C::View {
+                views: Values::Owned(views_vec.clone()),
+                buffers: vec![
+                    seen_buf.clone_shared().unwrap(),
+                    new_buf.clone_shared().unwrap(),
+                ],
+            },
+            0,
+            3,
+            nulls.clone(),
+        )
+        .unwrap();
+
+        // 1. `concat_ir_batches` must ignore the NULL slot's invalid buffer index.
+        let b1 = batch(D::Utf8View, col.clone());
+        let b2 = batch(D::Utf8View, col.clone());
+        let schema = Arc::clone(b1.schema_arc());
+        let combined = concat_ir_batches(&schema, vec![b1, b2]).unwrap();
+        let C::View {
+            views: comb_views,
+            buffers: comb_bufs,
+        } = combined.columns()[0].data()
+        else {
+            panic!("expected View");
+        };
+        assert_eq!(comb_views.as_slice().unwrap()[1], 0);
+        assert_eq!(comb_views.as_slice().unwrap()[4], 0);
+        assert_eq!(comb_bufs.len(), 2);
+
+        // 2. `compact_sparse_view_column` must ignore NULL slot bytes on pass 1,
+        //    keep `seen_buf` zero-copy (same pointer), and compact only `new_buf`.
+        let compacted =
+            crate::compact::compact_sparse_view_column(col, &[seen_key], 4096, false).unwrap();
+        let C::View {
+            views: comp_views,
+            buffers: comp_bufs,
+        } = compacted.data()
+        else {
+            panic!("expected View");
+        };
+        assert_eq!(comp_bufs.len(), 2);
+        assert_eq!(comp_bufs[0].bytes().as_ptr(), seen_key.0);
+        assert_eq!(comp_bufs[1].bytes(), b"sparse-newly-loaded!");
+        let vs = comp_views.as_slice().unwrap();
+        assert_eq!((vs[0] >> 64) as u32, 0);
+        assert_eq!(vs[1], 0);
+        assert_eq!((vs[2] >> 64) as u32, 1);
+        assert_eq!((vs[2] >> 96) as u32, 0);
+
+        // 3. When only NULL slots look long (`total_live_bytes == 0`), drop
+        //    buffers and zero the stale NULL slot.
+        let all_null_col = IrColumn::new(
+            C::View {
+                views: Values::Owned(vec![garbage_null_view]),
+                buffers: vec![new_buf],
+            },
+            0,
+            1,
+            Some(IrNulls::from_valid_bits({
+                let mut b = BitBufferBuilder::new(1);
+                b.append(false);
+                b.finish_bitmap()
+            })),
+        )
+        .unwrap();
+        let cleaned =
+            crate::compact::compact_sparse_view_column(all_null_col, &[], 4096, false).unwrap();
+        let C::View {
+            views: cleaned_views,
+            buffers: cleaned_bufs,
+        } = cleaned.data()
+        else {
+            panic!("expected View");
+        };
+        assert!(cleaned_bufs.is_empty());
+        assert_eq!(cleaned_views.as_slice().unwrap(), &[0]);
     }
 }

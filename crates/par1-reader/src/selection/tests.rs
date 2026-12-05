@@ -448,6 +448,35 @@ fn coords(cur: &OwnedSelectionCursor, sel: &RowSelection) -> (usize, usize) {
 }
 
 #[test]
+fn window_append_matches_concatenated_models() {
+    let window = |bits: &[bool]| WindowSelection::from_boolean_buffer(&BooleanBuffer::from(bits));
+    let mut rng = Rng(911);
+    for _ in 0..2000 {
+        let head = rng.mask(200);
+        let tail = rng.mask(200);
+        let mut joined = window(&head);
+        joined.append(&window(&tail));
+        let model = [head.as_slice(), tail.as_slice()].concat();
+        check_window(&joined, &model);
+        assert_eq!(joined, window(&model), "one representation per selection");
+    }
+    // Word boundaries on both sides, and uniform halves
+    for head_len in [0, 1, 63, 64, 65, 128] {
+        for tail_len in [0, 1, 63, 64, 65] {
+            for (h, t) in [(true, false), (false, true), (true, true), (false, false)] {
+                let head: Vec<bool> = (0..head_len).map(|i| h || i % 3 == 0).collect();
+                let tail: Vec<bool> = (0..tail_len).map(|i| t || i % 5 == 1).collect();
+                let mut joined = window(&head);
+                joined.append(&window(&tail));
+                let model = [head.as_slice(), tail.as_slice()].concat();
+                check_window(&joined, &model);
+                assert_eq!(joined, window(&model));
+            }
+        }
+    }
+}
+
+#[test]
 fn selection_cursor_windows_and_coordinates() {
     // Empty selection.
     let empty = RowSelection::none(0);
@@ -494,6 +523,7 @@ fn selection_cursor_windows_and_coordinates() {
                 5 => 128,
                 _ => 1 + rng.below(90),
             };
+            assert_eq!(cur.next_row_selected(), model[expected_orig]);
             let w = cur.take_window(win_size);
             let expected_len = win_size.min(model.len() - expected_orig);
             let slice = &model[expected_orig..expected_orig + expected_len];
@@ -668,6 +698,52 @@ fn window_selection_and_mask_and_relative_and_slice_model() {
                 );
                 let direct_runs: Vec<Range<usize>> = mask.runs_in(off, slen).collect();
                 assert_eq!(direct_runs, expected, "runs_in off={off} slen={slen}");
+            }
+        }
+    }
+}
+
+#[test]
+fn and_mask_returning_relative_matches_model() {
+    let mut rng = Rng(0x5e1e_c7ed);
+    for len in [0usize, 1, 7, 63, 64, 65, 128, 131, 200] {
+        for init_kind in 0..4 {
+            let base: Vec<bool> = match init_kind {
+                0 => vec![false; len],
+                1 => vec![true; len],
+                2 => (0..len).map(|i| i % 7 == 0).collect(),
+                _ => (0..len).map(|_| rng.below(3) == 0).collect(),
+            };
+            for mask_kind in 0..4 {
+                let mask_bools: Vec<bool> = match mask_kind {
+                    0 => vec![false; len],
+                    1 => vec![true; len],
+                    2 => base.clone(),
+                    _ => (0..len).map(|_| rng.below(2) == 0).collect(),
+                };
+                let mut bm_builder = BitBufferBuilder::new(len);
+                bm_builder.append_slice(&mask_bools);
+                let bm = bm_builder.finish_bitmap();
+
+                let mut base_builder = BitBufferBuilder::new(len);
+                base_builder.append_slice(&base);
+                let base_bm = base_builder.finish_bitmap();
+                let mut w = WindowSelection::from_mask(base_bm.mask());
+                let rel = w.and_mask_returning_relative(bm.mask());
+
+                let expected_win: Vec<bool> = base
+                    .iter()
+                    .zip(&mask_bools)
+                    .map(|(&a, &b)| a && b)
+                    .collect();
+                let expected_rel: Vec<bool> = base
+                    .iter()
+                    .zip(&mask_bools)
+                    .filter(|&(&a, _)| a)
+                    .map(|(_, &b)| b)
+                    .collect();
+                check_window(&w, &expected_win);
+                check_window(&rel, &expected_rel);
             }
         }
     }

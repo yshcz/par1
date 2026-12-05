@@ -1038,3 +1038,408 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     let two_keys = &keys[..2];
     assert_eq!(coarse.rank_filters(two_keys), vec![1, 0]);
 }
+
+/// A one-row-group file of `key`, `gate`, `id` and long `s` strings in
+/// small PLAIN pages: `key == 0` on every 37th row except in a band of
+/// rows that no window of which survives, `gate == 0` on even rows.
+fn sparse_filter_file(rows: i64) -> Bytes {
+    use arrow_array::{Int32Array, Int64Array};
+    use par1_arrow::writer::{ParquetWriter, WriterProperties};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Int32, false),
+        Field::new("gate", DataType::Int32, false),
+        Field::new("id", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(500)
+        .build();
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).unwrap();
+    let key: Int32Array = (0..rows)
+        .map(|i| i32::from(i % 37 != 0 || (2000..5000).contains(&i)))
+        .collect();
+    let gate: Int32Array = (0..rows).map(|i| (i % 2) as i32).collect();
+    let id: Int64Array = (0..rows).collect();
+    let s: StringArray = (0..rows)
+        .map(|i| Some(format!("value-{i:08}-long-enough")))
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(key), Arc::new(gate), Arc::new(id), Arc::new(s)],
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    Bytes::from(out)
+}
+
+#[test]
+fn sparse_filtered_windows_read_output_columns_once_per_batch() {
+    use arrow_array::{Int64Array, StringViewArray};
+    use par1_ir::column::ColumnData;
+
+    use crate::filter::{ColumnPredicate, ColumnTarget, Filter, FilterOrder, ScalarValue};
+    use crate::metadata::{OpenConfig, ReaderMetadata};
+    use crate::reader::FileDecoderBuilder;
+    use crate::{FetchPolicy, Projection, PruningOptions};
+
+    const ROWS: i64 = 20_000;
+    const BATCH: usize = 128;
+    let file = sparse_filter_file(ROWS);
+    let mut config = OpenConfig::default();
+    config.schema.force_view_types = true;
+    let meta = ReaderMetadata::open(&file, config).unwrap();
+    let want: Vec<i64> = (0..ROWS)
+        .filter(|i| i % 37 == 0 && !(2000..5000).contains(i) && i % 2 == 0)
+        .collect();
+    let eq = |column: &str| Filter::Column {
+        target: ColumnTarget::Name(column.into()),
+        predicate: ColumnPredicate::Eq(ScalarValue::Int32(0)),
+        null_allowed: false,
+    };
+
+    for order in [FilterOrder::Fixed, FilterOrder::Adaptive] {
+        for limit in [None, Some(want.len() - 3)] {
+            let mut builder = FileDecoderBuilder::new(meta.clone())
+                .with_projection(Projection::names(["id", "s"]))
+                .with_filters([eq("key"), eq("gate")])
+                .with_filter_order(order)
+                .with_fetch_policy(FetchPolicy::RowGroup)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_batch_size(BATCH)
+                // Windows of a few rows, most of them without a survivor
+                .with_window_bytes(512);
+            if let Some(limit) = limit {
+                builder = builder.with_limit(limit);
+            }
+            let mut reader = builder.build_reader(file.clone()).unwrap();
+            let mut convert =
+                par1_arrow::convert::ArrowBatchConverter::try_new(Arc::clone(reader.schema()))
+                    .unwrap();
+            let (mut ids, mut strings) = (Vec::new(), Vec::new());
+            for batch in reader.by_ref() {
+                let batch = batch.unwrap();
+                assert!(batch.row_count() <= BATCH);
+                let ColumnData::View { buffers, .. } = batch.column(1).unwrap().data() else {
+                    panic!("expected views")
+                };
+                if limit.is_none() {
+                    // Read once over all joined windows: one packed buffer,
+                    // not one per window
+                    assert!(buffers.len() <= 1, "{order:?}: {} buffers", buffers.len());
+                }
+                let batch = convert.convert(batch).unwrap();
+                let id = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                ids.extend(id.values().iter().copied());
+                let s = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .unwrap();
+                strings.extend(s.iter().map(|v| v.unwrap().to_owned()));
+            }
+            let want = &want[..limit.unwrap_or(want.len())];
+            assert_eq!(ids, want, "{order:?} {limit:?}");
+            let want_strings: Vec<String> = want
+                .iter()
+                .map(|i| format!("value-{i:08}-long-enough"))
+                .collect();
+            assert_eq!(strings, want_strings, "{order:?} {limit:?}");
+        }
+    }
+}
+
+#[test]
+fn sparse_filtered_windows_join_with_filter_and_output_columns() {
+    use arrow_array::{Int32Array, Int64Array, StringViewArray};
+    use par1_arrow::writer::{ParquetWriter, WriterProperties};
+    use par1_ir::column::ColumnData;
+
+    use crate::filter::{
+        ColumnPredicate, ColumnTarget, Filter, FilterOrder, IrColumnEvaluator, ScalarValue,
+    };
+    use crate::metadata::{OpenConfig, ReaderMetadata};
+    use crate::reader::FileDecoderBuilder;
+    use crate::{FetchPolicy, Projection, PruningOptions};
+
+    struct ContainsMarker;
+    impl IrColumnEvaluator for ContainsMarker {
+        fn evaluate(
+            &self,
+            column: &par1_ir::IrColumn,
+            _data_type: &par1_ir::schema::DataType,
+        ) -> par1_format::errors::Result<par1_ir::Bitmap> {
+            let ColumnData::View { views, buffers } = column.data() else {
+                panic!("expected View column");
+            };
+            let slice = views.as_slice().unwrap();
+            let offset = column.offset();
+            let len = column.len();
+            let mut out = par1_ir::bitmap::BitBufferBuilder::new(len);
+            for &v in &slice[offset..offset + len] {
+                let vlen = v as u32 as usize;
+                let hit = if vlen <= 12 {
+                    let bytes = v.to_le_bytes();
+                    bytes[4..4 + vlen].windows(6).any(|w| w == b"needle")
+                } else {
+                    let bi = (v >> 64) as u32 as usize;
+                    let bo = (v >> 96) as u32 as usize;
+                    buffers[bi].bytes()[bo..bo + vlen]
+                        .windows(6)
+                        .any(|w| w == b"needle")
+                };
+                out.append(hit);
+            }
+            Ok(out.finish_bitmap())
+        }
+    }
+
+    const ROWS: i64 = 4_000;
+    const BATCH: usize = 128;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("gate", DataType::Int32, false),
+        Field::new("url", DataType::Utf8, false),
+        Field::new("phrase", DataType::Utf8, false),
+        Field::new("id", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    // 1000 rows * ~140B = ~140 KiB per PLAIN page (> 64 KiB compaction cutoff).
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(1000)
+        .set_data_page_size_limit(1024 * 1024)
+        .build();
+    let pad = "x".repeat(120);
+    let gate: Int32Array = (0..ROWS)
+        .map(|i| i32::from((1000..2200).contains(&i) || i % 2 != 0))
+        .collect();
+    let url: StringArray = (0..ROWS)
+        .map(|i| {
+            if i % 41 == 0 {
+                Some(format!("https://example.org/needle/{i:06}/{pad}"))
+            } else {
+                Some(format!("https://example.org/normal/{i:06}/{pad}"))
+            }
+        })
+        .collect();
+    let phrase: StringArray = (0..ROWS)
+        .map(|i| {
+            if i % 37 == 0 {
+                Some(format!("query-{i:06}-{pad}"))
+            } else {
+                Some(String::new())
+            }
+        })
+        .collect();
+    let id: Int64Array = (0..ROWS).collect();
+    let payload: StringArray = (0..ROWS)
+        .map(|i| Some(format!("payload-{i:06}-long-enough")))
+        .collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(gate),
+            Arc::new(url),
+            Arc::new(phrase),
+            Arc::new(id),
+            Arc::new(payload),
+        ],
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new(&mut out, schema, Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let file = Bytes::from(out);
+
+    let mut config = OpenConfig::default();
+    config.schema.force_view_types = true;
+    let meta = ReaderMetadata::open(&file, config).unwrap();
+
+    // Case 1: Materialized FilterAndOutput (`url` via ColumnEval) + FilterOnly
+    // (`gate == 0` creating empty windows where `url` stays Undecoded) +
+    // OutputOnly (`id`, `payload`).
+    let want_case1: Vec<i64> = (0..ROWS)
+        .filter(|i| !(1000..2200).contains(i) && i % 2 == 0 && i % 41 == 0)
+        .collect();
+    assert!(want_case1.len() > 20 && want_case1.len() < BATCH);
+    for order in [FilterOrder::Fixed, FilterOrder::Adaptive] {
+        for batch_bytes in [64 << 20, 4096] {
+            let mut reader = FileDecoderBuilder::new(meta.clone())
+                .with_projection(Projection::names(["url", "id", "payload"]))
+                .with_filters([
+                    Filter::Column {
+                        target: ColumnTarget::Name("gate".into()),
+                        predicate: ColumnPredicate::Eq(ScalarValue::Int32(0)),
+                        null_allowed: false,
+                    },
+                    Filter::ColumnEval {
+                        target: ColumnTarget::Name("url".into()),
+                        evaluator: Arc::new(ContainsMarker),
+                    },
+                ])
+                .with_filter_order(order)
+                .with_fetch_policy(FetchPolicy::RowGroup)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_batch_size(BATCH)
+                .with_batch_bytes(batch_bytes)
+                .with_window_bytes(2048)
+                .build_reader(file.clone())
+                .unwrap();
+            let mut convert =
+                par1_arrow::convert::ArrowBatchConverter::try_new(Arc::clone(reader.schema()))
+                    .unwrap();
+            let (mut got_urls, mut got_ids, mut got_payloads) =
+                (Vec::new(), Vec::new(), Vec::new());
+            let mut batches_seen = 0usize;
+            for batch in reader.by_ref() {
+                let batch = batch.unwrap();
+                batches_seen += 1;
+                if batch_bytes == (64 << 20) {
+                    let ColumnData::View {
+                        buffers: p_bufs, ..
+                    } = batch.column(2).unwrap().data()
+                    else {
+                        panic!("expected views for payload");
+                    };
+                    // OutputOnly `payload` read once over all joined windows.
+                    assert!(
+                        p_bufs.len() <= 1,
+                        "case1 {order:?}: payload had {} buffers",
+                        p_bufs.len()
+                    );
+                    let ColumnData::View {
+                        buffers: u_bufs, ..
+                    } = batch.column(0).unwrap().data()
+                    else {
+                        panic!("expected views for url");
+                    };
+                    let u_buf_bytes: usize = u_bufs.iter().map(|b| b.bytes().len()).sum();
+                    // Sparse FilterAndOutput `url` compacted away the ~140 KiB page buffers.
+                    assert!(
+                        u_buf_bytes < 16 * 1024,
+                        "case1 {order:?}: url retained {u_buf_bytes} bytes"
+                    );
+                }
+                let batch = convert.convert(batch).unwrap();
+                let urls = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .unwrap();
+                got_urls.extend(urls.iter().map(|v| v.unwrap().to_owned()));
+                let ids = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                got_ids.extend(ids.values().iter().copied());
+                let payloads = batch
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .unwrap();
+                got_payloads.extend(payloads.iter().map(|v| v.unwrap().to_owned()));
+            }
+            if batch_bytes == (64 << 20) {
+                assert_eq!(batches_seen, 1, "case1 {order:?}: expected 1 joined batch");
+            }
+            assert_eq!(got_ids, want_case1, "case1 {order:?} bytes={batch_bytes}");
+            assert_eq!(
+                got_urls,
+                want_case1
+                    .iter()
+                    .map(|i| format!("https://example.org/needle/{i:06}/{pad}"))
+                    .collect::<Vec<_>>(),
+                "case1 {order:?} bytes={batch_bytes}"
+            );
+            assert_eq!(
+                got_payloads,
+                want_case1
+                    .iter()
+                    .map(|i| format!("payload-{i:06}-long-enough"))
+                    .collect::<Vec<_>>(),
+                "case1 {order:?} bytes={batch_bytes}"
+            );
+        }
+    }
+
+    // Case 2: Selected FilterAndOutput (`phrase <> ''` via PlainEvalMode::Select) +
+    // OutputOnly (`id`, `payload`).
+    let want_case2: Vec<i64> = (0..ROWS).filter(|i| i % 37 == 0).collect();
+    assert!(want_case2.len() > 80 && want_case2.len() < BATCH);
+    let mut reader = FileDecoderBuilder::new(meta)
+        .with_projection(Projection::names(["phrase", "id", "payload"]))
+        .with_filter(Filter::Column {
+            target: ColumnTarget::Name("phrase".into()),
+            predicate: ColumnPredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
+            null_allowed: false,
+        })
+        .with_fetch_policy(FetchPolicy::RowGroup)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_batch_size(BATCH)
+        .with_window_bytes(4096)
+        .build_reader(file)
+        .unwrap();
+    let mut convert =
+        par1_arrow::convert::ArrowBatchConverter::try_new(Arc::clone(reader.schema())).unwrap();
+    let (mut got_phrases, mut got_ids, mut got_payloads) = (Vec::new(), Vec::new(), Vec::new());
+    let mut batches_seen = 0usize;
+    for batch in reader.by_ref() {
+        let batch = batch.unwrap();
+        batches_seen += 1;
+        let ColumnData::View {
+            buffers: p_bufs, ..
+        } = batch.column(2).unwrap().data()
+        else {
+            panic!("expected views for payload");
+        };
+        assert!(
+            p_bufs.len() <= 1,
+            "case2: payload had {} buffers",
+            p_bufs.len()
+        );
+        let batch = convert.convert(batch).unwrap();
+        let phrases = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        got_phrases.extend(phrases.iter().map(|v| v.unwrap().to_owned()));
+        let ids = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        got_ids.extend(ids.values().iter().copied());
+        let payloads = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        got_payloads.extend(payloads.iter().map(|v| v.unwrap().to_owned()));
+    }
+    assert_eq!(batches_seen, 1, "case2: expected 1 joined batch");
+    assert_eq!(got_ids, want_case2);
+    assert_eq!(
+        got_phrases,
+        want_case2
+            .iter()
+            .map(|i| format!("query-{i:06}-{pad}"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        got_payloads,
+        want_case2
+            .iter()
+            .map(|i| format!("payload-{i:06}-long-enough"))
+            .collect::<Vec<_>>()
+    );
+}

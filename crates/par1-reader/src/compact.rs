@@ -385,6 +385,171 @@ fn for_each_selected_word(
     }
 }
 
+/// Drops unreferenced buffers from a `View` column and compacts sparse
+/// (`< 25%`) backing buffers of at least `min_buf_bytes` that are not already
+/// shared by earlier joined windows (`seen_view_bufs`), so joined sparse
+/// `FilterAndOutput` windows promptly recycle pooled page buffers while
+/// moderate-density or same-page windows stay zero-copy.
+pub(crate) fn compact_sparse_view_column(
+    col: IrColumn,
+    seen_view_bufs: &[(*const u8, usize)],
+    min_buf_bytes: usize,
+    defer_selected: bool,
+) -> Result<IrColumn> {
+    if defer_selected {
+        return Ok(col);
+    }
+    let plan = match col.data() {
+        C::View { views, buffers } if !buffers.is_empty() => {
+            let mut is_new_buf = Vec::with_capacity(buffers.len());
+            let mut new_buf_bytes = 0usize;
+            for b in buffers {
+                let key = (b.bytes().as_ptr(), b.bytes().len());
+                let is_new = !seen_view_bufs.contains(&key);
+                is_new_buf.push(is_new);
+                if is_new {
+                    new_buf_bytes = new_buf_bytes.saturating_add(key.1);
+                }
+            }
+            if new_buf_bytes == 0 {
+                None
+            } else {
+                let slice = views.as_slice()?;
+                let active = slice
+                    .get(col.offset()..col.offset() + col.len())
+                    .ok_or_else(invalid_layout)?;
+                let valid = col.nulls().map(IrNulls::mask);
+                let mut total_live_bytes = 0usize;
+                let mut new_live_bytes = 0usize;
+                let mut any_stale_null_long = false;
+                for (i, &v) in active.iter().enumerate() {
+                    let v_len = v as u32 as usize;
+                    if valid.is_some_and(|m| !m.is_valid(i)) {
+                        any_stale_null_long |= v_len > 12;
+                        continue;
+                    }
+                    if v_len > 12 {
+                        total_live_bytes = total_live_bytes.saturating_add(v_len);
+                        let old_idx = (v >> 64) as u32 as usize;
+                        if is_new_buf.get(old_idx).copied().unwrap_or(false) {
+                            new_live_bytes = new_live_bytes.saturating_add(v_len);
+                        }
+                    }
+                }
+                if total_live_bytes == 0 {
+                    Some((is_new_buf, 0usize, 0usize, any_stale_null_long))
+                } else if new_live_bytes == 0
+                    || (new_buf_bytes >= min_buf_bytes
+                        && new_live_bytes.saturating_mul(4) < new_buf_bytes)
+                {
+                    Some((
+                        is_new_buf,
+                        total_live_bytes,
+                        new_live_bytes,
+                        any_stale_null_long,
+                    ))
+                } else {
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let Some((is_new_buf, total_live_bytes, new_live_bytes, any_stale_null_long)) = plan else {
+        return Ok(col);
+    };
+    let (data, offset, len, nulls) = col.into_parts();
+    let C::View { views, buffers } = data else {
+        unreachable!("checked View above");
+    };
+    if total_live_bytes == 0 && !any_stale_null_long {
+        return Ok(IrColumn::new(
+            C::View {
+                views,
+                buffers: Vec::new(),
+            },
+            offset,
+            len,
+            nulls,
+        )?);
+    }
+    let slice = views.as_slice()?;
+    let active = slice.get(offset..offset + len).ok_or_else(invalid_layout)?;
+    let valid = nulls.as_ref().map(IrNulls::mask);
+    let mut new_views = Vec::with_capacity(len);
+    let mut new_buffers: Vec<Values<u8>> = Vec::new();
+    let mut seen_remap: Vec<Option<u32>> = vec![None; buffers.len()];
+    let mut packed = Vec::new();
+    let mut packed_idx: Option<u32> = None;
+    for (i, &v) in active.iter().enumerate() {
+        if valid.is_some_and(|m| !m.is_valid(i)) {
+            new_views.push(0);
+            continue;
+        }
+        let v_len = v as u32 as usize;
+        if v_len <= 12 {
+            new_views.push(v);
+            continue;
+        }
+        let old_idx = (v >> 64) as u32 as usize;
+        let is_new = *is_new_buf.get(old_idx).ok_or_else(invalid_layout)?;
+        if !is_new {
+            let new_idx = if let Some(idx) = seen_remap[old_idx] {
+                idx
+            } else {
+                let idx = u32::try_from(new_buffers.len()).map_err(|_| invalid_layout())?;
+                new_buffers.push(buffers[old_idx].clone_shared()?);
+                seen_remap[old_idx] = Some(idx);
+                idx
+            };
+            let view = (v & !(u128::from(u32::MAX) << 64)) | (u128::from(new_idx) << 64);
+            new_views.push(view);
+            continue;
+        }
+        let old_off = (v >> 96) as u32 as usize;
+        let old_end = old_off.checked_add(v_len).ok_or_else(invalid_layout)?;
+        let bytes = buffers
+            .get(old_idx)
+            .ok_or_else(invalid_layout)?
+            .bytes()
+            .get(old_off..old_end)
+            .ok_or_else(invalid_layout)?;
+        if packed_idx.is_some() && u32::try_from(packed.len().saturating_add(v_len)).is_err() {
+            let slot = packed_idx.take().expect("checked") as usize;
+            new_buffers[slot] = Values::Owned(std::mem::take(&mut packed));
+        }
+        let buf_idx = match packed_idx {
+            Some(idx) => idx,
+            None => {
+                if packed.capacity() == 0 {
+                    packed.reserve(new_live_bytes.min(u32::MAX as usize));
+                }
+                let idx = u32::try_from(new_buffers.len()).map_err(|_| invalid_layout())?;
+                new_buffers.push(Values::Owned(Vec::new()));
+                packed_idx = Some(idx);
+                idx
+            }
+        };
+        let new_off = u32::try_from(packed.len()).map_err(|_| invalid_layout())?;
+        packed.extend_from_slice(bytes);
+        let low64 = v as u64;
+        new_views
+            .push(u128::from(low64) | (u128::from(buf_idx) << 64) | (u128::from(new_off) << 96));
+    }
+    if let Some(slot) = packed_idx {
+        new_buffers[slot as usize] = Values::Owned(packed);
+    }
+    Ok(IrColumn::new(
+        C::View {
+            views: Values::Owned(new_views),
+            buffers: new_buffers,
+        },
+        0,
+        len,
+        nulls,
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
