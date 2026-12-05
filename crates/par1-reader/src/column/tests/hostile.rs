@@ -689,6 +689,16 @@ impl super::super::flat_leaf::FlatLeafDecode for Panics {
     fn eval_nulls(&mut self, _: usize, _: bool) -> Result<par1_ir::Bitmap> {
         Ok(par1_ir::bitmap::BitBufferBuilder::new(0).finish_bitmap())
     }
+    fn eval_plain_bytes(
+        &mut self,
+        _: &crate::selection::WindowSelection,
+        _: &crate::filter::compile::BytesPred,
+        _: bool,
+        _: bool,
+        _: super::super::flat_leaf::PlainEvalMode,
+    ) -> Result<Option<(par1_ir::Bitmap, Option<par1_ir::IrColumn>)>> {
+        Ok(None)
+    }
     fn eval_dict_filter(
         &mut self,
         _: usize,
@@ -1670,5 +1680,34 @@ fn delta_byte_array_views_end_at_their_budget() {
             })
             .collect();
         assert!(got == want, "nullable {nullable}");
+    }
+}
+
+/// Invalid UTF-8 in an earlier complete PLAIN value must take precedence over
+/// a later `EOF` even when the page header claims far more values than fit in
+/// `input.len() / 4`.
+#[test]
+fn truncated_plain_utf8_precedes_eof() {
+    let mut body = Vec::new();
+    let bad = b"invalid-\xff-utf8-before-truncation";
+    body.extend_from_slice(&(bad.len() as u32).to_le_bytes());
+    body.extend_from_slice(bad);
+    body.extend_from_slice(&100u32.to_le_bytes());
+    body.extend_from_slice(b"short");
+
+    let chunk = plain_v1(1000, Encoding::PLAIN, &body);
+    let col = column(PhysicalType::BYTE_ARRAY, 0, 0);
+    let m = meta(1000, CompressionCodec::UNCOMPRESSED);
+
+    for target in [DataType::Utf8View, DataType::Utf8, DataType::LargeUtf8] {
+        let mut r = reader(chunk.clone(), &col, &m, &target).unwrap();
+        let err = r.read(1000).unwrap_err();
+        match err {
+            ParquetError::General(msg) => assert!(
+                msg.contains("invalid UTF-8"),
+                "target {target:?} must report invalid UTF-8 before EOF, got {msg:?}"
+            ),
+            other => panic!("target {target:?}: expected invalid UTF-8 error, got {other:?}"),
+        }
     }
 }

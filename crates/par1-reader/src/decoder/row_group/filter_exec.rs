@@ -13,10 +13,10 @@ use super::types::{
     ActiveFilters, ColumnRole, Columns, DecodeColumn, FilterBinding, LiveColumn, PendingWindow,
 };
 use super::{RowGroupDecoder, checked_batch, chunk_ended};
-use crate::column::{DictEvalMode, DictFilterKey, IrDictFilterOutcome};
+use crate::column::{DictEvalMode, DictFilterKey, IrDictFilterOutcome, PlainEvalMode};
 use crate::compact::{compact_column, compact_ir_nulls, compact_shared_column};
 use crate::filter::FilterOrder;
-use crate::filter::compile::{CompiledColumnPredicate, CompiledFilter, TypedPredicate};
+use crate::filter::compile::{BytesPred, CompiledColumnPredicate, CompiledFilter, TypedPredicate};
 use crate::filter::eval::{eval_batch_evaluator, eval_column, eval_column_evaluator, struct_leaf};
 use crate::selection::WindowSelection;
 
@@ -202,6 +202,29 @@ impl RowGroupDecoder {
                     return Ok(());
                 }
             }
+
+            // Page-wide raw-buffer byte-array predicate evaluation on PLAIN pages.
+            if let TypedPredicate::Bytes(bytes_pred) = &compiled.predicate {
+                let mode = if exclusive_filter_only {
+                    Some(PlainEvalMode::Consume)
+                } else if win.next_filter_pos + 1 == af.eval_order.len() {
+                    Some(PlainEvalMode::Select)
+                } else {
+                    None
+                };
+                if let Some(mode) = mode
+                    && self.try_plain_bytes_filter(
+                        win,
+                        col_idx,
+                        filter_id,
+                        bytes_pred,
+                        compiled.null_allowed,
+                        mode,
+                    )?
+                {
+                    return Ok(());
+                }
+            }
         }
 
         self.ensure_columns_decoded(win, &[col_idx])?;
@@ -222,6 +245,43 @@ impl RowGroupDecoder {
         win.sel.and_mask(mask.mask());
         self.record_window_sample(win, filter_id, rows_in, rows_eval, start);
         Ok(())
+    }
+
+    fn try_plain_bytes_filter(
+        &mut self,
+        win: &mut PendingWindow,
+        col_idx: usize,
+        filter_id: usize,
+        pred: &BytesPred,
+        null_allowed: bool,
+        mode: PlainEvalMode,
+    ) -> Result<bool> {
+        self.open_and_flush_column(col_idx)?;
+        let want = win.sel.len();
+        let start = Instant::now();
+        let Some((mask, array)) = self.flat_reader_mut(col_idx)?.eval_plain_bytes_ir(
+            &win.sel,
+            pred,
+            null_allowed,
+            mode,
+        )?
+        else {
+            return Ok(false);
+        };
+        if mask.len() < want {
+            self.split_open_window(win, mask.len());
+        }
+        let rows_in = win.sel.selected_count() as u64;
+        win.sel.and_mask(mask.mask());
+        win.live_columns[col_idx] = match array {
+            Some(array) if !win.sel.is_empty() => {
+                debug_assert_eq!(array.len(), win.sel.selected_count());
+                Self::filter_selected_column(&self.columns[col_idx], self.dynamic, array)
+            }
+            _ => LiveColumn::Consumed,
+        };
+        self.record_window_sample(win, filter_id, rows_in, rows_in, start);
+        Ok(true)
     }
 
     /// Evaluates filter `filter_id` on the dictionary page of the flat,

@@ -7,6 +7,7 @@ mod dict_eval;
 mod null_eval;
 mod null_leaf;
 mod page_decoder;
+mod plain_eval;
 mod select;
 #[cfg(test)]
 mod tests;
@@ -15,6 +16,7 @@ mod tiled_views;
 pub(crate) use dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome};
 pub(super) use dict_eval::{DictEvalState, DictLookup, DictSelectCtx, eval_select_dict_rows};
 pub(super) use null_leaf::NullFlatLeaf;
+pub(crate) use plain_eval::PlainEvalMode;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
@@ -24,14 +26,17 @@ use par1_ir::schema::DataType;
 use par1_ir::{Bitmap, IrColumn};
 use par1_kernel::levels::LevelDecoder;
 
+use super::bytes::skip_plain_bytes_streamed;
 use super::page::{DataHeader, PageBuffer, PageMetrics, Pages, PinnedPage, SparsePage, v2_levels};
 use super::value::{
-    Batch, Dictionary, MAX_RESERVE, PageCtx, Slots, ValueDecoder, ViewPackMode, next_data_page,
-    rest, values_of,
+    Batch, Dictionary, MAX_RESERVE, PageCtx, Slots, ValueDecoder, Values, ViewPackMode,
+    next_data_page, rest, values_of,
 };
+use crate::filter::compile::BytesPred;
 use crate::selection::WindowSelection;
 use page_decoder::{
-    DataDecoders, DataPage, PageDecoder, PageStage, decode_page_levels, validate_sparse_location,
+    DataDecoders, DataPage, PageDecoder, PageStage, decode_page_levels,
+    extract_owned_stream_levels, validate_sparse_location,
 };
 
 /// The operations of a top-level flat leaf column reader, whatever its
@@ -68,6 +73,19 @@ pub(super) trait FlatLeafDecode: Send {
         dict_budget_bytes: usize,
         eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<DictFilterOutcome>;
+    /// Evaluates `pred` on the active rows of `sel` while their pages are
+    /// `PLAIN` byte arrays, checking strings for UTF-8 with `utf8`, and
+    /// consumes the evaluated prefix; returns `None`, having read no row, if
+    /// the next page is not `PLAIN`. With [`PlainEvalMode::Select`], also
+    /// returns the view column of the rows that pass.
+    fn eval_plain_bytes(
+        &mut self,
+        sel: &WindowSelection,
+        pred: &BytesPred,
+        null_allowed: bool,
+        utf8: bool,
+        mode: PlainEvalMode,
+    ) -> Result<Option<(Bitmap, Option<IrColumn>)>>;
     fn rows_left(&self) -> u64;
     /// Returns and resets page-level counters accumulated since the last call.
     fn take_page_metrics(&mut self) -> PageMetrics;
@@ -386,8 +404,51 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                     },
                 ));
             }
+            PageStage::Decompressing {
+                header,
+                mut stream,
+                values_start,
+                val_pos,
+                deferred_value_skips,
+                ..
+            } => {
+                self.pages.finish_decompressing(&mut stream)?;
+                let buffer = stream.into_page_buffer()?;
+                self.load_buffer(&header, buffer, header.rows, rows_consumed)?;
+                let data = self
+                    .page
+                    .as_mut()
+                    .and_then(PageDecoder::as_materialized_mut)
+                    .expect("load_buffer sets Materialized");
+                if rows_consumed > 0 && self.nullable {
+                    data.levels_mut().skip(rows_consumed)?;
+                }
+                if let Values::Plain { pos, .. } = data.values_mut() {
+                    *pos = val_pos - values_start;
+                }
+                data.deferred_value_skips = deferred_value_skips;
+            }
         }
         Ok(())
+    }
+
+    /// Opens a compressed `PLAIN` data page in [`PageStage::Decompressing`] so
+    /// streaming predicate evaluation can fill L2-hot tiles across windows
+    /// without retaining a zero-copy page buffer.
+    pub(super) fn open_plain_stream(&mut self, header: DataHeader) -> Result<bool> {
+        debug_assert!(self.page.is_none());
+        let Some(mut stream) = self.pages.begin_decompress(&header.body)? else {
+            return Ok(false);
+        };
+        let (levels, values_start) =
+            extract_owned_stream_levels(&mut self.pages, &mut stream, &header, self.nullable)?;
+        self.page = Some(PageDecoder::decompressing(
+            header,
+            stream,
+            levels,
+            values_start,
+        ));
+        Ok(true)
     }
 
     /// Loads a Data Page v2's uncompressed definition levels into
@@ -641,6 +702,32 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                             *values_consumed += dense;
                         }
                     }
+                    PageStage::Decompressing {
+                        stream,
+                        levels,
+                        val_pos,
+                        deferred_value_skips,
+                        ..
+                    } => {
+                        if k < rows_left {
+                            let dense = if self.nullable {
+                                levels.decoder_mut().count_max(k)?
+                            } else {
+                                k
+                            };
+                            let to_skip = dense + std::mem::take(deferred_value_skips);
+                            if to_skip > 0 {
+                                let tile_step = stream.preferred_tile_bytes().max(32 << 10);
+                                skip_plain_bytes_streamed(
+                                    &mut self.pages,
+                                    stream,
+                                    val_pos,
+                                    to_skip,
+                                    tile_step,
+                                )?;
+                            }
+                        }
+                    }
                     PageStage::Materialized(_) => unreachable!(),
                 }
                 page.advance(k);
@@ -727,6 +814,17 @@ impl<F: ValueDecoder> FlatLeafDecode for FlatLeaf<F> {
 
     fn skip(&mut self, n: usize) -> Result<usize> {
         self.skip_rows(n)
+    }
+
+    fn eval_plain_bytes(
+        &mut self,
+        sel: &WindowSelection,
+        pred: &BytesPred,
+        null_allowed: bool,
+        utf8: bool,
+        mode: PlainEvalMode,
+    ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
+        self.eval_plain_bytes_rows(sel, pred, null_allowed, utf8, mode)
     }
 
     fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {

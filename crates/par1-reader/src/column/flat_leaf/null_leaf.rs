@@ -10,6 +10,8 @@ use super::super::page::{DataHeader, Page, PageMetrics, Pages, SparsePage};
 use super::FlatLeafDecode;
 use super::dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome};
 use super::page_decoder::sparse_page_mismatch;
+use super::plain_eval::PlainEvalMode;
+use crate::filter::compile::BytesPred;
 use crate::selection::WindowSelection;
 
 /// The reader of a top-level flat leaf read as `Null`: it counts rows, and
@@ -128,6 +130,17 @@ impl FlatLeafDecode for NullFlatLeaf {
 
     fn skip(&mut self, n: usize) -> Result<usize> {
         self.advance(n, true)
+    }
+
+    fn eval_plain_bytes(
+        &mut self,
+        _: &WindowSelection,
+        _: &BytesPred,
+        _: bool,
+        _: bool,
+        _: PlainEvalMode,
+    ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
+        Ok(None)
     }
 
     fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {

@@ -18,9 +18,9 @@ use par1_format::page_header::{
 
 pub(super) use decompressing::DecompressingPage;
 pub(crate) use pool::PagePool;
-pub(super) use pool::{PageBuffer, PinnedPage, pooled_bytes};
 #[cfg(test)]
-use pool::{PinnedSlice, StableSlice};
+use pool::StableSlice;
+pub(super) use pool::{PageBuffer, PinnedPage, PinnedSlice, pooled_bytes};
 
 /// Page-level counters accumulated by [`Pages`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -95,6 +95,11 @@ impl Body {
     #[inline]
     pub(super) fn raw_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    #[inline]
+    pub(super) fn raw_bytes_owned(&self) -> Bytes {
+        self.bytes.clone()
     }
 }
 
