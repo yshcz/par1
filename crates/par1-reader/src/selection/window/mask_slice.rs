@@ -29,6 +29,18 @@ impl<'a> MaskSlice<'a> {
         BitChunks::new(Scalar::as_bytes(self.words), self.bit_offset, self.len)
     }
 
+    /// Packed 64-bit word slice backing this selection mask.
+    #[inline]
+    pub(crate) fn words(&self) -> &'a [u64] {
+        self.words
+    }
+
+    /// Starting bit offset within [`Self::words`].
+    #[inline]
+    pub(crate) fn bit_offset(&self) -> usize {
+        self.bit_offset
+    }
+
     /// Total rows in this slice.
     #[inline]
     pub(crate) fn len(&self) -> usize {

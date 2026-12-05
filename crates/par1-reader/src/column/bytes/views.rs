@@ -8,7 +8,9 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::buffer::SharedBuffer;
 use par1_ir::column::{ColumnData, IrColumn, IrNulls, Values as Storage};
-use par1_kernel::dict::gather::{ViewDictionary, decode_dict_views, decode_dict_views_spaced};
+use par1_kernel::dict::gather::{
+    ViewDictionary, decode_dict_views, decode_dict_views_spaced, select_dict_views_dense,
+};
 use par1_kernel::plain::decode_bytes::{check_truncated_plain_utf8, decode_views_long, view_of};
 use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::spread_in_place;
@@ -17,7 +19,7 @@ use par1_kernel::utf8::{validate_masked_u32, validate_run};
 use super::super::page::{PageBuffer, PagePool, pooled_bytes};
 use super::super::value::{
     ByteValues, DictEmit, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage, Slots,
-    ValueDecoder, Values, ViewPackMode, indices, reserve, rest, select_dict_indices,
+    ValueDecoder, Values, ViewPackMode, indices, reserve, rest, select_dict_runs,
 };
 use super::select::{select_delta_bytes, select_plain_bytes};
 use super::utf8_run::invalid_utf8;
@@ -832,19 +834,14 @@ impl ValueDecoder for Views {
             }
             Values::Encoded(Indices { indices, dict }) => {
                 let shift = self.dict_buffers(dict)?;
-                let shift_hi = u128::from(shift) << 64;
-                let dict_views = dict.views();
-                select_dict_indices(ctx, indices, dict_views.len(), |key| {
-                    let v = match key {
-                        None => 0,
-                        Some(k) => {
-                            let raw = dict_views[k as usize];
-                            if raw as u32 > 12 { raw + shift_hi } else { raw }
-                        }
-                    };
-                    self.views.push(v);
-                    Ok(DictEmit::Continue)
-                })?
+                select_dict_runs(
+                    ctx,
+                    indices,
+                    &mut self.views,
+                    |idx, words, off, len, out| {
+                        select_dict_views_dense(idx, dict, shift, words, off, len, out)
+                    },
+                )?
             }
             Values::Other(d) => {
                 let direct_pack = page.pack_mode == ViewPackMode::DirectPack;
