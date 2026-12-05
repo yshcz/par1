@@ -444,8 +444,16 @@ impl FlatLeafDecoder {
     }
 
     /// Selectively reads `sel`, returning selected values and consumed rows.
-    pub(crate) fn read_selected_ir(&mut self, sel: &WindowSelection) -> Result<(IrColumn, usize)> {
-        self.guard(|inner, data_type| inner.read_selected(sel, data_type))
+    ///
+    /// With `compact_views`, view buffers that the selected rows barely use
+    /// are compacted so the array does not pin them; without it the array
+    /// keeps the buffers a dense [`Self::read_ir`] of the same rows would.
+    pub(crate) fn read_selected_ir(
+        &mut self,
+        sel: &WindowSelection,
+        compact_views: bool,
+    ) -> Result<(IrColumn, usize)> {
+        self.guard(|inner, data_type| inner.read_selected(sel, data_type, compact_views))
     }
 
     /// Skips the next rows, at most `n`, and returns how many it skipped:

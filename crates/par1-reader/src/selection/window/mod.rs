@@ -18,7 +18,7 @@ mod cursor;
 mod mask_slice;
 
 pub(crate) use cursor::OwnedSelectionCursor;
-pub(crate) use mask_slice::MaskSlice;
+pub(crate) use mask_slice::{MaskSlice, MaskSliceRuns};
 
 /// Bitmask with the lowest `bits` bits set (`0 < bits < 64`).
 #[inline]

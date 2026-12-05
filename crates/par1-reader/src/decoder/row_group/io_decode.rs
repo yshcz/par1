@@ -524,7 +524,7 @@ impl RowGroupDecoder {
             let reader = readers[c].as_mut().expect("column opened above");
             match reader {
                 ColumnDecoder::Flat(r) => {
-                    let (array, consumed) = r.read_selected_ir(&win.sel)?;
+                    let (array, consumed) = r.read_selected_ir(&win.sel, true)?;
                     if consumed == 0 {
                         return Err(chunk_ended(&self.columns[c], self.row_group));
                     }

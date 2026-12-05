@@ -679,6 +679,7 @@ impl super::super::flat_leaf::FlatLeafDecode for Panics {
         &mut self,
         _: &crate::selection::WindowSelection,
         _: &par1_ir::schema::DataType,
+        _: bool,
     ) -> Result<(par1_ir::IrColumn, usize)> {
         panic!("read_selected")
     }
