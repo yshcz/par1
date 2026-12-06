@@ -1,5 +1,21 @@
-//! Page decompression into a destination of the length the page header
-//! claims.
+//! Page decompression for all Parquet compression codecs.
+//!
+//! [`Decompressor`] is created once per column chunk and reused across every
+//! page, exposing two execution shapes:
+//!
+//! - **Whole-page decompression** (`decompress`, `decompress_into`,
+//!   `decompress_checked_partly_init`): produces the exact uncompressed byte
+//!   length claimed by the page header directly into uninitialized memory
+//!   (`&mut [MaybeUninit<u8>]`) for `SNAPPY`, `LZ4_RAW`, `ZSTD`, and zlib-rs
+//!   `GZIP`, eliminating per-page zero-fill.
+//! - **Incremental streaming** (`begin_stream` / `fill_stream_into`): decodes
+//!   into a caller-owned [`StreamBuf`] only as far as the reader needs, letting
+//!   sparse scans drop the [`StreamState`] early and skip decompressing the
+//!   dead tail of a page.
+//!
+//! Codec implementations live in per-codec submodules (`snappy`, `lz4`, `zstd`,
+//! `gzip`, `brotli`), with `SNAPPY` and `LZ4_RAW` sharing short-offset
+//! overlapping pattern expansion in `pattern`.
 
 use std::fmt;
 use std::mem::MaybeUninit;
@@ -16,7 +32,7 @@ mod brotli;
 mod gzip;
 #[cfg(feature = "lz4")]
 mod lz4;
-#[cfg(feature = "snap")]
+#[cfg(any(feature = "snap", feature = "lz4"))]
 mod pattern;
 #[cfg(feature = "snap")]
 mod snappy;
@@ -64,7 +80,7 @@ static NEXT_DECOMPRESSOR_ID: AtomicU64 = AtomicU64::new(1);
 /// |-----------|------------------------------------------------|---------------------------|
 /// | `SNAPPY`  | uninitialised, no zero-fill                    | nothing                   |
 /// | `ZSTD`    | uninitialised, no zero-fill                    | nothing after warm-up     |
-/// | `LZ4_RAW` | after zero-filling it                          | nothing                   |
+/// | `LZ4_RAW` | uninitialised, no zero-fill                    | nothing                   |
 /// | `LZ4`     | after zero-filling it                          | nothing                   |
 /// | `GZIP`    | uninitialised, no zero-fill; after zero-filling it with only `flate2-rust_backend` [^miniz] | nothing after warm-up [^gzip] |
 /// | `BROTLI`  | after zero-filling as the output grows: at most the page, and at most the largest of 64 KiB, 4 times the input and twice the output | a new decoder [^brotli] |
@@ -72,9 +88,9 @@ static NEXT_DECOMPRESSOR_ID: AtomicU64 = AtomicU64::new(1);
 /// The zero-fill covers only the bytes past the high-water mark of a
 /// [`SegmentBuf`], and none of an initialized `&mut [u8]` given to
 /// [`Self::decompress_into`]. It is unavoidable in safe code: `lz4_flex`
-/// and `brotli` only write into `&mut [u8]`. zstd, `flate2`'s
-/// `decompress_uninit` and this crate's Snappy decoder write into
-/// uninitialised memory.
+/// (used for deprecated `LZ4` Hadoop/frame variants) and `brotli` only write
+/// into `&mut [u8]`. zstd, `flate2`'s `decompress_uninit`, and this crate's
+/// Snappy and `LZ4_RAW` decoders write directly into uninitialised memory.
 ///
 /// [^miniz]: With miniz_oxide as its backend, `flate2`'s
 /// `decompress_uninit` zero-fills all the output space of every call; the
@@ -286,6 +302,31 @@ impl Decompressor {
         self.decompress_dst(input, &mut Dst::init(out))
     }
 
+    /// [`Self::decompress_checked_into`] into uninitialized or partially
+    /// initialized memory whose first `*init` bytes are already initialized.
+    ///
+    /// Codecs that write directly into uninitialized memory (`SNAPPY`,
+    /// `LZ4_RAW`, `ZSTD`) avoid zero-filling fresh buffers; codecs that
+    /// require initialized slices zero-fill only past `*init`. Updates `*init`
+    /// with the initialized prefix high-water mark on both `Ok` and `Err`.
+    ///
+    /// # Safety
+    /// `*init <= out.len()` and the first `*init` bytes of `out` must be
+    /// initialized.
+    pub unsafe fn decompress_checked_partly_init(
+        &mut self,
+        input: &[u8],
+        out: &mut [MaybeUninit<u8>],
+        init: &mut usize,
+    ) -> Result<()> {
+        debug_assert!(*init <= out.len());
+        // SAFETY: caller guarantees `out[..*init]` is initialized.
+        let mut dst = unsafe { Dst::partly_init(out, *init) };
+        let res = self.decompress_dst(input, &mut dst);
+        *init = dst.init;
+        res
+    }
+
     /// [`Self::decompress_into`] uninitialised memory, such as the spare
     /// capacity of an output buffer, returning it initialized.
     pub fn decompress_uninit<'a>(
@@ -411,7 +452,7 @@ impl Decompressor {
             #[cfg(feature = "zstd")]
             Codec::Zstd(ref mut context) => zstd::decompress_zstd(context, input, dst),
             #[cfg(feature = "lz4")]
-            Codec::Lz4Raw => lz4::decompress_lz4_raw(input, dst.init_to(dst.len())),
+            Codec::Lz4Raw => decompress_lz4_raw_dst(input, dst),
             #[cfg(feature = "lz4")]
             Codec::Lz4Hadoop => lz4::decompress_lz4(input, dst),
             #[cfg(feature = "flate2")]
@@ -499,7 +540,12 @@ impl<'a> Dst<'a> {
     /// # Safety
     ///
     /// The first `n` bytes must be initialized.
-    #[cfg(any(feature = "snap", feature = "zstd", feature = "flate2"))]
+    #[cfg(any(
+        feature = "snap",
+        feature = "lz4",
+        feature = "zstd",
+        feature = "flate2"
+    ))]
     unsafe fn assume_init(&mut self, n: usize) {
         self.init = self.init.max(n.min(self.buf.len()));
     }
@@ -583,6 +629,27 @@ fn decompress_snappy(input: &[u8], dst: &mut Dst<'_>) -> std::result::Result<(),
             // uninitialised bytes of the space into the initialized prefix
             // the caller relies on: fill it again. A space that was wholly
             // initialized only ever had initialized bytes copied into it.
+            if !dst.is_init() {
+                dst.buf[..dst.init].fill(MaybeUninit::new(0));
+            }
+            Err(message)
+        }
+    }
+}
+
+/// Decodes a raw `LZ4_RAW` block into all of `dst`, without zero-filling it.
+#[cfg(feature = "lz4")]
+fn decompress_lz4_raw_dst(input: &[u8], dst: &mut Dst<'_>) -> std::result::Result<(), String> {
+    match lz4::decompress_lz4_raw_uninit(input, dst.buf) {
+        Ok(()) => {
+            // SAFETY: a successful decode initializes all of the space.
+            unsafe { dst.assume_init(dst.len()) };
+            Ok(())
+        }
+        Err(message) => {
+            // Wide wild copies past decoded output may have copied
+            // uninitialized scratch bytes into the previously initialized
+            // prefix: restore it so caller high-water invariants hold.
             if !dst.is_init() {
                 dst.buf[..dst.init].fill(MaybeUninit::new(0));
             }

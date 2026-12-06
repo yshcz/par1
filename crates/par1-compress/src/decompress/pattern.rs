@@ -60,6 +60,22 @@ const PATTERN_ROT_LEFT_BITS: [u8; 16] = {
     t
 };
 
+/// Largest multiple of `offset` at most 32, for every `offset` in `1..16`.
+///
+/// Every entry for `offset in 1..16` lies in `22..=32` (`>= 16`), so after
+/// seeding 32 bytes with [`pattern32`], an extended LZ4 match can step by
+/// non-overlapping 16-byte copies from `written - period`.
+#[cfg(feature = "lz4")]
+pub(super) const PATTERN_PERIOD_32: [u8; 16] = {
+    let mut t = [0u8; 16];
+    let mut o = 1;
+    while o < 16 {
+        t[o] = ((32 / o) * o) as u8;
+        o += 1;
+    }
+    t
+};
+
 /// Expands the last `offset` bytes (`1..16`) of the 16-byte little-endian
 /// `history` window into 16 repeating bytes without runtime checked shifts.
 #[cfg(any(not(target_arch = "aarch64"), miri, test))]
@@ -216,5 +232,120 @@ pub(super) unsafe fn pattern64<const AVX2: bool>(d: *mut MaybeUninit<u8>, offset
         let _ = AVX2;
         // SAFETY: caller guarantees preconditions.
         unsafe { pattern64_portable(d, offset) };
+    }
+}
+
+/// Writes 32 bytes at `d` that repeat the `offset` bytes (`1..16`) before it
+/// (portable, division-free fallback for baseline SSE2 x86_64 and Miri).
+///
+/// # Safety
+///
+/// `offset` is in `1..16`; the 16 bytes before `d` are initialized, and `d`
+/// has 32 bytes valid for writing.
+#[cfg(all(feature = "lz4", any(not(target_arch = "aarch64"), miri, test)))]
+#[inline(never)]
+pub(super) unsafe fn pattern32_portable(d: *mut MaybeUninit<u8>, offset: usize) {
+    debug_assert!((1..16).contains(&offset));
+    // SAFETY: the 16 bytes before `d` are initialized.
+    let history =
+        u128::from_le(unsafe { ptr::read_unaligned(d.cast_const().sub(16).cast::<u128>()) });
+    let pattern0 = expand_period16(history, offset);
+    let r_bits = u32::from(PATTERN_ROT_RIGHT_BITS[offset]);
+    let l_bits = u32::from(PATTERN_ROT_LEFT_BITS[offset]);
+    let pattern1 = (pattern0 >> r_bits) | (pattern0 << l_bits);
+    // SAFETY: the 32 bytes from `d` are valid for writing.
+    unsafe {
+        ptr::write_unaligned(d.cast::<u128>(), pattern0.to_le());
+        ptr::write_unaligned(d.add(16).cast::<u128>(), pattern1.to_le());
+    }
+}
+
+/// AVX2 table-shuffle implementation of 32-byte short-offset (`1..16`) pattern
+/// expansion.
+///
+/// # Safety
+///
+/// The CPU must support AVX2, `offset` is in `1..16`, the 16 bytes before `d`
+/// are initialized, and `d` has 32 bytes valid for writing.
+#[cfg(all(feature = "lz4", target_arch = "x86_64", not(miri)))]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn pattern32_avx2(d: *mut MaybeUninit<u8>, offset: usize) {
+    debug_assert!((1..16).contains(&offset));
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm_loadu_si128, _mm256_broadcastsi128_si256, _mm256_load_si256,
+        _mm256_shuffle_epi8, _mm256_storeu_si256,
+    };
+
+    // SAFETY: `offset < 16`, the 16 bytes before `d` are initialized,
+    // `PATTERN_TABLE.0[offset]` is 64-byte aligned, and `d` has 32 bytes valid
+    // for writing.
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "PATTERN_TABLE is 64-byte aligned; _mm_loadu_si128 and _mm256_storeu_si256 permit unaligned addresses"
+    )]
+    unsafe {
+        let h128 = _mm_loadu_si128(d.cast_const().sub(16).cast::<__m128i>());
+        let h256 = _mm256_broadcastsi128_si256(h128);
+        let m01 = _mm256_load_si256(PATTERN_TABLE.0[offset].as_ptr().cast::<__m256i>());
+        let out01 = _mm256_shuffle_epi8(h256, m01);
+        _mm256_storeu_si256(d.cast::<__m256i>(), out01);
+    }
+}
+
+/// NEON table-lookup implementation of 32-byte short-offset (`1..16`) pattern
+/// expansion.
+///
+/// # Safety
+///
+/// `offset` is in `1..16`, the 16 bytes before `d` are initialized, and `d`
+/// has 32 bytes valid for writing.
+#[cfg(all(feature = "lz4", target_arch = "aarch64", not(miri)))]
+#[inline(always)]
+pub(super) unsafe fn pattern32_neon(d: *mut MaybeUninit<u8>, offset: usize) {
+    debug_assert!((1..16).contains(&offset));
+    use std::arch::aarch64::{vld1q_u8, vqtbl1q_u8, vst1q_u8};
+
+    // SAFETY: `offset < 16`, the 16 bytes before `d` are initialized,
+    // `PATTERN_TABLE.0[offset]` holds indices in `0..16`, and `d` has 32 bytes
+    // valid for writing. NEON is baseline on aarch64.
+    unsafe {
+        let h = vld1q_u8(d.cast_const().sub(16).cast::<u8>());
+        let mask_ptr = PATTERN_TABLE.0[offset].as_ptr();
+        let m0 = vld1q_u8(mask_ptr);
+        let m1 = vld1q_u8(mask_ptr.add(16));
+        vst1q_u8(d.cast::<u8>(), vqtbl1q_u8(h, m0));
+        vst1q_u8(d.add(16).cast::<u8>(), vqtbl1q_u8(h, m1));
+    }
+}
+
+/// Dispatches 32-byte pattern expansion for `offset` in `1..16`.
+///
+/// # Safety
+///
+/// `offset` is in `1..16`, the 16 bytes before `d` are initialized, `d` has 32
+/// bytes valid for writing, and AVX2 is supported when `AVX2` is true on
+/// `x86_64`.
+#[cfg(feature = "lz4")]
+#[inline(always)]
+pub(super) unsafe fn pattern32<const AVX2: bool>(d: *mut MaybeUninit<u8>, offset: usize) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if AVX2 {
+        // SAFETY: `AVX2` is only true inside AVX2-targeted callers; caller
+        // guarantees `pattern32` preconditions.
+        unsafe { pattern32_avx2(d, offset) };
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        let _ = AVX2;
+        // SAFETY: NEON is baseline on aarch64; caller guarantees preconditions.
+        unsafe { pattern32_neon(d, offset) };
+    }
+    #[cfg(not(all(target_arch = "aarch64", not(miri))))]
+    {
+        let _ = AVX2;
+        // SAFETY: caller guarantees preconditions.
+        unsafe { pattern32_portable(d, offset) };
     }
 }
