@@ -9,7 +9,7 @@ use par1_format::errors::Result;
 use par1_ir::{IrBatch, IrColumn};
 
 use super::super::coalesce::{IrCoalesceBudget, concat_ir_batches, retained_batch_bytes};
-use super::types::{ColumnRole, Columns, LiveColumn, PendingWindow, WindowFilterStep};
+use super::types::{RowGroupStage, RowWindow, WindowColumn, WindowFilterStep};
 use super::{PROJECTION_NONE_FILTER_WINDOW, RowGroupDecoder, checked_batch, split_batch};
 use crate::compact::compact_column;
 use crate::selection::WindowSelection;
@@ -29,9 +29,9 @@ impl RowGroupDecoder {
     /// Pulls the next window for incremental `FilterFirst` execution (skipping
     /// leading unselected runs in O(1)), returning `None` when the RG or
     /// `limit_remaining` is exhausted.
-    pub(crate) fn take_next_filter_window(&mut self) -> Option<PendingWindow> {
+    pub(crate) fn take_next_filter_window(&mut self) -> Option<RowWindow> {
         if self.limit_remaining == Some(0)
-            || matches!(self.state, Columns::Drained | Columns::Failed)
+            || matches!(self.stage, RowGroupStage::Drained | RowGroupStage::Failed)
         {
             return None;
         }
@@ -45,13 +45,8 @@ impl RowGroupDecoder {
         if self.limit_remaining == Some(0) {
             return None;
         }
-        let Columns::Open {
-            pending_windows, ..
-        } = &self.state
-        else {
-            return None;
-        };
-        if let Some(pending) = pending_windows.front() {
+        let open = self.stage.as_open()?;
+        if let Some(pending) = open.pending_windows.front() {
             let needs_filter = self
                 .active_filters
                 .as_ref()
@@ -85,14 +80,11 @@ impl RowGroupDecoder {
     /// Apply OFFSET and LIMIT on copies, since delivery still owns the budget.
     pub(crate) fn visit_filtered_payload_tail(
         &self,
-        head: &PendingWindow,
+        head: &RowWindow,
         max_rows: usize,
         mut visit: impl FnMut(Range<usize>) -> bool,
     ) {
-        let Columns::Open {
-            pending_windows, ..
-        } = &self.state
-        else {
+        let Some(open) = self.stage.as_open() else {
             return;
         };
         let filters = self
@@ -107,7 +99,7 @@ impl RowGroupDecoder {
             .saturating_sub(head_selected.saturating_sub(self.offset_remaining));
         let mut next_start = head.rg_start + head.sel.len();
         let end = next_start.saturating_add(max_rows);
-        for tail in pending_windows {
+        for tail in &open.pending_windows {
             if limit == 0
                 || next_start >= end
                 || tail.rg_start != next_start
@@ -139,12 +131,9 @@ impl RowGroupDecoder {
 
     /// Pushes an in-progress window back onto the front of `pending_windows`
     /// (used when transitioning a `FilterFirst` RG to `poll_row_group()`).
-    pub(crate) fn push_front_pending_window(&mut self, win: PendingWindow) {
-        if let Columns::Open {
-            pending_windows, ..
-        } = &mut self.state
-        {
-            pending_windows.push_front(win);
+    pub(crate) fn push_front_pending_window(&mut self, win: RowWindow) {
+        if let Some(open) = self.stage.as_open_mut() {
+            open.pending_windows.push_front(win);
         }
     }
 
@@ -153,7 +142,7 @@ impl RowGroupDecoder {
     /// unselected gap that skips a full payload page.
     pub(crate) fn run_filter_step(
         &mut self,
-        win: &mut PendingWindow,
+        win: &mut RowWindow,
         mut gap_skips_payload_page: impl FnMut(Range<usize>) -> bool,
     ) -> Result<WindowFilterStep> {
         self.run_active_filters_on_window(win)?;
@@ -188,11 +177,9 @@ impl RowGroupDecoder {
         let win_rg_start = win.rg_start;
         if let Some(split_at) = win.sel.find_page_skipping_gap(|g| {
             gap_skips_payload_page(win_rg_start + g.start..win_rg_start + g.end)
-        }) && let Columns::Open {
-            pending_windows, ..
-        } = &mut self.state
+        }) && let Some(open) = self.stage.as_open_mut()
         {
-            split_window(win, split_at, pending_windows);
+            split_window(win, split_at, &mut open.pending_windows);
         }
 
         Ok(WindowFilterStep::NeedsPayload {
@@ -219,12 +206,12 @@ impl RowGroupDecoder {
         (skip, take)
     }
 
-    /// Materializes `OutputOnly` columns for `win`, commits offset/limit,
+    /// Materializes output-only columns for `win`, commits offset/limit,
     /// compacts output columns once, and emits an [`IrBatch`] (pushing any
     /// overflow slice to `ready_batches`).
     pub(crate) fn materialize_window_payload(
         &mut self,
-        mut win: PendingWindow,
+        mut win: RowWindow,
     ) -> Result<Option<IrBatch>> {
         if self.output_columns > 0 {
             self.ensure_output_columns_decoded(&mut win)?;
@@ -270,26 +257,26 @@ impl RowGroupDecoder {
     /// Takes decoded columns and compacts them once into a native batch.
     fn emit_window(
         &self,
-        win: PendingWindow,
+        win: RowWindow,
         selection: &WindowSelection,
         skip: usize,
         take: usize,
         survivors: usize,
     ) -> Result<IrBatch> {
         let mut columns = Vec::with_capacity(self.output_columns);
-        for (slot, column) in win
-            .live_columns
+        for (win_col, column) in win
+            .columns
             .into_iter()
             .zip(&*self.columns)
             .take(self.output_columns)
         {
-            let column = match slot {
-                LiveColumn::Materialized(col) => compact_column(col, &column.ir_type, selection)?,
-                LiveColumn::Selected(col) => {
+            let column = match win_col {
+                WindowColumn::Dense(col) => compact_column(col, &column.ir_type, selection)?,
+                WindowColumn::Selected(col) => {
                     debug_assert_eq!(col.len(), survivors);
                     col.slice(skip, take)?
                 }
-                LiveColumn::Undecoded | LiveColumn::Consumed => {
+                WindowColumn::Undecoded | WindowColumn::Consumed => {
                     unreachable!("output column decoded before emission")
                 }
             };
@@ -317,43 +304,41 @@ impl RowGroupDecoder {
     }
 
     /// Keeps the supplied bounds, preserving filter progress in any tail.
-    fn trim_payload_window(&mut self, win: &mut PendingWindow, bounds: Range<usize>) {
+    fn trim_payload_window(&mut self, win: &mut RowWindow, bounds: Range<usize>) {
         let end = bounds.end - bounds.start;
         if bounds.start > 0 {
             self.trim_window_leading(win, bounds.start);
         }
         if end < win.sel.len()
-            && let Columns::Open {
-                pending_windows, ..
-            } = &mut self.state
+            && let Some(open) = self.stage.as_open_mut()
         {
-            split_window(win, end, pending_windows);
+            split_window(win, end, &mut open.pending_windows);
         }
     }
 
-    /// Trims `lead` leading unselected rows off `win`, advancing readers
+    /// Trims `lead` leading unselected rows off `win`, advancing decoders
     /// through the same accounting as an eliminated window.
-    fn trim_window_leading(&mut self, win: &mut PendingWindow, lead: usize) {
+    fn trim_window_leading(&mut self, win: &mut RowWindow, lead: usize) {
         debug_assert!(lead > 0 && lead < win.sel.len());
-        if win.peeked || win.live_columns.iter().any(|c| !c.is_undecoded()) {
+        if win.peeked || win.columns.iter().any(|c| !c.is_undecoded()) {
             self.metrics.rows_decoded += lead as u64;
         }
-        if let Columns::Open { pending_skips, .. } = &mut self.state {
-            for (c, slot) in win.live_columns.iter_mut().enumerate() {
-                match slot {
-                    LiveColumn::Materialized(_) => {
-                        let LiveColumn::Materialized(arr) =
-                            std::mem::replace(slot, LiveColumn::Undecoded)
+        if let Some(open) = self.stage.as_open_mut() {
+            for (cursor, col) in open.columns.iter_mut().zip(&mut win.columns) {
+                match col {
+                    WindowColumn::Dense(_) => {
+                        let WindowColumn::Dense(arr) =
+                            std::mem::replace(col, WindowColumn::Undecoded)
                         else {
                             unreachable!()
                         };
                         let len = arr.len();
-                        *slot = LiveColumn::Materialized(
+                        *col = WindowColumn::Dense(
                             arr.slice(lead, len - lead).expect("valid window trim"),
                         );
                     }
-                    LiveColumn::Undecoded => pending_skips[c] += lead,
-                    LiveColumn::Selected(_) | LiveColumn::Consumed => {}
+                    WindowColumn::Undecoded => cursor.pending_skips += lead,
+                    WindowColumn::Selected(_) | WindowColumn::Consumed => {}
                 }
             }
         }
@@ -363,17 +348,15 @@ impl RowGroupDecoder {
     }
 
     /// Avoids planning/assembling rejected rows in nested payloads. Flat
-    /// payload readers already take the selection directly.
-    fn trim_nested_payload_window(&mut self, win: &mut PendingWindow) {
+    /// payload decoders already take the selection directly.
+    fn trim_nested_payload_window(&mut self, win: &mut RowWindow) {
         if win.sel.is_all()
             || self.active_filters.is_none()
             || !self.columns[..self.output_columns]
                 .iter()
-                .zip(&win.live_columns)
-                .any(|(col, slot)| {
-                    col.role == ColumnRole::OutputOnly
-                        && col.nested.is_some()
-                        && slot.is_undecoded()
+                .zip(&win.columns)
+                .any(|(col, win_col)| {
+                    col.usage.is_output_only() && col.nested.is_some() && win_col.is_undecoded()
                 })
         {
             return;
@@ -421,7 +404,7 @@ impl RowGroupDecoder {
         if let Some(ready) = self.ready_batches.pop_front() {
             return Ok(Some(ready));
         }
-        if matches!(self.state, Columns::Drained) || self.limit_remaining == Some(0) {
+        if matches!(self.stage, RowGroupStage::Drained) || self.limit_remaining == Some(0) {
             if self.carried_proj_none_rows > 0 {
                 let rows = std::mem::take(&mut self.carried_proj_none_rows);
                 let rg_end = self.carried_proj_none_rg_end.max(self.orig_rg_cursor);
@@ -448,7 +431,7 @@ impl RowGroupDecoder {
             self.orig_rg_cursor += rem;
             self.selected_ordinal += available;
             self.total_survivors += take;
-            self.state = Columns::Drained;
+            self.stage = RowGroupStage::Drained;
             let total_rows = take + std::mem::take(&mut self.carried_proj_none_rows);
             if total_rows == 0 {
                 return Ok(None);
@@ -603,25 +586,18 @@ impl RowGroupDecoder {
         Ok(Some((combined, accum_rg_end)))
     }
 
-    /// Pops the next [`PendingWindow`] or pulls a new window from `self.cursor`
+    /// Pops the next [`RowWindow`] or pulls a new window from `self.cursor`
     /// (skipping leading unselected runs in O(1)).
-    fn pop_or_take_window(&mut self, accum_rows: usize) -> Option<PendingWindow> {
-        let Columns::Open {
-            pending_skips,
-            pending_windows,
-            ..
-        } = &mut self.state
-        else {
-            return None;
-        };
-        if let Some(win) = pending_windows.pop_front() {
+    fn pop_or_take_window(&mut self, accum_rows: usize) -> Option<RowWindow> {
+        let open = self.stage.as_open_mut()?;
+        if let Some(win) = open.pending_windows.pop_front() {
             return Some(win);
         }
         // Skip leading unselected runs without allocating a bitmask.
         let lead_skip = self.cursor.take_leading_skip();
         if lead_skip > 0 {
-            for s in pending_skips.iter_mut() {
-                *s += lead_skip;
+            for cursor in &mut open.columns {
+                cursor.pending_skips += lead_skip;
             }
             self.orig_rg_cursor += lead_skip;
         }
@@ -646,7 +622,7 @@ impl RowGroupDecoder {
     /// Takes the next window of at most `max_len` rows from `self.cursor`,
     /// starting at the row-group-local row `rg_start`, with every column
     /// undecoded and no filter run.
-    pub(super) fn take_cursor_window(&mut self, rg_start: usize, max_len: usize) -> PendingWindow {
+    pub(super) fn take_cursor_window(&mut self, rg_start: usize, max_len: usize) -> RowWindow {
         let sel = if self.leaf_page_indexes.is_empty() {
             self.cursor.take_window(max_len)
         } else {
@@ -657,12 +633,12 @@ impl RowGroupDecoder {
         };
         debug_assert_ne!(sel.len(), 0);
         let pre_filter_sel = (!self.payload_page_trackers.is_empty()).then(|| sel.clone());
-        PendingWindow {
+        RowWindow {
             rg_start,
             sel,
             pre_filter_sel,
-            live_columns: (0..self.active_columns)
-                .map(|_| LiveColumn::Undecoded)
+            columns: (0..self.active_columns)
+                .map(|_| WindowColumn::Undecoded)
                 .collect(),
             next_filter_pos: 0,
             peeked: false,
@@ -672,19 +648,16 @@ impl RowGroupDecoder {
 
     /// Splits `win` at `keep` (`0 < keep < win.sel.len()`), queuing the tail on
     /// `pending_windows`.
-    pub(super) fn split_open_window(&mut self, win: &mut PendingWindow, keep: usize) {
-        if let Columns::Open {
-            pending_windows, ..
-        } = &mut self.state
-        {
-            split_window(win, keep, pending_windows);
+    pub(super) fn split_open_window(&mut self, win: &mut RowWindow, keep: usize) {
+        if let Some(open) = self.stage.as_open_mut() {
+            split_window(win, keep, &mut open.pending_windows);
         }
     }
 
     /// Bounds a filtered window to the last survivor needed for OFFSET and
     /// LIMIT, before any payload fetch or decode. Keep the tail queued so a
     /// payload short read can split the retained prefix in the normal order.
-    fn truncate_terminal_payload_window(&mut self, win: &mut PendingWindow) {
+    fn truncate_terminal_payload_window(&mut self, win: &mut RowWindow) {
         let Some(limit) = self.limit_remaining.filter(|&limit| limit != 0) else {
             return;
         };
@@ -703,9 +676,9 @@ impl RowGroupDecoder {
 /// Splits `win` at `keep` (`0 < keep < win.sel.len()`), keeping `0..keep` in
 /// `win` and pushing the `keep..` tail onto the front of `pending_windows`.
 pub(super) fn split_window(
-    win: &mut PendingWindow,
+    win: &mut RowWindow,
     keep: usize,
-    pending_windows: &mut VecDeque<PendingWindow>,
+    pending_windows: &mut VecDeque<RowWindow>,
 ) {
     let total = win.sel.len();
     debug_assert!(keep > 0 && keep < total);
@@ -718,32 +691,32 @@ pub(super) fn split_window(
         *pre = pre.slice(0, keep);
         tail_pre
     });
-    let mut tail_live = Vec::with_capacity(win.live_columns.len());
-    for slot in &mut win.live_columns {
-        match std::mem::replace(slot, LiveColumn::Undecoded) {
-            LiveColumn::Materialized(col) => {
-                let (head, tail) = split_column(col, keep);
-                *slot = LiveColumn::Materialized(head);
-                tail_live.push(LiveColumn::Materialized(tail));
+    let mut tail_cols = Vec::with_capacity(win.columns.len());
+    for col in &mut win.columns {
+        match std::mem::replace(col, WindowColumn::Undecoded) {
+            WindowColumn::Dense(arr) => {
+                let (head, tail) = split_column(arr, keep);
+                *col = WindowColumn::Dense(head);
+                tail_cols.push(WindowColumn::Dense(tail));
             }
-            LiveColumn::Selected(col) => {
-                debug_assert_eq!(col.len(), head_selected + tail_sel.selected_count());
-                let (head, tail) = split_column(col, head_selected);
-                *slot = LiveColumn::Selected(head);
-                tail_live.push(LiveColumn::Selected(tail));
+            WindowColumn::Selected(arr) => {
+                debug_assert_eq!(arr.len(), head_selected + tail_sel.selected_count());
+                let (head, tail) = split_column(arr, head_selected);
+                *col = WindowColumn::Selected(head);
+                tail_cols.push(WindowColumn::Selected(tail));
             }
-            LiveColumn::Undecoded => tail_live.push(LiveColumn::Undecoded),
-            LiveColumn::Consumed => {
-                *slot = LiveColumn::Consumed;
-                tail_live.push(LiveColumn::Consumed);
+            WindowColumn::Undecoded => tail_cols.push(WindowColumn::Undecoded),
+            WindowColumn::Consumed => {
+                *col = WindowColumn::Consumed;
+                tail_cols.push(WindowColumn::Consumed);
             }
         }
     }
-    pending_windows.push_front(PendingWindow {
+    pending_windows.push_front(RowWindow {
         rg_start: win.rg_start + keep,
         sel: tail_sel,
         pre_filter_sel: tail_pre_filter_sel,
-        live_columns: tail_live,
+        columns: tail_cols,
         next_filter_pos: win.next_filter_pos,
         peeked: win.peeked,
         shared_view_columns: win.shared_view_columns.clone(),

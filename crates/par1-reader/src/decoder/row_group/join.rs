@@ -7,13 +7,11 @@ use par1_ir::schema::DataType as IrType;
 
 use super::super::coalesce::{IrColumnBudget, concat_ir_columns, unique_retained_column_bytes};
 use super::RowGroupDecoder;
-use super::types::{
-    ActiveFilters, ColumnRole, Columns, DecodeColumn, FilterBinding, LiveColumn, PendingWindow,
-};
+use super::types::{ActiveFilters, BoundColumn, FilterBinding, RowWindow, WindowColumn};
 use crate::compact::{compact_column, compact_sparse_view_column};
 use crate::selection::WindowSelection;
 
-/// Accumulator for already-evaluated `FilterAndOutput` columns across joined
+/// Accumulator for already-evaluated filter-and-output columns across joined
 /// lookahead windows, tracking unique pinned view buffers and per-column
 /// concatenation budgets so joined windows stay within `batch_bytes`.
 struct JoinedFilterCols {
@@ -25,18 +23,18 @@ struct JoinedFilterCols {
 
 impl JoinedFilterCols {
     fn from_first_window(
-        columns: &[DecodeColumn],
+        columns: &[BoundColumn],
         filtered_out_cols: &[usize],
-        win: &mut PendingWindow,
+        win: &mut RowWindow,
     ) -> Result<Self> {
         let mut parts = Vec::with_capacity(filtered_out_cols.len());
         let mut budgets = Vec::with_capacity(filtered_out_cols.len());
         let mut seen_view_bufs = Vec::new();
         let mut retained_bytes = 0usize;
         for &c in filtered_out_cols {
-            let slot = std::mem::replace(&mut win.live_columns[c], LiveColumn::Consumed);
+            let win_col = std::mem::replace(&mut win.columns[c], WindowColumn::Consumed);
             let col = extract_surviving_column(
-                slot,
+                win_col,
                 &columns[c].ir_type,
                 &win.sel,
                 &seen_view_bufs,
@@ -57,15 +55,15 @@ impl JoinedFilterCols {
 
     /// Compacts `next`'s filtered output columns and appends them if they fit
     /// within `batch_bytes` and per-column budgets; otherwise restores them
-    /// onto `next.live_columns` as [`LiveColumn::Selected`] and returns `false`.
+    /// onto `next.columns` as [`WindowColumn::Selected`] and returns `false`.
     fn try_append_window(
         &mut self,
-        columns: &[DecodeColumn],
+        columns: &[BoundColumn],
         filtered_out_cols: &[usize],
-        next: &mut PendingWindow,
+        next: &mut RowWindow,
         batch_bytes: usize,
     ) -> Result<bool> {
-        // Keep `LiveColumn::Selected` views (e.g. `PlainEvalMode::Select`
+        // Keep `WindowColumn::Selected` views (e.g. `PlainEvalMode::Select`
         // sharing one 1 MiB page across joined windows) zero-copy while
         // unique pinned bytes stay within 2 MiB; compact ultra-sparse
         // multi-page scans once more pages accumulate.
@@ -74,9 +72,9 @@ impl JoinedFilterCols {
         let mut next_seen = self.seen_view_bufs.clone();
         let mut next_bytes = 0usize;
         for &c in filtered_out_cols {
-            let slot = std::mem::replace(&mut next.live_columns[c], LiveColumn::Consumed);
+            let win_col = std::mem::replace(&mut next.columns[c], WindowColumn::Consumed);
             let col = extract_surviving_column(
-                slot,
+                win_col,
                 &columns[c].ir_type,
                 &next.sel,
                 &next_seen,
@@ -94,7 +92,7 @@ impl JoinedFilterCols {
                 .all(|(b, col)| b.admits(col));
         if !budget_fits {
             for (&c, col) in filtered_out_cols.iter().zip(next_parts) {
-                next.live_columns[c] = LiveColumn::Selected(col);
+                next.columns[c] = WindowColumn::Selected(col);
             }
             return Ok(false);
         }
@@ -109,14 +107,14 @@ impl JoinedFilterCols {
 
     fn finish_into_window(
         self,
-        columns: &[DecodeColumn],
+        columns: &[BoundColumn],
         filtered_out_cols: &[usize],
-        win: &mut PendingWindow,
+        win: &mut RowWindow,
     ) -> Result<()> {
         for (&c, parts) in filtered_out_cols.iter().zip(self.parts) {
             let combined = concat_ir_columns(&columns[c].ir_type, parts)?;
             debug_assert_eq!(combined.len(), win.sel.selected_count());
-            win.live_columns[c] = LiveColumn::Selected(combined);
+            win.columns[c] = WindowColumn::Selected(combined);
         }
         Ok(())
     }
@@ -126,8 +124,8 @@ impl RowGroupDecoder {
     /// Whether the output columns of a filtered window can be deferred and
     /// read once across consecutive windows: dynamic filters are active, there
     /// is no `OFFSET`/`LIMIT` that could cut mid-span, every output column is
-    /// flat, and at least one output column is [`ColumnRole::OutputOnly`] so
-    /// joining amortizes undecoded output reads across windows.
+    /// flat, and at least one output column is output-only so joining
+    /// amortizes undecoded output reads across windows.
     fn joins_filtered_windows(&self) -> bool {
         self.dynamic
             && self.active_filters.is_some()
@@ -139,7 +137,7 @@ impl RowGroupDecoder {
                 .all(|c| c.nested.is_none())
             && self.columns[..self.output_columns]
                 .iter()
-                .any(|c| c.role == ColumnRole::OutputOnly)
+                .any(|c| c.usage.is_output_only())
     }
 
     /// Projected output columns (`0..self.output_columns`) referenced by at
@@ -173,7 +171,7 @@ impl RowGroupDecoder {
     /// start, and every actively-filtered `FilterAndOutput` column has already
     /// advanced past `win` (materialized or selected when `win` has survivors,
     /// or any state when empty).
-    fn filtered_window_joinable(&self, win: &PendingWindow, filtered_out_cols: &[usize]) -> bool {
+    fn filtered_window_joinable(&self, win: &RowWindow, filtered_out_cols: &[usize]) -> bool {
         let filters = self
             .active_filters
             .as_ref()
@@ -182,34 +180,34 @@ impl RowGroupDecoder {
             return false;
         }
         let has_survivors = !win.sel.is_empty();
-        for (c, slot) in win.live_columns[..self.output_columns].iter().enumerate() {
+        for (c, win_col) in win.columns[..self.output_columns].iter().enumerate() {
             if filtered_out_cols.contains(&c) {
                 if has_survivors
-                    && !matches!(slot, LiveColumn::Materialized(_) | LiveColumn::Selected(_))
+                    && !matches!(win_col, WindowColumn::Dense(_) | WindowColumn::Selected(_))
                 {
                     return false;
                 }
-            } else if !slot.is_undecoded() {
+            } else if !win_col.is_undecoded() {
                 return false;
             }
         }
         true
     }
 
-    /// Before the undecoded `OutputOnly` columns of the filtered window `win`
+    /// Before the undecoded output-only columns of the filtered window `win`
     /// are decoded, runs the filters on the windows right after it and joins
     /// them to `win` while survivors stay within `max_survivors` and column
-    /// budgets admit them, so each `OutputOnly` column is read once over the
+    /// budgets admit them, so each output-only column is read once over the
     /// joined span rather than once per tiny window.
     ///
-    /// Already-evaluated `FilterAndOutput` columns are compacted per joined
+    /// Already-evaluated filter-and-output columns are compacted per joined
     /// window (releasing sparse page buffers immediately) and concatenated once
-    /// into [`LiveColumn::Selected`] at the end of joining, while every
-    /// `OutputOnly` reader stays at `win.rg_start`. Any window that does not
+    /// into [`WindowColumn::Selected`] at the end of joining, while every
+    /// output-only decoder stays at `win.rg_start`. Any window that does not
     /// fit is queued on the front of `pending_windows` with its filters done.
     pub(super) fn join_following_windows(
         &mut self,
-        win: &mut PendingWindow,
+        win: &mut RowWindow,
         max_survivors: usize,
     ) -> Result<()> {
         if !self.joins_filtered_windows() {
@@ -217,10 +215,10 @@ impl RowGroupDecoder {
         }
         let all_output_only = self.columns[..self.output_columns]
             .iter()
-            .all(|c| c.role == ColumnRole::OutputOnly);
-        // When every output column is `OutputOnly`, joining has zero
-        // `FilterAndOutput` concat cost, so keep joining up to `max_survivors`.
-        // When `FilterAndOutput` columns are present, skip speculative
+            .all(|c| c.usage.is_output_only());
+        // When every output column is output-only, joining has zero
+        // filter-and-output concat cost, so keep joining up to `max_survivors`.
+        // When filter-and-output columns are present, skip speculative
         // lookahead on already-dense (`> max_survivors / 2`) windows.
         if !all_output_only && win.sel.selected_count() > max_survivors / 2 {
             return Ok(());
@@ -241,15 +239,12 @@ impl RowGroupDecoder {
         let mut joined_cols: Option<JoinedFilterCols> = None;
 
         while win.sel.selected_count() < max_survivors {
-            let Columns::Open {
-                pending_windows, ..
-            } = &self.state
-            else {
+            let Some(open) = self.stage.as_open() else {
                 break;
             };
             // Windows join only in row order: none queued ahead, and none
             // starting after skipped rows
-            if !pending_windows.is_empty() || !self.cursor.next_row_selected() {
+            if !open.pending_windows.is_empty() || !self.cursor.next_row_selected() {
                 break;
             }
             if !settled_win {
@@ -262,16 +257,13 @@ impl RowGroupDecoder {
             let next_survivors = next.sel.selected_count();
             let basic_fits = self.filtered_window_joinable(&next, &filtered_out_cols)
                 && win.sel.selected_count() + next_survivors <= max_survivors;
-            let split = matches!(
-                &self.state,
-                Columns::Open { pending_windows, .. } if !pending_windows.is_empty()
-            );
+            let split = self
+                .stage
+                .as_open()
+                .is_some_and(|open| !open.pending_windows.is_empty());
             if !basic_fits {
-                if let Columns::Open {
-                    pending_windows, ..
-                } = &mut self.state
-                {
-                    pending_windows.push_front(next);
+                if let Some(open) = self.stage.as_open_mut() {
+                    open.pending_windows.push_front(next);
                 }
                 break;
             }
@@ -286,11 +278,11 @@ impl RowGroupDecoder {
                 }
 
                 if next_survivors == 0 {
-                    if let Columns::Open { pending_skips, .. } = &mut self.state {
+                    if let Some(open) = self.stage.as_open_mut() {
                         let rows = next.sel.len();
                         for &c in &filtered_out_cols {
-                            if next.live_columns[c].is_undecoded() {
-                                pending_skips[c] += rows;
+                            if next.columns[c].is_undecoded() {
+                                open.columns[c].pending_skips += rows;
                             }
                         }
                     }
@@ -302,11 +294,8 @@ impl RowGroupDecoder {
                         &mut next,
                         self.batch_bytes,
                     )? {
-                        if let Columns::Open {
-                            pending_windows, ..
-                        } = &mut self.state
-                        {
-                            pending_windows.push_front(next);
+                        if let Some(open) = self.stage.as_open_mut() {
+                            open.pending_windows.push_front(next);
                         }
                         break;
                     }
@@ -327,27 +316,27 @@ impl RowGroupDecoder {
     }
 
     /// Marks every non-output column of `win`, whose filters are done, as
-    /// consumed: dropping the arrays the filters read, and deferring the
+    /// consumed: dropping the columns the filters read, and deferring the
     /// rows of `win` in `pending_skips` for a column they left unread.
-    fn settle_filter_columns(&mut self, win: &mut PendingWindow) {
-        let Columns::Open { pending_skips, .. } = &mut self.state else {
+    fn settle_filter_columns(&mut self, win: &mut RowWindow) {
+        let Some(open) = self.stage.as_open_mut() else {
             return;
         };
         let rows = win.sel.len();
-        for (slot, skip) in win.live_columns[self.output_columns..]
+        for (win_col, cursor) in win.columns[self.output_columns..]
             .iter_mut()
-            .zip(&mut pending_skips[self.output_columns..])
+            .zip(&mut open.columns[self.output_columns..])
         {
-            if slot.is_undecoded() {
-                *skip += rows;
+            if win_col.is_undecoded() {
+                cursor.pending_skips += rows;
             }
-            *slot = LiveColumn::Consumed;
+            *win_col = WindowColumn::Consumed;
         }
     }
 
     /// Records evaluated (pre-filter) and surviving (post-filter) payload pages
     /// for `win` once filter evaluation finishes, before `OFFSET`/`LIMIT`.
-    pub(super) fn record_payload_pages_for_window(&mut self, win: &mut PendingWindow) {
+    pub(super) fn record_payload_pages_for_window(&mut self, win: &mut RowWindow) {
         let Some(pre) = win.pre_filter_sel.take() else {
             return;
         };
@@ -358,23 +347,23 @@ impl RowGroupDecoder {
     }
 }
 
-/// Compacts a `FilterAndOutput` column slot down to the rows surviving `sel`,
+/// Compacts a filter-and-output column down to the rows surviving `sel`,
 /// releasing ultra-sparse newly introduced view buffers while preserving
 /// zero-copy sharing across windows from the same page or dictionary buffer.
 fn extract_surviving_column(
-    slot: LiveColumn,
+    win_col: WindowColumn,
     ty: &IrType,
     sel: &WindowSelection,
     seen_view_bufs: &[(*const u8, usize)],
     defer_selected: bool,
 ) -> Result<IrColumn> {
-    let (col, is_selected) = match slot {
-        LiveColumn::Materialized(col) => (compact_column(col, ty, sel)?, false),
-        LiveColumn::Selected(col) => {
+    let (col, is_selected) = match win_col {
+        WindowColumn::Dense(col) => (compact_column(col, ty, sel)?, false),
+        WindowColumn::Selected(col) => {
             debug_assert_eq!(col.len(), sel.selected_count());
             (col, true)
         }
-        LiveColumn::Undecoded | LiveColumn::Consumed => {
+        WindowColumn::Undecoded | WindowColumn::Consumed => {
             unreachable!("filtered output column decoded before joining")
         }
     };

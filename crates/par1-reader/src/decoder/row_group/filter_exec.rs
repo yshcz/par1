@@ -10,9 +10,7 @@ use par1_ir::schema::DataType as IrType;
 use par1_ir::{Bitmap, IrColumn, IrNulls, Mask};
 
 use super::super::adaptive::{FilterFeedback, rank_adaptive_filters};
-use super::types::{
-    ActiveFilters, ColumnRole, Columns, DecodeColumn, FilterBinding, LiveColumn, PendingWindow,
-};
+use super::types::{ActiveFilters, BoundColumn, FilterBinding, RowWindow, WindowColumn};
 use super::{RowGroupDecoder, checked_batch, chunk_ended};
 use crate::column::{DictEvalMode, DictFilterKey, IrDictFilterOutcome, PlainEvalMode};
 use crate::compact::{
@@ -28,7 +26,7 @@ impl RowGroupDecoder {
     /// [`ActiveFilters`] per window, records pre/post-filter payload page
     /// survival before `OFFSET`/`LIMIT`, and updates [`FilterOrder::Adaptive`]
     /// order at clean window boundaries.
-    pub(super) fn run_active_filters_on_window(&mut self, win: &mut PendingWindow) -> Result<()> {
+    pub(super) fn run_active_filters_on_window(&mut self, win: &mut RowWindow) -> Result<()> {
         let Some(mut af) = self.active_filters.take() else {
             return Ok(());
         };
@@ -72,21 +70,20 @@ impl RowGroupDecoder {
     /// Whether no queued short-read tail is mid-way through filter evaluation,
     /// so mutating `af.eval_order` cannot skip or duplicate a filter.
     fn can_reorder_filters(&self, num_filters: usize) -> bool {
-        match &self.state {
-            Columns::Open {
-                pending_windows, ..
-            } => pending_windows
+        match self.stage.as_open() {
+            Some(open) => open
+                .pending_windows
                 .iter()
                 .all(|w| w.next_filter_pos == 0 || w.next_filter_pos >= num_filters),
-            _ => true,
+            None => true,
         }
     }
 
-    /// Whether `col_idx` is a `FilterOnly` column not referenced by any later
+    /// Whether `col_idx` is a filter-only column not referenced by any later
     /// active filter in `af.eval_order[cur_pos + 1..]`, making non-materializing
     /// fast paths (`eval_nulls` and dictionary key evaluation) sound.
     fn is_exclusive_filter_only(&self, col_idx: usize, af: &ActiveFilters, cur_pos: usize) -> bool {
-        if self.columns[col_idx].role != ColumnRole::FilterOnly {
+        if !self.columns[col_idx].usage.is_filter_only() {
             return false;
         }
         for &later_idx in &af.eval_order[cur_pos + 1..] {
@@ -114,7 +111,7 @@ impl RowGroupDecoder {
     )]
     fn eval_compiled_column_filter(
         &mut self,
-        win: &mut PendingWindow,
+        win: &mut RowWindow,
         af: &ActiveFilters,
         filter_id: usize,
         allow_dictionary_cache: bool,
@@ -143,7 +140,7 @@ impl RowGroupDecoder {
 
         let exclusive_filter_only = self.is_exclusive_filter_only(col_idx, af, win.next_filter_pos);
         let flat_undecoded = struct_path.is_empty()
-            && win.live_columns[col_idx].is_undecoded()
+            && win.columns[col_idx].is_undecoded()
             && self.columns[col_idx].nested.is_none();
 
         if flat_undecoded {
@@ -152,14 +149,14 @@ impl RowGroupDecoder {
                 TypedPredicate::IsNull | TypedPredicate::IsNotNull
             );
 
-            // Nulls-only fast path for flat exclusive FilterOnly IsNull/IsNotNull.
+            // Nulls-only fast path for flat exclusive filter-only IsNull/IsNotNull.
             if is_null_only && exclusive_filter_only {
                 let keep_nulls = matches!(compiled.predicate, TypedPredicate::IsNull);
                 self.open_and_flush_column(col_idx)?;
                 let want = win.sel.len();
                 let start = Instant::now();
                 let mask = self
-                    .flat_reader_mut(col_idx)?
+                    .flat_decoder_mut(col_idx)?
                     .eval_nulls_ir(want, keep_nulls)?;
                 if mask.is_empty() {
                     return Err(chunk_ended(&self.columns[col_idx], self.row_group));
@@ -169,7 +166,7 @@ impl RowGroupDecoder {
                 }
                 let rows_in = win.sel.selected_count() as u64;
                 let rows_eval = win.sel.len() as u64;
-                win.live_columns[col_idx] = LiveColumn::Consumed;
+                win.columns[col_idx] = WindowColumn::Consumed;
                 self.apply_window_mask(win, mask.mask())?;
                 self.record_window_sample(win, filter_id, rows_in, rows_eval, start);
                 return Ok(());
@@ -239,7 +236,7 @@ impl RowGroupDecoder {
             }
         }
 
-        if win.live_columns[col_idx].is_undecoded() {
+        if win.columns[col_idx].is_undecoded() {
             self.ensure_columns_decoded(win, &[col_idx])?;
         }
         if win.sel.is_empty() {
@@ -247,18 +244,18 @@ impl RowGroupDecoder {
         }
         let rows_in = win.sel.selected_count() as u64;
         let start = Instant::now();
-        match &win.live_columns[col_idx] {
-            LiveColumn::Selected(arr) => {
+        match &win.columns[col_idx] {
+            WindowColumn::Selected(arr) => {
                 debug_assert!(struct_path.is_empty());
                 debug_assert_eq!(arr.len(), win.sel.selected_count());
                 let rel_mask = eval_column(arr, None, compiled)?;
                 if exclusive_filter_only {
-                    win.live_columns[col_idx] = LiveColumn::Consumed;
+                    win.columns[col_idx] = WindowColumn::Consumed;
                 }
                 self.apply_relative_mask(win, rel_mask.mask())?;
                 self.record_window_sample(win, filter_id, rows_in, rows_in, start);
             }
-            LiveColumn::Materialized(arr) => {
+            WindowColumn::Dense(arr) => {
                 let rows_eval = win.sel.len() as u64;
                 let mask = if struct_path.is_empty() {
                     eval_column(arr, None, compiled)?
@@ -268,7 +265,7 @@ impl RowGroupDecoder {
                 self.apply_window_mask(win, mask.mask())?;
                 self.record_window_sample(win, filter_id, rows_in, rows_eval, start);
             }
-            LiveColumn::Undecoded | LiveColumn::Consumed => {
+            WindowColumn::Undecoded | WindowColumn::Consumed => {
                 unreachable!("filter column decoded")
             }
         }
@@ -299,7 +296,7 @@ impl RowGroupDecoder {
     /// and user `ColumnEval` callbacks.
     fn choose_dict_eval_mode(
         &self,
-        win: &PendingWindow,
+        win: &RowWindow,
         af: &ActiveFilters,
         filter_id: usize,
         col_idx: usize,
@@ -341,7 +338,7 @@ impl RowGroupDecoder {
     /// support plain byte-array evaluation (or views, for `Select`).
     fn try_plain_bytes_filter(
         &mut self,
-        win: &mut PendingWindow,
+        win: &mut RowWindow,
         col_idx: usize,
         filter_id: usize,
         pred: &BytesPred,
@@ -351,7 +348,7 @@ impl RowGroupDecoder {
         self.open_and_flush_column(col_idx)?;
         let want = win.sel.len();
         let start = Instant::now();
-        let Some((mask, array)) = self.flat_reader_mut(col_idx)?.eval_plain_bytes_ir(
+        let Some((mask, array)) = self.flat_decoder_mut(col_idx)?.eval_plain_bytes_ir(
             &win.sel,
             pred,
             null_allowed,
@@ -365,12 +362,12 @@ impl RowGroupDecoder {
         }
         let rows_in = win.sel.selected_count() as u64;
         self.apply_window_mask(win, mask.mask())?;
-        win.live_columns[col_idx] = match array {
+        win.columns[col_idx] = match array {
             Some(array) if !win.sel.is_empty() => {
                 debug_assert_eq!(array.len(), win.sel.selected_count());
                 Self::filter_selected_column(&self.columns[col_idx], self.dynamic, array)
             }
-            _ => LiveColumn::Consumed,
+            _ => WindowColumn::Consumed,
         };
         self.record_window_sample(win, filter_id, rows_in, rows_in, start);
         Ok(true)
@@ -389,7 +386,7 @@ impl RowGroupDecoder {
     )]
     fn try_dict_filter(
         &mut self,
-        win: &mut PendingWindow,
+        win: &mut RowWindow,
         col_idx: usize,
         filter_id: usize,
         mode: DictEvalMode,
@@ -406,7 +403,7 @@ impl RowGroupDecoder {
         };
         let dict_budget = self.dict_filter_budget;
         let start = Instant::now();
-        let outcome = self.flat_reader_mut(col_idx)?.eval_dict_filter_ir(
+        let outcome = self.flat_decoder_mut(col_idx)?.eval_dict_filter_ir(
             want,
             mode,
             &key,
@@ -415,9 +412,9 @@ impl RowGroupDecoder {
             dict_budget,
             eval,
         )?;
-        let (live, mask, peeked) = match outcome {
-            IrDictFilterOutcome::Evaluated(mask) => (LiveColumn::Consumed, mask, false),
-            IrDictFilterOutcome::Peeked(mask) => (LiveColumn::Undecoded, mask, true),
+        let (win_col, mask, peeked) = match outcome {
+            IrDictFilterOutcome::Evaluated(mask) => (WindowColumn::Consumed, mask, false),
+            IrDictFilterOutcome::Peeked(mask) => (WindowColumn::Undecoded, mask, true),
             IrDictFilterOutcome::Selected { array, mask } => (
                 Self::filter_selected_column(&self.columns[col_idx], self.dynamic, array),
                 mask,
@@ -438,8 +435,8 @@ impl RowGroupDecoder {
         if peeked {
             win.peeked = true;
         } else {
-            win.live_columns[col_idx] = match live {
-                LiveColumn::Selected(_) if win.sel.is_empty() => LiveColumn::Consumed,
+            win.columns[col_idx] = match win_col {
+                WindowColumn::Selected(_) if win.sel.is_empty() => WindowColumn::Consumed,
                 other => other,
             };
         }
@@ -448,7 +445,7 @@ impl RowGroupDecoder {
                 self.columns[col_idx].ir_type,
                 IrType::Utf8View | IrType::BinaryView
             )
-            && win.live_columns[col_idx].is_undecoded()
+            && win.columns[col_idx].is_undecoded()
             && !win.shared_view_columns.contains(&col_idx)
         {
             win.shared_view_columns.push(col_idx);
@@ -462,7 +459,7 @@ impl RowGroupDecoder {
     /// evaluated, and evaluation started at `start`.
     fn record_window_sample(
         &mut self,
-        win: &PendingWindow,
+        win: &RowWindow,
         filter_id: usize,
         rows_in: u64,
         rows_eval: u64,
@@ -520,12 +517,12 @@ impl RowGroupDecoder {
     /// Evaluates active filters on `win` starting at `win.next_filter_pos`,
     /// preserving `FilterOrder::Fixed` registration order, snapshotting
     /// `DynamicColumnFilter` at window start, sharing decoded columns in
-    /// `win.live_columns`, measuring evaluation time excluding column decode
+    /// `win.columns`, measuring evaluation time excluding column decode
     /// and initialization overhead, and periodically reordering under
     /// `FilterOrder::Adaptive`.
     fn evaluate_window_filters(
         &mut self,
-        win: &mut PendingWindow,
+        win: &mut RowWindow,
         af: &mut ActiveFilters,
     ) -> Result<()> {
         let num_filters = af.eval_order.len();
@@ -614,7 +611,7 @@ impl RowGroupDecoder {
                     let exclusive_filter_only =
                         self.is_exclusive_filter_only(col_idx, af, win.next_filter_pos);
                     let flat_undecoded = struct_path.is_empty()
-                        && win.live_columns[col_idx].is_undecoded()
+                        && win.columns[col_idx].is_undecoded()
                         && self.columns[col_idx].nested.is_none();
                     // Run once on the dictionary page rather than per window.
                     // A callback on Dictionary(K, V) expects the full dictionary
@@ -659,7 +656,7 @@ impl RowGroupDecoder {
                         && win.sel.selected_count().saturating_mul(2) <= win.sel.len()
                     {
                         self.decode_filter_column_selected(win, col_idx, !exclusive_filter_only)?;
-                    } else if win.live_columns[col_idx].is_undecoded() {
+                    } else if win.columns[col_idx].is_undecoded() {
                         self.ensure_columns_decoded(win, &[col_idx])?;
                     }
                     if win.sel.is_empty() {
@@ -668,8 +665,8 @@ impl RowGroupDecoder {
                     }
                     let rows_in = win.sel.selected_count() as u64;
                     let start = Instant::now();
-                    match &win.live_columns[col_idx] {
-                        LiveColumn::Selected(arr) => {
+                    match &win.columns[col_idx] {
+                        WindowColumn::Selected(arr) => {
                             debug_assert!(struct_path.is_empty());
                             debug_assert_eq!(arr.len(), win.sel.selected_count());
                             let rel_mask = eval_column_evaluator(
@@ -681,11 +678,11 @@ impl RowGroupDecoder {
                                 evaluator.as_ref(),
                             )?;
                             if exclusive_filter_only {
-                                win.live_columns[col_idx] = LiveColumn::Consumed;
+                                win.columns[col_idx] = WindowColumn::Consumed;
                             }
                             self.apply_relative_mask(win, rel_mask.mask())?;
                         }
-                        LiveColumn::Materialized(arr) => {
+                        WindowColumn::Dense(arr) => {
                             let leaf = struct_leaf(arr, struct_path)?;
                             if win.sel.is_all() {
                                 let mask = eval_column_evaluator(
@@ -724,7 +721,7 @@ impl RowGroupDecoder {
                                 self.apply_relative_mask(win, rel_mask.mask())?;
                             }
                         }
-                        LiveColumn::Undecoded | LiveColumn::Consumed => {
+                        WindowColumn::Undecoded | WindowColumn::Consumed => {
                             unreachable!("ColumnEval column decoded")
                         }
                     }
@@ -744,9 +741,7 @@ impl RowGroupDecoder {
                         && win.sel.selected_count().saturating_mul(2) <= win.sel.len()
                     {
                         for &c in col_indices {
-                            if win.live_columns[c].is_undecoded()
-                                && self.columns[c].nested.is_none()
-                            {
+                            if win.columns[c].is_undecoded() && self.columns[c].nested.is_none() {
                                 let compact_views =
                                     !self.is_exclusive_filter_only(c, af, win.next_filter_pos);
                                 self.decode_filter_column_selected(win, c, compact_views)?;
@@ -767,16 +762,16 @@ impl RowGroupDecoder {
                     let start = Instant::now();
                     let mut cols = Vec::with_capacity(col_indices.len());
                     for (&c, field) in col_indices.iter().zip(schema.fields()) {
-                        let col = match &win.live_columns[c] {
-                            LiveColumn::Materialized(col) => {
+                        let col = match &win.columns[c] {
+                            WindowColumn::Dense(col) => {
                                 compact_shared_column(col, field.data_type(), &win.sel)?
                                     .into_shared()
                             }
-                            LiveColumn::Selected(col) => {
+                            WindowColumn::Selected(col) => {
                                 debug_assert_eq!(col.len(), win.sel.selected_count());
                                 col.clone_shared()?
                             }
-                            LiveColumn::Undecoded | LiveColumn::Consumed => {
+                            WindowColumn::Undecoded | WindowColumn::Consumed => {
                                 unreachable!("Batch column decoded")
                             }
                         };
@@ -807,43 +802,43 @@ impl RowGroupDecoder {
     }
 
     pub(super) fn filter_column(
-        column: &DecodeColumn,
+        column: &BoundColumn,
         filters_active: bool,
         data: IrColumn,
-    ) -> LiveColumn {
+    ) -> WindowColumn {
         if filters_active && column.share_for_callbacks {
-            LiveColumn::Materialized(data.into_shared())
+            WindowColumn::Dense(data.into_shared())
         } else {
-            LiveColumn::Materialized(data)
+            WindowColumn::Dense(data)
         }
     }
 
     pub(super) fn filter_selected_column(
-        column: &DecodeColumn,
+        column: &BoundColumn,
         filters_active: bool,
         data: IrColumn,
-    ) -> LiveColumn {
+    ) -> WindowColumn {
         if filters_active && column.share_for_callbacks {
-            LiveColumn::Selected(data.into_shared())
+            WindowColumn::Selected(data.into_shared())
         } else {
-            LiveColumn::Selected(data)
+            WindowColumn::Selected(data)
         }
     }
 
-    /// Drops any `LiveColumn::Selected` slots once `win.sel` becomes empty.
-    fn drop_selected_columns(win: &mut PendingWindow) {
-        for slot in &mut win.live_columns {
-            if matches!(slot, LiveColumn::Selected(_)) {
-                *slot = LiveColumn::Consumed;
+    /// Drops any `WindowColumn::Selected` entries once `win.sel` becomes empty.
+    fn drop_selected_columns(win: &mut RowWindow) {
+        for col in &mut win.columns {
+            if matches!(col, WindowColumn::Selected(_)) {
+                *col = WindowColumn::Consumed;
             }
         }
     }
 
-    /// Compacts any existing `LiveColumn::Selected` columns in `win` according
-    /// to `rel_sel` (whose length equals the prior `selected_count`).
+    /// Compacts any existing `WindowColumn::Selected` columns in `win`
+    /// according to `rel_sel` (whose length equals the prior `selected_count`).
     fn compact_selected_columns(
         &self,
-        win: &mut PendingWindow,
+        win: &mut RowWindow,
         rel_sel: &WindowSelection,
     ) -> Result<()> {
         if rel_sel.is_empty() {
@@ -854,9 +849,10 @@ impl RowGroupDecoder {
             return Ok(());
         }
         let release_sparse_views = rel_sel.selected_count().saturating_mul(4) < rel_sel.len();
-        for (c, slot) in win.live_columns.iter_mut().enumerate() {
-            if matches!(slot, LiveColumn::Selected(_)) {
-                let LiveColumn::Selected(col) = std::mem::replace(slot, LiveColumn::Consumed)
+        for (c, win_col) in win.columns.iter_mut().enumerate() {
+            if matches!(win_col, WindowColumn::Selected(_)) {
+                let WindowColumn::Selected(col) =
+                    std::mem::replace(win_col, WindowColumn::Consumed)
                 else {
                     unreachable!();
                 };
@@ -864,19 +860,19 @@ impl RowGroupDecoder {
                 if release_sparse_views {
                     compacted = compact_sparse_view_column(compacted, &[], 0, false)?;
                 }
-                *slot = Self::filter_selected_column(&self.columns[c], self.dynamic, compacted);
+                *win_col = Self::filter_selected_column(&self.columns[c], self.dynamic, compacted);
             }
         }
         Ok(())
     }
 
     /// Intersects `win.sel` with full-window `mask` while keeping any existing
-    /// `LiveColumn::Selected` columns aligned to `win.sel.selected_count()`.
-    fn apply_window_mask(&self, win: &mut PendingWindow, mask: Mask<'_>) -> Result<()> {
+    /// `WindowColumn::Selected` columns aligned to `win.sel.selected_count()`.
+    fn apply_window_mask(&self, win: &mut RowWindow, mask: Mask<'_>) -> Result<()> {
         let has_selected = win
-            .live_columns
+            .columns
             .iter()
-            .any(|slot| matches!(slot, LiveColumn::Selected(_)));
+            .any(|col| matches!(col, WindowColumn::Selected(_)));
         if !has_selected {
             win.sel.and_mask(mask);
             return Ok(());
@@ -886,8 +882,8 @@ impl RowGroupDecoder {
     }
 
     /// Intersects `win.sel` with relative `rel_mask` (length `win.sel.selected_count()`)
-    /// while keeping any existing `LiveColumn::Selected` columns aligned.
-    fn apply_relative_mask(&self, win: &mut PendingWindow, rel_mask: Mask<'_>) -> Result<()> {
+    /// while keeping any existing `WindowColumn::Selected` columns aligned.
+    fn apply_relative_mask(&self, win: &mut RowWindow, rel_mask: Mask<'_>) -> Result<()> {
         let prev_sel = win.sel.selected_count();
         let next_sel = rel_mask.valid_count();
         win.sel.and_relative(rel_mask);
@@ -899,9 +895,9 @@ impl RowGroupDecoder {
             return Ok(());
         }
         let has_selected = win
-            .live_columns
+            .columns
             .iter()
-            .any(|slot| matches!(slot, LiveColumn::Selected(_)));
+            .any(|col| matches!(col, WindowColumn::Selected(_)));
         if has_selected {
             let rel_sel = WindowSelection::from_mask(rel_mask);
             self.compact_selected_columns(win, &rel_sel)?;

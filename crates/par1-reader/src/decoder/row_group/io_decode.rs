@@ -10,21 +10,21 @@ use crate::column::{ChunkMeta, FlatLeafDecoder, NestedLeafDecoder, SparsePage};
 use crate::nested::{BatchBudget, NestedDecoder, plan_rows};
 
 use super::types::{
-    ColumnDecoder, Columns, DecodeColumn, LiveColumn, PendingWindow, RowGroupChunk,
-    RowGroupChunkData,
+    BoundColumn, ChunkBytes, ColumnCursor, ColumnDecoder, LeafChunk, OpenRowGroup, RowGroupStage,
+    RowWindow, WindowColumn,
 };
 use super::window_state::split_window;
 use super::{RowGroupDecoder, chunk_ended};
 
 impl RowGroupDecoder {
-    /// Makes the column decoder of `column` from `chunks`.
-    fn make_reader(
+    /// Opens the column decoder of `column` from `chunks`.
+    fn open_column_decoder(
         &self,
-        column: &DecodeColumn,
-        chunks: &HashMap<usize, RowGroupChunk>,
+        column: &BoundColumn,
+        chunks: &HashMap<usize, LeafChunk>,
         budget: &BatchBudget,
     ) -> Result<ColumnDecoder> {
-        let get_chunk = |leaf: usize| -> Result<&RowGroupChunk> {
+        let get_chunk = |leaf: usize| -> Result<&LeafChunk> {
             chunks.get(&leaf).ok_or_else(|| {
                 ParquetError::General(format!(
                     "The row group decoder has no chunk of {} (leaf {leaf})",
@@ -40,20 +40,20 @@ impl RowGroupDecoder {
                 )));
             };
             let chunk = get_chunk(leaf.leaf)?;
-            let reader = match &chunk.data {
-                RowGroupChunkData::Contiguous(bytes) => FlatLeafDecoder::try_new(
+            let decoder = match &chunk.bytes {
+                ChunkBytes::Contiguous(bytes) => FlatLeafDecoder::try_new(
                     bytes.clone(),
                     &leaf.descriptor,
                     &chunk.meta,
                     &column.ir_type,
                     &self.options,
                 )?,
-                RowGroupChunkData::Sparse {
+                ChunkBytes::Sparse {
                     dict_prefix,
                     pages,
                     skipped_pages,
                 } => {
-                    let mut r = FlatLeafDecoder::try_new_sparse(
+                    let mut d = FlatLeafDecoder::try_new_sparse(
                         dict_prefix.clone(),
                         pages.clone(),
                         &leaf.descriptor,
@@ -62,13 +62,13 @@ impl RowGroupDecoder {
                         &self.options,
                     )?;
                     if *skipped_pages > 0 {
-                        r.record_pages_skipped(*skipped_pages);
+                        d.record_pages_skipped(*skipped_pages);
                     }
-                    r
+                    d
                 }
             };
-            debug_assert_eq!(reader.data_type(), &column.ir_type);
-            return Ok(ColumnDecoder::Flat(reader));
+            debug_assert_eq!(decoder.data_type(), &column.ir_type);
+            return Ok(ColumnDecoder::Flat(decoder));
         };
         let mut leaves = Vec::with_capacity(column.leaves.len());
         for (leaf, plan) in column.leaves.iter().zip(&field.leaves) {
@@ -78,8 +78,8 @@ impl RowGroupDecoder {
                 chunk.meta.num_values,
                 self.options.max_page_size,
             );
-            let leaf_decoder = match &chunk.data {
-                RowGroupChunkData::Contiguous(bytes) => NestedLeafDecoder::try_new(
+            let leaf_decoder = match &chunk.bytes {
+                ChunkBytes::Contiguous(bytes) => NestedLeafDecoder::try_new(
                     bytes.clone(),
                     &leaf.descriptor,
                     &chunk.meta,
@@ -87,12 +87,12 @@ impl RowGroupDecoder {
                     &self.options,
                     shape,
                 )?,
-                RowGroupChunkData::Sparse {
+                ChunkBytes::Sparse {
                     dict_prefix,
                     pages,
                     skipped_pages,
                 } => {
-                    let mut r = NestedLeafDecoder::try_new_sparse(
+                    let mut d = NestedLeafDecoder::try_new_sparse(
                         dict_prefix.clone(),
                         pages.clone(),
                         &leaf.descriptor,
@@ -102,9 +102,9 @@ impl RowGroupDecoder {
                         shape,
                     )?;
                     if *skipped_pages > 0 {
-                        r.record_pages_skipped(*skipped_pages);
+                        d.record_pages_skipped(*skipped_pages);
                     }
-                    r
+                    d
                 }
             };
             leaves.push(leaf_decoder);
@@ -119,24 +119,26 @@ impl RowGroupDecoder {
     /// Drains page-level counters from every open column decoder into
     /// `self.metrics` without double counting.
     pub(super) fn drain_page_metrics(&mut self) {
-        if let Columns::Open { readers, .. } = &mut self.state {
-            for reader in readers.iter_mut().flatten() {
-                let m = reader.take_page_metrics();
-                self.metrics.pages_decompressed = self
-                    .metrics
-                    .pages_decompressed
-                    .saturating_add(m.pages_decompressed);
-                self.metrics.pages_skipped =
-                    self.metrics.pages_skipped.saturating_add(m.pages_skipped);
+        if let Some(open) = self.stage.as_open_mut() {
+            for cursor in &mut open.columns {
+                if let Some(decoder) = &mut cursor.decoder {
+                    let m = decoder.take_page_metrics();
+                    self.metrics.pages_decompressed = self
+                        .metrics
+                        .pages_decompressed
+                        .saturating_add(m.pages_decompressed);
+                    self.metrics.pages_skipped =
+                        self.metrics.pages_skipped.saturating_add(m.pages_skipped);
+                }
             }
         }
     }
 
     /// Lazily initializes column decoders for `0..self.active_columns`.
-    pub(super) fn open(&mut self, chunks: HashMap<usize, RowGroupChunk>) -> Result<()> {
-        let mut readers = Vec::with_capacity(self.active_columns);
-        let columns = Arc::clone(&self.columns);
-        let active_slice = &columns[..self.active_columns];
+    pub(super) fn open(&mut self, chunks: HashMap<usize, LeafChunk>) -> Result<()> {
+        let mut columns = Vec::with_capacity(self.active_columns);
+        let bound_columns = Arc::clone(&self.columns);
+        let active_slice = &bound_columns[..self.active_columns];
         let weight = active_slice
             .iter()
             .filter_map(|c| c.nested.as_ref())
@@ -146,21 +148,20 @@ impl RowGroupDecoder {
             BatchBudget::with_batch_bytes(weight, self.batch_bytes, self.options.max_row_bytes);
         let remaining_rg_rows = self.cursor.remaining_rows() as u64;
         for column in active_slice {
-            let reader = self.make_reader(column, &chunks, &budget)?;
-            if reader.rows_left() < remaining_rg_rows {
+            let decoder = self.open_column_decoder(column, &chunks, &budget)?;
+            if decoder.rows_left() < remaining_rg_rows {
                 return Err(chunk_ended(column, self.row_group));
             }
-            readers.push(Some(reader));
+            columns.push(ColumnCursor::open(decoder));
         }
         self.metrics.row_groups_read = 1;
         self.metrics.compressed_bytes_consumed = self.chunk_bytes;
-        self.state = Columns::Open {
-            pending_skips: vec![0; readers.len()],
-            pending_windows: VecDeque::new(),
+        self.stage = RowGroupStage::Open(OpenRowGroup {
+            columns,
             staged_chunks: HashMap::new(),
             budget,
-            readers,
-        };
+            pending_windows: VecDeque::new(),
+        });
         Ok(())
     }
 
@@ -177,13 +178,13 @@ impl RowGroupDecoder {
 
     /// Delivers a full contiguous chunk for an unindexed leaf in incremental
     /// `FilterFirst` mode.
-    pub(crate) fn deliver_leaf_contiguous(&mut self, leaf: usize, chunk: RowGroupChunk) {
-        let len = chunk.data.byte_len();
+    pub(crate) fn deliver_leaf_contiguous(&mut self, leaf: usize, chunk: LeafChunk) {
+        let len = chunk.bytes.byte_len();
         self.chunk_bytes = self.chunk_bytes.saturating_add(len);
         self.metrics.compressed_bytes_consumed =
             self.metrics.compressed_bytes_consumed.saturating_add(len);
-        if let Columns::Open { staged_chunks, .. } = &mut self.state {
-            staged_chunks.insert(leaf, chunk);
+        if let Some(open) = self.stage.as_open_mut() {
+            open.staged_chunks.insert(leaf, chunk);
         }
     }
 
@@ -207,12 +208,7 @@ impl RowGroupDecoder {
             .compressed_bytes_consumed
             .saturating_add(bytes_added);
 
-        let Columns::Open {
-            readers,
-            staged_chunks,
-            ..
-        } = &mut self.state
-        else {
+        let Some(open) = self.stage.as_open_mut() else {
             return;
         };
 
@@ -220,7 +216,7 @@ impl RowGroupDecoder {
         let mut open_targets = Vec::new();
         for (c, col) in self.columns.iter().take(self.active_columns).enumerate() {
             if col.leaves.iter().any(|l| l.leaf == leaf) {
-                if readers[c].is_some() {
+                if open.columns[c].decoder.is_some() {
                     open_targets.push(c);
                 } else {
                     any_unopened = true;
@@ -229,8 +225,8 @@ impl RowGroupDecoder {
         }
 
         if any_unopened {
-            let entry = staged_chunks.entry(leaf).or_insert_with(|| RowGroupChunk {
-                data: RowGroupChunkData::Sparse {
+            let entry = open.staged_chunks.entry(leaf).or_insert_with(|| LeafChunk {
+                bytes: ChunkBytes::Sparse {
                     dict_prefix: dict_prefix.clone(),
                     pages: VecDeque::new(),
                     skipped_pages: 0,
@@ -238,11 +234,11 @@ impl RowGroupDecoder {
                 meta,
                 uncompressed_size,
             });
-            if let RowGroupChunkData::Sparse {
+            if let ChunkBytes::Sparse {
                 dict_prefix: existing_dict,
                 pages: staged_pages,
                 ..
-            } = &mut entry.data
+            } = &mut entry.bytes
             {
                 if existing_dict.is_none() && dict_prefix.is_some() {
                     *existing_dict = dict_prefix;
@@ -252,47 +248,40 @@ impl RowGroupDecoder {
         }
 
         if open_targets.len() == 1 {
-            if let Some(reader) = &mut readers[open_targets[0]] {
-                reader.push_sparse_pages(leaf, pages);
+            if let Some(decoder) = &mut open.columns[open_targets[0]].decoder {
+                decoder.push_sparse_pages(leaf, pages);
             }
         } else {
             for c in open_targets {
-                if let Some(reader) = &mut readers[c] {
-                    reader.push_sparse_pages(leaf, pages.clone());
+                if let Some(decoder) = &mut open.columns[c].decoder {
+                    decoder.push_sparse_pages(leaf, pages.clone());
                 }
             }
         }
     }
 
-    /// Lazily opens `readers[c]` if it is not yet open, dropping staged chunk
-    /// buffers once no remaining unopened column needs them.
+    /// Lazily opens `columns[c].decoder` if it is not yet open, dropping staged
+    /// chunk buffers once no remaining unopened column needs them.
     fn ensure_column_open(&mut self, c: usize) -> Result<()> {
-        let needs_open = matches!(
-            &self.state,
-            Columns::Open { readers, .. } if readers[c].is_none()
-        );
+        let needs_open = self
+            .stage
+            .as_open()
+            .is_some_and(|open| open.columns[c].decoder.is_none());
         if !needs_open {
             return Ok(());
         }
-        let reader = match &self.state {
-            Columns::Open {
-                staged_chunks,
-                budget,
-                ..
-            } => self.make_reader(&self.columns[c], staged_chunks, budget)?,
-            _ => {
+        let decoder = match self.stage.as_open() {
+            Some(open) => {
+                self.open_column_decoder(&self.columns[c], &open.staged_chunks, &open.budget)?
+            }
+            None => {
                 return Err(ParquetError::General(
                     "The row group decoder has no open columns".to_string(),
                 ));
             }
         };
-        if let Columns::Open {
-            readers,
-            staged_chunks,
-            ..
-        } = &mut self.state
-        {
-            readers[c] = Some(reader);
+        if let Some(open) = self.stage.as_open_mut() {
+            open.columns[c].decoder = Some(decoder);
             for leaf in &self.columns[c].leaves {
                 let still_needed = self
                     .columns
@@ -300,50 +289,47 @@ impl RowGroupDecoder {
                     .take(self.active_columns)
                     .enumerate()
                     .any(|(other, col)| {
-                        readers[other].is_none() && col.leaves.iter().any(|l| l.leaf == leaf.leaf)
+                        open.columns[other].decoder.is_none()
+                            && col.leaves.iter().any(|l| l.leaf == leaf.leaf)
                     });
                 if !still_needed {
-                    staged_chunks.remove(&leaf.leaf);
+                    open.staged_chunks.remove(&leaf.leaf);
                 }
             }
         }
         Ok(())
     }
 
-    /// Ensures `readers[c]` is open and flushes any deferred `pending_skips[c]`.
+    /// Ensures `columns[c]` is open and flushes any deferred `pending_skips`.
     pub(super) fn open_and_flush_column(&mut self, c: usize) -> Result<()> {
         self.ensure_column_open(c)?;
-        let Columns::Open {
-            readers,
-            pending_skips,
-            ..
-        } = &mut self.state
-        else {
+        let Some(open) = self.stage.as_open_mut() else {
             return Err(ParquetError::General(
                 "The row group decoder has no open columns".to_string(),
             ));
         };
-        let skip = pending_skips[c];
+        let cursor = &mut open.columns[c];
+        let skip = cursor.pending_skips;
         if skip > 0 {
-            let reader = readers[c].as_mut().expect("column opened above");
-            let skipped = reader.skip(skip)?;
+            let decoder = cursor.decoder.as_mut().expect("column opened above");
+            let skipped = decoder.skip(skip)?;
             if skipped != skip {
                 return Err(chunk_ended(&self.columns[c], self.row_group));
             }
-            pending_skips[c] = 0;
+            cursor.pending_skips = 0;
         }
         Ok(())
     }
 
     /// Mutable access to an already-open flat column chunk decoder.
-    pub(super) fn flat_reader_mut(&mut self, c: usize) -> Result<&mut FlatLeafDecoder> {
-        let Columns::Open { readers, .. } = &mut self.state else {
+    pub(super) fn flat_decoder_mut(&mut self, c: usize) -> Result<&mut FlatLeafDecoder> {
+        let Some(open) = self.stage.as_open_mut() else {
             return Err(ParquetError::General(
                 "The row group decoder has no open columns".to_string(),
             ));
         };
-        match readers[c].as_mut() {
-            Some(ColumnDecoder::Flat(r)) => Ok(r),
+        match open.columns[c].decoder.as_mut() {
+            Some(ColumnDecoder::Flat(d)) => Ok(d),
             _ => Err(ParquetError::General(
                 "Expected open flat column decoder".to_string(),
             )),
@@ -354,14 +340,14 @@ impl RowGroupDecoder {
     /// narrowed `win.sel`, splitting any short-read tail into `pending_windows`.
     pub(super) fn decode_filter_column_selected(
         &mut self,
-        win: &mut PendingWindow,
+        win: &mut RowWindow,
         col_idx: usize,
         compact_views: bool,
     ) -> Result<()> {
         self.open_and_flush_column(col_idx)?;
         let want = win.sel.len();
         let (array, consumed) = self
-            .flat_reader_mut(col_idx)?
+            .flat_decoder_mut(col_idx)?
             .read_selected_ir(&win.sel, compact_views)?;
         if consumed == 0 {
             return Err(chunk_ended(&self.columns[col_idx], self.row_group));
@@ -370,7 +356,7 @@ impl RowGroupDecoder {
             self.split_open_window(win, consumed);
         }
         debug_assert_eq!(array.len(), win.sel.selected_count());
-        win.live_columns[col_idx] =
+        win.columns[col_idx] =
             Self::filter_selected_column(&self.columns[col_idx], self.dynamic, array);
         Ok(())
     }
@@ -380,42 +366,38 @@ impl RowGroupDecoder {
     /// budget short read).
     fn prepare_columns_for_decode(
         &mut self,
-        win: &mut PendingWindow,
+        win: &mut RowWindow,
         to_decode: &[usize],
     ) -> Result<()> {
         for &c in to_decode {
             self.ensure_column_open(c)?;
         }
 
-        let Columns::Open {
-            readers,
-            pending_skips,
-            pending_windows,
-            ..
-        } = &mut self.state
-        else {
+        let Some(open) = self.stage.as_open_mut() else {
             return Err(ParquetError::General(
                 "The row group decoder has no open columns".to_string(),
             ));
         };
 
         for &c in to_decode {
-            let skip = pending_skips[c];
+            let cursor = &mut open.columns[c];
+            let skip = cursor.pending_skips;
             if skip > 0 {
-                let reader = readers[c].as_mut().expect("column opened above");
-                let skipped = reader.skip(skip)?;
+                let decoder = cursor.decoder.as_mut().expect("column opened above");
+                let skipped = decoder.skip(skip)?;
                 if skipped != skip {
                     return Err(chunk_ended(&self.columns[c], self.row_group));
                 }
-                pending_skips[c] = 0;
+                cursor.pending_skips = 0;
             }
         }
 
-        let mut nested: Vec<&mut NestedDecoder> = readers
+        let mut nested: Vec<&mut NestedDecoder> = open
+            .columns
             .iter_mut()
             .enumerate()
-            .filter_map(|(idx, reader)| match reader.as_mut() {
-                Some(ColumnDecoder::Nested(r)) if to_decode.contains(&idx) => Some(r),
+            .filter_map(|(idx, cursor)| match cursor.decoder.as_mut() {
+                Some(ColumnDecoder::Nested(d)) if to_decode.contains(&idx) => Some(d),
                 _ => None,
             })
             .collect();
@@ -424,28 +406,27 @@ impl RowGroupDecoder {
             let name = || format!("Row {row} of row group {group}");
             let planned = plan_rows(&mut nested, win.sel.len(), &name)?;
             if planned > 0 && planned < win.sel.len() {
-                split_window(win, planned, pending_windows);
+                split_window(win, planned, &mut open.pending_windows);
             }
         }
         Ok(())
     }
 
-    /// Ensures every column index in `needed` is decoded into
-    /// `win.live_columns` aligned to `win.sel.len()`, flushing `pending_skips`,
-    /// respecting nested `BatchBudget`, and splitting any short-read tails
-    /// into `pending_windows`.
+    /// Ensures every column index in `needed` is decoded into `win.columns`
+    /// aligned to `win.sel.len()`, flushing `pending_skips`, respecting nested
+    /// `BatchBudget`, and splitting any short-read tails into `pending_windows`.
     pub(super) fn ensure_columns_decoded(
         &mut self,
-        win: &mut PendingWindow,
+        win: &mut RowWindow,
         needed: &[usize],
     ) -> Result<()> {
         let mut to_decode = Vec::new();
         for &c in needed {
             debug_assert!(
-                !matches!(win.live_columns[c], LiveColumn::Consumed),
+                !matches!(win.columns[c], WindowColumn::Consumed),
                 "ensure_columns_decoded called on consumed column {c}"
             );
-            if win.live_columns[c].is_undecoded() && !to_decode.contains(&c) {
+            if win.columns[c].is_undecoded() && !to_decode.contains(&c) {
                 to_decode.push(c);
             }
         }
@@ -455,12 +436,7 @@ impl RowGroupDecoder {
 
         self.prepare_columns_for_decode(win, &to_decode)?;
 
-        let Columns::Open {
-            readers,
-            pending_windows,
-            ..
-        } = &mut self.state
-        else {
+        let Some(open) = self.stage.as_open_mut() else {
             return Err(ParquetError::General(
                 "The row group decoder has no open columns".to_string(),
             ));
@@ -468,15 +444,18 @@ impl RowGroupDecoder {
 
         for &c in &to_decode {
             let want = win.sel.len();
-            let reader = readers[c].as_mut().expect("column opened above");
-            let array = reader.read(want)?;
+            let decoder = open.columns[c]
+                .decoder
+                .as_mut()
+                .expect("column opened above");
+            let array = decoder.read(want)?;
             if array.is_empty() {
                 return Err(chunk_ended(&self.columns[c], self.row_group));
             }
             if array.len() < want {
-                split_window(win, array.len(), pending_windows);
+                split_window(win, array.len(), &mut open.pending_windows);
             }
-            win.live_columns[c] = Self::filter_column(&self.columns[c], self.dynamic, array);
+            win.columns[c] = Self::filter_column(&self.columns[c], self.dynamic, array);
         }
 
         Ok(())
@@ -485,24 +464,19 @@ impl RowGroupDecoder {
     /// Decodes any still-undecoded output columns (`0..self.output_columns`)
     /// after all active filters have run on `win`, using selective decoding
     /// (`read_selected`) for flat columns when `win.sel` is a partial mask.
-    pub(super) fn ensure_output_columns_decoded(&mut self, win: &mut PendingWindow) -> Result<()> {
+    pub(super) fn ensure_output_columns_decoded(&mut self, win: &mut RowWindow) -> Result<()> {
         if win.sel.is_all() && self.active_filters.is_none() {
             let output_cols: Vec<usize> = (0..self.output_columns).collect();
             return self.ensure_columns_decoded(win, &output_cols);
         }
 
         let mut to_decode = Vec::new();
-        for (c, slot) in win
-            .live_columns
-            .iter()
-            .enumerate()
-            .take(self.output_columns)
-        {
+        for (c, col) in win.columns.iter().enumerate().take(self.output_columns) {
             debug_assert!(
-                !matches!(slot, LiveColumn::Consumed),
+                !matches!(col, WindowColumn::Consumed),
                 "ensure_output_columns_decoded called on consumed column {c}"
             );
-            if slot.is_undecoded() {
+            if col.is_undecoded() {
                 to_decode.push(c);
             }
         }
@@ -512,12 +486,7 @@ impl RowGroupDecoder {
 
         self.prepare_columns_for_decode(win, &to_decode)?;
 
-        let Columns::Open {
-            readers,
-            pending_windows,
-            ..
-        } = &mut self.state
-        else {
+        let Some(open) = self.stage.as_open_mut() else {
             return Err(ParquetError::General(
                 "The row group decoder has no open columns".to_string(),
             ));
@@ -528,29 +497,32 @@ impl RowGroupDecoder {
                 break;
             }
             let want = win.sel.len();
-            let reader = readers[c].as_mut().expect("column opened above");
-            match reader {
-                ColumnDecoder::Flat(r) => {
+            let decoder = open.columns[c]
+                .decoder
+                .as_mut()
+                .expect("column opened above");
+            match decoder {
+                ColumnDecoder::Flat(d) => {
                     let compact_views = !win.shared_view_columns.contains(&c);
-                    let (array, consumed) = r.read_selected_ir(&win.sel, compact_views)?;
+                    let (array, consumed) = d.read_selected_ir(&win.sel, compact_views)?;
                     if consumed == 0 {
                         return Err(chunk_ended(&self.columns[c], self.row_group));
                     }
                     if consumed < want {
-                        split_window(win, consumed, pending_windows);
+                        split_window(win, consumed, &mut open.pending_windows);
                     }
                     debug_assert_eq!(array.len(), win.sel.selected_count());
-                    win.live_columns[c] = LiveColumn::Selected(array);
+                    win.columns[c] = WindowColumn::Selected(array);
                 }
-                ColumnDecoder::Nested(r) => {
-                    let array = r.read_ir(want)?;
+                ColumnDecoder::Nested(d) => {
+                    let array = d.read_ir(want)?;
                     if array.is_empty() {
                         return Err(chunk_ended(&self.columns[c], self.row_group));
                     }
                     if array.len() < want {
-                        split_window(win, array.len(), pending_windows);
+                        split_window(win, array.len(), &mut open.pending_windows);
                     }
-                    win.live_columns[c] = LiveColumn::Materialized(array);
+                    win.columns[c] = WindowColumn::Dense(array);
                 }
             }
         }
@@ -562,18 +534,18 @@ impl RowGroupDecoder {
     /// `win`, updates `orig_rg_cursor`, `selected_ordinal`, and `rows_decoded`.
     pub(super) fn skip_undecoded_and_advance(
         &mut self,
-        win: &PendingWindow,
+        win: &RowWindow,
         cur_len: usize,
         survivors: usize,
     ) {
-        if let Columns::Open { pending_skips, .. } = &mut self.state {
-            for (c, slot) in win.live_columns.iter().enumerate() {
-                if slot.is_undecoded() {
-                    pending_skips[c] += cur_len;
+        if let Some(open) = self.stage.as_open_mut() {
+            for (cursor, col) in open.columns.iter_mut().zip(&win.columns) {
+                if col.is_undecoded() {
+                    cursor.pending_skips += cur_len;
                 }
             }
         }
-        let any_decoded = win.peeked || win.live_columns.iter().any(|s| !s.is_undecoded());
+        let any_decoded = win.peeked || win.columns.iter().any(|c| !c.is_undecoded());
         if any_decoded {
             self.metrics.rows_decoded += cur_len as u64;
         }
