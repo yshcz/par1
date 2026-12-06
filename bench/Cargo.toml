@@ -70,5 +70,13 @@ harness = false
 name = "clickbench"
 harness = false
 
+[[bench]]
+name = "airquality"
+harness = false
+
+[[bench]]
+name = "nyctaxi"
+harness = false
+
 [lints]
 workspace = true
