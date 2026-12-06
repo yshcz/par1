@@ -1,6 +1,7 @@
 //! Shared value-decoding contract ([`ValueDecoder`]) and page value-stream
 //! types shared by [`super::flat_leaf`] and [`super::nested_leaf`].
 
+use std::any::Any;
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
@@ -214,16 +215,16 @@ pub(super) struct Indices<'a, D> {
 
 /// The dictionary page of a chunk: its header until a dictionary-encoded
 /// data page is loaded, then its entries, shared by the pages that use it.
-pub(super) struct Dictionary<D> {
+pub(super) struct Dictionary {
     pub(super) pending: Option<DictionaryHeader>,
-    pub(super) decoded: Option<Arc<D>>,
+    pub(super) decoded: Option<Arc<dyn Any + Send + Sync>>,
     pub(super) eval: Option<DictEvalState>,
     /// Set once dictionary pre-evaluation is permanently disabled for this
     /// chunk (for example budget exceeded, overflow, or lossy entries).
     pub(super) eval_disabled: bool,
 }
 
-impl<D> Dictionary<D> {
+impl Dictionary {
     /// The dictionary of a chunk before its first page.
     pub(super) fn new() -> Self {
         Self {
@@ -248,7 +249,7 @@ pub(super) fn values_of<'a, F: ValueDecoder>(
     decoder: &F,
     encoding: EncodingCode,
     section: &'a [u8],
-    dictionary: &mut Dictionary<F::Dict>,
+    dictionary: &mut Dictionary,
     pages: &mut Pages,
 ) -> Result<Values<'a, F::Encoded<'a>, F::Other<'a>>> {
     match known(encoding)? {
@@ -276,9 +277,9 @@ pub(super) fn values_of<'a, F: ValueDecoder>(
 /// The header of the next data page of `pages`, keeping a dictionary page
 /// before it in `dictionary` for later.
 #[inline]
-pub(super) fn next_data_page<D>(
+pub(super) fn next_data_page(
     pages: &mut Pages,
-    dictionary: &mut Dictionary<D>,
+    dictionary: &mut Dictionary,
 ) -> Result<Option<DataHeader>> {
     while let Some(page) = pages.next()? {
         match page {
@@ -291,40 +292,29 @@ pub(super) fn next_data_page<D>(
 
 /// The dictionary of a chunk, for a value decoder that builds the decoder
 /// of a dictionary-encoded page: see [`Self::get`].
-pub(super) struct DictionaryCtx<'c, D> {
-    dictionary: &'c mut Dictionary<D>,
-    pages: &'c mut Pages,
+pub(super) struct DictionaryCtx<'c> {
+    pub(super) dictionary: &'c mut Dictionary,
+    pub(super) pages: &'c mut Pages,
 }
 
-impl<'c, D> DictionaryCtx<'c, D> {
-    /// The pages of this context with `dictionary` in place of the chunk's,
-    /// for a decoder that hands a page in an encoding that is not the
-    /// dictionary to the decoder it wraps.
-    pub(super) fn with<'d, E>(self, dictionary: &'d mut Dictionary<E>) -> DictionaryCtx<'d, E>
-    where
-        'c: 'd,
-    {
-        DictionaryCtx {
-            dictionary,
-            pages: self.pages,
-        }
-    }
-
+impl DictionaryCtx<'_> {
     /// The entries of the dictionary, decoded by `decode` from the PLAIN
     /// body of the dictionary page and its number of entries the first
     /// time; an error if the chunk has no dictionary page.
-    pub(super) fn get(
+    pub(super) fn get<D: Send + Sync + 'static>(
         self,
         decode: impl FnOnce(&PageBuffer, usize) -> Result<D>,
     ) -> Result<Arc<D>> {
         if let Some(dict) = &self.dictionary.decoded {
-            return Ok(Arc::clone(dict));
+            return Ok(Arc::clone(dict)
+                .downcast::<D>()
+                .expect("dictionary type matches decoder"));
         }
         if let Some(eval) = self.dictionary.eval.as_mut()
             && let Some((body, len)) = eval.take_body()
         {
             let dict = Arc::new(decode(&body, len)?);
-            self.dictionary.decoded = Some(Arc::clone(&dict));
+            self.dictionary.decoded = Some(Arc::clone(&dict) as Arc<dyn Any + Send + Sync>);
             // A dictionary that copied its entries out no longer needs the
             // body, which filter evaluation allocated outside the pool
             self.pages.recycle(body);
@@ -351,7 +341,7 @@ impl<'c, D> DictionaryCtx<'c, D> {
         let body = self.pages.body(&header.body)?;
         let len = header.num_values as usize;
         let dict = Arc::new(decode(&body, len)?);
-        self.dictionary.decoded = Some(Arc::clone(&dict));
+        self.dictionary.decoded = Some(Arc::clone(&dict) as Arc<dyn Any + Send + Sync>);
         Ok(dict)
     }
 }
@@ -360,10 +350,10 @@ impl<'c, D> DictionaryCtx<'c, D> {
 /// dictionary: the indices of a page in `encoding` `PLAIN_DICTIONARY` or
 /// `RLE_DICTIONARY` in `section`, with the dictionary, which `decode`
 /// decodes from the dictionary page; `None` for another encoding.
-pub(super) fn indices<'a, D>(
+pub(super) fn indices<'a, D: Send + Sync + 'static>(
     encoding: Encoding,
     section: &'a [u8],
-    dictionary: DictionaryCtx<'_, D>,
+    dictionary: DictionaryCtx<'_>,
     decode: impl FnOnce(&PageBuffer, usize) -> Result<D>,
 ) -> Option<Result<Indices<'a, D>>> {
     match encoding {
@@ -646,7 +636,7 @@ pub(super) trait ValueDecoder: Send + 'static {
         &self,
         encoding: Encoding,
         section: &'a [u8],
-        dictionary: DictionaryCtx<'_, Self::Dict>,
+        dictionary: DictionaryCtx<'_>,
     ) -> Option<Result<Self::Encoded<'a>>>;
 
     /// The decoder of the values section `section` of a page in `encoding`,
@@ -799,6 +789,193 @@ pub(super) trait ValueDecoder: Send + 'static {
     /// [`SelectPage::Fallback`].
     fn handles_plain_select(&self, _selected: usize, _rows: usize) -> bool {
         false
+    }
+}
+
+/// Type-erased page values decoder stored inside [`PinnedPage`] so page
+/// drivers ([`super::flat_leaf::FlatLeaf`], [`super::nested_leaf::NestedLeaf`],
+/// [`super::dict::DictFamily`]) do not monomorphize per value decoder.
+pub(super) type ErasedValues = Box<dyn Any + Send>;
+
+/// Object-safe wrapper around [`ValueDecoder`]. Every method runs at page or
+/// batch granularity (thousands of rows per call), so one vtable dispatch per
+/// page avoids ~150 monomorphizations of the leaf drivers with negligible
+/// runtime cost.
+pub(super) trait DynValueDecoder: Send + 'static {
+    fn open_values(
+        &self,
+        encoding: EncodingCode,
+        section: &'static [u8],
+        dictionary: &mut Dictionary,
+        pages: &mut Pages,
+    ) -> Result<ErasedValues>;
+
+    fn max_rows(&self) -> usize;
+    fn reserve(&mut self, rows: usize) -> Result<()>;
+    fn dense(&mut self, values: &mut dyn Any, page: &PageCtx<'_>, n: usize) -> Result<usize>;
+    fn spaced(
+        &mut self,
+        values: &mut dyn Any,
+        page: &PageCtx<'_>,
+        slots: &Slots<'_>,
+    ) -> Result<usize>;
+    fn nulls(&mut self, n: usize) -> Result<()>;
+    fn skip(&mut self, values: &mut dyn Any, n: usize) -> Result<()>;
+    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn>;
+    fn dictionary_column(
+        &mut self,
+        body: &PageBuffer,
+        n: usize,
+    ) -> Result<Option<(IrColumn, Option<Lossy>)>>;
+    fn dictionary_indices_mut<'b>(
+        &self,
+        values: &'b mut dyn Any,
+    ) -> Option<&'b mut HybridDecoder<'static>>;
+    fn plain_mut<'b>(&self, values: &'b mut dyn Any) -> Option<(&'b [u8], &'b mut usize)>;
+    fn supports_dict_select(&self) -> bool;
+    fn eval_select_dict_page(
+        &mut self,
+        values: &mut dyn Any,
+        ctx: &mut DictSelectCtx<'_, '_>,
+    ) -> Result<bool>;
+    fn select_page(
+        &mut self,
+        values: &mut dyn Any,
+        ctx: &mut SelectCtx<'_, '_>,
+    ) -> Result<SelectPage>;
+    fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn>;
+    fn as_views(&mut self) -> Option<&mut super::bytes::Views>;
+    fn plain_values_bytes(&self, valid_count: usize) -> Option<usize>;
+    fn can_short_read_plain(&self, selected: usize) -> bool;
+    fn handles_plain_select(&self, selected: usize, rows: usize) -> bool;
+}
+
+impl<F: ValueDecoder> DynValueDecoder for F {
+    fn open_values(
+        &self,
+        encoding: EncodingCode,
+        section: &'static [u8],
+        dictionary: &mut Dictionary,
+        pages: &mut Pages,
+    ) -> Result<ErasedValues> {
+        let v = values_of(self, encoding, section, dictionary, pages)?;
+        Ok(Box::new(v))
+    }
+
+    fn max_rows(&self) -> usize {
+        ValueDecoder::max_rows(self)
+    }
+
+    fn reserve(&mut self, rows: usize) -> Result<()> {
+        ValueDecoder::reserve(self, rows)
+    }
+
+    fn dense(&mut self, values: &mut dyn Any, page: &PageCtx<'_>, n: usize) -> Result<usize> {
+        let values = values
+            .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
+            .expect("page values type matches decoder");
+        ValueDecoder::dense(self, values, page, n)
+    }
+
+    fn spaced(
+        &mut self,
+        values: &mut dyn Any,
+        page: &PageCtx<'_>,
+        slots: &Slots<'_>,
+    ) -> Result<usize> {
+        let values = values
+            .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
+            .expect("page values type matches decoder");
+        ValueDecoder::spaced(self, values, page, slots)
+    }
+
+    fn nulls(&mut self, n: usize) -> Result<()> {
+        ValueDecoder::nulls(self, n)
+    }
+
+    fn skip(&mut self, values: &mut dyn Any, n: usize) -> Result<()> {
+        let values = values
+            .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
+            .expect("page values type matches decoder");
+        ValueDecoder::skip(self, values, n)
+    }
+
+    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+        ValueDecoder::finish_ir(self, len, nulls)
+    }
+
+    fn dictionary_column(
+        &mut self,
+        body: &PageBuffer,
+        n: usize,
+    ) -> Result<Option<(IrColumn, Option<Lossy>)>> {
+        ValueDecoder::dictionary_column(self, body, n)
+    }
+
+    fn dictionary_indices_mut<'b>(
+        &self,
+        values: &'b mut dyn Any,
+    ) -> Option<&'b mut HybridDecoder<'static>> {
+        let values = values
+            .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
+            .expect("page values type matches decoder");
+        F::dictionary_indices_mut(values)
+    }
+
+    fn plain_mut<'b>(&self, values: &'b mut dyn Any) -> Option<(&'b [u8], &'b mut usize)> {
+        let values = values
+            .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
+            .expect("page values type matches decoder");
+        match values {
+            Values::Plain { data, pos } => Some((data, pos)),
+            _ => None,
+        }
+    }
+
+    fn supports_dict_select(&self) -> bool {
+        ValueDecoder::supports_dict_select(self)
+    }
+
+    fn eval_select_dict_page(
+        &mut self,
+        values: &mut dyn Any,
+        ctx: &mut DictSelectCtx<'_, '_>,
+    ) -> Result<bool> {
+        let values = values
+            .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
+            .expect("page values type matches decoder");
+        ValueDecoder::eval_select_dict_page(self, values, ctx)
+    }
+
+    fn select_page(
+        &mut self,
+        values: &mut dyn Any,
+        ctx: &mut SelectCtx<'_, '_>,
+    ) -> Result<SelectPage> {
+        let values = values
+            .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
+            .expect("page values type matches decoder");
+        ValueDecoder::select_page(self, values, ctx)
+    }
+
+    fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+        ValueDecoder::finish_selected_ir(self, len, nulls)
+    }
+
+    fn as_views(&mut self) -> Option<&mut super::bytes::Views> {
+        ValueDecoder::as_views(self)
+    }
+
+    fn plain_values_bytes(&self, valid_count: usize) -> Option<usize> {
+        ValueDecoder::plain_values_bytes(self, valid_count)
+    }
+
+    fn can_short_read_plain(&self, selected: usize) -> bool {
+        ValueDecoder::can_short_read_plain(self, selected)
+    }
+
+    fn handles_plain_select(&self, selected: usize, rows: usize) -> bool {
+        ValueDecoder::handles_plain_select(self, selected, rows)
     }
 }
 
@@ -1357,7 +1534,7 @@ impl ValueDecoder for NullValues {
         &self,
         _encoding: Encoding,
         _section: &[u8],
-        _dictionary: DictionaryCtx<'_, ()>,
+        _dictionary: DictionaryCtx<'_>,
     ) -> Option<Result<()>> {
         Some(Ok(()))
     }

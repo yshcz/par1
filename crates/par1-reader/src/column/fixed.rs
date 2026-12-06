@@ -1202,7 +1202,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         &self,
         encoding: Encoding,
         section: &'a [u8],
-        dictionary: DictionaryCtx<'_, FixedDict<K::T>>,
+        dictionary: DictionaryCtx<'_>,
     ) -> Option<Result<Self::Encoded<'a>>> {
         indices(encoding, section, dictionary, |page, n| {
             let mut values = Vec::new();
@@ -1790,7 +1790,7 @@ impl ValueDecoder for Bool {
         &self,
         encoding: Encoding,
         section: &'a [u8],
-        _dictionary: DictionaryCtx<'_, ()>,
+        _dictionary: DictionaryCtx<'_>,
     ) -> Option<Result<RleBoolDecoder<'a>>> {
         // A page of nulls only may have no values at all, not even the
         // length of the runs
@@ -2042,7 +2042,7 @@ impl ValueDecoder for FixedBinary {
         &self,
         encoding: Encoding,
         section: &'a [u8],
-        dictionary: DictionaryCtx<'_, Vec<u8>>,
+        dictionary: DictionaryCtx<'_>,
     ) -> Option<Result<Self::Encoded<'a>>> {
         indices(encoding, section, dictionary, |page, n| {
             let mut dict = Vec::new();

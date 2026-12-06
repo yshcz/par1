@@ -14,7 +14,6 @@ use par1_ir::{Bitmap, IrColumn};
 
 use super::super::super::fixed::{Fixed, Native};
 use super::super::super::page::{PageBuffer, Pages};
-use super::super::super::value::ValueDecoder;
 use super::super::FlatLeaf;
 use super::cache::{
     DictEvalMode, DictFilterCache, DictFilterKey, DictFilterOutcome, retained_dictionary_bytes,

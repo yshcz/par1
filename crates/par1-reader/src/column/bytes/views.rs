@@ -631,7 +631,7 @@ impl ValueDecoder for Views {
         &self,
         encoding: Encoding,
         section: &'a [u8],
-        dictionary: DictionaryCtx<'_, ViewDictionary>,
+        dictionary: DictionaryCtx<'_>,
     ) -> Option<Result<Self::Encoded<'a>>> {
         indices(encoding, section, dictionary, |page, n| {
             self.dictionary(page, n)

@@ -29,8 +29,8 @@ use par1_kernel::levels::LevelDecoder;
 use super::bytes::skip_plain_bytes_streamed;
 use super::page::{DataHeader, PageBuffer, PageMetrics, Pages, PinnedPage, SparsePage, v2_levels};
 use super::value::{
-    Batch, Dictionary, MAX_RESERVE, PageCtx, Slots, ValueDecoder, Values, ViewPackMode,
-    next_data_page, rest, values_of,
+    Batch, Dictionary, DynValueDecoder, MAX_RESERVE, PageCtx, Slots, ViewPackMode, next_data_page,
+    rest,
 };
 use crate::filter::compile::BytesPred;
 use crate::selection::WindowSelection;
@@ -138,9 +138,9 @@ pub(super) fn decide_view_pack_mode(
 /// Reads `want` rows directly from a materialized [`PageDecoder`], returning
 /// how many rows were read (fewer only if offsets would overflow or a batch
 /// byte cap was reached).
-fn read_page_on<F: ValueDecoder>(
-    page: &mut PageDecoder<F>,
-    decoder: &mut F,
+fn read_page_on(
+    page: &mut PageDecoder,
+    decoder: &mut dyn DynValueDecoder,
     scratch: &mut BitBufferBuilder,
     batch: &mut Batch,
     nullable: bool,
@@ -162,7 +162,7 @@ fn read_page_on<F: ValueDecoder>(
     };
 
     if !nullable {
-        let t = decoder.dense(&mut decoders.values, &ctx, want)?;
+        let t = decoder.dense(decoders.values.as_mut(), &ctx, want)?;
         *rows_consumed += t;
         batch.valid(t);
         return Ok(t);
@@ -174,7 +174,7 @@ fn read_page_on<F: ValueDecoder>(
     let m = decoders.levels.skip_max_runs(want)?;
     let mut done = 0;
     if m > 0 {
-        let t = decoder.dense(&mut decoders.values, &ctx, m)?;
+        let t = decoder.dense(decoders.values.as_mut(), &ctx, m)?;
         *rows_consumed += t;
         batch.valid(t);
         done = t;
@@ -196,7 +196,7 @@ fn read_page_on<F: ValueDecoder>(
     let nulls = decoders.levels.decode_validity(rest, scratch)?;
     let valid = rest - nulls;
     let rows = if nulls == 0 {
-        decoder.dense(&mut decoders.values, &ctx, rest)?
+        decoder.dense(decoders.values.as_mut(), &ctx, rest)?
     } else if valid == 0 {
         decoder.nulls(rest)?;
         rest
@@ -206,7 +206,7 @@ fn read_page_on<F: ValueDecoder>(
             len: rest,
             valid,
         };
-        decoder.spaced(&mut decoders.values, &ctx, &slots)?
+        decoder.spaced(decoders.values.as_mut(), &ctx, &slots)?
     };
 
     if rows < rest {
@@ -230,18 +230,18 @@ fn read_page_on<F: ValueDecoder>(
     Ok(done + rows)
 }
 
-/// The reader of a top-level flat leaf column chunk whose values `F` decodes.
-pub(super) struct FlatLeaf<F: ValueDecoder> {
+/// The reader of a top-level flat leaf column chunk whose values `values` decodes.
+pub(super) struct FlatLeaf {
     pages: Pages,
-    values: F,
+    values: Box<dyn DynValueDecoder>,
     /// Whether the maximum definition level is 1 (else 0).
     nullable: bool,
     /// Decoded when a dictionary-encoded page is first loaded (pages that
     /// are only skipped whole do not need it).
-    dictionary: Dictionary<F::Dict>,
+    dictionary: Dictionary,
     /// Per-page decoder holding the currently open data page and its monotonic
     /// late-materialization stage.
-    page: Option<PageDecoder<F>>,
+    page: Option<PageDecoder>,
     next_id: u64,
     /// The validity of the levels being decoded, reused.
     scratch: BitBufferBuilder,
@@ -262,8 +262,13 @@ pub(super) struct FlatLeaf<F: ValueDecoder> {
     stashed: Option<DataHeader>,
 }
 
-impl<F: ValueDecoder> FlatLeaf<F> {
-    pub(super) fn new(pages: Pages, rows: u64, nullable: bool, values: F) -> Self {
+impl FlatLeaf {
+    pub(super) fn from_boxed(
+        pages: Pages,
+        rows: u64,
+        nullable: bool,
+        values: Box<dyn DynValueDecoder>,
+    ) -> Self {
         Self {
             pages,
             values,
@@ -280,6 +285,16 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             cursor_row: 0,
             stashed: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new(
+        pages: Pages,
+        rows: u64,
+        nullable: bool,
+        values: impl DynValueDecoder,
+    ) -> Self {
+        Self::from_boxed(pages, rows, nullable, Box::new(values))
     }
 
     /// The header of the next data page (returning any stashed header first).
@@ -372,17 +387,18 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                 let pinned = unsafe {
                     pinned.try_map(|dk, data| {
                         let section = rest(data, values_start);
-                        let mut values = values_of(
-                            &self.values,
+                        let mut values = self.values.open_values(
                             header.encoding,
                             section,
                             &mut self.dictionary,
                             &mut self.pages,
                         )?;
-                        if let Some(val_indices) = F::dictionary_indices_mut(&mut values) {
+                        if let Some(val_indices) =
+                            self.values.dictionary_indices_mut(values.as_mut())
+                        {
                             *val_indices = dk.indices;
                         } else if values_consumed > 0 {
-                            self.values.skip(&mut values, values_consumed)?;
+                            self.values.skip(values.as_mut(), values_consumed)?;
                         }
                         Ok::<_, ParquetError>(DataDecoders {
                             levels: dk.levels,
@@ -423,7 +439,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                 if rows_consumed > 0 && self.nullable {
                     data.levels_mut().skip(rows_consumed)?;
                 }
-                if let Values::Plain { pos, .. } = data.values_mut() {
+                if let Some((_, pos)) = self.values.plain_mut(data.values_mut()) {
                     *pos = val_pos - values_start;
                 }
                 data.deferred_value_skips = deferred_value_skips;
@@ -521,8 +537,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                 let (levels, start) = decode_page_levels(header, data, nullable)?;
                 values_start = start;
                 let section = rest(data, start);
-                let values = values_of(
-                    &self.values,
+                let values = self.values.open_values(
                     header.encoding,
                     section,
                     &mut self.dictionary,
@@ -561,7 +576,15 @@ impl<F: ValueDecoder> FlatLeaf<F> {
         let Some(page) = page.as_mut() else {
             return Ok(0);
         };
-        read_page_on(page, decoder, scratch, batch, *nullable, want, pack_mode)
+        read_page_on(
+            page,
+            decoder.as_mut(),
+            scratch,
+            batch,
+            *nullable,
+            want,
+            pack_mode,
+        )
     }
 
     fn read_rows(&mut self, n: usize) -> Result<IrColumn> {
@@ -798,7 +821,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
     }
 }
 
-impl<F: ValueDecoder> FlatLeafDecode for FlatLeaf<F> {
+impl FlatLeafDecode for FlatLeaf {
     fn read(&mut self, n: usize) -> Result<IrColumn> {
         self.read_rows(n)
     }

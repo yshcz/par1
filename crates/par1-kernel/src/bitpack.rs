@@ -271,6 +271,7 @@ macro_rules! with_bit_width {
         }
     };
 }
+#[cfg(target_arch = "x86_64")]
 pub(crate) use with_bit_width;
 
 /// An integer that unpacked values are narrowed to.
@@ -341,15 +342,11 @@ impl Lane for u32 {
         offset: usize,
         out: &mut [MaybeUninit<Self>],
     ) -> u32 {
-        with_bit_width!(
-            bit_width,
-            [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32],
-            W => unpack_uninit_w::<W, Self, MAX>(data, offset, out),
-            _ => {
-                out.fill(MaybeUninit::new(0));
-                0
-            }
-        )
+        if MAX {
+            unpack_u32_uninit_max(bit_width, data, offset, out)
+        } else {
+            unpack_u32_uninit_nomax(bit_width, data, offset, out)
+        }
     }
 
     /// On x86_64 with AVX2, the whole groups of 32 values of up to
@@ -364,16 +361,90 @@ impl Lane for u32 {
         out: &mut [MaybeUninit<Self>],
     ) -> u32 {
         #[cfg(target_arch = "x86_64")]
-        if (1..=avx2::MAX_WIDTH).contains(&usize::from(bit_width)) {
-            return with_bit_width!(
-                bit_width,
-                [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25],
-                W => unpack_stream_w::<W, MAX>(slice, offset, out),
-                _ => Self::unpack_uninit::<MAX>(bit_width, slice.data(), offset, out)
-            );
+        {
+            if MAX {
+                unpack_u32_stream_uninit_max(bit_width, slice, offset, out)
+            } else {
+                unpack_u32_stream_uninit_nomax(bit_width, slice, offset, out)
+            }
         }
+        #[cfg(not(target_arch = "x86_64"))]
         Self::unpack_uninit::<MAX>(bit_width, slice.data(), offset, out)
     }
+}
+
+#[inline(never)]
+fn unpack_u32_uninit_max(
+    bit_width: u8,
+    data: &[u8],
+    offset: usize,
+    out: &mut [MaybeUninit<u32>],
+) -> u32 {
+    with_bit_width!(
+        bit_width,
+        [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32],
+        W => unpack_uninit_w::<W, u32, true>(data, offset, out),
+        _ => {
+            out.fill(MaybeUninit::new(0));
+            0
+        }
+    )
+}
+
+#[inline(never)]
+fn unpack_u32_uninit_nomax(
+    bit_width: u8,
+    data: &[u8],
+    offset: usize,
+    out: &mut [MaybeUninit<u32>],
+) -> u32 {
+    with_bit_width!(
+        bit_width,
+        [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32],
+        W => unpack_uninit_w::<W, u32, false>(data, offset, out),
+        _ => {
+            out.fill(MaybeUninit::new(0));
+            0
+        }
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn unpack_u32_stream_uninit_max(
+    bit_width: u8,
+    slice: BitPackedSlice<'_>,
+    offset: usize,
+    out: &mut [MaybeUninit<u32>],
+) -> u32 {
+    if (1..=avx2::MAX_WIDTH).contains(&usize::from(bit_width)) {
+        return with_bit_width!(
+            bit_width,
+            [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25],
+            W => unpack_stream_w::<W, true>(slice, offset, out),
+            _ => unpack_u32_uninit_max(bit_width, slice.data(), offset, out)
+        );
+    }
+    unpack_u32_uninit_max(bit_width, slice.data(), offset, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn unpack_u32_stream_uninit_nomax(
+    bit_width: u8,
+    slice: BitPackedSlice<'_>,
+    offset: usize,
+    out: &mut [MaybeUninit<u32>],
+) -> u32 {
+    if (1..=avx2::MAX_WIDTH).contains(&usize::from(bit_width)) {
+        return with_bit_width!(
+            bit_width,
+            [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25],
+            W => unpack_stream_w::<W, false>(slice, offset, out),
+            _ => unpack_u32_uninit_nomax(bit_width, slice.data(), offset, out)
+        );
+    }
+    unpack_u32_uninit_nomax(bit_width, slice.data(), offset, out)
 }
 
 /// [`Lane::unpack_stream_uninit`] of `u32` values at a bit width `W` of 1 to
@@ -389,10 +460,28 @@ fn unpack_stream_w<const W: usize, const MAX: bool>(
 ) -> u32 {
     let data = slice.data();
     let stream = slice.stream();
+    // Fast path for whole-32 aligned chunks (e.g. `dict::gather` 256-value
+    // blocks): skips `Whole32` splitting and empty head/tail chunk calls.
+    if offset.is_multiple_of(8) && out.len().is_multiple_of(32) && !out.is_empty() {
+        let first = (offset / 8).saturating_mul(W);
+        let bytes = out.len() / 8 * W;
+        if first <= data.len()
+            && data.len() - first >= bytes
+            && avx2::unpacks(stream, first, W, out.len())
+        {
+            // SAFETY: AVX2 is available, `out.len()` is a multiple of 8, and
+            // `stream` has `bytes + 16` readable bytes from `first` on.
+            return unsafe { avx2::unpack_uninit::<W, MAX>(stream[first..].as_ptr(), out) };
+        }
+    }
     let w = Whole32::new::<W>(data, offset, out.len());
     let (head_out, rest) = out.split_at_mut(w.head);
     let (blocks, tail) = rest.split_at_mut(32 * w.groups);
-    let mut max = unpack_chunks_w::<W, u32, MAX>(data, offset, head_out);
+    let mut max = if head_out.is_empty() {
+        0
+    } else {
+        unpack_chunks_w::<W, u32, MAX>(data, offset, head_out)
+    };
     if !blocks.is_empty() {
         // The first group starts at value `offset + head`, a multiple of 8,
         // at byte `(offset + head) / 8 * W` of `data`: `BitPackedSlice`
@@ -408,7 +497,11 @@ fn unpack_stream_w<const W: usize, const MAX: bool>(
             unpack_groups_w::<W, u32, MAX>(&w, blocks)
         });
     }
-    max.max(unpack_chunks_w::<W, u32, MAX>(data, w.tail_offset, tail))
+    if tail.is_empty() {
+        max
+    } else {
+        max.max(unpack_chunks_w::<W, u32, MAX>(data, w.tail_offset, tail))
+    }
 }
 
 impl Lane for u8 {
@@ -431,26 +524,68 @@ impl Lane for u8 {
         offset: usize,
         out: &mut [MaybeUninit<Self>],
     ) -> u32 {
-        #[cfg(target_arch = "x86_64")]
-        if (1..=4).contains(&bit_width) {
-            return with_bit_width!(
-                bit_width,
-                [1 2 3 4],
-                W => unpack_bytes_w::<W, MAX>(data, offset, out),
-                _ => 0
-            );
+        if MAX {
+            unpack_u8_uninit_max(bit_width, data, offset, out)
+        } else {
+            unpack_u8_uninit_nomax(bit_width, data, offset, out)
         }
-
-        with_bit_width!(
-            bit_width,
-            [0 1 2 3 4 5 6 7 8],
-            W => unpack_uninit_w::<W, Self, MAX>(data, offset, out),
-            _ => {
-                out.fill(MaybeUninit::new(0));
-                0
-            }
-        )
     }
+}
+
+#[inline(never)]
+fn unpack_u8_uninit_max(
+    bit_width: u8,
+    data: &[u8],
+    offset: usize,
+    out: &mut [MaybeUninit<u8>],
+) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if (1..=4).contains(&bit_width) {
+        return with_bit_width!(
+            bit_width,
+            [1 2 3 4],
+            W => unpack_bytes_w::<W, true>(data, offset, out),
+            _ => 0
+        );
+    }
+
+    with_bit_width!(
+        bit_width,
+        [0 1 2 3 4 5 6 7 8],
+        W => unpack_uninit_w::<W, u8, true>(data, offset, out),
+        _ => {
+            out.fill(MaybeUninit::new(0));
+            0
+        }
+    )
+}
+
+#[inline(never)]
+fn unpack_u8_uninit_nomax(
+    bit_width: u8,
+    data: &[u8],
+    offset: usize,
+    out: &mut [MaybeUninit<u8>],
+) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if (1..=4).contains(&bit_width) {
+        return with_bit_width!(
+            bit_width,
+            [1 2 3 4],
+            W => unpack_bytes_w::<W, false>(data, offset, out),
+            _ => 0
+        );
+    }
+
+    with_bit_width!(
+        bit_width,
+        [0 1 2 3 4 5 6 7 8],
+        W => unpack_uninit_w::<W, u8, false>(data, offset, out),
+        _ => {
+            out.fill(MaybeUninit::new(0));
+            0
+        }
+    )
 }
 
 /// The 8 values of `W` (1 to 4) bits of the low `8 * W` bits of `x`, one
@@ -613,27 +748,6 @@ impl<'a> Whole32<'a> {
     #[inline(always)]
     pub(crate) fn bytes<const W: usize>(&self) -> std::slice::ChunksExact<'a, u8> {
         self.src.chunks_exact((4 * W).max(1))
-    }
-}
-
-/// The maximum of groups of 32 values in independent lanes, which a fold of
-/// one value would chain value after value.
-#[derive(Default)]
-pub(crate) struct Lanes([u32; 8]);
-
-impl Lanes {
-    #[inline(always)]
-    pub(crate) fn add(&mut self, values: &[u32; 32]) {
-        for c in values.as_chunks::<8>().0 {
-            for (l, &v) in self.0.iter_mut().zip(c) {
-                *l = (*l).max(v);
-            }
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn max(&self) -> u32 {
-        self.0.iter().fold(0, |m, &l| m.max(l))
     }
 }
 
@@ -847,26 +961,12 @@ pub(crate) mod avx2 {
         }
     }
 
-    /// Writes the `block.len()` (a multiple of 8) values of `W` bits packed
-    /// from `src` on to `block`, and returns their maximum.
-    ///
-    /// # Safety
-    ///
-    /// AVX2 is available, and `src` is readable for the `block.len() * W / 8`
-    /// bytes of the values and 16 more.
-    #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn unpack_max<const W: usize>(src: *const u8, block: &mut [u32]) -> u32 {
-        // SAFETY: the caller's; `unpack_uninit` writes only initialized
-        // values
-        unsafe { unpack_uninit::<W, true>(src, as_uninit(block)) }
-    }
-
     /// Writes the `out.len()` (a multiple of 8) values of `W` bits packed
     /// from `src` on to `out`.
     ///
     /// # Safety
     ///
-    /// That of [`unpack_max`].
+    /// That of [`unpack_uninit`].
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn unpack_u32<const W: usize>(src: *const u8, out: &mut [u32]) {
         // SAFETY: the caller's; `unpack_uninit` writes only initialized
@@ -880,7 +980,8 @@ pub(crate) mod avx2 {
     ///
     /// # Safety
     ///
-    /// That of [`unpack_max`].
+    /// AVX2 is available, and `src` is readable for the `out.len() * W / 8`
+    /// bytes of the values and 16 more.
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn unpack_uninit<const W: usize, const MAX: bool>(
         src: *const u8,
@@ -912,7 +1013,7 @@ pub(crate) mod avx2 {
     ///
     /// # Safety
     ///
-    /// That of [`unpack_max`].
+    /// That of [`unpack_uninit`].
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn unpack_u64<const W: usize>(src: *const u8, out: &mut [u64]) {
         debug_assert!(out.len().is_multiple_of(8));

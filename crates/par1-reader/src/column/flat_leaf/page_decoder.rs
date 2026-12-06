@@ -1,6 +1,8 @@
 //! Unified per-page decoder ([`PageDecoder`]), monotonic late-materialization
 //! stages ([`PageStage`]), and level-extraction helpers for [`FlatLeaf`].
 
+use std::any::Any;
+
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
@@ -12,14 +14,14 @@ use super::super::page::{
     DataHeader, DataKind, DecompressingPage, PageLocationMeta, Pages, PinnedPage, PinnedSlice,
     v2_levels,
 };
-use super::super::value::{ValueDecoder, Values, known};
+use super::super::value::{ErasedValues, known};
 
 /// Decoders pinned inside a [`DataPage`], borrowing from its owning
 /// [`PageBuffer`](super::super::page::PageBuffer) via [`PinnedPage`].
-pub(super) struct DataDecoders<F: ValueDecoder> {
+pub(super) struct DataDecoders {
     /// The definition levels (none, at maximum level 0).
     pub(super) levels: LevelDecoder<'static>,
-    pub(super) values: Values<'static, F::Encoded<'static>, F::Other<'static>>,
+    pub(super) values: ErasedValues,
 }
 
 /// A fully materialized data page inside [`PageStage::Materialized`].
@@ -28,8 +30,8 @@ pub(super) struct DataDecoders<F: ValueDecoder> {
 /// the decoders always drop before the buffer and no bare `'static` slice
 /// escapes. Page-level row progress (`total_rows`, `rows_consumed`) lives on
 /// the enclosing [`PageDecoder`].
-pub(super) struct DataPage<F: ValueDecoder> {
-    pub(super) pinned: PinnedPage<DataDecoders<F>>,
+pub(super) struct DataPage {
+    pub(super) pinned: PinnedPage<DataDecoders>,
     pub(super) values_start: usize,
     pub(super) id: u64,
     /// Non-null values whose definition levels were consumed by `eval_nulls`
@@ -41,17 +43,15 @@ pub(super) struct DataPage<F: ValueDecoder> {
     pub(super) shared_zero_copy: bool,
 }
 
-impl<F: ValueDecoder> DataPage<F> {
+impl DataPage {
     #[inline]
     pub(super) fn levels_mut(&mut self) -> &mut LevelDecoder<'static> {
         &mut self.pinned.get_mut().levels
     }
 
     #[inline]
-    pub(super) fn values_mut(
-        &mut self,
-    ) -> &mut Values<'static, F::Encoded<'static>, F::Other<'static>> {
-        &mut self.pinned.get_mut().values
+    pub(super) fn values_mut(&mut self) -> &mut dyn Any {
+        self.pinned.get_mut().values.as_mut()
     }
 
     #[cfg(test)]
@@ -137,7 +137,7 @@ impl OwnedLevels {
 /// Stages advance monotonically toward heavier work as a page is touched:
 /// `Parsed -> LevelsOpened -> DictKeysOpened -> Materialized` or
 /// `Parsed -> Decompressing -> Materialized`.
-pub(super) enum PageStage<F: ValueDecoder> {
+pub(super) enum PageStage {
     /// Page header parsed; body has neither been checksummed nor decompressed.
     Parsed {
         header: DataHeader,
@@ -174,26 +174,26 @@ pub(super) enum PageStage<F: ValueDecoder> {
     },
     /// Fully decompressed page with definition levels and value decoder
     /// materialized.
-    Materialized(DataPage<F>),
+    Materialized(DataPage),
 }
 
 /// Per-page decoder owned by [`FlatLeaf`](super::FlatLeaf) as
-/// `Option<PageDecoder<F>>`.
+/// `Option<PageDecoder>`.
 ///
 /// Holds shared page row progress (`total_rows`, `rows_consumed`) once across
 /// every [`PageStage`] variant so `rows_left() == total_rows - rows_consumed`
 /// holds structurally without per-stage duplication.
-pub(super) struct PageDecoder<F: ValueDecoder> {
+pub(super) struct PageDecoder {
     /// Total rows exposed by this page decoder (from `header.rows`, or the
     /// prefix row count for a prefix-truncated fixed-width `PLAIN` buffer).
     pub(super) total_rows: usize,
     /// Rows already consumed from this page (`0..=total_rows`).
     pub(super) rows_consumed: usize,
     /// Current late-materialization stage of this page.
-    pub(super) stage: PageStage<F>,
+    pub(super) stage: PageStage,
 }
 
-impl<F: ValueDecoder> PageDecoder<F> {
+impl PageDecoder {
     #[inline]
     pub(super) fn parsed(header: DataHeader, rows_consumed: usize, count_as_skipped: bool) -> Self {
         let total_rows = header.rows;
@@ -268,7 +268,7 @@ impl<F: ValueDecoder> PageDecoder<F> {
     }
 
     #[inline]
-    pub(super) fn materialized(total_rows: usize, rows_consumed: usize, data: DataPage<F>) -> Self {
+    pub(super) fn materialized(total_rows: usize, rows_consumed: usize, data: DataPage) -> Self {
         debug_assert!(rows_consumed <= total_rows);
         Self {
             total_rows,
@@ -307,7 +307,7 @@ impl<F: ValueDecoder> PageDecoder<F> {
     }
 
     #[inline]
-    pub(super) fn as_materialized_mut(&mut self) -> Option<&mut DataPage<F>> {
+    pub(super) fn as_materialized_mut(&mut self) -> Option<&mut DataPage> {
         match &mut self.stage {
             PageStage::Materialized(data) => Some(data),
             _ => None,
