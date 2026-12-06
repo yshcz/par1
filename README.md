@@ -142,35 +142,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Benchmarks
 
-Single-threaded ClickBench benchmark comparing `ParquetReader` against `ParquetRecordBatchReader` (`parquet` 60.2.0).
+Single-threaded ClickBench benchmark comparing `ParquetReader` against `ParquetPushDecoder` (`parquet` 60.2.0).
 
 | Query | `parquet` 60.2.0 | `par1` | Ratio |
 |---|---:|---:|---:|
-| `Q0_wide` | 396.56 ms | 264.73 ms | 1.50x |
-| `Q0_narrow` | 63.60 ms | 45.64 ms | 1.39x |
-| `Q1` | 1.34 ms | 0.36 ms | 3.72x |
-| `Q10` | 5.76 ms | 2.85 ms | 2.02x |
-| `Q11` | 7.13 ms | 3.48 ms | 2.04x |
-| `Q12` | 22.33 ms | 10.72 ms | 2.08x |
-| `Q13` | 24.98 ms | 12.87 ms | 1.94x |
-| `Q14` | 23.83 ms | 11.92 ms | 2.00x |
-| `Q19` | 3.43 ms | 0.47 ms | 7.25x |
-| `Q20` | 120.73 ms | 42.54 ms | 2.84x |
-| `Q21` | 87.26 ms | 41.13 ms | 2.12x |
-| `Q22` | 136.94 ms | 47.32 ms | 2.89x |
-| `Q23` | 305.15 ms | 141.46 ms | 2.16x |
-| `Q24` | 28.00 ms | 14.66 ms | 1.91x |
-| `Q27` | 106.45 ms | 44.66 ms | 2.38x |
-| `Q28` | 102.00 ms | 45.94 ms | 2.22x |
-| `Q30` | 19.78 ms | 12.59 ms | 1.57x |
-| `Q36` | 23.70 ms | 10.82 ms | 2.19x |
-| `Q37` | 7.74 ms | 2.15 ms | 3.61x |
-| `Q38` | 12.33 ms | 5.92 ms | 2.08x |
-| `Q39` | 21.69 ms | 17.32 ms | 1.25x |
-| `Q40` | 6.28 ms | 1.95 ms | 3.22x |
-| `Q41` | 6.78 ms | 1.78 ms | 3.80x |
-| `Q42` | 5.43 ms | 1.73 ms | 3.14x |
-| **Geomean (24 queries)** | **24.36 ms** | **10.32 ms** | **2.36x** |
+| `Q0_wide` | 377.99 ms | 259.55 ms | 1.46x |
+| `Q0_narrow` | 63.07 ms | 45.89 ms | 1.37x |
+| `Q1` | 1.42 ms | 0.37 ms | 3.84x |
+| `Q10` | 6.33 ms | 2.86 ms | 2.21x |
+| `Q11` | 7.71 ms | 3.49 ms | 2.21x |
+| `Q12` | 13.40 ms | 10.71 ms | 1.25x |
+| `Q13` | 16.69 ms | 12.88 ms | 1.30x |
+| `Q14` | 15.79 ms | 11.92 ms | 1.32x |
+| `Q19` | 3.59 ms | 0.48 ms | 7.56x |
+| `Q20` | 83.17 ms | 42.77 ms | 1.94x |
+| `Q21` | 96.86 ms | 41.11 ms | 2.36x |
+| `Q22` | 126.11 ms | 46.95 ms | 2.69x |
+| `Q23` | 278.46 ms | 140.27 ms | 1.99x |
+| `Q24` | 18.72 ms | 14.56 ms | 1.29x |
+| `Q27` | 58.36 ms | 44.31 ms | 1.32x |
+| `Q28` | 56.43 ms | 45.70 ms | 1.23x |
+| `Q30` | 19.39 ms | 12.52 ms | 1.55x |
+| `Q36` | 13.39 ms | 10.70 ms | 1.25x |
+| `Q37` | 5.88 ms | 2.12 ms | 2.77x |
+| `Q38` | 12.12 ms | 5.86 ms | 2.07x |
+| `Q39` | 22.07 ms | 17.40 ms | 1.27x |
+| `Q40` | 6.86 ms | 1.92 ms | 3.57x |
+| `Q41` | 5.94 ms | 1.77 ms | 3.36x |
+| `Q42` | 4.70 ms | 1.68 ms | 2.80x |
+| **Geomean (24 queries)** | **20.45 ms** | **10.28 ms** | **1.99x** |
 
 - Dataset: ClickBench `hits_1.parquet` (1,000,000 rows, 105 columns, Snappy), read from an in-memory `Bytes` buffer with preloaded metadata, page indexes enabled, 8,192-row batches, and binary/string columns mapped to `Utf8View`.
 - Queries: the 22 filter-and-projection queries from `arrow-rs`'s `arrow_reader_clickbench` (`Q1`, `Q10`–`Q14`, `Q19`–`Q24`, `Q27`–`Q28`, `Q30`, `Q36`–`Q42`), plus unfiltered wide (`Q0_wide`, 105 columns) and narrow (`Q0_narrow`) projections.
