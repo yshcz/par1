@@ -209,7 +209,7 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
         &self,
         encoding: Encoding,
         section: &'a [u8],
-        dictionary: DictionaryCtx<'_, OffsetDictionary<i32>>,
+        dictionary: DictionaryCtx<'_>,
     ) -> Option<Result<Self::Encoded<'a>>> {
         indices(encoding, section, dictionary, |page, n| {
             self.dictionary(page, n)

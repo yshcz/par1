@@ -28,11 +28,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::Mask;
 use par1_ir::buffer::SharedBuffer;
 
-#[cfg(target_arch = "x86_64")]
-use crate::bitpack::avx2::{self, MAX_WIDTH};
-use crate::bitpack::{
-    BitPackedSlice, Lanes, Whole32, unpack_into, unpack32, unpack32_with, with_bit_width,
-};
+use crate::bitpack::{BitPackedSlice, Lane};
 use crate::buffers::{as_uninit, reserve};
 use crate::rle::{HybridDecoder, Run};
 use crate::spread::{checked_dense, exact_mask, scatter};
@@ -270,12 +266,9 @@ fn decode_to<S: Source + ?Sized>(
         let (d, tail) = std::mem::take(&mut rest).split_at_mut(k);
         match run {
             Run::Rle { value, .. } => d.fill(MaybeUninit::new(dict.get(value)?)),
-            Run::BitPacked { data, offset, .. } => with_bit_width!(
-                bit_width,
-                [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32],
-                W => gather_packed::<W, S>(data, offset, dict, &mut block, d)?,
-                _ => gather_blocks(bit_width, data.data(), offset, dict, &mut block, d)?
-            ),
+            Run::BitPacked { data, offset, .. } => {
+                gather_packed(bit_width, data, offset, dict, &mut block, d)?
+            }
         }
 
         rest = tail;
@@ -284,117 +277,12 @@ fn decode_to<S: Source + ?Sized>(
     Ok(())
 }
 
-/// Writes the values that the indices `offset..offset + dst.len()` of the
-/// `W`-bit indices packed in `slice` select to `dst`: from the first at a
-/// multiple of 8, a group of 32 indices at a time, unpacked straight to the
-/// gather.
-///
-/// Up to 12 bits, the groups of a block are unpacked to `block` on the stack
-/// first (which vectorizes), checked with one maximum and gathered from
-/// there; wider, each group is unpacked and checked in registers and gathered
-/// at once, which keeps more loads of a dictionary too large for the L1 cache
-/// in flight. The threshold between the two was chosen by measurement. On
-/// x86_64 with AVX2, the groups of up to 25 bits are unpacked to `block` 8
-/// at a time ([`crate::bitpack::avx2`]), which beats both.
-///
-/// The indices before the first group and after the last (fewer than 32
-/// each) are unpacked with the group of 32 that holds them, read from
-/// `slice.stream()`, when it has its bytes.
-#[inline(always)]
-fn gather_packed<const W: usize, S: Source + ?Sized>(
-    slice: BitPackedSlice<'_>,
-    offset: usize,
-    dict: &S,
-    block: &mut [u32; BLOCK],
-    dst: &mut [MaybeUninit<S::Out>],
-) -> Result<()> {
-    let data = slice.data();
-    let w = Whole32::new::<W>(data, offset, dst.len());
-    let (head, rest) = dst.split_at_mut(w.head);
-    let (groups, tail) = rest.split_at_mut(32 * w.groups);
-    gather_part::<W, S>(slice, offset, dict, block, head)?;
-    let mut bytes = w.bytes::<W>();
-    // The groups unpacked a vector at a time, when the stream has the 16
-    // bytes past them that the loads read
-    #[cfg(target_arch = "x86_64")]
-    {
-        let stream = slice.stream();
-        let first = (offset + w.head) / 8 * W;
-        if W <= MAX_WIDTH && avx2::unpacks(stream, first, W, 32 * w.groups) {
-            for (c, d) in groups.chunks_mut(BLOCK).enumerate() {
-                let block = &mut block[..d.len()];
-                // SAFETY: AVX2 is available, and `stream` starts where `data`
-                // does (enforced by `BitPackedSlice`) with 16 slack bytes past
-                // the chunk's groups.
-                let max = unsafe {
-                    avx2::unpack_max::<W>(stream[first + c * BLOCK / 8 * W..].as_ptr(), block)
-                };
-                check_max(max, dict.len())?;
-                // SAFETY: every index is at most `max`, below `dict.len()`
-                unsafe { gather_to(dict, block, d) };
-            }
-            return gather_part::<W, S>(slice, w.tail_offset, dict, block, tail);
-        }
-    }
-    if W <= 12 {
-        for d in groups.chunks_mut(BLOCK) {
-            let block = &mut block[..d.len()];
-            for (b, src) in block.as_chunks_mut::<32>().0.iter_mut().zip(&mut bytes) {
-                unpack32_with::<W>(src, |i, v| b[i] = v);
-            }
-            check_indices(block, dict.len())?;
-            // SAFETY: every index is below `dict.len()`
-            unsafe { gather_to(dict, block, d) };
-        }
-    } else {
-        for (d, src) in groups.as_chunks_mut::<32>().0.iter_mut().zip(bytes) {
-            let indices = unpack32::<W>(src);
-            let mut lanes = Lanes::default();
-            lanes.add(&indices);
-            check_max(lanes.max(), dict.len())?;
-            // SAFETY: every index is at most the maximum, below `dict.len()`
-            unsafe { gather_to(dict, &indices, d) };
-        }
-    }
-    gather_part::<W, S>(slice, w.tail_offset, dict, block, tail)
-}
-
-/// Writes the values that the fewer than 32 indices `offset..offset +
-/// dst.len()` of the `W`-bit indices packed in `slice` select to `dst`, all
-/// within the group of 8 of `offset` and the 3 after it. The group of 32 from
-/// there is unpacked from `slice.stream()` if it has its bytes; the indices
-/// after those of `dst` are not used, nor checked.
-#[inline(always)]
-fn gather_part<const W: usize, S: Source + ?Sized>(
-    slice: BitPackedSlice<'_>,
-    offset: usize,
-    dict: &S,
-    block: &mut [u32; BLOCK],
-    dst: &mut [MaybeUninit<S::Out>],
-) -> Result<()> {
-    if dst.is_empty() {
-        return Ok(());
-    }
-    let (byte, skip) = ((offset / 8).saturating_mul(W), offset % 8);
-    let group = byte
-        .checked_add(4 * W)
-        .and_then(|end| slice.stream().get(byte..end))
-        .filter(|_| skip + dst.len() <= 32);
-    let Some(group) = group else {
-        return gather_blocks(W as u8, slice.data(), offset, dict, block, dst);
-    };
-    let unpacked = unpack32::<W>(group);
-    let indices = &unpacked[skip..skip + dst.len()];
-    check_indices(indices, dict.len())?;
-    // SAFETY: every index is below `dict.len()`
-    unsafe { gather_to(dict, indices, dst) };
-    Ok(())
-}
-
-/// [`gather_packed`] at any bit width, a block of indices at a time.
-fn gather_blocks<S: Source + ?Sized>(
+/// Unpacks `bit_width`-bit indices from `slice` in L1-hot [`BLOCK`] chunks via
+/// the shared non-generic bitpack decoder, checks the chunk maximum once
+/// against `dict.len()`, and gathers into `dst`.
+fn gather_packed<S: Source + ?Sized>(
     bit_width: u8,
-    data: &[u8],
+    slice: BitPackedSlice<'_>,
     offset: usize,
     dict: &S,
     block: &mut [u32; BLOCK],
@@ -403,10 +291,11 @@ fn gather_blocks<S: Source + ?Sized>(
     for (c, chunk) in dst.chunks_mut(BLOCK).enumerate() {
         let block = &mut block[..chunk.len()];
         let at = offset + c * BLOCK;
-        let max = unpack_into::<u32, true>(bit_width, data, at, block);
+        // SAFETY: `unpack_stream_uninit` initializes every element of `block`.
+        let max =
+            u32::unpack_stream_uninit::<true>(bit_width, slice, at, unsafe { as_uninit(block) });
         check_max(max, dict.len())?;
-        // SAFETY: every index is at most `max`, the largest `unpack_into`
-        // wrote, which is below `dict.len()`
+        // SAFETY: every index is at most `max`, below `dict.len()`.
         unsafe { gather_to(dict, block, chunk) };
     }
     Ok(())

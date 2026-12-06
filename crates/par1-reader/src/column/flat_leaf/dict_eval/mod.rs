@@ -15,7 +15,7 @@ use par1_ir::{Bitmap, IrColumn};
 use par1_kernel::rle::HybridDecoder;
 
 use super::super::page::{DataHeader, PinnedPage};
-use super::super::value::{ValueDecoder, known, rest};
+use super::super::value::{known, rest};
 use super::FlatLeaf;
 use super::page_decoder::{
     DictKeysDecoders, PageDecoder, PageStage, decode_page_levels, validate_sparse_location,
@@ -27,7 +27,7 @@ pub(in super::super) use cache::DictEvalState;
 pub(crate) use cache::{DictEvalMode, DictFilterKey, DictFilterOutcome};
 pub(in super::super) use scan::{DictLookup, DictSelectCtx, eval_select_dict_rows};
 
-impl<F: ValueDecoder> FlatLeaf<F> {
+impl FlatLeaf {
     /// Loads a dictionary-encoded data page into [`PageStage::DictKeysOpened`]
     /// without decoding the value decoder's own dictionary representation.
     fn load_dict_keys_only(&mut self, header: DataHeader, rows_consumed: usize) -> Result<()> {
@@ -215,7 +215,11 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                     break;
                 }
                 if let Some(data) = page.as_materialized_mut() {
-                    if F::dictionary_indices_mut(data.values_mut()).is_none() {
+                    if self
+                        .values
+                        .dictionary_indices_mut(data.values_mut())
+                        .is_none()
+                    {
                         return Ok(DictFilterOutcome::Fallback);
                     }
                     break;
@@ -356,7 +360,10 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                     },
                     PageStage::Decompressing { .. } => break,
                     PageStage::Materialized(data) => {
-                        let is_dict_page = F::dictionary_indices_mut(data.values_mut()).is_some();
+                        let is_dict_page = self
+                            .values
+                            .dictionary_indices_mut(data.values_mut())
+                            .is_some();
                         if !is_dict_page || mode == DictEvalMode::SkipOnly {
                             break;
                         }
@@ -375,7 +382,9 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                                         .and_then(PageDecoder::as_materialized_mut)
                                         .expect("checked");
                                     let decoders = data.pinned.get_mut();
-                                    let indices = F::dictionary_indices_mut(&mut decoders.values)
+                                    let indices = self
+                                        .values
+                                        .dictionary_indices_mut(decoders.values.as_mut())
                                         .expect("checked");
                                     (decoders.levels.clone(), indices.clone())
                                 };
@@ -402,7 +411,9 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                                     .expect("checked")
                                     .pinned
                                     .get_mut();
-                                let indices = F::dictionary_indices_mut(&mut decoders.values)
+                                let indices = self
+                                    .values
+                                    .dictionary_indices_mut(decoders.values.as_mut())
                                     .expect("checked");
                                 eval_dict_keys(
                                     self.nullable,
@@ -448,7 +459,8 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                                         out_mask: &mut out,
                                         batch,
                                     };
-                                    decoder.eval_select_dict_page(&mut decoders.values, &mut ctx)?
+                                    decoder
+                                        .eval_select_dict_page(decoders.values.as_mut(), &mut ctx)?
                                 };
                                 if !handled {
                                     break;

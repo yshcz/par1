@@ -231,7 +231,7 @@ impl DeltaValue for i32 {
         lane as i32
     }
 
-    #[inline]
+    #[inline(never)]
     fn unpack(width: u8, src: &[u8], out: &mut [u32]) {
         #[cfg(target_arch = "x86_64")]
         if avx2_unpacks(width, src, out.len()) {
@@ -269,7 +269,7 @@ impl DeltaValue for i64 {
         lane as i64
     }
 
-    #[inline]
+    #[inline(never)]
     fn unpack(width: u8, src: &[u8], out: &mut [u64]) {
         #[cfg(target_arch = "x86_64")]
         if avx2_unpacks(width, src, out.len()) {

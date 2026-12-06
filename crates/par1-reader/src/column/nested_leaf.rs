@@ -41,8 +41,8 @@ use par1_kernel::levels::{LevelDecoder, count_eq, mask};
 
 use super::page::{DataHeader, DataKind, PageMetrics, Pages, PinnedPage, SparsePage, v2_levels};
 use super::value::{
-    Batch, Dictionary, PageCtx, Slots, ValueDecoder, Values, ViewPackMode, known, next_data_page,
-    rest, values_of,
+    Batch, Dictionary, DynValueDecoder, ErasedValues, PageCtx, Slots, ViewPackMode, known,
+    next_data_page, rest,
 };
 
 /// The levels decoded at a time.
@@ -238,16 +238,16 @@ pub(super) trait NestedLeafDecode: Send {
 }
 
 /// Decoders pinned inside a [`LeafPage`] alongside its backing [`PageBuffer`].
-struct LeafDecoders<F: ValueDecoder> {
+struct LeafDecoders {
     rep: RepDecoder<'static>,
     def: LevelDecoder<'static>,
-    values: Values<'static, F::Encoded<'static>, F::Other<'static>>,
+    values: ErasedValues,
 }
 
 /// A data page loaded with its decoders pinned to its backing [`PageBuffer`]
 /// via [`PinnedPage`] so decoders always drop before the buffer.
-struct LeafPage<F: ValueDecoder> {
-    pinned: PinnedPage<LeafDecoders<F>>,
+struct LeafPage {
+    pinned: PinnedPage<LeafDecoders>,
     /// The levels of the page not decoded yet.
     levels_left: usize,
     /// The levels of the page decoded ahead whose values are not read yet.
@@ -622,11 +622,11 @@ enum Scanned {
     More,
 }
 
-/// The reader of a leaf column chunk of a nested field whose values `F`
+/// The reader of a leaf column chunk of a nested field whose values `family`
 /// decodes.
-pub(super) struct NestedLeaf<F: ValueDecoder> {
+pub(super) struct NestedLeaf {
     pages: Pages,
-    family: F,
+    family: Box<dyn DynValueDecoder>,
     shape: LeafShape,
     /// [`LevelCost::by_def`], [`LevelCost::by_rep`] and the value bits by
     /// any level, for a scan without bounds checks.
@@ -639,10 +639,10 @@ pub(super) struct NestedLeaf<F: ValueDecoder> {
     /// The most estimated bits of a level at repetition level 0, with the
     /// value bits: a row of a leaf without lists.
     row_bits: u64,
-    dictionary: Dictionary<F::Dict>,
+    dictionary: Dictionary,
     /// The data pages loaded, in order: those whose levels are buffered
     /// ahead, and the page being decoded last.
-    loaded: VecDeque<LeafPage<F>>,
+    loaded: VecDeque<LeafPage>,
     next_id: u64,
     ahead: Ahead,
     /// The validity of the slots being decoded, reused.
@@ -672,9 +672,14 @@ pub(super) struct NestedLeaf<F: ValueDecoder> {
     decoded: u64,
 }
 
-impl<F: ValueDecoder> NestedLeaf<F> {
-    pub(super) fn new(pages: Pages, rows: u64, shape: LeafShape, family: F) -> Self {
-        const { assert!(size_of::<LeafPage<F>>() as u64 <= PAGE_BYTES) };
+impl NestedLeaf {
+    pub(super) fn new(
+        pages: Pages,
+        rows: u64,
+        shape: LeafShape,
+        family: Box<dyn DynValueDecoder>,
+    ) -> Self {
+        const { assert!(size_of::<LeafPage>() as u64 <= PAGE_BYTES) };
         let table = |from: &[u64]| {
             let mut to = Box::new([0u64; 256]);
             for (to, &from) in to.iter_mut().zip(from) {
@@ -767,7 +772,7 @@ impl<F: ValueDecoder> NestedLeaf<F> {
     }
 
     /// The data page `header`, loaded.
-    fn load(&mut self, header: &DataHeader) -> Result<LeafPage<F>> {
+    fn load(&mut self, header: &DataHeader) -> Result<LeafPage> {
         let buffer = self.pages.body(&header.body)?;
         let body = match self.pages.decompresses(&header.body) {
             true => buffer.capacity().max(buffer.len()),
@@ -823,8 +828,7 @@ impl<F: ValueDecoder> NestedLeaf<F> {
                 }
 
                 values_start = start;
-                let values = values_of(
-                    &self.family,
+                let values = self.family.open_values(
                     header.encoding,
                     rest(data, start),
                     &mut self.dictionary,
@@ -1102,7 +1106,7 @@ impl<F: ValueDecoder> NestedLeaf<F> {
                     t,
                     def,
                     &self.shape,
-                    &mut self.family,
+                    self.family.as_mut(),
                     &mut self.batch,
                     &mut self.scratch,
                 )?,
@@ -1110,7 +1114,7 @@ impl<F: ValueDecoder> NestedLeaf<F> {
                     let values = count_eq(def, self.shape.max_def);
                     if values > 0 {
                         self.family
-                            .skip(&mut page.pinned.get_mut().values, values)?;
+                            .skip(page.pinned.get_mut().values.as_mut(), values)?;
                     }
                     values
                 }
@@ -1233,7 +1237,7 @@ impl<F: ValueDecoder> NestedLeaf<F> {
             starts += skip.rows;
             let values = decoders.def.count_max(skip.levels)?;
             if values > 0 {
-                self.family.skip(&mut decoders.values, values)?;
+                self.family.skip(decoders.values.as_mut(), values)?;
             }
             page.levels_left -= skip.levels;
             self.stream += skip.levels as u64;
@@ -1336,7 +1340,7 @@ impl<F: ValueDecoder> NestedLeaf<F> {
                 page.pinned.get_mut().def.decode(take, &mut ahead.def)?;
             }
             let def = ahead.def.get(at..).unwrap_or_default();
-            at_max += take_values(page, take, def, shape, family, batch, scratch)?;
+            at_max += take_values(page, take, def, shape, family.as_mut(), batch, scratch)?;
             page.levels_left -= take;
             rows += take;
             self.cursor_row += take as u64;
@@ -1403,7 +1407,7 @@ impl<F: ValueDecoder> NestedLeaf<F> {
                 _ => decoders.def.count_max(take)?,
             };
             if values > 0 {
-                self.family.skip(&mut decoders.values, values)?;
+                self.family.skip(decoders.values.as_mut(), values)?;
             }
             page.levels_left -= take;
             rows += take;
@@ -1417,12 +1421,12 @@ impl<F: ValueDecoder> NestedLeaf<F> {
 /// Decodes the values of the slots of the next `take` levels of `page`,
 /// whose definition levels are `def` (empty at a maximum of 0), into
 /// `family` and `batch`; returns the levels at the maximum.
-fn take_values<F: ValueDecoder>(
-    page: &mut LeafPage<F>,
+fn take_values(
+    page: &mut LeafPage,
     take: usize,
     def: &[u8],
     shape: &LeafShape,
-    family: &mut F,
+    family: &mut dyn DynValueDecoder,
     batch: &mut Batch,
     scratch: &mut BitBufferBuilder,
 ) -> Result<usize> {
@@ -1466,7 +1470,7 @@ fn take_values<F: ValueDecoder>(
         pack_mode: ViewPackMode::Default,
     };
     if valid == slots {
-        let t = family.dense(&mut decoders.values, &ctx, slots)?;
+        let t = family.dense(decoders.values.as_mut(), &ctx, slots)?;
         if t < slots {
             return Err(too_large(total));
         }
@@ -1480,7 +1484,7 @@ fn take_values<F: ValueDecoder>(
             len: slots,
             valid,
         };
-        let t = family.spaced(&mut decoders.values, &ctx, &bits)?;
+        let t = family.spaced(decoders.values.as_mut(), &ctx, &bits)?;
         if t < slots {
             return Err(too_large(total));
         }
@@ -1519,7 +1523,7 @@ fn too_large(slots: usize) -> ParquetError {
     ))
 }
 
-impl<F: ValueDecoder> NestedLeafDecode for NestedLeaf<F> {
+impl NestedLeafDecode for NestedLeaf {
     fn extend(&mut self, rows: usize, limit: Limit) -> Result<bool> {
         match self.repeated() {
             true => self.extend_ahead(rows, limit),

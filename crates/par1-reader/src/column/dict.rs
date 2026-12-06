@@ -57,9 +57,11 @@
 //! fallibly, and the arrays of values built here are sized before they are
 //! filled.
 
+use std::any::Any;
 use std::sync::{Arc, OnceLock};
 
 use par1_format::errors::{ParquetError, Result};
+use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
 use par1_ir::bit::UnalignedBitChunk;
 use par1_ir::bitmap::BitBufferBuilder;
@@ -71,12 +73,12 @@ use par1_kernel::dict::{ByteDictionary, FixedDictionary};
 use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::spread_in_place;
 
+use super::flat_leaf::DictSelectCtx;
+use super::page::{PageBuffer, Pages};
 use super::value::{
-    Dictionary, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage, Slots, ValueDecoder,
-    Values, indices, select_dict_indices_all,
+    Dictionary, DictionaryCtx, DynValueDecoder, ErasedValues, Indices, Lossy, PageCtx, SelectCtx,
+    SelectPage, Slots, indices, known, select_dict_indices_all,
 };
-
-use super::page::PageBuffer;
 
 use crate::gather::{Span, gather as gather_spans, null_count};
 
@@ -107,11 +109,11 @@ impl DictPage {
 }
 
 /// The values section of a page of a column read as a dictionary: the
-/// indices of a dictionary-encoded page, or the inner family's other
-/// encoding (boolean `RLE`).
-pub(super) enum DictEncoded<'a, E> {
-    Keys(Indices<'a, DictPage>),
-    Inner(E),
+/// indices of a dictionary-encoded page, or the inner decoder's erased page
+/// values.
+enum DictPageValues {
+    Keys(Indices<'static, DictPage>),
+    Inner(ErasedValues),
 }
 
 /// The key buffer of a batch, in the type of the keys.
@@ -322,10 +324,10 @@ enum Kind {
     Values,
 }
 
-/// A column read as an Arrow dictionary whose values `F` decodes: see the
+/// A column read as an Arrow dictionary whose values `inner` decodes: see the
 /// [module documentation](self).
-pub(super) struct DictFamily<F: ValueDecoder> {
-    inner: F,
+pub(super) struct DictFamily {
+    inner: Box<dyn DynValueDecoder>,
     keys: KeyBuf,
     indices: Vec<u32>,
     /// The kind of the slots since the last change, `None` while they are
@@ -355,34 +357,12 @@ pub(super) struct DictFamily<F: ValueDecoder> {
     interner: Interner,
 }
 
-/// The values of a page for the inner family, or the indices of a
-/// dictionary-encoded page.
-fn split<'a, E, X>(
-    values: Values<'a, DictEncoded<'a, E>, X>,
-) -> std::result::Result<Values<'a, E, X>, Indices<'a, DictPage>> {
-    match values {
-        Values::Plain { data, pos } => Ok(Values::Plain { data, pos }),
-        Values::Encoded(DictEncoded::Inner(e)) => Ok(Values::Encoded(e)),
-        Values::Encoded(DictEncoded::Keys(ix)) => Err(ix),
-        Values::Other(x) => Ok(Values::Other(x)),
-    }
-}
-
-/// The values of the inner family, as those of a page of a dictionary.
-fn join<E, X>(values: Values<'_, E, X>) -> Values<'_, DictEncoded<'_, E>, X> {
-    match values {
-        Values::Plain { data, pos } => Values::Plain { data, pos },
-        Values::Encoded(e) => Values::Encoded(DictEncoded::Inner(e)),
-        Values::Other(x) => Values::Other(x),
-    }
-}
-
-impl<F: ValueDecoder> DictFamily<F> {
+impl DictFamily {
     /// The family of a column read as a dictionary of the keys of `keys`
     /// whose values `inner` decodes into arrays of `value_type`; with
     /// `short_reads`, a batch ends where the kind of page changes.
     pub(super) fn new(
-        inner: F,
+        inner: Box<dyn DynValueDecoder>,
         keys: KeyBuf,
         value_type: IrType,
         short_reads: bool,
@@ -427,31 +407,6 @@ impl<F: ValueDecoder> DictFamily<F> {
                 lossy,
             }
         }))
-    }
-
-    /// Runs `keys` on the indices of a dictionary-encoded page, and `inner`
-    /// on the values of any other page, as those of the inner family.
-    fn run<'a, R>(
-        &mut self,
-        values: &mut Values<'a, DictEncoded<'a, F::Encoded<'a>>, F::Other<'a>>,
-        keys: impl FnOnce(&mut Self, &mut Indices<'a, DictPage>) -> Result<R>,
-        inner: impl FnOnce(&mut Self, &mut Values<'a, F::Encoded<'a>, F::Other<'a>>) -> Result<R>,
-    ) -> Result<R> {
-        let r;
-        *values = match split(std::mem::replace(
-            values,
-            Values::Plain { data: &[], pos: 0 },
-        )) {
-            Err(mut ix) => {
-                r = keys(self, &mut ix);
-                Values::Encoded(DictEncoded::Keys(ix))
-            }
-            Ok(mut own) => {
-                r = inner(self, &mut own);
-                join(own)
-            }
-        };
-        r
     }
 
     /// Ends the slots of the current kind: `false` if the batch must end
@@ -1257,38 +1212,35 @@ impl Interner {
     }
 }
 
-impl<F: ValueDecoder> ValueDecoder for DictFamily<F> {
-    type Dict = DictPage;
-    type Encoded<'a> = DictEncoded<'a, F::Encoded<'a>>;
-    type Other<'a> = F::Other<'a>;
-
-    fn encoded<'a>(
+impl DynValueDecoder for DictFamily {
+    fn open_values(
         &self,
-        encoding: Encoding,
-        section: &'a [u8],
-        dictionary: DictionaryCtx<'_, DictPage>,
-    ) -> Option<Result<Self::Encoded<'a>>> {
-        match encoding {
-            Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY => {
-                let page = indices(encoding, section, dictionary, |body, len| {
+        encoding: EncodingCode,
+        section: &'static [u8],
+        dictionary: &mut Dictionary,
+        pages: &mut Pages,
+    ) -> Result<ErasedValues> {
+        match known(encoding)? {
+            e @ (Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY) => {
+                let ctx = DictionaryCtx { dictionary, pages };
+                let ix = indices(e, section, ctx, |body, len| {
                     Ok(DictPage {
                         body: body.clone(),
                         len,
                         values: OnceLock::new(),
                     })
-                });
-                page.map(|r| r.map(DictEncoded::Keys))
+                })
+                .expect("matched dictionary encoding")?;
+                Ok(Box::new(DictPageValues::Keys(ix)))
             }
-            e => {
+            _ => {
                 let mut none = Dictionary::new();
-                let inner = self.inner.encoded(e, section, dictionary.with(&mut none));
-                inner.map(|r| r.map(DictEncoded::Inner))
+                let inner = self
+                    .inner
+                    .open_values(encoding, section, &mut none, pages)?;
+                Ok(Box::new(DictPageValues::Inner(inner)))
             }
         }
-    }
-
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<F::Other<'a>>> {
-        self.inner.other(encoding, section)
     }
 
     fn max_rows(&self) -> usize {
@@ -1305,68 +1257,76 @@ impl<F: ValueDecoder> ValueDecoder for DictFamily<F> {
         }
     }
 
-    fn dense<'a>(
-        &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
-        n: usize,
-    ) -> Result<usize> {
-        let taken = self.run(
-            values,
-            |s, ix| {
+    fn dense(&mut self, values: &mut dyn Any, page: &PageCtx<'_>, n: usize) -> Result<usize> {
+        let values = values
+            .downcast_mut::<DictPageValues>()
+            .expect("page values type matches DictFamily");
+        let taken = match values {
+            DictPageValues::Keys(ix) => {
                 let dict = Arc::clone(&ix.dict);
-                match s.enter_dict(&dict)? {
-                    None => return Ok(0),
-                    Some(Kind::Keys) => s.keys.decode(ix, n)?,
+                match self.enter_dict(&dict)? {
+                    None => 0,
+                    Some(Kind::Keys) => {
+                        self.keys.decode(ix, n)?;
+                        n
+                    }
                     Some(_) => {
-                        let start = s.indices.len();
+                        let start = self.indices.len();
                         ix.indices
-                            .decode_checked(n, dict.len as u32, &mut s.indices)?;
-                        dict.check(&s.indices[start..])?;
+                            .decode_checked(n, dict.len as u32, &mut self.indices)?;
+                        dict.check(&self.indices[start..])?;
+                        n
                     }
                 }
-                Ok(n)
+            }
+            DictPageValues::Inner(v) => match self.enter_values()? {
+                true => self.inner.dense(v.as_mut(), page, n)?,
+                false => 0,
             },
-            |s, v| match s.enter_values()? {
-                true => s.inner.dense(v, page, n),
-                false => Ok(0),
-            },
-        )?;
+        };
         self.valid_slots(taken);
         self.len += taken;
         Ok(taken)
     }
 
-    fn spaced<'a>(
+    fn spaced(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        values: &mut dyn Any,
         page: &PageCtx<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
-        let taken = self.run(
-            values,
-            |s, ix| {
+        let values = values
+            .downcast_mut::<DictPageValues>()
+            .expect("page values type matches DictFamily");
+        let taken = match values {
+            DictPageValues::Keys(ix) => {
                 let dict = Arc::clone(&ix.dict);
                 let validity = slots.validity(slots.len)?;
-                match s.enter_dict(&dict)? {
-                    None => return Ok(0),
-                    Some(Kind::Keys) => s.keys.decode_spaced(ix, &validity)?,
+                match self.enter_dict(&dict)? {
+                    None => 0,
+                    Some(Kind::Keys) => {
+                        self.keys.decode_spaced(ix, &validity)?;
+                        slots.len
+                    }
                     Some(_) => {
-                        let start = s.indices.len();
+                        let start = self.indices.len();
                         let bound = dict.len as u32;
-                        ix.indices
-                            .decode_checked(validity.valid_count(), bound, &mut s.indices)?;
-                        dict.check(&s.indices[start..])?;
-                        spread_in_place(&mut s.indices, start, &validity)?;
+                        ix.indices.decode_checked(
+                            validity.valid_count(),
+                            bound,
+                            &mut self.indices,
+                        )?;
+                        dict.check(&self.indices[start..])?;
+                        spread_in_place(&mut self.indices, start, &validity)?;
+                        slots.len
                     }
                 }
-                Ok(slots.len)
+            }
+            DictPageValues::Inner(v) => match self.enter_values()? {
+                true => self.inner.spaced(v.as_mut(), page, slots)?,
+                false => 0,
             },
-            |s, v| match s.enter_values()? {
-                true => s.inner.spaced(v, page, slots),
-                false => Ok(0),
-            },
-        )?;
+        };
         let valid = match taken == slots.len {
             true => slots.valid,
             false => UnalignedBitChunk::new(slots.bits, 0, taken).count_ones(),
@@ -1393,16 +1353,14 @@ impl<F: ValueDecoder> ValueDecoder for DictFamily<F> {
         Ok(())
     }
 
-    fn skip<'a>(
-        &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        n: usize,
-    ) -> Result<()> {
-        self.run(
-            values,
-            |_, ix| ix.indices.skip(n),
-            |s, v| s.inner.skip(v, n),
-        )
+    fn skip(&mut self, values: &mut dyn Any, n: usize) -> Result<()> {
+        let values = values
+            .downcast_mut::<DictPageValues>()
+            .expect("page values type matches DictFamily");
+        match values {
+            DictPageValues::Keys(ix) => ix.indices.skip(n),
+            DictPageValues::Inner(v) => self.inner.skip(v.as_mut(), n),
+        }
     }
 
     fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
@@ -1417,79 +1375,119 @@ impl<F: ValueDecoder> ValueDecoder for DictFamily<F> {
         self.inner.dictionary_column(body, n)
     }
 
-    fn dictionary_indices_mut<'a, 'b>(
-        values: &'b mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-    ) -> Option<&'b mut HybridDecoder<'a>> {
+    fn dictionary_indices_mut<'b>(
+        &self,
+        values: &'b mut dyn Any,
+    ) -> Option<&'b mut HybridDecoder<'static>> {
+        let values = values
+            .downcast_mut::<DictPageValues>()
+            .expect("page values type matches DictFamily");
         match values {
-            Values::Encoded(DictEncoded::Keys(ix)) => Some(&mut ix.indices),
-            _ => None,
+            DictPageValues::Keys(ix) => Some(&mut ix.indices),
+            DictPageValues::Inner(_) => None,
         }
     }
 
-    fn select_page<'a>(
+    fn plain_mut<'b>(&self, values: &'b mut dyn Any) -> Option<(&'b [u8], &'b mut usize)> {
+        let values = values
+            .downcast_mut::<DictPageValues>()
+            .expect("page values type matches DictFamily");
+        match values {
+            DictPageValues::Keys(_) => None,
+            DictPageValues::Inner(v) => self.inner.plain_mut(v.as_mut()),
+        }
+    }
+
+    fn supports_dict_select(&self) -> bool {
+        false
+    }
+
+    fn eval_select_dict_page(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        _values: &mut dyn Any,
+        _ctx: &mut DictSelectCtx<'_, '_>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn select_page(
+        &mut self,
+        values: &mut dyn Any,
         ctx: &mut SelectCtx<'_, '_>,
     ) -> Result<SelectPage> {
         debug_assert!(self.short_reads, "select_page is flat-leaf only");
+        let values = values
+            .downcast_mut::<DictPageValues>()
+            .expect("page values type matches DictFamily");
         let batch_before = ctx.batch.len();
-        let outcome;
-        *values = match split(std::mem::replace(
-            values,
-            Values::Plain { data: &[], pos: 0 },
-        )) {
-            Err(mut ix) => {
-                outcome = (|| {
+        let outcome =
+            match values {
+                DictPageValues::Keys(ix) => {
                     let dict = Arc::clone(&ix.dict);
-                    let Some(kind) = self.enter_dict(&dict)? else {
-                        return Ok(SelectPage::Handled { consumed_rows: 0 });
-                    };
-                    let consumed_rows = match kind {
-                        Kind::Keys => select_dict_indices_all(
-                            ctx,
-                            &mut ix.indices,
-                            dict.len,
-                            |key| match key {
-                                None => self.keys.push_null(),
-                                Some(k) => self.keys.push_index(k),
-                            },
-                        )?,
-                        Kind::Indices => {
-                            select_dict_indices_all(ctx, &mut ix.indices, dict.len, |key| {
-                                match key {
-                                    None => {
-                                        super::value::reserve(&mut self.indices, 1)?;
-                                        self.indices.push(0);
+                    match self.enter_dict(&dict)? {
+                        None => SelectPage::Handled { consumed_rows: 0 },
+                        Some(Kind::Keys) => {
+                            let consumed_rows =
+                                select_dict_indices_all(ctx, &mut ix.indices, dict.len, |key| {
+                                    match key {
+                                        None => self.keys.push_null(),
+                                        Some(k) => self.keys.push_index(k),
                                     }
-                                    Some(k) => {
-                                        dict.check(&[k])?;
-                                        super::value::reserve(&mut self.indices, 1)?;
-                                        self.indices.push(k);
-                                    }
-                                }
-                                Ok(())
-                            })?
+                                })?;
+                            SelectPage::Handled { consumed_rows }
                         }
-                        Kind::Values => unreachable!("enter_dict never returns Values"),
-                    };
-                    Ok(SelectPage::Handled { consumed_rows })
-                })();
-                Values::Encoded(DictEncoded::Keys(ix))
-            }
-            Ok(mut own) => {
-                outcome = (|| {
-                    if !self.enter_values()? {
-                        return Ok(SelectPage::Handled { consumed_rows: 0 });
+                        Some(Kind::Indices) => {
+                            let consumed_rows =
+                                select_dict_indices_all(ctx, &mut ix.indices, dict.len, |key| {
+                                    match key {
+                                        None => {
+                                            super::value::reserve(&mut self.indices, 1)?;
+                                            self.indices.push(0);
+                                        }
+                                        Some(k) => {
+                                            dict.check(&[k])?;
+                                            super::value::reserve(&mut self.indices, 1)?;
+                                            self.indices.push(k);
+                                        }
+                                    }
+                                    Ok(())
+                                })?;
+                            SelectPage::Handled { consumed_rows }
+                        }
+                        Some(Kind::Values) => unreachable!("enter_dict never returns Values"),
                     }
-                    self.inner.select_page(&mut own, ctx)
-                })();
-                join(own)
-            }
-        };
-        let outcome = outcome?;
+                }
+                DictPageValues::Inner(v) => {
+                    if !self.enter_values()? {
+                        SelectPage::Handled { consumed_rows: 0 }
+                    } else {
+                        self.inner.select_page(v.as_mut(), ctx)?
+                    }
+                }
+            };
         if let SelectPage::Handled { .. } = outcome {
             self.len += ctx.batch.len() - batch_before;
         }
         Ok(outcome)
+    }
+
+    fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+        self.finish_ir(len, nulls)
+    }
+
+    fn as_views(&mut self) -> Option<&mut super::bytes::Views> {
+        None
+    }
+
+    fn plain_values_bytes(&self, _valid_count: usize) -> Option<usize> {
+        None
+    }
+
+    fn can_short_read_plain(&self, _selected: usize) -> bool {
+        true
+    }
+
+    fn handles_plain_select(&self, _selected: usize, _rows: usize) -> bool {
+        false
     }
 }

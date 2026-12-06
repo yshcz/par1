@@ -7,7 +7,6 @@ use par1_kernel::spread::spread_in_place;
 
 use super::super::bytes::PendingViewBuffer;
 use super::super::page::{DataHeader, DecompressingPage, Pages};
-use super::super::value::{ValueDecoder, Values};
 use super::FlatLeaf;
 use super::page_decoder::{PageDecoder, prepare_stream_levels};
 
@@ -73,7 +72,7 @@ fn decode_plain_views_tiled(
     Ok(())
 }
 
-impl<F: ValueDecoder> FlatLeaf<F> {
+impl FlatLeaf {
     /// Finishes decompressing a tiled zero-copy `stream`, seals it into an
     /// immutable [`PageBuffer`](super::super::page::PageBuffer), registers it
     /// via `pending`, and installs any unread tail of the page into
@@ -116,7 +115,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             if self.nullable {
                 data.levels_mut().skip(consumed)?;
             }
-            if let Values::Plain { pos, .. } = data.values_mut() {
+            if let Some((_, pos)) = self.values.plain_mut(data.values_mut()) {
                 *pos = end_pos - values_start;
             }
         }

@@ -10,7 +10,6 @@ use par1_kernel::bitpack::low_bits;
 use par1_kernel::levels::LevelDecoder;
 
 use super::super::page::{DataHeader, DataKind};
-use super::super::value::ValueDecoder;
 use super::FlatLeaf;
 use super::page_decoder::{PageDecoder, PageStage, validate_sparse_location};
 
@@ -68,7 +67,7 @@ fn append_null_eval(
     Ok(valid)
 }
 
-impl<F: ValueDecoder> FlatLeaf<F> {
+impl FlatLeaf {
     pub(super) fn eval_nulls_rows(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
         let n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
         let mut out = BitBufferBuilder::new(n);

@@ -63,7 +63,7 @@ use nested_leaf::{NestedLeaf, NestedLeafDecode};
 pub(crate) use nested_leaf::{PAGE_BYTES, ROW_END_BITS};
 use page::Pages;
 pub(crate) use page::{PageMetrics, PagePool, SparsePage};
-use value::{NullValues, ValueDecoder};
+use value::{DynValueDecoder, NullValues};
 
 use crate::selection::WindowSelection;
 
@@ -316,18 +316,23 @@ impl FlatLeafDecoder {
             }
         };
         let pages = pages(data, chunk, options)?;
-        let make = Flat {
-            pages,
-            rows: chunk.num_values,
-            nullable,
-        };
-        let inner = select(
-            make,
+        let pool = Some(std::sync::Arc::clone(pages.pool()));
+        let inner: Box<dyn FlatLeafDecode> = match build_decoder(
             column,
             data_type,
             options.utf8,
             options.max_batch_bytes,
-        )?;
+            true,
+            pool,
+        )? {
+            Some(values) => Box::new(FlatLeaf::from_boxed(
+                pages,
+                chunk.num_values,
+                nullable,
+                values,
+            )),
+            None => Box::new(NullFlatLeaf::new(pages, chunk.num_values)),
+        };
         let mut reader = Self::from_inner(inner, data_type);
         reader.plain_bytes = plain_bytes(column, data_type, options.utf8);
         Ok(reader)
@@ -365,18 +370,23 @@ impl FlatLeafDecoder {
         if let Some(pool) = &options.page_pool {
             pages = pages.with_page_pool(std::sync::Arc::clone(pool));
         }
-        let make = Flat {
-            pages,
-            rows: chunk.num_rows,
-            nullable,
-        };
-        let inner = select(
-            make,
+        let pool = Some(std::sync::Arc::clone(pages.pool()));
+        let inner: Box<dyn FlatLeafDecode> = match build_decoder(
             column,
             data_type,
             options.utf8,
             options.max_batch_bytes,
-        )?;
+            true,
+            pool,
+        )? {
+            Some(values) => Box::new(FlatLeaf::from_boxed(
+                pages,
+                chunk.num_rows,
+                nullable,
+                values,
+            )),
+            None => Box::new(NullFlatLeaf::new(pages, chunk.num_rows)),
+        };
         let mut reader = Self::from_inner(inner, data_type);
         reader.plain_bytes = plain_bytes(column, data_type, options.utf8);
         Ok(reader)
@@ -642,13 +652,11 @@ impl NestedLeafDecoder {
                 column.path().parts().join(".")
             )));
         }
-        let make = Nested {
-            pages: pages(data, chunk, options)?,
-            rows: chunk.num_rows,
-            shape,
-        };
+        let pages = pages(data, chunk, options)?;
+        let values = build_decoder(column, data_type, options.utf8, None, false, None)?
+            .unwrap_or_else(|| Box::new(NullValues));
         Ok(Self {
-            inner: select(make, column, data_type, options.utf8, None)?,
+            inner: Box::new(NestedLeaf::new(pages, chunk.num_rows, shape, values)),
             spent: false,
         })
     }
@@ -686,13 +694,10 @@ impl NestedLeafDecoder {
         if let Some(pool) = &options.page_pool {
             pages = pages.with_page_pool(std::sync::Arc::clone(pool));
         }
-        let make = Nested {
-            pages,
-            rows: chunk.num_rows,
-            shape,
-        };
+        let values = build_decoder(column, data_type, options.utf8, None, false, None)?
+            .unwrap_or_else(|| Box::new(NullValues));
         Ok(Self {
-            inner: select(make, column, data_type, options.utf8, None)?,
+            inner: Box::new(NestedLeaf::new(pages, chunk.num_rows, shape, values)),
             spent: false,
         })
     }
@@ -806,148 +811,22 @@ fn plain_bytes(column: &ColumnDescriptor, target: &DataType, utf8: Utf8Mode) -> 
     }
 }
 
-/// What [`select`] makes of the value decoder that decodes a column into its
-/// target.
-trait Make: Sized {
-    type Out;
-    /// Whether a read may return fewer rows than it is asked for (a flat
-    /// leaf), or must return them all (a leaf of a nested field).
-    const SHORT_READS: bool;
-    /// The reader whose values `values` decodes.
-    fn values<F: ValueDecoder>(self, values: F) -> Self::Out;
-    /// The reader of a column read as `Null`.
-    fn null(self) -> Self::Out;
-    /// The pool the reader's page buffers come from, for value decoders
-    /// that allocate buffers of the same kind.
-    fn page_pool(&self) -> Option<std::sync::Arc<PagePool>> {
-        None
-    }
-    /// The reader of `column` read as `target`, `Dictionary(key, value)`.
-    fn dictionary(
-        self,
-        column: &ColumnDescriptor,
-        key: &DataType,
-        value: &DataType,
-        target: &DataType,
-        utf8: Utf8Mode,
-    ) -> Result<Self::Out> {
-        let what = format!("column {} as {target}", column.path().parts().join("."));
-        let Some(keys) = KeyBuf::new(key) else {
-            return Err(ParquetError::General(format!(
-                "cannot read {what}: {key} is not a dictionary key type"
-            )));
-        };
-        let make = DictMake {
-            make: self,
-            keys,
-            value: value.clone(),
-            what: what.into(),
-        };
-        select(make, column, value, utf8, None)
-    }
-}
-
-/// A flat leaf column reader.
-struct Flat {
-    pages: Pages,
-    rows: u64,
-    nullable: bool,
-}
-
-impl Make for Flat {
-    type Out = Box<dyn FlatLeafDecode>;
-    const SHORT_READS: bool = true;
-
-    fn values<F: ValueDecoder>(self, values: F) -> Self::Out {
-        Box::new(FlatLeaf::new(self.pages, self.rows, self.nullable, values))
-    }
-
-    fn null(self) -> Self::Out {
-        Box::new(NullFlatLeaf::new(self.pages, self.rows))
-    }
-
-    fn page_pool(&self) -> Option<std::sync::Arc<PagePool>> {
-        Some(std::sync::Arc::clone(self.pages.pool()))
-    }
-}
-
-/// A nested leaf column reader.
-struct Nested {
-    pages: Pages,
-    rows: u64,
-    shape: LeafShape,
-}
-
-impl Make for Nested {
-    type Out = Box<dyn NestedLeafDecode>;
-    const SHORT_READS: bool = false;
-
-    fn values<F: ValueDecoder>(self, values: F) -> Self::Out {
-        Box::new(NestedLeaf::new(self.pages, self.rows, self.shape, values))
-    }
-
-    fn null(self) -> Self::Out {
-        self.values(NullValues)
-    }
-}
-
-/// The reader of a column read as a dictionary whose values the decoder
-/// given to [`Make::values`] decodes, made by `make`.
-struct DictMake<M> {
-    make: M,
-    keys: KeyBuf,
-    value: DataType,
-    /// The column and the target, for errors.
-    what: std::sync::Arc<str>,
-}
-
-impl<M: Make> Make for DictMake<M> {
-    type Out = M::Out;
-    const SHORT_READS: bool = M::SHORT_READS;
-
-    fn values<F: ValueDecoder>(self, values: F) -> Self::Out {
-        let dict = DictFamily::new(values, self.keys, self.value, M::SHORT_READS, self.what);
-        self.make.values(dict)
-    }
-
-    fn null(self) -> Self::Out {
-        self.values(NullValues)
-    }
-
-    fn page_pool(&self) -> Option<std::sync::Arc<PagePool>> {
-        self.make.page_pool()
-    }
-
-    fn dictionary(
-        self,
-        _column: &ColumnDescriptor,
-        _key: &DataType,
-        _value: &DataType,
-        _target: &DataType,
-        _utf8: Utf8Mode,
-    ) -> Result<Self::Out> {
-        Err(ParquetError::General(format!(
-            "cannot read {}: its values are a dictionary",
-            self.what
-        )))
-    }
-}
-
-/// The reader of the leaf `column` into arrays of `target`, with strings
-/// checked as `utf8` says.
-fn select<M: Make>(
-    make: M,
+/// Builds the boxed [`DynValueDecoder`] for leaf `column` into `target`, with
+/// strings checked as `utf8` says. Returns `Ok(None)` for [`DataType::Null`].
+fn build_decoder(
     column: &ColumnDescriptor,
     target: &DataType,
     utf8: Utf8Mode,
     max_batch_bytes: Option<usize>,
-) -> Result<M::Out> {
+    short_reads: bool,
+    page_pool: Option<std::sync::Arc<PagePool>>,
+) -> Result<Option<Box<dyn DynValueDecoder>>> {
     use DataType as D;
     use PhysicalType as P;
 
     macro_rules! fixed {
         ($kind:expr, $layout:ident) => {
-            Ok(make.values(Fixed::new($kind, ColumnData::$layout)))
+            Ok(Some(Box::new(Fixed::new($kind, ColumnData::$layout))))
         };
     }
 
@@ -975,10 +854,31 @@ fn select<M: Make>(
     };
 
     match (physical, target) {
-        (_, D::Null) => Ok(make.null()),
-        (_, D::Dictionary(key, value)) => make.dictionary(column, key, value, target, utf8),
+        (_, D::Null) => Ok(None),
+        (_, D::Dictionary(key, value)) => {
+            let what = what();
+            let Some(keys) = KeyBuf::new(key) else {
+                return Err(ParquetError::General(format!(
+                    "cannot read {what}: {key} is not a dictionary key type"
+                )));
+            };
+            if matches!(value.as_ref(), D::Dictionary(..)) {
+                return Err(ParquetError::General(format!(
+                    "cannot read {what}: its values are a dictionary"
+                )));
+            }
+            let inner = build_decoder(column, value, utf8, None, short_reads, page_pool)?
+                .unwrap_or_else(|| Box::new(NullValues));
+            Ok(Some(Box::new(DictFamily::new(
+                inner,
+                keys,
+                value.as_ref().clone(),
+                short_reads,
+                what,
+            ))))
+        }
 
-        (P::BOOLEAN, D::Boolean) => Ok(make.values(Bool::new())),
+        (P::BOOLEAN, D::Boolean) => Ok(Some(Box::new(Bool::new()))),
 
         (
             P::INT32,
@@ -1022,60 +922,54 @@ fn select<M: Make>(
         (P::FLOAT, D::Float32) => fixed!(Native::<f32>::new(), Float32),
         (P::DOUBLE, D::Float64) => fixed!(Native::<f64>::new(), Float64),
 
-        (P::BYTE_ARRAY, D::Utf8) => Ok(match utf8 {
-            Utf8Mode::Strict => make.values(match max_batch_bytes {
+        (P::BYTE_ARRAY, D::Utf8) => Ok(Some(match utf8 {
+            Utf8Mode::Strict => Box::new(match max_batch_bytes {
                 Some(limit) => Offsets::<i32>::with_max_bytes(true, limit),
                 None => Offsets::<i32>::new(true),
             }),
-            Utf8Mode::Replace => make.values(match max_batch_bytes {
+            Utf8Mode::Replace => Box::new(match max_batch_bytes {
                 Some(limit) => LossyOffsets::<i32>::with_max_bytes(limit),
                 None => LossyOffsets::<i32>::new(),
             }),
-        }),
-        (P::BYTE_ARRAY, D::LargeUtf8) => Ok(match utf8 {
-            Utf8Mode::Strict => make.values(match max_batch_bytes {
+        })),
+        (P::BYTE_ARRAY, D::LargeUtf8) => Ok(Some(match utf8 {
+            Utf8Mode::Strict => Box::new(match max_batch_bytes {
                 Some(limit) => Offsets::<i64>::with_max_bytes(true, limit),
                 None => Offsets::<i64>::new(true),
             }),
-            Utf8Mode::Replace => make.values(match max_batch_bytes {
+            Utf8Mode::Replace => Box::new(match max_batch_bytes {
                 Some(limit) => LossyOffsets::<i64>::with_max_bytes(limit),
                 None => LossyOffsets::<i64>::new(),
             }),
-        }),
-        (P::BYTE_ARRAY, D::Binary) => Ok(make.values(match max_batch_bytes {
+        })),
+        (P::BYTE_ARRAY, D::Binary) => Ok(Some(Box::new(match max_batch_bytes {
             Some(limit) => Offsets::<i32>::with_max_bytes(false, limit),
             None => Offsets::<i32>::new(false),
-        })),
-        (P::BYTE_ARRAY, D::LargeBinary) => Ok(make.values(match max_batch_bytes {
+        }))),
+        (P::BYTE_ARRAY, D::LargeBinary) => Ok(Some(Box::new(match max_batch_bytes {
             Some(limit) => Offsets::<i64>::with_max_bytes(false, limit),
             None => Offsets::<i64>::new(false),
-        })),
-        (P::BYTE_ARRAY, D::Utf8View) => Ok(match utf8 {
-            Utf8Mode::Strict => {
-                let pool = make.page_pool();
-                make.values(
-                    match max_batch_bytes {
-                        Some(limit) => Views::with_max_built(true, limit.min(MAX_PAGE_LEN)),
-                        None => Views::new(true),
-                    }
-                    .with_page_pool(pool),
-                )
-            }
-            Utf8Mode::Replace => make.values(match max_batch_bytes {
+        }))),
+        (P::BYTE_ARRAY, D::Utf8View) => Ok(Some(match utf8 {
+            Utf8Mode::Strict => Box::new(
+                match max_batch_bytes {
+                    Some(limit) => Views::with_max_built(true, limit.min(MAX_PAGE_LEN)),
+                    None => Views::new(true),
+                }
+                .with_page_pool(page_pool),
+            ),
+            Utf8Mode::Replace => Box::new(match max_batch_bytes {
                 Some(limit) => LossyViews::with_max_built(limit.min(MAX_PAGE_LEN)),
                 None => LossyViews::new(),
             }),
-        }),
-        (P::BYTE_ARRAY, D::BinaryView) => {
-            let pool = make.page_pool();
-            Ok(make.values(
-                match max_batch_bytes {
-                    Some(limit) => Views::with_max_built(false, limit.min(MAX_PAGE_LEN)),
-                    None => Views::new(false),
-                }
-                .with_page_pool(pool),
-            ))
-        }
+        })),
+        (P::BYTE_ARRAY, D::BinaryView) => Ok(Some(Box::new(
+            match max_batch_bytes {
+                Some(limit) => Views::with_max_built(false, limit.min(MAX_PAGE_LEN)),
+                None => Views::new(false),
+            }
+            .with_page_pool(page_pool),
+        ))),
         (P::BYTE_ARRAY, D::Decimal32(_, _)) => {
             fixed!(ByteDecimal::<i32>::new(what()), Int32)
         }
@@ -1092,10 +986,10 @@ fn select<M: Make>(
         (P::FIXED_LEN_BYTE_ARRAY, D::FixedSizeBinary(w))
             if usize::try_from(*w).ok() == width().ok() =>
         {
-            Ok(make.values(match max_batch_bytes {
+            Ok(Some(Box::new(match max_batch_bytes {
                 Some(limit) => FixedBinary::with_max_bytes(width()?, limit),
                 None => FixedBinary::new(width()?),
-            }))
+            })))
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Float16) if width()? == 2 => {
             fixed!(Native::<u16>::new(), Float16)

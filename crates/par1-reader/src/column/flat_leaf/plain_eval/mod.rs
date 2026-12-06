@@ -30,7 +30,7 @@ use par1_ir::{Bitmap, IrColumn};
 use super::super::bytes::plain_source::{SliceSource, StreamSource};
 use super::super::bytes::{page_supply, skip_plain_bytes_streamed};
 use super::super::page::DataHeader;
-use super::super::value::{PageCtx, ValueDecoder, Values, ViewPackMode, reserve};
+use super::super::value::{PageCtx, ViewPackMode, reserve};
 use super::demand::{PageDemand, PageMask};
 use super::page_decoder::{PageDecoder, PageStage, prepare_stream_levels};
 use super::{FlatLeaf, decide_view_pack_mode};
@@ -84,7 +84,7 @@ impl<'a> PlainEvalConfig<'a> {
     }
 }
 
-impl<F: ValueDecoder> FlatLeaf<F> {
+impl FlatLeaf {
     /// Evaluates one page slice of an open [`PageStage::Decompressing`] page
     /// using [`StreamSource`] and [`PageDemand`].
     fn eval_stream_page(
@@ -398,10 +398,9 @@ impl<F: ValueDecoder> FlatLeaf<F> {
             let page_rows_left = page.rows_left();
             let data_page = page.as_materialized_mut().expect("materialized above");
             let (decoders, buffer) = data_page.pinned.split_mut();
-            let Values::Plain { data, pos } = &mut decoders.values else {
+            let Some((data, pos)) = decoder.plain_mut(decoders.values.as_mut()) else {
                 return Ok(false);
             };
-            let data: &[u8] = data;
             // Guard `u32` view offsets BEFORE advancing `decoders.levels`.
             if matches!(demand.mask, PageMask::All)
                 && cfg.want_empty.is_some()

@@ -11,7 +11,7 @@ use par1_ir::schema::DataType;
 use super::super::bytes::select_plain_views_streamed;
 use super::super::page::DataHeader;
 use super::super::value::{
-    Batch, MAX_RESERVE, PageCtx, SelectCtx, SelectPage, ValueDecoder, ViewPackMode,
+    Batch, DynValueDecoder, MAX_RESERVE, PageCtx, SelectCtx, SelectPage, ViewPackMode,
 };
 use super::demand::{PageDemand, PageMask};
 use super::page_decoder::{PageDecoder, PageStage, prepare_stream_levels, sparse_page_mismatch};
@@ -39,9 +39,9 @@ enum PrefixStreamOutcome {
     clippy::too_many_arguments,
     reason = "internal in-page clustered decode helper reusing caller scratch"
 )]
-fn read_page_clustered<F: ValueDecoder>(
-    page: &mut PageDecoder<F>,
-    decoder: &mut F,
+fn read_page_clustered(
+    page: &mut PageDecoder,
+    decoder: &mut dyn DynValueDecoder,
     scratch: &mut BitBufferBuilder,
     batch: &mut Batch,
     nullable: bool,
@@ -85,13 +85,13 @@ fn read_page_clustered<F: ValueDecoder>(
         for run in runs {
             if run.start > pos {
                 let gap = run.start - pos;
-                decoder.skip(&mut decoders.values, gap)?;
+                decoder.skip(decoders.values.as_mut(), gap)?;
                 *rows_consumed += gap;
                 pos = run.start;
             }
             let run_len = run.end - run.start;
             ctx.rows_left = total_rows - *rows_consumed;
-            let got = decoder.dense(&mut decoders.values, &ctx, run_len)?;
+            let got = decoder.dense(decoders.values.as_mut(), &ctx, run_len)?;
             *rows_consumed += got;
             batch.valid(got);
             pos += got;
@@ -103,7 +103,7 @@ fn read_page_clustered<F: ValueDecoder>(
         if !short_read && pos < span {
             let trail = span - pos;
             if trail < total_rows - *rows_consumed {
-                decoder.skip(&mut decoders.values, trail)?;
+                decoder.skip(decoders.values.as_mut(), trail)?;
             }
             *rows_consumed += trail;
             pos = span;
@@ -128,7 +128,7 @@ fn read_page_clustered<F: ValueDecoder>(
                 .get_mut();
             let dense = decoders.levels.count_max(gap)?;
             if dense > 0 {
-                decoder.skip(&mut decoders.values, dense)?;
+                decoder.skip(decoders.values.as_mut(), dense)?;
             }
             page.advance(gap);
             pos = run.start;
@@ -151,7 +151,7 @@ fn read_page_clustered<F: ValueDecoder>(
                 .get_mut();
             let dense = decoders.levels.count_max(trail)?;
             if dense > 0 {
-                decoder.skip(&mut decoders.values, dense)?;
+                decoder.skip(decoders.values.as_mut(), dense)?;
             }
         }
         page.advance(trail);
@@ -160,7 +160,7 @@ fn read_page_clustered<F: ValueDecoder>(
     Ok((pos, short_read))
 }
 
-impl<F: ValueDecoder> FlatLeaf<F> {
+impl FlatLeaf {
     pub(super) fn read_selected_rows(
         &mut self,
         sel: &WindowSelection,
@@ -541,7 +541,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                     let page = page.as_mut().expect("materialized above");
                     read_page_clustered(
                         page,
-                        decoder,
+                        decoder.as_mut(),
                         scratch,
                         batch,
                         *nullable,
@@ -611,7 +611,7 @@ impl<F: ValueDecoder> FlatLeaf<F> {
                     scratch_keys,
                     batch,
                 };
-                decoder.select_page(&mut decoders.values, &mut select_ctx)?
+                decoder.select_page(decoders.values.as_mut(), &mut select_ctx)?
             };
 
             match outcome {
