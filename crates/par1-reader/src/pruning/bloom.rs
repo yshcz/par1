@@ -11,12 +11,15 @@ use std::collections::HashMap;
 
 use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::RowGroupMetaData;
-use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
+use par1_format::metadata::{ColumnChunkMetaData, FileMetaData, RowGroupMetaData};
+use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{LogicalType, SortOrder, Type as PhysicalType};
 use par1_ir::column::Int256;
 use par1_kernel::bloom::hash_bytes;
 
+use super::StatisticsTrustPolicy;
+use super::stats::stats_in_domain;
+use super::trust::resolve_row_group_stats;
 use crate::filter::ScalarValue;
 use crate::filter::compile::{CompiledColumnPredicate, CompiledFilters, TypedPredicate};
 use crate::metadata::value_types::{F16, is_decimal_column};
@@ -190,10 +193,13 @@ fn scalar_int<T: TryFrom<i128>>(value: &ScalarValue, what: &str) -> Result<T> {
 /// Returns sorted, deduplicated Parquet leaf indices in `rg_meta` that have a
 /// bloom filter recorded and at least one Bloom-eligible active predicate.
 pub(crate) fn bloom_probe_targets(
+    file_meta: &FileMetaData,
     rg_meta: &RowGroupMetaData,
     compiled_filters: &CompiledFilters,
     skip_filter: &[bool],
+    policy: StatisticsTrustPolicy,
 ) -> Vec<usize> {
+    let schema = &file_meta.schema_descr;
     let mut leaves = Vec::new();
     let mut consider = |pred: &CompiledColumnPredicate| {
         let leaf = pred.target.leaf;
@@ -203,8 +209,10 @@ pub(crate) fn bloom_probe_targets(
         if chunk.bloom_filter_offset.is_none() {
             return;
         }
-        let null_count = chunk.statistics.as_ref().and_then(|s| s.null_count());
-        if is_bloom_eligible(pred, null_count) {
+        let Some(descr) = schema.columns().get(leaf) else {
+            return;
+        };
+        if is_bloom_eligible(pred, file_meta, leaf, descr, chunk, policy) {
             leaves.push(leaf);
         }
     };
@@ -230,23 +238,24 @@ pub(crate) fn bloom_probe_targets(
 /// excludes the row group only when ALL candidates (and equivalent `±0.0`
 /// encodings) miss.
 pub(crate) fn eval_bloom_filters(
+    file_meta: &FileMetaData,
     rg_meta: &RowGroupMetaData,
-    schema: &SchemaDescriptor,
     compiled_filters: &CompiledFilters,
     skip_filter: &[bool],
     filters_by_leaf: &HashMap<usize, Sbbf>,
+    policy: StatisticsTrustPolicy,
 ) -> BloomPruningResult {
     if filters_by_leaf.is_empty() {
         return BloomPruningResult::Keep;
     }
 
     for pred in compiled_filters.merged_static(skip_filter) {
-        if probe_compiled_excluded(rg_meta, schema, filters_by_leaf, &pred) {
+        if probe_compiled_excluded(file_meta, rg_meta, filters_by_leaf, &pred, policy) {
             return BloomPruningResult::Excluded;
         }
     }
     for pred in compiled_filters.dynamic_snapshots(skip_filter) {
-        if probe_compiled_excluded(rg_meta, schema, filters_by_leaf, &pred) {
+        if probe_compiled_excluded(file_meta, rg_meta, filters_by_leaf, &pred, policy) {
             return BloomPruningResult::DynamicExcluded;
         }
     }
@@ -255,10 +264,11 @@ pub(crate) fn eval_bloom_filters(
 }
 
 fn probe_compiled_excluded(
+    file_meta: &FileMetaData,
     rg_meta: &RowGroupMetaData,
-    schema: &SchemaDescriptor,
     filters_by_leaf: &HashMap<usize, Sbbf>,
     pred: &CompiledColumnPredicate,
+    policy: StatisticsTrustPolicy,
 ) -> bool {
     let leaf = pred.target.leaf;
     let Some(sbbf) = filters_by_leaf.get(&leaf) else {
@@ -267,38 +277,44 @@ fn probe_compiled_excluded(
     let Some(chunk) = rg_meta.columns.get(leaf) else {
         return false;
     };
-    let Some(descr) = schema.columns().get(leaf) else {
+    let Some(descr) = file_meta.schema_descr.columns().get(leaf) else {
         return false;
     };
-    let null_count = chunk.statistics.as_ref().and_then(|s| s.null_count());
-    if !is_bloom_eligible(pred, null_count) {
+    if !is_bloom_eligible(pred, file_meta, leaf, descr, chunk, policy) {
         return false;
     }
     !eval_bloom_predicate_any_hit(sbbf, descr, &pred.predicate)
 }
 
 /// Whether `pred` is eligible for bloom filter pruning given the chunk's
-/// `null_count`.
-fn is_bloom_eligible(pred: &CompiledColumnPredicate, null_count: Option<u64>) -> bool {
+/// metadata and trusted row-group statistics.
+fn is_bloom_eligible(
+    pred: &CompiledColumnPredicate,
+    file_meta: &FileMetaData,
+    leaf: usize,
+    descr: &ColumnDescriptor,
+    chunk: &ColumnChunkMetaData,
+    policy: StatisticsTrustPolicy,
+) -> bool {
     if !pred.capabilities.can_prune_bloom {
         return false;
     }
     // If NULL passes the predicate, a Bloom miss on non-NULL values cannot
     // exclude the row group unless null_count is proven 0.
+    let null_count = chunk.statistics.as_ref().and_then(|s| s.null_count());
     if pred.passes_null() && null_count != Some(0) {
         return false;
     }
-    // A narrow integer is stored widened and a boolean has no filter: an
-    // `Eq` or `In` of either is never probed.
-    let probed = !matches!(
-        pred.predicate,
-        TypedPredicate::Bool(_)
-            | TypedPredicate::Int8(_)
-            | TypedPredicate::Int16(_)
-            | TypedPredicate::UInt8(_)
-            | TypedPredicate::UInt16(_)
-    );
-    probed
+    // Narrow-integer targets backed by INT32 require trusted row-group stats
+    // proving every stored physical value lies inside the target domain so no
+    // wrapped preimage can hide in the row group.
+    if let Some(guard) = pred.capabilities.domain_guard {
+        let resolved = resolve_row_group_stats(file_meta, leaf, descr, chunk, policy);
+        if !stats_in_domain(&resolved, guard) {
+            return false;
+        }
+    }
+    !matches!(pred.predicate, TypedPredicate::Bool(_))
         && pred
             .predicate
             .point_count()
@@ -321,10 +337,34 @@ fn eval_bloom_predicate_any_hit(
     let type_length = descr.type_length();
     let decimal = |v: Int256| probe_decimal(sbbf, phys, type_length, v);
     match pred {
+        TypedPredicate::Int8(p) => {
+            phys != PhysicalType::INT32
+                || any(p.points(), |&v| {
+                    probe_bytes(sbbf, &i32::from(v).to_le_bytes())
+                })
+        }
+        TypedPredicate::Int16(p) => {
+            phys != PhysicalType::INT32
+                || any(p.points(), |&v| {
+                    probe_bytes(sbbf, &i32::from(v).to_le_bytes())
+                })
+        }
         TypedPredicate::Int32(p) | TypedPredicate::Date64FromDays(p) => {
             phys != PhysicalType::INT32 || any(p.points(), |v| probe_bytes(sbbf, &v.to_le_bytes()))
         }
         TypedPredicate::Int64(p) => any(p.points(), |&v| probe_int64_physical(sbbf, phys, v)),
+        TypedPredicate::UInt8(p) => {
+            phys != PhysicalType::INT32
+                || any(p.points(), |&v| {
+                    probe_bytes(sbbf, &u32::from(v).to_le_bytes())
+                })
+        }
+        TypedPredicate::UInt16(p) => {
+            phys != PhysicalType::INT32
+                || any(p.points(), |&v| {
+                    probe_bytes(sbbf, &u32::from(v).to_le_bytes())
+                })
+        }
         TypedPredicate::UInt32(p) => {
             phys != PhysicalType::INT32 || any(p.points(), |v| probe_bytes(sbbf, &v.to_le_bytes()))
         }
@@ -343,8 +383,7 @@ fn eval_bloom_predicate_any_hit(
         TypedPredicate::Decimal128(p) => any(p.points(), |&v| decimal(Int256::from_i128(v))),
         TypedPredicate::Decimal256(p) => any(p.points(), |&v| decimal(v)),
         TypedPredicate::Bytes(p) => any(p.points(), |b| probe_bytes(sbbf, b.as_ref())),
-        // Narrow ints have `can_prune_bloom == false` due to wrapping; any
-        // unexpected variant conservatively reports hit (`true`).
+        // Any unexpected variant conservatively reports hit (`true`).
         _ => true,
     }
 }

@@ -93,6 +93,11 @@ pub(crate) struct PruningCapabilities {
     pub(crate) can_prune_stats_eq: bool,
     /// Whether Bloom filter (`Sbbf`) pruning is sound for this predicate.
     pub(crate) can_prune_bloom: bool,
+    /// Optional inclusive physical `INT32` domain `[lo, hi]` required on a
+    /// row group or page's trusted `(min, max)` statistics before pruning is
+    /// sound (used for `INT32 -> Int8/Int16/UInt8/UInt16` narrowing targets so
+    /// out-of-range wrapping values never cause false exclusions).
+    pub(crate) domain_guard: Option<(i32, i32)>,
 }
 
 impl PruningCapabilities {
@@ -101,14 +106,25 @@ impl PruningCapabilities {
         can_prune_stats_order: false,
         can_prune_stats_eq: false,
         can_prune_bloom: false,
+        domain_guard: None,
     };
 
     /// Intersects two capability sets conservatively.
     pub(crate) const fn intersect(self, other: Self) -> Self {
+        let domain_guard = match (self.domain_guard, other.domain_guard) {
+            (Some((a0, a1)), Some((b0, b1))) => {
+                let lo = if a0 > b0 { a0 } else { b0 };
+                let hi = if a1 < b1 { a1 } else { b1 };
+                Some((lo, hi))
+            }
+            (Some(g), None) | (None, Some(g)) => Some(g),
+            (None, None) => None,
+        };
         Self {
             can_prune_stats_order: self.can_prune_stats_order && other.can_prune_stats_order,
             can_prune_stats_eq: self.can_prune_stats_eq && other.can_prune_stats_eq,
             can_prune_bloom: self.can_prune_bloom && other.can_prune_bloom,
+            domain_guard,
         }
     }
 }

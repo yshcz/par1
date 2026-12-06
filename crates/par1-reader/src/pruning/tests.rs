@@ -2503,16 +2503,23 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         false,
     );
     assert_eq!(
-        super::bloom::bloom_probe_targets(&parquet.row_groups[0], &in_partial, &[false]),
+        super::bloom::bloom_probe_targets(
+            &parquet.file_metadata,
+            &parquet.row_groups[0],
+            &in_partial,
+            &[false],
+            StatisticsTrustPolicy::SpecCompliant,
+        ),
         vec![0]
     );
     assert_eq!(
         super::bloom::eval_bloom_filters(
+            &parquet.file_metadata,
             &parquet.row_groups[0],
-            &schema,
             &in_partial,
             &[false],
             &by_leaf,
+            StatisticsTrustPolicy::SpecCompliant,
         ),
         super::bloom::BloomPruningResult::Keep
     );
@@ -2532,25 +2539,34 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::eval_bloom_filters(
+            &parquet.file_metadata,
             &parquet.row_groups[0],
-            &schema,
             &in_all_miss,
             &[false],
             &by_leaf,
+            StatisticsTrustPolicy::SpecCompliant,
         ),
         super::bloom::BloomPruningResult::Excluded
     );
     // Skipped (AllMatched) filter neither requests a Bloom probe nor excludes.
     assert!(
-        super::bloom::bloom_probe_targets(&parquet.row_groups[0], &in_all_miss, &[true]).is_empty()
+        super::bloom::bloom_probe_targets(
+            &parquet.file_metadata,
+            &parquet.row_groups[0],
+            &in_all_miss,
+            &[true],
+            StatisticsTrustPolicy::SpecCompliant,
+        )
+        .is_empty()
     );
     assert_eq!(
         super::bloom::eval_bloom_filters(
+            &parquet.file_metadata,
             &parquet.row_groups[0],
-            &schema,
             &in_all_miss,
             &[true],
             &by_leaf,
+            StatisticsTrustPolicy::SpecCompliant,
         ),
         super::bloom::BloomPruningResult::Keep
     );
@@ -2567,30 +2583,38 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::eval_bloom_filters(
+            &parquet.file_metadata,
             &parquet.row_groups[0],
-            &schema,
             &eq_null_allowed,
             &[false],
             &by_leaf,
+            StatisticsTrustPolicy::SpecCompliant,
         ),
         super::bloom::BloomPruningResult::Excluded
     );
     assert!(
-        super::bloom::bloom_probe_targets(&parquet.row_groups[1], &eq_null_allowed, &[false])
-            .is_empty()
+        super::bloom::bloom_probe_targets(
+            &parquet.file_metadata,
+            &parquet.row_groups[1],
+            &eq_null_allowed,
+            &[false],
+            StatisticsTrustPolicy::SpecCompliant,
+        )
+        .is_empty()
     );
     assert_eq!(
         super::bloom::eval_bloom_filters(
+            &parquet.file_metadata,
             &parquet.row_groups[1],
-            &schema,
             &eq_null_allowed,
             &[false],
             &by_leaf,
+            StatisticsTrustPolicy::SpecCompliant,
         ),
         super::bloom::BloomPruningResult::Keep
     );
 
-    // 4) Excluded types (wrapping UINT_8, variable BYTE_ARRAY DECIMAL, BOOLEAN) -> NEVER probed or excluded!
+    // 4) Excluded types (UINT_8 without min/max domain proof, variable BYTE_ARRAY DECIMAL, BOOLEAN) -> NEVER probed or excluded!
     let excluded_filters = compile_for_meta(
         &meta,
         &[
@@ -2614,19 +2638,22 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert!(
         super::bloom::bloom_probe_targets(
+            &parquet.file_metadata,
             &parquet.row_groups[0],
             &excluded_filters,
-            &[false, false, false]
+            &[false, false, false],
+            StatisticsTrustPolicy::SpecCompliant,
         )
         .is_empty()
     );
     assert_eq!(
         super::bloom::eval_bloom_filters(
+            &parquet.file_metadata,
             &parquet.row_groups[0],
-            &schema,
             &excluded_filters,
             &[false, false, false],
             &by_leaf,
+            StatisticsTrustPolicy::SpecCompliant,
         ),
         super::bloom::BloomPruningResult::Keep
     );
@@ -2643,16 +2670,23 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         false,
     );
     assert!(
-        super::bloom::bloom_probe_targets(&parquet.row_groups[0], &large_in_compiled, &[false])
-            .is_empty()
+        super::bloom::bloom_probe_targets(
+            &parquet.file_metadata,
+            &parquet.row_groups[0],
+            &large_in_compiled,
+            &[false],
+            StatisticsTrustPolicy::SpecCompliant,
+        )
+        .is_empty()
     );
     assert_eq!(
         super::bloom::eval_bloom_filters(
+            &parquet.file_metadata,
             &parquet.row_groups[0],
-            &schema,
             &large_in_compiled,
             &[false],
             &by_leaf,
+            StatisticsTrustPolicy::SpecCompliant,
         ),
         super::bloom::BloomPruningResult::Keep
     );
@@ -2670,11 +2704,12 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::eval_bloom_filters(
+            &parquet.file_metadata,
             &parquet.row_groups[0],
-            &schema,
             &dyn_compiled,
             &[false],
             &by_leaf,
+            StatisticsTrustPolicy::SpecCompliant,
         ),
         super::bloom::BloomPruningResult::DynamicExcluded
     );
@@ -2732,11 +2767,12 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::eval_bloom_filters(
+            &ts_parquet.file_metadata,
             &ts_parquet.row_groups[0],
-            &ts_schema,
             &ts_hit,
             &[false],
             &ts_by_leaf,
+            StatisticsTrustPolicy::SpecCompliant,
         ),
         super::bloom::BloomPruningResult::Keep
     );
@@ -2753,11 +2789,12 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::eval_bloom_filters(
+            &ts_parquet.file_metadata,
             &ts_parquet.row_groups[0],
-            &ts_schema,
             &ts_miss,
             &[false],
             &ts_by_leaf,
+            StatisticsTrustPolicy::SpecCompliant,
         ),
         super::bloom::BloomPruningResult::Excluded
     );
@@ -2777,11 +2814,12 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::eval_bloom_filters(
+            &ts_parquet.file_metadata,
             &ts_parquet.row_groups[0],
-            &ts_schema,
             &ts_oob,
             &[false],
             &ts_by_leaf,
+            StatisticsTrustPolicy::SpecCompliant,
         ),
         super::bloom::BloomPruningResult::Excluded
     );
@@ -4342,6 +4380,581 @@ fn page_index_boundary_order_randomized_differential() {
                 false,
                 true,
                 None,
+            );
+        }
+    }
+}
+
+#[test]
+fn narrow_int_domain_proven_stats_page_index_and_bloom() {
+    use par1_format::bloom_filter::Sbbf;
+    use par1_kernel::bloom::hash_bytes;
+
+    struct NarrowSpec {
+        name: &'static str,
+        bit_width: i8,
+        is_signed: bool,
+        converted: ConvertedType,
+        dom_lo: i32,
+        dom_hi: i32,
+        in_lo: i32,
+        in_hi: i32,
+        present: i32,
+        absent_low: i32,
+        absent_high: i32,
+        oob_high_u32: u32,
+        oob_low_raw: i32,
+    }
+
+    let specs = [
+        NarrowSpec {
+            name: "i8",
+            bit_width: 8,
+            is_signed: true,
+            converted: ConvertedType::INT_8,
+            dom_lo: i32::from(i8::MIN),
+            dom_hi: i32::from(i8::MAX),
+            in_lo: -50,
+            in_hi: 50,
+            present: -12,
+            absent_low: -100,
+            absent_high: 100,
+            oob_high_u32: 128,
+            oob_low_raw: -129,
+        },
+        NarrowSpec {
+            name: "i16",
+            bit_width: 16,
+            is_signed: true,
+            converted: ConvertedType::INT_16,
+            dom_lo: i32::from(i16::MIN),
+            dom_hi: i32::from(i16::MAX),
+            in_lo: -5_000,
+            in_hi: 5_000,
+            present: -1_234,
+            absent_low: -20_000,
+            absent_high: 20_000,
+            oob_high_u32: 32_768,
+            oob_low_raw: -32_769,
+        },
+        NarrowSpec {
+            name: "u8",
+            bit_width: 8,
+            is_signed: false,
+            converted: ConvertedType::UINT_8,
+            dom_lo: 0,
+            dom_hi: i32::from(u8::MAX),
+            in_lo: 20,
+            in_hi: 200,
+            present: 150,
+            absent_low: 5,
+            absent_high: 240,
+            oob_high_u32: 256,
+            oob_low_raw: -1, // 0xFFFF_FFFF -> u32::MAX > 255
+        },
+        NarrowSpec {
+            name: "u16",
+            bit_width: 16,
+            is_signed: false,
+            converted: ConvertedType::UINT_16,
+            dom_lo: 0,
+            dom_hi: i32::from(u16::MAX),
+            in_lo: 1_000,
+            in_hi: 50_000,
+            present: 42_000,
+            absent_low: 100,
+            absent_high: 60_000,
+            oob_high_u32: 65_536,
+            oob_low_raw: -1, // 0xFFFF_FFFF -> u32::MAX > 65535
+        },
+    ];
+
+    let stat_val = |is_signed: bool, v: i32| -> StatValue {
+        if is_signed {
+            StatValue::from(v)
+        } else {
+            StatValue::from(v as u32)
+        }
+    };
+    let stat_bytes = |is_signed: bool, v: i32| -> Vec<u8> {
+        if is_signed {
+            v.to_le_bytes().to_vec()
+        } else {
+            (v as u32).to_le_bytes().to_vec()
+        }
+    };
+
+    for s in &specs {
+        let schema = schema_with_fields(vec![prim_field(
+            s.name,
+            PhysicalType::INT32,
+            Some(LogicalType::Integer(IntType {
+                bit_width: s.bit_width,
+                is_signed: s.is_signed,
+            })),
+            Some(s.converted),
+            None,
+            None,
+        )]);
+        let orders = FileMetaData::column_orders_for(&schema);
+
+        // 1. Row-group stats: in-domain proves AllExcluded / AllMatched / Partial.
+        let in_dom_stats = Statistics::new(
+            Some(stat_val(s.is_signed, s.in_lo)),
+            Some(stat_val(s.is_signed, s.in_hi)),
+        )
+        .with_null_count(Some(0));
+        let singleton_stats = Statistics::new(
+            Some(stat_val(s.is_signed, s.present)),
+            Some(stat_val(s.is_signed, s.present)),
+        )
+        .with_null_count(Some(0));
+        let oob_high_stats = Statistics::new(
+            Some(stat_val(s.is_signed, s.in_lo)),
+            Some(StatValue::from(s.oob_high_u32)),
+        )
+        .with_null_count(Some(0));
+        let oob_low_stats = if s.is_signed {
+            Statistics::new(
+                Some(StatValue::from(s.oob_low_raw)),
+                Some(StatValue::from(s.in_hi)),
+            )
+        } else {
+            // Under UNSIGNED order, -1i32 (u32::MAX) is the maximum.
+            Statistics::new(
+                Some(StatValue::from(s.in_lo as u32)),
+                Some(StatValue::from(s.oob_low_raw as u32)),
+            )
+        }
+        .with_null_count(Some(0));
+        let one_sided_min =
+            Statistics::new(Some(stat_val(s.is_signed, s.in_lo)), None).with_null_count(Some(0));
+        let one_sided_max =
+            Statistics::new(None, Some(stat_val(s.is_signed, s.in_hi))).with_null_count(Some(0));
+
+        let mut rg_in = single_col_rg(10, Some(in_dom_stats));
+        rg_in.columns[0].bloom_filter_offset = Some(64);
+        let rg_single = single_col_rg(10, Some(singleton_stats));
+        let mut rg_oob_hi = single_col_rg(10, Some(oob_high_stats));
+        rg_oob_hi.columns[0].bloom_filter_offset = Some(64);
+        let mut rg_oob_lo = single_col_rg(10, Some(oob_low_stats));
+        rg_oob_lo.columns[0].bloom_filter_offset = Some(64);
+        let mut rg_one_min = single_col_rg(10, Some(one_sided_min));
+        rg_one_min.columns[0].bloom_filter_offset = Some(64);
+        let mut rg_one_max = single_col_rg(10, Some(one_sided_max));
+        rg_one_max.columns[0].bloom_filter_offset = Some(64);
+
+        let meta = make_reader_metadata(
+            Arc::clone(&schema),
+            Some("par1"),
+            Some(orders.clone()),
+            vec![
+                rg_in, rg_single, rg_oob_hi, rg_oob_lo, rg_one_min, rg_one_max,
+            ],
+            SchemaOptions::default(),
+        );
+
+        let eval_rg = |rg: usize, pred: ColumnPredicate| {
+            eval_single_predicate(
+                &meta,
+                rg,
+                pred,
+                false,
+                false,
+                StatisticsTrustPolicy::SpecCompliant,
+            )
+        };
+
+        // Conforming RG 0: Eq, NotEq, Range, In, NotIn all prune accurately.
+        assert_eq!(
+            eval_rg(0, ColumnPredicate::Eq(ScalarValue::Int32(s.absent_low))),
+            PruningResult::AllExcluded,
+            "{} Eq low miss",
+            s.name
+        );
+        assert_eq!(
+            eval_rg(0, ColumnPredicate::Eq(ScalarValue::Int32(s.absent_high))),
+            PruningResult::AllExcluded,
+            "{} Eq high miss",
+            s.name
+        );
+        assert_eq!(
+            eval_rg(0, ColumnPredicate::NotEq(ScalarValue::Int32(s.absent_high))),
+            PruningResult::AllMatched,
+            "{} NotEq miss -> AllMatched",
+            s.name
+        );
+        assert_eq!(
+            eval_rg(
+                0,
+                ColumnPredicate::Range {
+                    lower: Some((ScalarValue::Int32(s.dom_lo), true)),
+                    upper: Some((ScalarValue::Int32(s.dom_hi), true)),
+                }
+            ),
+            PruningResult::AllMatched,
+            "{} full-domain Range -> AllMatched",
+            s.name
+        );
+        assert_eq!(
+            eval_rg(
+                0,
+                ColumnPredicate::Range {
+                    lower: Some((ScalarValue::Int32(s.absent_high), true)),
+                    upper: None,
+                }
+            ),
+            PruningResult::AllExcluded,
+            "{} high Range -> AllExcluded",
+            s.name
+        );
+        assert_eq!(
+            eval_rg(
+                0,
+                ColumnPredicate::In(Arc::from([
+                    ScalarValue::Int32(s.absent_low),
+                    ScalarValue::Int32(s.absent_high),
+                ]))
+            ),
+            PruningResult::AllExcluded,
+            "{} In miss -> AllExcluded",
+            s.name
+        );
+        assert_eq!(
+            eval_rg(
+                0,
+                ColumnPredicate::NotIn(Arc::from([
+                    ScalarValue::Int32(s.absent_low),
+                    ScalarValue::Int32(s.absent_high),
+                ]))
+            ),
+            PruningResult::AllMatched,
+            "{} NotIn miss -> AllMatched",
+            s.name
+        );
+
+        // Conforming singleton RG 1: Eq == present -> AllMatched, NotEq == present -> AllExcluded.
+        assert_eq!(
+            eval_rg(1, ColumnPredicate::Eq(ScalarValue::Int32(s.present))),
+            PruningResult::AllMatched,
+            "{} singleton Eq -> AllMatched",
+            s.name
+        );
+        assert_eq!(
+            eval_rg(1, ColumnPredicate::NotEq(ScalarValue::Int32(s.present))),
+            PruningResult::AllExcluded,
+            "{} singleton NotEq -> AllExcluded",
+            s.name
+        );
+
+        // Adversarial out-of-domain & one-sided RGs (2, 3, 4, 5): MUST ALWAYS stay Partial!
+        for bad_rg in [2usize, 3, 4, 5] {
+            for pred in [
+                ColumnPredicate::Eq(ScalarValue::Int32(s.absent_low)),
+                ColumnPredicate::Eq(ScalarValue::Int32(s.absent_high)),
+                ColumnPredicate::NotEq(ScalarValue::Int32(s.absent_high)),
+                ColumnPredicate::Range {
+                    lower: Some((ScalarValue::Int32(s.absent_high), true)),
+                    upper: None,
+                },
+                ColumnPredicate::In(Arc::from([
+                    ScalarValue::Int32(s.absent_low),
+                    ScalarValue::Int32(s.absent_high),
+                ])),
+            ] {
+                assert_eq!(
+                    eval_rg(bad_rg, pred.clone()),
+                    PruningResult::Partial,
+                    "{} rg={bad_rg} must stay Partial for {pred:?}",
+                    s.name
+                );
+            }
+        }
+
+        // 2. ColumnIndex + BoundaryOrder: ASCENDING, DESCENDING, and mixed-domain fallback.
+        let p_ranges_asc = [
+            (s.dom_lo, s.in_lo - 1),
+            (s.in_lo, s.present),
+            (s.present + 1, s.in_hi),
+            (s.in_hi + 1, s.dom_hi),
+        ];
+        let col_order = if s.is_signed {
+            ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)
+        } else {
+            ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)
+        };
+        for order in [BoundaryOrder::ASCENDING, BoundaryOrder::DESCENDING] {
+            let mut ranges = p_ranges_asc.to_vec();
+            if order == BoundaryOrder::DESCENDING {
+                ranges.reverse();
+            }
+            let page_specs: Vec<PageSpec> = ranges
+                .iter()
+                .map(|&(lo, hi)| PageSpec {
+                    null_page: false,
+                    min: stat_bytes(s.is_signed, lo),
+                    max: stat_bytes(s.is_signed, hi),
+                    null_count: Some(0),
+                    nan_count: None,
+                    rows: 10,
+                })
+                .collect();
+            let (pi_meta, ci, voi) = build_single_leaf_page_index_meta(
+                prim_field(
+                    s.name,
+                    PhysicalType::INT32,
+                    Some(LogicalType::Integer(IntType {
+                        bit_width: s.bit_width,
+                        is_signed: s.is_signed,
+                    })),
+                    Some(s.converted),
+                    None,
+                    None,
+                ),
+                col_order,
+                SchemaOptions::default(),
+                order,
+                &page_specs,
+            );
+            for pred in [
+                ColumnPredicate::Eq(ScalarValue::Int32(s.present)),
+                ColumnPredicate::Range {
+                    lower: Some((ScalarValue::Int32(s.in_lo), true)),
+                    upper: Some((ScalarValue::Int32(s.in_hi), true)),
+                },
+                ColumnPredicate::In(Arc::from([
+                    ScalarValue::Int32(s.dom_lo),
+                    ScalarValue::Int32(s.dom_hi),
+                ])),
+            ] {
+                let filters = [Filter::Column {
+                    target: ColumnTarget::Name(s.name.into()),
+                    predicate: pred.clone(),
+                    null_allowed: false,
+                }];
+                assert_bsearch_matches_linear(
+                    &pi_meta,
+                    &voi,
+                    &ci,
+                    &filters,
+                    &[],
+                    false,
+                    true,
+                    Some(true),
+                );
+                let compiled = compile_for_meta(&pi_meta, &filters, false);
+                let res = super::page_index::eval_page_index(
+                    &pi_meta,
+                    0,
+                    &compiled,
+                    &[false],
+                    None,
+                    false,
+                );
+                let super::page_index::PageIndexPruning::Selection {
+                    selection,
+                    pages_skipped,
+                } = res
+                else {
+                    panic!("{} {order:?} {pred:?} expected Selection", s.name);
+                };
+                assert!(
+                    pages_skipped >= 2 && selection.selected_rows() < 40,
+                    "{} {order:?} {pred:?} should prune at least two pages (skipped={pages_skipped}, rows={})",
+                    s.name,
+                    selection.selected_rows()
+                );
+            }
+        }
+
+        // Mixed-domain ColumnIndex: pages 0..3 are in-domain, page 3 has out-of-domain max.
+        // Binary search must bail out (`Some(false)`), while linear fallback still prunes
+        // non-matching in-domain pages 0 & 2 and keeps pages 1 & 3!
+        let mixed_specs = [
+            PageSpec {
+                null_page: false,
+                min: stat_bytes(s.is_signed, s.dom_lo),
+                max: stat_bytes(s.is_signed, s.in_lo - 1),
+                null_count: Some(0),
+                nan_count: None,
+                rows: 10,
+            },
+            PageSpec {
+                null_page: false,
+                min: stat_bytes(s.is_signed, s.in_lo),
+                max: stat_bytes(s.is_signed, s.present),
+                null_count: Some(0),
+                nan_count: None,
+                rows: 10,
+            },
+            PageSpec {
+                null_page: false,
+                min: stat_bytes(s.is_signed, s.present + 1),
+                max: stat_bytes(s.is_signed, s.in_hi),
+                null_count: Some(0),
+                nan_count: None,
+                rows: 10,
+            },
+            PageSpec {
+                null_page: false,
+                min: stat_bytes(s.is_signed, s.in_hi + 1),
+                max: s.oob_high_u32.to_le_bytes().to_vec(),
+                null_count: Some(0),
+                nan_count: None,
+                rows: 10,
+            },
+        ];
+        let (mixed_meta, mixed_ci, mixed_voi) = build_single_leaf_page_index_meta(
+            prim_field(
+                s.name,
+                PhysicalType::INT32,
+                Some(LogicalType::Integer(IntType {
+                    bit_width: s.bit_width,
+                    is_signed: s.is_signed,
+                })),
+                Some(s.converted),
+                None,
+                None,
+            ),
+            col_order,
+            SchemaOptions::default(),
+            BoundaryOrder::ASCENDING,
+            &mixed_specs,
+        );
+        let eq_present_filters = [Filter::Column {
+            target: ColumnTarget::Name(s.name.into()),
+            predicate: ColumnPredicate::Eq(ScalarValue::Int32(s.present)),
+            null_allowed: false,
+        }];
+        assert_bsearch_matches_linear(
+            &mixed_meta,
+            &mixed_voi,
+            &mixed_ci,
+            &eq_present_filters,
+            &[],
+            false,
+            true,
+            Some(false),
+        );
+        let eq_present_compiled = compile_for_meta(&mixed_meta, &eq_present_filters, false);
+        let super::page_index::PageIndexPruning::Selection {
+            selection: mixed_sel,
+            pages_skipped,
+        } = super::page_index::eval_page_index(
+            &mixed_meta,
+            0,
+            &eq_present_compiled,
+            &[false],
+            None,
+            false,
+        )
+        else {
+            panic!("{} mixed-domain expected Selection", s.name);
+        };
+        assert_eq!(pages_skipped, 2, "{} pages 0 and 2 pruned", s.name);
+        assert_eq!(
+            mixed_sel,
+            crate::selection::RowSelection::from_ranges(40, [10..20, 30..40]),
+            "{} mixed-domain linear fallback must prune pages 0,2 and keep 1,3",
+            s.name
+        );
+
+        let parquet = meta.parquet_metadata();
+
+        // 3. Bloom filter pruning: in-domain probes & excludes on miss, keeps on hit;
+        //    out-of-domain / one-sided RGs never probe and always keep!
+        let mut sbbf = Sbbf::new_with_ndv_fpp(100, 0.001).unwrap();
+        sbbf.insert_hash(hash_bytes(&stat_bytes(s.is_signed, s.present)));
+        let mut by_leaf = HashMap::new();
+        by_leaf.insert(0, sbbf);
+
+        let bloom_hit = compile_for_meta(
+            &meta,
+            &[Filter::Column {
+                target: ColumnTarget::Name(s.name.into()),
+                predicate: ColumnPredicate::Eq(ScalarValue::Int32(s.present)),
+                null_allowed: false,
+            }],
+            false,
+        );
+        let bloom_miss = compile_for_meta(
+            &meta,
+            &[Filter::Column {
+                target: ColumnTarget::Name(s.name.into()),
+                predicate: ColumnPredicate::In(Arc::from([
+                    ScalarValue::Int32(s.in_lo + 1),
+                    ScalarValue::Int32(s.in_hi - 1),
+                ])),
+                null_allowed: false,
+            }],
+            false,
+        );
+
+        assert_eq!(
+            super::bloom::bloom_probe_targets(
+                &parquet.file_metadata,
+                &parquet.row_groups[0],
+                &bloom_miss,
+                &[false],
+                StatisticsTrustPolicy::SpecCompliant,
+            ),
+            vec![0],
+            "{} in-domain RG must be Bloom-eligible",
+            s.name
+        );
+        assert_eq!(
+            super::bloom::eval_bloom_filters(
+                &parquet.file_metadata,
+                &parquet.row_groups[0],
+                &bloom_hit,
+                &[false],
+                &by_leaf,
+                StatisticsTrustPolicy::SpecCompliant,
+            ),
+            super::bloom::BloomPruningResult::Keep,
+            "{} present value must hit Bloom",
+            s.name
+        );
+        assert_eq!(
+            super::bloom::eval_bloom_filters(
+                &parquet.file_metadata,
+                &parquet.row_groups[0],
+                &bloom_miss,
+                &[false],
+                &by_leaf,
+                StatisticsTrustPolicy::SpecCompliant,
+            ),
+            super::bloom::BloomPruningResult::Excluded,
+            "{} absent values in domain-proven RG must be Excluded by Bloom",
+            s.name
+        );
+
+        // Out-of-domain and one-sided RGs (2, 3, 4, 5): NEVER probed and ALWAYS Keep!
+        for bad_rg in [2usize, 3, 4, 5] {
+            assert!(
+                super::bloom::bloom_probe_targets(
+                    &parquet.file_metadata,
+                    &parquet.row_groups[bad_rg],
+                    &bloom_miss,
+                    &[false],
+                    StatisticsTrustPolicy::SpecCompliant,
+                )
+                .is_empty(),
+                "{} bad_rg={bad_rg} must not be Bloom-probed",
+                s.name
+            );
+            assert_eq!(
+                super::bloom::eval_bloom_filters(
+                    &parquet.file_metadata,
+                    &parquet.row_groups[bad_rg],
+                    &bloom_miss,
+                    &[false],
+                    &by_leaf,
+                    StatisticsTrustPolicy::SpecCompliant,
+                ),
+                super::bloom::BloomPruningResult::Keep,
+                "{} bad_rg={bad_rg} must not be excluded by Bloom",
+                s.name
             );
         }
     }

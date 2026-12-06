@@ -290,15 +290,20 @@ fn compute_capabilities(
     }
 
     // Narrow integers backed by INT32 wrap out-of-range stored values to their
-    // low bits (e.g. INT32 256 -> UInt8 0), so preimages are not unique.
-    let is_wrapping_narrow_int = physical == PhysicalType::INT32
-        && matches!(
-            val_ty,
-            DataType::Int8 | DataType::Int16 | DataType::UInt8 | DataType::UInt16
-        );
-    if is_wrapping_narrow_int {
-        return PruningCapabilities::NONE;
-    }
+    // low bits (e.g. INT32 256 -> UInt8 0). Pruning is sound iff the row group
+    // or page's trusted `(min, max)` statistics prove every stored value lies
+    // inside the target's exact domain `[lo, hi]`.
+    let domain_guard = if physical == PhysicalType::INT32 {
+        match val_ty {
+            DataType::Int8 => Some((i32::from(i8::MIN), i32::from(i8::MAX))),
+            DataType::Int16 => Some((i32::from(i16::MIN), i32::from(i16::MAX))),
+            DataType::UInt8 => Some((0, i32::from(u8::MAX))),
+            DataType::UInt16 => Some((0, i32::from(u16::MAX))),
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     let is_utf8_replace = utf8_replace
         && matches!(
@@ -366,6 +371,7 @@ fn compute_capabilities(
         can_prune_stats_order,
         can_prune_stats_eq,
         can_prune_bloom,
+        domain_guard,
     }
 }
 

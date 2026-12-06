@@ -1463,11 +1463,12 @@ impl FileDecoder {
                     let parquet = self.metadata.parquet_metadata();
                     let rg_meta = &parquet.row_groups[row_group];
                     let res = eval_bloom_filters(
+                        &parquet.file_metadata,
                         rg_meta,
-                        &parquet.file_metadata.schema_descr,
                         &active_filters.compiled,
                         &active_filters.skip_filter,
                         &by_leaf,
+                        StatisticsTrustPolicy::SpecCompliant,
                     );
                     match res {
                         BloomPruningResult::Excluded => {
@@ -1610,8 +1611,15 @@ impl FileDecoder {
             if self.settings.pruning.bloom_filters
                 && let Some(af) = &active_filters
             {
-                let rg_meta = &self.metadata.parquet_metadata().row_groups[row_group];
-                let bloom_leaves = bloom_probe_targets(rg_meta, &af.compiled, &af.skip_filter);
+                let parquet = self.metadata.parquet_metadata();
+                let rg_meta = &parquet.row_groups[row_group];
+                let bloom_leaves = bloom_probe_targets(
+                    &parquet.file_metadata,
+                    rg_meta,
+                    &af.compiled,
+                    &af.skip_filter,
+                    StatisticsTrustPolicy::SpecCompliant,
+                );
                 if !bloom_leaves.is_empty() {
                     let targets: Vec<(usize, usize)> =
                         bloom_leaves.into_iter().map(|c| (row_group, c)).collect();
