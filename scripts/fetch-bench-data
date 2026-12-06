@@ -11,6 +11,8 @@
 #
 # Datasets:
 #   clickbench  ClickBench hits_1.parquet (1M rows, 105 columns, ~166 MiB)
+#   airquality  Air quality sensor snapshot (823K rows, 16 columns, ~15 MiB)
+#   nyctaxi     NYC TLC yellow taxi 2023-11 (3.34M rows, 19 columns, ~53 MiB)
 
 set -euo pipefail
 
@@ -26,7 +28,7 @@ fi
 CHECK_ONLY=0
 LIST_ONLY=0
 
-ALL_DATASETS=(clickbench)
+ALL_DATASETS=(clickbench airquality nyctaxi)
 CURRENT_TMP=""
 
 cleanup_tmp() {
@@ -54,6 +56,18 @@ dataset_spec() {
                 "clickbench/hits_1.parquet" \
                 "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_1.parquet" \
                 "04f5af123af25d9a6e65584b8fd166fb9b651da11c777ed51379a79bcd52bee3"
+            ;;
+        airquality)
+            printf '%s\t%s\t%s\n' \
+                "airquality/airquality.zstd.parquet" \
+                "https://pcodec-public.s3.amazonaws.com/devinrsmith-air-quality.20220714.zstd.parquet" \
+                "84b8683e93a21484cd0836aebf0ecd99c8e5de86e9c29ce8a77206191183f21f"
+            ;;
+        nyctaxi)
+            printf '%s\t%s\t%s\n' \
+                "nyctaxi/yellow_tripdata_2023-11.parquet" \
+                "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2023-11.parquet" \
+                "af203de0e73a92d640121f02a34326f25037d62380fc406237c87c2a4231ae58"
             ;;
         *)
             die "unknown dataset: $1 (available: ${ALL_DATASETS[*]})"
@@ -103,6 +117,9 @@ with urllib.request.urlopen(url, timeout=60) as resp, open(dest, "wb") as out:
 
 verify_parquet_magic() {
     local path="$1"
+    # Check trailing PAR1 magic only: airquality.zstd.parquet (written by
+    # Deephaven) omits the leading 4-byte header (data_page_offset=0) while
+    # keeping a valid footer; exact file integrity is enforced by SHA-256 above.
     python3 -c '
 import os, sys
 p = sys.argv[1]
@@ -110,10 +127,9 @@ size = os.path.getsize(p)
 if size < 12:
     sys.exit(1)
 with open(p, "rb") as f:
-    head = f.read(4)
     f.seek(-4, os.SEEK_END)
     tail = f.read(4)
-if head != b"PAR1" or tail != b"PAR1":
+if tail != b"PAR1":
     sys.exit(1)
 ' "${path}" 2>/dev/null || return 1
 }
