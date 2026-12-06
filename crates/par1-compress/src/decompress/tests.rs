@@ -855,3 +855,255 @@ fn fill_lz4_raw_short_period_and_adversarial_matches_lz4_flex() {
         );
     }
 }
+
+/// One-shot `LZ4_RAW` writes directly into uninitialized memory without
+/// zero-filling, preserves initialized prefixes on error, and matches
+/// `lz4_flex` across multi-255 extended chains and overlapping offsets.
+#[cfg(feature = "lz4")]
+#[test]
+fn lz4_raw_zero_fill_free_and_extended_chains() {
+    use std::mem::MaybeUninit;
+
+    use crate::{SegmentBuf, StreamBuf};
+    use par1_format::types::CompressionCodec;
+
+    // Build a block containing multi-255 literal chains (> 525B), multi-255
+    // match chains (> 529B), short-offset (< 16) and mid-offset (16..=32)
+    // overlapping matches, and a trailing padding region so every sequence
+    // executes inside `lz4_fast_loop_body`.
+    let push_ext = |out: &mut Vec<u8>, mut rem: usize| {
+        while rem >= 255 {
+            out.push(0xFF);
+            rem -= 255;
+        }
+        out.push(rem as u8);
+    };
+    let mut block = Vec::new();
+    let mut expected = Vec::new();
+    let mut seq = 0u64;
+    let mut next_bytes = |n: usize| -> Vec<u8> {
+        seq += 1;
+        random(n, 0x9000 + seq)
+    };
+
+    // Seed with 32 bytes so `op >= 16` holds immediately for overlapping matches.
+    let seed = next_bytes(32);
+    block.push(15u8 << 4);
+    push_ext(&mut block, seed.len() - 15);
+    block.extend_from_slice(&seed);
+    expected.extend_from_slice(&seed);
+    // Match 4 bytes from offset 16.
+    block.extend_from_slice(&16u16.to_le_bytes());
+    for _ in 0..4 {
+        expected.push(expected[expected.len() - 16]);
+    }
+
+    // Exercise every overlapping offset 1..=33 with both short (4..=18) and
+    // multi-255 extended (19..=600) match lengths and extended literals.
+    for (idx, &(lit_len, offset, match_len)) in [
+        (0usize, 1usize, 600usize),
+        (14, 2, 18),
+        (15, 3, 19),
+        (16, 4, 273),
+        (31, 5, 274),
+        (32, 6, 529),
+        (63, 7, 17),
+        (64, 9, 300),
+        (269, 11, 540),
+        (270, 13, 35),
+        (525, 15, 18),
+        (600, 15, 550),
+        (1, 16, 17),
+        (2, 16, 18),
+        (3, 16, 300),
+        (15, 17, 18),
+        (15, 17, 300),
+        (40, 31, 300),
+        (40, 32, 300),
+        (40, 33, 600),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let lit = next_bytes(lit_len);
+        let lit_nib = lit_len.min(15) as u8;
+        let ml_base = match_len - 4;
+        let ml_nib = ml_base.min(15) as u8;
+        block.push((lit_nib << 4) | ml_nib);
+        if lit_len >= 15 {
+            push_ext(&mut block, lit_len - 15);
+        }
+        block.extend_from_slice(&lit);
+        expected.extend_from_slice(&lit);
+        block.extend_from_slice(&(offset as u16).to_le_bytes());
+        if ml_base >= 15 {
+            push_ext(&mut block, ml_base - 15);
+        }
+        for _ in 0..match_len {
+            let b = expected[expected.len() - offset];
+            expected.push(b);
+        }
+        if idx % 3 == 0 {
+            let gap = next_bytes(7);
+            block.push((7u8 << 4) | 1);
+            block.extend_from_slice(&gap);
+            expected.extend_from_slice(&gap);
+            block.extend_from_slice(&7u16.to_le_bytes());
+            for _ in 0..5 {
+                let b = expected[expected.len() - 7];
+                expected.push(b);
+            }
+        }
+    }
+    // Final literal-only sequence.
+    let tail = next_bytes(80);
+    block.push(15u8 << 4);
+    push_ext(&mut block, tail.len() - 15);
+    block.extend_from_slice(&tail);
+    expected.extend_from_slice(&tail);
+
+    let ref_out = lz4_flex::block::decompress(&block, expected.len()).unwrap();
+    assert_eq!(ref_out, expected);
+
+    // One-shot `decompress_uninit` and `decompress_buf` must perform zero
+    // zero-fill bytes.
+    let mut d = super::Decompressor::try_new(CompressionCodec::LZ4_RAW)
+        .unwrap()
+        .unwrap();
+    let mut out = Vec::<u8>::with_capacity(expected.len());
+    let (res, zeroed) = zeroed_by(|| {
+        d.decompress_uninit(&block, &mut out.spare_capacity_mut()[..expected.len()])
+            .map(|s| s.to_vec())
+    });
+    assert_eq!(zeroed, 0, "LZ4_RAW one-shot must not zero-fill");
+    assert_eq!(res.unwrap(), expected);
+
+    let mut seg = SegmentBuf::default();
+    let (res, zeroed) = zeroed_by(|| d.decompress_buf(&block, expected.len(), &mut seg));
+    assert_eq!(zeroed, 0, "LZ4_RAW decompress_buf must not zero-fill");
+    res.unwrap();
+    assert_eq!(seg.as_slice(), expected.as_slice());
+
+    // Resumable streaming across partial boundaries.
+    for step in [1usize, 13, 64, 512, 4096] {
+        let mut state = d.begin_stream(&block, expected.len(), false).unwrap();
+        let mut buf = StreamBuf::try_new(expected.len()).unwrap();
+        let mut target = 0usize;
+        while target < expected.len() {
+            target = (target + step).min(expected.len());
+            let w = d
+                .fill_stream_to(&mut state, &block, &mut buf, target)
+                .unwrap();
+            assert!(w >= target && w <= expected.len());
+            assert_eq!(buf.as_slice(), &expected[..w], "step={step} w={w}");
+        }
+        assert!(state.is_done());
+    }
+
+    // Failed decode into a partially initialized `Dst` restores the prefix.
+    let mut bad = block.clone();
+    bad.truncate(bad.len() - 5);
+    for init in [0usize, 16, expected.len() / 2, expected.len()] {
+        let mut space = vec![MaybeUninit::<u8>::uninit(); expected.len()];
+        for b in &mut space[..init] {
+            b.write(0x3C);
+        }
+        // SAFETY: first `init` bytes were just initialized.
+        let mut dst = unsafe { Dst::partly_init(&mut space, init) };
+        assert!(super::decompress_lz4_raw_dst(&bad, &mut dst).is_err());
+        let sum: u64 = space[..init]
+            .iter()
+            // SAFETY: failed decode keeps initialized prefix initialized.
+            .map(|b| u64::from(unsafe { b.assume_init() }))
+            .sum();
+        assert!(sum <= 0xFF * init as u64);
+    }
+
+    // Differential check for `pattern32` across offsets `1..16`.
+    let pat_seed = random(64, 0x7777);
+    for offset in 1usize..16 {
+        let mut want = vec![0u8; 48];
+        want[..16].copy_from_slice(&pat_seed[..16]);
+        for i in 0..32 {
+            want[16 + i] = want[16 + i - offset];
+        }
+        let run = |f: unsafe fn(*mut MaybeUninit<u8>, usize)| -> Vec<u8> {
+            let mut buf = vec![MaybeUninit::uninit(); 48];
+            for (dst, &b) in buf[..16].iter_mut().zip(&pat_seed[..16]) {
+                dst.write(b);
+            }
+            // SAFETY: 16 initialized prefix bytes and 32 trailing bytes exist.
+            unsafe { f(buf.as_mut_ptr().add(16), offset) };
+            // SAFETY: all 48 bytes are initialized.
+            buf.iter().map(|b| unsafe { b.assume_init() }).collect()
+        };
+        assert_eq!(
+            run(pattern::pattern32_portable),
+            want,
+            "pattern32_portable offset={offset}"
+        );
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        assert_eq!(
+            run(pattern::pattern32_neon),
+            want,
+            "pattern32_neon offset={offset}"
+        );
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let mut buf = vec![MaybeUninit::uninit(); 48];
+            for (dst, &b) in buf[..16].iter_mut().zip(&pat_seed[..16]) {
+                dst.write(b);
+            }
+            // SAFETY: AVX2 checked above; buffer satisfies `pattern32` bounds.
+            unsafe { pattern::pattern32_avx2(buf.as_mut_ptr().add(16), offset) };
+            // SAFETY: all 48 bytes are initialized.
+            let got: Vec<u8> = buf.iter().map(|b| unsafe { b.assume_init() }).collect();
+            assert_eq!(got, want, "pattern32_avx2 offset={offset}");
+        }
+    }
+
+    // On x86_64 with AVX2, `lz4_fast_loop_avx2` must match `lz4_fast_loop_portable`.
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        let run_loop = |use_avx2: bool, target: usize| -> Vec<u8> {
+            let total = expected.len();
+            let mut dst = vec![MaybeUninit::<u8>::uninit(); total];
+            let (mut r, mut w) = (0, 0);
+            while (w < target || (w == total && r < block.len())) && r < block.len() {
+                if w < target && lz4::lz4_fast_room(block.len() - r, total - w) {
+                    // SAFETY: `lz4_fast_room` holds and AVX2 was checked above.
+                    let (next_r, next_w) = unsafe {
+                        if use_avx2 {
+                            lz4::lz4_fast_loop_avx2(&block, r, dst.as_mut_ptr(), total, w, target)
+                        } else {
+                            lz4::lz4_fast_loop_portable(
+                                &block,
+                                r,
+                                dst.as_mut_ptr(),
+                                total,
+                                w,
+                                target,
+                            )
+                        }
+                    };
+                    r = next_r;
+                    w = next_w;
+                    if w >= target && w < total {
+                        break;
+                    }
+                }
+                if r < block.len() && (w < target || w == total) {
+                    lz4::slow_sequence(&block, &mut r, &mut w, &mut dst).unwrap();
+                }
+            }
+            // SAFETY: `dst[..w]` is strictly initialized.
+            unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), w) }.to_vec()
+        };
+        for target in [expected.len() / 3, expected.len() * 2 / 3, expected.len()] {
+            let avx2 = run_loop(true, target);
+            let portable = run_loop(false, target);
+            assert_eq!(avx2, portable, "lz4 avx2 vs portable target={target}");
+            assert_eq!(&avx2[..target], &expected[..target]);
+        }
+    }
+}
