@@ -10,17 +10,17 @@ keywords = { workspace = true }
 edition = { workspace = true }
 rust-version = { workspace = true }
 
-[dependencies]
-par1-format = { workspace = true }
-# Zero-copy byte buffers of the write path and of string views.
-bytes = { version = "1.1", default-features = false, features = ["std"] }
-
-[dev-dependencies]
-rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
-
 [lib]
 name = "par1_ir"
 bench = false
+
+[dependencies]
+# Zero-copy byte buffers of the write path and of string views.
+bytes = { version = "1.1", default-features = false, features = ["std"] }
+par1-format = { workspace = true }
+
+[dev-dependencies]
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
 
 [lints]
 workspace = true

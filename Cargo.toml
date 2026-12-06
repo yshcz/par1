@@ -1,20 +1,20 @@
 [workspace]
 members = [
+    "bench",
     "crates/par1",
+    "crates/par1-arrow",
+    "crates/par1-compat",
+    "crates/par1-compress",
     "crates/par1-format",
     "crates/par1-ir",
     "crates/par1-kernel",
-    "crates/par1-compress",
-    "crates/par1-arrow",
-    "crates/par1-writer",
     "crates/par1-reader",
-    "crates/par1-compat",
-    "bench",
+    "crates/par1-writer",
 ]
 resolver = "3"
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 license = "Apache-2.0"
 repository = "https://github.com/yshcz/par1"
 categories = ["encoding", "data-structures"]
@@ -23,23 +23,23 @@ edition = "2024"
 rust-version = "1.97"
 
 [workspace.dependencies]
-par1-format = { version = "0.0.1", path = "./crates/par1-format" }
-par1-ir = { version = "0.0.1", path = "./crates/par1-ir" }
-par1-kernel = { version = "0.0.1", path = "./crates/par1-kernel" }
-par1-compress = { version = "0.0.1", path = "./crates/par1-compress", default-features = false }
-par1-arrow = { version = "0.0.1", path = "./crates/par1-arrow", default-features = false }
-par1-writer = { version = "0.0.1", path = "./crates/par1-writer", default-features = false }
-par1-reader = { version = "0.0.1", path = "./crates/par1-reader", default-features = false }
-par1-compat = { version = "0.0.1", path = "./crates/par1-compat", default-features = false }
 arrow = { version = "60.2.0", default-features = false }
 arrow-array = "60.2.0"
 arrow-buffer = "60.2.0"
 arrow-data = "60.2.0"
 arrow-ipc = "60.2.0"
 arrow-schema = "60.2.0"
-parquet = { version = "60.2.0", default-features = false }
-criterion = { version = "0.8.0", default-features = false }
 crc32fast = { version = "1.5", default-features = false }
+criterion = { version = "0.8.0", default-features = false }
+par1-arrow = { version = "0.1.0", path = "./crates/par1-arrow", default-features = false }
+par1-compat = { version = "0.1.0", path = "./crates/par1-compat", default-features = false }
+par1-compress = { version = "0.1.0", path = "./crates/par1-compress", default-features = false }
+par1-format = { version = "0.1.0", path = "./crates/par1-format" }
+par1-ir = { version = "0.1.0", path = "./crates/par1-ir" }
+par1-kernel = { version = "0.1.0", path = "./crates/par1-kernel" }
+par1-reader = { version = "0.1.0", path = "./crates/par1-reader", default-features = false }
+par1-writer = { version = "0.1.0", path = "./crates/par1-writer", default-features = false }
+parquet = { version = "60.2.0", default-features = false }
 twox-hash = { version = "2.0", default-features = false, features = ["xxhash64"] }
 
 [workspace.lints.rust]

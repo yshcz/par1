@@ -14,22 +14,6 @@ rust-version = { workspace = true }
 [package.metadata.docs.rs]
 all-features = true
 
-[dependencies]
-par1-arrow = { workspace = true, optional = true }
-par1-compress = { workspace = true }
-par1-kernel = { workspace = true }
-par1-format = { workspace = true }
-par1-ir = { workspace = true }
-par1-writer = { workspace = true, optional = true }
-par1-reader = { workspace = true, optional = true }
-par1-compat = { workspace = true, optional = true }
-
-[dev-dependencies]
-arrow-array = { workspace = true }
-arrow-buffer = { workspace = true }
-arrow-schema = { workspace = true }
-bytes = { version = "1.10", default-features = false, features = ["std"] }
-
 [features]
 default = []
 full = ["reader", "writer", "codecs", "arrow"]
@@ -41,23 +25,69 @@ writer = ["dep:par1-writer", "par1-arrow?/writer"]
 # Enable the Parquet reader
 reader = ["dep:par1-reader", "par1-arrow?/reader"]
 # Enable Snappy compression
-snap = ["par1-compress/snap", "par1-writer?/snap", "par1-reader?/snap", "par1-compat?/snap"]
+snap = [
+    "par1-compress/snap",
+    "par1-writer?/snap",
+    "par1-reader?/snap",
+    "par1-compat?/snap",
+]
 # Enable Brotli compression
-brotli = ["par1-compress/brotli", "par1-writer?/brotli", "par1-reader?/brotli", "par1-compat?/brotli"]
+brotli = [
+    "par1-compress/brotli",
+    "par1-writer?/brotli",
+    "par1-reader?/brotli",
+    "par1-compat?/brotli",
+]
 # Enable LZ4 and LZ4_RAW compression
-lz4 = ["par1-compress/lz4", "par1-writer?/lz4", "par1-reader?/lz4", "par1-compat?/lz4"]
+lz4 = [
+    "par1-compress/lz4",
+    "par1-writer?/lz4",
+    "par1-reader?/lz4",
+    "par1-compat?/lz4",
+]
 # Enable ZSTD compression
-zstd = ["par1-compress/zstd", "par1-writer?/zstd", "par1-reader?/zstd", "par1-compat?/zstd"]
+zstd = [
+    "par1-compress/zstd",
+    "par1-writer?/zstd",
+    "par1-reader?/zstd",
+    "par1-compat?/zstd",
+]
 # Enable GZIP with flate2's default Rust backend
-flate2-rust_backend = ["par1-compress/flate2-rust_backend", "par1-writer?/flate2-rust_backend", "par1-reader?/flate2-rust_backend", "par1-compat?/flate2-rust_backend"]
+flate2-rust_backend = [
+    "par1-compress/flate2-rust_backend",
+    "par1-writer?/flate2-rust_backend",
+    "par1-reader?/flate2-rust_backend",
+    "par1-compat?/flate2-rust_backend",
+]
 # Enable GZIP with flate2's zlib-rs backend
-flate2-zlib-rs = ["par1-compress/flate2-zlib-rs", "par1-writer?/flate2-zlib-rs", "par1-reader?/flate2-zlib-rs", "par1-compat?/flate2-zlib-rs"]
+flate2-zlib-rs = [
+    "par1-compress/flate2-zlib-rs",
+    "par1-writer?/flate2-zlib-rs",
+    "par1-reader?/flate2-zlib-rs",
+    "par1-compat?/flate2-zlib-rs",
+]
 # Enable the `compat` module: conversions to and from the types of the
 # arrow-rs `parquet` crate, and writers with its types in their signatures.
 # Without it nothing depends on `parquet`. `parquet` is built with its
 # `encryption` feature, so that converting its writer properties returns an
 # error for encryption settings (par1 does not encrypt).
 compat = ["writer", "arrow", "dep:par1-compat"]
+
+[dependencies]
+par1-arrow = { workspace = true, optional = true }
+par1-compat = { workspace = true, optional = true }
+par1-compress = { workspace = true }
+par1-format = { workspace = true }
+par1-ir = { workspace = true }
+par1-kernel = { workspace = true }
+par1-reader = { workspace = true, optional = true }
+par1-writer = { workspace = true, optional = true }
+
+[dev-dependencies]
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-schema = { workspace = true }
+bytes = { version = "1.10", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

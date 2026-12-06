@@ -64,14 +64,14 @@ Native (`IrBatch`):
 
 ```toml
 [dependencies]
-par1 = { version = "0.0.1", features = ["reader", "writer", "codecs"] }
+par1 = { version = "0.1.0", features = ["reader", "writer", "codecs"] }
 ```
 
 Arrow (`RecordBatch`):
 
 ```toml
 [dependencies]
-par1 = { version = "0.0.1", features = ["full"] }
+par1 = { version = "0.1.0", features = ["full"] }
 arrow-array = "60.2"
 arrow-schema = "60.2"
 ```

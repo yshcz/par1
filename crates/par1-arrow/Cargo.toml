@@ -13,21 +13,6 @@ rust-version = { workspace = true }
 [package.metadata.docs.rs]
 all-features = true
 
-[dependencies]
-par1-format = { workspace = true }
-par1-ir = { workspace = true }
-par1-writer = { workspace = true, optional = true }
-par1-reader = { workspace = true, optional = true }
-bytes = { version = "1.10", default-features = false, features = ["std"] }
-arrow-array = { workspace = true }
-arrow-buffer = { workspace = true }
-arrow-data = { workspace = true }
-arrow-ipc = { workspace = true, optional = true }
-arrow-schema = { workspace = true }
-# The version `arrow-ipc` requires: its verifier options bound the embedded
-# Arrow schema.
-flatbuffers = { version = "25.2.10", default-features = false, optional = true }
-
 [features]
 default = []
 full = ["ipc", "reader", "writer", "codecs"]
@@ -44,14 +29,29 @@ zstd = ["par1-writer?/zstd", "par1-reader?/zstd"]
 flate2-rust_backend = ["par1-writer?/flate2-rust_backend", "par1-reader?/flate2-rust_backend"]
 flate2-zlib-rs = ["par1-writer?/flate2-zlib-rs", "par1-reader?/flate2-zlib-rs"]
 
+[dependencies]
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-data = { workspace = true }
+arrow-ipc = { workspace = true, optional = true }
+arrow-schema = { workspace = true }
+bytes = { version = "1.10", default-features = false, features = ["std"] }
+# The version `arrow-ipc` requires: its verifier options bound the embedded
+# Arrow schema.
+flatbuffers = { version = "25.2.10", default-features = false, optional = true }
+par1-format = { workspace = true }
+par1-ir = { workspace = true }
+par1-reader = { workspace = true, optional = true }
+par1-writer = { workspace = true, optional = true }
+
 [dev-dependencies]
-par1-kernel = { workspace = true }
-parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
-rand = { version = "0.10", default-features = false, features = ["std", "std_rng"] }
 # Path-only (no version) so that `cargo package` strips it: `par1-compat`
 # depends on this crate, and a versioned dev-dependency would leave no
 # publish order.
 par1-compat = { path = "../par1-compat", default-features = false }
+par1-kernel = { workspace = true }
+parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng"] }
 
 [[test]]
 name = "integration"

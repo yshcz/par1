@@ -13,25 +13,6 @@ rust-version = { workspace = true }
 [package.metadata.docs.rs]
 all-features = true
 
-[dependencies]
-par1-arrow = { workspace = true, features = ["ipc", "writer"] }
-par1-format = { workspace = true }
-arrow-array = { workspace = true }
-arrow-schema = { workspace = true }
-# The `Bytes` of `parquet`'s `ChunkReader`, for `append_to_row_group`.
-bytes = { version = "1.1", default-features = false, features = ["std"] }
-# `encryption` so that converting writer properties sees their encryption
-# settings and rejects them (par1 does not encrypt): without it they are
-# invisible to this crate even when another crate enables `parquet/encryption`,
-# and would be dropped.
-parquet = { workspace = true, features = ["arrow", "encryption"] }
-
-[dev-dependencies]
-arrow = { workspace = true }
-par1-arrow = { workspace = true, features = ["codecs"] }
-# `parquet`'s reader decodes compressed pages in tests only.
-parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
-
 [features]
 default = []
 codecs = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
@@ -47,6 +28,25 @@ zstd = ["par1-arrow/zstd"]
 flate2-rust_backend = ["par1-arrow/flate2-rust_backend"]
 # Enable GZIP with flate2's zlib-rs backend
 flate2-zlib-rs = ["par1-arrow/flate2-zlib-rs"]
+
+[dependencies]
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+# The `Bytes` of `parquet`'s `ChunkReader`, for `append_to_row_group`.
+bytes = { version = "1.1", default-features = false, features = ["std"] }
+par1-arrow = { workspace = true, features = ["ipc", "writer"] }
+par1-format = { workspace = true }
+# `encryption` so that converting writer properties sees their encryption
+# settings and rejects them (par1 does not encrypt): without it they are
+# invisible to this crate even when another crate enables `parquet/encryption`,
+# and would be dropped.
+parquet = { workspace = true, features = ["arrow", "encryption"] }
+
+[dev-dependencies]
+arrow = { workspace = true }
+par1-arrow = { workspace = true, features = ["codecs"] }
+# `parquet`'s reader decodes compressed pages in tests only.
+parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
 
 [lints]
 workspace = true

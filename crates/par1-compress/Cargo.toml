@@ -13,25 +13,8 @@ rust-version = { workspace = true }
 [package.metadata.docs.rs]
 all-features = true
 
-[dependencies]
-par1-format = { workspace = true }
-# Optional page compression codecs.
-brotli = { version = "9.0", default-features = false, features = ["std"], optional = true }
-# To use `flate2` you must enable either the `flate2-zlib-rs` or `flate2-rust_backend` backend
-flate2 = { version = "1.1.9", default-features = false, optional = true }
-lz4_flex = { version = "0.14", default-features = false, features = ["std"], optional = true }
-snap = { version = "1.0", default-features = false, optional = true }
-zstd = { version = "0.14", default-features = false, optional = true }
-
-[dev-dependencies]
-arrow = { workspace = true, features = ["test_utils"] }
-bytes = { version = "1.1", default-features = false, features = ["std"] }
-parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
-# Path-only (no version) so that `cargo package` strips it: `par1-compat`
-# depends on this crate, and a versioned dev-dependency would leave no
-# publish order.
-par1-compat = { path = "../par1-compat", default-features = false }
-rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
+[lib]
+bench = false
 
 [features]
 default = []
@@ -47,8 +30,25 @@ flate2-zlib-rs = ["flate2/zlib-rs"]
 # Internal test hooks for downstream workspace crates.
 test-utils = []
 
-[lib]
-bench = false
+[dependencies]
+# Optional page compression codecs.
+brotli = { version = "9.0", default-features = false, features = ["std"], optional = true }
+# To use `flate2` you must enable either the `flate2-zlib-rs` or `flate2-rust_backend` backend
+flate2 = { version = "1.1.9", default-features = false, optional = true }
+lz4_flex = { version = "0.14", default-features = false, features = ["std"], optional = true }
+par1-format = { workspace = true }
+snap = { version = "1.0", default-features = false, optional = true }
+zstd = { version = "0.14", default-features = false, optional = true }
+
+[dev-dependencies]
+arrow = { workspace = true, features = ["test_utils"] }
+bytes = { version = "1.1", default-features = false, features = ["std"] }
+# Path-only (no version) so that `cargo package` strips it: `par1-compat`
+# depends on this crate, and a versioned dev-dependency would leave no
+# publish order.
+par1-compat = { path = "../par1-compat", default-features = false }
+parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
 
 [[example]]
 name = "snappy_bench"
