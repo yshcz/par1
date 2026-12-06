@@ -46,15 +46,15 @@ use crate::settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, Vir
 use adaptive::AdaptiveFeedback;
 use filter_first::FilterFirstBatchStep;
 use plan::{
-    BloomStage, FetchAllStage, FetchSlot, FetchSlotKind, FilterFirstPhase, FilterFirstReqTarget,
-    FilterFirstStage, HeadState, LeafTracker, PageIndexStage, RequestStage, SlotState,
+    BloomStage, ExtentKind, FetchAllStage, FetchExtent, FetchingLeaf, FilterFirstPhase,
+    FilterFirstReqTarget, FilterFirstStage, IoState, LoadingRowGroup, PageIndexStage, RequestStage,
     active_column_index_leaves, active_rg_leaves, compute_footer_batch_rows, compute_window_rows,
-    plan_fetch_all_slots, prepare_leaf_plans, resolve_fetch_policy,
+    plan_fetch_all_extents, prepare_leaf_plans, resolve_fetch_policy,
 };
 use ranges::{chunk_range, pad_range};
 pub use row_group::RowGroupDecoder;
-use row_group::{ActiveFilters, HandoffStats, RowGroupPlan};
-pub(crate) use row_group::{ColumnRole, DecodeColumn, DecodeLeaf, FilterBinding};
+use row_group::{ActiveFilters, HandoffStats, RowGroupInit};
+pub(crate) use row_group::{BoundColumn, BoundLeaf, ColumnUsage, FilterBinding};
 
 /// Upper bound (16 MiB) on retained dictionary filter state per column.
 /// Charge the evaluation array, any separate decompressed body it keeps for
@@ -264,12 +264,12 @@ pub struct RowGroupReport {
     pub(crate) filter_eval_rows: Vec<u64>,
 }
 
-/// One row group occurrence of the plan of a read, not handed out or reported
-/// yet. Each occurrence gets a stable [`plan_idx`](Self::plan_idx) so
-/// duplicate or reordered plans (such as `[1, 1, 2, 1, 0]`) identify
-/// ownership unambiguously.
+/// One row group occurrence scheduled in a read plan, not handed out or
+/// reported yet. Each occurrence gets a stable [`plan_idx`](Self::plan_idx) so
+/// duplicate or reordered plans (such as `[1, 1, 2, 1, 0]`) identify ownership
+/// unambiguously.
 #[derive(Debug, Clone)]
-pub(crate) struct PlanEntry {
+pub(crate) struct PlannedRowGroup {
     /// Stable occurrence index in the original plan.
     pub(crate) plan_idx: usize,
     /// File row group index.
@@ -282,17 +282,17 @@ pub(crate) struct PlanEntry {
     pub(crate) skip: Option<SkipReason>,
 }
 
-/// A request awaiting its answer, owned by one plan occurrence (`plan_idx`).
+/// A request awaiting its answer, owned by one planned row group (`plan_idx`).
 #[derive(Debug, Clone, Copy)]
 struct Outstanding {
-    /// Stable occurrence index of the owning [`PlanEntry`].
+    /// Stable occurrence index of the owning [`PlannedRowGroup`].
     plan_idx: usize,
     /// Pipeline stage that issued this request.
     stage: RequestStage,
     /// Whether this request is required or a declinable prefetch.
     intent: IoIntent,
-    /// The slot index within [`FetchAllStage`], unused by other stages.
-    slot: usize,
+    /// The extent index within [`FetchAllStage`], unused by other stages.
+    extent: usize,
     len: u64,
     /// Whether [`FileDecoder::drain_requests`] handed it out.
     drained: bool,
@@ -349,8 +349,8 @@ pub struct FileDecoder {
     /// Runtime survival feedback for [`FetchPolicy::Adaptive`].
     adaptive: AdaptiveFeedback,
     /// Unified column table: `0..output_columns` are output columns;
-    /// `output_columns..` are `FilterOnly` columns.
-    columns: Arc<[DecodeColumn]>,
+    /// `output_columns..` are filter-only columns.
+    columns: Arc<[BoundColumn]>,
     output_columns: usize,
     compiled_filters: Option<Arc<CompiledFilters>>,
     filter_bindings: Arc<[FilterBinding]>,
@@ -358,14 +358,14 @@ pub struct FileDecoder {
     /// Whether chunk ranges get the PARQUET-816 padding.
     pad_chunks: bool,
     /// The row groups not handed out or reported yet, in order.
-    plan: VecDeque<PlanEntry>,
-    /// Per row group of the file, the entries of `plan` of it without a
-    /// skip reason, and whether the caller skipped it
-    /// ([`Self::skip_row_group`]): a skip is O(1), whatever the plan.
+    plan: VecDeque<PlannedRowGroup>,
+    /// Per row group of the file, the planned occurrences without a skip
+    /// reason, and whether the caller skipped it ([`Self::skip_row_group`]):
+    /// a skip is O(1), whatever the plan.
     to_come: Vec<usize>,
     caller_skipped: Vec<bool>,
-    /// Active fetch/pruning stage of the front of `plan`.
-    head: Option<HeadState>,
+    /// Active loading pipeline of the front of `plan`.
+    head: Option<LoadingRowGroup>,
     /// The rows the offset still skips, and the rows the limit still
     /// allows (`None` without a limit), beyond the static row groups handed
     /// out and static `head`.
@@ -400,11 +400,11 @@ impl FileDecoder {
         metadata: ReaderMetadata,
         schema: Arc<IrSchema>,
         settings: ReadSettings,
-        columns: Arc<[DecodeColumn]>,
+        columns: Arc<[BoundColumn]>,
         output_columns: usize,
         compiled_filters: Option<Arc<CompiledFilters>>,
         filter_bindings: Arc<[FilterBinding]>,
-        plan: Vec<PlanEntry>,
+        plan: Vec<PlannedRowGroup>,
     ) -> Self {
         let writer = metadata.parquet_metadata().file_metadata.writer_version();
         let chunk_options = ChunkOptions {
@@ -522,7 +522,7 @@ impl FileDecoder {
         self.answered(id);
         match request.stage {
             RequestStage::Bloom => {
-                if let Some(HeadState::Bloom(stage)) = &mut self.head
+                if let Some(LoadingRowGroup::Bloom(stage)) = &mut self.head
                     && stage.plan_idx == request.plan_idx
                 {
                     stage.in_flight = stage.in_flight.saturating_sub(1);
@@ -531,7 +531,7 @@ impl FileDecoder {
                 }
             }
             RequestStage::PageIndex => {
-                if let Some(HeadState::PageIndex(stage)) = &mut self.head
+                if let Some(LoadingRowGroup::PageIndex(stage)) = &mut self.head
                     && stage.plan_idx == request.plan_idx
                 {
                     stage.in_flight = stage.in_flight.saturating_sub(1);
@@ -539,7 +539,7 @@ impl FileDecoder {
                 }
             }
             RequestStage::FetchAll => {
-                let Some(HeadState::FetchAll(fetch)) = &mut self.head else {
+                let Some(LoadingRowGroup::FetchAll(fetch)) = &mut self.head else {
                     return Err(ParquetError::General(format!(
                         "I/O request {id:?} has no row group to go to"
                     )));
@@ -549,50 +549,50 @@ impl FileDecoder {
                         "I/O request {id:?} has no row group to go to"
                     )));
                 }
-                if let Some(slot) = fetch.slots.get_mut(request.slot)
-                    && matches!(slot.state, SlotState::InFlight { id: active, .. } if active == id)
+                if let Some(extent) = fetch.extents.get_mut(request.extent)
+                    && matches!(extent.io, IoState::InFlight { id: active, .. } if active == id)
                 {
                     fetch.missing -= 1;
                     fetch.buffered += request.len;
-                    slot.state = SlotState::Ready(data);
+                    extent.io = IoState::Ready(data);
                 }
             }
             RequestStage::FilterFirst => {
-                if let Some(HeadState::FilterFirst(ff)) = &mut self.head
+                if let Some(LoadingRowGroup::FilterFirst(ff)) = &mut self.head
                     && ff.plan_idx == request.plan_idx
                     && let Some(target) = ff.req_targets.remove(&id)
                 {
                     match target {
                         FilterFirstReqTarget::DictPrefix { leaf_idx } => {
-                            if let Some(tracker) = ff.leaves.get_mut(leaf_idx)
+                            if let Some(leaf) = ff.leaves.get_mut(leaf_idx)
                                 && matches!(
-                                    tracker.dict_state,
-                                    Some(SlotState::InFlight { id: active, .. }) if active == id
+                                    leaf.dict_io,
+                                    Some(IoState::InFlight { id: active, .. }) if active == id
                                 )
                             {
-                                tracker.dict_state = Some(SlotState::Ready(data));
+                                leaf.dict_io = Some(IoState::Ready(data));
                                 ff.buffered = ff.buffered.saturating_add(request.len);
                             }
                         }
                         FilterFirstReqTarget::Page { leaf_idx, ordinal } => {
-                            if let Some(tracker) = ff.leaves.get_mut(leaf_idx)
+                            if let Some(leaf) = ff.leaves.get_mut(leaf_idx)
                                 && matches!(
-                                    tracker.page_states.get(&ordinal),
-                                    Some(SlotState::InFlight { id: active, .. }) if *active == id
+                                    leaf.page_io.get(&ordinal),
+                                    Some(IoState::InFlight { id: active, .. }) if *active == id
                                 )
                             {
-                                tracker.page_states.insert(ordinal, SlotState::Ready(data));
+                                leaf.page_io.insert(ordinal, IoState::Ready(data));
                                 ff.buffered = ff.buffered.saturating_add(request.len);
                             }
                         }
                         FilterFirstReqTarget::Contiguous { leaf_idx } => {
-                            if let Some(tracker) = ff.leaves.get_mut(leaf_idx)
+                            if let Some(leaf) = ff.leaves.get_mut(leaf_idx)
                                 && matches!(
-                                    tracker.contiguous_state,
-                                    Some(SlotState::InFlight { id: active, .. }) if active == id
+                                    leaf.contiguous_io,
+                                    Some(IoState::InFlight { id: active, .. }) if active == id
                                 )
                             {
-                                tracker.contiguous_state = Some(SlotState::Ready(data));
+                                leaf.contiguous_io = Some(IoState::Ready(data));
                                 ff.buffered = ff.buffered.saturating_add(request.len);
                             }
                         }
@@ -644,7 +644,7 @@ impl FileDecoder {
             self.answered(id);
             match request.stage {
                 RequestStage::Bloom => {
-                    if let Some(HeadState::Bloom(stage)) = &mut self.head
+                    if let Some(LoadingRowGroup::Bloom(stage)) = &mut self.head
                         && stage.plan_idx == request.plan_idx
                     {
                         stage.in_flight = stage.in_flight.saturating_sub(1);
@@ -652,7 +652,7 @@ impl FileDecoder {
                     }
                 }
                 RequestStage::PageIndex => {
-                    if let Some(HeadState::PageIndex(stage)) = &mut self.head
+                    if let Some(LoadingRowGroup::PageIndex(stage)) = &mut self.head
                         && stage.plan_idx == request.plan_idx
                     {
                         stage.in_flight = stage.in_flight.saturating_sub(1);
@@ -695,7 +695,7 @@ impl FileDecoder {
             }
 
             // Mid-RG hand-off from an active FilterFirst row group.
-            if matches!(self.head, Some(HeadState::FilterFirst(_))) {
+            if matches!(self.head, Some(LoadingRowGroup::FilterFirst(_))) {
                 let handoff = self.step_filter_first_handoff();
                 match self.guard(handoff)? {
                     PollDecode::Ready(rg) => {
@@ -809,7 +809,7 @@ impl FileDecoder {
                 }
             }
 
-            if matches!(self.head, Some(HeadState::FilterFirst(_))) {
+            if matches!(self.head, Some(LoadingRowGroup::FilterFirst(_))) {
                 let step = self.step_filter_first_batch();
                 match self.guard(step)? {
                     FilterFirstBatchStep::Ready(batch) => return Ok(PollDecode::Ready(batch)),
@@ -828,12 +828,12 @@ impl FileDecoder {
                     return Ok(PollDecode::RowGroupSkipped { row_group, reason });
                 }
                 PollDecode::NeedIo => {
-                    // If `advance(true)` just initialized `HeadState::FilterFirst`,
-                    // loop immediately so window 0 requests are issued before
-                    // returning `NeedIo`.
+                    // If `advance(true)` just initialized
+                    // `LoadingRowGroup::FilterFirst`, loop immediately so
+                    // window 0 requests are issued before returning `NeedIo`.
                     if matches!(
                         self.head,
-                        Some(HeadState::FilterFirst(ref ff))
+                        Some(LoadingRowGroup::FilterFirst(ref ff))
                             if matches!(ff.phase, FilterFirstPhase::Idle)
                     ) {
                         continue;
@@ -898,7 +898,7 @@ impl FileDecoder {
             && !self
                 .head
                 .as_ref()
-                .is_some_and(HeadState::has_emitted_batches)
+                .is_some_and(LoadingRowGroup::has_emitted_batches)
     }
 
     /// Skips `row_group` if it is still to come (every time the plan has
@@ -928,7 +928,7 @@ impl FileDecoder {
             && !self
                 .head
                 .as_ref()
-                .is_some_and(HeadState::has_emitted_batches)
+                .is_some_and(LoadingRowGroup::has_emitted_batches)
             && let Some(head) = self.head.take()
         {
             self.restore_head_reservation(&head);
@@ -953,7 +953,7 @@ impl FileDecoder {
         }) && !self
             .head
             .as_ref()
-            .is_some_and(HeadState::has_emitted_batches)
+            .is_some_and(LoadingRowGroup::has_emitted_batches)
             && let Some(head) = self.head.take()
         {
             self.restore_head_reservation(&head);
@@ -995,7 +995,7 @@ impl FileDecoder {
             budget -= keep;
         }
         match &mut self.head {
-            Some(HeadState::FilterFirst(ff)) => {
+            Some(LoadingRowGroup::FilterFirst(ff)) => {
                 let ready = ff.rg.ready_rows().saturating_add(ff.proj_none_rows);
                 let total_cap = self.limit_left.map_or(remaining_rows, |limit| {
                     ready.saturating_add(limit).min(remaining_rows)
@@ -1016,7 +1016,7 @@ impl FileDecoder {
                 }
                 return;
             }
-            Some(HeadState::FetchAll(fetch)) => {
+            Some(LoadingRowGroup::FetchAll(fetch)) => {
                 if fetch.dynamic {
                     if budget == 0 {
                         self.abandon_head_limit_reached();
@@ -1033,10 +1033,10 @@ impl FileDecoder {
                     }
                 }
             }
-            Some(HeadState::Bloom(_) | HeadState::PageIndex(_)) if budget == 0 => {
+            Some(LoadingRowGroup::Bloom(_) | LoadingRowGroup::PageIndex(_)) if budget == 0 => {
                 self.abandon_head_limit_reached();
             }
-            Some(HeadState::Bloom(_) | HeadState::PageIndex(_)) | None => {}
+            Some(LoadingRowGroup::Bloom(_) | LoadingRowGroup::PageIndex(_)) | None => {}
         }
         self.limit_left = Some(self.limit_left.map_or(budget, |limit| limit.min(budget)));
     }
@@ -1044,10 +1044,13 @@ impl FileDecoder {
     /// The memory the decoder holds now: the decode state is an estimate,
     /// of a batch of the row group [`Self::poll_batch`] decodes.
     pub fn memory_usage(&self) -> MemoryUsage {
-        let head = self.head.as_ref().map_or(0, HeadState::buffered_bytes);
+        let head = self
+            .head
+            .as_ref()
+            .map_or(0, LoadingRowGroup::buffered_bytes);
         let current = self.current.as_ref();
         let active_rg = current.or(match &self.head {
-            Some(HeadState::FilterFirst(ff)) => Some(&ff.rg),
+            Some(LoadingRowGroup::FilterFirst(ff)) => Some(&ff.rg),
             _ => None,
         });
         MemoryUsage {
@@ -1066,22 +1069,22 @@ impl FileDecoder {
         let mut metrics = self.metrics;
         if let Some(rg) = &self.current {
             metrics.add(&rg.metrics());
-        } else if let Some(HeadState::FilterFirst(ff)) = &self.head {
+        } else if let Some(LoadingRowGroup::FilterFirst(ff)) = &self.head {
             metrics.add(&ff.rg.metrics());
         }
         metrics
     }
 
     /// Restores any offset/limit deductions held by an unemitted `head` stage.
-    fn restore_head_reservation(&mut self, head: &HeadState) {
+    fn restore_head_reservation(&mut self, head: &LoadingRowGroup) {
         match head {
-            HeadState::FetchAll(fetch) if !fetch.dynamic => {
+            LoadingRowGroup::FetchAll(fetch) if !fetch.dynamic => {
                 self.offset_left += fetch.offset_taken;
                 if let Some(limit) = &mut self.limit_left {
                     *limit = limit.saturating_add(fetch.limit_taken);
                 }
             }
-            HeadState::FilterFirst(ff) => {
+            LoadingRowGroup::FilterFirst(ff) => {
                 self.offset_left += ff.rg.offset_consumed();
                 if let Some(limit) = &mut self.limit_left {
                     *limit = limit.saturating_add(ff.proj_none_rows + ff.rg.ready_rows());
@@ -1091,8 +1094,8 @@ impl FileDecoder {
         }
     }
 
-    /// Abandons `self.head` (if present) and marks the front plan entry as
-    /// [`SkipReason::LimitReached`].
+    /// Abandons `self.head` (if present) and marks the front planned row group
+    /// as [`SkipReason::LimitReached`].
     fn abandon_head_limit_reached(&mut self) {
         if let Some(head) = self.head.take() {
             let plan_idx = head.plan_idx();
@@ -1142,68 +1145,68 @@ impl FileDecoder {
         self.abandon_all_requests();
     }
 
-    /// Marks the slot owned by a declined or failed prefetch as
-    /// [`SlotState::Declined`] without re-issuing a replacement prefetch.
+    /// Marks the extent owned by a declined or failed prefetch as
+    /// [`IoState::Declined`] without re-issuing a replacement prefetch.
     fn mark_prefetch_declined(&mut self, request: Outstanding, id: RequestId) {
         match request.stage {
             RequestStage::FetchAll => {
-                if let Some(HeadState::FetchAll(fetch)) = &mut self.head
+                if let Some(LoadingRowGroup::FetchAll(fetch)) = &mut self.head
                     && fetch.plan_idx == request.plan_idx
-                    && let Some(slot) = fetch.slots.get_mut(request.slot)
+                    && let Some(extent) = fetch.extents.get_mut(request.extent)
                     && matches!(
-                        slot.state,
-                        SlotState::InFlight {
+                        extent.io,
+                        IoState::InFlight {
                             id: active,
                             intent: IoIntent::Prefetch,
                         } if active == id
                     )
                 {
-                    slot.state = SlotState::Declined;
+                    extent.io = IoState::Declined;
                 }
             }
             RequestStage::FilterFirst => {
-                if let Some(HeadState::FilterFirst(ff)) = &mut self.head
+                if let Some(LoadingRowGroup::FilterFirst(ff)) = &mut self.head
                     && ff.plan_idx == request.plan_idx
                     && let Some(target) = ff.req_targets.remove(&id)
                 {
                     match target {
                         FilterFirstReqTarget::DictPrefix { leaf_idx } => {
-                            if let Some(tracker) = ff.leaves.get_mut(leaf_idx)
+                            if let Some(leaf) = ff.leaves.get_mut(leaf_idx)
                                 && matches!(
-                                    tracker.dict_state,
-                                    Some(SlotState::InFlight {
+                                    leaf.dict_io,
+                                    Some(IoState::InFlight {
                                         id: active,
                                         intent: IoIntent::Prefetch,
                                     }) if active == id
                                 )
                             {
-                                tracker.dict_state = Some(SlotState::Declined);
+                                leaf.dict_io = Some(IoState::Declined);
                             }
                         }
                         FilterFirstReqTarget::Page { leaf_idx, ordinal } => {
-                            if let Some(tracker) = ff.leaves.get_mut(leaf_idx)
+                            if let Some(leaf) = ff.leaves.get_mut(leaf_idx)
                                 && matches!(
-                                    tracker.page_states.get(&ordinal),
-                                    Some(SlotState::InFlight {
+                                    leaf.page_io.get(&ordinal),
+                                    Some(IoState::InFlight {
                                         id: active,
                                         intent: IoIntent::Prefetch,
                                     }) if *active == id
                                 )
                             {
-                                tracker.page_states.insert(ordinal, SlotState::Declined);
+                                leaf.page_io.insert(ordinal, IoState::Declined);
                             }
                         }
                         FilterFirstReqTarget::Contiguous { leaf_idx } => {
-                            if let Some(tracker) = ff.leaves.get_mut(leaf_idx)
+                            if let Some(leaf) = ff.leaves.get_mut(leaf_idx)
                                 && matches!(
-                                    tracker.contiguous_state,
-                                    Some(SlotState::InFlight {
+                                    leaf.contiguous_io,
+                                    Some(IoState::InFlight {
                                         id: active,
                                         intent: IoIntent::Prefetch,
                                     }) if active == id
                                 )
                             {
-                                tracker.contiguous_state = Some(SlotState::Declined);
+                                leaf.contiguous_io = Some(IoState::Declined);
                             }
                         }
                     }
@@ -1213,34 +1216,34 @@ impl FileDecoder {
         }
     }
 
-    /// Upgrades any [`SlotState::Declined`] slots of [`HeadState::FetchAll`]
-    /// to fresh [`IoIntent::Required`] requests.
-    fn upgrade_declined_fetch_all_slots(&mut self) {
-        let Some(HeadState::FetchAll(fetch)) = &self.head else {
+    /// Upgrades any [`IoState::Declined`] extents of
+    /// [`LoadingRowGroup::FetchAll`] to fresh [`IoIntent::Required`] requests.
+    fn upgrade_declined_fetch_all_extents(&mut self) {
+        let Some(LoadingRowGroup::FetchAll(fetch)) = &self.head else {
             return;
         };
         let (plan_idx, row_group) = (fetch.plan_idx, fetch.row_group);
         let mut to_upgrade = Vec::new();
-        for (slot_idx, slot) in fetch.slots.iter().enumerate() {
-            if matches!(slot.state, SlotState::Declined) {
-                to_upgrade.push((slot_idx, slot.leaf, slot.range.clone(), slot.kind));
+        for (extent_idx, extent) in fetch.extents.iter().enumerate() {
+            if matches!(extent.io, IoState::Declined) {
+                to_upgrade.push((extent_idx, extent.leaf, extent.range.clone(), extent.kind));
             }
         }
-        for (slot_idx, leaf, range, kind) in to_upgrade {
+        for (extent_idx, leaf, range, kind) in to_upgrade {
             let id = self.issue_fetch_all_request(
                 plan_idx,
                 row_group,
-                slot_idx,
+                extent_idx,
                 leaf,
                 range,
                 kind,
                 IoIntent::Required,
             );
-            if let Some(HeadState::FetchAll(fetch)) = &mut self.head
+            if let Some(LoadingRowGroup::FetchAll(fetch)) = &mut self.head
                 && fetch.plan_idx == plan_idx
-                && let Some(slot) = fetch.slots.get_mut(slot_idx)
+                && let Some(extent) = fetch.extents.get_mut(extent_idx)
             {
-                slot.state = SlotState::InFlight {
+                extent.io = IoState::InFlight {
                     id,
                     intent: IoIntent::Required,
                 };
@@ -1292,21 +1295,21 @@ impl FileDecoder {
         }
     }
 
-    /// Pops the front of the plan.
-    fn pop_entry(&mut self) -> Option<PlanEntry> {
-        let entry = self.plan.pop_front()?;
-        if entry.skip.is_none()
-            && let Some(count) = self.to_come.get_mut(entry.row_group)
+    /// Pops the front planned row group.
+    pub(super) fn pop_planned_row_group(&mut self) -> Option<PlannedRowGroup> {
+        let planned = self.plan.pop_front()?;
+        if planned.skip.is_none()
+            && let Some(count) = self.to_come.get_mut(planned.row_group)
         {
             *count = count.saturating_sub(1);
         }
-        Some(entry)
+        Some(planned)
     }
 
-    /// Why `entry` produces nothing, if that is known already.
-    fn skip_of(&self, entry: &PlanEntry) -> Option<SkipReason> {
-        entry.skip.or_else(|| {
-            let skipped = self.caller_skipped.get(entry.row_group).copied();
+    /// Why `planned` produces nothing, if that is known already.
+    fn skip_of(&self, planned: &PlannedRowGroup) -> Option<SkipReason> {
+        planned.skip.or_else(|| {
+            let skipped = self.caller_skipped.get(planned.row_group).copied();
             skipped
                 .unwrap_or(false)
                 .then_some(SkipReason::CallerSkipped)
@@ -1326,10 +1329,10 @@ impl FileDecoder {
         PollDecode::RowGroupSkipped { row_group, reason }
     }
 
-    /// Forwards pending requests from the active [`HeadState::Bloom`] loader
-    /// into `self.requests` / `self.outstanding`.
+    /// Forwards pending requests from the active [`LoadingRowGroup::Bloom`]
+    /// loader into `self.requests` / `self.outstanding`.
     fn forward_bloom_requests(&mut self) {
-        let Some(HeadState::Bloom(stage)) = &mut self.head else {
+        let Some(LoadingRowGroup::Bloom(stage)) = &mut self.head else {
             return;
         };
         let plan_idx = stage.plan_idx;
@@ -1346,7 +1349,7 @@ impl FileDecoder {
                     plan_idx,
                     stage: RequestStage::Bloom,
                     intent: IoIntent::Required,
-                    slot: 0,
+                    extent: 0,
                     len,
                     drained: false,
                 },
@@ -1355,10 +1358,10 @@ impl FileDecoder {
         }
     }
 
-    /// Forwards pending requests from the active [`HeadState::PageIndex`]
+    /// Forwards pending requests from the active [`LoadingRowGroup::PageIndex`]
     /// loader into `self.requests` / `self.outstanding`.
     fn forward_page_index_requests(&mut self) {
-        let Some(HeadState::PageIndex(stage)) = &mut self.head else {
+        let Some(LoadingRowGroup::PageIndex(stage)) = &mut self.head else {
             return;
         };
         let plan_idx = stage.plan_idx;
@@ -1375,7 +1378,7 @@ impl FileDecoder {
                     plan_idx,
                     stage: RequestStage::PageIndex,
                     intent: IoIntent::Required,
-                    slot: 0,
+                    extent: 0,
                     len,
                     drained: false,
                 },
@@ -1384,7 +1387,8 @@ impl FileDecoder {
         }
     }
 
-    /// Emits one [`FetchAllStage`] request and registers its [`Outstanding`] entry.
+    /// Emits one [`FetchAllStage`] request and registers its [`Outstanding`]
+    /// record.
     #[expect(
         clippy::too_many_arguments,
         reason = "internal helper issuing one FetchAll logical byte-range request"
@@ -1393,20 +1397,18 @@ impl FileDecoder {
         &mut self,
         plan_idx: usize,
         row_group: usize,
-        slot: usize,
+        extent: usize,
         leaf: usize,
         range: Range<u64>,
-        kind: FetchSlotKind,
+        kind: ExtentKind,
         intent: IoIntent,
     ) -> RequestId {
         let id = RequestId::fresh();
         let len = range.end - range.start;
         let (range_kind, page) = match kind {
-            FetchSlotKind::Contiguous => (RangeKind::ColumnChunk, None),
-            FetchSlotKind::DictPrefix => (RangeKind::DictionaryPage, None),
-            FetchSlotKind::Page { ordinal, .. } => {
-                (RangeKind::DataPage, u32::try_from(ordinal).ok())
-            }
+            ExtentKind::Contiguous => (RangeKind::ColumnChunk, None),
+            ExtentKind::DictPrefix => (RangeKind::DictionaryPage, None),
+            ExtentKind::Page { ordinal, .. } => (RangeKind::DataPage, u32::try_from(ordinal).ok()),
         };
         self.outstanding.insert(
             id,
@@ -1414,7 +1416,7 @@ impl FileDecoder {
                 plan_idx,
                 stage: RequestStage::FetchAll,
                 intent,
-                slot,
+                extent,
                 len,
                 drained: false,
             },
@@ -1433,15 +1435,14 @@ impl FileDecoder {
         id
     }
 
-    /// Emits one [`FilterFirstStage`] request and registers its ownership.
     /// Advances the front row group through `Bloom` -> `PageIndex` ->
     /// `FetchAll` / `FilterFirst`.
     fn advance(&mut self, for_batch: bool) -> Result<PollDecode<RowGroupDecoder>> {
         loop {
             match self.head.take() {
-                Some(HeadState::Bloom(stage)) => {
+                Some(LoadingRowGroup::Bloom(stage)) => {
                     if stage.in_flight > 0 {
-                        self.head = Some(HeadState::Bloom(stage));
+                        self.head = Some(LoadingRowGroup::Bloom(stage));
                         return Ok(PollDecode::NeedIo);
                     }
                     let BloomStage {
@@ -1470,11 +1471,11 @@ impl FileDecoder {
                     );
                     match res {
                         BloomPruningResult::Excluded => {
-                            self.pop_entry();
+                            self.pop_planned_row_group();
                             return Ok(self.skipped(row_group, SkipReason::BloomPruned));
                         }
                         BloomPruningResult::DynamicExcluded => {
-                            self.pop_entry();
+                            self.pop_planned_row_group();
                             return Ok(self.skipped(row_group, SkipReason::DynamicFilterPruned));
                         }
                         BloomPruningResult::Keep => {
@@ -1491,9 +1492,9 @@ impl FileDecoder {
                         }
                     }
                 }
-                Some(HeadState::PageIndex(stage)) => {
+                Some(LoadingRowGroup::PageIndex(stage)) => {
                     if stage.in_flight > 0 {
-                        self.head = Some(HeadState::PageIndex(stage));
+                        self.head = Some(LoadingRowGroup::PageIndex(stage));
                         return Ok(PollDecode::NeedIo);
                     }
                     let PageIndexStage {
@@ -1520,18 +1521,18 @@ impl FileDecoder {
                     }
                     continue;
                 }
-                Some(HeadState::FetchAll(mut fetch)) => {
+                Some(LoadingRowGroup::FetchAll(mut fetch)) => {
                     if fetch.missing > 0 {
-                        self.head = Some(HeadState::FetchAll(fetch));
-                        self.upgrade_declined_fetch_all_slots();
+                        self.head = Some(LoadingRowGroup::FetchAll(fetch));
+                        self.upgrade_declined_fetch_all_extents();
                         return Ok(PollDecode::NeedIo);
                     }
-                    let Some(entry) = self.pop_entry() else {
+                    let Some(planned) = self.pop_planned_row_group() else {
                         return Err(ParquetError::General(
                             "The decoder fetched a row group not in its plan".to_string(),
                         ));
                     };
-                    debug_assert_eq!(fetch.plan_idx, entry.plan_idx);
+                    debug_assert_eq!(fetch.plan_idx, planned.plan_idx);
                     let selection = std::mem::take(&mut fetch.selection);
                     let active_filters = fetch.active_filters.take();
                     let eff_batch = fetch.effective_batch_rows;
@@ -1544,7 +1545,7 @@ impl FileDecoder {
                     let payload_page_indexes = payload_page_indexes_of(&fetch.leaves);
                     let chunks = fetch.into_chunks();
                     return Ok(PollDecode::Ready(self.row_group_decoder(
-                        entry.row_group,
+                        planned.row_group,
                         selection,
                         chunks,
                         active_filters,
@@ -1554,37 +1555,37 @@ impl FileDecoder {
                         payload_page_indexes,
                     )));
                 }
-                Some(HeadState::FilterFirst(ff)) => {
-                    self.head = Some(HeadState::FilterFirst(ff));
+                Some(LoadingRowGroup::FilterFirst(ff)) => {
+                    self.head = Some(LoadingRowGroup::FilterFirst(ff));
                     return Ok(PollDecode::NeedIo);
                 }
                 None => {}
             }
 
-            let Some(entry) = self.plan.front().cloned() else {
+            let Some(planned) = self.plan.front().cloned() else {
                 self.abandoned.clear();
                 self.in_flight_bytes = 0;
                 return Ok(PollDecode::Finished);
             };
-            let row_group = entry.row_group;
-            if let Some(reason) = self.skip_of(&entry) {
-                self.pop_entry();
+            let row_group = planned.row_group;
+            if let Some(reason) = self.skip_of(&planned) {
+                self.pop_planned_row_group();
                 return Ok(self.skipped(row_group, reason));
             }
 
             let rg_rows = self.row_count(row_group)?;
             if rg_rows == 0 {
-                self.pop_entry();
+                self.pop_planned_row_group();
                 return Ok(self.skipped(row_group, SkipReason::Empty));
             }
-            if let Some(sel) = &entry.selection
+            if let Some(sel) = &planned.selection
                 && sel.selected_rows() == 0
             {
-                self.pop_entry();
+                self.pop_planned_row_group();
                 return Ok(self.skipped(row_group, SkipReason::Empty));
             }
             if self.limit_left == Some(0) {
-                self.pop_entry();
+                self.pop_planned_row_group();
                 return Ok(self.skipped(row_group, SkipReason::LimitReached));
             }
 
@@ -1593,15 +1594,15 @@ impl FileDecoder {
             }
 
             // Row-group statistics pruning (0 I/O).
-            let mut active_filters = match self.evaluate_rg_filters(&entry) {
+            let mut active_filters = match self.evaluate_rg_filters(&planned) {
                 Ok(af) => af,
                 Err(reason) => {
-                    self.pop_entry();
+                    self.pop_planned_row_group();
                     return Ok(self.skipped(row_group, reason));
                 }
             };
 
-            let mut base_selection = entry
+            let mut base_selection = planned
                 .selection
                 .unwrap_or_else(|| RowSelection::all(rg_rows));
 
@@ -1618,8 +1619,8 @@ impl FileDecoder {
                     let af = active_filters
                         .take()
                         .expect("bloom targets come from filters");
-                    self.head = Some(HeadState::Bloom(BloomStage {
-                        plan_idx: entry.plan_idx,
+                    self.head = Some(LoadingRowGroup::Bloom(BloomStage {
+                        plan_idx: planned.plan_idx,
                         row_group,
                         base_selection,
                         active_filters: af,
@@ -1628,14 +1629,14 @@ impl FileDecoder {
                         in_flight: 0,
                     }));
                     self.forward_bloom_requests();
-                    if let Some(HeadState::Bloom(stage)) = &self.head
+                    if let Some(LoadingRowGroup::Bloom(stage)) = &self.head
                         && stage.in_flight > 0
                     {
                         return Ok(PollDecode::NeedIo);
                     }
                     // Loader skipped all targets (e.g. out-of-bounds offsets):
                     // drop stage and continue directly to page index.
-                    let Some(HeadState::Bloom(stage)) = self.head.take() else {
+                    let Some(LoadingRowGroup::Bloom(stage)) = self.head.take() else {
                         unreachable!("the bloom stage was just installed");
                     };
                     base_selection = stage.base_selection;
@@ -1645,7 +1646,7 @@ impl FileDecoder {
 
             // Page Index pruning followed by FetchAll or FilterFirst.
             if let Some(poll) = self.enter_page_index_or_fetch(
-                entry.plan_idx,
+                planned.plan_idx,
                 row_group,
                 base_selection,
                 active_filters,
@@ -1708,7 +1709,7 @@ impl FileDecoder {
             let loader =
                 PageIndexLoader::for_rg_leaves(&self.metadata, row_group, &ci_leaves, &oi_leaves);
             if loader.has_pending() {
-                self.head = Some(HeadState::PageIndex(PageIndexStage {
+                self.head = Some(LoadingRowGroup::PageIndex(PageIndexStage {
                     plan_idx,
                     row_group,
                     base_selection,
@@ -1787,7 +1788,7 @@ impl FileDecoder {
                             }
                         }
                     }
-                    self.pop_entry();
+                    self.pop_planned_row_group();
                     let reason = if by_dynamic {
                         SkipReason::DynamicFilterPruned
                     } else {
@@ -1816,12 +1817,12 @@ impl FileDecoder {
             let (sliced, offset_taken, limit_taken) = match self.reserve_static(selection) {
                 Ok(reserved) => reserved,
                 Err(reason) => {
-                    self.pop_entry();
+                    self.pop_planned_row_group();
                     return Ok(Some(self.skipped(row_group, reason)));
                 }
             };
             if self.output_columns == 0 {
-                self.pop_entry();
+                self.pop_planned_row_group();
                 return Ok(Some(PollDecode::Ready(self.row_group_decoder(
                     row_group,
                     sliced,
@@ -1869,7 +1870,7 @@ impl FileDecoder {
         // Dynamic path: filters are active on this row group.
         let has_any_leaf = self.columns.iter().any(|c| !c.leaves.is_empty());
         if !has_any_leaf {
-            self.pop_entry();
+            self.pop_planned_row_group();
             return Ok(Some(PollDecode::Ready(self.row_group_decoder(
                 row_group,
                 selection,
@@ -1919,7 +1920,7 @@ impl FileDecoder {
             let dict_filter_budget = usize::try_from(self.settings.prefetch_bytes / 4)
                 .unwrap_or(MAX_DICT_FILTER_BUDGET_BYTES)
                 .min(MAX_DICT_FILTER_BUDGET_BYTES);
-            let rg = RowGroupDecoder::new_incremental(RowGroupPlan {
+            let rg = RowGroupDecoder::new_incremental(RowGroupInit {
                 row_group,
                 selection,
                 schema: Arc::clone(&self.schema),
@@ -1938,13 +1939,13 @@ impl FileDecoder {
                 dictionary_pruning: self.settings.pruning.dictionary_pages,
                 dict_filter_budget,
             });
-            let trackers = leaves.into_iter().map(LeafTracker::new).collect();
-            self.head = Some(HeadState::FilterFirst(Box::new(FilterFirstStage {
+            let fetching_leaves = leaves.into_iter().map(FetchingLeaf::new).collect();
+            self.head = Some(LoadingRowGroup::FilterFirst(Box::new(FilterFirstStage {
                 plan_idx,
                 row_group,
                 rg_rows,
                 rg,
-                leaves: trackers,
+                leaves: fetching_leaves,
                 phase: FilterFirstPhase::Idle,
                 req_targets: HashMap::new(),
                 buffered: 0,
@@ -1978,7 +1979,8 @@ impl FileDecoder {
         Ok(Some(PollDecode::NeedIo))
     }
 
-    /// Starts [`HeadState::FetchAll`] for `leaves` with per-slot intents.
+    /// Starts [`LoadingRowGroup::FetchAll`] for `leaves` with per-extent
+    /// intents.
     #[expect(
         clippy::too_many_arguments,
         reason = "internal helper populating FetchAllStage"
@@ -1992,33 +1994,33 @@ impl FileDecoder {
         active_filters: Option<ActiveFilters>,
         offset_taken: usize,
         limit_taken: usize,
-        leaves: Vec<plan::LeafPlanInfo>,
+        leaves: Vec<plan::LeafFetchPlan>,
         effective_batch_rows: usize,
         window_rows: usize,
-        intent_for_slot: impl Fn(usize) -> IoIntent,
+        intent_for_extent: impl Fn(usize) -> IoIntent,
     ) {
-        let (planned, leaf_skipped_pages) = plan_fetch_all_slots(&leaves, &selection);
-        let mut slots = Vec::with_capacity(planned.len());
-        for (slot_idx, p) in planned.into_iter().enumerate() {
-            let intent = intent_for_slot(slot_idx);
+        let (planned, leaf_skipped_pages) = plan_fetch_all_extents(&leaves, &selection);
+        let mut extents = Vec::with_capacity(planned.len());
+        for (extent_idx, p) in planned.into_iter().enumerate() {
+            let intent = intent_for_extent(extent_idx);
             let id = self.issue_fetch_all_request(
                 plan_idx,
                 row_group,
-                slot_idx,
+                extent_idx,
                 p.leaf,
                 p.range.clone(),
                 p.kind,
                 intent,
             );
-            slots.push(FetchSlot {
+            extents.push(FetchExtent {
                 leaf: p.leaf,
                 range: p.range,
                 kind: p.kind,
-                state: SlotState::InFlight { id, intent },
+                io: IoState::InFlight { id, intent },
             });
         }
-        let missing = slots.len();
-        self.head = Some(HeadState::FetchAll(FetchAllStage {
+        let missing = extents.len();
+        self.head = Some(LoadingRowGroup::FetchAll(FetchAllStage {
             plan_idx,
             row_group,
             selection,
@@ -2028,7 +2030,7 @@ impl FileDecoder {
             limit_taken,
             leaves,
             leaf_skipped_pages,
-            slots,
+            extents,
             missing,
             buffered: 0,
             effective_batch_rows,
@@ -2036,15 +2038,15 @@ impl FileDecoder {
         }));
     }
 
-    /// Evaluates row-group statistics pruning for `entry`: returns
+    /// Evaluates row-group statistics pruning for `planned`: returns
     /// `Ok(None)` when no filters run (unfiltered, `!apply_filters`, or
     /// statically proven `AllMatched`), `Ok(Some(ActiveFilters))` when residual
     /// filtering is needed, or `Err(SkipReason)` when the row group is pruned.
     fn evaluate_rg_filters(
         &self,
-        entry: &PlanEntry,
+        planned: &PlannedRowGroup,
     ) -> std::result::Result<Option<ActiveFilters>, SkipReason> {
-        if !entry.apply_filters {
+        if !planned.apply_filters {
             return Ok(None);
         }
         let Some(compiled) = &self.compiled_filters else {
@@ -2054,7 +2056,7 @@ impl FileDecoder {
             return Err(SkipReason::StatsPruned);
         }
         let parquet = self.metadata.parquet_metadata();
-        let rg_meta = &parquet.row_groups[entry.row_group];
+        let rg_meta = &parquet.row_groups[planned.row_group];
         let schema_descr = &parquet.file_metadata.schema_descr;
         if !self.settings.pruning.row_group_stats {
             return Ok(Some(ActiveFilters::new(
@@ -2096,7 +2098,7 @@ impl FileDecoder {
         &self,
         row_group: usize,
         selection: RowSelection,
-        chunks: HashMap<usize, row_group::RowGroupChunk>,
+        chunks: HashMap<usize, row_group::LeafChunk>,
         active_filters: Option<ActiveFilters>,
         effective_batch_rows: usize,
         window_rows: usize,
@@ -2115,7 +2117,7 @@ impl FileDecoder {
         let dict_filter_budget = usize::try_from(self.settings.prefetch_bytes / 4)
             .unwrap_or(MAX_DICT_FILTER_BUDGET_BYTES)
             .min(MAX_DICT_FILTER_BUDGET_BYTES);
-        RowGroupDecoder::new_plan(RowGroupPlan {
+        RowGroupDecoder::new(RowGroupInit {
             row_group,
             selection,
             schema: Arc::clone(&self.schema),
@@ -2185,18 +2187,18 @@ impl FileDecoder {
         Ok((sliced, taken, len))
     }
 
-    /// Test helper: reserves the front plan entry and issues its chunk slots
-    /// with [`IoIntent::Prefetch`] for indices in `prefetch_slots` and
-    /// [`IoIntent::Required`] for the remaining slots.
+    /// Test helper: reserves the front planned row group and issues its chunk
+    /// extents with [`IoIntent::Prefetch`] for indices in `prefetch_extents`
+    /// and [`IoIntent::Required`] for the remaining extents.
     #[cfg(test)]
-    fn start_head_with_prefetch(&mut self, prefetch_slots: &[usize]) -> Result<()> {
-        let entry = self
+    fn start_head_with_prefetch(&mut self, prefetch_extents: &[usize]) -> Result<()> {
+        let planned = self
             .plan
             .front()
             .cloned()
             .ok_or_else(|| ParquetError::General("empty plan".to_string()))?;
-        let rg_rows = self.row_count(entry.row_group)?;
-        let base_sel = entry
+        let rg_rows = self.row_count(planned.row_group)?;
+        let base_sel = planned
             .selection
             .unwrap_or_else(|| RowSelection::all(rg_rows));
         let (sliced, offset_taken, limit_taken) = self
@@ -2204,7 +2206,7 @@ impl FileDecoder {
             .map_err(|reason| ParquetError::General(format!("row group skipped: {reason:?}")))?;
         let leaves = prepare_leaf_plans(
             &self.metadata,
-            entry.row_group,
+            planned.row_group,
             &self.columns,
             self.output_columns,
             false,
@@ -2212,8 +2214,8 @@ impl FileDecoder {
             None,
         )?;
         self.start_fetch_all(
-            entry.plan_idx,
-            entry.row_group,
+            planned.plan_idx,
+            planned.row_group,
             sliced,
             false,
             None,
@@ -2223,7 +2225,7 @@ impl FileDecoder {
             self.settings.batch_size,
             self.settings.batch_size,
             |s| {
-                if prefetch_slots.contains(&s) {
+                if prefetch_extents.contains(&s) {
                     IoIntent::Prefetch
                 } else {
                     IoIntent::Required
@@ -2234,15 +2236,15 @@ impl FileDecoder {
     }
 }
 
-/// Selects validated `OffsetIndex`es of `OutputOnly` payload leaves (falling
+/// Selects validated `OffsetIndex`es of output-only payload leaves (falling
 /// back to any output leaf when all outputs are also filter columns) for
 /// [`RowGroupReport::pages_survival_ratio`].
 fn payload_page_indexes_of(
-    leaves: &[plan::LeafPlanInfo],
+    leaves: &[plan::LeafFetchPlan],
 ) -> Vec<(usize, crate::metadata::validate::ValidatedOffsetIndex)> {
     let output_only: Vec<_> = leaves
         .iter()
-        .filter(|l| l.is_output && !l.is_filter)
+        .filter(|l| l.usage.is_output_only())
         .filter_map(|l| l.validated_oi.clone().map(|oi| (l.leaf, oi)))
         .collect();
     if !output_only.is_empty() {
@@ -2250,7 +2252,7 @@ fn payload_page_indexes_of(
     }
     leaves
         .iter()
-        .filter(|l| l.is_output)
+        .filter(|l| l.usage.has_output())
         .filter_map(|l| l.validated_oi.clone().map(|oi| (l.leaf, oi)))
         .collect()
 }

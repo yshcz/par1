@@ -21,54 +21,95 @@ use crate::metadata::validate::ValidatedOffsetIndex;
 use crate::nested::{BatchBudget, NestedDecoder, NestedField};
 use crate::selection::{RowSelection, WindowSelection};
 
-/// Role of a decoded column within a read's unified column table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ColumnRole {
+/// How a bound column or leaf chunk is used by this read (2-bit
+/// `FILTER | OUTPUT` flags).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ColumnUsage(u8);
+
+impl ColumnUsage {
+    const FILTER_BIT: u8 = 1 << 0;
+    const OUTPUT_BIT: u8 = 1 << 1;
+
     /// Decoded only for filter evaluation; omitted from output batches.
-    FilterOnly,
-    /// Decoded once per window, shared across filters, and compacted once into
-    /// output batches.
-    FilterAndOutput,
+    pub(crate) const FILTER: Self = Self(Self::FILTER_BIT);
     /// Decoded only after filters leave surviving rows in a window; skipped in
     /// O(1) via `pending_skips` across eliminated windows.
-    OutputOnly,
+    pub(crate) const OUTPUT: Self = Self(Self::OUTPUT_BIT);
+
+    #[inline]
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub(crate) const fn has_filter(self) -> bool {
+        (self.0 & Self::FILTER_BIT) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_output(self) -> bool {
+        (self.0 & Self::OUTPUT_BIT) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn is_filter_only(self) -> bool {
+        self.0 == Self::FILTER_BIT
+    }
+
+    #[inline]
+    pub(crate) const fn is_output_only(self) -> bool {
+        self.0 == Self::OUTPUT_BIT
+    }
 }
 
-/// A leaf column a projected or filter column is read from.
+impl std::fmt::Debug for ColumnUsage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Self::FILTER_BIT => f.write_str("ColumnUsage::FILTER"),
+            Self::OUTPUT_BIT => f.write_str("ColumnUsage::OUTPUT"),
+            x if x == (Self::FILTER_BIT | Self::OUTPUT_BIT) => {
+                f.write_str("ColumnUsage::FILTER_AND_OUTPUT")
+            }
+            other => f.debug_tuple("ColumnUsage").field(&other).finish(),
+        }
+    }
+}
+
+/// A physical Parquet leaf column bound to a projected or filter column.
 #[derive(Debug)]
-pub(crate) struct DecodeLeaf {
-    /// The leaf column in the Parquet schema.
+pub(crate) struct BoundLeaf {
+    /// The leaf column index in the Parquet schema.
     pub(crate) leaf: usize,
     pub(crate) descriptor: Arc<ColumnDescriptor>,
 }
 
-/// A column of a read (output or filter-only): the leaves it decodes, the
-/// native column type, and for a nested field how its leaves are assembled.
+/// A logical column of a read (output or filter-only): the leaves it decodes,
+/// the native column type, and for a nested field how its leaves are assembled.
 /// Shared by [`FileDecoder`](crate::FileDecoder) and its [`RowGroupDecoder`]s.
 #[derive(Debug)]
-pub(crate) struct DecodeColumn {
+pub(crate) struct BoundColumn {
     /// The leaves, in schema order: one for a flat column, those of `nested`
     /// for a nested field.
-    pub(crate) leaves: Vec<DecodeLeaf>,
+    pub(crate) leaves: Vec<BoundLeaf>,
     /// The type of the field in the projected/filter schema.
     pub(crate) ir_type: IrType,
     pub(crate) share_for_callbacks: bool,
     /// The tree of a nested field; `None` for a flat column.
     pub(crate) nested: Option<Arc<NestedField>>,
-    /// Whether this column is filter-only, filter-and-output, or output-only.
-    pub(crate) role: ColumnRole,
+    /// Whether this column is used for filtering, output, or both.
+    pub(crate) usage: ColumnUsage,
 }
 
-impl DecodeColumn {
+impl BoundColumn {
     /// The flat column of the leaf `leaf`, of the schema's column `descriptor`,
-    /// read as `data_type`, with role [`ColumnRole::OutputOnly`].
+    /// read as `ir_type`, with usage [`ColumnUsage::OUTPUT`].
     pub(crate) fn flat(leaf: usize, descriptor: Arc<ColumnDescriptor>, ir_type: IrType) -> Self {
         Self {
-            leaves: vec![DecodeLeaf { leaf, descriptor }],
+            leaves: vec![BoundLeaf { leaf, descriptor }],
             ir_type,
             share_for_callbacks: false,
             nested: None,
-            role: ColumnRole::OutputOnly,
+            usage: ColumnUsage::OUTPUT,
         }
     }
 
@@ -87,7 +128,7 @@ impl DecodeColumn {
 #[derive(Debug, Clone)]
 pub(crate) enum FilterBinding {
     /// Single-column filter (`Column`, `ColumnEval`, `DynamicColumn`): reads
-    /// `DecodeColumn[col_idx]` and walks `struct_path` (empty for flat leaves).
+    /// `BoundColumn[col_idx]` and walks `struct_path` (empty for flat leaves).
     Single {
         col_idx: usize,
         struct_path: Vec<usize>,
@@ -106,7 +147,7 @@ pub(crate) struct ActiveFilters {
     /// Indexed by `CompiledFilter::id()`: `true` when RG statistics already
     /// proved this static filter `AllMatched` on this row group.
     pub(crate) skip_filter: Vec<bool>,
-    /// Indexed by `CompiledFilter::id()`: `DecodeColumn` binding for each
+    /// Indexed by `CompiledFilter::id()`: `BoundColumn` binding for each
     /// filter.
     pub(crate) bindings: Arc<[FilterBinding]>,
     /// Cold-start static ordering keys indexed by registration order (`0..n`);
@@ -323,10 +364,35 @@ impl ColumnDecoder {
     }
 }
 
-/// Backing bytes for one leaf column chunk: either a full contiguous column
-/// chunk or a sparse dictionary prefix plus selected data pages.
+/// Per-column decoder handle and deferred skip count inside [`OpenRowGroup`].
+#[derive(Debug)]
+pub(super) struct ColumnCursor {
+    pub(super) decoder: Option<ColumnDecoder>,
+    pub(super) pending_skips: usize,
+}
+
+impl ColumnCursor {
+    #[inline]
+    pub(super) fn unopened() -> Self {
+        Self {
+            decoder: None,
+            pending_skips: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn open(decoder: ColumnDecoder) -> Self {
+        Self {
+            decoder: Some(decoder),
+            pending_skips: 0,
+        }
+    }
+}
+
+/// Owned bytes for one physical leaf column chunk: either a full contiguous
+/// column chunk or a sparse dictionary prefix plus selected data pages.
 #[derive(Debug, Clone)]
-pub(crate) enum RowGroupChunkData {
+pub(crate) enum ChunkBytes {
     Contiguous(bytes::Bytes),
     Sparse {
         dict_prefix: Option<(bytes::Bytes, u64)>,
@@ -336,7 +402,7 @@ pub(crate) enum RowGroupChunkData {
     },
 }
 
-impl RowGroupChunkData {
+impl ChunkBytes {
     pub(crate) fn byte_len(&self) -> u64 {
         match self {
             Self::Contiguous(b) => b.len() as u64,
@@ -351,10 +417,10 @@ impl RowGroupChunkData {
     }
 }
 
-/// The bytes of one column chunk and what the footer says about it.
+/// The bytes of one physical leaf column chunk and what the footer says about it.
 #[derive(Debug, Clone)]
-pub(crate) struct RowGroupChunk {
-    pub(crate) data: RowGroupChunkData,
+pub(crate) struct LeafChunk {
+    pub(crate) bytes: ChunkBytes,
     pub(crate) meta: ChunkMeta,
     /// The footer's `total_uncompressed_size` of the chunk, for estimates.
     pub(crate) uncompressed_size: u64,
@@ -368,43 +434,46 @@ pub(crate) enum WindowFilterStep {
     Eliminated,
     /// `Projection::None`: `rows` survivors accounted with zero payload I/O.
     ProjectionNone { rows: usize, rg_end: usize },
-    /// Surviving rows require `OutputOnly` payload leaves covering `row_range`.
+    /// Surviving rows require output-only payload leaves covering `row_range`.
     NeedsPayload { row_range: Range<usize> },
 }
 
-/// Per-column decode state within a [`PendingWindow`].
+/// Per-column decode state within a [`RowWindow`].
 #[derive(Debug)]
-pub(super) enum LiveColumn {
-    /// `readers[c]` + `pending_skips[c]` is still positioned at `sel` start.
+pub(super) enum WindowColumn {
+    /// `columns[c]` (`decoder` + `pending_skips`) is still positioned at `sel` start.
     Undecoded,
-    /// `readers[c]` has decoded past `sel` end and holds the array of length `sel.len()`.
-    Materialized(IrColumn),
-    /// `readers[c]` has selectively decoded past `sel` end and holds only the
-    /// `sel.selected_count()` selected rows of `sel`.
+    /// `columns[c].decoder` has decoded past `sel` end and holds the dense
+    /// column of length `sel.len()`.
+    Dense(IrColumn),
+    /// `columns[c].decoder` has selectively decoded past `sel` end and holds
+    /// only the `sel.selected_count()` selected rows of `sel`.
     Selected(IrColumn),
-    /// `readers[c]` has consumed `sel` via a non-materializing filter fast path
-    /// (`eval_nulls` or dictionary key evaluation / 0-match skip); no array was
-    /// materialized and `pending_skips[c]` must not be incremented for `sel`.
+    /// `columns[c].decoder` has consumed `sel` via a non-materializing filter
+    /// fast path (`eval_nulls` or dictionary key evaluation / 0-match skip);
+    /// no column was materialized and `pending_skips` must not be incremented
+    /// for `sel`.
     Consumed,
 }
 
-impl LiveColumn {
+impl WindowColumn {
     #[inline]
     pub(super) fn is_undecoded(&self) -> bool {
         matches!(self, Self::Undecoded)
     }
 }
 
-/// Tail of a window split by a column short read or nested batch budget.
+/// One row window being evaluated or queued after a short read or nested batch
+/// budget split.
 ///
-/// Invariant: for every column `c`, either `live_columns[c]` is
-/// [`LiveColumn::Materialized`] with `arr.len() == sel.len()`,
-/// [`LiveColumn::Selected`] with `arr.len() == sel.selected_count()`, or
-/// [`LiveColumn::Consumed`] (meaning `readers[c]` has already consumed past
-/// `sel` end), or [`LiveColumn::Undecoded`] (meaning `readers[c]` +
-/// `pending_skips[c]` is positioned at `sel` start).
+/// Invariant: for every column `c`, either `columns[c]` is
+/// [`WindowColumn::Dense`] with `col.len() == sel.len()`,
+/// [`WindowColumn::Selected`] with `col.len() == sel.selected_count()`,
+/// [`WindowColumn::Consumed`] (meaning `columns[c].decoder` has already
+/// consumed past `sel` end), or [`WindowColumn::Undecoded`] (meaning
+/// `columns[c]` is positioned at `sel` start).
 #[derive(Debug)]
-pub(crate) struct PendingWindow {
+pub(crate) struct RowWindow {
     /// Row-group-local starting row coordinate of `sel[0]`.
     pub(crate) rg_start: usize,
     pub(crate) sel: WindowSelection,
@@ -412,7 +481,7 @@ pub(crate) struct PendingWindow {
     /// (populated only when `payload_page_trackers` is non-empty and consumed
     /// once when filters finish on this window slice).
     pub(super) pre_filter_sel: Option<WindowSelection>,
-    pub(super) live_columns: Vec<LiveColumn>,
+    pub(super) columns: Vec<WindowColumn>,
     /// Position in `ActiveFilters::eval_order` to resume from (`usize::MAX` or
     /// `eval_order.len()` when all filters have already run on `sel`).
     pub(crate) next_filter_pos: usize,
@@ -424,36 +493,59 @@ pub(crate) struct PendingWindow {
     pub(super) shared_view_columns: Vec<usize>,
 }
 
-/// What a [`RowGroupDecoder`] holds of its columns.
+/// Active column cursors, lazily-staged leaf chunks, nested batch budget, and
+/// queued short-read windows inside [`RowGroupStage::Open`].
 #[derive(Debug)]
-pub(super) enum Columns {
-    /// Compressed chunks keyed by Parquet leaf index, before the first batch:
-    /// column decoders are initialized lazily on the first batch.
-    Chunks(HashMap<usize, RowGroupChunk>),
-    /// Open decoders for active columns (`0..active_col_count`) with deferred
+pub(super) struct OpenRowGroup {
+    pub(super) columns: Vec<ColumnCursor>,
+    pub(super) staged_chunks: HashMap<usize, LeafChunk>,
+    pub(super) budget: BatchBudget,
+    pub(super) pending_windows: VecDeque<RowWindow>,
+}
+
+/// Lifecycle stage of a [`RowGroupDecoder`]'s column chunks and decoders.
+#[derive(Debug)]
+pub(super) enum RowGroupStage {
+    /// Compressed leaf chunks keyed by Parquet leaf index, before the first
+    /// batch: column decoders are initialized lazily on the first batch.
+    Staged(HashMap<usize, LeafChunk>),
+    /// Open decoders for active columns (`0..active_columns`) with deferred
     /// skip counts, staged chunks for lazily-opened columns, and any
     /// short-read pending windows.
-    Open {
-        readers: Vec<Option<ColumnDecoder>>,
-        staged_chunks: HashMap<usize, RowGroupChunk>,
-        budget: BatchBudget,
-        pending_skips: Vec<usize>,
-        pending_windows: VecDeque<PendingWindow>,
-    },
+    Open(OpenRowGroup),
     /// Decoding finished or pre-resolved into `ready_batches`.
     Drained,
     /// Decoding failed.
     Failed,
 }
 
-/// Construction arguments for [`RowGroupDecoder::new_plan`].
-pub(crate) struct RowGroupPlan {
+impl RowGroupStage {
+    #[inline]
+    pub(super) fn as_open(&self) -> Option<&OpenRowGroup> {
+        match self {
+            Self::Open(open) => Some(open),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_open_mut(&mut self) -> Option<&mut OpenRowGroup> {
+        match self {
+            Self::Open(open) => Some(open),
+            _ => None,
+        }
+    }
+}
+
+/// Initialization arguments for [`RowGroupDecoder::new`] and
+/// [`RowGroupDecoder::new_incremental`].
+pub(crate) struct RowGroupInit {
     pub(crate) row_group: usize,
     pub(crate) selection: RowSelection,
     pub(crate) schema: Arc<IrSchema>,
-    pub(crate) columns: Arc<[DecodeColumn]>,
+    pub(crate) columns: Arc<[BoundColumn]>,
     pub(crate) output_columns: usize,
-    pub(crate) chunks: HashMap<usize, RowGroupChunk>,
+    pub(crate) chunks: HashMap<usize, LeafChunk>,
     pub(crate) batch_size: usize,
     pub(crate) batch_bytes: usize,
     pub(crate) window_rows: usize,
@@ -464,7 +556,7 @@ pub(crate) struct RowGroupPlan {
     /// Validated `OffsetIndex`es of active indexed leaves so window extraction
     /// stops before any skipped run that omits a sparse page.
     pub(crate) leaf_page_indexes: Vec<ValidatedOffsetIndex>,
-    /// Validated `OffsetIndex`es of payload (`OutputOnly`, or output) leaves
+    /// Validated `OffsetIndex`es of payload (output-only, or output) leaves
     /// used to measure [`RowGroupReport::pages_survival_ratio`].
     pub(crate) payload_page_indexes: Vec<(usize, ValidatedOffsetIndex)>,
     /// Whether dictionary-page filter pre-evaluation and whole-page skipping

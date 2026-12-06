@@ -14,8 +14,7 @@ use super::ranges::{
     pages_for_row_range, pages_for_selection,
 };
 use super::row_group::{
-    ActiveFilters, ColumnRole, DecodeColumn, PendingWindow, RowGroupChunk, RowGroupChunkData,
-    RowGroupDecoder,
+    ActiveFilters, BoundColumn, ChunkBytes, ColumnUsage, LeafChunk, RowGroupDecoder, RowWindow,
 };
 use crate::column::{ChunkMeta, SparsePage};
 use crate::filter::compile::CompiledFilter;
@@ -38,9 +37,9 @@ pub(crate) enum RequestStage {
     FilterFirst,
 }
 
-/// Lifecycle state of one fetch slot.
+/// Lifecycle state of one byte-range [`IoRequest`](crate::IoRequest).
 #[derive(Debug)]
-pub(crate) enum SlotState {
+pub(crate) enum IoState {
     /// Request issued and awaiting an answer.
     InFlight { id: RequestId, intent: IoIntent },
     /// A prefetch was declined or failed; upgraded once to a fresh
@@ -50,9 +49,9 @@ pub(crate) enum SlotState {
     Ready(Bytes),
 }
 
-/// What bytes one [`FetchSlot`] in [`FetchAllStage`] fetches.
+/// What bytes one [`FetchExtent`] in [`FetchAllStage`] fetches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FetchSlotKind {
+pub(crate) enum ExtentKind {
     /// Full column chunk (`Pages::new`).
     Contiguous,
     /// Dictionary prefix `[chunk_start, loc[0].offset)` for a sparse leaf.
@@ -66,21 +65,21 @@ pub(crate) enum FetchSlotKind {
     },
 }
 
-/// One logical byte-range slot tracked by [`FetchAllStage`].
+/// One contiguous byte extent tracked by [`FetchAllStage`].
 #[derive(Debug)]
-pub(crate) struct FetchSlot {
+pub(crate) struct FetchExtent {
     pub(crate) leaf: usize,
     pub(crate) range: Range<u64>,
-    pub(crate) kind: FetchSlotKind,
-    pub(crate) state: SlotState,
+    pub(crate) kind: ExtentKind,
+    pub(crate) io: IoState,
 }
 
-/// Validated per-leaf metadata and optional `OffsetIndex` for one row group.
+/// Validated per-leaf fetch plan (usage, chunk metadata, byte ranges, and
+/// optional `OffsetIndex`) for one row group.
 #[derive(Debug, Clone)]
-pub(crate) struct LeafPlanInfo {
+pub(crate) struct LeafFetchPlan {
     pub(crate) leaf: usize,
-    pub(crate) is_filter: bool,
-    pub(crate) is_output: bool,
+    pub(crate) usage: ColumnUsage,
     pub(crate) meta: ChunkMeta,
     pub(crate) uncompressed_size: u64,
     pub(crate) chunk_range: Range<u64>,
@@ -125,9 +124,9 @@ pub(crate) struct FetchAllStage {
     pub(crate) active_filters: Option<ActiveFilters>,
     pub(crate) offset_taken: usize,
     pub(crate) limit_taken: usize,
-    pub(crate) leaves: Vec<LeafPlanInfo>,
+    pub(crate) leaves: Vec<LeafFetchPlan>,
     pub(crate) leaf_skipped_pages: HashMap<usize, u64>,
-    pub(crate) slots: Vec<FetchSlot>,
+    pub(crate) extents: Vec<FetchExtent>,
     pub(crate) missing: usize,
     pub(crate) buffered: u64,
     pub(crate) effective_batch_rows: usize,
@@ -135,32 +134,32 @@ pub(crate) struct FetchAllStage {
 }
 
 impl FetchAllStage {
-    /// Assembles completed [`FetchSlot`]s into leaf [`RowGroupChunk`]s.
-    pub(crate) fn into_chunks(self) -> HashMap<usize, RowGroupChunk> {
+    /// Assembles completed [`FetchExtent`]s into per-leaf [`LeafChunk`]s.
+    pub(crate) fn into_chunks(self) -> HashMap<usize, LeafChunk> {
         let mut by_leaf_dict: HashMap<usize, (Bytes, u64)> = HashMap::new();
         let mut by_leaf_pages: HashMap<usize, Vec<SparsePage>> = HashMap::new();
         let mut by_leaf_contiguous: HashMap<usize, Bytes> = HashMap::new();
 
-        for slot in self.slots {
-            let bytes = match slot.state {
-                SlotState::Ready(b) => b,
+        for extent in self.extents {
+            let bytes = match extent.io {
+                IoState::Ready(b) => b,
                 _ => Bytes::new(),
             };
-            match slot.kind {
-                FetchSlotKind::Contiguous => {
-                    by_leaf_contiguous.insert(slot.leaf, bytes);
+            match extent.kind {
+                ExtentKind::Contiguous => {
+                    by_leaf_contiguous.insert(extent.leaf, bytes);
                 }
-                FetchSlotKind::DictPrefix => {
-                    by_leaf_dict.insert(slot.leaf, (bytes, slot.range.start));
+                ExtentKind::DictPrefix => {
+                    by_leaf_dict.insert(extent.leaf, (bytes, extent.range.start));
                 }
-                FetchSlotKind::Page {
+                ExtentKind::Page {
                     ordinal,
                     file_offset,
                     first_row_index,
                     row_count,
                 } => {
                     by_leaf_pages
-                        .entry(slot.leaf)
+                        .entry(extent.leaf)
                         .or_default()
                         .push(SparsePage {
                             page_ordinal: u32::try_from(ordinal).unwrap_or(u32::MAX),
@@ -175,8 +174,8 @@ impl FetchAllStage {
 
         let mut chunks = HashMap::with_capacity(self.leaves.len());
         for leaf in self.leaves {
-            let data = if let Some(bytes) = by_leaf_contiguous.remove(&leaf.leaf) {
-                RowGroupChunkData::Contiguous(bytes)
+            let bytes = if let Some(bytes) = by_leaf_contiguous.remove(&leaf.leaf) {
+                ChunkBytes::Contiguous(bytes)
             } else {
                 let mut pages = by_leaf_pages.remove(&leaf.leaf).unwrap_or_default();
                 pages.sort_unstable_by_key(|p| p.page_ordinal);
@@ -186,7 +185,7 @@ impl FetchAllStage {
                     .get(&leaf.leaf)
                     .copied()
                     .unwrap_or(0);
-                RowGroupChunkData::Sparse {
+                ChunkBytes::Sparse {
                     dict_prefix,
                     pages: pages.into(),
                     skipped_pages,
@@ -194,8 +193,8 @@ impl FetchAllStage {
             };
             chunks.insert(
                 leaf.leaf,
-                RowGroupChunk {
-                    data,
+                LeafChunk {
+                    bytes,
                     meta: leaf.meta,
                     uncompressed_size: leaf.uncompressed_size,
                 },
@@ -215,43 +214,43 @@ pub(crate) enum FilterFirstReqTarget {
 
 /// Per-leaf incremental fetch & delivery tracker inside [`FilterFirstStage`].
 #[derive(Debug)]
-pub(crate) struct LeafTracker {
-    pub(crate) info: LeafPlanInfo,
+pub(crate) struct FetchingLeaf {
+    pub(crate) plan: LeafFetchPlan,
     /// Highest page ordinal already delivered into `rg`.
     pub(crate) highest_delivered_ordinal: Option<usize>,
     /// Total distinct page ordinals delivered into `rg` (for `pages_skipped`).
     pub(crate) delivered_page_count: usize,
     /// Dictionary prefix fetch/delivery state (for indexed sparse leaves).
-    pub(crate) dict_state: Option<SlotState>,
+    pub(crate) dict_io: Option<IoState>,
     pub(crate) dict_delivered: bool,
     /// Full-chunk fetch/delivery state (for unindexed contiguous leaves).
-    pub(crate) contiguous_state: Option<SlotState>,
+    pub(crate) contiguous_io: Option<IoState>,
     pub(crate) contiguous_delivered: bool,
     /// Per-page request states for pages not yet delivered into `rg`.
-    pub(crate) page_states: BTreeMap<usize, SlotState>,
+    pub(crate) page_io: BTreeMap<usize, IoState>,
 }
 
-impl LeafTracker {
-    pub(crate) fn new(info: LeafPlanInfo) -> Self {
+impl FetchingLeaf {
+    pub(crate) fn new(plan: LeafFetchPlan) -> Self {
         Self {
-            info,
+            plan,
             highest_delivered_ordinal: None,
             delivered_page_count: 0,
-            dict_state: None,
+            dict_io: None,
             dict_delivered: false,
-            contiguous_state: None,
+            contiguous_io: None,
             contiguous_delivered: false,
-            page_states: BTreeMap::new(),
+            page_io: BTreeMap::new(),
         }
     }
 
     /// Whether every byte needed for `row_range` is either already delivered
-    /// into `rg` or sitting in [`SlotState::Ready`].
+    /// into `rg` or sitting in [`IoState::Ready`].
     pub(crate) fn is_range_ready(&self, row_range: Range<usize>) -> bool {
-        if let Some(oi) = &self.info.validated_oi {
-            if self.info.dict_prefix_range.is_some()
+        if let Some(oi) = &self.plan.validated_oi {
+            if self.plan.dict_prefix_range.is_some()
                 && !self.dict_delivered
-                && !matches!(self.dict_state, Some(SlotState::Ready(_)))
+                && !matches!(self.dict_io, Some(IoState::Ready(_)))
             {
                 return false;
             }
@@ -262,13 +261,13 @@ impl LeafTracker {
                 {
                     continue;
                 }
-                if !matches!(self.page_states.get(&ord), Some(SlotState::Ready(_))) {
+                if !matches!(self.page_io.get(&ord), Some(IoState::Ready(_))) {
                     return false;
                 }
             }
             true
         } else {
-            self.contiguous_delivered || matches!(self.contiguous_state, Some(SlotState::Ready(_)))
+            self.contiguous_delivered || matches!(self.contiguous_io, Some(IoState::Ready(_)))
         }
     }
 
@@ -281,16 +280,16 @@ impl LeafTracker {
         rg: &mut RowGroupDecoder,
     ) -> u64 {
         let mut released: u64 = 0;
-        if let Some(oi) = &self.info.validated_oi {
+        if let Some(oi) = &self.plan.validated_oi {
             let dict_prefix = if !self.dict_delivered {
-                if let Some(SlotState::Ready(bytes)) = self.dict_state.take() {
+                if let Some(IoState::Ready(bytes)) = self.dict_io.take() {
                     self.dict_delivered = true;
                     released = released.saturating_add(bytes.len() as u64);
                     let start = self
-                        .info
+                        .plan
                         .dict_prefix_range
                         .as_ref()
-                        .map_or(self.info.chunk_range.start, |r| r.start);
+                        .map_or(self.plan.chunk_range.start, |r| r.start);
                     Some((bytes, start))
                 } else {
                     None
@@ -302,7 +301,7 @@ impl LeafTracker {
             let needed = pages_for_row_range(oi, row_range);
             let mut to_deliver = Vec::new();
             for ord in newly_needed_pages(&needed, self.highest_delivered_ordinal) {
-                if let Some(SlotState::Ready(bytes)) = self.page_states.remove(&ord) {
+                if let Some(IoState::Ready(bytes)) = self.page_io.remove(&ord) {
                     let p = &oi.pages[ord];
                     released = released.saturating_add(bytes.len() as u64);
                     to_deliver.push(SparsePage {
@@ -318,24 +317,24 @@ impl LeafTracker {
             }
             if dict_prefix.is_some() || !to_deliver.is_empty() {
                 rg.deliver_leaf_sparse(
-                    self.info.leaf,
+                    self.plan.leaf,
                     dict_prefix,
                     to_deliver,
-                    self.info.meta.clone(),
-                    self.info.uncompressed_size,
+                    self.plan.meta.clone(),
+                    self.plan.uncompressed_size,
                 );
             }
         } else if !self.contiguous_delivered
-            && let Some(SlotState::Ready(bytes)) = self.contiguous_state.take()
+            && let Some(IoState::Ready(bytes)) = self.contiguous_io.take()
         {
             self.contiguous_delivered = true;
             released = released.saturating_add(bytes.len() as u64);
             rg.deliver_leaf_contiguous(
-                self.info.leaf,
-                RowGroupChunk {
-                    data: RowGroupChunkData::Contiguous(bytes),
-                    meta: self.info.meta.clone(),
-                    uncompressed_size: self.info.uncompressed_size,
+                self.plan.leaf,
+                LeafChunk {
+                    bytes: ChunkBytes::Contiguous(bytes),
+                    meta: self.plan.meta.clone(),
+                    uncompressed_size: self.plan.uncompressed_size,
                 },
             );
         }
@@ -349,10 +348,10 @@ pub(crate) enum FilterFirstPhase {
     /// Ready to pull the next window from `rg` or finish the RG.
     Idle,
     /// Waiting for required filter-leaf bytes covering `win`.
-    WaitingFilter { win: PendingWindow },
+    WaitingFilter { win: RowWindow },
     /// Waiting for required payload-leaf bytes covering `win` (`row_range`).
     WaitingPayload {
-        win: PendingWindow,
+        win: RowWindow,
         row_range: Range<usize>,
     },
     /// Caller switched mid-RG to `poll_row_group()`: waiting for all remaining
@@ -368,7 +367,7 @@ pub(crate) struct FilterFirstStage {
     pub(crate) row_group: usize,
     pub(crate) rg_rows: usize,
     pub(crate) rg: RowGroupDecoder,
-    pub(crate) leaves: Vec<LeafTracker>,
+    pub(crate) leaves: Vec<FetchingLeaf>,
     pub(crate) phase: FilterFirstPhase,
     pub(crate) req_targets: HashMap<RequestId, FilterFirstReqTarget>,
     pub(crate) buffered: u64,
@@ -382,26 +381,27 @@ impl FilterFirstStage {
     pub(crate) fn total_omitted_pages(&self) -> u64 {
         self.leaves
             .iter()
-            .filter_map(|t| {
-                t.info
+            .filter_map(|leaf| {
+                leaf.plan
                     .validated_oi
                     .as_ref()
-                    .map(|oi| oi.pages.len().saturating_sub(t.delivered_page_count) as u64)
+                    .map(|oi| oi.pages.len().saturating_sub(leaf.delivered_page_count) as u64)
             })
             .sum()
     }
 }
 
-/// Active front-of-plan fetch state owned by [`FileDecoder`](super::FileDecoder).
+/// Active front-of-plan row group loading pipeline owned by
+/// [`FileDecoder`](super::FileDecoder).
 #[derive(Debug)]
-pub(crate) enum HeadState {
+pub(crate) enum LoadingRowGroup {
     Bloom(BloomStage),
     PageIndex(PageIndexStage),
     FetchAll(FetchAllStage),
     FilterFirst(Box<FilterFirstStage>),
 }
 
-impl HeadState {
+impl LoadingRowGroup {
     pub(crate) fn plan_idx(&self) -> usize {
         match self {
             Self::Bloom(s) => s.plan_idx,
@@ -433,17 +433,17 @@ pub(crate) fn resolve_fetch_policy(
     for_batch: bool,
     has_active_filters: bool,
     hints: IoHints,
-    leaves: &[LeafPlanInfo],
+    leaves: &[LeafFetchPlan],
     selection: &RowSelection,
     feedback: &AdaptiveFeedback,
 ) -> FetchPolicy {
     if !for_batch || !has_active_filters {
         return FetchPolicy::RowGroup;
     }
-    let has_output_only = leaves.iter().any(|l| l.is_output && !l.is_filter);
+    let has_output_only = leaves.iter().any(|l| l.usage.is_output_only());
     let has_indexed_filter = leaves
         .iter()
-        .any(|l| l.is_filter && l.validated_oi.is_some());
+        .any(|l| l.usage.has_filter() && l.validated_oi.is_some());
 
     match policy {
         FetchPolicy::RowGroup => FetchPolicy::RowGroup,
@@ -466,7 +466,7 @@ pub(crate) fn resolve_fetch_policy(
             let filter_share_small = filter_bytes.saturating_mul(4) <= total_bytes;
             let has_indexed_payload = leaves
                 .iter()
-                .any(|l| l.is_output && !l.is_filter && l.validated_oi.is_some());
+                .any(|l| l.usage.is_output_only() && l.validated_oi.is_some());
             let est_saved = if has_indexed_payload {
                 match feedback.survival_ratio() {
                     Some(ratio) if ratio >= 0.5 => return FetchPolicy::RowGroup,
@@ -490,9 +490,9 @@ pub(crate) fn resolve_fetch_policy(
     }
 }
 
-/// Estimates compressed bytes of filter leaves vs `OutputOnly` payload leaves
+/// Estimates compressed bytes of filter leaves vs output-only payload leaves
 /// overlapping `selection`.
-fn estimate_selected_bytes(leaves: &[LeafPlanInfo], selection: &RowSelection) -> (u64, u64) {
+fn estimate_selected_bytes(leaves: &[LeafFetchPlan], selection: &RowSelection) -> (u64, u64) {
     let mut filter_bytes: u64 = 0;
     let mut payload_bytes: u64 = 0;
     for l in leaves {
@@ -507,9 +507,9 @@ fn estimate_selected_bytes(leaves: &[LeafPlanInfo], selection: &RowSelection) ->
         } else {
             l.chunk_range.end.saturating_sub(l.chunk_range.start)
         };
-        if l.is_filter {
+        if l.usage.has_filter() {
             filter_bytes = filter_bytes.saturating_add(bytes);
-        } else if l.is_output {
+        } else if l.usage.has_output() {
             payload_bytes = payload_bytes.saturating_add(bytes);
         }
     }
@@ -521,12 +521,12 @@ fn estimate_selected_bytes(leaves: &[LeafPlanInfo], selection: &RowSelection) ->
 pub(crate) fn prepare_leaf_plans(
     metadata: &ReaderMetadata,
     row_group: usize,
-    columns: &[DecodeColumn],
+    columns: &[BoundColumn],
     output_columns: usize,
     dynamic: bool,
     pad_chunks: bool,
     page_index: Option<&dyn PageIndexProvider>,
-) -> Result<Vec<LeafPlanInfo>> {
+) -> Result<Vec<LeafFetchPlan>> {
     let parquet = metadata.parquet_metadata();
     let Some(rg) = parquet.row_groups.get(row_group) else {
         return Err(ParquetError::General(format!(
@@ -540,24 +540,20 @@ pub(crate) fn prepare_leaf_plans(
         &columns[..output_columns]
     };
 
-    // Determine per-leaf role flags (filter vs output).
-    let mut leaf_roles: HashMap<usize, (bool, bool)> = HashMap::new();
+    // Combine per-leaf usage flags across all active columns referencing each leaf.
+    let mut leaf_usages: HashMap<usize, ColumnUsage> = HashMap::new();
     for col in active_cols {
-        let (is_f, is_o) = match col.role {
-            ColumnRole::FilterOnly => (true, false),
-            ColumnRole::FilterAndOutput => (true, true),
-            ColumnRole::OutputOnly => (false, true),
-        };
         for l in &col.leaves {
-            let entry = leaf_roles.entry(l.leaf).or_insert((false, false));
-            entry.0 |= is_f;
-            entry.1 |= is_o;
+            leaf_usages
+                .entry(l.leaf)
+                .and_modify(|u| *u = u.union(col.usage))
+                .or_insert(col.usage);
         }
     }
 
     let mut seen = HashSet::new();
     let mut total: u64 = 0;
-    let mut prepared = Vec::with_capacity(leaf_roles.len());
+    let mut prepared = Vec::with_capacity(leaf_usages.len());
 
     for column in active_cols.iter().flat_map(|c| &c.leaves) {
         if !seen.insert(column.leaf) {
@@ -612,14 +608,13 @@ pub(crate) fn prepare_leaf_plans(
             .as_ref()
             .and_then(|oi| dict_prefix_range(range.start, oi));
 
-        let (is_filter, is_output) = leaf_roles
+        let usage = leaf_usages
             .get(&column.leaf)
             .copied()
-            .unwrap_or((false, true));
-        prepared.push(LeafPlanInfo {
+            .unwrap_or(ColumnUsage::OUTPUT);
+        prepared.push(LeafFetchPlan {
             leaf: column.leaf,
-            is_filter,
-            is_output,
+            usage,
             meta,
             uncompressed_size,
             chunk_range: range,
@@ -636,7 +631,7 @@ pub(crate) fn prepare_leaf_plans(
 /// footer byte estimates across relevant columns (clamped to `[1, batch_size]`).
 pub(crate) fn compute_window_rows(
     rg: &RowGroupMetaData,
-    columns: &[DecodeColumn],
+    columns: &[BoundColumn],
     output_columns: usize,
     filter_only_estimate: bool,
     window_bytes: usize,
@@ -650,9 +645,9 @@ pub(crate) fn compute_window_rows(
     let mut seen = HashSet::new();
     for (idx, col) in columns.iter().enumerate() {
         let include = if filter_only_estimate {
-            col.role != ColumnRole::OutputOnly
+            !col.usage.is_output_only()
         } else {
-            idx < output_columns || col.role != ColumnRole::OutputOnly
+            idx < output_columns || !col.usage.is_output_only()
         };
         if !include {
             continue;
@@ -688,7 +683,7 @@ pub(crate) fn compute_window_rows(
 /// using footer byte estimates across output leaves.
 pub(crate) fn compute_footer_batch_rows(
     rg: &RowGroupMetaData,
-    columns: &[DecodeColumn],
+    columns: &[BoundColumn],
     output_columns: usize,
     batch_size: usize,
     batch_bytes: usize,
@@ -747,7 +742,7 @@ pub(crate) fn active_column_index_leaves(af: &ActiveFilters) -> Vec<usize> {
 /// Collects unique Parquet leaf indices needed by `columns` (`0..output_columns`
 /// for static RGs, all `columns` for dynamic RGs).
 pub(crate) fn active_rg_leaves(
-    columns: &[DecodeColumn],
+    columns: &[BoundColumn],
     output_columns: usize,
     dynamic: bool,
 ) -> Vec<usize> {
@@ -765,21 +760,21 @@ pub(crate) fn active_rg_leaves(
     leaves
 }
 
-/// One planned slot emitted by [`plan_fetch_all_slots`].
-pub(crate) struct PlannedFetchSlot {
+/// One planned byte extent emitted by [`plan_fetch_all_extents`].
+pub(crate) struct PlannedExtent {
     pub(crate) leaf: usize,
     pub(crate) range: Range<u64>,
-    pub(crate) kind: FetchSlotKind,
+    pub(crate) kind: ExtentKind,
 }
 
-/// Builds the byte-range requests needed for `FetchAllStage`, using sparse
+/// Builds the byte-extent requests needed for `FetchAllStage`, using sparse
 /// `dict_prefix` + selected pages when a leaf has a valid `OffsetIndex` and a
 /// strict subset of its pages overlaps `selection`, or a single full chunk
 /// request otherwise.
-pub(crate) fn plan_fetch_all_slots(
-    leaves: &[LeafPlanInfo],
+pub(crate) fn plan_fetch_all_extents(
+    leaves: &[LeafFetchPlan],
     selection: &RowSelection,
-) -> (Vec<PlannedFetchSlot>, HashMap<usize, u64>) {
+) -> (Vec<PlannedExtent>, HashMap<usize, u64>) {
     let mut planned = Vec::new();
     let mut skipped_by_leaf = HashMap::new();
 
@@ -791,18 +786,18 @@ pub(crate) fn plan_fetch_all_slots(
                 skipped_by_leaf.insert(leaf.leaf, skipped);
                 if !ords.is_empty() {
                     if let Some(dict_range) = &leaf.dict_prefix_range {
-                        planned.push(PlannedFetchSlot {
+                        planned.push(PlannedExtent {
                             leaf: leaf.leaf,
                             range: dict_range.clone(),
-                            kind: FetchSlotKind::DictPrefix,
+                            kind: ExtentKind::DictPrefix,
                         });
                     }
                     for ord in ords {
                         let p = &oi.pages[ord];
-                        planned.push(PlannedFetchSlot {
+                        planned.push(PlannedExtent {
                             leaf: leaf.leaf,
                             range: page_byte_range(p),
-                            kind: FetchSlotKind::Page {
+                            kind: ExtentKind::Page {
                                 ordinal: ord,
                                 file_offset: p.offset,
                                 first_row_index: p.first_row_index as u64,
@@ -814,10 +809,10 @@ pub(crate) fn plan_fetch_all_slots(
                 continue;
             }
         }
-        planned.push(PlannedFetchSlot {
+        planned.push(PlannedExtent {
             leaf: leaf.leaf,
             range: leaf.padded_range.clone(),
-            kind: FetchSlotKind::Contiguous,
+            kind: ExtentKind::Contiguous,
         });
     }
 
@@ -833,10 +828,9 @@ mod tests {
 
     #[test]
     fn empty_selection_skips_all_sparse_pages_and_dictionary_prefix() {
-        let leaf = LeafPlanInfo {
+        let leaf = LeafFetchPlan {
             leaf: 0,
-            is_filter: false,
-            is_output: true,
+            usage: ColumnUsage::OUTPUT,
             meta: ChunkMeta {
                 codec: CompressionCodec::UNCOMPRESSED,
                 num_values: 20,
@@ -866,8 +860,9 @@ mod tests {
             dict_prefix_range: Some(100..110),
         };
 
-        let (slots, skipped) = plan_fetch_all_slots(&[leaf], &RowSelection::from_ranges(20, []));
-        assert!(slots.is_empty());
+        let (extents, skipped) =
+            plan_fetch_all_extents(&[leaf], &RowSelection::from_ranges(20, []));
+        assert!(extents.is_empty());
         assert_eq!(skipped, HashMap::from([(0, 2)]));
     }
 }

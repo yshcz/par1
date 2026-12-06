@@ -31,10 +31,10 @@ pub(super) use types::ActiveFilters;
 #[cfg(test)]
 use types::ColumnDecoder;
 pub(crate) use types::{
-    ColumnRole, DecodeColumn, DecodeLeaf, FilterBinding, HandoffStats, PendingWindow,
-    RowGroupChunk, RowGroupChunkData, RowGroupPlan, WindowFilterStep,
+    BoundColumn, BoundLeaf, ChunkBytes, ColumnUsage, FilterBinding, HandoffStats, LeafChunk,
+    RowGroupInit, RowWindow, WindowFilterStep,
 };
-use types::{Columns, PayloadPageTracker};
+use types::{ColumnCursor, OpenRowGroup, PayloadPageTracker, RowGroupStage};
 use window_state::split_column;
 
 /// Window size used to evaluate `FilterOnly` columns when `Projection::None`
@@ -110,15 +110,15 @@ pub struct RowGroupDecoder {
     batch_size: usize,
     batch_bytes: usize,
     window_rows: usize,
-    columns: Arc<[DecodeColumn]>,
+    columns: Arc<[BoundColumn]>,
     /// Number of output columns (`0..output_columns`); columns at
-    /// `output_columns..` are `FilterOnly`.
+    /// `output_columns..` are filter-only.
     output_columns: usize,
     /// Number of columns actually opened for this RG (`columns.len()` when
     /// `active_filters.is_some()`, else `output_columns`).
     active_columns: usize,
     options: ChunkOptions,
-    state: Columns,
+    stage: RowGroupStage,
     /// Ready batches buffered from coalescing overflow or pre-resolution for
     /// `poll_row_group()`, paired with the RG-local cursor after each batch.
     ready_batches: VecDeque<(IrBatch, usize)>,
@@ -144,38 +144,38 @@ pub struct RowGroupDecoder {
 }
 
 impl RowGroupDecoder {
-    /// Creates a row group decoder from a [`RowGroupPlan`].
-    pub(crate) fn new_plan(plan: RowGroupPlan) -> Self {
-        let dynamic = plan.active_filters.is_some();
-        let num_filters = plan
+    /// Creates a row group decoder from a [`RowGroupInit`].
+    pub(crate) fn new(init: RowGroupInit) -> Self {
+        let dynamic = init.active_filters.is_some();
+        let num_filters = init
             .active_filters
             .as_ref()
             .map_or(0, |af| af.compiled.filters().len());
-        let dynamic_generations = plan
+        let dynamic_generations = init
             .active_filters
             .as_ref()
             .map_or_else(Vec::new, |af| af.initial_dynamic_generations.clone());
         let active_columns = if dynamic {
-            plan.columns.len()
+            init.columns.len()
         } else {
-            plan.output_columns
+            init.output_columns
         };
-        let row_range = OwnedSelectionCursor::selected_bounds(&plan.selection);
-        let payload_page_trackers: Vec<PayloadPageTracker> = plan
+        let row_range = OwnedSelectionCursor::selected_bounds(&init.selection);
+        let payload_page_trackers: Vec<PayloadPageTracker> = init
             .payload_page_indexes
             .into_iter()
             .map(|(leaf, oi)| {
-                let nested_output = plan.columns[..plan.output_columns].iter().any(|column| {
-                    column.role == ColumnRole::OutputOnly
+                let nested_output = init.columns[..init.output_columns].iter().any(|column| {
+                    column.usage.is_output_only()
                         && column.nested.is_some()
                         && column.leaves.iter().any(|l| l.leaf == leaf)
                 });
                 PayloadPageTracker::new(oi, nested_output)
             })
             .collect();
-        let chunk_bytes: u64 = plan.chunks.values().map(|c| c.data.byte_len()).sum();
-        let rows = plan.selection.selected_rows().min(plan.batch_size);
-        let batches: usize = plan
+        let chunk_bytes: u64 = init.chunks.values().map(|c| c.bytes.byte_len()).sum();
+        let rows = init.selection.selected_rows().min(init.batch_size);
+        let batches: usize = init
             .chunks
             .values()
             .map(|c| {
@@ -187,16 +187,16 @@ impl RowGroupDecoder {
             .fold(0, usize::saturating_add);
         let emitted_rg_end = row_range.start;
         let effective_batch_size = compute_effective_batch_rows(
-            plan.batch_size,
-            plan.batch_bytes,
-            plan.output_columns,
-            &plan.columns,
-            &plan.chunks,
+            init.batch_size,
+            init.batch_bytes,
+            init.output_columns,
+            &init.columns,
+            &init.chunks,
         );
-        let window_rows = plan.window_rows.max(1);
+        let window_rows = init.window_rows.max(1);
 
         Self {
-            row_group: plan.row_group,
+            row_group: init.row_group,
             row_range,
             orig_rg_cursor: 0,
             selected_ordinal: 0,
@@ -206,50 +206,50 @@ impl RowGroupDecoder {
             total_survivors: 0,
             handoff_survivors: 0,
             emitted_rg_end,
-            cursor: OwnedSelectionCursor::new(plan.selection),
-            offset_remaining: plan.offset_remaining,
-            limit_remaining: plan.limit_remaining,
+            cursor: OwnedSelectionCursor::new(init.selection),
+            offset_remaining: init.offset_remaining,
+            limit_remaining: init.limit_remaining,
             dynamic,
-            active_filters: plan.active_filters,
+            active_filters: init.active_filters,
             filter_metrics: vec![FilterMetrics::default(); num_filters],
             filter_eval_rows: vec![0; num_filters],
             rg_adaptive_stats: vec![FilterFeedback::default(); num_filters],
             dynamic_generations,
             windows_evaluated: 0,
-            schema: plan.schema,
+            schema: init.schema,
             estimated_memory_bytes: usize::try_from(chunk_bytes)
                 .unwrap_or(usize::MAX)
                 .saturating_add(batches),
             metrics: DecodeMetrics::default(),
             batch_size: effective_batch_size,
-            batch_bytes: plan.batch_bytes,
+            batch_bytes: init.batch_bytes,
             window_rows,
-            columns: plan.columns,
-            output_columns: plan.output_columns,
+            columns: init.columns,
+            output_columns: init.output_columns,
             active_columns,
             options: ChunkOptions {
-                max_batch_bytes: Some(plan.batch_bytes.max(1)),
-                ..plan.options
+                max_batch_bytes: Some(init.batch_bytes.max(1)),
+                ..init.options
             },
-            state: Columns::Chunks(plan.chunks),
+            stage: RowGroupStage::Staged(init.chunks),
             ready_batches: VecDeque::new(),
 
             chunk_bytes,
-            leaf_page_indexes: plan.leaf_page_indexes,
+            leaf_page_indexes: init.leaf_page_indexes,
             payload_page_trackers,
             carried_proj_none_rows: 0,
             carried_proj_none_rg_end: 0,
-            dictionary_pruning: plan.dictionary_pruning,
-            dict_filter_budget: plan.dict_filter_budget,
+            dictionary_pruning: init.dictionary_pruning,
+            dict_filter_budget: init.dict_filter_budget,
         }
     }
 
     /// Creates an incremental `RowGroupDecoder` for `FetchPolicy::FilterFirst`:
-    /// starts in `Columns::Open` with all column decoders `None` so filter and
-    /// payload columns open lazily as their pages arrive and stay open across
-    /// windows (zero boundary page re-decompressions).
-    pub(crate) fn new_incremental(plan: RowGroupPlan) -> Self {
-        let mut decoder = Self::new_plan(plan);
+    /// starts in `RowGroupStage::Open` with all column cursors unopened so
+    /// filter and payload columns open lazily as their pages arrive and stay
+    /// open across windows (zero boundary page re-decompressions).
+    pub(crate) fn new_incremental(init: RowGroupInit) -> Self {
+        let mut decoder = Self::new(init);
         let active_slice = &decoder.columns[..decoder.active_columns];
         let weight = active_slice
             .iter()
@@ -262,29 +262,30 @@ impl RowGroupDecoder {
             decoder.options.max_row_bytes,
         );
         decoder.metrics.row_groups_read = 1;
-        decoder.state = Columns::Open {
-            readers: (0..decoder.active_columns).map(|_| None).collect(),
+        decoder.stage = RowGroupStage::Open(OpenRowGroup {
+            columns: (0..decoder.active_columns)
+                .map(|_| ColumnCursor::unopened())
+                .collect(),
             staged_chunks: HashMap::new(),
             budget,
-            pending_skips: vec![0; decoder.active_columns],
             pending_windows: VecDeque::new(),
-        };
+        });
         decoder
     }
 
     /// A row group decoder over column decoders made already, at the start of
     /// `row_range` (used by decoder unit tests).
     #[cfg(test)]
-    pub(crate) fn with_readers(
+    pub(crate) fn with_decoders(
         row_range: Range<usize>,
         schema: Arc<IrSchema>,
-        columns: Arc<[DecodeColumn]>,
-        readers: Vec<FlatLeafDecoder>,
+        columns: Arc<[BoundColumn]>,
+        decoders: Vec<FlatLeafDecoder>,
         batch_size: usize,
     ) -> Self {
         let len = row_range.len();
-        let col_count = readers.len();
-        let mut decoder = Self::new_plan(RowGroupPlan {
+        let col_count = decoders.len();
+        let mut decoder = Self::new(RowGroupInit {
             row_group: 0,
             selection: RowSelection::all(len),
             schema,
@@ -306,10 +307,10 @@ impl RowGroupDecoder {
         decoder.row_range = row_range.clone();
         decoder.orig_rg_cursor = row_range.start;
         decoder.emitted_rg_end = row_range.start;
-        decoder.state = Columns::Open {
-            readers: readers
+        decoder.stage = RowGroupStage::Open(OpenRowGroup {
+            columns: decoders
                 .into_iter()
-                .map(|r| Some(ColumnDecoder::Flat(r)))
+                .map(|d| ColumnCursor::open(ColumnDecoder::Flat(d)))
                 .collect(),
             staged_chunks: HashMap::new(),
             budget: BatchBudget::with_batch_bytes(
@@ -317,9 +318,8 @@ impl RowGroupDecoder {
                 16 * 1024 * 1024,
                 ChunkOptions::default().max_row_bytes,
             ),
-            pending_skips: vec![0; col_count],
             pending_windows: VecDeque::new(),
-        };
+        });
         decoder
     }
 
@@ -393,12 +393,10 @@ impl RowGroupDecoder {
         if !self.dynamic || self.limit_remaining == Some(0) || !self.cursor.is_finished() {
             return None;
         }
-        let complete = match &self.state {
-            Columns::Open {
-                pending_windows, ..
-            } => pending_windows.is_empty(),
-            Columns::Drained => true,
-            Columns::Chunks(_) | Columns::Failed => false,
+        let complete = match &self.stage {
+            RowGroupStage::Open(open) => open.pending_windows.is_empty(),
+            RowGroupStage::Drained => true,
+            RowGroupStage::Staged(_) | RowGroupStage::Failed => false,
         };
         complete.then_some(self.total_survivors != 0)
     }
@@ -448,17 +446,19 @@ impl RowGroupDecoder {
     /// Remaining rows in `ready_batches` + unconsumed selection (exact for
     /// static RGs; upper bound for dynamic RGs).
     pub(crate) fn rows_left(&self) -> usize {
-        if matches!(self.state, Columns::Failed) {
+        if matches!(self.stage, RowGroupStage::Failed) {
             return 0;
         }
         let ready = self.ready_rows();
-        if matches!(self.state, Columns::Drained) {
+        if matches!(self.stage, RowGroupStage::Drained) {
             return ready;
         }
-        let pending_sel: usize = match &self.state {
-            Columns::Open {
-                pending_windows, ..
-            } => pending_windows.iter().map(|w| w.sel.selected_count()).sum(),
+        let pending_sel: usize = match &self.stage {
+            RowGroupStage::Open(open) => open
+                .pending_windows
+                .iter()
+                .map(|w| w.sel.selected_count())
+                .sum(),
             _ => 0,
         };
         let remaining = pending_sel + self.cursor.remaining_selected();
@@ -593,7 +593,7 @@ impl RowGroupDecoder {
         self.rows_emitted = 0;
         self.metrics.rows_emitted = 0;
         self.ready_batches = resolved;
-        self.state = Columns::Drained;
+        self.stage = RowGroupStage::Drained;
         Ok(())
     }
 
@@ -604,8 +604,8 @@ impl RowGroupDecoder {
 
     /// The compressed bytes this decoder holds, until it is done.
     pub(crate) fn buffered_bytes(&self) -> u64 {
-        match (&self.state, self.is_done()) {
-            (Columns::Failed | Columns::Drained, _) | (_, true) => 0,
+        match (&self.stage, self.is_done()) {
+            (RowGroupStage::Failed | RowGroupStage::Drained, _) | (_, true) => 0,
             _ => self.chunk_bytes,
         }
     }
@@ -618,8 +618,8 @@ fn compute_effective_batch_rows(
     batch_size: usize,
     batch_bytes: usize,
     output_columns: usize,
-    columns: &[DecodeColumn],
-    chunks: &HashMap<usize, RowGroupChunk>,
+    columns: &[BoundColumn],
+    chunks: &HashMap<usize, LeafChunk>,
 ) -> usize {
     if output_columns == 0 {
         return batch_size;
@@ -664,7 +664,7 @@ fn split_batch(batch: IrBatch, at: usize) -> Result<(IrBatch, IrBatch)> {
 }
 
 /// The error of a column chunk that ends before the rows its footer gives.
-fn chunk_ended(column: &DecodeColumn, row_group: usize) -> ParquetError {
+fn chunk_ended(column: &BoundColumn, row_group: usize) -> ParquetError {
     ParquetError::General(format!(
         "The column chunk of {} in row group {row_group} ends before its rows",
         column.name()
@@ -677,12 +677,12 @@ impl RowGroupDecoder {
         if self.is_done() {
             return None;
         }
-        let state = std::mem::replace(&mut self.state, Columns::Failed);
-        let opened = match state {
-            Columns::Chunks(chunks) => self.open(chunks),
-            Columns::Failed => return None,
-            open @ (Columns::Open { .. } | Columns::Drained) => {
-                self.state = open;
+        let stage = std::mem::replace(&mut self.stage, RowGroupStage::Failed);
+        let opened = match stage {
+            RowGroupStage::Staged(chunks) => self.open(chunks),
+            RowGroupStage::Failed => return None,
+            open @ (RowGroupStage::Open(_) | RowGroupStage::Drained) => {
+                self.stage = open;
                 Ok(())
             }
         };
@@ -699,7 +699,7 @@ impl RowGroupDecoder {
             }
             Ok(None) => None,
             Err(e) => {
-                self.state = Columns::Failed;
+                self.stage = RowGroupStage::Failed;
                 Some(Err(e))
             }
         }

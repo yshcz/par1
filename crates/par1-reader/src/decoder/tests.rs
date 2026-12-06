@@ -10,7 +10,7 @@ use par1_format::metadata::{MetadataOptions, read_footer};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rand::prelude::*;
 
-use super::{DecodeColumn, RowGroupDecoder};
+use super::{BoundColumn, RowGroupDecoder};
 use crate::column::tests::{TestChunk, byte_limited_reader};
 use crate::column::{ChunkMeta, ChunkOptions, FlatLeafDecoder};
 
@@ -105,18 +105,18 @@ fn a_batch_is_cut_to_its_shortest_column() {
     ] {
         for (batch_size, range) in [(64, 0..rows), (7, 0..rows), (500, 0..1234), (1, 0..90)] {
             let chunks = chunks(&file);
-            let columns: Vec<DecodeColumn> = chunks
+            let columns: Vec<BoundColumn> = chunks
                 .iter()
                 .zip(schema.fields())
                 .map(|(chunk, field)| {
-                    DecodeColumn::flat(
+                    BoundColumn::flat(
                         0,
                         Arc::clone(&chunk.column),
                         par1_arrow::type_from_arrow_checked(field.data_type()).unwrap(),
                     )
                 })
                 .collect();
-            let readers: Vec<FlatLeafDecoder> = chunks
+            let decoders: Vec<FlatLeafDecoder> = chunks
                 .iter()
                 .zip(&columns)
                 .zip(limits)
@@ -136,11 +136,11 @@ fn a_batch_is_cut_to_its_shortest_column() {
                     ),
                 })
                 .collect();
-            let task = RowGroupDecoder::with_readers(
+            let task = RowGroupDecoder::with_decoders(
                 range.clone(),
                 Arc::new(par1_arrow::schema_from_arrow(&schema).unwrap()),
                 columns.into(),
-                readers,
+                decoders,
                 batch_size,
             );
             let batches = as_arrow_batches(task);
@@ -309,7 +309,7 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
     use arrow_array::{BooleanArray, Int32Array};
     use par1_arrow::writer::{EnabledStatistics, ParquetWriter, WriterProperties};
 
-    use super::{HeadState, PollDecode};
+    use super::{LoadingRowGroup, PollDecode};
     use crate::filter::{ColumnPredicate, ColumnTarget, Filter, ScalarValue};
     use crate::metadata::{OpenConfig, PageIndexPolicy, ReaderMetadata};
     use crate::reader::FileDecoderBuilder;
@@ -388,7 +388,7 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
             other => panic!("expected first batch, got {other:?}"),
         }
     }
-    let Some(HeadState::FilterFirst(stage)) = &decoder.head else {
+    let Some(LoadingRowGroup::FilterFirst(stage)) = &decoder.head else {
         panic!("expected active filter-first stage");
     };
     assert_eq!(stage.rg.filter_metrics()[0].rows_out, (ROWS / 8) as u64);
@@ -702,7 +702,7 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     // Late answer to abandoned plan_idx=0 arrives while plan_idx=1 is in flight:
     // must NOT touch plan_idx=1's Fetch.
     let occ1_missing_before = match decoder.head.as_ref().unwrap() {
-        super::plan::HeadState::FetchAll(f) => f.missing,
+        super::plan::LoadingRowGroup::FetchAll(f) => f.missing,
         other => panic!("expected FetchAll, got {other:?}"),
     };
     decoder
@@ -711,7 +711,7 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     decoder.decline(rg0_reqs[1].id).unwrap();
     decoder.fail(rg0_reqs[2].id, io::Error::other("stale"));
     match decoder.head.as_ref().unwrap() {
-        super::plan::HeadState::FetchAll(f) => {
+        super::plan::LoadingRowGroup::FetchAll(f) => {
             assert_eq!(f.missing, occ1_missing_before);
             assert_eq!(f.buffered, 0);
         }

@@ -13,7 +13,7 @@ use par1_ir::schema::{ParquetField, ParquetFieldKind};
 use super::ParquetReader;
 use crate::column::{ChunkMeta, ChunkOptions, FlatLeafDecoder, NestedLeafDecoder};
 use crate::decoder::{
-    ColumnRole, DecodeColumn, DecodeLeaf, FileDecoder, FilterBinding, PlanEntry, ReadSettings,
+    BoundColumn, BoundLeaf, ColumnUsage, FileDecoder, FilterBinding, PlannedRowGroup, ReadSettings,
     SkipReason,
 };
 use crate::filter::compile::{CompileContext, CompiledFilter, CompiledFilters};
@@ -248,17 +248,17 @@ impl FileDecoderBuilder {
     }
 
     /// Builds the unified column list (`0..output_columns` output,
-    /// `output_columns..` filter-only), assigns [`ColumnRole`]s, and creates
-    /// one [`FilterBinding`] per compiled filter.
+    /// `output_columns..` filter-only), assigns [`ColumnUsage`] flags, and
+    /// creates one [`FilterBinding`] per compiled filter.
     fn build_columns_and_bindings(
         &self,
         projection: &SchemaMapping,
         compiled_filters: Option<&CompiledFilters>,
-    ) -> Result<(Vec<DecodeColumn>, usize, Vec<FilterBinding>)> {
+    ) -> Result<(Vec<BoundColumn>, usize, Vec<FilterBinding>)> {
         let mut columns = Vec::with_capacity(projection.fields().len());
         let mut col_fields: Vec<ParquetField> = Vec::with_capacity(projection.fields().len());
         for field in projection.fields() {
-            columns.push(self.decode_column(field, ColumnRole::OutputOnly)?);
+            columns.push(self.bind_column(field, ColumnUsage::OUTPUT)?);
             col_fields.push(field.clone());
         }
         let output_columns = columns.len();
@@ -306,14 +306,12 @@ impl FileDecoderBuilder {
                         });
                         let col_idx = match existing {
                             Some(idx) => {
-                                if columns[idx].role == ColumnRole::OutputOnly {
-                                    columns[idx].role = ColumnRole::FilterAndOutput;
-                                }
+                                columns[idx].usage = columns[idx].usage.union(ColumnUsage::FILTER);
                                 idx
                             }
                             None => {
                                 let idx = columns.len();
-                                columns.push(self.decode_column(bf, ColumnRole::FilterOnly)?);
+                                columns.push(self.bind_column(bf, ColumnUsage::FILTER)?);
                                 col_fields.push(bf.clone());
                                 idx
                             }
@@ -332,22 +330,20 @@ impl FileDecoderBuilder {
         Ok((columns, output_columns, bindings))
     }
 
-    /// Finds an existing [`DecodeColumn`] that already contains `target_leaf`
+    /// Finds an existing [`BoundColumn`] that already contains `target_leaf`
     /// (flat or nested inside `Struct` ancestors), or appends a minimal
-    /// `FilterOnly` [`DecodeColumn`] for `target_leaf`.
+    /// filter-only [`BoundColumn`] for `target_leaf`.
     fn bind_single_leaf(
         &self,
         target_leaf: usize,
         mapping: &SchemaMapping,
-        columns: &mut Vec<DecodeColumn>,
+        columns: &mut Vec<BoundColumn>,
         col_fields: &mut Vec<ParquetField>,
     ) -> Result<FilterBinding> {
         for (idx, field) in col_fields.iter().enumerate() {
             let mut path = Vec::new();
             if find_struct_leaf(field, target_leaf, &mut path) {
-                if columns[idx].role == ColumnRole::OutputOnly {
-                    columns[idx].role = ColumnRole::FilterAndOutput;
-                }
+                columns[idx].usage = columns[idx].usage.union(ColumnUsage::FILTER);
                 return Ok(FilterBinding::Single {
                     col_idx: idx,
                     struct_path: path,
@@ -366,7 +362,7 @@ impl FileDecoderBuilder {
             )));
         }
         let col_idx = columns.len();
-        columns.push(self.decode_column(min_field, ColumnRole::FilterOnly)?);
+        columns.push(self.bind_column(min_field, ColumnUsage::FILTER)?);
         col_fields.push(min_field.clone());
         Ok(FilterBinding::Single {
             col_idx,
@@ -374,16 +370,16 @@ impl FileDecoderBuilder {
         })
     }
 
-    /// Builds and probes a [`DecodeColumn`] for `field` (checking that the
+    /// Builds and probes a [`BoundColumn`] for `field` (checking that the
     /// reader can decode every leaf into its target type).
-    fn decode_column(&self, field: &ParquetField, role: ColumnRole) -> Result<DecodeColumn> {
+    fn bind_column(&self, field: &ParquetField, usage: ColumnUsage) -> Result<BoundColumn> {
         let leaves = self.metadata.parquet_schema().columns();
         let options = ChunkOptions {
             verify_checksums: self.settings.verify_checksums,
             utf8: self.metadata.schema_options().utf8_mode,
             ..ChunkOptions::default()
         };
-        // A reader of no bytes: making it checks the column and its type.
+        // A decoder of no bytes: making it checks the column and its type.
         let probe = ChunkMeta {
             codec: CompressionCodec::UNCOMPRESSED,
             num_values: 0,
@@ -415,13 +411,13 @@ impl FileDecoderBuilder {
                 &options,
             )
             .map_err(named)?;
-            let mut col = DecodeColumn::flat(*leaf, descriptor, field.data_type().clone());
-            col.role = role;
+            let mut col = BoundColumn::flat(*leaf, descriptor, field.data_type().clone());
+            col.usage = usage;
             return Ok(col);
         }
 
         let nested = NestedField::new(field).map_err(named)?;
-        let mut decode_leaves = Vec::with_capacity(nested.leaves.len());
+        let mut bound_leaves = Vec::with_capacity(nested.leaves.len());
         for leaf in &nested.leaves {
             let descriptor = descriptor(leaf.column, name)?;
             NestedLeafDecoder::try_new(
@@ -433,28 +429,28 @@ impl FileDecoderBuilder {
                 leaf.shape.clone(),
             )
             .map_err(named)?;
-            decode_leaves.push(DecodeLeaf {
+            bound_leaves.push(BoundLeaf {
                 leaf: leaf.column,
                 descriptor,
             });
         }
-        Ok(DecodeColumn {
-            leaves: decode_leaves,
+        Ok(BoundColumn {
+            leaves: bound_leaves,
             ir_type: field.data_type().clone(),
             share_for_callbacks: false,
             nested: Some(Arc::new(nested)),
-            role,
+            usage,
         })
     }
 
     /// The row groups to read, in order, with those known to produce
     /// nothing already marked.
-    fn plan(&self) -> Result<Vec<PlanEntry>> {
+    fn plan(&self) -> Result<Vec<PlannedRowGroup>> {
         let row_groups = &self.metadata.parquet_metadata().row_groups;
         let Some(specs) = &self.settings.row_groups else {
             return Ok((0..row_groups.len())
                 .enumerate()
-                .map(|(plan_idx, row_group)| PlanEntry {
+                .map(|(plan_idx, row_group)| PlannedRowGroup {
                     plan_idx,
                     row_group,
                     selection: None,
@@ -491,7 +487,7 @@ impl FileDecoderBuilder {
                     selection = Some(sel.clone());
                 }
             }
-            plan.push(PlanEntry {
+            plan.push(PlannedRowGroup {
                 plan_idx,
                 row_group,
                 selection,

@@ -11,10 +11,10 @@ use par1_ir::IrBatch;
 use crate::io::{IoIntent, IoRequest, RangeKind, RequestId};
 
 use super::plan::{
-    FilterFirstPhase, FilterFirstReqTarget, HeadState, LeafTracker, RequestStage, SlotState,
+    FetchingLeaf, FilterFirstPhase, FilterFirstReqTarget, IoState, LoadingRowGroup, RequestStage,
 };
 use super::ranges::{page_byte_range, pages_for_row_range};
-use super::row_group::{PendingWindow, WindowFilterStep};
+use super::row_group::{RowWindow, WindowFilterStep};
 use super::{FileDecoder, Outstanding, PollDecode, RowGroupDecoder, SkipReason};
 
 /// Internal step result of advancing an active [`FilterFirstStage`](super::plan::FilterFirstStage)
@@ -52,7 +52,7 @@ impl FileDecoder {
                 plan_idx,
                 stage: RequestStage::FilterFirst,
                 intent,
-                slot: 0,
+                extent: 0,
                 len,
                 drained: false,
             },
@@ -72,15 +72,16 @@ impl FileDecoder {
     }
 
     /// Issues any missing or declined requests for leaves matching `select_leaf`
-    /// covering `row_range` inside `HeadState::FilterFirst`. Returns whether
-    /// any of the selected bytes are still missing, including in-flight reads.
+    /// covering `row_range` inside `LoadingRowGroup::FilterFirst`. Returns
+    /// whether any of the selected bytes are still missing, including
+    /// in-flight reads.
     pub(super) fn ensure_filter_first_requests(
         &mut self,
         row_range: Range<usize>,
-        select_leaf: impl Fn(&LeafTracker) -> bool,
+        select_leaf: impl Fn(&FetchingLeaf) -> bool,
         intent: IoIntent,
     ) -> bool {
-        let Some(HeadState::FilterFirst(ff)) = &self.head else {
+        let Some(LoadingRowGroup::FilterFirst(ff)) = &self.head else {
             return false;
         };
         let (plan_idx, row_group) = (ff.plan_idx, ff.row_group);
@@ -100,20 +101,20 @@ impl FileDecoder {
         // Collect requests to emit first to avoid overlapping borrows of `self`.
         let mut to_issue: Vec<PendingReq> = Vec::new();
 
-        for (leaf_idx, tracker) in ff.leaves.iter().enumerate() {
-            if !select_leaf(tracker) {
+        for (leaf_idx, leaf) in ff.leaves.iter().enumerate() {
+            if !select_leaf(leaf) {
                 continue;
             }
-            if let Some(oi) = &tracker.info.validated_oi {
-                if let Some(dict_range) = &tracker.info.dict_prefix_range
-                    && !tracker.dict_delivered
+            if let Some(oi) = &leaf.plan.validated_oi {
+                if let Some(dict_range) = &leaf.plan.dict_prefix_range
+                    && !leaf.dict_delivered
                 {
-                    let should_request = match &tracker.dict_state {
+                    let should_request = match &leaf.dict_io {
                         None => true,
-                        Some(SlotState::Declined) => intent == IoIntent::Required,
-                        Some(SlotState::InFlight { .. } | SlotState::Ready(_)) => false,
+                        Some(IoState::Declined) => intent == IoIntent::Required,
+                        Some(IoState::InFlight { .. } | IoState::Ready(_)) => false,
                     };
-                    missing |= !matches!(tracker.dict_state, Some(SlotState::Ready(_)));
+                    missing |= !matches!(leaf.dict_io, Some(IoState::Ready(_)));
                     if should_request {
                         let len = dict_range.end - dict_range.start;
                         if intent == IoIntent::Required
@@ -122,7 +123,7 @@ impl FileDecoder {
                             projected_bytes = projected_bytes.saturating_add(len);
                             to_issue.push(PendingReq {
                                 leaf_idx,
-                                leaf: tracker.info.leaf,
+                                leaf: leaf.plan.leaf,
                                 range: dict_range.clone(),
                                 range_kind: RangeKind::DictionaryPage,
                                 page: None,
@@ -132,18 +133,18 @@ impl FileDecoder {
                     }
                 }
                 for ord in pages_for_row_range(oi, row_range.clone()) {
-                    if tracker
+                    if leaf
                         .highest_delivered_ordinal
                         .is_some_and(|delivered| ord <= delivered)
                     {
                         continue;
                     }
-                    let state = tracker.page_states.get(&ord);
-                    missing |= !matches!(state, Some(SlotState::Ready(_)));
+                    let state = leaf.page_io.get(&ord);
+                    missing |= !matches!(state, Some(IoState::Ready(_)));
                     let should_request = match state {
                         None => true,
-                        Some(SlotState::Declined) => intent == IoIntent::Required,
-                        Some(SlotState::InFlight { .. } | SlotState::Ready(_)) => false,
+                        Some(IoState::Declined) => intent == IoIntent::Required,
+                        Some(IoState::InFlight { .. } | IoState::Ready(_)) => false,
                     };
                     if should_request {
                         let pr = page_byte_range(&oi.pages[ord]);
@@ -154,7 +155,7 @@ impl FileDecoder {
                             projected_bytes = projected_bytes.saturating_add(len);
                             to_issue.push(PendingReq {
                                 leaf_idx,
-                                leaf: tracker.info.leaf,
+                                leaf: leaf.plan.leaf,
                                 range: pr,
                                 range_kind: RangeKind::DataPage,
                                 page: u32::try_from(ord).ok(),
@@ -166,15 +167,15 @@ impl FileDecoder {
                         }
                     }
                 }
-            } else if !tracker.contiguous_delivered {
-                missing |= !matches!(tracker.contiguous_state, Some(SlotState::Ready(_)));
-                let should_request = match &tracker.contiguous_state {
+            } else if !leaf.contiguous_delivered {
+                missing |= !matches!(leaf.contiguous_io, Some(IoState::Ready(_)));
+                let should_request = match &leaf.contiguous_io {
                     None => true,
-                    Some(SlotState::Declined) => intent == IoIntent::Required,
-                    Some(SlotState::InFlight { .. } | SlotState::Ready(_)) => false,
+                    Some(IoState::Declined) => intent == IoIntent::Required,
+                    Some(IoState::InFlight { .. } | IoState::Ready(_)) => false,
                 };
                 if should_request {
-                    let cr = tracker.info.padded_range.clone();
+                    let cr = leaf.plan.padded_range.clone();
                     let len = cr.end - cr.start;
                     if intent == IoIntent::Required
                         || projected_bytes.saturating_add(len) <= prefetch_budget
@@ -182,7 +183,7 @@ impl FileDecoder {
                         projected_bytes = projected_bytes.saturating_add(len);
                         to_issue.push(PendingReq {
                             leaf_idx,
-                            leaf: tracker.info.leaf,
+                            leaf: leaf.plan.leaf,
                             range: cr,
                             range_kind: RangeKind::ColumnChunk,
                             page: None,
@@ -203,22 +204,21 @@ impl FileDecoder {
                 req.page,
                 intent,
             );
-            if let Some(HeadState::FilterFirst(ff)) = &mut self.head
+            if let Some(LoadingRowGroup::FilterFirst(ff)) = &mut self.head
                 && ff.plan_idx == plan_idx
             {
                 ff.req_targets.insert(id, req.target);
-                let tracker = &mut ff.leaves[req.leaf_idx];
+                let leaf = &mut ff.leaves[req.leaf_idx];
                 match req.target {
                     FilterFirstReqTarget::DictPrefix { .. } => {
-                        tracker.dict_state = Some(SlotState::InFlight { id, intent });
+                        leaf.dict_io = Some(IoState::InFlight { id, intent });
                     }
                     FilterFirstReqTarget::Page { ordinal, .. } => {
-                        tracker
-                            .page_states
-                            .insert(ordinal, SlotState::InFlight { id, intent });
+                        leaf.page_io
+                            .insert(ordinal, IoState::InFlight { id, intent });
                     }
                     FilterFirstReqTarget::Contiguous { .. } => {
-                        tracker.contiguous_state = Some(SlotState::InFlight { id, intent });
+                        leaf.contiguous_io = Some(IoState::InFlight { id, intent });
                     }
                 }
             }
@@ -239,7 +239,7 @@ impl FileDecoder {
         {
             return;
         }
-        let Some(HeadState::FilterFirst(ff)) = &self.head else {
+        let Some(LoadingRowGroup::FilterFirst(ff)) = &self.head else {
             return;
         };
         let FilterFirstPhase::WaitingPayload { win, .. } = &ff.phase else {
@@ -262,24 +262,24 @@ impl FileDecoder {
         let mut staged = Vec::new();
         let mut seen = HashSet::new();
         ff.rg.visit_filtered_payload_tail(win, SCAN_ROWS, |rows| {
-            for (leaf_idx, tracker) in ff.leaves.iter().enumerate() {
+            for (leaf_idx, leaf) in ff.leaves.iter().enumerate() {
                 if work == 0 {
                     return false;
                 }
                 work -= 1;
-                if !tracker.info.is_output || tracker.info.is_filter {
+                if !leaf.plan.usage.is_output_only() {
                     continue;
                 }
-                let Some(oi) = &tracker.info.validated_oi else {
+                let Some(oi) = &leaf.plan.validated_oi else {
                     continue;
                 };
                 // The head asks every payload leaf for its dictionary prefix
                 // first. A declined prefix is never retried by lookahead.
-                if tracker.info.dict_prefix_range.is_some()
-                    && !tracker.dict_delivered
+                if leaf.plan.dict_prefix_range.is_some()
+                    && !leaf.dict_delivered
                     && !matches!(
-                        tracker.dict_state,
-                        Some(SlotState::Ready(_) | SlotState::InFlight { .. })
+                        leaf.dict_io,
+                        Some(IoState::Ready(_) | IoState::InFlight { .. })
                     )
                 {
                     continue;
@@ -295,10 +295,8 @@ impl FileDecoder {
                     if page.first_row_index >= rows.end {
                         break;
                     }
-                    if tracker
-                        .highest_delivered_ordinal
-                        .is_some_and(|n| ordinal <= n)
-                        || tracker.page_states.contains_key(&ordinal)
+                    if leaf.highest_delivered_ordinal.is_some_and(|n| ordinal <= n)
+                        || leaf.page_io.contains_key(&ordinal)
                         || !seen.insert((leaf_idx, ordinal))
                     {
                         continue;
@@ -307,7 +305,7 @@ impl FileDecoder {
                     let len = range.end - range.start;
                     if len <= room {
                         room -= len;
-                        staged.push((leaf_idx, tracker.info.leaf, ordinal, range));
+                        staged.push((leaf_idx, leaf.plan.leaf, ordinal, range));
                         if room == 0 {
                             return false;
                         }
@@ -329,20 +327,21 @@ impl FileDecoder {
                 u32::try_from(ordinal).ok(),
                 intent,
             );
-            if let Some(HeadState::FilterFirst(ff)) = &mut self.head {
+            if let Some(LoadingRowGroup::FilterFirst(ff)) = &mut self.head {
                 ff.req_targets
                     .insert(id, FilterFirstReqTarget::Page { leaf_idx, ordinal });
                 ff.leaves[leaf_idx]
-                    .page_states
-                    .insert(ordinal, SlotState::InFlight { id, intent });
+                    .page_io
+                    .insert(ordinal, IoState::InFlight { id, intent });
             }
         }
     }
 
-    /// Advances an active [`HeadState::FilterFirst`] stage inside [`Self::poll_batch`].
+    /// Advances an active [`LoadingRowGroup::FilterFirst`] stage inside
+    /// [`Self::poll_batch`].
     pub(super) fn step_filter_first_batch(&mut self) -> Result<FilterFirstBatchStep> {
         loop {
-            let Some(HeadState::FilterFirst(ff)) = &mut self.head else {
+            let Some(LoadingRowGroup::FilterFirst(ff)) = &mut self.head else {
                 return Ok(FilterFirstBatchStep::Done);
             };
             ff.rg.sync_budget(self.offset_left, self.limit_left);
@@ -402,7 +401,7 @@ impl FileDecoder {
                         ff.phase = FilterFirstPhase::WaitingFilter { win };
                         self.ensure_filter_first_requests(
                             win_range,
-                            |t| t.info.is_filter,
+                            |l| l.plan.usage.has_filter(),
                             IoIntent::Required,
                         );
                         // Pipeline the next selected filter window as declinable prefetches,
@@ -415,7 +414,7 @@ impl FileDecoder {
                         {
                             self.ensure_filter_first_requests(
                                 next_range,
-                                |t| t.info.is_filter,
+                                |l| l.plan.usage.has_filter(),
                                 IoIntent::Prefetch,
                             );
                         }
@@ -426,24 +425,24 @@ impl FileDecoder {
                     let ready = ff
                         .leaves
                         .iter()
-                        .filter(|t| t.info.is_filter)
-                        .all(|t| t.is_range_ready(win_range.clone()));
+                        .filter(|l| l.plan.usage.has_filter())
+                        .all(|l| l.is_range_ready(win_range.clone()));
                     if !ready {
                         ff.phase = FilterFirstPhase::WaitingFilter { win };
                         // Upgrade any declined prefetches for this window.
                         self.ensure_filter_first_requests(
                             win_range,
-                            |t| t.info.is_filter,
+                            |l| l.plan.usage.has_filter(),
                             IoIntent::Required,
                         );
                         return Ok(FilterFirstBatchStep::NeedIo);
                     }
                     // Flush ready filter-leaf bytes into persistent decoders.
                     let mut released: u64 = 0;
-                    for tracker in &mut ff.leaves {
-                        if tracker.info.is_filter {
+                    for leaf in &mut ff.leaves {
+                        if leaf.plan.usage.has_filter() {
                             released = released.saturating_add(
-                                tracker.flush_range_into(win_range.clone(), &mut ff.rg),
+                                leaf.flush_range_into(win_range.clone(), &mut ff.rg),
                             );
                         }
                     }
@@ -454,8 +453,8 @@ impl FileDecoder {
                     let ready = ff
                         .leaves
                         .iter()
-                        .filter(|t| t.info.is_output && !t.info.is_filter)
-                        .all(|t| t.is_range_ready(row_range.clone()));
+                        .filter(|l| l.plan.usage.is_output_only())
+                        .all(|l| l.is_range_ready(row_range.clone()));
                     if !ready {
                         ff.phase = FilterFirstPhase::WaitingPayload {
                             win,
@@ -463,16 +462,16 @@ impl FileDecoder {
                         };
                         self.ensure_filter_first_requests(
                             row_range,
-                            |t| t.info.is_output && !t.info.is_filter,
+                            |l| l.plan.usage.is_output_only(),
                             IoIntent::Required,
                         );
                         return Ok(FilterFirstBatchStep::NeedIo);
                     }
                     let mut released: u64 = 0;
-                    for tracker in &mut ff.leaves {
-                        if tracker.info.is_output && !tracker.info.is_filter {
+                    for leaf in &mut ff.leaves {
+                        if leaf.plan.usage.is_output_only() {
                             released = released.saturating_add(
-                                tracker.flush_range_into(row_range.clone(), &mut ff.rg),
+                                leaf.flush_range_into(row_range.clone(), &mut ff.rg),
                             );
                         }
                     }
@@ -490,7 +489,7 @@ impl FileDecoder {
                     let ready = ff
                         .leaves
                         .iter()
-                        .all(|t| t.is_range_ready(row_range.clone()));
+                        .all(|l| l.is_range_ready(row_range.clone()));
                     if !ready {
                         ff.phase = FilterFirstPhase::WaitingHandoff {
                             row_range: row_range.clone(),
@@ -499,10 +498,9 @@ impl FileDecoder {
                         return Ok(FilterFirstBatchStep::NeedIo);
                     }
                     let mut released: u64 = 0;
-                    for tracker in &mut ff.leaves {
-                        released = released.saturating_add(
-                            tracker.flush_range_into(row_range.clone(), &mut ff.rg),
-                        );
+                    for leaf in &mut ff.leaves {
+                        released = released
+                            .saturating_add(leaf.flush_range_into(row_range.clone(), &mut ff.rg));
                     }
                     ff.buffered = ff.buffered.saturating_sub(released);
                     ff.phase = FilterFirstPhase::Idle;
@@ -514,16 +512,16 @@ impl FileDecoder {
     /// Runs [`RowGroupDecoder::run_filter_step`] on `win` (either evaluating
     /// remaining filters or trimming/splitting an already-filtered tail) and
     /// transitions `ff.phase`, issuing any needed payload I/O requests.
-    fn finish_filter_first_step(&mut self, mut win: PendingWindow) -> Result<()> {
-        let Some(HeadState::FilterFirst(ff)) = &mut self.head else {
+    fn finish_filter_first_step(&mut self, mut win: RowWindow) -> Result<()> {
+        let Some(LoadingRowGroup::FilterFirst(ff)) = &mut self.head else {
             return Ok(());
         };
         let leaves = &ff.leaves;
         let step = ff.rg.run_filter_step(&mut win, |gap| {
             leaves
                 .iter()
-                .filter(|t| t.info.is_output && !t.info.is_filter)
-                .filter_map(|t| t.info.validated_oi.as_ref())
+                .filter(|l| l.plan.usage.is_output_only())
+                .filter_map(|l| l.plan.validated_oi.as_ref())
                 .any(|oi| oi.has_page_within(&gap))
         })?;
         self.offset_left = ff.rg.offset_remaining();
@@ -545,7 +543,7 @@ impl FileDecoder {
                 };
                 if self.ensure_filter_first_requests(
                     row_range,
-                    |t| t.info.is_output && !t.info.is_filter,
+                    |l| l.plan.usage.is_output_only(),
                     IoIntent::Required,
                 ) {
                     self.prefetch_filtered_payload_tail();
@@ -555,27 +553,27 @@ impl FileDecoder {
         Ok(())
     }
 
-    /// Finalizes a finished [`HeadState::FilterFirst`] stage: records omitted
-    /// sparse pages, updates adaptive feedback, merges metrics, abandons any
-    /// leftover prefetches, and pops the front plan entry.
+    /// Finalizes a finished [`LoadingRowGroup::FilterFirst`] stage: records
+    /// omitted sparse pages, updates adaptive feedback, merges metrics,
+    /// abandons any leftover prefetches, and pops the front planned row group.
     fn finalize_filter_first_stage(&mut self) {
-        if let Some(HeadState::FilterFirst(mut ff)) = self.head.take() {
+        if let Some(LoadingRowGroup::FilterFirst(mut ff)) = self.head.take() {
             let omitted = ff.total_omitted_pages();
             ff.rg.record_sparse_skipped_pages(omitted);
             let metrics = ff.rg.metrics();
             self.record_rg_feedback(&ff.rg);
             self.metrics.add(&metrics);
             self.abandon_plan_requests(ff.plan_idx);
-            self.pop_entry();
+            self.pop_planned_row_group();
         }
     }
 
-    /// Transitions an active [`HeadState::FilterFirst`] stage to a
+    /// Transitions an active [`LoadingRowGroup::FilterFirst`] stage to a
     /// self-contained [`RowGroupDecoder`] for [`Self::poll_row_group`] by
     /// fetching any remaining bytes for `[rg.orig_rg_cursor(), rg_rows)`.
     pub(super) fn step_filter_first_handoff(&mut self) -> Result<PollDecode<RowGroupDecoder>> {
         let row_range = {
-            let Some(HeadState::FilterFirst(ff)) = &mut self.head else {
+            let Some(LoadingRowGroup::FilterFirst(ff)) = &mut self.head else {
                 return Err(ParquetError::General(
                     "Missing FilterFirst stage for handoff".to_string(),
                 ));
@@ -592,18 +590,18 @@ impl FileDecoder {
         };
 
         let ready = {
-            let Some(HeadState::FilterFirst(ff)) = &self.head else {
+            let Some(LoadingRowGroup::FilterFirst(ff)) = &self.head else {
                 return Err(ParquetError::General(
                     "Missing FilterFirst stage for handoff".to_string(),
                 ));
             };
             ff.leaves
                 .iter()
-                .all(|t| t.is_range_ready(row_range.clone()))
+                .all(|l| l.is_range_ready(row_range.clone()))
         };
 
         if !ready {
-            if let Some(HeadState::FilterFirst(ff)) = &mut self.head {
+            if let Some(LoadingRowGroup::FilterFirst(ff)) = &mut self.head {
                 ff.phase = FilterFirstPhase::WaitingHandoff {
                     row_range: row_range.clone(),
                 };
@@ -612,13 +610,13 @@ impl FileDecoder {
             return Ok(PollDecode::NeedIo);
         }
 
-        let Some(HeadState::FilterFirst(mut ff)) = self.head.take() else {
+        let Some(LoadingRowGroup::FilterFirst(mut ff)) = self.head.take() else {
             return Err(ParquetError::General(
                 "Missing FilterFirst stage for handoff".to_string(),
             ));
         };
-        for tracker in &mut ff.leaves {
-            let _ = tracker.flush_range_into(row_range.clone(), &mut ff.rg);
+        for leaf in &mut ff.leaves {
+            let _ = leaf.flush_range_into(row_range.clone(), &mut ff.rg);
         }
         let omitted = ff.total_omitted_pages();
         ff.rg.record_sparse_skipped_pages(omitted);
@@ -630,7 +628,7 @@ impl FileDecoder {
         let done = ff.rg.hand_off();
         self.record_handoff_stats(done);
         self.abandon_plan_requests(ff.plan_idx);
-        self.pop_entry();
+        self.pop_planned_row_group();
         Ok(PollDecode::Ready(ff.rg))
     }
 }
