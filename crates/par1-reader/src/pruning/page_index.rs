@@ -384,10 +384,14 @@ fn is_binary_search_candidate(pred: &CompiledColumnPredicate) -> bool {
     }
     match &pred.predicate {
         TypedPredicate::Bool(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
+        TypedPredicate::Int8(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
+        TypedPredicate::Int16(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
         TypedPredicate::Int32(p) | TypedPredicate::Date64FromDays(p) => {
             ord_pred_searchable(p, caps.can_prune_stats_eq)
         }
         TypedPredicate::Int64(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
+        TypedPredicate::UInt8(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
+        TypedPredicate::UInt16(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
         TypedPredicate::UInt32(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
         TypedPredicate::UInt64(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
         TypedPredicate::Decimal32(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
@@ -411,11 +415,7 @@ fn is_binary_search_candidate(pred: &CompiledColumnPredicate) -> bool {
         TypedPredicate::AlwaysTrue
         | TypedPredicate::AlwaysFalse
         | TypedPredicate::IsNull
-        | TypedPredicate::IsNotNull
-        | TypedPredicate::Int8(_)
-        | TypedPredicate::Int16(_)
-        | TypedPredicate::UInt8(_)
-        | TypedPredicate::UInt16(_) => false,
+        | TypedPredicate::IsNotNull => false,
     }
 }
 
@@ -534,6 +534,12 @@ pub(super) fn try_eval_predicate_binary_search(
     let mut keep = vec![false; num_pages];
 
     if !pages.is_empty() {
+        if let Some(guard) = pred.capabilities.domain_guard
+            && !narrow_int_endpoints_fit(pages, order, guard)
+        {
+            return None;
+        }
+
         let mut mark_range = |range: Range<usize>| {
             for p in &pages[range] {
                 keep[p.page_idx] = true;
@@ -548,6 +554,24 @@ pub(super) fn try_eval_predicate_binary_search(
                 search_ord(pages, order, p, &mut mark_range, |s, v| match s {
                     StatValueRef::Bool(x) => x.cmp(v),
                     _ => unreachable!("validated Bool bounds"),
+                });
+            }
+            TypedPredicate::Int8(p) => {
+                if !matches!(pages[0].min, StatValueRef::Int32(_)) {
+                    return None;
+                }
+                search_ord(pages, order, p, &mut mark_range, |s, v| match s {
+                    StatValueRef::Int32(x) => x.cmp(&i32::from(*v)),
+                    _ => unreachable!("validated Int32 bounds for Int8"),
+                });
+            }
+            TypedPredicate::Int16(p) => {
+                if !matches!(pages[0].min, StatValueRef::Int32(_)) {
+                    return None;
+                }
+                search_ord(pages, order, p, &mut mark_range, |s, v| match s {
+                    StatValueRef::Int32(x) => x.cmp(&i32::from(*v)),
+                    _ => unreachable!("validated Int32 bounds for Int16"),
                 });
             }
             TypedPredicate::Int32(p) | TypedPredicate::Date64FromDays(p) => {
@@ -566,6 +590,24 @@ pub(super) fn try_eval_predicate_binary_search(
                 search_ord(pages, order, p, &mut mark_range, |s, v| match s {
                     StatValueRef::Int64(x) => x.cmp(v),
                     _ => unreachable!("validated Int64 bounds"),
+                });
+            }
+            TypedPredicate::UInt8(p) => {
+                if !matches!(pages[0].min, StatValueRef::UInt32(_)) {
+                    return None;
+                }
+                search_ord(pages, order, p, &mut mark_range, |s, v| match s {
+                    StatValueRef::UInt32(x) => x.cmp(&u32::from(*v)),
+                    _ => unreachable!("validated UInt32 bounds for UInt8"),
+                });
+            }
+            TypedPredicate::UInt16(p) => {
+                if !matches!(pages[0].min, StatValueRef::UInt32(_)) {
+                    return None;
+                }
+                search_ord(pages, order, p, &mut mark_range, |s, v| match s {
+                    StatValueRef::UInt32(x) => x.cmp(&u32::from(*v)),
+                    _ => unreachable!("validated UInt32 bounds for UInt16"),
                 });
             }
             TypedPredicate::UInt32(p) => {
@@ -739,6 +781,32 @@ pub(super) fn try_eval_predicate_binary_search(
     }
 
     Some(keep)
+}
+
+/// Because `pages` is monotonicity-validated, the global min and max across
+/// every page sit at the two endpoints (`first` and `last`), so O(1) endpoint
+/// checking proves whether every page's physical `INT32` bounds lie inside a
+/// narrow-integer target's exact domain `[lo, hi]`.
+fn narrow_int_endpoints_fit(
+    pages: &[OrderedPage<'_>],
+    order: BoundaryOrder,
+    (lo, hi): (i32, i32),
+) -> bool {
+    let (Some(first), Some(last)) = (pages.first(), pages.last()) else {
+        return true;
+    };
+    let (min_v, max_v) = match order {
+        BoundaryOrder::ASCENDING => (first.min, last.max),
+        BoundaryOrder::DESCENDING => (last.min, first.max),
+        BoundaryOrder::UNORDERED => return false,
+    };
+    match (min_v, max_v) {
+        (StatValueRef::Int32(mn), StatValueRef::Int32(mx)) if lo < 0 => mn >= lo && mx <= hi,
+        (StatValueRef::UInt32(mn), StatValueRef::UInt32(mx)) if lo >= 0 => {
+            mn >= lo as u32 && mx <= hi as u32
+        }
+        _ => false,
+    }
 }
 
 /// Because `pages` is monotonicity-validated, the global min and max across

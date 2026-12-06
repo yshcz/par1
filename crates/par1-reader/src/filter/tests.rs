@@ -221,8 +221,10 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     .unwrap();
     assert!(cfs_contra.is_statically_false());
 
-    // Wrapping narrow-int (INT32 -> UInt8) disables stats & bloom pruning while
-    // residual evaluation remains exact.
+    // Wrapping narrow-int (INT32 -> UInt8) enables pruning guarded by the exact
+    // target domain `(0, 255)` so conforming row groups/pages prune while
+    // out-of-domain wrapping files fall back conservatively, and residual
+    // evaluation remains exact.
     let eq_7 = compile_column_predicate(
         &target,
         descr.column(0),
@@ -231,7 +233,15 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
         false,
     )
     .unwrap();
-    assert_eq!(eq_7.capabilities, PruningCapabilities::NONE);
+    assert_eq!(
+        eq_7.capabilities,
+        PruningCapabilities {
+            can_prune_stats_order: true,
+            can_prune_stats_eq: true,
+            can_prune_bloom: true,
+            domain_guard: Some((0, 255)),
+        }
+    );
     let arr2 = lanes(&[Some(0), Some(7), None], C::UInt8);
     assert_eq!(
         bools(&eval_column_predicate(&arr2, None, &eq_7).unwrap()),

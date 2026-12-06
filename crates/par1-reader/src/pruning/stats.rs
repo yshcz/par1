@@ -189,9 +189,34 @@ pub(crate) fn eval_row_group_stats(
     }
 }
 
+/// Returns `true` iff `stats` proves BOTH `min` and `max` are present and lie
+/// within the narrow-integer target domain `[lo, hi]`, establishing that the
+/// physical `INT32 -> T` narrowing cast is an exact order-preserving bijection
+/// across every non-null value in this row group or page.
+///
+/// Signed narrow targets (`lo < 0`, i.e. `Int8`/`Int16`) require signed
+/// `StatValueRef::Int32` bounds; unsigned narrow targets (`lo >= 0`, i.e.
+/// `UInt8`/`UInt16`) require unsigned `StatValueRef::UInt32` bounds.
+pub(super) fn stats_in_domain(stats: &ResolvedStats<'_>, (lo, hi): (i32, i32)) -> bool {
+    match (stats.min, stats.max) {
+        (Some(StatValueRef::Int32(mn)), Some(StatValueRef::Int32(mx))) if lo < 0 => {
+            mn >= lo && mx <= hi
+        }
+        (Some(StatValueRef::UInt32(mn)), Some(StatValueRef::UInt32(mx))) if lo >= 0 => {
+            mn >= lo as u32 && mx <= hi as u32
+        }
+        _ => false,
+    }
+}
+
 /// Evaluates `(non_null_can_pass, non_null_can_fail)` assuming `!stats.all_null`.
 fn eval_non_null(compiled: &CompiledColumnPredicate, stats: &ResolvedStats<'_>) -> (bool, bool) {
     let caps = compiled.capabilities;
+    if let Some(guard) = caps.domain_guard
+        && !stats_in_domain(stats, guard)
+    {
+        return (true, true);
+    }
     // `get` reads a bound as the predicate's type: a bound of another variant,
     // or one that does not fit the type, counts as missing.
     fn ord<'a, T: Ord + Copy>(
