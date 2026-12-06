@@ -1,4 +1,4 @@
-//! ClickBench reader benchmark comparing `parquet`'s `ParquetRecordBatchReader`
+//! ClickBench reader benchmark comparing `parquet`'s `ParquetPushDecoder`
 //! (`old`) and `par1::arrow::reader::ParquetReader` (`new`) on `hits_1.parquet`
 //! (105 columns, 1,000,000 rows).
 //!
@@ -8,6 +8,9 @@
 //! narrow (`Q0_narrow`) projections. Both readers read from the same
 //! in-memory `Bytes` buffer with preloaded metadata, page indexes enabled,
 //! 8192-row batches, and binary/string columns mapped to `Utf8View`.
+//! `parquet` is driven through `ParquetPushDecoder` so its default predicate
+//! cache and same-column filter fusion are active without async runtime
+//! overhead.
 //!
 //! External data is never downloaded during benchmark execution. Fetch it first
 //! with `./scripts/fetch-bench-data clickbench`.
@@ -44,11 +47,12 @@ use par1::arrow::reader::{
     ColumnPredicate, ColumnTarget, FileDecoderBuilder, Filter, OpenConfig, PageIndexPolicy,
     Projection, ReaderMetadata, ScalarValue,
 };
+use parquet::DecodeResult;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
-    ArrowPredicate, ArrowPredicateFn, ArrowReaderMetadata, ArrowReaderOptions,
-    ParquetRecordBatchReaderBuilder, RowFilter,
+    ArrowPredicate, ArrowPredicateFn, ArrowReaderMetadata, ArrowReaderOptions, RowFilter,
 };
+use parquet::arrow::push_decoder::ParquetPushDecoderBuilder;
 use parquet::file::metadata::PageIndexPolicy as ParquetPageIndexPolicy;
 use parquet::schema::types::SchemaDescriptor;
 
@@ -588,12 +592,9 @@ impl<'a> PreparedQuery<'a> {
     }
 
     fn run_old(&self, fixture: &Fixture, mut visit: impl FnMut(&RecordBatch)) -> usize {
-        let mut builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
-            fixture.bytes.clone(),
-            fixture.pq_meta.clone(),
-        )
-        .with_batch_size(BATCH_SIZE)
-        .with_projection(self.pq_projection.clone());
+        let mut builder = ParquetPushDecoderBuilder::new_with_metadata(fixture.pq_meta.clone())
+            .with_batch_size(BATCH_SIZE)
+            .with_projection(self.pq_projection.clone());
 
         if !self.pq_pred_masks.is_empty() {
             let preds: Vec<_> = self
@@ -604,12 +605,28 @@ impl<'a> PreparedQuery<'a> {
             builder = builder.with_row_filter(RowFilter::new(preds));
         }
 
-        let reader = builder.build().unwrap();
+        let mut decoder = builder.build().unwrap();
         let mut rows = 0;
-        for batch in reader {
-            let batch = black_box(batch.unwrap());
-            visit(&batch);
-            rows += batch.num_rows();
+        loop {
+            match decoder.try_decode().unwrap() {
+                DecodeResult::Data(batch) => {
+                    let batch = black_box(batch);
+                    visit(&batch);
+                    rows += batch.num_rows();
+                }
+                DecodeResult::NeedsData(ranges) => {
+                    let buffers: Vec<Bytes> = ranges
+                        .iter()
+                        .map(|r| {
+                            let start = usize::try_from(r.start).unwrap();
+                            let end = usize::try_from(r.end).unwrap();
+                            fixture.bytes.slice(start..end)
+                        })
+                        .collect();
+                    decoder.push_ranges(ranges, buffers).unwrap();
+                }
+                DecodeResult::Finished => break,
+            }
         }
         rows
     }
