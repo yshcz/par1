@@ -17,6 +17,8 @@ mod gzip;
 #[cfg(feature = "lz4")]
 mod lz4;
 #[cfg(feature = "snap")]
+mod pattern;
+#[cfg(feature = "snap")]
 mod snappy;
 mod stream;
 #[cfg(feature = "zstd")]

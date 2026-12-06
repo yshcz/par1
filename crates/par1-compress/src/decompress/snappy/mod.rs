@@ -41,6 +41,14 @@ use std::hint::select_unpredictable;
 use std::mem::MaybeUninit;
 use std::ptr;
 
+use super::pattern::pattern64;
+#[cfg(all(test, target_arch = "x86_64"))]
+use super::pattern::pattern64_avx2;
+#[cfg(all(test, target_arch = "aarch64", not(miri)))]
+use super::pattern::pattern64_neon;
+#[cfg(test)]
+use super::pattern::pattern64_portable;
+
 #[cfg(test)]
 mod tests;
 
@@ -106,16 +114,32 @@ pub(super) fn read_preamble(input: &[u8]) -> Result<(usize, usize), String> {
     Err("the preamble is not a varint of at most 5 bytes".to_string())
 }
 
+/// Default deferred-move setting for Snappy decompression.
+///
+/// `aarch64` provides 31 general-purpose registers so deferring the `move64`
+/// store overlaps address computation without spilling; `x86_64` has only 15
+/// usable general-purpose registers, where `DEFER = false` keeps the unrolled
+/// AVX2 fast loop free of register spills and avoids flushing before short
+/// overlapping copies.
+const DEFAULT_DEFER: bool = cfg!(target_arch = "aarch64");
+
 /// Decompresses the raw Snappy block `input` into all of `dst`, whose
 /// length its preamble must record. On success every byte of `dst` is
 /// initialized; on an error any byte of it may be uninitialised.
 pub(super) fn decompress(input: &[u8], dst: &mut [MaybeUninit<u8>]) -> Result<(), String> {
-    decompress_with::<2, false>(input, dst)
+    let (len, preamble) = read_preamble(input)?;
+    if len != dst.len() {
+        return Err(format!("the stream holds {len} bytes"));
+    }
+
+    let (mut r, mut w) = (0, 0);
+    fill_with::<2, DEFAULT_DEFER>(&input[preamble..], &mut r, &mut w, dst, dst.len())
 }
 
 /// [`decompress`] with a choice of [`fast_loop_body`]: `UNROLL` elements per
 /// bounds check, and whether each element's move is deferred to the next
 /// element, as Google's Snappy does.
+#[cfg(any(test, feature = "test-utils"))]
 pub(super) fn decompress_with<const UNROLL: usize, const DEFER: bool>(
     input: &[u8],
     dst: &mut [MaybeUninit<u8>],
@@ -142,7 +166,26 @@ pub(super) fn fill(
     dst: &mut [MaybeUninit<u8>],
     target: usize,
 ) -> Result<(), String> {
-    fill_with::<2, false>(src, r, w, dst, target)
+    fill_with::<2, DEFAULT_DEFER>(src, r, w, dst, target)
+}
+
+#[inline(always)]
+unsafe fn dispatch_fast_loop<const UNROLL: usize, const DEFER: bool>(
+    #[cfg(target_arch = "x86_64")] use_avx2: bool,
+    src: &[u8],
+    r: usize,
+    dst: *mut MaybeUninit<u8>,
+    dst_len: usize,
+    w: usize,
+    target: usize,
+) -> (usize, usize) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: caller verified AVX2 support and `fast_room` preconditions.
+        return unsafe { fast_loop_avx2::<UNROLL, DEFER>(src, r, dst, dst_len, w, target) };
+    }
+    // SAFETY: caller verified `fast_room` preconditions.
+    unsafe { fast_loop_portable::<UNROLL, DEFER>(src, r, dst, dst_len, w, target) }
 }
 
 #[inline(always)]
@@ -154,40 +197,22 @@ fn fill_with<const UNROLL: usize, const DEFER: bool>(
     target: usize,
 ) -> Result<(), String> {
     const { assert!(UNROLL > 0) };
-    let target = target.min(dst.len());
+    let dst_len = dst.len();
+    let target = target.min(dst_len);
     #[cfg(target_arch = "x86_64")]
     let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
     while *w < target && *r < src.len() {
-        if fast_room::<UNROLL>(src.len() - *r, dst.len() - *w) {
+        if fast_room::<UNROLL>(src.len() - *r, dst_len - *w) {
             // SAFETY: `fast_room` holds at the tag at `*r`, which is in
             // bounds, with the first `*w` bytes of `dst` decoded.
             (*r, *w) = unsafe {
-                #[cfg(target_arch = "x86_64")]
-                if use_avx2 {
-                    fast_loop_avx2::<UNROLL, DEFER>(
-                        src,
-                        *r,
-                        dst.as_mut_ptr(),
-                        dst.len(),
-                        *w,
-                        target,
-                    )
-                } else {
-                    fast_loop_portable::<UNROLL, DEFER>(
-                        src,
-                        *r,
-                        dst.as_mut_ptr(),
-                        dst.len(),
-                        *w,
-                        target,
-                    )
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                fast_loop_portable::<UNROLL, DEFER>(
+                dispatch_fast_loop::<UNROLL, DEFER>(
+                    #[cfg(target_arch = "x86_64")]
+                    use_avx2,
                     src,
                     *r,
                     dst.as_mut_ptr(),
-                    dst.len(),
+                    dst_len,
                     *w,
                     target,
                 )
@@ -201,10 +226,10 @@ fn fill_with<const UNROLL: usize, const DEFER: bool>(
         }
     }
 
-    if *r == src.len() && *w != dst.len() {
+    if *r == src.len() && *w != dst_len {
         return Err(format!("decompresses to {} bytes", *w));
     }
-    if *w == dst.len() && *r < src.len() {
+    if *w == dst_len && *r < src.len() {
         return Err("trailing bytes past the end of the block".to_string());
     }
     Ok(())
@@ -241,47 +266,60 @@ unsafe fn move64(dst: *mut MaybeUninit<u8>, src: *const MaybeUninit<u8>, len: us
     }
 }
 
-/// Writes 64 bytes at `d` that repeat the `offset` bytes before it.
+/// Copies a `1..=256`-byte inline Snappy literal in 32-byte wild chunks.
 ///
-/// Out of line: it is rare in text, and inlined its registers would
-/// crowd those of [`fast_loop`].
+/// Kept out of line (`#[inline(never)]`) so `fast_loop_body`'s outer `'run`
+/// loop has loop depth 1; nesting a `while` loop directly inside `'run` causes
+/// LLVM's greedy register allocator to weight the inner loop 10x higher and
+/// spill `'run`'s hot registers (`op`, `deferred_src`, `deferred_len`) on
+/// x86_64.
 ///
 /// # Safety
 ///
-/// `offset` is in `1..64`; the `max(offset, 16)` bytes before `d` are
-/// initialized, and `d` and the 64 bytes after it are valid for writing.
+/// `1 <= lit_len <= 256`, `lit_u8` has `lit_len + 32` readable initialized
+/// bytes, `dst` has `lit_len + 32` writable bytes, `lit_u8` and `dst` do not
+/// overlap, and AVX2 is supported when `AVX2 == true` on `x86_64`.
 #[inline(never)]
-unsafe fn pattern64(d: *mut MaybeUninit<u8>, offset: usize) {
-    if offset >= 16 {
-        for k in 0..4 {
-            // SAFETY: each move reads 16 bytes that end at or before the
-            // 16 it writes: the `offset` initialized bytes before `d`, or
-            // bytes an earlier move wrote.
-            unsafe { ptr::copy(d.add(16 * k).sub(offset), d.add(16 * k), 16) };
+unsafe fn copy_long_literal_portable(lit_u8: *const u8, dst: *mut MaybeUninit<u8>, lit_len: usize) {
+    // SAFETY: forwarded from caller.
+    unsafe { copy_long_literal_body(lit_u8, dst, lit_len) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_long_literal_avx2(lit_u8: *const u8, dst: *mut MaybeUninit<u8>, lit_len: usize) {
+    // SAFETY: AVX2 is active and caller guarantees preconditions.
+    unsafe { copy_long_literal_body(lit_u8, dst, lit_len) }
+}
+
+#[inline(always)]
+unsafe fn copy_long_literal_body(lit_u8: *const u8, dst: *mut MaybeUninit<u8>, lit_len: usize) {
+    let lit_src = lit_u8.cast::<MaybeUninit<u8>>();
+    let mut copied = 0usize;
+    while copied < lit_len {
+        // SAFETY: caller guarantees `lit_len + 32` readable bytes at `lit_u8`
+        // and `lit_len + 32` writable bytes at `dst`, non-overlapping.
+        unsafe {
+            ptr::copy_nonoverlapping(lit_src.add(copied), dst.add(copied), 32);
         }
-        return;
+        copied += 32;
     }
+}
 
-    // SAFETY: the 16 bytes before `d` are initialized.
-    let history = u128::from_le(unsafe { ptr::read_unaligned(d.sub(16).cast::<u128>()) });
-
-    // The first 16 bytes: the last `offset` bytes before `d`, doubled
-    // until they fill 16 (each doubling past that repeats the same bytes).
-    let mut pattern = history >> (8 * (16 - offset));
-    let mut width = offset as u32;
-    for _ in 0..4 {
-        pattern |= pattern.checked_shl(8 * width).unwrap_or(0);
-        width *= 2;
+#[inline(always)]
+unsafe fn copy_long_literal<const AVX2: bool>(
+    lit_u8: *const u8,
+    dst: *mut MaybeUninit<u8>,
+    lit_len: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if AVX2 {
+        // SAFETY: forwarded from caller.
+        return unsafe { copy_long_literal_avx2(lit_u8, dst, lit_len) };
     }
-
-    // Each next 16 bytes start `16 % offset` bytes further into the
-    // pattern: rotate it by that much within its period.
-    let shift = 16 % offset;
-    for k in 0..4 {
-        // SAFETY: the 64 bytes from `d` are valid for writing.
-        unsafe { ptr::write_unaligned(d.add(16 * k).cast::<u128>(), pattern.to_le()) };
-        pattern = (pattern >> (8 * shift)) | (pattern << (8 * (offset - shift)));
-    }
+    // SAFETY: forwarded from caller.
+    unsafe { copy_long_literal_portable(lit_u8, dst, lit_len) }
 }
 
 /// Decodes the elements of `src` from the tag at `p` into the space at
@@ -296,9 +334,10 @@ unsafe fn pattern64(d: *mut MaybeUninit<u8>, offset: usize) {
 ///
 /// `p < src.len()`, `dst` is valid for writing `dst_len` bytes, of which
 /// the first `op` are initialized, and [`fast_room`] holds for
-/// `src.len() - p` and `dst_len - op`.
+/// `src.len() - p` and `dst_len - op`. When `AVX2` is true on `x86_64`, the
+/// CPU must support AVX2.
 #[inline(always)]
-unsafe fn fast_loop_body<const UNROLL: usize, const DEFER: bool>(
+unsafe fn fast_loop_body<const UNROLL: usize, const DEFER: bool, const AVX2: bool>(
     src: &[u8],
     p: usize,
     dst: *mut MaybeUninit<u8>,
@@ -327,109 +366,158 @@ unsafe fn fast_loop_body<const UNROLL: usize, const DEFER: bool>(
     let mut tag = usize::from(unsafe { *base.add(p) });
 
     'run: loop {
-        for _ in 0..UNROLL {
-            let old_ip = ip;
-            let entry = isize::from(table[tag & 0xFF]);
-            let kind = tag & 3;
-            let literal_len = tag >> 2;
-            let is_literal = kind == 0;
+        // When `entry > extracted` fires in any unroll lane, exit `'unroll`
+        // into a single shared handler below so neither the inline 61..=256B
+        // literal loop nor `pattern64` is duplicated `UNROLL` times inside the
+        // hot loop (preventing x86_64 register spills and uop-cache bloat).
+        let (slow_ip, slow_len, slow_lmo) = 'unroll: {
+            for _ in 0..UNROLL {
+                let old_ip = ip;
+                let entry = isize::from(table[tag & 0xFF]);
+                let kind = tag & 3;
+                let literal_len = tag >> 2;
+                let is_literal = kind == 0;
 
-            // SAFETY: at most 65 bytes past the tag at `old_ip - 1`, where
-            // `fast_room` holds for this round: its tags are at most
-            // `61 * (UNROLL - 1)` bytes after the round's first.
-            let (next_literal, next_copy, offset_bytes, past_literal, past_copy) = unsafe {
-                (
-                    *old_ip.add(1 + literal_len),
-                    *old_ip.add(kind),
-                    ptr::read_unaligned(old_ip.cast::<u32>()),
-                    old_ip.add(2 + literal_len),
-                    old_ip.add(1 + kind),
-                )
-            };
-            tag = usize::from(select_unpredictable(is_literal, next_literal, next_copy));
-            ip = select_unpredictable(is_literal, past_literal, past_copy);
+                // SAFETY: at most 65 bytes past the tag at `old_ip - 1`, where
+                // `fast_room` holds for this round: its tags are at most
+                // `61 * (UNROLL - 1)` bytes after the round's first.
+                let (next_literal, next_copy, offset_bytes, past_literal, past_copy) = unsafe {
+                    (
+                        *old_ip.add(1 + literal_len),
+                        *old_ip.add(kind),
+                        ptr::read_unaligned(old_ip.cast::<u32>()),
+                        old_ip.add(2 + literal_len),
+                        old_ip.add(1 + kind),
+                    )
+                };
+                tag = usize::from(select_unpredictable(is_literal, next_literal, next_copy));
+                ip = select_unpredictable(is_literal, past_literal, past_copy);
 
-            let mask = (OFFSET_MASKS >> (16 * kind)) as u32 & 0xFFFF;
-            let extracted = (u32::from_le(offset_bytes) & mask) as isize;
-            let len = (entry & 0xFF) as usize;
-            let len_minus_offset = entry - extracted;
+                let mask = (OFFSET_MASKS >> (16 * kind)) as u32 & 0xFFFF;
+                let extracted = (u32::from_le(offset_bytes) & mask) as isize;
+                let len = (entry & 0xFF) as usize;
+                let len_minus_offset = entry - extracted;
 
-            if entry > extracted {
-                // A long literal or a copy with a 4-byte offset.
-                if len & 0x80 != 0 {
+                if entry > extracted {
+                    break 'unroll (old_ip, len, len_minus_offset);
+                }
+
+                // Where the element's source starts: the decoded output, for a
+                // copy (a literal's is 256 bytes before it, and unused). Only a
+                // copy's start may not be below zero. The sign is tested first,
+                // as it is only negative within 256 bytes of the block's start
+                // or for a malformed copy; the element type, which mispredicts
+                // as a branch, only then.
+                let at = op + deferred_len;
+                let from = at as isize + len_minus_offset - len as isize;
+                if from < 0 && is_copy_before_start(is_literal) {
                     ip = old_ip;
                     break 'run;
                 }
 
-                // A copy that overlaps its output, or with offset 0.
-                if DEFER {
-                    // SAFETY: as in the move below, one element earlier.
-                    unsafe { move64(dst.add(op), deferred_src, deferred_len) };
-                    op += deferred_len;
-                    deferred_src = ZEROS.as_ptr();
-                    deferred_len = 0;
-                }
+                let from = select_unpredictable(
+                    is_literal,
+                    old_ip.cast::<MaybeUninit<u8>>(),
+                    dst.cast_const().wrapping_offset(from),
+                );
 
-                // `pattern64` reads the 16 bytes before `op` for an offset
-                // below 16: the first few such copies of a block take the
-                // exact path.
-                let offset = (len as isize - len_minus_offset) as usize;
-                if offset == 0 || offset > op || op < 16 {
-                    ip = old_ip;
-                    break 'run;
+                // SAFETY: `fast_room` covers 64 bytes from `op` and from `at`.
+                // A literal reads at most 64 input bytes after its tag. A copy
+                // reads from `from >= 0`, at least `len` bytes before `at`, so
+                // at most 63 bytes past `at`, and its first `len` bytes are
+                // decoded: if deferred, the element before it is moved first.
+                unsafe {
+                    if DEFER {
+                        move64(dst.add(op), deferred_src, deferred_len);
+                        op += deferred_len;
+                        deferred_src = from;
+                        deferred_len = len;
+                    } else {
+                        move64(dst.add(op), from, len);
+                        op += len;
+                    }
                 }
-
-                // SAFETY: `0 < offset < len <= 64`, and `offset <= op` and
-                // `16 <= op`: the bytes before `op` that `pattern64` reads
-                // are decoded, and `fast_room` covers 64 bytes from `op`.
-                unsafe { pattern64(dst.add(op), offset) };
-                op += len;
-                continue;
             }
 
-            // Where the element's source starts: the decoded output, for a
-            // copy (a literal's is 256 bytes before it, and unused). Only a
-            // copy's start may not be below zero. The sign is tested first,
-            // as it is only negative within 256 bytes of the block's start
-            // or for a malformed copy; the element type, which mispredicts
-            // as a branch, only then.
-            let at = op + deferred_len;
-            let from = at as isize + len_minus_offset - len as isize;
-            if from < 0 && is_copy_before_start(is_literal) {
-                ip = old_ip;
+            if ip > ip_limit || op + deferred_len > op_limit {
                 break 'run;
             }
+            continue 'run;
+        };
 
-            let from = select_unpredictable(
-                is_literal,
-                old_ip.cast::<MaybeUninit<u8>>(),
-                dst.cast_const().wrapping_offset(from),
-            );
-
-            // SAFETY: `fast_room` covers 64 bytes from `op` and from `at`.
-            // A literal reads at most 64 input bytes after its tag. A copy
-            // reads from `from >= 0`, at least `len` bytes before `at`, so
-            // at most 63 bytes past `at`, and its first `len` bytes are
-            // decoded: if deferred, the element before it is moved first.
-            unsafe {
-                if DEFER {
-                    move64(dst.add(op), deferred_src, deferred_len);
-                    op += deferred_len;
-                    deferred_src = from;
-                    deferred_len = len;
-                } else {
-                    move64(dst.add(op), from, len);
-                    op += len;
+        // Shared handler for `entry > extracted`: long literals, 4-byte-offset
+        // copies, malformed offset-0 copies, and short overlapping copies.
+        if slow_len & 0x80 != 0 {
+            // Inline 1-byte-extra literals (`tag == 60 << 2`, length `1..=256`,
+            // covering `61..=256B` string literals) using only `ip_limit` and
+            // `op_limit` so `base`, `src.len()`, and `dst_len` stay dead inside
+            // `'run`.
+            // SAFETY: `slow_ip` is one byte past the current element's tag byte,
+            // and `fast_room` guarantees `STEP_READ` bytes remain from that tag.
+            let cur_tag = unsafe { *slow_ip.sub(1) };
+            if cur_tag == (60 << 2) {
+                // SAFETY: `slow_ip` lies within `STEP_READ` of the tag.
+                let lit_len = usize::from(unsafe { *slow_ip }) + 1;
+                let at = op + deferred_len;
+                // SAFETY: both `slow_ip` and `ip_limit` lie within `src`.
+                let ip_room = unsafe { ip_limit.offset_from(slow_ip) };
+                if ip_room >= (lit_len + 2) as isize && op_limit.saturating_sub(at) >= lit_len {
+                    if DEFER {
+                        // SAFETY: `fast_room` covers 64 bytes from `op`.
+                        unsafe { move64(dst.add(op), deferred_src, deferred_len) };
+                        op += deferred_len;
+                        deferred_src = ZEROS.as_ptr();
+                        deferred_len = 0;
+                    }
+                    // SAFETY: `ip_room >= lit_len + 2` implies
+                    // `(slow_ip - base) + 1 + lit_len + UNROLL * STEP_READ <= src.len()`,
+                    // keeping every 32-byte wild read in `src`; `op + lit_len <= op_limit <=
+                    // dst_len - UNROLL * STEP_WRITE` keeps every 32-byte wild store in
+                    // `dst`. `src` and `dst` do not overlap.
+                    unsafe { copy_long_literal::<AVX2>(slow_ip.add(1), dst.add(op), lit_len) };
+                    op += lit_len;
+                    // SAFETY: `ip_room >= lit_len + 2`, so `next_tag_ptr + 1 <= ip_limit`
+                    // (both valid inside `src` and satisfying `fast_room`).
+                    let next_tag_ptr = unsafe { slow_ip.add(1 + lit_len) };
+                    tag = usize::from(unsafe { *next_tag_ptr });
+                    ip = unsafe { next_tag_ptr.add(1) };
+                    if op >= op_limit {
+                        break 'run;
+                    }
+                    continue 'run;
                 }
             }
+            ip = slow_ip;
+            break 'run;
         }
 
-        if ip > ip_limit || op + deferred_len > op_limit {
-            break;
+        // A copy that overlaps its output, or with offset 0.
+        if DEFER {
+            // SAFETY: as in the move above, one element earlier.
+            unsafe { move64(dst.add(op), deferred_src, deferred_len) };
+            op += deferred_len;
+            deferred_src = ZEROS.as_ptr();
+            deferred_len = 0;
+        }
+
+        // `pattern64` reads the 16 bytes before `op` for an offset below 16:
+        // the first few such copies of a block take the exact path.
+        let offset = (slow_len as isize - slow_lmo) as usize;
+        if offset == 0 || offset > op || op < 16 {
+            ip = slow_ip;
+            break 'run;
+        }
+
+        // SAFETY: `0 < offset < slow_len <= 64`, `offset <= op`, `16 <= op`,
+        // and `fast_room` covers 64 bytes from `op`.
+        unsafe { pattern64::<AVX2>(dst.add(op), offset) };
+        op += slow_len;
+        if ip > ip_limit || op > op_limit {
+            break 'run;
         }
     }
 
-    if DEFER {
+    if DEFER && deferred_len > 0 {
         // SAFETY: as in the loop.
         unsafe { move64(dst.add(op), deferred_src, deferred_len) };
         op += deferred_len;
@@ -450,11 +538,11 @@ unsafe fn fast_loop_portable<const UNROLL: usize, const DEFER: bool>(
     op_target: usize,
 ) -> (usize, usize) {
     // SAFETY: forwarded from caller.
-    unsafe { fast_loop_body::<UNROLL, DEFER>(src, p, dst, dst_len, op, op_target) }
+    unsafe { fast_loop_body::<UNROLL, DEFER, false>(src, p, dst, dst_len, op, op_target) }
 }
 
-/// AVX2-compiled specialization of [`fast_loop_body`] so 32-byte moves emit
-/// single `vmovdqu ymm` operations and VEX shifts.
+/// AVX2-compiled specialization of [`fast_loop_body`] with minimal 6-argument
+/// ABI matching the two-register `(usize, usize)` return convention on x86_64.
 ///
 /// # Safety
 /// The CPU must support AVX2, and all [`fast_loop_body`] preconditions must hold.
@@ -470,7 +558,7 @@ unsafe fn fast_loop_avx2<const UNROLL: usize, const DEFER: bool>(
     op_target: usize,
 ) -> (usize, usize) {
     // SAFETY: AVX2 is active and caller guarantees `fast_loop_body` preconditions.
-    unsafe { fast_loop_body::<UNROLL, DEFER>(src, p, dst, dst_len, op, op_target) }
+    unsafe { fast_loop_body::<UNROLL, DEFER, true>(src, p, dst, dst_len, op, op_target) }
 }
 
 /// Whether an element whose source would start before the output is a
