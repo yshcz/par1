@@ -26,7 +26,7 @@ fn zeroed_by<T>(f: impl FnOnce() -> T) -> (T, usize) {
 }
 
 /// xorshift64*.
-#[cfg(feature = "lz4")]
+#[cfg(any(feature = "lz4", feature = "zstd"))]
 fn random(len: usize, seed: u64) -> Vec<u8> {
     let mut state = seed | 1;
     let mut out = Vec::with_capacity(len + 8);
@@ -1106,4 +1106,163 @@ fn lz4_raw_zero_fill_free_and_extended_chains() {
             assert_eq!(&avx2[..target], &expected[..target]);
         }
     }
+}
+
+/// Verifies `ZSTD_d_stableOutBuffer` streaming across multi-block (> 128 KiB
+/// and > 512 KiB) frames with long cross-block back-references, multi-frame
+/// concatenated streams (including skippable, empty, checksummed, and unsized
+/// frames), corrupt/truncated streams, and interleaved one-shot resets.
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_stable_out_buffer_multi_block_multi_frame_and_corrupt() {
+    use std::io::Write;
+
+    use crate::StreamBuf;
+    use par1_format::types::CompressionCodec;
+
+    // Build a 640 KiB payload whose later blocks reference history > 128 KiB
+    // earlier, directly exercising libzstd reading `dst[..*w]` across tiles
+    // without an internal output ring buffer.
+    let mut payload = Vec::with_capacity(640 << 10);
+    let block_a = random(160 << 10, 0xA1);
+    let block_b = random(160 << 10, 0xB2);
+    payload.extend_from_slice(&block_a);
+    payload.extend_from_slice(&block_b);
+    // Reference `block_a` (~320 KiB back) and `block_b` (~160 KiB back).
+    payload.extend_from_slice(&block_a);
+    payload.extend_from_slice(&block_b);
+    assert_eq!(payload.len(), 640 << 10);
+
+    let compress_frame = |part: &[u8], pledged: bool, checksum: bool| -> Vec<u8> {
+        let mut enc = ::zstd::stream::Encoder::new(Vec::new(), 3).unwrap();
+        enc.include_contentsize(pledged).unwrap();
+        enc.include_checksum(checksum).unwrap();
+        if pledged {
+            enc.set_pledged_src_size(Some(part.len() as u64)).unwrap();
+        }
+        enc.write_all(part).unwrap();
+        enc.finish().unwrap()
+    };
+
+    let mut decomp = super::Decompressor::try_new(CompressionCodec::ZSTD)
+        .unwrap()
+        .unwrap();
+
+    // 1. Single large multi-block frame (640 KiB, 5 blocks), both with and
+    //    without pledged content size and checksum, across varied tile steps.
+    for (pledged, checksum) in [(true, false), (true, true), (false, false), (false, true)] {
+        let compressed = compress_frame(&payload, pledged, checksum);
+        for step in [17 << 10, 64 << 10, 128 << 10, 200 << 10, payload.len()] {
+            let mut state = decomp
+                .begin_stream(&compressed, payload.len(), true)
+                .unwrap();
+            assert_eq!(state.must_finish(), checksum);
+            let mut buf = StreamBuf::try_new(payload.len()).unwrap();
+            let mut target = 0usize;
+            while target < payload.len() {
+                target = (target + step).min(payload.len());
+                let w = decomp
+                    .fill_stream_to(&mut state, &compressed, &mut buf, target)
+                    .unwrap();
+                assert!(w >= target && w <= payload.len());
+                assert_eq!(buf.as_slice(), &payload[..w]);
+            }
+            assert!(state.is_done());
+            let (vec, len) = buf.into_vec().unwrap();
+            assert_eq!(&vec[..len], payload.as_slice());
+        }
+    }
+
+    // 2. Multi-frame: empty skippable + empty data frame + 200 KiB checksummed
+    //    frame + large skippable + 150 KiB unsized frame + 290 KiB sized frame.
+    let make_skippable = |data: &[u8]| -> Vec<u8> {
+        let mut f = 0x184D_2A50u32.to_le_bytes().to_vec();
+        f.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        f.extend_from_slice(data);
+        f
+    };
+    let mut multi = Vec::new();
+    multi.extend_from_slice(&make_skippable(&[]));
+    multi.extend_from_slice(&compress_frame(&[], true, false));
+    multi.extend_from_slice(&compress_frame(&payload[..200 << 10], true, true));
+    multi.extend_from_slice(&make_skippable(&vec![0x55; 1024]));
+    multi.extend_from_slice(&compress_frame(
+        &payload[200 << 10..350 << 10],
+        false,
+        false,
+    ));
+    multi.extend_from_slice(&compress_frame(&payload[350 << 10..], true, false));
+    multi.extend_from_slice(&make_skippable(b"tail"));
+
+    for step in [4096usize, 70 << 10, 128 << 10, payload.len()] {
+        let mut state = decomp.begin_stream(&multi, payload.len(), true).unwrap();
+        assert!(state.must_finish());
+        let mut buf = StreamBuf::try_new(payload.len()).unwrap();
+        let mut target = 0usize;
+        while target < payload.len() {
+            target = (target + step).min(payload.len());
+            let w = decomp
+                .fill_stream_to(&mut state, &multi, &mut buf, target)
+                .unwrap();
+            assert!(w >= target && w <= payload.len());
+            assert_eq!(buf.as_slice(), &payload[..w]);
+        }
+        assert!(state.is_done());
+        let (vec, len) = buf.into_vec().unwrap();
+        assert_eq!(&vec[..len], payload.as_slice());
+    }
+
+    // 3. Truncated / corrupt streams fail cleanly, and subsequent one-shot +
+    //    streaming decodes on the same `Decompressor` succeed.
+    let valid_640k = compress_frame(&payload, true, true);
+    for cut in [1usize, 4, 5, 8, valid_640k.len() / 2, valid_640k.len() - 1] {
+        let trunc = &valid_640k[..cut];
+        if let Ok(mut state) = decomp.begin_stream(trunc, payload.len(), true) {
+            let mut buf = StreamBuf::try_new(payload.len()).unwrap();
+            assert!(
+                decomp
+                    .fill_stream_to(&mut state, trunc, &mut buf, payload.len())
+                    .is_err(),
+                "truncated zstd at cut={cut} must fail"
+            );
+            assert!(buf.is_failed());
+        }
+    }
+
+    // Corrupted mid-stream compressed block after first 128 KiB block succeeded.
+    let mut text_page = Vec::with_capacity(512 << 10);
+    while text_page.len() < 512 << 10 {
+        text_page.extend_from_slice(b"https://example.org/zstd-stable-out-buffer?row=");
+        text_page.extend_from_slice(&(text_page.len() as u32).to_string().into_bytes());
+        text_page.push(b'\n');
+    }
+    text_page.truncate(512 << 10);
+    let mut bad_mid = compress_frame(&text_page, true, false);
+    let mid = bad_mid.len() - 64;
+    for b in &mut bad_mid[mid..mid + 16] {
+        *b ^= 0xFF;
+    }
+    let mut state = decomp
+        .begin_stream(&bad_mid, text_page.len(), false)
+        .unwrap();
+    let mut buf = StreamBuf::try_new(text_page.len()).unwrap();
+    let w1 = decomp
+        .fill_stream_to(&mut state, &bad_mid, &mut buf, 4096)
+        .unwrap();
+    assert!((4096..=128 << 10).contains(&w1));
+    assert_eq!(buf.as_slice(), &text_page[..w1]);
+    assert!(
+        decomp
+            .fill_stream_to(&mut state, &bad_mid, &mut buf, text_page.len())
+            .is_err()
+    );
+    assert!(buf.is_failed());
+    assert_eq!(buf.as_slice(), &text_page[..w1]);
+
+    // Interleaved one-shot `decompress` resets `StableOutBuffer` parameter cleanly.
+    let mut one_shot = Vec::new();
+    decomp
+        .decompress(&valid_640k, payload.len(), &mut one_shot)
+        .unwrap();
+    assert_eq!(one_shot, payload);
 }

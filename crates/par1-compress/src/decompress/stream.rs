@@ -28,7 +28,7 @@ const LZ77_TILE_BYTES: usize = 32 << 10;
 
 /// Preferred L2-hot tile size for `ZSTD` (matching its 128 KiB block size).
 #[cfg(feature = "zstd")]
-pub(super) const ZSTD_TILE_BYTES: usize = 128 << 10;
+const ZSTD_TILE_BYTES: usize = 128 << 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamKind {
@@ -42,6 +42,7 @@ enum StreamKind {
     #[cfg(feature = "zstd")]
     Zstd {
         started: bool,
+        next_hint: usize,
     },
 }
 
@@ -407,7 +408,10 @@ impl Decompressor {
                 let frames = super::zstd::check_frames(input, uncompressed_len)
                     .map_err(|m| corrupt(self.codec, m))?;
                 Ok(StreamState {
-                    kind: StreamKind::Zstd { started: false },
+                    kind: StreamKind::Zstd {
+                        started: false,
+                        next_hint: 0,
+                    },
                     r: 0,
                     w: 0,
                     total: uncompressed_len,
@@ -446,6 +450,15 @@ impl Decompressor {
                 "stream state is stale or belongs to another decompressor",
             ));
         }
+        if buf.failed {
+            return Err(corrupt(
+                self.codec,
+                "stream buffer cannot be filled after a previous decompression error",
+            ));
+        }
+        if buf.taken {
+            return Err(corrupt(self.codec, "stream buffer has already been taken"));
+        }
         if input.len() != state.input_len {
             return Err(corrupt(
                 self.codec,
@@ -455,15 +468,6 @@ impl Decompressor {
                     state.input_len
                 ),
             ));
-        }
-        if buf.failed {
-            return Err(corrupt(
-                self.codec,
-                "stream buffer cannot be filled after a previous decompression error",
-            ));
-        }
-        if buf.taken {
-            return Err(corrupt(self.codec, "stream buffer has already been taken"));
         }
         if buf.values_len != state.total {
             return Err(corrupt(
@@ -512,6 +516,8 @@ impl Decompressor {
             return Ok(state.w);
         }
 
+        #[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
+        let dst = buf.values_uninit_mut();
         let result: std::result::Result<(usize, usize, bool), String> = match self.inner {
             #[cfg(feature = "snap")]
             Codec::Snappy => {
@@ -521,7 +527,6 @@ impl Decompressor {
                         "stream state does not match decompressor codec",
                     ));
                 };
-                let dst = buf.values_uninit_mut();
                 let src = &input[*preamble..];
                 let mut rel_r = state.r - *preamble;
                 let mut w = state.w;
@@ -540,7 +545,6 @@ impl Decompressor {
                         "stream state does not match decompressor codec",
                     ));
                 };
-                let dst = buf.values_uninit_mut();
                 let mut r = state.r;
                 let mut w = state.w;
                 let res = super::lz4::fill_lz4_raw(input, &mut r, &mut w, dst, target);
@@ -551,18 +555,19 @@ impl Decompressor {
             }
             #[cfg(feature = "zstd")]
             Codec::Zstd(ref mut dctx) => {
-                let StreamKind::Zstd { started } = &mut state.kind else {
+                let StreamKind::Zstd { started, next_hint } = &mut state.kind else {
                     return Err(corrupt(
                         self.codec,
                         "stream state does not match decompressor codec",
                     ));
                 };
-                let dst = buf.values_uninit_mut();
                 let mut r = state.r;
                 let mut w = state.w;
                 let mut done = state.done;
-                super::zstd::fill_zstd(dctx, started, input, &mut r, &mut w, &mut done, dst, target)
-                    .map(|()| (r, w, done))
+                super::zstd::fill_zstd(
+                    dctx, started, next_hint, input, &mut r, &mut w, &mut done, dst, target,
+                )
+                .map(|()| (r, w, done))
             }
             #[cfg(feature = "lz4")]
             Codec::Lz4Hadoop => Err("stream state does not match decompressor codec".to_string()),
@@ -575,8 +580,8 @@ impl Decompressor {
         let (r, w, done) = match result {
             Ok(progress) => progress,
             Err(m) => {
-                self.stream_gen = self.stream_gen.wrapping_add(1);
                 buf.failed = true;
+                self.stream_gen = self.stream_gen.wrapping_add(1);
                 return Err(corrupt(self.codec, m));
             }
         };

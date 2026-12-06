@@ -38,7 +38,7 @@ flate2 = { version = "1.1.9", default-features = false, optional = true }
 lz4_flex = { version = "0.14", default-features = false, features = ["std"], optional = true }
 par1-format = { workspace = true }
 snap = { version = "1.0", default-features = false, optional = true }
-zstd = { version = "0.14", default-features = false, optional = true }
+zstd = { version = "0.14", default-features = false, features = ["experimental"], optional = true }
 
 [dev-dependencies]
 arrow = { workspace = true, features = ["test_utils"] }
