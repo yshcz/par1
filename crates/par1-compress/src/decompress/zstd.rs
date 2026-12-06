@@ -4,7 +4,6 @@
 use std::mem::MaybeUninit;
 
 use super::Dst;
-use super::stream::ZSTD_TILE_BYTES;
 
 /// Standard ZSTD frame magic number (little-endian).
 const ZSTD_FRAME_MAGIC: u32 = 0xFD2F_B528;
@@ -101,7 +100,7 @@ pub(super) fn decompress_zstd(
     };
 
     context
-        .reset(zstd::zstd_safe::ResetDirective::SessionOnly)
+        .reset(zstd::zstd_safe::ResetDirective::SessionAndParameters)
         .map_err(|e| zstd::zstd_safe::get_error_name(e).to_string())?;
     let written = context
         .decompress(&mut out, input)
@@ -119,7 +118,19 @@ pub(super) fn decompress_zstd(
     Ok(())
 }
 
-/// Resumable ZSTD streaming decompression directly into uninitialized memory.
+/// Resumable ZSTD streaming decompression directly into pinned uninitialized
+/// memory using `ZSTD_d_stableOutBuffer` (`DParameter::StableOutBuffer(true)`).
+///
+/// # Caller Invariants
+///
+/// `dst.as_mut_ptr()` and `dst.len()` MUST remain identical across every call
+/// for the lifetime of the stream, and bytes in `dst[..*w]` MUST never be
+/// modified by the caller (`StreamBuf` enforces both via pinned backing
+/// storage and `buf_id` validation). Passing the full stable buffer with
+/// `pos = *w` allows libzstd to reference `dst[..*w]` directly as its sliding
+/// history window, eliminating internal output ring-buffer allocation and
+/// double-copying on multi-block pages while `next_hint`-driven input stepping
+/// preserves single-block incremental streaming when `target < total`.
 #[expect(
     clippy::too_many_arguments,
     reason = "internal zstd stream helper updating state fields in place"
@@ -127,6 +138,7 @@ pub(super) fn decompress_zstd(
 pub(super) fn fill_zstd(
     dctx: &mut zstd::zstd_safe::DCtx<'static>,
     started: &mut bool,
+    next_hint: &mut usize,
     input: &[u8],
     r: &mut usize,
     w: &mut usize,
@@ -135,34 +147,45 @@ pub(super) fn fill_zstd(
     target: usize,
 ) -> Result<(), String> {
     if !*started {
-        dctx.reset(zstd::zstd_safe::ResetDirective::SessionOnly)
+        dctx.reset(zstd::zstd_safe::ResetDirective::SessionAndParameters)
+            .map_err(|e| zstd::zstd_safe::get_error_name(e).to_string())?;
+        dctx.set_parameter(zstd::zstd_safe::DParameter::StableOutBuffer(true))
             .map_err(|e| zstd::zstd_safe::get_error_name(e).to_string())?;
         *started = true;
+        *next_hint = 0;
     }
 
     let total = dst.len();
     let target = target.min(total);
 
     while !*done && (*w < target || target == total) {
-        // Offer at least one full ZSTD block (128 KiB) of output space so
-        // libzstd can write directly into `dst` instead of copying through its
-        // internal ring buffer, while still stopping after the block covering
-        // `target`.
-        let out_limit = target.max((*w).saturating_add(ZSTD_TILE_BYTES)).min(total);
-        let mut zout = ZstdOut {
-            buf: &mut dst[*w..out_limit],
-            filled: 0,
+        let rem_in = input.len() - *r;
+        let step_in = if target == total {
+            rem_in
+        } else if *next_hint > 0 {
+            (*next_hint).min(rem_in)
+        } else {
+            // Frame start: 5 bytes suffice for libzstd to parse the 4-byte
+            // magic + frame header descriptor and return the exact remaining
+            // frame header plus first 3-byte block header size.
+            5usize.min(rem_in)
         };
-        let mut out_buf = zstd::zstd_safe::OutBuffer::around(&mut zout);
-        let mut in_buf = zstd::zstd_safe::InBuffer::around(&input[*r..]);
+        let mut zout = ZstdOut {
+            buf: dst,
+            filled: *w,
+        };
+        let mut out_buf = zstd::zstd_safe::OutBuffer::around_pos(&mut zout, *w);
+        let mut in_buf = zstd::zstd_safe::InBuffer::around(&input[*r..*r + step_in]);
 
         let hint = dctx
             .decompress_stream(&mut out_buf, &mut in_buf)
             .map_err(|e| zstd::zstd_safe::get_error_name(e).to_string())?;
-        let produced = out_buf.pos();
+        let new_w = out_buf.pos();
+        let produced = new_w - *w;
         let consumed = in_buf.pos();
         *r += consumed;
-        *w += produced;
+        *w = new_w;
+        *next_hint = hint;
 
         if *r == input.len() {
             if hint == 0 {
