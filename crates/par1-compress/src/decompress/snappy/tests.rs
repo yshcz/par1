@@ -622,6 +622,135 @@ fn fill_matches_one_shot_across_tile_sizes() {
     }
 }
 
+/// Differential test for `pattern64`: verifies SIMD (`pattern64_avx2` on
+/// x86_64 with AVX2, `pattern64_neon` on aarch64) and division-free
+/// `pattern64_portable` match a byte-at-a-time reference across every offset
+/// `1..64`.
+#[test]
+fn pattern64_matches_reference_all_offsets() {
+    let rng = Rng::new(43);
+    let seed = rng.bytes(128);
+
+    for offset in 1usize..64 {
+        let history_len = offset.max(16);
+        let mut expected = vec![0u8; history_len + 64];
+        expected[..history_len].copy_from_slice(&seed[..history_len]);
+        for i in 0..64 {
+            expected[history_len + i] = expected[history_len + i - offset];
+        }
+
+        let run = |f: unsafe fn(*mut MaybeUninit<u8>, usize)| -> Vec<u8> {
+            let mut buf = vec![MaybeUninit::uninit(); history_len + 64];
+            for (dst, &b) in buf[..history_len].iter_mut().zip(&seed[..history_len]) {
+                dst.write(b);
+            }
+            // SAFETY: `offset` is in `1..64`, `history_len >= offset.max(16)`
+            // prefix bytes are initialized, and 64 trailing bytes are valid.
+            unsafe { f(buf.as_mut_ptr().add(history_len), offset) };
+            buf.iter()
+                // SAFETY: prefix and 64 written bytes are all initialized.
+                .map(|b| unsafe { b.assume_init() })
+                .collect()
+        };
+
+        assert_eq!(
+            run(pattern64_portable),
+            expected,
+            "pattern64_portable mismatch for offset={offset}"
+        );
+
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        assert_eq!(
+            run(pattern64_neon),
+            expected,
+            "pattern64_neon mismatch for offset={offset}"
+        );
+
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let mut buf = vec![MaybeUninit::uninit(); history_len + 64];
+            for (dst, &b) in buf[..history_len].iter_mut().zip(&seed[..history_len]) {
+                dst.write(b);
+            }
+            // SAFETY: AVX2 support checked above; buffer meets `pattern64` bounds.
+            unsafe { pattern64_avx2(buf.as_mut_ptr().add(history_len), offset) };
+            let got: Vec<u8> = buf
+                .iter()
+                // SAFETY: prefix and 64 written bytes are initialized.
+                .map(|b| unsafe { b.assume_init() })
+                .collect();
+            assert_eq!(got, expected, "pattern64_avx2 mismatch for offset={offset}");
+        }
+    }
+}
+
+/// Exercises inline 1-byte-extra literals (`tag == 60 << 2`, lengths `1..=256`)
+/// back-to-back, interleaved with short/overlapping copies, and straddling the
+/// `fast_loop` / `slow_tag` boundary across all loop variants.
+#[test]
+fn inline_long_literals_and_boundaries() {
+    let rng = Rng::new(47);
+    let lens = [
+        1usize, 15, 16, 31, 32, 33, 60, 61, 63, 64, 65, 95, 96, 97, 127, 128, 129, 191, 192, 223,
+        224, 225, 254, 255, 256,
+    ];
+
+    // Back-to-back 61..=256B literals interleaved with short-offset copies.
+    let mut stream = Stream::default();
+    stream.literal(&rng.bytes(32), 0);
+    for &len in &lens {
+        stream.literal(&rng.bytes(len), 1);
+        let offset = 1 + (len % 15);
+        stream.copy(2, offset, 1 + (len % 64));
+        stream.literal(&rng.bytes(len), 1);
+    }
+    // Near-EOF long literals at decreasing tail padding to hit both the inline
+    // fast path and the `slow_tag` boundary.
+    for tail_pad in [0usize, 1, 16, 32, 64, 66, 132] {
+        let mut s = Stream::default();
+        s.padding(&rng);
+        s.literal(&rng.bytes(200), 1);
+        s.literal(&rng.bytes(256), 1);
+        if tail_pad > 0 {
+            let mut rem = tail_pad;
+            while rem > 0 {
+                let take = rem.min(60);
+                s.literal(&rng.bytes(take), 0);
+                rem -= take;
+            }
+        }
+        assert_eq!(
+            check(&s.block()),
+            Some(s.out.clone()),
+            "tail_pad={tail_pad}"
+        );
+    }
+    assert_eq!(check(&stream.block()), Some(stream.out.clone()));
+
+    // Also verify partial streaming targets landing inside inline long literals.
+    let block = stream.block();
+    let (len, preamble) = read_preamble(&block).unwrap();
+    let body = &block[preamble..];
+    for step in [17usize, 64, 199, 256, 513] {
+        let mut out = vec![MaybeUninit::uninit(); len];
+        let (mut r, mut w) = (0, 0);
+        let mut target = 0usize;
+        loop {
+            target = target.saturating_add(step).min(len);
+            fill(body, &mut r, &mut w, &mut out, target).unwrap();
+            assert!(w >= target && w <= len);
+            // SAFETY: `fill` initializes `out[..w]`.
+            let got = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), w) };
+            assert_eq!(got, &stream.out[..w], "step={step} w={w}");
+            if target == len {
+                break;
+            }
+        }
+        assert_eq!(r, body.len());
+        assert_eq!(w, len);
+    }
+}
+
 /// On x86_64 hosts with AVX2, `fast_loop_avx2` and `fast_loop_portable` must
 /// produce identical `(r, w)` and decoded bytes across all variants.
 #[cfg(target_arch = "x86_64")]
@@ -640,31 +769,68 @@ fn fast_loop_avx2_matches_portable() {
         text.extend(std::iter::repeat_n(b'a', rng.below(40)));
     }
 
-    let mut inputs = vec![text, rng.bytes(scale(40_000))];
+    let mut long_lit = Stream::default();
+    long_lit.literal(&rng.bytes(32), 0);
+    for len in [61usize, 64, 96, 128, 200, 255, 256] {
+        long_lit.literal(&rng.bytes(len), 1);
+        long_lit.copy(2, 1 + (len % 15), 48);
+    }
+    long_lit.padding(&rng);
+
+    let mut inputs = vec![text, rng.bytes(scale(40_000)), long_lit.out.clone()];
     for period in [1, 2, 3, 7, 15, 16, 17, 32, 63] {
         let unit = rng.bytes(period);
         inputs.push(unit.iter().copied().cycle().take(scale(8_000)).collect());
     }
 
-    for payload in &inputs {
-        let block = encoder.compress_vec(payload).unwrap();
-        let (len, preamble) = read_preamble(&block).unwrap();
+    let mut blocks: Vec<(Vec<u8>, Vec<u8>)> = inputs
+        .into_iter()
+        .map(|payload| {
+            let block = encoder.compress_vec(&payload).unwrap();
+            (block, payload)
+        })
+        .collect();
+    blocks.push((long_lit.block(), long_lit.out));
+
+    for (block, payload) in &blocks {
+        let (len, preamble) = read_preamble(block).unwrap();
         let src = &block[preamble..];
 
-        let run = |use_avx2: bool, target: usize| -> Vec<u8> {
+        let run = |use_avx2: bool, defer: bool, target: usize| -> Vec<u8> {
             let mut dst = vec![MaybeUninit::<u8>::uninit(); len];
             let (mut r, mut w) = (0, 0);
             while w < target && r < src.len() {
                 if fast_room::<2>(src.len() - r, len - w) {
                     // SAFETY: `fast_room` guarantees in-bounds reads and writes;
                     // AVX2 availability was checked at the start of the test.
-                    (r, w) = unsafe {
-                        if use_avx2 {
-                            fast_loop_avx2::<2, false>(src, r, dst.as_mut_ptr(), len, w, target)
-                        } else {
-                            fast_loop_portable::<2, false>(src, r, dst.as_mut_ptr(), len, w, target)
+                    let (next_r, next_w) = unsafe {
+                        match (use_avx2, defer) {
+                            (true, false) => {
+                                fast_loop_avx2::<2, false>(src, r, dst.as_mut_ptr(), len, w, target)
+                            }
+                            (true, true) => {
+                                fast_loop_avx2::<2, true>(src, r, dst.as_mut_ptr(), len, w, target)
+                            }
+                            (false, false) => fast_loop_portable::<2, false>(
+                                src,
+                                r,
+                                dst.as_mut_ptr(),
+                                len,
+                                w,
+                                target,
+                            ),
+                            (false, true) => fast_loop_portable::<2, true>(
+                                src,
+                                r,
+                                dst.as_mut_ptr(),
+                                len,
+                                w,
+                                target,
+                            ),
                         }
                     };
+                    r = next_r;
+                    w = next_w;
                     if w >= target {
                         break;
                     }
@@ -677,11 +843,13 @@ fn fast_loop_avx2_matches_portable() {
             unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), w) }.to_vec()
         };
 
-        for target in [len / 4, len / 2, len] {
-            let avx2 = run(true, target);
-            let portable = run(false, target);
-            assert_eq!(avx2, portable, "target {target}");
-            assert_eq!(&avx2[..target], &payload[..target]);
+        for defer in [false, true] {
+            for target in [len / 4, len / 2, len] {
+                let avx2 = run(true, defer, target);
+                let portable = run(false, defer, target);
+                assert_eq!(avx2, portable, "defer={defer} target={target}");
+                assert_eq!(&avx2[..target], &payload[..target]);
+            }
         }
     }
 }
