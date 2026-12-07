@@ -44,29 +44,6 @@ use super::{
     KEPT_ROOM, MAX_BUILT_BYTES, any_long, fit, page_supply, rows_taken, skip_values, takes_one,
 };
 
-#[must_use = "pass PendingViewBuffer to Views::finish_pending_page_buffer after sealing"]
-pub(in super::super) struct PendingViewBuffer {
-    index: u32,
-    any_long: bool,
-}
-
-impl PendingViewBuffer {
-    #[inline]
-    pub(in super::super) fn index(&self) -> u32 {
-        self.index
-    }
-
-    #[inline]
-    pub(in super::super) fn any_long(&self) -> bool {
-        self.any_long
-    }
-
-    #[inline]
-    pub(in super::super) fn record_long(&mut self, long: bool) {
-        self.any_long |= long;
-    }
-}
-
 /// Maximum cumulative unselected bytes a single column may pin across
 /// `ZeroCopy` page buffers within one selective batch (`4 MiB`).
 pub(in super::super) const MAX_BATCH_PINNED_WASTE_BYTES: usize = 4 << 20;
@@ -225,44 +202,8 @@ impl Views {
 
     /// Whether this view decoder validates UTF-8.
     #[inline]
-    pub(in super::super) fn is_utf8(&self) -> bool {
+    pub(super) fn is_utf8(&self) -> bool {
         self.utf8
-    }
-
-    #[inline]
-    pub(in super::super) fn views_mut(&mut self) -> &mut Vec<u128> {
-        &mut self.views
-    }
-
-    #[inline]
-    pub(in super::super) fn begin_pending_page_buffer(&self) -> Result<PendingViewBuffer> {
-        Ok(PendingViewBuffer {
-            index: self.next_buffer()?,
-            any_long: false,
-        })
-    }
-
-    pub(in super::super) fn finish_pending_page_buffer(
-        &mut self,
-        pending: PendingViewBuffer,
-        page_id: u64,
-        buffer: &PageBuffer,
-        keep: bool,
-    ) -> Result<bool> {
-        if !pending.any_long {
-            return Ok(false);
-        }
-        if self.buffers.len() != pending.index as usize {
-            return Err(ParquetError::General(format!(
-                "tiled view buffer index drifted: expected {}, current {}",
-                pending.index,
-                self.buffers.len()
-            )));
-        }
-        let idx = self.push_buffer(Storage::Shared(buffer.bytes().into()), keep)?;
-        debug_assert_eq!(idx, pending.index);
-        self.page = Some((page_id, idx));
-        Ok(true)
     }
 
     /// Marks the currently registered page buffer for `page_id` as kept so

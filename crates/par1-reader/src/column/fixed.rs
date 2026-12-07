@@ -1453,20 +1453,6 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         }
     }
 
-    fn plain_values_bytes(&self, valid_count: usize) -> Option<usize> {
-        let w = self.kind.fixed_width()?;
-        valid_count.checked_mul(w)
-    }
-
-    fn can_short_read_plain(&self, _selected: usize) -> bool {
-        false
-    }
-
-    fn handles_plain_select(&self, selected: usize, rows: usize) -> bool {
-        self.kind.fixed_width().is_some()
-            && (self.kind.gather_dense_plain() || selected.saturating_mul(4) < rows)
-    }
-
     fn select_page<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
@@ -1998,14 +1984,6 @@ impl ValueDecoder for Bool {
             nulls,
         )?)
     }
-
-    fn plain_values_bytes(&self, valid_count: usize) -> Option<usize> {
-        Some(valid_count.div_ceil(8))
-    }
-
-    fn can_short_read_plain(&self, _selected: usize) -> bool {
-        false
-    }
 }
 
 /// Appends one bit per slot of `slots` to `out`: the next bit of `dense`
@@ -2299,21 +2277,6 @@ impl ValueDecoder for FixedBinary {
         })();
         self.max_bytes = saved;
         res
-    }
-
-    fn plain_values_bytes(&self, valid_count: usize) -> Option<usize> {
-        valid_count.checked_mul(self.width)
-    }
-
-    fn can_short_read_plain(&self, selected: usize) -> bool {
-        self.values
-            .len()
-            .saturating_add(selected.saturating_mul(self.width))
-            > self.max_bytes
-    }
-
-    fn handles_plain_select(&self, selected: usize, rows: usize) -> bool {
-        selected.saturating_mul(4) < rows
     }
 
     fn select_page<'a>(

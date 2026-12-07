@@ -106,11 +106,6 @@ impl Body {
     }
 
     #[inline]
-    pub(super) fn raw_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    #[inline]
     pub(super) fn raw_bytes_owned(&self) -> Bytes {
         self.bytes.clone()
     }

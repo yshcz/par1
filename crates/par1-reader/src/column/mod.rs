@@ -498,8 +498,16 @@ impl FlatLeafDecoder {
 
     /// Skips the next rows, at most `n`, and returns how many it skipped:
     /// fewer than `n` only at the end of the chunk.
+    #[cfg(test)]
     pub(crate) fn skip(&mut self, n: usize) -> Result<usize> {
         self.guard(|inner, _| inner.skip(n))
+    }
+
+    /// Skips up to `n` rows while keeping any partially skipped unopened page
+    /// deferred so selective reads and predicate scans can promote it straight
+    /// to tiled streaming decompression without eager whole-page loading.
+    pub(crate) fn skip_deferred(&mut self, n: usize) -> Result<usize> {
+        self.guard(|inner, _| inner.skip_deferred(n))
     }
 
     /// Evaluates `IsNull` (`keep_nulls = true`) or `IsNotNull` (`keep_nulls = false`)

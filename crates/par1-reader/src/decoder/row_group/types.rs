@@ -337,7 +337,7 @@ impl ColumnDecoder {
 
     pub(super) fn skip(&mut self, n: usize) -> Result<usize> {
         match self {
-            Self::Flat(r) => r.skip(n),
+            Self::Flat(r) => r.skip_deferred(n),
             Self::Nested(r) => r.skip(n),
         }
     }
