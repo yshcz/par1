@@ -201,8 +201,9 @@ unsafe fn gather_to<S: Source + ?Sized>(
     indices: &[u32],
     dst: &mut [MaybeUninit<S::Out>],
 ) {
+    debug_assert_eq!(indices.len(), dst.len());
     for (d, &i) in dst.iter_mut().zip(indices) {
-        // SAFETY: as the caller guarantees
+        // SAFETY: `i < dict.len()` by caller contract.
         d.write(unsafe { dict.get_unchecked(i) });
     }
 }
@@ -278,8 +279,8 @@ fn decode_to<S: Source + ?Sized>(
 }
 
 /// Unpacks `bit_width`-bit indices from `slice` in L1-hot [`BLOCK`] chunks via
-/// the shared non-generic bitpack decoder, checks the chunk maximum once
-/// against `dict.len()`, and gathers into `dst`.
+/// the shared non-generic bitpack decoder, hoisting the bounds check when the
+/// bit width guarantees every index fits in `dict`, and gathers into `dst`.
 fn gather_packed<S: Source + ?Sized>(
     bit_width: u8,
     slice: BitPackedSlice<'_>,
@@ -288,15 +289,29 @@ fn gather_packed<S: Source + ?Sized>(
     block: &mut [u32; BLOCK],
     dst: &mut [MaybeUninit<S::Out>],
 ) -> Result<()> {
-    for (c, chunk) in dst.chunks_mut(BLOCK).enumerate() {
-        let block = &mut block[..chunk.len()];
-        let at = offset + c * BLOCK;
-        // SAFETY: `unpack_stream_uninit` initializes every element of `block`.
-        let max =
-            u32::unpack_stream_uninit::<true>(bit_width, slice, at, unsafe { as_uninit(block) });
-        check_max(max, dict.len())?;
-        // SAFETY: every index is at most `max`, below `dict.len()`.
-        unsafe { gather_to(dict, block, chunk) };
+    let guaranteed_in_bounds = bit_width < 32 && (1usize << bit_width) <= dict.len();
+    if guaranteed_in_bounds {
+        for (c, chunk) in dst.chunks_mut(BLOCK).enumerate() {
+            let block = &mut block[..chunk.len()];
+            let at = offset + c * BLOCK;
+            // SAFETY: `unpack_stream_uninit` initializes every element of `block`.
+            u32::unpack_stream_uninit::<false>(bit_width, slice, at, unsafe { as_uninit(block) });
+            // SAFETY: `bit_width < 32 && (1 << bit_width) <= dict.len()`, so
+            // every index is below `dict.len()`.
+            unsafe { gather_to(dict, block, chunk) };
+        }
+    } else {
+        for (c, chunk) in dst.chunks_mut(BLOCK).enumerate() {
+            let block = &mut block[..chunk.len()];
+            let at = offset + c * BLOCK;
+            // SAFETY: `unpack_stream_uninit` initializes every element of `block`.
+            let max = u32::unpack_stream_uninit::<true>(bit_width, slice, at, unsafe {
+                as_uninit(block)
+            });
+            check_max(max, dict.len())?;
+            // SAFETY: every index is at most `max`, below `dict.len()`.
+            unsafe { gather_to(dict, block, chunk) };
+        }
     }
     Ok(())
 }

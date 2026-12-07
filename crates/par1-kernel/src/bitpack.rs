@@ -488,14 +488,33 @@ fn unpack_stream_w<const W: usize, const MAX: bool>(
         // guarantees `data` is the front of `stream`, so AVX2 overreads read
         // only from `stream`.
         let first = (offset + w.head) / 8 * W;
-        max = max.max(if avx2::unpacks(stream, first, W, blocks.len()) {
-            // SAFETY: AVX2 is available, and `stream` has the
-            // `blocks.len() / 8 * W` bytes of the groups from `first` on and
-            // 16 more.
-            unsafe { avx2::unpack_uninit::<W, MAX>(stream[first..].as_ptr(), blocks) }
+        let safe32 = avx2::safe_groups32::<W>(stream, first, w.groups);
+        if safe32 > 0 {
+            let (avx_blocks, rem_blocks) = blocks.split_at_mut(32 * safe32);
+            // SAFETY: AVX2 is available, and `safe_groups32` guarantees every
+            // 16-byte load across `avx_blocks` stays within `stream`.
+            max = max.max(unsafe {
+                avx2::unpack_uninit::<W, MAX>(stream[first..].as_ptr(), avx_blocks)
+            });
+            if !rem_blocks.is_empty() {
+                for (dst, bytes) in rem_blocks
+                    .as_chunks_mut::<32>()
+                    .0
+                    .iter_mut()
+                    .zip(w.bytes::<W>().skip(safe32))
+                {
+                    unpack32_to::<W, u32>(bytes, dst);
+                }
+                if MAX {
+                    for d in &*rem_blocks {
+                        // SAFETY: every element of `rem_blocks` was written above.
+                        max = max.max(unsafe { d.assume_init() });
+                    }
+                }
+            }
         } else {
-            unpack_groups_w::<W, u32, MAX>(&w, blocks)
-        });
+            max = max.max(unpack_groups_w::<W, u32, MAX>(&w, blocks));
+        }
     }
     if tail.is_empty() {
         max
@@ -926,6 +945,38 @@ pub(crate) mod avx2 {
     #[inline]
     pub(crate) fn unpacks(data: &[u8], start: usize, width: usize, n: usize) -> bool {
         n > 0 && start + n / 8 * width + 16 <= data.len() && std::is_x86_feature_detected!("avx2")
+    }
+
+    /// Number of leading 8-value groups (up to `max_groups`) that can be safely
+    /// unpacked with AVX2 from `data[start..]` with every 16-byte load staying
+    /// within `data`.
+    #[inline(always)]
+    pub(crate) fn safe_groups8<const W: usize>(
+        data: &[u8],
+        start: usize,
+        max_groups: usize,
+    ) -> usize {
+        if max_groups == 0 || W == 0 || W > MAX_WIDTH || !std::is_x86_feature_detected!("avx2") {
+            return 0;
+        }
+        // Group `k` (0 <= k < g) reads 16 bytes at `start + k * W` and
+        // `start + k * W + (4 * W / 8)`.
+        let last_tail = (4 * W / 8) + 16;
+        let Some(avail) = data.len().checked_sub(start.saturating_add(last_tail)) else {
+            return 0;
+        };
+        (avail / W + 1).min(max_groups)
+    }
+
+    /// Number of leading 32-value groups (up to `max_groups32`) that can be
+    /// safely unpacked with AVX2 from `data[start..]`.
+    #[inline(always)]
+    pub(crate) fn safe_groups32<const W: usize>(
+        data: &[u8],
+        start: usize,
+        max_groups32: usize,
+    ) -> usize {
+        safe_groups8::<W>(data, start, max_groups32.saturating_mul(4)) / 4
     }
 
     /// Calls `put(k, values)` with the `k`-th 8 of the `8 * groups` values of
