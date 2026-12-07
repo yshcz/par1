@@ -77,17 +77,12 @@ pub(super) trait FlatLeafDecode: Send {
     fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap>;
     /// Evaluates a predicate over the chunk's dictionary page on the next
     /// dictionary-encoded rows (up to `n`).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal trait passing filter evaluation context without extra allocation"
-    )]
     fn eval_dict_filter(
         &mut self,
-        n: usize,
+        sel: &WindowSelection,
         mode: DictEvalMode,
         key: &DictFilterKey,
         null_matches: bool,
-        active_rows: usize,
         dict_budget_bytes: usize,
         eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<DictFilterOutcome>;
@@ -966,23 +961,14 @@ impl FlatLeafDecode for FlatLeaf {
 
     fn eval_dict_filter(
         &mut self,
-        n: usize,
+        sel: &WindowSelection,
         mode: DictEvalMode,
         key: &DictFilterKey,
         null_matches: bool,
-        active_rows: usize,
         dict_budget_bytes: usize,
         eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<DictFilterOutcome> {
-        self.eval_dict_filter_rows(
-            n,
-            mode,
-            key,
-            null_matches,
-            active_rows,
-            dict_budget_bytes,
-            eval,
-        )
+        self.eval_dict_filter_rows(sel, mode, key, null_matches, dict_budget_bytes, eval)
     }
 
     fn rows_left(&self) -> u64 {

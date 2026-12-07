@@ -366,10 +366,11 @@ impl FlatLeafDecoder {
                 ));
             }
         };
+        let decompressor = Decompressor::try_new(chunk.codec)?;
         let mut pages = Pages::new_sparse(
             dict_prefix,
             sparse_pages,
-            Decompressor::try_new(chunk.codec)?,
+            decompressor,
             options.max_page_size,
             options.verify_checksums,
         )
@@ -545,31 +546,18 @@ impl FlatLeafDecoder {
     }
 
     /// Attempts dictionary-level predicate evaluation on the next dictionary-encoded
-    /// rows (up to `n`).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal decoder boundary for predicate evaluation"
-    )]
+    /// rows of `sel`.
     pub(crate) fn eval_dict_filter_ir(
         &mut self,
-        n: usize,
+        sel: &WindowSelection,
         mode: DictEvalMode,
         key: &DictFilterKey,
         null_matches: bool,
-        active_rows: usize,
         dict_budget_bytes: usize,
         eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<IrDictFilterOutcome> {
         self.guard(|inner, _| {
-            inner.eval_dict_filter(
-                n,
-                mode,
-                key,
-                null_matches,
-                active_rows,
-                dict_budget_bytes,
-                eval,
-            )
+            inner.eval_dict_filter(sel, mode, key, null_matches, dict_budget_bytes, eval)
         })
     }
 
@@ -607,11 +595,12 @@ impl FlatLeafDecoder {
 
 /// The pages of the chunk `data`.
 fn pages(data: ::bytes::Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Result<Pages> {
+    let decompressor = Decompressor::try_new(chunk.codec)?;
     let mut pages = Pages::new(
         data,
         chunk.file_offset,
         chunk.num_values,
-        Decompressor::try_new(chunk.codec)?,
+        decompressor,
         options.max_page_size,
         options.verify_checksums,
     )
@@ -719,10 +708,11 @@ impl NestedLeafDecoder {
                 column.path().parts().join(".")
             )));
         }
+        let decompressor = Decompressor::try_new(chunk.codec)?;
         let mut pages = Pages::new_sparse(
             dict_prefix,
             sparse_pages,
-            Decompressor::try_new(chunk.codec)?,
+            decompressor,
             options.max_page_size,
             options.verify_checksums,
         )

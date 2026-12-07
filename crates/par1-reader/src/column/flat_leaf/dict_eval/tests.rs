@@ -18,7 +18,8 @@ use super::super::FlatLeaf;
 use super::cache::{
     DictEvalMode, DictFilterCache, DictFilterKey, DictFilterOutcome, retained_dictionary_bytes,
 };
-use super::scan::deposit_dense_to_rows_portable;
+use super::scan::{deposit_dense_to_rows_portable, eval_dict_keys_selected};
+use crate::selection::{MaskSlice, WindowSelection};
 
 #[test]
 fn dict_filter_cache_handles_zero_single_multi_and_wide_masks() {
@@ -169,11 +170,10 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     assert!(matches!(
         rejected
             .eval_dict_filter_rows(
-                2,
+                &WindowSelection::All(2),
                 DictEvalMode::FilterOnly,
                 &key0,
                 false,
-                2,
                 dict_body.len() + entry_bytes,
                 &mut never_eval
             )
@@ -212,11 +212,10 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     };
     let out0 = filtered
         .eval_dict_filter_rows(
-            2,
+            &WindowSelection::All(2),
             DictEvalMode::FilterOnly,
             &key0,
             false,
-            2,
             budget,
             &mut |dict| eval(dict, 20),
         )
@@ -233,11 +232,10 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     assert!(matches!(
         filtered
             .eval_dict_filter_rows(
-                2,
+                &WindowSelection::All(2),
                 DictEvalMode::FilterOnly,
                 &key1,
                 false,
-                2,
                 budget,
                 &mut never_eval
             )
@@ -247,11 +245,10 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     assert_eq!(filtered.dictionary.eval.as_ref().unwrap().cache.len(), 1);
     let out1 = filtered
         .eval_dict_filter_rows(
-            2,
+            &WindowSelection::All(2),
             DictEvalMode::FilterOnly,
             &key0,
             false,
-            2,
             budget,
             &mut never_eval,
         )
@@ -263,11 +260,10 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     assert!(matches!(
         filtered
             .eval_dict_filter_rows(
-                2,
+                &WindowSelection::All(2),
                 DictEvalMode::FilterOnly,
                 &key1,
                 false,
-                2,
                 budget,
                 &mut never_eval
             )
@@ -289,11 +285,10 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     // the new static mask on the rest of the page.
     let out2 = filtered
         .eval_dict_filter_rows(
-            2,
+            &WindowSelection::All(2),
             DictEvalMode::Select,
             &key1,
             false,
-            2,
             1 << 20,
             &mut |dict| eval(dict, 30),
         )
@@ -348,4 +343,375 @@ fn deposit_dense_to_rows_matches_bit_by_bit() {
             );
         }
     }
+}
+
+#[test]
+fn eval_dict_keys_selected_nullable_sparse_dense_and_oob_contract() {
+    use par1_kernel::levels::LevelDecoder;
+    use par1_kernel::rle::HybridDecoder;
+
+    fn encode_bitpacked_rle(bit_width: u8, values: &[u32]) -> Vec<u8> {
+        let mut out = vec![bit_width];
+        let groups = values.len().div_ceil(8);
+        let mut hdr = ((groups as u64) << 1) | 1;
+        loop {
+            let mut b = (hdr & 0x7F) as u8;
+            hdr >>= 7;
+            if hdr != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if hdr == 0 {
+                break;
+            }
+        }
+        let w = usize::from(bit_width);
+        let start = out.len();
+        out.resize(start + groups * w, 0);
+        for (i, &v) in values.iter().enumerate() {
+            for b in 0..w {
+                if (v >> b) & 1 != 0 {
+                    let bit = i * w + b;
+                    out[start + bit / 8] |= 1u8 << (bit % 8);
+                }
+            }
+        }
+        out
+    }
+
+    fn encode_1bit_levels(valid: &[bool]) -> Vec<u8> {
+        let groups = valid.len().div_ceil(8);
+        let mut out = Vec::new();
+        let mut hdr = ((groups as u64) << 1) | 1;
+        loop {
+            let mut b = (hdr & 0x7F) as u8;
+            hdr >>= 7;
+            if hdr != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if hdr == 0 {
+                break;
+            }
+        }
+        let mut bytes = vec![0u8; groups];
+        for (i, &v) in valid.iter().enumerate() {
+            if v {
+                bytes[i / 8] |= 1 << (i % 8);
+            }
+        }
+        out.extend_from_slice(&bytes);
+        out
+    }
+
+    let rows = 300usize;
+    let valid: Vec<bool> = (0..rows)
+        .map(|i| i % 4 != 0 && !(128..192).contains(&i))
+        .collect();
+    let sel_sparse_words: Vec<u64> = {
+        let mut w = vec![0u64; rows.div_ceil(64)];
+        for i in (3..rows).step_by(23) {
+            w[i / 64] |= 1u64 << (i % 64);
+        }
+        w
+    };
+    let sel_dense_words: Vec<u64> = {
+        let mut w = vec![0u64; rows.div_ceil(64)];
+        for i in 10..270 {
+            if i % 3 != 0 {
+                w[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        w
+    };
+    let sel_slices = [
+        MaskSlice::from_words(&sel_sparse_words, rows),
+        MaskSlice::from_words(&sel_dense_words, rows),
+    ];
+
+    for &(bw, dict_len) in &[(1u8, 2usize), (4, 15), (6, 60), (8, 130)] {
+        let mut dict_bits = BitBufferBuilder::new(dict_len);
+        for d in 0..dict_len {
+            dict_bits.append(d == 1 || d % 7 == 0);
+        }
+        let dict_bm = dict_bits.finish_bitmap();
+        for nullable in [false, true] {
+            let all_keys: Vec<u32> = (0..rows)
+                .map(|i| ((i * 11 + 3) % dict_len) as u32)
+                .collect();
+            let dense_keys: Vec<u32> = if nullable {
+                all_keys
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| valid[i])
+                    .map(|(_, &k)| k)
+                    .collect()
+            } else {
+                all_keys.clone()
+            };
+            let encoded_idx = encode_bitpacked_rle(bw, &dense_keys);
+            let encoded_lv = encode_1bit_levels(&valid);
+            for null_matches in [false, true] {
+                let cache = DictFilterCache::from_mask(&dict_bm, null_matches);
+                for sel in sel_slices {
+                    let mut levels = if nullable {
+                        LevelDecoder::rle(&encoded_lv, 1).unwrap()
+                    } else {
+                        LevelDecoder::rle(&[], 0).unwrap()
+                    };
+                    let mut indices = HybridDecoder::dictionary_indices(&encoded_idx).unwrap();
+                    let mut sv = BitBufferBuilder::new(0);
+                    let mut sd = BitBufferBuilder::new(0);
+                    let mut out = BitBufferBuilder::new(rows);
+                    let consumed = eval_dict_keys_selected(
+                        nullable,
+                        &mut levels,
+                        &mut indices,
+                        sel,
+                        &cache,
+                        &mut sv,
+                        &mut sd,
+                        &mut out,
+                    )
+                    .unwrap();
+                    assert_eq!(consumed, dense_keys.len());
+                    let bm = out.finish_bitmap();
+                    assert_eq!(bm.len(), rows);
+                    for i in 0..rows {
+                        let exp = sel.bit(i)
+                            && if nullable && !valid[i] {
+                                null_matches
+                            } else {
+                                cache.matches_key(all_keys[i])
+                            };
+                        assert_eq!(
+                            bm.mask().is_valid(i),
+                            exp,
+                            "bw={bw} dict_len={dict_len} nullable={nullable} null_matches={null_matches} row={i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Unselected OOB keys (in zero words, sparse words, and dense words) must
+    // NOT fail; a selected OOB key MUST fail.
+    let dict_len = 12usize;
+    let mut dict_bits = BitBufferBuilder::new(dict_len);
+    for d in 0..dict_len {
+        dict_bits.append(d == 5);
+    }
+    let cache = DictFilterCache::from_mask(&dict_bits.finish_bitmap(), false);
+    let mut keys = vec![5u32; 192];
+    keys[10] = 15; // unselected in zero word 0
+    keys[70] = 15; // unselected in sparse word 1
+    keys[130] = 15; // unselected in dense word 2
+    let encoded_idx = encode_bitpacked_rle(4, &keys);
+    let mut sel_words = [0u64; 3];
+    sel_words[1] = 1u64 << 2; // sparse word 1 (only bit 2 -> row 66 selected, not row 70)
+    sel_words[2] = u64::MAX ^ (1u64 << 2); // dense word 2 (every bit EXCEPT row 130)
+    let sel_ok = MaskSlice::from_words(&sel_words, 192);
+    let mut levels = LevelDecoder::rle(&[], 0).unwrap();
+    let mut indices = HybridDecoder::dictionary_indices(&encoded_idx).unwrap();
+    let mut sv = BitBufferBuilder::new(0);
+    let mut sd = BitBufferBuilder::new(0);
+    let mut out = BitBufferBuilder::new(192);
+    eval_dict_keys_selected(
+        false,
+        &mut levels,
+        &mut indices,
+        sel_ok,
+        &cache,
+        &mut sv,
+        &mut sd,
+        &mut out,
+    )
+    .unwrap();
+    let bm = out.finish_bitmap();
+    assert_eq!(bm.count_set(), 1 + 63);
+
+    // Selecting row 130 (OOB key 15) must return Err.
+    sel_words[2] = u64::MAX;
+    let sel_oob = MaskSlice::from_words(&sel_words, 192);
+    let mut indices = HybridDecoder::dictionary_indices(&encoded_idx).unwrap();
+    let mut out = BitBufferBuilder::new(192);
+    assert!(
+        eval_dict_keys_selected(
+            false,
+            &mut levels,
+            &mut indices,
+            sel_oob,
+            &cache,
+            &mut sv,
+            &mut sd,
+            &mut out,
+        )
+        .is_err()
+    );
+
+    // Exhaustively test all four (key 0, key 1) match combinations on the
+    // zero-unpack `bit_width == 1 && dict_len == 2` selected fast path across
+    // aligned and unaligned selection bit offsets and non-64-multiple lengths.
+    let bin_rows = 197usize;
+    let bin_keys: Vec<u32> = (0..bin_rows).map(|i| ((i * 5 + 1) & 1) as u32).collect();
+    let bin_encoded = encode_bitpacked_rle(1, &bin_keys);
+    let mut wide_sel_words = [0u64; 5];
+    for i in 0..320usize {
+        if i % 5 == 0 || i % 7 == 0 {
+            wide_sel_words[i / 64] |= 1u64 << (i % 64);
+        }
+    }
+    let full_sel = MaskSlice::from_words(&wide_sel_words, 320);
+    for (m0, m1) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut db = BitBufferBuilder::new(2);
+        db.append(m0);
+        db.append(m1);
+        let bin_cache = DictFilterCache::from_mask(&db.finish_bitmap(), false);
+        for &bit_off in &[0usize, 1, 13, 63, 64] {
+            for &len in &[1usize, 7, 63, 64, 65, 131, bin_rows] {
+                let sel_sub = full_sel.subslice(bit_off, len);
+                let mut indices = HybridDecoder::dictionary_indices(&bin_encoded).unwrap();
+                let mut levels = LevelDecoder::rle(&[], 0).unwrap();
+                let mut sv = BitBufferBuilder::new(0);
+                let mut sd = BitBufferBuilder::new(0);
+                let mut out = BitBufferBuilder::new(len);
+                let consumed = eval_dict_keys_selected(
+                    false,
+                    &mut levels,
+                    &mut indices,
+                    sel_sub,
+                    &bin_cache,
+                    &mut sv,
+                    &mut sd,
+                    &mut out,
+                )
+                .unwrap();
+                assert_eq!(consumed, len);
+                let bm = out.finish_bitmap();
+                assert_eq!(bm.len(), len);
+                for (i, &k) in bin_keys.iter().enumerate().take(len) {
+                    let exp = sel_sub.bit(i) && if k == 0 { m0 } else { m1 };
+                    assert_eq!(
+                        bm.mask().is_valid(i),
+                        exp,
+                        "m0={m0} m1={m1} bit_off={bit_off} len={len} row={i}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
+    use arrow_buffer::BooleanBuffer;
+
+    let dict_vals: [i32; 4] = [10, 20, 30, 40];
+    let dict_body: Vec<u8> = dict_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut comp = Compressor::try_new(Compression::SNAPPY).unwrap().unwrap();
+    let mut compressed_dict = Vec::new();
+    comp.compress(&dict_body, &mut compressed_dict).unwrap();
+
+    // Two Snappy-compressed RLE_DICTIONARY data pages of 64 rows each.
+    // Page 0 has corrupt Snappy bytes and zero selected rows: it must be skipped
+    // without ever decompressing. Page 1 has a valid RLE run of 64 copies of
+    // key 1 (value 20): ULEB128(64 << 1 = 128) = [0x80, 0x01], value = 1.
+    let data_body = [2u8, 0x80, 0x01, 1];
+    let mut compressed_data = Vec::new();
+    comp.compress(&data_body, &mut compressed_data).unwrap();
+    let corrupt_page0 = [0xFFu8, 0xFF, 0xFF, 0xFF];
+
+    let mut chunk = Vec::new();
+    write_dictionary_page_header(
+        &mut chunk,
+        &DictionaryPageHeader {
+            uncompressed_size: dict_body.len(),
+            compressed_size: compressed_dict.len(),
+            crc: None,
+            num_values: 4,
+            encoding: Encoding::PLAIN,
+            is_sorted: false,
+        },
+    )
+    .unwrap();
+    chunk.extend_from_slice(&compressed_dict);
+    for (uncomp, payload) in [
+        (data_body.len(), corrupt_page0.as_slice()),
+        (data_body.len(), compressed_data.as_slice()),
+    ] {
+        write_data_page_v1_header(
+            &mut chunk,
+            &DataPageV1Header {
+                uncompressed_size: uncomp,
+                compressed_size: payload.len(),
+                crc: None,
+                num_values: 64,
+                encoding: Encoding::RLE_DICTIONARY,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            },
+        )
+        .unwrap();
+        chunk.extend_from_slice(payload);
+    }
+
+    let pages = Pages::new(
+        Bytes::from(chunk),
+        0,
+        128,
+        Decompressor::try_new(CompressionCodec::SNAPPY).unwrap(),
+        1 << 20,
+        false,
+    );
+    let mut leaf = FlatLeaf::new(
+        pages,
+        128,
+        false,
+        Fixed::new(Native::<i32>::new(), ColumnData::Int32),
+    );
+    // Select ONLY rows in page 1 (rows 64..128); page 0 has zero active rows.
+    let sel = WindowSelection::from_boolean_buffer(
+        &(0..128)
+            .map(|i| i == 66 || i == 90)
+            .collect::<BooleanBuffer>(),
+    );
+    let key = DictFilterKey {
+        filter_id: 0,
+        target_type: DataType::Int32,
+    };
+    let outcome = leaf
+        .eval_dict_filter_rows(
+            &sel,
+            DictEvalMode::FilterOnly,
+            &key,
+            false,
+            1 << 20,
+            &mut |dict| {
+                let C::Int32(ints) = dict.data() else {
+                    panic!("expected Int32");
+                };
+                let mut b = BitBufferBuilder::new(dict.len());
+                for &v in ints.as_slice()? {
+                    b.append(v == 20);
+                }
+                Ok(b.finish_bitmap())
+            },
+        )
+        .unwrap();
+    let DictFilterOutcome::Evaluated(mask) = outcome else {
+        panic!("expected Evaluated");
+    };
+    assert_eq!(mask.len(), 128);
+    assert_eq!(mask.count_set(), 2);
+    assert!(mask.mask().is_valid(66));
+    assert!(mask.mask().is_valid(90));
+    let metrics = leaf.pages.take_metrics();
+    assert_eq!(
+        metrics.pages_skipped, 1,
+        "zero-selected page 0 must be skipped"
+    );
+    // 1 dict page + 1 active data page (page 1) = 2 decompressed (NOT 3).
+    assert_eq!(metrics.pages_decompressed, 2);
 }
