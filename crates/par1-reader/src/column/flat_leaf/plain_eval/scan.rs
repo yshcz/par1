@@ -1,5 +1,5 @@
 //! Unified slice and streamed PLAIN byte-array evaluation scans built on
-//! [`PlainSource`], [`Utf8Run`], and [`ChunkViewSink`].
+//! [`PlainSource`], [`StagedUtf8`], and [`ChunkViewSink`].
 
 use par1_format::errors::Result;
 use par1_ir::bitmap::BitBufferBuilder;
@@ -7,8 +7,8 @@ use par1_kernel::utf8::{
     find_pair, validate_masked_u32, validate_masked_u32_and_find_pair, validate_run,
 };
 
-use super::super::super::bytes::plain_source::{PlainSource, ensure_with_utf8};
-use super::super::super::bytes::utf8_run::{Utf8Run, invalid_utf8};
+use super::super::super::bytes::plain_source::PlainSource;
+use super::super::super::bytes::utf8_run::{StagedUtf8, invalid_utf8};
 use super::super::super::value::Batch;
 use super::pred::{
     AnchorSpec, WordWriter, anchor_spec, count_valid_bits, empty_comparison, load_valid_word64,
@@ -486,8 +486,8 @@ pub(super) fn eval_plain_chunked<S: PlainSource>(
 
 /// Evaluates `pred` on a narrowed [`MaskSlice`] (`0 < active < rows`) of a
 /// `PLAIN` page backed by `source`, skipping unselected gaps without UTF-8 or
-/// predicate work, batching UTF-8 across contiguous selected values via
-/// [`Utf8Run`], packing output bits into 64-bit words, and returning
+/// predicate work, staging scattered non-ASCII UTF-8 checks across gaps in
+/// [`StagedUtf8`], packing output bits into 64-bit words, and returning
 /// `(new_pos, deferred_trailing_value_skips)`.
 #[expect(
     clippy::too_many_arguments,
@@ -507,7 +507,7 @@ pub(super) fn eval_plain_selected_mask<S: PlainSource>(
     out: &mut BitBufferBuilder,
     hits: &mut Vec<usize>,
 ) -> Result<(usize, usize)> {
-    let mut utf8_run = Utf8Run::default();
+    let mut staged = StagedUtf8::new();
     let res = eval_plain_selected_mask_inner(
         source,
         pos,
@@ -521,19 +521,19 @@ pub(super) fn eval_plain_selected_mask<S: PlainSource>(
         batch,
         out,
         hits,
-        &mut utf8_run,
+        &mut staged,
     );
     // Ensure any earlier invalid UTF-8 value takes precedence over later
     // framing, decompression, or sink errors (and satisfies the Drop guard).
     if utf8 {
-        utf8_run.flush(source.avail())?;
+        staged.flush()?;
     }
     res
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "inner loop for eval_plain_selected_mask with guaranteed Utf8Run flush"
+    reason = "inner loop for eval_plain_selected_mask with guaranteed StagedUtf8 flush"
 )]
 fn eval_plain_selected_mask_inner<S: PlainSource>(
     source: &mut S,
@@ -548,7 +548,7 @@ fn eval_plain_selected_mask_inner<S: PlainSource>(
     batch: &mut Batch,
     out: &mut BitBufferBuilder,
     hits: &mut Vec<usize>,
-    utf8_run: &mut Utf8Run,
+    staged: &mut StagedUtf8,
 ) -> Result<(usize, usize)> {
     let mut writer = WordWriter::new(out);
     let mut row_pos = 0usize;
@@ -562,9 +562,6 @@ fn eval_plain_selected_mask_inner<S: PlainSource>(
                 None => gap,
             };
             if skip_vals > 0 {
-                if utf8 {
-                    utf8_run.flush(source.avail())?;
-                }
                 source.skip_values(&mut pos, skip_vals)?;
             }
         }
@@ -573,7 +570,7 @@ fn eval_plain_selected_mask_inner<S: PlainSource>(
         let run_len = run_end - run.start;
         if run_len >= 16 && valid.is_none() && anchor_spec(pred).is_some() {
             if utf8 {
-                utf8_run.flush(source.avail())?;
+                staged.flush()?;
             }
             writer.flush();
             pos = eval_plain_chunked(
@@ -603,7 +600,7 @@ fn eval_plain_selected_mask_inner<S: PlainSource>(
             )
         {
             if utf8 {
-                utf8_run.flush(source.avail())?;
+                staged.flush()?;
             }
             writer.flush();
             pos = match sink {
@@ -697,22 +694,22 @@ fn eval_plain_selected_mask_inner<S: PlainSource>(
             let start = pos
                 .checked_add(4)
                 .ok_or_else(|| truncated(source.total_len()))?;
-            if !ensure_with_utf8(source, start, utf8, utf8_run)? {
+            if !source.ensure(start)? {
                 return Err(truncated(source.total_len()));
             }
             let avail = source.avail();
-            let len_u32 =
-                u32::from_le_bytes([avail[pos], avail[pos + 1], avail[pos + 2], avail[pos + 3]]);
-            let len = len_u32 as usize;
+            let len =
+                u32::from_le_bytes([avail[pos], avail[pos + 1], avail[pos + 2], avail[pos + 3]])
+                    as usize;
             let end = start
                 .checked_add(len)
                 .ok_or_else(|| truncated(source.total_len()))?;
-            if !ensure_with_utf8(source, end, utf8, utf8_run)? {
+            if !source.ensure(end)? {
                 return Err(truncated(source.total_len()));
             }
             let avail = source.avail();
             if utf8 {
-                utf8_run.push(avail, pos, start, end, len_u32 & 0x8080_8080 != 0)?;
+                staged.push(&avail[start..end])?;
             }
             pos = end;
             let ok = match_bytes_pred(&avail[start..end], pred);
@@ -725,7 +722,7 @@ fn eval_plain_selected_mask_inner<S: PlainSource>(
     }
 
     if utf8 {
-        utf8_run.flush(source.avail())?;
+        staged.flush()?;
     }
     let trail = rows - row_pos;
     let deferred_skips = if trail > 0 {
