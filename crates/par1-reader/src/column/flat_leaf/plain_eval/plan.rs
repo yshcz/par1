@@ -26,7 +26,9 @@ pub(super) fn plan_plain_eval(
     supports_streaming: bool,
     has_sel_mask: bool,
     cfg: PlainEvalConfig<'_>,
+    budget: ViewRetentionBudget,
 ) -> PlainEvalPlan {
+    let k = demand.span;
     let select = cfg.mode == PlainEvalMode::Select;
     let uncompressed = header.body.uncompressed_size();
     let page_is_streamable = uncompressed >= (64 << 10) && supports_streaming;
@@ -38,20 +40,21 @@ pub(super) fn plan_plain_eval(
         && cfg.want_empty != Some(true)
         && (cfg.want_empty.is_none() || demand.is_page_tail)
         && has_sel_mask
-        && demand.view_pack_mode(
-            true,
-            header.rows,
-            false,
-            uncompressed,
-            ViewRetentionBudget::default(),
-        ) == ViewPackMode::DirectPack;
+        && demand.view_pack_mode(true, header.rows, false, uncompressed, budget)
+            == ViewPackMode::DirectPack;
+
+    let tiny_not_empty_prefix = cfg.want_empty == Some(false)
+        && !has_sel_mask
+        && k < 1024
+        && k.saturating_mul(4) < header.rows;
 
     let use_plain_stream = page_is_streamable
         && (!select
             || !cfg.dense_survival
             || cfg.want_empty == Some(true)
             || sparse_narrowed_direct_pack
-            || (cfg.want_empty == Some(false) && !has_sel_mask && avg_row_bytes < 20));
+            || (cfg.want_empty == Some(false) && !has_sel_mask && avg_row_bytes < 20)
+            || tiny_not_empty_prefix);
     if use_plain_stream {
         return PlainEvalPlan::StreamDirectPack;
     }

@@ -7,7 +7,6 @@ use par1_kernel::plain::decode_bytes::skip;
 
 use super::super::page::{DecompressingPage, Pages};
 use super::super::value::rest;
-use super::utf8_run::Utf8Run;
 
 /// Byte source for PLAIN `BYTE_ARRAY` scans and predicate evaluators.
 ///
@@ -32,34 +31,36 @@ pub(crate) trait PlainSource {
 }
 
 /// [`PlainSource`] over an already-materialized page byte slice.
-pub(crate) struct SliceSource<'a>(&'a [u8]);
+pub(crate) struct SliceSource<'a> {
+    data: &'a [u8],
+}
 
 impl<'a> SliceSource<'a> {
     #[inline(always)]
     pub(crate) fn new(data: &'a [u8]) -> Self {
-        Self(data)
+        Self { data }
     }
 }
 
 impl PlainSource for SliceSource<'_> {
     #[inline(always)]
     fn avail(&self) -> &[u8] {
-        self.0
+        self.data
     }
 
     #[inline(always)]
     fn total_len(&self) -> usize {
-        self.0.len()
+        self.data.len()
     }
 
     #[inline(always)]
     fn ensure(&mut self, need: usize) -> Result<bool> {
-        Ok(need <= self.0.len())
+        Ok(need <= self.data.len())
     }
 
     #[inline]
     fn skip_values(&mut self, pos: &mut usize, count: usize) -> Result<()> {
-        *pos += skip(rest(self.0, *pos), count)?;
+        *pos += skip(rest(self.data, *pos), count)?;
         Ok(())
     }
 }
@@ -124,37 +125,6 @@ impl PlainSource for StreamSource<'_> {
     fn skip_values(&mut self, pos: &mut usize, count: usize) -> Result<()> {
         skip_plain_bytes_streamed(self.pages, self.page, pos, count, self.tile_step)
     }
-}
-
-#[cold]
-#[inline(never)]
-fn ensure_with_utf8_slow<S: PlainSource>(
-    source: &mut S,
-    need: usize,
-    utf8: bool,
-    pending: &mut Utf8Run,
-) -> Result<bool> {
-    if utf8 {
-        pending.flush(source.avail())?;
-    }
-    source.ensure(need)
-}
-
-/// Fast-path check for `need <= source.avail().len()`; on a tile boundary or
-/// EOF, flushes any buffered UTF-8 span before calling [`PlainSource::ensure`]
-/// so earlier invalid UTF-8 always takes precedence over decompression or EOF
-/// errors.
-#[inline(always)]
-pub(crate) fn ensure_with_utf8<S: PlainSource>(
-    source: &mut S,
-    need: usize,
-    utf8: bool,
-    pending: &mut Utf8Run,
-) -> Result<bool> {
-    if need <= source.avail().len() {
-        return Ok(true);
-    }
-    ensure_with_utf8_slow(source, need, utf8, pending)
 }
 
 /// Skips `n` PLAIN byte-array values starting at `*val_pos` in `page`,

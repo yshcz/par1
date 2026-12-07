@@ -503,7 +503,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
         assert_eq!(sp_mask, exp_sp_mask, "{codec:?} SearchPhrase mask");
         assert_eq!(sp_strings, exp_sp_s, "{codec:?} SearchPhrase views");
 
-        // 4. Long-string URL `<> ''` via tiled zero-copy streaming across 2 batches.
+        // 4. Long-string URL `<> ''` via materialized pooled PageBuffer shared zero-copy across 2 batches.
         let pages = Pages::new(
             url_chunk.clone(),
             0,
@@ -554,9 +554,10 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
         assert_eq!(
             b0[0].bytes().as_ptr(),
             b1[0].bytes().as_ptr(),
-            "{codec:?} dense URL <> '' batches must share the same zero-copy page buffer"
+            "{codec:?} dense URL <> '' batches must share one zero-copy PageBuffer"
         );
         assert_eq!(b0[0].bytes().len(), url_raw.len());
+        assert_eq!(b1[0].bytes().len(), url_raw.len());
         let mut got_urls = extract_strings(&c0);
         got_urls.extend(extract_strings(&c1));
         assert_eq!(got_urls, urls, "{codec:?} URL <> '' zero-copy");
@@ -1129,9 +1130,10 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
     let b0 = single_buf(&c0.unwrap());
     let b1 = single_buf(&c1.unwrap());
     let b2 = single_buf(&c2.unwrap());
-    assert_eq!(b0, (b0.0, dense_raw.len()));
-    assert_eq!(b1, b0, "batch 1 must share zero-copy page buffer");
-    assert_eq!(b2, b0, "tail batch 2 must share zero-copy page buffer");
+    assert_eq!(b0.0 as usize % 64, 0);
+    assert_eq!(b0.1, dense_raw.len());
+    assert_eq!(b1, b0, "batch 1 must share the zero-copy PageBuffer");
+    assert_eq!(b2, b0, "tail batch 2 must share the zero-copy PageBuffer");
 
     let tiny_pages = Pages::new(
         dense_chunk,
@@ -1325,4 +1327,263 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
         "large sparse uncompressed <> '' page pinned {sp_pinned}B of {}B",
         sp_uncomp_raw.len()
     );
+}
+
+#[test]
+fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
+    use arrow_buffer::BooleanBuffer;
+    use par1_compress::{Compressor, Decompressor};
+    use par1_format::page_header::{
+        DataPageV1Header, DataPageV2Header, write_data_page_v1_header, write_data_page_v2_header,
+    };
+    use par1_format::types::{Compression, CompressionCodec};
+
+    use super::super::super::bytes::Offsets;
+    use super::super::FlatLeafDecode;
+    use par1_ir::schema::DataType;
+
+    let build_v1 = |raw: &[u8], rows: usize, codec: Compression| -> Bytes {
+        let mut comp = Compressor::try_new(codec).unwrap().unwrap();
+        let mut compressed = Vec::new();
+        comp.compress(raw, &mut compressed).unwrap();
+        let mut out = Vec::new();
+        write_data_page_v1_header(
+            &mut out,
+            &DataPageV1Header {
+                uncompressed_size: raw.len(),
+                compressed_size: compressed.len(),
+                crc: None,
+                num_values: rows as u32,
+                encoding: Encoding::PLAIN,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            },
+        )
+        .unwrap();
+        out.extend_from_slice(&compressed);
+        Bytes::from(out)
+    };
+
+    let build_v2_with_levels = |raw: &[u8], rows: usize, codec: Compression| -> Bytes {
+        // Non-empty uncompressed v2 definition-level block (`all valid`)
+        // exercises non-zero v2 level-prefix offset coordinate mapping.
+        let mut def_levels = Vec::new();
+        let mut rem = rows;
+        while rem > 0 {
+            let run = rem.min(60);
+            def_levels.push((run << 1) as u8);
+            def_levels.push(1);
+            rem -= run;
+        }
+        let mut comp = Compressor::try_new(codec).unwrap().unwrap();
+        let mut compressed = Vec::new();
+        comp.compress(raw, &mut compressed).unwrap();
+        let mut out = Vec::new();
+        write_data_page_v2_header(
+            &mut out,
+            &DataPageV2Header {
+                uncompressed_size: def_levels.len() + raw.len(),
+                compressed_size: def_levels.len() + compressed.len(),
+                crc: None,
+                num_values: rows as u32,
+                num_nulls: 0,
+                num_rows: rows as u32,
+                encoding: Encoding::PLAIN,
+                def_levels_byte_len: def_levels.len() as u32,
+                rep_levels_byte_len: 0,
+                is_compressed: true,
+                statistics: None,
+            },
+        )
+        .unwrap();
+        out.extend_from_slice(&def_levels);
+        out.extend_from_slice(&compressed);
+        Bytes::from(out)
+    };
+
+    // Pure ASCII page (> 160 KiB, multi-tile) + corrupted variants:
+    // (a) pure ASCII (all lengths < 128 -> every tile proven ASCII)
+    // (b) single invalid UTF-8 byte in tile 2
+    // (c) long string (len == 160 >= 128) followed by invalid UTF-8
+    let rows = 3_600usize;
+    let mut clean_raw = Vec::new();
+    for i in 0..rows {
+        let s = format!("https://example.org/ascii/tile-test?row={i:05}");
+        clean_raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        clean_raw.extend_from_slice(s.as_bytes());
+    }
+    assert!(clean_raw.len() > 160_000);
+
+    let mut bad_tile2_raw = Vec::new();
+    for i in 0..rows {
+        let mut s = format!("https://example.org/ascii/tile-test?row={i:05}").into_bytes();
+        if i == 3_100 {
+            s[10] = 0xFF;
+        }
+        bad_tile2_raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        bad_tile2_raw.extend_from_slice(&s);
+    }
+
+    let mut bad_long_raw = Vec::new();
+    for i in 0..rows {
+        let mut s = if i == 10 {
+            vec![b'u'; 160]
+        } else {
+            format!("https://example.org/ascii/tile-test?row={i:05}").into_bytes()
+        };
+        if i == 2_900 {
+            s[5..8].copy_from_slice(&[0xED, 0xA0, 0x80]); // UTF-16 lone surrogate
+        }
+        bad_long_raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        bad_long_raw.extend_from_slice(&s);
+    }
+
+    let contains_pred =
+        BytesPred::Contains(CompiledContains::new(Bytes::from_static(b"tile-test")));
+    let not_empty = BytesPred::NotEq(Bytes::new());
+
+    let sel_bools: BooleanBuffer = (0..rows)
+        .map(|r| matches!(r, 0 | 10 | 2_900 | 3_100))
+        .collect();
+    let sel_bad = WindowSelection::from_boolean_buffer(&sel_bools);
+
+    for (codec, codec_id) in [
+        (Compression::SNAPPY, CompressionCodec::SNAPPY),
+        (Compression::LZ4_RAW, CompressionCodec::LZ4_RAW),
+    ] {
+        for v2 in [false, true] {
+            // Pure ASCII succeeds across dense Views, Offsets, and predicate eval.
+            let clean_chunk = if v2 {
+                build_v2_with_levels(&clean_raw, rows, codec)
+            } else {
+                build_v1(&clean_raw, rows, codec)
+            };
+            let pages = Pages::new(
+                clean_chunk.clone(),
+                0,
+                rows as u64,
+                Decompressor::try_new(codec_id).unwrap(),
+                4 << 20,
+                false,
+            );
+            let mut leaf_views = FlatLeaf::new(pages, rows as u64, v2, Views::new(true));
+            let col = leaf_views.read(rows).unwrap();
+            assert_eq!(col.len(), rows);
+
+            let pages = Pages::new(
+                clean_chunk.clone(),
+                0,
+                rows as u64,
+                Decompressor::try_new(codec_id).unwrap(),
+                4 << 20,
+                false,
+            );
+            let mut leaf_off = FlatLeaf::new(pages, rows as u64, v2, Offsets::<i32>::new(true));
+            let col = leaf_off.read(rows).unwrap();
+            assert_eq!(col.len(), rows);
+
+            for pred in [&contains_pred, &not_empty] {
+                let pages = Pages::new(
+                    clean_chunk.clone(),
+                    0,
+                    rows as u64,
+                    Decompressor::try_new(codec_id).unwrap(),
+                    4 << 20,
+                    false,
+                );
+                let mut leaf = FlatLeaf::new(pages, rows as u64, v2, Views::new(true));
+                let (m, _) = leaf
+                    .eval_plain_bytes_rows(
+                        &WindowSelection::All(rows),
+                        pred,
+                        false,
+                        true,
+                        PlainEvalMode::Select,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(m.count_set(), rows);
+            }
+
+            // Both invalid UTF-8 variants MUST fail strictly on every path.
+            for (name, bad_raw) in [("bad-tile2", &bad_tile2_raw), ("bad-long", &bad_long_raw)] {
+                let bad_chunk = if v2 {
+                    build_v2_with_levels(bad_raw, rows, codec)
+                } else {
+                    build_v1(bad_raw, rows, codec)
+                };
+
+                // Dense Views (tiled & materialized)
+                let pages = Pages::new(
+                    bad_chunk.clone(),
+                    0,
+                    rows as u64,
+                    Decompressor::try_new(codec_id).unwrap(),
+                    4 << 20,
+                    false,
+                );
+                let mut leaf_views = FlatLeaf::new(pages, rows as u64, v2, Views::new(true));
+                assert!(
+                    leaf_views.read(rows).is_err(),
+                    "{codec:?} v2={v2} {name} Views::read must reject invalid UTF-8"
+                );
+
+                // Dense Offsets
+                let pages = Pages::new(
+                    bad_chunk.clone(),
+                    0,
+                    rows as u64,
+                    Decompressor::try_new(codec_id).unwrap(),
+                    4 << 20,
+                    false,
+                );
+                let mut leaf_off = FlatLeaf::new(pages, rows as u64, v2, Offsets::<i32>::new(true));
+                assert!(
+                    leaf_off.read(rows).is_err(),
+                    "{codec:?} v2={v2} {name} Offsets::read must reject invalid UTF-8"
+                );
+
+                // Predicate eval (Contains & NotEq)
+                for pred in [&contains_pred, &not_empty] {
+                    let pages = Pages::new(
+                        bad_chunk.clone(),
+                        0,
+                        rows as u64,
+                        Decompressor::try_new(codec_id).unwrap(),
+                        4 << 20,
+                        false,
+                    );
+                    let mut leaf = FlatLeaf::new(pages, rows as u64, v2, Views::new(true));
+                    assert!(
+                        leaf.eval_plain_bytes_rows(
+                            &WindowSelection::All(rows),
+                            pred,
+                            false,
+                            true,
+                            PlainEvalMode::Consume,
+                        )
+                        .is_err(),
+                        "{codec:?} v2={v2} {name} eval_plain_bytes_rows must reject invalid UTF-8"
+                    );
+                }
+
+                // Selective read selecting the invalid row
+                let pages = Pages::new(
+                    bad_chunk.clone(),
+                    0,
+                    rows as u64,
+                    Decompressor::try_new(codec_id).unwrap(),
+                    4 << 20,
+                    false,
+                );
+                let mut leaf = FlatLeaf::new(pages, rows as u64, v2, Views::new(true));
+                assert!(
+                    leaf.read_selected_rows(&sel_bad, &DataType::Utf8View, true)
+                        .is_err(),
+                    "{codec:?} v2={v2} {name} read_selected_rows must reject invalid UTF-8"
+                );
+            }
+        }
+    }
 }

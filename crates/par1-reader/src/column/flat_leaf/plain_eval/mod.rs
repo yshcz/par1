@@ -10,11 +10,11 @@
 //!   scan, verifying only candidate hits within exact row boundaries.
 //! - Narrowed [`WindowSelection::Mask`] windows skip zero-selected pages
 //!   without decompression, skip unselected gaps without UTF-8 or predicate
-//!   work, batch UTF-8 across adjacent selected values via `Utf8Run`,
+//!   work, stage scattered UTF-8 checks across gaps via `StagedUtf8`,
 //!   truncate dead page tails via [`PageDemand`], and defer trailing skips.
 //! - In [`PlainEvalMode::Select`], dense surviving pages stay zero-copy via
-//!   `Views::page_views` or `PendingViewBuffer`, while sparse passing chunks
-//!   direct-pack long (`> 12B`) surviving strings into a pooled arena.
+//!   `Views::page_views`, while sparse passing chunks direct-pack long
+//!   (`> 12B`) surviving strings into a pooled arena.
 
 mod plan;
 mod pred;
@@ -28,11 +28,11 @@ use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::{Bitmap, IrColumn};
 
 use super::super::bytes::plain_source::{SliceSource, StreamSource};
-use super::super::bytes::{page_supply, skip_plain_bytes_streamed};
+use super::super::bytes::{ViewRetentionBudget, page_supply, skip_plain_bytes_streamed};
 use super::super::value::{PageCtx, ViewPackMode, reserve};
 use super::demand::{PageDemand, PageMask};
 use super::page_decoder::{PageDecoder, PageStage};
-use super::{FlatLeaf, decide_view_pack_mode};
+use super::{FlatLeaf, decide_view_pack_mode, estimate_pinned_bytes};
 use crate::filter::compile::BytesPred;
 use crate::selection::WindowSelection;
 use plan::{PlainEvalPlan, plan_plain_eval};
@@ -434,25 +434,28 @@ impl FlatLeaf {
                         )?;
                         if select {
                             let passed = batch.len() - batch_start;
-                            let budget = decoder
-                                .as_views()
-                                .map(|v| v.retention_budget())
-                                .unwrap_or_default();
+                            let views = decoder.as_views().expect("checked above");
+                            let page_bytes = buffer.len();
+                            let was_shared = data_page.shared_zero_copy;
                             if decide_view_pack_mode(
                                 true,
                                 passed,
                                 k,
                                 page_total_rows,
-                                data_page.shared_zero_copy,
-                                buffer.len(),
-                                budget,
+                                was_shared,
+                                page_bytes,
+                                views.retention_budget(),
                             ) == ViewPackMode::ZeroCopy
-                                && decoder
-                                    .as_views()
-                                    .expect("checked above")
-                                    .mark_page_kept(data_page.id)
+                                && views.mark_page_kept(data_page.id)
                             {
                                 data_page.shared_zero_copy = true;
+                                let (live, waste) = estimate_pinned_bytes(
+                                    page_bytes,
+                                    passed,
+                                    page_total_rows,
+                                    was_shared,
+                                );
+                                views.record_pinned_bytes(live, waste);
                             }
                         }
                         (end, 0)
@@ -467,18 +470,13 @@ impl FlatLeaf {
                         .values_start
                         .checked_add(data.len())
                         .is_some_and(|e| u32::try_from(e).is_ok());
+                    let page_bytes = buffer.len();
+                    let was_shared = data_page.shared_zero_copy;
                     let pack_mode = if select && can_zero_copy && cfg.dense_survival {
                         let budget = decoder
                             .as_views()
-                            .map(|v| v.retention_budget())
-                            .unwrap_or_default();
-                        demand.view_pack_mode(
-                            true,
-                            page_total_rows,
-                            data_page.shared_zero_copy,
-                            buffer.len(),
-                            budget,
-                        )
+                            .map_or_else(ViewRetentionBudget::default, |v| v.retention_budget());
+                        demand.view_pack_mode(true, page_total_rows, was_shared, page_bytes, budget)
                     } else {
                         ViewPackMode::DirectPack
                     };
@@ -524,6 +522,13 @@ impl FlatLeaf {
                         })?;
                         if any_long {
                             data_page.shared_zero_copy = true;
+                            let (live, waste) = estimate_pinned_bytes(
+                                page_bytes,
+                                selected,
+                                page_total_rows,
+                                was_shared,
+                            );
+                            views.record_pinned_bytes(live, waste);
                         }
                         result
                     } else {
@@ -605,7 +610,7 @@ impl FlatLeaf {
             return Ok(None);
         }
         if sel.is_empty() {
-            let skipped = self.skip_rows(n)?;
+            let skipped = self.skip_rows_deferred(n)?;
             if skipped == 0 {
                 return Ok(None);
             }
@@ -657,6 +662,33 @@ impl FlatLeaf {
                     self.rows_left -= span as u64;
                     continue;
                 }
+                if let Some((deferred_header, rows_consumed)) =
+                    self.page.as_ref().and_then(|p| match &p.stage {
+                        PageStage::Parsed { header, .. }
+                        | PageStage::LevelsOpened { header, .. } => {
+                            Some((header.clone(), p.rows_consumed))
+                        }
+                        _ => None,
+                    })
+                {
+                    let budget = self
+                        .values
+                        .as_views()
+                        .map_or_else(ViewRetentionBudget::default, |v| v.retention_budget());
+                    let plan = plan_plain_eval(
+                        &deferred_header,
+                        &demand,
+                        self.pages.supports_streaming(&deferred_header.body),
+                        sel_mask.is_some(),
+                        cfg,
+                        budget,
+                    );
+                    if plan == PlainEvalPlan::StreamDirectPack
+                        && self.open_plain_stream_at(deferred_header, rows_consumed)?
+                    {
+                        continue;
+                    }
+                }
                 self.materialize_page()?;
                 continue;
             }
@@ -699,12 +731,17 @@ impl FlatLeaf {
                     break;
                 }
 
+                let budget = self
+                    .values
+                    .as_views()
+                    .map_or_else(ViewRetentionBudget::default, |v| v.retention_budget());
                 let plan = plan_plain_eval(
                     &header,
                     &demand,
                     self.pages.supports_streaming(&header.body),
                     sel_mask.is_some(),
                     cfg,
+                    budget,
                 );
                 if plan == PlainEvalPlan::StreamDirectPack
                     && self.open_plain_stream(header.clone())?
