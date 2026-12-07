@@ -29,10 +29,9 @@ use par1_ir::{Bitmap, IrColumn};
 
 use super::super::bytes::plain_source::{SliceSource, StreamSource};
 use super::super::bytes::{page_supply, skip_plain_bytes_streamed};
-use super::super::page::DataHeader;
 use super::super::value::{PageCtx, ViewPackMode, reserve};
 use super::demand::{PageDemand, PageMask};
-use super::page_decoder::{PageDecoder, PageStage, prepare_stream_levels};
+use super::page_decoder::{PageDecoder, PageStage};
 use super::{FlatLeaf, decide_view_pack_mode};
 use crate::filter::compile::BytesPred;
 use crate::selection::WindowSelection;
@@ -271,102 +270,6 @@ impl FlatLeaf {
 
         self.retire_page_if_empty()?;
         Ok(())
-    }
-
-    /// Streams a large dense `= ''` / `<> ''` page in 64-128 KiB tiles directly
-    /// into zero-copy views via `PendingViewBuffer`, sealing the page buffer
-    /// once via [`Self::finish_tiled_zero_copy_page`].
-    fn eval_tiled_empty_zero_copy(
-        &mut self,
-        header: &DataHeader,
-        k: usize,
-        want_empty: bool,
-        cfg: PlainEvalConfig<'_>,
-        out: &mut BitBufferBuilder,
-    ) -> Result<bool> {
-        let Some(mut stream) = self.pages.begin_decompress(&header.body)? else {
-            return Ok(false);
-        };
-        let tile_step = (stream.preferred_tile_bytes() * 2).clamp(64 << 10, 128 << 10);
-        let (mut levels, values_start) = prepare_stream_levels(
-            &mut self.pages,
-            &mut stream,
-            header,
-            self.nullable,
-            &mut self.scratch_levels,
-        )?;
-        let mut pending = {
-            let views = self.values.as_views().expect("checked above");
-            views.reserve_views(k)?;
-            views.begin_pending_page_buffer()?
-        };
-        let future_buf_idx = pending.index();
-        let mut any_long = false;
-        let end_pos = {
-            let Self {
-                pages,
-                values: decoder,
-                scratch,
-                batch,
-                nullable,
-                ..
-            } = self;
-            let valid = if *nullable {
-                scratch.truncate(0);
-                let nulls = levels.decode_validity(k, scratch)?;
-                (nulls > 0).then(|| scratch.as_slice())
-            } else {
-                None
-            };
-            let views = decoder.as_views().expect("checked above");
-            let dst = views.views_mut();
-            let mut source = StreamSource::new(pages, &mut stream, tile_step);
-            walk_plain(
-                &mut source,
-                values_start,
-                k,
-                valid,
-                cfg.utf8,
-                out,
-                |avail, value| {
-                    let Some((start, len)) = value else {
-                        if cfg.null_allowed {
-                            dst.push(0);
-                            batch.null(1);
-                        }
-                        return Ok(cfg.null_allowed);
-                    };
-                    let ok = (len == 0) == want_empty;
-                    if ok {
-                        any_long |= len > 12;
-                        dst.push(plain_view(avail, start, len, future_buf_idx, start as u32));
-                        batch.valid(1);
-                    }
-                    Ok(ok)
-                },
-            )?
-        };
-        pending.record_long(any_long);
-        let keep = pending.any_long()
-            && keep_not_empty_zero_copy(
-                want_empty,
-                end_pos - values_start,
-                k,
-                header.rows,
-                stream.uncompressed_size(),
-                false,
-            );
-        self.finish_tiled_zero_copy_page(
-            header,
-            stream,
-            pending,
-            values_start,
-            end_pos,
-            k,
-            keep,
-            keep,
-        )?;
-        Ok(true)
     }
 
     /// Evaluates one page slice of an open [`PageStage::Materialized`] page
@@ -803,22 +706,10 @@ impl FlatLeaf {
                     sel_mask.is_some(),
                     cfg,
                 );
-                match plan {
-                    PlainEvalPlan::StreamDirectPack => {
-                        if self.open_plain_stream(header.clone())? {
-                            continue;
-                        }
-                    }
-                    PlainEvalPlan::StreamZeroCopyEmpty => {
-                        let want_empty = cfg.want_empty.expect("StreamZeroCopyEmpty implies Some");
-                        if self.eval_tiled_empty_zero_copy(&header, k, want_empty, cfg, &mut out)? {
-                            done += k;
-                            self.cursor_row += k as u64;
-                            self.rows_left -= k as u64;
-                            continue;
-                        }
-                    }
-                    PlainEvalPlan::LoadFullPage => {}
+                if plan == PlainEvalPlan::StreamDirectPack
+                    && self.open_plain_stream(header.clone())?
+                {
+                    continue;
                 }
                 self.load(&header)?;
                 continue;

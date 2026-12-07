@@ -17,10 +17,8 @@ use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::decode_bytes::{decode_views_available, view_of};
 
-use super::super::page::{DecompressingPage, Pages};
 use super::super::value::{Batch, ByteValues, DictEmit};
-use super::page_supply;
-use super::plain_source::{PlainSource, SliceSource, StreamSource};
+use super::plain_source::{PlainSource, SliceSource};
 use super::utf8_run::StagedUtf8;
 use super::views::Views;
 use crate::selection::MaskSlice;
@@ -660,47 +658,6 @@ pub(in super::super) fn select_plain_views_zero_copy_from<S: PlainSource>(
         staged.flush()?;
     }
     result
-}
-
-/// Temporary compat wrapper delegating streamed `DirectPack` reads until
-/// unified multi-batch streaming lands.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "streamed PLAIN byte-array selective decode reusing caller state"
-)]
-pub(in super::super) fn select_plain_views_streamed(
-    pages: &mut Pages,
-    stream: &mut DecompressingPage,
-    views: &mut Views,
-    nullable: bool,
-    levels: &mut LevelDecoder<'_>,
-    values_start: usize,
-    total_page_rows: usize,
-    sel: &MaskSlice<'_>,
-    scratch: &mut BitBufferBuilder,
-    batch: &mut Batch,
-) -> Result<()> {
-    let tile_step = stream.preferred_tile_bytes().max(32 << 10);
-    let mut source = StreamSource::new(pages, stream, tile_step);
-    let est = page_supply(
-        source.total_len().saturating_sub(values_start),
-        sel.selected(),
-        total_page_rows,
-    );
-    views.reserve_views(sel.selected())?;
-    let mut val_pos = values_start;
-    select_plain_views_direct_pack_from(
-        nullable,
-        levels,
-        &mut source,
-        &mut val_pos,
-        sel,
-        scratch,
-        batch,
-        views,
-        est,
-    )?;
-    Ok(())
 }
 
 /// Finds the next set bit in `valid_bits` at or after `from` (`from < len`).

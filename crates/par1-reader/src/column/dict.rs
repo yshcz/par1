@@ -1478,16 +1478,4 @@ impl DynValueDecoder for DictFamily {
     fn as_views(&mut self) -> Option<&mut super::bytes::Views> {
         None
     }
-
-    fn plain_values_bytes(&self, _valid_count: usize) -> Option<usize> {
-        None
-    }
-
-    fn can_short_read_plain(&self, _selected: usize) -> bool {
-        true
-    }
-
-    fn handles_plain_select(&self, _selected: usize, _rows: usize) -> bool {
-        false
-    }
 }

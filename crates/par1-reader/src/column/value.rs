@@ -770,26 +770,6 @@ pub(super) trait ValueDecoder: Send + 'static {
     fn as_views(&mut self) -> Option<&mut super::bytes::Views> {
         None
     }
-
-    /// Byte length of `valid_count` PLAIN values when fixed-width (or
-    /// bit-packed booleans), used to prefix-bound streaming decompression;
-    /// `None` for variable-length values.
-    fn plain_values_bytes(&self, _valid_count: usize) -> Option<usize> {
-        None
-    }
-
-    /// Whether decoding `selected` rows from a PLAIN page can end early before
-    /// consuming all requested rows (e.g. byte budget or offset overflow).
-    fn can_short_read_plain(&self, _selected: usize) -> bool {
-        true
-    }
-
-    /// Whether [`Self::select_page`] is guaranteed to handle a PLAIN page of
-    /// `rows` rows with `selected` selected rows without returning
-    /// [`SelectPage::Fallback`].
-    fn handles_plain_select(&self, _selected: usize, _rows: usize) -> bool {
-        false
-    }
 }
 
 /// Type-erased page values decoder stored inside [`PinnedPage`] so page
@@ -845,9 +825,6 @@ pub(super) trait DynValueDecoder: Send + 'static {
     ) -> Result<SelectPage>;
     fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn>;
     fn as_views(&mut self) -> Option<&mut super::bytes::Views>;
-    fn plain_values_bytes(&self, valid_count: usize) -> Option<usize>;
-    fn can_short_read_plain(&self, selected: usize) -> bool;
-    fn handles_plain_select(&self, selected: usize, rows: usize) -> bool;
 }
 
 impl<F: ValueDecoder> DynValueDecoder for F {
@@ -964,18 +941,6 @@ impl<F: ValueDecoder> DynValueDecoder for F {
 
     fn as_views(&mut self) -> Option<&mut super::bytes::Views> {
         ValueDecoder::as_views(self)
-    }
-
-    fn plain_values_bytes(&self, valid_count: usize) -> Option<usize> {
-        ValueDecoder::plain_values_bytes(self, valid_count)
-    }
-
-    fn can_short_read_plain(&self, selected: usize) -> bool {
-        ValueDecoder::can_short_read_plain(self, selected)
-    }
-
-    fn handles_plain_select(&self, selected: usize, rows: usize) -> bool {
-        ValueDecoder::handles_plain_select(self, selected, rows)
     }
 }
 

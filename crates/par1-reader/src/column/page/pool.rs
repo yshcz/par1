@@ -961,7 +961,6 @@ impl<T, B> PinnedSlice<T, B> {
         &self.value
     }
 
-    #[cfg(test)]
     #[inline]
     pub(in super::super) fn owner(&self) -> &B {
         &self.owner

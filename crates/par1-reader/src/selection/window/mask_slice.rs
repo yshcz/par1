@@ -182,26 +182,6 @@ impl<'a> MaskSlice<'a> {
         (self.selected > 0).then_some(self.last_set)
     }
 
-    /// Index of the last selected row in `offset..offset + len` (clamped),
-    /// returned in slice-local coordinates `0..actual_len`, or `None` if empty.
-    #[inline]
-    pub(crate) fn last_selected_in(&self, offset: usize, len: usize) -> Option<usize> {
-        let start = offset.min(self.len);
-        let actual_len = len.min(self.len - start);
-        let mut end = actual_len;
-        while end > 0 {
-            let step = end.min(64);
-            let rel = end - step;
-            let (w, _) = self.word_at(start + rel);
-            let bits = if step == 64 { w } else { w & tail_mask(step) };
-            if bits != 0 {
-                return Some(rel + (63 - bits.leading_zeros() as usize));
-            }
-            end = rel;
-        }
-        None
-    }
-
     /// Truncates this slice to `new_len` rows when every bit in
     /// `new_len..self.len` is known to be zero, avoiding a recount.
     #[inline]

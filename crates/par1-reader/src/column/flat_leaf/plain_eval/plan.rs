@@ -13,10 +13,6 @@ pub(super) enum PlainEvalPlan {
     /// Open [`PageStage::Decompressing`](super::super::page_decoder::PageStage::Decompressing)
     /// and stream L2-hot tiles directly into `DirectPack` (or mask-only) output.
     StreamDirectPack,
-    /// Stream a large dense `= ''` / `<> ''` page in 64-128 KiB tiles directly
-    /// into zero-copy views via [`PendingViewBuffer`](super::super::super::bytes::PendingViewBuffer),
-    /// sealing the page buffer once.
-    StreamZeroCopyEmpty,
     /// Decompress the full page into [`PageStage::Materialized`](super::super::page_decoder::PageStage::Materialized).
     LoadFullPage,
 }
@@ -31,7 +27,6 @@ pub(super) fn plan_plain_eval(
     has_sel_mask: bool,
     cfg: PlainEvalConfig<'_>,
 ) -> PlainEvalPlan {
-    let k = demand.span;
     let select = cfg.mode == PlainEvalMode::Select;
     let uncompressed = header.body.uncompressed_size();
     let page_is_streamable = uncompressed >= (64 << 10) && supports_streaming;
@@ -59,17 +54,6 @@ pub(super) fn plan_plain_eval(
             || (cfg.want_empty == Some(false) && !has_sel_mask && avg_row_bytes < 20));
     if use_plain_stream {
         return PlainEvalPlan::StreamDirectPack;
-    }
-
-    if select
-        && !has_sel_mask
-        && cfg.want_empty.is_some()
-        && uncompressed >= (128 << 10)
-        && supports_streaming
-        && u32::try_from(uncompressed).is_ok()
-        && k.saturating_mul(3) >= header.rows
-    {
-        return PlainEvalPlan::StreamZeroCopyEmpty;
     }
 
     PlainEvalPlan::LoadFullPage

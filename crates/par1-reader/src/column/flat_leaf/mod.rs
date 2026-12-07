@@ -1,6 +1,19 @@
-//! Top-level flat leaf column driver ([`FlatLeaf`]): pages, definition
-//! levels, validity, and filter/selection fast paths, generic over the
-//! [`ValueDecoder`] that decodes values straight into the batch's buffers.
+//! Top-level (non-repeated) leaf column reader ([`FlatLeaf`]).
+//!
+//! Orchestrates the page lifecycle, definition-level decoding, and pushdown
+//! dispatch for any flat column, generic over the [`ValueDecoder`] that writes
+//! values directly into the output batch's buffers.
+//!
+//! Each active data page moves lazily through [`PageStage`] (`Parsed` →
+//! `Decompressing` | `DictKeysOpened` | `Materialized`), allowing the driver
+//! to skip unopened pages, evaluate predicates before full decoding, and route
+//! work to specialized submodules:
+//! - `dict_eval`: dictionary-level predicate caching and key-stream filtering.
+//! - `plain_eval` / `plain_fixed_eval`: raw-buffer predicate evaluation on
+//!   `PLAIN` byte-array and fixed-width pages.
+//! - `null_eval` / `null_leaf`: definition-level-only `IS [NOT] NULL` scans
+//!   and all-null leaf fast paths.
+//! - `select`: bitmask-driven selective row materialization.
 
 mod demand;
 mod dict_eval;
@@ -11,7 +24,6 @@ mod plain_eval;
 mod select;
 #[cfg(test)]
 mod tests;
-mod tiled_views;
 
 pub(crate) use dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome};
 pub(super) use dict_eval::{DictEvalState, DictLookup, DictSelectCtx, eval_select_dict_rows};
@@ -19,14 +31,13 @@ pub(super) use null_leaf::NullFlatLeaf;
 pub(crate) use plain_eval::PlainEvalMode;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::types::Encoding;
 use par1_ir::bit::UnalignedBitChunk;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::schema::DataType;
 use par1_ir::{Bitmap, IrColumn};
 use par1_kernel::levels::LevelDecoder;
 
-use super::bytes::{MAX_BATCH_PINNED_WASTE_BYTES, ViewRetentionBudget, skip_plain_bytes_streamed};
+use super::bytes::{MAX_BATCH_PINNED_WASTE_BYTES, ViewRetentionBudget};
 use super::page::{DataHeader, PageBuffer, PageMetrics, Pages, PinnedPage, SparsePage, v2_levels};
 use super::value::{
     Batch, Dictionary, DynValueDecoder, MAX_RESERVE, PageCtx, Slots, ViewPackMode, next_data_page,
@@ -53,6 +64,11 @@ pub(super) trait FlatLeafDecode: Send {
         compact_views: bool,
     ) -> Result<(IrColumn, usize)>;
     fn skip(&mut self, n: usize) -> Result<usize>;
+    /// Skips up to `n` rows while keeping any partially skipped unopened page
+    /// deferred in [`PageStage::Parsed`].
+    fn skip_deferred(&mut self, n: usize) -> Result<usize> {
+        self.skip(n)
+    }
     /// Evaluates `IsNull` (`keep_nulls = true`) or `IsNotNull`
     /// (`keep_nulls = false`) on the next `n` rows without decoding values,
     /// advancing the cursor by the returned mask's length.
@@ -98,10 +114,6 @@ pub(super) trait FlatLeafDecode: Send {
     fn page_address(&self) -> Option<usize>;
 }
 
-/// Chooses how byte-view decoders own long (`> 12B`) string bytes for a data
-/// page slice of `consumed_in_page` rows (`selected_in_page` selected) out of
-/// `total_rows`.
-///
 /// Estimates `(live_bytes, waste_bytes)` pinned by retaining a `ZeroCopy` slice
 /// of `selected_in_page` rows from a `page_bytes`-byte page with `total_rows`
 /// rows. When `shared_zero_copy` is already set, the page is already pinned by
@@ -297,8 +309,6 @@ pub(super) struct FlatLeaf {
     scratch_keys: Vec<u32>,
     /// Scratch buffer for dense dictionary evaluation results on nullable pages.
     scratch_dense: BitBufferBuilder,
-    /// Scratch buffer copying v1 definition levels out of an active `DecompressingPage`.
-    scratch_levels: Vec<u8>,
     batch: Batch,
     /// The rows of the chunk not read or skipped yet, per the footer.
     rows_left: u64,
@@ -327,7 +337,6 @@ impl FlatLeaf {
             scratch: BitBufferBuilder::new(0),
             scratch_keys: Vec::new(),
             scratch_dense: BitBufferBuilder::new(0),
-            scratch_levels: Vec::new(),
             batch: Batch::default(),
             rows_left: rows,
             cursor_row: 0,
@@ -497,20 +506,44 @@ impl FlatLeaf {
     }
 
     /// Opens a compressed `PLAIN` data page in [`PageStage::Decompressing`] so
-    /// streaming predicate evaluation can fill L2-hot tiles across windows
-    /// without retaining a zero-copy page buffer.
+    /// streaming `DirectPack` reads and predicate evaluation can fill L2-hot
+    /// tiles across batches without eager tail decompression.
     pub(super) fn open_plain_stream(&mut self, header: DataHeader) -> Result<bool> {
         debug_assert!(self.page.is_none());
+        self.open_plain_stream_at(header, 0)
+    }
+
+    /// Opens a compressed `PLAIN` data page in [`PageStage::Decompressing`] at
+    /// `rows_consumed` (used both for fresh pages and when promoting a
+    /// [`PageStage::Parsed`] / [`PageStage::LevelsOpened`] page after skipped
+    /// leading windows), recording skipped leading values in
+    /// `deferred_value_skips` without decompressing any value bytes.
+    pub(super) fn open_plain_stream_at(
+        &mut self,
+        header: DataHeader,
+        rows_consumed: usize,
+    ) -> Result<bool> {
         let Some(mut stream) = self.pages.begin_decompress(&header.body)? else {
             return Ok(false);
         };
-        let (levels, values_start) =
+        let (mut levels, values_start) =
             extract_owned_stream_levels(&mut self.pages, &mut stream, &header, self.nullable)?;
+        let deferred_value_skips = if rows_consumed > 0 {
+            if self.nullable {
+                levels.decoder_mut().count_max(rows_consumed)?
+            } else {
+                rows_consumed
+            }
+        } else {
+            0
+        };
         self.page = Some(PageDecoder::decompressing(
             header,
             stream,
             levels,
             values_start,
+            rows_consumed,
+            deferred_value_skips,
         ));
         Ok(true)
     }
@@ -653,10 +686,8 @@ impl FlatLeaf {
             if self.retire_page_if_empty()? {
                 continue;
             }
-            if self
-                .page
-                .as_ref()
-                .is_some_and(|page| !page.is_materialized())
+            if let Some(page) = self.page.as_ref()
+                && !page.is_materialized()
             {
                 self.materialize_page()?;
                 continue;
@@ -666,40 +697,6 @@ impl FlatLeaf {
                 match self.next_data_page()? {
                     Some(header) => {
                         validate_sparse_location(&header, self.cursor_row)?;
-                        let want = (n - done).min(header.rows);
-                        let budget = self
-                            .values
-                            .as_views()
-                            .map(|v| v.retention_budget())
-                            .unwrap_or_default();
-                        let can_stream_zero_copy = want > 0
-                            && header.encoding.known() == Some(Encoding::PLAIN)
-                            && self.values.as_views().is_some()
-                            && self.pages.supports_streaming(&header.body)
-                            && header.body.uncompressed_size() >= (128 << 10)
-                            && u32::try_from(header.body.uncompressed_size()).is_ok()
-                            && want.saturating_mul(3) >= header.rows
-                            && (!compact_views
-                                || decide_view_pack_mode(
-                                    true,
-                                    want,
-                                    want,
-                                    header.rows,
-                                    false,
-                                    header.body.uncompressed_size(),
-                                    budget,
-                                ) == ViewPackMode::ZeroCopy);
-                        if can_stream_zero_copy
-                            && self.read_plain_views_tiled_zero_copy(
-                                &header,
-                                want,
-                                compact_views,
-                            )?
-                        {
-                            done += want;
-                            self.cursor_row += want as u64;
-                            continue;
-                        }
                         self.load(&header)?;
                     }
                     None => break,
@@ -710,14 +707,13 @@ impl FlatLeaf {
             let budget = self
                 .values
                 .as_views()
-                .map(|v| v.retention_budget())
-                .unwrap_or_default();
+                .map_or_else(ViewRetentionBudget::default, |v| v.retention_budget());
             let page = self.page.as_mut().expect("materialized above");
             let want = (n - done).min(page.rows_left());
             let total_rows = page.total_rows;
-            let (pack_mode, pinned_delta) = {
+            let (pack_mode, page_bytes, was_shared) = {
                 let data = page.as_materialized_mut().expect("materialized above");
-                let page_bytes = data.pinned.split_mut().1.len();
+                let page_bytes = data.buffer().len();
                 let was_shared = data.shared_zero_copy;
                 let mode = decide_view_pack_mode(
                     compact_views,
@@ -728,23 +724,19 @@ impl FlatLeaf {
                     page_bytes,
                     budget,
                 );
-                let delta = if mode == ViewPackMode::ZeroCopy {
+                if !compact_views || mode == ViewPackMode::ZeroCopy {
                     data.shared_zero_copy = true;
-                    Some(estimate_pinned_bytes(
-                        page_bytes, want, total_rows, was_shared,
-                    ))
-                } else {
-                    if !compact_views {
-                        data.shared_zero_copy = true;
-                    }
-                    None
-                };
-                (mode, delta)
+                }
+                (mode, page_bytes, was_shared)
             };
-            if let (Some((live, waste)), Some(views)) = (pinned_delta, self.values.as_views()) {
+            let got = self.read_page(want, pack_mode)?;
+            if compact_views
+                && pack_mode == ViewPackMode::ZeroCopy
+                && let Some(views) = self.values.as_views()
+            {
+                let (live, waste) = estimate_pinned_bytes(page_bytes, got, total_rows, was_shared);
                 views.record_pinned_bytes(live, waste);
             }
-            let got = self.read_page(want, pack_mode)?;
             done += got;
             self.cursor_row += got as u64;
             if got < want {
@@ -769,6 +761,17 @@ impl FlatLeaf {
     }
 
     fn skip_rows(&mut self, n: usize) -> Result<usize> {
+        self.skip_rows_inner(n, false)
+    }
+
+    /// Skips `n` rows while keeping partially skipped unopened pages in
+    /// [`PageStage::Parsed`] so selective scans across multi-batch pages never
+    /// eagerly decompress pages that later windows finish skipping.
+    pub(super) fn skip_rows_deferred(&mut self, n: usize) -> Result<usize> {
+        self.skip_rows_inner(n, true)
+    }
+
+    fn skip_rows_inner(&mut self, n: usize, defer_unopened: bool) -> Result<usize> {
         let n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
         let mut done = 0;
         while done < n {
@@ -806,9 +809,7 @@ impl FlatLeaf {
                         }
                     }
                     PageStage::Decompressing {
-                        stream,
                         levels,
-                        val_pos,
                         deferred_value_skips,
                         ..
                     } => {
@@ -818,17 +819,7 @@ impl FlatLeaf {
                             } else {
                                 k
                             };
-                            let to_skip = dense + std::mem::take(deferred_value_skips);
-                            if to_skip > 0 {
-                                let tile_step = stream.preferred_tile_bytes().max(32 << 10);
-                                skip_plain_bytes_streamed(
-                                    &mut self.pages,
-                                    stream,
-                                    val_pos,
-                                    to_skip,
-                                    tile_step,
-                                )?;
-                            }
+                            *deferred_value_skips += dense;
                         }
                     }
                     PageStage::Materialized(_) => unreachable!(),
@@ -864,11 +855,19 @@ impl FlatLeaf {
                     done += gap;
                     self.cursor_row = loc.first_row_index;
                 }
-                // A page entirely skipped is not decompressed
+                // A page entirely skipped is not decompressed; selective
+                // callers also defer partially skipped unopened pages into
+                // `PageStage::Parsed` so later skipped windows can retire the
+                // page without decompressing it.
                 if header.rows <= n - done {
                     done += header.rows;
                     self.cursor_row += header.rows as u64;
                     self.pages.record_page_skipped();
+                } else if defer_unopened {
+                    let k = n - done;
+                    self.page = Some(PageDecoder::parsed(header, k, true));
+                    done += k;
+                    self.cursor_row += k as u64;
                 } else {
                     self.load(&header)?;
                 }
@@ -917,6 +916,10 @@ impl FlatLeafDecode for FlatLeaf {
 
     fn skip(&mut self, n: usize) -> Result<usize> {
         self.skip_rows(n)
+    }
+
+    fn skip_deferred(&mut self, n: usize) -> Result<usize> {
+        self.skip_rows_deferred(n)
     }
 
     fn eval_plain_bytes(

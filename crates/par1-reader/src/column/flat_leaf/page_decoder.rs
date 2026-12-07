@@ -54,7 +54,6 @@ impl DataPage {
         self.pinned.get_mut().values.as_mut()
     }
 
-    #[cfg(test)]
     #[inline]
     pub(super) fn buffer(&self) -> &super::super::page::PageBuffer {
         self.pinned.owner()
@@ -161,9 +160,8 @@ pub(super) enum PageStage {
         values_consumed: usize,
         values_start: usize,
     },
-    /// Compressed `PLAIN` byte-array page being streamed in L2-hot tiles
-    /// without retaining a zero-copy page buffer. `levels` owns its backing
-    /// level bytes independently of `stream`.
+    /// Compressed `PLAIN` byte-array page being streamed in L2-hot tiles.
+    /// `levels` owns its backing level bytes independently of `stream`.
     Decompressing {
         header: DataHeader,
         stream: DecompressingPage,
@@ -251,18 +249,21 @@ impl PageDecoder {
         stream: DecompressingPage,
         levels: OwnedLevels,
         values_start: usize,
+        rows_consumed: usize,
+        deferred_value_skips: usize,
     ) -> Self {
         let total_rows = header.rows;
+        debug_assert!(rows_consumed <= total_rows);
         Self {
             total_rows,
-            rows_consumed: 0,
+            rows_consumed,
             stage: PageStage::Decompressing {
                 header,
                 stream,
                 levels,
                 values_start,
                 val_pos: values_start,
-                deferred_value_skips: 0,
+                deferred_value_skips,
             },
         }
     }
@@ -488,57 +489,6 @@ fn decode_v1_level_bounds(
         _ => 0,
     };
     Ok((level_encoding, level_end))
-}
-
-/// Decodes definition levels from an opened [`DecompressingPage`], filling only
-/// the level prefix bytes for Data Page v1 (Data Page v2 levels are already
-/// stored uncompressed at the front of `header.body`).
-///
-/// Copies Data Page v1 level bytes into `scratch_levels` so the returned
-/// [`LevelDecoder`] holds no borrow into `stream`, allowing callers to keep
-/// filling `stream` while advancing levels.
-pub(super) fn prepare_stream_levels<'a>(
-    pages: &mut Pages,
-    stream: &mut DecompressingPage,
-    header: &'a DataHeader,
-    nullable: bool,
-    scratch_levels: &'a mut Vec<u8>,
-) -> Result<(LevelDecoder<'a>, usize)> {
-    let max_def = u8::from(nullable);
-    match header.kind {
-        DataKind::V2 {
-            rep_levels_len,
-            def_levels_len,
-            ..
-        } => {
-            let (_, def, end) = v2_levels(header.body.raw_bytes(), rep_levels_len, def_levels_len)?;
-            if end > stream.uncompressed_size() {
-                return Err(ParquetError::EOF(format!(
-                    "levels of {rep_levels_len} and {def_levels_len} bytes overrun a page of {} bytes",
-                    stream.uncompressed_size()
-                )));
-            }
-            Ok((LevelDecoder::rle(def, max_def)?, end))
-        }
-        DataKind::V1 {
-            num_values,
-            def_level_encoding,
-            ..
-        } => {
-            if !nullable {
-                let (levels, _) = LevelDecoder::v1(Encoding::RLE, &[], 0, num_values as usize)?;
-                return Ok((levels, 0));
-            }
-            let (level_encoding, level_end) =
-                decode_v1_level_bounds(pages, stream, num_values, def_level_encoding)?;
-            scratch_levels.clear();
-            scratch_levels.extend_from_slice(&stream.avail()[..level_end]);
-            let (levels, rest) =
-                LevelDecoder::v1(level_encoding, scratch_levels, 1, num_values as usize)?;
-            let values_start = scratch_levels.len() - rest.len();
-            Ok((levels, values_start))
-        }
-    }
 }
 
 /// Extracts definition levels of an opened [`DecompressingPage`] into an

@@ -30,13 +30,9 @@ pub(super) use lossy::{LossyOffsets, LossyViews};
 use offsets::max_offset;
 pub(super) use offsets::{ByteOffset, Offsets};
 pub(super) use plain_source::skip_plain_bytes_streamed;
-#[cfg(test)]
-use select::select_plain_views_direct_pack_from;
-pub(super) use select::select_plain_views_streamed;
+pub(super) use select::select_plain_views_direct_pack_from;
 use select::{select_delta_bytes, select_plain_bytes};
-pub(super) use views::{
-    MAX_BATCH_PINNED_WASTE_BYTES, PendingViewBuffer, ViewRetentionBudget, Views,
-};
+pub(super) use views::{MAX_BATCH_PINNED_WASTE_BYTES, ViewRetentionBudget, Views};
 
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::Result;
