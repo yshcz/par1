@@ -71,6 +71,16 @@ pub(super) fn count_set_runs(words: &[u64]) -> usize {
     runs
 }
 
+/// Returns `(first_set, last_set)` bit positions of a non-empty packed mask.
+#[inline]
+fn words_bounds(words: &[u64]) -> (usize, usize) {
+    let first_w = words.iter().position(|&w| w != 0).expect("non-empty mask");
+    let last_w = words.iter().rposition(|&w| w != 0).expect("non-empty mask");
+    let first = first_w * 64 + words[first_w].trailing_zeros() as usize;
+    let last = last_w * 64 + (63 - words[last_w].leading_zeros() as usize);
+    (first, last)
+}
+
 /// A dense micro-level selection covering one row window (typically 2048–8192
 /// rows in row-group-local coordinates).
 ///
@@ -92,6 +102,8 @@ pub(crate) enum WindowSelection {
     /// - `words.len() == len.div_ceil(64)`
     /// - padding bits at positions `>= len` in the last word are 0
     /// - `words.iter().map(|w| w.count_ones() as usize).sum::<usize>() == selected`
+    /// - `first_set <= last_set < len`, bits `first_set` and `last_set` are 1,
+    ///   and all bits outside `first_set..=last_set` are 0
     Mask {
         /// Packed little-endian 64-bit bitmask words.
         words: Vec<u64>,
@@ -99,6 +111,10 @@ pub(crate) enum WindowSelection {
         len: usize,
         /// Number of selected rows (`0 < selected < len`).
         selected: usize,
+        /// Lowest selected bit index (`0 <= first_set <= last_set < len`).
+        first_set: usize,
+        /// Highest selected bit index (`0 <= first_set <= last_set < len`).
+        last_set: usize,
     },
 }
 
@@ -118,10 +134,13 @@ impl WindowSelection {
                 words.iter().map(|w| w.count_ones() as usize).sum::<usize>(),
                 selected
             );
+            let (first_set, last_set) = words_bounds(&words);
             Self::Mask {
                 words,
                 len,
                 selected,
+                first_set,
+                last_set,
             }
         }
     }
@@ -149,15 +168,35 @@ impl WindowSelection {
         }
         let chunks = BitChunks::new(mask.bytes(), mask.offset(), len);
         let mut words = Vec::with_capacity(len.div_ceil(64));
-        words.extend(chunks.iter());
+        let mut first_set = usize::MAX;
+        let mut last_set = 0usize;
+        for (wi, w) in chunks.iter().enumerate() {
+            if w != 0 {
+                if first_set == usize::MAX {
+                    first_set = wi * 64 + w.trailing_zeros() as usize;
+                }
+                last_set = wi * 64 + (63 - w.leading_zeros() as usize);
+            }
+            words.push(w);
+        }
         let rem = chunks.remainder_len();
         if rem > 0 {
-            words.push(chunks.remainder_bits() & tail_mask(rem));
+            let w = chunks.remainder_bits() & tail_mask(rem);
+            if w != 0 {
+                let wi = words.len();
+                if first_set == usize::MAX {
+                    first_set = wi * 64 + w.trailing_zeros() as usize;
+                }
+                last_set = wi * 64 + (63 - w.leading_zeros() as usize);
+            }
+            words.push(w);
         }
         Self::Mask {
             words,
             len,
             selected,
+            first_set,
+            last_set,
         }
     }
 
@@ -203,9 +242,13 @@ impl WindowSelection {
             Self::All(n) => *n as f64,
             Self::None(_) => 0.0,
             Self::Mask {
-                words, selected, ..
+                words,
+                selected,
+                first_set,
+                last_set,
+                ..
             } => {
-                let runs = count_set_runs(words).max(1);
+                let runs = count_set_runs(&words[*first_set / 64..=*last_set / 64]).max(1);
                 *selected as f64 / runs as f64
             }
         }
@@ -228,23 +271,44 @@ impl WindowSelection {
                 words,
                 len,
                 selected,
+                first_set,
+                last_set,
             } => {
                 let chunks = BitChunks::new(mask.bytes(), mask.offset(), *len);
                 let mut new_selected = 0usize;
-                for (w, m) in words.iter_mut().zip(chunks.iter()) {
-                    *w &= m;
-                    new_selected += w.count_ones() as usize;
+                let mut new_first = usize::MAX;
+                let mut new_last = 0usize;
+                for (wi, (w, m)) in words.iter_mut().zip(chunks.iter()).enumerate() {
+                    let kept = *w & m;
+                    *w = kept;
+                    if kept != 0 {
+                        new_selected += kept.count_ones() as usize;
+                        if new_first == usize::MAX {
+                            new_first = wi * 64 + kept.trailing_zeros() as usize;
+                        }
+                        new_last = wi * 64 + (63 - kept.leading_zeros() as usize);
+                    }
                 }
                 let rem = chunks.remainder_len();
                 if rem > 0 {
-                    let last = words.last_mut().expect("non-empty mask words");
-                    *last &= chunks.remainder_bits() & tail_mask(rem);
-                    new_selected += last.count_ones() as usize;
+                    let wi = words.len() - 1;
+                    let last = &mut words[wi];
+                    let kept = *last & chunks.remainder_bits() & tail_mask(rem);
+                    *last = kept;
+                    if kept != 0 {
+                        new_selected += kept.count_ones() as usize;
+                        if new_first == usize::MAX {
+                            new_first = wi * 64 + kept.trailing_zeros() as usize;
+                        }
+                        new_last = wi * 64 + (63 - kept.leading_zeros() as usize);
+                    }
                 }
                 if new_selected == 0 {
                     *self = Self::None(*len);
                 } else {
                     *selected = new_selected;
+                    *first_set = new_first;
+                    *last_set = new_last;
                 }
             }
         }
@@ -270,12 +334,16 @@ impl WindowSelection {
                 words,
                 len,
                 selected,
+                first_set,
+                last_set,
             } => {
                 let prev_selected = *selected;
                 let mut rel_bits = BitBufferBuilder::new(prev_selected);
                 let chunks = BitChunks::new(mask.bytes(), mask.offset(), *len);
                 let mut new_selected = 0usize;
-                let mut apply_word = |w: &mut u64, m: u64| {
+                let mut new_first = usize::MAX;
+                let mut new_last = 0usize;
+                let mut apply_word = |wi: usize, w: &mut u64, m: u64| {
                     let prev_w = *w;
                     if prev_w == 0 {
                         return;
@@ -285,11 +353,19 @@ impl WindowSelection {
                     let prev_ones = prev_w.count_ones() as usize;
                     if kept == prev_w {
                         new_selected += prev_ones;
+                        if new_first == usize::MAX {
+                            new_first = wi * 64 + kept.trailing_zeros() as usize;
+                        }
+                        new_last = wi * 64 + (63 - kept.leading_zeros() as usize);
                         rel_bits.append_n(prev_ones, true);
                     } else if kept == 0 {
                         rel_bits.append_n(prev_ones, false);
                     } else {
                         new_selected += kept.count_ones() as usize;
+                        if new_first == usize::MAX {
+                            new_first = wi * 64 + kept.trailing_zeros() as usize;
+                        }
+                        new_last = wi * 64 + (63 - kept.leading_zeros() as usize);
                         let mut p = prev_w;
                         let mut rel_word = 0u64;
                         let mut rel_len = 0usize;
@@ -302,13 +378,14 @@ impl WindowSelection {
                         rel_bits.append_word(rel_word, rel_len);
                     }
                 };
-                for (w, m) in words.iter_mut().zip(chunks.iter()) {
-                    apply_word(w, m);
+                for (wi, (w, m)) in words.iter_mut().zip(chunks.iter()).enumerate() {
+                    apply_word(wi, w, m);
                 }
                 let rem = chunks.remainder_len();
                 if rem > 0 {
-                    let last = words.last_mut().expect("non-empty mask words");
-                    apply_word(last, chunks.remainder_bits() & tail_mask(rem));
+                    let wi = words.len() - 1;
+                    let last = &mut words[wi];
+                    apply_word(wi, last, chunks.remainder_bits() & tail_mask(rem));
                 }
                 if new_selected == 0 {
                     *self = Self::None(*len);
@@ -317,6 +394,8 @@ impl WindowSelection {
                     Self::All(prev_selected)
                 } else {
                     *selected = new_selected;
+                    *first_set = new_first;
+                    *last_set = new_last;
                     Self::from_mask(rel_bits.finish_bitmap().mask())
                 }
             }
@@ -341,6 +420,8 @@ impl WindowSelection {
                 words,
                 len,
                 selected,
+                first_set,
+                last_set,
             } => {
                 let rel_selected = relative.valid_count();
                 if rel_selected == 0 {
@@ -352,7 +433,9 @@ impl WindowSelection {
                 }
                 let mut rel_idx = 0usize;
                 let mut new_selected = 0usize;
-                for word in words.iter_mut() {
+                let mut new_first = usize::MAX;
+                let mut new_last = 0usize;
+                for (wi, word) in words.iter_mut().enumerate() {
                     let mut w = *word;
                     if w == 0 {
                         continue;
@@ -368,27 +451,34 @@ impl WindowSelection {
                         w &= w - 1;
                     }
                     *word = keep;
+                    if keep != 0 {
+                        if new_first == usize::MAX {
+                            new_first = wi * 64 + keep.trailing_zeros() as usize;
+                        }
+                        new_last = wi * 64 + (63 - keep.leading_zeros() as usize);
+                    }
                 }
                 debug_assert_eq!(rel_idx, *selected);
                 debug_assert_eq!(new_selected, rel_selected);
                 *selected = new_selected;
+                *first_set = new_first;
+                *last_set = new_last;
             }
         }
     }
 
     /// Returns the tightest window-local range `first..last + 1` enclosing all
     /// selected rows, or `None` when empty.
+    #[inline]
     pub(crate) fn selected_bounds(&self) -> Option<Range<usize>> {
         match self {
             Self::All(0) | Self::None(_) => None,
             Self::All(n) => Some(0..*n),
-            Self::Mask { words, .. } => {
-                let first_w = words.iter().position(|&w| w != 0)?;
-                let last_w = words.iter().rposition(|&w| w != 0)?;
-                let start = first_w * 64 + words[first_w].trailing_zeros() as usize;
-                let end = last_w * 64 + (64 - words[last_w].leading_zeros() as usize);
-                Some(start..end)
-            }
+            Self::Mask {
+                first_set,
+                last_set,
+                ..
+            } => Some(*first_set..*last_set + 1),
         }
     }
 
@@ -404,7 +494,20 @@ impl WindowSelection {
         match self {
             Self::All(_) => true,
             Self::None(_) => false,
-            Self::Mask { words, .. } => {
+            Self::Mask {
+                words,
+                first_set,
+                last_set,
+                ..
+            } => {
+                if end <= *first_set || start > *last_set {
+                    return false;
+                }
+                if (start <= *first_set && *first_set < end)
+                    || (start <= *last_set && *last_set < end)
+                {
+                    return true;
+                }
                 let first_word = start / 64;
                 let first_bit = start % 64;
                 let last_word = (end - 1) / 64;
@@ -597,7 +700,18 @@ impl WindowSelection {
         match self {
             Self::All(_) => Self::All(actual_len),
             Self::None(_) => Self::None(actual_len),
-            Self::Mask { words, .. } => {
+            Self::Mask {
+                words,
+                first_set,
+                last_set,
+                ..
+            } => {
+                if start == 0 && actual_len == total {
+                    return self.clone();
+                }
+                if start + actual_len <= *first_set || start > *last_set {
+                    return Self::None(actual_len);
+                }
                 let out_word_count = actual_len.div_ceil(64);
                 let mut out_words = Vec::with_capacity(out_word_count);
                 let word_off = start / 64;
@@ -630,11 +744,15 @@ impl WindowSelection {
                 words,
                 len,
                 selected,
+                first_set,
+                last_set,
             } => Some(MaskSlice {
                 words,
                 bit_offset: 0,
                 len: *len,
                 selected: *selected,
+                first_set: *first_set,
+                last_set: *last_set,
             }),
             Self::All(_) | Self::None(_) => None,
         }
