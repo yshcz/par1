@@ -272,6 +272,19 @@ impl SharedBuffer {
             .map(|bytes| bytes.slice(self.offset..self.offset + self.len))
     }
 
+    /// The full underlying `bytes::Bytes` view of this buffer's owner without
+    /// slicing to `self.offset..self.offset + self.len`, when the allocation
+    /// is backed by `bytes::Bytes`.
+    ///
+    /// Adapters may build one wrapper over the returned owner and reuse it
+    /// across consecutive slices of the same backing page after checking
+    /// pointer and length containment.
+    #[inline]
+    #[must_use]
+    pub fn owner_bytes_if_bytes(&self) -> Option<Bytes> {
+        self.owner.as_bytes()
+    }
+
     /// [`Self::as_bytes_if_bytes`] by value.
     #[must_use]
     pub fn into_bytes(self) -> Option<Bytes> {

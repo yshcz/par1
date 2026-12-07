@@ -665,12 +665,14 @@ fn pages_are_charged_when_loaded_and_pages_without_levels_never_are() {
     assert_eq!(leaf.levels().rep, [0, 1]);
 
     // 20 pages of one level and 1 MiB each: the plan stops at the first
+    // (whose pooled buffer capacity is bounded by `PagePool::max_fit_capacity`).
     let (data, values) = padded_chunk(20, 1, 1 << 20);
     let mut leaf = reader_of(data.clone(), values, 1, &DataType::Int32, zstd).unwrap();
     assert!(!leaf.extend(1, limit(64 << 10)).unwrap());
     let held = leaf.held(false);
+    let max_first_page = crate::column::PagePool::max_fit_capacity(1 << 20) as u64;
     assert!(
-        held > 1 << 20 && held < (1 << 20) + (64 << 10) + 2 * PAGE_BYTES,
+        held > 1 << 20 && held < max_first_page + (64 << 10) + 2 * PAGE_BYTES,
         "{held}"
     );
     // Within no limit, every page counts, those the read starts in too

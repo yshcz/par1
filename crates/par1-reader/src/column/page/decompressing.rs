@@ -1,4 +1,13 @@
-//! Incremental tile-by-tile page decompression ([`DecompressingPage`]).
+//! Incremental prefix decompression for a single compressed data page
+//! ([`DecompressingPage`]).
+//!
+//! Holds an exclusively owned `StreamBuf` (backed by a recycled [`PagePool`]
+//! allocation) and advances a codec [`StreamState`] only as far as the caller's
+//! byte demand requires. Sparse `DirectPack` string scans read surviving values
+//! from [`DecompressingPage::avail`] and drop the handle once the last selected
+//! row in the page is read—skipping decompression of the remaining tail and
+//! recycling the buffer immediately—or seal the completed prefix into a shared
+//! [`PageBuffer`] via [`DecompressingPage::into_page_buffer`].
 
 use std::sync::Arc;
 
@@ -123,11 +132,15 @@ impl Pages {
         let state = decompressor.begin_stream(values, values_len, self.verify_checksums)?;
 
         let len = body.uncompressed_size;
-        let mut vec = self.pool.acquire(len).unwrap_or_default();
-        if len > vec.capacity() {
-            vec = Vec::new();
-            reserve_page(&mut vec, len)?;
-        }
+        let pool = Arc::clone(self.ensure_pool());
+        let vec = match pool.acquire(len) {
+            Some(v) => v,
+            None => {
+                let mut v = Vec::new();
+                reserve_page(&mut v, PagePool::alloc_capacity(len))?;
+                v
+            }
+        };
         let buf = StreamBuf::try_from_vec_with_prefix(vec, level_bytes, values_len)?;
 
         self.pages_decompressed = self.pages_decompressed.saturating_add(1);
@@ -135,7 +148,7 @@ impl Pages {
             raw: body.bytes.clone(),
             state,
             buf,
-            pool: Arc::clone(&self.pool),
+            pool,
         }))
     }
 
