@@ -1,26 +1,31 @@
-//! Dictionary gather: the values of a decoded dictionary page selected by the
-//! indices of a data page, appended to column buffers under the
-//! [decoding contract](crate#decoding-contract).
+//! Dictionary gather: resolving data-page dictionary indices into column
+//! values under the [decoding contract](crate#decoding-contract).
 //!
-//! The fused kernels [`decode_dict`], [`decode_dict_spaced`],
-//! [`decode_dict_views`], [`decode_dict_views_spaced`] and [`decode_dict_bytes`]
-//! read the indices from a [`HybridDecoder`] and append the values they select:
-//! an RLE run is one bounds check and a fill, and a bit-packed run is unpacked
-//! a block at a time with its maximum computed in the same pass, checked
-//! against the dictionary length, then gathered without a check per value.
-//! [`gather`], [`gather_spaced`], [`gather_views`] and [`gather_bytes`] do the
-//! same for a slice of indices, with one maximum over the slice.
+//! A Parquet dictionary-encoded column stores unique values once in a
+//! dictionary page and encodes each data page as a stream of `u32` indices
+//! (RLE / bit-packed via [`HybridDecoder`]). This module turns those indices
+//! back into materialized column buffers across three dictionary layouts:
 //!
-//! A dictionary of fixed-width values is a slice. A dictionary of byte arrays
-//! is checked once, when it is built from the dictionary page: an
-//! [`OffsetDictionary`], offsets into one values buffer, gathers to offsets and
-//! values by copying bytes. A [`ViewDictionary`] holds views into data
-//! buffers and gathers by copying 16 bytes a value. A gather to offsets
-//! takes as many values as fit a byte limit and the offset type, so a
-//! reader can cut batches by size.
+//! - **Fixed-width primitives** (`&[T]`): copied straight by value, using
+//!   in-register SIMD shuffle tables (`lut`: AVX2 `vpshufb`/`vpermd`, NEON
+//!   `vqtbl*`) for small dictionaries and scalar gather for larger ones.
+//! - **Offset byte arrays** ([`OffsetDictionary`]): validated once at
+//!   dictionary load time; gathers copy bytes into `(offsets, values)` buffers
+//!   and stop at a caller-supplied byte limit so batches stay bounded.
+//! - **View byte arrays** ([`ViewDictionary`]): holds prebuilt 16-byte Arrow
+//!   views pointing into dictionary buffers, so gathering copies 16 bytes per
+//!   row without touching variable-length payloads.
 //!
-//! An RLE run of a few bytes selects up to `2^31 - 1` values, so callers bound
-//! the counts they ask for, and the length of a validity, by their batch size.
+//! Every entry point comes in two input shapes — fused directly over a
+//! [`HybridDecoder`] (`decode_dict*`, plus `select_dict_*` in `select` for
+//! bitmask-selected rows) or over a pre-unpacked `&[u32]` slice (`gather*`).
+//!
+//! To keep inner loops branch- and bounds-check-free without losing safety:
+//! - RLE runs validate the single repeated index once, then fill.
+//! - Bit-packed runs unpack a 256-index block while tracking its maximum key,
+//!   check `max < dict.len()` once per block, and then gather unchecked.
+//! - Because a tiny RLE run can encode up to `2^31 - 1` rows, callers must
+//!   bound requested counts and validity lengths by their batch size.
 
 use std::mem::MaybeUninit;
 
@@ -34,6 +39,7 @@ use crate::rle::{HybridDecoder, Run};
 use crate::spread::{checked_dense, exact_mask, scatter};
 
 mod bytes;
+mod lut;
 mod select;
 #[cfg(test)]
 mod tests;
@@ -90,8 +96,26 @@ fn check_indices(indices: &[u32], len: usize) -> Result<()> {
 /// A dictionary that indices select values from.
 trait Source {
     type Out: Copy;
+    type Prepared;
 
     fn len(&self) -> usize;
+
+    /// Prepares reusable lookup state (such as pre-deinterleaved SIMD LUTs)
+    /// once per decode or selective gather call.
+    fn prepare(&self) -> Self::Prepared;
+
+    /// Whether this source type can ever produce an active SIMD LUT.
+    /// Constant-folded per monomorphized `Self`.
+    #[inline(always)]
+    fn may_use_lut() -> bool {
+        false
+    }
+
+    /// Whether `prepared` holds an active SIMD LUT for `self`.
+    #[inline(always)]
+    fn is_prepared_active(_prepared: &Self::Prepared) -> bool {
+        false
+    }
 
     /// Total byte footprint of the dictionary table, used to decide whether to
     /// issue software prefetches ahead of sparse gathers.
@@ -121,14 +145,67 @@ trait Source {
         // SAFETY: `i < self.len()`
         Ok(unsafe { self.get_unchecked(i) })
     }
+
+    /// Writes `self[i]` for each index `i` of `indices` to `dst`, using
+    /// prepared SIMD LUTs when active or tight inline scalar gather.
+    ///
+    /// # Safety
+    ///
+    /// `prepared` was created from `self`, every index in `indices` is
+    /// strictly below `self.len()`, and `dst.len() == indices.len()`.
+    #[inline(always)]
+    unsafe fn gather_slice(
+        &self,
+        _prepared: &Self::Prepared,
+        indices: &[u32],
+        dst: &mut [MaybeUninit<Self::Out>],
+    ) {
+        // SAFETY: as the caller guarantees.
+        unsafe { gather_scalar_inline(self, indices, dst) };
+    }
 }
 
-impl<T: Copy> Source for [T] {
+/// Tight inline scalar gather with no prefetch or manual unroll overhead.
+///
+/// # Safety
+///
+/// Every index in `indices` is strictly below `dict.len()`, and
+/// `dst.len() == indices.len()`.
+#[inline(always)]
+unsafe fn gather_scalar_inline<S: Source + ?Sized>(
+    dict: &S,
+    indices: &[u32],
+    dst: &mut [MaybeUninit<S::Out>],
+) {
+    debug_assert_eq!(indices.len(), dst.len());
+    for (d, &i) in dst.iter_mut().zip(indices) {
+        // SAFETY: `i < dict.len()` by caller contract.
+        d.write(unsafe { dict.get_unchecked(i) });
+    }
+}
+
+impl<T: Copy + 'static> Source for [T] {
     type Out = T;
+    type Prepared = lut::PreparedLut;
 
     #[inline(always)]
     fn len(&self) -> usize {
         <[T]>::len(self)
+    }
+
+    #[inline]
+    fn prepare(&self) -> lut::PreparedLut {
+        lut::PreparedLut::prepare(self)
+    }
+
+    #[inline(always)]
+    fn may_use_lut() -> bool {
+        lut::is_lut_primitive::<T>()
+    }
+
+    #[inline(always)]
+    fn is_prepared_active(prepared: &lut::PreparedLut) -> bool {
+        lut::is_lut_primitive::<T>() && prepared.is_active()
     }
 
     #[inline(always)]
@@ -141,6 +218,22 @@ impl<T: Copy> Source for [T] {
     unsafe fn get_unchecked(&self, i: u32) -> T {
         // SAFETY: as the caller guarantees
         *unsafe { <[T]>::get_unchecked(self, i as usize) }
+    }
+
+    #[inline(always)]
+    unsafe fn gather_slice(
+        &self,
+        prepared: &lut::PreparedLut,
+        indices: &[u32],
+        dst: &mut [MaybeUninit<T>],
+    ) {
+        // SAFETY: caller guarantees `prepared` matches `self`, every index
+        // `< self.len()`, and `dst.len() == indices.len()`.
+        if unsafe { lut::try_gather_small_lut(self, prepared, indices, dst) } {
+            return;
+        }
+        // SAFETY: as above.
+        unsafe { gather_scalar_inline(self, indices, dst) };
     }
 }
 
@@ -168,11 +261,15 @@ impl<'a> Shifted<'a> {
 
 impl Source for Shifted<'_> {
     type Out = u128;
+    type Prepared = ();
 
     #[inline(always)]
     fn len(&self) -> usize {
         self.views.len()
     }
+
+    #[inline(always)]
+    fn prepare(&self) {}
 
     #[inline(always)]
     unsafe fn prefetch_unchecked(&self, i: u32) {
@@ -194,18 +291,17 @@ impl Source for Shifted<'_> {
 ///
 /// # Safety
 ///
-/// Every index is below `dict.len()`.
+/// `prepared` was created from `dict`, every index is below `dict.len()`, and
+/// `dst.len() == indices.len()`.
 #[inline(always)]
 unsafe fn gather_to<S: Source + ?Sized>(
     dict: &S,
+    prepared: &S::Prepared,
     indices: &[u32],
     dst: &mut [MaybeUninit<S::Out>],
 ) {
-    debug_assert_eq!(indices.len(), dst.len());
-    for (d, &i) in dst.iter_mut().zip(indices) {
-        // SAFETY: `i < dict.len()` by caller contract.
-        d.write(unsafe { dict.get_unchecked(i) });
-    }
+    // SAFETY: as the caller guarantees.
+    unsafe { dict.gather_slice(prepared, indices, dst) };
 }
 
 /// Appends `dict[i]` for each index `i` of `indices` to `out`.
@@ -213,8 +309,9 @@ fn gather_with<S: Source + ?Sized>(dict: &S, indices: &[u32], out: &mut Vec<S::O
     check_indices(indices, dict.len())?;
     let n = indices.len();
     reserve(out, n)?;
-    // SAFETY: every index is below `dict.len()`
-    unsafe { gather_to(dict, indices, &mut out.spare_capacity_mut()[..n]) };
+    let prepared = dict.prepare();
+    // SAFETY: `prepared` came from `dict` and every index is below `dict.len()`.
+    unsafe { gather_to(dict, &prepared, indices, &mut out.spare_capacity_mut()[..n]) };
     // SAFETY: the gather initialized the `n` values after the length
     unsafe { out.set_len(out.len() + n) };
     Ok(())
@@ -247,9 +344,95 @@ where
     Ok(())
 }
 
+/// Block gather strategy parameterized across [`decode_to_scalar`] (ZST,
+/// zero LUT code) and [`decode_to_lut`] (`W = 1..=6` in-register SIMD LUT).
+trait BlockGather<S: Source + ?Sized> {
+    /// Writes `dict[i]` for each index `i` of `indices` to `dst`.
+    ///
+    /// # Safety
+    ///
+    /// Every index in `indices` is strictly below `dict.len()`, and
+    /// `dst.len() == indices.len()`.
+    unsafe fn gather(&self, dict: &S, indices: &[u32], dst: &mut [MaybeUninit<S::Out>]);
+}
+
+/// Zero-sized scalar gather strategy emitting no LUT dispatch or table state.
+struct ScalarGather;
+
+impl<S: Source + ?Sized> BlockGather<S> for ScalarGather {
+    #[inline(always)]
+    unsafe fn gather(&self, dict: &S, indices: &[u32], dst: &mut [MaybeUninit<S::Out>]) {
+        // SAFETY: as the caller guarantees.
+        unsafe { gather_scalar_inline(dict, indices, dst) };
+    }
+}
+
+/// In-register SIMD LUT gather strategy holding a prepared table.
+struct LutGather<'a, P>(&'a P);
+
+impl<S: Source + ?Sized> BlockGather<S> for LutGather<'_, S::Prepared> {
+    #[inline(always)]
+    unsafe fn gather(&self, dict: &S, indices: &[u32], dst: &mut [MaybeUninit<S::Out>]) {
+        // SAFETY: caller guarantees `self.0` was created from `dict`, every
+        // index is `< dict.len()`, and `dst.len() == indices.len()`.
+        unsafe { gather_to(dict, self.0, indices, dst) };
+    }
+}
+
 /// Writes the values that the next `dst.len()` indices of `indices` select to
 /// `dst`; on success every element of `dst` is written.
+#[inline]
 fn decode_to<S: Source + ?Sized>(
+    indices: &mut HybridDecoder<'_>,
+    dict: &S,
+    dst: &mut [MaybeUninit<S::Out>],
+) -> Result<()> {
+    if !S::may_use_lut() {
+        return decode_to_scalar(indices, dict, dst);
+    }
+    let prepared = dict.prepare();
+    if S::is_prepared_active(&prepared) {
+        decode_to_lut(indices, dict, &prepared, dst)
+    } else {
+        decode_to_scalar(indices, dict, dst)
+    }
+}
+
+/// Decodes dictionary-encoded values with an active SIMD LUT.
+fn decode_to_lut<S: Source + ?Sized>(
+    indices: &mut HybridDecoder<'_>,
+    dict: &S,
+    prepared: &S::Prepared,
+    dst: &mut [MaybeUninit<S::Out>],
+) -> Result<()> {
+    let n = dst.len();
+    let bit_width = indices.bit_width();
+    let mut block = [0u32; BLOCK];
+    let gather = LutGather(prepared);
+    let mut rest = dst;
+    while !rest.is_empty() {
+        let Some(run) = indices.next_run(rest.len())? else {
+            return Err(eof(n));
+        };
+
+        let k = run.len().min(rest.len());
+        let (d, tail) = std::mem::take(&mut rest).split_at_mut(k);
+        match run {
+            Run::Rle { value, .. } => d.fill(MaybeUninit::new(dict.get(value)?)),
+            Run::BitPacked { data, offset, .. } => {
+                gather_packed(bit_width, data, offset, dict, &gather, &mut block, d)?
+            }
+        }
+
+        rest = tail;
+    }
+
+    Ok(())
+}
+
+/// Decodes dictionary-encoded values without SIMD LUT code, keeping the inner
+/// loop compact with inline scalar gather.
+fn decode_to_scalar<S: Source + ?Sized>(
     indices: &mut HybridDecoder<'_>,
     dict: &S,
     dst: &mut [MaybeUninit<S::Out>],
@@ -268,7 +451,7 @@ fn decode_to<S: Source + ?Sized>(
         match run {
             Run::Rle { value, .. } => d.fill(MaybeUninit::new(dict.get(value)?)),
             Run::BitPacked { data, offset, .. } => {
-                gather_packed(bit_width, data, offset, dict, &mut block, d)?
+                gather_packed(bit_width, data, offset, dict, &ScalarGather, &mut block, d)?
             }
         }
 
@@ -281,11 +464,12 @@ fn decode_to<S: Source + ?Sized>(
 /// Unpacks `bit_width`-bit indices from `slice` in L1-hot [`BLOCK`] chunks via
 /// the shared non-generic bitpack decoder, hoisting the bounds check when the
 /// bit width guarantees every index fits in `dict`, and gathers into `dst`.
-fn gather_packed<S: Source + ?Sized>(
+fn gather_packed<S: Source + ?Sized, G: BlockGather<S>>(
     bit_width: u8,
     slice: BitPackedSlice<'_>,
     offset: usize,
     dict: &S,
+    gather: &G,
     block: &mut [u32; BLOCK],
     dst: &mut [MaybeUninit<S::Out>],
 ) -> Result<()> {
@@ -298,7 +482,7 @@ fn gather_packed<S: Source + ?Sized>(
             u32::unpack_stream_uninit::<false>(bit_width, slice, at, unsafe { as_uninit(block) });
             // SAFETY: `bit_width < 32 && (1 << bit_width) <= dict.len()`, so
             // every index is below `dict.len()`.
-            unsafe { gather_to(dict, block, chunk) };
+            unsafe { gather.gather(dict, block, chunk) };
         }
     } else {
         for (c, chunk) in dst.chunks_mut(BLOCK).enumerate() {
@@ -310,7 +494,7 @@ fn gather_packed<S: Source + ?Sized>(
             });
             check_max(max, dict.len())?;
             // SAFETY: every index is at most `max`, below `dict.len()`.
-            unsafe { gather_to(dict, block, chunk) };
+            unsafe { gather.gather(dict, block, chunk) };
         }
     }
     Ok(())
@@ -418,14 +602,31 @@ where
     let len = validity.len();
     let mut buf = [MaybeUninit::<S::Out>::uninit(); SPACED_BLOCK];
     let mut at = 0;
+    if S::may_use_lut() {
+        let prepared = dict.prepare();
+        if S::is_prepared_active(&prepared) {
+            while at < len {
+                let part = validity.window(at, (len - at).min(SPACED_BLOCK))?;
+                let part = exact_mask(&part)?;
+                let dense = &mut buf[..part.valid_count()];
+                decode_to_lut(indices, dict, &prepared, dense)?;
+                // SAFETY: `dst` is writable for the `len` slots, of which `part`
+                // covers `at..at + part.len()`; `decode_to_lut` wrote the
+                // `part.valid_count()` dense values.
+                unsafe { crate::spread::scatter_dense(&part, dst.add(at), dense.as_ptr().cast()) };
+                at += part.len();
+            }
+            return Ok(());
+        }
+    }
     while at < len {
         let part = validity.window(at, (len - at).min(SPACED_BLOCK))?;
         let part = exact_mask(&part)?;
         let dense = &mut buf[..part.valid_count()];
-        decode_to(indices, dict, dense)?;
+        decode_to_scalar(indices, dict, dense)?;
         // SAFETY: `dst` is writable for the `len` slots, of which `part`
-        // covers `at..at + part.len()`; `decode_to` wrote the
-        // `part.valid_count()` dense values
+        // covers `at..at + part.len()`; `decode_to_scalar` wrote the
+        // `part.valid_count()` dense values.
         unsafe { crate::spread::scatter_dense(&part, dst.add(at), dense.as_ptr().cast()) };
         at += part.len();
     }
@@ -433,7 +634,7 @@ where
 }
 
 /// Appends `dict[i]` for each index `i` of `indices` to `out`.
-pub fn gather<T: Copy>(dict: &[T], indices: &[u32], out: &mut Vec<T>) -> Result<()> {
+pub fn gather<T: Copy + 'static>(dict: &[T], indices: &[u32], out: &mut Vec<T>) -> Result<()> {
     gather_with(dict, indices, out)
 }
 
@@ -442,7 +643,7 @@ pub fn gather<T: Copy>(dict: &[T], indices: &[u32], out: &mut Vec<T>) -> Result<
 ///
 /// Returns an error unless `indices` has one index per valid slot, each
 /// below `dict.len()`.
-pub fn gather_spaced<T: Copy + Default>(
+pub fn gather_spaced<T: Copy + Default + 'static>(
     dict: &[T],
     indices: &[u32],
     validity: &Mask<'_>,
@@ -453,7 +654,7 @@ pub fn gather_spaced<T: Copy + Default>(
 
 /// Appends the values that the next `n` indices of `indices` select from
 /// `dict` to `out`.
-pub fn decode_dict<T: Copy>(
+pub fn decode_dict<T: Copy + 'static>(
     indices: &mut HybridDecoder<'_>,
     dict: &[T],
     n: usize,
@@ -465,7 +666,7 @@ pub fn decode_dict<T: Copy>(
 /// Appends one value per slot of `validity` to `out`: the value of `dict` that
 /// the next index of `indices` selects at a valid slot, and `T::default()` at
 /// a null slot.
-pub fn decode_dict_spaced<T: Copy + Default>(
+pub fn decode_dict_spaced<T: Copy + Default + 'static>(
     indices: &mut HybridDecoder<'_>,
     dict: &[T],
     validity: &Mask<'_>,

@@ -1130,3 +1130,170 @@ fn select_dict_dense_ignores_unselected_oob_and_errors_on_selected_oob() {
         assert_eq!(buf, [42]);
     }
 }
+
+#[test]
+fn small_lut_gather_and_fused_bounds_differential() {
+    fn check_type<T: Copy + PartialEq + std::fmt::Debug + 'static>(
+        dict_len: usize,
+        make_entry: impl Fn(usize) -> T,
+        to_bits: impl Fn(T) -> u128,
+        rng: &mut StdRng,
+    ) {
+        let dict: Vec<T> = (0..dict_len).map(&make_entry).collect();
+        let min_bw = if dict_len <= 1 {
+            0u8
+        } else {
+            (dict_len - 1).bit_width() as u8
+        };
+        // Test both exact bit width (guaranteed in-bounds when dict_len == 2^bw)
+        // and +1 bit width (requires runtime bounds check). Under Miri, skip
+        // the redundant +1 width when `min_bw` already exercises bounds checks.
+        let both_widths = [min_bw, (min_bw + 1).min(16)];
+        let widths = if cfg!(miri) && !dict_len.is_power_of_two() {
+            &both_widths[..1]
+        } else {
+            &both_widths[..]
+        };
+        let lens = or_miri(
+            &[
+                0usize, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 131, 259, 512,
+            ][..],
+            &[0usize, 1, 15, 33, 259][..],
+        );
+        let oob_n = or_miri(300usize, 260usize);
+        let bad_positions = or_miri(&[0usize, 17, 128, 255, 299][..], &[0usize, 259][..]);
+        for &bw in widths {
+            for &n in lens {
+                let keys: Vec<u32> = (0..n)
+                    .map(|_| {
+                        if dict_len == 0 {
+                            0
+                        } else {
+                            rng.random_range(0..dict_len as u32)
+                        }
+                    })
+                    .collect();
+                let mut encoded = Vec::new();
+                encode_hybrid(&keys, bw, &mut encoded).unwrap();
+
+                // 1. Dense `decode_dict` (zero trailing slack bytes past run!).
+                let mut dec = HybridDecoder::new(&encoded, bw).unwrap();
+                let mut got = Vec::new();
+                decode_dict(&mut dec, &dict, n, &mut got).unwrap();
+                let exp: Vec<u128> = keys.iter().map(|&k| to_bits(dict[k as usize])).collect();
+                let got_bits: Vec<u128> = got.iter().map(|&v| to_bits(v)).collect();
+                assert_eq!(got_bits, exp, "decode_dict dlen={dict_len} bw={bw} n={n}");
+
+                // 2. Direct `gather` (tests `lut::try_gather_small_lut` across arbitrary lengths).
+                let mut gathered = Vec::new();
+                gather(&dict, &keys, &mut gathered).unwrap();
+                let g_bits: Vec<u128> = gathered.iter().map(|&v| to_bits(v)).collect();
+                assert_eq!(g_bits, exp, "gather dlen={dict_len} bw={bw} n={n}");
+
+                // 3. `select_dict_dense` with ~75% dense mask (exercises LUT path inside select_packed).
+                if n > 0 {
+                    let words_len = n.div_ceil(64) + 1;
+                    let mut mask = vec![0u64; words_len];
+                    let mut exp_sel = Vec::new();
+                    for (i, &k) in keys.iter().enumerate() {
+                        if i % 4 != 1 {
+                            mask[(i + 3) / 64] |= 1u64 << ((i + 3) % 64);
+                            exp_sel.push(to_bits(dict[k as usize]));
+                        }
+                    }
+                    let mut dec = HybridDecoder::new(&encoded, bw).unwrap();
+                    let mut sel_out = Vec::new();
+                    let got_n =
+                        select_dict_dense(&mut dec, &dict, &mask, 3, n, &mut sel_out).unwrap();
+                    assert_eq!(got_n, exp_sel.len());
+                    let sel_bits: Vec<u128> = sel_out.iter().map(|&v| to_bits(v)).collect();
+                    assert_eq!(sel_bits, exp_sel, "select dlen={dict_len} bw={bw} n={n}");
+                }
+            }
+
+            // 4. Out-of-bounds key detection when 2^bw > dict_len (first, middle, last slots).
+            if bw > 0 && (1usize << bw) > dict_len {
+                for &bad_pos in bad_positions {
+                    let mut keys: Vec<u32> = (0..oob_n).map(|i| (i % dict_len) as u32).collect();
+                    keys[bad_pos] = dict_len as u32;
+                    let mut encoded = Vec::new();
+                    encode_hybrid(&keys, bw, &mut encoded).unwrap();
+                    let mut dec = HybridDecoder::new(&encoded, bw).unwrap();
+                    let mut out = Vec::new();
+                    assert!(
+                        decode_dict(&mut dec, &dict, oob_n, &mut out).is_err(),
+                        "expected OOB error dlen={dict_len} bw={bw} bad_pos={bad_pos}"
+                    );
+                }
+            }
+        }
+    }
+
+    let mut rng = StdRng::seed_from_u64(0xA3_51BD_D1C7);
+    let dict_lens = or_miri(
+        &[
+            1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129, 257,
+        ][..],
+        &[1usize, 4, 5, 16, 65][..],
+    );
+    for &dlen in dict_lens {
+        check_type(
+            dlen,
+            |i| (i.wrapping_mul(37) ^ 0xA5) as u8,
+            u128::from,
+            &mut rng,
+        );
+        check_type(
+            dlen,
+            |i| (i as i16).wrapping_mul(257) ^ -0x1234,
+            |v| u128::from(v as u16),
+            &mut rng,
+        );
+        check_type(
+            dlen,
+            |i| (i as i32).wrapping_mul(7919) ^ 0x5A5A_1234,
+            |v| u128::from(v as u32),
+            &mut rng,
+        );
+        if !cfg!(miri) || dlen == 4 {
+            check_type(
+                dlen,
+                |i| match i % 5 {
+                    0 => -0.0f32,
+                    1 => 0.0f32,
+                    2 => f32::from_bits(0x7FC0_0001 + i as u32), // distinct quiet NaN payloads
+                    3 => f32::NEG_INFINITY,
+                    _ => (i as f32) * 1.25 - 17.5,
+                },
+                |v| u128::from(v.to_bits()),
+                &mut rng,
+            );
+        }
+        check_type(
+            dlen,
+            |i| (i as i64).wrapping_mul(1_000_003) ^ -0x1357_9BDF_2468_ACE0,
+            |v| u128::from(v as u64),
+            &mut rng,
+        );
+        if !cfg!(miri) || dlen == 4 {
+            check_type(
+                dlen,
+                |i| match i % 5 {
+                    0 => -0.0f64,
+                    1 => 0.0f64,
+                    2 => f64::from_bits(0x7FF8_0000_0000_0001 + i as u64),
+                    3 => f64::INFINITY,
+                    _ => (i as f64) * 0.375 - 42.125,
+                },
+                |v| u128::from(v.to_bits()),
+                &mut rng,
+            );
+        }
+        check_type(
+            dlen,
+            |i| ((i as u128) << 64) | (i as u128).wrapping_mul(0xDEAD_BEEF_CAFE_BABE),
+            |v| v,
+            &mut rng,
+        );
+    }
+}

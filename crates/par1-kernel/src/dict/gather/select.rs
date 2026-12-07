@@ -100,10 +100,12 @@ impl<'a> WordMask<'a> {
 ///
 /// # Safety
 ///
-/// `dst.len() == indices.len()` and every index is below `dict.len()`.
+/// `prepared` was created from `dict`, `dst.len() == indices.len()`, and every
+/// index is below `dict.len()`.
 #[inline(always)]
 unsafe fn gather_to_prefetch<S: Source + ?Sized>(
     dict: &S,
+    prepared: &S::Prepared,
     indices: &[u32],
     dst: &mut [MaybeUninit<S::Out>],
     prefetch: bool,
@@ -130,15 +132,20 @@ unsafe fn gather_to_prefetch<S: Source + ?Sized>(
         }
     } else {
         // SAFETY: as the caller guarantees.
-        unsafe { gather_to(dict, indices, dst) };
+        unsafe { gather_to(dict, prepared, indices, dst) };
     }
 }
 
 /// Flushes `keys_buf[..batch_len]` to `dst[*dst_pos..]`, checking bounds once
 /// via `batch_max`.
 #[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper reusing caller prepared LUT and stack buffers"
+)]
 fn flush_sparse_keys<S: Source + ?Sized>(
     dict: &S,
+    prepared: &S::Prepared,
     keys_buf: &[u32; 64],
     batch_len: &mut usize,
     batch_max: &mut u32,
@@ -155,6 +162,7 @@ fn flush_sparse_keys<S: Source + ?Sized>(
     unsafe {
         gather_to_prefetch(
             dict,
+            prepared,
             &keys_buf[..n],
             &mut dst[*dst_pos..*dst_pos + n],
             prefetch,
@@ -187,6 +195,7 @@ fn select_packed<S: Source + ?Sized>(
     mask: WordMask<'_>,
     mask_base: usize,
     dict: &S,
+    prepared: &S::Prepared,
     prefetch: bool,
     block: &mut [u32; BLOCK],
     keys_buf: &mut [u32; 64],
@@ -222,6 +231,7 @@ fn select_packed<S: Source + ?Sized>(
             if batch_len + (pop as usize) > keys_buf.len() {
                 flush_sparse_keys(
                     dict,
+                    prepared,
                     keys_buf,
                     &mut batch_len,
                     &mut batch_max,
@@ -264,6 +274,7 @@ fn select_packed<S: Source + ?Sized>(
             if batch_len >= FLUSH_LEN {
                 flush_sparse_keys(
                     dict,
+                    prepared,
                     keys_buf,
                     &mut batch_len,
                     &mut batch_max,
@@ -276,6 +287,7 @@ fn select_packed<S: Source + ?Sized>(
         } else {
             flush_sparse_keys(
                 dict,
+                prepared,
                 keys_buf,
                 &mut batch_len,
                 &mut batch_max,
@@ -307,6 +319,7 @@ fn select_packed<S: Source + ?Sized>(
                 unsafe {
                     gather_to_prefetch(
                         dict,
+                        prepared,
                         &block[..chunk_rows],
                         &mut dst[dst_pos..dst_pos + chunk_rows],
                         prefetch,
@@ -343,6 +356,7 @@ fn select_packed<S: Source + ?Sized>(
                 unsafe {
                     gather_to_prefetch(
                         dict,
+                        prepared,
                         &block[..chunk_sel],
                         &mut dst[dst_pos..dst_pos + chunk_sel],
                         prefetch,
@@ -356,6 +370,7 @@ fn select_packed<S: Source + ?Sized>(
 
     flush_sparse_keys(
         dict,
+        prepared,
         keys_buf,
         &mut batch_len,
         &mut batch_max,
@@ -376,6 +391,7 @@ fn select_dict_to<S: Source + ?Sized>(
 ) -> Result<()> {
     let total = mask.len;
     let bit_width = indices.bit_width();
+    let prepared = dict.prepare();
     let prefetch = dict.table_bytes() > 128 * 1024;
     let mut block = [0u32; BLOCK];
     let mut keys_buf = [0u32; 64];
@@ -420,6 +436,7 @@ fn select_dict_to<S: Source + ?Sized>(
                     mask,
                     mask_pos,
                     dict,
+                    &prepared,
                     prefetch,
                     &mut block,
                     &mut keys_buf,
@@ -486,7 +503,7 @@ pub(super) fn select_dict_dense_with<S: Source + ?Sized>(
 ///
 /// Only selected indices are bounds-checked against `dict.len()`. On error,
 /// `out` is left unchanged.
-pub fn select_dict_dense<T: Copy>(
+pub fn select_dict_dense<T: Copy + 'static>(
     indices: &mut HybridDecoder<'_>,
     dict: &[T],
     mask_words: &[u64],
@@ -499,7 +516,7 @@ pub fn select_dict_dense<T: Copy>(
 
 /// Like [`select_dict_dense`], skipping the upfront popcount scan when the
 /// caller already knows `known_selected`.
-pub fn select_dict_dense_counted<T: Copy>(
+pub fn select_dict_dense_counted<T: Copy + 'static>(
     indices: &mut HybridDecoder<'_>,
     dict: &[T],
     mask_words: &[u64],
