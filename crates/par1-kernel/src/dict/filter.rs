@@ -1,5 +1,23 @@
-//! Register-resident bitset predicate matching for small (`<= 64`-entry)
-//! dictionaries.
+//! Dictionary-key predicate matching for `RLE_DICTIONARY` data pages.
+//!
+//! Rather than gathering values only to discard rejected rows, the reader
+//! evaluates a single-column predicate once against the dictionary page to
+//! obtain a compact key-match representation ([`DictKeyPred`]), then evaluates
+//! each data page's key stream straight into packed 64-bit bitmap words:
+//!
+//! - **Small dictionaries (`<= 64` entries)**: the entire match set fits in one
+//!   `u64` bitmask; [`match_keys_bitset64`] and [`match_keys_bitset64_words`]
+//!   test keys directly in AVX2 / NEON registers without memory lookups.
+//! - **Fused bit-packed key evaluation**: [`eval_bitpacked_dict_keys`] unpacks
+//!   bit-packed `RLE_DICTIONARY` groups, validates key bounds (`key < dict_len`),
+//!   and evaluates [`DictKeyPred`] (single key, 64-entry bitset, or general
+//!   bitmap) in one pass directly into output bitmap words.
+
+use par1_format::errors::{ParquetError, Result};
+
+use crate::bitpack::{
+    BitPackedSlice, Whole32, low_bits, packed_len, read_u64_le, unpack32_with, with_bit_width,
+};
 
 /// Evaluates whether each dictionary key in `keys` (`keys.len() <= 64`, every
 /// key `< 64`) has its bit set in `mask`, returning a packed little-endian
@@ -197,29 +215,35 @@ unsafe fn eval32_avx2(
     _mm256_movemask_epi8(ordered) as u32
 }
 
-/// Evaluates up to 64 keys (`< 64`) using aarch64 NEON `vqtbl1q_u8`.
+/// Evaluates up to 64 keys (`< 64`) using aarch64 NEON `vqtbl4q_u8`.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline]
 fn match_keys_bitset64_neon(keys: &[u32], mask: u64) -> u64 {
     use std::arch::aarch64::{
-        vaddv_u8, vandq_u8, vcombine_u8, vcombine_u16, vdupq_n_u8, vdupq_n_u64, vget_high_u8,
-        vget_low_u8, vld1q_u8, vld1q_u32, vmovn_u16, vmovn_u32, vqtbl1q_u8, vreinterpretq_u8_u64,
-        vshrq_n_u8, vtstq_u8,
+        uint8x16x4_t, vaddv_u8, vandq_u8, vcombine_u8, vcombine_u16, vget_high_u8, vget_low_u8,
+        vld1q_u8, vld1q_u32, vmovn_u16, vmovn_u32, vqtbl4q_u8,
     };
 
-    const BIT_LUT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
     const POS_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
     debug_assert!(keys.len() <= 64);
     debug_assert!(keys.iter().all(|&k| k < 64));
 
-    // SAFETY: NEON is baseline on aarch64, static tables are 16 bytes, and each
-    // 16-key chunk has 16 readable `u32` elements.
+    let mut lut = [0u8; 64];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = if (mask >> i) & 1 != 0 { 0xFF } else { 0 };
+    }
+
+    // SAFETY: NEON is baseline on aarch64, `lut` has 64 bytes, `POS_WEIGHTS`
+    // has 16 bytes, and each 16-key chunk has 16 readable `u32` elements.
     unsafe {
-        let mask_lut = vreinterpretq_u8_u64(vdupq_n_u64(mask));
-        let bit_lut = vld1q_u8(BIT_LUT.as_ptr());
+        let tbl = uint8x16x4_t(
+            vld1q_u8(lut.as_ptr()),
+            vld1q_u8(lut.as_ptr().add(16)),
+            vld1q_u8(lut.as_ptr().add(32)),
+            vld1q_u8(lut.as_ptr().add(48)),
+        );
         let pos_weights = vld1q_u8(POS_WEIGHTS.as_ptr());
-        let low3 = vdupq_n_u8(7);
 
         let (chunks, tail) = keys.as_chunks::<16>();
         let mut out = 0u64;
@@ -232,11 +256,7 @@ fn match_keys_bitset64_neon(keys: &[u32], mask: u64) -> u64 {
             let p01 = vcombine_u16(vmovn_u32(k0), vmovn_u32(k1));
             let p23 = vcombine_u16(vmovn_u32(k2), vmovn_u32(k3));
             let b = vcombine_u8(vmovn_u16(p01), vmovn_u16(p23));
-            let byte_idx = vshrq_n_u8::<3>(b);
-            let bit_idx = vandq_u8(b, low3);
-            let mask_byte = vqtbl1q_u8(mask_lut, byte_idx);
-            let bit_mask = vqtbl1q_u8(bit_lut, bit_idx);
-            let hit = vtstq_u8(mask_byte, bit_mask);
+            let hit = vqtbl4q_u8(tbl, b);
             let weighted = vandq_u8(hit, pos_weights);
             let lo = u64::from(vaddv_u8(vget_low_u8(weighted)));
             let hi = u64::from(vaddv_u8(vget_high_u8(weighted)));
@@ -248,6 +268,733 @@ fn match_keys_bitset64_neon(keys: &[u32], mask: u64) -> u64 {
         }
         out
     }
+}
+
+// ---------------------------------------------------------------------------
+// Register-fused bitpack-unpack -> bounds-check -> predicate evaluation
+// ---------------------------------------------------------------------------
+
+/// Dictionary-key predicate evaluated directly over a bit-packed key stream.
+#[derive(Debug, Clone, Copy)]
+pub enum DictKeyPred<'a> {
+    /// Zero dictionary entries match: validates bounds and outputs all-zero words.
+    None,
+    /// Exactly one dictionary entry (`needle < dict_len`) matches.
+    Single(u32),
+    /// Dictionary of length `<= 16` with 16-bit match mask.
+    Small16(u16),
+    /// Dictionary of length `<= 64` with 64-bit match mask.
+    Small64(u64),
+    /// General dictionary (`dict_len > 64`) with little-endian `u64` bitset words.
+    Wide(&'a [u64]),
+}
+
+impl DictKeyPred<'_> {
+    #[inline(always)]
+    fn matches(self, key: u32) -> bool {
+        match self {
+            Self::None => false,
+            Self::Single(needle) => key == needle,
+            Self::Small16(mask) => ((mask >> (key & 15)) & 1) != 0,
+            Self::Small64(mask) => ((mask >> (key & 63)) & 1) != 0,
+            Self::Wide(words) => {
+                let i = key as usize;
+                ((words[i / 64] >> (i % 64)) & 1) != 0
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn key_oob(key: u32, dict_len: usize) -> ParquetError {
+    ParquetError::General(format!(
+        "dictionary index {key} out of bounds for dictionary of length {dict_len}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn short_bitpack(bit_width: u8, need: usize, have: usize) -> ParquetError {
+    ParquetError::EOF(format!(
+        "bit-packed dictionary run of width {bit_width} needs {need} bytes, got {have}"
+    ))
+}
+
+/// Bit-aligned writer packing `1..=64`-bit chunks into `&mut [u64]`.
+struct WordWriter<'a> {
+    out: &'a mut [u64],
+    word_idx: usize,
+    bit_pos: u32,
+    cur: u64,
+}
+
+impl<'a> WordWriter<'a> {
+    #[inline(always)]
+    fn new(out: &'a mut [u64]) -> Self {
+        Self {
+            out,
+            word_idx: 0,
+            bit_pos: 0,
+            cur: 0,
+        }
+    }
+
+    /// Appends the low `n` (`1..=64`) bits of `bits` (bits `>= n` must be 0).
+    #[inline(always)]
+    fn push_bits(&mut self, bits: u64, n: u32) {
+        debug_assert!((1..=64).contains(&n));
+        debug_assert!(n == 64 || (bits >> n) == 0);
+        if self.bit_pos == 0 {
+            if n == 64 {
+                self.out[self.word_idx] = bits;
+                self.word_idx += 1;
+            } else {
+                self.cur = bits;
+                self.bit_pos = n;
+            }
+            return;
+        }
+        self.cur |= bits << self.bit_pos;
+        let sum = self.bit_pos + n;
+        if sum >= 64 {
+            self.out[self.word_idx] = self.cur;
+            self.word_idx += 1;
+            let rem = sum - 64;
+            self.cur = if rem == 0 {
+                0
+            } else {
+                bits >> (64 - self.bit_pos)
+            };
+            self.bit_pos = rem;
+        } else {
+            self.bit_pos = sum;
+        }
+    }
+
+    #[inline(always)]
+    fn finish(self) {
+        if self.bit_pos > 0 {
+            self.out[self.word_idx] = self.cur;
+        }
+    }
+}
+
+/// Evaluates `count` (`1..=64`) scalar keys starting at value index `start_idx`
+/// in `data` (width `bit_width`), updating `max_key` and returning their match
+/// bits packed into the low `count` bits.
+#[inline(never)]
+fn eval_scalar_range(
+    bit_width: u8,
+    data: &[u8],
+    start_idx: usize,
+    count: usize,
+    dict_len: usize,
+    pred: DictKeyPred<'_>,
+    max_key: &mut u32,
+) -> Result<u64> {
+    debug_assert!((1..=64).contains(&count));
+    let bw = usize::from(bit_width);
+    let mask_w = low_bits(u32::from(bit_width));
+    let mut bits = 0u64;
+    for i in 0..count {
+        let bit = (start_idx + i) * bw;
+        let byte = bit >> 3;
+        let shift = (bit & 7) as u32;
+        let k = ((read_u64_le(data, byte) >> shift) & mask_w) as u32;
+        *max_key = (*max_key).max(k);
+        if k as usize >= dict_len {
+            return Err(key_oob(k, dict_len));
+        }
+        bits |= u64::from(pred.matches(k)) << i;
+    }
+    Ok(bits)
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[inline(always)]
+fn pack_2x16_u8_to_u32_neon(
+    m0: std::arch::aarch64::uint8x16_t,
+    m1: std::arch::aarch64::uint8x16_t,
+    weights: std::arch::aarch64::uint8x16_t,
+) -> u32 {
+    use std::arch::aarch64::{vandq_u8, vgetq_lane_u32, vpaddq_u8, vreinterpretq_u32_u8};
+    // SAFETY: baseline NEON on aarch64.
+    unsafe {
+        let p0 = vandq_u8(m0, weights);
+        let p1 = vandq_u8(m1, weights);
+        let s01 = vpaddq_u8(p0, p1);
+        let s2 = vpaddq_u8(s01, s01);
+        let s3 = vpaddq_u8(s2, s2);
+        vgetq_lane_u32::<0>(vreinterpretq_u32_u8(s3))
+    }
+}
+
+/// Evaluates `keys` (length a multiple of 32) against `pred`, updating
+/// `max_key` when `need_bounds` is true and emitting 32 match bits per block
+/// into `writer`. Hoists predicate setup / SIMD LUTs outside the block loop.
+#[inline(never)]
+fn eval_unpacked_blocks32(
+    keys: &[u32],
+    dict_len: usize,
+    need_bounds: bool,
+    pred: DictKeyPred<'_>,
+    max_key: &mut u32,
+    writer: &mut WordWriter<'_>,
+) -> Result<()> {
+    debug_assert_eq!(keys.len() % 32, 0);
+    if need_bounds {
+        let mut m = [0u32; 8];
+        for c in keys.as_chunks::<8>().0 {
+            for (acc, &v) in m.iter_mut().zip(c) {
+                *acc = (*acc).max(v);
+            }
+        }
+        let bmax = m.into_iter().fold(0u32, u32::max);
+        *max_key = (*max_key).max(bmax);
+        if matches!(pred, DictKeyPred::Wide(_)) && bmax as usize >= dict_len {
+            return Err(key_oob(bmax, dict_len));
+        }
+    }
+
+    let (blocks, _) = keys.as_chunks::<32>();
+    match pred {
+        DictKeyPred::None => {
+            for _ in blocks {
+                writer.push_bits(0, 32);
+            }
+        }
+        DictKeyPred::Single(needle) => {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+            {
+                use std::arch::aarch64::{
+                    vceqq_u32, vdupq_n_u32, vld1q_u8, vld1q_u32, vreinterpretq_u8_u16,
+                    vreinterpretq_u16_u32, vuzp1q_u8, vuzp1q_u16,
+                };
+                const WEIGHTS: [u8; 16] =
+                    [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+                // SAFETY: baseline NEON on aarch64; `WEIGHTS` has 16 bytes and each
+                // `block` has 32 readable `u32` elements.
+                unsafe {
+                    let c = vdupq_n_u32(needle);
+                    let w = vld1q_u8(WEIGHTS.as_ptr());
+                    for block in blocks {
+                        let p = block.as_ptr();
+                        let a0 = vceqq_u32(vld1q_u32(p), c);
+                        let a1 = vceqq_u32(vld1q_u32(p.add(4)), c);
+                        let a2 = vceqq_u32(vld1q_u32(p.add(8)), c);
+                        let a3 = vceqq_u32(vld1q_u32(p.add(12)), c);
+                        let n01 = vuzp1q_u16(vreinterpretq_u16_u32(a0), vreinterpretq_u16_u32(a1));
+                        let n23 = vuzp1q_u16(vreinterpretq_u16_u32(a2), vreinterpretq_u16_u32(a3));
+                        let lo = vuzp1q_u8(vreinterpretq_u8_u16(n01), vreinterpretq_u8_u16(n23));
+
+                        let b0 = vceqq_u32(vld1q_u32(p.add(16)), c);
+                        let b1 = vceqq_u32(vld1q_u32(p.add(20)), c);
+                        let b2 = vceqq_u32(vld1q_u32(p.add(24)), c);
+                        let b3 = vceqq_u32(vld1q_u32(p.add(28)), c);
+                        let n45 = vuzp1q_u16(vreinterpretq_u16_u32(b0), vreinterpretq_u16_u32(b1));
+                        let n67 = vuzp1q_u16(vreinterpretq_u16_u32(b2), vreinterpretq_u16_u32(b3));
+                        let hi = vuzp1q_u8(vreinterpretq_u8_u16(n45), vreinterpretq_u8_u16(n67));
+
+                        let bits32 = pack_2x16_u8_to_u32_neon(lo, hi, w);
+                        writer.push_bits(u64::from(bits32), 32);
+                    }
+                }
+                return Ok(());
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+            for block in blocks {
+                let mut bits = 0u32;
+                for (i, &k) in block.iter().enumerate() {
+                    bits |= u32::from(k == needle) << i;
+                }
+                writer.push_bits(u64::from(bits), 32);
+            }
+        }
+        DictKeyPred::Small16(mask16) => {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+            {
+                use std::arch::aarch64::{
+                    vcombine_u8, vcombine_u16, vld1q_u8, vld1q_u32, vmovn_u16, vmovn_u32,
+                    vqtbl1q_u8,
+                };
+                const WEIGHTS: [u8; 16] =
+                    [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+                let mut lut = [0u8; 16];
+                for (i, slot) in lut.iter_mut().enumerate() {
+                    *slot = if (mask16 >> i) & 1 != 0 { 0xFF } else { 0 };
+                }
+                // SAFETY: baseline NEON on aarch64; `lut`/`WEIGHTS` have 16 bytes
+                // and each `block` has 32 readable `u32` elements.
+                unsafe {
+                    let tbl = vld1q_u8(lut.as_ptr());
+                    let w = vld1q_u8(WEIGHTS.as_ptr());
+                    for block in blocks {
+                        let p = block.as_ptr();
+                        let lo_b = vcombine_u8(
+                            vmovn_u16(vcombine_u16(
+                                vmovn_u32(vld1q_u32(p)),
+                                vmovn_u32(vld1q_u32(p.add(4))),
+                            )),
+                            vmovn_u16(vcombine_u16(
+                                vmovn_u32(vld1q_u32(p.add(8))),
+                                vmovn_u32(vld1q_u32(p.add(12))),
+                            )),
+                        );
+                        let hi_b = vcombine_u8(
+                            vmovn_u16(vcombine_u16(
+                                vmovn_u32(vld1q_u32(p.add(16))),
+                                vmovn_u32(vld1q_u32(p.add(20))),
+                            )),
+                            vmovn_u16(vcombine_u16(
+                                vmovn_u32(vld1q_u32(p.add(24))),
+                                vmovn_u32(vld1q_u32(p.add(28))),
+                            )),
+                        );
+                        let bits32 = pack_2x16_u8_to_u32_neon(
+                            vqtbl1q_u8(tbl, lo_b),
+                            vqtbl1q_u8(tbl, hi_b),
+                            w,
+                        );
+                        writer.push_bits(u64::from(bits32), 32);
+                    }
+                }
+                return Ok(());
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+            for block in blocks {
+                let mut bits = 0u32;
+                for (i, &k) in block.iter().enumerate() {
+                    bits |= u32::from(((mask16 >> (k & 15)) & 1) != 0) << i;
+                }
+                writer.push_bits(u64::from(bits), 32);
+            }
+        }
+        DictKeyPred::Small64(mask64) => {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+            {
+                use std::arch::aarch64::{
+                    uint8x16x4_t, vcombine_u8, vcombine_u16, vld1q_u8, vld1q_u32, vmovn_u16,
+                    vmovn_u32, vqtbl4q_u8,
+                };
+                const WEIGHTS: [u8; 16] =
+                    [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+                let mut lut = [0u8; 64];
+                for (i, slot) in lut.iter_mut().enumerate() {
+                    *slot = if (mask64 >> i) & 1 != 0 { 0xFF } else { 0 };
+                }
+                // SAFETY: baseline NEON on aarch64; `lut` has 64 bytes, `WEIGHTS`
+                // has 16 bytes, and each `block` has 32 readable `u32` elements.
+                unsafe {
+                    let tbl = uint8x16x4_t(
+                        vld1q_u8(lut.as_ptr()),
+                        vld1q_u8(lut.as_ptr().add(16)),
+                        vld1q_u8(lut.as_ptr().add(32)),
+                        vld1q_u8(lut.as_ptr().add(48)),
+                    );
+                    let w = vld1q_u8(WEIGHTS.as_ptr());
+                    for block in blocks {
+                        let p = block.as_ptr();
+                        let lo_b = vcombine_u8(
+                            vmovn_u16(vcombine_u16(
+                                vmovn_u32(vld1q_u32(p)),
+                                vmovn_u32(vld1q_u32(p.add(4))),
+                            )),
+                            vmovn_u16(vcombine_u16(
+                                vmovn_u32(vld1q_u32(p.add(8))),
+                                vmovn_u32(vld1q_u32(p.add(12))),
+                            )),
+                        );
+                        let hi_b = vcombine_u8(
+                            vmovn_u16(vcombine_u16(
+                                vmovn_u32(vld1q_u32(p.add(16))),
+                                vmovn_u32(vld1q_u32(p.add(20))),
+                            )),
+                            vmovn_u16(vcombine_u16(
+                                vmovn_u32(vld1q_u32(p.add(24))),
+                                vmovn_u32(vld1q_u32(p.add(28))),
+                            )),
+                        );
+                        let bits32 = pack_2x16_u8_to_u32_neon(
+                            vqtbl4q_u8(tbl, lo_b),
+                            vqtbl4q_u8(tbl, hi_b),
+                            w,
+                        );
+                        writer.push_bits(u64::from(bits32), 32);
+                    }
+                }
+                return Ok(());
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+            for block in blocks {
+                let mut bits = 0u32;
+                for (i, &k) in block.iter().enumerate() {
+                    bits |= u32::from(((mask64 >> (k & 63)) & 1) != 0) << i;
+                }
+                writer.push_bits(u64::from(bits), 32);
+            }
+        }
+        DictKeyPred::Wide(words) => {
+            for block in blocks {
+                let mut bits = 0u32;
+                for (i, &k) in block.iter().enumerate() {
+                    let ki = k as usize;
+                    bits |= (((words[ki / 64] >> (ki % 64)) & 1) as u32) << i;
+                }
+                writer.push_bits(u64::from(bits), 32);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Register-fused AVX2 unpack + bounds-check + predicate evaluation over
+/// `groups32` groups of 32 `W`-bit values starting at `src`.
+///
+/// # Safety
+///
+/// AVX2 is available, `1 <= W <= crate::bitpack::avx2::MAX_WIDTH`, and `src`
+/// has `groups32 * 4 * W` bytes plus the 16-byte AVX2 tail slack checked by
+/// `safe_groups32`.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+unsafe fn eval_groups32_fused_avx2<const W: usize>(
+    src: *const u8,
+    groups32: usize,
+    dict_len: usize,
+    need_bounds: bool,
+    pred: DictKeyPred<'_>,
+    writer: &mut WordWriter<'_>,
+) -> Result<u32> {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_castsi256_ps,
+        _mm256_cmpeq_epi8, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_max_epu32,
+        _mm256_movemask_epi8, _mm256_movemask_ps, _mm256_packus_epi16, _mm256_packus_epi32,
+        _mm256_permutevar8x32_epi32, _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi32,
+        _mm256_set1_epi64x, _mm256_setr_epi8, _mm256_setr_epi32, _mm256_setzero_si256,
+        _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_srlv_epi32, _mm256_storeu_si256,
+    };
+
+    // SAFETY: AVX2 is active; `consts::<W>()` returns 32-byte aligned tables;
+    // `src` is guaranteed readable for every 16-byte load in `0..groups32 * 4`.
+    unsafe {
+        let (shuf_arr, shift_arr) = crate::bitpack::avx2::consts::<W>();
+        let shuffle = _mm256_loadu_si256(shuf_arr.as_ptr().cast());
+        let shifts = _mm256_loadu_si256(shift_arr.as_ptr().cast());
+        let wmask = _mm256_set1_epi32(low_bits(W as u32) as i32);
+        let mut max_v = _mm256_setzero_si256();
+
+        macro_rules! unpack32_regs {
+            ($base:expr) => {{
+                let p0 = $base;
+                let k0 = {
+                    let lo = _mm_loadu_si128(p0.cast());
+                    let hi = _mm_loadu_si128(p0.add(4 * W / 8).cast());
+                    let v = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuffle);
+                    _mm256_and_si256(_mm256_srlv_epi32(v, shifts), wmask)
+                };
+                let p1 = p0.add(W);
+                let k1 = {
+                    let lo = _mm_loadu_si128(p1.cast());
+                    let hi = _mm_loadu_si128(p1.add(4 * W / 8).cast());
+                    let v = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuffle);
+                    _mm256_and_si256(_mm256_srlv_epi32(v, shifts), wmask)
+                };
+                let p2 = p0.add(2 * W);
+                let k2 = {
+                    let lo = _mm_loadu_si128(p2.cast());
+                    let hi = _mm_loadu_si128(p2.add(4 * W / 8).cast());
+                    let v = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuffle);
+                    _mm256_and_si256(_mm256_srlv_epi32(v, shifts), wmask)
+                };
+                let p3 = p0.add(3 * W);
+                let k3 = {
+                    let lo = _mm_loadu_si128(p3.cast());
+                    let hi = _mm_loadu_si128(p3.add(4 * W / 8).cast());
+                    let v = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuffle);
+                    _mm256_and_si256(_mm256_srlv_epi32(v, shifts), wmask)
+                };
+                if need_bounds {
+                    let m01 = _mm256_max_epu32(k0, k1);
+                    let m23 = _mm256_max_epu32(k2, k3);
+                    max_v = _mm256_max_epu32(max_v, _mm256_max_epu32(m01, m23));
+                }
+                (k0, k1, k2, k3)
+            }};
+        }
+
+        match pred {
+            DictKeyPred::None => {
+                for g in 0..groups32 {
+                    let _ = unpack32_regs!(src.add(g * 4 * W));
+                    writer.push_bits(0, 32);
+                }
+            }
+            DictKeyPred::Single(needle) => {
+                let c = _mm256_set1_epi32(needle as i32);
+                for g in 0..groups32 {
+                    let (k0, k1, k2, k3) = unpack32_regs!(src.add(g * 4 * W));
+                    let m0 =
+                        _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(k0, c))) as u32;
+                    let m1 =
+                        _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(k1, c))) as u32;
+                    let m2 =
+                        _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(k2, c))) as u32;
+                    let m3 =
+                        _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(k3, c))) as u32;
+                    let bits32 = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24);
+                    writer.push_bits(u64::from(bits32), 32);
+                }
+            }
+            DictKeyPred::Small16(mask16) => {
+                let mut lut_arr = [0u8; 16];
+                for (i, slot) in lut_arr.iter_mut().enumerate() {
+                    *slot = if (mask16 >> i) & 1 != 0 { 0xFF } else { 0 };
+                }
+                let lut16 = _mm256_broadcastsi128_si256(_mm_loadu_si128(lut_arr.as_ptr().cast()));
+                let fix_order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+                for g in 0..groups32 {
+                    let (k0, k1, k2, k3) = unpack32_regs!(src.add(g * 4 * W));
+                    let p01 = _mm256_packus_epi32(k0, k1);
+                    let p23 = _mm256_packus_epi32(k2, k3);
+                    let bytes = _mm256_packus_epi16(p01, p23);
+                    let hit = _mm256_shuffle_epi8(lut16, bytes);
+                    let ordered = _mm256_permutevar8x32_epi32(hit, fix_order);
+                    let bits32 = _mm256_movemask_epi8(ordered) as u32;
+                    writer.push_bits(u64::from(bits32), 32);
+                }
+            }
+            DictKeyPred::Small64(mask64) => {
+                let mask_lut = _mm256_set1_epi64x(mask64 as i64);
+                let bit_lut = _mm256_setr_epi8(
+                    1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0, //
+                    1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0,
+                );
+                let low3 = _mm256_set1_epi8(0x07);
+                let fix_order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+                for g in 0..groups32 {
+                    let (k0, k1, k2, k3) = unpack32_regs!(src.add(g * 4 * W));
+                    let p01 = _mm256_packus_epi32(k0, k1);
+                    let p23 = _mm256_packus_epi32(k2, k3);
+                    let bytes = _mm256_packus_epi16(p01, p23);
+                    let byte_idx = _mm256_and_si256(_mm256_srli_epi16(bytes, 3), low3);
+                    let bit_idx = _mm256_and_si256(bytes, low3);
+                    let mask_byte = _mm256_shuffle_epi8(mask_lut, byte_idx);
+                    let bit_mask = _mm256_shuffle_epi8(bit_lut, bit_idx);
+                    let eq = _mm256_cmpeq_epi8(_mm256_and_si256(mask_byte, bit_mask), bit_mask);
+                    let ordered = _mm256_permutevar8x32_epi32(eq, fix_order);
+                    let bits32 = _mm256_movemask_epi8(ordered) as u32;
+                    writer.push_bits(u64::from(bits32), 32);
+                }
+            }
+            DictKeyPred::Wide(words) => {
+                let mut buf = [0u32; 32];
+                for g in 0..groups32 {
+                    let (k0, k1, k2, k3) = unpack32_regs!(src.add(g * 4 * W));
+                    _mm256_storeu_si256(buf.as_mut_ptr().cast(), k0);
+                    _mm256_storeu_si256(buf.as_mut_ptr().add(8).cast(), k1);
+                    _mm256_storeu_si256(buf.as_mut_ptr().add(16).cast(), k2);
+                    _mm256_storeu_si256(buf.as_mut_ptr().add(24).cast(), k3);
+                    let mut bits32 = 0u32;
+                    for (i, &k) in buf.iter().enumerate() {
+                        if k as usize >= dict_len {
+                            return Err(key_oob(k, dict_len));
+                        }
+                        let ki = k as usize;
+                        bits32 |= (((words[ki / 64] >> (ki % 64)) & 1) as u32) << i;
+                    }
+                    writer.push_bits(u64::from(bits32), 32);
+                }
+            }
+        }
+
+        if !need_bounds {
+            return Ok(0);
+        }
+        let mut lanes = [0u32; 8];
+        _mm256_storeu_si256(lanes.as_mut_ptr().cast(), max_v);
+        Ok(lanes.into_iter().fold(0u32, u32::max))
+    }
+}
+
+/// Evaluates `len` bit-packed dictionary keys of `W` (`1..=32`) bits using
+/// compile-time `W` unpackers (register-fused AVX2 on `x86_64`, L1-batched
+/// NEON on `aarch64`, portable fallback otherwise).
+#[inline(never)]
+fn eval_bitpacked_w<const W: usize>(
+    slice: BitPackedSlice<'_>,
+    offset: usize,
+    len: usize,
+    dict_len: usize,
+    need_bounds: bool,
+    pred: DictKeyPred<'_>,
+    out: &mut [u64],
+) -> Result<()> {
+    let data = slice.data();
+    let split = Whole32::new::<W>(data, offset, len);
+    let mut writer = WordWriter::new(out);
+    let mut max_key = 0u32;
+
+    if split.head > 0 {
+        let bits = eval_scalar_range(
+            W as u8,
+            data,
+            offset,
+            split.head,
+            dict_len,
+            pred,
+            &mut max_key,
+        )?;
+        writer.push_bits(bits, split.head as u32);
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    let groups_done = {
+        let first_byte = (offset + split.head) / 8 * W;
+        if W <= crate::bitpack::avx2::MAX_WIDTH && split.groups > 0 {
+            let avx_groups =
+                crate::bitpack::avx2::safe_groups32::<W>(slice.stream(), first_byte, split.groups);
+            if avx_groups > 0 {
+                // SAFETY: `safe_groups32` verified AVX2 support and readable slack
+                // bytes in `slice.stream()[first_byte..]`.
+                let amax = unsafe {
+                    eval_groups32_fused_avx2::<W>(
+                        slice.stream().as_ptr().add(first_byte),
+                        avx_groups,
+                        dict_len,
+                        need_bounds,
+                        pred,
+                        &mut writer,
+                    )?
+                };
+                max_key = max_key.max(amax);
+                avx_groups
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    };
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    let groups_done = 0usize;
+
+    if groups_done < split.groups {
+        const BATCH_GROUPS: usize = 8;
+        let mut buf = [0u32; BATCH_GROUPS * 32];
+        let mut iter = split
+            .bytes::<W>()
+            .skip(groups_done)
+            .take(split.groups - groups_done);
+        let mut rem = split.groups - groups_done;
+        while rem > 0 {
+            let batch = rem.min(BATCH_GROUPS);
+            for b in 0..batch {
+                let bytes = iter.next().unwrap();
+                let dst = &mut buf[b * 32..(b + 1) * 32];
+                unpack32_with::<W>(bytes, |i, v| dst[i] = v);
+            }
+            eval_unpacked_blocks32(
+                &buf[..batch * 32],
+                dict_len,
+                need_bounds,
+                pred,
+                &mut max_key,
+                &mut writer,
+            )?;
+            rem -= batch;
+        }
+    }
+
+    let tail_start = split.tail_offset;
+    let mut tail_rem = offset + len - tail_start;
+    let mut cur = tail_start;
+    while tail_rem > 0 {
+        let take = tail_rem.min(64);
+        let bits = eval_scalar_range(W as u8, data, cur, take, dict_len, pred, &mut max_key)?;
+        writer.push_bits(bits, take as u32);
+        cur += take;
+        tail_rem -= take;
+    }
+
+    writer.finish();
+    if need_bounds && max_key as usize >= dict_len {
+        return Err(key_oob(max_key, dict_len));
+    }
+    Ok(())
+}
+
+/// Evaluates `len` bit-packed dictionary keys of `bit_width` bits starting at
+/// value index `offset` in `slice`, validating that every key is `< dict_len`
+/// and writing `len.div_ceil(64)` little-endian match words into `out` (with
+/// bits `>= len` zeroed).
+///
+/// # Panics
+///
+/// Panics if `out.len() < len.div_ceil(64)`.
+pub fn eval_bitpacked_dict_keys(
+    bit_width: u8,
+    slice: BitPackedSlice<'_>,
+    offset: usize,
+    len: usize,
+    dict_len: usize,
+    pred: DictKeyPred<'_>,
+    out: &mut [u64],
+) -> Result<()> {
+    let n_words = len.div_ceil(64);
+    assert!(
+        out.len() >= n_words,
+        "output word slice of {} words is shorter than required {n_words}",
+        out.len()
+    );
+    if len == 0 {
+        return Ok(());
+    }
+    if bit_width > 32 {
+        return Err(ParquetError::General(format!(
+            "dictionary bit width {bit_width} exceeds 32"
+        )));
+    }
+    let end_idx = offset
+        .checked_add(len)
+        .ok_or_else(|| ParquetError::EOF("bit-packed dictionary run index overflow".into()))?;
+    let need_bytes = packed_len(end_idx, bit_width)
+        .ok_or_else(|| ParquetError::EOF("bit-packed dictionary run byte overflow".into()))?;
+    if need_bytes > slice.len() {
+        return Err(short_bitpack(bit_width, need_bytes, slice.len()));
+    }
+    if dict_len == 0 {
+        return Err(key_oob(0, 0));
+    }
+    if bit_width == 0 {
+        let hit = pred.matches(0);
+        if !hit {
+            out[..n_words].fill(0);
+        } else {
+            out[..n_words - 1].fill(u64::MAX);
+            let rem = len % 64;
+            out[n_words - 1] = if rem == 0 {
+                u64::MAX
+            } else {
+                low_bits(rem as u32)
+            };
+        }
+        return Ok(());
+    }
+
+    let need_bounds = (1u64 << bit_width) > (dict_len as u64);
+    if matches!(pred, DictKeyPred::None) && !need_bounds {
+        out[..n_words].fill(0);
+        return Ok(());
+    }
+
+    with_bit_width!(
+        bit_width,
+        [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32],
+        W => eval_bitpacked_w::<W>(slice, offset, len, dict_len, need_bounds, pred, &mut out[..n_words]),
+        _ => unreachable!()
+    )
 }
 
 #[cfg(test)]
@@ -380,6 +1127,130 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn eval_bitpacked_dict_keys_fused_differential_and_oob() {
+        fn pack_dyn(bw: u8, values: &[u32]) -> Vec<u8> {
+            let nbytes = packed_len(values.len(), bw).unwrap();
+            let mut out = vec![0u8; nbytes];
+            let w = usize::from(bw);
+            for (i, &v) in values.iter().enumerate() {
+                for b in 0..w {
+                    if (v >> b) & 1 != 0 {
+                        let bit = i * w + b;
+                        out[bit / 8] |= 1u8 << (bit % 8);
+                    }
+                }
+            }
+            out
+        }
+
+        let mut rng = StdRng::seed_from_u64(0xF05E_D1C7);
+        for &(bw, dict_len) in &[
+            (0u8, 1usize),
+            (1, 2),
+            (2, 3),
+            (4, 15),
+            (4, 16),
+            (5, 17),
+            (6, 50),
+            (6, 64),
+            (7, 65),
+            (8, 130),
+            (11, 1500),
+            (16, 40_000),
+        ] {
+            let total = 280usize;
+            let keys: Vec<u32> = if bw == 0 {
+                vec![0; total]
+            } else {
+                (0..total)
+                    .map(|_| rng.random_range(0..dict_len as u32))
+                    .collect()
+            };
+            let packed = pack_dyn(bw, &keys);
+            let mut with_slack = packed.clone();
+            with_slack.extend_from_slice(&[0xA5u8; 32]);
+
+            let wide_words: Vec<u64> = (0..dict_len.div_ceil(64))
+                .map(|_| rng.random::<u64>())
+                .collect();
+            let mask64 = wide_words[0];
+            let mask16 = mask64 as u16;
+            let needle = (dict_len / 2) as u32;
+
+            let mut preds: Vec<DictKeyPred<'_>> =
+                vec![DictKeyPred::None, DictKeyPred::Single(needle)];
+            if dict_len <= 16 {
+                preds.push(DictKeyPred::Small16(mask16));
+            }
+            if dict_len <= 64 {
+                preds.push(DictKeyPred::Small64(mask64));
+            }
+            preds.push(DictKeyPred::Wide(&wide_words));
+
+            for &offset in &[0usize, 1, 5, 7, 8, 13] {
+                for &len in &[0usize, 1, 7, 31, 32, 33, 63, 64, 65, 129, 257] {
+                    if offset + len > total {
+                        continue;
+                    }
+                    let nw = len.div_ceil(64);
+                    for &slice in &[
+                        BitPackedSlice::new(&packed),
+                        BitPackedSlice::from_stream(&with_slack, packed.len()),
+                    ] {
+                        for &pred in &preds {
+                            let mut got = vec![0xDEAD_BEEFu64; nw];
+                            eval_bitpacked_dict_keys(
+                                bw, slice, offset, len, dict_len, pred, &mut got,
+                            )
+                            .unwrap();
+                            let mut exp = vec![0u64; nw];
+                            for i in 0..len {
+                                if pred.matches(keys[offset + i]) {
+                                    exp[i / 64] |= 1u64 << (i % 64);
+                                }
+                            }
+                            assert_eq!(
+                                got, exp,
+                                "bw={bw} dict_len={dict_len} off={offset} len={len} pred={pred:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify OOB keys are rejected across all predicate variants (including
+        // `None`, `Single`, `Small16`, `Small64`, `Wide`) even at the last index.
+        let dict_len = 12usize; // 2^4 = 16 > 12 -> bounds check required
+        let mut keys = vec![3u32; 130];
+        keys[100] = 12; // exact OOB
+        let packed = pack_dyn(4, &keys);
+        let wide = [0xFFFFu64];
+        let mut out = vec![0u64; 3];
+        for pred in [
+            DictKeyPred::None,
+            DictKeyPred::Single(3),
+            DictKeyPred::Small16(0x0F0F),
+            DictKeyPred::Small64(0x0F0F),
+            DictKeyPred::Wide(&wide),
+        ] {
+            assert!(
+                eval_bitpacked_dict_keys(
+                    4,
+                    BitPackedSlice::new(&packed),
+                    0,
+                    130,
+                    dict_len,
+                    pred,
+                    &mut out,
+                )
+                .is_err(),
+                "must reject OOB key for {pred:?}"
+            );
         }
     }
 }
