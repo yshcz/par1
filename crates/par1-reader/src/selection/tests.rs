@@ -249,10 +249,14 @@ fn check_window(w: &WindowSelection, model: &[bool]) {
             words,
             len,
             selected: sel,
+            first_set,
+            last_set,
         } => {
             assert_eq!(*len, model.len());
             assert_eq!(*sel, selected);
             assert!(*sel > 0 && *sel < *len);
+            assert_eq!(*first_set, model.iter().position(|&b| b).unwrap());
+            assert_eq!(*last_set, model.iter().rposition(|&b| b).unwrap());
             assert_eq!(words.len(), len.div_ceil(64));
             if !len.is_multiple_of(64) {
                 let tail_mask = (1u64 << (len % 64)) - 1;
@@ -778,7 +782,6 @@ fn mask_slice_last_selected_and_truncate_model() {
                 let actual_end = (off + sub_len).min(len);
                 let sub_bits = &bits[off..actual_end];
                 let exp = sub_bits.iter().rposition(|&x| x);
-                assert_eq!(ms.last_selected_in(off, sub_len), exp);
 
                 let sub = ms.subslice(off, sub_len);
                 assert_eq!(sub.last_selected_row(), exp);

@@ -384,6 +384,10 @@ fn select_dict_to<S: Source + ?Sized>(
 
     while mask_pos < total {
         let rem = total - mask_pos;
+        if dst_pos == dst.len() {
+            indices.skip(rem)?;
+            break;
+        }
         let Some(run) = indices.next_run(rem)? else {
             return Err(eof(total));
         };
@@ -391,7 +395,11 @@ fn select_dict_to<S: Source + ?Sized>(
         debug_assert!(run_len <= rem);
         match run {
             Run::Rle { value, len } => {
-                let sel_in_run = mask.count_range(mask_pos, len);
+                let sel_in_run = if mask_pos == 0 && len == total {
+                    dst.len()
+                } else {
+                    mask.count_range(mask_pos, len)
+                };
                 if sel_in_run > 0 {
                     let v = dict.get(value)?;
                     dst[dst_pos..dst_pos + sel_in_run].fill(MaybeUninit::new(v));
@@ -430,19 +438,30 @@ fn select_dict_to<S: Source + ?Sized>(
 /// Appends the values selected by the `len` bits starting at `mask_bit_offset`
 /// in `mask_words` from the next `len` dense indices of `indices` to `out`,
 /// returning the number of selected values appended.
+///
+/// When `known_selected` is `Some(k)`, skips the upfront `WordMask::count_range`
+/// scan (caller guarantees `k` equals the exact popcount of `mask_words` over
+/// `mask_bit_offset..mask_bit_offset + len`).
 pub(super) fn select_dict_dense_with<S: Source + ?Sized>(
     indices: &mut HybridDecoder<'_>,
     dict: &S,
     mask_words: &[u64],
     mask_bit_offset: usize,
     len: usize,
+    known_selected: Option<usize>,
     out: &mut Vec<S::Out>,
 ) -> Result<usize> {
     let mask = WordMask::try_new(mask_words, mask_bit_offset, len)?;
     if len == 0 {
         return Ok(0);
     }
-    let selected = mask.count_range(0, len);
+    let selected = match known_selected {
+        Some(k) => {
+            debug_assert_eq!(k, mask.count_range(0, len));
+            k
+        }
+        None => mask.count_range(0, len),
+    };
     if selected == 0 {
         indices.skip(len)?;
         return Ok(0);
@@ -475,5 +494,27 @@ pub fn select_dict_dense<T: Copy>(
     len: usize,
     out: &mut Vec<T>,
 ) -> Result<usize> {
-    select_dict_dense_with(indices, dict, mask_words, mask_bit_offset, len, out)
+    select_dict_dense_with(indices, dict, mask_words, mask_bit_offset, len, None, out)
+}
+
+/// Like [`select_dict_dense`], skipping the upfront popcount scan when the
+/// caller already knows `known_selected`.
+pub fn select_dict_dense_counted<T: Copy>(
+    indices: &mut HybridDecoder<'_>,
+    dict: &[T],
+    mask_words: &[u64],
+    mask_bit_offset: usize,
+    len: usize,
+    known_selected: Option<usize>,
+    out: &mut Vec<T>,
+) -> Result<usize> {
+    select_dict_dense_with(
+        indices,
+        dict,
+        mask_words,
+        mask_bit_offset,
+        len,
+        known_selected,
+        out,
+    )
 }

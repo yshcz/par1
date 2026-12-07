@@ -39,7 +39,7 @@ mod select;
 mod tests;
 
 pub use bytes::{OffsetDictionary, decode_dict_bytes, gather_bytes};
-pub use select::select_dict_dense;
+pub use select::{select_dict_dense, select_dict_dense_counted};
 
 /// Indices unpacked at a time from a bit-packed run.
 const BLOCK: usize = 256;
@@ -659,16 +659,51 @@ pub fn select_dict_views_dense(
     len: usize,
     out: &mut Vec<u128>,
 ) -> Result<usize> {
+    select_dict_views_dense_counted(
+        indices,
+        dict,
+        shift,
+        mask_words,
+        mask_bit_offset,
+        len,
+        None,
+        out,
+    )
+}
+
+/// Like [`select_dict_views_dense`], skipping the upfront popcount scan when
+/// the caller already knows `known_selected`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "kernel mirror of select_dict_views_dense with optional precomputed count"
+)]
+pub fn select_dict_views_dense_counted(
+    indices: &mut HybridDecoder<'_>,
+    dict: &ViewDictionary,
+    shift: u32,
+    mask_words: &[u64],
+    mask_bit_offset: usize,
+    len: usize,
+    known_selected: Option<usize>,
+    out: &mut Vec<u128>,
+) -> Result<usize> {
     match unshifted(dict, shift) {
-        Some(views) => {
-            select::select_dict_dense_with(indices, views, mask_words, mask_bit_offset, len, out)
-        }
+        Some(views) => select::select_dict_dense_with(
+            indices,
+            views,
+            mask_words,
+            mask_bit_offset,
+            len,
+            known_selected,
+            out,
+        ),
         None => select::select_dict_dense_with(
             indices,
             &Shifted::new(dict, shift)?,
             mask_words,
             mask_bit_offset,
             len,
+            known_selected,
             out,
         ),
     }

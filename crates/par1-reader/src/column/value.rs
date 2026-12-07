@@ -1023,7 +1023,14 @@ unsafe fn select_dict_runs_nullable_bmi2<T: Copy + Default>(
     ctx: &mut SelectCtx<'_, '_>,
     indices: &mut HybridDecoder<'_>,
     out: &mut Vec<T>,
-    select_dense: impl FnMut(&mut HybridDecoder<'_>, &[u64], usize, usize, &mut Vec<T>) -> Result<usize>,
+    select_dense: impl FnMut(
+        &mut HybridDecoder<'_>,
+        &[u64],
+        usize,
+        usize,
+        Option<usize>,
+        &mut Vec<T>,
+    ) -> Result<usize>,
 ) -> Result<usize> {
     select_dict_runs_nullable_with(ctx, indices, out, select_dense, |sel, valid| {
         std::arch::x86_64::_pext_u64(sel, valid)
@@ -1043,20 +1050,43 @@ fn select_dict_runs_nullable_with<T: Copy + Default>(
         &[u64],
         usize,
         usize,
+        Option<usize>,
         &mut Vec<T>,
     ) -> Result<usize>,
     mut compress: impl FnMut(u64, u64) -> u64,
 ) -> Result<usize> {
     let total = ctx.sel.len();
-    let mut pos = 0usize;
-    while pos < total {
+    let Some(bounds) = ctx.sel.selected_bounds() else {
+        if total > 0 {
+            let valid = ctx.levels.count_max(total)?;
+            if valid > 0 {
+                indices.skip(valid)?;
+            }
+        }
+        return Ok(total);
+    };
+    if bounds.start > 0 {
+        let valid = ctx.levels.count_max(bounds.start)?;
+        if valid > 0 {
+            indices.skip(valid)?;
+        }
+    }
+    let active_end = bounds.end;
+    let mut pos = bounds.start;
+    while pos < active_end {
         let mut zero_rows = 0usize;
-        while pos + zero_rows < total {
+        while pos + zero_rows < active_end {
             let (w, width) = ctx.sel.word_at(pos + zero_rows);
-            if w != 0 {
+            let take = width.min(active_end - (pos + zero_rows));
+            let bits = if take == 64 {
+                w
+            } else {
+                w & low_bits(take as u32)
+            };
+            if bits != 0 {
                 break;
             }
-            zero_rows += width;
+            zero_rows += take;
         }
         if zero_rows > 0 {
             let valid = ctx.levels.count_max(zero_rows)?;
@@ -1064,19 +1094,21 @@ fn select_dict_runs_nullable_with<T: Copy + Default>(
                 indices.skip(valid)?;
             }
             pos += zero_rows;
-            if pos >= total {
+            if pos >= active_end {
                 break;
             }
         }
 
-        let rem = total - pos;
+        let rem = active_end - pos;
         let all_valid = ctx.levels.skip_max_runs(rem)?;
         if all_valid > 0 {
+            let known = (pos == bounds.start && all_valid == rem).then_some(ctx.sel.selected());
             let emitted = select_dense(
                 indices,
                 ctx.sel.words(),
                 ctx.sel.bit_offset() + pos,
                 all_valid,
+                known,
                 out,
             )?;
             if emitted > 0 {
@@ -1086,10 +1118,12 @@ fn select_dict_runs_nullable_with<T: Copy + Default>(
             continue;
         }
 
-        let (w, width) = ctx.sel.word_at(pos);
+        let (raw_w, raw_width) = ctx.sel.word_at(pos);
+        let width = raw_width.min(rem);
+        let full_mask = low_bits(width as u32);
+        let w = raw_w & full_mask;
         ctx.scratch.truncate(0);
         let nulls = ctx.levels.decode_validity(width, ctx.scratch)?;
-        let full_mask = low_bits(width as u32);
         let v_word = if nulls == 0 {
             full_mask
         } else if nulls == width {
@@ -1110,7 +1144,7 @@ fn select_dict_runs_nullable_with<T: Copy + Default>(
             continue;
         }
         if v_word == full_mask {
-            let emitted = select_dense(indices, &[w], 0, width, out)?;
+            let emitted = select_dense(indices, &[w], 0, width, Some(sel_total), out)?;
             debug_assert_eq!(emitted, sel_total);
             ctx.batch.valid(emitted);
             pos += width;
@@ -1119,7 +1153,14 @@ fn select_dict_runs_nullable_with<T: Copy + Default>(
 
         let dense_mask = compress(w, v_word);
         let start = out.len();
-        let k_valid = select_dense(indices, &[dense_mask], 0, valid, out)?;
+        let k_valid = select_dense(
+            indices,
+            &[dense_mask],
+            0,
+            valid,
+            Some(sel_valid.count_ones() as usize),
+            out,
+        )?;
         debug_assert_eq!(k_valid, sel_valid.count_ones() as usize);
         if k_valid == sel_total {
             ctx.batch.valid(sel_total);
@@ -1151,18 +1192,26 @@ fn select_dict_runs_nullable_with<T: Copy + Default>(
         }
         pos += width;
     }
+    let tail = total - active_end;
+    if tail > 0 {
+        let valid = ctx.levels.count_max(tail)?;
+        if valid > 0 {
+            indices.skip(valid)?;
+        }
+    }
     Ok(total)
 }
 
 /// Run-native dictionary selection driver for decoders that gather fixed-width
 /// or view values directly through a `par1_kernel` dense selector
-/// (`select_dict_dense` / `select_dict_views_dense`) without stopping
-/// mid-window.
+/// (`select_dict_dense_counted` / `select_dict_views_dense_counted`) without
+/// stopping mid-window.
 ///
+/// - Uses cached `ctx.sel.selected_bounds()` to skip leading and trailing
+///   unselected ranges via `HybridDecoder::skip` without scanning mask words.
 /// - Non-nullable columns and all-valid definition-level RLE spans are passed
-///   whole to `select_dense`, avoiding chunking and unselected-key unpacking.
-/// - All-zero selection words are skipped via `LevelDecoder::count_max` +
-///   `HybridDecoder::skip`.
+///   whole to `select_dense` with precomputed selection counts, avoiding
+///   redundant `WordMask::count_range` passes.
 /// - Mixed-null words compress selected valid rows into dense-index masks and
 ///   scatter gathered values backward in-place with `T::default()` at null
 ///   slots.
@@ -1175,16 +1224,38 @@ pub(super) fn select_dict_runs<T: Copy + Default>(
         &[u64],
         usize,
         usize,
+        Option<usize>,
         &mut Vec<T>,
     ) -> Result<usize>,
 ) -> Result<usize> {
     let total = ctx.sel.len();
-    reserve(out, ctx.sel.selected())?;
+    let total_selected = ctx.sel.selected();
+    reserve(out, total_selected)?;
 
     if !ctx.nullable {
-        let emitted = select_dense(indices, ctx.sel.words(), ctx.sel.bit_offset(), total, out)?;
+        let Some(bounds) = ctx.sel.selected_bounds() else {
+            if total > 0 {
+                indices.skip(total)?;
+            }
+            return Ok(total);
+        };
+        if bounds.start > 0 {
+            indices.skip(bounds.start)?;
+        }
+        let emitted = select_dense(
+            indices,
+            ctx.sel.words(),
+            ctx.sel.bit_offset() + bounds.start,
+            bounds.len(),
+            Some(total_selected),
+            out,
+        )?;
         if emitted > 0 {
             ctx.batch.valid(emitted);
+        }
+        let tail = total - bounds.end;
+        if tail > 0 {
+            indices.skip(tail)?;
         }
         return Ok(total);
     }

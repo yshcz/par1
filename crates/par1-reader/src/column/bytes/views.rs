@@ -9,7 +9,7 @@ use par1_format::types::Encoding;
 use par1_ir::buffer::SharedBuffer;
 use par1_ir::column::{ColumnData, IrColumn, IrNulls, Values as Storage};
 use par1_kernel::dict::gather::{
-    ViewDictionary, decode_dict_views, decode_dict_views_spaced, select_dict_views_dense,
+    ViewDictionary, decode_dict_views, decode_dict_views_spaced, select_dict_views_dense_counted,
 };
 use par1_kernel::plain::decode_bytes::{check_truncated_plain_utf8, decode_views_long, view_of};
 use par1_kernel::rle::HybridDecoder;
@@ -859,8 +859,10 @@ impl ValueDecoder for Views {
                     ctx,
                     indices,
                     &mut self.views,
-                    |idx, words, off, len, out| {
-                        select_dict_views_dense(idx, dict, shift, words, off, len, out)
+                    |idx, words, off, len, known, out| {
+                        select_dict_views_dense_counted(
+                            idx, dict, shift, words, off, len, known, out,
+                        )
                     },
                 )?
             }

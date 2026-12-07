@@ -20,7 +20,7 @@ use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
 use par1_kernel::delta::DeltaByteArrayDecoder;
 use par1_kernel::dict::gather::{
-    decode_dict, decode_dict_fixed, decode_dict_spaced, select_dict_dense,
+    decode_dict, decode_dict_fixed, decode_dict_spaced, select_dict_dense_counted,
 };
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::PlainValue;
@@ -1568,8 +1568,8 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                         Ok(())
                     })?
                 } else {
-                    select_dict_runs(ctx, indices, out, |idx, words, off, len, out| {
-                        select_dict_dense(idx, dict_values, words, off, len, out)
+                    select_dict_runs(ctx, indices, out, |idx, words, off, len, known, out| {
+                        select_dict_dense_counted(idx, dict_values, words, off, len, known, out)
                     })?
                 };
                 Ok(SelectPage::Handled { consumed_rows })

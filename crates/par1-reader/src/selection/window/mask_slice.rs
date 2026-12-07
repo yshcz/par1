@@ -18,6 +18,10 @@ pub(crate) struct MaskSlice<'a> {
     pub(super) bit_offset: usize,
     pub(super) len: usize,
     pub(super) selected: usize,
+    /// Slice-local lowest set bit index (valid iff `selected > 0`).
+    pub(super) first_set: usize,
+    /// Slice-local highest set bit index (valid iff `selected > 0`).
+    pub(super) last_set: usize,
 }
 
 impl<'a> MaskSlice<'a> {
@@ -91,32 +95,91 @@ impl<'a> MaskSlice<'a> {
     }
 
     /// Returns the subslice covering `offset..offset + len` (clamped).
+    ///
+    /// Uses cached `first_set..=last_set` bounds for O(1) identity, disjoint,
+    /// and enclosing subslices without scanning words, and narrows partial
+    /// overlaps strictly to `[first_set, last_set]`.
+    #[inline]
     pub(crate) fn subslice(&self, offset: usize, len: usize) -> Self {
         let start = offset.min(self.len);
         let actual_len = len.min(self.len - start);
-        if actual_len == 0 {
+        if actual_len == 0 || self.selected == 0 {
             return Self {
                 words: self.words,
                 bit_offset: self.bit_offset + start,
-                len: 0,
+                len: actual_len,
                 selected: 0,
+                first_set: 0,
+                last_set: 0,
             };
         }
-        let mut s = Self {
+        if start == 0 && actual_len == self.len {
+            return *self;
+        }
+        let end = start + actual_len;
+        if end <= self.first_set || start > self.last_set {
+            return Self {
+                words: self.words,
+                bit_offset: self.bit_offset + start,
+                len: actual_len,
+                selected: 0,
+                first_set: 0,
+                last_set: 0,
+            };
+        }
+        if start <= self.first_set && end > self.last_set {
+            return Self {
+                words: self.words,
+                bit_offset: self.bit_offset + start,
+                len: actual_len,
+                selected: self.selected,
+                first_set: self.first_set - start,
+                last_set: self.last_set - start,
+            };
+        }
+        let s = Self {
             words: self.words,
             bit_offset: self.bit_offset + start,
             len: actual_len,
             selected: 0,
+            first_set: 0,
+            last_set: 0,
         };
+        let lo = self.first_set.saturating_sub(start);
+        let hi = (self.last_set + 1 - start).min(actual_len);
         let mut count = 0usize;
-        let mut pos = 0usize;
-        while pos < actual_len {
-            let (w, width) = s.word_at(pos);
-            count += w.count_ones() as usize;
-            pos += width;
+        let mut first = usize::MAX;
+        let mut last = 0usize;
+        let mut pos = lo;
+        while pos < hi {
+            let (raw, width) = s.word_at(pos);
+            let take = width.min(hi - pos);
+            let w = if take == 64 {
+                raw
+            } else {
+                raw & tail_mask(take)
+            };
+            if w != 0 {
+                count += w.count_ones() as usize;
+                if first == usize::MAX {
+                    first = pos + w.trailing_zeros() as usize;
+                }
+                last = pos + (63 - w.leading_zeros() as usize);
+            }
+            pos += take;
         }
-        s.selected = count;
-        s
+        Self {
+            selected: count,
+            first_set: if count > 0 { first } else { 0 },
+            last_set: if count > 0 { last } else { 0 },
+            ..s
+        }
+    }
+
+    /// Index of the last selected row in `0..self.len`, or `None` if empty.
+    #[inline]
+    pub(crate) fn last_selected_row(&self) -> Option<usize> {
+        (self.selected > 0).then_some(self.last_set)
     }
 
     /// Index of the last selected row in `offset..offset + len` (clamped),
@@ -139,15 +202,6 @@ impl<'a> MaskSlice<'a> {
         None
     }
 
-    /// Index of the last selected row in `0..self.len`, or `None` if empty.
-    #[inline]
-    pub(crate) fn last_selected_row(&self) -> Option<usize> {
-        if self.selected == 0 {
-            return None;
-        }
-        self.last_selected_in(0, self.len)
-    }
-
     /// Truncates this slice to `new_len` rows when every bit in
     /// `new_len..self.len` is known to be zero, avoiding a recount.
     #[inline]
@@ -162,24 +216,9 @@ impl<'a> MaskSlice<'a> {
 
     /// Tightest range `first..last + 1` enclosing all selected rows in this
     /// slice, or `None` if empty.
+    #[inline]
     pub(crate) fn selected_bounds(&self) -> Option<Range<usize>> {
-        if self.selected == 0 {
-            return None;
-        }
-        let mut first = None;
-        let mut last = 0usize;
-        let mut pos = 0usize;
-        while pos < self.len {
-            let (w, width) = self.word_at(pos);
-            if w != 0 {
-                if first.is_none() {
-                    first = Some(pos + w.trailing_zeros() as usize);
-                }
-                last = pos + (64 - w.leading_zeros() as usize);
-            }
-            pos += width;
-        }
-        first.map(|s| s..last)
+        (self.selected > 0).then(|| self.first_set..self.last_set + 1)
     }
 
     /// Returns the shortest prefix length containing `max_selected` selected
@@ -210,11 +249,24 @@ impl<'a> MaskSlice<'a> {
     }
 
     /// Returns whether any bit in `offset..offset + len` (clamped) is set,
-    /// short-circuiting on the first non-zero word without counting all bits.
+    /// short-circuiting on cached bounds or the first non-zero word without
+    /// counting all bits.
     #[inline]
     pub(crate) fn any_in(&self, offset: usize, len: usize) -> bool {
         let start = offset.min(self.len);
         let actual_len = len.min(self.len - start);
+        if actual_len == 0 || self.selected == 0 {
+            return false;
+        }
+        let end = start + actual_len;
+        if end <= self.first_set || start > self.last_set {
+            return false;
+        }
+        if (start <= self.first_set && self.first_set < end)
+            || (start <= self.last_set && self.last_set < end)
+        {
+            return true;
+        }
         let mut pos = 0usize;
         while pos < actual_len {
             let (w, width) = self.word_at(start + pos);
@@ -236,14 +288,35 @@ impl<'a> MaskSlice<'a> {
     pub(crate) fn runs_in(&self, offset: usize, len: usize) -> MaskSliceRuns<'a> {
         let start = offset.min(self.len);
         let actual_len = len.min(self.len - start);
+        if actual_len == 0
+            || self.selected == 0
+            || start + actual_len <= self.first_set
+            || start > self.last_set
+        {
+            return MaskSliceRuns {
+                slice: Self {
+                    words: self.words,
+                    bit_offset: self.bit_offset + start,
+                    len: 0,
+                    selected: 0,
+                    first_set: 0,
+                    last_set: 0,
+                },
+                pos: 0,
+            };
+        }
+        let pos = self.first_set.saturating_sub(start);
+        let eff_len = (self.last_set + 1 - start).min(actual_len);
         MaskSliceRuns {
             slice: Self {
                 words: self.words,
                 bit_offset: self.bit_offset + start,
-                len: actual_len,
+                len: eff_len,
                 selected: 0,
+                first_set: 0,
+                last_set: 0,
             },
-            pos: 0,
+            pos,
         }
     }
 
@@ -251,9 +324,18 @@ impl<'a> MaskSlice<'a> {
     /// slice-local coordinates (`0..self.len`).
     #[inline]
     pub(crate) fn iter_runs(&self) -> MaskSliceRuns<'a> {
+        if self.selected == 0 {
+            return MaskSliceRuns {
+                slice: Self { len: 0, ..*self },
+                pos: 0,
+            };
+        }
         MaskSliceRuns {
-            slice: *self,
-            pos: 0,
+            slice: Self {
+                len: self.last_set + 1,
+                ..*self
+            },
+            pos: self.first_set,
         }
     }
 
