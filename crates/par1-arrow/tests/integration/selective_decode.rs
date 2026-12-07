@@ -1890,7 +1890,7 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
 }
 
 /// Multi-filter conjunctions decode trailing filter columns selectively once
-/// earlier filters narrow the window, keeping `LiveColumn::Selected` columns
+/// earlier filters narrow the window, keeping `WindowColumn::Selected` columns
 /// aligned across `Column`, `ColumnEval`, and `Batch` filters and skipping
 /// untouched pages on trailing columns without decompressing them.
 #[test]
@@ -2000,7 +2000,7 @@ fn multi_filter_selected_aware_execution_matches_reference_and_skips_pages() {
     let file = write_par1(&[batch], props);
 
     // 1. Q22-style 3-filter conjunction in Fixed order:
-    //    `phrase <> ''` (PlainEvalMode::Select -> LiveColumn::Selected)
+    //    `phrase <> ''` (PlainEvalMode::Select -> WindowColumn::Selected)
     //    -> `title LIKE '%Google%'` (Selected-aware ColumnEval, keeps Selected)
     //    -> `url NOT LIKE '%google%'` (Selected-aware ColumnEval, skips untouched pages).
     let proj = Projection::Names(vec![
@@ -2430,5 +2430,120 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
     assert_eq!(
         rep_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
         1
+    );
+}
+
+#[test]
+fn dense_selective_dict_views_keep_shared_buffer_while_sparse_compacts() {
+    let n = 4096usize;
+    let pad = "d".repeat(120);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k_dense", DataType::Int32, false),
+        Field::new("k_sparse", DataType::Int32, false),
+        Field::new("text", DataType::Utf8View, false),
+    ]));
+    // 50% dense scattered filter vs 2% sparse scattered filter over a
+    // dictionary-encoded Utf8View column with 2048 distinct ~135B strings
+    // (~280 KiB dictionary buffer) where a single batch uses < 75% of the dict.
+    let k_dense: Int32Array = (0..n as i32).map(|i| i % 2).collect();
+    let k_sparse: Int32Array = (0..n as i32).map(|i| i % 50).collect();
+    let text: StringViewArray = (0..n)
+        .map(|i| Some(format!("dict-val-{:04}-{pad}", i % 2048)))
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(k_dense), Arc::new(k_sparse), Arc::new(text)],
+    )
+    .unwrap();
+
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(true)
+        .set_dictionary_page_size_limit(2 << 20)
+        .set_data_page_size_limit(2 << 20)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let file = write_par1(&[batch], props);
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let proj = Projection::Names(vec!["text".into()]);
+
+    // Dense (50% across 2048-row batches): output batches must share the exact
+    // same dictionary buffer pointer without compacting/copying per batch.
+    let dense_filter = Filter::Column {
+        target: ColumnTarget::Name("k_dense".into()),
+        predicate: ColumnPredicate::Eq(ScalarValue::Int32(0)),
+        null_allowed: false,
+    };
+    let dense_expected = evaluate_file(
+        &file,
+        &meta,
+        &ReferenceQuery::new()
+            .with_projection(proj.clone())
+            .with_filter(dense_filter.clone()),
+    )
+    .unwrap();
+    let dense_dec = FileDecoderBuilder::new(meta.clone())
+        .with_projection(proj.clone())
+        .with_filter(dense_filter)
+        .with_batch_size(2048)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .build()
+        .unwrap();
+    let dense_got = drive_decoder(dense_dec, &file);
+    assert_batches_eq_exact(&dense_got, &dense_expected.batches, "dense-dict-50%");
+    assert!(dense_got.len() >= 2);
+    let ptrs: Vec<*const u8> = dense_got
+        .iter()
+        .map(|b| {
+            let v = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap();
+            assert_eq!(v.data_buffers().len(), 1);
+            v.data_buffers()[0].as_ptr()
+        })
+        .collect();
+    assert!(
+        ptrs.windows(2).all(|w| w[0] == w[1]),
+        "dense selective dictionary batches must keep the shared dictionary buffer without per-batch compaction"
+    );
+
+    // Sparse (2%): output buffers must compact tightly instead of pinning the
+    // ~280 KiB dictionary page.
+    let sparse_filter = Filter::Column {
+        target: ColumnTarget::Name("k_sparse".into()),
+        predicate: ColumnPredicate::Eq(ScalarValue::Int32(0)),
+        null_allowed: false,
+    };
+    let sparse_expected = evaluate_file(
+        &file,
+        &meta,
+        &ReferenceQuery::new()
+            .with_projection(proj.clone())
+            .with_filter(sparse_filter.clone()),
+    )
+    .unwrap();
+    let sparse_dec = FileDecoderBuilder::new(meta)
+        .with_projection(proj)
+        .with_filter(sparse_filter)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .build()
+        .unwrap();
+    let sparse_got = drive_decoder(sparse_dec, &file);
+    assert_batches_eq_exact(&sparse_got, &sparse_expected.batches, "sparse-dict-2%");
+    let sparse_buf_bytes: usize = sparse_got
+        .iter()
+        .map(|b| {
+            let v = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap();
+            v.data_buffers().iter().map(|buf| buf.len()).sum::<usize>()
+        })
+        .sum();
+    assert!(
+        sparse_buf_bytes < 32 << 10,
+        "sparse 2% dict selection must compact instead of pinning ~280 KiB dict: got {sparse_buf_bytes}B"
     );
 }

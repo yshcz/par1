@@ -1,29 +1,319 @@
-//! Selective scans over PLAIN (materialized or streamed) and DELTA byte-array
-//! pages.
+//! Selective byte-array page scanners for `PLAIN` and `DELTA` encodings.
+//!
+//! Walks only the selected runs of a [`MaskSlice`] over either a materialized
+//! `SliceSource` or a streaming `StreamSource`, skipping unselected gaps
+//! without decoding or UTF-8-checking rejected strings. All `PLAIN` output
+//! modes (`DirectPack`, `ZeroCopy`, and byte-bounded `Offsets`) share one
+//! monomorphized `PlainSelectSink` driver (`CAN_STOP` compiles away level
+//! snapshotting on non-stopping sinks).
+//!
+//! For strict UTF-8 columns, contiguous selected runs validate in bulk via
+//! Conditional-NUL boundary isolation while scattered short runs stage into an
+//! L1-resident [`StagedUtf8`] scratch buffer before calling SIMD validation.
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::levels::LevelDecoder;
-use par1_kernel::utf8::validate_run;
+use par1_kernel::plain::decode_bytes::{decode_views_available, view_of};
 
 use super::super::page::{DecompressingPage, Pages};
 use super::super::value::{Batch, ByteValues, DictEmit};
 use super::page_supply;
-use super::plain_source::{PlainSource, SliceSource, StreamSource, ensure_with_utf8};
-use super::utf8_run::{Utf8Run, invalid_utf8};
+use super::plain_source::{PlainSource, SliceSource, StreamSource};
+use super::utf8_run::StagedUtf8;
 use super::views::Views;
 use crate::selection::MaskSlice;
 
+/// Reads the next PLAIN `(val_start, val_end)` byte range starting at `p`,
+/// ensuring bytes exist in `source`.
+#[inline(always)]
+fn next_plain_range<S: PlainSource>(source: &mut S, p: usize) -> Result<(usize, usize)> {
+    let val_start = p.checked_add(4).ok_or_else(|| {
+        ParquetError::EOF("PLAIN byte array truncated in length prefix".to_string())
+    })?;
+    if !source.ensure(val_start)? {
+        return Err(ParquetError::EOF(
+            "PLAIN byte array truncated in length prefix".to_string(),
+        ));
+    }
+    let avail = source.avail();
+    let len = u32::from_le_bytes([avail[p], avail[p + 1], avail[p + 2], avail[p + 3]]) as usize;
+    let val_end = val_start.checked_add(len).ok_or_else(|| {
+        ParquetError::EOF("PLAIN byte array value extends past end of page".to_string())
+    })?;
+    if !source.ensure(val_end)? {
+        return Err(ParquetError::EOF(
+            "PLAIN byte array value extends past end of page".to_string(),
+        ));
+    }
+    Ok((val_start, val_end))
+}
+
+/// Skips `gap` unselected rows in `levels` and `source`.
+#[inline]
+fn skip_gap<S: PlainSource>(
+    nullable: bool,
+    levels: &mut LevelDecoder<'_>,
+    source: &mut S,
+    pos: &mut usize,
+    gap: usize,
+) -> Result<()> {
+    if gap == 0 {
+        return Ok(());
+    }
+    let skip_vals = if nullable {
+        levels.count_max(gap)?
+    } else {
+        gap
+    };
+    if skip_vals > 0 {
+        source.skip_values(pos, skip_vals)?;
+    }
+    Ok(())
+}
+
+/// Rewinds `levels` to `saved` advanced by `advance` rows after an early stop.
+#[inline]
+fn rewind_levels<'a>(
+    levels: &mut LevelDecoder<'a>,
+    saved: Option<LevelDecoder<'a>>,
+    advance: usize,
+) -> Result<()> {
+    if let Some(mut lv) = saved {
+        if advance > 0 {
+            lv.skip(advance)?;
+        }
+        *levels = lv;
+    }
+    Ok(())
+}
+
+/// Output sink driven by [`select_plain_with_sink`].
+///
+/// Sinks with `CAN_STOP == false` compile away level-decoder snapshotting and
+/// per-row stop tracking in the shared run loop.
+trait PlainSelectSink {
+    const CAN_STOP: bool;
+
+    /// Emits `count` consecutive valid rows, returning `Some(k)` if stopped at
+    /// row `k < count` (only possible when `CAN_STOP` is true).
+    fn emit_valid_run<S: PlainSource>(
+        &mut self,
+        source: &mut S,
+        pos: &mut usize,
+        count: usize,
+        batch: &mut Batch,
+    ) -> Result<Option<usize>>;
+
+    /// Emits `count` consecutive null rows, returning `Some(k)` if stopped at
+    /// row `k < count` (only possible when `CAN_STOP` is true).
+    fn emit_null_run(&mut self, count: usize, batch: &mut Batch) -> Result<Option<usize>>;
+
+    /// Emits one null row in a mixed-validity 64-row chunk.
+    fn emit_null(&mut self) -> Result<DictEmit>;
+
+    /// Emits one valid row from `source` at `*pos` in a mixed-validity chunk.
+    fn emit_valid_one<S: PlainSource>(
+        &mut self,
+        source: &mut S,
+        pos: &mut usize,
+    ) -> Result<DictEmit>;
+}
+
+/// Shared run-driven `PLAIN` `BYTE_ARRAY` selective scan over any
+/// [`PlainSource`] and [`PlainSelectSink`].
+#[expect(clippy::too_many_arguments, reason = "shared selective scan state")]
+fn select_plain_with_sink<S: PlainSource, K: PlainSelectSink>(
+    nullable: bool,
+    levels: &mut LevelDecoder<'_>,
+    source: &mut S,
+    pos: &mut usize,
+    sel: &MaskSlice<'_>,
+    scratch: &mut BitBufferBuilder,
+    batch: &mut Batch,
+    sink: &mut K,
+) -> Result<usize> {
+    let total = sel.len();
+    let mut row_pos = 0usize;
+
+    for run in sel.runs_in(0, total) {
+        if run.start > row_pos {
+            skip_gap(nullable, levels, source, pos, run.start - row_pos)?;
+        }
+        let run_len = run.end - run.start;
+        if !nullable {
+            if let Some(stop_at) = sink.emit_valid_run(source, pos, run_len, batch)? {
+                return Ok(run.start + stop_at);
+            }
+            row_pos = run.end;
+            continue;
+        }
+
+        let mut run_row = run.start;
+        while run_row < run.end {
+            let rem = run.end - run_row;
+            let saved_levels = K::CAN_STOP.then(|| levels.clone());
+            let all_valid = levels.skip_max_runs(rem)?;
+            if all_valid > 0 {
+                if let Some(stop_at) = sink.emit_valid_run(source, pos, all_valid, batch)? {
+                    rewind_levels(levels, saved_levels, stop_at)?;
+                    return Ok(run_row + stop_at);
+                }
+                run_row += all_valid;
+                continue;
+            }
+
+            let chunk_rows = rem.min(64);
+            scratch.truncate(0);
+            let nulls = levels.decode_validity(chunk_rows, scratch)?;
+            if nulls == chunk_rows {
+                if let Some(stop_at) = sink.emit_null_run(chunk_rows, batch)? {
+                    rewind_levels(levels, saved_levels, stop_at)?;
+                    return Ok(run_row + stop_at);
+                }
+                run_row += chunk_rows;
+                continue;
+            }
+            if nulls == 0 {
+                if let Some(stop_at) = sink.emit_valid_run(source, pos, chunk_rows, batch)? {
+                    rewind_levels(levels, saved_levels, stop_at)?;
+                    return Ok(run_row + stop_at);
+                }
+                run_row += chunk_rows;
+                continue;
+            }
+
+            let v_word = read_u64_le(scratch.as_slice(), 0) & low_bits(chunk_rows as u32);
+            if K::CAN_STOP {
+                let mut out_valid_word = 0u64;
+                let mut out_count = 0usize;
+                let mut stopped_at: Option<usize> = None;
+                for i in 0..chunk_rows {
+                    if ((v_word >> i) & 1) == 0 {
+                        if matches!(sink.emit_null()?, DictEmit::Stop) {
+                            stopped_at = Some(i);
+                            break;
+                        }
+                        out_count += 1;
+                    } else {
+                        match sink.emit_valid_one(source, pos)? {
+                            DictEmit::Continue => {
+                                out_valid_word |= 1u64 << out_count;
+                                out_count += 1;
+                            }
+                            DictEmit::Stop => {
+                                stopped_at = Some(i);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if out_count > 0 {
+                    batch.append_word(out_valid_word, out_count);
+                }
+                if let Some(stop_bit) = stopped_at {
+                    rewind_levels(levels, saved_levels, stop_bit)?;
+                    return Ok(run_row + stop_bit);
+                }
+            } else {
+                for i in 0..chunk_rows {
+                    if ((v_word >> i) & 1) == 0 {
+                        let _ = sink.emit_null()?;
+                    } else {
+                        let _ = sink.emit_valid_one(source, pos)?;
+                    }
+                }
+                batch.append_word(v_word, chunk_rows);
+            }
+            run_row += chunk_rows;
+        }
+        row_pos = run.end;
+    }
+
+    if row_pos < total {
+        skip_gap(nullable, levels, source, pos, total - row_pos)?;
+    }
+    Ok(total)
+}
+
+struct EmitSink<'a, E> {
+    validate_utf8: bool,
+    staged: &'a mut StagedUtf8,
+    emit: E,
+}
+
+impl<E: FnMut(Option<(usize, &[u8])>) -> Result<DictEmit>> PlainSelectSink for EmitSink<'_, E> {
+    const CAN_STOP: bool = true;
+
+    #[inline]
+    fn emit_valid_run<S: PlainSource>(
+        &mut self,
+        source: &mut S,
+        pos: &mut usize,
+        count: usize,
+        batch: &mut Batch,
+    ) -> Result<Option<usize>> {
+        for i in 0..count {
+            if matches!(self.emit_valid_one(source, pos)?, DictEmit::Stop) {
+                if i > 0 {
+                    batch.valid(i);
+                }
+                return Ok(Some(i));
+            }
+        }
+        batch.valid(count);
+        Ok(None)
+    }
+
+    #[inline]
+    fn emit_null_run(&mut self, count: usize, batch: &mut Batch) -> Result<Option<usize>> {
+        for i in 0..count {
+            if matches!(self.emit_null()?, DictEmit::Stop) {
+                if i > 0 {
+                    batch.null(i);
+                }
+                return Ok(Some(i));
+            }
+        }
+        batch.null(count);
+        Ok(None)
+    }
+
+    #[inline(always)]
+    fn emit_null(&mut self) -> Result<DictEmit> {
+        (self.emit)(None)
+    }
+
+    #[inline(always)]
+    fn emit_valid_one<S: PlainSource>(
+        &mut self,
+        source: &mut S,
+        pos: &mut usize,
+    ) -> Result<DictEmit> {
+        let (val_start, val_end) = next_plain_range(source, *pos)?;
+        let avail = source.avail();
+        let slice = &avail[val_start..val_end];
+        let action = (self.emit)(Some((val_start, slice)))?;
+        if matches!(action, DictEmit::Continue) {
+            if self.validate_utf8 {
+                self.staged.push(slice)?;
+            }
+            *pos = val_end;
+        }
+        Ok(action)
+    }
+}
+
 /// `PLAIN` `BYTE_ARRAY` selective scan over any [`PlainSource`]:
-/// - Coalesces consecutive all-zero 64-bit mask words into
-///   [`PlainSource::skip_values`].
-/// - For unselected rows in non-zero words, jumps `pos += 4 + len` without
-///   copying bytes or validating UTF-8.
+/// - Iterates selected runs directly via [`MaskSlice::runs_in`], skipping
+///   unselected gaps via [`PlainSource::skip_values`] without touching or
+///   validating skipped rows.
 /// - Invokes `emit` only for selected rows and rewinds `levels` on
 ///   [`DictEmit::Stop`].
-/// - Validates runs of accepted values when `validate_utf8` is set; ASCII
-///   length prefixes between strings guarantee their internal UTF-8 boundaries.
+/// - Stages scattered non-ASCII accepted values in [`StagedUtf8`] with
+///   Conditional-NUL Boundary Isolation and flushes before returning any
+///   framing, level, decompression, or emit error.
 #[expect(
     clippy::too_many_arguments,
     reason = "shared PLAIN byte-array selective scan reusing chunk scratch"
@@ -39,22 +329,20 @@ pub(super) fn select_plain_bytes_from<S: PlainSource>(
     batch: &mut Batch,
     emit: impl FnMut(Option<(usize, &[u8])>) -> Result<DictEmit>,
 ) -> Result<usize> {
-    let mut pending = Utf8Run::default();
-    let result = select_plain_bytes_inner(
-        nullable,
+    let mut staged = StagedUtf8::new();
+    let mut sink = EmitSink {
         validate_utf8,
-        levels,
-        source,
-        pos,
-        sel,
-        scratch,
-        batch,
-        &mut pending,
+        staged: &mut staged,
         emit,
+    };
+    let result = select_plain_with_sink(
+        nullable, levels, source, pos, sel, scratch, batch, &mut sink,
     );
     // A later framing, level, decompression, or emit error cannot hide an
     // earlier invalid UTF-8 value.
-    pending.flush(source.avail())?;
+    if validate_utf8 {
+        staged.flush()?;
+    }
     result
 }
 
@@ -88,8 +376,261 @@ pub(super) fn select_plain_bytes(
     )
 }
 
-#[expect(clippy::too_many_arguments, reason = "shared selective scan state")]
-fn select_plain_bytes_inner<S: PlainSource>(
+struct DirectPackSink<'a> {
+    validate_utf8: bool,
+    views: &'a mut Views,
+    est: usize,
+    packed_mark: &'a mut usize,
+    staged_inline: &'a mut StagedUtf8,
+}
+
+impl PlainSelectSink for DirectPackSink<'_> {
+    const CAN_STOP: bool = false;
+
+    #[inline]
+    fn emit_valid_run<S: PlainSource>(
+        &mut self,
+        source: &mut S,
+        pos: &mut usize,
+        count: usize,
+        batch: &mut Batch,
+    ) -> Result<Option<usize>> {
+        for _ in 0..count {
+            let _ = self.emit_valid_one(source, pos)?;
+        }
+        batch.valid(count);
+        Ok(None)
+    }
+
+    #[inline]
+    fn emit_null_run(&mut self, count: usize, batch: &mut Batch) -> Result<Option<usize>> {
+        self.views.push_null_views(count)?;
+        batch.null(count);
+        Ok(None)
+    }
+
+    #[inline(always)]
+    fn emit_null(&mut self) -> Result<DictEmit> {
+        self.views.push_null_view()?;
+        Ok(DictEmit::Continue)
+    }
+
+    #[inline(always)]
+    fn emit_valid_one<S: PlainSource>(
+        &mut self,
+        source: &mut S,
+        pos: &mut usize,
+    ) -> Result<DictEmit> {
+        let (val_start, val_end) = next_plain_range(source, *pos)?;
+        let slice = &source.avail()[val_start..val_end];
+        self.views.push_direct_pack_isolated(
+            slice,
+            self.est.max(slice.len()),
+            self.validate_utf8,
+            self.packed_mark,
+            self.staged_inline,
+        )?;
+        *pos = val_end;
+        Ok(DictEmit::Continue)
+    }
+}
+
+/// Run-driven `DirectPack` selective decoder over any [`PlainSource`] using
+/// Conditional-NUL Boundary Isolation bulk UTF-8 validation directly on
+/// `views.packed[packed_mark..]` and [`StagedUtf8`] for non-ASCII inline
+/// (`<= 12B`) strings.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run-driven DirectPack PLAIN selective decode reusing caller state"
+)]
+pub(in super::super) fn select_plain_views_direct_pack_from<S: PlainSource>(
+    nullable: bool,
+    levels: &mut LevelDecoder<'_>,
+    source: &mut S,
+    pos: &mut usize,
+    sel: &MaskSlice<'_>,
+    scratch: &mut BitBufferBuilder,
+    batch: &mut Batch,
+    views: &mut Views,
+    est: usize,
+) -> Result<usize> {
+    let validate_utf8 = views.is_utf8();
+    let mut packed_mark = views.packed_len();
+    let mut staged_inline = StagedUtf8::new();
+    let result = {
+        let mut sink = DirectPackSink {
+            validate_utf8,
+            views,
+            est,
+            packed_mark: &mut packed_mark,
+            staged_inline: &mut staged_inline,
+        };
+        select_plain_with_sink(
+            nullable, levels, source, pos, sel, scratch, batch, &mut sink,
+        )
+    };
+    // Flush any pending inline and packed UTF-8 bytes before returning any
+    // framing, level, decompression, or arena error so invalid UTF-8 keeps
+    // strict precedence.
+    if validate_utf8 {
+        staged_inline.flush()?;
+        views.flush_packed_utf8(&mut packed_mark)?;
+    }
+    result
+}
+
+/// Decodes a dense non-null run of `rem` consecutive views via
+/// [`decode_views_available`] directly over `source`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal bulk zero-copy PLAIN view run decoder"
+)]
+fn decode_views_run_from<S: PlainSource>(
+    source: &mut S,
+    pos: &mut usize,
+    mut rem: usize,
+    validate_utf8: bool,
+    buf_idx: u32,
+    offset_of: &impl Fn(usize) -> usize,
+    views_vec: &mut Vec<u128>,
+    any_long: &mut bool,
+) -> Result<()> {
+    while rem > 0 {
+        if source.avail().len().saturating_sub(*pos) < 4 {
+            let need = pos.checked_add(4).ok_or_else(|| {
+                ParquetError::EOF("PLAIN byte array truncated in length prefix".to_string())
+            })?;
+            if !source.ensure(need)? {
+                return Err(ParquetError::EOF(
+                    "PLAIN byte array truncated in length prefix".to_string(),
+                ));
+            }
+        }
+        let avail = source.avail();
+        let decoded = decode_views_available(
+            &avail[*pos..],
+            rem,
+            validate_utf8,
+            buf_idx,
+            offset_of(*pos),
+            views_vec,
+        )?;
+        *pos += decoded.bytes;
+        *any_long |= decoded.any_long;
+        rem -= decoded.values;
+        if rem == 0 {
+            break;
+        }
+        let Some(abs_need) = pos.checked_add(decoded.next_needed) else {
+            return Err(ParquetError::EOF(
+                "PLAIN byte array value extends past end of page".to_string(),
+            ));
+        };
+        if !source.ensure(abs_need)? {
+            let msg = if decoded.next_needed <= 4 {
+                "PLAIN byte array truncated in length prefix"
+            } else {
+                "PLAIN byte array value extends past end of page"
+            };
+            return Err(ParquetError::EOF(msg.to_string()));
+        }
+    }
+    Ok(())
+}
+
+struct ZeroCopySink<'a, F> {
+    validate_utf8: bool,
+    buf_idx: u32,
+    offset_of: F,
+    views_vec: &'a mut Vec<u128>,
+    any_long: &'a mut bool,
+    staged: &'a mut StagedUtf8,
+}
+
+impl<F: Fn(usize) -> usize> PlainSelectSink for ZeroCopySink<'_, F> {
+    const CAN_STOP: bool = false;
+
+    #[inline]
+    fn emit_valid_run<S: PlainSource>(
+        &mut self,
+        source: &mut S,
+        pos: &mut usize,
+        count: usize,
+        batch: &mut Batch,
+    ) -> Result<Option<usize>> {
+        const BULK_RUN_THRESHOLD: usize = 8;
+        if count >= BULK_RUN_THRESHOLD {
+            if self.validate_utf8 {
+                self.staged.flush()?;
+            }
+            decode_views_run_from(
+                source,
+                pos,
+                count,
+                self.validate_utf8,
+                self.buf_idx,
+                &self.offset_of,
+                self.views_vec,
+                self.any_long,
+            )?;
+        } else {
+            for _ in 0..count {
+                let _ = self.emit_valid_one(source, pos)?;
+            }
+        }
+        batch.valid(count);
+        Ok(None)
+    }
+
+    #[inline]
+    fn emit_null_run(&mut self, count: usize, batch: &mut Batch) -> Result<Option<usize>> {
+        self.views_vec.resize(self.views_vec.len() + count, 0);
+        batch.null(count);
+        Ok(None)
+    }
+
+    #[inline(always)]
+    fn emit_null(&mut self) -> Result<DictEmit> {
+        self.views_vec.push(0);
+        Ok(DictEmit::Continue)
+    }
+
+    #[inline(always)]
+    fn emit_valid_one<S: PlainSource>(
+        &mut self,
+        source: &mut S,
+        pos: &mut usize,
+    ) -> Result<DictEmit> {
+        let (val_start, val_end) = next_plain_range(source, *pos)?;
+        let slice = &source.avail()[val_start..val_end];
+        if slice.len() > 12 {
+            *self.any_long = true;
+            self.views_vec.push(view_of(
+                slice,
+                self.buf_idx,
+                (self.offset_of)(val_start) as u32,
+            ));
+        } else {
+            self.views_vec.push(view_of(slice, 0, 0));
+        }
+        if self.validate_utf8 {
+            self.staged.push(slice)?;
+        }
+        *pos = val_end;
+        Ok(DictEmit::Continue)
+    }
+}
+
+/// Run-driven zero-copy selective view decoder over any [`PlainSource`]:
+/// - Invokes bulk [`decode_views_available`] directly on all-valid runs of
+///   length `>= 8`.
+/// - Stages scattered non-ASCII values across unselected gaps in a 4 KiB
+///   L1-resident [`StagedUtf8`] buffer using Conditional-NUL Boundary Isolation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run-driven ZeroCopy PLAIN selective decode reusing caller state"
+)]
+pub(in super::super) fn select_plain_views_zero_copy_from<S: PlainSource>(
     nullable: bool,
     validate_utf8: bool,
     levels: &mut LevelDecoder<'_>,
@@ -98,154 +639,31 @@ fn select_plain_bytes_inner<S: PlainSource>(
     sel: &MaskSlice<'_>,
     scratch: &mut BitBufferBuilder,
     batch: &mut Batch,
-    pending: &mut Utf8Run,
-    mut emit: impl FnMut(Option<(usize, &[u8])>) -> Result<DictEmit>,
+    buf_idx: u32,
+    offset_of: impl Fn(usize) -> usize,
+    views_vec: &mut Vec<u128>,
+    any_long: &mut bool,
 ) -> Result<usize> {
-    let total = sel.len();
-    let mut row = 0usize;
-    while row < total {
-        let mut zero_rows = 0usize;
-        while row + zero_rows < total {
-            let (w, width) = sel.word_at(row + zero_rows);
-            if w != 0 {
-                break;
-            }
-            zero_rows += width;
-        }
-        if zero_rows > 0 {
-            if validate_utf8 {
-                pending.flush(source.avail())?;
-            }
-            let valid = if nullable {
-                levels.count_max(zero_rows)?
-            } else {
-                zero_rows
-            };
-            if valid > 0 {
-                source.skip_values(pos, valid)?;
-            }
-            row += zero_rows;
-            if row >= total {
-                break;
-            }
-        }
-
-        let (w, width) = sel.word_at(row);
-        debug_assert!(w != 0 && width > 0);
-        let saved_levels = nullable.then(|| levels.clone());
-        let v_word = if nullable {
-            scratch.truncate(0);
-            let nulls = levels.decode_validity(width, scratch)?;
-            if nulls == 0 {
-                low_bits(width as u32)
-            } else if nulls == width {
-                0
-            } else {
-                read_u64_le(scratch.as_slice(), 0) & low_bits(width as u32)
-            }
-        } else {
-            low_bits(width as u32)
-        };
-        let valid = v_word.count_ones() as usize;
-        if (w & v_word) == 0 {
-            if valid > 0 {
-                if validate_utf8 {
-                    pending.flush(source.avail())?;
-                }
-                source.skip_values(pos, valid)?;
-            }
-            let sel_count = w.count_ones() as usize;
-            for _ in 0..sel_count {
-                let _ = emit(None)?;
-            }
-            batch.null(sel_count);
-            row += width;
-            continue;
-        }
-
-        let mut out_valid_word = 0u64;
-        let mut out_count = 0usize;
-        let mut stopped_at: Option<usize> = None;
-        for i in 0..width {
-            let is_valid = ((v_word >> i) & 1) != 0;
-            let is_sel = ((w >> i) & 1) != 0;
-            if !is_valid {
-                if is_sel {
-                    let _ = emit(None)?;
-                    out_count += 1;
-                }
-                continue;
-            }
-            if validate_utf8 && !is_sel {
-                pending.flush(source.avail())?;
-            }
-            let p = *pos;
-            let val_start = p.checked_add(4).ok_or_else(|| {
-                ParquetError::EOF("PLAIN byte array truncated in length prefix".to_string())
-            })?;
-            if !ensure_with_utf8(source, val_start, validate_utf8, pending)? {
-                return Err(ParquetError::EOF(
-                    "PLAIN byte array truncated in length prefix".to_string(),
-                ));
-            }
-            let avail = source.avail();
-            let len = u32::from_le_bytes([avail[p], avail[p + 1], avail[p + 2], avail[p + 3]]);
-            let val_end = val_start.checked_add(len as usize).ok_or_else(|| {
-                ParquetError::EOF("PLAIN byte array value extends past end of page".to_string())
-            })?;
-            if !ensure_with_utf8(source, val_end, validate_utf8, pending)? {
-                return Err(ParquetError::EOF(
-                    "PLAIN byte array value extends past end of page".to_string(),
-                ));
-            }
-            if !is_sel {
-                *pos = val_end;
-                continue;
-            }
-            let high_prefix = len & 0x8080_8080 != 0;
-            let avail = source.avail();
-            match emit(Some((val_start, &avail[val_start..val_end])))? {
-                DictEmit::Continue => {
-                    if validate_utf8 {
-                        pending.push(avail, p, val_start, val_end, high_prefix)?;
-                    }
-                    *pos = val_end;
-                    out_valid_word |= 1u64 << out_count;
-                    out_count += 1;
-                }
-                DictEmit::Stop => {
-                    stopped_at = Some(i);
-                    break;
-                }
-            }
-        }
-        if out_count > 0 {
-            batch.append_word(out_valid_word, out_count);
-        }
-        if let Some(stop_bit) = stopped_at {
-            if validate_utf8 {
-                pending.flush(source.avail())?;
-            }
-            if let Some(mut lv) = saved_levels {
-                if stop_bit > 0 {
-                    lv.skip(stop_bit)?;
-                }
-                *levels = lv;
-            }
-            return Ok(row + stop_bit);
-        }
-        row += width;
+    let mut staged = StagedUtf8::new();
+    let mut sink = ZeroCopySink {
+        validate_utf8,
+        buf_idx,
+        offset_of,
+        views_vec,
+        any_long,
+        staged: &mut staged,
+    };
+    let result = select_plain_with_sink(
+        nullable, levels, source, pos, sel, scratch, batch, &mut sink,
+    );
+    if validate_utf8 {
+        staged.flush()?;
     }
-    Ok(total)
+    result
 }
 
-/// Tiled, prefix-bounded `DirectPack` selective decoder for a `PLAIN`
-/// `BYTE_ARRAY` page backed by [`DecompressingPage`].
-///
-/// Decodes only rows `0..sel.len()` (`sel` already truncated after the last
-/// selected row) in cache-resident tiles, validating UTF-8 strictly on
-/// selected values and copying surviving `> 12B` strings straight into
-/// `views.packed` so the unselected tail of the page is never decompressed.
+/// Temporary compat wrapper delegating streamed `DirectPack` reads until
+/// unified multi-batch streaming lands.
 #[expect(
     clippy::too_many_arguments,
     reason = "streamed PLAIN byte-array selective decode reusing caller state"
@@ -263,7 +681,6 @@ pub(in super::super) fn select_plain_views_streamed(
     batch: &mut Batch,
 ) -> Result<()> {
     let tile_step = stream.preferred_tile_bytes().max(32 << 10);
-    let validate_utf8 = views.is_utf8();
     let mut source = StreamSource::new(pages, stream, tile_step);
     let est = page_supply(
         source.total_len().saturating_sub(values_start),
@@ -271,35 +688,17 @@ pub(in super::super) fn select_plain_views_streamed(
         total_page_rows,
     );
     views.reserve_views(sel.selected())?;
-
     let mut val_pos = values_start;
-    select_plain_bytes_from(
+    select_plain_views_direct_pack_from(
         nullable,
-        validate_utf8,
         levels,
         &mut source,
         &mut val_pos,
         sel,
         scratch,
         batch,
-        |row| match row {
-            None => {
-                views.push_null_view()?;
-                Ok(DictEmit::Continue)
-            }
-            Some((_, slice)) => {
-                views
-                    .push_direct_pack_bytes(slice, est.max(slice.len()))
-                    .map_err(|error| {
-                        if validate_utf8 && !validate_run(slice) {
-                            invalid_utf8()
-                        } else {
-                            error
-                        }
-                    })?;
-                Ok(DictEmit::Continue)
-            }
-        },
+        views,
+        est,
     )?;
     Ok(())
 }

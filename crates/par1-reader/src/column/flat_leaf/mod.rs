@@ -26,7 +26,7 @@ use par1_ir::schema::DataType;
 use par1_ir::{Bitmap, IrColumn};
 use par1_kernel::levels::LevelDecoder;
 
-use super::bytes::skip_plain_bytes_streamed;
+use super::bytes::{MAX_BATCH_PINNED_WASTE_BYTES, ViewRetentionBudget, skip_plain_bytes_streamed};
 use super::page::{DataHeader, PageBuffer, PageMetrics, Pages, PinnedPage, SparsePage, v2_levels};
 use super::value::{
     Batch, Dictionary, DynValueDecoder, MAX_RESERVE, PageCtx, Slots, ViewPackMode, next_data_page,
@@ -102,16 +102,44 @@ pub(super) trait FlatLeafDecode: Send {
 /// page slice of `consumed_in_page` rows (`selected_in_page` selected) out of
 /// `total_rows`.
 ///
+/// Estimates `(live_bytes, waste_bytes)` pinned by retaining a `ZeroCopy` slice
+/// of `selected_in_page` rows from a `page_bytes`-byte page with `total_rows`
+/// rows. When `shared_zero_copy` is already set, the page is already pinned by
+/// an earlier slice so `waste_bytes == 0`.
+#[inline]
+pub(super) fn estimate_pinned_bytes(
+    page_bytes: usize,
+    selected_in_page: usize,
+    total_rows: usize,
+    shared_zero_copy: bool,
+) -> (usize, usize) {
+    let live = ((page_bytes as u128).saturating_mul(selected_in_page as u128)
+        / (total_rows.max(1) as u128)) as usize;
+    let live = live.min(page_bytes);
+    let waste = if shared_zero_copy {
+        0
+    } else {
+        page_bytes.saturating_sub(live)
+    };
+    (live, waste)
+}
+
+/// Chooses how byte-view decoders own long (`> 12B`) string bytes for a data
+/// page slice of `consumed_in_page` rows (`selected_in_page` selected) out of
+/// `total_rows`, given `page_bytes` and the column's current batch retention
+/// `budget`.
+///
 /// - Unfiltered / shared-view reads (`!compact_views`) use `Default` (zero-copy
 ///   into `page.buffer`, skipping `compact_sparse_buffers` at batch finish).
-/// - Selective reads (`compact_views`) use `ZeroCopy` when the slice has at
-///   least 50% local density AND either continues a page already promoted to
-///   `shared_zero_copy`, covers at least half the page, covers at least a
-///   quarter of the page with `>= 1024` selected rows (e.g. a batch resuming
-///   into a new page), or selects at least `4096` rows (dense batches on pages
-///   with `> 16k` rows). Otherwise `DirectPack` copies surviving `> 12B`
-///   strings straight into a compact pooled arena in one pass without
-///   registering `page.buffer`.
+/// - Selective reads (`compact_views`) apply a 2-tier model:
+///   - Tier 1 (`>= 50%` local density covering a substantial share of the page
+///     or continuing `shared_zero_copy`): `ZeroCopy`.
+///   - Tier 2 (`>= 16.7%` local density, i.e. `selected * 6 >= consumed`,
+///     covering a substantial share of the page): `ZeroCopy` while cumulative
+///     pinned-waste bytes in this batch remain within both
+///     [`MAX_BATCH_PINNED_WASTE_BYTES`] (`4 MiB`) and `5x` cumulative live bytes.
+///   - Otherwise `DirectPack` copies surviving `> 12B` strings straight into a
+///     compact pooled arena in one pass without registering `page.buffer`.
 #[inline]
 pub(super) fn decide_view_pack_mode(
     compact_views: bool,
@@ -119,9 +147,14 @@ pub(super) fn decide_view_pack_mode(
     consumed_in_page: usize,
     total_rows: usize,
     shared_zero_copy: bool,
+    page_bytes: usize,
+    budget: ViewRetentionBudget,
 ) -> ViewPackMode {
     if !compact_views {
         return ViewPackMode::Default;
+    }
+    if selected_in_page == 0 || consumed_in_page == 0 {
+        return ViewPackMode::DirectPack;
     }
     if selected_in_page.saturating_mul(2) >= consumed_in_page
         && (shared_zero_copy
@@ -129,10 +162,25 @@ pub(super) fn decide_view_pack_mode(
             || (consumed_in_page.saturating_mul(4) >= total_rows && selected_in_page >= 1024)
             || selected_in_page >= 4096)
     {
-        ViewPackMode::ZeroCopy
-    } else {
-        ViewPackMode::DirectPack
+        return ViewPackMode::ZeroCopy;
     }
+    if selected_in_page.saturating_mul(6) >= consumed_in_page
+        && (shared_zero_copy
+            || consumed_in_page.saturating_mul(2) >= total_rows
+            || (consumed_in_page.saturating_mul(4) >= total_rows && selected_in_page >= 512)
+            || selected_in_page >= 2048)
+    {
+        let (add_live, add_waste) =
+            estimate_pinned_bytes(page_bytes, selected_in_page, total_rows, shared_zero_copy);
+        let total_live = budget.pinned_live_bytes.saturating_add(add_live);
+        let total_waste = budget.pinned_waste_bytes.saturating_add(add_waste);
+        if total_waste <= MAX_BATCH_PINNED_WASTE_BYTES
+            && total_waste <= total_live.saturating_mul(5)
+        {
+            return ViewPackMode::ZeroCopy;
+        }
+    }
+    ViewPackMode::DirectPack
 }
 
 /// Reads `want` rows directly from a materialized [`PageDecoder`], returning
@@ -619,6 +667,11 @@ impl FlatLeaf {
                     Some(header) => {
                         validate_sparse_location(&header, self.cursor_row)?;
                         let want = (n - done).min(header.rows);
+                        let budget = self
+                            .values
+                            .as_views()
+                            .map(|v| v.retention_budget())
+                            .unwrap_or_default();
                         let can_stream_zero_copy = want > 0
                             && header.encoding.known() == Some(Encoding::PLAIN)
                             && self.values.as_views().is_some()
@@ -627,8 +680,15 @@ impl FlatLeaf {
                             && u32::try_from(header.body.uncompressed_size()).is_ok()
                             && want.saturating_mul(3) >= header.rows
                             && (!compact_views
-                                || decide_view_pack_mode(true, want, want, header.rows, false)
-                                    == ViewPackMode::ZeroCopy);
+                                || decide_view_pack_mode(
+                                    true,
+                                    want,
+                                    want,
+                                    header.rows,
+                                    false,
+                                    header.body.uncompressed_size(),
+                                    budget,
+                                ) == ViewPackMode::ZeroCopy);
                         if can_stream_zero_copy
                             && self.read_plain_views_tiled_zero_copy(
                                 &header,
@@ -647,23 +707,43 @@ impl FlatLeaf {
                 continue;
             }
 
+            let budget = self
+                .values
+                .as_views()
+                .map(|v| v.retention_budget())
+                .unwrap_or_default();
             let page = self.page.as_mut().expect("materialized above");
             let want = (n - done).min(page.rows_left());
             let total_rows = page.total_rows;
-            let pack_mode = {
+            let (pack_mode, pinned_delta) = {
                 let data = page.as_materialized_mut().expect("materialized above");
+                let page_bytes = data.pinned.split_mut().1.len();
+                let was_shared = data.shared_zero_copy;
                 let mode = decide_view_pack_mode(
                     compact_views,
                     want,
                     want,
                     total_rows,
-                    data.shared_zero_copy,
+                    was_shared,
+                    page_bytes,
+                    budget,
                 );
-                if !compact_views || mode == ViewPackMode::ZeroCopy {
+                let delta = if mode == ViewPackMode::ZeroCopy {
                     data.shared_zero_copy = true;
-                }
-                mode
+                    Some(estimate_pinned_bytes(
+                        page_bytes, want, total_rows, was_shared,
+                    ))
+                } else {
+                    if !compact_views {
+                        data.shared_zero_copy = true;
+                    }
+                    None
+                };
+                (mode, delta)
             };
+            if let (Some((live, waste)), Some(views)) = (pinned_delta, self.values.as_views()) {
+                views.record_pinned_bytes(live, waste);
+            }
             let got = self.read_page(want, pack_mode)?;
             done += got;
             self.cursor_row += got as u64;

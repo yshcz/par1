@@ -1,6 +1,7 @@
 //! Execution planning for newly opened `PLAIN` byte-array pages in
 //! [`super::FlatLeaf::eval_plain_bytes_rows`].
 
+use super::super::super::bytes::ViewRetentionBudget;
 use super::super::super::page::DataHeader;
 use super::super::super::value::ViewPackMode;
 use super::super::demand::PageDemand;
@@ -42,7 +43,13 @@ pub(super) fn plan_plain_eval(
         && cfg.want_empty != Some(true)
         && (cfg.want_empty.is_none() || demand.is_page_tail)
         && has_sel_mask
-        && demand.view_pack_mode(true, header.rows, false) == ViewPackMode::DirectPack;
+        && demand.view_pack_mode(
+            true,
+            header.rows,
+            false,
+            uncompressed,
+            ViewRetentionBudget::default(),
+        ) == ViewPackMode::DirectPack;
 
     let use_plain_stream = page_is_streamable
         && (!select
