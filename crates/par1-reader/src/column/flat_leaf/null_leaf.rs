@@ -164,11 +164,10 @@ impl FlatLeafDecode for NullFlatLeaf {
 
     fn eval_dict_filter(
         &mut self,
-        _n: usize,
+        _sel: &WindowSelection,
         _mode: DictEvalMode,
         _key: &DictFilterKey,
         _null_matches: bool,
-        _active_rows: usize,
         _dict_budget_bytes: usize,
         _eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<DictFilterOutcome> {

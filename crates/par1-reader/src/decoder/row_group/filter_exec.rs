@@ -180,7 +180,7 @@ impl RowGroupDecoder {
                     filter_id,
                     col_idx,
                     exclusive_filter_only,
-                    64,
+                    0,
                 );
                 if self.try_dict_filter(
                     win,
@@ -328,7 +328,8 @@ impl RowGroupDecoder {
             IrType::Utf8View | IrType::BinaryView
         );
         if exclusive_filter_only {
-            if !win.sel.is_all()
+            if exclusive_skip_denom > 0
+                && !win.sel.is_all()
                 && win
                     .sel
                     .selected_count()
@@ -457,7 +458,6 @@ impl RowGroupDecoder {
     ) -> Result<bool> {
         self.open_and_flush_column(col_idx)?;
         let want = win.sel.len();
-        let active_rows = win.sel.selected_count();
         let key = DictFilterKey {
             filter_id,
             target_type: self.columns[col_idx].ir_type.clone(),
@@ -465,11 +465,10 @@ impl RowGroupDecoder {
         let dict_budget = self.dict_filter_budget;
         let start = Instant::now();
         let outcome = self.flat_decoder_mut(col_idx)?.eval_dict_filter_ir(
-            want,
+            &win.sel,
             mode,
             &key,
             null_matches,
-            active_rows,
             dict_budget,
             eval,
         )?;

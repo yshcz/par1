@@ -711,11 +711,10 @@ impl super::super::flat_leaf::FlatLeafDecode for Panics {
     }
     fn eval_dict_filter(
         &mut self,
-        _: usize,
+        _: &crate::selection::WindowSelection,
         _: super::super::flat_leaf::DictEvalMode,
         _: &DictFilterKey,
         _: bool,
-        _: usize,
         _: usize,
         _: &mut dyn FnMut(&par1_ir::IrColumn) -> Result<par1_ir::Bitmap>,
     ) -> Result<super::super::flat_leaf::DictFilterOutcome> {

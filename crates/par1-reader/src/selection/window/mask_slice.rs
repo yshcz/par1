@@ -25,6 +25,46 @@ pub(crate) struct MaskSlice<'a> {
 }
 
 impl<'a> MaskSlice<'a> {
+    /// Builds a [`MaskSlice`] over `len` bits starting at bit 0 of `words`,
+    /// scanning `selected`, `first_set`, and `last_set`.
+    #[inline]
+    pub(crate) fn from_words(words: &'a [u64], len: usize) -> Self {
+        let mut selected = 0usize;
+        let mut first_set = usize::MAX;
+        let mut last_set = 0usize;
+        let full = len / 64;
+        for (wi, &w) in words[..full].iter().enumerate() {
+            if w != 0 {
+                let base = wi * 64;
+                if first_set == usize::MAX {
+                    first_set = base + w.trailing_zeros() as usize;
+                }
+                last_set = base + (63 - w.leading_zeros() as usize);
+                selected += w.count_ones() as usize;
+            }
+        }
+        let rem = len % 64;
+        if rem > 0 {
+            let w = words[full] & tail_mask(rem);
+            if w != 0 {
+                let base = full * 64;
+                if first_set == usize::MAX {
+                    first_set = base + w.trailing_zeros() as usize;
+                }
+                last_set = base + (63 - w.leading_zeros() as usize);
+                selected += w.count_ones() as usize;
+            }
+        }
+        Self {
+            words,
+            bit_offset: 0,
+            len,
+            selected,
+            first_set: if selected > 0 { first_set } else { 0 },
+            last_set,
+        }
+    }
+
     /// Borrows the words directly on targets where native byte order matches
     /// the little-endian bitmap layout.
     #[cfg(target_endian = "little")]

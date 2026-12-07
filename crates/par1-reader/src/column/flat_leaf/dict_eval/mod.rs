@@ -1,4 +1,16 @@
 //! Dictionary-level predicate evaluation and caching for [`FlatLeaf`].
+//!
+//! Splits evaluation into two layers:
+//! - `cache` ([`DictFilterCache`]): evaluates a [`ColumnPredicate`](crate::filter::ColumnPredicate)
+//!   once per dictionary page, caching a key-match mask (`u64` bitset for
+//!   `<= 64` entries, general bitmap otherwise) or a whole-page skip verdict
+//!   when zero dictionary entries match.
+//! - `scan`: evaluates `RLE_DICTIONARY` data pages directly in
+//!   [`PageStage::DictKeysOpened`] without building decoded values—skipping
+//!   whole pages on zero matches, using a zero-unpack 64-bit `BitChunks` fast
+//!   path for 1-bit boolean dictionaries, and fusing bitpack unpack + bounds +
+//!   predicate matching for wider keys. Also supports `FilterAndOutput` by
+//!   gathering only surviving keys in the same pass.
 
 mod cache;
 mod scan;
@@ -17,11 +29,13 @@ use par1_kernel::rle::HybridDecoder;
 use super::super::page::{DataHeader, PinnedPage};
 use super::super::value::{known, rest};
 use super::FlatLeaf;
+use super::demand::{PageDemand, PageMask};
 use super::page_decoder::{
     DictKeysDecoders, PageDecoder, PageStage, decode_page_levels, validate_sparse_location,
 };
+use crate::selection::WindowSelection;
 use cache::{DictFilterCache, can_whole_page_skip, is_dict_encoding, retained_dictionary_bytes};
-use scan::eval_dict_keys;
+use scan::{eval_dict_keys, eval_dict_keys_selected};
 
 pub(in super::super) use cache::DictEvalState;
 pub(crate) use cache::{DictEvalMode, DictFilterKey, DictFilterOutcome};
@@ -173,17 +187,12 @@ impl FlatLeaf {
         Ok(Some(entry))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal method carrying filter context without extra allocation"
-    )]
     pub(super) fn eval_dict_filter_rows(
         &mut self,
-        n: usize,
+        sel: &WindowSelection,
         mode: DictEvalMode,
         key: &DictFilterKey,
         null_matches: bool,
-        active_rows: usize,
         dict_budget_bytes: usize,
         eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<DictFilterOutcome> {
@@ -192,7 +201,9 @@ impl FlatLeaf {
         } else {
             mode
         };
-        let n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
+        let n = sel
+            .len()
+            .min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
         let n = if mode == DictEvalMode::Select {
             n.min(self.values.max_rows())
         } else {
@@ -201,6 +212,8 @@ impl FlatLeaf {
         if n == 0 || self.dictionary.eval_disabled {
             return Ok(DictFilterOutcome::Fallback);
         }
+        let active_rows = sel.selected_count();
+        let sel_mask = sel.as_mask_slice().map(|m| m.subslice(0, n));
 
         // Verify the current (or next) page is dictionary-encoded before
         // touching or decompressing the dictionary page.
@@ -269,8 +282,18 @@ impl FlatLeaf {
                 match &mut page.stage {
                     PageStage::Parsed { .. } | PageStage::LevelsOpened { .. } => {
                         let header = page.unmaterialized_header().expect("checked");
-                        if can_whole_page_skip(self.nullable, header, &cache) {
-                            let k = (n - done).min(page_rows);
+                        let k = (n - done).min(page_rows);
+                        let skip_for_sel = mode == DictEvalMode::FilterOnly
+                            && PageDemand::for_window(
+                                sel_mask,
+                                done,
+                                k,
+                                k == page_rows,
+                                false,
+                                true,
+                            )
+                            .is_empty();
+                        if can_whole_page_skip(self.nullable, header, &cache) || skip_for_sel {
                             out.append_n(k, false);
                             if let PageStage::LevelsOpened { levels, .. } = &mut page.stage
                                 && k < page_rows
@@ -315,20 +338,45 @@ impl FlatLeaf {
                                 break;
                             }
                             let k = n.min(page_rows);
-                            let dk = pinned.get_mut();
-                            let mut eval_levels = dk.levels.clone();
-                            let mut eval_indices = dk.indices.clone();
-                            eval_dict_keys(
-                                self.nullable,
-                                &mut eval_levels,
-                                &mut eval_indices,
-                                k,
-                                &cache,
-                                &mut self.scratch,
-                                &mut self.scratch_keys,
-                                &mut self.scratch_dense,
-                                &mut out,
-                            )?;
+                            let demand =
+                                PageDemand::for_window(sel_mask, 0, k, k == page_rows, false, true);
+                            match demand.mask {
+                                PageMask::Empty => out.append_n(k, false),
+                                PageMask::All => {
+                                    let dk = pinned.get_mut();
+                                    let mut eval_levels = dk.levels.clone();
+                                    let mut eval_indices = dk.indices.clone();
+                                    eval_dict_keys(
+                                        self.nullable,
+                                        &mut eval_levels,
+                                        &mut eval_indices,
+                                        k,
+                                        &cache,
+                                        &mut self.scratch,
+                                        &mut self.scratch_dense,
+                                        &mut out,
+                                    )?;
+                                }
+                                PageMask::Narrowed { active, dead_tail } => {
+                                    let dk = pinned.get_mut();
+                                    let mut eval_levels = dk.levels.clone();
+                                    let mut eval_indices = dk.indices.clone();
+                                    eval_dict_keys_selected(
+                                        self.nullable,
+                                        &mut eval_levels,
+                                        &mut eval_indices,
+                                        active,
+                                        &cache,
+                                        &mut self.scratch,
+                                        &mut self.scratch_dense,
+                                        &mut out,
+                                    )?;
+                                    if dead_tail > 0 {
+                                        out.append_n(dead_tail, false);
+                                    }
+                                }
+                                PageMask::Clustered { .. } => unreachable!(),
+                            }
                             let mask = out.finish_bitmap();
                             debug_assert_eq!(mask.len(), k);
                             return Ok(DictFilterOutcome::Peeked(mask));
@@ -339,19 +387,72 @@ impl FlatLeaf {
                         }
                         DictEvalMode::FilterOnly => {
                             let k = (n - done).min(page_rows);
-                            let dk = pinned.get_mut();
-                            let valid = eval_dict_keys(
-                                self.nullable,
-                                &mut dk.levels,
-                                &mut dk.indices,
+                            let demand = PageDemand::for_window(
+                                sel_mask,
+                                done,
                                 k,
-                                &cache,
-                                &mut self.scratch,
-                                &mut self.scratch_keys,
-                                &mut self.scratch_dense,
-                                &mut out,
-                            )?;
-                            *values_consumed += valid;
+                                k == page_rows,
+                                false,
+                                true,
+                            );
+                            let dk = pinned.get_mut();
+                            match demand.mask {
+                                PageMask::Empty => {
+                                    if !demand.is_page_tail {
+                                        let dense = if self.nullable {
+                                            dk.levels.count_max(k)?
+                                        } else {
+                                            k
+                                        };
+                                        if dense > 0 {
+                                            dk.indices.skip(dense)?;
+                                            *values_consumed += dense;
+                                        }
+                                    }
+                                    out.append_n(k, false);
+                                }
+                                PageMask::All => {
+                                    let valid = eval_dict_keys(
+                                        self.nullable,
+                                        &mut dk.levels,
+                                        &mut dk.indices,
+                                        k,
+                                        &cache,
+                                        &mut self.scratch,
+                                        &mut self.scratch_dense,
+                                        &mut out,
+                                    )?;
+                                    *values_consumed += valid;
+                                }
+                                PageMask::Narrowed { active, dead_tail } => {
+                                    let valid = eval_dict_keys_selected(
+                                        self.nullable,
+                                        &mut dk.levels,
+                                        &mut dk.indices,
+                                        active,
+                                        &cache,
+                                        &mut self.scratch,
+                                        &mut self.scratch_dense,
+                                        &mut out,
+                                    )?;
+                                    *values_consumed += valid;
+                                    if dead_tail > 0 {
+                                        out.append_n(dead_tail, false);
+                                        if !demand.is_page_tail {
+                                            let dense_tail = if self.nullable {
+                                                dk.levels.count_max(dead_tail)?
+                                            } else {
+                                                dead_tail
+                                            };
+                                            if dense_tail > 0 {
+                                                dk.indices.skip(dense_tail)?;
+                                                *values_consumed += dense_tail;
+                                            }
+                                        }
+                                    }
+                                }
+                                PageMask::Clustered { .. } => unreachable!(),
+                            }
                             page.advance(k);
                             done += k;
                             self.cursor_row += k as u64;
@@ -376,36 +477,77 @@ impl FlatLeaf {
                                     break;
                                 }
                                 let k = n.min(page_rows);
-                                let (mut eval_levels, mut eval_indices) = {
-                                    let data = self
-                                        .page
-                                        .as_mut()
-                                        .and_then(PageDecoder::as_materialized_mut)
-                                        .expect("checked");
-                                    let decoders = data.pinned.get_mut();
-                                    let indices = self
-                                        .values
-                                        .dictionary_indices_mut(decoders.values.as_mut())
-                                        .expect("checked");
-                                    (decoders.levels.clone(), indices.clone())
-                                };
-                                eval_dict_keys(
-                                    self.nullable,
-                                    &mut eval_levels,
-                                    &mut eval_indices,
+                                let demand = PageDemand::for_window(
+                                    sel_mask,
+                                    0,
                                     k,
-                                    &cache,
-                                    &mut self.scratch,
-                                    &mut self.scratch_keys,
-                                    &mut self.scratch_dense,
-                                    &mut out,
-                                )?;
+                                    k == page_rows,
+                                    false,
+                                    true,
+                                );
+                                match demand.mask {
+                                    PageMask::Empty => out.append_n(k, false),
+                                    PageMask::All | PageMask::Narrowed { .. } => {
+                                        let (mut eval_levels, mut eval_indices) = {
+                                            let data = self
+                                                .page
+                                                .as_mut()
+                                                .and_then(PageDecoder::as_materialized_mut)
+                                                .expect("checked");
+                                            let decoders = data.pinned.get_mut();
+                                            let indices = self
+                                                .values
+                                                .dictionary_indices_mut(decoders.values.as_mut())
+                                                .expect("checked");
+                                            (decoders.levels.clone(), indices.clone())
+                                        };
+                                        match demand.mask {
+                                            PageMask::All => {
+                                                eval_dict_keys(
+                                                    self.nullable,
+                                                    &mut eval_levels,
+                                                    &mut eval_indices,
+                                                    k,
+                                                    &cache,
+                                                    &mut self.scratch,
+                                                    &mut self.scratch_dense,
+                                                    &mut out,
+                                                )?;
+                                            }
+                                            PageMask::Narrowed { active, dead_tail } => {
+                                                eval_dict_keys_selected(
+                                                    self.nullable,
+                                                    &mut eval_levels,
+                                                    &mut eval_indices,
+                                                    active,
+                                                    &cache,
+                                                    &mut self.scratch,
+                                                    &mut self.scratch_dense,
+                                                    &mut out,
+                                                )?;
+                                                if dead_tail > 0 {
+                                                    out.append_n(dead_tail, false);
+                                                }
+                                            }
+                                            _ => unreachable!(),
+                                        }
+                                    }
+                                    PageMask::Clustered { .. } => unreachable!(),
+                                }
                                 let mask = out.finish_bitmap();
                                 debug_assert_eq!(mask.len(), k);
                                 return Ok(DictFilterOutcome::Peeked(mask));
                             }
                             DictEvalMode::FilterOnly => {
                                 let k = (n - done).min(page_rows);
+                                let demand = PageDemand::for_window(
+                                    sel_mask,
+                                    done,
+                                    k,
+                                    k == page_rows,
+                                    false,
+                                    true,
+                                );
                                 let page = self.page.as_mut().expect("checked");
                                 let decoders = page
                                     .as_materialized_mut()
@@ -416,17 +558,59 @@ impl FlatLeaf {
                                     .values
                                     .dictionary_indices_mut(decoders.values.as_mut())
                                     .expect("checked");
-                                eval_dict_keys(
-                                    self.nullable,
-                                    &mut decoders.levels,
-                                    indices,
-                                    k,
-                                    &cache,
-                                    &mut self.scratch,
-                                    &mut self.scratch_keys,
-                                    &mut self.scratch_dense,
-                                    &mut out,
-                                )?;
+                                match demand.mask {
+                                    PageMask::Empty => {
+                                        if !demand.is_page_tail {
+                                            let dense = if self.nullable {
+                                                decoders.levels.count_max(k)?
+                                            } else {
+                                                k
+                                            };
+                                            if dense > 0 {
+                                                indices.skip(dense)?;
+                                            }
+                                        }
+                                        out.append_n(k, false);
+                                    }
+                                    PageMask::All => {
+                                        eval_dict_keys(
+                                            self.nullable,
+                                            &mut decoders.levels,
+                                            indices,
+                                            k,
+                                            &cache,
+                                            &mut self.scratch,
+                                            &mut self.scratch_dense,
+                                            &mut out,
+                                        )?;
+                                    }
+                                    PageMask::Narrowed { active, dead_tail } => {
+                                        eval_dict_keys_selected(
+                                            self.nullable,
+                                            &mut decoders.levels,
+                                            indices,
+                                            active,
+                                            &cache,
+                                            &mut self.scratch,
+                                            &mut self.scratch_dense,
+                                            &mut out,
+                                        )?;
+                                        if dead_tail > 0 {
+                                            out.append_n(dead_tail, false);
+                                            if !demand.is_page_tail {
+                                                let dense_tail = if self.nullable {
+                                                    decoders.levels.count_max(dead_tail)?
+                                                } else {
+                                                    dead_tail
+                                                };
+                                                if dense_tail > 0 {
+                                                    indices.skip(dense_tail)?;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    PageMask::Clustered { .. } => unreachable!(),
+                                }
                                 page.advance(k);
                                 done += k;
                                 self.cursor_row += k as u64;
@@ -498,6 +682,25 @@ impl FlatLeaf {
                     self.page = Some(PageDecoder::parsed(header, 0, true));
                 }
                 continue;
+            }
+            if mode == DictEvalMode::FilterOnly {
+                let k = header.rows.min(n - done);
+                let demand =
+                    PageDemand::for_window(sel_mask, done, k, k == header.rows, false, true);
+                if demand.is_empty() {
+                    if demand.is_page_tail {
+                        out.append_n(header.rows, false);
+                        done += header.rows;
+                        self.cursor_row += header.rows as u64;
+                        self.pages.record_page_skipped();
+                        continue;
+                    }
+                    self.page = Some(PageDecoder::parsed(header, k, true));
+                    out.append_n(k, false);
+                    done += k;
+                    self.cursor_row += k as u64;
+                    break;
+                }
             }
             match mode {
                 DictEvalMode::SkipOnly => {
