@@ -271,7 +271,6 @@ macro_rules! with_bit_width {
         }
     };
 }
-#[cfg(target_arch = "x86_64")]
 pub(crate) use with_bit_width;
 
 /// An integer that unpacked values are narrowed to.
@@ -937,6 +936,12 @@ pub(crate) mod avx2 {
             }
             Consts { shuffle, shifts }
         };
+    }
+
+    /// Returns the AVX2 shuffle and shift tables for unpacking 8 `W`-bit values.
+    #[inline(always)]
+    pub(crate) fn consts<const W: usize>() -> (&'static [u8; 32], &'static [u32; 8]) {
+        (&Width::<W>::CONSTS.shuffle, &Width::<W>::CONSTS.shifts)
     }
 
     /// Whether `n` (a multiple of 8) values of `width` bits packed from
