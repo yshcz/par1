@@ -1665,6 +1665,483 @@ impl_filter_primitive!(u64, eval_u64, match_int_scalar);
 impl_filter_primitive!(f32, eval_f32, match_float_scalar);
 impl_filter_primitive!(f64, eval_f64, match_float_scalar);
 
+// ---------------------------------------------------------------------------
+// SIMD compress-store compaction (values + packed u64 bitmask -> dense Vec<T>)
+// ---------------------------------------------------------------------------
+
+/// 256-entry lane-compaction table (2 KiB): for each 8-bit mask `m`, the low
+/// `m.count_ones()` bytes hold the indices `0..8` of set bits in ascending
+/// order. Reused for both 8×32-bit AVX2 `vpermd` and 8×8-bit `vpshufb`/`vtbl`.
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
+const COMPACT_LUT_8: [[u8; 8]; 256] = {
+    let mut table = [[0u8; 8]; 256];
+    let mut m = 0usize;
+    while m < 256 {
+        let mut dst = 0usize;
+        let mut lane = 0usize;
+        while lane < 8 {
+            if (m >> lane) & 1 != 0 {
+                table[m][dst] = lane as u8;
+                dst += 1;
+            }
+            lane += 1;
+        }
+        m += 1;
+    }
+    table
+};
+
+/// 256-entry byte-shuffle table (4 KiB) for compacting 8 × 16-bit lanes.
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
+const COMPACT_LUT_8X16: [[u8; 16]; 256] = {
+    let mut table = [[0u8; 16]; 256];
+    let mut m = 0usize;
+    while m < 256 {
+        let mut dst = 0usize;
+        let mut lane = 0usize;
+        while lane < 8 {
+            if (m >> lane) & 1 != 0 {
+                table[m][2 * dst] = (2 * lane) as u8;
+                table[m][2 * dst + 1] = (2 * lane + 1) as u8;
+                dst += 1;
+            }
+            lane += 1;
+        }
+        m += 1;
+    }
+    table
+};
+
+/// 16-entry `vpermd` table (512 B) for compacting 4 × 64-bit lanes on AVX2.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const COMPACT_LUT_4X64: [[u32; 8]; 16] = {
+    let mut table = [[0u32; 8]; 16];
+    let mut m = 0usize;
+    while m < 16 {
+        let mut dst = 0usize;
+        let mut lane = 0usize;
+        while lane < 4 {
+            if (m >> lane) & 1 != 0 {
+                table[m][2 * dst] = (2 * lane) as u32;
+                table[m][2 * dst + 1] = (2 * lane + 1) as u32;
+                dst += 1;
+            }
+            lane += 1;
+        }
+        m += 1;
+    }
+    table
+};
+
+/// 16-entry byte-shuffle table (256 B) for compacting 4 × 32-bit lanes on NEON.
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+const COMPACT_LUT_4X32: [[u8; 16]; 16] = {
+    let mut table = [[0u8; 16]; 16];
+    let mut m = 0usize;
+    while m < 16 {
+        let mut dst = 0usize;
+        let mut lane = 0usize;
+        while lane < 4 {
+            if (m >> lane) & 1 != 0 {
+                let s = (4 * lane) as u8;
+                table[m][4 * dst] = s;
+                table[m][4 * dst + 1] = s + 1;
+                table[m][4 * dst + 2] = s + 2;
+                table[m][4 * dst + 3] = s + 3;
+                dst += 1;
+            }
+            lane += 1;
+        }
+        m += 1;
+    }
+    table
+};
+
+/// Portable scalar compaction of at most 64 elements selected by `mask_word`.
+///
+/// # Safety
+///
+/// - `mask_word` must have zero bits at positions `>= values.len()`.
+/// - `dst` must be writable for at least `mask_word.count_ones() as usize`
+///   elements and must not overlap `values`.
+#[inline(always)]
+unsafe fn compact_chunk_scalar<T: Copy>(values: &[T], mut mask_word: u64, dst: *mut T) -> usize {
+    debug_assert!(values.len() <= 64);
+    if mask_word == 0 {
+        return 0;
+    }
+    if values.len() == 64 && mask_word == u64::MAX {
+        // SAFETY: caller guarantees `dst` has room for 64 elements and does
+        // not overlap `values`.
+        unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), dst, 64) };
+        return 64;
+    }
+    let src = values.as_ptr();
+    let mut written = 0usize;
+    while mask_word != 0 {
+        let bit = mask_word.trailing_zeros() as usize;
+        mask_word &= mask_word - 1;
+        // SAFETY: caller guarantees `bit < values.len()` and `written < popcount`.
+        unsafe { dst.add(written).write(src.add(bit).read()) };
+        written += 1;
+    }
+    written
+}
+
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
+macro_rules! define_compact_chunk64 {
+    (
+        $(#[$meta:meta])*
+        fn_name: $fn_name:ident,
+        elem_bytes: $elem_bytes:literal,
+        groups: $groups:literal,
+        lanes: $lanes:literal,
+        mask: $mask:literal,
+        step: |$src:ident, $dst_u8:ident, $g:ident, $bits:ident, $written:ident| $step:block
+    ) => {
+        $(#[$meta])*
+        unsafe fn $fn_name<T: Copy>(
+            values: &[T; 64],
+            mask_word: u64,
+            dst: *mut T,
+            spare_cap: usize,
+        ) -> usize {
+            const { assert!(size_of::<T>() == $elem_bytes) };
+            // SAFETY: target feature guaranteed by caller/attribute; `values`
+            // holds 64 elements and wide SIMD stores are guarded by
+            // `written + $lanes <= spare_cap`.
+            unsafe {
+                let $src = values.as_ptr().cast::<u8>();
+                let $dst_u8 = dst.cast::<u8>();
+                let mut $written = 0usize;
+                let pop = mask_word.count_ones() as usize;
+                // When slack permits overwriting `$lanes` elements past the end
+                // of `pop` (guaranteed by `compact_by_mask`'s `+ 8` reserve),
+                // run branchlessly to avoid ~50/50 mispredictions on empty
+                // groups at moderate selectivities.
+                if pop + $lanes <= spare_cap {
+                    for $g in 0..$groups {
+                        let $bits = ((mask_word >> ($g * $lanes)) & $mask) as usize;
+                        $step
+                        $written += $bits.count_ones() as usize;
+                    }
+                    debug_assert_eq!($written, pop);
+                    return $written;
+                }
+                for $g in 0..$groups {
+                    let $bits = ((mask_word >> ($g * $lanes)) & $mask) as usize;
+                    if $bits == 0 {
+                        continue;
+                    }
+                    if $written + $lanes <= spare_cap {
+                        $step
+                        $written += $bits.count_ones() as usize;
+                    } else {
+                        let mut m = $bits as u64;
+                        while m != 0 {
+                            let b = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            dst.add($written).write(values[$g * $lanes + b]);
+                            $written += 1;
+                        }
+                    }
+                }
+                $written
+            }
+        }
+    };
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+define_compact_chunk64!(
+    #[target_feature(enable = "avx2")]
+    fn_name: compact_chunk64_avx2_8,
+    elem_bytes: 1,
+    groups: 8,
+    lanes: 8,
+    mask: 0xFF,
+    step: |src, dst_u8, g, bits, written| {
+        use std::arch::x86_64::{_mm_loadl_epi64, _mm_shuffle_epi8, _mm_storel_epi64};
+        let v = _mm_loadl_epi64(src.add(g * 8).cast());
+        let idx = _mm_loadl_epi64(COMPACT_LUT_8[bits].as_ptr().cast());
+        let packed = _mm_shuffle_epi8(v, idx);
+        _mm_storel_epi64(dst_u8.add(written).cast(), packed);
+    }
+);
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+define_compact_chunk64!(
+    #[target_feature(enable = "avx2")]
+    fn_name: compact_chunk64_avx2_16,
+    elem_bytes: 2,
+    groups: 8,
+    lanes: 8,
+    mask: 0xFF,
+    step: |src, dst_u8, g, bits, written| {
+        use std::arch::x86_64::{_mm_loadu_si128, _mm_shuffle_epi8, _mm_storeu_si128};
+        let v = _mm_loadu_si128(src.add(g * 16).cast());
+        let idx = _mm_loadu_si128(COMPACT_LUT_8X16[bits].as_ptr().cast());
+        let packed = _mm_shuffle_epi8(v, idx);
+        _mm_storeu_si128(dst_u8.add(written * 2).cast(), packed);
+    }
+);
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+define_compact_chunk64!(
+    #[target_feature(enable = "avx2")]
+    fn_name: compact_chunk64_avx2_32,
+    elem_bytes: 4,
+    groups: 8,
+    lanes: 8,
+    mask: 0xFF,
+    step: |src, dst_u8, g, bits, written| {
+        use std::arch::x86_64::{
+            _mm_loadl_epi64, _mm256_cvtepu8_epi32, _mm256_loadu_si256,
+            _mm256_permutevar8x32_epi32, _mm256_storeu_si256,
+        };
+        let v = _mm256_loadu_si256(src.add(g * 32).cast());
+        let idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64(COMPACT_LUT_8[bits].as_ptr().cast()));
+        let packed = _mm256_permutevar8x32_epi32(v, idx);
+        _mm256_storeu_si256(dst_u8.add(written * 4).cast(), packed);
+    }
+);
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+define_compact_chunk64!(
+    #[target_feature(enable = "avx2")]
+    fn_name: compact_chunk64_avx2_64,
+    elem_bytes: 8,
+    groups: 16,
+    lanes: 4,
+    mask: 0x0F,
+    step: |src, dst_u8, g, bits, written| {
+        use std::arch::x86_64::{_mm256_loadu_si256, _mm256_permutevar8x32_epi32, _mm256_storeu_si256};
+        let v = _mm256_loadu_si256(src.add(g * 32).cast());
+        let idx = _mm256_loadu_si256(COMPACT_LUT_4X64[bits].as_ptr().cast());
+        let packed = _mm256_permutevar8x32_epi32(v, idx);
+        _mm256_storeu_si256(dst_u8.add(written * 8).cast(), packed);
+    }
+);
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+define_compact_chunk64!(
+    fn_name: compact_chunk64_neon_8,
+    elem_bytes: 1,
+    groups: 8,
+    lanes: 8,
+    mask: 0xFF,
+    step: |src, dst_u8, g, bits, written| {
+        use std::arch::aarch64::{vcombine_u8, vdup_n_u8, vld1_u8, vqtbl1_u8, vst1_u8};
+        let v = vcombine_u8(vld1_u8(src.add(g * 8)), vdup_n_u8(0));
+        let idx = vld1_u8(COMPACT_LUT_8[bits].as_ptr());
+        let packed = vqtbl1_u8(v, idx);
+        vst1_u8(dst_u8.add(written), packed);
+    }
+);
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+define_compact_chunk64!(
+    fn_name: compact_chunk64_neon_16,
+    elem_bytes: 2,
+    groups: 8,
+    lanes: 8,
+    mask: 0xFF,
+    step: |src, dst_u8, g, bits, written| {
+        use std::arch::aarch64::{vld1q_u8, vqtbl1q_u8, vst1q_u8};
+        let v = vld1q_u8(src.add(g * 16));
+        let idx = vld1q_u8(COMPACT_LUT_8X16[bits].as_ptr());
+        let packed = vqtbl1q_u8(v, idx);
+        vst1q_u8(dst_u8.add(written * 2), packed);
+    }
+);
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+define_compact_chunk64!(
+    fn_name: compact_chunk64_neon_32,
+    elem_bytes: 4,
+    groups: 16,
+    lanes: 4,
+    mask: 0x0F,
+    step: |src, dst_u8, g, bits, written| {
+        use std::arch::aarch64::{vld1q_u8, vqtbl1q_u8, vst1q_u8};
+        let v = vld1q_u8(src.add(g * 16));
+        let idx = vld1q_u8(COMPACT_LUT_4X32[bits].as_ptr());
+        let packed = vqtbl1q_u8(v, idx);
+        vst1q_u8(dst_u8.add(written * 4), packed);
+    }
+);
+
+/// Primitive types supporting register-resident SIMD compress-store compaction.
+pub trait CompactPrimitive: Copy + Sized {
+    /// Compacts up to 64 elements selected by `mask_word` directly into `dst`,
+    /// returning `mask_word.count_ones() as usize`.
+    ///
+    /// # Safety
+    ///
+    /// - `values.len() <= 64` and `mask_word` has zero bits at positions
+    ///   `>= values.len()`.
+    /// - `dst` is writable for `spare_cap >= mask_word.count_ones() as usize`
+    ///   elements and does not overlap `values`.
+    unsafe fn compact_chunk_into(
+        values: &[Self],
+        mask_word: u64,
+        dst: *mut Self,
+        spare_cap: usize,
+    ) -> usize;
+
+    /// Appends every element of `values` whose bit in `mask_words` is set into
+    /// `out`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `mask_words.len() < values.len().div_ceil(64)`.
+    fn compact_by_mask(values: &[Self], mask_words: &[u64], out: &mut Vec<Self>) {
+        let n_words = values.len().div_ceil(64);
+        assert!(mask_words.len() >= n_words);
+        if values.is_empty() {
+            return;
+        }
+        let mut total = 0usize;
+        let full_words = values.len() / 64;
+        for &w in &mask_words[..full_words] {
+            total += w.count_ones() as usize;
+        }
+        let rem = values.len() % 64;
+        let last_word = if rem > 0 {
+            let w = mask_words[full_words] & low_bits(rem as u32);
+            total += w.count_ones() as usize;
+            w
+        } else {
+            0
+        };
+        if total == 0 {
+            return;
+        }
+        // Reserve 8 extra slack slots so wide SIMD stores run on every group
+        // including the last without writing out of bounds.
+        out.reserve(total + 8);
+        let spare = out.spare_capacity_mut();
+        let spare_cap = spare.len();
+        let mut dst = spare.as_mut_ptr().cast::<Self>();
+        let mut written = 0usize;
+        let (blocks, tail) = values.as_chunks::<64>();
+        for (block, &w) in blocks.iter().zip(&mask_words[..blocks.len()]) {
+            if w == 0 {
+                continue;
+            }
+            // SAFETY: `dst` has `spare_cap - written >= remaining_selected`,
+            // `block` has 64 elements, and `dst` does not overlap `values`.
+            let n = unsafe { Self::compact_chunk_into(block, w, dst, spare_cap - written) };
+            // SAFETY: `written + n <= total <= spare_cap`.
+            dst = unsafe { dst.add(n) };
+            written += n;
+        }
+        if !tail.is_empty() && last_word != 0 {
+            // SAFETY: `last_word` is masked to `tail.len()` bits; `dst` has
+            // room for `last_word.count_ones()` elements.
+            let n = unsafe { compact_chunk_scalar(tail, last_word, dst) };
+            written += n;
+        }
+        debug_assert_eq!(written, total);
+        // SAFETY: `written` elements were initialized after `out.len()`.
+        unsafe { out.set_len(out.len() + written) };
+    }
+}
+
+macro_rules! impl_compact_primitive {
+    ($t:ty, $avx2_fn:ident, $neon_fn:ident) => {
+        impl CompactPrimitive for $t {
+            #[inline]
+            unsafe fn compact_chunk_into(
+                values: &[Self],
+                mask_word: u64,
+                dst: *mut Self,
+                spare_cap: usize,
+            ) -> usize {
+                if mask_word == 0 {
+                    return 0;
+                }
+                if values.len() == 64 && mask_word == u64::MAX {
+                    // SAFETY: caller guarantees `spare_cap >= 64` and non-overlap.
+                    unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), dst, 64) };
+                    return 64;
+                }
+                if let Ok(block) = <&[Self; 64]>::try_from(values) {
+                    let pop = mask_word.count_ones();
+                    if pop > 8 {
+                        #[cfg(all(target_arch = "x86_64", not(miri)))]
+                        if std::is_x86_feature_detected!("avx2") {
+                            // SAFETY: AVX2 checked above; caller upholds `dst`/`spare_cap`.
+                            return unsafe { $avx2_fn(block, mask_word, dst, spare_cap) };
+                        }
+                        #[cfg(all(target_arch = "aarch64", not(miri)))]
+                        {
+                            // SAFETY: baseline NEON on aarch64; caller upholds `dst`/`spare_cap`.
+                            return unsafe { $neon_fn(block, mask_word, dst, spare_cap) };
+                        }
+                    }
+                }
+                let _ = spare_cap;
+                // SAFETY: caller guarantees `dst` room and mask bounds.
+                unsafe { compact_chunk_scalar(values, mask_word, dst) }
+            }
+        }
+    };
+}
+
+impl_compact_primitive!(i8, compact_chunk64_avx2_8, compact_chunk64_neon_8);
+impl_compact_primitive!(u8, compact_chunk64_avx2_8, compact_chunk64_neon_8);
+impl_compact_primitive!(i16, compact_chunk64_avx2_16, compact_chunk64_neon_16);
+impl_compact_primitive!(u16, compact_chunk64_avx2_16, compact_chunk64_neon_16);
+impl_compact_primitive!(i32, compact_chunk64_avx2_32, compact_chunk64_neon_32);
+impl_compact_primitive!(u32, compact_chunk64_avx2_32, compact_chunk64_neon_32);
+impl_compact_primitive!(f32, compact_chunk64_avx2_32, compact_chunk64_neon_32);
+
+macro_rules! impl_compact_primitive_64 {
+    ($t:ty) => {
+        impl CompactPrimitive for $t {
+            #[inline]
+            unsafe fn compact_chunk_into(
+                values: &[Self],
+                mask_word: u64,
+                dst: *mut Self,
+                spare_cap: usize,
+            ) -> usize {
+                if mask_word == 0 {
+                    return 0;
+                }
+                if values.len() == 64 && mask_word == u64::MAX {
+                    // SAFETY: caller guarantees `spare_cap >= 64` and non-overlap.
+                    unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), dst, 64) };
+                    return 64;
+                }
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                if let Ok(block) = <&[Self; 64]>::try_from(values)
+                    && mask_word.count_ones() > 8
+                    && std::is_x86_feature_detected!("avx2")
+                {
+                    // SAFETY: AVX2 checked above; caller upholds `dst`/`spare_cap`.
+                    return unsafe { compact_chunk64_avx2_64(block, mask_word, dst, spare_cap) };
+                }
+                let _ = spare_cap;
+                // SAFETY: caller guarantees `dst` room and mask bounds.
+                unsafe { compact_chunk_scalar(values, mask_word, dst) }
+            }
+        }
+    };
+}
+
+impl_compact_primitive_64!(i64);
+impl_compact_primitive_64!(u64);
+impl_compact_primitive_64!(f64);
+
+/// Compacts `values` selected by `mask_words` into `out` using SIMD
+/// compress-store when available.
+#[inline]
+pub fn compact_by_mask<T: CompactPrimitive>(values: &[T], mask_words: &[u64], out: &mut Vec<T>) {
+    T::compact_by_mask(values, mask_words, out);
+}
+
 #[cfg(test)]
 mod tests {
     use rand::rngs::StdRng;
@@ -1962,6 +2439,114 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn simd_compact_by_mask_differential() {
+        fn check_compact<T: CompactPrimitive + PartialEq + std::fmt::Debug>(
+            values: &[T],
+            to_bits: impl Fn(T) -> u64,
+            label: &str,
+        ) {
+            let mut rng = StdRng::seed_from_u64(0xC099_AC70);
+            for &len in &[0usize, 1, 7, 8, 15, 16, 63, 64, 65, 128, 129, 257] {
+                let slice = &values[..len];
+                let nw = len.div_ceil(64);
+                let masks: [Vec<u64>; 5] = [
+                    vec![0u64; nw],
+                    vec![u64::MAX; nw],
+                    vec![0x5555_5555_5555_5555; nw],
+                    vec![0x8000_0001_0001_0003; nw],
+                    (0..nw).map(|_| rng.random::<u64>()).collect(),
+                ];
+                for mask in &masks {
+                    let mut got = Vec::new();
+                    compact_by_mask(slice, mask, &mut got);
+                    let mut exp = Vec::new();
+                    for (i, &v) in slice.iter().enumerate() {
+                        if (mask[i / 64] >> (i % 64)) & 1 != 0 {
+                            exp.push(v);
+                        }
+                    }
+                    assert_eq!(got.len(), exp.len(), "{label} len={len}");
+                    for (g, e) in got.iter().zip(exp.iter()) {
+                        assert_eq!(to_bits(*g), to_bits(*e), "{label} bit-exact len={len}");
+                    }
+                }
+                // Also verify exact-capacity (zero-slack) `compact_chunk_into`
+                // on 64-element blocks so boundary stores never overrun.
+                if len >= 64 {
+                    let blk = &slice[..64];
+                    for &w in &[0u64, 1, u64::MAX, 0xAAAA_5555_F0F0_0F0F, rng.random()] {
+                        let pop = w.count_ones() as usize;
+                        let mut exact: Vec<T> = Vec::with_capacity(pop);
+                        // SAFETY: `exact` has capacity `pop == w.count_ones()`.
+                        let wrote = unsafe {
+                            T::compact_chunk_into(
+                                blk,
+                                w,
+                                exact.spare_capacity_mut().as_mut_ptr().cast(),
+                                pop,
+                            )
+                        };
+                        assert_eq!(wrote, pop);
+                        // SAFETY: `wrote` elements initialized.
+                        unsafe { exact.set_len(wrote) };
+                        let exp: Vec<u64> = blk
+                            .iter()
+                            .enumerate()
+                            .filter(|&(i, _)| (w >> i) & 1 != 0)
+                            .map(|(_, &v)| to_bits(v))
+                            .collect();
+                        let got_bits: Vec<u64> = exact.iter().map(|&v| to_bits(v)).collect();
+                        assert_eq!(got_bits, exp, "{label} zero-slack w={w:#x}");
+                    }
+                }
+            }
+        }
+
+        let mut rng = StdRng::seed_from_u64(0xC099_1234);
+        let v_i8: Vec<i8> = (0..260).map(|_| rng.random()).collect();
+        let v_u8: Vec<u8> = (0..260).map(|_| rng.random()).collect();
+        let v_i16: Vec<i16> = (0..260).map(|_| rng.random()).collect();
+        let v_u16: Vec<u16> = (0..260).map(|_| rng.random()).collect();
+        let v_i32: Vec<i32> = (0..260).map(|_| rng.random()).collect();
+        let v_u32: Vec<u32> = (0..260).map(|_| rng.random()).collect();
+        let v_i64: Vec<i64> = (0..260).map(|_| rng.random()).collect();
+        let v_u64: Vec<u64> = (0..260).map(|_| rng.random()).collect();
+        let v_f32: Vec<f32> = (0..260)
+            .map(|i| {
+                if i % 9 == 0 {
+                    f32::from_bits(0x7FC0_0000 | (i as u32))
+                } else if i % 9 == 1 {
+                    -0.0
+                } else {
+                    rng.random_range(-100.0..100.0)
+                }
+            })
+            .collect();
+        let v_f64: Vec<f64> = (0..260)
+            .map(|i| {
+                if i % 9 == 0 {
+                    f64::from_bits(0x7FF8_0000_0000_0000 | (i as u64))
+                } else if i % 9 == 1 {
+                    -0.0
+                } else {
+                    rng.random_range(-100.0..100.0)
+                }
+            })
+            .collect();
+
+        check_compact(&v_i8, |v| v as u8 as u64, "i8");
+        check_compact(&v_u8, |v| v as u64, "u8");
+        check_compact(&v_i16, |v| v as u16 as u64, "i16");
+        check_compact(&v_u16, |v| v as u64, "u16");
+        check_compact(&v_i32, |v| v as u32 as u64, "i32");
+        check_compact(&v_u32, |v| v as u64, "u32");
+        check_compact(&v_i64, |v| v as u64, "i64");
+        check_compact(&v_u64, |v| v, "u64");
+        check_compact(&v_f32, |v| v.to_bits() as u64, "f32");
+        check_compact(&v_f64, |v| v.to_bits(), "f64");
     }
 
     #[cfg(all(target_arch = "x86_64", not(miri)))]
