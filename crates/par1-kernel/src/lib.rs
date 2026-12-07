@@ -57,6 +57,7 @@ pub mod byte_stream_split;
 pub mod cpu;
 pub mod delta;
 pub mod dict;
+pub mod filter;
 pub mod levels;
 pub mod plain;
 pub mod rle;

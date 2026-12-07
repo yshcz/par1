@@ -6,6 +6,7 @@ use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::{ColumnData as C, Offsets, Scalar, Values};
 use par1_ir::schema::DataType;
 use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls, Mask};
+use par1_kernel::filter::{FilterPrimitive, PrimPred};
 
 use super::compile::{
     BytesPred, CompiledColumnPredicate, FloatPred, MS_PER_DAY_I64, OrdPred, TypedPredicate,
@@ -411,6 +412,96 @@ fn match_ord<T: Ord>(v: T, pred: &OrdPred<T>) -> bool {
     }
 }
 
+pub(crate) fn ord_pred_to_prim<T: Copy>(predicate: &OrdPred<T>) -> Option<PrimPred<'_, T>> {
+    Some(match predicate {
+        OrdPred::Eq(v) => PrimPred::Eq(*v),
+        OrdPred::NotEq(v) => PrimPred::NotEq(*v),
+        OrdPred::Range {
+            lower: Some(lo),
+            upper: Some(hi),
+        } => PrimPred::Between {
+            lo: *lo,
+            lo_inc: true,
+            hi: *hi,
+            hi_inc: true,
+        },
+        OrdPred::Range {
+            lower: Some(lo),
+            upper: None,
+        } => PrimPred::GtEq(*lo),
+        OrdPred::Range {
+            lower: None,
+            upper: Some(hi),
+        } => PrimPred::LtEq(*hi),
+        OrdPred::Range {
+            lower: None,
+            upper: None,
+        } => return None,
+        OrdPred::In(set) => PrimPred::In(set.as_slice()),
+        OrdPred::NotIn(set) => PrimPred::NotIn(set.as_slice()),
+    })
+}
+
+pub(crate) fn float_pred_to_prim<T: Copy>(p: &FloatPred<T>) -> PrimPred<'_, T> {
+    match p {
+        FloatPred::Eq(v) => PrimPred::Eq(*v),
+        FloatPred::NotEq(v) => PrimPred::NotEq(*v),
+        FloatPred::Range { lower, upper } => match (lower, upper) {
+            (Some((lo, lo_inc)), Some((hi, hi_inc))) => PrimPred::Between {
+                lo: *lo,
+                lo_inc: *lo_inc,
+                hi: *hi,
+                hi_inc: *hi_inc,
+            },
+            (Some((lo, true)), None) => PrimPred::GtEq(*lo),
+            (Some((lo, false)), None) => PrimPred::Gt(*lo),
+            (None, Some((hi, true))) => PrimPred::LtEq(*hi),
+            (None, Some((hi, false))) => PrimPred::Lt(*hi),
+            (None, None) => PrimPred::NotNan,
+        },
+        FloatPred::In(set) => PrimPred::In(set.as_slice()),
+        FloatPred::NotIn(set) => PrimPred::NotIn(set.as_slice()),
+    }
+}
+
+fn eval_prim_words<T: FilterPrimitive>(
+    values: &[T],
+    valid: Validity<'_>,
+    pred: PrimPred<'_, T>,
+) -> Bitmap {
+    const STACK_WORDS: usize = 128; // 8,192 rows with zero heap scratch
+    let n_words = values.len().div_ceil(64);
+    if n_words <= STACK_WORDS {
+        let mut stack = [0u64; STACK_WORDS];
+        let words = &mut stack[..n_words];
+        T::eval_words_into(values, pred, words);
+        valid.apply(values.len(), words.iter().copied())
+    } else {
+        let mut words = vec![0u64; n_words];
+        T::eval_words_into(values, pred, &mut words);
+        valid.apply(values.len(), words.into_iter())
+    }
+}
+
+fn eval_prim_ord<T: FilterPrimitive + Ord>(
+    values: &[T],
+    valid: Validity<'_>,
+    predicate: &OrdPred<T>,
+) -> Bitmap {
+    match ord_pred_to_prim(predicate) {
+        Some(pred) => eval_prim_words(values, valid, pred),
+        None => valid.apply(values.len(), std::iter::repeat(u64::MAX)),
+    }
+}
+
+fn eval_prim_float<T: FilterPrimitive + PartialOrd>(
+    values: &[T],
+    valid: Validity<'_>,
+    predicate: &FloatPred<T>,
+) -> Bitmap {
+    eval_prim_words(values, valid, float_pred_to_prim(predicate))
+}
+
 fn eval_ord<T: Ord + Copy>(values: &[T], valid: Validity<'_>, predicate: &OrdPred<T>) -> Bitmap {
     // Pick the comparison once for the entire slice, not once per slot.
     match predicate {
@@ -688,28 +779,33 @@ fn eval_predicate(
             eval_ord(slice($v, offset, len)?, valid, $p)
         };
     }
+    macro_rules! prim_lanes {
+        ($v:expr, $p:expr) => {
+            eval_prim_ord(slice($v, offset, len)?, valid, $p)
+        };
+    }
     Ok(match (pred, column.data()) {
         (P::IsNull, _) => pack_words(len, valid.words().map(|word| !word)),
         (P::IsNotNull, _) => pack_words(len, valid.words()),
         (P::Bool(p), C::Boolean(v)) => {
             valid.rows(len, |i| Ok(match_ord(get_bit(v.bytes(), offset + i), p)))?
         }
-        (P::Int8(p), C::Int8(v)) => lanes!(v, p),
-        (P::Int16(p), C::Int16(v)) => lanes!(v, p),
+        (P::Int8(p), C::Int8(v)) => prim_lanes!(v, p),
+        (P::Int16(p), C::Int16(v)) => prim_lanes!(v, p),
         (P::Int32(p), C::Int32(v) | C::YearMonth(v)) | (P::Decimal32(p), C::Int32(v)) => {
-            lanes!(v, p)
+            prim_lanes!(v, p)
         }
-        (P::Int64(p) | P::Decimal64(p), C::Int64(v)) => lanes!(v, p),
-        (P::Date64FromDays(p), C::Int64(v)) => lanes!(v, &scale_ord_pred_days_to_ms(p)),
-        (P::UInt8(p), C::UInt8(v)) => lanes!(v, p),
-        (P::UInt16(p), C::UInt16(v)) => lanes!(v, p),
-        (P::UInt32(p), C::UInt32(v)) => lanes!(v, p),
-        (P::UInt64(p), C::UInt64(v)) => lanes!(v, p),
+        (P::Int64(p) | P::Decimal64(p), C::Int64(v)) => prim_lanes!(v, p),
+        (P::Date64FromDays(p), C::Int64(v)) => prim_lanes!(v, &scale_ord_pred_days_to_ms(p)),
+        (P::UInt8(p), C::UInt8(v)) => prim_lanes!(v, p),
+        (P::UInt16(p), C::UInt16(v)) => prim_lanes!(v, p),
+        (P::UInt32(p), C::UInt32(v)) => prim_lanes!(v, p),
+        (P::UInt64(p), C::UInt64(v)) => prim_lanes!(v, p),
         (P::Float16(p), C::Float16(v)) => {
             eval_float(slice(v, offset, len)?, valid, p, F16::from_bits)
         }
-        (P::Float32(p), C::Float32(v)) => eval_float(slice(v, offset, len)?, valid, p, |x| x),
-        (P::Float64(p), C::Float64(v)) => eval_float(slice(v, offset, len)?, valid, p, |x| x),
+        (P::Float32(p), C::Float32(v)) => eval_prim_float(slice(v, offset, len)?, valid, p),
+        (P::Float64(p), C::Float64(v)) => eval_prim_float(slice(v, offset, len)?, valid, p),
         (P::Decimal128(p), C::Decimal128(v)) => lanes!(v, p),
         (P::Decimal256(p), C::Decimal256(v)) => lanes!(v, p),
         (P::Bytes(p), C::Binary { offsets, values }) => {
