@@ -356,6 +356,31 @@ unsafe fn scatter_dense_mask_bmi2(
     );
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+#[inline]
+unsafe fn deposit_dense_bmi2_word(dense_bits: u64, valid_word: u64) -> u64 {
+    std::arch::x86_64::_pdep_u64(dense_bits, valid_word)
+}
+
+/// Deposits the low `valid_word.count_ones()` bits of `dense_bits` into the
+/// set-bit positions of `valid_word`, using hardware BMI2 `pdep` when
+/// `fast_bmi2` is true on `x86_64`.
+#[inline(always)]
+pub(in super::super) fn deposit_dense_bits(
+    dense_bits: u64,
+    valid_word: u64,
+    fast_bmi2: bool,
+) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if fast_bmi2 {
+        // SAFETY: caller verified `has_fast_bmi2()`.
+        return unsafe { deposit_dense_bmi2_word(dense_bits, valid_word) };
+    }
+    let _ = fast_bmi2;
+    deposit_dense_to_rows_portable(dense_bits, valid_word)
+}
+
 /// Deposits the low `valid_word.count_ones()` bits of `dense_bits` into the
 /// set-bit positions of `valid_word`.
 #[inline(always)]

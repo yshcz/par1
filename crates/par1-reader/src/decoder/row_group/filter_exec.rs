@@ -215,6 +215,26 @@ impl RowGroupDecoder {
                 )? {
                     return Ok(());
                 }
+            } else if !is_null_only {
+                // Page-wide raw-buffer fixed-width primitive predicate
+                // evaluation on PLAIN pages: FilterOnly allocates no value
+                // vector; FilterAndOutput fuses SIMD comparison with
+                // compress-store directly into the surviving column.
+                let mode = if exclusive_filter_only {
+                    PlainEvalMode::Consume
+                } else {
+                    PlainEvalMode::Select
+                };
+                if self.try_plain_fixed_filter(
+                    win,
+                    col_idx,
+                    filter_id,
+                    &compiled.predicate,
+                    compiled.null_allowed,
+                    mode,
+                )? {
+                    return Ok(());
+                }
             }
 
             let is_var_bytes = matches!(
@@ -349,6 +369,47 @@ impl RowGroupDecoder {
         let want = win.sel.len();
         let start = Instant::now();
         let Some((mask, array)) = self.flat_decoder_mut(col_idx)?.eval_plain_bytes_ir(
+            &win.sel,
+            pred,
+            null_allowed,
+            mode,
+        )?
+        else {
+            return Ok(false);
+        };
+        if mask.len() < want {
+            self.split_open_window(win, mask.len());
+        }
+        let rows_in = win.sel.selected_count() as u64;
+        self.apply_window_mask(win, mask.mask())?;
+        win.columns[col_idx] = match array {
+            Some(array) if !win.sel.is_empty() => {
+                debug_assert_eq!(array.len(), win.sel.selected_count());
+                Self::filter_selected_column(&self.columns[col_idx], self.dynamic, array)
+            }
+            _ => WindowColumn::Consumed,
+        };
+        self.record_window_sample(win, filter_id, rows_in, rows_in, start);
+        Ok(true)
+    }
+
+    /// Evaluates a primitive predicate directly over `PLAIN` fixed-width pages
+    /// of the flat, undecoded column `col_idx` without materializing rejected
+    /// values; in [`PlainEvalMode::Select`], fuses SIMD evaluation with
+    /// compress-store compaction into `win.columns[col_idx]`.
+    fn try_plain_fixed_filter(
+        &mut self,
+        win: &mut RowWindow,
+        col_idx: usize,
+        filter_id: usize,
+        pred: &TypedPredicate,
+        null_allowed: bool,
+        mode: PlainEvalMode,
+    ) -> Result<bool> {
+        self.open_and_flush_column(col_idx)?;
+        let want = win.sel.len();
+        let start = Instant::now();
+        let Some((mask, array)) = self.flat_decoder_mut(col_idx)?.eval_plain_fixed_ir(
             &win.sel,
             pred,
             null_allowed,

@@ -50,11 +50,13 @@ use par1_kernel::plain::decode::{Int96Unit, MAX_DECIMAL_LEN};
 use bytes::{LossyOffsets, LossyViews, Offsets, Views};
 use dict::{DictFamily, KeyBuf};
 use fixed::{
-    Bool, ByteDecimal, Cast, DayTime, Fixed, FixedBinary, FixedMap, FlbaDecimal, Int96, NarrowI64,
-    NarrowInterval, Native, YearMonth, interval_parts,
+    Bool, ByteDecimal, Cast, DayTime, Fixed, FixedBinary, FixedMap, FlbaDecimal, Int96, NarrowI32,
+    NarrowI64, NarrowInterval, Native, YearMonth, interval_parts,
 };
-pub(crate) use flat_leaf::PlainEvalMode;
-pub(crate) use flat_leaf::{DictEvalMode, DictFilterKey, DictFilterOutcome as IrDictFilterOutcome};
+pub(crate) use flat_leaf::{
+    DictEvalMode, DictFilterKey, DictFilterOutcome as IrDictFilterOutcome, PlainEvalMode,
+    PlainFixedKind,
+};
 
 use flat_leaf::{FlatLeaf, FlatLeafDecode, NullFlatLeaf};
 pub(crate) use nested_leaf::{LeafBatch, LeafLevels, LeafShape, LevelCost, Limit};
@@ -265,6 +267,10 @@ pub(crate) struct FlatLeafDecoder {
     /// dictionary, nor strings whose invalid UTF-8 is replaced), whether its
     /// values are checked for UTF-8; `None` for any other column.
     plain_bytes: Option<bool>,
+    /// For a fixed-width primitive column (native `INT32`/`INT64`/`FLOAT`/
+    /// `DOUBLE` or narrowed `INT32 -> i8/u8/i16/u16`), the raw-buffer `PLAIN`
+    /// filter kind; `None` for any other column.
+    plain_fixed: Option<PlainFixedKind>,
     #[cfg(test)]
     converter: ArrowColumnConverter,
     /// Set during a call, cleared when it succeeds.
@@ -335,6 +341,7 @@ impl FlatLeafDecoder {
         };
         let mut reader = Self::from_inner(inner, data_type);
         reader.plain_bytes = plain_bytes(column, data_type, options.utf8);
+        reader.plain_fixed = PlainFixedKind::from_column(column.physical_type(), data_type);
         Ok(reader)
     }
 
@@ -389,6 +396,7 @@ impl FlatLeafDecoder {
         };
         let mut reader = Self::from_inner(inner, data_type);
         reader.plain_bytes = plain_bytes(column, data_type, options.utf8);
+        reader.plain_fixed = PlainFixedKind::from_column(column.physical_type(), data_type);
         Ok(reader)
     }
 
@@ -398,6 +406,7 @@ impl FlatLeafDecoder {
             inner,
             data_type: data_type.clone(),
             plain_bytes: None,
+            plain_fixed: None,
             #[cfg(test)]
             converter: ArrowColumnConverter::new(
                 par1_arrow::convert::type_to_arrow(data_type)
@@ -494,6 +503,25 @@ impl FlatLeafDecoder {
             return Ok(None);
         };
         self.guard(|inner, _| inner.eval_plain_bytes(sel, pred, null_allowed, utf8, mode))
+    }
+
+    /// Evaluates a primitive `pred` on the active rows of `sel` directly over
+    /// `PLAIN` fixed-width pages without constructing full-window value arrays
+    /// for rejected rows; with [`PlainEvalMode::Select`], fuses SIMD evaluation
+    /// with compress-store compaction into the returned column. Returns `None`,
+    /// having read no row, when the column type, predicate, or next page is not
+    /// eligible.
+    pub(crate) fn eval_plain_fixed_ir(
+        &mut self,
+        sel: &WindowSelection,
+        pred: &crate::filter::compile::TypedPredicate,
+        null_allowed: bool,
+        mode: PlainEvalMode,
+    ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
+        let Some(kind) = self.plain_fixed else {
+            return Ok(None);
+        };
+        self.guard(|inner, _| inner.eval_plain_fixed(sel, kind, pred, null_allowed, mode))
     }
 
     /// Skips the next rows, at most `n`, and returns how many it skipped:
@@ -896,10 +924,10 @@ fn build_decoder(
             | D::Decimal32(..),
         ) => fixed!(Native::<i32>::new(), Int32),
         (P::INT32, D::UInt32) => fixed!(Native::<u32>::new(), UInt32),
-        (P::INT32, D::Int8) => fixed!(Cast::new(|v: i32| v as i8), Int8),
-        (P::INT32, D::Int16) => fixed!(Cast::new(|v: i32| v as i16), Int16),
-        (P::INT32, D::UInt8) => fixed!(Cast::new(|v: i32| v as u8), UInt8),
-        (P::INT32, D::UInt16) => fixed!(Cast::new(|v: i32| v as u16), UInt16),
+        (P::INT32, D::Int8) => fixed!(NarrowI32::<i8>::new(), Int8),
+        (P::INT32, D::Int16) => fixed!(NarrowI32::<i16>::new(), Int16),
+        (P::INT32, D::UInt8) => fixed!(NarrowI32::<u8>::new(), UInt8),
+        (P::INT32, D::UInt16) => fixed!(NarrowI32::<u16>::new(), UInt16),
         (P::INT32, D::Int64 | D::Timestamp(..) | D::Decimal64(..)) => {
             fixed!(Cast::new(|v: i32| i64::from(v)), Int64)
         }
