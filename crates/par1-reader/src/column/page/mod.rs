@@ -1,5 +1,17 @@
-//! The pages of a column chunk: their headers, in order, and their bodies,
-//! checksummed and decompressed on demand.
+//! Column-chunk page cursor, lazy decompression, and page-buffer pooling.
+//!
+//! [`Pages`] walks a column chunk from either a contiguous byte slice or a
+//! sparse queue of [`SparsePage`]s selected via `OffsetIndex`. Headers are
+//! parsed first (`DataHeader`), deferring CRC32 checks and decompression until
+//! the caller decides what to do with the page:
+//!
+//! - **Skip** an entire page without touching or decompressing its body (e.g.
+//!   zero-selected windows or zero-match dictionaries).
+//! - **Stream** incrementally via [`DecompressingPage`] when only a prefix of
+//!   a compressed page is needed, dropping early to avoid decompressing the
+//!   dead tail.
+//! - **Materialize** into a pooled, 64-byte-aligned [`PageBuffer`] (`pool`)
+//!   that can be shared zero-copy with decoded Arrow view/primitive buffers.
 
 mod decompressing;
 mod pool;
@@ -17,10 +29,11 @@ use par1_format::page_header::{
 };
 
 pub(super) use decompressing::DecompressingPage;
+use pool::LocalPageCache;
 pub(crate) use pool::PagePool;
 #[cfg(test)]
 use pool::StableSlice;
-pub(super) use pool::{PageBuffer, PinnedPage, PinnedSlice, pooled_bytes};
+pub(super) use pool::{AlignedBuf, PageBuffer, PinnedPage, PinnedSlice, pooled_bytes};
 
 /// Page-level counters accumulated by [`Pages`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -205,12 +218,24 @@ pub(super) struct Pages {
     /// `is_compressed` says (see [`Self::with_v2_always_compressed`]).
     v2_always_compressed: bool,
     /// Recycling pool for decompressed page buffers (shared across the reader
-    /// when configured via [`Self::with_page_pool`]).
-    pool: Arc<PagePool>,
+    /// when configured via [`Self::with_page_pool`], or lazily created on
+    /// first decompression when none is configured).
+    pool: Option<Arc<PagePool>>,
+    /// Unsynchronized per-column LIFO cache of 64-byte-aligned buffers backed
+    /// by `pool` (flushed back to `pool` on drop).
+    local_cache: LocalPageCache,
     /// Pages decompressed via `Decompressor` since the last [`Self::take_metrics`].
     pages_decompressed: u64,
     /// Data pages completely skipped since the last [`Self::take_metrics`].
     pages_skipped: u64,
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        if let Some(pool) = &self.pool {
+            self.local_cache.drain_into(pool);
+        }
+    }
 }
 
 impl std::fmt::Debug for Pages {
@@ -423,7 +448,8 @@ impl Pages {
             data_seen: false,
             dictionary_seen: false,
             v2_always_compressed: false,
-            pool: PagePool::local(),
+            pool: None,
+            local_cache: LocalPageCache::default(),
             pages_decompressed: 0,
             pages_skipped: 0,
         }
@@ -431,8 +457,15 @@ impl Pages {
 
     /// Shares `pool` for recycling decompressed page buffers across chunks.
     pub(super) fn with_page_pool(mut self, pool: Arc<PagePool>) -> Self {
-        self.pool = pool;
+        self.pool = Some(pool);
         self
+    }
+
+    /// Returns the configured pool, lazily initializing a column-local pool on
+    /// first decompression if none was provided.
+    #[inline]
+    pub(super) fn ensure_pool(&mut self) -> &Arc<PagePool> {
+        self.pool.get_or_insert_with(PagePool::local)
     }
 
     /// Whether this source is backed by [`PageSource::Sparse`].
@@ -717,9 +750,34 @@ impl Pages {
         self.body_inner(body, false)
     }
 
-    /// The pool decompressed bodies are taken from and returned to.
-    pub(super) fn pool(&self) -> &Arc<PagePool> {
-        &self.pool
+    /// Acquires a 64-byte-aligned buffer of at least `len` bytes from the
+    /// unsynchronized local cache, else the shared [`PagePool`], else freshly
+    /// allocated.
+    pub(super) fn acquire_aligned(&mut self, len: usize) -> Result<AlignedBuf> {
+        let max_cap = PagePool::max_fit_capacity(len);
+        if let Some(buf) = self.local_cache.acquire_within(len, max_cap) {
+            return Ok(buf);
+        }
+        if let Some(pool) = &self.pool
+            && let Some(buf) = pool.acquire_aligned_within(len, max_cap)
+        {
+            return Ok(buf);
+        }
+        AlignedBuf::try_with_capacity(PagePool::alloc_capacity(len))
+    }
+
+    /// Parks an exclusively owned 64-byte-aligned buffer in the local cache
+    /// (overflowing to the shared [`PagePool`]).
+    #[inline]
+    pub(super) fn release_aligned_local(&mut self, buf: AlignedBuf) {
+        let pool = self.pool.get_or_insert_with(PagePool::local);
+        self.local_cache.release(buf, pool);
+    }
+
+    /// The shared pool decompressed bodies are taken from and returned to, if
+    /// configured or initialized.
+    pub(super) fn pool(&self) -> Option<&Arc<PagePool>> {
+        self.pool.as_ref()
     }
 
     /// Hands `buffer`, a decompressed body that nothing references any
@@ -731,9 +789,11 @@ impl Pages {
         if buffer.pooled || buffer.capacity == 0 || !buffer.bytes.is_unique() {
             return;
         }
-        // Unique and backed by a `Vec`: taken back without a copy
-        let vec: Vec<u8> = buffer.bytes.into();
-        self.pool.release(vec);
+        if let Some(pool) = &self.pool {
+            // Unique and backed by a `Vec`: taken back without a copy
+            let vec: Vec<u8> = buffer.bytes.into();
+            pool.release(vec);
+        }
     }
 
     /// The body of the page `body` (read by [`Self::next`]), its checksum
@@ -776,7 +836,8 @@ impl Pages {
                 Ok(()) => {
                     let out_len = out.len();
                     let buffer = if pooled {
-                        PageBuffer::from_pooled(out, out_len, &self.pool)
+                        let pool = self.pool.get_or_insert_with(PagePool::local);
+                        PageBuffer::from_pooled(out, out_len, pool)
                     } else {
                         PageBuffer::from_vec(out)
                     };
@@ -785,59 +846,84 @@ impl Pages {
                 }
                 Err(err) => {
                     if pooled && out.capacity() > 0 {
-                        self.pool.release(out);
+                        let pool = self.pool.get_or_insert_with(PagePool::local);
+                        pool.release(out);
                     }
                     return Err(err);
                 }
             }
         }
 
-        let mut out = if pooled {
-            self.pool.acquire(len).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let decompressed = if len <= out.capacity() {
-            // Recycled buffer: keep its initialized high-water length in
-            // `out.len()`, only zero-filling if this page grows past it.
-            if out.len() < len {
-                out.resize(len, 0);
+        if !pooled {
+            let mut out = Vec::new();
+            reserve_page(&mut out, len)?;
+            out.extend_from_slice(level_bytes);
+            let mut values_init = 0usize;
+            // SAFETY: `values_init == 0` requires no pre-initialized bytes in
+            // `out.spare_capacity_mut()[..values_len]`.
+            unsafe {
+                decompressor.decompress_checked_partly_init(
+                    values,
+                    &mut out.spare_capacity_mut()[..values_len],
+                    &mut values_init,
+                )?;
+                debug_assert_eq!(values_init, values_len);
+                out.set_len(len);
             }
-            let (front, rest) = out[..len].split_at_mut(levels);
-            front.copy_from_slice(level_bytes);
-            decompressor.decompress_checked_into(values, rest)
-        } else {
-            out = Vec::new();
-            reserve_page(&mut out, len).and_then(|()| {
-                out.extend_from_slice(level_bytes);
-                decompressor.decompress_checked(values, values_len, &mut out)
-            })
+            self.pages_decompressed = self.pages_decompressed.saturating_add(1);
+            return Ok(PageBuffer::from_vec(out));
+        }
+
+        let mut buf = self.acquire_aligned(len)?;
+        buf.write_prefix(level_bytes);
+        let mut values_init = buf.init_len().saturating_sub(levels).min(values_len);
+        let decompressor = self
+            .decompressor
+            .as_mut()
+            .expect("decompressor checked above");
+        // SAFETY: `buf.init_len() >= levels + values_init`, so the first
+        // `values_init` bytes of `spare[levels..len]` are strictly initialized.
+        let decompressed = unsafe {
+            decompressor.decompress_checked_partly_init(
+                values,
+                &mut buf.spare_uninit_mut(len)[levels..len],
+                &mut values_init,
+            )
         };
 
         match decompressed {
             Ok(()) => {
-                let buffer = if pooled {
-                    PageBuffer::from_pooled(out, len, &self.pool)
-                } else {
-                    out.truncate(len);
-                    PageBuffer::from_vec(out)
-                };
+                let new_init = buf.init_len().max(levels + values_init);
+                debug_assert!(new_init >= len);
+                // SAFETY: `decompress_checked_partly_init` initialized all
+                // `values_len` bytes past `levels`, and `write_prefix`
+                // initialized `0..levels`.
+                unsafe { buf.set_init_len(new_init) };
+                let pool = self.pool.get_or_insert_with(PagePool::local);
+                let buffer = PageBuffer::from_pooled_aligned(buf, len, pool);
                 self.pages_decompressed = self.pages_decompressed.saturating_add(1);
                 Ok(buffer)
             }
             Err(err) => {
-                if pooled && out.capacity() > 0 {
-                    self.pool.release(out);
+                // Reset recycled `init_len` to zero so any wild-copy scratch in
+                // a partially initialized buffer is never exposed on reuse.
+                // SAFETY: `0 <= buf.capacity()` is trivially initialized.
+                unsafe { buf.set_init_len(0) };
+                if buf.capacity() > 0 {
+                    self.release_aligned_local(buf);
                 }
                 Err(err)
             }
         }
     }
 
-    /// Total capacity currently held in this source's recycling pool, for tests.
+    /// Total capacity currently held in this source's local cache and recycling
+    /// pool, for tests.
     #[cfg(test)]
     pub(super) fn kept_capacity(&self) -> usize {
-        self.pool.total_bytes()
+        self.local_cache
+            .total_bytes()
+            .saturating_add(self.pool.as_ref().map_or(0, |pool| pool.total_bytes()))
     }
 }
 

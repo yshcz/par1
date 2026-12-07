@@ -316,7 +316,7 @@ impl FlatLeafDecoder {
             }
         };
         let pages = pages(data, chunk, options)?;
-        let pool = Some(std::sync::Arc::clone(pages.pool()));
+        let pool = pages.pool().cloned();
         let inner: Box<dyn FlatLeafDecode> = match build_decoder(
             column,
             data_type,
@@ -370,7 +370,7 @@ impl FlatLeafDecoder {
         if let Some(pool) = &options.page_pool {
             pages = pages.with_page_pool(std::sync::Arc::clone(pool));
         }
-        let pool = Some(std::sync::Arc::clone(pages.pool()));
+        let pool = pages.pool().cloned();
         let inner: Box<dyn FlatLeafDecode> = match build_decoder(
             column,
             data_type,

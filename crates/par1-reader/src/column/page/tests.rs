@@ -1160,3 +1160,203 @@ fn pinned_slice_drops_dependent_before_owner_on_normal_and_error_paths() {
     assert!(err.is_err());
     assert_eq!(*events.lock().unwrap(), vec!["dep1", "owner"]);
 }
+
+#[test]
+fn aligned_buf_alignment_zero_cap_and_init_hwm() {
+    // Zero-capacity allocation must never touch the allocator and drops cleanly.
+    let empty = AlignedBuf::empty();
+    assert_eq!(empty.capacity(), 0);
+    assert_eq!(empty.init_len(), 0);
+    assert_eq!(empty.as_init_slice(0), &[]);
+    let empty2 = AlignedBuf::try_with_capacity(0).unwrap();
+    assert_eq!(empty2.capacity(), 0);
+    drop(empty);
+    drop(empty2);
+
+    // Non-zero capacities round up to 64B multiples and satisfy 64B alignment.
+    for req in [1usize, 7, 63, 64, 65, 4096, 65_537, 131_072] {
+        let mut buf = AlignedBuf::try_with_capacity(req).unwrap();
+        assert!(buf.capacity() >= req);
+        assert_eq!(buf.capacity() % 64, 0);
+        assert_eq!((buf.as_ptr() as usize) % 64, 0);
+        assert_eq!(buf.init_len(), 0);
+
+        let prefix = b"hello-aligned";
+        if buf.capacity() >= prefix.len() {
+            buf.write_prefix(prefix);
+            assert_eq!(buf.init_len(), prefix.len());
+            assert_eq!(buf.as_init_slice(prefix.len()), prefix);
+        }
+        buf.zero_fill_to(req);
+        assert!(buf.init_len() >= req);
+        if req > prefix.len() {
+            assert_eq!(&buf.as_init_slice(req)[..prefix.len()], prefix);
+            assert!(
+                buf.as_init_slice(req)[prefix.len()..]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+        }
+        drop(buf);
+    }
+}
+
+#[test]
+fn size_classed_page_pool_lifo_eviction_local_cache_and_concurrency() {
+    let pool = PagePool::with_limits(8, 1 << 20);
+
+    // Size-class placement + LIFO locality + fit bounds.
+    let mut b_small = AlignedBuf::try_with_capacity(16 << 10).unwrap();
+    b_small.zero_fill_to(16 << 10);
+    let ptr_small = b_small.as_ptr() as usize;
+
+    let mut b_med_1 = AlignedBuf::try_with_capacity(128 << 10).unwrap();
+    b_med_1.zero_fill_to(128 << 10);
+    let mut b_med_2 = AlignedBuf::try_with_capacity(128 << 10).unwrap();
+    b_med_2.zero_fill_to(128 << 10);
+    let ptr_med_2 = b_med_2.as_ptr() as usize;
+
+    pool.release_aligned(b_small);
+    pool.release_aligned(b_med_1);
+    pool.release_aligned(b_med_2);
+    assert_eq!(pool.len(), 3);
+
+    // LIFO within the 128 KiB bucket returns `b_med_2` first.
+    let got = pool.acquire_aligned(120 << 10).unwrap();
+    assert_eq!(got.as_ptr() as usize, ptr_med_2);
+    assert_eq!(got.init_len(), 128 << 10);
+    assert_eq!((got.as_ptr() as usize) % 64, 0);
+
+    // Tiny request must not grab the remaining 128 KiB buffer (> 16 + 64 KiB),
+    // but does grab the 16 KiB buffer.
+    let got_small = pool.acquire_aligned(16).unwrap();
+    assert_eq!(got_small.as_ptr() as usize, ptr_small);
+
+    // LocalPageCache parks up to 2 buffers locally and overflows older to pool.
+    let mut local = LocalPageCache::default();
+    local.release(got, &pool);
+    local.release(got_small, &pool);
+    assert_eq!(pool.len(), 1); // only `b_med_1` in shared pool
+    let reused_local = local
+        .acquire_within(100 << 10, PagePool::max_fit_capacity(100 << 10))
+        .unwrap();
+    assert_eq!(reused_local.as_ptr() as usize, ptr_med_2);
+    local.release(reused_local, &pool);
+    local.drain_into(&pool);
+    assert_eq!(pool.len(), 3);
+
+    // Eviction enforces `max_buffers` and `max_bytes`.
+    for _ in 0..16 {
+        let buf = AlignedBuf::try_with_capacity(96 << 10).unwrap();
+        pool.release_aligned(buf);
+    }
+    assert!(pool.len() <= 8);
+    assert!(pool.total_bytes() <= (1 << 20));
+
+    // Concurrent multi-threaded acquire/release across multiple size classes.
+    let shared = PagePool::for_columns(8);
+    let mut handles = Vec::new();
+    for tid in 0..4usize {
+        let p = Arc::clone(&shared);
+        handles.push(std::thread::spawn(move || {
+            let sizes = [4 << 10, 32 << 10, 96 << 10, 256 << 10];
+            for iter in 0..40usize {
+                let sz = sizes[(tid + iter) % sizes.len()];
+                let mut buf = p
+                    .acquire_aligned(sz)
+                    .unwrap_or_else(|| AlignedBuf::try_with_capacity(sz).unwrap());
+                assert!(buf.capacity() >= sz);
+                assert_eq!((buf.as_ptr() as usize) % 64, 0);
+                buf.write_prefix(&(tid as u32).to_le_bytes());
+                let page = PageBuffer::from_pooled_aligned(buf, 4, &p);
+                assert_eq!(page.as_slice(), &(tid as u32).to_le_bytes());
+                assert_eq!((page.as_ptr() as usize) % 64, 0);
+                drop(page);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(shared.len() > 0);
+}
+
+#[test]
+fn alloc_capacity_reuses_buffer_across_creeping_page_sizes() {
+    // Every `alloc_capacity(len)` must fit inside `max_fit_capacity(len)` so a
+    // freshly allocated buffer is always accepted back by `acquire_aligned` for
+    // the same page size, while giving headroom for creeping page sizes.
+    for len in [
+        0usize,
+        1,
+        64,
+        4095,
+        4096,
+        16 << 10,
+        64 << 10,
+        128 << 10,
+        300 << 10,
+        1 << 20,
+        1_050_000,
+        1_100_000,
+        1_160_000,
+        4 << 20,
+    ] {
+        let cap = PagePool::alloc_capacity(len);
+        assert!(cap >= len, "len={len} cap={cap}");
+        if len > 0 {
+            let max_fit = PagePool::max_fit_capacity(len);
+            assert!(cap <= max_fit, "len={len} cap={cap} max_fit={max_fit}");
+        }
+        if len >= (4 << 10) {
+            assert_eq!(cap % 64, 0, "len={len} cap={cap}");
+        }
+    }
+
+    // Creeping page sizes `1.00 -> 1.05 -> 1.10 -> 1.12 MiB` must reuse the
+    // exact same underlying buffer allocation without triggering fresh
+    // allocations or OS page faults.
+    let mut p = Pages::new(Bytes::new(), 0, 0, None, 16 << 20, false);
+    let first = p.acquire_aligned(1 << 20).unwrap();
+    let first_ptr = first.as_ptr();
+    assert_eq!(first.capacity(), (1 << 20) + (128 << 10));
+    p.release_aligned_local(first);
+
+    for sz in [1_050_000usize, 1_100_000, 1_160_000] {
+        let reused = p.acquire_aligned(sz).unwrap();
+        assert_eq!(
+            reused.as_ptr(),
+            first_ptr,
+            "creeping size {sz} must reuse warm aligned buffer"
+        );
+        p.release_aligned_local(reused);
+    }
+
+    // Downward-fluctuating page sizes `1.14 -> 1.03 -> 1.08 -> 1.12 MiB` must
+    // also stay within the symmetric `[-10%, +12.5%]` reuse window without
+    // evicting the warm allocation.
+    let mut p2 = Pages::new(Bytes::new(), 0, 0, None, 16 << 20, false);
+    let first2 = p2.acquire_aligned(1_195_376).unwrap();
+    let first2_ptr = first2.as_ptr();
+    p2.release_aligned_local(first2);
+
+    for sz in [1_080_033usize, 1_132_462, 1_174_405] {
+        let reused = p2.acquire_aligned(sz).unwrap();
+        assert_eq!(
+            reused.as_ptr(),
+            first2_ptr,
+            "fluctuating size {sz} must reuse warm aligned buffer"
+        );
+        p2.release_aligned_local(reused);
+    }
+
+    // Pages up to 127 KiB must not round over glibc's 128 KiB M_MMAP_THRESHOLD
+    // once 64-byte posix_memalign alignment/header padding (~112 B) is added.
+    const HEAP_CAP: usize = (128 << 10) - 1024;
+    for len in [115 << 10, 120 << 10, 126 << 10, HEAP_CAP] {
+        let cap = PagePool::alloc_capacity(len);
+        assert!(cap >= len && cap <= HEAP_CAP, "len={len} cap={cap}");
+        assert_eq!(cap % 64, 0, "len={len} cap={cap}");
+    }
+    assert_eq!(PagePool::alloc_capacity(128 << 10), 144 << 10);
+}
