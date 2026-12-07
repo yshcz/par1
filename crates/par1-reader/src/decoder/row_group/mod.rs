@@ -141,6 +141,10 @@ pub struct RowGroupDecoder {
     dictionary_pruning: bool,
     /// Memory budget (bytes) for dictionary-page filter pre-evaluation.
     dict_filter_budget: usize,
+    /// Reusable per-batch column-index scratch buffer for `ensure_*_decoded`.
+    scratch_to_decode: Vec<usize>,
+    /// Whether any active column (`0..active_columns`) is nested.
+    has_nested_columns: bool,
 }
 
 impl RowGroupDecoder {
@@ -160,6 +164,9 @@ impl RowGroupDecoder {
         } else {
             init.output_columns
         };
+        let has_nested_columns = init.columns[..active_columns]
+            .iter()
+            .any(|c| c.nested.is_some());
         let row_range = OwnedSelectionCursor::selected_bounds(&init.selection);
         let payload_page_trackers: Vec<PayloadPageTracker> = init
             .payload_page_indexes
@@ -241,6 +248,8 @@ impl RowGroupDecoder {
             carried_proj_none_rg_end: 0,
             dictionary_pruning: init.dictionary_pruning,
             dict_filter_budget: init.dict_filter_budget,
+            scratch_to_decode: Vec::with_capacity(active_columns),
+            has_nested_columns,
         }
     }
 

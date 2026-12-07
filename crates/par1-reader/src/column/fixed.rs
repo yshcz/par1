@@ -12,6 +12,7 @@ use par1_format::types::Encoding;
 use par1_ir::Mask;
 use par1_ir::bit::BitChunks as IrBitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::buffer::SharedBuffer;
 use par1_ir::column::{
     ColumnData, DayTime as IrDayTime, IrColumn, IrNulls, Scalar, Values as Storage,
 };
@@ -153,6 +154,10 @@ pub(super) trait Plain: Send + Sync + 'static {
 
     /// Whether encoded values can accumulate across pages in a selected batch.
     const SELECT_OTHER: bool = false;
+
+    /// Whether little-endian `PLAIN` bytes match `Self::T` bit-for-bit with
+    /// no conversion or validation (`Native<P>`).
+    const ZERO_COPY_PLAIN: bool = false;
 }
 
 /// The buffers of the decodings that go through one, kept from page to
@@ -392,6 +397,7 @@ impl<P: Stored + Scalar + Default> Plain for Native<P> {
     type T = P;
     type Other<'a> = P::Other<'a>;
     const SELECT_OTHER: bool = P::SELECT_OTHER;
+    const ZERO_COPY_PLAIN: bool = true;
 
     #[inline]
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<P>) -> Result<usize> {
@@ -1170,10 +1176,75 @@ pub(super) struct FixedDict<T> {
     lossy: Option<Lossy>,
 }
 
+/// Backing batch storage for [`Fixed`], allowing aligned little-endian `PLAIN`
+/// primitive batches to reference their page or streaming slab zero-copy while
+/// promoting seamlessly to `Owned(Vec<T>)` on page straddles, nulls, or
+/// selective compaction.
+enum FixedBatch<T> {
+    Empty,
+    ZeroCopy { buffer: SharedBuffer, len: usize },
+    Owned(Vec<T>),
+}
+
+impl<T: Scalar> FixedBatch<T> {
+    /// Promotes `self` to [`FixedBatch::Owned`] (copying any active zero-copy
+    /// prefix on page boundary straddle, nulls, or selection) and reserves
+    /// space for at least `additional` more values.
+    #[inline]
+    fn ensure_owned(
+        &mut self,
+        pending_reserve: &mut usize,
+        additional: usize,
+    ) -> Result<&mut Vec<T>> {
+        match self {
+            Self::Empty => {
+                let cap = (*pending_reserve).max(additional);
+                *pending_reserve = 0;
+                let mut vec = Vec::new();
+                if cap > 0 {
+                    reserve(&mut vec, cap)?;
+                }
+                *self = Self::Owned(vec);
+            }
+            Self::ZeroCopy { .. } => {
+                let Self::ZeroCopy { buffer, len } = std::mem::replace(self, Self::Empty) else {
+                    unreachable!()
+                };
+                let cap = len.saturating_add(additional).max(*pending_reserve);
+                *pending_reserve = 0;
+                let mut vec = Vec::new();
+                if cap > 0 {
+                    reserve(&mut vec, cap)?;
+                }
+                if len > 0 {
+                    // SAFETY: `FixedBatch::ZeroCopy` is only constructed on
+                    // little-endian targets when `buffer.bytes()` is aligned to
+                    // `align_of::<T>()` with byte length `len * size_of::<T>()`,
+                    // and `T: Scalar` has no padding or invalid bit patterns.
+                    let (head, slice, tail) = unsafe { buffer.bytes().align_to::<T>() };
+                    debug_assert!(head.is_empty() && tail.is_empty() && slice.len() == len);
+                    vec.extend_from_slice(slice);
+                }
+                *self = Self::Owned(vec);
+            }
+            Self::Owned(vec) => {
+                if additional > 0 {
+                    reserve(vec, additional)?;
+                }
+            }
+        }
+        match self {
+            Self::Owned(vec) => Ok(vec),
+            _ => unreachable!(),
+        }
+    }
+}
+
 /// A fixed-width column whose values `K` decodes.
 pub(super) struct Fixed<K: Plain> {
     kind: K,
-    values: Vec<K::T>,
+    batch: FixedBatch<K::T>,
+    pending_reserve: usize,
     #[cfg(target_endian = "little")]
     nullable_plain: Vec<K::T>,
     scratch: Scratch,
@@ -1184,11 +1255,21 @@ impl<K: Plain> Fixed<K> {
     pub(super) fn new(kind: K, layout: fn(Storage<K::T>) -> ColumnData) -> Self {
         Self {
             kind,
-            values: Vec::new(),
+            batch: FixedBatch::Empty,
+            pending_reserve: 0,
             #[cfg(target_endian = "little")]
             nullable_plain: Vec::new(),
             scratch: Scratch::default(),
             layout,
+        }
+    }
+
+    #[cfg(test)]
+    fn owned_values(&self) -> &[K::T] {
+        match &self.batch {
+            FixedBatch::Owned(v) => v,
+            FixedBatch::Empty => &[],
+            FixedBatch::ZeroCopy { .. } => panic!("expected Owned batch"),
         }
     }
 }
@@ -1216,29 +1297,69 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
     }
 
     fn reserve(&mut self, rows: usize) -> Result<()> {
-        reserve(&mut self.values, rows)
+        match &mut self.batch {
+            FixedBatch::Owned(vec) => reserve(vec, rows),
+            FixedBatch::Empty | FixedBatch::ZeroCopy { .. } => {
+                self.pending_reserve = self.pending_reserve.max(rows);
+                Ok(())
+            }
+        }
     }
 
     #[inline]
     fn dense<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        _page: &PageCtx<'_>,
+        page: &PageCtx<'_>,
         n: usize,
     ) -> Result<usize> {
         match values {
             Values::Plain { data, pos } => {
-                *pos += self.kind.decode(rest(data, *pos), n, &mut self.values)?;
+                #[cfg(target_endian = "little")]
+                if K::ZERO_COPY_PLAIN
+                    && n > 0
+                    && matches!(self.batch, FixedBatch::Empty)
+                    && page.pack_mode != ViewPackMode::DirectPack
+                {
+                    let width = size_of::<K::T>();
+                    let input = rest(data, *pos);
+                    let bytes = fixed_len(input, n, width)?;
+                    let slice_start = page.values_start.saturating_add(*pos);
+                    let slice_end = slice_start.saturating_add(bytes);
+                    let ptr = input.as_ptr();
+                    let page_len = page.buffer.len();
+                    let worth_zero_copy = bytes >= 4096
+                        || bytes.saturating_mul(4) >= page_len
+                        || page_len <= (64 << 10);
+                    if worth_zero_copy
+                        && (ptr as usize).is_multiple_of(align_of::<K::T>())
+                        && slice_end <= page_len
+                        && page.buffer.as_slice()[slice_start..slice_end].as_ptr() == ptr
+                    {
+                        let shared =
+                            SharedBuffer::from(page.buffer.bytes().slice(slice_start..slice_end));
+                        self.batch = FixedBatch::ZeroCopy {
+                            buffer: shared,
+                            len: n,
+                        };
+                        self.pending_reserve = 0;
+                        *pos += bytes;
+                        return Ok(n);
+                    }
+                }
+                let out = self.batch.ensure_owned(&mut self.pending_reserve, n)?;
+                *pos += self.kind.decode(rest(data, *pos), n, out)?;
             }
             Values::Encoded(Indices { indices, dict }) => {
                 if let Some(lossy) = &dict.lossy {
                     lossy.check_next(indices, n, &mut self.scratch.indices)?;
                 }
-                decode_dict(indices, &dict.values, n, &mut self.values)?;
+                let out = self.batch.ensure_owned(&mut self.pending_reserve, n)?;
+                decode_dict(indices, &dict.values, n, out)?;
             }
             Values::Other(d) => {
-                self.kind
-                    .decode_other(d, n, &mut self.values, &mut self.scratch)?;
+                let out = self.batch.ensure_owned(&mut self.pending_reserve, n)?;
+                self.kind.decode_other(d, n, out, &mut self.scratch)?;
             }
         }
         Ok(n)
@@ -1252,31 +1373,32 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         slots: &Slots<'_>,
     ) -> Result<usize> {
         let validity = slots.validity(slots.len)?;
+        let out = self
+            .batch
+            .ensure_owned(&mut self.pending_reserve, slots.len)?;
         match values {
             Values::Plain { data, pos } => {
-                *pos += self
-                    .kind
-                    .decode_spaced(rest(data, *pos), &validity, &mut self.values)?;
+                *pos += self.kind.decode_spaced(rest(data, *pos), &validity, out)?;
             }
             Values::Encoded(Indices { indices, dict }) => {
                 if let Some(lossy) = &dict.lossy {
                     lossy.check_next(indices, validity.valid_count(), &mut self.scratch.indices)?;
                 }
-                decode_dict_spaced(indices, &dict.values, &validity, &mut self.values)?;
+                decode_dict_spaced(indices, &dict.values, &validity, out)?;
             }
             Values::Other(d) => {
-                let start = self.values.len();
+                let start = out.len();
                 self.kind
-                    .decode_other(d, slots.valid, &mut self.values, &mut self.scratch)?;
-                spread_in_place(&mut self.values, start, &validity)?;
+                    .decode_other(d, slots.valid, out, &mut self.scratch)?;
+                spread_in_place(out, start, &validity)?;
             }
         }
         Ok(slots.len)
     }
 
     fn nulls(&mut self, n: usize) -> Result<()> {
-        reserve(&mut self.values, n)?;
-        self.values.resize(self.values.len() + n, K::T::default());
+        let out = self.batch.ensure_owned(&mut self.pending_reserve, n)?;
+        out.resize(out.len() + n, K::T::default());
         Ok(())
     }
 
@@ -1294,14 +1416,22 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
     }
 
     fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
-        let values = std::mem::take(&mut self.values);
-        debug_assert_eq!(values.len(), len);
-        Ok(IrColumn::new(
-            (self.layout)(Storage::Owned(values)),
-            0,
-            len,
-            nulls,
-        )?)
+        self.pending_reserve = 0;
+        let storage = match std::mem::replace(&mut self.batch, FixedBatch::Empty) {
+            FixedBatch::Empty => {
+                debug_assert_eq!(len, 0);
+                Storage::Owned(Vec::new())
+            }
+            FixedBatch::ZeroCopy { buffer, len: zlen } => {
+                debug_assert_eq!(zlen, len);
+                Storage::Shared(buffer)
+            }
+            FixedBatch::Owned(values) => {
+                debug_assert_eq!(values.len(), len);
+                Storage::Owned(values)
+            }
+        };
+        Ok(IrColumn::new((self.layout)(storage), 0, len, nulls)?)
     }
 
     fn dictionary_column(
@@ -1309,7 +1439,8 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         body: &PageBuffer,
         n: usize,
     ) -> Result<Option<(IrColumn, Option<Lossy>)>> {
-        let lossy = self.kind.decode_dictionary(body, n, &mut self.values)?;
+        let out = self.batch.ensure_owned(&mut self.pending_reserve, n)?;
+        let lossy = self.kind.decode_dictionary(body, n, out)?;
         Ok(Some((self.finish_ir(n, None)?, lossy)))
     }
 
@@ -1353,7 +1484,8 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                 let Some(width) = self.kind.fixed_width() else {
                     return Ok(SelectPage::Fallback);
                 };
-                reserve(&mut self.values, ctx.sel.selected())?;
+                self.batch
+                    .ensure_owned(&mut self.pending_reserve, ctx.sel.selected())?;
                 let sel = *ctx.sel;
                 #[cfg(target_endian = "little")]
                 let sel = if ctx.nullable && self.kind.gather_dense_plain() {
@@ -1393,6 +1525,9 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                 } else {
                     sel
                 };
+                let FixedBatch::Owned(out) = &mut self.batch else {
+                    unreachable!()
+                };
                 let kind = &self.kind;
                 let consumed_rows = select_plain_fixed(
                     ctx.nullable,
@@ -1403,7 +1538,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                     &sel,
                     ctx.scratch,
                     ctx.batch,
-                    &mut self.values,
+                    out,
                     |out, input, mask| kind.decode_compacted(input, mask, out),
                     |out, bytes| match bytes {
                         None => {
@@ -1418,9 +1553,10 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
             }
             Values::Encoded(Indices { indices, dict }) => {
                 let dict_values = &dict.values;
+                let out = self
+                    .batch
+                    .ensure_owned(&mut self.pending_reserve, ctx.sel.selected())?;
                 let consumed_rows = if let Some(lossy) = dict.lossy.as_ref() {
-                    reserve(&mut self.values, ctx.sel.selected())?;
-                    let out = &mut self.values;
                     select_dict_indices_all(ctx, indices, dict_values.len(), |key| {
                         match key {
                             None => out.push(K::T::default()),
@@ -1432,14 +1568,9 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                         Ok(())
                     })?
                 } else {
-                    select_dict_runs(
-                        ctx,
-                        indices,
-                        &mut self.values,
-                        |idx, words, off, len, out| {
-                            select_dict_dense(idx, dict_values, words, off, len, out)
-                        },
-                    )?
+                    select_dict_runs(ctx, indices, out, |idx, words, off, len, out| {
+                        select_dict_dense(idx, dict_values, words, off, len, out)
+                    })?
                 };
                 Ok(SelectPage::Handled { consumed_rows })
             }
@@ -1475,7 +1606,8 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         if dict.lossy.is_some() {
             return Ok(false);
         }
-        eval_select_dict_rows(indices, dict.values.as_slice(), &mut self.values, ctx)?;
+        let out = self.batch.ensure_owned(&mut self.pending_reserve, 0)?;
+        eval_select_dict_rows(indices, dict.values.as_slice(), out, ctx)?;
         Ok(true)
     }
 }
@@ -1504,9 +1636,12 @@ impl<K: Plain> Fixed<K> {
         sel: &MaskSlice<'_>,
         batch: &mut Batch,
     ) -> Result<()> {
+        let out = self
+            .batch
+            .ensure_owned(&mut self.pending_reserve, sel.selected())?;
         let bytes = self
             .kind
-            .decode_compacted(rest(data, *pos), &sel.bit_chunks(), &mut self.values)?
+            .decode_compacted(rest(data, *pos), &sel.bit_chunks(), out)?
             .expect("native PLAIN decoder supports compaction");
         *pos += bytes;
         batch.valid(sel.selected());
@@ -1526,9 +1661,11 @@ impl<K: Plain> Fixed<K> {
         if nulls == 0 {
             return self.compact_non_null_plain(data, pos, sel, ctx.batch);
         }
+        let out = self
+            .batch
+            .ensure_owned(&mut self.pending_reserve, sel.selected())?;
         if nulls == sel.len() {
-            self.values
-                .resize(self.values.len() + sel.selected(), K::T::default());
+            out.resize(out.len() + sel.selected(), K::T::default());
             ctx.batch.null(sel.selected());
             return Ok(());
         }
@@ -1539,7 +1676,7 @@ impl<K: Plain> Fixed<K> {
         *pos += self
             .kind
             .decode_spaced(rest(data, *pos), &validity, scratch)?;
-        compact_copy_into(scratch, &sel.bit_chunks(), &mut self.values);
+        compact_copy_into(scratch, &sel.bit_chunks(), out);
         for_each_selected_validity(sel, &IrBitChunks::new(bits, 0, sel.len()), |word, n| {
             ctx.batch.append_word(word, n);
         });
@@ -1555,6 +1692,9 @@ impl<K: Plain> Fixed<K> {
         scratch: &mut BitBufferBuilder,
         batch: &mut Batch,
     ) -> Result<()> {
+        let out = self
+            .batch
+            .ensure_owned(&mut self.pending_reserve, sel.selected())?;
         let bounds = sel.selected_bounds().expect("nonempty page selection");
         let skip = |levels: &mut LevelDecoder<'_>, values: &mut K::Other<'_>, n| -> Result<()> {
             if n != 0 {
@@ -1575,29 +1715,21 @@ impl<K: Plain> Fixed<K> {
         };
         let valid = len - nulls;
         if valid == 0 {
-            reserve(&mut self.values, sel.selected())?;
-            self.values
-                .resize(self.values.len() + sel.selected(), K::T::default());
+            out.resize(out.len() + sel.selected(), K::T::default());
             batch.null(sel.selected());
         } else {
-            let start = self.values.len();
+            let start = out.len();
             self.kind
-                .decode_other(values, valid, &mut self.values, &mut self.scratch)?;
+                .decode_other(values, valid, out, &mut self.scratch)?;
             let validity = if nulls == 0 {
                 None
             } else {
                 let bits = scratch.as_slice();
-                spread_in_place(&mut self.values, start, &Mask::new(bits, 0, len)?)?;
+                spread_in_place(out, start, &Mask::new(bits, 0, len)?)?;
                 Some(bits)
             };
-            compact_other_selection(
-                &mut self.values[start..],
-                sel,
-                bounds.start,
-                validity,
-                batch,
-            );
-            self.values.truncate(start + sel.selected());
+            compact_other_selection(&mut out[start..], sel, bounds.start, validity, batch);
+            out.truncate(start + sel.selected());
         }
         skip(levels, values, sel.len() - bounds.end)
     }
@@ -2329,7 +2461,7 @@ mod tests {
                     data: body.as_slice(),
                     pos: 1,
                 };
-                let base = fixed.values.len();
+                let base = fixed.owned_values().len();
                 let outcome = fixed
                     .select_page(
                         &mut values,
@@ -2389,7 +2521,7 @@ mod tests {
                     assert_eq!(consumed, PAGE_ROWS);
                     assert_eq!(scalar_pos, body.len());
                     assert!(
-                        fixed.values[base..]
+                        fixed.owned_values()[base..]
                             .iter()
                             .map(|v| v.plain_bytes())
                             .eq(scalar.iter().map(|v| v.plain_bytes()))
@@ -2439,7 +2571,10 @@ mod tests {
                     valid(row)
                 );
                 let expected = if valid(row) { value(row) } else { P::default() };
-                assert_eq!(fixed.values[out].plain_bytes(), expected.plain_bytes());
+                assert_eq!(
+                    fixed.owned_values()[out].plain_bytes(),
+                    expected.plain_bytes()
+                );
             }
         }
     }
