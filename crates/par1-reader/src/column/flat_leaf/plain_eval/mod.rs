@@ -531,12 +531,18 @@ impl FlatLeaf {
                         )?;
                         if select {
                             let passed = batch.len() - batch_start;
+                            let budget = decoder
+                                .as_views()
+                                .map(|v| v.retention_budget())
+                                .unwrap_or_default();
                             if decide_view_pack_mode(
                                 true,
                                 passed,
                                 k,
                                 page_total_rows,
                                 data_page.shared_zero_copy,
+                                buffer.len(),
+                                budget,
                             ) == ViewPackMode::ZeroCopy
                                 && decoder
                                     .as_views()
@@ -559,7 +565,17 @@ impl FlatLeaf {
                         .checked_add(data.len())
                         .is_some_and(|e| u32::try_from(e).is_ok());
                     let pack_mode = if select && can_zero_copy && cfg.dense_survival {
-                        demand.view_pack_mode(true, page_total_rows, data_page.shared_zero_copy)
+                        let budget = decoder
+                            .as_views()
+                            .map(|v| v.retention_budget())
+                            .unwrap_or_default();
+                        demand.view_pack_mode(
+                            true,
+                            page_total_rows,
+                            data_page.shared_zero_copy,
+                            buffer.len(),
+                            budget,
+                        )
                     } else {
                         ViewPackMode::DirectPack
                     };

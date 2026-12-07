@@ -15,7 +15,7 @@ use super::super::value::{
 };
 use super::demand::{PageDemand, PageMask};
 use super::page_decoder::{PageDecoder, PageStage, prepare_stream_levels, sparse_page_mismatch};
-use super::{FlatLeaf, read_page_on};
+use super::{FlatLeaf, estimate_pinned_bytes, read_page_on};
 use crate::compact::compact_column;
 use crate::selection::{MaskSlice, MaskSliceRuns, WindowSelection};
 
@@ -251,7 +251,18 @@ impl FlatLeaf {
         }
 
         if need_view_pack_count {
-            if demand.view_pack_mode(compact_views, header.rows, false) != ViewPackMode::DirectPack
+            let budget = self
+                .values
+                .as_views()
+                .map(|v| v.retention_budget())
+                .unwrap_or_default();
+            if demand.view_pack_mode(
+                compact_views,
+                header.rows,
+                false,
+                header.body.uncompressed_size(),
+                budget,
+            ) != ViewPackMode::DirectPack
             {
                 return Ok(PrefixStreamOutcome::NotApplicable);
             }
@@ -486,12 +497,36 @@ impl FlatLeaf {
 
             self.flush_deferred_value_skips()?;
             let pack_mode = if need_view_pack_count {
+                let budget = self
+                    .values
+                    .as_views()
+                    .map(|v| v.retention_budget())
+                    .unwrap_or_default();
                 let page = self.page.as_mut().expect("materialized above");
                 let total_rows = page.total_rows;
                 let data = page.as_materialized_mut().expect("materialized above");
-                let mode = demand.view_pack_mode(compact_views, total_rows, data.shared_zero_copy);
-                if mode == ViewPackMode::ZeroCopy {
+                let page_bytes = data.pinned.split_mut().1.len();
+                let was_shared = data.shared_zero_copy;
+                let mode = demand.view_pack_mode(
+                    compact_views,
+                    total_rows,
+                    was_shared,
+                    page_bytes,
+                    budget,
+                );
+                let delta = if mode == ViewPackMode::ZeroCopy {
                     data.shared_zero_copy = true;
+                    Some(estimate_pinned_bytes(
+                        page_bytes,
+                        demand.selected_count().unwrap_or(0),
+                        total_rows,
+                        was_shared,
+                    ))
+                } else {
+                    None
+                };
+                if let (Some((live, waste)), Some(views)) = (delta, self.values.as_views()) {
+                    views.record_pinned_bytes(live, waste);
                 }
                 mode
             } else {

@@ -6,8 +6,8 @@ use par1_ir::column::{ColumnData, Values as Storage};
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::decode_bytes::view_of;
 
-use super::super::page::{PagePool, Pages};
-use super::super::value::{Batch, DictEmit, ValueDecoder};
+use super::super::page::{PageBuffer, PagePool, Pages};
+use super::super::value::{Batch, DictEmit, PageCtx, ValueDecoder, ViewPackMode};
 use super::*;
 use crate::selection::WindowSelection;
 use arrow_buffer::BooleanBuffer;
@@ -403,9 +403,17 @@ fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() 
             expected.push(val);
         }
         let mut views = Views::new(true).with_page_pool(Some(Arc::clone(&pool)));
+        let page_buf = PageBuffer::from_vec(data.clone());
+        let page_ctx = PageCtx {
+            buffer: &page_buf,
+            values_start: 0,
+            id: 0,
+            rows_left: count,
+            pack_mode: ViewPackMode::DirectPack,
+        };
         let mut pos = 0;
         views
-            .decode_plain_direct_pack(&data, &mut pos, count, count)
+            .decode_plain_direct_pack(&data, &mut pos, count, &page_ctx)
             .unwrap();
         assert_eq!(pos, data.len());
         let col = views.finish_selected_ir(count, None).unwrap();
@@ -443,9 +451,17 @@ fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() 
     frame(&mut bad_split, &head);
     frame(&mut bad_split, &tail);
     let mut views = Views::new(true);
+    let bad_split_buf = PageBuffer::from_vec(bad_split.clone());
+    let bad_split_ctx = PageCtx {
+        buffer: &bad_split_buf,
+        values_start: 0,
+        id: 0,
+        rows_left: 2,
+        pack_mode: ViewPackMode::DirectPack,
+    };
     let mut pos = 0;
     let err = views
-        .decode_plain_direct_pack(&bad_split, &mut pos, 2, 2)
+        .decode_plain_direct_pack(&bad_split, &mut pos, 2, &bad_split_ctx)
         .unwrap_err();
     assert_invalid_utf8(err);
 
@@ -454,19 +470,34 @@ fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() 
     frame(&mut bad_before_eof, b"invalid-\xff-bytes-long-value");
     bad_before_eof.extend_from_slice(&10u32.to_le_bytes());
     bad_before_eof.extend_from_slice(b"short");
+    let bad_eof_buf = PageBuffer::from_vec(bad_before_eof.clone());
+    let bad_eof_ctx = PageCtx {
+        buffer: &bad_eof_buf,
+        values_start: 0,
+        id: 0,
+        rows_left: 2,
+        pack_mode: ViewPackMode::DirectPack,
+    };
     let mut views = Views::new(true);
     let mut pos = 0;
     let err = views
-        .decode_plain_direct_pack(&bad_before_eof, &mut pos, 2, 2)
+        .decode_plain_direct_pack(&bad_before_eof, &mut pos, 2, &bad_eof_ctx)
         .unwrap_err();
     assert_invalid_utf8(err);
 
     // Even when `n > input.len() / 4` (truncated page claiming many rows),
     // invalid UTF-8 in an earlier complete value must take precedence over EOF.
+    let bad_eof_ctx_many = PageCtx {
+        buffer: &bad_eof_buf,
+        values_start: 0,
+        id: 0,
+        rows_left: 1000,
+        pack_mode: ViewPackMode::DirectPack,
+    };
     let mut views = Views::new(true);
     let mut pos = 0;
     let err = views
-        .decode_plain_direct_pack(&bad_before_eof, &mut pos, 1000, 1000)
+        .decode_plain_direct_pack(&bad_before_eof, &mut pos, 1000, &bad_eof_ctx_many)
         .unwrap_err();
     assert_invalid_utf8(err);
 
@@ -572,20 +603,24 @@ fn select_plain_views_streamed_corrupt_tail_and_utf8_precedence() {
             let sel = win_sel.as_mask_slice().unwrap();
             let mut levels = LevelDecoder::rle(&[], 0).unwrap();
             let mut views = Views::new(true);
+            views.reserve_views(sel.selected()).unwrap();
             let mut scratch = BitBufferBuilder::new(0);
             let mut batch = Batch::default();
+            let tile_step = stream.preferred_tile_bytes().max(32 << 10);
+            let mut source =
+                super::plain_source::StreamSource::new(&mut pages, &mut stream, tile_step);
+            let mut val_pos = 0usize;
 
-            let err = select_plain_views_streamed(
-                &mut pages,
-                &mut stream,
-                &mut views,
+            let err = select_plain_views_direct_pack_from(
                 false,
                 &mut levels,
-                0,
-                rows,
+                &mut source,
+                &mut val_pos,
                 &sel,
                 &mut scratch,
                 &mut batch,
+                &mut views,
+                256,
             )
             .unwrap_err();
             if corrupt_first_utf8 {
@@ -596,6 +631,234 @@ fn select_plain_views_streamed_corrupt_tail_and_utf8_precedence() {
                     "expected corrupt stream error for {codec:?}, got {err:?}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
+    use super::super::value::SelectCtx;
+    use super::utf8_run::StagedUtf8;
+
+    // 1. StagedUtf8 directly: adjacent truncated lead + stray continuation must NEVER heal.
+    for (a, b) in [
+        (b"\xc2".as_slice(), b"\x80".as_slice()),
+        (b"prefix\xe0\xa0".as_slice(), b"\x80suffix".as_slice()),
+        (b"prefix\xf0\x9f\x98".as_slice(), b"\x80suffix".as_slice()),
+        (
+            b"0123456789abc\xc2".as_slice(),
+            b"\x80abcdefghijklm".as_slice(),
+        ),
+    ] {
+        let mut s = StagedUtf8::new();
+        let res = s.push(a).and_then(|()| s.push(b)).and_then(|()| s.flush());
+        assert_invalid_utf8(res.unwrap_err());
+    }
+
+    // Valid multi-byte endings exceeding 4 KiB staging buffer capacity must succeed.
+    {
+        let mut s = StagedUtf8::new();
+        for i in 0..400usize {
+            let text = match i % 4 {
+                0 => "café",
+                1 => "日本語テスト文字列",
+                2 => "😀🚀🎉",
+                _ => "ascii-tail-0123456789",
+            };
+            s.push(text.as_bytes()).unwrap();
+        }
+        // Large (>= 1024B) valid and invalid strings flush prior staged bytes first.
+        let big_ok = "é".repeat(700);
+        s.push(big_ok.as_bytes()).unwrap();
+        s.flush().unwrap();
+
+        let mut s2 = StagedUtf8::new();
+        s2.push(b"\xc2").unwrap();
+        assert_invalid_utf8(s2.push(big_ok.as_bytes()).unwrap_err());
+
+        let mut s3 = StagedUtf8::new();
+        s3.push(b"valid").unwrap();
+        let mut big_bad = vec![b'a'; 1200];
+        big_bad[600] = 0xFF;
+        assert_invalid_utf8(s3.push(&big_bad).unwrap_err());
+    }
+
+    // 2. DirectPack and ZeroCopy via Views::select_page: boundary-split invalid
+    //    sequences (both inline <= 12B and long > 12B) must always fail, while
+    //    valid multi-byte strings mixed with unselected garbage bytes succeed
+    //    with exact payload bytes (no leaked NUL separator).
+    for pack_mode in [ViewPackMode::DirectPack, ViewPackMode::ZeroCopy] {
+        // Adjacent long strings ending in 0xC2 and starting with 0x80.
+        for (a, b) in [
+            (
+                b"0123456789abc\xc2".as_slice(),
+                b"\x80abcdefghijklm".as_slice(),
+            ),
+            (b"inline\xc2".as_slice(), b"\x80tail".as_slice()),
+            (
+                b"0123456789abc\xe0\xa0".as_slice(),
+                b"\x80abcdefghijklm".as_slice(),
+            ),
+        ] {
+            let mut raw = Vec::new();
+            frame(&mut raw, a);
+            frame(&mut raw, b"\xff\xfe"); // unselected garbage row
+            frame(&mut raw, b);
+            let page_buf = PageBuffer::from_vec(raw);
+            let sel_win = selection(&[true, false, true]);
+            let sel = sel_win.as_mask_slice().unwrap();
+            let mut levels = LevelDecoder::rle(&[], 0).unwrap();
+            let mut views = Views::new(true);
+            let mut values = Values::Plain {
+                data: page_buf.as_slice(),
+                pos: 0,
+            };
+            let mut scratch = BitBufferBuilder::new(0);
+            let mut batch = Batch::default();
+            let err = views
+                .select_page(
+                    &mut values,
+                    &mut SelectCtx {
+                        nullable: false,
+                        levels: &mut levels,
+                        page: &PageCtx {
+                            buffer: &page_buf,
+                            values_start: 0,
+                            id: 1,
+                            rows_left: 3,
+                            pack_mode,
+                        },
+                        sel: &sel,
+                        scratch: &mut scratch,
+                        scratch_keys: &mut Vec::new(),
+                        batch: &mut batch,
+                    },
+                )
+                .err()
+                .unwrap();
+            assert_invalid_utf8(err);
+        }
+
+        // Valid mixed runs (< 8 and >= 8) with unselected invalid UTF-8 rows and
+        // non-ASCII-ending strings (verifying no NUL leaks into view payloads).
+        let mut raw = Vec::new();
+        let mut keep = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..80usize {
+            let selected = i % 5 == 0 || (20..36).contains(&i);
+            keep.push(selected);
+            if selected {
+                let s = match i % 4 {
+                    0 => format!("café-{i:03}"), // inline <= 12B non-ASCII
+                    1 => format!("https://example.org/path/{i:04}/é"), // > 12B ends >= 0x80
+                    2 => format!("https://example.org/ascii/{i:04}"), // > 12B ends ASCII
+                    _ => format!("日本語-{i:04}-テスト文字列"), // > 12B multi-byte
+                };
+                frame(&mut raw, s.as_bytes());
+                expected.push(s);
+            } else {
+                frame(&mut raw, b"\xff\xc2\x80\xfe");
+            }
+        }
+        let page_buf = PageBuffer::from_vec(raw);
+        let sel_win = selection(&keep);
+        let sel = sel_win.as_mask_slice().unwrap();
+        let mut levels = LevelDecoder::rle(&[], 0).unwrap();
+        let mut views = Views::new(true);
+        let mut values = Values::Plain {
+            data: page_buf.as_slice(),
+            pos: 0,
+        };
+        let mut scratch = BitBufferBuilder::new(0);
+        let mut batch = Batch::default();
+        views
+            .select_page(
+                &mut values,
+                &mut SelectCtx {
+                    nullable: false,
+                    levels: &mut levels,
+                    page: &PageCtx {
+                        buffer: &page_buf,
+                        values_start: 0,
+                        id: 2,
+                        rows_left: keep.len(),
+                        pack_mode,
+                    },
+                    sel: &sel,
+                    scratch: &mut scratch,
+                    scratch_keys: &mut Vec::new(),
+                    batch: &mut batch,
+                },
+            )
+            .unwrap();
+        let (n, nulls) = batch.take_ir();
+        assert_eq!(n, expected.len());
+        let col = views.finish_selected_ir(n, nulls).unwrap();
+        let ColumnData::View {
+            views: out_views,
+            buffers,
+        } = col.data()
+        else {
+            panic!("expected View");
+        };
+        let got: Vec<String> = out_views
+            .as_slice()
+            .unwrap()
+            .iter()
+            .map(|&v| {
+                let len = v as u32 as usize;
+                if len <= 12 {
+                    let bytes = (v >> 32).to_le_bytes();
+                    String::from_utf8(bytes[..len].to_vec()).unwrap()
+                } else {
+                    let bi = (v >> 64) as u32 as usize;
+                    let off = (v >> 96) as u32 as usize;
+                    std::str::from_utf8(&buffers[bi].bytes()[off..off + len])
+                        .unwrap()
+                        .to_string()
+                }
+            })
+            .collect();
+        assert_eq!(got, expected, "{pack_mode:?}");
+
+        // Error precedence: invalid UTF-8 (inline or long) precedes later truncation EOF.
+        for bad in [b"bad\xff".as_slice(), b"0123456789abc\xff".as_slice()] {
+            let mut trunc = Vec::new();
+            frame(&mut trunc, bad);
+            trunc.extend_from_slice(&[0x10, 0x00, 0x00, 0x00, b'a', b'b']); // truncated row 1
+            let page_buf = PageBuffer::from_vec(trunc);
+            let sel_win = selection(&[true, true, false]);
+            let sel = sel_win.as_mask_slice().unwrap();
+            let mut levels = LevelDecoder::rle(&[], 0).unwrap();
+            let mut views = Views::new(true);
+            let mut values = Values::Plain {
+                data: page_buf.as_slice(),
+                pos: 0,
+            };
+            let mut scratch = BitBufferBuilder::new(0);
+            let mut batch = Batch::default();
+            let err = views
+                .select_page(
+                    &mut values,
+                    &mut SelectCtx {
+                        nullable: false,
+                        levels: &mut levels,
+                        page: &PageCtx {
+                            buffer: &page_buf,
+                            values_start: 0,
+                            id: 3,
+                            rows_left: 3,
+                            pack_mode,
+                        },
+                        sel: &sel,
+                        scratch: &mut scratch,
+                        scratch_keys: &mut Vec::new(),
+                        batch: &mut batch,
+                    },
+                )
+                .err()
+                .unwrap();
+            assert_invalid_utf8(err);
         }
     }
 }

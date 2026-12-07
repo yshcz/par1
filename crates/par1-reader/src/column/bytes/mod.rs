@@ -1,7 +1,20 @@
-//! The families of byte arrays: offsets and values ([`Offsets`], for
-//! `Utf8`, `Binary` and their `Large` forms) and views ([`Views`], for
-//! `Utf8View` and `BinaryView`), and their forms that replace invalid
-//! UTF-8 ([`lossy`]).
+//! Byte-array `ValueDecoder` families for variable-length binary and UTF-8
+//! columns.
+//!
+//! Supports both Arrow layouts and strict vs lossy UTF-8 semantics:
+//! - [`Offsets`] (`Utf8`, `Binary`, `LargeUtf8`, `LargeBinary`): contiguous
+//!   offset and payload buffers.
+//! - [`Views`] (`Utf8View`, `BinaryView`): 16-byte inline/out-of-line views
+//!   that share page/dictionary buffers zero-copy when dense and pack into a
+//!   compact arena when sparse.
+//! - [`lossy`] (`LossyOffsets`, `LossyViews`): U+FFFD replacement variants for
+//!   callers opting out of strict UTF-8 rejection.
+//!
+//! Submodules separate buffer construction (`offsets`, `views`), selective
+//! scanning (`select`), raw page streaming (`plain_source`), UTF-8 staging
+//! (`utf8_run`), and post-batch buffer compaction (`compact`). Batch sizes are
+//! capped by `MAX_BUILT_BYTES` so dictionary or `DELTA_BYTE_ARRAY` expansion
+//! cannot blow up memory from a tiny compressed page.
 
 mod compact;
 mod lossy;
@@ -17,9 +30,13 @@ pub(super) use lossy::{LossyOffsets, LossyViews};
 use offsets::max_offset;
 pub(super) use offsets::{ByteOffset, Offsets};
 pub(super) use plain_source::skip_plain_bytes_streamed;
+#[cfg(test)]
+use select::select_plain_views_direct_pack_from;
 pub(super) use select::select_plain_views_streamed;
 use select::{select_delta_bytes, select_plain_bytes};
-pub(super) use views::{PendingViewBuffer, Views};
+pub(super) use views::{
+    MAX_BATCH_PINNED_WASTE_BYTES, PendingViewBuffer, ViewRetentionBudget, Views,
+};
 
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::Result;

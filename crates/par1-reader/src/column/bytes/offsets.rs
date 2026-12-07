@@ -15,7 +15,8 @@ use super::super::value::{
     ByteValues, DictEmit, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage, Slots,
     ValueDecoder, Values, ViewPackMode, indices, reserve, rest, select_dict_indices,
 };
-use super::select::{select_delta_bytes, select_plain_bytes};
+use super::plain_source::SliceSource;
+use super::select::{select_delta_bytes, select_plain_bytes_from};
 use super::utf8_run::invalid_utf8;
 use super::{
     COPY_SLACK, MAX_BUILT_BYTES, MAX_GUESS_BYTES, Utf8Check, fit, page_supply, rows_taken,
@@ -346,25 +347,28 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
         reserve(&mut self.offsets, ctx.sel.selected())?;
 
         let consumed_rows = match values {
-            Values::Plain { data, pos } => select_plain_bytes(
-                ctx.nullable,
-                utf8,
-                ctx.levels,
-                data,
-                pos,
-                ctx.sel,
-                ctx.scratch,
-                ctx.batch,
-                |row| match row {
-                    None => {
-                        self.push_null_slot()?;
-                        Ok(DictEmit::Continue)
-                    }
-                    Some((_, slice)) => {
-                        self.push_strict_value(slice, plain_limit, Utf8Check::run(utf8))
-                    }
-                },
-            )?,
+            Values::Plain { data, pos } => {
+                let mut source = SliceSource::new(data);
+                select_plain_bytes_from(
+                    ctx.nullable,
+                    utf8,
+                    ctx.levels,
+                    &mut source,
+                    pos,
+                    ctx.sel,
+                    ctx.scratch,
+                    ctx.batch,
+                    |row| match row {
+                        None => {
+                            self.push_null_slot()?;
+                            Ok(DictEmit::Continue)
+                        }
+                        Some((_, slice)) => {
+                            self.push_strict_value(slice, plain_limit, Utf8Check::run(utf8))
+                        }
+                    },
+                )?
+            }
             Values::Encoded(Indices { indices, dict }) => {
                 let dict_offsets = dict.offsets();
                 let dict_bytes = dict.values();

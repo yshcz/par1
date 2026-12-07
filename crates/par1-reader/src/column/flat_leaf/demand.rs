@@ -1,6 +1,7 @@
 //! Page-local input pruning summary ([`PageDemand`]) shared across selective
 //! decoding and PLAIN predicate evaluation.
 
+use super::super::bytes::ViewRetentionBudget;
 use super::super::value::ViewPackMode;
 use super::decide_view_pack_mode;
 use crate::selection::{MaskSlice, MaskSliceRuns};
@@ -137,13 +138,16 @@ impl<'a> PageDemand<'a> {
         }
     }
 
-    /// Chooses the byte-view packing mode for this page slice.
+    /// Chooses the byte-view packing mode for this page slice under the
+    /// column's current batch retention `budget`.
     #[inline]
     pub(super) fn view_pack_mode(
         &self,
         compact_views: bool,
         total_rows: usize,
         shared_zero_copy: bool,
+        page_bytes: usize,
+        budget: ViewRetentionBudget,
     ) -> ViewPackMode {
         if !compact_views {
             return ViewPackMode::Default;
@@ -154,7 +158,15 @@ impl<'a> PageDemand<'a> {
             PageMask::Narrowed { active, .. } => active.selected(),
             PageMask::Clustered { full, offset } => full.subslice(offset, self.span).selected(),
         };
-        decide_view_pack_mode(true, selected, self.span, total_rows, shared_zero_copy)
+        decide_view_pack_mode(
+            true,
+            selected,
+            self.span,
+            total_rows,
+            shared_zero_copy,
+            page_bytes,
+            budget,
+        )
     }
 
     /// Iterator over clustered selected runs in `0..active_span` (`None` for

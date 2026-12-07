@@ -1,5 +1,17 @@
-//! Boolean UTF-8 validation (contiguous runs and 4-byte masked-u32 runs) and
-//! SIMD two-byte anchor-pair / substring search helpers.
+//! SIMD UTF-8 validation and fused substring anchor-pair search.
+//!
+//! Parquet `Utf8` / `Utf8View` readers validate UTF-8 strictly across two
+//! distinct memory shapes:
+//!
+//! - **Contiguous byte runs** ([`validate_run`]): validates a packed string
+//!   buffer with a fast ASCII short-circuit and 64-byte SIMD lookup tables
+//!   (AVX2 / NEON).
+//! - **In-place `PLAIN` pages** ([`validate_masked_u32`]): treats sorted 4-byte
+//!   `u32` length-prefix spans as ASCII zeros on the fly so an entire `PLAIN`
+//!   byte-array page validates in one SIMD pass without copying strings out.
+//! - **Fused predicate scanning** (`validate_masked_u32_and_find_pair*`):
+//!   piggybacks two-byte anchor-pair SIMD search onto the same memory load as
+//!   UTF-8 validation so `Contains` / `Like` pushdown scans raw page bytes once.
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod aarch64;
