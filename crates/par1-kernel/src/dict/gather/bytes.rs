@@ -4,8 +4,8 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::Offset;
 use par1_ir::buffer::SharedBuffer;
 
-use crate::bitpack::unpack_into;
-use crate::buffers::{ByteOut, offset_room, reserve};
+use crate::bitpack::Lane;
+use crate::buffers::{ByteOut, as_uninit, offset_room, reserve};
 use crate::rle::{HybridDecoder, Run};
 
 use super::{BLOCK, ViewDictionary, check_indices, check_max, decode_dict_fixed, eof};
@@ -278,6 +278,7 @@ pub(super) fn gather_dict_bytes<D: Offset, O: Offset>(
 ) -> Result<usize> {
     let mut out = ByteOut::new(offsets, values, n, max_bytes)?;
     let bit_width = indices.bit_width();
+    let guaranteed_in_bounds = bit_width < 32 && (1usize << bit_width) <= dict.len();
     let mut block = [0u32; BLOCK];
     let mut taken = 0;
     while taken < n {
@@ -295,14 +296,29 @@ pub(super) fn gather_dict_bytes<D: Offset, O: Offset>(
                 }
             }
             Run::BitPacked { data, offset, len } => {
-                let bytes = data.data();
                 'blocks: while done < len {
                     let block = &mut block[..(len - done).min(BLOCK)];
-                    let max = unpack_into::<u32, true>(bit_width, bytes, offset + done, block);
-                    check_max(max, dict.len())?;
+                    if guaranteed_in_bounds {
+                        // SAFETY: `unpack_stream_uninit` writes an initialized `u32` into every slot.
+                        u32::unpack_stream_uninit::<false>(
+                            bit_width,
+                            data,
+                            offset + done,
+                            unsafe { as_uninit(block) },
+                        );
+                    } else {
+                        // SAFETY: `unpack_stream_uninit` writes an initialized `u32` into every slot.
+                        let max = u32::unpack_stream_uninit::<true>(
+                            bit_width,
+                            data,
+                            offset + done,
+                            unsafe { as_uninit(block) },
+                        );
+                        check_max(max, dict.len())?;
+                    }
                     for &i in &*block {
-                        // SAFETY: every index is at most `max`, the largest
-                        // `unpack_into` wrote, which is below `dict.len()`
+                        // SAFETY: either `guaranteed_in_bounds` (`(1 << bit_width) <= dict.len()`
+                        // and `unpack_stream_uninit` masks to `bit_width` bits) or `i <= max < dict.len()`.
                         let (src, l) = unsafe { dict.value_unchecked(i) };
                         if !out.push(src, l)? {
                             break 'blocks;
