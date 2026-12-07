@@ -21,6 +21,7 @@ mod null_eval;
 mod null_leaf;
 mod page_decoder;
 mod plain_eval;
+mod plain_fixed_eval;
 mod select;
 #[cfg(test)]
 mod tests;
@@ -29,6 +30,7 @@ pub(crate) use dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome};
 pub(super) use dict_eval::{DictEvalState, DictLookup, DictSelectCtx, eval_select_dict_rows};
 pub(super) use null_leaf::NullFlatLeaf;
 pub(crate) use plain_eval::PlainEvalMode;
+pub(crate) use plain_fixed_eval::PlainFixedKind;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::UnalignedBitChunk;
@@ -43,7 +45,7 @@ use super::value::{
     Batch, Dictionary, DynValueDecoder, MAX_RESERVE, PageCtx, Slots, ViewPackMode, next_data_page,
     rest,
 };
-use crate::filter::compile::BytesPred;
+use crate::filter::compile::{BytesPred, TypedPredicate};
 use crate::selection::WindowSelection;
 use page_decoder::{
     DataDecoders, DataPage, PageDecoder, PageStage, decode_page_levels,
@@ -100,6 +102,20 @@ pub(super) trait FlatLeafDecode: Send {
         pred: &BytesPred,
         null_allowed: bool,
         utf8: bool,
+        mode: PlainEvalMode,
+    ) -> Result<Option<(Bitmap, Option<IrColumn>)>>;
+    /// Evaluates a primitive `pred` on the active rows of `sel` while their
+    /// pages are `PLAIN` fixed-width values of `kind`, consuming the evaluated
+    /// prefix; returns `None`, having read no row, if the next page is not
+    /// `PLAIN` or the predicate/kind pair is unsupported. With
+    /// [`PlainEvalMode::Select`], also returns the compacted column of passing
+    /// rows.
+    fn eval_plain_fixed(
+        &mut self,
+        sel: &WindowSelection,
+        kind: PlainFixedKind,
+        pred: &TypedPredicate,
+        null_allowed: bool,
         mode: PlainEvalMode,
     ) -> Result<Option<(Bitmap, Option<IrColumn>)>>;
     fn rows_left(&self) -> u64;
@@ -931,6 +947,17 @@ impl FlatLeafDecode for FlatLeaf {
         mode: PlainEvalMode,
     ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
         self.eval_plain_bytes_rows(sel, pred, null_allowed, utf8, mode)
+    }
+
+    fn eval_plain_fixed(
+        &mut self,
+        sel: &WindowSelection,
+        kind: PlainFixedKind,
+        pred: &TypedPredicate,
+        null_allowed: bool,
+        mode: PlainEvalMode,
+    ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
+        self.eval_plain_fixed_rows(sel, kind, pred, null_allowed, mode)
     }
 
     fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {

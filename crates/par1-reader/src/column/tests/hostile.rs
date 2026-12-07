@@ -699,6 +699,16 @@ impl super::super::flat_leaf::FlatLeafDecode for Panics {
     ) -> Result<Option<(par1_ir::Bitmap, Option<par1_ir::IrColumn>)>> {
         Ok(None)
     }
+    fn eval_plain_fixed(
+        &mut self,
+        _: &crate::selection::WindowSelection,
+        _: super::super::flat_leaf::PlainFixedKind,
+        _: &crate::filter::compile::TypedPredicate,
+        _: bool,
+        _: super::super::flat_leaf::PlainEvalMode,
+    ) -> Result<Option<(par1_ir::Bitmap, Option<par1_ir::IrColumn>)>> {
+        Ok(None)
+    }
     fn eval_dict_filter(
         &mut self,
         _: usize,

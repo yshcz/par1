@@ -11,7 +11,8 @@ use super::FlatLeafDecode;
 use super::dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome};
 use super::page_decoder::sparse_page_mismatch;
 use super::plain_eval::PlainEvalMode;
-use crate::filter::compile::BytesPred;
+use super::plain_fixed_eval::PlainFixedKind;
+use crate::filter::compile::{BytesPred, TypedPredicate};
 use crate::selection::WindowSelection;
 
 /// The reader of a top-level flat leaf read as `Null`: it counts rows, and
@@ -137,6 +138,17 @@ impl FlatLeafDecode for NullFlatLeaf {
         _: &WindowSelection,
         _: &BytesPred,
         _: bool,
+        _: bool,
+        _: PlainEvalMode,
+    ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
+        Ok(None)
+    }
+
+    fn eval_plain_fixed(
+        &mut self,
+        _: &WindowSelection,
+        _: PlainFixedKind,
+        _: &TypedPredicate,
         _: bool,
         _: PlainEvalMode,
     ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {

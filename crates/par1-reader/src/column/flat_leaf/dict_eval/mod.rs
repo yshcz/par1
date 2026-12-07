@@ -25,6 +25,7 @@ use scan::eval_dict_keys;
 
 pub(in super::super) use cache::DictEvalState;
 pub(crate) use cache::{DictEvalMode, DictFilterKey, DictFilterOutcome};
+pub(super) use scan::deposit_dense_bits;
 pub(in super::super) use scan::{DictLookup, DictSelectCtx, eval_select_dict_rows};
 
 impl FlatLeaf {

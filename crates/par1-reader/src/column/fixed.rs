@@ -514,6 +514,103 @@ where
     }
 }
 
+/// Physical `INT32` values narrowed by low-bit truncation to `i8`, `u8`,
+/// `i16`, or `u16` using SIMD narrowing and bulk selective compaction.
+pub(super) struct NarrowI32<T>(PhantomData<fn() -> T>);
+
+impl<T> NarrowI32<T> {
+    pub(super) fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+macro_rules! impl_narrow_i32 {
+    ($t:ty, $decode:ident, $compacted:ident) => {
+        impl Plain for NarrowI32<$t> {
+            type T = $t;
+            type Other<'a> = <i32 as Stored>::Other<'a>;
+            const SELECT_OTHER: bool = <i32 as Stored>::SELECT_OTHER;
+
+            #[inline]
+            fn decode(&self, input: &[u8], n: usize, out: &mut Vec<$t>) -> Result<usize> {
+                plain::$decode(input, n, out)
+            }
+
+            #[inline]
+            fn decode_spaced(
+                &self,
+                input: &[u8],
+                validity: &Mask<'_>,
+                out: &mut Vec<$t>,
+            ) -> Result<usize> {
+                let start = out.len();
+                let bytes = plain::$decode(input, validity.valid_count(), out)?;
+                spread_in_place(out, start, validity)?;
+                Ok(bytes)
+            }
+
+            fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
+                fixed_len(input, n, 4)
+            }
+
+            fn other<'a>(
+                &self,
+                encoding: Encoding,
+                section: &'a [u8],
+            ) -> Option<Result<Self::Other<'a>>> {
+                <i32 as Stored>::other(encoding, section)
+            }
+
+            #[inline]
+            fn decode_other(
+                &self,
+                values: &mut Self::Other<'_>,
+                n: usize,
+                out: &mut Vec<$t>,
+                scratch: &mut Scratch,
+            ) -> Result<()> {
+                <i32 as Stored>::decode_map(values, n, out, |v| v as $t, &mut scratch.bytes)
+            }
+
+            fn skip_other(&self, values: &mut Self::Other<'_>, n: usize) -> Result<()> {
+                <i32 as Stored>::skip(values, n)
+            }
+
+            #[inline]
+            fn fixed_width(&self) -> Option<usize> {
+                Some(4)
+            }
+
+            #[inline]
+            fn gather_dense_plain(&self) -> bool {
+                true
+            }
+
+            #[inline]
+            fn decode_compacted(
+                &self,
+                input: &[u8],
+                mask: &IrBitChunks<'_>,
+                out: &mut Vec<$t>,
+            ) -> Result<Option<usize>> {
+                plain::$compacted(input, mask, out).map(Some)
+            }
+
+            #[inline]
+            fn decode_one(&self, bytes: &[u8], out: &mut Vec<$t>) -> Result<()> {
+                let b: [u8; 4] = bytes.try_into().map_err(|_| eof(1, 4, bytes.len()))?;
+                out.push(i32::from_le_bytes(b) as $t);
+                Ok(())
+            }
+        }
+    };
+}
+
+impl_narrow_i32!(i8, decode_i32_to_i8, decode_compacted_i32_to_i8);
+impl_narrow_i32!(u8, decode_i32_to_u8, decode_compacted_i32_to_u8);
+impl_narrow_i32!(i16, decode_i32_to_i16, decode_compacted_i32_to_i16);
+impl_narrow_i32!(u16, decode_i32_to_u16, decode_compacted_i32_to_u16);
+
 /// INT64 values as `i32` (an INT64 decimal read as `Decimal32`): a value
 /// out of the range of `i32` is an error that names it, when a read returns
 /// it (see [`Lossy`] for the entries of a dictionary).
