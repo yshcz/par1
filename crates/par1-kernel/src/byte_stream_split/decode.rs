@@ -31,7 +31,9 @@ use std::mem::MaybeUninit;
 
 use par1_format::errors::{ParquetError, Result};
 
+use crate::bitpack::low_bits;
 use crate::buffers::{as_uninit, reserve};
+use crate::filter::CompactPrimitive;
 use crate::plain::PlainValue;
 use crate::plain::decode::{DecimalNative, MAX_DECIMAL_LEN, decimal_error, decode_decimal};
 
@@ -293,6 +295,345 @@ impl<'a> ByteStreamSplitDecoder<'a> {
         self.pos += n;
         Ok(())
     }
+
+    /// Appends the values selected by `words` (`len` bits starting at
+    /// `bit_offset`, with `selected` set bits) to `out` and advances `self` by
+    /// `len` values.
+    ///
+    /// When selectivity is at most 12.5% (`selected * 8 <= len`), gathers only
+    /// the selected bytes directly from each plane without transposing
+    /// unselected rows. Otherwise transposes active 256-value chunks on the
+    /// stack and compacts selected lanes into `out`.
+    pub fn select_dense_into<T: PlainValue + CompactPrimitive + Default>(
+        &mut self,
+        words: &[u64],
+        bit_offset: usize,
+        len: usize,
+        selected: usize,
+        out: &mut Vec<T>,
+    ) -> Result<()> {
+        #[cfg(target_endian = "little")]
+        {
+            const { assert!(size_of::<T>() == size_of::<T::PlainBytes>()) };
+            self.check_width(T::WIDTH)?;
+            self.check_count(len)?;
+            if selected == 0 {
+                self.pos += len;
+                return Ok(());
+            }
+            if selected.saturating_mul(8) <= len {
+                return self.select_sparse_into::<T, T>(
+                    words,
+                    bit_offset,
+                    len,
+                    selected,
+                    out,
+                    |v| v,
+                );
+            }
+            reserve(out, selected)?;
+            let start_out = out.len();
+            let mut buf = [T::default(); CHUNK];
+            let mut done = 0usize;
+            while done < len {
+                let k = (len - done).min(CHUNK);
+                let mut mwords = [0u64; CHUNK / 64];
+                let nw = k.div_ceil(64);
+                let mut any = 0u64;
+                for (wi, slot) in mwords[..nw].iter_mut().enumerate() {
+                    let wlen = (k - wi * 64).min(64);
+                    let w = mask_word_at(words, bit_offset + done + wi * 64, wlen);
+                    *slot = w;
+                    any |= w;
+                }
+                if any == 0 {
+                    self.pos += k;
+                    done += k;
+                    continue;
+                }
+                // SAFETY: `buf` holds `k` values of `T` (`k * T::WIDTH` bytes);
+                // `gather` initializes every byte of `dst` and never writes
+                // uninitialized bytes.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        buf.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                        k * T::WIDTH,
+                    )
+                };
+                self.gather(dst);
+                T::compact_by_mask(&buf[..k], &mwords[..nw], out);
+                done += k;
+            }
+            debug_assert_eq!(out.len() - start_out, selected);
+            Ok(())
+        }
+
+        #[cfg(not(target_endian = "little"))]
+        self.select_dense_map_into(words, bit_offset, len, selected, out, |v: T| v)
+    }
+
+    /// Appends `f(v)` for each value `v` of type `P` selected by `words` (`len`
+    /// bits starting at `bit_offset`, with `selected` set bits) to `out`,
+    /// advancing `self` by `len` values.
+    pub fn select_dense_map_into<P: PlainValue, T: Copy>(
+        &mut self,
+        words: &[u64],
+        bit_offset: usize,
+        len: usize,
+        selected: usize,
+        out: &mut Vec<T>,
+        mut f: impl FnMut(P) -> T,
+    ) -> Result<()> {
+        const { assert!(size_of::<P::PlainBytes>() <= 8) };
+        self.check_width(P::WIDTH)?;
+        self.check_count(len)?;
+        if selected == 0 {
+            self.pos += len;
+            return Ok(());
+        }
+        if selected.saturating_mul(8) <= len {
+            return self.select_sparse_into::<P, T>(words, bit_offset, len, selected, out, f);
+        }
+        reserve(out, selected)?;
+        let start_out = out.len();
+        let mut buf = [0u8; 8 * CHUNK];
+        let mut done = 0usize;
+        while done < len {
+            let k = (len - done).min(CHUNK);
+            let mut mwords = [0u64; CHUNK / 64];
+            let nw = k.div_ceil(64);
+            let mut any = 0u64;
+            for (wi, slot) in mwords[..nw].iter_mut().enumerate() {
+                let wlen = (k - wi * 64).min(64);
+                let w = mask_word_at(words, bit_offset + done + wi * 64, wlen);
+                *slot = w;
+                any |= w;
+            }
+            if any == 0 {
+                self.pos += k;
+                done += k;
+                continue;
+            }
+            let bytes = &mut buf[..k * P::WIDTH];
+            // SAFETY: `gather` writes only initialized bytes.
+            self.gather(unsafe { as_uninit(bytes) });
+            let src = bytes.as_ptr();
+            for (wi, &word) in mwords[..nw].iter().enumerate() {
+                let mut w = word;
+                let base_i = wi * 64;
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    // SAFETY: `base_i + bit < k`, so `(base_i + bit) * P::WIDTH`
+                    // lies within `bytes` and holds a valid `P::PlainBytes`.
+                    let raw = unsafe {
+                        src.add((base_i + bit) * P::WIDTH)
+                            .cast::<P::PlainBytes>()
+                            .read_unaligned()
+                    };
+                    out.push(f(P::from_plain_bytes(raw)));
+                }
+            }
+            done += k;
+        }
+        debug_assert_eq!(out.len() - start_out, selected);
+        Ok(())
+    }
+
+    /// Writes `f(v)` for each value `v` of type `P` selected by `words` (`len`
+    /// bits starting at `bit_offset`, with `selected` set bits) into
+    /// `out[..selected]` without heap allocation, advancing `self` by `len`
+    /// values.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `out.len() < selected`.
+    pub fn select_dense_map_slice<P: PlainValue, T: Copy>(
+        &mut self,
+        words: &[u64],
+        bit_offset: usize,
+        len: usize,
+        selected: usize,
+        out: &mut [T],
+        mut f: impl FnMut(P) -> T,
+    ) -> Result<()> {
+        const { assert!(size_of::<P::PlainBytes>() <= 8) };
+        assert!(
+            out.len() >= selected,
+            "output slice of {} elements is shorter than selected {selected}",
+            out.len()
+        );
+        self.check_width(P::WIDTH)?;
+        self.check_count(len)?;
+        if selected == 0 {
+            self.pos += len;
+            return Ok(());
+        }
+        let dst = &mut out[..selected];
+        let mut write = 0usize;
+        if selected.saturating_mul(8) <= len {
+            let page = self.data;
+            let count = self.count;
+            let base = self.pos;
+            let mut row = 0usize;
+            while row < len {
+                let wlen = (len - row).min(64);
+                let mut w = mask_word_at(words, bit_offset + row, wlen);
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let idx = base + row + bit;
+                    dst[write] = f(gather_sparse_value::<P>(page, count, idx));
+                    write += 1;
+                }
+                row += wlen;
+            }
+            debug_assert_eq!(write, selected);
+            self.pos += len;
+            return Ok(());
+        }
+
+        let mut buf = [0u8; 8 * CHUNK];
+        let mut done = 0usize;
+        while done < len {
+            let k = (len - done).min(CHUNK);
+            let mut mwords = [0u64; CHUNK / 64];
+            let nw = k.div_ceil(64);
+            let mut any = 0u64;
+            for (wi, slot) in mwords[..nw].iter_mut().enumerate() {
+                let wlen = (k - wi * 64).min(64);
+                let w = mask_word_at(words, bit_offset + done + wi * 64, wlen);
+                *slot = w;
+                any |= w;
+            }
+            if any == 0 {
+                self.pos += k;
+                done += k;
+                continue;
+            }
+            let bytes = &mut buf[..k * P::WIDTH];
+            // SAFETY: `gather` writes only initialized bytes.
+            self.gather(unsafe { as_uninit(bytes) });
+            let src = bytes.as_ptr();
+            for (wi, &word) in mwords[..nw].iter().enumerate() {
+                let mut w = word;
+                let base_i = wi * 64;
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    // SAFETY: `base_i + bit < k`, so `(base_i + bit) * P::WIDTH`
+                    // lies within `bytes` and holds a valid `P::PlainBytes`.
+                    let raw = unsafe {
+                        src.add((base_i + bit) * P::WIDTH)
+                            .cast::<P::PlainBytes>()
+                            .read_unaligned()
+                    };
+                    dst[write] = f(P::from_plain_bytes(raw));
+                    write += 1;
+                }
+            }
+            done += k;
+        }
+        debug_assert_eq!(write, selected);
+        Ok(())
+    }
+
+    /// Direct per-plane byte gather for sparse masks (`selected * 8 <= len`).
+    fn select_sparse_into<P: PlainValue, T: Copy>(
+        &mut self,
+        words: &[u64],
+        bit_offset: usize,
+        len: usize,
+        selected: usize,
+        out: &mut Vec<T>,
+        mut f: impl FnMut(P) -> T,
+    ) -> Result<()> {
+        reserve(out, selected)?;
+        let start_out = out.len();
+        let page = self.data;
+        let count = self.count;
+        let base = self.pos;
+        let mut row = 0usize;
+        while row < len {
+            let wlen = (len - row).min(64);
+            let mut w = mask_word_at(words, bit_offset + row, wlen);
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let idx = base + row + bit;
+                out.push(f(gather_sparse_value::<P>(page, count, idx)));
+            }
+            row += wlen;
+        }
+        debug_assert_eq!(out.len() - start_out, selected);
+        self.pos += len;
+        Ok(())
+    }
+}
+
+/// Extracts `width` (`1..=64`) bits starting at `bit_offset` in `words`,
+/// with bits `>= width` cleared to zero.
+#[inline(always)]
+fn mask_word_at(words: &[u64], bit_offset: usize, width: usize) -> u64 {
+    debug_assert!((1..=64).contains(&width));
+    let wi = bit_offset / 64;
+    let bi = bit_offset % 64;
+    let lo = words[wi] >> bi;
+    let hi = if bi != 0 && wi + 1 < words.len() {
+        words[wi + 1] << (64 - bi)
+    } else {
+        0
+    };
+    let mask = if width == 64 {
+        u64::MAX
+    } else {
+        low_bits(width as u32)
+    };
+    (lo | hi) & mask
+}
+
+/// Reads a single `BYTE_STREAM_SPLIT` value at index `idx` directly from the
+/// `P::WIDTH` byte planes without transposing neighboring values.
+#[inline(always)]
+fn gather_sparse_value<P: PlainValue>(page: &[u8], count: usize, idx: usize) -> P {
+    const { assert!(size_of::<P::PlainBytes>() <= 8) };
+    debug_assert!(idx < count);
+    debug_assert_eq!(page.len(), count * P::WIDTH);
+    let mut raw = [0u8; 8];
+    let base = page.as_ptr();
+    // SAFETY: caller verified `idx < count` and `page.len() == count * P::WIDTH`,
+    // so `k * count + idx < page.len()` for all `k < P::WIDTH`.
+    unsafe {
+        match P::WIDTH {
+            2 => {
+                raw[0] = *base.add(idx);
+                raw[1] = *base.add(count + idx);
+            }
+            4 => {
+                raw[0] = *base.add(idx);
+                raw[1] = *base.add(count + idx);
+                raw[2] = *base.add(2 * count + idx);
+                raw[3] = *base.add(3 * count + idx);
+            }
+            8 => {
+                raw[0] = *base.add(idx);
+                raw[1] = *base.add(count + idx);
+                raw[2] = *base.add(2 * count + idx);
+                raw[3] = *base.add(3 * count + idx);
+                raw[4] = *base.add(4 * count + idx);
+                raw[5] = *base.add(5 * count + idx);
+                raw[6] = *base.add(6 * count + idx);
+                raw[7] = *base.add(7 * count + idx);
+            }
+            w => {
+                for (k, slot) in raw.iter_mut().take(w).enumerate() {
+                    *slot = *base.add(k * count + idx);
+                }
+            }
+        }
+        let bytes = raw.as_ptr().cast::<P::PlainBytes>().read_unaligned();
+        P::from_plain_bytes(bytes)
+    }
 }
 
 fn gather1(src: &[u8], dst: &mut [MaybeUninit<u8>]) {
@@ -321,11 +662,29 @@ fn gather2(page: &[u8], count: usize, at: usize, dst: &mut [MaybeUninit<u8>]) {
 fn gather4(page: &[u8], count: usize, at: usize, dst: &mut [MaybeUninit<u8>]) {
     let n = dst.len() / 4;
     let s: [&[u8]; 4] = std::array::from_fn(|k| stream(page, count, k, at, n));
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     let (s, dst) = {
-        let done = sse2::gather4(&s, dst);
+        let done = if n >= 32 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability was checked immediately above.
+            unsafe { avx2::gather4(&s, dst) }
+        } else {
+            0usize
+        };
+        let s = s.map(|st| &st[done..]);
+        let dst = &mut dst[4 * done..];
+        let done_sse = sse2::gather4(&s, dst);
+        (s.map(|st| &st[done_sse..]), &mut dst[4 * done_sse..])
+    };
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    let (s, dst) = {
+        let done = neon::gather4(&s, dst);
         (s.map(|st| &st[done..]), &mut dst[4 * done..])
     };
+    gather4_portable(&s, dst);
+}
+
+#[inline(always)]
+fn gather4_portable(s: &[&[u8]; 4], dst: &mut [MaybeUninit<u8>]) {
     let values = dst.as_chunks_mut::<4>().0.iter_mut();
     // Four stores of a byte each, not one of the 4 bytes as an array: the
     // first is the shape that vectorized into interleaving stores when
@@ -349,11 +708,29 @@ fn gather4(page: &[u8], count: usize, at: usize, dst: &mut [MaybeUninit<u8>]) {
 fn gather8(page: &[u8], count: usize, at: usize, dst: &mut [MaybeUninit<u8>]) {
     let n = dst.len() / 8;
     let s: [&[u8]; 8] = std::array::from_fn(|k| stream(page, count, k, at, n));
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     let (s, dst) = {
-        let done = sse2::gather8(&s, dst);
+        let done = if n >= 32 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability was checked immediately above.
+            unsafe { avx2::gather8(&s, dst) }
+        } else {
+            0usize
+        };
+        let s = s.map(|st| &st[done..]);
+        let dst = &mut dst[8 * done..];
+        let done_sse = sse2::gather8(&s, dst);
+        (s.map(|st| &st[done_sse..]), &mut dst[8 * done_sse..])
+    };
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    let (s, dst) = {
+        let done = neon::gather8(&s, dst);
         (s.map(|st| &st[done..]), &mut dst[8 * done..])
     };
+    gather8_portable(&s, dst);
+}
+
+#[inline(always)]
+fn gather8_portable(s: &[&[u8]; 8], dst: &mut [MaybeUninit<u8>]) {
     let mut pairs = [[0u8; 2 * BLOCK]; 4];
     for (b, block) in dst.chunks_mut(8 * BLOCK).enumerate() {
         let len = block.len() / 8;
@@ -422,7 +799,7 @@ fn gather_any(page: &[u8], width: usize, count: usize, at: usize, dst: &mut [May
 /// and 8: the unpacks of bytes, then of pairs (then of 4-byte halves) of
 /// two streams, as Arrow C++ does. The x86_64 baseline has SSE2, and the
 /// compiler does not vectorize the portable loops into these.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 mod sse2 {
     use std::arch::x86_64::{
         __m128i, _mm_loadu_si128, _mm_storeu_si128, _mm_unpackhi_epi8, _mm_unpackhi_epi16,
@@ -516,6 +893,229 @@ mod sse2 {
             _mm_storeu_si128(o.add(16).cast(), _mm_unpackhi_epi32(q0, r0));
             _mm_storeu_si128(o.add(32).cast(), _mm_unpacklo_epi32(q1, r1));
             _mm_storeu_si128(o.add(48).cast(), _mm_unpackhi_epi32(q1, r1));
+        }
+    }
+}
+
+/// Runtime-dispatched AVX2 interleaving of 32 values per iteration for widths
+/// 4 (128 bytes) and 8 (256 bytes).
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod avx2 {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_storeu_si256,
+        _mm256_unpackhi_epi8, _mm256_unpackhi_epi16, _mm256_unpackhi_epi32, _mm256_unpacklo_epi8,
+        _mm256_unpacklo_epi16, _mm256_unpacklo_epi32,
+    };
+    use std::mem::MaybeUninit;
+
+    /// Interleaves `32 * (n / 32)` 4-byte values from 4 streams into `dst`.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 must be available on the current CPU.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn gather4(s: &[&[u8]; 4], dst: &mut [MaybeUninit<u8>]) -> usize {
+        let n = s[0].len();
+        assert!(s.iter().all(|st| st.len() == n) && dst.len() == 4 * n);
+        let groups = n / 32;
+        let out = dst.as_mut_ptr();
+        for g in 0..groups {
+            // SAFETY: AVX2 is active; `32 * g + 32 <= n` so 32-byte loads from
+            // every stream and 128-byte stores at `128 * g` are in bounds.
+            unsafe {
+                let a = _mm256_loadu_si256(s[0].as_ptr().add(32 * g).cast());
+                let b = _mm256_loadu_si256(s[1].as_ptr().add(32 * g).cast());
+                let c = _mm256_loadu_si256(s[2].as_ptr().add(32 * g).cast());
+                let d = _mm256_loadu_si256(s[3].as_ptr().add(32 * g).cast());
+                let ab_lo = _mm256_unpacklo_epi8(a, b);
+                let ab_hi = _mm256_unpackhi_epi8(a, b);
+                let cd_lo = _mm256_unpacklo_epi8(c, d);
+                let cd_hi = _mm256_unpackhi_epi8(c, d);
+                let t0 = _mm256_unpacklo_epi16(ab_lo, cd_lo);
+                let t1 = _mm256_unpackhi_epi16(ab_lo, cd_lo);
+                let t2 = _mm256_unpacklo_epi16(ab_hi, cd_hi);
+                let t3 = _mm256_unpackhi_epi16(ab_hi, cd_hi);
+                let o = out.add(128 * g);
+                _mm256_storeu_si256(o.cast(), _mm256_permute2x128_si256::<0x20>(t0, t1));
+                _mm256_storeu_si256(o.add(32).cast(), _mm256_permute2x128_si256::<0x20>(t2, t3));
+                _mm256_storeu_si256(o.add(64).cast(), _mm256_permute2x128_si256::<0x31>(t0, t1));
+                _mm256_storeu_si256(o.add(96).cast(), _mm256_permute2x128_si256::<0x31>(t2, t3));
+            }
+        }
+        32 * groups
+    }
+
+    /// Interleaves `32 * (n / 32)` 8-byte values from 8 streams into `dst`.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 must be available on the current CPU.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn gather8(s: &[&[u8]; 8], dst: &mut [MaybeUninit<u8>]) -> usize {
+        let n = s[0].len();
+        assert!(s.iter().all(|st| st.len() == n) && dst.len() == 8 * n);
+        let groups = n / 32;
+        let out = dst.as_mut_ptr();
+        for g in 0..groups {
+            // SAFETY: AVX2 is active; `32 * g + 32 <= n` so 32-byte loads from
+            // every stream and 256-byte stores at `256 * g` are in bounds.
+            unsafe {
+                let v0 = _mm256_loadu_si256(s[0].as_ptr().add(32 * g).cast());
+                let v1 = _mm256_loadu_si256(s[1].as_ptr().add(32 * g).cast());
+                let v2 = _mm256_loadu_si256(s[2].as_ptr().add(32 * g).cast());
+                let v3 = _mm256_loadu_si256(s[3].as_ptr().add(32 * g).cast());
+                let v4 = _mm256_loadu_si256(s[4].as_ptr().add(32 * g).cast());
+                let v5 = _mm256_loadu_si256(s[5].as_ptr().add(32 * g).cast());
+                let v6 = _mm256_loadu_si256(s[6].as_ptr().add(32 * g).cast());
+                let v7 = _mm256_loadu_si256(s[7].as_ptr().add(32 * g).cast());
+                let lo = [
+                    _mm256_unpacklo_epi8(v0, v1),
+                    _mm256_unpacklo_epi8(v2, v3),
+                    _mm256_unpacklo_epi8(v4, v5),
+                    _mm256_unpacklo_epi8(v6, v7),
+                ];
+                let hi = [
+                    _mm256_unpackhi_epi8(v0, v1),
+                    _mm256_unpackhi_epi8(v2, v3),
+                    _mm256_unpackhi_epi8(v4, v5),
+                    _mm256_unpackhi_epi8(v6, v7),
+                ];
+                let o = out.add(256 * g);
+                store_values8(o, o.add(128), lo);
+                store_values8(o.add(64), o.add(192), hi);
+            }
+        }
+        32 * groups
+    }
+
+    /// Stores values `0..8` to `o_lo` (64 bytes) and `16..24` to `o_hi` (64
+    /// bytes) from in-lane interleaved byte pairs `p`.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 must be active, and `o_lo` and `o_hi` must each be writable for 64
+    /// bytes.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_values8(
+        o_lo: *mut MaybeUninit<u8>,
+        o_hi: *mut MaybeUninit<u8>,
+        p: [__m256i; 4],
+    ) {
+        // SAFETY: caller guarantees AVX2 and 64-byte writable ranges at `o_lo` / `o_hi`.
+        unsafe {
+            let q0 = _mm256_unpacklo_epi16(p[0], p[1]);
+            let q1 = _mm256_unpackhi_epi16(p[0], p[1]);
+            let r0 = _mm256_unpacklo_epi16(p[2], p[3]);
+            let r1 = _mm256_unpackhi_epi16(p[2], p[3]);
+            let w0 = _mm256_unpacklo_epi32(q0, r0);
+            let w1 = _mm256_unpackhi_epi32(q0, r0);
+            let w2 = _mm256_unpacklo_epi32(q1, r1);
+            let w3 = _mm256_unpackhi_epi32(q1, r1);
+            _mm256_storeu_si256(o_lo.cast(), _mm256_permute2x128_si256::<0x20>(w0, w1));
+            _mm256_storeu_si256(
+                o_lo.add(32).cast(),
+                _mm256_permute2x128_si256::<0x20>(w2, w3),
+            );
+            _mm256_storeu_si256(o_hi.cast(), _mm256_permute2x128_si256::<0x31>(w0, w1));
+            _mm256_storeu_si256(
+                o_hi.add(32).cast(),
+                _mm256_permute2x128_si256::<0x31>(w2, w3),
+            );
+        }
+    }
+}
+
+/// Baseline NEON interleaving of 16 values per iteration for widths 4 and 8 on
+/// `aarch64`.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+mod neon {
+    use std::arch::aarch64::{
+        uint8x16_t, uint8x16x4_t, vld1q_u8, vreinterpretq_u8_u32, vreinterpretq_u16_u8,
+        vreinterpretq_u32_u16, vst1q_u8, vst4q_u8, vzip1q_u8, vzip1q_u16, vzip1q_u32, vzip2q_u8,
+        vzip2q_u16, vzip2q_u32,
+    };
+    use std::mem::MaybeUninit;
+
+    /// Interleaves `16 * (n / 16)` 4-byte values from 4 streams using `st4`.
+    pub(super) fn gather4(s: &[&[u8]; 4], dst: &mut [MaybeUninit<u8>]) -> usize {
+        let n = s[0].len();
+        assert!(s.iter().all(|st| st.len() == n) && dst.len() == 4 * n);
+        let groups = n / 16;
+        let out = dst.as_mut_ptr().cast::<u8>();
+        for g in 0..groups {
+            // SAFETY: baseline NEON on aarch64; `16 * g + 16 <= n` so 16-byte
+            // loads and the 64-byte `vst4q_u8` store at `64 * g` are in bounds.
+            unsafe {
+                let a = vld1q_u8(s[0].as_ptr().add(16 * g));
+                let b = vld1q_u8(s[1].as_ptr().add(16 * g));
+                let c = vld1q_u8(s[2].as_ptr().add(16 * g));
+                let d = vld1q_u8(s[3].as_ptr().add(16 * g));
+                vst4q_u8(out.add(64 * g), uint8x16x4_t(a, b, c, d));
+            }
+        }
+        16 * groups
+    }
+
+    /// Interleaves `16 * (n / 16)` 8-byte values from 8 streams using NEON zip.
+    pub(super) fn gather8(s: &[&[u8]; 8], dst: &mut [MaybeUninit<u8>]) -> usize {
+        let n = s[0].len();
+        assert!(s.iter().all(|st| st.len() == n) && dst.len() == 8 * n);
+        let groups = n / 16;
+        let out = dst.as_mut_ptr().cast::<u8>();
+        for g in 0..groups {
+            // SAFETY: baseline NEON on aarch64; `16 * g + 16 <= n` so 16-byte
+            // loads and 128-byte stores at `128 * g` are in bounds.
+            unsafe {
+                let v0 = vld1q_u8(s[0].as_ptr().add(16 * g));
+                let v1 = vld1q_u8(s[1].as_ptr().add(16 * g));
+                let v2 = vld1q_u8(s[2].as_ptr().add(16 * g));
+                let v3 = vld1q_u8(s[3].as_ptr().add(16 * g));
+                let v4 = vld1q_u8(s[4].as_ptr().add(16 * g));
+                let v5 = vld1q_u8(s[5].as_ptr().add(16 * g));
+                let v6 = vld1q_u8(s[6].as_ptr().add(16 * g));
+                let v7 = vld1q_u8(s[7].as_ptr().add(16 * g));
+                let lo = [
+                    vzip1q_u8(v0, v1),
+                    vzip1q_u8(v2, v3),
+                    vzip1q_u8(v4, v5),
+                    vzip1q_u8(v6, v7),
+                ];
+                let hi = [
+                    vzip2q_u8(v0, v1),
+                    vzip2q_u8(v2, v3),
+                    vzip2q_u8(v4, v5),
+                    vzip2q_u8(v6, v7),
+                ];
+                let o = out.add(128 * g);
+                store_values8(o, lo);
+                store_values8(o.add(64), hi);
+            }
+        }
+        16 * groups
+    }
+
+    /// Stores 8 interleaved 8-byte values (64 bytes) from byte pairs `p`.
+    ///
+    /// # Safety
+    ///
+    /// `o` must be writable for 64 bytes.
+    #[inline(always)]
+    unsafe fn store_values8(o: *mut u8, p: [uint8x16_t; 4]) {
+        // SAFETY: baseline NEON on aarch64; caller guarantees 64 writable bytes at `o`.
+        unsafe {
+            let p0 = vreinterpretq_u16_u8(p[0]);
+            let p1 = vreinterpretq_u16_u8(p[1]);
+            let p2 = vreinterpretq_u16_u8(p[2]);
+            let p3 = vreinterpretq_u16_u8(p[3]);
+            let q0 = vreinterpretq_u32_u16(vzip1q_u16(p0, p1));
+            let q1 = vreinterpretq_u32_u16(vzip2q_u16(p0, p1));
+            let r0 = vreinterpretq_u32_u16(vzip1q_u16(p2, p3));
+            let r1 = vreinterpretq_u32_u16(vzip2q_u16(p2, p3));
+            vst1q_u8(o, vreinterpretq_u8_u32(vzip1q_u32(q0, r0)));
+            vst1q_u8(o.add(16), vreinterpretq_u8_u32(vzip2q_u32(q0, r0)));
+            vst1q_u8(o.add(32), vreinterpretq_u8_u32(vzip1q_u32(q1, r1)));
+            vst1q_u8(o.add(48), vreinterpretq_u8_u32(vzip2q_u32(q1, r1)));
         }
     }
 }
@@ -919,5 +1519,189 @@ mod tests {
             assert!(d.decode_decimal(3, &mut out).is_err());
             assert_eq!(out, [1]);
         }
+    }
+
+    #[test]
+    fn simd_gather4_and_gather8_match_portable_across_lengths_and_offsets() {
+        let mut rng = StdRng::seed_from_u64(0xB55_4848);
+        for width in [4usize, 8] {
+            let count = 310usize;
+            let flat = random_bytes(&mut rng, count * width);
+            let page = encode(&flat, width);
+            for &at in &[0usize, 1, 7, 15, 16, 17, 31, 32, 33] {
+                for &n in &[
+                    0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 260,
+                ] {
+                    if at + n > count {
+                        continue;
+                    }
+                    let mut dec = ByteStreamSplitDecoder::try_new(&page, width).unwrap();
+                    dec.skip(at).unwrap();
+                    let mut got = Vec::new();
+                    dec.decode_fixed(n, &mut got).unwrap();
+                    assert_eq!(
+                        got,
+                        flat[at * width..(at + n) * width],
+                        "width={width} at={at} n={n}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn select_dense_sparse_and_dense_match_full_decode_including_float_bits() {
+        fn check_select<T: PlainValue + CompactPrimitive + Default>(
+            rng: &mut StdRng,
+            flat: &[u8],
+            count: usize,
+        ) {
+            let w = T::WIDTH;
+            let page = encode(flat, w);
+            let mut full_dec = ByteStreamSplitDecoder::try_new(&page, w).unwrap();
+            let mut full: Vec<T> = Vec::new();
+            full_dec.decode(count, &mut full).unwrap();
+
+            let to_bytes = |vals: &[T]| -> Vec<u8> {
+                let mut b = vec![0u8; vals.len() * w];
+                for (c, &x) in b.chunks_mut(w).zip(vals) {
+                    x.write_le(c);
+                }
+                b
+            };
+
+            let starts = or_miri(&[0usize, 3, 19][..], &[0usize, 3][..]);
+            let lens = or_miri(
+                &[0usize, 1, 7, 64, 65, 255, 256, 270][..],
+                &[0usize, 1, 65, 270][..],
+            );
+            let bit_offsets = or_miri(&[0usize, 1, 13, 63, 64, 71][..], &[0usize, 63][..]);
+            let densities = or_miri(
+                &[0usize, 1, 5, 12, 13, 50, 99, 100][..],
+                &[0usize, 5, 50, 100][..],
+            );
+            for &start in starts {
+                for &len in lens {
+                    if start + len > count {
+                        continue;
+                    }
+                    for &bit_offset in bit_offsets {
+                        for &density_pct in densities {
+                            let total_bits = bit_offset + len;
+                            let mut words = vec![0u64; total_bits.div_ceil(64).max(1)];
+                            let mut expected: Vec<T> = Vec::new();
+                            for i in 0..len {
+                                let set = match density_pct {
+                                    0 => false,
+                                    100 => true,
+                                    p => rng.random_range(0..100) < p,
+                                };
+                                if set {
+                                    let bit = bit_offset + i;
+                                    words[bit / 64] |= 1u64 << (bit % 64);
+                                    expected.push(full[start + i]);
+                                }
+                            }
+                            let selected = expected.len();
+
+                            let mut dec = ByteStreamSplitDecoder::try_new(&page, w).unwrap();
+                            dec.skip(start).unwrap();
+                            let mut got: Vec<T> = Vec::new();
+                            dec.select_dense_into(&words, bit_offset, len, selected, &mut got)
+                                .unwrap();
+                            assert_eq!(dec.len(), count - start - len);
+                            assert_eq!(
+                                to_bytes(&got),
+                                to_bytes(&expected),
+                                "select_dense_into w={w} start={start} len={len} off={bit_offset} pct={density_pct}"
+                            );
+
+                            let mut dec2 = ByteStreamSplitDecoder::try_new(&page, w).unwrap();
+                            dec2.skip(start).unwrap();
+                            let mut got_map: Vec<T> = Vec::new();
+                            dec2.select_dense_map_into(
+                                &words,
+                                bit_offset,
+                                len,
+                                selected,
+                                &mut got_map,
+                                |v: T| v,
+                            )
+                            .unwrap();
+                            assert_eq!(to_bytes(&got_map), to_bytes(&expected));
+
+                            let mut dec3 = ByteStreamSplitDecoder::try_new(&page, w).unwrap();
+                            dec3.skip(start).unwrap();
+                            let mut got_slice = vec![T::default(); selected];
+                            dec3.select_dense_map_slice(
+                                &words,
+                                bit_offset,
+                                len,
+                                selected,
+                                &mut got_slice,
+                                |v: T| v,
+                            )
+                            .unwrap();
+                            assert_eq!(to_bytes(&got_slice), to_bytes(&expected));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut rng = StdRng::seed_from_u64(0x5E1E_C7B5);
+        let count = 300usize;
+        let flat4 = random_bytes(&mut rng, count * 4);
+        let flat8 = random_bytes(&mut rng, count * 8);
+        if !cfg!(miri) {
+            check_select::<i32>(&mut rng, &flat4, count);
+            check_select::<u32>(&mut rng, &flat4, count);
+            check_select::<i64>(&mut rng, &flat8, count);
+            check_select::<u64>(&mut rng, &flat8, count);
+        }
+
+        // Floats with exact IEEE 754 bit patterns: -0.0, +0.0, infinities,
+        // subnormals, and custom quiet/signaling NaN payloads.
+        let mut f32_flat = Vec::with_capacity(count * 4);
+        let f32_edges = [
+            0x0000_0000u32,
+            0x8000_0000,
+            0x7F80_0000,
+            0xFF80_0000,
+            0x7FC0_1234,
+            0xFFC0_ABCD,
+            0x7F80_0001,
+            0x0000_0001,
+        ];
+        for i in 0..count {
+            let bits = if i < f32_edges.len() {
+                f32_edges[i]
+            } else {
+                rng.random::<u32>()
+            };
+            f32_flat.extend_from_slice(&bits.to_le_bytes());
+        }
+        check_select::<f32>(&mut rng, &f32_flat, count);
+
+        let mut f64_flat = Vec::with_capacity(count * 8);
+        let f64_edges = [
+            0x0000_0000_0000_0000u64,
+            0x8000_0000_0000_0000,
+            0x7FF0_0000_0000_0000,
+            0xFFF0_0000_0000_0000,
+            0x7FF8_1234_5678_9ABCu64,
+            0xFFF8_FEDC_BA98_7654u64,
+            0x7FF0_0000_0000_0001,
+            0x0000_0000_0000_0001,
+        ];
+        for i in 0..count {
+            let bits = if i < f64_edges.len() {
+                f64_edges[i]
+            } else {
+                rng.random::<u64>()
+            };
+            f64_flat.extend_from_slice(&bits.to_le_bytes());
+        }
+        check_select::<f64>(&mut rng, &f64_flat, count);
     }
 }

@@ -1,6 +1,12 @@
-//! `BYTE_STREAM_SPLIT` encoding of `FLOAT`, `DOUBLE`, `INT32`, `INT64` and
-//! `FIXED_LEN_BYTE_ARRAY` values: byte `k` of every value goes to stream `k`,
-//! and the streams follow each other.
+//! `BYTE_STREAM_SPLIT` encoding and decoding for `FLOAT`, `DOUBLE`, `INT32`,
+//! `INT64`, and `FIXED_LEN_BYTE_ARRAY`.
+//!
+//! A page of `n` values of `width` bytes is stored transposed into `width`
+//! contiguous byte planes: stream `k` holds byte `k` of every value at offset
+//! `k * n`. Because every plane has fixed stride `1`, [`ByteStreamSplitDecoder`]
+//! supports both dense SIMD interleaving (AVX2 / SSE2 / NEON for 4- and 8-byte
+//! values) and O(1) direct plane gathering for sparse row selections without
+//! decoding skipped rows.
 
 pub mod decode;
 
