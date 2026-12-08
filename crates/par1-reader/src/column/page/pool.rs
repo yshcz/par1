@@ -17,13 +17,15 @@
 
 use std::alloc::{Layout, alloc, dealloc};
 use std::mem::MaybeUninit;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use bytes::Bytes;
+use par1_compress::Decompressor;
 use par1_format::errors::{ParquetError, Result};
+use par1_format::types::CompressionCodec;
 
 /// Cache-line alignment for decompressed page buffers (`64` bytes).
 ///
@@ -456,8 +458,11 @@ impl<T: PoolItem> ShardedBuckets<T> {
     }
 }
 
-/// Bounded, reader-scoped size-classed pool of decompressed page buffers
-/// recycled on drop.
+/// Maximum number of stateful decompressors cached per codec inside [`PagePool`].
+const MAX_POOLED_DECOMPRESSORS: usize = 16;
+
+/// Bounded, reader-scoped size-classed pool of decompressed page buffers and
+/// stateful codec decompressors recycled on drop.
 ///
 /// Uses per-size-class sharded LIFO buckets guarded by an atomic occupancy
 /// bitmask so empty lookups take zero locks and multi-row-group workers avoid
@@ -468,6 +473,8 @@ impl<T: PoolItem> ShardedBuckets<T> {
 pub(crate) struct PagePool {
     aligned: ShardedBuckets<AlignedBuf>,
     vecs: ShardedBuckets<Vec<u8>>,
+    zstd_dctxs: Mutex<Vec<Decompressor>>,
+    gzip_decompressors: Mutex<Vec<Decompressor>>,
     total_buffers: AtomicUsize,
     total_bytes: AtomicUsize,
     evict_cursor: AtomicUsize,
@@ -476,17 +483,18 @@ pub(crate) struct PagePool {
 }
 
 impl PagePool {
-    /// Creates a pool sized for a reader with `open_columns` active columns,
-    /// accounting for active page buffers plus one prior-page buffer per column
-    /// retained across page transitions by Arrow converter buffer caches.
-    pub(crate) fn for_columns(open_columns: usize) -> Arc<Self> {
-        let max_buffers = open_columns
+    /// Creates a pool sized for a reader with `open_leaves` active leaf
+    /// columns, accounting for active page buffers plus one prior-page buffer
+    /// per leaf retained across page transitions by Arrow converter buffer
+    /// caches.
+    pub(crate) fn for_columns(open_leaves: usize) -> Arc<Self> {
+        let max_buffers = open_leaves
             .saturating_mul(3)
             .saturating_add(8)
-            .clamp(16, 384);
-        let max_bytes = open_columns
+            .clamp(16, 512);
+        let max_bytes = open_leaves
             .saturating_mul(3 << 20)
-            .clamp(16 << 20, 96 << 20);
+            .clamp(16 << 20, 128 << 20);
         Self::with_limits(max_buffers, max_bytes)
     }
 
@@ -499,12 +507,94 @@ impl PagePool {
         Arc::new(Self {
             aligned: ShardedBuckets::default(),
             vecs: ShardedBuckets::default(),
+            zstd_dctxs: Mutex::new(Vec::new()),
+            gzip_decompressors: Mutex::new(Vec::new()),
             total_buffers: AtomicUsize::new(0),
             total_bytes: AtomicUsize::new(0),
             evict_cursor: AtomicUsize::new(0),
             max_buffers,
             max_bytes,
         })
+    }
+
+    /// Acquires a [`Decompressor`] for `codec`, reusing a pooled stateful
+    /// context (`ZSTD` or `GZIP`) when available.
+    pub(super) fn acquire_decompressor(
+        &self,
+        codec: CompressionCodec,
+    ) -> Result<Option<Decompressor>> {
+        match codec {
+            CompressionCodec::UNCOMPRESSED => return Ok(None),
+            CompressionCodec::ZSTD => {
+                if let Some(dec) = self
+                    .zstd_dctxs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop()
+                {
+                    return Ok(Some(dec));
+                }
+            }
+            CompressionCodec::GZIP => {
+                if let Some(dec) = self
+                    .gzip_decompressors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop()
+                {
+                    return Ok(Some(dec));
+                }
+            }
+            _ => {}
+        }
+        Decompressor::try_new(codec)
+    }
+
+    /// Returns a stateful [`Decompressor`] to the pool, dropping it if the
+    /// per-codec cache is already at capacity.
+    pub(super) fn release_decompressor(&self, dec: Decompressor) {
+        let slot = match dec.codec() {
+            CompressionCodec::ZSTD => &self.zstd_dctxs,
+            CompressionCodec::GZIP => &self.gzip_decompressors,
+            _ => return,
+        };
+        let mut cache = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() < MAX_POOLED_DECOMPRESSORS {
+            cache.push(dec);
+        }
+    }
+
+    /// Checks out a [`Decompressor`] for a compressed `codec` wrapped in an
+    /// RAII guard that returns stateful codecs to this pool on drop.
+    pub(super) fn checkout_decompressor(
+        &self,
+        codec: CompressionCodec,
+    ) -> Result<PooledDecompressor<'_>> {
+        let dec = self.acquire_decompressor(codec)?.ok_or_else(|| {
+            ParquetError::General("expected a compressed codec for decompression".to_string())
+        })?;
+        let pool = matches!(codec, CompressionCodec::ZSTD | CompressionCodec::GZIP).then_some(self);
+        Ok(PooledDecompressor {
+            pool,
+            decompressor: Some(dec),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn pooled_decompressors(&self, codec: CompressionCodec) -> usize {
+        match codec {
+            CompressionCodec::ZSTD => self
+                .zstd_dctxs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            CompressionCodec::GZIP => self
+                .gzip_decompressors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            _ => 0,
+        }
     }
 
     /// Maximum pooled capacity acceptable for a page of `len` bytes.
@@ -641,6 +731,54 @@ impl PagePool {
     #[cfg(test)]
     pub(in super::super) fn len(&self) -> usize {
         self.total_buffers.load(Ordering::Relaxed)
+    }
+}
+
+/// RAII handle returning a checked-out stateful [`Decompressor`] to its
+/// [`PagePool`] on drop (including early error returns).
+pub(super) struct PooledDecompressor<'a> {
+    pool: Option<&'a PagePool>,
+    decompressor: Option<Decompressor>,
+}
+
+impl PooledDecompressor<'_> {
+    /// Consumes the guard and transfers ownership of the [`Decompressor`] to
+    /// the caller, which becomes responsible for returning it via
+    /// [`PagePool::release_decompressor`].
+    #[inline]
+    pub(super) fn into_inner(mut self) -> Decompressor {
+        self.pool = None;
+        self.decompressor
+            .take()
+            .expect("PooledDecompressor always holds a Decompressor")
+    }
+}
+
+impl Deref for PooledDecompressor<'_> {
+    type Target = Decompressor;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.decompressor
+            .as_ref()
+            .expect("PooledDecompressor always holds a Decompressor")
+    }
+}
+
+impl DerefMut for PooledDecompressor<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.decompressor
+            .as_mut()
+            .expect("PooledDecompressor always holds a Decompressor")
+    }
+}
+
+impl Drop for PooledDecompressor<'_> {
+    fn drop(&mut self) {
+        if let (Some(pool), Some(dec)) = (self.pool, self.decompressor.take()) {
+            pool.release_decompressor(dec);
+        }
     }
 }
 

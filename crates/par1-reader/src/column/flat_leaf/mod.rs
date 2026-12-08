@@ -116,7 +116,7 @@ pub(super) trait FlatLeafDecode: Send {
     fn rows_left(&self) -> u64;
     /// Returns and resets page-level counters accumulated since the last call.
     fn take_page_metrics(&mut self) -> PageMetrics;
-    /// Appends additional sparse data pages to an open [`Pages::new_sparse`] reader.
+    /// Appends additional sparse data pages to an open [`Pages::try_new_sparse`] reader.
     fn push_sparse_pages(&mut self, pages: Vec<SparsePage>);
     /// Records pages omitted before reaching this reader.
     fn record_pages_skipped(&mut self, count: u64);
@@ -538,7 +538,7 @@ impl FlatLeaf {
             return Ok(false);
         };
         let (mut levels, values_start) =
-            extract_owned_stream_levels(&mut self.pages, &mut stream, &header, self.nullable)?;
+            extract_owned_stream_levels(&self.pages, &mut stream, &header, self.nullable)?;
         let deferred_value_skips = if rows_consumed > 0 {
             if self.nullable {
                 levels.decoder_mut().count_max(rows_consumed)?

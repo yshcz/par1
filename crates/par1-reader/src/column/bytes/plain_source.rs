@@ -131,7 +131,7 @@ impl PlainSource for StreamSource<'_> {
 /// filling `tile_step`-sized tiles on demand so unselected tails are never
 /// decompressed.
 pub(in super::super) fn skip_plain_bytes_streamed(
-    pages: &mut Pages,
+    pages: &Pages,
     page: &mut DecompressingPage,
     val_pos: &mut usize,
     mut n: usize,

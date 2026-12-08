@@ -164,7 +164,7 @@ pub(super) enum PageStage {
     /// `levels` owns its backing level bytes independently of `stream`.
     Decompressing {
         header: DataHeader,
-        stream: DecompressingPage,
+        stream: Box<DecompressingPage>,
         levels: OwnedLevels,
         values_start: usize,
         val_pos: usize,
@@ -259,7 +259,7 @@ impl PageDecoder {
             rows_consumed,
             stage: PageStage::Decompressing {
                 header,
-                stream,
+                stream: Box::new(stream),
                 levels,
                 values_start,
                 val_pos: values_start,
@@ -423,7 +423,7 @@ pub(super) fn decode_page_levels(
 /// definition levels, returning `(level_encoding, level_end)` with
 /// `level_end <= stream.avail_len()`.
 fn decode_v1_level_bounds(
-    pages: &mut Pages,
+    pages: &Pages,
     stream: &mut DecompressingPage,
     num_values: u32,
     def_level_encoding: EncodingCode,
@@ -496,7 +496,7 @@ fn decode_v1_level_bounds(
 /// [`PageStage::Decompressing`] can keep filling tiles across windows without
 /// aliasing `levels`.
 pub(super) fn extract_owned_stream_levels(
-    pages: &mut Pages,
+    pages: &Pages,
     stream: &mut DecompressingPage,
     header: &DataHeader,
     nullable: bool,

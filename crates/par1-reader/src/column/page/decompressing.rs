@@ -31,6 +31,7 @@ pub(in super::super) struct DecompressingPage {
     raw: Bytes,
     state: StreamState,
     buf: StreamBuf,
+    decompressor: Option<Decompressor>,
     pool: Arc<PagePool>,
 }
 
@@ -90,6 +91,9 @@ impl DecompressingPage {
 
 impl Drop for DecompressingPage {
     fn drop(&mut self) {
+        if let Some(dec) = self.decompressor.take() {
+            self.pool.release_decompressor(dec);
+        }
         let vec = self.buf.take_recycle_vec();
         if vec.capacity() == 0 {
             return;
@@ -104,11 +108,7 @@ impl Pages {
     /// (`SNAPPY`, `LZ4_RAW`, `ZSTD`).
     #[inline]
     pub(in super::super) fn supports_streaming(&self, body: &Body) -> bool {
-        body.compressed
-            && self
-                .decompressor
-                .as_ref()
-                .is_some_and(Decompressor::supports_streaming)
+        body.compressed && Decompressor::codec_supports_streaming(self.codec)
     }
 
     /// Begins incremental decompression for `body`, verifying page CRC-32 and
@@ -125,14 +125,13 @@ impl Pages {
         }
         let (level_bytes, values, values_len) = self.validate_body_and_split_levels(body)?;
 
-        let decompressor = self
-            .decompressor
-            .as_mut()
-            .expect("supports_streaming verified decompressor");
-        let state = decompressor.begin_stream(values, values_len, self.verify_checksums)?;
-
         let len = body.uncompressed_size;
+        let codec = self.codec;
+        let verify_checksums = self.verify_checksums;
         let pool = Arc::clone(self.ensure_pool());
+        let mut decompressor = pool.checkout_decompressor(codec)?;
+        let state = decompressor.begin_stream(values, values_len, verify_checksums)?;
+
         let vec = match pool.acquire(len) {
             Some(v) => v,
             None => {
@@ -148,6 +147,7 @@ impl Pages {
             raw: body.bytes.clone(),
             state,
             buf,
+            decompressor: Some(decompressor.into_inner()),
             pool,
         }))
     }
@@ -156,7 +156,7 @@ impl Pages {
     /// bytes of the page body (including any v2 level prefix) are decoded and
     /// initialized, returning the updated `page.avail_len()`.
     pub(in super::super) fn fill_decompressing_to(
-        &mut self,
+        &self,
         page: &mut DecompressingPage,
         target_total: usize,
     ) -> Result<usize> {
@@ -174,10 +174,10 @@ impl Pages {
             return Ok(page.avail_len());
         }
 
-        let decompressor = self
+        let decompressor = page
             .decompressor
             .as_mut()
-            .expect("DecompressingPage only created when decompressor is present");
+            .expect("DecompressingPage owns its checked-out decompressor");
         let levels_len = page.buf.prefix_len();
         let values_target = target_total.saturating_sub(levels_len);
         let raw_values = &page.raw[levels_len..];
@@ -189,7 +189,7 @@ impl Pages {
     /// Fills `page` to the end of the page body and verifies full-page
     /// decompression.
     pub(in super::super) fn finish_decompressing(
-        &mut self,
+        &self,
         page: &mut DecompressingPage,
     ) -> Result<usize> {
         self.fill_decompressing_to(page, page.uncompressed_size())

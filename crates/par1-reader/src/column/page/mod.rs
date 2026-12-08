@@ -27,6 +27,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::{
     EncodingCode, PageHeader, PageHeaderOptions, PageKind, read_page_header,
 };
+use par1_format::types::CompressionCodec;
 
 pub(super) use decompressing::DecompressingPage;
 use pool::LocalPageCache;
@@ -204,7 +205,7 @@ enum PageSource {
 /// checksummed.
 pub(super) struct Pages {
     source: PageSource,
-    decompressor: Option<Decompressor>,
+    codec: CompressionCodec,
     verify_checksums: bool,
     max_page_size: usize,
     data_seen: bool,
@@ -384,8 +385,55 @@ fn data_header_from(
 impl Pages {
     /// The pages of `chunk`, the bytes of a column chunk from its first page
     /// on, at `file_offset` in the file, holding `num_values` values.
-    /// Bodies are decompressed by `decompressor` to at most `max_page_size`
-    /// bytes.
+    /// Validates `codec` eagerly without allocating stateful codec contexts;
+    /// bodies are decompressed up to `max_page_size` bytes using decompressors
+    /// checked out from the recycling pool.
+    pub(super) fn try_new(
+        chunk: Bytes,
+        file_offset: u64,
+        num_values: u64,
+        codec: CompressionCodec,
+        max_page_size: usize,
+        verify_checksums: bool,
+    ) -> Result<Self> {
+        Decompressor::check_codec(codec)?;
+        Ok(Self::with_source(
+            PageSource::Contiguous {
+                chunk,
+                pos: 0,
+                file_offset,
+                values_left: num_values,
+            },
+            codec,
+            max_page_size,
+            verify_checksums,
+        ))
+    }
+
+    /// A sparse page source fed with an optional `(dict_prefix_bytes,
+    /// file_offset)` and an initial queue of [`SparsePage`]s. Additional
+    /// pages may be appended across windows with [`Self::extend_pages`],
+    /// preserving [`PagePool`] buffer and decompressor reuse.
+    pub(crate) fn try_new_sparse(
+        dict_prefix: Option<(Bytes, u64)>,
+        pages: VecDeque<SparsePage>,
+        codec: CompressionCodec,
+        max_page_size: usize,
+        verify_checksums: bool,
+    ) -> Result<Self> {
+        Decompressor::check_codec(codec)?;
+        let dict_prefix = dict_prefix
+            .filter(|(bytes, _)| !bytes.is_empty())
+            .map(|(bytes, file_offset)| (bytes, 0, file_offset));
+        Ok(Self::with_source(
+            PageSource::Sparse { dict_prefix, pages },
+            codec,
+            max_page_size,
+            verify_checksums,
+        ))
+    }
+
+    #[cfg(test)]
     pub(super) fn new(
         chunk: Bytes,
         file_offset: u64,
@@ -394,6 +442,9 @@ impl Pages {
         max_page_size: usize,
         verify_checksums: bool,
     ) -> Self {
+        let codec = decompressor
+            .as_ref()
+            .map_or(CompressionCodec::UNCOMPRESSED, Decompressor::codec);
         Self::with_source(
             PageSource::Contiguous {
                 chunk,
@@ -401,16 +452,13 @@ impl Pages {
                 file_offset,
                 values_left: num_values,
             },
-            decompressor,
+            codec,
             max_page_size,
             verify_checksums,
         )
     }
 
-    /// A sparse page source fed with an optional `(dict_prefix_bytes,
-    /// file_offset)` and an initial queue of [`SparsePage`]s. Additional
-    /// pages may be appended across windows with [`Self::extend_pages`],
-    /// preserving [`PagePool`] buffer reuse.
+    #[cfg(all(test, feature = "snap"))]
     pub(crate) fn new_sparse(
         dict_prefix: Option<(Bytes, u64)>,
         pages: VecDeque<SparsePage>,
@@ -418,12 +466,15 @@ impl Pages {
         max_page_size: usize,
         verify_checksums: bool,
     ) -> Self {
+        let codec = decompressor
+            .as_ref()
+            .map_or(CompressionCodec::UNCOMPRESSED, Decompressor::codec);
         let dict_prefix = dict_prefix
             .filter(|(bytes, _)| !bytes.is_empty())
             .map(|(bytes, file_offset)| (bytes, 0, file_offset));
         Self::with_source(
             PageSource::Sparse { dict_prefix, pages },
-            decompressor,
+            codec,
             max_page_size,
             verify_checksums,
         )
@@ -431,13 +482,13 @@ impl Pages {
 
     fn with_source(
         source: PageSource,
-        decompressor: Option<Decompressor>,
+        codec: CompressionCodec,
         max_page_size: usize,
         verify_checksums: bool,
     ) -> Self {
         Self {
             source,
-            decompressor,
+            codec,
             verify_checksums,
             max_page_size,
             data_seen: false,
@@ -676,7 +727,7 @@ impl Pages {
     /// Whether [`Self::body`] decompresses `body` into a buffer of its own,
     /// rather than slicing the backing bytes.
     pub(super) fn decompresses(&self, body: &Body) -> bool {
-        self.decompressor.is_some() && body.compressed
+        self.codec != CompressionCodec::UNCOMPRESSED && body.compressed
     }
 
     /// Verifies `body`'s CRC-32 checksum when `verify_checksums` is enabled.
@@ -736,7 +787,7 @@ impl Pages {
     /// Claimed size of the allocation needed to decompress `body`, or `None`
     /// when opening it borrows the existing input bytes.
     pub(super) fn decompressed_size(&self, body: &Body) -> Option<usize> {
-        (self.decompressor.is_some() && body.compressed).then_some(body.uncompressed_size)
+        self.decompresses(body).then_some(body.uncompressed_size)
     }
 
     /// Opens a dictionary for filter evaluation without placing its allocation
@@ -748,6 +799,7 @@ impl Pages {
     /// Acquires a 64-byte-aligned buffer of at least `len` bytes from the
     /// unsynchronized local cache, else the shared [`PagePool`], else freshly
     /// allocated.
+    #[cfg(test)]
     pub(super) fn acquire_aligned(&mut self, len: usize) -> Result<AlignedBuf> {
         let max_cap = PagePool::max_fit_capacity(len);
         if let Some(buf) = self.local_cache.acquire_within(len, max_cap) {
@@ -763,6 +815,7 @@ impl Pages {
 
     /// Parks an exclusively owned 64-byte-aligned buffer in the local cache
     /// (overflowing to the shared [`PagePool`]).
+    #[cfg(test)]
     #[inline]
     pub(super) fn release_aligned_local(&mut self, buf: AlignedBuf) {
         let pool = self.pool.get_or_insert_with(PagePool::local);
@@ -802,23 +855,28 @@ impl Pages {
     }
 
     fn body_inner(&mut self, body: &Body, pooled: bool) -> Result<PageBuffer> {
-        if self.decompressor.is_none() || !body.compressed {
+        if !self.decompresses(body) {
             self.verify_crc(body)?;
             return Ok(PageBuffer::borrowed(body.bytes.clone()));
         }
 
         let (level_bytes, values, values_len) = self.validate_body_and_split_levels(body)?;
         let levels = body.levels;
-        let decompressor = self
-            .decompressor
-            .as_mut()
-            .expect("decompressor checked above");
+        let len = body.uncompressed_size;
+        let codec = self.codec;
+        let Self {
+            pool,
+            local_cache,
+            pages_decompressed,
+            ..
+        } = self;
+        let pool = pool.get_or_insert_with(PagePool::local);
+        let mut decompressor = pool.checkout_decompressor(codec)?;
 
         // Before anything is allocated or filled for it, a claim the codec
         // cannot make of the values is an error
         decompressor.check_claim(values, values_len)?;
 
-        let len = body.uncompressed_size;
         if !decompressor.bounds_claims() {
             // A claim the codec does not bound is not allocated upfront: the
             // page grows as the stream fills it.
@@ -831,17 +889,15 @@ impl Pages {
                 Ok(()) => {
                     let out_len = out.len();
                     let buffer = if pooled {
-                        let pool = self.pool.get_or_insert_with(PagePool::local);
                         PageBuffer::from_pooled(out, out_len, pool)
                     } else {
                         PageBuffer::from_vec(out)
                     };
-                    self.pages_decompressed = self.pages_decompressed.saturating_add(1);
+                    *pages_decompressed = pages_decompressed.saturating_add(1);
                     return Ok(buffer);
                 }
                 Err(err) => {
                     if pooled && out.capacity() > 0 {
-                        let pool = self.pool.get_or_insert_with(PagePool::local);
                         pool.release(out);
                     }
                     return Err(err);
@@ -865,17 +921,20 @@ impl Pages {
                 debug_assert_eq!(values_init, values_len);
                 out.set_len(len);
             }
-            self.pages_decompressed = self.pages_decompressed.saturating_add(1);
+            *pages_decompressed = pages_decompressed.saturating_add(1);
             return Ok(PageBuffer::from_vec(out));
         }
 
-        let mut buf = self.acquire_aligned(len)?;
+        let max_cap = PagePool::max_fit_capacity(len);
+        let mut buf = if let Some(buf) = local_cache.acquire_within(len, max_cap) {
+            buf
+        } else if let Some(buf) = pool.acquire_aligned_within(len, max_cap) {
+            buf
+        } else {
+            AlignedBuf::try_with_capacity(PagePool::alloc_capacity(len))?
+        };
         buf.write_prefix(level_bytes);
         let mut values_init = buf.init_len().saturating_sub(levels).min(values_len);
-        let decompressor = self
-            .decompressor
-            .as_mut()
-            .expect("decompressor checked above");
         // SAFETY: `buf.init_len() >= levels + values_init`, so the first
         // `values_init` bytes of `spare[levels..len]` are strictly initialized.
         let decompressed = unsafe {
@@ -894,9 +953,8 @@ impl Pages {
                 // `values_len` bytes past `levels`, and `write_prefix`
                 // initialized `0..levels`.
                 unsafe { buf.set_init_len(new_init) };
-                let pool = self.pool.get_or_insert_with(PagePool::local);
                 let buffer = PageBuffer::from_pooled_aligned(buf, len, pool);
-                self.pages_decompressed = self.pages_decompressed.saturating_add(1);
+                *pages_decompressed = pages_decompressed.saturating_add(1);
                 Ok(buffer)
             }
             Err(err) => {
@@ -905,7 +963,7 @@ impl Pages {
                 // SAFETY: `0 <= buf.capacity()` is trivially initialized.
                 unsafe { buf.set_init_len(0) };
                 if buf.capacity() > 0 {
-                    self.release_aligned_local(buf);
+                    local_cache.release(buf, pool);
                 }
                 Err(err)
             }

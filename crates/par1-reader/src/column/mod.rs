@@ -37,7 +37,7 @@ pub(crate) mod tests;
 use arrow_array::ArrayRef;
 #[cfg(test)]
 use par1_arrow::convert::ArrowColumnConverter;
-use par1_compress::{Decompressor, MAX_PAGE_LEN};
+use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::ColumnChunkMetaData;
 use par1_format::schema::ColumnDescriptor;
@@ -345,7 +345,7 @@ impl FlatLeafDecoder {
         Ok(reader)
     }
 
-    /// Creates a flat column reader backed by [`Pages::new_sparse`]. Additional
+    /// Creates a flat column reader backed by [`Pages::try_new_sparse`]. Additional
     /// pages can be pushed across windows via [`Self::push_sparse_pages`]
     /// without recreating the decoder or dropping boundary page state.
     pub(crate) fn try_new_sparse(
@@ -366,14 +366,13 @@ impl FlatLeafDecoder {
                 ));
             }
         };
-        let decompressor = Decompressor::try_new(chunk.codec)?;
-        let mut pages = Pages::new_sparse(
+        let mut pages = Pages::try_new_sparse(
             dict_prefix,
             sparse_pages,
-            decompressor,
+            chunk.codec,
             options.max_page_size,
             options.verify_checksums,
-        )
+        )?
         .with_v2_always_compressed(options.v2_always_compressed);
         if let Some(pool) = &options.page_pool {
             pages = pages.with_page_pool(std::sync::Arc::clone(pool));
@@ -595,15 +594,14 @@ impl FlatLeafDecoder {
 
 /// The pages of the chunk `data`.
 fn pages(data: ::bytes::Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Result<Pages> {
-    let decompressor = Decompressor::try_new(chunk.codec)?;
-    let mut pages = Pages::new(
+    let mut pages = Pages::try_new(
         data,
         chunk.file_offset,
         chunk.num_values,
-        decompressor,
+        chunk.codec,
         options.max_page_size,
         options.verify_checksums,
-    )
+    )?
     .with_v2_always_compressed(options.v2_always_compressed);
     if let Some(pool) = &options.page_pool {
         pages = pages.with_page_pool(std::sync::Arc::clone(pool));
@@ -686,7 +684,7 @@ impl NestedLeafDecoder {
         })
     }
 
-    /// Creates a nested leaf reader backed by [`Pages::new_sparse`].
+    /// Creates a nested leaf reader backed by [`Pages::try_new_sparse`].
     pub(crate) fn try_new_sparse(
         dict_prefix: Option<(::bytes::Bytes, u64)>,
         sparse_pages: std::collections::VecDeque<SparsePage>,
@@ -708,14 +706,13 @@ impl NestedLeafDecoder {
                 column.path().parts().join(".")
             )));
         }
-        let decompressor = Decompressor::try_new(chunk.codec)?;
-        let mut pages = Pages::new_sparse(
+        let mut pages = Pages::try_new_sparse(
             dict_prefix,
             sparse_pages,
-            decompressor,
+            chunk.codec,
             options.max_page_size,
             options.verify_checksums,
-        )
+        )?
         .with_v2_always_compressed(options.v2_always_compressed);
         if let Some(pool) = &options.page_pool {
             pages = pages.with_page_pool(std::sync::Arc::clone(pool));

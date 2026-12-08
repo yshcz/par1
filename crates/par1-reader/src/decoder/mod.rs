@@ -407,12 +407,13 @@ impl FileDecoder {
         plan: Vec<PlannedRowGroup>,
     ) -> Self {
         let writer = metadata.parquet_metadata().file_metadata.writer_version();
+        let active_leaves: usize = columns.iter().map(|c| c.leaves.len().max(1)).sum();
         let chunk_options = ChunkOptions {
             verify_checksums: settings.verify_checksums,
             utf8: metadata.schema_options().utf8_mode,
             max_row_bytes: settings.max_row_bytes,
             v2_always_compressed: writer.marks_compressed_v2_pages_uncompressed(),
-            page_pool: Some(PagePool::for_columns(columns.len())),
+            page_pool: Some(PagePool::for_columns(active_leaves)),
             ..ChunkOptions::default()
         };
         let pad_chunks = writer.omits_dictionary_header_from_chunk_size();

@@ -225,7 +225,7 @@ pub(super) trait NestedLeafDecode: Send {
     fn rows_left(&self) -> u64;
     /// Returns and resets page-level counters accumulated since the last call.
     fn take_page_metrics(&mut self) -> PageMetrics;
-    /// Appends additional sparse data pages to an open [`Pages::new_sparse`] reader.
+    /// Appends additional sparse data pages to an open [`Pages::try_new_sparse`] reader.
     fn push_sparse_pages(&mut self, pages: Vec<SparsePage>);
     /// Records pages omitted before reaching this reader.
     fn record_pages_skipped(&mut self, count: u64);
