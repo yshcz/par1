@@ -1,6 +1,19 @@
-//! The families of fixed-width values: primitive arrays ([`Fixed`], with
-//! the PLAIN decoding of each physical type in a [`Plain`]), booleans
-//! ([`Bool`]) and fixed-size binaries ([`FixedBinary`]).
+//! Fixed-width [`ValueDecoder`] implementations: primitives ([`Fixed`]),
+//! booleans ([`Bool`]), and fixed-size binaries ([`FixedBinary`]).
+//!
+//! Each physical-to-logical conversion lives in a [`Plain`] specialization so
+//! [`Fixed`] can share one page/dictionary/selection driver across `INT32`,
+//! `INT64`, `INT96`, `FLOAT`, `DOUBLE`, `FIXED_LEN_BYTE_ARRAY` decimals, and
+//! narrowed integer/temporal targets:
+//!
+//! - **Dense `PLAIN` fast path**: when alignment and target layout match the
+//!   pooled 64-byte-aligned [`PageBuffer`], non-null `PLAIN` windows slice the
+//!   page zero-copy (`FixedBatch::ZeroCopy`).
+//! - **Selective decoding**: `PLAIN` slices copy or compact only selected runs,
+//!   `BYTE_STREAM_SPLIT` gathers sparse rows directly from byte planes in O(1)
+//!   per row, `RLE_DICTIONARY` decodes in L1-hot chunks directly into output
+//!   buffers, and `DELTA_BINARY_PACKED` decodes contiguous active spans in bulk
+//!   before in-place compaction.
 
 use std::fmt::Write as _;
 use std::marker::PhantomData;
@@ -22,6 +35,7 @@ use par1_kernel::delta::DeltaByteArrayDecoder;
 use par1_kernel::dict::gather::{
     decode_dict, decode_dict_fixed, decode_dict_spaced, select_dict_dense_counted,
 };
+use par1_kernel::filter::CompactPrimitive;
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::PlainValue;
 use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit, MAX_DECIMAL_LEN};
@@ -155,6 +169,26 @@ pub(super) trait Plain: Send + Sync + 'static {
     /// Whether encoded values can accumulate across pages in a selected batch.
     const SELECT_OTHER: bool = false;
 
+    /// Directly decodes selected values from a DELTA or BYTE_STREAM_SPLIT
+    /// stream into `out` and `batch`, advancing `levels` and `values` through
+    /// all `sel.len()` rows. Returns `Ok(true)` if handled directly.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "selective encoding decoder sharing level, mask, and batch state"
+    )]
+    fn select_other_direct(
+        &self,
+        _nullable: bool,
+        _levels: &mut LevelDecoder<'_>,
+        _values: &mut Self::Other<'_>,
+        _sel: &MaskSlice<'_>,
+        _scratch: &mut BitBufferBuilder,
+        _batch: &mut Batch,
+        _out: &mut Vec<Self::T>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Whether little-endian `PLAIN` bytes match `Self::T` bit-for-bit with
     /// no conversion or validation (`Native<P>`).
     const ZERO_COPY_PLAIN: bool = false;
@@ -235,6 +269,18 @@ pub(super) trait Stored: PlainValue {
     ) -> Result<()>;
 
     fn skip(values: &mut Self::Other<'_>, n: usize) -> Result<()>;
+
+    fn select_other(
+        _nullable: bool,
+        _levels: &mut LevelDecoder<'_>,
+        _values: &mut Self::Other<'_>,
+        _sel: &MaskSlice<'_>,
+        _scratch: &mut BitBufferBuilder,
+        _batch: &mut Batch,
+        _out: &mut Vec<Self>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// [`Stored`] for the integers of `INT32` (`$delta` = `i32`) or `INT64`,
@@ -282,6 +328,24 @@ macro_rules! stored_int {
             fn skip(values: &mut Self::Other<'_>, n: usize) -> Result<()> {
                 values.skip(n)
             }
+
+            fn select_other(
+                nullable: bool,
+                levels: &mut LevelDecoder<'_>,
+                values: &mut Self::Other<'_>,
+                sel: &MaskSlice<'_>,
+                scratch: &mut BitBufferBuilder,
+                batch: &mut Batch,
+                out: &mut Vec<$t>,
+            ) -> Result<bool> {
+                match values {
+                    IntValues::Delta(_) => Ok(false),
+                    IntValues::Split(d) => {
+                        select_bss_native(d, nullable, levels, sel, scratch, batch, out)?;
+                        Ok(true)
+                    }
+                }
+            }
         }
     };
 }
@@ -326,6 +390,19 @@ macro_rules! stored_float {
 
             fn skip(values: &mut Self::Other<'_>, n: usize) -> Result<()> {
                 values.skip(n)
+            }
+
+            fn select_other(
+                nullable: bool,
+                levels: &mut LevelDecoder<'_>,
+                values: &mut Self::Other<'_>,
+                sel: &MaskSlice<'_>,
+                scratch: &mut BitBufferBuilder,
+                batch: &mut Batch,
+                out: &mut Vec<$t>,
+            ) -> Result<bool> {
+                select_bss_native(values, nullable, levels, sel, scratch, batch, out)?;
+                Ok(true)
             }
         }
     };
@@ -397,7 +474,7 @@ impl<P: Stored + Scalar + Default> Plain for Native<P> {
     type T = P;
     type Other<'a> = P::Other<'a>;
     const SELECT_OTHER: bool = P::SELECT_OTHER;
-    const ZERO_COPY_PLAIN: bool = true;
+    const ZERO_COPY_PLAIN: bool = cfg!(target_endian = "little");
 
     #[inline]
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<P>) -> Result<usize> {
@@ -430,6 +507,19 @@ impl<P: Stored + Scalar + Default> Plain for Native<P> {
 
     fn skip_other(&self, values: &mut P::Other<'_>, n: usize) -> Result<()> {
         P::skip(values, n)
+    }
+
+    fn select_other_direct(
+        &self,
+        nullable: bool,
+        levels: &mut LevelDecoder<'_>,
+        values: &mut P::Other<'_>,
+        sel: &MaskSlice<'_>,
+        scratch: &mut BitBufferBuilder,
+        batch: &mut Batch,
+        out: &mut Vec<P>,
+    ) -> Result<bool> {
+        P::select_other(nullable, levels, values, sel, scratch, batch, out)
     }
 
     #[inline]
@@ -574,6 +664,34 @@ macro_rules! impl_narrow_i32 {
 
             fn skip_other(&self, values: &mut Self::Other<'_>, n: usize) -> Result<()> {
                 <i32 as Stored>::skip(values, n)
+            }
+
+            fn select_other_direct(
+                &self,
+                nullable: bool,
+                levels: &mut LevelDecoder<'_>,
+                values: &mut Self::Other<'_>,
+                sel: &MaskSlice<'_>,
+                scratch: &mut BitBufferBuilder,
+                batch: &mut Batch,
+                out: &mut Vec<$t>,
+            ) -> Result<bool> {
+                match values {
+                    IntValues::Delta(_) => Ok(false),
+                    IntValues::Split(d) => {
+                        select_bss_map::<i32, $t>(
+                            d,
+                            nullable,
+                            levels,
+                            sel,
+                            scratch,
+                            batch,
+                            out,
+                            |v: i32| v as $t,
+                        )?;
+                        Ok(true)
+                    }
+                }
             }
 
             #[inline]
@@ -1778,6 +1896,25 @@ impl<K: Plain> Fixed<K> {
         let out = self
             .batch
             .ensure_owned(&mut self.pending_reserve, sel.selected())?;
+        // Promote all-valid RLE spans of optional columns to non-null so
+        // specialized and bulk paths avoid per-chunk definition-level decoding.
+        let nullable = if nullable {
+            let saved = levels.clone();
+            if levels.skip_max_runs(sel.len())? == sel.len() {
+                false
+            } else {
+                *levels = saved;
+                true
+            }
+        } else {
+            false
+        };
+        if self
+            .kind
+            .select_other_direct(nullable, levels, values, sel, scratch, batch, out)?
+        {
+            return Ok(());
+        }
         let bounds = sel.selected_bounds().expect("nonempty page selection");
         let skip = |levels: &mut LevelDecoder<'_>, values: &mut K::Other<'_>, n| -> Result<()> {
             if n != 0 {
@@ -1816,6 +1953,245 @@ impl<K: Plain> Fixed<K> {
         }
         skip(levels, values, sel.len() - bounds.end)
     }
+}
+
+/// Chunk size for L1-resident nullable `BYTE_STREAM_SPLIT` selective decoding.
+const BSS_SELECT_CHUNK: usize = 256;
+
+/// Decodes selected native `BYTE_STREAM_SPLIT` values directly via sparse
+/// per-plane byte gather (`<= 12.5%`) or L1-hot SIMD transpose + compaction.
+fn select_bss_native<T: PlainValue + CompactPrimitive + Default>(
+    split: &mut ByteStreamSplitDecoder<'_>,
+    nullable: bool,
+    levels: &mut LevelDecoder<'_>,
+    sel: &MaskSlice<'_>,
+    scratch: &mut BitBufferBuilder,
+    batch: &mut Batch,
+    out: &mut Vec<T>,
+) -> Result<()> {
+    let bounds = sel.selected_bounds().expect("nonempty page selection");
+    if !nullable {
+        if bounds.start > 0 {
+            split.skip(bounds.start)?;
+        }
+        split.select_dense_into(
+            sel.words(),
+            sel.bit_offset() + bounds.start,
+            bounds.len(),
+            sel.selected(),
+            out,
+        )?;
+        batch.valid(sel.selected());
+        let trailing = sel.len() - bounds.end;
+        if trailing > 0 {
+            split.skip(trailing)?;
+        }
+        return Ok(());
+    }
+    select_bss_nullable::<T, T>(
+        split,
+        levels,
+        sel,
+        scratch,
+        batch,
+        out,
+        |v| v,
+        |s, words, k, cs, out| s.select_dense_into(words, 0, k, cs, out),
+    )
+}
+
+/// Decodes selected mapped `BYTE_STREAM_SPLIT` values (e.g. `NarrowI32`) via
+/// sparse per-plane byte gather (`<= 12.5%`) or L1-hot chunked transpose.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "selective BYTE_STREAM_SPLIT decoder sharing level, mask, and batch state"
+)]
+fn select_bss_map<P: PlainValue, T: Copy + Default>(
+    split: &mut ByteStreamSplitDecoder<'_>,
+    nullable: bool,
+    levels: &mut LevelDecoder<'_>,
+    sel: &MaskSlice<'_>,
+    scratch: &mut BitBufferBuilder,
+    batch: &mut Batch,
+    out: &mut Vec<T>,
+    f: impl Fn(P) -> T,
+) -> Result<()> {
+    let bounds = sel.selected_bounds().expect("nonempty page selection");
+    if !nullable {
+        if bounds.start > 0 {
+            split.skip(bounds.start)?;
+        }
+        split.select_dense_map_into(
+            sel.words(),
+            sel.bit_offset() + bounds.start,
+            bounds.len(),
+            sel.selected(),
+            out,
+            &f,
+        )?;
+        batch.valid(sel.selected());
+        let trailing = sel.len() - bounds.end;
+        if trailing > 0 {
+            split.skip(trailing)?;
+        }
+        return Ok(());
+    }
+    select_bss_nullable::<P, T>(
+        split,
+        levels,
+        sel,
+        scratch,
+        batch,
+        out,
+        &f,
+        |s, words, k, cs, out| s.select_dense_map_into(words, 0, k, cs, out, &f),
+    )
+}
+
+/// L1-resident chunked selective decoder for nullable `BYTE_STREAM_SPLIT`
+/// columns, skipping dead chunks and using sparse per-plane gather on sparse
+/// dense selections.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "nullable BYTE_STREAM_SPLIT chunked decoder sharing level, mask, batch, and dense callbacks"
+)]
+fn select_bss_nullable<P: PlainValue, T: Copy + Default>(
+    split: &mut ByteStreamSplitDecoder<'_>,
+    levels: &mut LevelDecoder<'_>,
+    sel: &MaskSlice<'_>,
+    scratch: &mut BitBufferBuilder,
+    batch: &mut Batch,
+    out: &mut Vec<T>,
+    f: impl Fn(P) -> T,
+    mut on_all_valid: impl FnMut(
+        &mut ByteStreamSplitDecoder<'_>,
+        &[u64],
+        usize,
+        usize,
+        &mut Vec<T>,
+    ) -> Result<()>,
+) -> Result<()> {
+    let bounds = sel.selected_bounds().expect("nonempty page selection");
+    if bounds.start > 0 {
+        let valid = levels.count_max(bounds.start)?;
+        if valid > 0 {
+            split.skip(valid)?;
+        }
+    }
+
+    let mut tmp = [T::default(); BSS_SELECT_CHUNK];
+    let mut row = bounds.start;
+    while row < bounds.end {
+        let k = (bounds.end - row).min(BSS_SELECT_CHUNK);
+        let nw = k.div_ceil(64);
+        let mut swords = [0u64; BSS_SELECT_CHUNK / 64];
+        let mut slens = [0usize; BSS_SELECT_CHUNK / 64];
+        let mut chunk_sel = 0usize;
+        for wi in 0..nw {
+            let hlen = (k - wi * 64).min(64);
+            let (raw, _) = sel.word_at(row + wi * 64);
+            let w = if hlen == 64 {
+                raw
+            } else {
+                raw & low_bits(hlen as u32)
+            };
+            swords[wi] = w;
+            slens[wi] = hlen;
+            chunk_sel += w.count_ones() as usize;
+        }
+        if chunk_sel == 0 {
+            let valid = levels.count_max(k)?;
+            if valid > 0 {
+                split.skip(valid)?;
+            }
+            row += k;
+            continue;
+        }
+        scratch.truncate(0);
+        let nulls = levels.decode_validity(k, scratch)?;
+        if nulls == 0 {
+            on_all_valid(split, &swords[..nw], k, chunk_sel, out)?;
+            batch.valid(chunk_sel);
+        } else if nulls == k {
+            out.resize(out.len() + chunk_sel, T::default());
+            batch.null(chunk_sel);
+        } else {
+            let valid = k - nulls;
+            let vbits = scratch.as_slice();
+            let mut vwords = [0u64; BSS_SELECT_CHUNK / 64];
+            let mut dense_sel = [0u64; BSS_SELECT_CHUNK / 64];
+            let mut dense_selected = 0usize;
+            let mut valid_base = 0usize;
+            for wi in 0..nw {
+                let hlen = slens[wi];
+                let vmask = if hlen == 64 {
+                    u64::MAX
+                } else {
+                    low_bits(hlen as u32)
+                };
+                let vw = read_u64_le(vbits, wi * 8) & vmask;
+                vwords[wi] = vw;
+                let mut sv = swords[wi] & vw;
+                while sv != 0 {
+                    let bit = sv.trailing_zeros();
+                    sv &= sv - 1;
+                    let d_idx = valid_base + (vw & ((1u64 << bit) - 1)).count_ones() as usize;
+                    dense_sel[d_idx / 64] |= 1u64 << (d_idx % 64);
+                    dense_selected += 1;
+                }
+                valid_base += vw.count_ones() as usize;
+            }
+            debug_assert_eq!(valid_base, valid);
+            if dense_selected == 0 {
+                split.skip(valid)?;
+                out.resize(out.len() + chunk_sel, T::default());
+                batch.null(chunk_sel);
+            } else {
+                split.select_dense_map_slice(
+                    &dense_sel,
+                    0,
+                    valid,
+                    dense_selected,
+                    &mut tmp[..dense_selected],
+                    &f,
+                )?;
+                let mut t = 0usize;
+                for wi in 0..nw {
+                    let mut sw = swords[wi];
+                    if sw == 0 {
+                        continue;
+                    }
+                    let vw = vwords[wi];
+                    let mut packed = 0u64;
+                    let mut cnt = 0usize;
+                    while sw != 0 {
+                        let bit = sw.trailing_zeros();
+                        sw &= sw - 1;
+                        if (vw >> bit) & 1 != 0 {
+                            out.push(tmp[t]);
+                            t += 1;
+                            packed |= 1u64 << cnt;
+                        } else {
+                            out.push(T::default());
+                        }
+                        cnt += 1;
+                    }
+                    batch.append_word(packed, cnt);
+                }
+                debug_assert_eq!(t, dense_selected);
+            }
+        }
+        row += k;
+    }
+
+    let trailing = sel.len() - bounds.end;
+    if trailing > 0 {
+        let valid = levels.count_max(trailing)?;
+        if valid > 0 {
+            split.skip(valid)?;
+        }
+    }
+    Ok(())
 }
 
 /// Compacts the new page suffix forward; every target is at or before its
@@ -2732,5 +3108,371 @@ mod tests {
         f.reserve(65536).unwrap();
         assert!(f.values.capacity() >= 16 << 16);
         assert_eq!(FixedBinary::new(i32::MAX as usize).max_rows(), 1);
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn fixed_batch_zero_copy_aligned_misaligned_and_promotions() {
+        use arrow_array::Int64Array;
+        use arrow_array::cast::AsArray;
+        use arrow_schema::DataType as ArrowType;
+        use par1_arrow::convert::column_to_arrow;
+        use par1_kernel::levels::DefLevelEncoder;
+
+        use crate::selection::WindowSelection;
+
+        let expected: Vec<i64> = (0..256i64).map(|i| i.wrapping_mul(17) - 500).collect();
+
+        // 1. Aligned buffer (64B-aligned `AlignedBuf` / `PageBuffer`): `dense` produces
+        //    `Storage::Shared` pointing directly into the page buffer and converts into
+        //    Arrow `ScalarBuffer<i64>` with the exact same pointer (zero copy).
+        let mut aligned =
+            super::super::page::AlignedBuf::try_with_capacity(expected.len() * 8).unwrap();
+        let raw_bytes: Vec<u8> = expected.iter().flat_map(|v| v.to_le_bytes()).collect();
+        aligned.write_prefix(&raw_bytes);
+        let pool = super::super::page::PagePool::for_columns(1);
+        let aligned_page = PageBuffer::from_pooled_aligned(aligned, raw_bytes.len(), &pool);
+        let page_ptr = aligned_page.as_ptr();
+
+        let mut fixed = Fixed::new(Native::<i64>::new(), ColumnData::Int64);
+        fixed.reserve(expected.len()).unwrap();
+        let mut vals = Values::Plain {
+            data: aligned_page.as_slice(),
+            pos: 0,
+        };
+        let ctx = PageCtx {
+            buffer: &aligned_page,
+            values_start: 0,
+            id: 1,
+            rows_left: expected.len(),
+            pack_mode: ViewPackMode::Default,
+        };
+        assert_eq!(
+            fixed.dense(&mut vals, &ctx, expected.len()).unwrap(),
+            expected.len()
+        );
+        let col = fixed.finish_ir(expected.len(), None).unwrap();
+        let ColumnData::Int64(Storage::Shared(shared)) = col.data() else {
+            panic!("expected zero-copy Storage::Shared for aligned PLAIN i64");
+        };
+        assert_eq!(shared.bytes().as_ptr(), page_ptr);
+        assert_eq!(col.data().as_i64_slice(), expected.as_slice());
+
+        // Arrow conversion must preserve the exact pointer zero-copy.
+        let arrow_arr = column_to_arrow(col, &ArrowType::Int64).unwrap();
+        let int64_arr: &Int64Array = arrow_arr.as_primitive();
+        assert_eq!(int64_arr.values().inner().as_ptr(), page_ptr);
+        assert_eq!(int64_arr.values().as_ref(), expected.as_slice());
+
+        // 2. Misaligned values_start (e.g. odd byte offset from nullable V1 levels):
+        //    falls back cleanly to `Storage::Owned` with identical values.
+        let mut misaligned_bytes = vec![0xAAu8; 3];
+        misaligned_bytes.extend_from_slice(&raw_bytes);
+        let misaligned_page = PageBuffer::from_vec(misaligned_bytes);
+        let mut vals = Values::Plain {
+            data: &misaligned_page.as_slice()[3..],
+            pos: 0,
+        };
+        let ctx = PageCtx {
+            buffer: &misaligned_page,
+            values_start: 3,
+            id: 2,
+            rows_left: expected.len(),
+            pack_mode: ViewPackMode::Default,
+        };
+        assert_eq!(
+            fixed.dense(&mut vals, &ctx, expected.len()).unwrap(),
+            expected.len()
+        );
+        let col_unaligned = fixed.finish_ir(expected.len(), None).unwrap();
+        assert!(matches!(
+            col_unaligned.data(),
+            ColumnData::Int64(Storage::Owned(_))
+        ));
+        assert_eq!(col_unaligned.data().as_i64_slice(), expected.as_slice());
+
+        // 3. Page-boundary straddle (`dense` -> `dense`): promotes `ZeroCopy -> Owned`.
+        let mut vals_a = Values::Plain {
+            data: aligned_page.as_slice(),
+            pos: 0,
+        };
+        let mut vals_b = Values::Plain {
+            data: aligned_page.as_slice(),
+            pos: 0,
+        };
+        let ctx = PageCtx {
+            buffer: &aligned_page,
+            values_start: 0,
+            id: 3,
+            rows_left: expected.len(),
+            pack_mode: ViewPackMode::Default,
+        };
+        fixed.dense(&mut vals_a, &ctx, 100).unwrap();
+        assert!(matches!(fixed.batch, FixedBatch::ZeroCopy { len: 100, .. }));
+        fixed.dense(&mut vals_b, &ctx, 50).unwrap();
+        assert!(matches!(fixed.batch, FixedBatch::Owned(ref v) if v.len() == 150));
+        let straddled = fixed.finish_ir(150, None).unwrap();
+        let mut want_straddle = expected[..100].to_vec();
+        want_straddle.extend_from_slice(&expected[..50]);
+        assert_eq!(straddled.data().as_i64_slice(), want_straddle.as_slice());
+
+        // 4. Promotion on `nulls()` after `ZeroCopy`.
+        let mut vals = Values::Plain {
+            data: aligned_page.as_slice(),
+            pos: 0,
+        };
+        fixed.dense(&mut vals, &ctx, 16).unwrap();
+        assert!(matches!(fixed.batch, FixedBatch::ZeroCopy { len: 16, .. }));
+        fixed.nulls(4).unwrap();
+        let col_nulls = fixed.finish_ir(20, None).unwrap();
+        let mut want_nulls = expected[..16].to_vec();
+        want_nulls.extend_from_slice(&[0; 4]);
+        assert_eq!(col_nulls.data().as_i64_slice(), want_nulls.as_slice());
+
+        // 5. Promotion on `spaced()` after `ZeroCopy`.
+        let mut vals = Values::Plain {
+            data: aligned_page.as_slice(),
+            pos: 0,
+        };
+        fixed.dense(&mut vals, &ctx, 8).unwrap();
+        assert!(matches!(fixed.batch, FixedBatch::ZeroCopy { len: 8, .. }));
+        let bits = [0b0101u8]; // slots 0 and 2 valid, 1 and 3 null
+        let slots = Slots {
+            bits: &bits,
+            len: 4,
+            valid: 2,
+        };
+        fixed.spaced(&mut vals, &ctx, &slots).unwrap();
+        let col_spaced = fixed.finish_ir(12, None).unwrap();
+        let mut want_spaced = expected[..8].to_vec();
+        want_spaced.extend_from_slice(&[expected[8], 0, expected[9], 0]);
+        assert_eq!(col_spaced.data().as_i64_slice(), want_spaced.as_slice());
+
+        // 6. Promotion on `select_page()` after `ZeroCopy`.
+        let mut vals = Values::Plain {
+            data: aligned_page.as_slice(),
+            pos: 0,
+        };
+        fixed.dense(&mut vals, &ctx, 8).unwrap();
+        assert!(matches!(fixed.batch, FixedBatch::ZeroCopy { len: 8, .. }));
+        let sel_win =
+            WindowSelection::from_boolean_buffer(&arrow_buffer::BooleanBuffer::from(vec![
+                true, false, true, false,
+            ]));
+        let mask = sel_win.as_mask_slice().unwrap();
+        let mut def = DefLevelEncoder::default();
+        let mut levels = LevelDecoder::rle(def.v2_block(), 0).unwrap();
+        let mut scratch = BitBufferBuilder::new(0);
+        let mut batch = Batch::default();
+        let outcome = fixed
+            .select_page(
+                &mut vals,
+                &mut SelectCtx {
+                    nullable: false,
+                    levels: &mut levels,
+                    page: &ctx,
+                    sel: &mask,
+                    scratch: &mut scratch,
+                    scratch_keys: &mut Vec::new(),
+                    batch: &mut batch,
+                },
+            )
+            .unwrap();
+        assert!(matches!(outcome, SelectPage::Handled { consumed_rows: 4 }));
+        let col_sel = fixed.finish_ir(10, None).unwrap();
+        let mut want_sel = expected[..8].to_vec();
+        want_sel.extend_from_slice(&[expected[8], expected[10]]);
+        assert_eq!(col_sel.data().as_i64_slice(), want_sel.as_slice());
+    }
+
+    #[test]
+    fn select_other_delta_and_bss_matches_expected_across_nullability() {
+        use arrow_buffer::BooleanBuffer;
+        use par1_kernel::byte_stream_split::ByteStreamSplitEncoder;
+        use par1_kernel::delta::{DeltaBitPackEncoder, DeltaLayout};
+        use par1_kernel::levels::DefLevelEncoder;
+
+        use crate::selection::WindowSelection;
+
+        const ROWS: usize = 700;
+        const SPLIT: usize = 317;
+        for (nullable, null_mode, sparse) in [
+            (false, 0, false),
+            (true, 0, false), // optional schema, 0 nulls (all-valid skip_max_runs fast path)
+            (true, 0, true),  // optional schema, 0 nulls, sparse BSS gather
+            (true, 1, false), // all-valid first 300 rows, nulls in second half
+            (true, 2, false), // mixed nulls throughout (hits dense & mixed chunks)
+            (true, 2, true),  // mixed nulls, sparse mask
+            (true, 3, false), // all nulls
+        ] {
+            let valid = |i: usize| match null_mode {
+                0 => true,
+                1 => i < 300 || !i.is_multiple_of(7),
+                2 => (i * 19 + 5) % 100 >= 12,
+                _ => false,
+            };
+            let selected = |i: usize| {
+                if sparse {
+                    i % 29 == 3
+                } else {
+                    (i * 13 + 1) % 100 < 22
+                }
+            };
+            let sel_win = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(
+                (0..ROWS).map(selected).collect::<Vec<_>>(),
+            ));
+            let mask = sel_win.as_mask_slice().unwrap();
+            let validity = BooleanBuffer::from((0..ROWS).map(valid).collect::<Vec<_>>());
+            let mut def = DefLevelEncoder::default();
+            def.push_bitmap(validity.values(), 0, ROWS);
+            let def_bytes = def.v2_block().to_vec();
+
+            // 1. DELTA_BINARY_PACKED i64 across two slices of one page.
+            let i64_val = |i: usize| (i as i64).wrapping_mul(1_000_003) - 9_000;
+            let dense_i64: Vec<i64> = (0..ROWS).filter(|&i| valid(i)).map(i64_val).collect();
+            let mut d_enc = DeltaBitPackEncoder::new(DeltaLayout::default_for::<i64>());
+            let mut d_page = Vec::new();
+            d_enc.begin(dense_i64.len());
+            d_enc.put(&mut d_page, &dense_i64);
+            d_enc.finish(&mut d_page).unwrap();
+            let d_buf = PageBuffer::from_vec(d_page);
+            let mut d_fixed = Fixed::new(Native::<i64>::new(), ColumnData::Int64);
+            let mut d_vals = Values::Other(
+                d_fixed
+                    .other(Encoding::DELTA_BINARY_PACKED, d_buf.as_slice())
+                    .unwrap()
+                    .unwrap(),
+            );
+            let mut d_levels = LevelDecoder::rle(&def_bytes, u8::from(nullable)).unwrap();
+            let mut scratch = BitBufferBuilder::new(0);
+            let mut d_batch = Batch::default();
+            for (off, len) in [(0, SPLIT), (SPLIT, ROWS - SPLIT)] {
+                let sub = mask.subslice(off, len);
+                if sub.is_empty() {
+                    let v = if nullable {
+                        d_levels.count_max(len).unwrap()
+                    } else {
+                        len
+                    };
+                    d_fixed.skip(&mut d_vals, v).unwrap();
+                    continue;
+                }
+                let out = d_fixed
+                    .select_page(
+                        &mut d_vals,
+                        &mut SelectCtx {
+                            nullable,
+                            levels: &mut d_levels,
+                            page: &PageCtx {
+                                buffer: &d_buf,
+                                values_start: 0,
+                                id: 10,
+                                rows_left: ROWS - off,
+                                pack_mode: ViewPackMode::Default,
+                            },
+                            sel: &sub,
+                            scratch: &mut scratch,
+                            scratch_keys: &mut Vec::new(),
+                            batch: &mut d_batch,
+                        },
+                    )
+                    .unwrap();
+                assert!(
+                    matches!(out, SelectPage::Handled { consumed_rows } if consumed_rows == len)
+                );
+            }
+            let (n, nulls) = d_batch.take_ir();
+            assert_eq!(n, mask.selected());
+            for (out_i, row) in (0..ROWS).filter(|&i| selected(i)).enumerate() {
+                assert_eq!(
+                    nulls.as_ref().is_none_or(|m| m.mask().is_valid(out_i)),
+                    valid(row)
+                );
+                let want = if valid(row) { i64_val(row) } else { 0 };
+                assert_eq!(d_fixed.owned_values()[out_i], want);
+            }
+
+            // 2. BYTE_STREAM_SPLIT f64 across two slices of one page.
+            let f64_val = |i: usize| (i as f64) * 1.25 - 42.5;
+            let mut b_raw = Vec::new();
+            for i in (0..ROWS).filter(|&i| valid(i)) {
+                b_raw.extend_from_slice(&f64_val(i).to_le_bytes());
+            }
+            let mut b_enc = ByteStreamSplitEncoder::try_new(8).unwrap();
+            let mut b_page = Vec::new();
+            b_enc.begin(&mut b_page, b_raw.len() / 8);
+            b_enc.put(&mut b_page, &b_raw).unwrap();
+            b_enc.finish().unwrap();
+            let b_buf = PageBuffer::from_vec(b_page);
+            let mut b_fixed = Fixed::new(Native::<f64>::new(), ColumnData::Float64);
+            let mut b_vals = Values::Other(
+                b_fixed
+                    .other(Encoding::BYTE_STREAM_SPLIT, b_buf.as_slice())
+                    .unwrap()
+                    .unwrap(),
+            );
+            let mut b_levels = LevelDecoder::rle(&def_bytes, u8::from(nullable)).unwrap();
+            let mut b_batch = Batch::default();
+            for (off, len) in [(0, SPLIT), (SPLIT, ROWS - SPLIT)] {
+                let sub = mask.subslice(off, len);
+                if sub.is_empty() {
+                    let v = if nullable {
+                        b_levels.count_max(len).unwrap()
+                    } else {
+                        len
+                    };
+                    b_fixed.skip(&mut b_vals, v).unwrap();
+                    continue;
+                }
+                let out = b_fixed
+                    .select_page(
+                        &mut b_vals,
+                        &mut SelectCtx {
+                            nullable,
+                            levels: &mut b_levels,
+                            page: &PageCtx {
+                                buffer: &b_buf,
+                                values_start: 0,
+                                id: 11,
+                                rows_left: ROWS - off,
+                                pack_mode: ViewPackMode::Default,
+                            },
+                            sel: &sub,
+                            scratch: &mut scratch,
+                            scratch_keys: &mut Vec::new(),
+                            batch: &mut b_batch,
+                        },
+                    )
+                    .unwrap();
+                assert!(
+                    matches!(out, SelectPage::Handled { consumed_rows } if consumed_rows == len)
+                );
+            }
+            let (n, nulls) = b_batch.take_ir();
+            assert_eq!(n, mask.selected());
+            for (out_i, row) in (0..ROWS).filter(|&i| selected(i)).enumerate() {
+                assert_eq!(
+                    nulls.as_ref().is_none_or(|m| m.mask().is_valid(out_i)),
+                    valid(row)
+                );
+                let want = if valid(row) { f64_val(row) } else { 0.0 };
+                assert_eq!(b_fixed.owned_values()[out_i].to_bits(), want.to_bits());
+            }
+        }
+    }
+
+    #[cfg(target_endian = "little")]
+    trait Int64SliceExt {
+        fn as_i64_slice(&self) -> &[i64];
+    }
+
+    #[cfg(target_endian = "little")]
+    impl Int64SliceExt for ColumnData {
+        fn as_i64_slice(&self) -> &[i64] {
+            let ColumnData::Int64(v) = self else {
+                panic!("expected Int64");
+            };
+            v.as_slice().unwrap()
+        }
     }
 }
