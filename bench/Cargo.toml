@@ -78,5 +78,9 @@ harness = false
 name = "nyctaxi"
 harness = false
 
+[[bench]]
+name = "overture"
+harness = false
+
 [lints]
 workspace = true

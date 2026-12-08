@@ -6,13 +6,17 @@
 #   ./scripts/fetch-bench-data --list
 #
 # Environment:
-#   PAR1_BENCH_DATA_DIR  Destination root directory
-#                        (default: ${XDG_CACHE_HOME:-$HOME/.cache}/par1/bench-data)
+#   PAR1_BENCH_DATA_DIR    Destination root directory
+#                          (default: ${XDG_CACHE_HOME:-$HOME/.cache}/par1/bench-data)
+#   PAR1_OVERTURE_RELEASE  Optional Overture release pin (e.g. 2026-11-18.0).
+#                          Defaults to the latest release advertised by
+#                          https://stac.overturemaps.org/catalog.json.
 #
 # Datasets:
-#   clickbench  ClickBench hits_1.parquet (1M rows, 105 columns, ~166 MiB)
-#   airquality  Air quality sensor snapshot (823K rows, 16 columns, ~15 MiB)
-#   nyctaxi     NYC TLC yellow taxi 2023-11 (3.34M rows, 19 columns, ~53 MiB)
+#   clickbench          ClickBench hits_1.parquet (1M rows, 105 columns, ~166 MiB)
+#   airquality          Air quality sensor snapshot (823K rows, 16 columns, ~15 MiB)
+#   nyctaxi             NYC TLC yellow taxi 2023-11 (3.34M rows, 19 columns, ~53 MiB)
+#   overture-divisions  Overture Maps global divisions GeoParquet (~4.7M rows, ~560 MiB)
 
 set -euo pipefail
 
@@ -28,13 +32,19 @@ fi
 CHECK_ONLY=0
 LIST_ONLY=0
 
-ALL_DATASETS=(clickbench airquality nyctaxi)
+ALL_DATASETS=(clickbench airquality nyctaxi overture-divisions)
+OVERTURE_STAC_ROOT="https://stac.overturemaps.org"
 CURRENT_TMP=""
+CURRENT_META_TMP=""
 
 cleanup_tmp() {
     if [[ -n "${CURRENT_TMP}" ]]; then
         rm -f "${CURRENT_TMP}"
         CURRENT_TMP=""
+    fi
+    if [[ -n "${CURRENT_META_TMP}" ]]; then
+        rm -f "${CURRENT_META_TMP}"
+        CURRENT_META_TMP=""
     fi
 }
 trap cleanup_tmp EXIT
@@ -48,8 +58,8 @@ die() {
     exit 1
 }
 
-# Prints "<relpath>\t<url>\t<sha256>" for a dataset name.
-dataset_spec() {
+# Prints "<relpath>\t<url>\t<sha256>" for static datasets.
+static_dataset_spec() {
     case "$1" in
         clickbench)
             printf '%s\t%s\t%s\n' \
@@ -70,9 +80,22 @@ dataset_spec() {
                 "af203de0e73a92d640121f02a34326f25037d62380fc406237c87c2a4231ae58"
             ;;
         *)
-            die "unknown dataset: $1 (available: ${ALL_DATASETS[*]})"
+            return 1
             ;;
     esac
+}
+
+file_size() {
+    local path="$1"
+    if stat -c '%s' "${path}" >/dev/null 2>&1; then
+        stat -c '%s' "${path}"
+    elif stat -f '%z' "${path}" >/dev/null 2>&1; then
+        stat -f '%z' "${path}"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "${path}"
+    else
+        die "no file size tool found (need stat or python3)"
+    fi
 }
 
 sha256_file() {
@@ -92,6 +115,23 @@ print(h.hexdigest())
 ' "${path}"
     else
         die "no SHA-256 tool found (need sha256sum, shasum, or python3)"
+    fi
+}
+
+fetch_text() {
+    local url="$1"
+    if command -v curl >/dev/null 2>&1; then
+        curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 2 "${url}"
+    elif command -v wget >/dev/null 2>&1; then
+        wget --https-only --tries=3 -qO- "${url}"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c '
+import sys, urllib.request
+with urllib.request.urlopen(sys.argv[1], timeout=60) as resp:
+    sys.stdout.buffer.write(resp.read())
+' "${url}"
+    else
+        die "no downloader found (need curl, wget, or python3)"
     fi
 }
 
@@ -134,10 +174,211 @@ if tail != b"PAR1":
 ' "${path}" 2>/dev/null || return 1
 }
 
-fetch_one() {
+read_meta_field() {
+    local meta_file="$1"
+    local key="$2"
+    [[ -f "${meta_file}" ]] || return 0
+    awk -F= -v k="${key}" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "${meta_file}"
+}
+
+resolve_overture_divisions() {
+    command -v python3 >/dev/null 2>&1 || die "python3 is required to resolve Overture STAC metadata"
+
+    local release="${PAR1_OVERTURE_RELEASE:-}"
+    if [[ -z "${release}" ]]; then
+        local catalog_json
+        catalog_json="$(fetch_text "${OVERTURE_STAC_ROOT}/catalog.json")" \
+            || die "failed to fetch Overture STAC catalog from ${OVERTURE_STAC_ROOT}/catalog.json"
+        release="$(python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+rel = data.get("latest")
+if not isinstance(rel, str) or not rel:
+    for link in data.get("links", []):
+        if link.get("rel") == "child" and link.get("latest"):
+            href = link.get("href", "")
+            parts = [p for p in href.split("/") if p]
+            if len(parts) >= 2:
+                rel = parts[-2]
+                break
+if not rel:
+    sys.exit(1)
+print(rel)
+' <<< "${catalog_json}")" || die "failed to parse latest Overture release from STAC catalog"
+    fi
+
+    [[ "${release}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]+$ ]] \
+        || die "unexpected Overture release format: ${release}"
+
+    local collection_url="${OVERTURE_STAC_ROOT}/${release}/divisions/division/collection.json"
+    local collection_json
+    collection_json="$(fetch_text "${collection_url}")" \
+        || die "failed to fetch Overture division collection from ${collection_url}"
+
+    local item_url
+    item_url="$(python3 -c '
+import json, sys, urllib.parse
+base = sys.argv[1]
+data = json.load(sys.stdin)
+for link in data.get("links", []):
+    if link.get("rel") == "item" and link.get("href"):
+        print(urllib.parse.urljoin(base, link["href"]))
+        sys.exit(0)
+sys.exit(1)
+' "${collection_url}" <<< "${collection_json}")" \
+        || die "failed to find division item link in ${collection_url}"
+
+    local item_json
+    item_json="$(fetch_text "${item_url}")" \
+        || die "failed to fetch Overture division item from ${item_url}"
+
+    python3 -c '
+import json, sys
+rel = sys.argv[1]
+data = json.load(sys.stdin)
+assets = data.get("assets", {})
+asset = assets.get("aws") or assets.get("azure")
+if not isinstance(asset, dict):
+    sys.exit(1)
+href = asset.get("href", "")
+size = asset.get("file:size", 0)
+if not isinstance(href, str) or not href.startswith("https://"):
+    sys.exit(1)
+if not isinstance(size, int) or size <= 0:
+    sys.exit(1)
+print(f"{rel}\t{href}\t{size}")
+' "${release}" <<< "${item_json}" \
+        || die "failed to parse division asset URL/size from ${item_url}"
+}
+
+cleanup_old_overture_divisions() {
+    local dest_dir="$1"
+    local keep_name="$2"
+    local f base
+    shopt -s nullglob
+    for f in "${dest_dir}"/division-*.parquet "${dest_dir}"/*.part.*; do
+        base="$(basename "${f}")"
+        if [[ "${base}" != "${keep_name}" ]]; then
+            rm -f "${f}"
+            log "removed stale overture-divisions file: ${f}"
+        fi
+    done
+    shopt -u nullglob
+}
+
+fetch_overture_divisions() {
+    local dest_dir="${BENCH_DATA_DIR}/overture"
+    local link_path="${dest_dir}/division.parquet"
+    local meta_path="${dest_dir}/division.meta"
+
+    if [[ "${CHECK_ONLY}" -eq 1 ]]; then
+        [[ -f "${link_path}" ]] || die "overture-divisions missing at ${link_path}"
+        [[ -f "${meta_path}" ]] || die "overture-divisions metadata missing at ${meta_path}"
+        local cached_rel cached_file cached_size cached_sha
+        cached_rel="$(read_meta_field "${meta_path}" release)"
+        cached_file="$(read_meta_field "${meta_path}" file)"
+        cached_size="$(read_meta_field "${meta_path}" size)"
+        cached_sha="$(read_meta_field "${meta_path}" sha256)"
+        [[ -n "${cached_rel}" && -n "${cached_file}" && -n "${cached_size}" && -n "${cached_sha}" ]] \
+            || die "incomplete overture-divisions metadata at ${meta_path}"
+        local target_path="${dest_dir}/${cached_file}"
+        [[ -f "${target_path}" ]] || die "overture-divisions data file missing at ${target_path}"
+        local actual_size actual_sha
+        actual_size="$(file_size "${target_path}")"
+        [[ "${actual_size}" == "${cached_size}" ]] \
+            || die "overture-divisions size mismatch at ${target_path} (expected ${cached_size}, got ${actual_size})"
+        actual_sha="$(sha256_file "${target_path}")"
+        [[ "${actual_sha}" == "${cached_sha}" ]] \
+            || die "overture-divisions checksum mismatch at ${target_path} (expected ${cached_sha}, got ${actual_sha})"
+        if command -v python3 >/dev/null 2>&1; then
+            verify_parquet_magic "${target_path}" || die "overture-divisions is not a valid Parquet file"
+        fi
+        log "ok (cached): overture-divisions (${cached_rel}) -> ${link_path}"
+        return 0
+    fi
+
+    local spec release url expected_size
+    spec="$(resolve_overture_divisions)"
+    IFS=$'\t' read -r release url expected_size <<< "${spec}"
+
+    local versioned_name="division-${release}.parquet"
+    local versioned_path="${dest_dir}/${versioned_name}"
+    local prev_rel
+    prev_rel="$(read_meta_field "${meta_path}" release)"
+
+    if [[ -f "${versioned_path}" && -f "${meta_path}" ]]; then
+        local cached_rel cached_url cached_size cached_sha actual_size actual_sha
+        cached_rel="$(read_meta_field "${meta_path}" release)"
+        cached_url="$(read_meta_field "${meta_path}" url)"
+        cached_size="$(read_meta_field "${meta_path}" size)"
+        cached_sha="$(read_meta_field "${meta_path}" sha256)"
+        actual_size="$(file_size "${versioned_path}")"
+        if [[ "${cached_rel}" == "${release}" && "${cached_url}" == "${url}" \
+              && "${cached_size}" == "${expected_size}" && "${actual_size}" == "${expected_size}" \
+              && -n "${cached_sha}" ]]; then
+            actual_sha="$(sha256_file "${versioned_path}")"
+            if [[ "${actual_sha}" == "${cached_sha}" ]]; then
+                ln -sfn "${versioned_name}" "${link_path}"
+                cleanup_old_overture_divisions "${dest_dir}" "${versioned_name}"
+                log "ok (cached): overture-divisions (${release}) -> ${link_path}"
+                return 0
+            fi
+            log "Checksum mismatch for cached ${versioned_path}; re-downloading..."
+        fi
+    fi
+
+    mkdir -p "${dest_dir}"
+    if [[ -n "${prev_rel}" && "${prev_rel}" != "${release}" ]]; then
+        log "New Overture release detected (${prev_rel} -> ${release}); updating..."
+    fi
+
+    local tmp
+    tmp="$(mktemp "${versioned_path}.part.XXXXXX")"
+    CURRENT_TMP="${tmp}"
+
+    log "Downloading overture-divisions (${release}, ${expected_size} bytes) from ${url}..."
+    if ! download_file "${url}" "${tmp}"; then
+        die "failed to download overture-divisions (${release}) from ${url}"
+    fi
+
+    local actual_size
+    actual_size="$(file_size "${tmp}")"
+    if [[ "${actual_size}" != "${expected_size}" ]]; then
+        die "overture-divisions size mismatch after download (expected ${expected_size}, got ${actual_size})"
+    fi
+
+    if command -v python3 >/dev/null 2>&1; then
+        verify_parquet_magic "${tmp}" || die "overture-divisions is not a valid Parquet file (missing PAR1 magic)"
+    fi
+
+    local actual_sha
+    actual_sha="$(sha256_file "${tmp}")"
+
+    mv -f "${tmp}" "${versioned_path}"
+    CURRENT_TMP=""
+
+    local meta_tmp
+    meta_tmp="$(mktemp "${meta_path}.part.XXXXXX")"
+    CURRENT_META_TMP="${meta_tmp}"
+    cat > "${meta_tmp}" <<EOF
+release=${release}
+file=${versioned_name}
+size=${expected_size}
+sha256=${actual_sha}
+url=${url}
+EOF
+    mv -f "${meta_tmp}" "${meta_path}"
+    CURRENT_META_TMP=""
+
+    ln -sfn "${versioned_name}" "${link_path}"
+    cleanup_old_overture_divisions "${dest_dir}" "${versioned_name}"
+    log "ok (downloaded): overture-divisions (${release}) -> ${link_path}"
+}
+
+fetch_static() {
     local name="$1"
     local spec relpath url expected_sha
-    spec="$(dataset_spec "${name}")"
+    spec="$(static_dataset_spec "${name}")"
     IFS=$'\t' read -r relpath url expected_sha <<< "${spec}"
 
     local dest="${BENCH_DATA_DIR}/${relpath}"
@@ -184,6 +425,46 @@ fetch_one() {
     log "ok (downloaded): ${name} -> ${dest}"
 }
 
+fetch_one() {
+    local name="$1"
+    case "${name}" in
+        clickbench)
+            fetch_static "${name}"
+            ;;
+        overture-divisions)
+            fetch_overture_divisions
+            ;;
+        *)
+            die "unknown dataset: ${name} (available: ${ALL_DATASETS[*]})"
+            ;;
+    esac
+}
+
+list_datasets() {
+    local name spec relpath url expected_sha
+    for name in "${ALL_DATASETS[@]}"; do
+        case "${name}" in
+            clickbench)
+                spec="$(static_dataset_spec "${name}")"
+                IFS=$'\t' read -r relpath url expected_sha <<< "${spec}"
+                printf '%s\t%s\t%s\t%s\n' "${name}" "${BENCH_DATA_DIR}/${relpath}" "${expected_sha}" "${url}"
+                ;;
+            overture-divisions)
+                local meta_path="${BENCH_DATA_DIR}/overture/division.meta"
+                local cached_rel cached_sha cached_url
+                cached_rel="$(read_meta_field "${meta_path}" release)"
+                cached_sha="$(read_meta_field "${meta_path}" sha256)"
+                cached_url="$(read_meta_field "${meta_path}" url)"
+                printf '%s\t%s\t%s\t%s\n' \
+                    "${name}" \
+                    "${BENCH_DATA_DIR}/overture/division.parquet" \
+                    "${cached_sha:-dynamic}" \
+                    "${cached_url:-${OVERTURE_STAC_ROOT}/catalog.json (latest${cached_rel:+, cached ${cached_rel}})}"
+                ;;
+        esac
+    done
+}
+
 usage() {
     awk 'NR > 1 { if (/^#/) { sub(/^# ?/, ""); print } else exit }' "$0"
 }
@@ -222,12 +503,7 @@ main() {
     [[ -n "${BENCH_DATA_DIR}" ]] || die "benchmark data directory is empty; pass --dir <path> or set PAR1_BENCH_DATA_DIR / HOME"
 
     if [[ "${LIST_ONLY}" -eq 1 ]]; then
-        local name spec relpath url expected_sha
-        for name in "${ALL_DATASETS[@]}"; do
-            spec="$(dataset_spec "${name}")"
-            IFS=$'\t' read -r relpath url expected_sha <<< "${spec}"
-            printf '%s\t%s\t%s\t%s\n' "${name}" "${BENCH_DATA_DIR}/${relpath}" "${expected_sha}" "${url}"
-        done
+        list_datasets
         exit 0
     fi
 
