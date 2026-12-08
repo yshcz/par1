@@ -5,6 +5,7 @@ use par1_ir::column::{ColumnData as C, Offsets};
 use par1_ir::schema::{DataType as I, Field};
 
 use super::*;
+use crate::schema::depth::MAX_TYPE_DEPTH;
 
 fn dictionary_type() -> I {
     I::Dictionary(Box::new(I::Int8), Box::new(I::Int32))
@@ -196,4 +197,164 @@ fn empty_projection_keeps_row_count_and_rejects_a_different_schema() {
             .convert(IrBatch::with_schema(other, vec![], 7).unwrap())
             .is_err()
     );
+}
+
+#[test]
+fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition() {
+    use arrow_array::{StringViewArray, UInt8Array};
+    use arrow_schema::TimeUnit;
+    use bytes::Bytes;
+    use par1_ir::schema::TimeUnit as IrTimeUnit;
+    use par1_kernel::plain::decode_bytes::view_of;
+
+    // Backing page with a weak ref so we verify cache eviction releases it.
+    let backing = Arc::new(b"0123456789abcdef_ghijklmnopqrstuv_wxyz0123456789".to_vec());
+    let backing_weak = Arc::downgrade(&backing);
+    struct ArcVec(Arc<Vec<u8>>);
+    impl AsRef<[u8]> for ArcVec {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    let page1 = Bytes::from_owner(ArcVec(backing));
+    let page1_sb = SharedBuffer::from(page1.clone());
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s", I::Utf8View, false),
+        Field::new("b", I::UInt8, false),
+        Field::new(
+            "ts_utc",
+            I::Timestamp(IrTimeUnit::Microsecond, Some(Arc::from("UTC"))),
+            false,
+        ),
+        Field::new(
+            "ts_naive",
+            I::Timestamp(IrTimeUnit::Millisecond, None),
+            false,
+        ),
+        Field::new("dec128", I::Decimal128(18, 4), false),
+    ]));
+    let mut converter = ArrowBatchConverter::try_new(Arc::clone(&schema)).unwrap();
+
+    // Batch 1: view pointing into full `page1` and UInt8 slicing `page1[0..16]`.
+    let make_batch = |view_sb: SharedBuffer, u8_sb: SharedBuffer, s_slice: &[u8], off: u32| {
+        let view = view_of(s_slice, 0, off);
+        let col_s = IrColumn::new(
+            C::View {
+                views: Values::Owned(vec![view]),
+                buffers: vec![Values::Shared(view_sb)],
+            },
+            0,
+            1,
+            None,
+        )
+        .unwrap();
+        let col_b = IrColumn::new(C::UInt8(Values::Shared(u8_sb)), 0, 1, None).unwrap();
+        let col_ts_utc = IrColumn::new(C::Int64(Values::Owned(vec![1_000])), 0, 1, None).unwrap();
+        let col_ts_naive = IrColumn::new(C::Int64(Values::Owned(vec![2_000])), 0, 1, None).unwrap();
+        let col_dec =
+            IrColumn::new(C::Decimal128(Values::Owned(vec![123_456])), 0, 1, None).unwrap();
+        IrBatch::new(
+            Arc::clone(&schema),
+            vec![col_s, col_b, col_ts_utc, col_ts_naive, col_dec],
+            1,
+        )
+        .unwrap()
+    };
+
+    let b1 = make_batch(
+        SharedBuffer::from(page1.clone()),
+        page1_sb.slice(0..16),
+        &page1[0..16],
+        0,
+    );
+    let r1 = converter.convert(b1).unwrap();
+    // Batch 2: fresh `SharedBuffer` over the same `page1` AND disjoint slice `page1[16..32]`.
+    let b2 = make_batch(
+        SharedBuffer::from(page1.clone()),
+        page1_sb.slice(16..32),
+        &page1[17..33],
+        17,
+    );
+    // SAFETY: valid test batch matching `schema`.
+    let r2 = unsafe { converter.convert_trusted(b2) }.unwrap();
+
+    let sv1 = r1
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringViewArray>()
+        .unwrap();
+    let sv2 = r2
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringViewArray>()
+        .unwrap();
+    assert_eq!(sv1.value(0), "0123456789abcdef");
+    assert_eq!(sv2.value(0), "ghijklmnopqrstuv");
+    // Same underlying `arrow_buffer::Buffer` allocation (ptr_eq on `data_buffers()[0]`).
+    assert!(
+        sv1.data_buffers()[0].ptr_eq(&sv2.data_buffers()[0]),
+        "consecutive batches on the same page must reuse cached arrow Buffer"
+    );
+
+    let u1 = r1.column(1).as_any().downcast_ref::<UInt8Array>().unwrap();
+    let u2 = r2.column(1).as_any().downcast_ref::<UInt8Array>().unwrap();
+    assert_eq!(u1.value(0), b'0');
+    assert_eq!(u2.value(0), b'_');
+    // Both disjoint slices `[0..16]` and `[16..32]` share the same cached owner allocation.
+    assert_eq!(
+        u2.values().inner().as_ptr() as usize - u1.values().inner().as_ptr() as usize,
+        16
+    );
+
+    // Parameterized DataTypes preserved exactly.
+    assert_eq!(
+        r2.column(2).data_type(),
+        &DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")))
+    );
+    assert_eq!(
+        r2.column(3).data_type(),
+        &DataType::Timestamp(TimeUnit::Millisecond, None)
+    );
+    assert_eq!(r2.column(4).data_type(), &DataType::Decimal128(18, 4));
+
+    // Drop local page1 handles + r1/r2; cache still pins page1 until next page arrives.
+    drop(page1);
+    drop(page1_sb);
+    drop(r1);
+    drop(r2);
+    assert!(backing_weak.upgrade().is_some());
+
+    // Transition to a new page2: cache must drop page1 immediately.
+    let page2 = Bytes::from_static(b"NEW_PAGE_PAYLOAD_LONG_ENOUGH_FOR_VIEW");
+    let b3 = make_batch(
+        SharedBuffer::from(page2.clone()),
+        SharedBuffer::from(page2.clone()),
+        &page2[0..16],
+        0,
+    );
+    let _r3 = converter.convert(b3).unwrap();
+    assert!(
+        backing_weak.upgrade().is_none(),
+        "transitioning to a new page must release previous cached page"
+    );
+
+    // Negative FixedSizeBinary width and mismatched primitive storage must still
+    // reject cleanly via ArrowColumnConverter.
+    let mut bad_fsb = ArrowColumnConverter::new(DataType::FixedSizeBinary(-1));
+    let fsb_col = IrColumn::new(
+        C::FixedSizeBinary {
+            width: 4,
+            values: Values::Owned(vec![0u8; 4]),
+        },
+        0,
+        1,
+        None,
+    )
+    .unwrap();
+    assert!(bad_fsb.convert(fsb_col).is_err());
+
+    let mut dec_conv = ArrowColumnConverter::new(DataType::Decimal128(18, 4));
+    let wrong_col = IrColumn::new(C::Int32(Values::Owned(vec![1])), 0, 1, None).unwrap();
+    assert!(dec_conv.convert(wrong_col).is_err());
 }

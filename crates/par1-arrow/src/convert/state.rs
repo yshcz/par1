@@ -9,7 +9,10 @@ use par1_ir::column::Values;
 use par1_ir::schema::Schema;
 use par1_ir::{Bitmap, IrBatch, IrColumn};
 
-use super::{MAX_TYPE_DEPTH, batch_with_schema, buffer, convert, invalid, schema_to_arrow};
+use super::{
+    ColumnPlan, SharedBufCache, batch_with_plans, buffer, convert, convert_planned, invalid,
+    schema_to_arrow,
+};
 
 #[derive(Debug)]
 struct DictionaryEntry {
@@ -39,7 +42,7 @@ impl DictionaryCache {
     ) -> Result<ArrayRef> {
         let Some(slot) = self.next else {
             let values = Arc::try_unwrap(values).unwrap_or_else(|values| values.clone_pinned());
-            return convert::<TRUSTED>(values, data_type, remaining, self);
+            return convert::<TRUSTED>(values, data_type, remaining, self, None);
         };
         if slot == self.entries.len() {
             self.entries.push(None);
@@ -52,7 +55,7 @@ impl DictionaryCache {
         }
         self.entries[slot] = None;
         self.next = Some(slot + 1);
-        let arrow = convert::<TRUSTED>(values.clone_pinned(), data_type, remaining, self)?;
+        let arrow = convert::<TRUSTED>(values.clone_pinned(), data_type, remaining, self, None)?;
         self.entries[slot] = Some(DictionaryEntry {
             native: values,
             arrow: Arc::clone(&arrow),
@@ -62,19 +65,25 @@ impl DictionaryCache {
     }
 }
 
-/// Converts columns of one Arrow type, reusing unchanged dictionary values.
+/// Converts columns of one Arrow type, reusing unchanged dictionary values and
+/// shared backing page buffers across consecutive batches.
 #[derive(Debug)]
 pub struct ArrowColumnConverter {
     data_type: DataType,
+    plan: ColumnPlan,
     cache: DictionaryCache,
+    buf_cache: SharedBufCache,
 }
 
 impl ArrowColumnConverter {
     /// Sets the type that every column converted by this instance must match.
     pub fn new(data_type: DataType) -> Self {
+        let plan = ColumnPlan::for_type(&data_type);
         Self {
             data_type,
+            plan,
             cache: DictionaryCache::default(),
+            buf_cache: SharedBufCache::default(),
         }
     }
 
@@ -97,30 +106,36 @@ impl ArrowColumnConverter {
 
     fn convert_inner<const TRUSTED: bool>(&mut self, column: IrColumn) -> Result<ArrayRef> {
         self.cache.begin();
-        convert::<TRUSTED>(column, &self.data_type, MAX_TYPE_DEPTH, &mut self.cache)
+        convert_planned::<TRUSTED>(
+            self.plan,
+            column,
+            &self.data_type,
+            &mut self.cache,
+            &mut self.buf_cache,
+        )
     }
 }
 
 /// Converts successive batches of one projected schema.
 ///
-/// The Arrow schema is translated once. Each dictionary slot retains its
-/// most recent values, keeping both the native identity and the Arrow array
-/// alive so subsequent batches can reuse it without a fresh conversion.
+/// The Arrow schema and per-column conversion plans are computed once. Each
+/// dictionary slot retains its most recent values, and each top-level column
+/// caches its most recent shared page buffer wrapper so consecutive batches
+/// slicing the same page avoid repeated wrapper heap allocations.
 #[derive(Debug)]
 pub struct ArrowBatchConverter {
     native: Arc<Schema>,
     arrow: SchemaRef,
+    plans: Vec<ColumnPlan>,
     cache: DictionaryCache,
+    buf_caches: Vec<SharedBufCache>,
 }
 
 impl ArrowBatchConverter {
     /// Creates a converter for a read's native output schema.
     pub fn try_new(schema: Arc<Schema>) -> Result<Self> {
-        Ok(Self {
-            arrow: schema_to_arrow(&schema)?,
-            native: schema,
-            cache: DictionaryCache::default(),
-        })
+        let arrow = schema_to_arrow(&schema)?;
+        Ok(Self::from_parts(schema, arrow))
     }
 
     /// Reuses an Arrow schema already translated from `native`.
@@ -129,10 +144,24 @@ impl ArrowBatchConverter {
     /// metadata. A debug assertion checks that the two schemas agree.
     pub fn with_schemas(native: Arc<Schema>, arrow: SchemaRef) -> Self {
         debug_assert!(schema_to_arrow(&native).is_ok_and(|expected| expected == arrow));
+        Self::from_parts(native, arrow)
+    }
+
+    fn from_parts(native: Arc<Schema>, arrow: SchemaRef) -> Self {
+        let plans: Vec<ColumnPlan> = arrow
+            .fields()
+            .iter()
+            .map(|f| ColumnPlan::for_type(f.data_type()))
+            .collect();
+        let buf_caches = (0..plans.len())
+            .map(|_| SharedBufCache::default())
+            .collect();
         Self {
             native,
             arrow,
+            plans,
             cache: DictionaryCache::default(),
+            buf_caches,
         }
     }
 
@@ -163,7 +192,13 @@ impl ArrowBatchConverter {
             return Err(invalid());
         }
         self.cache.begin();
-        batch_with_schema::<TRUSTED>(batch, Arc::clone(&self.arrow), &mut self.cache)
+        batch_with_plans::<TRUSTED>(
+            batch,
+            Arc::clone(&self.arrow),
+            &self.plans,
+            &mut self.cache,
+            &mut self.buf_caches,
+        )
     }
 }
 

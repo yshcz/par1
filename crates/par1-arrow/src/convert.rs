@@ -1,4 +1,16 @@
-//! Move decoded buffers into Arrow arrays.
+//! Zero-copy conversion from decoded `par1-ir` batches into Arrow
+//! `RecordBatch`es and arrays.
+//!
+//! Transfers owned `par1-ir` buffers directly into `arrow-buffer` / `arrow-array`
+//! storage without copying payloads, while preserving cross-batch invariants via
+//! per-column state (`state`):
+//! - [`ArrowBatchConverter`] / [`ArrowColumnConverter`]: drive conversion along
+//!   a precomputed schema plan (`MAX_TYPE_DEPTH`-bounded for nested types).
+//! - `SharedBufCache`: caches the `SharedBuffer -> arrow_buffer::Buffer`
+//!   wrapper across consecutive batches that slice the same backing page,
+//!   preventing repeated wrapper allocation and ABA reuse.
+//! - `DictionaryCache`: retains converted Arrow dictionary values arrays so
+//!   consecutive batches from the same column chunk share dictionary identity.
 
 use std::sync::Arc;
 
@@ -44,10 +56,77 @@ fn shared(values: SharedBuffer) -> Buffer {
     Buffer::from(bytes)
 }
 
+/// One-entry per-column cache for `SharedBuffer -> arrow_buffer::Buffer`
+/// wrappers across consecutive batches sharing a backing page allocation.
+///
+/// Retaining the cached `Buffer` keeps `[base_ptr .. base_ptr + base_len)`
+/// alive at that exact address, preventing ABA reuse while cached, and
+/// overwriting the single entry on page transition releases the previous page
+/// immediately.
+#[derive(Debug, Default)]
+struct SharedBufCache {
+    entry: Option<(usize, usize, Buffer)>,
+}
+
+impl SharedBufCache {
+    #[inline]
+    fn get_or_insert(&mut self, values: SharedBuffer) -> Buffer {
+        let slice = values.bytes();
+        let len = slice.len();
+        if len == 0 {
+            return Buffer::from_vec(Vec::<u8>::new());
+        }
+        let ptr = slice.as_ptr() as usize;
+        if let Some((base_ptr, base_len, cached)) = &self.entry
+            && let Some(rel) = ptr.checked_sub(*base_ptr)
+            && rel.checked_add(len).is_some_and(|end| end <= *base_len)
+        {
+            return if rel == 0 && len == *base_len {
+                cached.clone()
+            } else {
+                cached.slice_with_length(rel, len)
+            };
+        }
+        if let Some(owner_bytes) = values.owner_bytes_if_bytes() {
+            let owner_ptr = owner_bytes.as_ptr() as usize;
+            let owner_len = owner_bytes.len();
+            if let Some(rel) = ptr.checked_sub(owner_ptr)
+                && rel.checked_add(len).is_some_and(|end| end <= owner_len)
+            {
+                let owner_buf = Buffer::from(owner_bytes);
+                let out = if rel == 0 && len == owner_len {
+                    owner_buf.clone()
+                } else {
+                    owner_buf.slice_with_length(rel, len)
+                };
+                self.entry = Some((owner_ptr, owner_len, owner_buf));
+                return out;
+            }
+        }
+        let buf = shared(values);
+        self.entry = Some((buf.as_ptr() as usize, buf.len(), buf.clone()));
+        buf
+    }
+}
+
 fn buffer<T: ArrowNativeType>(values: Values<T>) -> Buffer {
     match values {
         Values::Owned(values) => Buffer::from_vec(values),
         Values::Shared(values) => shared(values),
+    }
+}
+
+#[inline]
+fn buffer_cached<T: ArrowNativeType>(
+    values: Values<T>,
+    buf_cache: Option<&mut SharedBufCache>,
+) -> Buffer {
+    match values {
+        Values::Owned(values) => Buffer::from_vec(values),
+        Values::Shared(values) => match buf_cache {
+            Some(cache) => cache.get_or_insert(values),
+            None => shared(values),
+        },
     }
 }
 
@@ -59,25 +138,43 @@ impl<T: Scalar> AsRef<[u8]> for NativeOwner<T> {
     }
 }
 
-fn layout_buffer<T: Scalar>(values: Values<T>) -> Buffer {
+#[inline]
+fn layout_buffer_cached<T: Scalar>(
+    values: Values<T>,
+    buf_cache: Option<&mut SharedBufCache>,
+) -> Buffer {
     match values {
         Values::Owned(values) => Buffer::from(bytes::Bytes::from_owner(NativeOwner(values))),
-        Values::Shared(values) => shared(values),
+        Values::Shared(values) => match buf_cache {
+            Some(cache) => cache.get_or_insert(values),
+            None => shared(values),
+        },
     }
 }
 
+#[inline]
+fn scalar_cached<T: ArrowNativeType>(
+    values: Values<T>,
+    offset: usize,
+    len: usize,
+    buf_cache: Option<&mut SharedBufCache>,
+) -> Result<ScalarBuffer<T>> {
+    match values {
+        Values::Owned(values) if offset == 0 && len == values.len() => {
+            Ok(ScalarBuffer::from(values))
+        }
+        values => scalar_from_buffer(buffer_cached(values, buf_cache), offset, len),
+    }
+}
+
+#[cfg(test)]
 #[inline]
 fn scalar<T: ArrowNativeType>(
     values: Values<T>,
     offset: usize,
     len: usize,
 ) -> Result<ScalarBuffer<T>> {
-    match values {
-        Values::Owned(values) if offset == 0 && len == values.len() => {
-            Ok(ScalarBuffer::from(values))
-        }
-        values => scalar_from_buffer(buffer(values), offset, len),
-    }
+    scalar_cached(values, offset, len, None)
 }
 
 fn scalar_from_buffer<T: ArrowNativeType>(
@@ -101,9 +198,12 @@ fn scalar_from_buffer<T: ArrowNativeType>(
     Ok(ScalarBuffer::new(values, offset, len))
 }
 
-fn validity<const TRUSTED: bool>(nulls: IrNulls) -> NullBuffer {
+fn validity<const TRUSTED: bool>(
+    nulls: IrNulls,
+    buf_cache: Option<&mut SharedBufCache>,
+) -> NullBuffer {
     let (bits, offset, len, count) = nulls.into_parts();
-    let bits = BooleanBuffer::new(buffer(bits), offset, len);
+    let bits = BooleanBuffer::new(buffer_cached(bits, buf_cache), offset, len);
     if TRUSTED && let Some(count) = count {
         debug_assert_eq!(len - bits.count_set_bits(), count);
         // SAFETY: readers count nulls while building the bitmap; slices
@@ -118,8 +218,14 @@ fn offsets<const TRUSTED: bool, O: OffsetSizeTrait>(
     values: Values<O>,
     offset: usize,
     len: usize,
+    buf_cache: Option<&mut SharedBufCache>,
 ) -> Result<OffsetBuffer<O>> {
-    let values = scalar(values, offset, len.checked_add(1).ok_or_else(invalid)?)?;
+    let values = scalar_cached(
+        values,
+        offset,
+        len.checked_add(1).ok_or_else(invalid)?,
+        buf_cache,
+    )?;
     if !TRUSTED && (values[0] < O::default() || values.windows(2).any(|w| w[0] > w[1])) {
         return Err(invalid());
     }
@@ -127,6 +233,23 @@ fn offsets<const TRUSTED: bool, O: OffsetSizeTrait>(
     // SAFETY: the window has at least one offset. The offsets are either
     // checked above or produced monotonically from decoded values or levels.
     Ok(unsafe { OffsetBuffer::new_unchecked(values) })
+}
+
+#[inline]
+fn primitive_unchecked_type<const TRUSTED: bool, T: ArrowPrimitiveType>(
+    values: ScalarBuffer<T::Native>,
+    len: usize,
+    nulls: Option<NullBuffer>,
+) -> Result<PrimitiveArray<T>> {
+    if TRUSTED {
+        debug_assert_eq!(values.len(), len);
+        debug_assert!(nulls.as_ref().is_none_or(|n| n.len() == len));
+        // SAFETY: scalar validates the buffer window and the column has a
+        // validity bitmap of the same length. All native patterns are valid.
+        Ok(unsafe { PrimitiveArray::<T>::new_unchecked(values, nulls) })
+    } else {
+        PrimitiveArray::<T>::try_new(values, nulls).map_err(arrow_error)
+    }
 }
 
 fn primitive<const TRUSTED: bool, T: ArrowPrimitiveType>(
@@ -138,16 +261,11 @@ fn primitive<const TRUSTED: bool, T: ArrowPrimitiveType>(
     if !PrimitiveArray::<T>::is_compatible(data_type) {
         return Err(invalid());
     }
-    let array = if TRUSTED {
-        debug_assert_eq!(values.len(), len);
-        debug_assert!(nulls.as_ref().is_none_or(|n| n.len() == len));
-        // SAFETY: scalar validates the buffer window and the column has a
-        // validity bitmap of the same length. All native patterns are valid.
-        unsafe { PrimitiveArray::<T>::new_unchecked(values, nulls) }
-    } else {
-        PrimitiveArray::<T>::try_new(values, nulls).map_err(arrow_error)?
-    };
-    Ok(array.with_data_type(data_type.clone()))
+    let array = primitive_unchecked_type::<TRUSTED, T>(values, len, nulls)?;
+    if *data_type != T::DATA_TYPE {
+        return Ok(array.with_data_type(data_type.clone()));
+    }
+    Ok(array)
 }
 
 fn byte_array<const TRUSTED: bool, T: ByteArrayType>(
@@ -156,9 +274,10 @@ fn byte_array<const TRUSTED: bool, T: ByteArrayType>(
     offset: usize,
     len: usize,
     nulls: Option<NullBuffer>,
+    mut buf_cache: Option<&mut SharedBufCache>,
 ) -> Result<ArrayRef> {
-    let offsets = self::offsets::<TRUSTED, _>(offsets, offset, len)?;
-    let values = buffer(values);
+    let offsets = self::offsets::<TRUSTED, _>(offsets, offset, len, buf_cache.as_deref_mut())?;
+    let values = buffer_cached(values, buf_cache);
     let array = if TRUSTED {
         debug_assert!(
             GenericByteArray::<T>::try_new(offsets.clone(), values.clone(), nulls.clone()).is_ok()
@@ -178,9 +297,19 @@ fn view_array<const TRUSTED: bool, T: ByteViewType>(
     offset: usize,
     len: usize,
     nulls: Option<NullBuffer>,
+    buf_cache: Option<&mut SharedBufCache>,
 ) -> Result<ArrayRef> {
-    let views = scalar(views, offset, len)?;
-    let buffers: Arc<[Buffer]> = buffers.into_iter().map(buffer).collect();
+    let views = scalar_cached(views, offset, len, None)?;
+    let buffers: Arc<[Buffer]> = match buf_cache {
+        Some(cache) => {
+            let mut out = Vec::with_capacity(buffers.len());
+            for b in buffers {
+                out.push(buffer_cached(b, Some(cache)));
+            }
+            Arc::from(out)
+        }
+        None => buffers.into_iter().map(buffer).collect(),
+    };
     let array = if TRUSTED {
         debug_assert!(
             GenericByteViewArray::<T>::try_new(views.clone(), Arc::clone(&buffers), nulls.clone())
@@ -216,10 +345,10 @@ fn list<const TRUSTED: bool, O: OffsetSizeTrait>(
         len,
         nulls,
     } = window;
-    let values = convert::<TRUSTED>(child, field.data_type(), remaining, cache)?;
+    let values = convert::<TRUSTED>(child, field.data_type(), remaining, cache, None)?;
     if let Some(sizes) = sizes {
-        let offsets = scalar(offsets, offset, len)?;
-        let sizes = scalar(sizes, offset, len)?;
+        let offsets = scalar_cached(offsets, offset, len, None)?;
+        let sizes = scalar_cached(sizes, offset, len, None)?;
         let array = if TRUSTED && (field.is_nullable() || values.logical_null_count() == 0) {
             debug_assert!(
                 GenericListViewArray::<O>::try_new(
@@ -249,7 +378,7 @@ fn list<const TRUSTED: bool, O: OffsetSizeTrait>(
         };
         return Ok(Arc::new(array));
     }
-    let offsets = self::offsets::<TRUSTED, O>(offsets, offset, len)?;
+    let offsets = self::offsets::<TRUSTED, O>(offsets, offset, len, None)?;
     let array = if TRUSTED && (field.is_nullable() || values.logical_null_count() == 0) {
         debug_assert!(
             GenericListArray::<O>::try_new(
@@ -284,10 +413,15 @@ fn dictionary<const TRUSTED: bool>(
     if nulls.is_some() && key_nulls.is_some() {
         return Err(invalid());
     }
-    let nulls = nulls.or_else(|| key_nulls.map(validity::<TRUSTED>));
+    let nulls = nulls.or_else(|| key_nulls.map(|n| validity::<TRUSTED>(n, None)));
     macro_rules! dict {
         ($k:ty, $v:expr) => {{
-            let keys = primitive::<TRUSTED, $k>(key_type, scalar($v, offset, len)?, len, nulls)?;
+            let keys = primitive::<TRUSTED, $k>(
+                key_type,
+                scalar_cached($v, offset, len, None)?,
+                len,
+                nulls,
+            )?;
             let array = if TRUSTED {
                 debug_assert!(
                     DictionaryArray::<$k>::try_new(keys.clone(), Arc::clone(&values)).is_ok()
@@ -342,15 +476,402 @@ fn run_ends<T: RunEndIndexType>(
     }))
 }
 
+/// Pre-computed per-column conversion plan cached inside [`ArrowBatchConverter`]
+/// and [`ArrowColumnConverter`] so flat columns dispatch directly without
+/// per-batch depth tracking, schema-compatibility checks, or `DataType::clone`
+/// on non-parameterized primitives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColumnPlan {
+    Null,
+    Boolean,
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    Float16,
+    Float32,
+    Float64,
+    Date32,
+    Date64,
+    Time32Second,
+    Time32Millisecond,
+    Time64Microsecond,
+    Time64Nanosecond,
+    DurationSecond,
+    DurationMillisecond,
+    DurationMicrosecond,
+    DurationNanosecond,
+    TimestampSecond { has_tz: bool },
+    TimestampMillisecond { has_tz: bool },
+    TimestampMicrosecond { has_tz: bool },
+    TimestampNanosecond { has_tz: bool },
+    Decimal32,
+    Decimal64,
+    Decimal128,
+    Decimal256,
+    IntervalYearMonth,
+    IntervalDayTime,
+    IntervalMonthDayNano,
+    Binary,
+    Utf8,
+    LargeBinary,
+    LargeUtf8,
+    BinaryView,
+    Utf8View,
+    FixedSizeBinary(i32),
+    Complex,
+}
+
+impl ColumnPlan {
+    fn for_type(data_type: &A) -> Self {
+        match data_type {
+            A::Null => Self::Null,
+            A::Boolean => Self::Boolean,
+            A::Int8 => Self::Int8,
+            A::Int16 => Self::Int16,
+            A::Int32 => Self::Int32,
+            A::Int64 => Self::Int64,
+            A::UInt8 => Self::UInt8,
+            A::UInt16 => Self::UInt16,
+            A::UInt32 => Self::UInt32,
+            A::UInt64 => Self::UInt64,
+            A::Float16 => Self::Float16,
+            A::Float32 => Self::Float32,
+            A::Float64 => Self::Float64,
+            A::Date32 => Self::Date32,
+            A::Date64 => Self::Date64,
+            A::Time32(TimeUnit::Second) => Self::Time32Second,
+            A::Time32(TimeUnit::Millisecond) => Self::Time32Millisecond,
+            A::Time64(TimeUnit::Microsecond) => Self::Time64Microsecond,
+            A::Time64(TimeUnit::Nanosecond) => Self::Time64Nanosecond,
+            A::Duration(TimeUnit::Second) => Self::DurationSecond,
+            A::Duration(TimeUnit::Millisecond) => Self::DurationMillisecond,
+            A::Duration(TimeUnit::Microsecond) => Self::DurationMicrosecond,
+            A::Duration(TimeUnit::Nanosecond) => Self::DurationNanosecond,
+            A::Timestamp(unit, tz) => {
+                let has_tz = tz.is_some();
+                match unit {
+                    TimeUnit::Second => Self::TimestampSecond { has_tz },
+                    TimeUnit::Millisecond => Self::TimestampMillisecond { has_tz },
+                    TimeUnit::Microsecond => Self::TimestampMicrosecond { has_tz },
+                    TimeUnit::Nanosecond => Self::TimestampNanosecond { has_tz },
+                }
+            }
+            A::Decimal32(..) if PrimitiveArray::<Decimal32Type>::is_compatible(data_type) => {
+                Self::Decimal32
+            }
+            A::Decimal64(..) if PrimitiveArray::<Decimal64Type>::is_compatible(data_type) => {
+                Self::Decimal64
+            }
+            A::Decimal128(..) if PrimitiveArray::<Decimal128Type>::is_compatible(data_type) => {
+                Self::Decimal128
+            }
+            A::Decimal256(..) if PrimitiveArray::<Decimal256Type>::is_compatible(data_type) => {
+                Self::Decimal256
+            }
+            A::Interval(IntervalUnit::YearMonth) => Self::IntervalYearMonth,
+            A::Interval(IntervalUnit::DayTime) => Self::IntervalDayTime,
+            A::Interval(IntervalUnit::MonthDayNano) => Self::IntervalMonthDayNano,
+            A::Binary => Self::Binary,
+            A::Utf8 => Self::Utf8,
+            A::LargeBinary => Self::LargeBinary,
+            A::LargeUtf8 => Self::LargeUtf8,
+            A::BinaryView => Self::BinaryView,
+            A::Utf8View => Self::Utf8View,
+            A::FixedSizeBinary(w) if usize::try_from(*w).is_ok() => Self::FixedSizeBinary(*w),
+            _ => Self::Complex,
+        }
+    }
+}
+
+/// Converts a single top-level column using its pre-computed [`ColumnPlan`]
+/// and per-column [`SharedBufCache`], bypassing depth checks, compatibility
+/// checks, and `DataType::clone` on flat columns.
+#[inline]
+fn convert_planned<const TRUSTED: bool>(
+    plan: ColumnPlan,
+    column: IrColumn,
+    data_type: &A,
+    dict_cache: &mut DictionaryCache,
+    buf_cache: &mut SharedBufCache,
+) -> Result<ArrayRef> {
+    if plan == ColumnPlan::Complex {
+        return convert::<TRUSTED>(
+            column,
+            data_type,
+            MAX_TYPE_DEPTH,
+            dict_cache,
+            Some(buf_cache),
+        );
+    }
+
+    let (data, offset, len, nulls) = column.into_parts();
+    let nulls = nulls.map(|n| validity::<TRUSTED>(n, None));
+
+    macro_rules! flat_prim {
+        ($t:ty, buffer = $v:expr) => {
+            Arc::new(primitive_unchecked_type::<TRUSTED, $t>(
+                scalar_from_buffer($v, offset, len)?,
+                len,
+                nulls,
+            )?)
+        };
+        ($t:ty, param = $v:expr) => {{
+            let array = primitive_unchecked_type::<TRUSTED, $t>(
+                scalar_cached($v, offset, len, Some(buf_cache))?,
+                len,
+                nulls,
+            )?;
+            if *data_type != <$t as ArrowPrimitiveType>::DATA_TYPE {
+                Arc::new(array.with_data_type(data_type.clone()))
+            } else {
+                Arc::new(array)
+            }
+        }};
+        ($t:ty, param_buffer = $v:expr) => {{
+            let array = primitive_unchecked_type::<TRUSTED, $t>(
+                scalar_from_buffer($v, offset, len)?,
+                len,
+                nulls,
+            )?;
+            if *data_type != <$t as ArrowPrimitiveType>::DATA_TYPE {
+                Arc::new(array.with_data_type(data_type.clone()))
+            } else {
+                Arc::new(array)
+            }
+        }};
+        ($t:ty, $v:expr) => {
+            Arc::new(primitive_unchecked_type::<TRUSTED, $t>(
+                scalar_cached($v, offset, len, Some(buf_cache))?,
+                len,
+                nulls,
+            )?)
+        };
+    }
+
+    let array: ArrayRef = match (plan, data) {
+        (ColumnPlan::Null, C::Null) => Arc::new(NullArray::new(len)),
+        (ColumnPlan::Boolean, C::Boolean(values)) => {
+            let values = BooleanBuffer::new(buffer_cached(values, Some(buf_cache)), offset, len);
+            let array = if TRUSTED {
+                debug_assert!(nulls.as_ref().is_none_or(|n| n.len() == len));
+                // SAFETY: value and validity windows have the same length.
+                unsafe { BooleanArray::new_unchecked(values, nulls) }
+            } else {
+                BooleanArray::new(values, nulls)
+            };
+            Arc::new(array)
+        }
+        (ColumnPlan::Int8, C::Int8(v)) => flat_prim!(Int8Type, v),
+        (ColumnPlan::Int16, C::Int16(v)) => flat_prim!(Int16Type, v),
+        (ColumnPlan::Int32, C::Int32(v)) => flat_prim!(Int32Type, v),
+        (ColumnPlan::Int64, C::Int64(v)) => flat_prim!(Int64Type, v),
+        (ColumnPlan::UInt8, C::UInt8(v)) => flat_prim!(UInt8Type, v),
+        (ColumnPlan::UInt16, C::UInt16(v)) => flat_prim!(UInt16Type, v),
+        (ColumnPlan::UInt32, C::UInt32(v)) => flat_prim!(UInt32Type, v),
+        (ColumnPlan::UInt64, C::UInt64(v)) => flat_prim!(UInt64Type, v),
+        (ColumnPlan::Float16, C::Float16(v)) => {
+            flat_prim!(Float16Type, buffer = buffer_cached(v, Some(buf_cache)))
+        }
+        (ColumnPlan::Float32, C::Float32(v)) => flat_prim!(Float32Type, v),
+        (ColumnPlan::Float64, C::Float64(v)) => flat_prim!(Float64Type, v),
+        (ColumnPlan::Date32, C::Int32(v)) => flat_prim!(Date32Type, v),
+        (ColumnPlan::Date64, C::Int64(v)) => flat_prim!(Date64Type, v),
+        (ColumnPlan::Time32Second, C::Int32(v)) => flat_prim!(Time32SecondType, v),
+        (ColumnPlan::Time32Millisecond, C::Int32(v)) => flat_prim!(Time32MillisecondType, v),
+        (ColumnPlan::Time64Microsecond, C::Int64(v)) => flat_prim!(Time64MicrosecondType, v),
+        (ColumnPlan::Time64Nanosecond, C::Int64(v)) => flat_prim!(Time64NanosecondType, v),
+        (ColumnPlan::DurationSecond, C::Int64(v)) => flat_prim!(DurationSecondType, v),
+        (ColumnPlan::DurationMillisecond, C::Int64(v)) => flat_prim!(DurationMillisecondType, v),
+        (ColumnPlan::DurationMicrosecond, C::Int64(v)) => flat_prim!(DurationMicrosecondType, v),
+        (ColumnPlan::DurationNanosecond, C::Int64(v)) => flat_prim!(DurationNanosecondType, v),
+        (ColumnPlan::TimestampSecond { has_tz: false }, C::Int64(v)) => {
+            flat_prim!(TimestampSecondType, v)
+        }
+        (ColumnPlan::TimestampSecond { has_tz: true }, C::Int64(v)) => {
+            flat_prim!(TimestampSecondType, param = v)
+        }
+        (ColumnPlan::TimestampMillisecond { has_tz: false }, C::Int64(v)) => {
+            flat_prim!(TimestampMillisecondType, v)
+        }
+        (ColumnPlan::TimestampMillisecond { has_tz: true }, C::Int64(v)) => {
+            flat_prim!(TimestampMillisecondType, param = v)
+        }
+        (ColumnPlan::TimestampMicrosecond { has_tz: false }, C::Int64(v)) => {
+            flat_prim!(TimestampMicrosecondType, v)
+        }
+        (ColumnPlan::TimestampMicrosecond { has_tz: true }, C::Int64(v)) => {
+            flat_prim!(TimestampMicrosecondType, param = v)
+        }
+        (ColumnPlan::TimestampNanosecond { has_tz: false }, C::Int64(v)) => {
+            flat_prim!(TimestampNanosecondType, v)
+        }
+        (ColumnPlan::TimestampNanosecond { has_tz: true }, C::Int64(v)) => {
+            flat_prim!(TimestampNanosecondType, param = v)
+        }
+        (ColumnPlan::Decimal32, C::Int32(v)) => flat_prim!(Decimal32Type, param = v),
+        (ColumnPlan::Decimal64, C::Int64(v)) => flat_prim!(Decimal64Type, param = v),
+        (ColumnPlan::Decimal128, C::Decimal128(v)) => flat_prim!(Decimal128Type, param = v),
+        (ColumnPlan::Decimal256, C::Decimal256(v)) => {
+            const {
+                assert!(size_of::<Int256>() == size_of::<i256>());
+                assert!(align_of::<Int256>() == align_of::<i256>());
+                assert!(std::mem::offset_of!(Int256, low) == 0);
+                assert!(std::mem::offset_of!(Int256, high) == size_of::<u128>());
+            }
+            flat_prim!(
+                Decimal256Type,
+                param_buffer = layout_buffer_cached(v, Some(buf_cache))
+            )
+        }
+        (ColumnPlan::IntervalYearMonth, C::YearMonth(v)) => flat_prim!(IntervalYearMonthType, v),
+        (ColumnPlan::IntervalDayTime, C::DayTime(v)) => {
+            const {
+                assert!(size_of::<DayTime>() == size_of::<IntervalDayTime>());
+                assert!(align_of::<DayTime>() == align_of::<IntervalDayTime>());
+                assert!(
+                    std::mem::offset_of!(DayTime, milliseconds)
+                        == std::mem::offset_of!(IntervalDayTime, milliseconds)
+                );
+            }
+            flat_prim!(
+                IntervalDayTimeType,
+                buffer = layout_buffer_cached(v, Some(buf_cache))
+            )
+        }
+        (ColumnPlan::IntervalMonthDayNano, C::MonthDayNano(v)) => {
+            const {
+                assert!(size_of::<MonthDayNano>() == size_of::<IntervalMonthDayNano>());
+                assert!(align_of::<MonthDayNano>() == align_of::<IntervalMonthDayNano>());
+                assert!(
+                    std::mem::offset_of!(MonthDayNano, days)
+                        == std::mem::offset_of!(IntervalMonthDayNano, days)
+                );
+                assert!(
+                    std::mem::offset_of!(MonthDayNano, nanoseconds)
+                        == std::mem::offset_of!(IntervalMonthDayNano, nanoseconds)
+                );
+            }
+            flat_prim!(
+                IntervalMonthDayNanoType,
+                buffer = layout_buffer_cached(v, Some(buf_cache))
+            )
+        }
+        (
+            ColumnPlan::Binary,
+            C::Binary {
+                offsets: Offsets::I32(o),
+                values,
+            },
+        ) => {
+            return byte_array::<TRUSTED, BinaryType>(
+                o,
+                values,
+                offset,
+                len,
+                nulls,
+                Some(buf_cache),
+            );
+        }
+        (
+            ColumnPlan::Utf8,
+            C::Binary {
+                offsets: Offsets::I32(o),
+                values,
+            },
+        ) => {
+            return byte_array::<TRUSTED, Utf8Type>(o, values, offset, len, nulls, Some(buf_cache));
+        }
+        (
+            ColumnPlan::LargeBinary,
+            C::Binary {
+                offsets: Offsets::I64(o),
+                values,
+            },
+        ) => {
+            return byte_array::<TRUSTED, LargeBinaryType>(
+                o,
+                values,
+                offset,
+                len,
+                nulls,
+                Some(buf_cache),
+            );
+        }
+        (
+            ColumnPlan::LargeUtf8,
+            C::Binary {
+                offsets: Offsets::I64(o),
+                values,
+            },
+        ) => {
+            return byte_array::<TRUSTED, LargeUtf8Type>(
+                o,
+                values,
+                offset,
+                len,
+                nulls,
+                Some(buf_cache),
+            );
+        }
+        (ColumnPlan::BinaryView, C::View { views, buffers }) => {
+            return view_array::<TRUSTED, BinaryViewType>(
+                views,
+                buffers,
+                offset,
+                len,
+                nulls,
+                Some(buf_cache),
+            );
+        }
+        (ColumnPlan::Utf8View, C::View { views, buffers }) => {
+            return view_array::<TRUSTED, StringViewType>(
+                views,
+                buffers,
+                offset,
+                len,
+                nulls,
+                Some(buf_cache),
+            );
+        }
+        (ColumnPlan::FixedSizeBinary(w), C::FixedSizeBinary { width, values })
+            if usize::try_from(w) == Ok(width) =>
+        {
+            let values = buffer_cached(values, Some(buf_cache))
+                .slice_with_length(offset * width, len * width);
+            let array = if TRUSTED {
+                debug_assert!(
+                    FixedSizeBinaryArray::try_new_with_len(w, values.clone(), nulls.clone(), len)
+                        .is_ok()
+                );
+                // SAFETY: IR checked the storage length; the byte window
+                // contains exactly the declared number of fixed-width rows.
+                unsafe { FixedSizeBinaryArray::new_unchecked(w, values, nulls, len) }
+            } else {
+                FixedSizeBinaryArray::try_new_with_len(w, values, nulls, len)
+                    .map_err(arrow_error)?
+            };
+            Arc::new(array)
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(array)
+}
+
 fn convert<const TRUSTED: bool>(
     column: IrColumn,
     data_type: &A,
     remaining: usize,
     cache: &mut DictionaryCache,
+    mut buf_cache: Option<&mut SharedBufCache>,
 ) -> Result<ArrayRef> {
     let remaining = next_depth(remaining)?;
     let (data, offset, len, nulls) = column.into_parts();
-    let nulls = nulls.map(validity::<TRUSTED>);
+    let nulls = nulls.map(|n| validity::<TRUSTED>(n, None));
     macro_rules! prim {
         ($t:ty, buffer = $v:expr) => {
             Arc::new(primitive::<TRUSTED, $t>(
@@ -363,7 +884,7 @@ fn convert<const TRUSTED: bool>(
         ($t:ty, $v:expr) => {
             Arc::new(primitive::<TRUSTED, $t>(
                 data_type,
-                scalar($v, offset, len)?,
+                scalar_cached($v, offset, len, buf_cache.as_deref_mut())?,
                 len,
                 nulls,
             )?)
@@ -382,7 +903,7 @@ fn convert<const TRUSTED: bool>(
     let array: ArrayRef = match (data_type, data) {
         (A::Null, C::Null) => Arc::new(NullArray::new(len)),
         (A::Boolean, C::Boolean(values)) => {
-            let values = BooleanBuffer::new(buffer(values), offset, len);
+            let values = BooleanBuffer::new(buffer_cached(values, buf_cache), offset, len);
             let array = if TRUSTED {
                 debug_assert!(nulls.as_ref().is_none_or(|n| n.len() == len));
                 // SAFETY: value and validity windows have the same length.
@@ -400,7 +921,9 @@ fn convert<const TRUSTED: bool>(
         (A::UInt16, C::UInt16(v)) => prim!(UInt16Type, v),
         (A::UInt32, C::UInt32(v)) => prim!(UInt32Type, v),
         (A::UInt64, C::UInt64(v)) => prim!(UInt64Type, v),
-        (A::Float16, C::Float16(v)) => prim!(Float16Type, buffer = buffer(v)),
+        (A::Float16, C::Float16(v)) => {
+            prim!(Float16Type, buffer = buffer_cached(v, buf_cache))
+        }
         (A::Float32, C::Float32(v)) => prim!(Float32Type, v),
         (A::Float64, C::Float64(v)) => prim!(Float64Type, v),
         (A::Date32, C::Int32(v)) => prim!(Date32Type, v),
@@ -417,7 +940,7 @@ fn convert<const TRUSTED: bool>(
                 assert!(std::mem::offset_of!(Int256, low) == 0);
                 assert!(std::mem::offset_of!(Int256, high) == size_of::<u128>());
             }
-            prim!(Decimal256Type, buffer = layout_buffer(v))
+            prim!(Decimal256Type, buffer = layout_buffer_cached(v, buf_cache))
         }
         (A::Interval(IntervalUnit::YearMonth), C::YearMonth(v)) => {
             prim!(IntervalYearMonthType, v)
@@ -431,7 +954,10 @@ fn convert<const TRUSTED: bool>(
                         == std::mem::offset_of!(IntervalDayTime, milliseconds)
                 );
             }
-            prim!(IntervalDayTimeType, buffer = layout_buffer(v))
+            prim!(
+                IntervalDayTimeType,
+                buffer = layout_buffer_cached(v, buf_cache)
+            )
         }
         (A::Interval(IntervalUnit::MonthDayNano), C::MonthDayNano(v)) => {
             const {
@@ -446,7 +972,10 @@ fn convert<const TRUSTED: bool>(
                         == std::mem::offset_of!(IntervalMonthDayNano, nanoseconds)
                 );
             }
-            prim!(IntervalMonthDayNanoType, buffer = layout_buffer(v))
+            prim!(
+                IntervalMonthDayNanoType,
+                buffer = layout_buffer_cached(v, buf_cache)
+            )
         }
         (A::Time32(TimeUnit::Second), C::Int32(v)) => prim!(Time32SecondType, v),
         (A::Time32(TimeUnit::Millisecond), C::Int32(v)) => prim!(Time32MillisecondType, v),
@@ -470,38 +999,47 @@ fn convert<const TRUSTED: bool>(
                 offsets: Offsets::I32(o),
                 values,
             },
-        ) => return byte_array::<TRUSTED, BinaryType>(o, values, offset, len, nulls),
+        ) => return byte_array::<TRUSTED, BinaryType>(o, values, offset, len, nulls, buf_cache),
         (
             A::Utf8,
             C::Binary {
                 offsets: Offsets::I32(o),
                 values,
             },
-        ) => return byte_array::<TRUSTED, Utf8Type>(o, values, offset, len, nulls),
+        ) => return byte_array::<TRUSTED, Utf8Type>(o, values, offset, len, nulls, buf_cache),
         (
             A::LargeBinary,
             C::Binary {
                 offsets: Offsets::I64(o),
                 values,
             },
-        ) => return byte_array::<TRUSTED, LargeBinaryType>(o, values, offset, len, nulls),
+        ) => {
+            return byte_array::<TRUSTED, LargeBinaryType>(
+                o, values, offset, len, nulls, buf_cache,
+            );
+        }
         (
             A::LargeUtf8,
             C::Binary {
                 offsets: Offsets::I64(o),
                 values,
             },
-        ) => return byte_array::<TRUSTED, LargeUtf8Type>(o, values, offset, len, nulls),
+        ) => return byte_array::<TRUSTED, LargeUtf8Type>(o, values, offset, len, nulls, buf_cache),
         (A::BinaryView, C::View { views, buffers }) => {
-            return view_array::<TRUSTED, BinaryViewType>(views, buffers, offset, len, nulls);
+            return view_array::<TRUSTED, BinaryViewType>(
+                views, buffers, offset, len, nulls, buf_cache,
+            );
         }
         (A::Utf8View, C::View { views, buffers }) => {
-            return view_array::<TRUSTED, StringViewType>(views, buffers, offset, len, nulls);
+            return view_array::<TRUSTED, StringViewType>(
+                views, buffers, offset, len, nulls, buf_cache,
+            );
         }
         (A::FixedSizeBinary(w), C::FixedSizeBinary { width, values })
             if usize::try_from(*w) == Ok(width) =>
         {
-            let values = buffer(values).slice_with_length(offset * width, len * width);
+            let values =
+                buffer_cached(values, buf_cache).slice_with_length(offset * width, len * width);
             let array = if TRUSTED {
                 debug_assert!(
                     FixedSizeBinaryArray::try_new_with_len(*w, values.clone(), nulls.clone(), len)
@@ -558,6 +1096,7 @@ fn convert<const TRUSTED: bool>(
                 field.data_type(),
                 remaining,
                 cache,
+                None,
             )?;
             let array = if TRUSTED && (field.is_nullable() || child.logical_null_count() == 0) {
                 debug_assert!(
@@ -583,18 +1122,17 @@ fn convert<const TRUSTED: bool>(
             Arc::new(array)
         }
         (A::Struct(fields), C::Struct(children)) if fields.len() == children.len() => {
-            let children = children
-                .into_iter()
-                .zip(fields.iter())
-                .map(|(child, field)| {
-                    convert::<TRUSTED>(
-                        child.slice(offset, len)?,
-                        field.data_type(),
-                        remaining,
-                        cache,
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let mut out = Vec::with_capacity(children.len());
+            for (child, field) in children.into_iter().zip(fields.iter()) {
+                out.push(convert::<TRUSTED>(
+                    child.slice(offset, len)?,
+                    field.data_type(),
+                    remaining,
+                    cache,
+                    None,
+                )?);
+            }
+            let children = out;
             let array = if TRUSTED
                 && fields
                     .iter()
@@ -630,8 +1168,8 @@ fn convert<const TRUSTED: bool>(
                 child,
             },
         ) => {
-            let offsets = offsets::<TRUSTED, i32>(o, offset, len)?;
-            let entries = convert::<TRUSTED>(*child, field.data_type(), remaining, cache)?;
+            let offsets = offsets::<TRUSTED, i32>(o, offset, len, None)?;
+            let entries = convert::<TRUSTED>(*child, field.data_type(), remaining, cache, None)?;
             let entries = entries
                 .as_any()
                 .downcast_ref::<StructArray>()
@@ -673,8 +1211,9 @@ fn convert<const TRUSTED: bool>(
                 values,
             },
         ) if nulls.is_none() => {
-            let ends = convert::<TRUSTED>(*ends, ends_field.data_type(), remaining, cache)?;
-            let values = convert::<TRUSTED>(*values, values_field.data_type(), remaining, cache)?;
+            let ends = convert::<TRUSTED>(*ends, ends_field.data_type(), remaining, cache, None)?;
+            let values =
+                convert::<TRUSTED>(*values, values_field.data_type(), remaining, cache, None)?;
             macro_rules! run {
                 ($t:ty) => {
                     return run_ends(
@@ -707,6 +1246,7 @@ pub fn column_to_arrow(column: IrColumn, data_type: &A) -> Result<ArrayRef> {
         data_type,
         MAX_TYPE_DEPTH,
         &mut DictionaryCache::default(),
+        None,
     )
 }
 
@@ -716,20 +1256,11 @@ pub fn batch_to_arrow(batch: IrBatch) -> Result<RecordBatch> {
     batch_with_schema::<false>(batch, schema, &mut DictionaryCache::default())
 }
 
-fn batch_with_schema<const TRUSTED: bool>(
-    batch: IrBatch,
+fn finish_record_batch<const TRUSTED: bool>(
     schema: SchemaRef,
-    cache: &mut DictionaryCache,
+    columns: Vec<ArrayRef>,
+    row_count: usize,
 ) -> Result<RecordBatch> {
-    let (_, columns, row_count) = batch.into_parts();
-    if columns.len() != schema.fields().len() {
-        return Err(invalid());
-    }
-    let columns = columns
-        .into_iter()
-        .zip(schema.fields())
-        .map(|(column, field)| convert::<TRUSTED>(column, field.data_type(), MAX_TYPE_DEPTH, cache))
-        .collect::<Result<Vec<_>>>()?;
     if TRUSTED {
         debug_assert!(
             RecordBatch::try_new_with_options(
@@ -750,6 +1281,60 @@ fn batch_with_schema<const TRUSTED: bool>(
         )
         .map_err(arrow_error)
     }
+}
+
+fn batch_with_schema<const TRUSTED: bool>(
+    batch: IrBatch,
+    schema: SchemaRef,
+    cache: &mut DictionaryCache,
+) -> Result<RecordBatch> {
+    let (_, columns, row_count) = batch.into_parts();
+    if columns.len() != schema.fields().len() {
+        return Err(invalid());
+    }
+    let mut arrays = Vec::with_capacity(columns.len());
+    for (column, field) in columns.into_iter().zip(schema.fields()) {
+        arrays.push(convert::<TRUSTED>(
+            column,
+            field.data_type(),
+            MAX_TYPE_DEPTH,
+            cache,
+            None,
+        )?);
+    }
+    finish_record_batch::<TRUSTED>(schema, arrays, row_count)
+}
+
+fn batch_with_plans<const TRUSTED: bool>(
+    batch: IrBatch,
+    schema: SchemaRef,
+    plans: &[ColumnPlan],
+    dict_cache: &mut DictionaryCache,
+    buf_caches: &mut [SharedBufCache],
+) -> Result<RecordBatch> {
+    let (_, columns, row_count) = batch.into_parts();
+    if columns.len() != schema.fields().len()
+        || columns.len() != plans.len()
+        || columns.len() != buf_caches.len()
+    {
+        return Err(invalid());
+    }
+    let mut arrays = Vec::with_capacity(columns.len());
+    for (((column, field), &plan), buf_cache) in columns
+        .into_iter()
+        .zip(schema.fields())
+        .zip(plans)
+        .zip(buf_caches)
+    {
+        arrays.push(convert_planned::<TRUSTED>(
+            plan,
+            column,
+            field.data_type(),
+            dict_cache,
+            buf_cache,
+        )?);
+    }
+    finish_record_batch::<TRUSTED>(schema, arrays, row_count)
 }
 
 #[cfg(test)]
@@ -844,7 +1429,8 @@ mod tests {
                 column,
                 &A::List(field),
                 MAX_TYPE_DEPTH,
-                &mut DictionaryCache::default()
+                &mut DictionaryCache::default(),
+                None,
             )
             .is_err()
         );
