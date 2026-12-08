@@ -197,20 +197,7 @@ impl<'a> HybridDecoder<'a> {
         self.bit_width
     }
 
-    /// Reads the ULEB128 header of the next run.
-    #[inline]
-    fn read_header(&mut self) -> Result<u32> {
-        // A run of fewer than 64 groups or values has a header of one byte
-        if let Some((&b, rest)) = self.data.split_first()
-            && b & 0x80 == 0
-        {
-            self.data = rest;
-            return Ok(u32::from(b));
-        }
-        self.read_long_header()
-    }
-
-    /// [`Self::read_header`] of more than one byte.
+    /// Reads a multi-byte ULEB128 run header (first byte has bit 7 set).
     #[inline(never)]
     fn read_long_header(&mut self) -> Result<u32> {
         let mut v = 0u64;
@@ -238,13 +225,18 @@ impl<'a> HybridDecoder<'a> {
     }
 
     /// Starts the next run, or returns `false` at the end of the stream.
-    #[inline]
+    #[inline(always)]
     fn load_run(&mut self) -> Result<bool> {
-        if self.data.is_empty() {
+        let Some((&first, after_first)) = self.data.split_first() else {
             return Ok(false);
-        }
+        };
 
-        let header = self.read_header()?;
+        let header = if first & 0x80 == 0 {
+            self.data = after_first;
+            u32::from(first)
+        } else {
+            self.read_long_header()?
+        };
 
         if header == 0 {
             self.data = &[];
@@ -253,49 +245,86 @@ impl<'a> HybridDecoder<'a> {
 
         // At most `2^31 - 1` groups or values, so no product below overflows
         let count = u64::from(header >> 1);
-        let w = u64::from(self.bit_width);
+        let bw = self.bit_width;
 
-        if header & 1 == 1 && w == 0 {
-            // No payload: every declared value is present, and a zero
-            self.rle_value = 0;
-            self.rle_left = usize::try_from(count * 8).unwrap_or(usize::MAX);
-        } else if header & 1 == 1 {
+        if header & 1 != 0 {
+            let w = u64::from(bw);
             let declared = count * w;
-            let avail = declared.min(self.data.len() as u64) as usize;
-            // The values whose bits are all present: all of them but in a
-            // run cut short
-            let values = match avail as u64 == declared {
-                true => count * 8,
-                false => (avail as u64 * 8 / w).min(count * 8),
-            };
-
-            let (packed, rest) = self.data.split_at(avail);
-            self.packed_stream = self.data;
-            self.packed = packed;
-            self.data = rest;
-            self.packed_pos = 0;
-            self.packed_left = usize::try_from(values).unwrap_or(usize::MAX);
-        } else {
-            let nb = self.bit_width.div_ceil(8) as usize;
-            let Some((bytes, rest)) = self.data.split_at_checked(nb) else {
-                return Err(eof("an RLE run value ends"));
-            };
-
-            // Byte by byte: a copy of at most 4 bytes would call `memcpy`
-            let value = bytes
-                .iter()
-                .rev()
-                .fold(0u32, |v, &b| (v << 8) | u32::from(b));
-
-            if u64::from(value) > low_bits(self.bit_width.into()) {
-                return Err(value_too_wide(value, self.bit_width));
+            if bw != 0 && declared <= self.data.len() as u64 {
+                let avail = declared as usize;
+                let (packed, rest) = self.data.split_at(avail);
+                self.packed_stream = self.data;
+                self.packed = packed;
+                self.data = rest;
+                self.packed_pos = 0;
+                self.packed_left = usize::try_from(count * 8).unwrap_or(usize::MAX);
+                return Ok(true);
             }
-
-            self.data = rest;
-            self.rle_value = value;
-            self.rle_left = usize::try_from(count).unwrap_or(usize::MAX);
+            return Ok(self.load_bitpacked_slow(count, w));
         }
 
+        if bw <= 8 {
+            let value = if bw == 0 {
+                0
+            } else {
+                let Some((&byte, rest)) = self.data.split_first() else {
+                    return Err(eof("an RLE run value ends"));
+                };
+                let value = u32::from(byte);
+                if bw < 8 && value >= (1u32 << bw) {
+                    return Err(value_too_wide(value, bw));
+                }
+                self.data = rest;
+                value
+            };
+            self.rle_value = value;
+            self.rle_left = usize::try_from(count).unwrap_or(usize::MAX);
+            return Ok(true);
+        }
+
+        self.load_rle_wide(count)
+    }
+
+    /// Cold fallback for bit-packed runs of width 0 or runs truncated before
+    /// their declared byte length.
+    #[cold]
+    #[inline(never)]
+    fn load_bitpacked_slow(&mut self, count: u64, w: u64) -> bool {
+        if w == 0 {
+            // No payload: every declared value is present, and a zero.
+            self.rle_value = 0;
+            self.rle_left = usize::try_from(count * 8).unwrap_or(usize::MAX);
+            return true;
+        }
+        let avail = self.data.len();
+        let values = (avail as u64 * 8 / w).min(count * 8);
+        self.packed_stream = self.data;
+        self.packed = self.data;
+        self.data = &[];
+        self.packed_pos = 0;
+        self.packed_left = usize::try_from(values).unwrap_or(usize::MAX);
+        true
+    }
+
+    /// Out-of-line RLE payload loader for `bit_width > 8` (`2..=4` bytes).
+    #[inline(never)]
+    fn load_rle_wide(&mut self, count: u64) -> Result<bool> {
+        let nb = self.bit_width.div_ceil(8) as usize;
+        let Some((bytes, rest)) = self.data.split_at_checked(nb) else {
+            return Err(eof("an RLE run value ends"));
+        };
+        let value = match bytes {
+            [b0, b1] => u32::from(u16::from_le_bytes([*b0, *b1])),
+            [b0, b1, b2] => u32::from_le_bytes([*b0, *b1, *b2, 0]),
+            [b0, b1, b2, b3] => u32::from_le_bytes([*b0, *b1, *b2, *b3]),
+            _ => unreachable!("bit_width in 9..=32 implies 2..=4 bytes"),
+        };
+        if u64::from(value) > low_bits(self.bit_width.into()) {
+            return Err(value_too_wide(value, self.bit_width));
+        }
+        self.data = rest;
+        self.rle_value = value;
+        self.rle_left = usize::try_from(count).unwrap_or(usize::MAX);
         Ok(true)
     }
 
