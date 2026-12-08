@@ -177,42 +177,89 @@ impl<'a> MaskSlice<'a> {
                 last_set: self.last_set - start,
             };
         }
-        let s = Self {
-            words: self.words,
-            bit_offset: self.bit_offset + start,
-            len: actual_len,
-            selected: 0,
-            first_set: 0,
-            last_set: 0,
-        };
+        let base = self.bit_offset + start;
         let lo = self.first_set.saturating_sub(start);
         let hi = (self.last_set + 1 - start).min(actual_len);
-        let mut count = 0usize;
-        let mut first = usize::MAX;
-        let mut last = 0usize;
-        let mut pos = lo;
-        while pos < hi {
-            let (raw, width) = s.word_at(pos);
-            let take = width.min(hi - pos);
-            let w = if take == 64 {
-                raw
-            } else {
-                raw & tail_mask(take)
-            };
-            if w != 0 {
-                count += w.count_ones() as usize;
-                if first == usize::MAX {
-                    first = pos + w.trailing_zeros() as usize;
-                }
-                last = pos + (63 - w.leading_zeros() as usize);
+        let abs_lo = base + lo;
+        let abs_hi = base + hi;
+        debug_assert!(abs_lo < abs_hi);
+        let w_lo = abs_lo / 64;
+        let w_hi = (abs_hi - 1) / 64;
+        let lo_mask = u64::MAX << (abs_lo % 64);
+        let hi_rem = abs_hi % 64;
+        let hi_mask = if hi_rem == 0 {
+            u64::MAX
+        } else {
+            tail_mask(hi_rem)
+        };
+
+        if w_lo == w_hi {
+            let w = self.words[w_lo] & lo_mask & hi_mask;
+            if w == 0 {
+                return Self {
+                    words: self.words,
+                    bit_offset: base,
+                    len: actual_len,
+                    selected: 0,
+                    first_set: 0,
+                    last_set: 0,
+                };
             }
-            pos += take;
+            let word_base = w_lo * 64;
+            return Self {
+                words: self.words,
+                bit_offset: base,
+                len: actual_len,
+                selected: w.count_ones() as usize,
+                first_set: word_base + w.trailing_zeros() as usize - base,
+                last_set: word_base + (63 - w.leading_zeros() as usize) - base,
+            };
         }
+
+        let first_w = self.words[w_lo] & lo_mask;
+        let last_w = self.words[w_hi] & hi_mask;
+        let mut count = (first_w.count_ones() + last_w.count_ones()) as usize;
+        for &w in &self.words[w_lo + 1..w_hi] {
+            count += w.count_ones() as usize;
+        }
+        if count == 0 {
+            return Self {
+                words: self.words,
+                bit_offset: base,
+                len: actual_len,
+                selected: 0,
+                first_set: 0,
+                last_set: 0,
+            };
+        }
+
+        let first_abs = if first_w != 0 {
+            w_lo * 64 + first_w.trailing_zeros() as usize
+        } else {
+            let mut wi = w_lo + 1;
+            while wi < w_hi && self.words[wi] == 0 {
+                wi += 1;
+            }
+            let w = if wi < w_hi { self.words[wi] } else { last_w };
+            wi * 64 + w.trailing_zeros() as usize
+        };
+        let last_abs = if last_w != 0 {
+            w_hi * 64 + (63 - last_w.leading_zeros() as usize)
+        } else {
+            let mut wi = w_hi - 1;
+            while wi > w_lo && self.words[wi] == 0 {
+                wi -= 1;
+            }
+            let w = if wi > w_lo { self.words[wi] } else { first_w };
+            wi * 64 + (63 - w.leading_zeros() as usize)
+        };
         Self {
+            words: self.words,
+            bit_offset: base,
+            len: actual_len,
             selected: count,
-            first_set: if count > 0 { first } else { 0 },
-            last_set: if count > 0 { last } else { 0 },
-            ..s
+            first_set: first_abs - base,
+            last_set: last_abs - base,
         }
     }
 
