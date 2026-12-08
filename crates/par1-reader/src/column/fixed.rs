@@ -189,6 +189,24 @@ pub(super) trait Plain: Send + Sync + 'static {
         Ok(false)
     }
 
+    /// Whether [`Self::compact_values_into`] compacts decoded values with SIMD
+    /// compress-store kernels instead of scalar in-place compaction.
+    const COMPACT_SIMD: bool = false;
+
+    /// Compacts `values` (covering `sel[offset..offset + values.len()]`, with
+    /// `selected` set bits) directly into `out`. Only called when
+    /// [`Self::COMPACT_SIMD`] is `true`.
+    fn compact_values_into(
+        &self,
+        _values: &[Self::T],
+        _sel: &MaskSlice<'_>,
+        _offset: usize,
+        _selected: usize,
+        _out: &mut Vec<Self::T>,
+    ) {
+        unreachable!("compact_values_into requires COMPACT_SIMD")
+    }
+
     /// Whether little-endian `PLAIN` bytes match `Self::T` bit-for-bit with
     /// no conversion or validation (`Native<P>`).
     const ZERO_COPY_PLAIN: bool = false;
@@ -239,7 +257,7 @@ fn through_plain<T>(
 /// DELTA encodings and BYTE_STREAM_SPLIT it allows: `INT32` (`i32`, and
 /// `u32` for its bits), `INT64` (`i64`, `u64`), `FLOAT`, `DOUBLE`, and the
 /// `u16` bits of a `Float16`, a `FIXED_LEN_BYTE_ARRAY(2)`.
-pub(super) trait Stored: PlainValue {
+pub(super) trait Stored: PlainValue + CompactPrimitive {
     /// Native numeric values can be selected after decoding DELTA or BSS.
     const SELECT_OTHER: bool = false;
 
@@ -496,6 +514,7 @@ impl<P: Stored + Scalar + Default> Plain for Native<P> {
     type T = P;
     type Other<'a> = P::Other<'a>;
     const SELECT_OTHER: bool = P::SELECT_OTHER;
+    const COMPACT_SIMD: bool = true;
     const ZERO_COPY_PLAIN: bool = cfg!(target_endian = "little");
 
     #[inline]
@@ -561,6 +580,18 @@ impl<P: Stored + Scalar + Default> Plain for Native<P> {
         out: &mut Vec<P>,
     ) -> Result<Option<usize>> {
         plain::decode_compacted(input, mask, out).map(Some)
+    }
+
+    #[inline]
+    fn compact_values_into(
+        &self,
+        values: &[P],
+        sel: &MaskSlice<'_>,
+        offset: usize,
+        selected: usize,
+        out: &mut Vec<P>,
+    ) {
+        compact_primitive_slice(values, sel, offset, selected, out);
     }
 }
 
@@ -686,6 +717,20 @@ macro_rules! impl_narrow_i32 {
 
             fn skip_other(&self, values: &mut Self::Other<'_>, n: usize) -> Result<()> {
                 <i32 as Stored>::skip(values, n)
+            }
+
+            const COMPACT_SIMD: bool = true;
+
+            #[inline]
+            fn compact_values_into(
+                &self,
+                values: &[$t],
+                sel: &MaskSlice<'_>,
+                offset: usize,
+                selected: usize,
+                out: &mut Vec<$t>,
+            ) {
+                compact_primitive_slice(values, sel, offset, selected, out);
             }
 
             fn select_other_direct(
@@ -1959,6 +2004,41 @@ impl<K: Plain> Fixed<K> {
         if valid == 0 {
             out.resize(out.len() + sel.selected(), K::T::default());
             batch.null(sel.selected());
+        } else if nulls == 0 && sel.selected() == len {
+            self.kind
+                .decode_other(values, valid, out, &mut self.scratch)?;
+            batch.valid(len);
+        } else if K::COMPACT_SIMD {
+            let scratch_vals = &mut self.nullable_plain;
+            scratch_vals.clear();
+            self.kind
+                .decode_other(values, valid, scratch_vals, &mut self.scratch)?;
+            if nulls == 0 {
+                self.kind
+                    .compact_values_into(scratch_vals, sel, bounds.start, sel.selected(), out);
+                batch.valid(sel.selected());
+            } else {
+                let bits = scratch.as_slice();
+                spread_in_place(scratch_vals, 0, &Mask::new(bits, 0, len)?)?;
+                self.kind
+                    .compact_values_into(scratch_vals, sel, bounds.start, sel.selected(), out);
+                for row in (0..len).step_by(64) {
+                    let (mut selected, _) = sel.word_at(bounds.start + row);
+                    if selected == 0 {
+                        continue;
+                    }
+                    let valid_w = read_u64_le(bits, row / 8);
+                    let mut packed = 0u64;
+                    let mut count = 0usize;
+                    while selected != 0 {
+                        let bit = selected.trailing_zeros();
+                        selected &= selected - 1;
+                        packed |= ((valid_w >> bit) & 1) << count;
+                        count += 1;
+                    }
+                    batch.append_word(packed, count);
+                }
+            }
         } else {
             let start = out.len();
             self.kind
@@ -2216,6 +2296,53 @@ fn select_bss_nullable<P: PlainValue, T: Copy + Default>(
     Ok(())
 }
 
+/// Appends elements of `values` selected by `sel[offset..offset + values.len()]`
+/// into `out` via branchless SIMD compress-store compaction (with 8 extra slack
+/// slots reserved so wide stores run on every full 64-element block).
+#[inline]
+fn compact_primitive_slice<T: CompactPrimitive>(
+    values: &[T],
+    sel: &MaskSlice<'_>,
+    offset: usize,
+    selected: usize,
+    out: &mut Vec<T>,
+) {
+    if selected == 0 {
+        return;
+    }
+    out.reserve(selected + 8);
+    let spare = out.spare_capacity_mut();
+    let spare_cap = spare.len();
+    let mut dst = spare.as_mut_ptr().cast::<T>();
+    let mut written = 0usize;
+    let (blocks, tail) = values.as_chunks::<64>();
+    for (bi, block) in blocks.iter().enumerate() {
+        let (w, _) = sel.word_at(offset + bi * 64);
+        if w == 0 {
+            continue;
+        }
+        // SAFETY: `block` has 64 elements, `dst` lives in `out`'s spare
+        // capacity (disjoint from `values`), and `spare_cap - written` retains
+        // at least the remaining selected count plus 8 slack slots.
+        let n = unsafe { T::compact_chunk_into(block, w, dst, spare_cap - written) };
+        // SAFETY: `written + n <= selected <= spare_cap`.
+        dst = unsafe { dst.add(n) };
+        written += n;
+    }
+    if !tail.is_empty() {
+        let w = sel.word_at(offset + blocks.len() * 64).0 & low_bits(tail.len() as u32);
+        if w != 0 {
+            // SAFETY: `w` has zero bits at positions `>= tail.len()`, `dst` is
+            // disjoint from `tail`, and `spare_cap - written` covers `w.count_ones()`.
+            let n = unsafe { T::compact_chunk_into(tail, w, dst, spare_cap - written) };
+            written += n;
+        }
+    }
+    debug_assert_eq!(written, selected);
+    // SAFETY: `compact_chunk_into` initialized exactly `written` elements.
+    unsafe { out.set_len(out.len() + written) };
+}
+
 /// Compacts the new page suffix forward; every target is at or before its
 /// source as the selection is visited in row order.
 fn compact_other_selection<T: Copy>(
@@ -2226,11 +2353,28 @@ fn compact_other_selection<T: Copy>(
     batch: &mut Batch,
 ) {
     let mut write = 0;
+    let Some(bits) = validity else {
+        for row in (0..values.len()).step_by(64) {
+            let (mut selected, _) = sel.word_at(offset + row);
+            while selected != 0 {
+                let bit = selected.trailing_zeros();
+                selected &= selected - 1;
+                values[write] = values[row + bit as usize];
+                write += 1;
+            }
+        }
+        debug_assert_eq!(write, sel.selected());
+        batch.valid(write);
+        return;
+    };
     for row in (0..values.len()).step_by(64) {
         let (mut selected, _) = sel.word_at(offset + row);
+        if selected == 0 {
+            continue;
+        }
         // Bits beyond the active span's end are zero: it ends immediately
         // after the slice's last selected row.
-        let valid = validity.map_or(u64::MAX, |bits| read_u64_le(bits, row / 8));
+        let valid = read_u64_le(bits, row / 8);
         let mut packed = 0;
         let mut count = 0;
         while selected != 0 {
