@@ -614,13 +614,7 @@ impl Views {
     /// The dictionary of the `n` PLAIN values of `page`, which keeps the
     /// page only if a value points into it.
     pub(super) fn dictionary(&self, page: &PageBuffer, n: usize) -> Result<ViewDictionary> {
-        let mut views = Vec::new();
-        let (_, long) = decode_views_long(page.as_slice(), n, self.utf8, 0, 0, &mut views)?;
-        let buffers = match long {
-            true => vec![SharedBuffer::from(page.bytes())],
-            false => Vec::new(),
-        };
-        ViewDictionary::try_new(views, buffers)
+        ViewDictionary::from_plain_buffer(SharedBuffer::from(page.bytes()), n, self.utf8)
     }
 
     /// Ensures `page.buffer` is registered in `self.buffers` and returns its

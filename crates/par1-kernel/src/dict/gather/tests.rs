@@ -1297,3 +1297,73 @@ fn small_lut_gather_and_fused_bounds_differential() {
         );
     }
 }
+
+#[test]
+fn view_dictionary_from_plain_buffer_matches_try_new() {
+    let encode_plain = |entries: &[&[u8]]| {
+        let mut out = Vec::new();
+        for e in entries {
+            out.extend_from_slice(&(e.len() as u32).to_le_bytes());
+            out.extend_from_slice(e);
+        }
+        out
+    };
+
+    // 1. Empty dictionary.
+    let empty =
+        ViewDictionary::from_plain_buffer(SharedBuffer::from_vec(Vec::new()), 0, true).unwrap();
+    assert!(empty.is_empty());
+    assert!(empty.buffers().is_empty());
+
+    // 2. Inline-only dictionary drops its backing buffer.
+    let inline_raw = encode_plain(&[b"", b"a", b"123456789012"]);
+    let inline_fast =
+        ViewDictionary::from_plain_buffer(SharedBuffer::from_vec(inline_raw.clone()), 3, true)
+            .unwrap();
+    assert!(inline_fast.buffers().is_empty());
+    let mut ref_views = Vec::new();
+    let (_, long) =
+        crate::plain::decode_bytes::decode_views_long(&inline_raw, 3, true, 0, 0, &mut ref_views)
+            .unwrap();
+    assert!(!long);
+    let inline_ref = ViewDictionary::try_new(ref_views, Vec::new()).unwrap();
+    assert_eq!(inline_fast.views(), inline_ref.views());
+
+    // 3. Mixed inline + long UTF-8 dictionary retains exactly one backing buffer
+    // and matches `try_new` bit-for-bit.
+    let mixed_raw = encode_plain(&[
+        b"short",
+        "héllo_world_longer_than_twelve_bytes".as_bytes(),
+        b"",
+        b"0123456789abcdef0123456789abcdef0123",
+    ]);
+    let mixed_fast =
+        ViewDictionary::from_plain_buffer(SharedBuffer::from_vec(mixed_raw.clone()), 4, true)
+            .unwrap();
+    assert_eq!(mixed_fast.buffers().len(), 1);
+    let mut ref_views = Vec::new();
+    let (_, long) =
+        crate::plain::decode_bytes::decode_views_long(&mixed_raw, 4, true, 0, 0, &mut ref_views)
+            .unwrap();
+    assert!(long);
+    let mixed_ref =
+        ViewDictionary::try_new(ref_views, vec![SharedBuffer::from_vec(mixed_raw.clone())])
+            .unwrap();
+    assert_eq!(mixed_fast.views(), mixed_ref.views());
+    // Also verify `from_plain_buffer` passes `try_new` validation.
+    let (v, b) = mixed_fast.into_parts();
+    assert!(ViewDictionary::try_new(v, b).is_ok());
+
+    // 4. Truncated input errors.
+    let mut trunc = mixed_raw.clone();
+    trunc.pop();
+    assert!(ViewDictionary::from_plain_buffer(SharedBuffer::from_vec(trunc), 4, false).is_err());
+
+    // 5. Invalid UTF-8 errors when `utf8 == true`, succeeds when `utf8 == false`.
+    let bad_utf8 = encode_plain(&[b"ok", b"\xff\xfe_invalid_utf8_long_payload"]);
+    assert!(
+        ViewDictionary::from_plain_buffer(SharedBuffer::from_vec(bad_utf8.clone()), 2, true)
+            .is_err()
+    );
+    assert!(ViewDictionary::from_plain_buffer(SharedBuffer::from_vec(bad_utf8), 2, false).is_ok());
+}

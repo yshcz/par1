@@ -996,19 +996,33 @@ pub struct ViewDictionary {
 }
 
 impl ViewDictionary {
+    /// Decodes `n` PLAIN byte-array dictionary entries from `page` directly
+    /// into a validated [`ViewDictionary`] without a second validation pass.
+    ///
+    /// Retains `page` in [`Self::buffers`] only when at least one entry exceeds
+    /// the 12-byte inline limit.
+    pub fn from_plain_buffer(page: SharedBuffer, n: usize, utf8: bool) -> Result<Self> {
+        let mut views = Vec::new();
+        let (_, long) =
+            crate::plain::decode_bytes::decode_views_long(page.bytes(), n, utf8, 0, 0, &mut views)?;
+        let buffers = if long { vec![page] } else { Vec::new() };
+        Ok(Self { views, buffers })
+    }
+
     /// Builds a dictionary of `views` into `buffers`. Inline views must
     /// have zeros past the value. Long views must fit in their buffer
     /// and start with the stored prefix.
     pub fn try_new(views: Vec<u128>, buffers: Vec<SharedBuffer>) -> Result<Self> {
+        let slices: Vec<&[u8]> = buffers.iter().map(SharedBuffer::bytes).collect();
         for (i, &v) in views.iter().enumerate() {
             let len = v as u32;
             let ok = if len <= 12 {
                 len == 12 || v >> (32 + 8 * len) == 0
             } else {
                 let (b, at) = ((v >> 64) as u32 as usize, (v >> 96) as u32 as usize);
-                buffers
+                slices
                     .get(b)
-                    .and_then(|buf| buf.bytes().get(at..at.checked_add(len as usize)?))
+                    .and_then(|buf| buf.get(at..at.checked_add(len as usize)?))
                     .is_some_and(|value| value[..4] == ((v >> 32) as u32).to_le_bytes())
             };
             if !ok {
