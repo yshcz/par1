@@ -380,33 +380,287 @@ impl<'a> WordWriter<'a> {
     }
 }
 
-/// Evaluates `count` (`1..=64`) scalar keys starting at value index `start_idx`
-/// in `data` (width `bit_width`), updating `max_key` and returning their match
-/// bits packed into the low `count` bits.
-#[inline(never)]
-fn eval_scalar_range(
-    bit_width: u8,
-    data: &[u8],
+/// Reads `num_bits` (`1..=64`) LSB-first bits starting at bit index `start_bit`
+/// from `stream`, masking high bits `>= num_bits` to zero.
+///
+/// Callers must have already verified that `start_bit + num_bits` lies within
+/// the valid bit-packed payload prefix of `stream`.
+#[inline(always)]
+fn read_bits64(stream: &[u8], start_bit: usize, num_bits: usize) -> u64 {
+    debug_assert!((1..=64).contains(&num_bits));
+    let byte = start_bit >> 3;
+    let shift = (start_bit & 7) as u32;
+    let mut raw = read_u64_le(stream, byte) >> shift;
+    if shift as usize + num_bits > 64 {
+        raw |= read_u64_le(stream, byte + 8) << (64 - shift);
+    }
+    raw & low_bits(num_bits as u32)
+}
+
+/// Compacts the 32 even-indexed bits (`0, 2, ..., 62`) of `x` (with all odd
+/// bits guaranteed zero) into the low 32 bits in ascending order.
+#[inline(always)]
+fn compact_even_bits(mut x: u64) -> u64 {
+    debug_assert_eq!(x & 0xAAAA_AAAA_AAAA_AAAA, 0);
+    x = (x | (x >> 1)) & 0x3333_3333_3333_3333;
+    x = (x | (x >> 2)) & 0x0F0F_0F0F_0F0F_0F0F;
+    x = (x | (x >> 4)) & 0x00FF_00FF_00FF_00FF;
+    x = (x | (x >> 8)) & 0x0000_FFFF_0000_FFFF;
+    (x | (x >> 16)) & 0x0000_0000_FFFF_FFFF
+}
+
+/// Materializes the low `dict_len.min(max_keys)` (`<= 16`) match bits of `pred`
+/// into a single `u16` lookup mask.
+#[inline(always)]
+fn pred_mask16(pred: DictKeyPred<'_>, dict_len: usize, max_keys: usize) -> u16 {
+    debug_assert!(max_keys <= 16);
+    let limit = dict_len.min(max_keys);
+    let mask = low_bits(limit as u32);
+    match pred {
+        DictKeyPred::None => 0,
+        DictKeyPred::Single(needle) => {
+            if (needle as usize) < limit {
+                1u16 << needle
+            } else {
+                0
+            }
+        }
+        DictKeyPred::Small16(m) => m & (mask as u16),
+        DictKeyPred::Small64(m) => (m & mask) as u16,
+        DictKeyPred::Wide(words) => (words.first().copied().unwrap_or(0) & mask) as u16,
+    }
+}
+
+/// Evaluates `count` (`1..=64`) 1-bit keys using one word read and bitwise ops.
+#[inline(always)]
+fn eval_w1_range(
+    stream: &[u8],
     start_idx: usize,
     count: usize,
     dict_len: usize,
+    need_bounds: bool,
+    pred: DictKeyPred<'_>,
+) -> Result<u64> {
+    debug_assert!((1..=64).contains(&count));
+    let bits = read_bits64(stream, start_idx, count);
+    if need_bounds && bits != 0 {
+        return Err(key_oob(1, dict_len));
+    }
+    let valid = low_bits(count as u32);
+    match pred_mask16(pred, dict_len, 2) {
+        0 => Ok(0),
+        1 => Ok((!bits) & valid),
+        2 => Ok(bits),
+        _ => Ok(valid),
+    }
+}
+
+/// Evaluates `count` (`1..=32`) 2-bit keys in parallel via SWAR bit-plane ops.
+#[inline(always)]
+fn eval_w2_chunk32(
+    stream: &[u8],
+    start_idx: usize,
+    count: usize,
+    dict_len: usize,
+    need_bounds: bool,
+    m: u16,
+) -> Result<u64> {
+    const EVEN: u64 = 0x5555_5555_5555_5555;
+    debug_assert!((1..=32).contains(&count));
+    let x = read_bits64(stream, start_idx * 2, count * 2);
+    let valid = if count == 32 {
+        EVEN
+    } else {
+        EVEN & low_bits((2 * count) as u32)
+    };
+    let lo = x & valid;
+    let hi = (x >> 1) & valid;
+    if need_bounds {
+        let oob = match dict_len {
+            1 => lo | hi,
+            2 => hi,
+            3 => lo & hi,
+            _ => 0,
+        };
+        if oob != 0 {
+            let pos = (oob.trailing_zeros() / 2) as usize;
+            return Err(key_oob(((x >> (2 * pos)) & 3) as u32, dict_len));
+        }
+    }
+    if m == 0 {
+        return Ok(0);
+    }
+    if m == 0x0F {
+        return Ok(low_bits(count as u32));
+    }
+    let mut hits = 0u64;
+    if (m & 1) != 0 {
+        hits |= !hi & !lo;
+    }
+    if (m & 2) != 0 {
+        hits |= !hi & lo;
+    }
+    if (m & 4) != 0 {
+        hits |= hi & !lo;
+    }
+    if (m & 8) != 0 {
+        hits |= hi & lo;
+    }
+    Ok(compact_even_bits(hits & valid))
+}
+
+/// Evaluates `count` (`1..=64`) 2-bit keys via up to two SWAR 32-key passes.
+#[inline(always)]
+fn eval_w2_range(
+    stream: &[u8],
+    start_idx: usize,
+    count: usize,
+    dict_len: usize,
+    need_bounds: bool,
+    pred: DictKeyPred<'_>,
+) -> Result<u64> {
+    debug_assert!((1..=64).contains(&count));
+    let m = pred_mask16(pred, dict_len, 4);
+    if count <= 32 {
+        return eval_w2_chunk32(stream, start_idx, count, dict_len, need_bounds, m);
+    }
+    let lo = eval_w2_chunk32(stream, start_idx, 32, dict_len, need_bounds, m)?;
+    let hi = eval_w2_chunk32(stream, start_idx + 32, count - 32, dict_len, need_bounds, m)?;
+    Ok(lo | (hi << 32))
+}
+
+/// Evaluates `count` (`1..=64`) 3- or 4-bit keys in register-resident 16-key
+/// chunks with hoisted match mask and deferred bounds validation.
+#[inline(always)]
+fn eval_w3_or_w4_range<const W: usize>(
+    stream: &[u8],
+    start_idx: usize,
+    count: usize,
+    dict_len: usize,
+    need_bounds: bool,
+    pred: DictKeyPred<'_>,
+) -> Result<u64> {
+    debug_assert!(W == 3 || W == 4);
+    debug_assert!((1..=64).contains(&count));
+    let m = pred_mask16(pred, dict_len, 1 << W);
+    let mask_w = (1u64 << W) - 1;
+    let mut out = 0u64;
+    let mut done = 0usize;
+    let mut max_k = 0u64;
+    while done < count {
+        let take = (count - done).min(16);
+        let mut x = read_bits64(stream, (start_idx + done) * W, take * W);
+        let mut chunk_bits = 0u64;
+        if need_bounds {
+            for i in 0..take {
+                let k = x & mask_w;
+                x >>= W;
+                max_k = max_k.max(k);
+                chunk_bits |= u64::from((m >> k) & 1) << i;
+            }
+        } else {
+            for i in 0..take {
+                let k = x & mask_w;
+                x >>= W;
+                chunk_bits |= u64::from((m >> k) & 1) << i;
+            }
+        }
+        out |= chunk_bits << done;
+        done += take;
+    }
+    if need_bounds && max_k as usize >= dict_len {
+        return Err(key_oob(max_k as u32, dict_len));
+    }
+    Ok(out)
+}
+
+/// Evaluates `count` (`1..=64`) compile-time `W`-bit keys starting at value
+/// index `start_idx` in `stream`, validating bounds when `need_bounds` is true
+/// and returning their match bits packed into the low `count` bits.
+#[inline(always)]
+fn eval_range_w<const W: usize>(
+    stream: &[u8],
+    start_idx: usize,
+    count: usize,
+    dict_len: usize,
+    need_bounds: bool,
     pred: DictKeyPred<'_>,
     max_key: &mut u32,
 ) -> Result<u64> {
     debug_assert!((1..=64).contains(&count));
-    let bw = usize::from(bit_width);
-    let mask_w = low_bits(u32::from(bit_width));
+    if W == 1 {
+        return eval_w1_range(stream, start_idx, count, dict_len, need_bounds, pred);
+    }
+    if W == 2 {
+        return eval_w2_range(stream, start_idx, count, dict_len, need_bounds, pred);
+    }
+    if W == 3 {
+        return eval_w3_or_w4_range::<3>(stream, start_idx, count, dict_len, need_bounds, pred);
+    }
+    if W == 4 {
+        return eval_w3_or_w4_range::<4>(stream, start_idx, count, dict_len, need_bounds, pred);
+    }
+    let mask_w = low_bits(W as u32);
+    let mut local_max = 0u32;
     let mut bits = 0u64;
-    for i in 0..count {
-        let bit = (start_idx + i) * bw;
-        let byte = bit >> 3;
-        let shift = (bit & 7) as u32;
-        let k = ((read_u64_le(data, byte) >> shift) & mask_w) as u32;
-        *max_key = (*max_key).max(k);
-        if k as usize >= dict_len {
-            return Err(key_oob(k, dict_len));
+    match pred {
+        DictKeyPred::None => {
+            if need_bounds {
+                for i in 0..count {
+                    let bit = (start_idx + i) * W;
+                    let k = ((read_u64_le(stream, bit >> 3) >> (bit & 7)) & mask_w) as u32;
+                    local_max = local_max.max(k);
+                }
+            }
         }
-        bits |= u64::from(pred.matches(k)) << i;
+        DictKeyPred::Single(needle) => {
+            for i in 0..count {
+                let bit = (start_idx + i) * W;
+                let k = ((read_u64_le(stream, bit >> 3) >> (bit & 7)) & mask_w) as u32;
+                if need_bounds {
+                    local_max = local_max.max(k);
+                }
+                bits |= u64::from(k == needle) << i;
+            }
+        }
+        DictKeyPred::Small16(m) => {
+            for i in 0..count {
+                let bit = (start_idx + i) * W;
+                let k = ((read_u64_le(stream, bit >> 3) >> (bit & 7)) & mask_w) as u32;
+                if need_bounds {
+                    local_max = local_max.max(k);
+                }
+                bits |= u64::from((m >> (k & 15)) & 1) << i;
+            }
+        }
+        DictKeyPred::Small64(m) => {
+            for i in 0..count {
+                let bit = (start_idx + i) * W;
+                let k = ((read_u64_le(stream, bit >> 3) >> (bit & 7)) & mask_w) as u32;
+                if need_bounds {
+                    local_max = local_max.max(k);
+                }
+                bits |= ((m >> (k & 63)) & 1) << i;
+            }
+        }
+        DictKeyPred::Wide(words) => {
+            for i in 0..count {
+                let bit = (start_idx + i) * W;
+                let k = ((read_u64_le(stream, bit >> 3) >> (bit & 7)) & mask_w) as u32;
+                if need_bounds && k as usize >= dict_len {
+                    return Err(key_oob(k, dict_len));
+                }
+                let ki = k as usize;
+                bits |= ((words[ki / 64] >> (ki % 64)) & 1) << i;
+            }
+            return Ok(bits);
+        }
+    }
+    if need_bounds {
+        if local_max as usize >= dict_len {
+            return Err(key_oob(local_max, dict_len));
+        }
+        *max_key = (*max_key).max(local_max);
     }
     Ok(bits)
 }
@@ -832,17 +1086,18 @@ fn eval_bitpacked_w<const W: usize>(
     out: &mut [u64],
 ) -> Result<()> {
     let data = slice.data();
+    let stream = slice.stream();
     let split = Whole32::new::<W>(data, offset, len);
     let mut writer = WordWriter::new(out);
     let mut max_key = 0u32;
 
     if split.head > 0 {
-        let bits = eval_scalar_range(
-            W as u8,
-            data,
+        let bits = eval_range_w::<W>(
+            stream,
             offset,
             split.head,
             dict_len,
+            need_bounds,
             pred,
             &mut max_key,
         )?;
@@ -912,7 +1167,7 @@ fn eval_bitpacked_w<const W: usize>(
     let mut cur = tail_start;
     while tail_rem > 0 {
         let take = tail_rem.min(64);
-        let bits = eval_scalar_range(W as u8, data, cur, take, dict_len, pred, &mut max_key)?;
+        let bits = eval_range_w::<W>(stream, cur, take, dict_len, need_bounds, pred, &mut max_key)?;
         writer.push_bits(bits, take as u32);
         cur += take;
         tail_rem -= take;
@@ -987,6 +1242,31 @@ pub fn eval_bitpacked_dict_keys(
     if matches!(pred, DictKeyPred::None) && !need_bounds {
         out[..n_words].fill(0);
         return Ok(());
+    }
+
+    if len <= 64 {
+        let stream = slice.stream();
+        match bit_width {
+            1 => {
+                out[0] = eval_w1_range(stream, offset, len, dict_len, need_bounds, pred)?;
+                return Ok(());
+            }
+            2 => {
+                out[0] = eval_w2_range(stream, offset, len, dict_len, need_bounds, pred)?;
+                return Ok(());
+            }
+            3 => {
+                out[0] =
+                    eval_w3_or_w4_range::<3>(stream, offset, len, dict_len, need_bounds, pred)?;
+                return Ok(());
+            }
+            4 => {
+                out[0] =
+                    eval_w3_or_w4_range::<4>(stream, offset, len, dict_len, need_bounds, pred)?;
+                return Ok(());
+            }
+            _ => {}
+        }
     }
 
     with_bit_width!(
@@ -1251,6 +1531,92 @@ mod tests {
                 .is_err(),
                 "must reject OOB key for {pred:?}"
             );
+        }
+    }
+
+    #[test]
+    fn short_narrow_runs_oob_and_slack_isolation() {
+        fn pack_lsb(bw: u8, keys: &[u32]) -> Vec<u8> {
+            let mut out = vec![0u8; (keys.len() * usize::from(bw)).div_ceil(8)];
+            for (i, &k) in keys.iter().enumerate() {
+                for b in 0..usize::from(bw) {
+                    if (k >> b) & 1 != 0 {
+                        let bit = i * usize::from(bw) + b;
+                        out[bit / 8] |= 1u8 << (bit % 8);
+                    }
+                }
+            }
+            out
+        }
+        let mut rng = StdRng::seed_from_u64(0x51a0_0002);
+        for bw in 1u8..=4 {
+            let domain = 1usize << bw;
+            for dict_len in [1usize, (domain - 1).max(1), domain, domain + 3, 70] {
+                let valid_max = dict_len.min(domain) as u32;
+                let mask16 = rng.random::<u16>();
+                let wide = [u64::from(mask16), 0u64];
+                let preds = [
+                    DictKeyPred::None,
+                    DictKeyPred::Single(valid_max - 1),
+                    DictKeyPred::Small16(mask16),
+                    DictKeyPred::Small64(u64::from(mask16)),
+                    DictKeyPred::Wide(&wide),
+                ];
+                for offset in [0usize, 1, 3, 7, 8] {
+                    for len in [1usize, 3, 8, 15, 16, 24, 31, 32, 33, 48, 64] {
+                        let total = offset + len;
+                        let keys: Vec<u32> =
+                            (0..total).map(|_| rng.random_range(0..valid_max)).collect();
+                        let packed = pack_lsb(bw, &keys);
+                        let mut stream = packed.clone();
+                        // Set all trailing unused bits in the final byte plus 16 slack bytes.
+                        let used_bits = total * usize::from(bw);
+                        if !used_bits.is_multiple_of(8) {
+                            let last = stream.last_mut().unwrap();
+                            *last |= !((1u8 << (used_bits % 8)) - 1);
+                        }
+                        stream.extend(std::iter::repeat_n(0xFFu8, 16));
+                        let slice = BitPackedSlice::from_stream(&stream, packed.len());
+                        for pred in preds {
+                            let mut got = [0xDEAD_BEEFu64];
+                            eval_bitpacked_dict_keys(
+                                bw, slice, offset, len, dict_len, pred, &mut got,
+                            )
+                            .unwrap();
+                            let mut exp = 0u64;
+                            for i in 0..len {
+                                if pred.matches(keys[offset + i]) {
+                                    exp |= 1u64 << i;
+                                }
+                            }
+                            assert_eq!(
+                                got[0], exp,
+                                "bw={bw} dict_len={dict_len} off={offset} len={len} pred={pred:?}"
+                            );
+                        }
+
+                        if dict_len < domain {
+                            let mut bad_keys = keys;
+                            bad_keys[offset + len - 1] = dict_len as u32;
+                            let bad_packed = pack_lsb(bw, &bad_keys);
+                            let mut bad_stream = bad_packed.clone();
+                            bad_stream.extend(std::iter::repeat_n(0u8, 16));
+                            let bad_slice =
+                                BitPackedSlice::from_stream(&bad_stream, bad_packed.len());
+                            for pred in preds {
+                                let mut out = [0u64];
+                                assert!(
+                                    eval_bitpacked_dict_keys(
+                                        bw, bad_slice, offset, len, dict_len, pred, &mut out,
+                                    )
+                                    .is_err(),
+                                    "expected OOB error: bw={bw} dict_len={dict_len} off={offset} len={len} pred={pred:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

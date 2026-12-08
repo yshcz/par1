@@ -142,6 +142,7 @@ fn eval_dense_keys(
     let mut left = count;
     let bit_width = indices.bit_width();
     let pred = cache_to_key_pred(cache);
+    let mut words = [0u64; DICT_EVAL_CHUNK.div_ceil(64)];
     while left > 0 {
         let Some(run) = indices.next_run(left)? else {
             return Err(ParquetError::EOF(format!(
@@ -196,8 +197,26 @@ fn eval_dense_keys(
                     left -= len;
                     continue;
                 }
+                if len <= 64 {
+                    let mut word = 0u64;
+                    eval_bitpacked_dict_keys(
+                        bit_width,
+                        data,
+                        offset,
+                        len,
+                        cache.dict_len,
+                        pred,
+                        std::slice::from_mut(&mut word),
+                    )?;
+                    if cache.match_count == 0 {
+                        out.append_n(len, false);
+                    } else {
+                        out.append_word(word, len);
+                    }
+                    left -= len;
+                    continue;
+                }
                 let mut pos = 0;
-                let mut words = [0u64; DICT_EVAL_CHUNK.div_ceil(64)];
                 while pos < len {
                     let chunk = (len - pos).min(DICT_EVAL_CHUNK);
                     let n_words = chunk.div_ceil(64);
@@ -213,7 +232,12 @@ fn eval_dense_keys(
                     if cache.match_count == 0 {
                         out.append_n(chunk, false);
                     } else {
-                        let _ = append_mask_words(out, &words[..n_words], chunk);
+                        let mut rem = chunk;
+                        for &raw_w in &words[..n_words] {
+                            let take = rem.min(64);
+                            out.append_word(raw_w & low_bits(take as u32), take);
+                            rem -= take;
+                        }
                     }
                     pos += chunk;
                 }
