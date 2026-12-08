@@ -67,7 +67,7 @@ use super::binary_packed::DeltaInt;
 use crate::bitpack::unpack32_with;
 #[cfg(target_arch = "x86_64")]
 use crate::bitpack::{avx2, with_bit_width};
-use crate::buffers::reserve;
+use crate::buffers::{as_uninit, reserve};
 
 /// Deltas unpacked per call of the unpack kernel: 4 groups of 32.
 const CHUNK: usize = 128;
@@ -234,13 +234,32 @@ impl DeltaValue for i32 {
     #[inline(never)]
     fn unpack(width: u8, src: &[u8], out: &mut [u32]) {
         #[cfg(target_arch = "x86_64")]
-        if avx2_unpacks(width, src, out.len()) {
-            with_bit_width!(width, [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25],
-                // SAFETY: `avx2_unpacks` checked the features and the bytes
-                W => unsafe { avx2::unpack_u32::<W>(src.as_ptr(), out) },
-                _ => unreachable!()
+        {
+            let mut done = 0usize;
+            with_bit_width!(
+                width,
+                [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25],
+                W => {
+                    let safe32 = avx2::safe_groups32::<W>(src, 0, out.len() / 32);
+                    if safe32 > 0 {
+                        let avx_n = 32 * safe32;
+                        // SAFETY: `safe_groups32` checked AVX2 and readable slack bytes.
+                        unsafe { avx2::unpack_u32::<W>(src.as_ptr(), &mut out[..avx_n]) };
+                        done = avx_n;
+                    }
+                },
+                _ => {}
             );
-            return;
+            if done == out.len() {
+                return;
+            }
+            if done > 0 {
+                let rest_src = src
+                    .get((done / 8).saturating_mul(usize::from(width))..)
+                    .unwrap_or_default();
+                by_width!(width, rest_src, &mut out[done..], |v| v, |v: u64| v as u32);
+                return;
+            }
         }
         by_width!(width, src, out, |v| v, |v: u64| v as u32);
     }
@@ -272,26 +291,35 @@ impl DeltaValue for i64 {
     #[inline(never)]
     fn unpack(width: u8, src: &[u8], out: &mut [u64]) {
         #[cfg(target_arch = "x86_64")]
-        if avx2_unpacks(width, src, out.len()) {
-            with_bit_width!(width, [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25],
-                // SAFETY: `avx2_unpacks` checked the features and the bytes
-                W => unsafe { avx2::unpack_u64::<W>(src.as_ptr(), out) },
-                _ => unreachable!()
+        {
+            let mut done = 0usize;
+            with_bit_width!(
+                width,
+                [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25],
+                W => {
+                    let safe32 = avx2::safe_groups32::<W>(src, 0, out.len() / 32);
+                    if safe32 > 0 {
+                        let avx_n = 32 * safe32;
+                        // SAFETY: `safe_groups32` checked AVX2 and readable slack bytes.
+                        unsafe { avx2::unpack_u64::<W>(src.as_ptr(), &mut out[..avx_n]) };
+                        done = avx_n;
+                    }
+                },
+                _ => {}
             );
-            return;
+            if done == out.len() {
+                return;
+            }
+            if done > 0 {
+                let rest_src = src
+                    .get((done / 8).saturating_mul(usize::from(width))..)
+                    .unwrap_or_default();
+                by_width!(width, rest_src, &mut out[done..], u64::from, |v| v);
+                return;
+            }
         }
         by_width!(width, src, out, u64::from, |v| v);
     }
-}
-
-/// Whether [`DeltaValue::unpack`] unpacks the `n` (a multiple of 32) values
-/// of `width` bits from `src` with AVX2: at 1 to 25 bits, when `src` has
-/// the 16 bytes past them that its loads read.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn avx2_unpacks(width: u8, src: &[u8], n: usize) -> bool {
-    let width = usize::from(width);
-    (1..=avx2::MAX_WIDTH).contains(&width) && avx2::unpacks(src, 0, width, n)
 }
 
 #[cold]
@@ -555,6 +583,28 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
         // after the length, which the reserve made room for
         unsafe { out.set_len(out.len() + n) };
         Ok(())
+    }
+
+    /// Decodes the next `out.len()` values directly into `out` without heap
+    /// allocation.
+    #[inline]
+    pub fn decode_into_slice(&mut self, out: &mut [T]) -> Result<()> {
+        self.decode_map_into_slice(out, |v| v)
+    }
+
+    /// Decodes `f(v)` for each of the next `out.len()` values `v` directly
+    /// into `out` without heap allocation.
+    #[inline]
+    pub fn decode_map_into_slice<U: Copy>(
+        &mut self,
+        out: &mut [U],
+        mut f: impl FnMut(T) -> U,
+    ) -> Result<()> {
+        self.check_count(out.len())?;
+        // SAFETY: `fill` writes initialized values to `dst` and never writes
+        // uninitialized bytes back into `out`.
+        let dst = unsafe { as_uninit(out) };
+        self.fill(dst, &mut f)
     }
 
     /// Writes `f(v)` for each of the next `dst.len()` values `v` to `dst`, a
@@ -1337,5 +1387,24 @@ pub(crate) mod tests {
         }
         d.decode(290, &mut out).unwrap();
         assert_eq!(out[1..], values);
+    }
+
+    #[test]
+    fn decode_into_slice_matches_full_decode() {
+        // Exercise `decode_into_slice` / `decode_map_into_slice` across
+        // arbitrary miniblock boundaries and chunk sizes.
+        let vals: Vec<i32> = (0..530)
+            .map(|i| (i * 37_001).wrapping_sub(1_000_000))
+            .collect();
+        let page = encode(&vals, DeltaLayout::default_for::<i32>());
+        let mut dec = DeltaBitPackDecoder::<i32>::try_new(&page).unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0i32; 128];
+        while !dec.is_empty() {
+            let take = dec.len().min(buf.len());
+            dec.decode_into_slice(&mut buf[..take]).unwrap();
+            out.extend_from_slice(&buf[..take]);
+        }
+        assert_eq!(out, vals);
     }
 }

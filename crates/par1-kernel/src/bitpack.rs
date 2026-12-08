@@ -464,12 +464,14 @@ fn unpack_stream_w<const W: usize, const MAX: bool>(
     if offset.is_multiple_of(8) && out.len().is_multiple_of(32) && !out.is_empty() {
         let first = (offset / 8).saturating_mul(W);
         let bytes = out.len() / 8 * W;
+        let groups32 = out.len() / 32;
         if first <= data.len()
             && data.len() - first >= bytes
-            && avx2::unpacks(stream, first, W, out.len())
+            && avx2::safe_groups32::<W>(stream, first, groups32) == groups32
         {
-            // SAFETY: AVX2 is available, `out.len()` is a multiple of 8, and
-            // `stream` has `bytes + 16` readable bytes from `first` on.
+            // SAFETY: AVX2 is available, `out.len()` is a multiple of 32, and
+            // `safe_groups32` guarantees every 16-byte load across `out` stays
+            // within `stream`.
             return unsafe { avx2::unpack_uninit::<W, MAX>(stream[first..].as_ptr(), out) };
         }
     }
@@ -942,14 +944,6 @@ pub(crate) mod avx2 {
     #[inline(always)]
     pub(crate) fn consts<const W: usize>() -> (&'static [u8; 32], &'static [u32; 8]) {
         (&Width::<W>::CONSTS.shuffle, &Width::<W>::CONSTS.shifts)
-    }
-
-    /// Whether `n` (a multiple of 8) values of `width` bits packed from
-    /// byte `start` of `data` unpack here: AVX2 is available, and `data` has
-    /// the 16 bytes past them that the loads read.
-    #[inline]
-    pub(crate) fn unpacks(data: &[u8], start: usize, width: usize, n: usize) -> bool {
-        n > 0 && start + n / 8 * width + 16 <= data.len() && std::is_x86_feature_detected!("avx2")
     }
 
     /// Number of leading 8-value groups (up to `max_groups`) that can be safely
