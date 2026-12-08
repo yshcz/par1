@@ -169,6 +169,68 @@ impl fmt::Debug for Decompressor {
 }
 
 impl Decompressor {
+    /// Validates that `codec` is supported by this build without allocating
+    /// codec state (returns `Ok(())` for [`CompressionCodec::UNCOMPRESSED`]).
+    pub fn check_codec(codec: impl Into<CompressionCodec>) -> Result<()> {
+        let codec = codec.into();
+        match codec {
+            CompressionCodec::UNCOMPRESSED => Ok(()),
+            CompressionCodec::SNAPPY => {
+                #[cfg(feature = "snap")]
+                {
+                    Ok(())
+                }
+                #[cfg(not(feature = "snap"))]
+                {
+                    Err(crate::disabled("snap"))
+                }
+            }
+            CompressionCodec::ZSTD => {
+                #[cfg(feature = "zstd")]
+                {
+                    Ok(())
+                }
+                #[cfg(not(feature = "zstd"))]
+                {
+                    Err(crate::disabled("zstd"))
+                }
+            }
+            CompressionCodec::LZ4_RAW | CompressionCodec::LZ4 => {
+                #[cfg(feature = "lz4")]
+                {
+                    Ok(())
+                }
+                #[cfg(not(feature = "lz4"))]
+                {
+                    Err(crate::disabled("lz4"))
+                }
+            }
+            CompressionCodec::GZIP => {
+                #[cfg(feature = "flate2")]
+                {
+                    Ok(())
+                }
+                #[cfg(not(feature = "flate2"))]
+                {
+                    Err(crate::disabled("flate2"))
+                }
+            }
+            CompressionCodec::BROTLI => {
+                #[cfg(feature = "brotli")]
+                {
+                    Ok(())
+                }
+                #[cfg(not(feature = "brotli"))]
+                {
+                    Err(crate::disabled("brotli"))
+                }
+            }
+            CompressionCodec::LZO => Err(ParquetError::NYI(format!(
+                "The codec type {codec} is not supported yet"
+            ))),
+        }
+    }
+
     /// Creates the decompressor of `codec`, or `None` for
     /// [`CompressionCodec::UNCOMPRESSED`].
     ///

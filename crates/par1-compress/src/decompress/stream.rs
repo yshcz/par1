@@ -6,6 +6,7 @@ use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use par1_format::errors::{ParquetError, Result};
+use par1_format::types::CompressionCodec;
 
 #[cfg(any(
     feature = "snap",
@@ -310,6 +311,20 @@ impl StreamState {
 }
 
 impl Decompressor {
+    /// Whether `codec` supports incremental tiled and prefix-bounded streaming
+    /// in this build (`SNAPPY`, `LZ4_RAW`, `ZSTD`).
+    pub fn codec_supports_streaming(codec: CompressionCodec) -> bool {
+        match codec {
+            #[cfg(feature = "snap")]
+            CompressionCodec::SNAPPY => true,
+            #[cfg(feature = "lz4")]
+            CompressionCodec::LZ4_RAW => true,
+            #[cfg(feature = "zstd")]
+            CompressionCodec::ZSTD => true,
+            _ => false,
+        }
+    }
+
     /// Whether this decompressor's codec supports incremental tiled and
     /// prefix-bounded streaming (`SNAPPY`, `LZ4_RAW`, `ZSTD`).
     pub fn supports_streaming(&self) -> bool {

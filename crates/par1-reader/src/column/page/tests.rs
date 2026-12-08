@@ -1360,3 +1360,141 @@ fn alloc_capacity_reuses_buffer_across_creeping_page_sizes() {
     }
     assert_eq!(PagePool::alloc_capacity(128 << 10), 144 << 10);
 }
+
+#[test]
+fn pages_try_new_rejects_unsupported_codec_eagerly() {
+    assert!(matches!(
+        Pages::try_new(Bytes::new(), 0, 0, CompressionCodec::LZO, 1 << 20, false),
+        Err(ParquetError::NYI(_))
+    ));
+    assert!(matches!(
+        Pages::try_new_sparse(None, VecDeque::new(), CompressionCodec::LZO, 1 << 20, false),
+        Err(ParquetError::NYI(_))
+    ));
+}
+
+#[test]
+fn page_pool_recycles_decompressors_across_errors_and_threads() {
+    for codec in [
+        Compression::ZSTD(Default::default()),
+        Compression::GZIP(Default::default()),
+    ] {
+        let id = CompressionCodec::from(codec);
+        if Decompressor::check_codec(id).is_err() {
+            continue;
+        }
+        let pool = PagePool::for_columns(4);
+        assert_eq!(pool.pooled_decompressors(id), 0);
+
+        let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let good_body = compressed(codec, &payload);
+        let good_chunk = v1_page(1, &good_body, payload.len());
+        let bad_chunk = v1_page(1, &[0xFF, 0xFE, 0xFD, 0xFC], 128);
+
+        // Two sequential Pages readers share one pooled decompressor.
+        for _ in 0..2 {
+            let mut p = Pages::try_new(Bytes::from(good_chunk.clone()), 4, 1, id, 1 << 20, false)
+                .unwrap()
+                .with_page_pool(Arc::clone(&pool));
+            let Some(Page::Data(header)) = p.next().unwrap() else {
+                panic!("expected data page");
+            };
+            assert_eq!(p.body(&header.body).unwrap().as_slice(), payload.as_slice());
+            assert_eq!(pool.pooled_decompressors(id), 1);
+        }
+
+        // Decompression failure still returns the checked-out decompressor and
+        // subsequent valid pages decode cleanly with the recycled context.
+        let mut bad = Pages::try_new(Bytes::from(bad_chunk), 4, 1, id, 1 << 20, false)
+            .unwrap()
+            .with_page_pool(Arc::clone(&pool));
+        let Some(Page::Data(bad_header)) = bad.next().unwrap() else {
+            panic!("expected data page");
+        };
+        assert!(bad.body(&bad_header.body).is_err());
+        assert_eq!(pool.pooled_decompressors(id), 1);
+
+        let mut after_err =
+            Pages::try_new(Bytes::from(good_chunk.clone()), 4, 1, id, 1 << 20, false)
+                .unwrap()
+                .with_page_pool(Arc::clone(&pool));
+        let Some(Page::Data(header)) = after_err.next().unwrap() else {
+            panic!("expected data page");
+        };
+        assert_eq!(
+            after_err.body(&header.body).unwrap().as_slice(),
+            payload.as_slice()
+        );
+        assert_eq!(pool.pooled_decompressors(id), 1);
+
+        // Concurrent threads safely share the pool and stay within cap.
+        let threads: Vec<_> = (0..20)
+            .map(|_| {
+                let pool = Arc::clone(&pool);
+                let chunk = good_chunk.clone();
+                let expected = payload.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        let mut p =
+                            Pages::try_new(Bytes::from(chunk.clone()), 4, 1, id, 1 << 20, false)
+                                .unwrap()
+                                .with_page_pool(Arc::clone(&pool));
+                        let Some(Page::Data(h)) = p.next().unwrap() else {
+                            panic!("expected data page");
+                        };
+                        assert_eq!(p.body(&h.body).unwrap().as_slice(), expected.as_slice());
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let cached = pool.pooled_decompressors(id);
+        assert!((1..=16).contains(&cached), "cached={cached}");
+    }
+}
+
+#[test]
+fn decompressing_page_returns_zstd_decompressor_on_drop_and_seal() {
+    let id = CompressionCodec::ZSTD;
+    if Decompressor::check_codec(id).is_err() {
+        return;
+    }
+    let pool = PagePool::for_columns(2);
+    let payload: Vec<u8> = (0..8192).map(|i| (i % 199) as u8).collect();
+    let body = compressed(Compression::ZSTD(Default::default()), &payload);
+    let chunk = v1_page(1, &body, payload.len());
+
+    // Early drop returns the checked-out decompressor.
+    {
+        let mut p = Pages::try_new(Bytes::from(chunk.clone()), 4, 1, id, 1 << 20, false)
+            .unwrap()
+            .with_page_pool(Arc::clone(&pool));
+        let Some(Page::Data(h)) = p.next().unwrap() else {
+            panic!("expected data page");
+        };
+        let mut dp = p.begin_decompress(&h.body).unwrap().unwrap();
+        assert_eq!(pool.pooled_decompressors(id), 0);
+        p.fill_decompressing_to(&mut dp, 1024).unwrap();
+        assert!(dp.avail_len() >= 1024);
+        drop(dp);
+        assert_eq!(pool.pooled_decompressors(id), 1);
+    }
+
+    // Full fill + seal via into_page_buffer also returns the decompressor.
+    {
+        let mut p = Pages::try_new(Bytes::from(chunk), 4, 1, id, 1 << 20, false)
+            .unwrap()
+            .with_page_pool(Arc::clone(&pool));
+        let Some(Page::Data(h)) = p.next().unwrap() else {
+            panic!("expected data page");
+        };
+        let mut dp = p.begin_decompress(&h.body).unwrap().unwrap();
+        assert_eq!(pool.pooled_decompressors(id), 0);
+        p.finish_decompressing(&mut dp).unwrap();
+        let buf = dp.into_page_buffer().unwrap();
+        assert_eq!(pool.pooled_decompressors(id), 1);
+        assert_eq!(buf.as_slice(), payload.as_slice());
+    }
+}
