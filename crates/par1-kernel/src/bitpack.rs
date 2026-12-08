@@ -226,38 +226,6 @@ fn unpack32_to<const W: usize, T: Lane>(input: &[u8], out: &mut [MaybeUninit<T>;
     });
 }
 
-/// Calls `f` with the values `offset..offset + n` of the `W`-bit values packed
-/// LSB-first in `data`, in pieces of at most 32 that end at multiples of 32,
-/// `n` values in all.
-///
-/// Values whose bits lie past the end of `data` read as if `data` were padded
-/// with zeros.
-#[inline(always)]
-fn for_each_chunk<const W: usize>(data: &[u8], offset: usize, n: usize, mut f: impl FnMut(&[u32])) {
-    let (mut pos, mut left) = (offset, n);
-    while left > 0 {
-        let skip = pos % 32;
-        let take = (32 - skip).min(left);
-        let start = (pos / 32).saturating_mul(4 * W);
-        let mut buf = [0u8; 128];
-        let bytes = match data.get(start..start.saturating_add(4 * W)) {
-            Some(bytes) => bytes,
-            None => {
-                let tail = data.get(start..).unwrap_or_default();
-                let k = tail.len().min(buf.len());
-                buf[..k].copy_from_slice(&tail[..k]);
-                &buf
-            }
-        };
-
-        let values = unpack32::<W>(bytes);
-        f(&values[skip..skip + take]);
-        // Past `usize::MAX` the values read as zeros, `start` saturating
-        pos = pos.saturating_add(take);
-        left -= take;
-    }
-}
-
 /// Expands `$body` with `const $W: usize` set to the value of `$width` if it is one of
 /// the listed literals, else evaluates `$fallback`.
 macro_rules! with_bit_width {
@@ -459,18 +427,19 @@ fn unpack_stream_w<const W: usize, const MAX: bool>(
 ) -> u32 {
     let data = slice.data();
     let stream = slice.stream();
-    // Fast path for whole-32 aligned chunks (e.g. `dict::gather` 256-value
-    // blocks): skips `Whole32` splitting and empty head/tail chunk calls.
-    if offset.is_multiple_of(8) && out.len().is_multiple_of(32) && !out.is_empty() {
+    // Fast path for byte-aligned multiples of 8 (covers short 8/16/24-value
+    // RLE_DICTIONARY runs as well as 256-value blocks): skips `Whole32`
+    // splitting and avoids head/tail chunk fallback.
+    if offset.is_multiple_of(8) && out.len().is_multiple_of(8) && !out.is_empty() {
         let first = (offset / 8).saturating_mul(W);
-        let bytes = out.len() / 8 * W;
-        let groups32 = out.len() / 32;
+        let groups8 = out.len() / 8;
+        let bytes = groups8.saturating_mul(W);
         if first <= data.len()
             && data.len() - first >= bytes
-            && avx2::safe_groups32::<W>(stream, first, groups32) == groups32
+            && avx2::safe_groups8::<W>(stream, first, groups8) == groups8
         {
-            // SAFETY: AVX2 is available, `out.len()` is a multiple of 32, and
-            // `safe_groups32` guarantees every 16-byte load across `out` stays
+            // SAFETY: AVX2 is available, `out.len()` is a multiple of 8, and
+            // `safe_groups8` guarantees every 16-byte load across `out` stays
             // within `stream`.
             return unsafe { avx2::unpack_uninit::<W, MAX>(stream[first..].as_ptr(), out) };
         }
@@ -684,7 +653,7 @@ fn unpack_bytes_w<const W: usize, const MAX: bool>(
 /// From the first value at a multiple of 8, which starts a byte, the values
 /// are unpacked 32 at a time straight into `out`; the at most 7 values
 /// before it and the at most 31 after the last whole 32 go through
-/// [`for_each_chunk`].
+/// [`unpack_chunks_w`].
 #[inline(always)]
 fn unpack_uninit_w<const W: usize, T: Lane, const MAX: bool>(
     data: &[u8],
@@ -771,33 +740,78 @@ impl<'a> Whole32<'a> {
     }
 }
 
-/// [`Lane::unpack_uninit`] at a bit width known at compile time, a chunk of
-/// at most 32 values at a time through a buffer.
+/// Unpacks `out.len()` exact values at compile-time bit width `W` (`0..=32`)
+/// without zero-filling a 128-byte buffer or over-unpacking a full 32-value
+/// group. Bits past `data.len()` or overflowing `usize` read as zeros.
 #[inline(always)]
 fn unpack_chunks_w<const W: usize, T: Lane, const MAX: bool>(
     data: &[u8],
     offset: usize,
     out: &mut [MaybeUninit<T>],
 ) -> u32 {
-    let mut max = 0;
+    if out.is_empty() {
+        return 0;
+    }
+    if W == 0 {
+        out.fill(MaybeUninit::new(T::from_u32(0)));
+        return 0;
+    }
+    let mask = low_bits(W as u32) as u32;
+    let mut max = 0u32;
+    let mut pos = offset;
     let mut rest = &mut *out;
-    for_each_chunk::<W>(data, offset, rest.len(), |values| {
-        let k = values.len().min(rest.len());
-        let (dst, tail) = std::mem::take(&mut rest).split_at_mut(k);
-        for (d, &v) in dst.iter_mut().zip(values) {
+
+    if (1..=8).contains(&W) && pos.is_multiple_of(8) && rest.len() >= 8 {
+        let groups = rest.len() / 8;
+        let first_byte = (pos / 8).checked_mul(W);
+        if let Some(first_byte) = first_byte
+            && first_byte.checked_add(groups.saturating_mul(W)).is_some()
+        {
+            let (body, tail) = rest.split_at_mut(groups * 8);
+            for (g, dst) in body.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let x = read_u64_le(data, first_byte + g * W);
+                for (i, d) in dst.iter_mut().enumerate() {
+                    let v = ((x >> (i * W)) as u32) & mask;
+                    d.write(T::from_u32(v));
+                    if MAX {
+                        max = max.max(v);
+                    }
+                }
+            }
+            pos += groups * 8;
+            rest = tail;
+        }
+    }
+
+    if rest.is_empty() {
+        return max;
+    }
+
+    if pos
+        .checked_add(rest.len())
+        .and_then(|end| end.checked_mul(W))
+        .is_some()
+    {
+        for (i, d) in rest.iter_mut().enumerate() {
+            let bit = (pos + i) * W;
+            let v = ((read_u64_le(data, bit >> 3) >> (bit & 7)) as u32) & mask;
             d.write(T::from_u32(v));
+            if MAX {
+                max = max.max(v);
+            }
         }
-
-        if MAX {
-            max = values.iter().fold(max, |m, &v| m.max(v));
+    } else {
+        for (i, d) in rest.iter_mut().enumerate() {
+            let v = match pos.checked_add(i).and_then(|idx| idx.checked_mul(W)) {
+                Some(bit) => ((read_u64_le(data, bit >> 3) >> (bit & 7)) as u32) & mask,
+                None => 0,
+            };
+            d.write(T::from_u32(v));
+            if MAX {
+                max = max.max(v);
+            }
         }
-
-        rest = tail;
-    });
-
-    // Empty, as `for_each_chunk` hands out `out.len()` values; written anyway so
-    // that every element of `out` is written whatever it does
-    rest.fill(MaybeUninit::new(T::from_u32(0)));
+    }
     max
 }
 

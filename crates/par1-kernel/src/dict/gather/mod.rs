@@ -33,7 +33,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::Mask;
 use par1_ir::buffer::SharedBuffer;
 
-use crate::bitpack::{BitPackedSlice, Lane};
+use crate::bitpack::{BitPackedSlice, Lane, read_u64_le, with_bit_width};
 use crate::buffers::{as_uninit, reserve};
 use crate::rle::{HybridDecoder, Run};
 use crate::spread::{checked_dense, exact_mask, scatter};
@@ -379,6 +379,179 @@ impl<S: Source + ?Sized> BlockGather<S> for LutGather<'_, S::Prepared> {
     }
 }
 
+/// Loads the `W` (`1..=8`) bytes of one 8-value bit-packed group starting at
+/// `byte` into the low `8 * W` bits of a `u64`, using exact fixed-width loads
+/// for power-of-two widths and bounded stream overread for odd widths.
+///
+/// Precondition: `byte + W <= data.len() <= stream.len()` and `data` is the
+/// prefix `&stream[..data.len()]`.
+#[inline(always)]
+fn load_group8_u64<const W: usize>(data: &[u8], stream: &[u8], byte: usize) -> u64 {
+    debug_assert!((1..=8).contains(&W));
+    debug_assert!(byte + W <= data.len());
+    match W {
+        1 => u64::from(data[byte]),
+        2 => u64::from(u16::from_le_bytes([data[byte], data[byte + 1]])),
+        4 => u64::from(u32::from_le_bytes([
+            data[byte],
+            data[byte + 1],
+            data[byte + 2],
+            data[byte + 3],
+        ])),
+        8 => u64::from_le_bytes([
+            data[byte],
+            data[byte + 1],
+            data[byte + 2],
+            data[byte + 3],
+            data[byte + 4],
+            data[byte + 5],
+            data[byte + 6],
+            data[byte + 7],
+        ]),
+        _ => read_u64_le(stream, byte),
+    }
+}
+
+/// Direct single-pass unpack-and-gather for narrow bit widths (`W = 1..=8`),
+/// avoiding intermediate `u32` stack buffers and out-of-line bitpack dispatch.
+#[inline(always)]
+fn gather_packed_narrow<S: Source + ?Sized, const W: usize, const CHECKED: bool>(
+    slice: BitPackedSlice<'_>,
+    offset: usize,
+    dict: &S,
+    dst: &mut [MaybeUninit<S::Out>],
+) -> Result<()> {
+    debug_assert!((1..=8).contains(&W));
+    let data = slice.data();
+    let stream = slice.stream();
+    let dict_len = dict.len();
+    let mask = (1u64 << W) - 1;
+    let mut pos = offset;
+    let mut rest = dst;
+
+    if pos.is_multiple_of(8) && rest.len() >= 8 {
+        let first_byte = (pos / 8).saturating_mul(W);
+        let groups = (rest.len() / 8).min(data.len().saturating_sub(first_byte) / W);
+        if groups > 0 {
+            let (body, tail) = rest.split_at_mut(groups * 8);
+            if W == 1 && !CHECKED {
+                // SAFETY: `!CHECKED` guarantees `(1 << 1) <= dict.len()`.
+                let (v0, v1) = unsafe { (dict.get_unchecked(0), dict.get_unchecked(1)) };
+                for (g, d) in body.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    let b = data[first_byte + g];
+                    d[0].write(if (b & 0x01) != 0 { v1 } else { v0 });
+                    d[1].write(if (b & 0x02) != 0 { v1 } else { v0 });
+                    d[2].write(if (b & 0x04) != 0 { v1 } else { v0 });
+                    d[3].write(if (b & 0x08) != 0 { v1 } else { v0 });
+                    d[4].write(if (b & 0x10) != 0 { v1 } else { v0 });
+                    d[5].write(if (b & 0x20) != 0 { v1 } else { v0 });
+                    d[6].write(if (b & 0x40) != 0 { v1 } else { v0 });
+                    d[7].write(if (b & 0x80) != 0 { v1 } else { v0 });
+                }
+            } else {
+                for (g, d) in body.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    let x = load_group8_u64::<W>(data, stream, first_byte + g * W);
+                    let k0 = (x & mask) as u32;
+                    let k1 = ((x >> W) & mask) as u32;
+                    let k2 = ((x >> (2 * W)) & mask) as u32;
+                    let k3 = ((x >> (3 * W)) & mask) as u32;
+                    let k4 = ((x >> (4 * W)) & mask) as u32;
+                    let k5 = ((x >> (5 * W)) & mask) as u32;
+                    let k6 = ((x >> (6 * W)) & mask) as u32;
+                    let k7 = ((x >> (7 * W)) & mask) as u32;
+                    if CHECKED {
+                        if W == 2 {
+                            let oob = match dict_len {
+                                0 => 1,
+                                1 => x,
+                                2 => x & 0xAAAA,
+                                3 => x & (x >> 1) & 0x5555,
+                                _ => 0,
+                            };
+                            if oob != 0 {
+                                let m = k0.max(k1).max(k2.max(k3)).max(k4.max(k5).max(k6.max(k7)));
+                                return Err(out_of_range(m, dict_len));
+                            }
+                        } else if W == 1 {
+                            if dict_len == 0 || (dict_len == 1 && x != 0) {
+                                return Err(out_of_range(u32::from(x != 0), dict_len));
+                            }
+                        } else {
+                            let m = k0.max(k1).max(k2.max(k3)).max(k4.max(k5).max(k6.max(k7)));
+                            check_max(m, dict_len)?;
+                        }
+                    }
+                    // SAFETY: if `CHECKED`, `max(k0..=k7) < dict_len`;
+                    // otherwise `(1 << W) <= dict_len`.
+                    unsafe {
+                        d[0].write(dict.get_unchecked(k0));
+                        d[1].write(dict.get_unchecked(k1));
+                        d[2].write(dict.get_unchecked(k2));
+                        d[3].write(dict.get_unchecked(k3));
+                        d[4].write(dict.get_unchecked(k4));
+                        d[5].write(dict.get_unchecked(k5));
+                        d[6].write(dict.get_unchecked(k6));
+                        d[7].write(dict.get_unchecked(k7));
+                    }
+                }
+            }
+            pos += groups * 8;
+            rest = tail;
+        }
+    }
+
+    for (i, d) in rest.iter_mut().enumerate() {
+        let bit = (pos + i) * W;
+        let k = ((read_u64_le(data, bit >> 3) >> (bit & 7)) & mask) as u32;
+        if CHECKED {
+            d.write(dict.get(k)?);
+        } else {
+            // SAFETY: `!CHECKED` guarantees `(1 << W) <= dict.len()`.
+            d.write(unsafe { dict.get_unchecked(k) });
+        }
+    }
+    Ok(())
+}
+
+/// Decodes dictionary-encoded values with a compile-time narrow bit width
+/// (`W = 1..=8`), hoisting both width dispatch and bounds-check elimination
+/// outside the run loop.
+fn decode_to_narrow<S: Source + ?Sized, const W: usize>(
+    indices: &mut HybridDecoder<'_>,
+    dict: &S,
+    dst: &mut [MaybeUninit<S::Out>],
+) -> Result<()> {
+    if (1usize << W) <= dict.len() {
+        decode_to_narrow_loop::<S, W, false>(indices, dict, dst)
+    } else {
+        decode_to_narrow_loop::<S, W, true>(indices, dict, dst)
+    }
+}
+
+fn decode_to_narrow_loop<S: Source + ?Sized, const W: usize, const CHECKED: bool>(
+    indices: &mut HybridDecoder<'_>,
+    dict: &S,
+    dst: &mut [MaybeUninit<S::Out>],
+) -> Result<()> {
+    let n = dst.len();
+    let mut rest = dst;
+    while !rest.is_empty() {
+        let Some(run) = indices.next_run(rest.len())? else {
+            return Err(eof(n));
+        };
+        let k = run.len().min(rest.len());
+        let (d, tail) = std::mem::take(&mut rest).split_at_mut(k);
+        match run {
+            Run::Rle { value, .. } => d.fill(MaybeUninit::new(dict.get(value)?)),
+            Run::BitPacked { data, offset, .. } => {
+                gather_packed_narrow::<S, W, CHECKED>(data, offset, dict, d)?;
+            }
+        }
+        rest = tail;
+    }
+    Ok(())
+}
+
 /// Writes the values that the next `dst.len()` indices of `indices` select to
 /// `dst`; on success every element of `dst` is written.
 #[inline]
@@ -387,6 +560,18 @@ fn decode_to<S: Source + ?Sized>(
     dict: &S,
     dst: &mut [MaybeUninit<S::Out>],
 ) -> Result<()> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let bit_width = indices.bit_width();
+    if size_of::<S::Out>() >= 4 && (1..=8).contains(&bit_width) {
+        return with_bit_width!(
+            bit_width,
+            [1 2 3 4 5 6 7 8],
+            W => decode_to_narrow::<S, W>(indices, dict, dst),
+            _ => unreachable!()
+        );
+    }
     if !S::may_use_lut() {
         return decode_to_scalar(indices, dict, dst);
     }
@@ -407,7 +592,7 @@ fn decode_to_lut<S: Source + ?Sized>(
 ) -> Result<()> {
     let n = dst.len();
     let bit_width = indices.bit_width();
-    let mut block = [0u32; BLOCK];
+    let mut block = [const { MaybeUninit::<u32>::uninit() }; BLOCK];
     let gather = LutGather(prepared);
     let mut rest = dst;
     while !rest.is_empty() {
@@ -439,7 +624,7 @@ fn decode_to_scalar<S: Source + ?Sized>(
 ) -> Result<()> {
     let n = dst.len();
     let bit_width = indices.bit_width();
-    let mut block = [0u32; BLOCK];
+    let mut block = [const { MaybeUninit::<u32>::uninit() }; BLOCK];
     let mut rest = dst;
     while !rest.is_empty() {
         let Some(run) = indices.next_run(rest.len())? else {
@@ -470,31 +655,50 @@ fn gather_packed<S: Source + ?Sized, G: BlockGather<S>>(
     offset: usize,
     dict: &S,
     gather: &G,
-    block: &mut [u32; BLOCK],
+    block: &mut [MaybeUninit<u32>; BLOCK],
     dst: &mut [MaybeUninit<S::Out>],
 ) -> Result<()> {
     let guaranteed_in_bounds = bit_width < 32 && (1usize << bit_width) <= dict.len();
+    if dst.len() < 32 && (1..=8).contains(&bit_width) {
+        return if guaranteed_in_bounds {
+            with_bit_width!(
+                bit_width,
+                [1 2 3 4 5 6 7 8],
+                W => gather_packed_narrow::<S, W, false>(slice, offset, dict, dst),
+                _ => unreachable!()
+            )
+        } else {
+            with_bit_width!(
+                bit_width,
+                [1 2 3 4 5 6 7 8],
+                W => gather_packed_narrow::<S, W, true>(slice, offset, dict, dst),
+                _ => unreachable!()
+            )
+        };
+    }
     if guaranteed_in_bounds {
         for (c, chunk) in dst.chunks_mut(BLOCK).enumerate() {
-            let block = &mut block[..chunk.len()];
+            let slot = &mut block[..chunk.len()];
             let at = offset + c * BLOCK;
-            // SAFETY: `unpack_stream_uninit` initializes every element of `block`.
-            u32::unpack_stream_uninit::<false>(bit_width, slice, at, unsafe { as_uninit(block) });
+            u32::unpack_stream_uninit::<false>(bit_width, slice, at, slot);
+            // SAFETY: `unpack_stream_uninit` initialized every element of `slot`.
+            let indices =
+                unsafe { std::slice::from_raw_parts(slot.as_ptr().cast::<u32>(), slot.len()) };
             // SAFETY: `bit_width < 32 && (1 << bit_width) <= dict.len()`, so
             // every index is below `dict.len()`.
-            unsafe { gather.gather(dict, block, chunk) };
+            unsafe { gather.gather(dict, indices, chunk) };
         }
     } else {
         for (c, chunk) in dst.chunks_mut(BLOCK).enumerate() {
-            let block = &mut block[..chunk.len()];
+            let slot = &mut block[..chunk.len()];
             let at = offset + c * BLOCK;
-            // SAFETY: `unpack_stream_uninit` initializes every element of `block`.
-            let max = u32::unpack_stream_uninit::<true>(bit_width, slice, at, unsafe {
-                as_uninit(block)
-            });
+            let max = u32::unpack_stream_uninit::<true>(bit_width, slice, at, slot);
             check_max(max, dict.len())?;
+            // SAFETY: `unpack_stream_uninit` initialized every element of `slot`.
+            let indices =
+                unsafe { std::slice::from_raw_parts(slot.as_ptr().cast::<u32>(), slot.len()) };
             // SAFETY: every index is at most `max`, below `dict.len()`.
-            unsafe { gather.gather(dict, block, chunk) };
+            unsafe { gather.gather(dict, indices, chunk) };
         }
     }
     Ok(())
@@ -600,8 +804,46 @@ where
     S::Out: Default,
 {
     let len = validity.len();
-    let mut buf = [MaybeUninit::<S::Out>::uninit(); SPACED_BLOCK];
+    let mut buf = [const { MaybeUninit::<S::Out>::uninit() }; SPACED_BLOCK];
     let mut at = 0;
+    let bit_width = indices.bit_width();
+    if size_of::<S::Out>() >= 4 && (1..=8).contains(&bit_width) {
+        return with_bit_width!(
+            bit_width,
+            [1 2 3 4 5 6 7 8],
+            W => {
+                if (1usize << W) <= dict.len() {
+                    while at < len {
+                        let part = validity.window(at, (len - at).min(SPACED_BLOCK))?;
+                        let part = exact_mask(&part)?;
+                        let dense = &mut buf[..part.valid_count()];
+                        decode_to_narrow_loop::<S, W, false>(indices, dict, dense)?;
+                        // SAFETY: `dst` is writable for `len` slots, of which `part`
+                        // covers `at..at + part.len()`; `decode_to_narrow_loop` wrote
+                        // every slot of `dense`.
+                        unsafe {
+                            crate::spread::scatter_dense(&part, dst.add(at), dense.as_ptr().cast());
+                        }
+                        at += part.len();
+                    }
+                } else {
+                    while at < len {
+                        let part = validity.window(at, (len - at).min(SPACED_BLOCK))?;
+                        let part = exact_mask(&part)?;
+                        let dense = &mut buf[..part.valid_count()];
+                        decode_to_narrow_loop::<S, W, true>(indices, dict, dense)?;
+                        // SAFETY: as above.
+                        unsafe {
+                            crate::spread::scatter_dense(&part, dst.add(at), dense.as_ptr().cast());
+                        }
+                        at += part.len();
+                    }
+                }
+                Ok(())
+            },
+            _ => unreachable!()
+        );
+    }
     if S::may_use_lut() {
         let prepared = dict.prepare();
         if S::is_prepared_active(&prepared) {
