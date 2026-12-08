@@ -286,7 +286,7 @@ pub(super) trait Stored: PlainValue {
 /// [`Stored`] for the integers of `INT32` (`$delta` = `i32`) or `INT64`,
 /// `$bits` converting a value of the delta decoder to `$t`.
 macro_rules! stored_int {
-    ($t:ty, $delta:ty, $bits:expr) => {
+    ($t:ty, $delta:ty, $bits:expr, $decode_delta:expr) => {
         impl Stored for $t {
             type Other<'a> = IntValues<'a, $delta>;
             const SELECT_OTHER: bool = true;
@@ -303,7 +303,7 @@ macro_rules! stored_int {
                 _scratch: &mut Vec<u8>,
             ) -> Result<()> {
                 match values {
-                    IntValues::Delta(d) => d.decode_map(n, out, $bits),
+                    IntValues::Delta(d) => ($decode_delta)(d, n, out),
                     IntValues::Split(d) => d.decode(n, out),
                 }
             }
@@ -350,10 +350,32 @@ macro_rules! stored_int {
     };
 }
 
-stored_int!(i32, i32, |v: i32| v);
-stored_int!(u32, i32, |v: i32| v as u32);
-stored_int!(i64, i64, |v: i64| v);
-stored_int!(u64, i64, |v: i64| v as u64);
+stored_int!(
+    i32,
+    i32,
+    |v: i32| v,
+    |d: &mut par1_kernel::delta::DeltaBitPackDecoder<'_, i32>, n, out| d.decode(n, out)
+);
+stored_int!(
+    u32,
+    i32,
+    |v: i32| v as u32,
+    |d: &mut par1_kernel::delta::DeltaBitPackDecoder<'_, i32>, n, out| d
+        .decode_map(n, out, |v| v as u32)
+);
+stored_int!(
+    i64,
+    i64,
+    |v: i64| v,
+    |d: &mut par1_kernel::delta::DeltaBitPackDecoder<'_, i64>, n, out| d.decode(n, out)
+);
+stored_int!(
+    u64,
+    i64,
+    |v: i64| v as u64,
+    |d: &mut par1_kernel::delta::DeltaBitPackDecoder<'_, i64>, n, out| d
+        .decode_map(n, out, |v| v as u64)
+);
 
 /// [`Stored`] for the floats, whose only other encoding is BYTE_STREAM_SPLIT.
 macro_rules! stored_float {

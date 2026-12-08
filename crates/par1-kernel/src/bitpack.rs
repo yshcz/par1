@@ -896,16 +896,20 @@ pub(crate) mod avx2 {
     use std::arch::x86_64::{
         __m256i, _mm_loadu_si128, _mm256_and_si256, _mm256_castsi256_si128, _mm256_cvtepu32_epi64,
         _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_max_epu32, _mm256_set_m128i,
-        _mm256_set1_epi32, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srlv_epi32,
-        _mm256_storeu_si256,
+        _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_shuffle_epi8,
+        _mm256_srlv_epi32, _mm256_srlv_epi64, _mm256_storeu_si256,
     };
     use std::mem::MaybeUninit;
 
     use crate::buffers::as_uninit;
 
-    /// The widest values unpacked here, whose 4 bytes are within the 16
-    /// loaded for their half.
+    /// The widest values unpacked into 32-bit lanes, whose 4 bytes fit within
+    /// the 16 loaded for their half (`7 + W <= 32`).
     pub(crate) const MAX_WIDTH: usize = 25;
+
+    /// The widest values unpacked into 64-bit lanes via byte shuffle + shift,
+    /// whose 8 bytes fit within the 16 loaded for their pair (`7 + W <= 64`).
+    pub(crate) const MAX_WIDTH_U64: usize = 57;
 
     /// The byte shuffle and the shifts that unpack 8 values of `W` bits from
     /// the bytes from a group of 8 on, the second half from byte
@@ -946,6 +950,26 @@ pub(crate) mod avx2 {
         (&Width::<W>::CONSTS.shuffle, &Width::<W>::CONSTS.shifts)
     }
 
+    /// Like [`safe_groups8`], assuming the caller has already verified AVX2
+    /// support.
+    #[inline(always)]
+    pub(crate) fn safe_groups8_unchecked<const W: usize>(
+        data_len: usize,
+        start: usize,
+        max_groups: usize,
+    ) -> usize {
+        if max_groups == 0 || W == 0 || W > MAX_WIDTH {
+            return 0;
+        }
+        // Group `k` (0 <= k < g) reads 16 bytes at `start + k * W` and
+        // `start + k * W + (4 * W / 8)`.
+        let last_tail = (4 * W / 8) + 16;
+        let Some(avail) = data_len.checked_sub(start.saturating_add(last_tail)) else {
+            return 0;
+        };
+        (avail / W + 1).min(max_groups)
+    }
+
     /// Number of leading 8-value groups (up to `max_groups`) that can be safely
     /// unpacked with AVX2 from `data[start..]` with every 16-byte load staying
     /// within `data`.
@@ -955,16 +979,44 @@ pub(crate) mod avx2 {
         start: usize,
         max_groups: usize,
     ) -> usize {
-        if max_groups == 0 || W == 0 || W > MAX_WIDTH || !std::is_x86_feature_detected!("avx2") {
+        if !std::is_x86_feature_detected!("avx2") {
             return 0;
         }
-        // Group `k` (0 <= k < g) reads 16 bytes at `start + k * W` and
-        // `start + k * W + (4 * W / 8)`.
-        let last_tail = (4 * W / 8) + 16;
-        let Some(avail) = data.len().checked_sub(start.saturating_add(last_tail)) else {
+        safe_groups8_unchecked::<W>(data.len(), start, max_groups)
+    }
+
+    /// Number of leading 8-value groups (up to `max_groups`) that can be safely
+    /// unpacked into 64-bit lanes (`W <= MAX_WIDTH_U64`) assuming AVX2 support.
+    #[inline(always)]
+    pub(crate) fn safe_groups8_u64_unchecked<const W: usize>(
+        data_len: usize,
+        start: usize,
+        max_groups: usize,
+    ) -> usize {
+        if max_groups == 0 || W == 0 || W > MAX_WIDTH_U64 {
+            return 0;
+        }
+        // Group `k` (0 <= k < g) reads 16 bytes at offsets `0`, `2*W/8`,
+        // `4*W/8`, and `6*W/8` from `start + k * W`.
+        let last_tail = (6 * W / 8) + 16;
+        let Some(avail) = data_len.checked_sub(start.saturating_add(last_tail)) else {
             return 0;
         };
         (avail / W + 1).min(max_groups)
+    }
+
+    /// Number of leading 32-value groups (up to `max_groups32`) that can be
+    /// safely unpacked into 64-bit lanes (`W <= MAX_WIDTH_U64`) with AVX2.
+    #[inline(always)]
+    pub(crate) fn safe_groups32_u64<const W: usize>(
+        data: &[u8],
+        start: usize,
+        max_groups32: usize,
+    ) -> usize {
+        if !std::is_x86_feature_detected!("avx2") {
+            return 0;
+        }
+        safe_groups8_u64_unchecked::<W>(data.len(), start, max_groups32.saturating_mul(4)) / 4
     }
 
     /// Number of leading 32-value groups (up to `max_groups32`) that can be
@@ -983,11 +1035,11 @@ pub(crate) mod avx2 {
     ///
     /// # Safety
     ///
-    /// AVX2 is available, and `src` is readable for the `groups * W` bytes
-    /// of the values and 16 more.
+    /// AVX2 is available, and `src` is readable for at least
+    /// `(groups - 1) * W + (4 * W / 8) + 16` bytes when `groups > 0`.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn for_each8<const W: usize>(
+    pub(crate) unsafe fn for_each8<const W: usize>(
         src: *const u8,
         groups: usize,
         mut put: impl FnMut(usize, __m256i),
@@ -1059,7 +1111,7 @@ pub(crate) mod avx2 {
         lanes.iter().fold(0, |m, &l| m.max(l))
     }
 
-    /// [`unpack_u32`] to 64-bit lanes.
+    /// [`unpack_u32`] to 64-bit lanes (`W <= MAX_WIDTH`).
     ///
     /// # Safety
     ///
@@ -1075,6 +1127,130 @@ pub(crate) mod avx2 {
                 let hi = _mm256_cvtepu32_epi64(_mm256_extracti128_si256::<1>(v));
                 _mm256_storeu_si256(dst.add(8 * k).cast(), lo);
                 _mm256_storeu_si256(dst.add(8 * k + 4).cast(), hi);
+            });
+        }
+    }
+
+    /// Byte shuffle and shift tables for unpacking 8 values of `W` (`1..=57`)
+    /// bits directly into two 4×`u64` AVX2 registers.
+    #[repr(C, align(32))]
+    struct Consts64 {
+        shuffle_lo: [u8; 32],
+        shifts_lo: [u64; 4],
+        shuffle_hi: [u8; 32],
+        shifts_hi: [u64; 4],
+    }
+
+    struct Width64<const W: usize>;
+
+    impl<const W: usize> Width64<W> {
+        const CONSTS: Consts64 = {
+            let w = if W >= 1 && W <= MAX_WIDTH_U64 { W } else { 1 };
+            let mut shuffle_lo = [0u8; 32];
+            let mut shifts_lo = [0u64; 4];
+            let mut shuffle_hi = [0u8; 32];
+            let mut shifts_hi = [0u64; 4];
+
+            let mut i = 0;
+            while i < 4 {
+                let half = i / 2;
+                let base_byte = (2 * half * w) / 8;
+                let rel_bit = i * w - 8 * base_byte;
+                let byte = rel_bit / 8;
+                let shift = rel_bit % 8;
+                assert!(byte + 7 < 16);
+                assert!(shift + w <= 64);
+                let mut b = 0;
+                while b < 8 {
+                    shuffle_lo[16 * half + 8 * (i % 2) + b] = (byte + b) as u8;
+                    b += 1;
+                }
+                shifts_lo[i] = shift as u64;
+                i += 1;
+            }
+
+            let mut j = 0;
+            while j < 4 {
+                let half = j / 2;
+                let idx = 4 + j;
+                let base_byte = ((4 + 2 * half) * w) / 8;
+                let rel_bit = idx * w - 8 * base_byte;
+                let byte = rel_bit / 8;
+                let shift = rel_bit % 8;
+                assert!(byte + 7 < 16);
+                assert!(shift + w <= 64);
+                let mut b = 0;
+                while b < 8 {
+                    shuffle_hi[16 * half + 8 * (j % 2) + b] = (byte + b) as u8;
+                    b += 1;
+                }
+                shifts_hi[j] = shift as u64;
+                j += 1;
+            }
+
+            Consts64 {
+                shuffle_lo,
+                shifts_lo,
+                shuffle_hi,
+                shifts_hi,
+            }
+        };
+    }
+
+    /// Calls `put(k, lo4, hi4)` with the `k`-th 8 of the `8 * groups` values of
+    /// `W` (`1..=57`) bits packed from `src` on, in two 4×`u64` AVX2 registers.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 is available, and `src` is readable for at least
+    /// `(groups - 1) * W + (6 * W / 8) + 16` bytes when `groups > 0`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn for_each8_u64<const W: usize>(
+        src: *const u8,
+        groups: usize,
+        mut put: impl FnMut(usize, __m256i, __m256i),
+    ) {
+        debug_assert!((1..=MAX_WIDTH_U64).contains(&W));
+        let c = &Width64::<W>::CONSTS;
+        // SAFETY: `c` holds 32-byte tables; `src` bounds guaranteed by caller.
+        unsafe {
+            let shuf_lo = _mm256_loadu_si256(c.shuffle_lo.as_ptr().cast());
+            let shift_lo = _mm256_loadu_si256(c.shifts_lo.as_ptr().cast());
+            let shuf_hi = _mm256_loadu_si256(c.shuffle_hi.as_ptr().cast());
+            let shift_hi = _mm256_loadu_si256(c.shifts_hi.as_ptr().cast());
+            let mask = _mm256_set1_epi64x(super::low_bits(W as u32) as i64);
+            for k in 0..groups {
+                let p = src.add(k * W);
+                let q0 = _mm_loadu_si128(p.cast());
+                let q1 = _mm_loadu_si128(p.add((2 * W) / 8).cast());
+                let q2 = _mm_loadu_si128(p.add((4 * W) / 8).cast());
+                let q3 = _mm_loadu_si128(p.add((6 * W) / 8).cast());
+                let raw_lo = _mm256_shuffle_epi8(_mm256_set_m128i(q1, q0), shuf_lo);
+                let raw_hi = _mm256_shuffle_epi8(_mm256_set_m128i(q3, q2), shuf_hi);
+                let lo4 = _mm256_and_si256(_mm256_srlv_epi64(raw_lo, shift_lo), mask);
+                let hi4 = _mm256_and_si256(_mm256_srlv_epi64(raw_hi, shift_hi), mask);
+                put(k, lo4, hi4);
+            }
+        }
+    }
+
+    /// Writes the `out.len()` (a multiple of 8) values of `W` (`1..=57`) bits
+    /// packed from `src` on to `out`.
+    ///
+    /// # Safety
+    ///
+    /// That of [`for_each8_u64`] with `groups = out.len() / 8`.
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn unpack_u64_wide<const W: usize>(src: *const u8, out: &mut [u64]) {
+        debug_assert!(out.len().is_multiple_of(8));
+        let dst = out.as_mut_ptr();
+        // SAFETY: caller's bounds guarantee every 16-byte load is in bounds;
+        // `out` covers `8 * (out.len() / 8)` elements.
+        unsafe {
+            for_each8_u64::<W>(src, out.len() / 8, |k, lo4, hi4| {
+                _mm256_storeu_si256(dst.add(8 * k).cast(), lo4);
+                _mm256_storeu_si256(dst.add(8 * k + 4).cast(), hi4);
             });
         }
     }
@@ -1309,6 +1485,49 @@ mod tests {
             ($($w:literal)*) => { $(check::<$w>(&mut rng);)* };
         }
         all!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_unpack_u64_wide_matches_portable() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        fn ref64(data: &[u8], w: usize, i: usize) -> u64 {
+            (0..w).fold(0u64, |v, b| {
+                let pos = i * w + b;
+                v | (u64::from((data[pos / 8] >> (pos % 8)) & 1) << b)
+            })
+        }
+        fn check<const W: usize>(rng: &mut StdRng) {
+            for groups in [0, 1, 2, 3, 4, 8, 16] {
+                let n = 8 * groups;
+                let payload = groups * W;
+                let exact_len = if groups == 0 {
+                    0
+                } else {
+                    (groups - 1) * W + (6 * W) / 8 + 16
+                };
+                let mut stream = random_bytes(rng, payload);
+                if exact_len > payload {
+                    stream.extend(std::iter::repeat_n(0xffu8, exact_len - payload));
+                }
+                assert_eq!(
+                    avx2::safe_groups8_u64_unchecked::<W>(stream.len(), 0, groups),
+                    groups
+                );
+                let want: Vec<u64> = (0..n).map(|i| ref64(&stream, W, i)).collect();
+                let mut out = vec![u64::MAX; n];
+                // SAFETY: AVX2 was verified above and `stream.len() >= exact_len`.
+                unsafe { avx2::unpack_u64_wide::<W>(stream.as_ptr(), &mut out) };
+                assert_eq!(out, want, "W={W} n={n}");
+            }
+        }
+        let mut rng = StdRng::seed_from_u64(0x64_57);
+        macro_rules! all {
+            ($($w:literal)*) => { $(check::<$w>(&mut rng);)* };
+        }
+        all!(1 7 13 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57);
     }
 
     #[test]

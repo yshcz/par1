@@ -107,6 +107,16 @@ pub trait DeltaValue: DeltaInt + sealed::Sealed {
     /// the end of `src` read as zeros.
     #[doc(hidden)]
     fn unpack(width: u8, src: &[u8], out: &mut [Self::Lane]);
+
+    /// Decodes `dst.len()` identity-mapped values directly into `dst`.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn fill_native(
+        dec: &mut DeltaBitPackDecoder<'_, Self>,
+        dst: &mut [MaybeUninit<Self>],
+    ) -> Result<()> {
+        dec.fill(dst, &mut |v| v)
+    }
 }
 
 /// Expands `$body` once for each `$i` in `0..32`, so that every index is a constant.
@@ -263,6 +273,23 @@ impl DeltaValue for i32 {
         }
         by_width!(width, src, out, |v| v, |v: u64| v as u32);
     }
+
+    #[inline]
+    fn fill_native(
+        dec: &mut DeltaBitPackDecoder<'_, Self>,
+        dst: &mut [MaybeUninit<Self>],
+    ) -> Result<()> {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if dst.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability verified immediately above.
+            return unsafe { fill_i32_avx2(dec, dst) };
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+        if dst.len() >= 32 {
+            return fill_i32_neon(dec, dst);
+        }
+        dec.fill(dst, &mut |v| v)
+    }
 }
 
 impl DeltaValue for i64 {
@@ -305,7 +332,22 @@ impl DeltaValue for i64 {
                         done = avx_n;
                     }
                 },
-                _ => {}
+                _ => {
+                    with_bit_width!(
+                        width,
+                        [26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57],
+                        W => {
+                            let safe32 = avx2::safe_groups32_u64::<W>(src, 0, out.len() / 32);
+                            if safe32 > 0 {
+                                let avx_n = 32 * safe32;
+                                // SAFETY: `safe_groups32_u64` checked AVX2 and readable slack bytes.
+                                unsafe { avx2::unpack_u64_wide::<W>(src.as_ptr(), &mut out[..avx_n]) };
+                                done = avx_n;
+                            }
+                        },
+                        _ => {}
+                    );
+                }
             );
             if done == out.len() {
                 return;
@@ -320,6 +362,457 @@ impl DeltaValue for i64 {
         }
         by_width!(width, src, out, u64::from, |v| v);
     }
+
+    #[inline]
+    fn fill_native(
+        dec: &mut DeltaBitPackDecoder<'_, Self>,
+        dst: &mut [MaybeUninit<Self>],
+    ) -> Result<()> {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if dst.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability verified immediately above.
+            return unsafe { fill_i64_avx2(dec, dst) };
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+        if dst.len() >= 32 {
+            return fill_i64_neon(dec, dst);
+        }
+        dec.fill(dst, &mut |v| v)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn fused_unpack_prefix_i32_avx2<const W: usize>(
+    src: *const u8,
+    groups8: usize,
+    min: u32,
+    last: u32,
+    dst: *mut i32,
+) -> u32 {
+    use std::arch::x86_64::{
+        _mm_cvtsi128_si32, _mm256_add_epi32, _mm256_castsi256_si128, _mm256_permute2x128_si256,
+        _mm256_permutevar8x32_epi32, _mm256_set1_epi32, _mm256_shuffle_epi32, _mm256_slli_si256,
+        _mm256_storeu_si256,
+    };
+    let min_v = _mm256_set1_epi32(min as i32);
+    let mut carry = _mm256_set1_epi32(last as i32);
+    let sevens = _mm256_set1_epi32(7);
+    // SAFETY: caller verified AVX2, readable `src` slack via
+    // `safe_groups8_unchecked`, and `dst` writable for `8 * groups8` `i32`s.
+    unsafe {
+        avx2::for_each8::<W>(src, groups8, |k, raw| {
+            let d = _mm256_add_epi32(raw, min_v);
+            let s1 = _mm256_add_epi32(d, _mm256_slli_si256::<4>(d));
+            let s2 = _mm256_add_epi32(s1, _mm256_slli_si256::<8>(s1));
+            let lo_sum = _mm256_shuffle_epi32::<0xFF>(s2);
+            let cross = _mm256_permute2x128_si256::<0x08>(lo_sum, lo_sum);
+            let prefix = _mm256_add_epi32(s2, cross);
+            let vals = _mm256_add_epi32(prefix, carry);
+            _mm256_storeu_si256(dst.add(8 * k).cast(), vals);
+            let total = _mm256_permutevar8x32_epi32(prefix, sevens);
+            carry = _mm256_add_epi32(carry, total);
+        });
+    }
+    _mm_cvtsi128_si32(_mm256_castsi256_si128(carry)) as u32
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_i32_avx2(
+    dec: &mut DeltaBitPackDecoder<'_, i32>,
+    mut dst: &mut [MaybeUninit<i32>],
+) -> Result<()> {
+    if dec.first
+        && let Some((d, rest)) = std::mem::take(&mut dst).split_first_mut()
+    {
+        d.write(dec.last as i32);
+        dec.first = false;
+        dec.left -= 1;
+        dst = rest;
+    }
+
+    let mut buf = [0u32; CHUNK];
+    while !dst.is_empty() {
+        if dec.index == dec.miniblock_len {
+            dec.next_miniblock()?;
+        }
+        let k = dst.len().min(dec.miniblock_len - dec.index);
+        if dec.width == 0 {
+            let (head, rest) = std::mem::take(&mut dst).split_at_mut(k);
+            dec.run(head, &mut |v| v);
+            dec.index += k;
+            dec.left -= k;
+            dst = rest;
+            continue;
+        }
+        if dec.index == 0 && k >= 32 && usize::from(dec.width) <= avx2::MAX_WIDTH {
+            let full32 = (k / 32) * 32;
+            let groups8 = full32 / 8;
+            let mut handled = false;
+            with_bit_width!(
+                dec.width,
+                [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25],
+                W => {
+                    if avx2::safe_groups8_unchecked::<W>(dec.data.len(), dec.at, groups8) == groups8
+                    {
+                        let (head, rest) = std::mem::take(&mut dst).split_at_mut(full32);
+                        // SAFETY: `safe_groups8_unchecked` verified `dec.data[dec.at..]`
+                        // holds all `groups8` loads; `head` has `full32` writable slots.
+                        dec.last = unsafe {
+                            fused_unpack_prefix_i32_avx2::<W>(
+                                dec.data.as_ptr().add(dec.at),
+                                groups8,
+                                dec.min,
+                                dec.last,
+                                head.as_mut_ptr().cast(),
+                            )
+                        };
+                        dec.index += full32;
+                        dec.left -= full32;
+                        dst = rest;
+                        handled = true;
+                    }
+                },
+                _ => {}
+            );
+            if handled {
+                continue;
+            }
+        }
+        let (head, rest) = std::mem::take(&mut dst).split_at_mut(k);
+        dec.packed(head, &mut |v| v, &mut buf);
+        dec.index += k;
+        dec.left -= k;
+        dst = rest;
+    }
+    Ok(())
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn prefix_step_u64x4_avx2(
+    raw: std::arch::x86_64::__m256i,
+    min_v: std::arch::x86_64::__m256i,
+    carry: &mut std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::{
+        _mm256_add_epi64, _mm256_permute2x128_si256, _mm256_permute4x64_epi64, _mm256_slli_si256,
+        _mm256_unpackhi_epi64,
+    };
+    let d = _mm256_add_epi64(raw, min_v);
+    let s1 = _mm256_add_epi64(d, _mm256_slli_si256::<8>(d));
+    let lo_sum = _mm256_unpackhi_epi64(s1, s1);
+    let cross = _mm256_permute2x128_si256::<0x08>(lo_sum, lo_sum);
+    let prefix = _mm256_add_epi64(s1, cross);
+    let vals = _mm256_add_epi64(prefix, *carry);
+    let total = _mm256_permute4x64_epi64::<0xFF>(prefix);
+    *carry = _mm256_add_epi64(*carry, total);
+    vals
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn fused_unpack_prefix_i64_narrow_avx2<const W: usize>(
+    src: *const u8,
+    groups8: usize,
+    min: u64,
+    last: u64,
+    dst: *mut i64,
+) -> u64 {
+    use std::arch::x86_64::{
+        _mm_cvtsi128_si64, _mm256_castsi256_si128, _mm256_cvtepu32_epi64, _mm256_extracti128_si256,
+        _mm256_set1_epi64x, _mm256_storeu_si256,
+    };
+    let min_v = _mm256_set1_epi64x(min as i64);
+    let mut carry = _mm256_set1_epi64x(last as i64);
+    // SAFETY: caller verified AVX2, `src` slack via `safe_groups8_unchecked`,
+    // and `dst` writable for `8 * groups8` `i64`s.
+    unsafe {
+        avx2::for_each8::<W>(src, groups8, |k, v| {
+            let lo = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(v));
+            let hi = _mm256_cvtepu32_epi64(_mm256_extracti128_si256::<1>(v));
+            let out_lo = prefix_step_u64x4_avx2(lo, min_v, &mut carry);
+            let out_hi = prefix_step_u64x4_avx2(hi, min_v, &mut carry);
+            _mm256_storeu_si256(dst.add(8 * k).cast(), out_lo);
+            _mm256_storeu_si256(dst.add(8 * k + 4).cast(), out_hi);
+        });
+    }
+    _mm_cvtsi128_si64(_mm256_castsi256_si128(carry)) as u64
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn fused_unpack_prefix_i64_wide_avx2<const W: usize>(
+    src: *const u8,
+    groups8: usize,
+    min: u64,
+    last: u64,
+    dst: *mut i64,
+) -> u64 {
+    use std::arch::x86_64::{
+        _mm_cvtsi128_si64, _mm256_castsi256_si128, _mm256_set1_epi64x, _mm256_storeu_si256,
+    };
+    let min_v = _mm256_set1_epi64x(min as i64);
+    let mut carry = _mm256_set1_epi64x(last as i64);
+    // SAFETY: caller verified AVX2, `src` slack via
+    // `safe_groups8_u64_unchecked`, and `dst` writable for `8 * groups8` `i64`s.
+    unsafe {
+        avx2::for_each8_u64::<W>(src, groups8, |k, lo, hi| {
+            let out_lo = prefix_step_u64x4_avx2(lo, min_v, &mut carry);
+            let out_hi = prefix_step_u64x4_avx2(hi, min_v, &mut carry);
+            _mm256_storeu_si256(dst.add(8 * k).cast(), out_lo);
+            _mm256_storeu_si256(dst.add(8 * k + 4).cast(), out_hi);
+        });
+    }
+    _mm_cvtsi128_si64(_mm256_castsi256_si128(carry)) as u64
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_i64_avx2(
+    dec: &mut DeltaBitPackDecoder<'_, i64>,
+    mut dst: &mut [MaybeUninit<i64>],
+) -> Result<()> {
+    if dec.first
+        && let Some((d, rest)) = std::mem::take(&mut dst).split_first_mut()
+    {
+        d.write(dec.last as i64);
+        dec.first = false;
+        dec.left -= 1;
+        dst = rest;
+    }
+
+    let mut buf = [0u64; CHUNK];
+    while !dst.is_empty() {
+        if dec.index == dec.miniblock_len {
+            dec.next_miniblock()?;
+        }
+        let k = dst.len().min(dec.miniblock_len - dec.index);
+        if dec.width == 0 {
+            let (head, rest) = std::mem::take(&mut dst).split_at_mut(k);
+            dec.run(head, &mut |v| v);
+            dec.index += k;
+            dec.left -= k;
+            dst = rest;
+            continue;
+        }
+        if dec.index == 0 && k >= 32 && usize::from(dec.width) <= avx2::MAX_WIDTH_U64 {
+            let full32 = (k / 32) * 32;
+            let groups8 = full32 / 8;
+            let mut handled = false;
+            with_bit_width!(
+                dec.width,
+                [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25],
+                W => {
+                    if avx2::safe_groups8_unchecked::<W>(dec.data.len(), dec.at, groups8) == groups8
+                    {
+                        let (head, rest) = std::mem::take(&mut dst).split_at_mut(full32);
+                        // SAFETY: `safe_groups8_unchecked` verified `dec.data[dec.at..]`
+                        // holds all `groups8` loads; `head` has `full32` writable slots.
+                        dec.last = unsafe {
+                            fused_unpack_prefix_i64_narrow_avx2::<W>(
+                                dec.data.as_ptr().add(dec.at),
+                                groups8,
+                                dec.min,
+                                dec.last,
+                                head.as_mut_ptr().cast(),
+                            )
+                        };
+                        dec.index += full32;
+                        dec.left -= full32;
+                        dst = rest;
+                        handled = true;
+                    }
+                },
+                _ => {
+                    with_bit_width!(
+                        dec.width,
+                        [26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57],
+                        W => {
+                            if avx2::safe_groups8_u64_unchecked::<W>(dec.data.len(), dec.at, groups8)
+                                == groups8
+                            {
+                                let (head, rest) = std::mem::take(&mut dst).split_at_mut(full32);
+                                // SAFETY: `safe_groups8_u64_unchecked` verified `dec.data[dec.at..]`
+                                // holds all `groups8` loads; `head` has `full32` writable slots.
+                                dec.last = unsafe {
+                                    fused_unpack_prefix_i64_wide_avx2::<W>(
+                                        dec.data.as_ptr().add(dec.at),
+                                        groups8,
+                                        dec.min,
+                                        dec.last,
+                                        head.as_mut_ptr().cast(),
+                                    )
+                                };
+                                dec.index += full32;
+                                dec.left -= full32;
+                                dst = rest;
+                                handled = true;
+                            }
+                        },
+                        _ => {}
+                    );
+                }
+            );
+            if handled {
+                continue;
+            }
+        }
+        let (head, rest) = std::mem::take(&mut dst).split_at_mut(k);
+        dec.packed(head, &mut |v| v, &mut buf);
+        dec.index += k;
+        dec.left -= k;
+        dst = rest;
+    }
+    Ok(())
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+fn fill_i32_neon(
+    dec: &mut DeltaBitPackDecoder<'_, i32>,
+    mut dst: &mut [MaybeUninit<i32>],
+) -> Result<()> {
+    use std::arch::aarch64::{
+        vaddq_u32, vdupq_laneq_u32, vdupq_n_u32, vextq_u32, vgetq_lane_u32, vld1q_u32, vst1q_u32,
+    };
+    if dec.first
+        && let Some((d, rest)) = std::mem::take(&mut dst).split_first_mut()
+    {
+        d.write(dec.last as i32);
+        dec.first = false;
+        dec.left -= 1;
+        dst = rest;
+    }
+
+    let mut buf = [0u32; CHUNK];
+    while !dst.is_empty() {
+        if dec.index == dec.miniblock_len {
+            dec.next_miniblock()?;
+        }
+        let k = dst.len().min(dec.miniblock_len - dec.index);
+        let (mut head, rest) = std::mem::take(&mut dst).split_at_mut(k);
+        if dec.width == 0 {
+            dec.run(head, &mut |v| v);
+        } else {
+            let bytes = dec.data.get(dec.at..).unwrap_or_default();
+            let width = dec.width;
+            let (min, mut last, mut index) = (dec.min, dec.last, dec.index);
+            // SAFETY: baseline NEON on aarch64.
+            unsafe {
+                let zero = vdupq_n_u32(0);
+                let min_v = vdupq_n_u32(min);
+                while !head.is_empty() {
+                    let skip = index % 32;
+                    let groups = (skip + head.len()).div_ceil(32).min(CHUNK / 32);
+                    let src = bytes.get(index / 32 * 4 * width as usize..);
+                    let deltas = &mut buf[..32 * groups];
+                    i32::unpack(width, src.unwrap_or_default(), deltas);
+                    let take = (32 * groups - skip).min(head.len());
+                    let (part, tail) = std::mem::take(&mut head).split_at_mut(take);
+                    let slice = &deltas[skip..skip + take];
+                    let vecs = take / 4;
+                    let mut carry = vdupq_n_u32(last);
+                    let src_ptr = slice.as_ptr();
+                    let dst_ptr = part.as_mut_ptr().cast::<u32>();
+                    for i in 0..vecs {
+                        let d = vaddq_u32(vld1q_u32(src_ptr.add(i * 4)), min_v);
+                        let s1 = vaddq_u32(d, vextq_u32::<3>(zero, d));
+                        let s2 = vaddq_u32(s1, vextq_u32::<2>(zero, s1));
+                        vst1q_u32(dst_ptr.add(i * 4), vaddq_u32(s2, carry));
+                        carry = vaddq_u32(carry, vdupq_laneq_u32::<3>(s2));
+                    }
+                    last = vgetq_lane_u32::<0>(carry);
+                    for (d, &r) in part[vecs * 4..].iter_mut().zip(&slice[vecs * 4..]) {
+                        last = last.wrapping_add(min.wrapping_add(r));
+                        d.write(last as i32);
+                    }
+                    index += take;
+                    head = tail;
+                }
+            }
+            dec.last = last;
+        }
+        dec.index += k;
+        dec.left -= k;
+        dst = rest;
+    }
+    Ok(())
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+fn fill_i64_neon(
+    dec: &mut DeltaBitPackDecoder<'_, i64>,
+    mut dst: &mut [MaybeUninit<i64>],
+) -> Result<()> {
+    use std::arch::aarch64::{
+        vaddq_u64, vdupq_laneq_u64, vdupq_n_u64, vextq_u64, vgetq_lane_u64, vld1q_u64, vst1q_u64,
+    };
+    if dec.first
+        && let Some((d, rest)) = std::mem::take(&mut dst).split_first_mut()
+    {
+        d.write(dec.last as i64);
+        dec.first = false;
+        dec.left -= 1;
+        dst = rest;
+    }
+
+    let mut buf = [0u64; CHUNK];
+    while !dst.is_empty() {
+        if dec.index == dec.miniblock_len {
+            dec.next_miniblock()?;
+        }
+        let k = dst.len().min(dec.miniblock_len - dec.index);
+        let (mut head, rest) = std::mem::take(&mut dst).split_at_mut(k);
+        if dec.width == 0 {
+            dec.run(head, &mut |v| v);
+        } else {
+            let bytes = dec.data.get(dec.at..).unwrap_or_default();
+            let width = dec.width;
+            let (min, mut last, mut index) = (dec.min, dec.last, dec.index);
+            // SAFETY: baseline NEON on aarch64.
+            unsafe {
+                let zero = vdupq_n_u64(0);
+                let min_v = vdupq_n_u64(min);
+                while !head.is_empty() {
+                    let skip = index % 32;
+                    let groups = (skip + head.len()).div_ceil(32).min(CHUNK / 32);
+                    let src = bytes.get(index / 32 * 4 * width as usize..);
+                    let deltas = &mut buf[..32 * groups];
+                    i64::unpack(width, src.unwrap_or_default(), deltas);
+                    let take = (32 * groups - skip).min(head.len());
+                    let (part, tail) = std::mem::take(&mut head).split_at_mut(take);
+                    let slice = &deltas[skip..skip + take];
+                    let vecs = take / 2;
+                    let mut carry = vdupq_n_u64(last);
+                    let src_ptr = slice.as_ptr();
+                    let dst_ptr = part.as_mut_ptr().cast::<u64>();
+                    for i in 0..vecs {
+                        let d = vaddq_u64(vld1q_u64(src_ptr.add(i * 2)), min_v);
+                        let s1 = vaddq_u64(d, vextq_u64::<1>(zero, d));
+                        vst1q_u64(dst_ptr.add(i * 2), vaddq_u64(s1, carry));
+                        carry = vaddq_u64(carry, vdupq_laneq_u64::<1>(s1));
+                    }
+                    last = vgetq_lane_u64::<0>(carry);
+                    for (d, &r) in part[vecs * 2..].iter_mut().zip(&slice[vecs * 2..]) {
+                        last = last.wrapping_add(min.wrapping_add(r));
+                        d.write(last as i64);
+                    }
+                    index += take;
+                    head = tail;
+                }
+            }
+            dec.last = last;
+        }
+        dec.index += k;
+        dec.left -= k;
+        dst = rest;
+    }
+    Ok(())
 }
 
 #[cold]
@@ -333,20 +826,39 @@ fn invalid(what: String) -> ParquetError {
 }
 
 /// Reads the ULEB128 varint at `pos` of `data`: its value and the position
-/// after it.
-#[inline]
+/// after it, with fast inline exits for 1- and 2-byte varints.
+#[inline(always)]
 fn uleb(data: &[u8], pos: usize) -> Result<(u64, usize)> {
     let bytes = data.get(pos..).unwrap_or_default();
-    let mut v = 0u64;
-    for (i, &b) in bytes.iter().take(10).enumerate() {
+    let Some(&b0) = bytes.first() else {
+        return Err(eof("the end of a varint"));
+    };
+    if b0 < 0x80 {
+        return Ok((u64::from(b0), pos + 1));
+    }
+    if let Some(&b1) = bytes.get(1)
+        && b1 < 0x80
+    {
+        return Ok((u64::from(b0 & 0x7f) | (u64::from(b1) << 7), pos + 2));
+    }
+    uleb_long(bytes, pos, u64::from(b0 & 0x7f))
+}
+
+#[inline]
+fn uleb_long(bytes: &[u8], pos: usize, mut v: u64) -> Result<(u64, usize)> {
+    let limit = bytes.len().min(10);
+    let mut i = 1;
+    while i < limit {
+        let b = bytes[i];
         // The 10th byte holds bit 63 only
         if i == 9 && b > 1 {
             return Err(invalid("varint above u64::MAX".to_string()));
         }
         v |= u64::from(b & 0x7f) << (7 * i);
-        if b & 0x80 == 0 {
+        if b < 0x80 {
             return Ok((v, pos + i + 1));
         }
+        i += 1;
     }
     match bytes.len() >= 10 {
         true => Err(invalid("varint longer than 10 bytes".to_string())),
@@ -559,7 +1071,13 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
     /// Appends the next `n` values to `out`.
     #[inline]
     pub fn decode(&mut self, n: usize, out: &mut Vec<T>) -> Result<()> {
-        self.decode_map(n, out, |v| v)
+        self.check_count(n)?;
+        reserve(out, n)?;
+        T::fill_native(self, &mut out.spare_capacity_mut()[..n])?;
+        // SAFETY: `fill_native` returned `Ok`, so it initialized the `n` values
+        // after the length, which the reserve made room for.
+        unsafe { out.set_len(out.len() + n) };
+        Ok(())
     }
 
     /// Appends `f(v)` for each of the next `n` values `v` to `out`, for the
@@ -589,7 +1107,11 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
     /// allocation.
     #[inline]
     pub fn decode_into_slice(&mut self, out: &mut [T]) -> Result<()> {
-        self.decode_map_into_slice(out, |v| v)
+        self.check_count(out.len())?;
+        // SAFETY: `fill_native` writes initialized values to `dst` and never
+        // writes uninitialized bytes back into `out`.
+        let dst = unsafe { as_uninit(out) };
+        T::fill_native(self, dst)
     }
 
     /// Decodes `f(v)` for each of the next `out.len()` values `v` directly
@@ -648,24 +1170,30 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
         Ok(())
     }
 
+    /// Parses the next block's zigzag min delta and bit-width table offset.
+    #[inline]
+    fn advance_block(&mut self, pos: usize) -> Result<()> {
+        let (min, p) = uleb(self.data, pos)?;
+        self.min = T::lane(unzigzag(min));
+        self.widths = p;
+        self.miniblock = 0;
+        self.at = p
+            .checked_add(self.miniblocks)
+            .ok_or_else(|| eof("a block"))?;
+        Ok(())
+    }
+
     /// Moves to the next miniblock, reading the header of the next block
     /// after the last miniblock of a block.
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn next_miniblock(&mut self) -> Result<()> {
-        let len = self.miniblock_len / 8 * self.width as usize;
+        let len = (self.miniblock_len / 8) * self.width as usize;
         let pos = self.at.checked_add(len).ok_or_else(|| eof("a miniblock"))?;
         if self.miniblock + 1 < self.miniblocks {
             self.miniblock += 1;
             self.at = pos;
         } else {
-            let (min, p) = uleb(self.data, pos)?;
-            self.min = T::lane(unzigzag(min));
-            self.widths = p;
-            self.miniblock = 0;
-            self.at = p
-                .checked_add(self.miniblocks)
-                .ok_or_else(|| eof("a block"))?;
+            self.advance_block(pos)?;
         }
 
         let width = self
@@ -1406,5 +1934,104 @@ pub(crate) mod tests {
             out.extend_from_slice(&buf[..take]);
         }
         assert_eq!(out, vals);
+    }
+
+    #[test]
+    fn native_decode_matches_map_across_widths_and_splits() {
+        let mut rng = StdRng::seed_from_u64(0xde17_a064);
+        let count = or_miri(600usize, 180usize);
+        let i32_shifts = or_miri(
+            &[0u32, 1, 4, 9, 16, 24, 25, 26, 31, 32][..],
+            &[0u32, 9, 25, 26, 32][..],
+        );
+        let i32_chunks = or_miri(
+            &[1usize, 17, 31, 32, 33, 127, 128, 257, 600][..],
+            &[1usize, 17, 32, 129, 180][..],
+        );
+
+        // `i32`: cover widths 0..=32 including wrapping extremes and odd splits.
+        for &shift in i32_shifts {
+            let mask = if shift == 32 {
+                u32::MAX
+            } else if shift == 0 {
+                0
+            } else {
+                (1u32 << shift) - 1
+            };
+            let mut acc = rng.random::<u32>();
+            let vals: Vec<i32> = (0..count)
+                .map(|i| {
+                    let step = if i % 160 < 40 {
+                        0
+                    } else {
+                        rng.random::<u32>() & mask
+                    };
+                    acc = acc.wrapping_add(step).wrapping_sub(mask / 2);
+                    acc as i32
+                })
+                .collect();
+            let page = encode(&vals, DeltaLayout::default_for::<i32>());
+            for &chunk in i32_chunks {
+                let mut d_nat = DeltaBitPackDecoder::<i32>::try_new(&page).unwrap();
+                let mut d_map = DeltaBitPackDecoder::<i32>::try_new(&page).unwrap();
+                let mut got = Vec::new();
+                let mut exp = Vec::new();
+                while !d_nat.is_empty() {
+                    let take = d_nat.len().min(chunk);
+                    d_nat.decode(take, &mut got).unwrap();
+                    d_map.decode_map(take, &mut exp, |v| v).unwrap();
+                }
+                assert_eq!(got, vals, "i32 shift={shift} chunk={chunk}");
+                assert_eq!(got, exp, "i32 map shift={shift} chunk={chunk}");
+            }
+        }
+
+        // `i64`: cover narrow (<=25), wide AVX2 (26..=57), and scalar (58..=64)
+        // delta widths with wrapping arithmetic across miniblock boundaries.
+        let i64_shifts = or_miri(
+            &[
+                0u32, 1, 7, 15, 24, 25, 26, 27, 31, 32, 33, 38, 45, 56, 57, 58, 63, 64,
+            ][..],
+            &[0u32, 7, 25, 26, 33, 57, 58, 64][..],
+        );
+        let i64_chunks = or_miri(
+            &[1usize, 19, 31, 32, 33, 127, 128, 257, 600][..],
+            &[1usize, 19, 32, 129, 180][..],
+        );
+        for &shift in i64_shifts {
+            let mask = if shift == 64 {
+                u64::MAX
+            } else if shift == 0 {
+                0
+            } else {
+                (1u64 << shift) - 1
+            };
+            let mut acc = rng.random::<u64>();
+            let vals: Vec<i64> = (0..count)
+                .map(|i| {
+                    let step = if i % 160 < 40 {
+                        0
+                    } else {
+                        rng.random::<u64>() & mask
+                    };
+                    acc = acc.wrapping_add(step).wrapping_sub(mask / 2);
+                    acc as i64
+                })
+                .collect();
+            let page = encode(&vals, DeltaLayout::default_for::<i64>());
+            for &chunk in i64_chunks {
+                let mut d_nat = DeltaBitPackDecoder::<i64>::try_new(&page).unwrap();
+                let mut d_map = DeltaBitPackDecoder::<i64>::try_new(&page).unwrap();
+                let mut got = Vec::new();
+                let mut exp = Vec::new();
+                while !d_nat.is_empty() {
+                    let take = d_nat.len().min(chunk);
+                    d_nat.decode(take, &mut got).unwrap();
+                    d_map.decode_map(take, &mut exp, |v| v).unwrap();
+                }
+                assert_eq!(got, vals, "i64 shift={shift} chunk={chunk}");
+                assert_eq!(got, exp, "i64 map shift={shift} chunk={chunk}");
+            }
+        }
     }
 }
