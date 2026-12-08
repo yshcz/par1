@@ -1,12 +1,19 @@
-//! Shared Arrow ↔ Parquet mapping: schema conversion, nested level
-//! computation, leaf column splitting, and dictionary/REE normalization.
+//! Arrow ↔ Parquet bridge for `par1`: schema translation, nested level
+//! mapping, zero-copy IR conversion, and the Arrow reader/writer facades.
 //!
-//! - [`schema`]: bidirectional Arrow ↔ Parquet schema conversion.
-//! - [`nested`]: definition and repetition level computation ([`Levels`]) for
-//!   nested Arrow columns.
-//! - [`leaf`]: splitting Arrow columns into leaf inputs ([`LeafColumn`]).
-//! - [`dict_input`]: Arrow `DictionaryArray` and `RunArray` normalization and
-//!   dictionary remapping caches.
+//! - [`schema`]: bidirectional Arrow ↔ Parquet schema conversion and embedded
+//!   Arrow schema hints.
+//! - [`convert`]: zero-copy conversion from decoded `par1-ir` batches into
+//!   Arrow `RecordBatch`es, with per-column buffer and dictionary identity
+//!   caching.
+//! - `reader` *(feature `reader`)*: Arrow-facing reader API
+//!   (`ParquetReader`, `FileDecoder`, `RowGroupDecoder`, and pruning helpers)
+//!   built directly over `par1-reader`.
+//! - `writer` *(feature `writer`)*: Arrow-facing Parquet writer built over
+//!   `par1-writer`.
+//! - [`nested`], [`leaf`], and [`dict_input`]: write-side definition/repetition
+//!   level computation ([`Levels`]), leaf column splitting ([`LeafColumn`]),
+//!   and `DictionaryArray` / `RunArray` normalization.
 
 pub mod convert;
 pub mod dict_input;

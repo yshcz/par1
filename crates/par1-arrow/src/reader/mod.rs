@@ -1,4 +1,16 @@
-//! Arrow-facing views over the reader's native metadata and decoder state.
+//! Arrow-facing Parquet reader facade over `par1-reader`.
+//!
+//! Separates immutable file metadata ([`ReaderMetadata`], parsed once and
+//! shared across reads) from per-read execution configured via
+//! [`FileDecoderBuilder`] (projection, pushdown [`Filter`]s, row selections,
+//! `offset`/`limit`, and batch size):
+//! - **Synchronous**: [`ParquetReader`] drives I/O and yields Arrow
+//!   `RecordBatch`es over any [`ReadAt`] source.
+//! - **Pull-driven / async-friendly**: [`FileDecoder`] + [`IoScheduler`] let
+//!   callers schedule physical reads externally and hand owned row-group bytes
+//!   to [`RowGroupDecoder`] tasks (`Send + 'static`).
+//! - **Pruning helpers**: [`pruning`] exposes Arrow-typed statistics and Bloom
+//!   filter checks ([`StatisticsConverter`], [`check_bloom_filter`]).
 
 mod decode;
 mod eval;
