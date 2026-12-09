@@ -171,14 +171,7 @@ impl RowGroupDecoder {
         let payload_page_trackers: Vec<PayloadPageTracker> = init
             .payload_page_indexes
             .into_iter()
-            .map(|(leaf, oi)| {
-                let nested_output = init.columns[..init.output_columns].iter().any(|column| {
-                    column.usage.is_output_only()
-                        && column.nested.is_some()
-                        && column.leaves.iter().any(|l| l.leaf == leaf)
-                });
-                PayloadPageTracker::new(oi, nested_output)
-            })
+            .map(|(_, oi)| PayloadPageTracker::new(oi))
             .collect();
         let chunk_bytes: u64 = init.chunks.values().map(|c| c.bytes.byte_len()).sum();
         let rows = init.selection.selected_rows().min(init.batch_size);
