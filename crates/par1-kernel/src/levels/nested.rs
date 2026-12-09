@@ -22,7 +22,7 @@ use par1_format::types::Encoding;
 use par1_ir::Offset;
 use par1_ir::bitmap::BitBufferBuilder;
 
-use crate::bitpack::unpack_into;
+use crate::bitpack::{read_u64_le, unpack_into};
 use crate::buffers::reserve;
 use crate::levels::decode::BitSink;
 use crate::levels::{LevelDecoder, count_eq, level_bit_width, mask};
@@ -147,13 +147,21 @@ impl<'a> RepDecoder<'a> {
         }
         match &mut self.inner {
             RepInner::Hybrid(decoder) => {
-                let mut block = [0u8; SKIP_BLOCK];
                 let bit_width = decoder.bit_width();
-                let exact_width = u32::from(self.max_level) == (1u32 << bit_width) - 1;
+                let max_level = self.max_level;
+                if bit_width == 1 && max_level >= 1 {
+                    return skip_rows_bw1(decoder, max_level, rows, max);
+                }
+                if bit_width == 2 && max_level >= 2 {
+                    return skip_rows_bw2(decoder, max_level, rows, max);
+                }
+
+                let mut block = [0u8; SKIP_BLOCK];
+                let exact_width = u32::from(max_level) == (1u32 << bit_width) - 1;
                 while skip.levels < max {
                     if let Some((value, len)) = decoder.peek_rle()? {
-                        if value > u32::from(self.max_level) {
-                            return Err(level_error(value, self.max_level));
+                        if value > u32::from(max_level) {
+                            return Err(level_error(value, max_level));
                         }
                         let len = len.min(max - skip.levels);
                         let k = match value {
@@ -193,15 +201,15 @@ impl<'a> RepDecoder<'a> {
                                     offset,
                                     &mut block[..len],
                                 );
-                                if top > u32::from(self.max_level) {
-                                    return Err(level_error(top, self.max_level));
+                                if top > u32::from(max_level) {
+                                    return Err(level_error(top, max_level));
                                 }
                             }
                             len
                         }
                         Run::Rle { value, len } => {
-                            if value > u32::from(self.max_level) {
-                                return Err(level_error(value, self.max_level));
+                            if value > u32::from(max_level) {
+                                return Err(level_error(value, max_level));
                             }
                             block[..len].fill(value as u8);
                             len
@@ -254,6 +262,242 @@ impl<'a> RepDecoder<'a> {
 #[cold]
 fn level_error(level: u32, max: u8) -> ParquetError {
     ParquetError::General(format!("level {level} exceeds the maximum level {max}"))
+}
+
+/// Bit index (`0..64`) of the `n`-th set bit (0-indexed) in `mask`.
+#[inline(always)]
+fn select_nth_bit_portable(mut mask: u64, mut n: usize) -> usize {
+    debug_assert!(n < mask.count_ones() as usize);
+    while n > 0 {
+        mask &= mask - 1;
+        n -= 1;
+    }
+    mask.trailing_zeros() as usize
+}
+
+/// BMI2 `pdep`-accelerated `select_nth_bit`.
+///
+/// # Safety
+/// Caller must verify BMI2 support (via `crate::cpu::has_fast_bmi2()`).
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "bmi2")]
+#[inline]
+unsafe fn select_nth_bit_bmi2(mask: u64, n: usize) -> usize {
+    debug_assert!(n < mask.count_ones() as usize);
+    std::arch::x86_64::_pdep_u64(1u64 << n, mask).trailing_zeros() as usize
+}
+
+/// Direct bit-word row skipping for `bit_width == 1` (`max_level >= 1`).
+fn skip_rows_bw1(
+    decoder: &mut HybridDecoder<'_>,
+    max_level: u8,
+    rows: usize,
+    max: usize,
+) -> Result<RowSkip> {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    let use_bmi2 = crate::cpu::has_fast_bmi2();
+    let select_bit = |mask: u64, n: usize| -> usize {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if use_bmi2 {
+            // SAFETY: `use_bmi2` verified fast BMI2 support once above.
+            return unsafe { select_nth_bit_bmi2(mask, n) };
+        }
+        select_nth_bit_portable(mask, n)
+    };
+
+    let mut skip = RowSkip {
+        levels: 0,
+        rows: 0,
+        at_row_start: false,
+    };
+    while skip.levels < max {
+        let want = max - skip.levels;
+        let Some(run) = decoder.peek_run(want)? else {
+            return Err(ParquetError::EOF(format!(
+                "expected {want} repetition levels"
+            )));
+        };
+        match run {
+            Run::Rle { value, len } => {
+                if value > u32::from(max_level) {
+                    return Err(level_error(value, max_level));
+                }
+                let k = match value {
+                    0 => len.min(rows - skip.rows),
+                    _ => len,
+                };
+                if k == 0 {
+                    skip.at_row_start = true;
+                    return Ok(skip);
+                }
+                decoder.skip(k)?;
+                skip.levels += k;
+                if value == 0 {
+                    skip.rows += k;
+                }
+            }
+            Run::BitPacked { data, offset, len } => {
+                let bytes = data.data();
+                let mut done = 0usize;
+                let mut rem = rows - skip.rows;
+                let mut bit_pos = offset;
+                while done < len {
+                    let byte_idx = bit_pos / 8;
+                    let bit_shift = bit_pos % 8;
+                    let take = (len - done).min(64 - bit_shift);
+                    let raw = if byte_idx + 8 <= bytes.len() {
+                        u64::from_le_bytes(
+                            bytes[byte_idx..byte_idx + 8]
+                                .try_into()
+                                .expect("8 bytes in bounds"),
+                        )
+                    } else {
+                        read_u64_le(bytes, byte_idx)
+                    };
+                    let word = raw >> bit_shift;
+                    let valid_mask = if take == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << take) - 1
+                    };
+                    let zeros = (!word) & valid_mask;
+                    let zc = zeros.count_ones() as usize;
+                    if zc > rem {
+                        let pos = done + select_bit(zeros, rem);
+                        decoder.skip(pos)?;
+                        skip.levels += pos;
+                        skip.rows = rows;
+                        skip.at_row_start = true;
+                        return Ok(skip);
+                    }
+                    rem -= zc;
+                    done += take;
+                    bit_pos += take;
+                }
+                decoder.skip(len)?;
+                skip.levels += len;
+                skip.rows = rows - rem;
+            }
+        }
+    }
+    Ok(skip)
+}
+
+/// Direct 2-bit SWAR row skipping for `bit_width == 2` (`max_level >= 2`).
+fn skip_rows_bw2(
+    decoder: &mut HybridDecoder<'_>,
+    max_level: u8,
+    rows: usize,
+    max: usize,
+) -> Result<RowSkip> {
+    const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
+    let exact_width = max_level >= 3;
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    let use_bmi2 = crate::cpu::has_fast_bmi2();
+    let select_bit = |mask: u64, n: usize| -> usize {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if use_bmi2 {
+            // SAFETY: `use_bmi2` verified fast BMI2 support once above.
+            return unsafe { select_nth_bit_bmi2(mask, n) };
+        }
+        select_nth_bit_portable(mask, n)
+    };
+
+    let mut skip = RowSkip {
+        levels: 0,
+        rows: 0,
+        at_row_start: false,
+    };
+    while skip.levels < max {
+        let want = max - skip.levels;
+        let Some(run) = decoder.peek_run(want)? else {
+            return Err(ParquetError::EOF(format!(
+                "expected {want} repetition levels"
+            )));
+        };
+        match run {
+            Run::Rle { value, len } => {
+                if value > u32::from(max_level) {
+                    return Err(level_error(value, max_level));
+                }
+                let k = match value {
+                    0 => len.min(rows - skip.rows),
+                    _ => len,
+                };
+                if k == 0 {
+                    skip.at_row_start = true;
+                    return Ok(skip);
+                }
+                decoder.skip(k)?;
+                skip.levels += k;
+                if value == 0 {
+                    skip.rows += k;
+                }
+            }
+            Run::BitPacked { data, offset, len } => {
+                let bytes = data.data();
+                let mut done = 0usize;
+                let mut rem = rows - skip.rows;
+                let mut bit_pos = offset * 2;
+                while done < len {
+                    let byte_idx = bit_pos / 8;
+                    let bit_shift = bit_pos % 8;
+                    let take = (len - done).min((64 - bit_shift) / 2);
+                    let raw = if byte_idx + 8 <= bytes.len() {
+                        u64::from_le_bytes(
+                            bytes[byte_idx..byte_idx + 8]
+                                .try_into()
+                                .expect("8 bytes in bounds"),
+                        )
+                    } else {
+                        read_u64_le(bytes, byte_idx)
+                    };
+                    let word = raw >> bit_shift;
+                    let valid_even = if take == 32 {
+                        EVEN_BITS
+                    } else {
+                        EVEN_BITS & ((1u64 << (2 * take)) - 1)
+                    };
+                    let bad = if exact_width {
+                        0
+                    } else {
+                        word & (word >> 1) & valid_even
+                    };
+                    let zeros = !(word | (word >> 1)) & valid_even;
+                    let zc = zeros.count_ones() as usize;
+                    if zc > rem {
+                        let bit_idx = select_bit(zeros, rem);
+                        if bad != 0 {
+                            let prefix_mask = if bit_idx == 0 {
+                                0
+                            } else {
+                                (1u64 << bit_idx) - 1
+                            };
+                            if (bad & prefix_mask) != 0 {
+                                return Err(level_error(3, max_level));
+                            }
+                        }
+                        let pos = done + (bit_idx >> 1);
+                        decoder.skip(pos)?;
+                        skip.levels += pos;
+                        skip.rows = rows;
+                        skip.at_row_start = true;
+                        return Ok(skip);
+                    }
+                    if bad != 0 {
+                        return Err(level_error(3, max_level));
+                    }
+                    rem -= zc;
+                    done += take;
+                    bit_pos += take * 2;
+                }
+                decoder.skip(len)?;
+                skip.levels += len;
+                skip.rows = rows - rem;
+            }
+        }
+    }
+    Ok(skip)
 }
 
 /// The number of `levels` at or above `v`.
@@ -1711,6 +1955,85 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn skip_rows_bw1_and_bw2_matches_reference_across_offsets_tails_and_errors() {
+        let mut rng = StdRng::seed_from_u64(0x5119_0012);
+        for max_level in [1u8, 2, 3] {
+            let bw = level_bit_width(max_level);
+            for len in [1usize, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 130, 300] {
+                let mut levels = Vec::with_capacity(len);
+                for _ in 0..len {
+                    let r = if rng.random_bool(0.25) {
+                        0
+                    } else {
+                        rng.random_range(1..=max_level)
+                    };
+                    levels.push(r);
+                }
+                let mut encoded = Vec::new();
+                crate::rle::encode_levels(&levels, bw, &mut encoded).unwrap();
+
+                // Test random multi-step skips (including unaligned bit offsets).
+                let mut dec = RepDecoder::rle(&encoded, max_level).unwrap();
+                let mut pos = 0usize;
+                while pos < len {
+                    let rem_levels = len - pos;
+                    let want_rows = rng.random_range(0..=12usize);
+                    let cap = rng.random_range(1..=rem_levels);
+                    let got = dec.skip_rows(want_rows, cap).unwrap();
+                    let slice = &levels[pos..pos + cap];
+                    match find_row_start(slice, want_rows) {
+                        Ok(found) => {
+                            assert_eq!(
+                                got,
+                                RowSkip {
+                                    levels: found,
+                                    rows: want_rows,
+                                    at_row_start: true,
+                                },
+                                "max={max_level} len={len} pos={pos} rows={want_rows} cap={cap}"
+                            );
+                            pos += found;
+                            // Consume the starting zero level so we advance past it.
+                            let mut one = Vec::new();
+                            dec.decode(1, &mut one).unwrap();
+                            assert_eq!(one, vec![0]);
+                            pos += 1;
+                        }
+                        Err(zeros) => {
+                            assert_eq!(
+                                got,
+                                RowSkip {
+                                    levels: cap,
+                                    rows: zeros,
+                                    at_row_start: false,
+                                },
+                                "max={max_level} len={len} pos={pos} rows={want_rows} cap={cap}"
+                            );
+                            pos += cap;
+                        }
+                    }
+                }
+            }
+        }
+
+        // For `bw == 2, max_level == 2`, a level of `3` before the stop point
+        // MUST return an error.
+        for bad_pos in [0usize, 1, 7, 15, 31, 32, 35] {
+            let total = bad_pos + 20;
+            let mut levels = vec![1u8; total];
+            levels[bad_pos] = 3;
+            levels[total - 1] = 0;
+            let mut encoded = Vec::new();
+            crate::rle::encode_levels(&levels, 2, &mut encoded).unwrap();
+            let mut dec = RepDecoder::rle(&encoded, 2).unwrap();
+            assert!(
+                dec.skip_rows(1, total).is_err(),
+                "expected invalid level 3 error at bad_pos={bad_pos}"
+            );
         }
     }
 }

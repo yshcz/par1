@@ -586,11 +586,98 @@ fn spread8<const W: usize>(x: u64) -> u64 {
     (x | (x << (8 - W))) & (0x0101_0101_0101_0101 * low_bits(W as u32))
 }
 
+/// Loads `W` (`1..=4`) little-endian bytes from `chunk` into the low bits of a
+/// `u64` without stack-array zeroing or slice copies.
+#[inline(always)]
+fn load_w_bytes<const W: usize>(chunk: &[u8; W]) -> u64 {
+    match W {
+        1 => u64::from(chunk[0]),
+        2 => u64::from(u16::from_le_bytes([chunk[0], chunk[1]])),
+        3 => u64::from(u16::from_le_bytes([chunk[0], chunk[1]])) | (u64::from(chunk[2]) << 16),
+        4 => u64::from(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])),
+        _ => unreachable!("W is 1..=4"),
+    }
+}
+
+/// AVX2+BMI2 32-byte-at-a-time unpacker for `u8` values of `W` (`1..=4`) bits,
+/// using 4x `_pdep_u64` and fusing `_mm256_max_epu8` when `MAX` is true.
+///
+/// # Safety
+/// Caller must verify AVX2 and fast BMI2 support (`is_x86_feature_detected!("avx2")
+/// && crate::cpu::has_fast_bmi2()`), and `src.len() >= dst.len() * W`.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2,bmi2")]
+unsafe fn unpack_bytes_avx2_bmi2<const W: usize, const MAX: bool>(
+    src: &[u8],
+    dst: &mut [[MaybeUninit<u8>; 8]],
+) -> u8 {
+    use std::arch::x86_64::{
+        _mm_extract_epi16, _mm_max_epu8, _mm_srli_si128, _mm256_extracti128_si256, _mm256_max_epu8,
+        _mm256_set_epi64x, _mm256_setzero_si256, _mm256_storeu_si256, _pdep_u64,
+    };
+
+    const { assert!(W >= 1) };
+    const { assert!(W <= 4) };
+    let pdep_mask: u64 = match W {
+        1 => 0x0101_0101_0101_0101,
+        2 => 0x0303_0303_0303_0303,
+        3 => 0x0707_0707_0707_0707,
+        4 => 0x0F0F_0F0F_0F0F_0F0F,
+        _ => unreachable!(),
+    };
+
+    let (src_chunks, _) = src.as_chunks::<W>();
+    let dst_len = dst.len();
+    let quads = dst_len / 4;
+    let mut vmax = _mm256_setzero_si256();
+    let dst_ptr = dst.as_mut_ptr();
+    for q in 0..quads {
+        let base = q * 4;
+        let w0 = _pdep_u64(load_w_bytes::<W>(&src_chunks[base]), pdep_mask);
+        let w1 = _pdep_u64(load_w_bytes::<W>(&src_chunks[base + 1]), pdep_mask);
+        let w2 = _pdep_u64(load_w_bytes::<W>(&src_chunks[base + 2]), pdep_mask);
+        let w3 = _pdep_u64(load_w_bytes::<W>(&src_chunks[base + 3]), pdep_mask);
+        let v = _mm256_set_epi64x(w3 as i64, w2 as i64, w1 as i64, w0 as i64);
+        if MAX {
+            vmax = _mm256_max_epu8(vmax, v);
+        }
+        // SAFETY: `base + 4 <= dst.len()`, so `dst_ptr.add(base)` points to 32
+        // valid bytes inside `dst` for an unaligned AVX2 store.
+        unsafe { _mm256_storeu_si256(dst_ptr.add(base).cast(), v) };
+    }
+
+    let mut top = if MAX {
+        let lo = _mm256_extracti128_si256::<0>(vmax);
+        let hi = _mm256_extracti128_si256::<1>(vmax);
+        let m16 = _mm_max_epu8(lo, hi);
+        let m8 = _mm_max_epu8(m16, _mm_srli_si128::<8>(m16));
+        let m4 = _mm_max_epu8(m8, _mm_srli_si128::<4>(m8));
+        let m2 = _mm_max_epu8(m4, _mm_srli_si128::<2>(m4));
+        let pair = _mm_extract_epi16::<0>(m2) as u16;
+        (pair as u8).max((pair >> 8) as u8)
+    } else {
+        0
+    };
+
+    for (d, chunk) in dst[quads * 4..]
+        .iter_mut()
+        .zip(&src_chunks[quads * 4..dst_len])
+    {
+        let bytes = _pdep_u64(load_w_bytes::<W>(chunk), pdep_mask).to_le_bytes();
+        if MAX {
+            for b in bytes {
+                top = top.max(b);
+            }
+        }
+        *d = bytes.map(MaybeUninit::new);
+    }
+    top
+}
+
 /// [`unpack_uninit_w`] of `u8` values of `W` (1 to 4) bits, 8 at a time:
-/// each group of 8 values, the `W` bytes from a multiple of 8 on, is spread
-/// to the bytes of a word with portable 64-bit shifts and masks ([`spread8`]).
-/// Short runs of levels are common, so the groups the values start and end
-/// within go through it too.
+/// uses a runtime-dispatched AVX2+BMI2 32-byte path on x86_64 and a
+/// bounds-check-hoisted portable 64-bit `spread8` path elsewhere, fusing
+/// `MAX` tracking into the single unpack pass.
 #[inline(always)]
 fn unpack_bytes_w<const W: usize, const MAX: bool>(
     data: &[u8],
@@ -611,12 +698,16 @@ fn unpack_bytes_w<const W: usize, const MAX: bool>(
         };
         spread8::<W>(x).to_le_bytes()
     };
+    let mut top = 0u8;
     let skip = offset % 8;
     let head = ((8 - skip) % 8).min(out.len());
     let (head_out, rest) = out.split_at_mut(head);
     let mut g = offset / 8;
     if head > 0 {
         for (d, &v) in head_out.iter_mut().zip(&group(g)[skip..]) {
+            if MAX {
+                top = top.max(v);
+            }
             d.write(v);
         }
         g += 1;
@@ -625,34 +716,62 @@ fn unpack_bytes_w<const W: usize, const MAX: bool>(
     let full_groups = (data.len() / W).saturating_sub(g).min(body.len());
     if full_groups > 0 {
         let src = &data[g * W..(g + full_groups) * W];
-        for (dst, chunk) in body[..full_groups].iter_mut().zip(src.as_chunks::<W>().0) {
-            let mut x = [0u8; 8];
-            x[..W].copy_from_slice(chunk);
-            *dst = spread8::<W>(u64::from_le_bytes(x))
-                .to_le_bytes()
-                .map(MaybeUninit::new);
+        let body_full = &mut body[..full_groups];
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        let used_simd = if full_groups >= 4
+            && std::is_x86_feature_detected!("avx2")
+            && crate::cpu::has_fast_bmi2()
+        {
+            // SAFETY: AVX2 and fast BMI2 checked above; `src.len() == full_groups * W`.
+            let simd_top = unsafe { unpack_bytes_avx2_bmi2::<W, MAX>(src, body_full) };
+            if MAX {
+                top = top.max(simd_top);
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+        let used_simd = false;
+
+        if !used_simd {
+            let mut max8 = [0u8; 8];
+            for (dst, chunk) in body_full.iter_mut().zip(src.as_chunks::<W>().0) {
+                let bytes = spread8::<W>(load_w_bytes::<W>(chunk)).to_le_bytes();
+                if MAX {
+                    for (m, &b) in max8.iter_mut().zip(&bytes) {
+                        *m = (*m).max(b);
+                    }
+                }
+                *dst = bytes.map(MaybeUninit::new);
+            }
+            if MAX {
+                for b in max8 {
+                    top = top.max(b);
+                }
+            }
         }
         g += full_groups;
     }
     for dst in &mut body[full_groups..] {
-        // One store of the 8 bytes
-        *dst = group(g).map(MaybeUninit::new);
+        let bytes = group(g);
+        if MAX {
+            for b in bytes {
+                top = top.max(b);
+            }
+        }
+        *dst = bytes.map(MaybeUninit::new);
         g += 1;
     }
     if !tail.is_empty() {
         for (d, v) in tail.iter_mut().zip(group(g)) {
+            if MAX {
+                top = top.max(v);
+            }
             d.write(v);
         }
     }
-    if !MAX {
-        return 0;
-    }
-    let mut top = 0u8;
-    for d in &*out {
-        // SAFETY: every element of `out` was written above
-        top = top.max(unsafe { d.assume_init() });
-    }
-    top.into()
+    if MAX { top.into() } else { 0 }
 }
 
 /// [`Lane::unpack_uninit`] at a bit width known at compile time.
@@ -1564,6 +1683,36 @@ mod tests {
             let mut out = Vec::new();
             unpack(13, &packed, 0, n, &mut out).unwrap();
             assert_eq!(out, values);
+        }
+    }
+
+    #[test]
+    fn unpack_u8_w1_to_4_matches_reference_across_offsets_lengths_and_max() {
+        let mut rng = StdRng::seed_from_u64(0x0804_B175);
+        for w in 1u8..=4 {
+            for offset in 0usize..8 {
+                for len in [
+                    0usize, 1, 2, 7, 8, 9, 15, 16, 24, 31, 32, 33, 40, 63, 64, 65, 96, 127, 128,
+                    131, 259,
+                ] {
+                    let bytes_needed = ((offset + len) * w as usize).div_ceil(8);
+                    let data = random_bytes(&mut rng, bytes_needed);
+                    let want: Vec<u8> = (0..len)
+                        .map(|i| reference(&data, w, offset + i) as u8)
+                        .collect();
+                    let want_max = u32::from(want.iter().copied().max().unwrap_or(0));
+
+                    let mut out_no_max = vec![0xAAu8; len];
+                    let ret_no_max = unpack_into::<u8, false>(w, &data, offset, &mut out_no_max);
+                    assert_eq!(ret_no_max, 0);
+                    assert_eq!(out_no_max, want, "no-max w={w} off={offset} len={len}");
+
+                    let mut out_max = vec![0xAAu8; len];
+                    let ret_max = unpack_into::<u8, true>(w, &data, offset, &mut out_max);
+                    assert_eq!(ret_max, want_max, "max w={w} off={offset} len={len}");
+                    assert_eq!(out_max, want, "max-out w={w} off={offset} len={len}");
+                }
+            }
         }
     }
 }
