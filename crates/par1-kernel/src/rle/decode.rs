@@ -502,6 +502,46 @@ impl<'a> HybridDecoder<'a> {
         Ok((self.rle_left > 0).then_some((self.rle_value, self.rle_left)))
     }
 
+    /// Peeks the next run of at most `max` values without consuming it.
+    pub fn peek_run(&mut self, max: usize) -> Result<Option<Run<'a>>> {
+        if max == 0 {
+            return Err(ParquetError::InvalidInput(
+                "peek run of at most 0 values".to_string(),
+            ));
+        }
+
+        while self.rle_left == 0 && self.packed_left == 0 {
+            if !self.load_run()? {
+                return Ok(None);
+            }
+        }
+
+        if self.rle_left > 0 {
+            let len = max.min(self.rle_left);
+            return Ok(Some(Run::Rle {
+                value: self.rle_value,
+                len,
+            }));
+        }
+
+        let len = max.min(self.packed_left);
+        let w = self.bit_width as usize;
+        let pos = self.packed_pos;
+        let start = pos / 8 * w;
+        let end = ((pos + len) * w).div_ceil(8);
+        if end > self.packed.len() {
+            return Err(eof("a bit-packed run ends"));
+        }
+
+        let stream = &self.packed_stream[start..];
+        let data = BitPackedSlice::from_stream(stream, end - start);
+        Ok(Some(Run::BitPacked {
+            data,
+            offset: pos % 8,
+            len,
+        }))
+    }
+
     /// Appends the next `n` values to `out`; fails if the stream holds fewer.
     pub fn decode(&mut self, n: usize, out: &mut Vec<u32>) -> Result<()> {
         self.decode_vec::<u32, false>(n, out, |_| Ok(()))

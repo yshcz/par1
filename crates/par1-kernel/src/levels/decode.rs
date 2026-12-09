@@ -279,6 +279,16 @@ impl<'a> LevelDecoder<'a> {
     /// Consumes the next `n` levels and returns how many equal the maximum level:
     /// for definition levels, the number of values they hold.
     pub fn count_max(&mut self, n: usize) -> Result<usize> {
+        let max = self.max_level;
+        if let Inner::Hybrid(decoder) = &mut self.inner {
+            let bw = decoder.bit_width();
+            if bw == 2 && (1..=3).contains(&max) {
+                return count_max_bw2(decoder, max, n);
+            }
+            if bw == 3 && (4..=7).contains(&max) {
+                return count_max_bw3(decoder, max, n);
+            }
+        }
         let mut count = 0;
         self.for_each_piece(n, |piece| {
             count += match piece {
@@ -526,6 +536,171 @@ fn unpack_msb(data: &[u8], bit_width: u8, pos: usize, dst: &mut [MaybeUninit<u8>
 #[inline]
 fn validity_word(block: &[u8; BLOCK], k: usize, max: u8) -> u64 {
     mask::eq(block, max) & low_bits(k as u32)
+}
+
+/// Direct safe SWAR + `POPCNT` `count_max` for `bit_width == 2` (`max` in `1..=3`),
+/// validating `<= max` and counting `== max` 32 levels at a time without
+/// unpacking to `[u8; 64]`.
+fn count_max_bw2(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
+    const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
+    let mut left = n;
+    let mut count = 0usize;
+    while left > 0 {
+        let Some(run) = decoder.next_run(left)? else {
+            return Err(eof(left));
+        };
+        match run {
+            Run::Rle { value, len } => {
+                if value > u32::from(max) {
+                    return Err(level_error(value, max));
+                }
+                if value == u32::from(max) {
+                    count += len;
+                }
+            }
+            Run::BitPacked { data, offset, len } => {
+                let bytes = data.data();
+                let mut done = 0usize;
+                let mut bit_pos = offset * 2;
+                while done < len {
+                    let byte_idx = bit_pos / 8;
+                    let bit_shift = bit_pos % 8;
+                    let take = (len - done).min((64 - bit_shift) / 2);
+                    let raw = if byte_idx + 8 <= bytes.len() {
+                        u64::from_le_bytes(
+                            bytes[byte_idx..byte_idx + 8]
+                                .try_into()
+                                .expect("8 bytes in bounds"),
+                        )
+                    } else {
+                        read_u64_le(bytes, byte_idx)
+                    };
+                    let word = raw >> bit_shift;
+                    let valid_even = if take == 32 {
+                        EVEN_BITS
+                    } else {
+                        EVEN_BITS & ((1u64 << (2 * take)) - 1)
+                    };
+                    let lo = word & valid_even;
+                    let hi = (word >> 1) & valid_even;
+                    match max {
+                        3 => {
+                            count += (lo & hi).count_ones() as usize;
+                        }
+                        2 => {
+                            if (lo & hi) != 0 {
+                                return Err(level_error(3, 2));
+                            }
+                            count += hi.count_ones() as usize;
+                        }
+                        1 => {
+                            if hi != 0 {
+                                let bad = if (lo & hi) != 0 { 3 } else { 2 };
+                                return Err(level_error(bad, 1));
+                            }
+                            count += lo.count_ones() as usize;
+                        }
+                        _ => unreachable!("max is 1..=3"),
+                    }
+                    done += take;
+                    bit_pos += take * 2;
+                }
+            }
+        }
+        left -= run.len();
+    }
+    Ok(count)
+}
+
+/// Direct safe SWAR + `POPCNT` `count_max` for `bit_width == 3` (`max` in `4..=7`),
+/// validating `<= max` and counting `== max` 16 levels (48 bits) at a time
+/// without unpacking to `[u8; 64]`.
+fn count_max_bw3(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
+    // Low bit of each of the 16 3-bit lanes in bits `0..48` (`0, 3, 6, ..., 45`).
+    const LANE0: u64 = 0x0000_2492_4924_9249;
+    let mut left = n;
+    let mut count = 0usize;
+    while left > 0 {
+        let Some(run) = decoder.next_run(left)? else {
+            return Err(eof(left));
+        };
+        match run {
+            Run::Rle { value, len } => {
+                if value > u32::from(max) {
+                    return Err(level_error(value, max));
+                }
+                if value == u32::from(max) {
+                    count += len;
+                }
+            }
+            Run::BitPacked { data, offset, len } => {
+                let bytes = data.data();
+                let mut done = 0usize;
+                let mut bit_pos = offset * 3;
+                while done < len {
+                    let byte_idx = bit_pos / 8;
+                    let bit_shift = bit_pos % 8;
+                    // `bit_shift <= 7`, so `bit_shift + 48 <= 55 <= 64`: one
+                    // `u64` load always covers all 16 full 3-bit lanes.
+                    let take = (len - done).min(16);
+                    let raw = if byte_idx + 8 <= bytes.len() {
+                        u64::from_le_bytes(
+                            bytes[byte_idx..byte_idx + 8]
+                                .try_into()
+                                .expect("8 bytes in bounds"),
+                        )
+                    } else {
+                        read_u64_le(bytes, byte_idx)
+                    };
+                    let word = raw >> bit_shift;
+                    let lane_mask = if take == 16 {
+                        LANE0
+                    } else {
+                        LANE0 & ((1u64 << (3 * take)) - 1)
+                    };
+                    let b0 = word & lane_mask;
+                    let b1 = (word >> 1) & lane_mask;
+                    let b2 = (word >> 2) & lane_mask;
+                    match max {
+                        7 => {
+                            count += (b2 & b1 & b0).count_ones() as usize;
+                        }
+                        6 => {
+                            if (b2 & b1 & b0) != 0 {
+                                return Err(level_error(7, 6));
+                            }
+                            count += (b2 & b1).count_ones() as usize;
+                        }
+                        5 => {
+                            if (b2 & b1) != 0 {
+                                let bad = if (b2 & b1 & b0) != 0 { 7 } else { 6 };
+                                return Err(level_error(bad, 5));
+                            }
+                            count += (b2 & b0).count_ones() as usize;
+                        }
+                        4 => {
+                            if (b2 & (b1 | b0)) != 0 {
+                                let bad = if (b2 & b1 & b0) != 0 {
+                                    7
+                                } else if (b2 & b1) != 0 {
+                                    6
+                                } else {
+                                    5
+                                };
+                                return Err(level_error(bad, 4));
+                            }
+                            count += b2.count_ones() as usize;
+                        }
+                        _ => unreachable!("max is 4..=7"),
+                    }
+                    done += take;
+                    bit_pos += take * 3;
+                }
+            }
+        }
+        left -= run.len();
+    }
+    Ok(count)
 }
 
 #[cfg(test)]
@@ -1131,6 +1306,55 @@ mod tests {
                     .decode_validity(n, &mut BitBufferBuilder::new(0));
                 let _ = dec.skip_max_runs(n);
                 let _ = dec.skip(n);
+            }
+        }
+    }
+
+    #[test]
+    fn count_max_swar_bw2_and_bw3_matches_decode_and_rejects_out_of_range() {
+        let mut rng = StdRng::seed_from_u64(0xC007_0023);
+        for max in 1u8..=7 {
+            let bw = level_bit_width(max);
+            for len in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 257] {
+                let levels = gen_levels(&mut rng, len, max);
+                let mut block = Vec::new();
+                encode_levels(&levels, bw, &mut block).unwrap();
+                let mut dec = LevelDecoder::rle(&block, max).unwrap();
+                let mut ref_dec = LevelDecoder::rle(&block, max).unwrap();
+                // Consume in unaligned chunk steps to exercise every bit offset.
+                let mut pos = 0usize;
+                while pos < len {
+                    let step = rng.random_range(1..=23).min(len - pos);
+                    let got = dec.count_max(step).unwrap();
+                    let mut decoded = Vec::new();
+                    ref_dec.decode(step, &mut decoded).unwrap();
+                    let want = count_eq(&decoded, max);
+                    assert_eq!(
+                        got, want,
+                        "max={max} bw={bw} len={len} pos={pos} step={step}"
+                    );
+                    pos += step;
+                }
+            }
+
+            // Inject an out-of-range level when `max < (1 << bw) - 1`.
+            let max_code = (1u8 << bw) - 1;
+            if max < max_code {
+                for bad_pos in [0usize, 1, 7, 15, 16, 31, 32, 47] {
+                    let total = bad_pos + 19;
+                    let mut levels = vec![0u8; total];
+                    for (i, l) in levels.iter_mut().enumerate() {
+                        *l = (i as u8) % (max + 1);
+                    }
+                    levels[bad_pos] = max + 1;
+                    let mut block = Vec::new();
+                    encode_levels(&levels, bw, &mut block).unwrap();
+                    let mut dec = LevelDecoder::rle(&block, max).unwrap();
+                    assert!(
+                        dec.count_max(total).is_err(),
+                        "expected out-of-range error for max={max} bw={bw} bad_pos={bad_pos}"
+                    );
+                }
             }
         }
     }
