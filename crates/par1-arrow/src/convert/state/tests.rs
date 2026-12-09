@@ -358,3 +358,197 @@ fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition(
     let wrong_col = IrColumn::new(C::Int32(Values::Owned(vec![1])), 0, 1, None).unwrap();
     assert!(dec_conv.convert(wrong_col).is_err());
 }
+
+#[test]
+fn nested_column_plan_reuses_per_leaf_shared_buf_cache_across_batches() {
+    use arrow_array::{FixedSizeListArray, MapArray, StringViewArray, UInt8Array};
+    use bytes::Bytes;
+    use par1_kernel::plain::decode_bytes::view_of;
+
+    let make_tracked = |data: Vec<u8>| {
+        let backing = Arc::new(data);
+        let weak = Arc::downgrade(&backing);
+        struct ArcVec(Arc<Vec<u8>>);
+        impl AsRef<[u8]> for ArcVec {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        (Bytes::from_owner(ArcVec(backing)), weak)
+    };
+
+    let (page_k, weak_k) = make_tracked(b"key_long_enough_0_key_long_enough_1".to_vec());
+    let (page_v, weak_v) = make_tracked(b"val_long_enough_0_val_long_enough_1".to_vec());
+    let (page_p, weak_p) = make_tracked(b"prim_page_payload_0123456789abcdef".to_vec());
+    let (page_f, weak_f) = make_tracked(b"fsl_long_enough_0_fsl_long_enough_1".to_vec());
+
+    let map_entries = Field::new(
+        "entries",
+        I::Struct(vec![
+            Field::new("key", I::Utf8View, false),
+            Field::new("value", I::Utf8View, true),
+        ]),
+        false,
+    );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "nested_struct",
+            I::Struct(vec![
+                Field::new("m", I::Map(Box::new(map_entries), false), true),
+                Field::new(
+                    "lst",
+                    I::List(Box::new(Field::new("item", I::UInt8, false))),
+                    true,
+                ),
+            ]),
+            true,
+        ),
+        Field::new(
+            "fsl",
+            I::FixedSizeList(Box::new(Field::new("item", I::Utf8View, true)), 1),
+            true,
+        ),
+    ]));
+    let mut converter = ArrowBatchConverter::try_new(Arc::clone(&schema)).unwrap();
+
+    let make_view_col = |bytes: &Bytes, start: usize, len: usize| {
+        let view = view_of(&bytes[start..start + len], 0, start as u32);
+        IrColumn::new(
+            C::View {
+                views: Values::Owned(vec![view]),
+                buffers: vec![Values::Shared(SharedBuffer::from(bytes.clone()))],
+            },
+            0,
+            1,
+            None,
+        )
+        .unwrap()
+    };
+
+    let make_batch = |pk: &Bytes, pv: &Bytes, pp: &Bytes, pf: &Bytes, off: usize| {
+        let keys = make_view_col(pk, off, 17);
+        let vals = make_view_col(pv, off, 17);
+        let entries = IrColumn::new(C::Struct(vec![keys, vals]), 0, 1, None).unwrap();
+        let map = IrColumn::new(
+            C::List {
+                offsets: Offsets::I32(Values::Owned(vec![0, 1])),
+                sizes: None,
+                child: Box::new(entries),
+            },
+            0,
+            1,
+            None,
+        )
+        .unwrap();
+        let prim_child = IrColumn::new(
+            C::UInt8(Values::Shared(
+                SharedBuffer::from(pp.clone()).slice(off..off + 2),
+            )),
+            0,
+            2,
+            None,
+        )
+        .unwrap();
+        let lst = IrColumn::new(
+            C::List {
+                offsets: Offsets::I32(Values::Owned(vec![0, 2])),
+                sizes: None,
+                child: Box::new(prim_child),
+            },
+            0,
+            1,
+            None,
+        )
+        .unwrap();
+        let st = IrColumn::new(C::Struct(vec![map, lst]), 0, 1, None).unwrap();
+        let fsl_child = make_view_col(pf, off, 17);
+        let fsl = IrColumn::new(
+            C::FixedSizeList {
+                size: 1,
+                child: Box::new(fsl_child),
+            },
+            0,
+            1,
+            None,
+        )
+        .unwrap();
+        IrBatch::new(Arc::clone(&schema), vec![st, fsl], 1).unwrap()
+    };
+
+    let b1 = make_batch(&page_k, &page_v, &page_p, &page_f, 0);
+    let r1 = converter.convert(b1).unwrap();
+    let b2 = make_batch(&page_k, &page_v, &page_p, &page_f, 18);
+    // SAFETY: valid test batch matching `schema`.
+    let r2 = unsafe { converter.convert_trusted(b2) }.unwrap();
+
+    let extract = |batch: &RecordBatch| {
+        let st = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        let map = st.column(0).as_any().downcast_ref::<MapArray>().unwrap();
+        let keys = map
+            .keys()
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        let vals = map
+            .values()
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        let lst = st.column(1).as_any().downcast_ref::<ListArray>().unwrap();
+        let prims = lst.values().as_any().downcast_ref::<UInt8Array>().unwrap();
+        let fsl = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        let fsl_v = fsl
+            .values()
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        (
+            keys.data_buffers()[0].clone(),
+            vals.data_buffers()[0].clone(),
+            prims.values().inner().as_ptr() as usize,
+            fsl_v.data_buffers()[0].clone(),
+            keys.value(0).to_owned(),
+            vals.value(0).to_owned(),
+            fsl_v.value(0).to_owned(),
+        )
+    };
+    let (k1, v1, p1, f1, ks1, vs1, fs1) = extract(&r1);
+    let (k2, v2, p2, f2, ks2, vs2, fs2) = extract(&r2);
+    assert_eq!(ks1, "key_long_enough_0");
+    assert_eq!(ks2, "key_long_enough_1");
+    assert_eq!(vs1, "val_long_enough_0");
+    assert_eq!(vs2, "val_long_enough_1");
+    assert_eq!(fs1, "fsl_long_enough_0");
+    assert_eq!(fs2, "fsl_long_enough_1");
+    assert!(k1.ptr_eq(&k2), "nested map key buffer must hit cache");
+    assert!(v1.ptr_eq(&v2), "nested map value buffer must hit cache");
+    assert_eq!(p2 - p1, 18, "nested list primitive slice must hit cache");
+    assert!(
+        f1.ptr_eq(&f2),
+        "nested fixed-size list buffer must hit cache"
+    );
+
+    drop((
+        k1, v1, f1, k2, v2, f2, r1, r2, page_k, page_v, page_p, page_f,
+    ));
+    assert!(weak_k.upgrade().is_some());
+    assert!(weak_v.upgrade().is_some());
+    assert!(weak_p.upgrade().is_some());
+    assert!(weak_f.upgrade().is_some());
+
+    let fresh = Bytes::from_static(b"fresh_page_payload_that_evicts_old_buffers");
+    let b3 = make_batch(&fresh, &fresh, &fresh, &fresh, 0);
+    let _r3 = converter.convert(b3).unwrap();
+    assert!(weak_k.upgrade().is_none());
+    assert!(weak_v.upgrade().is_none());
+    assert!(weak_p.upgrade().is_none());
+    assert!(weak_f.upgrade().is_none());
+}
