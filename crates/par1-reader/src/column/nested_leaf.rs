@@ -37,7 +37,9 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::IrColumn;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_kernel::levels::nested::{RepDecoder, SlotLevels, check_nesting, count_ge, slot_bits};
+use par1_kernel::levels::nested::{
+    RepDecoder, SlotLevels, check_nesting_bounded, count_ge, slot_bits,
+};
 use par1_kernel::levels::{LevelDecoder, count_eq, mask};
 
 use super::page::{DataHeader, DataKind, PageMetrics, Pages, PinnedPage, SparsePage, v2_levels};
@@ -1121,7 +1123,7 @@ impl NestedLeaf {
             return Err(not_a_row_start(first));
         }
         *fresh = false;
-        check_nesting(def, rep, &shape.list_defs, *prev_def)?;
+        check_nesting_bounded(def, rep, &shape.list_defs, *prev_def)?;
         *prev_def = def.last().copied().unwrap_or(*prev_def);
         page.levels_left -= k;
         page.buffered += k;

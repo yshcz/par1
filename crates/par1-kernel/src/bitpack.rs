@@ -528,7 +528,6 @@ fn unpack_u8_uninit_max(
     offset: usize,
     out: &mut [MaybeUninit<u8>],
 ) -> u32 {
-    #[cfg(target_arch = "x86_64")]
     if (1..=4).contains(&bit_width) {
         return with_bit_width!(
             bit_width,
@@ -556,7 +555,6 @@ fn unpack_u8_uninit_nomax(
     offset: usize,
     out: &mut [MaybeUninit<u8>],
 ) -> u32 {
-    #[cfg(target_arch = "x86_64")]
     if (1..=4).contains(&bit_width) {
         return with_bit_width!(
             bit_width,
@@ -580,7 +578,6 @@ fn unpack_u8_uninit_nomax(
 /// The 8 values of `W` (1 to 4) bits of the low `8 * W` bits of `x`, one
 /// per byte, the first the lowest: each step halves the groups of values
 /// and moves the upper half up.
-#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn spread8<const W: usize>(x: u64) -> u64 {
     let mut x = x;
@@ -591,11 +588,9 @@ fn spread8<const W: usize>(x: u64) -> u64 {
 
 /// [`unpack_uninit_w`] of `u8` values of `W` (1 to 4) bits, 8 at a time:
 /// each group of 8 values, the `W` bytes from a multiple of 8 on, is spread
-/// to the bytes of a word with shifts and masks ([`spread8`]), which on
-/// x86_64 costs a fraction of unpacking them one by one. Short runs of
-/// levels are common, so the groups the values start and end within go
-/// through it too.
-#[cfg(target_arch = "x86_64")]
+/// to the bytes of a word with portable 64-bit shifts and masks ([`spread8`]).
+/// Short runs of levels are common, so the groups the values start and end
+/// within go through it too.
 #[inline(always)]
 fn unpack_bytes_w<const W: usize, const MAX: bool>(
     data: &[u8],
@@ -627,7 +622,19 @@ fn unpack_bytes_w<const W: usize, const MAX: bool>(
         g += 1;
     }
     let (body, tail) = rest.as_chunks_mut::<8>();
-    for dst in body {
+    let full_groups = (data.len() / W).saturating_sub(g).min(body.len());
+    if full_groups > 0 {
+        let src = &data[g * W..(g + full_groups) * W];
+        for (dst, chunk) in body[..full_groups].iter_mut().zip(src.as_chunks::<W>().0) {
+            let mut x = [0u8; 8];
+            x[..W].copy_from_slice(chunk);
+            *dst = spread8::<W>(u64::from_le_bytes(x))
+                .to_le_bytes()
+                .map(MaybeUninit::new);
+        }
+        g += full_groups;
+    }
+    for dst in &mut body[full_groups..] {
         // One store of the 8 bytes
         *dst = group(g).map(MaybeUninit::new);
         g += 1;
