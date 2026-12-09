@@ -102,9 +102,10 @@ impl FlatLeaf {
                 values: decoder,
                 scratch,
                 batch,
-                nullable,
+                max_def,
                 ..
             } = self;
+            let nullable = *max_def > 0;
             let page = page.as_mut().expect("caller guarantees Decompressing");
             let rows_left = page.rows_left();
             let PageStage::Decompressing {
@@ -125,7 +126,7 @@ impl FlatLeaf {
 
             match demand.mask {
                 PageMask::All => {
-                    let valid = if *nullable {
+                    let valid = if nullable {
                         scratch.truncate(0);
                         let nulls = levels.decoder_mut().decode_validity(k, scratch)?;
                         (nulls > 0).then(|| scratch.as_slice())
@@ -215,7 +216,7 @@ impl FlatLeaf {
                 } => {
                     let eval_rows = demand.active_rows();
                     debug_assert_eq!(eval_rows, active_sel.len());
-                    let valid = if *nullable {
+                    let valid = if nullable {
                         scratch.truncate(0);
                         let nulls = levels.decoder_mut().decode_validity(eval_rows, scratch)?;
                         (nulls > 0).then(|| scratch.as_slice())
@@ -293,9 +294,10 @@ impl FlatLeaf {
                 values: decoder,
                 scratch,
                 batch,
-                nullable,
+                max_def,
                 ..
             } = self;
+            let nullable = *max_def > 0;
             let page = page.as_mut().expect("materialized above");
             let page_total_rows = page.total_rows;
             let page_rows_left = page.rows_left();
@@ -318,7 +320,7 @@ impl FlatLeaf {
             }
 
             let eval_rows = demand.active_rows();
-            let valid = if *nullable {
+            let valid = if nullable {
                 scratch.truncate(0);
                 let nulls = decoders.levels.decode_validity(eval_rows, scratch)?;
                 (nulls > 0).then(|| scratch.as_slice())

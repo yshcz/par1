@@ -367,9 +367,10 @@ impl FlatLeaf {
                 values: decoder,
                 scratch,
                 batch,
-                nullable,
+                max_def,
                 ..
             } = self;
+            let nullable = *max_def > 0;
             let page = page.as_mut().expect("caller guarantees Decompressing");
             let PageStage::Decompressing {
                 stream,
@@ -385,7 +386,7 @@ impl FlatLeaf {
             let tile_step = stream.preferred_tile_bytes().max(32 << 10);
             let lead_vals = if lead == 0 {
                 0
-            } else if *nullable {
+            } else if nullable {
                 levels.decoder_mut().count_max(lead)?
             } else {
                 lead
@@ -403,7 +404,7 @@ impl FlatLeaf {
             );
             let mut source = StreamSource::new(pages, stream, tile_step);
             select_plain_views_direct_pack_from(
-                *nullable,
+                nullable,
                 levels.decoder_mut(),
                 &mut source,
                 val_pos,
@@ -414,7 +415,7 @@ impl FlatLeaf {
                 est,
             )?;
             if trail_rows > 0 && !is_page_tail {
-                let trail_vals = if *nullable {
+                let trail_vals = if nullable {
                     levels.decoder_mut().count_max(trail_rows)?
                 } else {
                     trail_rows
@@ -633,7 +634,7 @@ impl FlatLeaf {
                         values: decoder,
                         scratch,
                         batch,
-                        nullable,
+                        max_def,
                         ..
                     } = self;
                     let page = page.as_mut().expect("materialized above");
@@ -642,7 +643,7 @@ impl FlatLeaf {
                         decoder.as_mut(),
                         scratch,
                         batch,
-                        *nullable,
+                        *max_def > 0,
                         active_span,
                         runs,
                         pack_mode,
@@ -684,7 +685,7 @@ impl FlatLeaf {
                     scratch,
                     scratch_keys,
                     batch,
-                    nullable,
+                    max_def,
                     ..
                 } = self;
                 let page = page.as_mut().expect("materialized above");
@@ -699,7 +700,7 @@ impl FlatLeaf {
                     pack_mode,
                 };
                 let mut select_ctx = SelectCtx {
-                    nullable: *nullable,
+                    nullable: *max_def > 0,
                     levels: &mut decoders.levels,
                     page: &page_ctx,
                     sel: &page_mask,

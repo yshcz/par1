@@ -330,9 +330,10 @@ impl FileDecoderBuilder {
         Ok((columns, output_columns, bindings))
     }
 
-    /// Finds an existing [`BoundColumn`] that already contains `target_leaf`
-    /// (flat or nested inside `Struct` ancestors), or appends a minimal
-    /// filter-only [`BoundColumn`] for `target_leaf`.
+    /// Finds an existing flat [`BoundColumn`] for `target_leaf`, or appends a
+    /// decoupled flat filter-only [`BoundColumn`] when `target_leaf` is a
+    /// `max_rep == 0` leaf inside a `Struct` hierarchy (falling back to the
+    /// enclosing `Struct` only if `def_level > u8::MAX`).
     fn bind_single_leaf(
         &self,
         target_leaf: usize,
@@ -340,9 +341,29 @@ impl FileDecoderBuilder {
         columns: &mut Vec<BoundColumn>,
         col_fields: &mut Vec<ParquetField>,
     ) -> Result<FilterBinding> {
+        for (idx, col) in columns.iter_mut().enumerate() {
+            if col.nested.is_none() && col.leaves.len() == 1 && col.leaves[0].leaf == target_leaf {
+                col.usage = col.usage.union(ColumnUsage::FILTER);
+                return Ok(FilterBinding::Single {
+                    col_idx: idx,
+                    struct_path: Vec::new(),
+                });
+            }
+        }
+
         for (idx, field) in col_fields.iter().enumerate() {
             let mut path = Vec::new();
-            if find_struct_leaf(field, target_leaf, &mut path) {
+            if let Some(leaf_field) = find_struct_leaf_field(field, target_leaf, &mut path) {
+                if leaf_field.rep_level() == 0 && u8::try_from(leaf_field.def_level()).is_ok() {
+                    let leaf_field = leaf_field.clone();
+                    let col_idx = columns.len();
+                    columns.push(self.bind_column(&leaf_field, ColumnUsage::FILTER)?);
+                    col_fields.push(leaf_field);
+                    return Ok(FilterBinding::Single {
+                        col_idx,
+                        struct_path: Vec::new(),
+                    });
+                }
                 columns[idx].usage = columns[idx].usage.union(ColumnUsage::FILTER);
                 return Ok(FilterBinding::Single {
                     col_idx: idx,
@@ -356,10 +377,20 @@ impl FileDecoderBuilder {
             ParquetError::InvalidInput(format!("Leaf column {target_leaf} has no readable field"))
         })?;
         let mut path = Vec::new();
-        if !find_struct_leaf(min_field, target_leaf, &mut path) {
+        let Some(leaf_field) = find_struct_leaf_field(min_field, target_leaf, &mut path) else {
             return Err(ParquetError::InvalidInput(format!(
                 "Leaf column {target_leaf} is not a flat or struct-nested primitive column"
             )));
+        };
+        if leaf_field.rep_level() == 0 && u8::try_from(leaf_field.def_level()).is_ok() {
+            let leaf_field = leaf_field.clone();
+            let col_idx = columns.len();
+            columns.push(self.bind_column(&leaf_field, ColumnUsage::FILTER)?);
+            col_fields.push(leaf_field);
+            return Ok(FilterBinding::Single {
+                col_idx,
+                struct_path: Vec::new(),
+            });
         }
         let col_idx = columns.len();
         columns.push(self.bind_column(min_field, ColumnUsage::FILTER)?);
@@ -400,7 +431,7 @@ impl FileDecoderBuilder {
         };
         if let ParquetFieldKind::Primitive { leaf } = field.kind()
             && field.rep_level() == 0
-            && field.def_level() <= 1
+            && u8::try_from(field.def_level()).is_ok()
         {
             let descriptor = descriptor(*leaf, name)?;
             FlatLeafDecoder::try_new(
@@ -514,22 +545,26 @@ impl FileDecoderBuilder {
     }
 }
 
-/// The Parquet leaf indices under `field`, in schema order.
-// The decode-column constructor still uses Arrow assembly trees.
-fn find_struct_leaf(field: &ParquetField, target: usize, path: &mut Vec<usize>) -> bool {
+/// Finds the primitive leaf `ParquetField` for `target` under `field` through
+/// `Struct` ancestors, recording the child indices in `path`.
+fn find_struct_leaf_field<'a>(
+    field: &'a ParquetField,
+    target: usize,
+    path: &mut Vec<usize>,
+) -> Option<&'a ParquetField> {
     match field.kind() {
-        ParquetFieldKind::Primitive { leaf } => *leaf == target,
+        ParquetFieldKind::Primitive { leaf } => (*leaf == target).then_some(field),
         ParquetFieldKind::Struct { children } => {
             for (index, child) in children.iter().enumerate() {
                 path.push(index);
-                if find_struct_leaf(child, target, path) {
-                    return true;
+                if let Some(found) = find_struct_leaf_field(child, target, path) {
+                    return Some(found);
                 }
                 path.pop();
             }
-            false
+            None
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -543,5 +578,126 @@ impl FileDecoder {
     /// A builder of a read over `metadata`; the same as [`FileDecoderBuilder::new`].
     pub fn builder(metadata: ReaderMetadata) -> FileDecoderBuilder {
         FileDecoderBuilder::new(metadata)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filter::{ColumnPredicate, ColumnTarget, Filter, ScalarValue};
+    use crate::metadata::OpenConfig;
+    use arrow_array::{Float32Array, Int32Array, RecordBatch, StructArray};
+    use arrow_schema::{DataType as ArrowType, Field as ArrowField, Fields as ArrowFields, Schema};
+    use parquet::arrow::ArrowWriter;
+
+    #[test]
+    fn bind_single_leaf_decouples_and_deduplicates_struct_leaf_predicates() {
+        let bbox_fields = ArrowFields::from(vec![
+            ArrowField::new("xmin", ArrowType::Float32, true),
+            ArrowField::new("ymin", ArrowType::Float32, true),
+        ]);
+        let schema = Arc::new(Schema::new(vec![
+            ArrowField::new("id", ArrowType::Int32, false),
+            ArrowField::new("bbox", ArrowType::Struct(bbox_fields.clone()), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StructArray::new(
+                    bbox_fields,
+                    vec![
+                        Arc::new(Float32Array::from(vec![Some(-5.0), Some(10.0)])),
+                        Arc::new(Float32Array::from(vec![Some(1.0), Some(2.0)])),
+                    ],
+                    None,
+                )),
+            ],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let file = Bytes::from(buf);
+        let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+
+        let builder = FileDecoderBuilder::new(meta)
+            .with_filter(Filter::Column {
+                target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
+                predicate: ColumnPredicate::Range {
+                    lower: Some((ScalarValue::Float32(-10.0), true)),
+                    upper: None,
+                },
+                null_allowed: false,
+            })
+            .with_filter(Filter::Column {
+                target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
+                predicate: ColumnPredicate::Range {
+                    lower: None,
+                    upper: Some((ScalarValue::Float32(30.0), true)),
+                },
+                null_allowed: false,
+            })
+            .with_filter(Filter::Column {
+                target: ColumnTarget::Path(vec!["bbox".into(), "ymin".into()]),
+                predicate: ColumnPredicate::Range {
+                    lower: Some((ScalarValue::Float32(0.0), true)),
+                    upper: None,
+                },
+                null_allowed: false,
+            });
+
+        let proj = builder.resolve_projection().unwrap();
+        let ctx = CompileContext {
+            parquet_schema: builder.metadata.parquet_schema(),
+            mapping: builder.metadata.leaf_mapping().mapping(),
+            utf8_replace: builder.metadata.schema_options().utf8_mode == Utf8Mode::Replace,
+        };
+        let compiled = CompiledFilters::compile(
+            &ctx,
+            &builder.settings.filters,
+            builder.settings.filter_order,
+        )
+        .unwrap();
+        let (columns, output_columns, bindings) = builder
+            .build_columns_and_bindings(&proj.mapping, Some(&compiled))
+            .unwrap();
+
+        // Projected outputs: 0=id (flat), 1=bbox (Struct, stays OUTPUT-only!).
+        // Decoupled filter columns: 2=bbox.xmin (deduped for 2 preds), 3=bbox.ymin.
+        assert_eq!(output_columns, 2);
+        assert_eq!(columns.len(), 4);
+        assert!(columns[1].nested.is_some());
+        assert!(columns[1].usage.is_output_only());
+        assert!(columns[2].nested.is_none());
+        assert!(columns[2].usage.is_filter_only());
+        assert_eq!(columns[2].leaves.len(), 1);
+        assert!(columns[3].nested.is_none());
+        assert!(columns[3].usage.is_filter_only());
+        assert_eq!(columns[3].leaves.len(), 1);
+        assert_eq!(bindings.len(), 3);
+        match (&bindings[0], &bindings[1], &bindings[2]) {
+            (
+                FilterBinding::Single {
+                    col_idx: c0,
+                    struct_path: p0,
+                },
+                FilterBinding::Single {
+                    col_idx: c1,
+                    struct_path: p1,
+                },
+                FilterBinding::Single {
+                    col_idx: c2,
+                    struct_path: p2,
+                },
+            ) => {
+                assert_eq!(*c0, 2);
+                assert_eq!(*c1, 2);
+                assert_eq!(*c2, 3);
+                assert!(p0.is_empty() && p1.is_empty() && p2.is_empty());
+            }
+            other => panic!("expected 3 decoupled Single bindings, got {other:?}"),
+        }
     }
 }

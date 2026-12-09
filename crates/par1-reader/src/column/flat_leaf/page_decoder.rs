@@ -7,7 +7,8 @@ use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
-use par1_kernel::levels::LevelDecoder;
+use par1_kernel::bitpack::packed_len;
+use par1_kernel::levels::{LevelDecoder, level_bit_width};
 use par1_kernel::rle::HybridDecoder;
 
 use super::super::page::{
@@ -85,13 +86,18 @@ impl OwnedLevels {
         Ok(Self(pinned))
     }
 
-    fn from_v1(bytes: Bytes, encoding: Encoding, num_values: usize) -> Result<(Self, usize)> {
+    fn from_v1(
+        bytes: Bytes,
+        encoding: Encoding,
+        max_def: u8,
+        num_values: usize,
+    ) -> Result<(Self, usize)> {
         let mut values_start = 0usize;
         // SAFETY: `LevelDecoder` only stores slices borrowed from `raw` and
         // never leaks the `'static` reference outside `Self`.
         let pinned = unsafe {
             PinnedSlice::try_new(bytes, |raw| {
-                let (levels, rest) = LevelDecoder::v1(encoding, raw, 1, num_values)?;
+                let (levels, rest) = LevelDecoder::v1(encoding, raw, max_def, num_values)?;
                 values_start = raw.len() - rest.len();
                 Ok::<_, ParquetError>(levels)
             })?
@@ -391,9 +397,8 @@ pub(super) fn validate_sparse_location(header: &DataHeader, cursor_row: u64) -> 
 pub(super) fn decode_page_levels(
     header: &DataHeader,
     data: &'static [u8],
-    nullable: bool,
+    max_def: u8,
 ) -> Result<(LevelDecoder<'static>, usize)> {
-    let max_def = u8::from(nullable);
     match header.kind {
         DataKind::V1 {
             num_values,
@@ -426,6 +431,7 @@ fn decode_v1_level_bounds(
     pages: &Pages,
     stream: &mut DecompressingPage,
     num_values: u32,
+    max_def: u8,
     def_level_encoding: EncodingCode,
 ) -> Result<(Encoding, usize)> {
     let level_encoding = known(def_level_encoding)?;
@@ -469,7 +475,10 @@ fn decode_v1_level_bounds(
         }
         #[expect(deprecated, reason = "BIT_PACKED is a valid v1 level encoding")]
         Encoding::BIT_PACKED => {
-            let end = (num_values as usize).div_ceil(8);
+            let bit_width = level_bit_width(max_def);
+            let end = packed_len(num_values as usize, bit_width).ok_or_else(|| {
+                ParquetError::EOF("Data Page v1 BIT_PACKED levels length overflow".to_string())
+            })?;
             if end > total_size {
                 return Err(ParquetError::EOF(format!(
                     "Data Page v1 BIT_PACKED levels of {end} bytes overrun page of {total_size} bytes"
@@ -499,9 +508,8 @@ pub(super) fn extract_owned_stream_levels(
     pages: &Pages,
     stream: &mut DecompressingPage,
     header: &DataHeader,
-    nullable: bool,
+    max_def: u8,
 ) -> Result<(OwnedLevels, usize)> {
-    let max_def = u8::from(nullable);
     match header.kind {
         DataKind::V2 {
             rep_levels_len,
@@ -519,13 +527,13 @@ pub(super) fn extract_owned_stream_levels(
             def_level_encoding,
             ..
         } => {
-            if !nullable {
+            if max_def == 0 {
                 return Ok((OwnedLevels::empty(num_values as usize)?, 0));
             }
             let (level_encoding, level_end) =
-                decode_v1_level_bounds(pages, stream, num_values, def_level_encoding)?;
+                decode_v1_level_bounds(pages, stream, num_values, max_def, def_level_encoding)?;
             let levels_bytes = Bytes::copy_from_slice(&stream.avail()[..level_end]);
-            OwnedLevels::from_v1(levels_bytes, level_encoding, num_values as usize)
+            OwnedLevels::from_v1(levels_bytes, level_encoding, max_def, num_values as usize)
         }
     }
 }

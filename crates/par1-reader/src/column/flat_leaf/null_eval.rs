@@ -81,7 +81,8 @@ impl FlatLeaf {
                 let k = (n - done).min(rows_left);
                 match &mut page.stage {
                     PageStage::Parsed { header, .. } => {
-                        if let Some(all_null) = constant_page_nullability(self.nullable, header) {
+                        if let Some(all_null) = constant_page_nullability(self.max_def > 0, header)
+                        {
                             let bit = if all_null { keep_nulls } else { !keep_nulls };
                             out.append_n(k, bit);
                             page.advance(k);
@@ -117,7 +118,7 @@ impl FlatLeaf {
                         continue;
                     }
                     PageStage::LevelsOpened { levels, .. } => {
-                        if !self.nullable {
+                        if self.max_def == 0 {
                             out.append_n(k, !keep_nulls);
                         } else {
                             append_null_eval(
@@ -140,7 +141,7 @@ impl FlatLeaf {
                         ..
                     } => {
                         let dk = pinned.get_mut();
-                        let valid = if !self.nullable {
+                        let valid = if self.max_def == 0 {
                             out.append_n(k, !keep_nulls);
                             k
                         } else {
@@ -167,7 +168,7 @@ impl FlatLeaf {
                         deferred_value_skips,
                         ..
                     } => {
-                        let valid = if !self.nullable {
+                        let valid = if self.max_def == 0 {
                             out.append_n(k, !keep_nulls);
                             k
                         } else {
@@ -187,7 +188,7 @@ impl FlatLeaf {
                         continue;
                     }
                     PageStage::Materialized(data) => {
-                        let valid = if !self.nullable {
+                        let valid = if self.max_def == 0 {
                             out.append_n(k, !keep_nulls);
                             k
                         } else {
@@ -216,7 +217,7 @@ impl FlatLeaf {
             if header.rows == 0 {
                 continue;
             }
-            if let Some(all_null) = constant_page_nullability(self.nullable, &header) {
+            if let Some(all_null) = constant_page_nullability(self.max_def > 0, &header) {
                 let bit = if all_null { keep_nulls } else { !keep_nulls };
                 if header.rows <= n - done {
                     out.append_n(header.rows, bit);
