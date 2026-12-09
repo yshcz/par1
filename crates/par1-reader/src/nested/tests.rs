@@ -183,8 +183,8 @@ fn page(r: &Rows, range: std::ops::Range<usize>, v2: bool, out: &mut Vec<u8>) {
 
 /// The chunk of `r` in pages that end at random levels (v1), or at row
 /// boundaries for v2 pages, with `v2` the chance of a page being v2; and
-/// the first level of each page.
-fn chunk(rng: &mut StdRng, r: &Rows, v2: f64) -> (Vec<u8>, Vec<usize>) {
+/// `(first_level, is_v2)` for each page.
+fn chunk(rng: &mut StdRng, r: &Rows, v2: f64) -> (Vec<u8>, Vec<(usize, bool)>) {
     let mut out = Vec::new();
     let mut firsts = Vec::new();
     let mut at = 0;
@@ -199,7 +199,7 @@ fn chunk(rng: &mut StdRng, r: &Rows, v2: f64) -> (Vec<u8>, Vec<usize>) {
                 r.starts[(first + k - 1).min(r.starts.len() - 1)]
             }
         };
-        firsts.push(at);
+        firsts.push((at, is_v2));
         page(r, at..end, is_v2, &mut out);
         at = end;
     }
@@ -276,21 +276,28 @@ fn check_read(r: &Rows, row: usize, batch: &LeafBatch, levels: LeafLevels<'_>) {
 
 /// The estimated bytes of the `k` rows of `r` from `row`, read after the
 /// rows before it, of the uncompressed pages starting at the levels
-/// `firsts`: their levels, each page charged to the row of the level before
-/// it (the row being scanned when it is loaded), the page `row` starts in
-/// if it was charged to a row before, and where each row ends.
-fn expected(r: &Rows, firsts: &[usize], row: usize, k: usize) -> u64 {
+/// `firsts`: their levels, each page charged to the row being scanned when
+/// it is loaded (the row of the previous level after a v1 page, or the
+/// page's own first row after a row-bounded v2 page), the page `row` starts
+/// in if it was charged to a row before, and where each row ends.
+fn expected(r: &Rows, firsts: &[(usize, bool)], row: usize, k: usize) -> u64 {
     let (s, e) = (r.starts[row], r.starts[row + k]);
     let levels: u64 = (s..e).map(|i| level_bits(r.rep[i], r.def[i])).sum();
     let levels = levels + k as u64 * ROW_END_BITS;
     let row_of = |level: usize| r.starts.partition_point(|&st| st <= level) - 1;
-    let charged_to = |first: usize| row_of(first.saturating_sub(1));
-    let pages = firsts
-        .iter()
-        .filter(|&&f| (row..row + k).contains(&charged_to(f)))
+    let charged_to = |idx: usize| {
+        let first = firsts[idx].0;
+        if idx > 0 && firsts[idx - 1].1 {
+            row_of(first)
+        } else {
+            row_of(first.saturating_sub(1))
+        }
+    };
+    let pages = (0..firsts.len())
+        .filter(|&i| (row..row + k).contains(&charged_to(i)))
         .count() as u64;
-    let front = firsts[firsts.partition_point(|&f| f <= s) - 1];
-    let carry = u64::from(charged_to(front) < row);
+    let front_idx = firsts.partition_point(|&(f, _)| f <= s) - 1;
+    let carry = u64::from(charged_to(front_idx) < row);
     (levels + 8 * PAGE_BYTES * (pages + carry)).div_ceil(8)
 }
 
@@ -310,7 +317,7 @@ fn plans_and_reads_end_at_row_starts_across_pages() {
             true => {
                 let mut out = Vec::new();
                 page(&r, 0..r.rep.len(), false, &mut out);
-                (out, vec![0])
+                (out, vec![(0, false)])
             }
             false => chunk(&mut rng, &r, v2),
         };
@@ -392,7 +399,7 @@ fn plans_stop_at_the_limit_on_one_row() {
     let mut data = Vec::new();
     page(&r, 0..r.rep.len(), false, &mut data);
     let mut leaf = reader(data, r.rep.len() as u64, 40, &DataType::Int32).unwrap();
-    let first = expected(&r, &[0], 0, 1);
+    let first = expected(&r, &[(0, false)], 0, 1);
     let limit = |bytes| Limit {
         bytes,
         values: false,
@@ -1526,4 +1533,360 @@ fn flat_struct_reads_across_all_valid_and_nullable_pages() {
     let mut reader2 = nested_reader(&meta2, &file2, 0, &budget);
     let got2 = reader2.read(rows).unwrap();
     assert_eq!(got2.as_ref(), batch2.column(0).as_ref());
+}
+
+#[test]
+fn read_selected_matches_reference_across_masks_schemas_and_tight_budgets() {
+    use arrow_buffer::BooleanBuffer;
+    use parquet::arrow::arrow_reader::RowSelection as ArrowRowSelection;
+
+    use crate::selection::WindowSelection;
+
+    let mut rng = StdRng::seed_from_u64(0x5E1E_C7ED);
+    let rows = 140usize;
+
+    // 1. Multi-leaf non-repeated Struct<i32, Utf8> transitioning from all-valid
+    //    rows (across multiple pages) into struct-null and leaf-null rows.
+    let struct_fields = Fields::from(vec![
+        Field::new("a", DataType::Int32, true),
+        Field::new("s", DataType::Utf8, true),
+    ]);
+    let struct_nulls = NullBuffer::from_iter((0..rows).map(|i| !(i >= 60 && i % 9 == 0)));
+    let sa: ArrayRef = Arc::new(Int32Array::from_iter((0..rows).map(|i| {
+        if i >= 60 && i % 7 == 0 {
+            None
+        } else {
+            Some(i as i32)
+        }
+    })));
+    let ss: ArrayRef = Arc::new(StringArray::from_iter((0..rows).map(|i| {
+        if i >= 70 && i % 5 == 0 {
+            None
+        } else if i % 3 == 0 {
+            Some(format!("long_struct_value_{i:04}_padding_beyond_12b"))
+        } else {
+            Some(format!("v{i}"))
+        }
+    })));
+    let struct_col: ArrayRef = Arc::new(StructArray::new(
+        struct_fields,
+        vec![sa, ss],
+        Some(struct_nulls),
+    ));
+
+    // 2. Deeply nested multi-leaf List<Struct<i32, List<Utf8>>> (max_rep = 2).
+    let inner_type = DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)));
+    let nested_fields = Fields::from(vec![
+        Field::new("a", DataType::Int32, true),
+        Field::new("b", inner_type.clone(), true),
+    ]);
+    let list_type = DataType::List(Arc::new(Field::new(
+        "item",
+        DataType::Struct(nested_fields.clone()),
+        false,
+    )));
+    let (mut outer, mut outer_valid) = (vec![0i32], Vec::new());
+    let (mut a, mut inner, mut inner_valid, mut b_vals) =
+        (Vec::new(), vec![0i32], Vec::new(), Vec::new());
+    for row in 0..rows {
+        let valid = rng.random_bool(0.8);
+        outer_valid.push(valid);
+        let n = if valid { rng.random_range(0..5) } else { 0 };
+        for _ in 0..n {
+            a.push(rng.random_bool(0.75).then(|| rng.random_range(-500..500)));
+            let iv = rng.random_bool(0.75);
+            inner_valid.push(iv);
+            let m = if iv { rng.random_range(0..4) } else { 0 };
+            for j in 0..m {
+                b_vals.push(rng.random_bool(0.75).then(|| {
+                    if (row + j) % 2 == 0 {
+                        format!("nested_long_payload_{row:03}_{j}_beyond_inline")
+                    } else {
+                        format!("s{row}_{j}")
+                    }
+                }));
+            }
+            inner.push(b_vals.len() as i32);
+        }
+        outer.push(a.len() as i32);
+    }
+    let DataType::List(inner_item) = &inner_type else {
+        unreachable!()
+    };
+    let b_arr = ListArray::new(
+        inner_item.clone(),
+        OffsetBuffer::new(inner.into()),
+        Arc::new(StringArray::from(b_vals)),
+        Some(NullBuffer::from(inner_valid)),
+    );
+    let inner_structs = StructArray::new(
+        nested_fields,
+        vec![Arc::new(Int32Array::from(a)), Arc::new(b_arr)],
+        None,
+    );
+    let DataType::List(outer_item) = &list_type else {
+        unreachable!()
+    };
+    let list_col: ArrayRef = Arc::new(ListArray::new(
+        outer_item.clone(),
+        OffsetBuffer::new(outer.into()),
+        Arc::new(inner_structs),
+        Some(NullBuffer::from(outer_valid)),
+    ));
+
+    let batch = RecordBatch::try_from_iter([("s", struct_col), ("l", list_col)]).unwrap();
+    let mut files = Vec::new();
+    for version in [
+        parquet::file::properties::WriterVersion::PARQUET_1_0,
+        parquet::file::properties::WriterVersion::PARQUET_2_0,
+    ] {
+        let mut out = Vec::new();
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_writer_version(version)
+            .set_data_page_row_count_limit(7)
+            .set_write_batch_size(3)
+            .build();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        files.push(Bytes::from(out));
+    }
+
+    let masks: Vec<(&str, Vec<bool>)> = vec![
+        ("all_false", vec![false; rows]),
+        ("all_true", vec![true; rows]),
+        (
+            "ultra_sparse",
+            (0..rows).map(|i| i == 3 || i == 117).collect(),
+        ),
+        ("alternating_50", (0..rows).map(|i| i % 2 == 0).collect()),
+        (
+            "dense_fragmented_80",
+            (0..rows).map(|i| i % 5 != 0).collect(),
+        ),
+        (
+            "dense_clustered_80",
+            (0..rows).map(|i| !(20..48).contains(&i)).collect(),
+        ),
+        (
+            "mixed_runs",
+            (0..rows)
+                .map(|i| (10..28).contains(&i) || i == 55 || (80..95).contains(&i) || i == 139)
+                .collect(),
+        ),
+    ];
+
+    for file in &files {
+        let metadata = ReaderMetadata::open(file, OpenConfig::default()).unwrap();
+
+        for col_idx in [0usize, 1] {
+            for (name, bits) in &masks {
+                let bool_arr = BooleanArray::from(bits.clone());
+                let arrow_sel = ArrowRowSelection::from_filters(&[bool_arr]);
+                let expected_batches: Vec<RecordBatch> =
+                    ParquetRecordBatchReaderBuilder::try_new(file.clone())
+                        .unwrap()
+                        .with_batch_size(rows.max(1))
+                        .with_row_selection(arrow_sel)
+                        .build()
+                        .unwrap()
+                        .collect::<std::result::Result<_, _>>()
+                        .unwrap();
+                let expected: Option<ArrayRef> =
+                    expected_batches.first().map(|b| b.column(col_idx).clone());
+                assert!(
+                    expected_batches.len() <= 1,
+                    "single batch expected for {name}"
+                );
+                let expected_len = expected.as_ref().map_or(0, |a| a.len());
+                let full_sel =
+                    WindowSelection::from_boolean_buffer(&BooleanBuffer::from(bits.clone()));
+
+                for compact_views in [false, true] {
+                    // Tight targets force mid-mask synchronized BatchBudget splits
+                    // across all leaves of the nested column.
+                    for target in [40u64, 240, 1 << 20] {
+                        let budget = BatchBudget::new(1, usize::MAX).with_target(target);
+                        let mut reader = nested_reader(&metadata, file, col_idx, &budget);
+                        let mut out_offset = 0usize;
+                        let mut row = 0usize;
+                        let mut short_splits = 0usize;
+                        while row < rows {
+                            let win_len = (rows - row).min(45);
+                            let win_sel = full_sel.slice(row, win_len);
+                            let (part, consumed) =
+                                reader.read_selected(&win_sel, compact_views).unwrap();
+                            assert!(consumed > 0, "must make progress for {name}");
+                            let sub_sel = win_sel.slice(0, consumed);
+                            assert_eq!(
+                                part.len(),
+                                sub_sel.selected_count(),
+                                "selected count mismatch for col={col_idx} {name} target={target}"
+                            );
+                            if consumed < win_len {
+                                short_splits += 1;
+                            }
+                            if !part.is_empty() {
+                                let exp_slice = expected
+                                    .as_ref()
+                                    .expect("non-empty expected array")
+                                    .slice(out_offset, part.len());
+                                assert_eq!(
+                                    part.as_ref(),
+                                    exp_slice.as_ref(),
+                                    "mismatch for col={col_idx} mask={name} compact={compact_views} target={target}"
+                                );
+                                out_offset += part.len();
+                            }
+                            row += consumed;
+                        }
+                        assert_eq!(row, rows);
+                        assert_eq!(out_offset, expected_len);
+                        if col_idx == 1 && target == 40 && *name == "mixed_runs" {
+                            assert!(
+                                short_splits > 0,
+                                "tight target must trigger mid-mask lockstep budget splits"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn read_selected_enforces_max_row_bytes_only_on_surviving_rows() {
+    use arrow_buffer::BooleanBuffer;
+
+    use crate::selection::WindowSelection;
+
+    // Row 0 has 1 element, row 1 has 4000 elements (large), row 2 has 1 element.
+    let item = Arc::new(Field::new("item", DataType::Int32, false));
+    let mut vals = Vec::new();
+    let mut offsets = vec![0i32];
+    vals.push(10);
+    offsets.push(vals.len() as i32);
+    vals.extend(0..4000);
+    offsets.push(vals.len() as i32);
+    vals.push(20);
+    offsets.push(vals.len() as i32);
+    let col: ArrayRef = Arc::new(ListArray::new(
+        item,
+        OffsetBuffer::new(offsets.into()),
+        Arc::new(Int32Array::from(vals)),
+        None,
+    ));
+    let batch = RecordBatch::try_from_iter([("l", col)]).unwrap();
+    let file = arrow_rs_file(&batch);
+    let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+
+    // Limit smaller than row 1 (~4000 * 6B = 24 KB + page), large enough for rows 0 and 2.
+    let tight_budget = BatchBudget::new(1, 8_192);
+
+    // Selecting row 0 and row 2 skips row 1 without triggering max_row_bytes.
+    let skip_big =
+        WindowSelection::from_boolean_buffer(&BooleanBuffer::from(vec![true, false, true]));
+    let mut r_ok = nested_reader(&metadata, &file, 0, &tight_budget);
+    let (got, consumed) = r_ok.read_selected(&skip_big, true).unwrap();
+    assert_eq!(consumed, 3);
+    assert_eq!(got.len(), 2);
+
+    // Selecting row 1 must fail with max_row_bytes error.
+    let keep_big =
+        WindowSelection::from_boolean_buffer(&BooleanBuffer::from(vec![false, true, false]));
+    let mut r_err = nested_reader(&metadata, &file, 0, &tight_budget);
+    let err = r_err.read_selected(&keep_big, true).unwrap_err();
+    assert!(
+        err.to_string().contains("limit of"),
+        "expected row_too_large error, got {err}"
+    );
+}
+
+#[test]
+fn read_selected_splits_large_string_lists_under_tight_budget() {
+    use arrow_array::StringArray;
+    use arrow_buffer::BooleanBuffer;
+
+    use crate::selection::WindowSelection;
+
+    // 40 rows of `List<Utf8>`, each holding 2 strings of 4 KiB (~8 KiB/row).
+    let n = 40usize;
+    let item = Arc::new(Field::new("item", DataType::Utf8, false));
+    let mut strings = Vec::with_capacity(n * 2);
+    let mut offsets = Vec::with_capacity(n + 1);
+    offsets.push(0i32);
+    for row in 0..n {
+        for elem in 0..2 {
+            let prefix = format!("row-{row:03}-elem-{elem}-");
+            let mut s = String::with_capacity(4096);
+            s.push_str(&prefix);
+            while s.len() < 4096 {
+                s.push('x');
+            }
+            strings.push(s);
+        }
+        offsets.push(strings.len() as i32);
+    }
+    let col: ArrayRef = Arc::new(ListArray::new(
+        item,
+        OffsetBuffer::new(offsets.into()),
+        Arc::new(StringArray::from(strings)),
+        None,
+    ));
+    let batch = RecordBatch::try_from_iter([("big_strs", Arc::clone(&col))]).unwrap();
+    let file = arrow_rs_file(&batch);
+    let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+
+    // Select 10 scattered rows (~80 KiB total string bytes) under a 16 KiB
+    // soft target so `retained_bytes` must account for `value_bits` and split
+    // across multiple batches even with `compact_views = true`.
+    let mask_vec: Vec<bool> = (0..n).map(|i| i % 4 == 0).collect();
+    let mut exp_strings = Vec::new();
+    let mut exp_offsets = vec![0i32];
+    for (row, &keep) in mask_vec.iter().enumerate() {
+        if keep {
+            for elem in 0..2 {
+                let prefix = format!("row-{row:03}-elem-{elem}-");
+                let mut s = String::with_capacity(4096);
+                s.push_str(&prefix);
+                while s.len() < 4096 {
+                    s.push('x');
+                }
+                exp_strings.push(s);
+            }
+            exp_offsets.push(exp_strings.len() as i32);
+        }
+    }
+    let expected: ArrayRef = Arc::new(ListArray::new(
+        Arc::new(Field::new("item", DataType::Utf8, false)),
+        OffsetBuffer::new(exp_offsets.into()),
+        Arc::new(StringArray::from(exp_strings)),
+        None,
+    ));
+    let sel = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(mask_vec));
+    let budget = BatchBudget::new(1, 256 << 10).with_target(16 << 10);
+
+    let mut reader = nested_reader(&metadata, &file, 0, &budget);
+    let mut out_offset = 0usize;
+    let mut batches = 0usize;
+    let mut pos = 0usize;
+    while pos < n {
+        let sub = sel.slice(pos, n - pos);
+        let (arr, consumed) = reader.read_selected(&sub, true).unwrap();
+        assert!(consumed > 0, "must make forward progress");
+        if !arr.is_empty() {
+            let exp_slice = expected.slice(out_offset, arr.len());
+            assert_eq!(arr.as_ref(), exp_slice.as_ref());
+            out_offset += arr.len();
+            batches += 1;
+        }
+        pos += consumed;
+    }
+    assert_eq!(out_offset, expected.len());
+    assert!(
+        batches >= 3,
+        "expected tight 16 KiB target to split ~80 KiB of List<Utf8> strings into >= 3 batches, got {batches}"
+    );
 }

@@ -51,6 +51,10 @@ use super::value::{
 /// The levels decoded at a time.
 const SCAN_BLOCK: usize = 4096;
 
+/// Initial level decode block size when extending a sparse selective run so
+/// single-row hits avoid unpacking 4096 trailing unselected levels.
+const SPARSE_SCAN_BLOCK: usize = 64;
+
 /// The bytes a loaded data page is charged besides its decompressed body:
 /// at least its struct (checked at compile time).
 pub(crate) const PAGE_BYTES: u64 = 1024;
@@ -318,6 +322,20 @@ pub(super) trait NestedLeafDecode: Send {
     /// Same as [`Self::extend`] without running [`Ahead::compact`] first
     /// (for callers that already compacted once at the start of a planning step).
     fn extend_uncompacted(&mut self, rows: usize, limit: Limit) -> Result<bool>;
+    /// Prepares the leaf for a selective read spanning `window_rows` rows with
+    /// `selected_rows` active rows.
+    fn begin_selected(&mut self, compact_views: bool, selected_rows: usize, window_rows: usize);
+    /// Extends lookahead levels during a selective read, starting with smaller
+    /// level blocks when `sparse` is set.
+    fn extend_selected(&mut self, rows: usize, limit: Limit, sparse: bool) -> Result<bool>;
+    /// Commits the next `rows` surviving rows into the current selective batch
+    /// and returns how many rows were taken.
+    fn take_selected(&mut self, rows: usize) -> Result<usize>;
+    /// Estimated retained bytes accumulated in the current selective batch.
+    fn selected_bytes(&self) -> u64;
+    /// Finalizes the current selective batch into `out` and exposes its
+    /// accumulated levels through [`Self::levels`].
+    fn finish_selected(&mut self, out: &mut LeafBatch) -> Result<()>;
     /// Compacts consumed levels and row ends out of the lookahead buffer.
     fn compact_ahead(&mut self);
     /// Whether this leaf has lists above it (`max_rep > 0`).
@@ -795,6 +813,47 @@ enum Scanned {
     More,
 }
 
+/// Accumulated levels of surviving rows across runs of a selective read,
+/// kept separate from [`Ahead`] so uncommitted lookahead remains intact on
+/// budget splits.
+#[derive(Debug, Default)]
+struct SelectedLevels {
+    rep: Vec<u8>,
+    def: Vec<u8>,
+    len: usize,
+    at_max: usize,
+    rows: usize,
+    /// For non-repeated leaves with `max_def > 0`, remains true while every
+    /// selected row so far is at `max_def`, keeping `def` empty so assembly
+    /// takes its all-valid fast path.
+    all_max: bool,
+    /// Estimated retained bytes accumulated across runs of the active
+    /// selective batch (level/value output bytes, plus pinned pages when
+    /// `compact_views` is disabled).
+    retained_bytes: u64,
+    /// Whether [`NestedLeafDecode::levels`] serves from this buffer rather
+    /// than [`Ahead`].
+    active: bool,
+}
+
+impl SelectedLevels {
+    fn reset(&mut self, all_max: bool) {
+        self.rep.clear();
+        self.def.clear();
+        for buf in [&mut self.rep, &mut self.def] {
+            if buf.capacity() > KEEP_BYTES {
+                buf.shrink_to(KEEP_BYTES);
+            }
+        }
+        self.len = 0;
+        self.at_max = 0;
+        self.rows = 0;
+        self.retained_bytes = 0;
+        self.all_max = all_max;
+        self.active = true;
+    }
+}
+
 /// The reader of a leaf column chunk of a nested field whose values `family`
 /// decodes.
 pub(super) struct NestedLeaf {
@@ -814,6 +873,15 @@ pub(super) struct NestedLeaf {
     loaded: VecDeque<LeafPage>,
     next_id: u64,
     ahead: Ahead,
+    /// Surviving levels accumulated during a selective read.
+    selected: SelectedLevels,
+    /// Whether the active selective read should compact sparse view buffers.
+    selected_compact_views: bool,
+    /// View packing mode chosen for the active selective read.
+    selected_pack_mode: ViewPackMode,
+    /// Highest `LeafPage::id` already accounted for in the active selective
+    /// batch so `carry()` never double-counts the same loaded page across runs.
+    selected_charged_id: Option<u64>,
     /// The validity of the slots being decoded, reused.
     scratch: BitBufferBuilder,
     batch: Batch,
@@ -895,6 +963,10 @@ impl NestedLeaf {
             loaded: VecDeque::new(),
             next_id: 0,
             ahead: Ahead::default(),
+            selected: SelectedLevels::default(),
+            selected_compact_views: false,
+            selected_pack_mode: ViewPackMode::Default,
+            selected_charged_id: None,
             scratch: BitBufferBuilder::new(0),
             batch: Batch::default(),
             num_rows: rows,
@@ -991,10 +1063,13 @@ impl NestedLeaf {
                     }
                 };
 
-                // Every indexed/sparse page of a repeated column must begin at
-                // a row boundary (`rep[0] == 0`); reject broken writers (e.g.
-                // mid-list continuation pages) before corrupting list offsets.
-                if max_rep > 0 && header.location.is_some() && header.rows > 0 {
+                // Every indexed/sparse or Data Page v2 page of a repeated
+                // column must begin at a row boundary (`rep[0] == 0`); reject
+                // broken writers (e.g. mid-list continuation pages) before
+                // corrupting list offsets.
+                let row_bounded =
+                    header.location.is_some() || matches!(header.kind, DataKind::V2 { .. });
+                if max_rep > 0 && row_bounded && header.rows > 0 {
                     let mut first = Vec::with_capacity(1);
                     rep.clone().decode(1, &mut first)?;
                     if let Some(&r) = first.first().filter(|&&r| r != 0) {
@@ -1014,7 +1089,7 @@ impl NestedLeaf {
         };
         let id = self.next_id;
         self.next_id += 1;
-        let row_bounded = header.location.is_some();
+        let row_bounded = header.location.is_some() || matches!(header.kind, DataKind::V2 { .. });
         Ok(LeafPage {
             pinned,
             levels_left: header.rows,
@@ -1070,7 +1145,11 @@ impl NestedLeaf {
         let head = self.ahead.head_at();
         self.loaded
             .front()
-            .filter(|p| p.carried_from <= head)
+            .filter(|p| {
+                p.carried_from <= head
+                    && (!self.selected.active
+                        || self.selected_charged_id.is_none_or(|id| p.id > id))
+            })
             .map_or(0, |p| p.held.saturating_mul(8))
     }
 
@@ -1095,10 +1174,10 @@ impl NestedLeaf {
         })
     }
 
-    /// Decodes the next block of levels of the page being decoded to the
-    /// buffer, or loads the next page if it has none left; whether either
-    /// was done (`false` at the end of the chunk).
-    fn decode_block(&mut self) -> Result<bool> {
+    /// Decodes the next block of at most `block_cap` levels of the page being
+    /// decoded to the buffer, or loads the next page if it has none left;
+    /// whether either was done (`false` at the end of the chunk).
+    fn decode_block(&mut self, block_cap: usize) -> Result<bool> {
         let Self {
             loaded,
             ahead,
@@ -1112,7 +1191,7 @@ impl NestedLeaf {
         let Some(page) = loaded.back_mut().filter(|p| p.levels_left > 0) else {
             return self.load_next();
         };
-        let k = page.levels_left.min(SCAN_BLOCK);
+        let k = page.levels_left.min(block_cap);
         let at = ahead.rep.len();
         let decoders = page.pinned.get_mut();
         decoders.rep.decode(k, &mut ahead.rep)?;
@@ -1212,10 +1291,21 @@ impl NestedLeaf {
 
     /// [`NestedLeafDecode::extend`] of a leaf with lists.
     fn extend_ahead(&mut self, rows: usize, limit: Limit, compact: bool) -> Result<bool> {
+        self.extend_ahead_with_block(rows, limit, compact, SCAN_BLOCK)
+    }
+
+    fn extend_ahead_with_block(
+        &mut self,
+        rows: usize,
+        limit: Limit,
+        compact: bool,
+        initial_block: usize,
+    ) -> Result<bool> {
         let rows = self.left(rows);
         if compact {
             self.ahead.compact();
         }
+        let mut block_cap = initial_block.clamp(1, SCAN_BLOCK);
         loop {
             if self.ahead.ready() >= rows || self.ahead.ended {
                 return Ok(true);
@@ -1240,20 +1330,21 @@ impl NestedLeaf {
                     }
                 }
             }
-            if !self.decode_block()? {
+            if !self.decode_block(block_cap)? {
                 if self.pages.is_sparse() {
                     self.ahead.close_open_row();
                     return Ok(true);
                 }
                 self.ahead.end_chunk();
             }
+            block_cap = block_cap.saturating_mul(2).min(SCAN_BLOCK);
         }
     }
 
     /// Passes the next `levels` levels of the buffer: reads the values of
     /// their slots into the batch if `read`, else skips them. Returns the
     /// levels at the maximum.
-    fn consume(&mut self, levels: usize, read: bool) -> Result<usize> {
+    fn consume(&mut self, levels: usize, read: bool, pack_mode: ViewPackMode) -> Result<usize> {
         let mut at = self.ahead.head;
         let end = at + levels;
         let mut at_max = 0;
@@ -1281,6 +1372,7 @@ impl NestedLeaf {
                     self.family.as_mut(),
                     &mut self.batch,
                     &mut self.scratch,
+                    pack_mode,
                 )?,
                 false => {
                     let values = count_eq(def, self.shape.max_def);
@@ -1316,7 +1408,7 @@ impl NestedLeaf {
             return Ok((0, 0));
         };
         let levels = usize::try_from(end.at - self.ahead.head_at()).unwrap_or(usize::MAX);
-        let at_max = self.consume(levels, read)?;
+        let at_max = self.consume(levels, read, ViewPackMode::Default)?;
         let a = &mut self.ahead;
         a.last = a.head..a.head + levels;
         a.head += levels;
@@ -1324,6 +1416,170 @@ impl NestedLeaf {
         (a.base_bits, a.base_soft) = (end.bits, end.soft);
         self.rows_left -= rows as u64;
         Ok((levels, at_max))
+    }
+
+    /// Commits `rows` buffered rows of a repeated leaf into `self.selected`
+    /// and decodes their values with `self.selected_pack_mode`.
+    fn take_selected_repeated(&mut self, rows: usize) -> Result<usize> {
+        let rows = rows.min(self.ahead.ready());
+        let Some(end) = rows
+            .checked_sub(1)
+            .and_then(|r| self.row_end(self.ahead.ends_head + r))
+        else {
+            return Ok(0);
+        };
+        let mut page_bytes = 0u64;
+        for p in &self.loaded {
+            if p.carried_from <= end.at && self.selected_charged_id.is_none_or(|id| p.id > id) {
+                page_bytes = page_bytes.saturating_add(p.held);
+                self.selected_charged_id = Some(p.id);
+            }
+        }
+        let levels = usize::try_from(end.at - self.ahead.head_at()).unwrap_or(usize::MAX);
+        let head = self.ahead.head;
+        let at_max = self.consume(levels, true, self.selected_pack_mode)?;
+        let a = &mut self.ahead;
+        self.selected
+            .rep
+            .extend_from_slice(&a.rep[head..head + levels]);
+        if self.shape.max_def > 0 {
+            self.selected
+                .def
+                .extend_from_slice(&a.def[head..head + levels]);
+        }
+        self.selected.len += levels;
+        self.selected.at_max += at_max;
+        self.selected.rows += rows;
+        let per_val = self
+            .value_bits
+            .div_ceil(8)
+            .saturating_add(self.shape.cost.weight.max(8));
+        let val_bytes = (at_max as u64).saturating_mul(per_val);
+        let level_bytes = (levels as u64)
+            .saturating_mul(1 + u64::from(self.shape.max_def > 0))
+            .saturating_add((rows as u64).saturating_mul(8));
+        let retained_add = if self.selected_compact_views {
+            level_bytes.saturating_add(val_bytes)
+        } else {
+            level_bytes
+                .saturating_add(val_bytes)
+                .saturating_add(page_bytes)
+        };
+        self.selected.retained_bytes = self.selected.retained_bytes.saturating_add(retained_add);
+        a.head += levels;
+        a.ends_head += rows;
+        (a.base_bits, a.base_soft) = (end.bits, end.soft);
+        self.rows_left -= rows as u64;
+        Ok(rows)
+    }
+
+    /// Commits `n` surviving rows of a non-repeated leaf into `self.selected`,
+    /// preserving the all-max `def` fast path across runs and pages.
+    fn take_selected_flat(&mut self, n: usize) -> Result<usize> {
+        let n = self.left(n);
+        let max_def = self.shape.max_def;
+        let pack_mode = self.selected_pack_mode;
+        let mut rows = 0usize;
+        while rows < n {
+            let Some(left) = self.page_levels()? else {
+                break;
+            };
+            let take = (n - rows).min(left);
+            let Self {
+                loaded,
+                selected,
+                shape,
+                family,
+                batch,
+                scratch,
+                ..
+            } = self;
+            let Some(page) = loaded.front_mut() else {
+                break;
+            };
+            if selected.all_max {
+                let k = page.pinned.get_mut().def.skip_max_runs(take)?;
+                if k == take {
+                    let total = batch.len().saturating_add(take);
+                    if total > family.max_rows() {
+                        return Err(too_large(total));
+                    }
+                    family.reserve(take)?;
+                    batch.reserve(take)?;
+                    let (decoders, buffer) = page.pinned.split_mut();
+                    let ctx = PageCtx {
+                        buffer,
+                        values_start: page.values_start,
+                        id: page.id,
+                        rows_left: page.buffered + page.levels_left,
+                        pack_mode,
+                    };
+                    let t = family.dense(&mut *decoders.values, &ctx, take)?;
+                    if t < take {
+                        return Err(too_large(total));
+                    }
+                    batch.valid(take);
+                    selected.len += take;
+                    selected.at_max += take;
+                    selected.rows += take;
+                    page.levels_left -= take;
+                    rows += take;
+                    self.cursor_row += take as u64;
+                    continue;
+                }
+                let at = selected.len;
+                selected.def.resize(at + k, max_def);
+                page.pinned
+                    .get_mut()
+                    .def
+                    .decode(take - k, &mut selected.def)?;
+                selected.all_max = false;
+                let def = &selected.def[at..];
+                let valid = take_values(
+                    page,
+                    take,
+                    def,
+                    shape,
+                    family.as_mut(),
+                    batch,
+                    scratch,
+                    pack_mode,
+                )?;
+                selected.len += take;
+                selected.at_max += valid;
+                selected.rows += take;
+                page.levels_left -= take;
+                rows += take;
+                self.cursor_row += take as u64;
+                continue;
+            }
+            let at = selected.def.len();
+            if max_def > 0 {
+                page.pinned.get_mut().def.decode(take, &mut selected.def)?;
+            }
+            let def = selected.def.get(at..).unwrap_or_default();
+            let valid = take_values(
+                page,
+                take,
+                def,
+                shape,
+                family.as_mut(),
+                batch,
+                scratch,
+                pack_mode,
+            )?;
+            selected.len += take;
+            selected.at_max += valid;
+            selected.rows += take;
+            page.levels_left -= take;
+            rows += take;
+            self.cursor_row += take as u64;
+        }
+        let add = (rows as u64).saturating_mul(self.row_bits).div_ceil(8);
+        self.selected.retained_bytes = self.selected.retained_bytes.saturating_add(add);
+        self.rows_left -= rows as u64;
+        self.decoded += rows as u64;
+        Ok(rows)
     }
 
     /// Skips levels in the pages, after the buffer, up to the start of row
@@ -1373,6 +1629,9 @@ impl NestedLeaf {
                             self.stream += header.rows as u64;
                             self.fresh = true;
                             self.pages.record_page_skipped();
+                            if starts == rows && self.rows_begun + (starts as u64) < self.num_rows {
+                                return Ok((starts, true));
+                            }
                             continue;
                         }
                     }
@@ -1383,8 +1642,11 @@ impl NestedLeaf {
                     {
                         starts += num_rows as usize;
                         self.stream += header.rows as u64;
-                        self.fresh = false;
+                        self.fresh = true;
                         self.pages.record_page_skipped();
+                        if starts == rows && self.rows_begun + (starts as u64) < self.num_rows {
+                            return Ok((starts, true));
+                        }
                     } else {
                         let page = self.load(&header)?;
                         self.loaded.push_back(page);
@@ -1413,7 +1675,15 @@ impl NestedLeaf {
             }
             page.levels_left -= skip.levels;
             self.stream += skip.levels as u64;
-            if skip.at_row_start {
+            if skip.at_row_start
+                || (page.row_bounded
+                    && page.levels_left == 0
+                    && starts == rows
+                    && self.rows_begun + (starts as u64) < self.num_rows)
+            {
+                if !skip.at_row_start {
+                    self.fresh = true;
+                }
                 return Ok((starts, true));
             }
         }
@@ -1426,26 +1696,51 @@ impl NestedLeaf {
             return Ok(0);
         }
         self.ahead.compact();
-        while self.ahead.scanned < self.ahead.rep.len() {
-            self.scan(usize::MAX, u64::MAX, u64::MAX)?;
+        let mut fast_passed = None;
+        if self.ahead.scanned < self.ahead.rep.len() && self.ahead.ready() < n {
+            let unscanned = &self.ahead.rep[self.ahead.scanned..];
+            if self.ahead.open || unscanned[0] == 0 {
+                let starts = count_eq(unscanned, 0);
+                let total_in_ahead = self.ahead.ready() + usize::from(self.ahead.open) + starts;
+                if total_in_ahead < n && self.rows_begun + (starts as u64) <= self.num_rows {
+                    self.rows_begun += starts as u64;
+                    fast_passed = Some(total_in_ahead);
+                }
+            }
         }
-        let ready = self.ahead.ready();
-        if n <= ready {
-            self.take_rows(n, false)?;
-            return Ok(n);
-        }
+        let passed = if let Some(passed) = fast_passed {
+            passed
+        } else {
+            while self.ahead.scanned < self.ahead.rep.len() && self.ahead.ready() < n {
+                self.scan(n, u64::MAX, u64::MAX)?;
+            }
+            if self.ahead.open
+                && self.ahead.scanned == self.ahead.rep.len()
+                && self
+                    .loaded
+                    .back()
+                    .is_some_and(|p| p.row_bounded && p.levels_left == 0)
+            {
+                self.ahead.close_open_row();
+            }
+            let ready = self.ahead.ready();
+            if n <= ready {
+                self.take_rows(n, false)?;
+                return Ok(n);
+            }
+            ready + usize::from(self.ahead.open)
+        };
 
         // The whole buffer, the row it ends in, and rows after it
-        let open = self.ahead.open;
         let ended = self.ahead.ended;
         let rest = self.ahead.rep.len() - self.ahead.head;
-        self.consume(rest, false)?;
+        self.consume(rest, false, ViewPackMode::Default)?;
         let a = &mut self.ahead;
         a.rep.clear();
         a.def.clear();
         a.ends.clear();
         (a.head, a.scanned, a.ends_head, a.open) = (0, 0, 0, false);
-        let (mut passed, mut cut) = (ready + usize::from(open), false);
+        let (mut passed, mut cut) = (passed, false);
         if !ended {
             let (starts, at_start) = self.skip_stream(n - passed)?;
             self.rows_begun += starts as u64;
@@ -1541,7 +1836,16 @@ impl NestedLeaf {
                 page.pinned.get_mut().def.decode(take - k, &mut ahead.def)?;
                 all_max = false;
                 let def = &ahead.def[at..];
-                at_max += take_values(page, take, def, shape, family.as_mut(), batch, scratch)?;
+                at_max += take_values(
+                    page,
+                    take,
+                    def,
+                    shape,
+                    family.as_mut(),
+                    batch,
+                    scratch,
+                    ViewPackMode::Default,
+                )?;
                 page.levels_left -= take;
                 rows += take;
                 self.cursor_row += take as u64;
@@ -1552,7 +1856,16 @@ impl NestedLeaf {
                 page.pinned.get_mut().def.decode(take, &mut ahead.def)?;
             }
             let def = ahead.def.get(at..).unwrap_or_default();
-            at_max += take_values(page, take, def, shape, family.as_mut(), batch, scratch)?;
+            at_max += take_values(
+                page,
+                take,
+                def,
+                shape,
+                family.as_mut(),
+                batch,
+                scratch,
+                ViewPackMode::Default,
+            )?;
             page.levels_left -= take;
             rows += take;
             self.cursor_row += take as u64;
@@ -1633,6 +1946,10 @@ impl NestedLeaf {
 /// Decodes the values of the slots of the next `take` levels of `page`,
 /// whose definition levels are `def` (empty at a maximum of 0), into
 /// `family` and `batch`; returns the levels at the maximum.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper taking page, levels, shape, decoder, batch, scratch, and view pack mode"
+)]
 fn take_values(
     page: &mut LeafPage,
     take: usize,
@@ -1641,6 +1958,7 @@ fn take_values(
     family: &mut dyn DynValueDecoder,
     batch: &mut Batch,
     scratch: &mut BitBufferBuilder,
+    pack_mode: ViewPackMode,
 ) -> Result<usize> {
     let max_def = shape.max_def;
     let slot_def = shape.slot_def();
@@ -1679,7 +1997,7 @@ fn take_values(
         values_start: page.values_start,
         id: page.id,
         rows_left: page.buffered + page.levels_left,
-        pack_mode: ViewPackMode::Default,
+        pack_mode,
     };
     if valid == slots {
         let t = family.dense(decoders.values.as_mut(), &ctx, slots)?;
@@ -1751,6 +2069,68 @@ impl NestedLeafDecode for NestedLeaf {
         }
     }
 
+    fn begin_selected(&mut self, compact_views: bool, selected_rows: usize, window_rows: usize) {
+        self.selected
+            .reset(!self.repeated() && self.shape.max_def > 0);
+        self.selected_compact_views = compact_views;
+        self.selected_charged_id = None;
+        self.selected_pack_mode = if !compact_views {
+            ViewPackMode::Default
+        } else if selected_rows.saturating_mul(6) < window_rows {
+            ViewPackMode::DirectPack
+        } else if selected_rows.saturating_mul(2) >= window_rows {
+            ViewPackMode::ZeroCopy
+        } else {
+            ViewPackMode::Default
+        };
+        if self.repeated() {
+            self.ahead.compact();
+        }
+    }
+
+    fn extend_selected(&mut self, rows: usize, limit: Limit, sparse: bool) -> Result<bool> {
+        match self.repeated() {
+            true => self.extend_ahead_with_block(
+                rows,
+                limit,
+                false,
+                if sparse {
+                    SPARSE_SCAN_BLOCK
+                } else {
+                    SCAN_BLOCK
+                },
+            ),
+            false => Ok(true),
+        }
+    }
+
+    fn take_selected(&mut self, rows: usize) -> Result<usize> {
+        match self.repeated() {
+            true => self.take_selected_repeated(rows),
+            false => self.take_selected_flat(rows),
+        }
+    }
+
+    fn selected_bytes(&self) -> u64 {
+        self.selected.retained_bytes
+    }
+
+    fn finish_selected(&mut self, out: &mut LeafBatch) -> Result<()> {
+        self.last_read = (self.selected.len, self.selected.at_max);
+        let (len, nulls) = self.batch.take_ir();
+        let nulls = nulls.filter(|_| self.shape.nullable);
+        let values = if self.selected_compact_views {
+            self.family.finish_selected_ir(len, nulls)?
+        } else {
+            self.family.finish_ir(len, nulls)?
+        };
+        *out = LeafBatch {
+            rows: self.selected.rows,
+            values: Some(values),
+        };
+        Ok(())
+    }
+
     fn compact_ahead(&mut self) {
         if self.repeated() {
             self.ahead.compact();
@@ -1810,6 +2190,8 @@ impl NestedLeafDecode for NestedLeaf {
     /// decoding levels for the rows not in it first; one without decodes
     /// the levels of its rows from the pages.
     fn read(&mut self, n: usize, out: &mut LeafBatch) -> Result<()> {
+        self.selected.active = false;
+        self.selected_charged_id = None;
         let (levels, rows, at_max) = match self.repeated() {
             true => {
                 let n = self.left(n);
@@ -1834,6 +2216,23 @@ impl NestedLeafDecode for NestedLeaf {
     }
 
     fn levels(&self) -> LeafLevels<'_> {
+        if self.selected.active {
+            let def = match self.shape.max_def {
+                0 => &[][..],
+                _ if self.selected.all_max => &[][..],
+                _ => &self.selected.def,
+            };
+            let rep = match self.repeated() {
+                true => &self.selected.rep,
+                false => &[][..],
+            };
+            return LeafLevels {
+                def,
+                rep,
+                len: self.last_read.0,
+                at_max: self.last_read.1,
+            };
+        }
         let a = &self.ahead;
         let range = a.last.clone();
         let def = match self.shape.max_def {
