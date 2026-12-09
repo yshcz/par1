@@ -16,7 +16,7 @@ use par1_compress::{Decompressor, StreamBuf, StreamState};
 use par1_format::errors::Result;
 
 use super::pool::{PageBuffer, PagePool};
-use super::{Body, Pages, general, reserve_page};
+use super::{Body, Pages, SharedPageCache, general, reserve_page};
 
 /// Incremental decompression handle for a single compressed page body backed
 /// by an exclusively owned [`PagePool`] buffer until sealed or dropped.
@@ -29,10 +29,12 @@ use super::{Body, Pages, general, reserve_page};
 /// into a [`PageBuffer`] via [`Self::into_page_buffer`].
 pub(in super::super) struct DecompressingPage {
     raw: Bytes,
+    file_offset: u64,
     state: StreamState,
     buf: StreamBuf,
     decompressor: Option<Decompressor>,
     pool: Arc<PagePool>,
+    shared_pages: Option<(Arc<SharedPageCache>, usize)>,
 }
 
 impl DecompressingPage {
@@ -84,8 +86,13 @@ impl DecompressingPage {
     /// Seals the initialized prefix `[0..avail_len()]` into a pooled
     /// immutable [`PageBuffer`], rejecting streams that failed decompression.
     pub(in super::super) fn into_page_buffer(mut self) -> Result<PageBuffer> {
+        let done = self.is_done();
         let (vec, len) = self.buf.take_vec()?;
-        Ok(PageBuffer::from_pooled(vec, len, &self.pool))
+        let buffer = PageBuffer::from_pooled(vec, len, &self.pool);
+        if done && let Some((cache, leaf)) = self.shared_pages.take() {
+            cache.insert(leaf, self.file_offset, buffer.clone());
+        }
+        Ok(buffer)
     }
 }
 
@@ -93,6 +100,18 @@ impl Drop for DecompressingPage {
     fn drop(&mut self) {
         if let Some(dec) = self.decompressor.take() {
             self.pool.release_decompressor(dec);
+        }
+        if self.is_done()
+            && !self.buf.is_failed()
+            && let Some((cache, leaf)) = self.shared_pages.take()
+            && let Ok((vec, len)) = self.buf.take_vec()
+        {
+            cache.insert(
+                leaf,
+                self.file_offset,
+                PageBuffer::from_pooled(vec, len, &self.pool),
+            );
+            return;
         }
         let vec = self.buf.take_recycle_vec();
         if vec.capacity() == 0 {
@@ -106,8 +125,17 @@ impl Pages {
     /// Whether `body` can be incrementally decompressed via
     /// [`Self::begin_decompress`] and [`Self::fill_decompressing_to`]
     /// (`SNAPPY`, `LZ4_RAW`, `ZSTD`).
+    ///
+    /// Returns `false` when the page is already cached in `shared_pages` so
+    /// callers take the O(1) cached `PageBuffer` path instead of decompressing
+    /// a second time.
     #[inline]
     pub(in super::super) fn supports_streaming(&self, body: &Body) -> bool {
+        if let Some((cache, leaf)) = &self.shared_pages
+            && cache.contains(*leaf, body.file_offset)
+        {
+            return false;
+        }
         body.compressed && Decompressor::codec_supports_streaming(self.codec)
     }
 
@@ -145,10 +173,12 @@ impl Pages {
         self.pages_decompressed = self.pages_decompressed.saturating_add(1);
         Ok(Some(DecompressingPage {
             raw: body.bytes.clone(),
+            file_offset: body.file_offset,
             state,
             buf,
             decompressor: Some(decompressor.into_inner()),
             pool,
+            shared_pages: self.shared_pages.clone(),
         }))
     }
 

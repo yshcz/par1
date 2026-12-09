@@ -18,8 +18,8 @@ mod pool;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use par1_compress::Decompressor;
@@ -35,6 +35,51 @@ pub(crate) use pool::PagePool;
 #[cfg(test)]
 use pool::StableSlice;
 pub(super) use pool::{AlignedBuf, PageBuffer, PinnedPage, PinnedSlice, pooled_bytes};
+
+/// Row-group-scoped cache of verified, fully decompressed [`PageBuffer`]s
+/// shared only by physical leaves that appear in both a `FilterOnly` column
+/// (such as a decoupled `Struct`-leaf filter) and an `OutputOnly` nested
+/// column within the same row group.
+#[derive(Debug, Default)]
+pub(crate) struct SharedPageCache {
+    pages: Mutex<HashMap<(usize, u64), PageBuffer>>,
+}
+
+impl SharedPageCache {
+    #[inline]
+    pub(super) fn get(&self, leaf: usize, file_offset: u64) -> Option<PageBuffer> {
+        self.pages
+            .lock()
+            .expect("SharedPageCache mutex poisoned")
+            .get(&(leaf, file_offset))
+            .cloned()
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, leaf: usize, file_offset: u64) -> bool {
+        self.pages
+            .lock()
+            .expect("SharedPageCache mutex poisoned")
+            .contains_key(&(leaf, file_offset))
+    }
+
+    #[inline]
+    pub(super) fn insert(&self, leaf: usize, file_offset: u64, buffer: PageBuffer) {
+        self.pages
+            .lock()
+            .expect("SharedPageCache mutex poisoned")
+            .entry((leaf, file_offset))
+            .or_insert(buffer);
+    }
+
+    /// Releases all cached page buffers back to their owning [`PagePool`].
+    pub(crate) fn clear(&self) {
+        self.pages
+            .lock()
+            .expect("SharedPageCache mutex poisoned")
+            .clear();
+    }
+}
 
 /// Page-level counters accumulated by [`Pages`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -220,6 +265,10 @@ pub(super) struct Pages {
     /// Unsynchronized per-column LIFO cache of 64-byte-aligned buffers backed
     /// by `pool` (flushed back to `pool` on drop).
     local_cache: LocalPageCache,
+    /// Optional row-group-scoped cache shared between a decoupled `FilterOnly`
+    /// leaf and its enclosing `OutputOnly` nested leaf (`None` for all other
+    /// leaves).
+    shared_pages: Option<(Arc<SharedPageCache>, usize)>,
     /// Pages decompressed via `Decompressor` since the last [`Self::take_metrics`].
     pages_decompressed: u64,
     /// Data pages completely skipped since the last [`Self::take_metrics`].
@@ -496,6 +545,7 @@ impl Pages {
             v2_always_compressed: false,
             pool: None,
             local_cache: LocalPageCache::default(),
+            shared_pages: None,
             pages_decompressed: 0,
             pages_skipped: 0,
         }
@@ -504,6 +554,12 @@ impl Pages {
     /// Shares `pool` for recycling decompressed page buffers across chunks.
     pub(super) fn with_page_pool(mut self, pool: Arc<PagePool>) -> Self {
         self.pool = Some(pool);
+        self
+    }
+
+    /// Attaches a row-group-scoped [`SharedPageCache`] for physical `leaf`.
+    pub(super) fn with_shared_pages(mut self, cache: Arc<SharedPageCache>, leaf: usize) -> Self {
+        self.shared_pages = Some((cache, leaf));
         self
     }
 
@@ -860,13 +916,25 @@ impl Pages {
             return Ok(PageBuffer::borrowed(body.bytes.clone()));
         }
 
+        if let Some((cache, leaf)) = &self.shared_pages
+            && let Some(cached) = cache.get(*leaf, body.file_offset)
+        {
+            return Ok(cached);
+        }
+
         let (level_bytes, values, values_len) = self.validate_body_and_split_levels(body)?;
         let levels = body.levels;
         let len = body.uncompressed_size;
         let codec = self.codec;
+        let file_offset = body.file_offset;
+        // When sharing across a decoupled filter + nested output leaf, always
+        // pool the allocation so the cached `PageBuffer` returns to `PagePool`
+        // automatically when the row group finishes.
+        let pooled = pooled || self.shared_pages.is_some();
         let Self {
             pool,
             local_cache,
+            shared_pages,
             pages_decompressed,
             ..
         } = self;
@@ -893,6 +961,9 @@ impl Pages {
                     } else {
                         PageBuffer::from_vec(out)
                     };
+                    if let Some((cache, leaf)) = shared_pages {
+                        cache.insert(*leaf, file_offset, buffer.clone());
+                    }
                     *pages_decompressed = pages_decompressed.saturating_add(1);
                     return Ok(buffer);
                 }
@@ -954,6 +1025,9 @@ impl Pages {
                 // initialized `0..levels`.
                 unsafe { buf.set_init_len(new_init) };
                 let buffer = PageBuffer::from_pooled_aligned(buf, len, pool);
+                if let Some((cache, leaf)) = shared_pages {
+                    cache.insert(*leaf, file_offset, buffer.clone());
+                }
                 *pages_decompressed = pages_decompressed.saturating_add(1);
                 Ok(buffer)
             }
