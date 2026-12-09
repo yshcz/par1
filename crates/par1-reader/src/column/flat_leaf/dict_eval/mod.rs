@@ -49,7 +49,11 @@ pub(in super::super) use scan::{DictLookup, DictSelectCtx, eval_select_dict_rows
 impl FlatLeaf {
     /// Loads a dictionary-encoded data page into [`PageStage::DictKeysOpened`]
     /// without decoding the value decoder's own dictionary representation.
-    fn load_dict_keys_only(&mut self, header: DataHeader, rows_consumed: usize) -> Result<()> {
+    pub(super) fn load_dict_keys_only(
+        &mut self,
+        header: DataHeader,
+        rows_consumed: usize,
+    ) -> Result<()> {
         debug_assert!(self.page.is_none());
         let buffer = self.pages.body(&header.body)?;
         let max_def = self.max_def;

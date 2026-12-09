@@ -41,11 +41,12 @@ use par1_kernel::levels::nested::{
     RepDecoder, SlotLevels, check_nesting_bounded, count_ge, slot_bits,
 };
 use par1_kernel::levels::{LevelDecoder, count_eq, mask};
+use par1_kernel::rle::HybridDecoder;
 
 use super::page::{DataHeader, DataKind, PageMetrics, Pages, PinnedPage, SparsePage, v2_levels};
 use super::value::{
-    Batch, Dictionary, DynValueDecoder, ErasedValues, PageCtx, Slots, ViewPackMode, known,
-    next_data_page, rest,
+    Batch, Dictionary, DynValueDecoder, ErasedValues, PageCtx, PendingSparseDict,
+    SPARSE_DICT_MIN_ENTRIES, Slots, ViewPackMode, known, next_data_page, rest,
 };
 
 /// The levels decoded at a time.
@@ -374,11 +375,21 @@ pub(super) trait NestedLeafDecode: Send {
     fn ahead_buffer(&self) -> (usize, usize);
 }
 
+/// Value-section decoder inside a loaded [`LeafPage`]: either a materialized
+/// family decoder or deferred dictionary indices waiting for sparse resolution.
+enum LeafValues<'a> {
+    Materialized(ErasedValues),
+    DictKeys {
+        indices: HybridDecoder<'a>,
+        dict_len: u32,
+    },
+}
+
 /// Decoders pinned inside a [`LeafPage`] alongside its backing [`PageBuffer`].
 struct LeafDecoders {
     rep: RepDecoder<'static>,
     def: LevelDecoder<'static>,
-    values: ErasedValues,
+    values: LeafValues<'static>,
 }
 
 /// A data page loaded with its decoders pinned to its backing [`PageBuffer`]
@@ -879,9 +890,19 @@ pub(super) struct NestedLeaf {
     selected_compact_views: bool,
     /// View packing mode chosen for the active selective read.
     selected_pack_mode: ViewPackMode,
+    /// Surviving row count hint for the active selective window (used to decide
+    /// whether dictionary-encoded data pages defer full dictionary decoding).
+    selected_rows_hint: usize,
+    /// Total window row count and remaining chunk rows at the start of the
+    /// active selective window.
+    selected_window_rows: usize,
+    selected_initial_rows_left: u64,
     /// Highest `LeafPage::id` already accounted for in the active selective
     /// batch so `carry()` never double-counts the same loaded page across runs.
     selected_charged_id: Option<u64>,
+    /// Surviving dictionary keys and validity accumulated across sparse
+    /// `DictKeys` pages in the current batch.
+    selected_dict: PendingSparseDict,
     /// The validity of the slots being decoded, reused.
     scratch: BitBufferBuilder,
     batch: Batch,
@@ -966,7 +987,11 @@ impl NestedLeaf {
             selected: SelectedLevels::default(),
             selected_compact_views: false,
             selected_pack_mode: ViewPackMode::Default,
+            selected_rows_hint: 0,
+            selected_window_rows: 0,
+            selected_initial_rows_left: rows,
             selected_charged_id: None,
+            selected_dict: PendingSparseDict::default(),
             scratch: BitBufferBuilder::new(0),
             batch: Batch::default(),
             num_rows: rows,
@@ -1018,8 +1043,52 @@ impl NestedLeaf {
         n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX))
     }
 
+    /// Whether `header` qualifies for deferred sparse dictionary resolution on
+    /// the active selective read.
+    fn use_sparse_dict_for(&self, header: &DataHeader) -> Option<u32> {
+        if !self.selected.active
+            || !self.selected_compact_views
+            || !self.family.supports_sparse_dict()
+            || self.dictionary.decoded.is_some()
+            || self.dictionary.eval.is_some()
+            || !matches!(
+                known(header.encoding).ok()?,
+                Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
+            )
+        {
+            return None;
+        }
+        let dict_hdr = self.dictionary.pending.as_ref()?;
+        if !matches!(
+            known(dict_hdr.encoding).ok()?,
+            Encoding::PLAIN | Encoding::PLAIN_DICTIONARY
+        ) {
+            return None;
+        }
+        let dict_len = dict_hdr.num_values as usize;
+        if dict_len < SPARSE_DICT_MIN_ENTRIES {
+            return None;
+        }
+        if self.selected_rows_hint == 0 {
+            return Some(dict_hdr.num_values);
+        }
+        if self.dictionary.sparse_resolved {
+            return None;
+        }
+        let rows_left = usize::try_from(self.selected_initial_rows_left).unwrap_or(usize::MAX);
+        let est_rg_selected =
+            if self.selected_window_rows > 0 && rows_left > self.selected_window_rows {
+                self.selected_rows_hint
+                    .saturating_mul(rows_left.div_ceil(self.selected_window_rows))
+            } else {
+                self.selected_rows_hint
+            };
+        (est_rg_selected.saturating_mul(8) <= dict_len).then_some(dict_hdr.num_values)
+    }
+
     /// The data page `header`, loaded.
     fn load(&mut self, header: &DataHeader) -> Result<LeafPage> {
+        let sparse_dict_len = self.use_sparse_dict_for(header);
         let buffer = self.pages.body(&header.body)?;
         let body = match self.pages.decompresses(&header.body) {
             true => buffer.capacity().max(buffer.len()),
@@ -1078,12 +1147,19 @@ impl NestedLeaf {
                 }
 
                 values_start = start;
-                let values = self.family.open_values(
-                    header.encoding,
-                    rest(data, start),
-                    &mut self.dictionary,
-                    &mut self.pages,
-                )?;
+                let values = if let Some(dict_len) = sparse_dict_len {
+                    LeafValues::DictKeys {
+                        indices: HybridDecoder::dictionary_indices(rest(data, start))?,
+                        dict_len,
+                    }
+                } else {
+                    LeafValues::Materialized(self.family.open_values(
+                        header.encoding,
+                        rest(data, start),
+                        &mut self.dictionary,
+                        &mut self.pages,
+                    )?)
+                };
                 Ok::<_, ParquetError>(LeafDecoders { rep, def, values })
             })?
         };
@@ -1364,21 +1440,26 @@ impl NestedLeaf {
             let t = page.buffered.min(end - at);
             let def = self.ahead.def.get(at..at + t).unwrap_or_default();
             at_max += match read {
-                true => take_values(
-                    page,
-                    t,
-                    def,
-                    &self.shape,
-                    self.family.as_mut(),
-                    &mut self.batch,
-                    &mut self.scratch,
-                    pack_mode,
-                )?,
+                true => {
+                    let mut sink = ValuesSink {
+                        family: self.family.as_mut(),
+                        pages: &mut self.pages,
+                        dictionary: &mut self.dictionary,
+                        batch: &mut self.batch,
+                        scratch: &mut self.scratch,
+                        selected_dict: &mut self.selected_dict,
+                        prefer_cached: !self.selected.active || !self.selected_compact_views,
+                    };
+                    take_values(page, t, def, &self.shape, &mut sink, pack_mode)?
+                }
                 false => {
                     let values = count_eq(def, self.shape.max_def);
                     if values > 0 {
-                        self.family
-                            .skip(page.pinned.get_mut().values.as_mut(), values)?;
+                        skip_leaf_values(
+                            self.family.as_mut(),
+                            &mut page.pinned.get_mut().values,
+                            values,
+                        )?;
                     }
                     values
                 }
@@ -1479,6 +1560,7 @@ impl NestedLeaf {
         let n = self.left(n);
         let max_def = self.shape.max_def;
         let pack_mode = self.selected_pack_mode;
+        let prefer_cached = !self.selected_compact_views;
         let mut rows = 0usize;
         while rows < n {
             let Some(left) = self.page_levels()? else {
@@ -1490,8 +1572,11 @@ impl NestedLeaf {
                 selected,
                 shape,
                 family,
+                pages,
+                dictionary,
                 batch,
                 scratch,
+                selected_dict,
                 ..
             } = self;
             let Some(page) = loaded.front_mut() else {
@@ -1500,25 +1585,43 @@ impl NestedLeaf {
             if selected.all_max {
                 let k = page.pinned.get_mut().def.skip_max_runs(take)?;
                 if k == take {
-                    let total = batch.len().saturating_add(take);
+                    let total = batch
+                        .len()
+                        .saturating_add(selected_dict.slots)
+                        .saturating_add(take);
                     if total > family.max_rows() {
                         return Err(too_large(total));
                     }
-                    family.reserve(take)?;
-                    batch.reserve(take)?;
                     let (decoders, buffer) = page.pinned.split_mut();
-                    let ctx = PageCtx {
-                        buffer,
-                        values_start: page.values_start,
-                        id: page.id,
-                        rows_left: page.buffered + page.levels_left,
-                        pack_mode,
-                    };
-                    let t = family.dense(&mut *decoders.values, &ctx, take)?;
-                    if t < take {
-                        return Err(too_large(total));
+                    match &mut decoders.values {
+                        LeafValues::DictKeys { indices, dict_len } => {
+                            indices.decode_checked(take, *dict_len, &mut selected_dict.keys)?;
+                            selected_dict.push_valid(take);
+                        }
+                        LeafValues::Materialized(values) => {
+                            selected_dict.flush(
+                                family.as_mut(),
+                                pages,
+                                dictionary,
+                                batch,
+                                prefer_cached,
+                            )?;
+                            family.reserve(take)?;
+                            batch.reserve(take)?;
+                            let ctx = PageCtx {
+                                buffer,
+                                values_start: page.values_start,
+                                id: page.id,
+                                rows_left: page.buffered + page.levels_left,
+                                pack_mode,
+                            };
+                            let t = family.dense(values.as_mut(), &ctx, take)?;
+                            if t < take {
+                                return Err(too_large(total));
+                            }
+                            batch.valid(take);
+                        }
                     }
-                    batch.valid(take);
                     selected.len += take;
                     selected.at_max += take;
                     selected.rows += take;
@@ -1535,16 +1638,16 @@ impl NestedLeaf {
                     .decode(take - k, &mut selected.def)?;
                 selected.all_max = false;
                 let def = &selected.def[at..];
-                let valid = take_values(
-                    page,
-                    take,
-                    def,
-                    shape,
-                    family.as_mut(),
+                let mut sink = ValuesSink {
+                    family: family.as_mut(),
+                    pages,
+                    dictionary,
                     batch,
                     scratch,
-                    pack_mode,
-                )?;
+                    selected_dict,
+                    prefer_cached,
+                };
+                let valid = take_values(page, take, def, shape, &mut sink, pack_mode)?;
                 selected.len += take;
                 selected.at_max += valid;
                 selected.rows += take;
@@ -1558,16 +1661,16 @@ impl NestedLeaf {
                 page.pinned.get_mut().def.decode(take, &mut selected.def)?;
             }
             let def = selected.def.get(at..).unwrap_or_default();
-            let valid = take_values(
-                page,
-                take,
-                def,
-                shape,
-                family.as_mut(),
+            let mut sink = ValuesSink {
+                family: family.as_mut(),
+                pages,
+                dictionary,
                 batch,
                 scratch,
-                pack_mode,
-            )?;
+                selected_dict,
+                prefer_cached,
+            };
+            let valid = take_values(page, take, def, shape, &mut sink, pack_mode)?;
             selected.len += take;
             selected.at_max += valid;
             selected.rows += take;
@@ -1671,7 +1774,7 @@ impl NestedLeaf {
             starts += skip.rows;
             let values = decoders.def.count_max(skip.levels)?;
             if values > 0 {
-                self.family.skip(decoders.values.as_mut(), values)?;
+                skip_leaf_values(self.family.as_mut(), &mut decoders.values, values)?;
             }
             page.levels_left -= skip.levels;
             self.stream += skip.levels as u64;
@@ -1796,8 +1899,11 @@ impl NestedLeaf {
                 ahead,
                 shape,
                 family,
+                pages,
+                dictionary,
                 batch,
                 scratch,
+                selected_dict,
                 ..
             } = self;
             let Some(page) = loaded.front_mut() else {
@@ -1806,25 +1912,37 @@ impl NestedLeaf {
             if all_max {
                 let k = page.pinned.get_mut().def.skip_max_runs(take)?;
                 if k == take {
-                    let total = batch.len().saturating_add(take);
+                    let total = batch
+                        .len()
+                        .saturating_add(selected_dict.slots)
+                        .saturating_add(take);
                     if total > family.max_rows() {
                         return Err(too_large(total));
                     }
-                    family.reserve(take)?;
-                    batch.reserve(take)?;
                     let (decoders, buffer) = page.pinned.split_mut();
-                    let ctx = PageCtx {
-                        buffer,
-                        values_start: page.values_start,
-                        id: page.id,
-                        rows_left: page.buffered + page.levels_left,
-                        pack_mode: ViewPackMode::Default,
-                    };
-                    let t = family.dense(&mut *decoders.values, &ctx, take)?;
-                    if t < take {
-                        return Err(too_large(total));
+                    match &mut decoders.values {
+                        LeafValues::DictKeys { indices, dict_len } => {
+                            indices.decode_checked(take, *dict_len, &mut selected_dict.keys)?;
+                            selected_dict.push_valid(take);
+                        }
+                        LeafValues::Materialized(values) => {
+                            selected_dict.flush(family.as_mut(), pages, dictionary, batch, true)?;
+                            family.reserve(take)?;
+                            batch.reserve(take)?;
+                            let ctx = PageCtx {
+                                buffer,
+                                values_start: page.values_start,
+                                id: page.id,
+                                rows_left: page.buffered + page.levels_left,
+                                pack_mode: ViewPackMode::Default,
+                            };
+                            let t = family.dense(values.as_mut(), &ctx, take)?;
+                            if t < take {
+                                return Err(too_large(total));
+                            }
+                            batch.valid(take);
+                        }
                     }
-                    batch.valid(take);
                     at_max += take;
                     page.levels_left -= take;
                     rows += take;
@@ -1836,16 +1954,16 @@ impl NestedLeaf {
                 page.pinned.get_mut().def.decode(take - k, &mut ahead.def)?;
                 all_max = false;
                 let def = &ahead.def[at..];
-                at_max += take_values(
-                    page,
-                    take,
-                    def,
-                    shape,
-                    family.as_mut(),
+                let mut sink = ValuesSink {
+                    family: family.as_mut(),
+                    pages,
+                    dictionary,
                     batch,
                     scratch,
-                    ViewPackMode::Default,
-                )?;
+                    selected_dict,
+                    prefer_cached: true,
+                };
+                at_max += take_values(page, take, def, shape, &mut sink, ViewPackMode::Default)?;
                 page.levels_left -= take;
                 rows += take;
                 self.cursor_row += take as u64;
@@ -1856,16 +1974,16 @@ impl NestedLeaf {
                 page.pinned.get_mut().def.decode(take, &mut ahead.def)?;
             }
             let def = ahead.def.get(at..).unwrap_or_default();
-            at_max += take_values(
-                page,
-                take,
-                def,
-                shape,
-                family.as_mut(),
+            let mut sink = ValuesSink {
+                family: family.as_mut(),
+                pages,
+                dictionary,
                 batch,
                 scratch,
-                ViewPackMode::Default,
-            )?;
+                selected_dict,
+                prefer_cached: true,
+            };
+            at_max += take_values(page, take, def, shape, &mut sink, ViewPackMode::Default)?;
             page.levels_left -= take;
             rows += take;
             self.cursor_row += take as u64;
@@ -1932,7 +2050,7 @@ impl NestedLeaf {
                 _ => decoders.def.count_max(take)?,
             };
             if values > 0 {
-                self.family.skip(decoders.values.as_mut(), values)?;
+                skip_leaf_values(self.family.as_mut(), &mut decoders.values, values)?;
             }
             page.levels_left -= take;
             rows += take;
@@ -1943,21 +2061,41 @@ impl NestedLeaf {
     }
 }
 
+/// Skips `values` non-null entries on either a materialized or deferred
+/// dictionary-key value decoder.
+#[inline]
+fn skip_leaf_values(
+    family: &mut dyn DynValueDecoder,
+    values: &mut LeafValues<'_>,
+    count: usize,
+) -> Result<()> {
+    match values {
+        LeafValues::Materialized(v) => family.skip(v.as_mut(), count),
+        LeafValues::DictKeys { indices, .. } => indices.skip(count),
+    }
+}
+
+/// Output state passed to [`take_values`] so materialized and deferred
+/// dictionary-key pages share one slot-validity pipeline.
+struct ValuesSink<'a> {
+    family: &'a mut dyn DynValueDecoder,
+    pages: &'a mut Pages,
+    dictionary: &'a mut Dictionary,
+    batch: &'a mut Batch,
+    scratch: &'a mut BitBufferBuilder,
+    selected_dict: &'a mut PendingSparseDict,
+    prefer_cached: bool,
+}
+
 /// Decodes the values of the slots of the next `take` levels of `page`,
 /// whose definition levels are `def` (empty at a maximum of 0), into
-/// `family` and `batch`; returns the levels at the maximum.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper taking page, levels, shape, decoder, batch, scratch, and view pack mode"
-)]
+/// `sink`; returns the levels at the maximum.
 fn take_values(
     page: &mut LeafPage,
     take: usize,
     def: &[u8],
     shape: &LeafShape,
-    family: &mut dyn DynValueDecoder,
-    batch: &mut Batch,
-    scratch: &mut BitBufferBuilder,
+    sink: &mut ValuesSink<'_>,
     pack_mode: ViewPackMode,
 ) -> Result<usize> {
     let max_def = shape.max_def;
@@ -1971,7 +2109,7 @@ fn take_values(
             (slots, slots)
         }
         _ => {
-            scratch.truncate(0);
+            sink.scratch.truncate(0);
             let levels = SlotLevels {
                 len: take,
                 def: Some(def),
@@ -1979,46 +2117,72 @@ fn take_values(
                 slot_def,
                 slot_rep: 0,
             };
-            slot_bits(&levels, max_def, scratch)?
+            slot_bits(&levels, max_def, sink.scratch)?
         }
     };
     if slots == 0 {
         return Ok(valid);
     }
-    let total = batch.len().saturating_add(slots);
-    if total > family.max_rows() {
+    let total = sink
+        .batch
+        .len()
+        .saturating_add(sink.selected_dict.slots)
+        .saturating_add(slots);
+    if total > sink.family.max_rows() {
         return Err(too_large(total));
     }
-    family.reserve(slots)?;
-    batch.reserve(slots)?;
     let (decoders, buffer) = page.pinned.split_mut();
-    let ctx = PageCtx {
-        buffer,
-        values_start: page.values_start,
-        id: page.id,
-        rows_left: page.buffered + page.levels_left,
-        pack_mode,
-    };
-    if valid == slots {
-        let t = family.dense(decoders.values.as_mut(), &ctx, slots)?;
-        if t < slots {
-            return Err(too_large(total));
+    match &mut decoders.values {
+        LeafValues::DictKeys { indices, dict_len } => {
+            if valid == slots {
+                indices.decode_checked(slots, *dict_len, &mut sink.selected_dict.keys)?;
+                sink.selected_dict.push_valid(slots);
+            } else if valid == 0 {
+                sink.selected_dict.push_nulls(slots);
+            } else {
+                indices.decode_checked(valid, *dict_len, &mut sink.selected_dict.keys)?;
+                sink.selected_dict.push_bits(sink.scratch.as_slice(), slots);
+            }
         }
-        batch.valid(slots);
-    } else if valid == 0 {
-        family.nulls(slots)?;
-        batch.null(slots);
-    } else {
-        let bits = Slots {
-            bits: scratch.as_slice(),
-            len: slots,
-            valid,
-        };
-        let t = family.spaced(decoders.values.as_mut(), &ctx, &bits)?;
-        if t < slots {
-            return Err(too_large(total));
+        LeafValues::Materialized(values) => {
+            sink.selected_dict.flush(
+                sink.family,
+                sink.pages,
+                sink.dictionary,
+                sink.batch,
+                sink.prefer_cached,
+            )?;
+            sink.family.reserve(slots)?;
+            sink.batch.reserve(slots)?;
+            let ctx = PageCtx {
+                buffer,
+                values_start: page.values_start,
+                id: page.id,
+                rows_left: page.buffered + page.levels_left,
+                pack_mode,
+            };
+            if valid == slots {
+                let t = sink.family.dense(values.as_mut(), &ctx, slots)?;
+                if t < slots {
+                    return Err(too_large(total));
+                }
+                sink.batch.valid(slots);
+            } else if valid == 0 {
+                sink.family.nulls(slots)?;
+                sink.batch.null(slots);
+            } else {
+                let bits = Slots {
+                    bits: sink.scratch.as_slice(),
+                    len: slots,
+                    valid,
+                };
+                let t = sink.family.spaced(values.as_mut(), &ctx, &bits)?;
+                if t < slots {
+                    return Err(too_large(total));
+                }
+                sink.batch.bits(sink.scratch.as_slice(), slots, valid);
+            }
         }
-        batch.bits(scratch.as_slice(), slots, valid);
     }
     Ok(valid)
 }
@@ -2073,7 +2237,11 @@ impl NestedLeafDecode for NestedLeaf {
         self.selected
             .reset(!self.repeated() && self.shape.max_def > 0);
         self.selected_compact_views = compact_views;
+        self.selected_rows_hint = selected_rows;
+        self.selected_window_rows = window_rows;
+        self.selected_initial_rows_left = self.rows_left;
         self.selected_charged_id = None;
+        self.selected_dict.clear();
         self.selected_pack_mode = if !compact_views {
             ViewPackMode::Default
         } else if selected_rows.saturating_mul(6) < window_rows {
@@ -2116,6 +2284,13 @@ impl NestedLeafDecode for NestedLeaf {
     }
 
     fn finish_selected(&mut self, out: &mut LeafBatch) -> Result<()> {
+        self.selected_dict.flush(
+            self.family.as_mut(),
+            &mut self.pages,
+            &mut self.dictionary,
+            &mut self.batch,
+            !self.selected_compact_views,
+        )?;
         self.last_read = (self.selected.len, self.selected.at_max);
         let (len, nulls) = self.batch.take_ir();
         let nulls = nulls.filter(|_| self.shape.nullable);
@@ -2205,6 +2380,13 @@ impl NestedLeafDecode for NestedLeaf {
                 (rows, rows, at_max)
             }
         };
+        self.selected_dict.flush(
+            self.family.as_mut(),
+            &mut self.pages,
+            &mut self.dictionary,
+            &mut self.batch,
+            true,
+        )?;
         self.last_read = (levels, at_max);
         let (len, nulls) = self.batch.take_ir();
         let nulls = nulls.filter(|_| self.shape.nullable);

@@ -21,6 +21,7 @@ mod lossy;
 mod offsets;
 pub(super) mod plain_source;
 mod select;
+mod sparse_dict;
 #[cfg(test)]
 mod tests;
 pub(super) mod utf8_run;
