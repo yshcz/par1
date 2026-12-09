@@ -807,6 +807,17 @@ impl NestedLeafDecoder {
         self.guard(|inner| inner.take_selected(rows))
     }
 
+    /// Processes `mask` in a batched leaf-local pass, skipping unselected rows
+    /// and appending surviving rows into the current selective batch while
+    /// enforcing `max_row_bytes` on every surviving row.
+    pub(crate) fn take_selected_mask(
+        &mut self,
+        mask: crate::selection::MaskSlice<'_>,
+        max_row_bytes: u64,
+    ) -> Result<usize> {
+        self.guard(|inner| inner.take_selected_mask(mask, max_row_bytes))
+    }
+
     /// Estimated retained bytes accumulated in the current selective batch.
     pub(crate) fn selected_bytes(&self) -> u64 {
         self.inner.selected_bytes()

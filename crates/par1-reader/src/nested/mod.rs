@@ -871,7 +871,7 @@ fn plan_selected_run(
             .fold(0, u64::saturating_add)
     };
 
-    if emitted_rows == 0 {
+    let mut held = if emitted_rows == 0 {
         let max_row = budget.max_row;
         let all_ready_one = leaves.iter().all(|l| l.ready() >= 1);
         let mut cost = leaves
@@ -899,16 +899,20 @@ fn plan_selected_run(
             }
             return Ok(SelectedRunPlan::Ended);
         }
+        leaves
+            .iter()
+            .map(|l| l.held(true))
+            .fold(0, u64::saturating_add)
     } else {
         if remaining == 0 {
             return Ok(SelectedRunPlan::BudgetFull);
         }
+        let mut held = leaves
+            .iter()
+            .map(|l| l.held(true))
+            .fold(0, u64::saturating_add);
         let all_ready_one = leaves.iter().all(|l| l.ready() >= 1);
         if !all_ready_one {
-            let mut held = leaves
-                .iter()
-                .map(|l| l.held(true))
-                .fold(0, u64::saturating_add);
             if held > remaining {
                 return Ok(SelectedRunPlan::BudgetFull);
             }
@@ -934,15 +938,14 @@ fn plan_selected_run(
             }
             return Ok(SelectedRunPlan::Ended);
         }
-        if bytes(leaves, 1) > remaining {
+        // `bytes(leaves, 1) <= held + flat_bytes(leaves, 1)` unconditionally,
+        // so skip per-leaf `row_end()` lookups whenever the bound fits.
+        if held.saturating_add(flat_bytes(leaves, 1)) > remaining && bytes(leaves, 1) > remaining {
             return Ok(SelectedRunPlan::BudgetFull);
         }
-    }
+        held
+    };
 
-    let mut held = leaves
-        .iter()
-        .map(|l| l.held(true))
-        .fold(0, u64::saturating_add);
     let repeated_count = leaves.iter().filter(|l| l.is_repeated()).count();
     if run_len > 1 && held <= remaining {
         if repeated_count == 1 {
@@ -1198,11 +1201,11 @@ impl NestedDecoder {
                 }
                 // For dense masks (>= 50% selected unless runs are very long)
                 // or scattered medium-selectivity masks (>= 10% selected with
-                // tiny runs) on non-trivial windows, vectorized dense decode +
-                // compact avoids per-run dispatch and level-copy overhead.
-                // Skip any leading unselected gap first so `read_ir` always
-                // begins on a surviving row and never triggers `max_row_bytes`
-                // on an unselected leading row.
+                // short runs) on non-trivial windows, vectorized dense decode +
+                // compact avoids per-span value-decode and skip dispatch
+                // overhead. Skip leading and trailing unselected gaps first so
+                // `read_ir` always begins on a surviving row and never triggers
+                // `max_row_bytes` on an unselected leading row.
                 let sel_rows = m.selected();
                 let avg_run = sel.avg_run_len();
                 if n >= 64
@@ -1281,17 +1284,244 @@ impl NestedDecoder {
             ))
         };
 
+        let any_repeated = self.leaves.iter().any(NestedLeafDecoder::is_repeated);
+        let any_flat = self.leaves.iter().any(|l| !l.is_repeated());
+        let avg_run = sel.avg_run_len();
+        let unselected = n.saturating_sub(selected_count);
+        let small_gaps = (unselected as f64) * avg_run <= 32.0 * (selected_count.max(1) as f64);
+        let use_batched_mask =
+            !any_repeated || selected_count.saturating_mul(20) >= n || small_gaps;
+
         let mut pos = 0usize;
         let mut emitted_rows = 0usize;
         let mut used_bytes = 0u64;
         let mut stopped_early = false;
 
-        for run in mask.iter_runs() {
-            let gap = run.start - pos;
-            if gap > 0 {
+        if use_batched_mask {
+            // Skip any leading unselected gap so row 0 of the batch sits on a
+            // surviving row for exact `max_row_bytes` enforcement.
+            let first = mask.selected_bounds().map_or(n, |b| b.start);
+            if first > 0 {
                 let mut skipped_first = None;
                 for leaf in &mut self.leaves {
-                    let s = leaf.skip(gap)?;
+                    let s = leaf.skip(first)?;
+                    if let Some(prev) = skipped_first {
+                        if s != prev {
+                            return Err(rows_differ(&[prev, s]));
+                        }
+                    } else {
+                        skipped_first = Some(s);
+                    }
+                }
+                let skipped = skipped_first.unwrap_or(0);
+                pos += skipped;
+                if skipped < first {
+                    stopped_early = true;
+                }
+            }
+
+            // Enforce exact `max_row_bytes` on the first surviving row before
+            // entering the batched chunk loop.
+            if !stopped_early && pos < n && any_repeated {
+                match plan_selected_run(&mut self.leaves, 1, 0, 0, &self.budget, false, field_name)?
+                {
+                    SelectedRunPlan::Take(take) => {
+                        let mut taken_first = None;
+                        for leaf in &mut self.leaves {
+                            let t = leaf.take_selected(take)?;
+                            if let Some(prev) = taken_first {
+                                if t != prev {
+                                    return Err(rows_differ(&[prev, t]));
+                                }
+                            } else {
+                                taken_first = Some(t);
+                            }
+                        }
+                        let taken = taken_first.unwrap_or(0);
+                        pos += taken;
+                        emitted_rows += taken;
+                        used_bytes = self
+                            .leaves
+                            .iter()
+                            .map(NestedLeafDecoder::selected_bytes)
+                            .fold(0, u64::saturating_add);
+                        if taken == 0 {
+                            stopped_early = true;
+                        }
+                    }
+                    SelectedRunPlan::BudgetFull | SelectedRunPlan::Ended => {
+                        stopped_early = true;
+                    }
+                }
+            }
+
+            let min_row_weight = field.weight().max(1);
+            while !stopped_early && pos < n {
+                let rem_mask = mask.subslice(pos, n - pos);
+                if rem_mask.is_empty() {
+                    break;
+                }
+                let max_sel = if emitted_rows == 0 {
+                    let est = min_row_weight;
+                    usize::try_from(self.budget.target / est)
+                        .unwrap_or(usize::MAX)
+                        .clamp(1, 8192)
+                } else {
+                    if used_bytes >= self.budget.target {
+                        stopped_early = true;
+                        break;
+                    }
+                    let remaining = self.budget.target - used_bytes;
+                    let est_per_row = (used_bytes / emitted_rows as u64).max(min_row_weight);
+                    if remaining < est_per_row {
+                        stopped_early = true;
+                        break;
+                    }
+                    usize::try_from(remaining / est_per_row)
+                        .unwrap_or(usize::MAX)
+                        .clamp(1, 8192)
+                };
+                let chunk_rows = rem_mask.prefix_for_selected(max_sel);
+                let chunk_mask = rem_mask.subslice(0, chunk_rows);
+                let mut consumed_first = None;
+                for leaf in &mut self.leaves {
+                    let c = leaf.take_selected_mask(chunk_mask, self.budget.max_row)?;
+                    if let Some(prev) = consumed_first {
+                        if c != prev {
+                            return Err(rows_differ(&[prev, c]));
+                        }
+                    } else {
+                        consumed_first = Some(c);
+                    }
+                }
+                let consumed = consumed_first.unwrap_or(0);
+                emitted_rows += chunk_mask.subslice(0, consumed).selected();
+                pos += consumed;
+                used_bytes = self
+                    .leaves
+                    .iter()
+                    .map(NestedLeafDecoder::selected_bytes)
+                    .fold(0, u64::saturating_add);
+                if consumed < chunk_rows {
+                    stopped_early = true;
+                    break;
+                }
+            }
+
+            if !stopped_early && pos < n {
+                let tail = n - pos;
+                let mut skipped_first = None;
+                for leaf in &mut self.leaves {
+                    let s = leaf.skip(tail)?;
+                    if let Some(prev) = skipped_first {
+                        if s != prev {
+                            return Err(rows_differ(&[prev, s]));
+                        }
+                    } else {
+                        skipped_first = Some(s);
+                    }
+                }
+                pos += skipped_first.unwrap_or(0);
+            }
+        } else {
+            // Ultra-sparse path (`< 5%` selectivity with large gaps): advance
+            // repeated leaves per run and process non-repeated sibling leaves
+            // in one single-pass `take_selected_mask` over `0..pos`.
+            let mut stopped_at_eof = false;
+            let flat_row_bytes: u64 = self
+                .leaves
+                .iter()
+                .filter(|l| !l.is_repeated())
+                .map(|l| l.bytes(1))
+                .fold(0, u64::saturating_add);
+
+            for run in mask.iter_runs() {
+                let gap = run.start - pos;
+                if gap > 0 {
+                    let mut skipped_first = None;
+                    for leaf in &mut self.leaves {
+                        if !leaf.is_repeated() {
+                            continue;
+                        }
+                        let s = leaf.skip(gap)?;
+                        if let Some(first) = skipped_first {
+                            if s != first {
+                                return Err(rows_differ(&[first, s]));
+                            }
+                        } else {
+                            skipped_first = Some(s);
+                        }
+                    }
+                    let skipped = skipped_first.unwrap_or(0);
+                    pos += skipped;
+                    if skipped < gap {
+                        stopped_early = true;
+                        stopped_at_eof = true;
+                        break;
+                    }
+                }
+
+                let run_len = run.end - run.start;
+                let take = match plan_selected_run(
+                    &mut self.leaves,
+                    run_len,
+                    emitted_rows,
+                    used_bytes,
+                    &self.budget,
+                    sparse_hint,
+                    field_name,
+                )? {
+                    SelectedRunPlan::Take(rows) => rows,
+                    SelectedRunPlan::BudgetFull => {
+                        stopped_early = true;
+                        break;
+                    }
+                    SelectedRunPlan::Ended => {
+                        stopped_early = true;
+                        stopped_at_eof = true;
+                        break;
+                    }
+                };
+
+                let mut taken_first = None;
+                for leaf in &mut self.leaves {
+                    if !leaf.is_repeated() {
+                        continue;
+                    }
+                    let t = leaf.take_selected(take)?;
+                    if let Some(first) = taken_first {
+                        if t != first {
+                            return Err(rows_differ(&[first, t]));
+                        }
+                    } else {
+                        taken_first = Some(t);
+                    }
+                }
+                let taken = taken_first.unwrap_or(0);
+                pos += taken;
+                emitted_rows += taken;
+                let rep_bytes: u64 = self
+                    .leaves
+                    .iter()
+                    .filter(|l| l.is_repeated())
+                    .map(NestedLeafDecoder::selected_bytes)
+                    .fold(0, u64::saturating_add);
+                used_bytes =
+                    rep_bytes.saturating_add((emitted_rows as u64).saturating_mul(flat_row_bytes));
+                if taken < run_len {
+                    stopped_early = true;
+                    break;
+                }
+            }
+
+            if !stopped_early && pos < n {
+                let tail = n - pos;
+                let mut skipped_first = None;
+                for leaf in &mut self.leaves {
+                    if !leaf.is_repeated() {
+                        continue;
+                    }
+                    let s = leaf.skip(tail)?;
                     if let Some(first) = skipped_first {
                         if s != first {
                             return Err(rows_differ(&[first, s]));
@@ -1302,68 +1532,31 @@ impl NestedDecoder {
                 }
                 let skipped = skipped_first.unwrap_or(0);
                 pos += skipped;
-                if skipped < gap {
-                    stopped_early = true;
-                    break;
+                if skipped < tail {
+                    stopped_at_eof = true;
                 }
             }
 
-            let run_len = run.end - run.start;
-            let take = match plan_selected_run(
-                &mut self.leaves,
-                run_len,
-                emitted_rows,
-                used_bytes,
-                &self.budget,
-                sparse_hint,
-                field_name,
-            )? {
-                SelectedRunPlan::Take(rows) => rows,
-                SelectedRunPlan::BudgetFull | SelectedRunPlan::Ended => {
-                    stopped_early = true;
-                    break;
-                }
-            };
-
-            let mut taken_first = None;
-            for leaf in &mut self.leaves {
-                let t = leaf.take_selected(take)?;
-                if let Some(first) = taken_first {
-                    if t != first {
-                        return Err(rows_differ(&[first, t]));
+            if any_flat {
+                let flat_mask = mask.subslice(0, pos);
+                for leaf in &mut self.leaves {
+                    if leaf.is_repeated() {
+                        continue;
                     }
-                } else {
-                    taken_first = Some(t);
-                }
-            }
-            let taken = taken_first.unwrap_or(0);
-            pos += taken;
-            emitted_rows += taken;
-            used_bytes = self
-                .leaves
-                .iter()
-                .map(NestedLeafDecoder::selected_bytes)
-                .fold(0, u64::saturating_add);
-            if taken < run_len {
-                stopped_early = true;
-                break;
-            }
-        }
-
-        if !stopped_early && pos < n {
-            let tail = n - pos;
-            let mut skipped_first = None;
-            for leaf in &mut self.leaves {
-                let s = leaf.skip(tail)?;
-                if let Some(first) = skipped_first {
-                    if s != first {
-                        return Err(rows_differ(&[first, s]));
+                    let c = leaf.take_selected_mask(flat_mask, self.budget.max_row)?;
+                    if c != pos {
+                        return Err(rows_differ(&[pos, c]));
                     }
-                } else {
-                    skipped_first = Some(s);
+                    if stopped_at_eof && leaf.rows_left() > 0 {
+                        // Repeated leaves reached EOF early while this flat
+                        // sibling still has rows remaining.
+                        let extra = leaf.skip(1)?;
+                        if extra > 0 {
+                            return Err(rows_differ(&[pos, pos + extra]));
+                        }
+                    }
                 }
             }
-            pos += skipped_first.unwrap_or(0);
         }
 
         for (leaf, batch) in self.leaves.iter_mut().zip(&mut self.batches) {

@@ -48,6 +48,7 @@ use super::value::{
     Batch, Dictionary, DynValueDecoder, ErasedValues, PageCtx, PendingSparseDict,
     SPARSE_DICT_MIN_ENTRIES, Slots, ViewPackMode, known, next_data_page, rest,
 };
+use crate::selection::MaskSlice;
 
 /// The levels decoded at a time.
 const SCAN_BLOCK: usize = 4096;
@@ -332,6 +333,11 @@ pub(super) trait NestedLeafDecode: Send {
     /// Commits the next `rows` surviving rows into the current selective batch
     /// and returns how many rows were taken.
     fn take_selected(&mut self, rows: usize) -> Result<usize>;
+    /// Processes `mask` in a batched leaf-local pass, skipping unselected rows
+    /// and appending surviving rows into the current selective batch while
+    /// enforcing `max_row_bytes` on every surviving row; returns total input
+    /// rows consumed (`<= mask.len()`).
+    fn take_selected_mask(&mut self, mask: MaskSlice<'_>, max_row_bytes: u64) -> Result<usize>;
     /// Estimated retained bytes accumulated in the current selective batch.
     fn selected_bytes(&self) -> u64;
     /// Finalizes the current selective batch into `out` and exposes its
@@ -1558,109 +1564,96 @@ impl NestedLeaf {
     /// preserving the all-max `def` fast path across runs and pages.
     fn take_selected_flat(&mut self, n: usize) -> Result<usize> {
         let n = self.left(n);
-        let max_def = self.shape.max_def;
-        let pack_mode = self.selected_pack_mode;
-        let prefer_cached = !self.selected_compact_views;
         let mut rows = 0usize;
         while rows < n {
             let Some(left) = self.page_levels()? else {
                 break;
             };
             let take = (n - rows).min(left);
-            let Self {
-                loaded,
-                selected,
-                shape,
-                family,
-                pages,
-                dictionary,
-                batch,
-                scratch,
-                selected_dict,
-                ..
-            } = self;
-            let Some(page) = loaded.front_mut() else {
-                break;
-            };
-            if selected.all_max {
-                let k = page.pinned.get_mut().def.skip_max_runs(take)?;
-                if k == take {
-                    let total = batch
-                        .len()
-                        .saturating_add(selected_dict.slots)
-                        .saturating_add(take);
-                    if total > family.max_rows() {
-                        return Err(too_large(total));
-                    }
-                    let (decoders, buffer) = page.pinned.split_mut();
-                    match &mut decoders.values {
-                        LeafValues::DictKeys { indices, dict_len } => {
-                            indices.decode_checked(take, *dict_len, &mut selected_dict.keys)?;
-                            selected_dict.push_valid(take);
-                        }
-                        LeafValues::Materialized(values) => {
-                            selected_dict.flush(
-                                family.as_mut(),
-                                pages,
-                                dictionary,
-                                batch,
-                                prefer_cached,
-                            )?;
-                            family.reserve(take)?;
-                            batch.reserve(take)?;
-                            let ctx = PageCtx {
-                                buffer,
-                                values_start: page.values_start,
-                                id: page.id,
-                                rows_left: page.buffered + page.levels_left,
-                                pack_mode,
-                            };
-                            let t = family.dense(values.as_mut(), &ctx, take)?;
-                            if t < take {
-                                return Err(too_large(total));
-                            }
-                            batch.valid(take);
-                        }
-                    }
-                    selected.len += take;
-                    selected.at_max += take;
-                    selected.rows += take;
-                    page.levels_left -= take;
-                    rows += take;
-                    self.cursor_row += take as u64;
-                    continue;
+            self.take_selected_flat_from_front(take)?;
+            rows += take;
+            self.cursor_row += take as u64;
+        }
+        let add = (rows as u64).saturating_mul(self.row_bits).div_ceil(8);
+        self.selected.retained_bytes = self.selected.retained_bytes.saturating_add(add);
+        self.rows_left -= rows as u64;
+        self.decoded += rows as u64;
+        Ok(rows)
+    }
+
+    /// Takes `take` surviving rows from `self.loaded.front_mut()` of a
+    /// non-repeated leaf, preserving the `selected.all_max` fast path.
+    fn take_selected_flat_from_front(&mut self, take: usize) -> Result<()> {
+        let max_def = self.shape.max_def;
+        let pack_mode = self.selected_pack_mode;
+        let prefer_cached = !self.selected_compact_views;
+        let Self {
+            loaded,
+            selected,
+            shape,
+            family,
+            pages,
+            dictionary,
+            batch,
+            scratch,
+            selected_dict,
+            ..
+        } = self;
+        let page = loaded.front_mut().expect("front page present");
+        if selected.all_max {
+            let k = page.pinned.get_mut().def.skip_max_runs(take)?;
+            if k == take {
+                let total = batch
+                    .len()
+                    .saturating_add(selected_dict.slots)
+                    .saturating_add(take);
+                if total > family.max_rows() {
+                    return Err(too_large(total));
                 }
-                let at = selected.len;
-                selected.def.resize(at + k, max_def);
-                page.pinned
-                    .get_mut()
-                    .def
-                    .decode(take - k, &mut selected.def)?;
-                selected.all_max = false;
-                let def = &selected.def[at..];
-                let mut sink = ValuesSink {
-                    family: family.as_mut(),
-                    pages,
-                    dictionary,
-                    batch,
-                    scratch,
-                    selected_dict,
-                    prefer_cached,
-                };
-                let valid = take_values(page, take, def, shape, &mut sink, pack_mode)?;
+                let (decoders, buffer) = page.pinned.split_mut();
+                match &mut decoders.values {
+                    LeafValues::DictKeys { indices, dict_len } => {
+                        indices.decode_checked(take, *dict_len, &mut selected_dict.keys)?;
+                        selected_dict.push_valid(take);
+                    }
+                    LeafValues::Materialized(values) => {
+                        selected_dict.flush(
+                            family.as_mut(),
+                            pages,
+                            dictionary,
+                            batch,
+                            prefer_cached,
+                        )?;
+                        family.reserve(take)?;
+                        batch.reserve(take)?;
+                        let ctx = PageCtx {
+                            buffer,
+                            values_start: page.values_start,
+                            id: page.id,
+                            rows_left: page.buffered + page.levels_left,
+                            pack_mode,
+                        };
+                        let t = family.dense(values.as_mut(), &ctx, take)?;
+                        if t < take {
+                            return Err(too_large(total));
+                        }
+                        batch.valid(take);
+                    }
+                }
                 selected.len += take;
-                selected.at_max += valid;
+                selected.at_max += take;
                 selected.rows += take;
                 page.levels_left -= take;
-                rows += take;
-                self.cursor_row += take as u64;
-                continue;
+                return Ok(());
             }
-            let at = selected.def.len();
-            if max_def > 0 {
-                page.pinned.get_mut().def.decode(take, &mut selected.def)?;
-            }
-            let def = selected.def.get(at..).unwrap_or_default();
+            let at = selected.len;
+            selected.def.resize(at + k, max_def);
+            page.pinned
+                .get_mut()
+                .def
+                .decode(take - k, &mut selected.def)?;
+            selected.all_max = false;
+            let def = &selected.def[at..];
             let mut sink = ValuesSink {
                 family: family.as_mut(),
                 pages,
@@ -1675,14 +1668,567 @@ impl NestedLeaf {
             selected.at_max += valid;
             selected.rows += take;
             page.levels_left -= take;
-            rows += take;
-            self.cursor_row += take as u64;
+            return Ok(());
         }
-        let add = (rows as u64).saturating_mul(self.row_bits).div_ceil(8);
+        let at = selected.def.len();
+        if max_def > 0 {
+            page.pinned.get_mut().def.decode(take, &mut selected.def)?;
+        }
+        let def = selected.def.get(at..).unwrap_or_default();
+        let mut sink = ValuesSink {
+            family: family.as_mut(),
+            pages,
+            dictionary,
+            batch,
+            scratch,
+            selected_dict,
+            prefer_cached,
+        };
+        let valid = take_values(page, take, def, shape, &mut sink, pack_mode)?;
+        selected.len += take;
+        selected.at_max += valid;
+        selected.rows += take;
+        page.levels_left -= take;
+        Ok(())
+    }
+
+    /// Skips `count` rows directly within `self.loaded.front_mut()` of a
+    /// non-repeated leaf.
+    #[inline]
+    fn skip_flat_in_front(&mut self, count: usize) -> Result<()> {
+        let page = self.loaded.front_mut().expect("front page present");
+        let decoders = page.pinned.get_mut();
+        let values = match self.shape.max_def {
+            0 => count,
+            _ => decoders.def.count_max(count)?,
+        };
+        if values > 0 {
+            skip_leaf_values(self.family.as_mut(), &mut decoders.values, values)?;
+        }
+        page.levels_left -= count;
+        Ok(())
+    }
+
+    /// Processes `mask` across a non-repeated leaf in one page-at-a-time loop,
+    /// skipping whole unselected pages without decompression and decoding
+    /// surviving runs directly from each loaded page.
+    fn take_selected_mask_flat(&mut self, mask: MaskSlice<'_>) -> Result<usize> {
+        let n = self.left(mask.len());
+        if n == 0 {
+            return Ok(0);
+        }
+        let mut row = 0usize;
+        let mut taken_rows = 0usize;
+        while row < n {
+            match self.loaded.front().map(|p| p.levels_left) {
+                Some(0) => {
+                    self.loaded.pop_front();
+                    continue;
+                }
+                Some(_) => {}
+                None => {
+                    let Some(header) = self.pop_data_page()? else {
+                        if self.pages.is_sparse() {
+                            let rem = n - row;
+                            row += rem;
+                            self.cursor_row += rem as u64;
+                        }
+                        break;
+                    };
+                    if header.rows == 0 {
+                        continue;
+                    }
+                    if let Some(loc) = header.location
+                        && loc.first_row_index > self.cursor_row
+                    {
+                        let gap = usize::try_from(loc.first_row_index - self.cursor_row)
+                            .unwrap_or(usize::MAX);
+                        let rem = n - row;
+                        if gap >= rem {
+                            self.stashed = Some(header);
+                            row += rem;
+                            self.cursor_row += rem as u64;
+                            break;
+                        }
+                        row += gap;
+                        self.cursor_row = loc.first_row_index;
+                    }
+                    let span = header.rows.min(n - row);
+                    if span == header.rows && !mask.any_in(row, span) {
+                        row += header.rows;
+                        self.cursor_row += header.rows as u64;
+                        self.pages.record_page_skipped();
+                        continue;
+                    }
+                    let page = self.load(&header)?;
+                    self.loaded.push_back(page);
+                    continue;
+                }
+            }
+            let span = self
+                .loaded
+                .front()
+                .expect("front page present")
+                .levels_left
+                .min(n - row);
+            if !mask.any_in(row, span) {
+                self.skip_flat_in_front(span)?;
+                row += span;
+                self.cursor_row += span as u64;
+                continue;
+            }
+            let mut page_pos = 0usize;
+            for run in mask.runs_in(row, span) {
+                if run.start > page_pos {
+                    self.skip_flat_in_front(run.start - page_pos)?;
+                }
+                let run_len = run.end - run.start;
+                self.take_selected_flat_from_front(run_len)?;
+                taken_rows += run_len;
+                page_pos = run.end;
+            }
+            if page_pos < span {
+                self.skip_flat_in_front(span - page_pos)?;
+            }
+            row += span;
+            self.cursor_row += span as u64;
+        }
+        let add = (taken_rows as u64)
+            .saturating_mul(self.row_bits)
+            .div_ceil(8);
         self.selected.retained_bytes = self.selected.retained_bytes.saturating_add(add);
-        self.rows_left -= rows as u64;
-        self.decoded += rows as u64;
-        Ok(rows)
+        self.rows_left -= row as u64;
+        self.decoded += taken_rows as u64;
+        Ok(row)
+    }
+
+    /// Commits or skips a contiguous level span `[span_start..end_idx)` inside
+    /// `self.ahead` during [`Self::take_selected_mask_repeated`], updating
+    /// `self.selected.retained_bytes` and `self.ahead.head`.
+    fn flush_masked_repeated_span(
+        &mut self,
+        span_start: usize,
+        end_idx: usize,
+        span_rows: usize,
+        selected: bool,
+    ) -> Result<()> {
+        if end_idx <= span_start {
+            return Ok(());
+        }
+        let levels = end_idx - span_start;
+        debug_assert_eq!(self.ahead.head, span_start);
+        if selected {
+            let end_at = self.ahead.offset + end_idx as u64;
+            let mut page_bytes = 0u64;
+            for p in &self.loaded {
+                if p.carried_from <= end_at && self.selected_charged_id.is_none_or(|id| p.id > id) {
+                    page_bytes = page_bytes.saturating_add(p.held);
+                    self.selected_charged_id = Some(p.id);
+                }
+            }
+            let at_max = self.consume(levels, true, self.selected_pack_mode)?;
+            let a = &mut self.ahead;
+            self.selected
+                .rep
+                .extend_from_slice(&a.rep[span_start..end_idx]);
+            if self.shape.max_def > 0 {
+                self.selected
+                    .def
+                    .extend_from_slice(&a.def[span_start..end_idx]);
+            }
+            self.selected.len += levels;
+            self.selected.at_max += at_max;
+            self.selected.rows += span_rows;
+            let per_val = self
+                .value_bits
+                .div_ceil(8)
+                .saturating_add(self.shape.cost.weight.max(8));
+            let val_bytes = (at_max as u64).saturating_mul(per_val);
+            let level_bytes = (levels as u64)
+                .saturating_mul(1 + u64::from(self.shape.max_def > 0))
+                .saturating_add((span_rows as u64).saturating_mul(8));
+            let retained_add = if self.selected_compact_views {
+                level_bytes.saturating_add(val_bytes)
+            } else {
+                level_bytes
+                    .saturating_add(val_bytes)
+                    .saturating_add(page_bytes)
+            };
+            self.selected.retained_bytes =
+                self.selected.retained_bytes.saturating_add(retained_add);
+            a.head = end_idx;
+        } else {
+            self.consume(levels, false, ViewPackMode::Default)?;
+            self.ahead.head = end_idx;
+        }
+        Ok(())
+    }
+
+    /// Maximum hard bits (excluding value bytes) any single level of this
+    /// repeated leaf can contribute.
+    fn max_level_hard_bits(&self) -> u64 {
+        let Some(t) = self.tables.as_deref() else {
+            return self.row_bits;
+        };
+        let max_def = t.by_def.iter().copied().max().unwrap_or(0);
+        t.base.saturating_add(max_def)
+    }
+
+    /// Checks that the estimated hard level cost of the surviving row spanning
+    /// `ahead[start..end]` fits within `max_row_bytes`.
+    #[cold]
+    fn check_row_hard_limit(&self, start: usize, end: usize, max_row_bytes: u64) -> Result<()> {
+        if max_row_bytes == u64::MAX {
+            return Ok(());
+        }
+        let costs = self.costs();
+        let rep = &self.ahead.rep[start..end];
+        let def = &self.ahead.def[start..end];
+        let mut bits = ROW_END_BITS;
+        for (&r, &d) in rep.iter().zip(def) {
+            bits = bits.saturating_add(costs.level(r, d));
+        }
+        let est = bits.div_ceil(8);
+        if est > max_row_bytes {
+            return Err(row_too_large_leaf(est, max_row_bytes));
+        }
+        Ok(())
+    }
+
+    /// Processes `mask` across a repeated leaf in 4096-level blocks using SIMD
+    /// `mask::eq(rep, 0)` row boundary detection, bypassing per-run `Costs`,
+    /// `Ends`, and `row_end` overhead while skipping unselected gaps and values
+    /// and enforcing `max_row_bytes` on every surviving row.
+    fn take_selected_mask_repeated(
+        &mut self,
+        mask: MaskSlice<'_>,
+        max_row_bytes: u64,
+    ) -> Result<usize> {
+        let n = self.left(mask.len());
+        if n == 0 {
+            return Ok(0);
+        }
+        // Discard any pre-scanned `Ends` from prior rows and start cleanly from
+        // `self.ahead.head` (always a row boundary).
+        self.ahead.ends.clear();
+        self.ahead.ends_head = 0;
+        self.ahead.scanned = self.ahead.head;
+        self.ahead.open = false;
+        self.rows_begun = self.num_rows - self.rows_left;
+
+        let safe_levels = if max_row_bytes == u64::MAX {
+            usize::MAX
+        } else {
+            let max_bits = max_row_bytes.saturating_mul(8);
+            let per_level = self.max_level_hard_bits().max(1);
+            usize::try_from(max_bits.saturating_sub(ROW_END_BITS) / per_level).unwrap_or(usize::MAX)
+        };
+        let mut open_row_start_at = u64::MAX;
+        let mut open_row_scanned_at = 0u64;
+        let mut open_row_bits = ROW_END_BITS;
+
+        let mut row = 0usize;
+        let mut cur = self.ahead.head;
+        let mut span_start = cur;
+        let mut span_selected = mask.bit(0);
+        let mut span_rows = 0usize;
+
+        'outer: while row < n {
+            if cur == self.ahead.rep.len() {
+                self.flush_masked_repeated_span(span_start, cur, span_rows, span_selected)?;
+                span_rows = 0;
+                self.ahead.rep.clear();
+                self.ahead.def.clear();
+                self.ahead.head = 0;
+                self.ahead.offset = self.stream;
+                cur = 0;
+                span_start = 0;
+
+                // At a clean page/buffer boundary on an unselected run, skip
+                // sparse omitted pages or whole unselected pages directly.
+                if !mask.bit(row) {
+                    let gap = mask
+                        .subslice(row, n - row)
+                        .selected_bounds()
+                        .map_or(n - row, |b| b.start);
+                    if self.pages.is_sparse()
+                        || (gap >= 16 && self.loaded.iter().all(|p| p.levels_left == 0))
+                    {
+                        if self.ahead.ended {
+                            break 'outer;
+                        }
+                        let (starts, at_start) = self.skip_stream(gap)?;
+                        self.rows_begun += starts as u64;
+                        if !self.pages.is_sparse() {
+                            self.ahead.ended = !at_start;
+                        }
+                        self.ahead.offset = self.stream;
+                        if at_start && self.rows_begun >= self.num_rows {
+                            return Err(too_many_rows(self.num_rows));
+                        }
+                        let skipped = starts.min(gap);
+                        row += skipped;
+                        if skipped < gap || row >= n {
+                            break 'outer;
+                        }
+                        span_selected = mask.bit(row);
+                        continue 'outer;
+                    }
+                }
+
+                if self.ahead.ended {
+                    break 'outer;
+                }
+                while cur == self.ahead.rep.len() {
+                    if !self.decode_block(SCAN_BLOCK)? {
+                        if !self.pages.is_sparse() {
+                            self.ahead.ended = true;
+                        }
+                        break 'outer;
+                    }
+                }
+            }
+
+            // `cur` is the first level of `row`.
+            if self.ahead.rep[cur] != 0 {
+                return Err(not_a_row_start(self.ahead.rep[cur]));
+            }
+            self.rows_begun += 1;
+            if self.rows_begun > self.num_rows {
+                return Err(too_many_rows(self.num_rows));
+            }
+
+            let mut scan_pos = cur + 1;
+            loop {
+                let len = self.ahead.rep.len();
+                let mut closed_row = false;
+                while scan_pos < len {
+                    let rem = len - scan_pos;
+                    let (mut zero_bits, chunk_len) = if rem >= SCAN_CHUNK {
+                        let chunk: &[u8; SCAN_CHUNK] = self.ahead.rep
+                            [scan_pos..scan_pos + SCAN_CHUNK]
+                            .try_into()
+                            .expect("len >= SCAN_CHUNK");
+                        (mask::eq(chunk, 0), SCAN_CHUNK)
+                    } else {
+                        let mut bits = 0u64;
+                        for (j, &r) in self.ahead.rep[scan_pos..len].iter().enumerate() {
+                            if r == 0 {
+                                bits |= 1u64 << j;
+                            }
+                        }
+                        (bits, rem)
+                    };
+                    let base = scan_pos;
+                    while zero_bits != 0 {
+                        let tz = zero_bits.trailing_zeros() as usize;
+                        zero_bits &= zero_bits - 1;
+                        let z = base + tz;
+                        let want = mask.bit(row);
+                        if want && z - cur > safe_levels {
+                            self.check_row_hard_limit(cur, z, max_row_bytes)?;
+                        }
+                        if want != span_selected {
+                            self.flush_masked_repeated_span(
+                                span_start,
+                                cur,
+                                span_rows,
+                                span_selected,
+                            )?;
+                            span_start = cur;
+                            span_rows = 0;
+                            span_selected = want;
+                        }
+                        cur = z;
+                        row += 1;
+                        span_rows += 1;
+                        if row == n {
+                            break 'outer;
+                        }
+                        self.rows_begun += 1;
+                        if self.rows_begun > self.num_rows {
+                            return Err(too_many_rows(self.num_rows));
+                        }
+                        // If we just closed a row and still have zero_bits in
+                        // this chunk, keep scanning inside the same 64B chunk.
+                    }
+                    scan_pos = base + chunk_len;
+                }
+
+                // Reached end of `self.ahead.rep` while inside `row`.
+                if self
+                    .loaded
+                    .back()
+                    .is_some_and(|p| p.row_bounded && p.levels_left == 0)
+                {
+                    let want = mask.bit(row);
+                    let row_end = self.ahead.rep.len();
+                    if want && row_end - cur > safe_levels {
+                        self.check_row_hard_limit(cur, row_end, max_row_bytes)?;
+                    }
+                    if want != span_selected {
+                        self.flush_masked_repeated_span(span_start, cur, span_rows, span_selected)?;
+                        span_start = cur;
+                        span_rows = 0;
+                        span_selected = want;
+                    }
+                    cur = row_end;
+                    row += 1;
+                    span_rows += 1;
+                    closed_row = true;
+                }
+                if closed_row {
+                    continue 'outer;
+                }
+
+                // Flush completed span before `cur`.
+                self.flush_masked_repeated_span(span_start, cur, span_rows, span_selected)?;
+                span_start = cur;
+                span_rows = 0;
+
+                if self.ahead.ended {
+                    let want = mask.bit(row);
+                    let row_end = self.ahead.rep.len();
+                    if want && row_end - cur > safe_levels {
+                        self.check_row_hard_limit(cur, row_end, max_row_bytes)?;
+                    }
+                    if want != span_selected {
+                        self.flush_masked_repeated_span(span_start, cur, span_rows, span_selected)?;
+                        span_start = cur;
+                        span_rows = 0;
+                        span_selected = want;
+                    }
+                    cur = row_end;
+                    row += 1;
+                    span_rows += 1;
+                    break 'outer;
+                }
+
+                // Multi-block unselected row: discard its buffered prefix and
+                // skip the remaining continuation levels in O(1) memory/time
+                // via `skip_stream(0)` instead of decoding them into `ahead`.
+                if !mask.bit(row) {
+                    let open_levels = self.ahead.rep.len() - cur;
+                    if open_levels > 0 {
+                        self.consume(open_levels, false, ViewPackMode::Default)?;
+                    }
+                    self.ahead.rep.clear();
+                    self.ahead.def.clear();
+                    self.ahead.head = 0;
+                    self.ahead.offset = self.stream;
+                    cur = 0;
+                    span_start = 0;
+                    span_rows = 0;
+                    let (starts, at_start) = self.skip_stream(0)?;
+                    debug_assert_eq!(starts, 0);
+                    self.ahead.offset = self.stream;
+                    row += 1;
+                    if !at_start {
+                        if !self.pages.is_sparse() {
+                            self.ahead.ended = true;
+                        }
+                        break 'outer;
+                    }
+                    if row >= n {
+                        break 'outer;
+                    }
+                    span_selected = mask.bit(row);
+                    continue 'outer;
+                }
+
+                // Multi-block selected row: compact consumed levels and enforce
+                // `max_row_bytes` incrementally in O(N) before decoding more.
+                if self.ahead.head >= SCAN_BLOCK && self.ahead.head * 2 >= self.ahead.rep.len() {
+                    let drop = self.ahead.head;
+                    self.ahead.rep.drain(..drop);
+                    self.ahead.def.drain(..drop);
+                    self.ahead.offset += drop as u64;
+                    self.ahead.head = 0;
+                    cur -= drop;
+                    span_start -= drop;
+                }
+                if max_row_bytes != u64::MAX {
+                    let row_start_at = self.ahead.offset + cur as u64;
+                    if open_row_start_at != row_start_at {
+                        open_row_start_at = row_start_at;
+                        open_row_scanned_at = row_start_at;
+                        open_row_bits = ROW_END_BITS;
+                    }
+                    let scan_from = usize::try_from(open_row_scanned_at - self.ahead.offset)
+                        .expect("open_row_scanned_at >= ahead.offset");
+                    let row_end = self.ahead.rep.len();
+                    let costs = self.costs();
+                    for (&r, &d) in self.ahead.rep[scan_from..row_end]
+                        .iter()
+                        .zip(&self.ahead.def[scan_from..row_end])
+                    {
+                        open_row_bits = open_row_bits.saturating_add(costs.level(r, d));
+                    }
+                    open_row_scanned_at = self.ahead.offset + row_end as u64;
+                    let page_bits: u64 = self
+                        .loaded
+                        .iter()
+                        .map(|p| p.held.saturating_mul(8))
+                        .fold(0, u64::saturating_add);
+                    let est = open_row_bits.saturating_add(page_bits).div_ceil(8);
+                    if est > max_row_bytes {
+                        return Err(row_too_large_leaf(est, max_row_bytes));
+                    }
+                }
+
+                let prev_len = self.ahead.rep.len();
+                let mut got_more = false;
+                while self.ahead.rep.len() == prev_len {
+                    if !self.decode_block(SCAN_BLOCK)? {
+                        if !self.pages.is_sparse() {
+                            self.ahead.ended = true;
+                        }
+                        break;
+                    }
+                    if self.ahead.rep.len() > prev_len {
+                        got_more = true;
+                    }
+                }
+                if !got_more {
+                    let want = mask.bit(row);
+                    let row_end = self.ahead.rep.len();
+                    if want && row_end - cur > safe_levels {
+                        self.check_row_hard_limit(cur, row_end, max_row_bytes)?;
+                    }
+                    if want != span_selected {
+                        self.flush_masked_repeated_span(span_start, cur, span_rows, span_selected)?;
+                        span_start = cur;
+                        span_rows = 0;
+                        span_selected = want;
+                    }
+                    cur = row_end;
+                    row += 1;
+                    span_rows += 1;
+                    break 'outer;
+                }
+                scan_pos = prev_len;
+            }
+        }
+
+        self.flush_masked_repeated_span(span_start, cur, span_rows, span_selected)?;
+        self.ahead.scanned = self.ahead.head;
+        self.ahead.open = false;
+        self.ahead.ends.clear();
+        self.ahead.ends_head = 0;
+        self.rows_left -= row as u64;
+        self.rows_begun = self.num_rows - self.rows_left;
+        let new_head_at = self.ahead.head_at();
+        let future_pages: u64 = self
+            .loaded
+            .iter()
+            .filter(|p| p.carried_from > new_head_at)
+            .map(|p| p.held.saturating_mul(8))
+            .fold(0, u64::saturating_add);
+        self.ahead.base_bits = self.ahead.bits;
+        self.ahead.base_soft = self.ahead.soft;
+        self.ahead.bits = self.ahead.bits.saturating_add(future_pages);
+        self.ahead.soft = self.ahead.soft.saturating_add(future_pages);
+        Ok(row)
     }
 
     /// Skips levels in the pages, after the buffer, up to the start of row
@@ -1798,7 +2344,11 @@ impl NestedLeaf {
         if n == 0 {
             return Ok(0);
         }
-        self.ahead.compact();
+        if (self.ahead.head >= self.ahead.rep.len() / 2 && self.ahead.rep.len() >= SCAN_BLOCK)
+            || (self.ahead.ends_head >= self.ahead.ends.len() / 2 && self.ahead.ends.len() >= 256)
+        {
+            self.ahead.compact();
+        }
         let mut fast_passed = None;
         if self.ahead.scanned < self.ahead.rep.len() && self.ahead.ready() < n {
             let unscanned = &self.ahead.rep[self.ahead.scanned..];
@@ -2210,6 +2760,14 @@ fn too_many_rows(rows: u64) -> ParquetError {
 }
 
 #[cold]
+fn row_too_large_leaf(bytes: u64, max_row: u64) -> ParquetError {
+    ParquetError::General(format!(
+        "A nested row holds an estimated {bytes} bytes or more of nested levels and values, past \
+         the limit of {max_row} bytes on one row"
+    ))
+}
+
+#[cold]
 fn too_large(slots: usize) -> ParquetError {
     ParquetError::General(format!(
         "the {slots} values of a read of a nested column overflow its array; read with a smaller \
@@ -2244,9 +2802,9 @@ impl NestedLeafDecode for NestedLeaf {
         self.selected_dict.clear();
         self.selected_pack_mode = if !compact_views {
             ViewPackMode::Default
-        } else if selected_rows.saturating_mul(6) < window_rows {
+        } else if selected_rows.saturating_mul(16) < window_rows {
             ViewPackMode::DirectPack
-        } else if selected_rows.saturating_mul(2) >= window_rows {
+        } else if selected_rows.saturating_mul(8) >= window_rows {
             ViewPackMode::ZeroCopy
         } else {
             ViewPackMode::Default
@@ -2276,6 +2834,13 @@ impl NestedLeafDecode for NestedLeaf {
         match self.repeated() {
             true => self.take_selected_repeated(rows),
             false => self.take_selected_flat(rows),
+        }
+    }
+
+    fn take_selected_mask(&mut self, mask: MaskSlice<'_>, max_row_bytes: u64) -> Result<usize> {
+        match self.repeated() {
+            true => self.take_selected_mask_repeated(mask, max_row_bytes),
+            false => self.take_selected_mask_flat(mask),
         }
     }
 

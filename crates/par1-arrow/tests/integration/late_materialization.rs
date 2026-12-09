@@ -3483,3 +3483,73 @@ fn shared_page_cache_avoids_duplicate_decompression_for_decoupled_struct_filters
         );
     }
 }
+
+#[test]
+fn filter_first_sparse_repeated_batched_mask_survives_multiple_windows() {
+    use arrow_buffer::OffsetBuffer;
+
+    let n = 400usize;
+    // Clustered ~25% mask (runs of 12 surviving rows separated by 36-row gaps)
+    // across many small OffsetIndex pages so `FilterFirst` delivers incremental
+    // sparse page windows and `NestedDecoder::read_selected_ir` runs batched
+    // `take_selected_mask_repeated` across multiple windows without poisoning
+    // `ahead.ended`.
+    let key = Int32Array::from_iter_values((0..n).map(|i| i32::from((i % 48) < 12)));
+    let mut vals: Vec<Option<String>> = Vec::new();
+    let mut offsets = vec![0i32];
+    for i in 0..n {
+        let len = (i % 4) + 1;
+        for j in 0..len {
+            vals.push(Some(format!("item-{i:04}-{j}-payload")));
+        }
+        offsets.push(vals.len() as i32);
+    }
+    let list_col: ArrayRef = Arc::new(ListArray::new(
+        Arc::new(Field::new("item", DataType::Utf8, true)),
+        OffsetBuffer::new(offsets.into()),
+        Arc::new(StringArray::from(vals)),
+        None,
+    ));
+    let batch = RecordBatch::try_from_iter([("k", Arc::new(key) as ArrayRef), ("l", list_col)])
+        .expect("build batch");
+
+    let props = WriterProperties::builder()
+        .set_data_page_row_count_limit(24)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let file = write_par1_rgs(std::slice::from_ref(&batch), props);
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+
+    let pred = Filter::Column {
+        target: ColumnTarget::Name("k".into()),
+        predicate: ColumnPredicate::Eq(ScalarValue::Int32(1)),
+        null_allowed: false,
+    };
+    let expected = evaluate_file(
+        &file,
+        &meta,
+        &ReferenceQuery {
+            projection: Projection::names(["l"]),
+            filters: vec![pred.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let src = RecordingSource::new(file.clone(), IoHints::REMOTE);
+    let mut dec = FileDecoderBuilder::new(meta)
+        .with_projection(Projection::names(["l"]))
+        .with_filter(pred)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_batch_size(64)
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .build()
+        .unwrap();
+    let (got, _) = drive_batches(&mut dec, &src);
+    assert_batches_eq_exact(&got, &expected.batches, "filter_first sparse multi-window");
+    let total_rows: usize = got.iter().map(RecordBatch::num_rows).sum();
+    assert!(
+        total_rows >= 96,
+        "expected >= 96 matching rows across windows, got {total_rows}"
+    );
+}
