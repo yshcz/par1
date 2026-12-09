@@ -567,7 +567,9 @@ fn compile(
                     list_defs: path.iter().filter(|p| p.is_list()).map(|p| p.def).collect(),
                     nullable: field.nullable(),
                     cost,
-                },
+                    tables: None,
+                }
+                .with_tables(),
             });
             NodeKind::Leaf(first)
         }
@@ -704,30 +706,35 @@ fn plan_leaves(
     budget: &BatchBudget,
     row: &dyn Fn() -> String,
 ) -> Result<usize> {
+    for leaf in leaves.iter_mut() {
+        leaf.compact_ahead();
+    }
+
     // The first row is judged by what it costs in every leaf, not by the
     // rows after it a leaf holds: the leaves decode it one after another
     // against what the others left of the limit
     let max_row = budget.max_row;
+    let all_ready_one = leaves.iter().all(|l| l.ready() >= 1);
     let mut cost = leaves
         .iter()
         .map(|l| l.first_row())
         .fold(0, u64::saturating_add);
-    for leaf in leaves.iter_mut() {
-        let others = cost.saturating_sub(leaf.first_row());
-        let limit = Limit {
-            bytes: max_row.saturating_sub(others),
-            values: false,
-        };
-        // A leaf whose first row is not whole holds that row only
-        let whole = leaf.extend(1, limit)?;
-        cost = others.saturating_add(leaf.first_row());
-        if !whole || cost > max_row {
-            return Err(row_too_large(cost, max_row, &row()));
+    if !all_ready_one || cost > max_row {
+        for leaf in leaves.iter_mut() {
+            let others = cost.saturating_sub(leaf.first_row());
+            let limit = Limit {
+                bytes: max_row.saturating_sub(others),
+                values: false,
+            };
+            // A leaf whose first row is not whole holds that row only
+            let whole = leaf.extend_uncompacted(1, limit)?;
+            cost = others.saturating_add(leaf.first_row());
+            if !whole || cost > max_row {
+                return Err(row_too_large(cost, max_row, &row()));
+            }
         }
     }
 
-    // Rows 2, 4, 8, ... ahead in every leaf, each within what the others
-    // leave of the soft target
     let target = budget.target;
     let bytes = |leaves: &[&mut NestedLeafDecoder], rows: usize| {
         leaves
@@ -735,32 +742,80 @@ fn plan_leaves(
             .map(|l| l.bytes(rows))
             .fold(0, u64::saturating_add)
     };
+    let flat_bytes = |leaves: &[&mut NestedLeafDecoder], rows: usize| {
+        leaves
+            .iter()
+            .filter(|l| !l.is_repeated())
+            .map(|l| l.bytes(rows))
+            .fold(0, u64::saturating_add)
+    };
     let mut held = leaves
         .iter()
         .map(|l| l.held(true))
         .fold(0, u64::saturating_add);
-    let mut rows = 1;
-    while rows < n && held <= target {
-        rows = rows.saturating_mul(2).min(n);
-        let mut short = false;
-        for leaf in leaves.iter_mut() {
-            let others = held.saturating_sub(leaf.held(true));
+
+    let repeated_count = leaves.iter().filter(|l| l.is_repeated()).count();
+    if repeated_count == 1 {
+        // One repeated leaf cannot starve any sibling leaf: extend straight to
+        // `n` under `target` in a single pass.
+        if let Some(leaf) = leaves.iter_mut().find(|l| l.is_repeated())
+            && leaf.ready() < n
+            && held <= target
+        {
             let limit = Limit {
-                bytes: target.saturating_sub(others),
+                bytes: target,
                 values: true,
             };
-            leaf.extend(rows, limit)?;
-            held = others.saturating_add(leaf.held(true));
-            short |= leaf.ready() < rows;
+            leaf.extend_uncompacted(n, limit)?;
+            held = leaf.held(true);
         }
-        if short || bytes(leaves, rows) > target {
-            break;
+    } else if repeated_count > 1 {
+        // Choose an initial probe step proportional to how many row-1 copies
+        // fit in a quarter of `target` (capped to prevent one cheap leaf from
+        // starving lopsided siblings), then double up to `n`.
+        let mut ready_min = leaves.iter().map(|l| l.ready()).fold(n, usize::min).max(1);
+        let mut step = if ready_min < n && held <= target {
+            let row1 = bytes(leaves, 1).max(1);
+            let est = usize::try_from(target / row1).unwrap_or(usize::MAX);
+            (est / 4).clamp(2, 512).max(ready_min.saturating_mul(2))
+        } else {
+            ready_min
+        };
+        while ready_min < n && held <= target {
+            let rows = step.min(n);
+            let mut short = false;
+            for leaf in leaves.iter_mut() {
+                if !leaf.is_repeated() {
+                    continue;
+                }
+                let others = held.saturating_sub(leaf.held(true));
+                let limit = Limit {
+                    bytes: target.saturating_sub(others),
+                    values: true,
+                };
+                leaf.extend_uncompacted(rows, limit)?;
+                held = others.saturating_add(leaf.held(true));
+                short |= leaf.ready() < rows;
+            }
+            ready_min = rows;
+            step = rows.saturating_mul(2);
+            // Every repeated leaf's `bytes(rows) <= held(true)`, so avoid
+            // per-leaf `row_end` lookups whenever `held + flat_bytes <= target`.
+            if short
+                || (held.saturating_add(flat_bytes(leaves, rows)) > target
+                    && bytes(leaves, rows) > target)
+            {
+                break;
+            }
         }
     }
 
     // The most rows whole in every leaf within the target, at least 1
-    let ready = leaves.iter().map(|l| l.ready()).fold(n, usize::min);
-    let (mut lo, mut hi) = (1, ready.max(1));
+    let ready = leaves.iter().map(|l| l.ready()).fold(n, usize::min).max(1);
+    if held.saturating_add(flat_bytes(leaves, ready)) <= target || bytes(leaves, ready) <= target {
+        return Ok(ready);
+    }
+    let (mut lo, mut hi) = (1, ready - 1);
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         match bytes(leaves, mid) <= target {
