@@ -22,10 +22,11 @@ use par1_format::types::Encoding;
 use par1_ir::Offset;
 use par1_ir::bitmap::BitBufferBuilder;
 
+use crate::bitpack::unpack_into;
 use crate::buffers::reserve;
 use crate::levels::decode::BitSink;
 use crate::levels::{LevelDecoder, count_eq, level_bit_width, mask};
-use crate::rle::{HybridDecoder, split_length_prefixed};
+use crate::rle::{HybridDecoder, Run, split_length_prefixed};
 
 /// Decoder of the repetition levels of a data page, which skips rows a run
 /// at a time ([`Self::skip_rows`]).
@@ -98,9 +99,14 @@ impl<'a> RepDecoder<'a> {
         };
         reserve(out, n)?;
         let len = out.len();
-        let top = decoder.decode_to::<u8, true>(&mut out.spare_capacity_mut()[..n])?;
-        if top > u32::from(self.max_level) {
-            return Err(level_error(top, self.max_level));
+        let dst = &mut out.spare_capacity_mut()[..n];
+        if u32::from(self.max_level) == (1u32 << decoder.bit_width()) - 1 {
+            decoder.decode_to::<u8, false>(dst)?;
+        } else {
+            let top = decoder.decode_to::<u8, true>(dst)?;
+            if top > u32::from(self.max_level) {
+                return Err(level_error(top, self.max_level));
+            }
         }
         // SAFETY: `decode_to` succeeded, so it wrote the `n` elements after
         // the first `len`
@@ -131,47 +137,113 @@ impl<'a> RepDecoder<'a> {
             rows: 0,
             at_row_start: false,
         };
-        let mut block = Vec::new();
-        while skip.levels < max {
-            if let RepInner::Hybrid(decoder) = &mut self.inner
-                && let Some((value, len)) = decoder.peek_rle()?
-            {
-                if value > u32::from(self.max_level) {
-                    return Err(level_error(value, self.max_level));
-                }
-                let len = len.min(max - skip.levels);
-                let k = match value {
-                    0 => len.min(rows - skip.rows),
-                    _ => len,
-                };
-                if k == 0 {
-                    skip.at_row_start = true;
-                    return Ok(skip);
-                }
-                decoder.skip(k)?;
-                skip.levels += k;
-                if value == 0 {
-                    skip.rows += k;
-                }
-                continue;
-            }
+        if self.max_level == 0 {
+            let take = rows.min(max);
+            self.skip(take)?;
+            skip.levels = take;
+            skip.rows = take;
+            skip.at_row_start = rows < max;
+            return Ok(skip);
+        }
+        match &mut self.inner {
+            RepInner::Hybrid(decoder) => {
+                let mut block = [0u8; SKIP_BLOCK];
+                let bit_width = decoder.bit_width();
+                let exact_width = u32::from(self.max_level) == (1u32 << bit_width) - 1;
+                while skip.levels < max {
+                    if let Some((value, len)) = decoder.peek_rle()? {
+                        if value > u32::from(self.max_level) {
+                            return Err(level_error(value, self.max_level));
+                        }
+                        let len = len.min(max - skip.levels);
+                        let k = match value {
+                            0 => len.min(rows - skip.rows),
+                            _ => len,
+                        };
+                        if k == 0 {
+                            skip.at_row_start = true;
+                            return Ok(skip);
+                        }
+                        decoder.skip(k)?;
+                        skip.levels += k;
+                        if value == 0 {
+                            skip.rows += k;
+                        }
+                        continue;
+                    }
 
-            let k = (max - skip.levels).min(SKIP_BLOCK);
-            let saved = self.clone();
-            block.clear();
-            self.decode(k, &mut block)?;
-            match find_row_start(&block, rows - skip.rows) {
-                Ok(pos) => {
-                    *self = saved;
-                    self.skip(pos)?;
-                    skip.levels += pos;
-                    skip.rows = rows;
-                    skip.at_row_start = true;
-                    return Ok(skip);
+                    let k = (max - skip.levels).min(SKIP_BLOCK);
+                    let saved = decoder.clone();
+                    let Some(run) = decoder.next_run(k)? else {
+                        return Err(ParquetError::EOF(format!("expected {k} repetition levels")));
+                    };
+                    let len = match run {
+                        Run::BitPacked { data, offset, len } => {
+                            if exact_width {
+                                unpack_into::<u8, false>(
+                                    bit_width,
+                                    data.data(),
+                                    offset,
+                                    &mut block[..len],
+                                );
+                            } else {
+                                let top = unpack_into::<u8, true>(
+                                    bit_width,
+                                    data.data(),
+                                    offset,
+                                    &mut block[..len],
+                                );
+                                if top > u32::from(self.max_level) {
+                                    return Err(level_error(top, self.max_level));
+                                }
+                            }
+                            len
+                        }
+                        Run::Rle { value, len } => {
+                            if value > u32::from(self.max_level) {
+                                return Err(level_error(value, self.max_level));
+                            }
+                            block[..len].fill(value as u8);
+                            len
+                        }
+                    };
+                    match find_row_start(&block[..len], rows - skip.rows) {
+                        Ok(pos) => {
+                            *decoder = saved;
+                            decoder.skip(pos)?;
+                            skip.levels += pos;
+                            skip.rows = rows;
+                            skip.at_row_start = true;
+                            return Ok(skip);
+                        }
+                        Err(zeros) => {
+                            skip.levels += len;
+                            skip.rows += zeros;
+                        }
+                    }
                 }
-                Err(zeros) => {
-                    skip.levels += k;
-                    skip.rows += zeros;
+            }
+            RepInner::Levels(levels) => {
+                let mut block = Vec::new();
+                while skip.levels < max {
+                    let k = (max - skip.levels).min(SKIP_BLOCK);
+                    let saved = levels.clone();
+                    block.clear();
+                    levels.decode(k, &mut block)?;
+                    match find_row_start(&block, rows - skip.rows) {
+                        Ok(pos) => {
+                            *levels = saved;
+                            levels.skip(pos)?;
+                            skip.levels += pos;
+                            skip.rows = rows;
+                            skip.at_row_start = true;
+                            return Ok(skip);
+                        }
+                        Err(zeros) => {
+                            skip.levels += k;
+                            skip.rows += zeros;
+                        }
+                    }
                 }
             }
         }
@@ -264,21 +336,77 @@ fn length_error(def: usize, rep: usize) -> ParquetError {
 ///
 /// A repetition level past the lists of `list_defs` is an error too.
 pub fn check_nesting(def: &[u8], rep: &[u8], list_defs: &[u8], prev_def: u8) -> Result<()> {
+    check_nesting_inner::<false>(def, rep, list_defs, prev_def)
+}
+
+/// Same as [`check_nesting`] when the caller has already verified that every
+/// entry in `rep` is at most `list_defs.len()` (e.g. from [`RepDecoder::decode`]).
+pub fn check_nesting_bounded(def: &[u8], rep: &[u8], list_defs: &[u8], prev_def: u8) -> Result<()> {
+    check_nesting_inner::<true>(def, rep, list_defs, prev_def)
+}
+
+#[inline]
+fn all_ge(levels: &[u8], v: u8) -> bool {
+    let (chunks, rest) = levels.as_chunks::<64>();
+    for c in chunks {
+        if mask::ge(c, v) != u64::MAX {
+            return false;
+        }
+    }
+    rest.iter().all(|&x| x >= v)
+}
+
+fn check_nesting_inner<const BOUNDED: bool>(
+    def: &[u8],
+    rep: &[u8],
+    list_defs: &[u8],
+    prev_def: u8,
+) -> Result<()> {
     if def.len() != rep.len() {
         return Err(length_error(def.len(), rep.len()));
     }
-    // The definition level the level and the one before need, by repetition
-    // level; one past the lists cannot be met
+    if def.is_empty() {
+        return Ok(());
+    }
+    if BOUNDED {
+        debug_assert!(rep.iter().all(|&r| usize::from(r) <= list_defs.len()));
+    }
+    if list_defs.is_empty() {
+        return if BOUNDED || count_ge(rep, 1) == 0 {
+            Ok(())
+        } else {
+            check_nesting_slow(def, rep, list_defs, prev_def)
+        };
+    }
+    let ascending = list_defs.windows(2).all(|w| w[0] < w[1]);
+    if !ascending || list_defs.len() > 8 {
+        return check_nesting_slow(def, rep, list_defs, prev_def);
+    }
+
+    let top_need = *list_defs.last().unwrap();
+    if BOUNDED && prev_def >= top_need && all_ge(def, top_need) {
+        return Ok(());
+    }
+
+    let bad = match *list_defs {
+        [l0] => nesting_bad_1::<BOUNDED>(def, rep, l0, prev_def),
+        [l0, l1] => nesting_bad_2::<BOUNDED>(def, rep, l0, l1, prev_def),
+        _ => nesting_bad_ascending(def, rep, list_defs, prev_def),
+    };
+    if !bad {
+        return Ok(());
+    }
+    check_nesting_slow(def, rep, list_defs, prev_def)
+}
+
+#[cold]
+#[inline(never)]
+fn check_nesting_slow(def: &[u8], rep: &[u8], list_defs: &[u8], prev_def: u8) -> Result<()> {
     let mut need = [u16::MAX; 256];
     need[0] = 0;
     for (slot, &d) in need.iter_mut().skip(1).zip(list_defs) {
         *slot = u16::from(d);
     }
-
-    if !nesting_bad(def, rep, list_defs, prev_def, &need) {
-        return Ok(());
-    }
-
     let mut prev = prev_def;
     for (i, (&d, &r)) in def.iter().zip(rep).enumerate() {
         let n = need[usize::from(r)];
@@ -293,28 +421,83 @@ pub fn check_nesting(def: &[u8], rep: &[u8], list_defs: &[u8], prev_def: u8) -> 
     Ok(())
 }
 
-/// Whether a level of `def` and `rep` (of one length) does not fit the
-/// lists `list_defs` (see [`check_nesting`]), whose needs by repetition
-/// level are `need`.
-///
-/// With element levels that ascend (as those of nested lists do), a level
-/// of repetition level `r` fits if `r` is at most the number of lists whose
-/// element level is at most the lower of its definition level and the one
-/// before: comparisons of whole chunks, which vectorize, rather than a
-/// lookup per level.
-fn nesting_bad(def: &[u8], rep: &[u8], list_defs: &[u8], prev_def: u8, need: &[u16; 256]) -> bool {
-    const CHUNK: usize = 64;
-    let ascending = list_defs.windows(2).all(|w| w[0] < w[1]);
-    if !ascending || list_defs.len() > 8 {
-        let mut prev = prev_def;
-        let mut bad = false;
-        for (&d, &r) in def.iter().zip(rep) {
-            bad |= u16::from(d.min(prev)) < need[usize::from(r)];
-            prev = d;
+/// 64-byte SIMD bitmask nesting check for a single list level `[l0]`.
+fn nesting_bad_1<const BOUNDED: bool>(def: &[u8], rep: &[u8], l0: u8, prev_def: u8) -> bool {
+    let mut prev_ge = u64::from(prev_def >= l0);
+    let (def_chunks, def_rest) = def.as_chunks::<64>();
+    let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
+    for (d, r) in def_chunks.iter().zip(rep_chunks) {
+        let ge = mask::ge(d, l0);
+        let ok = ge & ((ge << 1) | prev_ge);
+        let bad = if BOUNDED {
+            mask::ge(r, 1) & !ok
+        } else {
+            (mask::eq(r, 1) & !ok) | mask::ge(r, 2)
+        };
+        if bad != 0 {
+            return true;
         }
-        return bad;
+        prev_ge = ge >> 63;
     }
+    if def_rest.is_empty() {
+        return false;
+    }
+    let (d, bits) = mask::pad(def_rest);
+    let (r, _) = mask::pad(rep_rest);
+    let ge = mask::ge(&d, l0);
+    let ok = ge & ((ge << 1) | prev_ge);
+    let bad = if BOUNDED {
+        mask::ge(&r, 1) & !ok
+    } else {
+        (mask::eq(&r, 1) & !ok) | mask::ge(&r, 2)
+    };
+    (bad & bits) != 0
+}
 
+/// 64-byte SIMD bitmask nesting check for two ascending list levels `[l0, l1]`.
+fn nesting_bad_2<const BOUNDED: bool>(
+    def: &[u8],
+    rep: &[u8],
+    l0: u8,
+    l1: u8,
+    prev_def: u8,
+) -> bool {
+    let mut prev_ge0 = u64::from(prev_def >= l0);
+    let mut prev_ge1 = u64::from(prev_def >= l1);
+    let (def_chunks, def_rest) = def.as_chunks::<64>();
+    let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
+    for (d, r) in def_chunks.iter().zip(rep_chunks) {
+        let ge0 = mask::ge(d, l0);
+        let ok0 = ge0 & ((ge0 << 1) | prev_ge0);
+        let ge1 = mask::ge(d, l1);
+        let ok1 = ge1 & ((ge1 << 1) | prev_ge1);
+        let bad = (mask::ge(r, 1) & !ok0)
+            | (mask::ge(r, 2) & !ok1)
+            | if BOUNDED { 0 } else { mask::ge(r, 3) };
+        if bad != 0 {
+            return true;
+        }
+        prev_ge0 = ge0 >> 63;
+        prev_ge1 = ge1 >> 63;
+    }
+    if def_rest.is_empty() {
+        return false;
+    }
+    let (d, bits) = mask::pad(def_rest);
+    let (r, _) = mask::pad(rep_rest);
+    let ge0 = mask::ge(&d, l0);
+    let ok0 = ge0 & ((ge0 << 1) | prev_ge0);
+    let ge1 = mask::ge(&d, l1);
+    let ok1 = ge1 & ((ge1 << 1) | prev_ge1);
+    let bad = (mask::ge(&r, 1) & !ok0)
+        | (mask::ge(&r, 2) & !ok1)
+        | if BOUNDED { 0 } else { mask::ge(&r, 3) };
+    (bad & bits) != 0
+}
+
+/// General chunked nesting check for 3..=8 ascending list levels.
+fn nesting_bad_ascending(def: &[u8], rep: &[u8], list_defs: &[u8], prev_def: u8) -> bool {
+    const CHUNK: usize = 64;
     let fits = |d: &[u8], prev: &[u8], r: &[u8]| {
         let mut bad = 0u8;
         let mut lists = [0u8; CHUNK];
@@ -457,46 +640,93 @@ pub fn slot_bits(
         }));
     }
 
-    // Compaction, a chunk of levels at a time: the definition levels of the
-    // slots are gathered into a buffer, each written to the next free
-    // position, which only a slot advances; then their bits are compared
-    // as one word
+    // Portable SIMD + SWAR bit-compression, a chunk of 64 levels at a time
+    let slot_rep = levels.slot_rep;
     Ok(append_words(out, n, |out| {
-        let acc = compact(def, levels.rep, slot_def, levels.slot_rep, level, out);
-        ((acc.slots, acc.set), acc.slots)
+        let r = slot_bits_swar(def, levels.rep, slot_def, slot_rep, level, out);
+        (r, r.0)
     }))
 }
 
-/// The compaction of [`slot_bits`], without `pext`.
+/// Extracts the bits of `x` selected by `m` and packs them into the low
+/// `m.count_ones()` bits of the result (portable SWAR equivalent of BMI2
+/// `PEXT`, using Hacker's Delight 6-stage parallel prefix-XOR bit compression).
 #[inline(always)]
-fn compact(
+fn compress_bits_u64(mut x: u64, mut m: u64) -> u64 {
+    if m == u64::MAX {
+        return x;
+    }
+    if m == 0 {
+        return 0;
+    }
+    x &= m;
+    let mut mk = !m << 1;
+    for shift in [1u32, 2, 4, 8, 16, 32] {
+        let mut mp = mk ^ (mk << 1);
+        mp ^= mp << 2;
+        mp ^= mp << 4;
+        mp ^= mp << 8;
+        mp ^= mp << 16;
+        mp ^= mp << 32;
+        let mv = mp & m;
+        m = (m ^ mv) | (mv >> shift);
+        let t = x & mv;
+        x = (x ^ t) | (t >> shift);
+        mk &= !mp;
+    }
+    x
+}
+
+/// The compaction of [`slot_bits`] without `pext`, using 64-byte SIMD masks
+/// and portable SWAR [`compress_bits_u64`].
+fn slot_bits_swar(
     def: &[u8],
     rep: Option<&[u8]>,
     slot_def: u8,
     slot_rep: u8,
     level: u8,
     out: &mut BitSink<'_>,
-) -> Compacted {
-    let mut acc = Compacted::default();
+) -> (usize, usize) {
+    let mut acc = (0, 0);
+    let (chunks, rest) = def.as_chunks::<64>();
+    let (d, bits) = mask::pad(rest);
     match rep {
         None => {
-            let (chunks, rest) = def.as_chunks::<64>();
             for d in chunks {
-                acc.chunk(d.iter().map(|&d| (d, d >= slot_def)), level, out);
+                let is_slot = mask::ge(d, slot_def);
+                swar_chunk(d, is_slot, level, &mut acc, out);
             }
-            acc.chunk(rest.iter().map(|&d| (d, d >= slot_def)), level, out);
+            swar_chunk(&d, mask::ge(&d, slot_def) & bits, level, &mut acc, out);
         }
         Some(rep) => {
-            let slot = |(&d, &r): (&u8, &u8)| (d, (d >= slot_def) & (r <= slot_rep));
-            let (chunks, rest) = def.as_chunks::<64>();
             let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
             for (d, r) in chunks.iter().zip(rep_chunks) {
-                acc.chunk(d.iter().zip(r).map(slot), level, out);
+                let is_slot = mask::ge(d, slot_def) & mask::le(r, slot_rep);
+                swar_chunk(d, is_slot, level, &mut acc, out);
             }
-            acc.chunk(rest.iter().zip(rep_rest).map(slot), level, out);
+            let r = mask::pad(rep_rest).0;
+            let is_slot = mask::ge(&d, slot_def) & mask::le(&r, slot_rep) & bits;
+            swar_chunk(&d, is_slot, level, &mut acc, out);
         }
     }
     acc
+}
+
+/// A chunk of [`slot_bits_swar`], its slots `is_slot`: adds its slots and
+/// bits set to `acc`.
+#[inline(always)]
+fn swar_chunk(
+    d: &[u8; 64],
+    is_slot: u64,
+    level: u8,
+    acc: &mut (usize, usize),
+    out: &mut BitSink<'_>,
+) {
+    let word = compress_bits_u64(mask::ge(d, level), is_slot);
+    let k = is_slot.count_ones() as usize;
+    acc.0 += k;
+    acc.1 += word.count_ones() as usize;
+    out.push(word, k);
 }
 
 /// The compaction of [`slot_bits`] with `pext`, a chunk of 64 levels at a
@@ -554,41 +784,6 @@ fn pext_chunk(
     acc.0 += k;
     acc.1 += word.count_ones() as usize;
     out.push(word, k);
-}
-
-/// The slots and bits set that [`slot_bits`] appended so far.
-#[derive(Default)]
-struct Compacted {
-    slots: usize,
-    set: usize,
-}
-
-impl Compacted {
-    /// Appends a bit to `out` for each of the at most 64 levels of `levels`
-    /// (a definition level, and whether it is a slot) that is a slot, set
-    /// if its definition level is at least `level`.
-    #[inline(always)]
-    fn chunk(
-        &mut self,
-        levels: impl Iterator<Item = (u8, bool)>,
-        level: u8,
-        out: &mut BitSink<'_>,
-    ) {
-        let mut buf = [0u8; 64];
-        let mut k = 0usize;
-        for (d, slot) in levels.take(64) {
-            // `k` is below 64 until the last level of a chunk of 64 slots
-            buf[k % 64] = d;
-            k += usize::from(slot);
-        }
-        let word = match k {
-            64 => mask::ge(&buf, level),
-            k => mask::ge(&buf, level) & ((1u64 << k) - 1),
-        };
-        self.set += word.count_ones() as usize;
-        self.slots += k;
-        out.push(word, k);
-    }
 }
 
 /// The number of slots of `levels` (see [`SlotLevels`]).
@@ -878,31 +1073,33 @@ impl Window {
     ) {
         let n = start.count_ones() as usize;
         let elems = self.elems;
-        // The validity of the starts, gathered with the offsets without
-        // `pext`
-        let mut valid = 0u64;
         // The slots of the chunk's starts, all in the window, as the
         // caller counted them; none is written if they were not
         if let Some(slots) = window.get_mut(self.k..self.k + n) {
             let mut m = start;
-            for (i, slot) in slots.iter_mut().enumerate() {
+            for slot in slots.iter_mut() {
                 let p = m.trailing_zeros();
                 let before = (elem & ((1u64 << p) - 1)).count_ones() as usize;
                 // At most `base + rep.len()`, checked by the caller to fit `O`
                 slot.write(O::usize_as(elems + before));
-                if VALID && !PEXT {
-                    valid |= ((present >> p) & 1) << i;
-                }
                 m &= m - 1;
             }
         }
         self.k += n;
         if VALID {
-            #[cfg(target_arch = "x86_64")]
-            if PEXT {
-                // SAFETY: the caller has BMI2 with `PEXT`
-                valid = unsafe { std::arch::x86_64::_pext_u64(present, start) };
-            }
+            let valid = {
+                #[cfg(target_arch = "x86_64")]
+                if PEXT {
+                    // SAFETY: the caller has BMI2 with `PEXT`
+                    unsafe { std::arch::x86_64::_pext_u64(present, start) }
+                } else {
+                    compress_bits_u64(present, start)
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    compress_bits_u64(present, start)
+                }
+            };
             self.push(valid, n, bits_out);
         }
         self.elems += elem.count_ones() as usize;
@@ -1387,5 +1584,133 @@ mod tests {
         let mut validity = BitBufferBuilder::new(0);
         list_offsets(Some(&def), &rep, list, Some(&mut validity), &mut offsets).unwrap();
         assert!(check_nesting(&def, &rep, &[1, 2, 3], 0).is_err());
+    }
+
+    #[test]
+    fn compress_bits_u64_matches_reference() {
+        let reference = |x: u64, m: u64| -> u64 {
+            let mut out = 0u64;
+            let mut dst = 0u32;
+            for i in 0..64u32 {
+                if (m >> i) & 1 != 0 {
+                    out |= ((x >> i) & 1) << dst;
+                    dst += 1;
+                }
+            }
+            out
+        };
+
+        let edge_cases = [
+            0u64,
+            u64::MAX,
+            1,
+            1 << 63,
+            0x5555_5555_5555_5555,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0x0F0F_0F0F_0F0F_0F0F,
+            0xF0F0_F0F0_F0F0_F0F0,
+            0x0000_0000_FFFF_FFFF,
+            0xFFFF_FFFF_0000_0000,
+            0x8000_0000_0000_0001,
+        ];
+        for &x in &edge_cases {
+            for &m in &edge_cases {
+                assert_eq!(
+                    compress_bits_u64(x, m),
+                    reference(x, m),
+                    "x={x:#x} m={m:#x}"
+                );
+            }
+        }
+
+        let mut rng = StdRng::seed_from_u64(99);
+        for _ in 0..or_miri(10_000, 200) {
+            let x: u64 = rng.random();
+            let m: u64 = rng.random();
+            let got = compress_bits_u64(x, m);
+            assert_eq!(got, reference(x, m), "x={x:#x} m={m:#x}");
+        }
+    }
+
+    #[test]
+    fn check_nesting_fast_paths_match_scalar_reference() {
+        let mut rng = StdRng::seed_from_u64(101);
+        let list_cases: &[&[u8]] = &[
+            &[],
+            &[2],
+            &[1, 3],
+            &[2, 5],
+            &[1, 3, 5],
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+            &[3, 2],
+        ];
+        for &list_defs in list_cases {
+            let max_rep = list_defs.len() as u8;
+            let max_def = list_defs.iter().copied().max().unwrap_or(0) + 2;
+            for case in 0..or_miri(120, 8) {
+                let n = rng.random_range(0..or_miri(200, 70));
+                let prev_def = rng.random_range(0..=max_def);
+                let mut def = Vec::with_capacity(n);
+                let mut rep = Vec::with_capacity(n);
+                match case % 4 {
+                    // Valid all-high def levels (hits all_ge fast path).
+                    0 => {
+                        let top = list_defs.iter().copied().max().unwrap_or(0);
+                        for _ in 0..n {
+                            def.push(rng.random_range(top..=max_def));
+                            rep.push(rng.random_range(0..=max_rep));
+                        }
+                    }
+                    // Valid mixed nested levels.
+                    1 => {
+                        let mut prev = prev_def;
+                        for _ in 0..n {
+                            let d = rng.random_range(0..=max_def);
+                            let mut valid_r = 0u8;
+                            while usize::from(valid_r) < list_defs.len()
+                                && d.min(prev) >= list_defs[usize::from(valid_r)]
+                            {
+                                valid_r += 1;
+                            }
+                            let r = if valid_r == 0 {
+                                0
+                            } else {
+                                rng.random_range(0..=valid_r)
+                            };
+                            def.push(d);
+                            rep.push(r);
+                            prev = d;
+                        }
+                    }
+                    // Random bounded levels (mix of valid and invalid).
+                    2 => {
+                        for _ in 0..n {
+                            def.push(rng.random_range(0..=max_def));
+                            rep.push(rng.random_range(0..=max_rep));
+                        }
+                    }
+                    // Random unbounded levels (includes r > max_rep).
+                    _ => {
+                        for _ in 0..n {
+                            def.push(rng.random_range(0..=max_def));
+                            rep.push(rng.random_range(0..=max_rep.saturating_add(2)));
+                        }
+                    }
+                }
+                let want = check_nesting_slow(&def, &rep, list_defs, prev_def).is_ok();
+                assert_eq!(
+                    check_nesting(&def, &rep, list_defs, prev_def).is_ok(),
+                    want,
+                    "list_defs={list_defs:?} case={case} n={n}"
+                );
+                if rep.iter().all(|&r| r <= max_rep) {
+                    assert_eq!(
+                        check_nesting_bounded(&def, &rep, list_defs, prev_def).is_ok(),
+                        want,
+                        "bounded list_defs={list_defs:?} case={case} n={n}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -151,7 +151,14 @@ impl<'a> LevelDecoder<'a> {
                 dst.fill(MaybeUninit::new(0));
                 0
             }
-            Inner::Hybrid(decoder) => decoder.decode_to::<u8, true>(dst)?,
+            Inner::Hybrid(decoder) => {
+                if u32::from(max_level) == (1u32 << decoder.bit_width()) - 1 {
+                    decoder.decode_to::<u8, false>(dst)?;
+                    0
+                } else {
+                    decoder.decode_to::<u8, true>(dst)?
+                }
+            }
             Inner::BitPacked {
                 data,
                 bit_width,
