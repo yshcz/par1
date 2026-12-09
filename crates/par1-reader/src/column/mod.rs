@@ -741,8 +741,24 @@ impl NestedLeafDecoder {
     /// Decodes the levels of the next rows, at most `rows`, ahead: `true`
     /// once they are whole (or the chunk ends), `false` once the bytes held
     /// ahead pass `limit`. Decodes levels only.
+    #[cfg(test)]
     pub(crate) fn extend(&mut self, rows: usize, limit: Limit) -> Result<bool> {
         self.guard(|inner| inner.extend(rows, limit))
+    }
+
+    /// Same as [`Self::extend`] without compacting the lookahead buffer first.
+    pub(crate) fn extend_uncompacted(&mut self, rows: usize, limit: Limit) -> Result<bool> {
+        self.guard(|inner| inner.extend_uncompacted(rows, limit))
+    }
+
+    /// Compacts consumed levels and row ends out of the lookahead buffer.
+    pub(crate) fn compact_ahead(&mut self) {
+        self.inner.compact_ahead();
+    }
+
+    /// Whether this leaf has repetition levels (`max_rep > 0`).
+    pub(crate) fn is_repeated(&self) -> bool {
+        self.inner.is_repeated()
     }
 
     /// The rows whose levels are whole ahead.

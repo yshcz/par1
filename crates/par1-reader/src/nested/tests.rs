@@ -69,7 +69,9 @@ fn shape() -> LeafShape {
         list_defs: vec![2],
         nullable: true,
         cost: cost(),
+        tables: None,
     }
+    .with_tables()
 }
 
 /// The estimated bits of a level of [`column`].

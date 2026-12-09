@@ -31,6 +31,7 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
@@ -78,6 +79,104 @@ const KEEP_BYTES: usize = 1 << 20;
 /// ends, at most a block of row ends of its own.
 pub(crate) const ROW_END_BITS: u64 = 8 * size_of::<EndBlock>() as u64;
 
+/// Precomputed level-cost lookup tables shared across row groups via
+/// `Arc<NestedField>`, allocated once per repeated leaf at schema compile time.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CostTables {
+    base: u64,
+    by_def: Box<[u64; 256]>,
+    by_rep: Box<[u64; 256]>,
+    /// Precomputed `base + by_def[d].saturating_sub(by_rep[r])` indexed by
+    /// `(r << 4) | d` when both `max_def < 16` and `max_rep < 16`.
+    pair: Option<Box<[u64; 256]>>,
+    /// `by_def[0]`, starting point for the separable telescoping sum.
+    def_base: u64,
+    /// Non-zero step deltas `(d, by_def[d] - by_def[d - 1])` for `1..=max_def`.
+    /// Signed deltas preserve exactness when `FixedSizeList` null padding makes
+    /// `by_def` non-monotonic at element boundaries.
+    def_steps: Vec<(u8, i64)>,
+    /// `by_rep[0]` and non-zero step deltas `(r, by_rep[r] - by_rep[r - 1])`
+    /// for `1..=max_rep`.
+    rep_base: u64,
+    rep_steps: Vec<(u8, i64)>,
+    /// True iff `by_def[d] >= by_rep[r]` for every valid `(r, d)` permitted by
+    /// `list_defs`, so `base + by_def[d] - by_rep[r]` is linearly separable and
+    /// bit-exact without `saturating_sub`.
+    separable: bool,
+    max_def: u8,
+    max_rep: u8,
+}
+
+impl CostTables {
+    pub(crate) fn new(max_def: u8, list_defs: &[u8], cost: &LevelCost) -> Self {
+        let table = |from: &[u64]| {
+            let mut to = Box::new([0u64; 256]);
+            for (to, &from) in to.iter_mut().zip(from) {
+                *to = from.min(MAX_LEVEL_BITS);
+            }
+            to
+        };
+        let by_def = table(&cost.by_def);
+        let by_rep = table(&cost.by_rep);
+        let base = cost.base.min(MAX_LEVEL_BITS);
+        let max_rep = list_defs.len() as u8;
+        let pair = (max_def < 16 && max_rep < 16).then(|| {
+            let mut pair = Box::new([0u64; 256]);
+            for r in 0..=usize::from(max_rep) {
+                for d in 0..=usize::from(max_def) {
+                    pair[(r << 4) | d] = base + by_def[d].saturating_sub(by_rep[r]);
+                }
+            }
+            pair
+        });
+        let def_base = by_def[0];
+        let mut def_steps = Vec::new();
+        for d in 1..=usize::from(max_def) {
+            let delta = by_def[d] as i64 - by_def[d - 1] as i64;
+            if delta != 0 {
+                def_steps.push((d as u8, delta));
+            }
+        }
+        let rep_base = by_rep[0];
+        let mut rep_steps = Vec::new();
+        for r in 1..=usize::from(max_rep) {
+            let delta = by_rep[r] as i64 - by_rep[r - 1] as i64;
+            if delta != 0 {
+                rep_steps.push((r as u8, delta));
+            }
+        }
+        let mut separable = def_steps.len() <= 16 && rep_steps.len() <= 16;
+        if separable {
+            'check: for r in 0..=usize::from(max_rep) {
+                let min_d = if r == 0 {
+                    0usize
+                } else {
+                    usize::from(list_defs[r - 1])
+                };
+                for d in min_d..=usize::from(max_def) {
+                    if by_def[d] < by_rep[r] {
+                        separable = false;
+                        break 'check;
+                    }
+                }
+            }
+        }
+        Self {
+            base,
+            by_def,
+            by_rep,
+            pair,
+            def_base,
+            def_steps,
+            rep_base,
+            rep_steps,
+            separable,
+            max_def,
+            max_rep,
+        }
+    }
+}
+
 /// The levels of a leaf and of the lists above it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LeafShape {
@@ -93,6 +192,8 @@ pub(crate) struct LeafShape {
     pub(crate) nullable: bool,
     /// The estimated bits of a level.
     pub(crate) cost: LevelCost,
+    /// Precomputed cost tables shared across row groups for repeated leaves.
+    pub(crate) tables: Option<Arc<CostTables>>,
 }
 
 /// The estimated bits of the levels of a leaf, in what the assembly of its
@@ -125,6 +226,14 @@ pub(crate) struct LevelCost {
 }
 
 impl LeafShape {
+    /// Precomputes and attaches shared [`CostTables`] for a repeated leaf so
+    /// row-group decoders reuse them without per-row-group heap allocations.
+    pub(crate) fn with_tables(mut self) -> Self {
+        self.tables = (!self.list_defs.is_empty())
+            .then(|| Arc::new(CostTables::new(self.max_def, &self.list_defs, &self.cost)));
+        self
+    }
+
     /// The maximum repetition level.
     pub(crate) fn max_rep(&self) -> u8 {
         // At most the 255 levels of a `u8`: checked where the shape is made
@@ -202,7 +311,15 @@ pub(super) trait NestedLeafDecode: Send {
     /// bytes held ([`Self::held`]) pass `limit`: `false`. Decodes no value,
     /// and loads the pages it reaches. A leaf without lists holds every row
     /// already.
+    #[cfg(test)]
     fn extend(&mut self, rows: usize, limit: Limit) -> Result<bool>;
+    /// Same as [`Self::extend`] without running [`Ahead::compact`] first
+    /// (for callers that already compacted once at the start of a planning step).
+    fn extend_uncompacted(&mut self, rows: usize, limit: Limit) -> Result<bool>;
+    /// Compacts consumed levels and row ends out of the lookahead buffer.
+    fn compact_ahead(&mut self);
+    /// Whether this leaf has lists above it (`max_rep > 0`).
+    fn is_repeated(&self) -> bool;
     /// The rows whole in the buffer.
     fn ready(&self) -> usize;
     /// The estimated bytes held ahead: of the levels decoded ahead, and the
@@ -424,19 +541,23 @@ impl Ahead {
         if self.ends_head > 0 && self.ends_head >= self.ends.len() - self.ends_head {
             self.ends_head -= self.ends.drain_before(self.ends_head);
         }
-        // The levels of the block of the next row end stay: its estimates
-        // are counted from them
-        let keep = match self.ends.find(self.ends_head) {
-            Some((b, _)) => usize::try_from(b.at.saturating_sub(self.offset)).unwrap_or(usize::MAX),
-            None => usize::MAX,
-        };
-        let drop = self.head.min(keep);
-        if drop > 0 && drop >= self.rep.len() - drop {
-            self.rep.drain(..drop);
-            self.def.drain(..drop);
-            self.offset += drop as u64;
-            self.scanned -= drop;
-            self.head -= drop;
+        // Only look up the next row end block when `head` is at least half of
+        // the buffered levels, since `drop <= head`.
+        if self.head > 0 && self.head >= self.rep.len() - self.head {
+            let keep = match self.ends.find(self.ends_head) {
+                Some((b, _)) => {
+                    usize::try_from(b.at.saturating_sub(self.offset)).unwrap_or(usize::MAX)
+                }
+                None => usize::MAX,
+            };
+            let drop = self.head.min(keep);
+            if drop > 0 && drop >= self.rep.len() - drop {
+                self.rep.drain(..drop);
+                self.def.drain(..drop);
+                self.offset += drop as u64;
+                self.scanned -= drop;
+                self.head -= drop;
+            }
         }
         let len = self.rep.len().max(self.def.len());
         for levels in [&mut self.rep, &mut self.def] {
@@ -470,16 +591,10 @@ const SCAN_CHUNK: usize = 64;
 
 /// The tables of the estimate of a level (see [`LevelCost`]).
 struct Costs<'a> {
-    base: u64,
-    by_def: &'a [u64; 256],
-    by_rep: &'a [u64; 256],
-    /// The estimate of a level (without its value bytes) by repetition
-    /// level times 16 plus definition level, if both maxima are below 16.
-    pair: Option<&'a [u64; 256]>,
+    tables: &'a CostTables,
     /// The value bits of a level at the maximum definition level, the only
     /// one with value bits.
     value: u64,
-    max_def: u8,
 }
 
 impl Costs<'_> {
@@ -487,31 +602,15 @@ impl Costs<'_> {
     /// level `d`, without its value bytes.
     #[inline(always)]
     fn level(&self, r: u8, d: u8) -> u64 {
-        match self.pair {
+        let t = self.tables;
+        match &t.pair {
             Some(pair) => pair[usize::from((r << 4) | (d & 15))],
-            None => {
-                self.base + self.by_def[usize::from(d)].saturating_sub(self.by_rep[usize::from(r)])
-            }
+            None => t.base + t.by_def[usize::from(d)].saturating_sub(t.by_rep[usize::from(r)]),
         }
     }
 
-    /// Counts the estimates of the levels `rep` and `def` of a chunk, the
-    /// first at position `at`, from the running estimates `start` (without
-    /// and with the value bytes), a row open before them if `open`: appends
-    /// the block of the rows they end to `ends`, and returns the estimates
-    /// after them. The same sums as the loop of [`NestedLeaf::scan`], which
-    /// has no row end before a level of repetition level 0 that starts the
-    /// chunk without a row open.
-    #[inline]
-    fn chunk(
-        &self,
-        rep: &[u8; SCAN_CHUNK],
-        def: &[u8; SCAN_CHUNK],
-        start: (u64, u64),
-        open: bool,
-        at: u64,
-        ends: &mut Ends,
-    ) -> (u64, u64) {
+    #[inline(always)]
+    fn chunk_sum_scalar(&self, rep: &[u8; SCAN_CHUNK], def: &[u8; SCAN_CHUNK]) -> u64 {
         // Four sums, which do not wait on each other
         let mut sums = [0u64; 4];
         for (r, d) in rep.as_chunks::<4>().0.iter().zip(def.as_chunks::<4>().0) {
@@ -519,8 +618,82 @@ impl Costs<'_> {
                 *s += self.level(r, d);
             }
         }
-        let sum: u64 = sums.iter().sum();
-        let mut row_ends = mask::eq(rep, 0);
+        sums.iter().sum()
+    }
+
+    #[inline(always)]
+    fn chunk_sum_separable(
+        &self,
+        rep: &[u8; SCAN_CHUNK],
+        def: &[u8; SCAN_CHUNK],
+        row_starts_all: u64,
+        c_max_def: u64,
+    ) -> u64 {
+        let t = self.tables;
+        let sum_def = if c_max_def == SCAN_CHUNK as u64 {
+            (SCAN_CHUNK as u64) * t.by_def[usize::from(t.max_def)]
+        } else if mask::eq(def, def[0]) == u64::MAX {
+            (SCAN_CHUNK as u64) * t.by_def[usize::from(def[0])]
+        } else {
+            let mut acc = (SCAN_CHUNK as i64) * (t.def_base as i64);
+            for &(threshold, delta) in &t.def_steps {
+                acc += delta * (mask::ge(def, threshold).count_ones() as i64);
+            }
+            acc as u64
+        };
+
+        let c0 = row_starts_all.count_ones() as u64;
+        let sum_rep = match t.max_rep {
+            0 => (SCAN_CHUNK as u64) * t.by_rep[0],
+            1 => c0 * t.by_rep[0] + (SCAN_CHUNK as u64 - c0) * t.by_rep[1],
+            2 => {
+                let c2 = mask::eq(rep, 2).count_ones() as u64;
+                let c1 = SCAN_CHUNK as u64 - c0 - c2;
+                c0 * t.by_rep[0] + c1 * t.by_rep[1] + c2 * t.by_rep[2]
+            }
+            _ => {
+                let mut acc = (SCAN_CHUNK as i64) * (t.rep_base as i64);
+                for &(threshold, delta) in &t.rep_steps {
+                    acc += delta * (mask::ge(rep, threshold).count_ones() as i64);
+                }
+                acc as u64
+            }
+        };
+
+        let sum = (SCAN_CHUNK as u64) * t.base + sum_def - sum_rep;
+        debug_assert_eq!(sum, self.chunk_sum_scalar(rep, def));
+        sum
+    }
+
+    /// Counts the estimates of the levels `rep` and `def` of a chunk, the
+    /// first at position `at`, from the running estimates `start` (without
+    /// and with the value bytes), a row open before them if `open`: appends
+    /// the block of the rows they end to `ends`, and returns the estimates
+    /// after them. `row_starts_all` is `mask::eq(rep, 0)`. The same sums as
+    /// the loop of [`NestedLeaf::scan`], which has no row end before a level
+    /// of repetition level 0 that starts the chunk without a row open.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "chunk levels, precomputed row starts, running offsets, and ends sink"
+    )]
+    #[inline]
+    fn chunk(
+        &self,
+        rep: &[u8; SCAN_CHUNK],
+        def: &[u8; SCAN_CHUNK],
+        row_starts_all: u64,
+        start: (u64, u64),
+        open: bool,
+        at: u64,
+        ends: &mut Ends,
+    ) -> (u64, u64) {
+        let c_max_def = mask::eq(def, self.tables.max_def).count_ones() as u64;
+        let sum = if self.tables.separable {
+            self.chunk_sum_separable(rep, def, row_starts_all, c_max_def)
+        } else {
+            self.chunk_sum_scalar(rep, def)
+        };
+        let mut row_ends = row_starts_all;
         if !open {
             row_ends &= !1;
         }
@@ -529,10 +702,7 @@ impl Costs<'_> {
             ends.push(at, row_ends, bits, soft);
         }
         let own = sum + u64::from(row_ends.count_ones()) * ROW_END_BITS;
-        let values = match self.value {
-            0 => 0,
-            v => v * u64::from(mask::eq(def, self.max_def).count_ones()),
-        };
+        let values = self.value * c_max_def;
         (bits + own, soft + own + values)
     }
 
@@ -545,9 +715,10 @@ impl Costs<'_> {
         }
         let j = starts.trailing_zeros() as usize;
         let (mut sum, mut values) = (0u64, 0u64);
+        let max_def = self.tables.max_def;
         for (&r, &d) in rep.iter().zip(def).take(j) {
             sum += self.level(r, d);
-            values += u64::from(d == self.max_def);
+            values += u64::from(d == max_def);
         }
         let own = sum + (rank as u64 + 1) * ROW_END_BITS;
         RowEnd {
@@ -581,6 +752,7 @@ impl Costs<'_> {
         rows: (&mut u64, u64),
     ) -> Result<(usize, (u64, u64), Scanned)> {
         let (mut bits, mut soft) = start;
+        let max_def = self.tables.max_def;
         let mut i = 0;
         for (&r, &d) in rep.iter().zip(def) {
             if r == 0 {
@@ -598,10 +770,9 @@ impl Costs<'_> {
                 }
                 *rows.0 += 1;
             }
-            let cost =
-                self.base + self.by_def[usize::from(d)].saturating_sub(self.by_rep[usize::from(r)]);
+            let cost = self.level(r, d);
             bits += cost;
-            soft += cost + self.value * u64::from(d == self.max_def);
+            soft += cost + self.value * u64::from(d == max_def);
             *open = true;
             i += 1;
             if bits > stop_hard || soft > stop_soft {
@@ -628,14 +799,10 @@ pub(super) struct NestedLeaf {
     pages: Pages,
     family: Box<dyn DynValueDecoder>,
     shape: LeafShape,
-    /// [`LevelCost::by_def`], [`LevelCost::by_rep`] and the value bits by
-    /// any level, for a scan without bounds checks.
-    by_def: Box<[u64; 256]>,
-    by_rep: Box<[u64; 256]>,
-    value_bits: Box<[u64; 256]>,
-    /// The estimate of a level without its value bytes by repetition level
-    /// times 16 plus definition level, if both maxima are below 16.
-    pair: Option<Box<[u64; 256]>>,
+    /// Shared precomputed cost tables (`Some` for repeated leaves only).
+    tables: Option<Arc<CostTables>>,
+    /// Per-chunk estimated value bits for a level at `max_def` (0 otherwise).
+    value_bits: u64,
     /// The most estimated bits of a level at repetition level 0, with the
     /// value bits: a row of a leaf without lists.
     row_bits: u64,
@@ -680,40 +847,47 @@ impl NestedLeaf {
         family: Box<dyn DynValueDecoder>,
     ) -> Self {
         const { assert!(size_of::<LeafPage>() as u64 <= PAGE_BYTES) };
-        let table = |from: &[u64]| {
-            let mut to = Box::new([0u64; 256]);
-            for (to, &from) in to.iter_mut().zip(from) {
-                *to = from.min(MAX_LEVEL_BITS);
-            }
-            to
-        };
-        let by_def = table(&shape.cost.by_def);
-        let by_rep = table(&shape.cost.by_rep);
-        let value = shape.cost.value.min(MAX_LEVEL_BITS);
-        let mut value_bits = Box::new([0u64; 256]);
-        value_bits[usize::from(shape.max_def)] = value;
+        let value_bits = shape.cost.value.min(MAX_LEVEL_BITS);
         let base = shape.cost.base.min(MAX_LEVEL_BITS);
-        let row_bits = (0..=usize::from(shape.max_def))
-            .map(|d| base + by_def[d].saturating_sub(by_rep[0]) + value_bits[d])
+        let by_rep0 = shape
+            .cost
+            .by_rep
+            .first()
+            .copied()
+            .unwrap_or(0)
+            .min(MAX_LEVEL_BITS);
+        let max_def = usize::from(shape.max_def);
+        let row_bits = (0..=max_def)
+            .map(|d| {
+                let bd = shape
+                    .cost
+                    .by_def
+                    .get(d)
+                    .copied()
+                    .unwrap_or(0)
+                    .min(MAX_LEVEL_BITS);
+                let vb = if d == max_def { value_bits } else { 0 };
+                base + bd.saturating_sub(by_rep0) + vb
+            })
             .max()
             .unwrap_or(base);
-        let pair = (shape.max_def < 16 && shape.max_rep() < 16).then(|| {
-            let mut pair = Box::new([0u64; 256]);
-            for r in 0..=usize::from(shape.max_rep()) {
-                for d in 0..=usize::from(shape.max_def) {
-                    pair[(r << 4) | d] = base + by_def[d].saturating_sub(by_rep[r]);
-                }
-            }
-            pair
-        });
+        let tables = if !shape.list_defs.is_empty() {
+            Some(shape.tables.clone().unwrap_or_else(|| {
+                Arc::new(CostTables::new(
+                    shape.max_def,
+                    &shape.list_defs,
+                    &shape.cost,
+                ))
+            }))
+        } else {
+            None
+        };
         Self {
             pages,
             family,
             shape,
-            by_def,
-            by_rep,
+            tables,
             value_bits,
-            pair,
             row_bits,
             dictionary: Dictionary::new(),
             loaded: VecDeque::new(),
@@ -748,12 +922,11 @@ impl NestedLeaf {
     /// The tables of the estimate of a level.
     fn costs(&self) -> Costs<'_> {
         Costs {
-            base: self.shape.cost.base.min(MAX_LEVEL_BITS),
-            by_def: &self.by_def,
-            by_rep: &self.by_rep,
-            pair: self.pair.as_deref(),
-            value: self.value_bits[usize::from(self.shape.max_def)],
-            max_def: self.shape.max_def,
+            tables: self
+                .tables
+                .as_deref()
+                .expect("repeated leaf always initializes CostTables"),
+            value: self.value_bits,
         }
     }
 
@@ -964,11 +1137,8 @@ impl NestedLeaf {
     fn scan(&mut self, want: usize, stop_hard: u64, stop_soft: u64) -> Result<Scanned> {
         let Self {
             ahead: a,
-            by_def,
-            by_rep,
+            tables,
             value_bits,
-            pair,
-            shape,
             rows_begun,
             num_rows,
             ..
@@ -979,7 +1149,6 @@ impl NestedLeaf {
             return Err(estimate_overflow());
         }
 
-        let base = shape.cost.base.min(MAX_LEVEL_BITS);
         let (mut bits, mut soft) = (a.bits, a.soft);
         let start = a.scanned;
         let end = a.rep.len().min(start.saturating_add(SCAN_BLOCK));
@@ -992,24 +1161,23 @@ impl NestedLeaf {
         // branch per level; the chunk where the scan stops goes through
         // the loop below, level by level
         let costs = Costs {
-            base,
-            by_def,
-            by_rep,
-            pair: pair.as_deref(),
-            value: value_bits[usize::from(shape.max_def)],
-            max_def: shape.max_def,
+            tables: tables
+                .as_deref()
+                .expect("repeated leaf always initializes CostTables"),
+            value: *value_bits,
         };
         let (rep_chunks, _) = rep.as_chunks::<SCAN_CHUNK>();
         let (def_chunks, _) = def.as_chunks::<SCAN_CHUNK>();
         for (r, d) in rep_chunks.iter().zip(def_chunks) {
-            let starts = count_eq(r, 0);
+            let row_starts_all = mask::eq(r, 0);
+            let starts = row_starts_all.count_ones() as usize;
             let ready = a.ends.len() - a.ends_head;
             if *rows_begun + starts as u64 > *num_rows || ready + starts >= want {
                 break;
             }
             let at = a.offset + i as u64;
             let len = a.ends.len();
-            let (b, s) = costs.chunk(r, d, (bits, soft), a.open, at, &mut a.ends);
+            let (b, s) = costs.chunk(r, d, row_starts_all, (bits, soft), a.open, at, &mut a.ends);
             if b > stop_hard || s > stop_soft {
                 a.ends.truncate(len);
                 break;
@@ -1041,9 +1209,11 @@ impl NestedLeaf {
     }
 
     /// [`NestedLeafDecode::extend`] of a leaf with lists.
-    fn extend_ahead(&mut self, rows: usize, limit: Limit) -> Result<bool> {
+    fn extend_ahead(&mut self, rows: usize, limit: Limit, compact: bool) -> Result<bool> {
         let rows = self.left(rows);
-        self.ahead.compact();
+        if compact {
+            self.ahead.compact();
+        }
         loop {
             if self.ahead.ready() >= rows || self.ahead.ended {
                 return Ok(true);
@@ -1524,11 +1694,29 @@ fn too_large(slots: usize) -> ParquetError {
 }
 
 impl NestedLeafDecode for NestedLeaf {
+    #[cfg(test)]
     fn extend(&mut self, rows: usize, limit: Limit) -> Result<bool> {
         match self.repeated() {
-            true => self.extend_ahead(rows, limit),
+            true => self.extend_ahead(rows, limit, true),
             false => Ok(true),
         }
+    }
+
+    fn extend_uncompacted(&mut self, rows: usize, limit: Limit) -> Result<bool> {
+        match self.repeated() {
+            true => self.extend_ahead(rows, limit, false),
+            false => Ok(true),
+        }
+    }
+
+    fn compact_ahead(&mut self) {
+        if self.repeated() {
+            self.ahead.compact();
+        }
+    }
+
+    fn is_repeated(&self) -> bool {
+        self.repeated()
     }
 
     fn ready(&self) -> usize {
@@ -1583,7 +1771,7 @@ impl NestedLeafDecode for NestedLeaf {
         let (levels, rows, at_max) = match self.repeated() {
             true => {
                 let n = self.left(n);
-                self.extend_ahead(n, Limit::NONE)?;
+                self.extend_ahead(n, Limit::NONE, true)?;
                 let rows = n.min(self.ahead.ready());
                 let (levels, at_max) = self.take_rows(rows, true)?;
                 (levels, rows, at_max)
@@ -1721,16 +1909,21 @@ mod tests {
             let start = (bits, bits + rng.random_range(0..1u64 << 30));
             let at = rng.random_range(0..1u64 << 40);
 
-            let fits = max_def < 16 && max_rep < 16;
-            for pair in [fits.then_some(&*pair), None] {
-                let costs = Costs {
-                    base,
-                    by_def: &by_def,
-                    by_rep: &by_rep,
-                    pair,
-                    value,
-                    max_def,
-                };
+            let level_cost = LevelCost {
+                base,
+                by_def: by_def[..=usize::from(max_def)].to_vec(),
+                by_rep: by_rep[..=usize::from(max_rep)].to_vec(),
+                value,
+                value_scale: 8,
+                weight: 1,
+            };
+            let dummy_list_defs = vec![0u8; usize::from(max_rep)];
+            let base_tables = CostTables::new(max_def, &dummy_list_defs, &level_cost);
+            let mut no_pair_tables = CostTables::new(max_def, &dummy_list_defs, &level_cost);
+            no_pair_tables.pair = None;
+            let row_starts_all = mask::eq(&rep, 0);
+            for tables in [&base_tables, &no_pair_tables] {
+                let costs = Costs { tables, value };
                 // The scan's own loop, which nothing stops
                 let (mut want, mut o, mut begun) = (Ends::default(), open, 0);
                 let (n, (b, s), _) = costs
@@ -1748,7 +1941,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(n, SCAN_CHUNK);
                 let mut ends = Ends::default();
-                let got = costs.chunk(&rep, &def, start, open, at, &mut ends);
+                let got = costs.chunk(&rep, &def, row_starts_all, start, open, at, &mut ends);
                 assert_eq!(got, (b, s));
                 // Every row end, counted again from its block
                 let all = |ends: &Ends| -> Vec<RowEnd> {
@@ -1765,6 +1958,138 @@ mod tests {
                     ends.len(),
                     usize::from(open) * usize::from(rep[0] == 0) + count_eq(&rep[1..], 0)
                 );
+            }
+        }
+    }
+
+    /// Separable SIMD `Costs::chunk` matches scalar `Costs::levels` bit-for-bit
+    /// across schemas with non-monotonic `FixedSizeList` null-padding spikes in
+    /// `by_def`, `max_rep` from 1 to 5, all-max runs, all-null runs, and mixed
+    /// valid nesting levels.
+    #[test]
+    fn separable_chunk_matches_scalar_including_fixed_size_list_padding() {
+        let mut rng = StdRng::seed_from_u64(0x5E9A_BAB1);
+        for _ in 0..1000 {
+            let max_rep = rng.random_range(1..=5u8);
+            let mut list_defs = Vec::with_capacity(usize::from(max_rep));
+            let mut cur_d = 0u8;
+            for _ in 0..max_rep {
+                cur_d += rng.random_range(1..=3u8);
+                list_defs.push(cur_d);
+            }
+            let max_def = cur_d + rng.random_range(0..=3u8);
+            let base = rng.random_range(16..64u64);
+
+            // Build `by_rep` monotonically from 0, and `by_def` where levels
+            // below a list's element level can carry a large `FixedSizeList`
+            // null-padding spike (making `by_def` non-monotonic!) while still
+            // satisfying `by_def[d] >= by_rep[r]` for every valid `(r, d)`.
+            let mut by_rep = vec![0u64; usize::from(max_rep) + 1];
+            for r in 1..=usize::from(max_rep) {
+                by_rep[r] = by_rep[r - 1] + rng.random_range(32..=128u64);
+            }
+            let mut by_def = vec![0u64; usize::from(max_def) + 1];
+            let mut prefix = rng.random_range(32..=128u64);
+            for (d, slot) in by_def.iter_mut().enumerate() {
+                let d_u8 = d as u8;
+                // Ensure `prefix >= by_rep[r]` whenever `d >= list_defs[r - 1]`.
+                for (idx, &ld) in list_defs.iter().enumerate() {
+                    if d_u8 >= ld {
+                        prefix = prefix.max(by_rep[idx + 1] + 32);
+                    }
+                }
+                // Inject non-monotonic FixedSizeList padding spikes at levels
+                // just below a list's element level (null/empty list padding).
+                let is_padding_level = list_defs.iter().any(|&ld| d_u8 + 1 == ld || d_u8 + 2 == ld);
+                let pad = if is_padding_level && rng.random_bool(0.6) {
+                    rng.random_range(512..=4096u64)
+                } else {
+                    0
+                };
+                *slot = prefix + pad;
+                if rng.random_bool(0.5) {
+                    prefix += rng.random_range(0..=64u64);
+                }
+            }
+
+            let value = if rng.random_bool(0.5) {
+                rng.random_range(8..=512u64)
+            } else {
+                0
+            };
+            let level_cost = LevelCost {
+                base,
+                by_def,
+                by_rep,
+                value,
+                value_scale: 8,
+                weight: 8,
+            };
+            let tables = CostTables::new(max_def, &list_defs, &level_cost);
+            assert!(
+                tables.separable,
+                "schema with list_defs={list_defs:?} max_def={max_def} should be separable"
+            );
+            let costs = Costs {
+                tables: &tables,
+                value,
+            };
+
+            // Exercise all-max, uniform constant, and mixed valid nested levels.
+            for mode in 0..3 {
+                let mut rep = [0u8; SCAN_CHUNK];
+                let mut def = [0u8; SCAN_CHUNK];
+                match mode {
+                    0 => {
+                        def.fill(max_def);
+                        for r in &mut rep {
+                            *r = rng.random_range(0..=max_rep);
+                        }
+                    }
+                    1 => {
+                        let d_const = rng.random_range(0..=max_def);
+                        def.fill(d_const);
+                        let valid_max_r =
+                            list_defs.iter().take_while(|&&ld| ld <= d_const).count() as u8;
+                        for r in &mut rep {
+                            *r = rng.random_range(0..=valid_max_r);
+                        }
+                    }
+                    _ => {
+                        for i in 0..SCAN_CHUNK {
+                            let r = rng.random_range(0..=max_rep);
+                            let min_d = if r == 0 {
+                                0
+                            } else {
+                                list_defs[usize::from(r - 1)]
+                            };
+                            rep[i] = r;
+                            def[i] = rng.random_range(min_d..=max_def);
+                        }
+                    }
+                }
+                let row_starts_all = mask::eq(&rep, 0);
+                let open = rng.random_bool(0.5);
+                let start = (1000, 2000);
+                let mut want_ends = Ends::default();
+                let (mut o, mut begun) = (open, 0u64);
+                let (n, want, _) = costs
+                    .levels(
+                        &rep,
+                        &def,
+                        start,
+                        &mut o,
+                        4096,
+                        &mut want_ends,
+                        (0, usize::MAX),
+                        (u64::MAX, u64::MAX),
+                        (&mut begun, u64::MAX),
+                    )
+                    .unwrap();
+                assert_eq!(n, SCAN_CHUNK);
+                let mut got_ends = Ends::default();
+                let got = costs.chunk(&rep, &def, row_starts_all, start, open, 4096, &mut got_ends);
+                assert_eq!(got, want, "mode={mode} max_rep={max_rep} max_def={max_def}");
             }
         }
     }
