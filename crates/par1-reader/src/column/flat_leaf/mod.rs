@@ -301,12 +301,13 @@ fn read_page_on(
     Ok(done + rows)
 }
 
-/// The reader of a top-level flat leaf column chunk whose values `values` decodes.
+/// The reader of a flat (`max_rep == 0`) leaf column chunk whose values `values` decodes.
 pub(super) struct FlatLeaf {
     pages: Pages,
     values: Box<dyn DynValueDecoder>,
-    /// Whether the maximum definition level is 1 (else 0).
-    nullable: bool,
+    /// Maximum definition level of the leaf (`0` when required; `>= 1` when
+    /// the leaf or any enclosing `Struct` ancestor is optional).
+    max_def: u8,
     /// Decoded when a dictionary-encoded page is first loaded (pages that
     /// are only skipped whole do not need it).
     dictionary: Dictionary,
@@ -335,13 +336,13 @@ impl FlatLeaf {
     pub(super) fn from_boxed(
         pages: Pages,
         rows: u64,
-        nullable: bool,
+        max_def: u8,
         values: Box<dyn DynValueDecoder>,
     ) -> Self {
         Self {
             pages,
             values,
-            nullable,
+            max_def,
             dictionary: Dictionary::new(),
             page: None,
             next_id: 0,
@@ -356,13 +357,8 @@ impl FlatLeaf {
     }
 
     #[cfg(test)]
-    pub(super) fn new(
-        pages: Pages,
-        rows: u64,
-        nullable: bool,
-        values: impl DynValueDecoder,
-    ) -> Self {
-        Self::from_boxed(pages, rows, nullable, Box::new(values))
+    pub(super) fn new(pages: Pages, rows: u64, max_def: u8, values: impl DynValueDecoder) -> Self {
+        Self::from_boxed(pages, rows, max_def, Box::new(values))
     }
 
     /// The header of the next data page (returning any stashed header first).
@@ -431,7 +427,7 @@ impl FlatLeaf {
                     let data = loaded
                         .as_materialized_mut()
                         .expect("load sets Materialized");
-                    let dense = if self.nullable {
+                    let dense = if self.max_def > 0 {
                         data.levels_mut().count_max(rows_consumed)?
                     } else {
                         rows_consumed
@@ -504,7 +500,7 @@ impl FlatLeaf {
                     .as_mut()
                     .and_then(PageDecoder::as_materialized_mut)
                     .expect("load_buffer sets Materialized");
-                if rows_consumed > 0 && self.nullable {
+                if rows_consumed > 0 && self.max_def > 0 {
                     data.levels_mut().skip(rows_consumed)?;
                 }
                 if let Some((_, pos)) = self.values.plain_mut(data.values_mut()) {
@@ -538,9 +534,9 @@ impl FlatLeaf {
             return Ok(false);
         };
         let (mut levels, values_start) =
-            extract_owned_stream_levels(&self.pages, &mut stream, &header, self.nullable)?;
+            extract_owned_stream_levels(&self.pages, &mut stream, &header, self.max_def)?;
         let deferred_value_skips = if rows_consumed > 0 {
-            if self.nullable {
+            if self.max_def > 0 {
                 levels.decoder_mut().count_max(rows_consumed)?
             } else {
                 rows_consumed
@@ -570,14 +566,14 @@ impl FlatLeaf {
     ) -> Result<()> {
         debug_assert!(self.page.is_none());
         let buffer = self.pages.v2_raw_body(&header.body)?;
-        let nullable = self.nullable;
+        let max_def = self.max_def;
         // SAFETY: `LevelDecoder` only stores slices borrowed from `data` inside
         // the returned `PinnedPage`, never leaking the `'static` reference.
         let levels = unsafe {
             PinnedPage::try_new(buffer, |data| {
                 let (_, def, _) = v2_levels(data, rep_levels_len, def_levels_len)?;
-                let mut levels = LevelDecoder::rle(def, u8::from(nullable))?;
-                if rows_consumed > 0 && nullable {
+                let mut levels = LevelDecoder::rle(def, max_def)?;
+                if rows_consumed > 0 && max_def > 0 {
                     levels.skip(rows_consumed)?;
                 }
                 Ok::<_, ParquetError>(levels)
@@ -620,13 +616,13 @@ impl FlatLeaf {
         id: u64,
     ) -> Result<()> {
         self.page = None;
-        let nullable = self.nullable;
+        let max_def = self.max_def;
         let mut values_start = 0usize;
         // SAFETY: `decode_page_levels` and `values_of` only store borrows of
         // `data` inside `DataDecoders`, never leaking the `'static` slice.
         let pinned = unsafe {
             PinnedPage::try_new(buffer, |data| {
-                let (levels, start) = decode_page_levels(header, data, nullable)?;
+                let (levels, start) = decode_page_levels(header, data, max_def)?;
                 values_start = start;
                 let section = rest(data, start);
                 let values = self.values.open_values(
@@ -662,7 +658,7 @@ impl FlatLeaf {
             values: decoder,
             scratch,
             batch,
-            nullable,
+            max_def,
             ..
         } = self;
         let Some(page) = page.as_mut() else {
@@ -673,7 +669,7 @@ impl FlatLeaf {
             decoder.as_mut(),
             scratch,
             batch,
-            *nullable,
+            *max_def > 0,
             want,
             pack_mode,
         )
@@ -797,7 +793,7 @@ impl FlatLeaf {
                 match &mut page.stage {
                     PageStage::Parsed { .. } => {}
                     PageStage::LevelsOpened { levels, .. } => {
-                        if k < rows_left && self.nullable {
+                        if k < rows_left && self.max_def > 0 {
                             levels.get_mut().skip(k)?;
                         }
                     }
@@ -808,7 +804,7 @@ impl FlatLeaf {
                     } => {
                         if k < rows_left {
                             let dk = pinned.get_mut();
-                            let dense = if self.nullable {
+                            let dense = if self.max_def > 0 {
                                 dk.levels.count_max(k)?
                             } else {
                                 k
@@ -825,7 +821,7 @@ impl FlatLeaf {
                         ..
                     } => {
                         if k < rows_left {
-                            let dense = if self.nullable {
+                            let dense = if self.max_def > 0 {
                                 levels.decoder_mut().count_max(k)?
                             } else {
                                 k
@@ -893,7 +889,7 @@ impl FlatLeaf {
             let Some(data) = page.as_materialized_mut() else {
                 break;
             };
-            let dense = match self.nullable {
+            let dense = match self.max_def > 0 {
                 true => data.levels_mut().count_max(k)?,
                 false => k,
             };

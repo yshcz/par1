@@ -800,7 +800,7 @@ impl FlatLeaf {
                 page,
                 values: decoder,
                 scratch,
-                nullable,
+                max_def,
                 ..
             } = self;
             let page = page.as_mut().expect("caller guarantees Materialized");
@@ -820,7 +820,7 @@ impl FlatLeaf {
                 data,
                 *pos,
                 demand,
-                *nullable,
+                *max_def > 0,
                 &mut decoders.levels,
                 scratch,
                 pred,
@@ -1181,7 +1181,7 @@ mod tests {
                             let mut leaf = FlatLeaf::new(
                                 pages,
                                 rows as u64,
-                                nullable,
+                                u8::from(nullable),
                                 Fixed::new(NarrowI32::<i16>::new(), ColumnData::Int16),
                             );
                             let (mask, col) = leaf
@@ -1269,7 +1269,7 @@ mod tests {
         let mut leaf = FlatLeaf::new(
             pages,
             f64_vals.len() as u64,
-            false,
+            0,
             Fixed::new(Native::<f64>::new(), ColumnData::Float64),
         );
         let (mask, col) = leaf
@@ -1349,7 +1349,7 @@ mod tests {
             let mut leaf = FlatLeaf::new(
                 pages,
                 total_rows as u64,
-                false,
+                0,
                 Fixed::new(Native::<i32>::new(), ColumnData::Int32),
             );
             let (mask, col) = leaf

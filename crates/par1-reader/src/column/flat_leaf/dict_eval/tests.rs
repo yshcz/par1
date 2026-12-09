@@ -137,7 +137,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
             false,
         );
         let values = Fixed::new(Native::<i32>::new(), ColumnData::Int32);
-        FlatLeaf::new(pages, 8, false, values)
+        FlatLeaf::new(pages, 8, 0, values)
     };
 
     // 1. Unfiltered read must NOT populate `dictionary.eval` (no pinned body).
@@ -668,7 +668,7 @@ fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
     let mut leaf = FlatLeaf::new(
         pages,
         128,
-        false,
+        0,
         Fixed::new(Native::<i32>::new(), ColumnData::Int32),
     );
     // Select ONLY rows in page 1 (rows 64..128); page 0 has zero active rows.

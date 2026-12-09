@@ -227,47 +227,48 @@ pub(crate) fn byte_limited_reader(
     use arrow_schema::DataType as D;
 
     let (pages, nullable, rows) = test_pages(chunk);
+    let max_def = u8::from(nullable);
     let inner: Box<dyn FlatLeafDecode> = match target {
         D::Utf8 => Box::new(FlatLeaf::new(
             pages,
             rows,
-            nullable,
+            max_def,
             Offsets::<i32>::with_max_bytes(true, max_bytes),
         )),
         D::Binary => Box::new(FlatLeaf::new(
             pages,
             rows,
-            nullable,
+            max_def,
             Offsets::<i32>::with_max_bytes(false, max_bytes),
         )),
         D::LargeBinary => Box::new(FlatLeaf::new(
             pages,
             rows,
-            nullable,
+            max_def,
             Offsets::<i64>::with_max_bytes(false, max_bytes),
         )),
         D::FixedSizeBinary(w) => Box::new(FlatLeaf::new(
             pages,
             rows,
-            nullable,
+            max_def,
             FixedBinary::with_max_bytes(*w as usize, max_bytes),
         )),
         D::LargeUtf8 => Box::new(FlatLeaf::new(
             pages,
             rows,
-            nullable,
+            max_def,
             Offsets::<i64>::with_max_bytes(true, max_bytes),
         )),
         D::Utf8View => Box::new(FlatLeaf::new(
             pages,
             rows,
-            nullable,
+            max_def,
             Views::with_max_built(true, max_bytes),
         )),
         D::BinaryView => Box::new(FlatLeaf::new(
             pages,
             rows,
-            nullable,
+            max_def,
             Views::with_max_built(false, max_bytes),
         )),
         other => panic!("{other}"),
@@ -287,23 +288,24 @@ pub(crate) fn lossy_limited_reader(
     use arrow_schema::DataType as D;
 
     let (pages, nullable, rows) = test_pages(chunk);
+    let max_def = u8::from(nullable);
     let inner: Box<dyn FlatLeafDecode> = match target {
         D::Utf8 => Box::new(FlatLeaf::new(
             pages,
             rows,
-            nullable,
+            max_def,
             LossyOffsets::<i32>::with_max_bytes(max_bytes),
         )),
         D::LargeUtf8 => Box::new(FlatLeaf::new(
             pages,
             rows,
-            nullable,
+            max_def,
             LossyOffsets::<i64>::with_max_bytes(max_bytes),
         )),
         D::Utf8View => Box::new(FlatLeaf::new(
             pages,
             rows,
-            nullable,
+            max_def,
             LossyViews::with_max_built(max_bytes),
         )),
         other => panic!("{other}"),

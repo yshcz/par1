@@ -2971,3 +2971,231 @@ fn boundary_order_ascending_and_descending_page_index_pruning() {
         );
     }
 }
+
+#[test]
+fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_siblings() {
+    let bbox_fields = Fields::from(vec![
+        Field::new("xmin", DataType::Float32, true),
+        Field::new("ymin", DataType::Float32, true),
+    ]);
+    let names_fields = Fields::from(vec![
+        Field::new("primary", DataType::Utf8, true),
+        Field::new(
+            "extra",
+            DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+            true,
+        ),
+    ]);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("bbox", DataType::Struct(bbox_fields.clone()), true),
+        Field::new("names", DataType::Struct(names_fields.clone()), true),
+    ]));
+
+    let make_rg = |rg_idx: usize, rows: usize| -> RecordBatch {
+        let base = (rg_idx * 1000) as i32;
+        let ids: ArrayRef = Arc::new(Int32Array::from_iter_values(base..base + rows as i32));
+
+        let bbox_nulls = NullBuffer::from_iter((0..rows).map(|i| i % 7 != 0));
+        let xmin: ArrayRef = Arc::new(Float32Array::from_iter((0..rows).map(|i| {
+            if i % 7 == 0 || i % 11 == 0 {
+                None
+            } else {
+                Some(((i % 60) as f32) - 20.0)
+            }
+        })));
+        let ymin: ArrayRef = Arc::new(Float32Array::from_iter((0..rows).map(|i| {
+            if i % 7 == 0 || i % 13 == 0 {
+                None
+            } else {
+                Some(((i % 40) as f32) - 10.0)
+            }
+        })));
+        let bbox: ArrayRef = Arc::new(StructArray::new(
+            bbox_fields.clone(),
+            vec![xmin, ymin],
+            Some(bbox_nulls),
+        ));
+
+        let names_nulls = NullBuffer::from_iter((0..rows).map(|i| i % 9 != 0));
+        let primary: ArrayRef = Arc::new(StringArray::from_iter((0..rows).map(|i| {
+            if i % 9 == 0 || i % 17 == 0 {
+                None
+            } else if rg_idx == 1 {
+                // Min/max spans "needle-a".."needle-z" so stats cannot prune RG 1,
+                // while zero rows actually equal "needle-alpha".
+                Some(if i % 2 == 0 { "needle-a" } else { "needle-z" })
+            } else if i % 23 == 3 {
+                Some("needle-alpha")
+            } else if i % 2 == 0 {
+                Some("needle-a")
+            } else {
+                Some("needle-z")
+            }
+        })));
+        let mut extra_b = ListBuilder::new(Int32Builder::new());
+        for i in 0..rows {
+            if i % 9 == 0 {
+                extra_b.append_null();
+            } else {
+                extra_b.values().append_value(base + i as i32);
+                extra_b.values().append_value(base + (i as i32) * 2);
+                extra_b.append(true);
+            }
+        }
+        let extra: ArrayRef = Arc::new(extra_b.finish());
+        let names: ArrayRef = Arc::new(StructArray::new(
+            names_fields.clone(),
+            vec![primary, extra],
+            Some(names_nulls),
+        ));
+
+        RecordBatch::try_new(Arc::clone(&schema), vec![ids, bbox, names]).unwrap()
+    };
+
+    let batches = vec![make_rg(0, 128), make_rg(1, 128), make_rg(2, 128)];
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(128))
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .build();
+    let file = write_par1_rgs(&batches, props);
+    let mut open = OpenConfig::default();
+    open.schema.force_view_types = true;
+    let meta = ReaderMetadata::open(&file, open).unwrap();
+
+    // Leaf indices: 0=id, 1=bbox.xmin, 2=bbox.ymin, 3=names.primary, 4=names.extra
+    let queries: Vec<(&str, Projection, Vec<Filter>)> = vec![
+        (
+            "same-leaf range + sibling on unprojected bbox",
+            Projection::names(["id"]),
+            vec![
+                Filter::Column {
+                    target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
+                    predicate: ColumnPredicate::Range {
+                        lower: Some((ScalarValue::Float32(-10.0), true)),
+                        upper: None,
+                    },
+                    null_allowed: false,
+                },
+                Filter::Column {
+                    target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
+                    predicate: ColumnPredicate::Range {
+                        lower: None,
+                        upper: Some((ScalarValue::Float32(25.0), true)),
+                    },
+                    null_allowed: false,
+                },
+                Filter::Column {
+                    target: ColumnTarget::Path(vec!["bbox".into(), "ymin".into()]),
+                    predicate: ColumnPredicate::Range {
+                        lower: Some((ScalarValue::Float32(5.0), true)),
+                        upper: None,
+                    },
+                    null_allowed: false,
+                },
+            ],
+        ),
+        (
+            "IS NULL on optional struct leaf includes struct-null and leaf-null",
+            Projection::names(["id", "bbox"]),
+            vec![Filter::Column {
+                target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
+                predicate: ColumnPredicate::IsNull,
+                null_allowed: false,
+            }],
+        ),
+        (
+            "IS NOT NULL on optional struct leaf excludes struct-null and leaf-null",
+            Projection::names(["id", "bbox"]),
+            vec![Filter::Column {
+                target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
+                predicate: ColumnPredicate::IsNotNull,
+                null_allowed: false,
+            }],
+        ),
+        (
+            "projected struct filtered on primary leaf",
+            Projection::names(["id", "names"]),
+            vec![Filter::Column {
+                target: ColumnTarget::Path(vec!["names".into(), "primary".into()]),
+                predicate: ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(
+                    b"needle-alpha",
+                ))),
+                null_allowed: false,
+            }],
+        ),
+        (
+            "null_allowed=true comparison on optional struct leaf",
+            Projection::names(["id", "names"]),
+            vec![Filter::Column {
+                target: ColumnTarget::Path(vec!["names".into(), "primary".into()]),
+                predicate: ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(
+                    b"needle-alpha",
+                ))),
+                null_allowed: true,
+            }],
+        ),
+    ];
+
+    for (label, projection, filters) in &queries {
+        let expected = evaluate_file(
+            &file,
+            &meta,
+            &ReferenceQuery {
+                projection: projection.clone(),
+                filters: filters.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
+            let src = RecordingSource::new(file.clone(), IoHints::REMOTE);
+            let mut b = FileDecoderBuilder::new(meta.clone())
+                .with_projection(projection.clone())
+                .with_fetch_policy(policy)
+                .with_prefetch_bytes(0);
+            for f in filters {
+                b = b.with_filter(f.clone());
+            }
+            let mut dec = b.build().unwrap();
+            let (got, _) = drive_batches(&mut dec, &src);
+            assert_batches_eq_exact(&got, &expected.batches, &format!("{label} ({policy:?})"));
+        }
+    }
+
+    // Verify zero-match RG 1 fetches only filter leaf `names.primary` (leaf 3)
+    // and skips sibling leaf `names.extra` (leaf 4) completely under FilterFirst.
+    let rg1_primary_span = chunk_span(&meta.parquet_metadata().row_groups[1].columns[3]);
+    let rg1_extra_span = chunk_span(&meta.parquet_metadata().row_groups[1].columns[4]);
+    let src = RecordingSource::new(file.clone(), IoHints::REMOTE);
+    let mut dec = FileDecoderBuilder::new(meta)
+        .with_projection(Projection::names(["id", "names"]))
+        .with_filter(Filter::Column {
+            target: ColumnTarget::Path(vec!["names".into(), "primary".into()]),
+            predicate: ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"needle-alpha"))),
+            null_allowed: false,
+        })
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_prefetch_bytes(0)
+        .build()
+        .unwrap();
+    let (got, skipped) = drive_batches(&mut dec, &src);
+    assert_eq!(
+        skipped,
+        vec![(1, SkipReason::FilteredOut)],
+        "RG 1 must be filtered out at runtime after evaluating names.primary"
+    );
+    assert!(
+        src.bytes_overlapping(rg1_primary_span) > 0,
+        "filter leaf names.primary in RG 1 must be fetched for evaluation"
+    );
+    assert_eq!(
+        src.bytes_overlapping(rg1_extra_span),
+        0,
+        "zero-match RG 1 sibling leaf names.extra must receive 0 bytes of I/O"
+    );
+    let total_rows: usize = got.iter().map(RecordBatch::num_rows).sum();
+    assert!(total_rows > 0, "RG 0 and RG 2 must emit matching rows");
+}

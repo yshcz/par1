@@ -8,7 +8,7 @@
 //! and [`dict`] around another for dictionaries), and returns an
 //! [`IrColumn`].
 //!
-//! A flat leaf (no repetition, a maximum definition level of 0 or 1) is
+//! A flat leaf (no repetition, maximum definition level up to `u8::MAX`) is
 //! read by a [`FlatLeafDecoder`] ([`flat_leaf`]) into a column; a leaf of
 //! a nested field by a [`NestedLeafDecoder`] ([`nested_leaf`]) into its
 //! levels and value slots, from which `crate::nested` assembles
@@ -297,8 +297,8 @@ impl FlatLeafDecoder {
     ///
     /// # Errors
     ///
-    /// [`ParquetError::NYI`] for a nested column (maximum repetition level
-    /// above 0 or maximum definition level above 1), or a codec that is
+    /// [`ParquetError::NYI`] for a repeated column (maximum repetition level
+    /// above 0), a maximum definition level above `u8::MAX`, or a codec that is
     /// disabled or not implemented; [`ParquetError::General`] for a target
     /// the column cannot be read as (a dictionary of values it cannot be
     /// read as, of dictionaries, or of keys that are not integers too), a
@@ -311,13 +311,13 @@ impl FlatLeafDecoder {
         data_type: &DataType,
         options: &ChunkOptions,
     ) -> Result<Self> {
-        let nullable = match (column.max_rep_level(), column.max_def_level()) {
-            (0, 0) => false,
-            (0, 1) => true,
-            (rep, def) => {
+        let max_def = match (column.max_rep_level(), u8::try_from(column.max_def_level())) {
+            (0, Ok(def)) => def,
+            (rep, _) => {
                 return crate::nyi(format_args!(
-                    "Reading column {} with maximum repetition level {rep} and definition level {def}",
-                    column.path().parts().join(".")
+                    "Reading column {} with maximum repetition level {rep} and definition level {}",
+                    column.path().parts().join("."),
+                    column.max_def_level()
                 ));
             }
         };
@@ -334,7 +334,7 @@ impl FlatLeafDecoder {
             Some(values) => Box::new(FlatLeaf::from_boxed(
                 pages,
                 chunk.num_values,
-                nullable,
+                max_def,
                 values,
             )),
             None => Box::new(NullFlatLeaf::new(pages, chunk.num_values)),
@@ -356,13 +356,13 @@ impl FlatLeafDecoder {
         data_type: &DataType,
         options: &ChunkOptions,
     ) -> Result<Self> {
-        let nullable = match (column.max_rep_level(), column.max_def_level()) {
-            (0, 0) => false,
-            (0, 1) => true,
-            (rep, def) => {
+        let max_def = match (column.max_rep_level(), u8::try_from(column.max_def_level())) {
+            (0, Ok(def)) => def,
+            (rep, _) => {
                 return crate::nyi(format_args!(
-                    "Reading column {} with maximum repetition level {rep} and definition level {def}",
-                    column.path().parts().join(".")
+                    "Reading column {} with maximum repetition level {rep} and definition level {}",
+                    column.path().parts().join("."),
+                    column.max_def_level()
                 ));
             }
         };
@@ -386,12 +386,7 @@ impl FlatLeafDecoder {
             true,
             pool,
         )? {
-            Some(values) => Box::new(FlatLeaf::from_boxed(
-                pages,
-                chunk.num_rows,
-                nullable,
-                values,
-            )),
+            Some(values) => Box::new(FlatLeaf::from_boxed(pages, chunk.num_rows, max_def, values)),
             None => Box::new(NullFlatLeaf::new(pages, chunk.num_rows)),
         };
         let mut reader = Self::from_inner(inner, data_type);

@@ -164,7 +164,7 @@ fn zero_copy_plain_views_multi_batch_and_nullable() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, false, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
         let b0 = leaf.read_rows(4096).unwrap();
         let b1 = leaf.read_rows(rows - 4096).unwrap();
         assert!(leaf.page.as_ref().is_none_or(PageDecoder::is_exhausted));
@@ -247,7 +247,7 @@ fn zero_copy_plain_views_multi_batch_and_nullable() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, true, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 1, Views::new(true));
         let b0 = leaf.read_rows(4096).unwrap();
         let b1 = leaf.read_rows(rows - 4096).unwrap();
         let mut got = extract_views(&b0);
@@ -426,7 +426,7 @@ fn prefix_bounded_select_fixed_and_views_skips_dead_tail_across_codecs() {
             let mut leaf = FlatLeaf::new(
                 pages,
                 rows as u64,
-                false,
+                0,
                 Fixed::new(Native::<i64>::new(), ColumnData::Int64),
             );
             let (col, consumed) = leaf
@@ -451,7 +451,7 @@ fn prefix_bounded_select_fixed_and_views_skips_dead_tail_across_codecs() {
                 4 << 20,
                 false,
             );
-            let mut leaf = FlatLeaf::new(pages, rows as u64, false, Views::new(true));
+            let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
             let (col, consumed) = leaf
                 .read_selected_rows(sel, &DataType::Utf8View, true)
                 .unwrap();
@@ -517,7 +517,7 @@ fn prefix_bounded_select_fixed_and_views_skips_dead_tail_across_codecs() {
         let mut leaf = FlatLeaf::new(
             pages,
             rows as u64,
-            true,
+            1,
             Fixed::new(Native::<i64>::new(), ColumnData::Int64),
         );
         let (col, consumed) = leaf
@@ -572,7 +572,7 @@ fn materialized_fixed_width_zero_copy_multi_batch_nullable_and_skip() {
         let mut leaf = FlatLeaf::new(
             pages,
             rows as u64,
-            false,
+            0,
             Fixed::new(Native::<i64>::new(), ColumnData::Int64),
         );
         let b0 = leaf.read_rows(4096).unwrap();
@@ -662,7 +662,7 @@ fn materialized_fixed_width_zero_copy_multi_batch_nullable_and_skip() {
         let mut leaf = FlatLeaf::new(
             pages,
             rows as u64,
-            true,
+            1,
             Fixed::new(Native::<i64>::new(), ColumnData::Int64),
         );
         let c0 = leaf.read_rows(8192).unwrap();
@@ -844,7 +844,7 @@ fn multi_batch_selective_views_direct_pack_streams_and_defers_skip() {
                 4 << 20,
                 false,
             );
-            let mut leaf = FlatLeaf::new(pages, rows as u64, false, Views::new(true));
+            let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
             let w0_sel = make_window_sel(4000, |i| (50..1200).contains(&i) && i % 23 == 0);
             let exp0: Vec<String> = (50..1200)
                 .filter(|&i| i % 23 == 0)
@@ -900,7 +900,7 @@ fn multi_batch_selective_views_direct_pack_streams_and_defers_skip() {
                 4 << 20,
                 false,
             );
-            let mut leaf = FlatLeaf::new(pages, rows as u64, false, Views::new(true));
+            let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
             let empty_4k = make_window_sel(4000, |_| false);
             let (c0, n0) = leaf
                 .read_selected_rows(&empty_4k, &DataType::Utf8View, true)
@@ -960,7 +960,7 @@ fn multi_batch_selective_views_direct_pack_streams_and_defers_skip() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, false, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
         let w0 = make_window_sel(4000, |i| i == 99 || i == 101);
         let (c0, _) = leaf
             .read_selected_rows(&w0, &DataType::Utf8View, true)
@@ -988,7 +988,7 @@ fn multi_batch_selective_views_direct_pack_streams_and_defers_skip() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, false, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
         let w0 = make_window_sel(4000, |i| i == 99);
         leaf.read_selected_rows(&w0, &DataType::Utf8View, true)
             .unwrap();
@@ -1015,7 +1015,7 @@ fn multi_batch_selective_views_direct_pack_streams_and_defers_skip() {
         4 << 20,
         false,
     );
-    let mut leaf = FlatLeaf::new(pages, rows as u64, false, Views::new(true));
+    let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
     let w0 = make_window_sel(4000, |i| i == 10 || i == 3990);
     let (c0, _) = leaf
         .read_selected_rows(&w0, &DataType::Utf8View, true)
@@ -1071,7 +1071,7 @@ fn multi_batch_selective_fixed_materialized_and_deferred_parsed() {
         let mut leaf = FlatLeaf::new(
             pages,
             rows as u64,
-            false,
+            0,
             Fixed::new(Native::<i64>::new(), ColumnData::Int64),
         );
         let empty_4k = make_window_sel(4096, |_| false);
@@ -1142,7 +1142,7 @@ fn multi_batch_selective_fixed_materialized_and_deferred_parsed() {
         let mut leaf = FlatLeaf::new(
             pages,
             rows as u64,
-            true,
+            1,
             Fixed::new(Native::<i64>::new(), ColumnData::Int64),
         );
         let w0 = make_window_sel(4096, |i| i == 10 || i == 2000);
@@ -1169,5 +1169,418 @@ fn multi_batch_selective_fixed_materialized_and_deferred_parsed() {
             .unwrap();
         assert_eq!((c2.len(), n2), (0, 8192));
         assert!(leaf.page.is_none());
+    }
+}
+
+#[test]
+fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_paths() {
+    use par1_format::page_header::{DictionaryPageHeader, write_dictionary_page_header};
+    use par1_kernel::levels::level_bit_width;
+    use par1_kernel::rle::encode_levels;
+
+    use super::dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome};
+    use super::plain_eval::PlainEvalMode;
+    use super::plain_fixed_eval::PlainFixedKind;
+    use crate::filter::compile::{BytesPred, OrdPred, TypedPredicate};
+
+    /// Packs `levels` MSB-first into deprecated Parquet v1 `BIT_PACKED` bytes.
+    fn pack_msb_levels(levels: &[u8], bit_width: u8) -> Vec<u8> {
+        let bw = usize::from(bit_width);
+        let mut out = vec![0u8; (levels.len() * bw).div_ceil(8)];
+        for (i, &lvl) in levels.iter().enumerate() {
+            for b in 0..bw {
+                if (lvl >> (bw - 1 - b)) & 1 != 0 {
+                    let bit = i * bw + b;
+                    out[bit / 8] |= 0x80 >> (bit % 8);
+                }
+            }
+        }
+        out
+    }
+
+    fn build_v1_page(
+        def_levels: &[u8],
+        max_def: u8,
+        bit_packed_levels: bool,
+        values_raw: &[u8],
+        encoding: Encoding,
+        codec: Compression,
+    ) -> Bytes {
+        let bw = level_bit_width(max_def);
+        let mut body = Vec::new();
+        let def_encoding = if bit_packed_levels {
+            body.extend_from_slice(&pack_msb_levels(def_levels, bw));
+            #[expect(deprecated, reason = "test deprecated v1 BIT_PACKED levels")]
+            Encoding::BIT_PACKED
+        } else {
+            let mut rle = Vec::new();
+            encode_levels(def_levels, bw, &mut rle).unwrap();
+            body.extend_from_slice(&(rle.len() as u32).to_le_bytes());
+            body.extend_from_slice(&rle);
+            Encoding::RLE
+        };
+        body.extend_from_slice(values_raw);
+        let mut compressed = Vec::new();
+        match Compressor::try_new(codec).unwrap() {
+            Some(mut c) => c.compress(&body, &mut compressed).unwrap(),
+            None => compressed.extend_from_slice(&body),
+        }
+        let mut out = Vec::new();
+        write_data_page_v1_header(
+            &mut out,
+            &DataPageV1Header {
+                uncompressed_size: body.len(),
+                compressed_size: compressed.len(),
+                crc: None,
+                num_values: def_levels.len() as u32,
+                encoding,
+                def_level_encoding: def_encoding,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            },
+        )
+        .unwrap();
+        out.extend_from_slice(&compressed);
+        Bytes::from(out)
+    }
+
+    let rows = 300usize;
+    let codec = Compression::ZSTD(Default::default());
+    let codec_id = CompressionCodec::ZSTD;
+
+    for max_def in [2u8, 3, 4] {
+        // Mixed definition levels spanning 0..=max_def (every d < max_def is NULL,
+        // only d == max_def is valid), plus an all-max case for skip_max_runs.
+        let mixed_defs: Vec<u8> = (0..rows)
+            .map(|i| {
+                if i % 5 == 0 {
+                    0
+                } else if i % 7 == 0 {
+                    max_def - 1
+                } else if i % 11 == 0 {
+                    1.min(max_def - 1)
+                } else {
+                    max_def
+                }
+            })
+            .collect();
+        let all_max_defs = vec![max_def; rows];
+        let bw = level_bit_width(max_def);
+
+        // 1. Fixed-width Int32 across V1 RLE, V1 BIT_PACKED, and V2 (mixed + all-max):
+        //    verifies read_rows, null_eval (IsNull/IsNotNull + load_v2_levels_only),
+        //    skip_max_runs, and plain_fixed_eval.
+        for (is_all_max, defs) in [(false, &mixed_defs), (true, &all_max_defs)] {
+            let mut dense_vals = Vec::new();
+            let mut expected: Vec<Option<i32>> = Vec::with_capacity(rows);
+            let mut num_nulls = 0u32;
+            for (i, &d) in defs.iter().enumerate() {
+                if d == max_def {
+                    let v = (i as i32) * 3 - 200;
+                    dense_vals.push(v);
+                    expected.push(Some(v));
+                } else {
+                    num_nulls += 1;
+                    expected.push(None);
+                }
+            }
+            let raw_vals: Vec<u8> = dense_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+            let mut v2_def_rle = Vec::new();
+            encode_levels(defs, bw, &mut v2_def_rle).unwrap();
+            let v1_rle = build_v1_page(defs, max_def, false, &raw_vals, Encoding::PLAIN, codec);
+            let v1_bp = build_v1_page(defs, max_def, true, &raw_vals, Encoding::PLAIN, codec);
+            let v2_chunk = make_v2_nullable_chunk(
+                &v2_def_rle,
+                &raw_vals,
+                rows as u32,
+                num_nulls,
+                codec,
+                false,
+            );
+
+            for (fmt, chunk) in [("v1_rle", v1_rle), ("v1_bp", v1_bp), ("v2", v2_chunk)] {
+                // 1a. Full read_rows
+                let pages = Pages::new(
+                    chunk.clone(),
+                    0,
+                    rows as u64,
+                    Decompressor::try_new(codec_id).unwrap(),
+                    4 << 20,
+                    false,
+                );
+                let mut leaf = FlatLeaf::new(
+                    pages,
+                    rows as u64,
+                    max_def,
+                    Fixed::new(Native::<i32>::new(), ColumnData::Int32),
+                );
+                let col = leaf.read_rows(rows).unwrap();
+                assert_eq!(col.len(), rows, "max_def={max_def} fmt={fmt}");
+                let ColumnData::Int32(vals) = col.data() else {
+                    panic!("expected Int32");
+                };
+                let slice = vals.as_slice().unwrap();
+                if is_all_max {
+                    assert!(col.nulls().is_none(), "all-max must omit nulls");
+                }
+                for (i, exp) in expected.iter().enumerate() {
+                    let valid = col.nulls().is_none_or(|n| n.mask().is_valid(i));
+                    assert_eq!(valid, exp.is_some(), "max_def={max_def} fmt={fmt} row={i}");
+                    if let Some(v) = exp {
+                        assert_eq!(slice[i], *v);
+                    }
+                }
+
+                // 1b. null_eval (IsNull and IsNotNull — exercises load_v2_levels_only on v2)
+                for is_null in [true, false] {
+                    let pages = Pages::new(
+                        chunk.clone(),
+                        0,
+                        rows as u64,
+                        Decompressor::try_new(codec_id).unwrap(),
+                        4 << 20,
+                        false,
+                    );
+                    let mut leaf = FlatLeaf::new(
+                        pages,
+                        rows as u64,
+                        max_def,
+                        Fixed::new(Native::<i32>::new(), ColumnData::Int32),
+                    );
+                    let mask = leaf.eval_nulls(rows, is_null).unwrap();
+                    let got: Vec<bool> = (0..rows).map(|i| mask.mask().is_valid(i)).collect();
+                    let want: Vec<bool> = expected
+                        .iter()
+                        .map(|e| if is_null { e.is_none() } else { e.is_some() })
+                        .collect();
+                    assert_eq!(
+                        got, want,
+                        "null_eval max_def={max_def} fmt={fmt} is_null={is_null}"
+                    );
+                }
+
+                // 1c. plain_fixed_eval (Consume + Select)
+                let pred = TypedPredicate::Int32(OrdPred::Range {
+                    lower: Some(-50),
+                    upper: Some(250),
+                });
+                for mode in [PlainEvalMode::Consume, PlainEvalMode::Select] {
+                    let pages = Pages::new(
+                        chunk.clone(),
+                        0,
+                        rows as u64,
+                        Decompressor::try_new(codec_id).unwrap(),
+                        4 << 20,
+                        false,
+                    );
+                    let mut leaf = FlatLeaf::new(
+                        pages,
+                        rows as u64,
+                        max_def,
+                        Fixed::new(Native::<i32>::new(), ColumnData::Int32),
+                    );
+                    let (mask, out_col) = leaf
+                        .eval_plain_fixed_rows(
+                            &WindowSelection::All(rows),
+                            PlainFixedKind::I32,
+                            &pred,
+                            false,
+                            mode,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    let got: Vec<bool> = (0..rows).map(|i| mask.mask().is_valid(i)).collect();
+                    let want: Vec<bool> = expected
+                        .iter()
+                        .map(|e| e.is_some_and(|v| (-50..=250).contains(&v)))
+                        .collect();
+                    assert_eq!(
+                        got, want,
+                        "plain_fixed max_def={max_def} fmt={fmt} mode={mode:?}"
+                    );
+                    if mode == PlainEvalMode::Select {
+                        let out_col = out_col.unwrap();
+                        let want_vals: Vec<i32> = expected
+                            .iter()
+                            .filter_map(|&e| e.filter(|v| (-50..=250).contains(v)))
+                            .collect();
+                        let ColumnData::Int32(vs) = out_col.data() else {
+                            panic!("expected Int32");
+                        };
+                        assert_eq!(vs.as_slice().unwrap(), want_vals.as_slice());
+                    }
+                }
+            }
+        }
+
+        // 2. Streaming PLAIN Utf8View (V1 RLE, V1 BIT_PACKED, V2) via plain_eval:
+        //    specifically exercises `extract_owned_stream_levels`, `decode_v1_level_bounds`
+        //    with `packed_len(n, level_bit_width(max_def))`, and `OwnedLevels::from_v1(..., max_def)`.
+        let mut plain_bytes_raw = Vec::new();
+        let mut expected_strs: Vec<Option<String>> = Vec::with_capacity(rows);
+        let mut str_nulls = 0u32;
+        for (i, &d) in mixed_defs.iter().enumerate() {
+            if d == max_def {
+                let s = if i % 4 == 0 {
+                    format!("needle-long-string-payload-{i:04}-tail")
+                } else {
+                    format!("other-long-string-payload-{i:04}-tail")
+                };
+                plain_bytes_raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                plain_bytes_raw.extend_from_slice(s.as_bytes());
+                expected_strs.push(Some(s));
+            } else {
+                str_nulls += 1;
+                expected_strs.push(None);
+            }
+        }
+        let mut v2_def_rle = Vec::new();
+        encode_levels(&mixed_defs, bw, &mut v2_def_rle).unwrap();
+        let sv1_rle = build_v1_page(
+            &mixed_defs,
+            max_def,
+            false,
+            &plain_bytes_raw,
+            Encoding::PLAIN,
+            codec,
+        );
+        let sv1_bp = build_v1_page(
+            &mixed_defs,
+            max_def,
+            true,
+            &plain_bytes_raw,
+            Encoding::PLAIN,
+            codec,
+        );
+        let sv2 = make_v2_nullable_chunk(
+            &v2_def_rle,
+            &plain_bytes_raw,
+            rows as u32,
+            str_nulls,
+            codec,
+            false,
+        );
+        let str_pred = BytesPred::StartsWith(Bytes::from_static(b"needle-long"));
+        for (fmt, chunk) in [("v1_rle", sv1_rle), ("v1_bp", sv1_bp), ("v2", sv2)] {
+            let pages = Pages::new(
+                chunk,
+                0,
+                rows as u64,
+                Decompressor::try_new(codec_id).unwrap(),
+                4 << 20,
+                false,
+            );
+            let mut leaf = FlatLeaf::new(pages, rows as u64, max_def, Views::new(true));
+            let (mask, _) = leaf
+                .eval_plain_bytes_rows(
+                    &WindowSelection::All(rows),
+                    &str_pred,
+                    false,
+                    true,
+                    PlainEvalMode::Consume,
+                )
+                .unwrap()
+                .unwrap();
+            let got: Vec<bool> = (0..rows).map(|i| mask.mask().is_valid(i)).collect();
+            let want: Vec<bool> = expected_strs
+                .iter()
+                .map(|e| e.as_deref().is_some_and(|s| s.contains("needle-long")))
+                .collect();
+            assert_eq!(got, want, "plain_eval stream max_def={max_def} fmt={fmt}");
+        }
+
+        // 3. Dictionary-encoded page with `max_def` (dict_eval FilterOnly + Select).
+        let dict_vals = [10i32, 20, 30, 40];
+        let dict_raw: Vec<u8> = dict_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut dict_chunk = Vec::new();
+        write_dictionary_page_header(
+            &mut dict_chunk,
+            &DictionaryPageHeader {
+                uncompressed_size: dict_raw.len(),
+                compressed_size: dict_raw.len(),
+                crc: None,
+                num_values: dict_vals.len() as u32,
+                encoding: Encoding::PLAIN,
+                is_sorted: false,
+            },
+        )
+        .unwrap();
+        dict_chunk.extend_from_slice(&dict_raw);
+
+        let mut keys: Vec<u8> = Vec::new();
+        let mut dict_expected: Vec<Option<i32>> = Vec::with_capacity(rows);
+        for (i, &d) in mixed_defs.iter().enumerate() {
+            if d == max_def {
+                let k = (i % dict_vals.len()) as u8;
+                keys.push(k);
+                dict_expected.push(Some(dict_vals[usize::from(k)]));
+            } else {
+                dict_expected.push(None);
+            }
+        }
+        let mut idx_section = vec![2u8]; // bit_width = 2
+        encode_levels(&keys, 2, &mut idx_section).unwrap();
+        let data_page = build_v1_page(
+            &mixed_defs,
+            max_def,
+            false,
+            &idx_section,
+            Encoding::RLE_DICTIONARY,
+            Compression::UNCOMPRESSED,
+        );
+        dict_chunk.extend_from_slice(&data_page);
+        let dict_chunk = Bytes::from(dict_chunk);
+
+        let filter_key = DictFilterKey {
+            filter_id: 0,
+            target_type: DataType::Int32,
+        };
+        let mut eval_eq_20 = |col: &IrColumn| -> Result<Bitmap> {
+            let ColumnData::Int32(vs) = col.data() else {
+                panic!("expected Int32");
+            };
+            let mut b = BitBufferBuilder::new(col.len());
+            for &v in vs.as_slice().unwrap() {
+                b.append(v == 20);
+            }
+            let (bytes, len) = b.finish();
+            Ok(Bitmap::new(par1_ir::column::Values::Owned(bytes), 0, len)?)
+        };
+        for mode in [DictEvalMode::FilterOnly, DictEvalMode::Select] {
+            let pages = Pages::new(dict_chunk.clone(), 0, rows as u64, None, 4 << 20, false);
+            let mut leaf = FlatLeaf::new(
+                pages,
+                rows as u64,
+                max_def,
+                Fixed::new(Native::<i32>::new(), ColumnData::Int32),
+            );
+            let outcome = leaf
+                .eval_dict_filter_rows(
+                    &WindowSelection::All(rows),
+                    mode,
+                    &filter_key,
+                    false,
+                    1 << 20,
+                    &mut eval_eq_20,
+                )
+                .unwrap();
+            let (mask, selected) = match outcome {
+                DictFilterOutcome::Evaluated(mask) => (mask, None),
+                DictFilterOutcome::Selected { array, mask } => (mask, Some(array)),
+                _ => panic!("expected Evaluated/Selected for max_def={max_def} mode={mode:?}"),
+            };
+            let got: Vec<bool> = (0..rows).map(|i| mask.mask().is_valid(i)).collect();
+            let want: Vec<bool> = dict_expected.iter().map(|&e| e == Some(20)).collect();
+            assert_eq!(got, want, "dict_eval max_def={max_def} mode={mode:?}");
+            if mode == DictEvalMode::Select {
+                let col = selected.unwrap();
+                let ColumnData::Int32(vs) = col.data() else {
+                    panic!("expected Int32");
+                };
+                assert!(vs.as_slice().unwrap().iter().all(|&v| v == 20));
+                assert_eq!(col.len(), want.iter().filter(|&&b| b).count());
+            }
+        }
     }
 }

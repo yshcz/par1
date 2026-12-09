@@ -545,8 +545,8 @@ fn invalid_page_sequences() {
     let err = r.read(1).unwrap_err();
     assert!(matches!(err, ParquetError::NYI(_)), "{err}");
 
-    // Nested columns
-    for (def, rep) in [(2, 0), (1, 1), (3, 1)] {
+    // Repeated columns and definition levels above u8::MAX
+    for (def, rep) in [(256, 0), (1, 1), (3, 1)] {
         let err = reader(
             page.clone(),
             &column(PhysicalType::INT32, def, rep),

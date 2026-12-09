@@ -48,7 +48,7 @@ impl FlatLeaf {
     fn load_dict_keys_only(&mut self, header: DataHeader, rows_consumed: usize) -> Result<()> {
         debug_assert!(self.page.is_none());
         let buffer = self.pages.body(&header.body)?;
-        let nullable = self.nullable;
+        let max_def = self.max_def;
         let mut values_start = 0usize;
         let mut values_consumed = 0usize;
         // SAFETY: `decode_page_levels` and `HybridDecoder::dictionary_indices`
@@ -56,12 +56,12 @@ impl FlatLeaf {
         // never leaking the `'static` reference.
         let pinned = unsafe {
             PinnedPage::try_new(buffer, |data| {
-                let (mut levels, start) = decode_page_levels(&header, data, nullable)?;
+                let (mut levels, start) = decode_page_levels(&header, data, max_def)?;
                 values_start = start;
                 let section = rest(data, start);
                 let mut indices = HybridDecoder::dictionary_indices(section)?;
                 if rows_consumed > 0 {
-                    let dense = if nullable {
+                    let dense = if max_def > 0 {
                         levels.count_max(rows_consumed)?
                     } else {
                         rows_consumed
@@ -293,11 +293,11 @@ impl FlatLeaf {
                                 true,
                             )
                             .is_empty();
-                        if can_whole_page_skip(self.nullable, header, &cache) || skip_for_sel {
+                        if can_whole_page_skip(self.max_def > 0, header, &cache) || skip_for_sel {
                             out.append_n(k, false);
                             if let PageStage::LevelsOpened { levels, .. } = &mut page.stage
                                 && k < page_rows
-                                && self.nullable
+                                && self.max_def > 0
                             {
                                 levels.get_mut().skip(k)?;
                             }
@@ -347,7 +347,7 @@ impl FlatLeaf {
                                     let mut eval_levels = dk.levels.clone();
                                     let mut eval_indices = dk.indices.clone();
                                     eval_dict_keys(
-                                        self.nullable,
+                                        self.max_def > 0,
                                         &mut eval_levels,
                                         &mut eval_indices,
                                         k,
@@ -362,7 +362,7 @@ impl FlatLeaf {
                                     let mut eval_levels = dk.levels.clone();
                                     let mut eval_indices = dk.indices.clone();
                                     eval_dict_keys_selected(
-                                        self.nullable,
+                                        self.max_def > 0,
                                         &mut eval_levels,
                                         &mut eval_indices,
                                         active,
@@ -399,7 +399,7 @@ impl FlatLeaf {
                             match demand.mask {
                                 PageMask::Empty => {
                                     if !demand.is_page_tail {
-                                        let dense = if self.nullable {
+                                        let dense = if self.max_def > 0 {
                                             dk.levels.count_max(k)?
                                         } else {
                                             k
@@ -413,7 +413,7 @@ impl FlatLeaf {
                                 }
                                 PageMask::All => {
                                     let valid = eval_dict_keys(
-                                        self.nullable,
+                                        self.max_def > 0,
                                         &mut dk.levels,
                                         &mut dk.indices,
                                         k,
@@ -426,7 +426,7 @@ impl FlatLeaf {
                                 }
                                 PageMask::Narrowed { active, dead_tail } => {
                                     let valid = eval_dict_keys_selected(
-                                        self.nullable,
+                                        self.max_def > 0,
                                         &mut dk.levels,
                                         &mut dk.indices,
                                         active,
@@ -439,7 +439,7 @@ impl FlatLeaf {
                                     if dead_tail > 0 {
                                         out.append_n(dead_tail, false);
                                         if !demand.is_page_tail {
-                                            let dense_tail = if self.nullable {
+                                            let dense_tail = if self.max_def > 0 {
                                                 dk.levels.count_max(dead_tail)?
                                             } else {
                                                 dead_tail
@@ -504,7 +504,7 @@ impl FlatLeaf {
                                         match demand.mask {
                                             PageMask::All => {
                                                 eval_dict_keys(
-                                                    self.nullable,
+                                                    self.max_def > 0,
                                                     &mut eval_levels,
                                                     &mut eval_indices,
                                                     k,
@@ -516,7 +516,7 @@ impl FlatLeaf {
                                             }
                                             PageMask::Narrowed { active, dead_tail } => {
                                                 eval_dict_keys_selected(
-                                                    self.nullable,
+                                                    self.max_def > 0,
                                                     &mut eval_levels,
                                                     &mut eval_indices,
                                                     active,
@@ -561,7 +561,7 @@ impl FlatLeaf {
                                 match demand.mask {
                                     PageMask::Empty => {
                                         if !demand.is_page_tail {
-                                            let dense = if self.nullable {
+                                            let dense = if self.max_def > 0 {
                                                 decoders.levels.count_max(k)?
                                             } else {
                                                 k
@@ -574,7 +574,7 @@ impl FlatLeaf {
                                     }
                                     PageMask::All => {
                                         eval_dict_keys(
-                                            self.nullable,
+                                            self.max_def > 0,
                                             &mut decoders.levels,
                                             indices,
                                             k,
@@ -586,7 +586,7 @@ impl FlatLeaf {
                                     }
                                     PageMask::Narrowed { active, dead_tail } => {
                                         eval_dict_keys_selected(
-                                            self.nullable,
+                                            self.max_def > 0,
                                             &mut decoders.levels,
                                             indices,
                                             active,
@@ -598,7 +598,7 @@ impl FlatLeaf {
                                         if dead_tail > 0 {
                                             out.append_n(dead_tail, false);
                                             if !demand.is_page_tail {
-                                                let dense_tail = if self.nullable {
+                                                let dense_tail = if self.max_def > 0 {
                                                     decoders.levels.count_max(dead_tail)?
                                                 } else {
                                                     dead_tail
@@ -625,7 +625,7 @@ impl FlatLeaf {
                                         scratch,
                                         scratch_keys,
                                         batch,
-                                        nullable,
+                                        max_def,
                                         ..
                                     } = self;
                                     let decoders = page
@@ -635,7 +635,7 @@ impl FlatLeaf {
                                         .pinned
                                         .get_mut();
                                     let mut ctx = DictSelectCtx {
-                                        nullable: *nullable,
+                                        nullable: *max_def > 0,
                                         levels: &mut decoders.levels,
                                         rows: k,
                                         cache: &cache,
@@ -672,7 +672,7 @@ impl FlatLeaf {
                 self.stashed = Some(header);
                 break;
             }
-            if can_whole_page_skip(self.nullable, &header, &cache) {
+            if can_whole_page_skip(self.max_def > 0, &header, &cache) {
                 if header.rows <= n - done {
                     out.append_n(header.rows, false);
                     done += header.rows;

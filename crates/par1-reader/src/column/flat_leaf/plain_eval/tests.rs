@@ -358,7 +358,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, false, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
         let mut all_mask = Vec::new();
         let mut all_strings = Vec::new();
         for _ in 0..3 {
@@ -407,7 +407,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, false, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
         let (m, col) = leaf
             .eval_plain_bytes_rows(
                 &narrow_sel,
@@ -445,7 +445,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, false, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
         let (m, col) = leaf
             .eval_plain_bytes_rows(
                 &narrow_sel,
@@ -480,7 +480,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, sp_rows as u64, false, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, sp_rows as u64, 0, Views::new(true));
         let mut sp_mask = Vec::new();
         let mut sp_strings = Vec::new();
         while sp_mask.len() < sp_rows {
@@ -512,7 +512,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, false, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
         let (m0, c0) = leaf
             .eval_plain_bytes_rows(
                 &WindowSelection::All(6000),
@@ -571,7 +571,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, false, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
         let (m, _) = leaf
             .eval_plain_bytes_rows(
                 &WindowSelection::All(1000),
@@ -788,7 +788,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
                 4 << 20,
                 false,
             );
-            let mut leaf = FlatLeaf::new(pages, rows as u64, true, Views::new(true));
+            let mut leaf = FlatLeaf::new(pages, rows as u64, 1, Views::new(true));
             let mut got_mask = Vec::new();
             let mut got_vals = Vec::new();
             while got_mask.len() < rows {
@@ -828,7 +828,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
                 4 << 20,
                 false,
             );
-            let mut leaf = FlatLeaf::new(pages, rows as u64, true, Views::new(true));
+            let mut leaf = FlatLeaf::new(pages, rows as u64, 1, Views::new(true));
             let (m0, _) = leaf
                 .eval_plain_bytes_rows(
                     &WindowSelection::All(600),
@@ -860,7 +860,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
                 4 << 20,
                 false,
             );
-            let mut leaf = FlatLeaf::new(pages, rows as u64, true, Views::new(true));
+            let mut leaf = FlatLeaf::new(pages, rows as u64, 1, Views::new(true));
             let _ = leaf
                 .eval_plain_bytes_rows(
                     &WindowSelection::All(400),
@@ -940,7 +940,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, n_rows as u64, false, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, n_rows as u64, 0, Views::new(true));
         let err = leaf
             .eval_plain_bytes_rows(
                 &WindowSelection::All(n_rows),
@@ -996,7 +996,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
         4 << 20,
         false,
     );
-    let mut leaf = FlatLeaf::new(pages, uncomp_rows as u64, false, Views::new(true));
+    let mut leaf = FlatLeaf::new(pages, uncomp_rows as u64, 0, Views::new(true));
     let (m, col) = leaf
         .eval_plain_bytes_rows(
             &WindowSelection::All(uncomp_rows),
@@ -1096,7 +1096,7 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
         4 << 20,
         false,
     );
-    let mut leaf = FlatLeaf::new(pages, dense_rows as u64, false, Views::new(true));
+    let mut leaf = FlatLeaf::new(pages, dense_rows as u64, 0, Views::new(true));
     let (_, c0) = leaf
         .eval_plain_bytes_rows(
             &WindowSelection::All(3_000),
@@ -1143,7 +1143,7 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
         4 << 20,
         false,
     );
-    let mut tiny_leaf = FlatLeaf::new(tiny_pages, dense_rows as u64, false, Views::new(true));
+    let mut tiny_leaf = FlatLeaf::new(tiny_pages, dense_rows as u64, 0, Views::new(true));
     let (_, tiny_col) = tiny_leaf
         .eval_plain_bytes_rows(
             &WindowSelection::All(64),
@@ -1182,7 +1182,7 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
         let sp_chunk = v1_chunk(&sp_raw, sp_rows, codec);
         let decomp = codec.and_then(|_| Decompressor::try_new(CompressionCodec::SNAPPY).unwrap());
         let pages = Pages::new(sp_chunk, 0, sp_rows as u64, decomp, 4 << 20, false);
-        let mut leaf = FlatLeaf::new(pages, sp_rows as u64, false, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, sp_rows as u64, 0, Views::new(true));
         let first = sp_rows / 2;
         let (_, s0) = leaf
             .eval_plain_bytes_rows(
@@ -1225,7 +1225,7 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
     }
     let adap_chunk = v1_chunk(&adap_raw, adap_rows, None);
     let pages = Pages::new(adap_chunk, 0, adap_rows as u64, None, 4 << 20, false);
-    let mut leaf = FlatLeaf::new(pages, adap_rows as u64, false, Views::new(true));
+    let mut leaf = FlatLeaf::new(pages, adap_rows as u64, 0, Views::new(true));
     let (_, a0) = leaf
         .eval_plain_bytes_rows(
             &WindowSelection::All(3_000),
@@ -1267,7 +1267,7 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
     }
     let cl_chunk = v1_chunk(&cl_raw, cl_rows, None);
     let pages = Pages::new(cl_chunk, 0, cl_rows as u64, None, 4 << 20, false);
-    let mut leaf = FlatLeaf::new(pages, cl_rows as u64, false, Views::new(true));
+    let mut leaf = FlatLeaf::new(pages, cl_rows as u64, 0, Views::new(true));
     let (cl_m, cl_col) = leaf
         .eval_plain_bytes_rows(
             &WindowSelection::All(cl_rows),
@@ -1309,7 +1309,7 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
         4 << 20,
         false,
     );
-    let mut leaf = FlatLeaf::new(pages, sp_uncomp_rows as u64, false, Views::new(true));
+    let mut leaf = FlatLeaf::new(pages, sp_uncomp_rows as u64, 0, Views::new(true));
     let (sp_m, sp_col) = leaf
         .eval_plain_bytes_rows(
             &WindowSelection::All(sp_uncomp_rows),
@@ -1467,7 +1467,7 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                 4 << 20,
                 false,
             );
-            let mut leaf_views = FlatLeaf::new(pages, rows as u64, v2, Views::new(true));
+            let mut leaf_views = FlatLeaf::new(pages, rows as u64, u8::from(v2), Views::new(true));
             let col = leaf_views.read(rows).unwrap();
             assert_eq!(col.len(), rows);
 
@@ -1479,7 +1479,8 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                 4 << 20,
                 false,
             );
-            let mut leaf_off = FlatLeaf::new(pages, rows as u64, v2, Offsets::<i32>::new(true));
+            let mut leaf_off =
+                FlatLeaf::new(pages, rows as u64, u8::from(v2), Offsets::<i32>::new(true));
             let col = leaf_off.read(rows).unwrap();
             assert_eq!(col.len(), rows);
 
@@ -1492,7 +1493,7 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                     4 << 20,
                     false,
                 );
-                let mut leaf = FlatLeaf::new(pages, rows as u64, v2, Views::new(true));
+                let mut leaf = FlatLeaf::new(pages, rows as u64, u8::from(v2), Views::new(true));
                 let (m, _) = leaf
                     .eval_plain_bytes_rows(
                         &WindowSelection::All(rows),
@@ -1523,7 +1524,8 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                     4 << 20,
                     false,
                 );
-                let mut leaf_views = FlatLeaf::new(pages, rows as u64, v2, Views::new(true));
+                let mut leaf_views =
+                    FlatLeaf::new(pages, rows as u64, u8::from(v2), Views::new(true));
                 assert!(
                     leaf_views.read(rows).is_err(),
                     "{codec:?} v2={v2} {name} Views::read must reject invalid UTF-8"
@@ -1538,7 +1540,8 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                     4 << 20,
                     false,
                 );
-                let mut leaf_off = FlatLeaf::new(pages, rows as u64, v2, Offsets::<i32>::new(true));
+                let mut leaf_off =
+                    FlatLeaf::new(pages, rows as u64, u8::from(v2), Offsets::<i32>::new(true));
                 assert!(
                     leaf_off.read(rows).is_err(),
                     "{codec:?} v2={v2} {name} Offsets::read must reject invalid UTF-8"
@@ -1554,7 +1557,8 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                         4 << 20,
                         false,
                     );
-                    let mut leaf = FlatLeaf::new(pages, rows as u64, v2, Views::new(true));
+                    let mut leaf =
+                        FlatLeaf::new(pages, rows as u64, u8::from(v2), Views::new(true));
                     assert!(
                         leaf.eval_plain_bytes_rows(
                             &WindowSelection::All(rows),
@@ -1577,7 +1581,7 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                     4 << 20,
                     false,
                 );
-                let mut leaf = FlatLeaf::new(pages, rows as u64, v2, Views::new(true));
+                let mut leaf = FlatLeaf::new(pages, rows as u64, u8::from(v2), Views::new(true));
                 assert!(
                     leaf.read_selected_rows(&sel_bad, &DataType::Utf8View, true)
                         .is_err(),
