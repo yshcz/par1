@@ -13,6 +13,7 @@
 //!   gathering only surviving keys in the same pass.
 
 mod cache;
+mod raw_bytes;
 mod scan;
 #[cfg(test)]
 mod tests;
@@ -33,12 +34,15 @@ use super::demand::{PageDemand, PageMask};
 use super::page_decoder::{
     DictKeysDecoders, PageDecoder, PageStage, decode_page_levels, validate_sparse_location,
 };
+use crate::filter::compile::BytesPred;
 use crate::selection::WindowSelection;
 use cache::{DictFilterCache, can_whole_page_skip, is_dict_encoding, retained_dictionary_bytes};
+use raw_bytes::eval_raw_plain_dict_bytes;
 use scan::{eval_dict_keys, eval_dict_keys_selected};
 
 pub(in super::super) use cache::DictEvalState;
 pub(crate) use cache::{DictEvalMode, DictFilterKey, DictFilterOutcome};
+pub(crate) use raw_bytes::RawDictBytesMode;
 pub(super) use scan::deposit_dense_bits;
 pub(in super::super) use scan::{DictLookup, DictSelectCtx, eval_select_dict_rows};
 
@@ -87,12 +91,18 @@ impl FlatLeaf {
     /// Looks up or computes the [`DictFilterCache`] for `key` on this chunk's
     /// dictionary page, enforcing `dict_budget_bytes`, the large-dictionary /
     /// small-selection guard, and non-lossy dictionary decoding.
+    ///
+    /// When `raw_bytes` is `Some((pred, mode))`, evaluates `PLAIN` byte-array
+    /// dictionaries directly over the raw decompressed page without allocating
+    /// an [`IrColumn`] or `ViewDictionary`, falling back to materialized
+    /// decoding only when `Utf8Replace` encounters invalid UTF-8.
     fn get_or_eval_dict_filter(
         &mut self,
         key: &DictFilterKey,
         null_matches: bool,
         active_rows: usize,
         dict_budget_bytes: usize,
+        raw_bytes: Option<(&BytesPred, RawDictBytesMode)>,
         eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<Option<Arc<DictFilterCache>>> {
         if self.dictionary.eval_disabled {
@@ -115,7 +125,7 @@ impl FlatLeaf {
                 return Ok(None);
             }
             let dict_len = header.num_values as usize;
-            if dict_len >= 20_000 && active_rows <= 1024 {
+            if raw_bytes.is_none() && dict_len >= 20_000 && active_rows <= 1024 {
                 return Ok(None);
             }
             let decompressed_size = self.pages.decompressed_size(&header.body);
@@ -135,6 +145,39 @@ impl FlatLeaf {
             // Leave the pending header in place until ordinary decode can use
             // it, including when this attempt rejects the opened body.
             let body = self.pages.dictionary_eval_body(&header.body)?;
+
+            if let Some((pred, utf8_mode)) = raw_bytes
+                && let Some(cache) = eval_raw_plain_dict_bytes(
+                    body.as_slice(),
+                    dict_len,
+                    pred,
+                    utf8_mode,
+                    null_matches,
+                )?
+            {
+                let body_bytes = if keep_body && decompressed_size.is_some() {
+                    body.capacity()
+                } else {
+                    0
+                };
+                let mut state = DictEvalState {
+                    body: keep_body.then_some(body),
+                    len: dict_len,
+                    array: None,
+                    array_bytes: 0,
+                    body_bytes,
+                    cache: HashMap::new(),
+                };
+                if state.bytes_with_next_entry() > dict_budget_bytes {
+                    self.dictionary.eval_disabled = true;
+                    return Ok(None);
+                }
+                let entry = Arc::new(cache);
+                state.cache.insert(key.clone(), Arc::clone(&entry));
+                self.dictionary.eval = Some(state);
+                return Ok(Some(entry));
+            }
+
             let Some((array, None)) = self.values.dictionary_column(&body, dict_len)? else {
                 self.dictionary.eval_disabled = true;
                 return Ok(None);
@@ -150,7 +193,7 @@ impl FlatLeaf {
             let state = DictEvalState {
                 body: keep_body.then_some(body),
                 len: dict_len,
-                array: array.into_shared(),
+                array: Some(array.into_shared()),
                 array_bytes,
                 body_bytes,
                 cache: HashMap::new(),
@@ -162,16 +205,129 @@ impl FlatLeaf {
             self.dictionary.eval = Some(state);
         }
 
+        // Fast path when `DictEvalState` already exists (e.g. second predicate
+        // on the same dictionary) and `array` has not been materialized yet.
+        if let Some((pred, utf8_mode)) = raw_bytes {
+            let need_raw = self
+                .dictionary
+                .eval
+                .as_ref()
+                .is_some_and(|s| s.array.is_none());
+            if need_raw {
+                let eval_state = self.dictionary.eval.as_ref().expect("checked");
+                if eval_state.bytes_with_next_entry() > dict_budget_bytes {
+                    return Ok(None);
+                }
+                let dict_len = eval_state.len;
+                let raw_cache = if let Some(body) = eval_state.body.as_ref() {
+                    eval_raw_plain_dict_bytes(
+                        body.as_slice(),
+                        dict_len,
+                        pred,
+                        utf8_mode,
+                        null_matches,
+                    )?
+                } else if let Some(header) = self.dictionary.pending.as_ref() {
+                    let body = self.pages.dictionary_eval_body(&header.body)?;
+                    eval_raw_plain_dict_bytes(
+                        body.as_slice(),
+                        dict_len,
+                        pred,
+                        utf8_mode,
+                        null_matches,
+                    )?
+                } else {
+                    return Ok(None);
+                };
+                if let Some(cache) = raw_cache {
+                    let entry = Arc::new(cache);
+                    let eval_state = self.dictionary.eval.as_mut().expect("checked");
+                    eval_state.cache.insert(key.clone(), Arc::clone(&entry));
+                    return Ok(Some(entry));
+                }
+            }
+        }
+
+        // Lazily materialize `DictEvalState.array` if an earlier raw-bytes
+        // filter created `DictEvalState` with `array: None`.
+        if self
+            .dictionary
+            .eval
+            .as_ref()
+            .is_some_and(|s| s.array.is_none())
+        {
+            let dict_len = self.dictionary.eval.as_ref().expect("checked").len;
+            if raw_bytes.is_none() && dict_len >= 20_000 && active_rows <= 1024 {
+                return Ok(None);
+            }
+            let transient_body = if self
+                .dictionary
+                .eval
+                .as_ref()
+                .expect("checked")
+                .body
+                .is_none()
+            {
+                let Some(header) = self.dictionary.pending.as_ref() else {
+                    return Ok(None);
+                };
+                Some(self.pages.dictionary_eval_body(&header.body)?)
+            } else {
+                None
+            };
+            let (array_opt, array_bytes, shares_body) = {
+                let body_ref = match &transient_body {
+                    Some(b) => b,
+                    None => self
+                        .dictionary
+                        .eval
+                        .as_ref()
+                        .expect("checked")
+                        .body
+                        .as_ref()
+                        .expect("checked"),
+                };
+                let Some((array, None)) = self.values.dictionary_column(body_ref, dict_len)? else {
+                    self.dictionary.eval_disabled = true;
+                    return Ok(None);
+                };
+                let (array_bytes, shares_body) = retained_dictionary_bytes(&array, body_ref);
+                (array.into_shared(), array_bytes, shares_body)
+            };
+            let eval_state = self.dictionary.eval.as_mut().expect("checked");
+            let new_body_bytes = if eval_state.body.is_some() && !shares_body {
+                eval_state.body_bytes
+            } else {
+                0
+            };
+            let projected_bytes = array_bytes.saturating_add(new_body_bytes).saturating_add(
+                eval_state
+                    .cache
+                    .len()
+                    .saturating_add(1)
+                    .saturating_mul(DictFilterCache::entry_bytes(eval_state.len)),
+            );
+            if projected_bytes > dict_budget_bytes {
+                return Ok(None);
+            }
+            eval_state.array = Some(array_opt);
+            eval_state.array_bytes = array_bytes;
+            eval_state.body_bytes = new_body_bytes;
+        }
+
         let Some(eval_state) = self.dictionary.eval.as_mut() else {
             return Ok(None);
         };
-        if eval_state.len >= 20_000 && active_rows <= 1024 {
+        if raw_bytes.is_none() && eval_state.len >= 20_000 && active_rows <= 1024 {
             return Ok(None);
         }
         if eval_state.bytes_with_next_entry() > dict_budget_bytes {
             return Ok(None);
         }
-        let arr = &eval_state.array;
+        let arr = eval_state
+            .array
+            .as_ref()
+            .expect("dictionary array materialized above");
         let buf = if arr.is_empty() {
             BitBufferBuilder::new(0).finish_bitmap()
         } else {
@@ -187,6 +343,10 @@ impl FlatLeaf {
         Ok(Some(entry))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal dictionary filter entry point with optional raw byte predicate fast path"
+    )]
     pub(super) fn eval_dict_filter_rows(
         &mut self,
         sel: &WindowSelection,
@@ -194,6 +354,7 @@ impl FlatLeaf {
         key: &DictFilterKey,
         null_matches: bool,
         dict_budget_bytes: usize,
+        raw_bytes: Option<(&BytesPred, RawDictBytesMode)>,
         eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<DictFilterOutcome> {
         let mode = if mode == DictEvalMode::Select && !self.values.supports_dict_select() {
@@ -254,8 +415,14 @@ impl FlatLeaf {
             break;
         }
 
-        let Some(cache) =
-            self.get_or_eval_dict_filter(key, null_matches, active_rows, dict_budget_bytes, eval)?
+        let Some(cache) = self.get_or_eval_dict_filter(
+            key,
+            null_matches,
+            active_rows,
+            dict_budget_bytes,
+            raw_bytes,
+            eval,
+        )?
         else {
             return Ok(DictFilterOutcome::Fallback);
         };

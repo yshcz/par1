@@ -716,6 +716,10 @@ impl super::super::flat_leaf::FlatLeafDecode for Panics {
         _: &DictFilterKey,
         _: bool,
         _: usize,
+        _: Option<(
+            &crate::filter::compile::BytesPred,
+            super::super::flat_leaf::RawDictBytesMode,
+        )>,
         _: &mut dyn FnMut(&par1_ir::IrColumn) -> Result<par1_ir::Bitmap>,
     ) -> Result<super::super::flat_leaf::DictFilterOutcome> {
         Ok(super::super::flat_leaf::DictFilterOutcome::Fallback)

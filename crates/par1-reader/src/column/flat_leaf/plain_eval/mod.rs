@@ -17,7 +17,7 @@
 //!   (`> 12B`) surviving strings into a pooled arena.
 
 mod plan;
-mod pred;
+pub(super) mod pred;
 mod scan;
 mod sink;
 #[cfg(test)]

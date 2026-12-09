@@ -182,6 +182,10 @@ impl RowGroupDecoder {
                     exclusive_filter_only,
                     0,
                 );
+                let bytes_pred = match &compiled.predicate {
+                    TypedPredicate::Bytes(pred) => Some(pred),
+                    _ => None,
+                };
                 if self.try_dict_filter(
                     win,
                     col_idx,
@@ -189,6 +193,7 @@ impl RowGroupDecoder {
                     mode,
                     compiled.null_allowed,
                     true,
+                    bytes_pred,
                     &mut |dict| eval_column(dict, None, compiled),
                 )? {
                     return Ok(());
@@ -454,6 +459,7 @@ impl RowGroupDecoder {
         mode: DictEvalMode,
         null_matches: bool,
         rows_eval_all: bool,
+        bytes_pred: Option<&BytesPred>,
         eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<bool> {
         self.open_and_flush_column(col_idx)?;
@@ -470,6 +476,7 @@ impl RowGroupDecoder {
             &key,
             null_matches,
             dict_budget,
+            bytes_pred,
             eval,
         )?;
         let (win_col, mask, peeked) = match outcome {
@@ -695,6 +702,7 @@ impl RowGroupDecoder {
                             mode,
                             evaluator.null_matches(),
                             false,
+                            None,
                             &mut |dict| {
                                 eval_column_evaluator(
                                     dict,

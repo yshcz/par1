@@ -26,7 +26,7 @@ mod select;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome};
+pub(crate) use dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome, RawDictBytesMode};
 pub(super) use dict_eval::{DictEvalState, DictLookup, DictSelectCtx, eval_select_dict_rows};
 pub(super) use null_leaf::NullFlatLeaf;
 pub(crate) use plain_eval::PlainEvalMode;
@@ -77,6 +77,10 @@ pub(super) trait FlatLeafDecode: Send {
     fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap>;
     /// Evaluates a predicate over the chunk's dictionary page on the next
     /// dictionary-encoded rows (up to `n`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal trait method carrying optional raw byte-predicate fast path"
+    )]
     fn eval_dict_filter(
         &mut self,
         sel: &WindowSelection,
@@ -84,6 +88,7 @@ pub(super) trait FlatLeafDecode: Send {
         key: &DictFilterKey,
         null_matches: bool,
         dict_budget_bytes: usize,
+        raw_bytes: Option<(&BytesPred, RawDictBytesMode)>,
         eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<DictFilterOutcome>;
     /// Evaluates `pred` on the active rows of `sel` while their pages are
@@ -962,9 +967,18 @@ impl FlatLeafDecode for FlatLeaf {
         key: &DictFilterKey,
         null_matches: bool,
         dict_budget_bytes: usize,
+        raw_bytes: Option<(&BytesPred, RawDictBytesMode)>,
         eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<DictFilterOutcome> {
-        self.eval_dict_filter_rows(sel, mode, key, null_matches, dict_budget_bytes, eval)
+        self.eval_dict_filter_rows(
+            sel,
+            mode,
+            key,
+            null_matches,
+            dict_budget_bytes,
+            raw_bytes,
+            eval,
+        )
     }
 
     fn rows_left(&self) -> u64 {

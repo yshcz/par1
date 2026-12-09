@@ -55,7 +55,7 @@ use fixed::{
 };
 pub(crate) use flat_leaf::{
     DictEvalMode, DictFilterKey, DictFilterOutcome as IrDictFilterOutcome, PlainEvalMode,
-    PlainFixedKind,
+    PlainFixedKind, RawDictBytesMode,
 };
 
 use flat_leaf::{FlatLeaf, FlatLeafDecode, NullFlatLeaf};
@@ -267,6 +267,9 @@ pub(crate) struct FlatLeafDecoder {
     /// dictionary, nor strings whose invalid UTF-8 is replaced), whether its
     /// values are checked for UTF-8; `None` for any other column.
     plain_bytes: Option<bool>,
+    /// For a `BYTE_ARRAY` column read as string/binary (or dictionary of them),
+    /// the UTF-8 validation policy for raw-buffer `PLAIN` dictionary filtering.
+    raw_dict_bytes: Option<RawDictBytesMode>,
     /// For a fixed-width primitive column (native `INT32`/`INT64`/`FLOAT`/
     /// `DOUBLE` or narrowed `INT32 -> i8/u8/i16/u16`), the raw-buffer `PLAIN`
     /// filter kind; `None` for any other column.
@@ -341,6 +344,7 @@ impl FlatLeafDecoder {
         };
         let mut reader = Self::from_inner(inner, data_type);
         reader.plain_bytes = plain_bytes(column, data_type, options.utf8);
+        reader.raw_dict_bytes = raw_dict_bytes(column, data_type, options.utf8);
         reader.plain_fixed = PlainFixedKind::from_column(column.physical_type(), data_type);
         Ok(reader)
     }
@@ -391,6 +395,7 @@ impl FlatLeafDecoder {
         };
         let mut reader = Self::from_inner(inner, data_type);
         reader.plain_bytes = plain_bytes(column, data_type, options.utf8);
+        reader.raw_dict_bytes = raw_dict_bytes(column, data_type, options.utf8);
         reader.plain_fixed = PlainFixedKind::from_column(column.physical_type(), data_type);
         Ok(reader)
     }
@@ -401,6 +406,7 @@ impl FlatLeafDecoder {
             inner,
             data_type: data_type.clone(),
             plain_bytes: None,
+            raw_dict_bytes: None,
             plain_fixed: None,
             #[cfg(test)]
             converter: ArrowColumnConverter::new(
@@ -541,6 +547,10 @@ impl FlatLeafDecoder {
 
     /// Attempts dictionary-level predicate evaluation on the next dictionary-encoded
     /// rows of `sel`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal decoder entry point forwarding optional raw byte-predicate fast path"
+    )]
     pub(crate) fn eval_dict_filter_ir(
         &mut self,
         sel: &WindowSelection,
@@ -548,10 +558,20 @@ impl FlatLeafDecoder {
         key: &DictFilterKey,
         null_matches: bool,
         dict_budget_bytes: usize,
+        bytes_pred: Option<&crate::filter::compile::BytesPred>,
         eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<IrDictFilterOutcome> {
+        let raw_bytes = bytes_pred.zip(self.raw_dict_bytes);
         self.guard(|inner, _| {
-            inner.eval_dict_filter(sel, mode, key, null_matches, dict_budget_bytes, eval)
+            inner.eval_dict_filter(
+                sel,
+                mode,
+                key,
+                null_matches,
+                dict_budget_bytes,
+                raw_bytes,
+                eval,
+            )
         })
     }
 
@@ -841,6 +861,33 @@ fn plain_bytes(column: &ColumnDescriptor, target: &DataType, utf8: Utf8Mode) -> 
             (utf8 == Utf8Mode::Strict).then_some(true)
         }
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether `column` read as `target` with `utf8` can evaluate [`BytesPred`]
+/// directly over raw `PLAIN` `BYTE_ARRAY` dictionary pages without
+/// materializing a dictionary `IrColumn`.
+fn raw_dict_bytes(
+    column: &ColumnDescriptor,
+    target: &DataType,
+    utf8: Utf8Mode,
+) -> Option<RawDictBytesMode> {
+    if column.physical_type() != PhysicalType::BYTE_ARRAY {
+        return None;
+    }
+    let value_type = match target {
+        DataType::Dictionary(_, value) => value.as_ref(),
+        other => other,
+    };
+    match value_type {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Some(match utf8 {
+            Utf8Mode::Strict => RawDictBytesMode::Utf8Strict,
+            Utf8Mode::Replace => RawDictBytesMode::Utf8Replace,
+        }),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+            Some(RawDictBytesMode::Binary)
+        }
         _ => None,
     }
 }

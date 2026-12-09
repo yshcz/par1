@@ -8,7 +8,7 @@ use par1_ir::{Bitmap, IrColumn};
 
 use super::super::page::{DataHeader, Page, PageMetrics, Pages, SparsePage};
 use super::FlatLeafDecode;
-use super::dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome};
+use super::dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome, RawDictBytesMode};
 use super::page_decoder::sparse_page_mismatch;
 use super::plain_eval::PlainEvalMode;
 use super::plain_fixed_eval::PlainFixedKind;
@@ -169,6 +169,7 @@ impl FlatLeafDecode for NullFlatLeaf {
         _key: &DictFilterKey,
         _null_matches: bool,
         _dict_budget_bytes: usize,
+        _raw_bytes: Option<(&BytesPred, RawDictBytesMode)>,
         _eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
     ) -> Result<DictFilterOutcome> {
         Ok(DictFilterOutcome::Fallback)
