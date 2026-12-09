@@ -1716,6 +1716,135 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         Ok(IrColumn::new((self.layout)(storage), 0, len, nulls)?)
     }
 
+    fn supports_sparse_dict(&self) -> bool {
+        cfg!(target_endian = "little") && K::ZERO_COPY_PLAIN
+    }
+
+    fn resolve_sparse_dict(
+        &mut self,
+        pages: &mut super::page::Pages,
+        dict_header: &super::page::DictionaryHeader,
+        keys: &[u32],
+        slots: usize,
+        slots_validity: Option<&[u8]>,
+    ) -> Result<()> {
+        if keys.is_empty() {
+            return self.nulls(slots);
+        }
+        let dict_len = dict_header.num_values as usize;
+        let max_key_u32 = *keys.iter().max().expect("keys non-empty");
+        let max_key = max_key_u32 as usize;
+        if max_key >= dict_len {
+            return Err(ParquetError::General(format!(
+                "dictionary index {max_key_u32} out of range for dictionary of {dict_len} entries"
+            )));
+        }
+        let width = size_of::<K::T>();
+        let need_bytes = max_key
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(width))
+            .ok_or_else(|| ParquetError::EOF("dictionary byte offset overflow".to_string()))?;
+
+        let want_stream = max_key.saturating_add(1).saturating_mul(8) < dict_len.saturating_mul(7)
+            && pages.supports_streaming(&dict_header.body);
+
+        enum FixedDictSource {
+            Full(PageBuffer),
+            Stream(Box<super::page::DecompressingPage>),
+        }
+        impl FixedDictSource {
+            fn bytes(&self) -> &[u8] {
+                match self {
+                    Self::Full(b) => b.as_slice(),
+                    Self::Stream(dp) => dp.avail(),
+                }
+            }
+        }
+
+        let src = if want_stream {
+            match pages.begin_decompress(&dict_header.body)? {
+                Some(mut dp) => {
+                    if dp.must_finish() {
+                        pages.finish_decompressing(&mut dp)?;
+                    } else {
+                        pages.fill_decompressing_to(&mut dp, need_bytes)?;
+                    }
+                    FixedDictSource::Stream(Box::new(dp))
+                }
+                None => FixedDictSource::Full(pages.body(&dict_header.body)?),
+            }
+        } else {
+            FixedDictSource::Full(pages.body(&dict_header.body)?)
+        };
+
+        let avail = src.bytes();
+        if avail.len() < need_bytes {
+            return Err(ParquetError::EOF(format!(
+                "PLAIN fixed dictionary page holds {} bytes, need at least {need_bytes}",
+                avail.len()
+            )));
+        }
+
+        let out = self.batch.ensure_owned(&mut self.pending_reserve, slots)?;
+        let start = out.len();
+        for &k in keys {
+            let off = (k as usize) * width;
+            self.kind.decode_one(&avail[off..off + width], out)?;
+        }
+        drop(src);
+
+        if let Some(bits) = slots_validity {
+            let slots_spec = Slots {
+                bits,
+                len: slots,
+                valid: keys.len(),
+            };
+            spread_in_place(out, start, &slots_spec.validity(slots)?)?;
+        }
+        Ok(())
+    }
+
+    fn gather_sparse_dict_cached(
+        &mut self,
+        pages: &mut super::page::Pages,
+        dictionary: &mut super::value::Dictionary,
+        keys: &[u32],
+        slots: usize,
+        slots_validity: Option<&[u8]>,
+    ) -> Result<()> {
+        if keys.is_empty() {
+            return self.nulls(slots);
+        }
+        let dict = DictionaryCtx::new(dictionary, pages).get(|page, n| {
+            let mut values = Vec::new();
+            let lossy = self.kind.decode_dictionary(page, n, &mut values)?;
+            Ok(FixedDict { values, lossy })
+        })?;
+        if let Some(lossy) = &dict.lossy {
+            lossy.check(keys)?;
+        }
+        let out = self.batch.ensure_owned(&mut self.pending_reserve, slots)?;
+        let start = out.len();
+        for &k in keys {
+            let &v = dict.values.get(k as usize).ok_or_else(|| {
+                ParquetError::General(format!(
+                    "dictionary index {k} out of range for dictionary of {} entries",
+                    dict.values.len()
+                ))
+            })?;
+            out.push(v);
+        }
+        if let Some(bits) = slots_validity {
+            let slots_spec = Slots {
+                bits,
+                len: slots,
+                valid: keys.len(),
+            };
+            spread_in_place(out, start, &slots_spec.validity(slots)?)?;
+        }
+        Ok(())
+    }
+
     fn dictionary_column(
         &mut self,
         body: &PageBuffer,

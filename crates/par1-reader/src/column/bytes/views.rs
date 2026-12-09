@@ -268,6 +268,113 @@ impl Views {
         Ok(idx)
     }
 
+    /// Copies a `> 12B` value into the batch's direct-pack arena and returns
+    /// its final 16-byte view (inline without touching the arena for `<= 12B`).
+    #[inline]
+    pub(super) fn pack_direct_view(&mut self, slice: &[u8], est: usize) -> Result<u128> {
+        let len = slice.len();
+        if len <= 12 {
+            return Ok(view_of(slice, 0, 0));
+        }
+        if u32::try_from(len).is_err() {
+            return Err(ParquetError::General(format!(
+                "packed view value of {len} bytes overflows u32"
+            )));
+        }
+        let buf_idx = self.ensure_packed_room(len, est)?;
+        let start = self.packed.len();
+        let offset = u32::try_from(start)
+            .ok()
+            .filter(|_| {
+                start
+                    .checked_add(len)
+                    .is_some_and(|e| u32::try_from(e).is_ok())
+            })
+            .ok_or_else(|| {
+                ParquetError::General(format!("packed view value of {len} bytes overflows u32"))
+            })?;
+        self.packed.extend_from_slice(slice);
+        Ok(view_of(slice, buf_idx, offset))
+    }
+
+    /// Current number of emitted view slots in this batch.
+    #[inline]
+    pub(super) fn views_len(&self) -> usize {
+        self.views.len()
+    }
+
+    /// Reserves room for `total_slots` additional views and extends `views`
+    /// with `init_count` placeholder zeroes.
+    #[inline]
+    pub(super) fn reserve_and_extend_zero_views(
+        &mut self,
+        total_slots: usize,
+        init_count: usize,
+    ) -> Result<()> {
+        reserve(&mut self.views, total_slots)?;
+        self.views.resize(self.views.len() + init_count, 0);
+        Ok(())
+    }
+
+    /// Mutable view slice from `start` to the end of `self.views`.
+    #[inline]
+    pub(super) fn views_tail_mut(&mut self, start: usize) -> &mut [u128] {
+        &mut self.views[start..]
+    }
+
+    /// Mutable access to the backing `views` vector for in-place spreading.
+    #[inline]
+    pub(super) fn views_vec_mut(&mut self) -> &mut Vec<u128> {
+        &mut self.views
+    }
+
+    /// Appends `n` zero (null) view slots.
+    #[inline]
+    pub(super) fn nulls_raw(&mut self, n: usize) -> Result<()> {
+        reserve(&mut self.views, n)?;
+        self.views.resize(self.views.len() + n, 0);
+        Ok(())
+    }
+
+    /// Gathers `keys` (valid indices for `slots` output slots) from a cached
+    /// [`ViewDictionary`] into `self.views`, spreading nulls in place when
+    /// `slots_validity` is provided.
+    pub(super) fn gather_from_view_dict(
+        &mut self,
+        dict: &ViewDictionary,
+        keys: &[u32],
+        slots: usize,
+        slots_validity: Option<&[u8]>,
+    ) -> Result<()> {
+        if keys.is_empty() {
+            return self.nulls_raw(slots);
+        }
+        let shift = self.dict_buffers(dict, false)?;
+        let shift_hi = u128::from(shift) << 64;
+        let entries = dict.views();
+        let start = self.views.len();
+        reserve(&mut self.views, slots)?;
+        for &k in keys {
+            let &v = entries.get(k as usize).ok_or_else(|| {
+                ParquetError::General(format!(
+                    "dictionary index {k} out of range for dictionary of {} entries",
+                    entries.len()
+                ))
+            })?;
+            self.views
+                .push(if v as u32 > 12 { v + shift_hi } else { v });
+        }
+        if let Some(bits) = slots_validity {
+            let slots_spec = Slots {
+                bits,
+                len: slots,
+                valid: keys.len(),
+            };
+            spread_in_place(&mut self.views, start, &slots_spec.validity(slots)?)?;
+        }
+        Ok(())
+    }
+
     /// Copies a `> 12B` value into the batch's direct-pack arena and pushes
     /// its final view.
     #[inline]
@@ -842,6 +949,46 @@ impl ValueDecoder for Views {
     fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
         self.compact_sparse_buffers()?;
         self.finish_ir(len, nulls)
+    }
+
+    fn supports_sparse_dict(&self) -> bool {
+        true
+    }
+
+    fn resolve_sparse_dict(
+        &mut self,
+        pages: &mut super::super::page::Pages,
+        dict_header: &super::super::page::DictionaryHeader,
+        keys: &[u32],
+        slots: usize,
+        slots_validity: Option<&[u8]>,
+    ) -> Result<()> {
+        let mode = if self.utf8 {
+            super::sparse_dict::SparseUtf8Mode::Strict
+        } else {
+            super::sparse_dict::SparseUtf8Mode::Binary
+        };
+        super::sparse_dict::resolve_sparse_dict_views(
+            self,
+            pages,
+            dict_header,
+            keys,
+            slots,
+            slots_validity,
+            mode,
+        )
+    }
+
+    fn gather_sparse_dict_cached(
+        &mut self,
+        pages: &mut super::super::page::Pages,
+        dictionary: &mut super::super::value::Dictionary,
+        keys: &[u32],
+        slots: usize,
+        slots_validity: Option<&[u8]>,
+    ) -> Result<()> {
+        let dict = DictionaryCtx::new(dictionary, pages).get(|page, n| self.dictionary(page, n))?;
+        self.gather_from_view_dict(&dict, keys, slots, slots_validity)
     }
 
     fn dictionary_indices_mut<'a, 'b>(

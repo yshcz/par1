@@ -1475,6 +1475,32 @@ impl DynValueDecoder for DictFamily {
         self.finish_ir(len, nulls)
     }
 
+    fn supports_sparse_dict(&self) -> bool {
+        false
+    }
+
+    fn resolve_sparse_dict(
+        &mut self,
+        _pages: &mut Pages,
+        _dict_header: &super::page::DictionaryHeader,
+        _keys: &[u32],
+        _slots: usize,
+        _slots_validity: Option<&[u8]>,
+    ) -> Result<()> {
+        unreachable!("resolve_sparse_dict called when supports_sparse_dict is false")
+    }
+
+    fn gather_sparse_dict_cached(
+        &mut self,
+        _pages: &mut Pages,
+        _dictionary: &mut Dictionary,
+        _keys: &[u32],
+        _slots: usize,
+        _slots_validity: Option<&[u8]>,
+    ) -> Result<()> {
+        unreachable!("gather_sparse_dict_cached called when supports_sparse_dict is false")
+    }
+
     fn as_views(&mut self) -> Option<&mut super::bytes::Views> {
         None
     }

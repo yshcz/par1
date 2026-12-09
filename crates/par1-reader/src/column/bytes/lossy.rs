@@ -63,14 +63,14 @@ fn replaced(value: &[u8], mut put: impl FnMut(&[u8])) {
 }
 
 /// The length of `value` replaced.
-fn replaced_len(value: &[u8]) -> usize {
+pub(super) fn replaced_len(value: &[u8]) -> usize {
     let mut len = 0;
     replaced(value, |piece| len += piece.len());
     len
 }
 
 /// Appends the `len` bytes of `value` replaced to `out`.
-fn write_replaced(value: &[u8], len: usize, out: &mut Vec<u8>) -> Result<()> {
+pub(super) fn write_replaced(value: &[u8], len: usize, out: &mut Vec<u8>) -> Result<()> {
     reserve(out, len)?;
     replaced(value, |piece| out.extend_from_slice(piece));
     Ok(())
@@ -667,6 +667,42 @@ impl ValueDecoder for LossyViews {
 
     fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
         self.inner.finish_selected_ir(len, nulls)
+    }
+
+    fn supports_sparse_dict(&self) -> bool {
+        true
+    }
+
+    fn resolve_sparse_dict(
+        &mut self,
+        pages: &mut super::super::page::Pages,
+        dict_header: &super::super::page::DictionaryHeader,
+        keys: &[u32],
+        slots: usize,
+        slots_validity: Option<&[u8]>,
+    ) -> Result<()> {
+        super::sparse_dict::resolve_sparse_dict_views(
+            &mut self.inner,
+            pages,
+            dict_header,
+            keys,
+            slots,
+            slots_validity,
+            super::sparse_dict::SparseUtf8Mode::Replace,
+        )
+    }
+
+    fn gather_sparse_dict_cached(
+        &mut self,
+        pages: &mut super::super::page::Pages,
+        dictionary: &mut super::super::value::Dictionary,
+        keys: &[u32],
+        slots: usize,
+        slots_validity: Option<&[u8]>,
+    ) -> Result<()> {
+        let dict = DictionaryCtx::new(dictionary, pages).get(|page, n| self.dictionary(page, n))?;
+        self.inner
+            .gather_from_view_dict(&dict, keys, slots, slots_validity)
     }
 
     fn dictionary_indices_mut<'a, 'b>(

@@ -24,6 +24,121 @@ use super::flat_leaf::{DictEvalState, DictSelectCtx};
 use super::page::{DataHeader, DictionaryHeader, Page, PageBuffer, Pages};
 use crate::selection::MaskSlice;
 
+/// Minimum dictionary entry count to consider deferred sparse dictionary
+/// resolution on selective reads (tiny dictionaries are cheap to decode whole).
+pub(super) const SPARSE_DICT_MIN_ENTRIES: usize = 256;
+
+/// Accumulator for surviving dictionary indices and slot validity collected
+/// across sparse selective runs/pages before resolving the dictionary once per
+/// batch.
+pub(super) struct PendingSparseDict {
+    pub(super) keys: Vec<u32>,
+    pub(super) validity: BitBufferBuilder,
+    pub(super) slots: usize,
+    pub(super) all_valid: bool,
+}
+
+impl Default for PendingSparseDict {
+    fn default() -> Self {
+        Self {
+            keys: Vec::new(),
+            validity: BitBufferBuilder::new(0),
+            slots: 0,
+            all_valid: true,
+        }
+    }
+}
+
+impl PendingSparseDict {
+    pub(super) fn clear(&mut self) {
+        self.keys.clear();
+        self.validity.truncate(0);
+        self.slots = 0;
+        self.all_valid = true;
+    }
+
+    #[inline]
+    pub(super) fn push_valid(&mut self, count: usize) {
+        if !self.all_valid && count > 0 {
+            self.validity.append_n(count, true);
+        }
+        self.slots += count;
+    }
+
+    #[inline]
+    pub(super) fn push_nulls(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if self.all_valid {
+            self.validity.append_n(self.slots, true);
+            self.all_valid = false;
+        }
+        self.validity.append_n(count, false);
+        self.slots += count;
+    }
+
+    #[inline]
+    pub(super) fn push_bits(&mut self, bits: &[u8], count: usize) {
+        if count == 0 {
+            return;
+        }
+        if self.all_valid {
+            self.validity.append_n(self.slots, true);
+            self.all_valid = false;
+        }
+        self.validity.append_bitmap(bits, 0, count);
+        self.slots += count;
+    }
+
+    pub(super) fn flush(
+        &mut self,
+        family: &mut dyn DynValueDecoder,
+        pages: &mut Pages,
+        dictionary: &mut Dictionary,
+        batch: &mut Batch,
+        prefer_cached: bool,
+    ) -> Result<()> {
+        if self.slots == 0 {
+            return Ok(());
+        }
+        let slots = self.slots;
+        if self.keys.is_empty() {
+            family.nulls(slots)?;
+            batch.null(slots);
+        } else {
+            let dict_len = dictionary
+                .pending
+                .as_ref()
+                .map_or(0, |h| h.num_values as usize);
+            let use_cached = dictionary.decoded.is_some()
+                || dictionary.sparse_resolved
+                || prefer_cached
+                || self.keys.len().saturating_mul(8) > dict_len;
+            let slots_val = (!self.all_valid).then_some(self.validity.as_slice());
+            if use_cached {
+                family
+                    .gather_sparse_dict_cached(pages, dictionary, &self.keys, slots, slots_val)?;
+            } else {
+                let dict_hdr = dictionary.pending.as_ref().ok_or_else(|| {
+                    ParquetError::General(
+                        "sparse dictionary flush without pending dictionary header".to_string(),
+                    )
+                })?;
+                family.resolve_sparse_dict(pages, dict_hdr, &self.keys, slots, slots_val)?;
+                dictionary.sparse_resolved = true;
+            }
+            if self.all_valid {
+                batch.valid(slots);
+            } else {
+                batch.bits(self.validity.as_slice(), slots, self.keys.len());
+            }
+        }
+        self.clear();
+        Ok(())
+    }
+}
+
 /// The values section of a data page, with the position of the next value:
 /// PLAIN, in the dictionary (or boolean `RLE`) encoding of its
 /// [`ValueDecoder`], which `E` decodes, or in a DELTA encoding or
@@ -222,6 +337,10 @@ pub(super) struct Dictionary {
     /// Set once dictionary pre-evaluation is permanently disabled for this
     /// chunk (for example budget exceeded, overflow, or lossy entries).
     pub(super) eval_disabled: bool,
+    /// Set once a non-empty sparse dictionary resolution has decompressed the
+    /// dictionary page for this chunk, so a second batch materializes and
+    /// caches `decoded` instead of re-decompressing the dictionary.
+    pub(super) sparse_resolved: bool,
 }
 
 impl Dictionary {
@@ -232,6 +351,7 @@ impl Dictionary {
             decoded: None,
             eval: None,
             eval_disabled: false,
+            sparse_resolved: false,
         }
     }
 
@@ -297,7 +417,11 @@ pub(super) struct DictionaryCtx<'c> {
     pub(super) pages: &'c mut Pages,
 }
 
-impl DictionaryCtx<'_> {
+impl<'c> DictionaryCtx<'c> {
+    /// Creates a dictionary context borrowing `dictionary` and `pages`.
+    pub(super) fn new(dictionary: &'c mut Dictionary, pages: &'c mut Pages) -> Self {
+        Self { dictionary, pages }
+    }
     /// The entries of the dictionary, decoded by `decode` from the PLAIN
     /// body of the dictionary page and its number of entries the first
     /// time; an error if the chunk has no dictionary page.
@@ -765,6 +889,42 @@ pub(super) trait ValueDecoder: Send + 'static {
         self.finish_ir(len, nulls)
     }
 
+    /// Whether this decoder supports resolving sparse dictionary keys directly
+    /// from a raw `PLAIN` dictionary page without materializing `Self::Dict`.
+    fn supports_sparse_dict(&self) -> bool {
+        false
+    }
+
+    /// Resolves `keys` (valid dictionary indices for `slots` output slots)
+    /// directly from `dict_header` without populating `Dictionary::decoded`.
+    /// When `slots_validity` is `Some(bits)`, `bits` holds `slots` validity
+    /// bits with `keys.len()` set bits; when `None`, all `slots == keys.len()`
+    /// slots are valid.
+    fn resolve_sparse_dict(
+        &mut self,
+        _pages: &mut Pages,
+        _dict_header: &DictionaryHeader,
+        _keys: &[u32],
+        _slots: usize,
+        _slots_validity: Option<&[u8]>,
+    ) -> Result<()> {
+        unreachable!("resolve_sparse_dict called when supports_sparse_dict is false")
+    }
+
+    /// Materializes or reuses `dictionary.decoded` and gathers `keys` (valid
+    /// dictionary indices for `slots` output slots) from the cached dictionary
+    /// without re-decompressing the dictionary page on subsequent batches.
+    fn gather_sparse_dict_cached(
+        &mut self,
+        _pages: &mut Pages,
+        _dictionary: &mut Dictionary,
+        _keys: &[u32],
+        _slots: usize,
+        _slots_validity: Option<&[u8]>,
+    ) -> Result<()> {
+        unreachable!("gather_sparse_dict_cached called when supports_sparse_dict is false")
+    }
+
     /// The decoder as the one of byte arrays read as views, for the paths
     /// of a flat leaf that build views themselves.
     fn as_views(&mut self) -> Option<&mut super::bytes::Views> {
@@ -824,6 +984,23 @@ pub(super) trait DynValueDecoder: Send + 'static {
         ctx: &mut SelectCtx<'_, '_>,
     ) -> Result<SelectPage>;
     fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn>;
+    fn supports_sparse_dict(&self) -> bool;
+    fn resolve_sparse_dict(
+        &mut self,
+        pages: &mut Pages,
+        dict_header: &DictionaryHeader,
+        keys: &[u32],
+        slots: usize,
+        slots_validity: Option<&[u8]>,
+    ) -> Result<()>;
+    fn gather_sparse_dict_cached(
+        &mut self,
+        pages: &mut Pages,
+        dictionary: &mut Dictionary,
+        keys: &[u32],
+        slots: usize,
+        slots_validity: Option<&[u8]>,
+    ) -> Result<()>;
     fn as_views(&mut self) -> Option<&mut super::bytes::Views>;
 }
 
@@ -937,6 +1114,39 @@ impl<F: ValueDecoder> DynValueDecoder for F {
 
     fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
         ValueDecoder::finish_selected_ir(self, len, nulls)
+    }
+
+    fn supports_sparse_dict(&self) -> bool {
+        ValueDecoder::supports_sparse_dict(self)
+    }
+
+    fn resolve_sparse_dict(
+        &mut self,
+        pages: &mut Pages,
+        dict_header: &DictionaryHeader,
+        keys: &[u32],
+        slots: usize,
+        slots_validity: Option<&[u8]>,
+    ) -> Result<()> {
+        ValueDecoder::resolve_sparse_dict(self, pages, dict_header, keys, slots, slots_validity)
+    }
+
+    fn gather_sparse_dict_cached(
+        &mut self,
+        pages: &mut Pages,
+        dictionary: &mut Dictionary,
+        keys: &[u32],
+        slots: usize,
+        slots_validity: Option<&[u8]>,
+    ) -> Result<()> {
+        ValueDecoder::gather_sparse_dict_cached(
+            self,
+            pages,
+            dictionary,
+            keys,
+            slots,
+            slots_validity,
+        )
     }
 
     fn as_views(&mut self) -> Option<&mut super::bytes::Views> {
