@@ -1562,6 +1562,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
                     &filter_key,
                     false,
                     1 << 20,
+                    None,
                     &mut eval_eq_20,
                 )
                 .unwrap();

@@ -175,6 +175,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
                 &key0,
                 false,
                 dict_body.len() + entry_bytes,
+                None,
                 &mut never_eval
             )
             .unwrap(),
@@ -217,6 +218,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
             &key0,
             false,
             budget,
+            None,
             &mut |dict| eval(dict, 20),
         )
         .unwrap();
@@ -237,6 +239,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
                 &key1,
                 false,
                 budget,
+                None,
                 &mut never_eval
             )
             .unwrap(),
@@ -250,6 +253,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
             &key0,
             false,
             budget,
+            None,
             &mut never_eval,
         )
         .unwrap();
@@ -265,6 +269,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
                 &key1,
                 false,
                 budget,
+                None,
                 &mut never_eval
             )
             .unwrap(),
@@ -290,6 +295,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
             &key1,
             false,
             1 << 20,
+            None,
             &mut |dict| eval(dict, 30),
         )
         .unwrap();
@@ -688,6 +694,7 @@ fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
             &key,
             false,
             1 << 20,
+            None,
             &mut |dict| {
                 let C::Int32(ints) = dict.data() else {
                     panic!("expected Int32");
@@ -714,4 +721,523 @@ fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
     );
     // 1 dict page + 1 active data page (page 1) = 2 decompressed (NOT 3).
     assert_eq!(metrics.pages_decompressed, 2);
+}
+
+fn encode_plain_byte_array_dict(entries: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for entry in entries {
+        out.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+        out.extend_from_slice(entry);
+    }
+    out
+}
+
+fn build_rle_dict_byte_chunk(dict_entries: &[&[u8]], key_pages: &[&[u32]]) -> Bytes {
+    let dict_body = encode_plain_byte_array_dict(dict_entries);
+    let mut chunk = Vec::new();
+    let dict_hdr = DictionaryPageHeader {
+        uncompressed_size: dict_body.len(),
+        compressed_size: dict_body.len(),
+        crc: None,
+        num_values: dict_entries.len() as u32,
+        encoding: Encoding::PLAIN,
+        is_sorted: false,
+    };
+    write_dictionary_page_header(&mut chunk, &dict_hdr).unwrap();
+    chunk.extend_from_slice(&dict_body);
+
+    let max_key = dict_entries.len().saturating_sub(1) as u32;
+    let bit_width = if max_key == 0 {
+        0
+    } else {
+        (32 - max_key.leading_zeros()) as u8
+    };
+    let width_bytes = usize::from(bit_width.div_ceil(8));
+    for keys in key_pages {
+        let mut page_body = vec![bit_width];
+        if bit_width > 0 {
+            for &k in *keys {
+                // RLE run of length 1: header = (1 << 1) | 0 = 2.
+                page_body.push(2);
+                page_body.extend_from_slice(&k.to_le_bytes()[..width_bytes]);
+            }
+        }
+        let data_hdr = DataPageV1Header {
+            uncompressed_size: page_body.len(),
+            compressed_size: page_body.len(),
+            crc: None,
+            num_values: keys.len() as u32,
+            encoding: Encoding::RLE_DICTIONARY,
+            def_level_encoding: Encoding::RLE,
+            rep_level_encoding: Encoding::RLE,
+            statistics: None,
+        };
+        write_data_page_v1_header(&mut chunk, &data_hdr).unwrap();
+        chunk.extend_from_slice(&page_body);
+    }
+    Bytes::from(chunk)
+}
+
+#[test]
+fn raw_plain_dict_bytes_matches_reference_across_all_predicates() {
+    use super::super::plain_eval::pred::match_bytes_pred;
+    use super::raw_bytes::{RawDictBytesMode, eval_raw_plain_dict_bytes};
+    use crate::filter::compile::BytesPred;
+    use crate::filter::pattern::{CompiledContains, LoweredLike, compile_like};
+
+    // Empty dictionary returns an empty cache cleanly.
+    let empty_cache = eval_raw_plain_dict_bytes(
+        &[],
+        0,
+        &BytesPred::Eq(Bytes::from_static(b"Paris")),
+        RawDictBytesMode::Utf8Strict,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(empty_cache.dict_len, 0);
+    assert_eq!(empty_cache.match_count, 0);
+    assert!(empty_cache.null_matches);
+
+    // 305 entries (> 256 chunk boundary, non-multiple-of-64 tail), including
+    // empty strings, 1-byte strings, UTF-8 multi-byte strings, long strings
+    // >= 128 bytes (non-ASCII 4-byte length prefixes), and interior false
+    // positive anchor occurrences.
+    let long_a = format!("prefix-{}-suffix", "a".repeat(140));
+    let long_b = format!("mid-{}Paris-tail-{}", "x".repeat(130), "y".repeat(20));
+    let long_c = format!("{}-Paris", "z".repeat(200));
+    let mut owned: Vec<String> = vec![
+        String::new(),
+        "a".into(),
+        "P".into(),
+        "Paris".into(),
+        "Parisian".into(),
+        "New Paris".into(),
+        "New Paris Center".into(),
+        "Par_is".into(),
+        "ParXis".into(),
+        "Par\u{00E9}is".into(),
+        "\u{6771}\u{4EAC}Paris\u{90FD}".into(),
+        "foo-Paris-bar-Paris-baz".into(),
+        long_a,
+        long_b,
+        long_c,
+    ];
+    for i in owned.len()..305 {
+        match i % 7 {
+            0 => owned.push(format!("city_{i:04}_Paris")),
+            1 => owned.push(format!("Paris_{i:04}")),
+            2 => owned.push(format!("x_{i:04}_ar_y")),
+            3 => owned.push(format!("entry_{i:04}_{}", "m".repeat(128 + (i % 19)))),
+            4 => owned.push(format!("P{i}s")),
+            5 => owned.push(format!("alpha_{i:04}")),
+            _ => owned.push(format!("zeta_{i:04}_end")),
+        }
+    }
+    let slices: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
+    let body = encode_plain_byte_array_dict(&slices);
+
+    let like_pred =
+        |pat: &[u8], negated: bool| match compile_like(pat, None, negated, true).unwrap() {
+            LoweredLike::General(like) => BytesPred::Like(std::sync::Arc::new(like)),
+            other => panic!("expected LoweredLike::General for {pat:?}, got {other:?}"),
+        };
+
+    let preds = vec![
+        BytesPred::Eq(Bytes::from_static(b"Paris")),
+        BytesPred::NotEq(Bytes::from_static(b"Paris")),
+        BytesPred::Eq(Bytes::from_static(b"")),
+        BytesPred::NotEq(Bytes::from_static(b"")),
+        BytesPred::Eq(Bytes::from_static(b"a")),
+        BytesPred::NotEq(Bytes::from_static(b"a")),
+        BytesPred::StartsWith(Bytes::from_static(b"Paris")),
+        BytesPred::StartsWith(Bytes::from_static(b"P")),
+        BytesPred::EndsWith(Bytes::from_static(b"Paris")),
+        BytesPred::EndsWith(Bytes::from_static(b"s")),
+        BytesPred::Contains(CompiledContains::new(Bytes::from_static(b"Paris"))),
+        BytesPred::NotContains(CompiledContains::new(Bytes::from_static(b"Paris"))),
+        BytesPred::Contains(CompiledContains::new(Bytes::from_static(b"P"))),
+        BytesPred::NotContains(CompiledContains::new(Bytes::from_static(b"P"))),
+        BytesPred::In(vec![
+            Bytes::from_static(b""),
+            Bytes::from_static(b"New Paris"),
+            Bytes::from_static(b"Paris"),
+        ]),
+        BytesPred::NotIn(vec![Bytes::from_static(b""), Bytes::from_static(b"Paris")]),
+        BytesPred::Range {
+            lower: Some((Bytes::from_static(b"New Paris"), true)),
+            upper: Some((Bytes::from_static(b"Parisian"), false)),
+        },
+        like_pred(b"%Paris%baz", false),
+        like_pred(b"%Paris%baz", true),
+        like_pred(b"Par_is", false),
+        like_pred(b"Par_is", true),
+        like_pred(b"_a_", false),
+        like_pred(b"_a_", true),
+    ];
+
+    for mode in [
+        RawDictBytesMode::Utf8Strict,
+        RawDictBytesMode::Utf8Replace,
+        RawDictBytesMode::Binary,
+    ] {
+        for null_matches in [false, true] {
+            for pred in &preds {
+                let got = eval_raw_plain_dict_bytes(&body, slices.len(), pred, mode, null_matches)
+                    .unwrap()
+                    .expect("valid UTF-8 must stay on raw path");
+                let mut ref_bits = BitBufferBuilder::new(slices.len());
+                for s in &slices {
+                    ref_bits.append(match_bytes_pred(s, pred));
+                }
+                let expected = DictFilterCache::from_mask(&ref_bits.finish_bitmap(), null_matches);
+                assert_eq!(
+                    got.dict_len, expected.dict_len,
+                    "pred={pred:?} mode={mode:?}"
+                );
+                assert_eq!(
+                    got.match_count, expected.match_count,
+                    "pred={pred:?} mode={mode:?}"
+                );
+                assert_eq!(
+                    got.single_hit, expected.single_hit,
+                    "pred={pred:?} mode={mode:?}"
+                );
+                assert_eq!(got.mask, expected.mask, "pred={pred:?} mode={mode:?}");
+                assert_eq!(got.null_matches, expected.null_matches);
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_plain_dict_bytes_utf8_strict_replace_and_truncation() {
+    use par1_format::errors::ParquetError;
+
+    use super::raw_bytes::{RawDictBytesMode, eval_raw_plain_dict_bytes};
+    use crate::filter::compile::BytesPred;
+
+    let bad_entries: &[&[u8]] = &[b"ok", b"bad\xffutf8", b"Paris"];
+    let bad_body = encode_plain_byte_array_dict(bad_entries);
+    let anchored = BytesPred::Eq(Bytes::from_static(b"Paris"));
+    let unanchored = BytesPred::In(vec![
+        Bytes::from_static(b"ok"),
+        Bytes::from_static(b"Paris"),
+    ]);
+
+    for pred in [&anchored, &unanchored] {
+        assert!(
+            eval_raw_plain_dict_bytes(&bad_body, 3, pred, RawDictBytesMode::Utf8Strict, false)
+                .is_err(),
+            "Utf8Strict must reject invalid UTF-8 for {pred:?}"
+        );
+        assert!(
+            eval_raw_plain_dict_bytes(&bad_body, 3, pred, RawDictBytesMode::Utf8Replace, false)
+                .unwrap()
+                .is_none(),
+            "Utf8Replace must request lossy fallback for {pred:?}"
+        );
+        let bin = eval_raw_plain_dict_bytes(&bad_body, 3, pred, RawDictBytesMode::Binary, false)
+            .unwrap()
+            .unwrap();
+        assert!(bin.matches_key(2));
+    }
+
+    // Invalid UTF-8 before a truncated trailing entry must report UTF-8 error
+    // under Utf8Strict.
+    let mut bad_then_trunc = encode_plain_byte_array_dict(&[b"bad\xffutf8"]);
+    bad_then_trunc.extend_from_slice(&100u32.to_le_bytes());
+    bad_then_trunc.extend_from_slice(b"short");
+    let err = eval_raw_plain_dict_bytes(
+        &bad_then_trunc,
+        2,
+        &anchored,
+        RawDictBytesMode::Utf8Strict,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        !matches!(err, ParquetError::EOF(_)),
+        "invalid UTF-8 precedes truncation; got {err:?}"
+    );
+
+    // Valid prefix followed by truncated length header or truncated payload
+    // must return EOF without panicking.
+    let mut trunc_hdr = encode_plain_byte_array_dict(&[b"Paris"]);
+    trunc_hdr.extend_from_slice(&[1, 2]);
+    assert!(matches!(
+        eval_raw_plain_dict_bytes(
+            &trunc_hdr,
+            2,
+            &anchored,
+            RawDictBytesMode::Utf8Strict,
+            false
+        ),
+        Err(ParquetError::EOF(_))
+    ));
+
+    let mut trunc_payload = encode_plain_byte_array_dict(&[b"Paris"]);
+    trunc_payload.extend_from_slice(&10u32.to_le_bytes());
+    trunc_payload.extend_from_slice(b"abc");
+    assert!(matches!(
+        eval_raw_plain_dict_bytes(
+            &trunc_payload,
+            2,
+            &anchored,
+            RawDictBytesMode::Binary,
+            false
+        ),
+        Err(ParquetError::EOF(_))
+    ));
+
+    // Untrusted huge `dict_len` on a tiny body must fail before allocating
+    // the dictionary mask, preserving UTF-8-before-EOF precedence under
+    // Utf8Strict and returning EOF otherwise.
+    let huge_dict_len = 1usize << 30;
+    let tiny_bad = encode_plain_byte_array_dict(&[b"bad\xff"]);
+    let err = eval_raw_plain_dict_bytes(
+        &tiny_bad,
+        huge_dict_len,
+        &anchored,
+        RawDictBytesMode::Utf8Strict,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        !matches!(err, ParquetError::EOF(_)),
+        "Utf8Strict must report invalid UTF-8 before EOF on huge dict_len; got {err:?}"
+    );
+    for mode in [RawDictBytesMode::Utf8Replace, RawDictBytesMode::Binary] {
+        assert!(matches!(
+            eval_raw_plain_dict_bytes(&tiny_bad, huge_dict_len, &anchored, mode, false),
+            Err(ParquetError::EOF(_))
+        ));
+    }
+
+    let tiny_ok = encode_plain_byte_array_dict(&[b"ok"]);
+    for mode in [
+        RawDictBytesMode::Utf8Strict,
+        RawDictBytesMode::Utf8Replace,
+        RawDictBytesMode::Binary,
+    ] {
+        assert!(matches!(
+            eval_raw_plain_dict_bytes(&tiny_ok, huge_dict_len, &anchored, mode, false),
+            Err(ParquetError::EOF(_))
+        ));
+    }
+}
+
+#[test]
+fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_materializes() {
+    use super::super::super::bytes::Views;
+    use super::raw_bytes::RawDictBytesMode;
+    use crate::filter::compile::BytesPred;
+
+    // 20_005 distinct strings (>= 20_000 threshold) with only 16 active rows
+    // (<= 1024 threshold): raw byte evaluation must bypass the guard, avoid
+    // materializing `DictEvalState.array`, and never invoke the fallback `eval`.
+    let owned: Vec<String> = (0..20_005).map(|i| format!("place_{i:05}")).collect();
+    let slices: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
+    let page_keys: Vec<u32> = (0..32)
+        .map(|i| if i % 5 == 0 { 12_345 } else { i })
+        .collect();
+    let chunk = build_rle_dict_byte_chunk(&slices, &[&page_keys]);
+
+    let make_leaf = || {
+        let pages = Pages::new(chunk.clone(), 0, 32, None, 16 << 20, false);
+        FlatLeaf::new(pages, 32, 0, Views::new(true))
+    };
+
+    let pred1 = BytesPred::Eq(Bytes::from_static(b"place_12345"));
+    let pred2 = BytesPred::StartsWith(Bytes::from_static(b"place_1234"));
+    let key1 = DictFilterKey {
+        filter_id: 1,
+        target_type: DataType::Utf8View,
+    };
+    let key2 = DictFilterKey {
+        filter_id: 2,
+        target_type: DataType::Utf8View,
+    };
+    let key3 = DictFilterKey {
+        filter_id: 3,
+        target_type: DataType::Utf8View,
+    };
+    let mut never_eval = |_: &IrColumn| -> Result<Bitmap> {
+        panic!("raw-bytes path must not invoke materialized eval closure");
+    };
+
+    // Tiny budget still falls back cleanly.
+    let mut tiny_budget = make_leaf();
+    assert!(matches!(
+        tiny_budget
+            .eval_dict_filter_rows(
+                &WindowSelection::All(16),
+                DictEvalMode::FilterOnly,
+                &key1,
+                false,
+                16,
+                Some((&pred1, RawDictBytesMode::Utf8Strict)),
+                &mut never_eval,
+            )
+            .unwrap(),
+        DictFilterOutcome::Fallback
+    ));
+
+    // Normal budget evaluates 16 active rows on 20_005-entry dictionary without
+    // building `array`.
+    let mut leaf = make_leaf();
+    let out1 = leaf
+        .eval_dict_filter_rows(
+            &WindowSelection::All(16),
+            DictEvalMode::FilterOnly,
+            &key1,
+            false,
+            16 << 20,
+            Some((&pred1, RawDictBytesMode::Utf8Strict)),
+            &mut never_eval,
+        )
+        .unwrap();
+    let DictFilterOutcome::Evaluated(mask1) = out1 else {
+        panic!("expected Evaluated on large raw-bytes dictionary");
+    };
+    assert_eq!(mask1.len(), 16);
+    assert_eq!(mask1.count_set(), 4); // rows 0, 5, 10, 15
+    let state = leaf.dictionary.eval.as_ref().unwrap();
+    assert!(state.array.is_none(), "must not materialize IrColumn");
+    assert_eq!(state.cache.len(), 1);
+
+    // Second raw predicate on the same chunk also keeps `array == None`.
+    let out2 = leaf
+        .eval_dict_filter_rows(
+            &WindowSelection::All(16),
+            DictEvalMode::FilterOnly,
+            &key2,
+            false,
+            16 << 20,
+            Some((&pred2, RawDictBytesMode::Utf8Strict)),
+            &mut never_eval,
+        )
+        .unwrap();
+    let DictFilterOutcome::Evaluated(mask2) = out2 else {
+        panic!("expected Evaluated for second raw-bytes predicate");
+    };
+    assert_eq!(mask2.len(), 16);
+    assert_eq!(mask2.count_set(), 3); // rows 20, 25, 30
+    let state = leaf.dictionary.eval.as_ref().unwrap();
+    assert!(
+        state.array.is_none(),
+        "second raw predicate must keep array None"
+    );
+    assert_eq!(state.cache.len(), 2);
+
+    // A subsequent non-raw filter on a smaller dictionary lazily materializes
+    // `DictEvalState.array` from the retained body.
+    let small_slices = &slices[..64];
+    let small_keys: Vec<u32> = (0..16).collect();
+    let small_chunk = build_rle_dict_byte_chunk(small_slices, &[&small_keys]);
+    let mut small_leaf = FlatLeaf::new(
+        Pages::new(small_chunk, 0, 16, None, 4 << 20, false),
+        16,
+        0,
+        Views::new(true),
+    );
+    let pred_small = BytesPred::Eq(Bytes::from_static(b"place_00003"));
+    let _ = small_leaf
+        .eval_dict_filter_rows(
+            &WindowSelection::All(8),
+            DictEvalMode::FilterOnly,
+            &key1,
+            false,
+            4 << 20,
+            Some((&pred_small, RawDictBytesMode::Utf8Strict)),
+            &mut never_eval,
+        )
+        .unwrap();
+    assert!(small_leaf.dictionary.eval.as_ref().unwrap().array.is_none());
+
+    let eval_calls = Cell::new(0usize);
+    let out3 = small_leaf
+        .eval_dict_filter_rows(
+            &WindowSelection::All(8),
+            DictEvalMode::FilterOnly,
+            &key3,
+            false,
+            4 << 20,
+            None,
+            &mut |dict| {
+                eval_calls.set(eval_calls.get() + 1);
+                let mut b = BitBufferBuilder::new(dict.len());
+                for i in 0..dict.len() {
+                    b.append(i == 10);
+                }
+                Ok(b.finish_bitmap())
+            },
+        )
+        .unwrap();
+    let DictFilterOutcome::Evaluated(mask3) = out3 else {
+        panic!("expected Evaluated after lazy materialization");
+    };
+    assert_eq!(eval_calls.get(), 1);
+    assert_eq!(mask3.count_set(), 1);
+    assert!(mask3.mask().is_valid(2)); // global row 10 is index 2 in second window
+    assert!(small_leaf.dictionary.eval.as_ref().unwrap().array.is_some());
+}
+
+#[test]
+fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
+    use super::super::super::bytes::LossyViews;
+    use super::raw_bytes::RawDictBytesMode;
+    use crate::filter::compile::BytesPred;
+
+    let dict_entries: &[&[u8]] = &[b"good", b"bad\xffval", b"other"];
+    let keys = [0u32, 1, 2, 1, 0, 1];
+    let chunk = build_rle_dict_byte_chunk(dict_entries, &[&keys]);
+    let mut leaf = FlatLeaf::new(
+        Pages::new(chunk, 0, keys.len() as u64, None, 4 << 20, false),
+        keys.len() as u64,
+        0,
+        LossyViews::new(),
+    );
+
+    let target = "bad\u{FFFD}val";
+    let pred = BytesPred::Eq(Bytes::copy_from_slice(target.as_bytes()));
+    let key = DictFilterKey {
+        filter_id: 9,
+        target_type: DataType::Utf8View,
+    };
+    let out = leaf
+        .eval_dict_filter_rows(
+            &WindowSelection::All(keys.len()),
+            DictEvalMode::FilterOnly,
+            &key,
+            false,
+            4 << 20,
+            Some((&pred, RawDictBytesMode::Utf8Replace)),
+            &mut |dict| {
+                let C::View { views, buffers } = dict.data() else {
+                    panic!("expected View dictionary column");
+                };
+                let views_slice = &views.as_slice()?[dict.offset()..dict.offset() + dict.len()];
+                let mut b = BitBufferBuilder::new(dict.len());
+                for &v in views_slice {
+                    let len = (v as u32) as usize;
+                    if len <= 12 {
+                        let raw = v.to_le_bytes();
+                        b.append(&raw[4..4 + len] == target.as_bytes());
+                    } else {
+                        let buf_idx = ((v >> 64) as u32) as usize;
+                        let off = ((v >> 96) as u32) as usize;
+                        b.append(&buffers[buf_idx].bytes()[off..off + len] == target.as_bytes());
+                    }
+                }
+                Ok(b.finish_bitmap())
+            },
+        )
+        .unwrap();
+    let DictFilterOutcome::Evaluated(mask) = out else {
+        panic!("expected Evaluated via lossy fallback");
+    };
+    let got: Vec<bool> = (0..keys.len()).map(|i| mask.mask().is_valid(i)).collect();
+    assert_eq!(got, vec![false, true, false, true, false, true]);
+    assert!(leaf.dictionary.eval.as_ref().unwrap().array.is_some());
 }

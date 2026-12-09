@@ -87,17 +87,12 @@ impl DictFilterCache {
             .saturating_add(dict_len.div_ceil(64) * size_of::<u64>())
     }
 
-    /// Builds a [`DictFilterCache`] from a per-entry predicate bitmap.
-    pub(super) fn from_mask(buf: &Bitmap, null_matches: bool) -> Self {
-        let dict_len = buf.len();
-        let mut mask = vec![0u64; dict_len.div_ceil(64)];
+    /// Builds a [`DictFilterCache`] directly from packed 64-bit match words
+    /// (with unused trailing bits in the last word already cleared).
+    pub(super) fn from_words(mask: Vec<u64>, dict_len: usize, null_matches: bool) -> Self {
         let mut match_count = 0usize;
         let mut single_hit: Option<u32> = None;
-
-        let window = buf.mask();
-        let chunks = BitChunks::new(window.bytes(), window.offset(), window.len());
-        for (word_idx, (slot, word)) in mask.iter_mut().zip(chunks.iter_padded()).enumerate() {
-            *slot = word;
+        for (word_idx, &word) in mask.iter().enumerate() {
             let ones = word.count_ones() as usize;
             if ones > 0 {
                 if match_count == 0 && ones == 1 {
@@ -120,6 +115,18 @@ impl DictFilterCache {
         }
     }
 
+    /// Builds a [`DictFilterCache`] from a per-entry predicate bitmap.
+    pub(super) fn from_mask(buf: &Bitmap, null_matches: bool) -> Self {
+        let dict_len = buf.len();
+        let mut mask = vec![0u64; dict_len.div_ceil(64)];
+        let window = buf.mask();
+        let chunks = BitChunks::new(window.bytes(), window.offset(), window.len());
+        for (slot, word) in mask.iter_mut().zip(chunks.iter_padded()) {
+            *slot = word;
+        }
+        Self::from_words(mask, dict_len, null_matches)
+    }
+
     /// Returns whether dictionary entry `idx` (`idx < dict_len`) matched.
     #[inline(always)]
     pub(super) fn matches_key(&self, idx: u32) -> bool {
@@ -137,8 +144,8 @@ pub(in super::super::super) struct DictEvalState {
     pub(super) body: Option<PageBuffer>,
     /// Number of entries in the dictionary page.
     pub(super) len: usize,
-    /// Decoded dictionary values for filter pre-evaluation.
-    pub(super) array: IrColumn,
+    /// Lazily decoded dictionary values for non-raw filter pre-evaluation.
+    pub(super) array: Option<IrColumn>,
     /// Bytes charged for the array, excluding any buffer backed by input.
     pub(super) array_bytes: usize,
     /// Extra allocation held by `body` but not by `array`.
