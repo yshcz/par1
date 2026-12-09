@@ -1463,3 +1463,67 @@ fn the_buffer_of_levels_ahead_is_drained_and_shrunk() {
     // A few batches of 30 levels, and the block decoded ahead
     assert!(most <= 4 * 4096, "{most}");
 }
+
+#[test]
+fn flat_struct_reads_across_all_valid_and_nullable_pages() {
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterProperties;
+
+    let write_multi_page = |batch: &RecordBatch| -> Bytes {
+        let mut buf = Vec::new();
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(128)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props)).unwrap();
+        writer.write(batch).unwrap();
+        writer.close().unwrap();
+        Bytes::from(buf)
+    };
+
+    let rows = 512usize;
+    let fields = Fields::from(vec![
+        Field::new("a", DataType::Int32, true),
+        Field::new("b", DataType::Int32, true),
+    ]);
+
+    // Case 1: completely non-null multi-page nullable struct (hits skip_max_runs across all pages).
+    let a1: ArrayRef = Arc::new(Int32Array::from_iter_values(0..rows as i32));
+    let b1: ArrayRef = Arc::new(Int32Array::from_iter_values(
+        (0..rows as i32).map(|v| v * 3),
+    ));
+    let s1 = StructArray::new(fields.clone(), vec![a1, b1], None);
+    let batch1 = RecordBatch::try_from_iter([("s", Arc::new(s1) as ArrayRef)]).unwrap();
+    let file1 = write_multi_page(&batch1);
+    let meta1 = ReaderMetadata::open(&file1, OpenConfig::default()).unwrap();
+    let budget = BatchBudget::new(1, 1 << 30);
+    let mut reader1 = nested_reader(&meta1, &file1, 0, &budget);
+    let got1 = reader1.read(rows).unwrap();
+    assert_eq!(got1.as_ref(), batch1.column(0).as_ref());
+    assert!(got1.nulls().is_none());
+
+    // Case 2: first 300 rows all-valid (spanning multiple pages), then mid-page struct nulls
+    // and leaf nulls (exercises all-max -> mixed-null mid-batch transition).
+    let struct_nulls = NullBuffer::from_iter((0..rows).map(|i| !(i >= 300 && i % 11 == 0)));
+    let a2: ArrayRef = Arc::new(Int32Array::from_iter((0..rows).map(|i| {
+        if i >= 300 && i % 7 == 0 {
+            None
+        } else {
+            Some(i as i32)
+        }
+    })));
+    let b2: ArrayRef = Arc::new(Int32Array::from_iter((0..rows).map(|i| {
+        if i >= 350 && i % 5 == 0 {
+            None
+        } else {
+            Some((i as i32) * 2)
+        }
+    })));
+    let s2 = StructArray::new(fields, vec![a2, b2], Some(struct_nulls));
+    let batch2 = RecordBatch::try_from_iter([("s", Arc::new(s2) as ArrayRef)]).unwrap();
+    let file2 = write_multi_page(&batch2);
+    let meta2 = ReaderMetadata::open(&file2, OpenConfig::default()).unwrap();
+    let mut reader2 = nested_reader(&meta2, &file2, 0, &budget);
+    let got2 = reader2.read(rows).unwrap();
+    assert_eq!(got2.as_ref(), batch2.column(0).as_ref());
+}

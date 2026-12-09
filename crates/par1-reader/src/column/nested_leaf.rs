@@ -1488,6 +1488,7 @@ impl NestedLeaf {
         self.ahead.compact();
         self.ahead.def.clear();
         let (mut rows, mut at_max) = (0, 0);
+        let mut all_max = max_def > 0;
         while rows < n {
             let Some(left) = self.page_levels()? else {
                 break;
@@ -1505,6 +1506,45 @@ impl NestedLeaf {
             let Some(page) = loaded.front_mut() else {
                 break;
             };
+            if all_max {
+                let k = page.pinned.get_mut().def.skip_max_runs(take)?;
+                if k == take {
+                    let total = batch.len().saturating_add(take);
+                    if total > family.max_rows() {
+                        return Err(too_large(total));
+                    }
+                    family.reserve(take)?;
+                    batch.reserve(take)?;
+                    let (decoders, buffer) = page.pinned.split_mut();
+                    let ctx = PageCtx {
+                        buffer,
+                        values_start: page.values_start,
+                        id: page.id,
+                        rows_left: page.buffered + page.levels_left,
+                        pack_mode: ViewPackMode::Default,
+                    };
+                    let t = family.dense(&mut *decoders.values, &ctx, take)?;
+                    if t < take {
+                        return Err(too_large(total));
+                    }
+                    batch.valid(take);
+                    at_max += take;
+                    page.levels_left -= take;
+                    rows += take;
+                    self.cursor_row += take as u64;
+                    continue;
+                }
+                let at = rows;
+                ahead.def.resize(rows + k, max_def);
+                page.pinned.get_mut().def.decode(take - k, &mut ahead.def)?;
+                all_max = false;
+                let def = &ahead.def[at..];
+                at_max += take_values(page, take, def, shape, family.as_mut(), batch, scratch)?;
+                page.levels_left -= take;
+                rows += take;
+                self.cursor_row += take as u64;
+                continue;
+            }
             let at = ahead.def.len();
             if max_def > 0 {
                 page.pinned.get_mut().def.decode(take, &mut ahead.def)?;

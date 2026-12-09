@@ -16,7 +16,7 @@ use par1_ir::schema::{DataType, Field};
 use crate::gather::{Span, gather, null_count, offsets32, offsets64};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_kernel::levels::nested::{ListLevels, SlotLevels, list_offsets, slot_bits};
+use par1_kernel::levels::nested::{ListLevels, SlotLevels, count_slots, list_offsets, slot_bits};
 
 use super::{ListLayout, NestedLeaf, Node, NodeKind};
 use crate::column::{LeafBatch, LeafLevels};
@@ -110,6 +110,13 @@ fn disagree(node: &Node, what: &str) -> ParquetError {
 fn same_bits(a: &[u8], b: &[u8], len: usize) -> bool {
     let (x, y) = (BitChunks::new(a, 0, len), BitChunks::new(b, 0, len));
     x.iter().eq(y.iter()) && x.remainder_bits() == y.remainder_bits()
+}
+
+/// Whether the first `len` bits of `bits` are all set.
+fn all_bits_set(bits: &[u8], len: usize) -> bool {
+    let chunks = BitChunks::new(bits, 0, len);
+    chunks.iter().all(|w| w == u64::MAX)
+        && chunks.remainder_bits() == ((1u64 << chunks.remainder_len()) - 1)
 }
 
 /// Whether the levels `a` and `b` are the same once capped: of one length,
@@ -274,8 +281,32 @@ fn struct_validity(
     scratch: &mut Scratch,
 ) -> Result<Option<IrNulls>> {
     let ((leaf, batch), others) = leaves_of(node, leaves, levels)?;
-    let mut bits = BitBufferBuilder::new(0);
     let first = slot_levels(node, leaf, batch);
+    if first.def.is_none() {
+        let mut first_slots: Option<usize> = None;
+        for (leaf, batch) in others {
+            let levels = slot_levels(node, leaf, batch);
+            if same_capped(&first, &levels, node.def, node.slot_rep.saturating_add(1)) {
+                continue;
+            }
+            let slots = match first_slots {
+                Some(n) => n,
+                None => *first_slots.insert(count_slots(&first)?),
+            };
+            let (n, s) = if levels.def.is_none() {
+                let n = count_slots(&levels)?;
+                (n, n)
+            } else {
+                let other = scratch.bits();
+                slot_bits(&levels, node.def, other)?
+            };
+            if n != slots || s != slots {
+                return Err(disagree(node, "validity"));
+            }
+        }
+        return Ok(None);
+    }
+    let mut bits = BitBufferBuilder::new(0);
     let (slots, set) = slot_bits(&first, node.def, &mut bits)?;
     for (leaf, batch) in others {
         let levels = slot_levels(node, leaf, batch);
@@ -314,11 +345,12 @@ fn lists<O: Offset>(
     let mut offsets = vec![O::ZERO];
     let mut validity = BitBufferBuilder::new(0);
     let nullable = node.nullable;
+    let first_all_valid = batch.def().is_none();
     let lists = list_offsets(
         batch.def(),
         batch.rep,
         list,
-        nullable.then_some(&mut validity),
+        (nullable && !first_all_valid).then_some(&mut validity),
         &mut offsets,
     )?;
     let first = SlotLevels {
@@ -340,6 +372,7 @@ fn lists<O: Offset>(
         if same_capped(&first, &levels, node.def, node.rep.saturating_add(1)) {
             continue;
         }
+        let other_all_valid = batch.def().is_none();
         let (other, bits) = O::scratch(scratch);
         other.clear();
         other.push(O::ZERO);
@@ -347,17 +380,32 @@ fn lists<O: Offset>(
             batch.def(),
             batch.rep,
             list,
-            nullable.then_some(&mut *bits),
+            (nullable && !other_all_valid).then_some(&mut *bits),
             other,
         )?;
         if *other != offsets {
             return Err(disagree(node, "list lengths"));
         }
-        if nullable && !same_bits(validity.as_slice(), bits.as_slice(), lists) {
-            return Err(disagree(node, "validity"));
+        if nullable {
+            let agree = match (first_all_valid, other_all_valid) {
+                (true, true) => true,
+                (true, false) => all_bits_set(bits.as_slice(), lists),
+                (false, true) => all_bits_set(validity.as_slice(), lists),
+                (false, false) => same_bits(validity.as_slice(), bits.as_slice(), lists),
+            };
+            if !agree {
+                return Err(disagree(node, "validity"));
+            }
         }
     }
-    Ok((offsets, nulls(validity)))
+    Ok((
+        offsets,
+        if first_all_valid {
+            None
+        } else {
+            nulls(validity)
+        },
+    ))
 }
 
 /// Checks that the lists of `offsets` hold exactly the elements of `values`.
@@ -642,5 +690,174 @@ mod tests {
             }
         }
         assert!(same > 100, "{same}");
+    }
+
+    #[test]
+    fn all_valid_short_circuits_detect_sibling_disagreements() {
+        use crate::column::{LeafShape, LevelCost};
+
+        let make_leaf = |max_def: u8, list_defs: Vec<u8>| NestedLeaf {
+            column: 0,
+            data_type: DataType::Int32,
+            shape: LeafShape {
+                max_def,
+                list_defs: list_defs.clone(),
+                nullable: true,
+                cost: LevelCost {
+                    base: 0,
+                    by_def: vec![0; usize::from(max_def) + 1],
+                    by_rep: vec![0; list_defs.len() + 1],
+                    value: 0,
+                    value_scale: 8,
+                    weight: 4,
+                },
+                tables: None,
+            },
+        };
+
+        // Struct node at def=1, slot_def=0, slot_rep=0 with two leaves (flat + repeated).
+        let struct_node = Node {
+            field: Field::new("s", DataType::Struct(vec![]), true),
+            def: 1,
+            rep: 0,
+            slot_def: 0,
+            slot_rep: 0,
+            nullable: true,
+            leaves: 0..2,
+            kind: NodeKind::Struct { children: vec![] },
+        };
+        let leaves = vec![make_leaf(2, vec![]), make_leaf(4, vec![3])];
+        let mut scratch = Scratch::new(u64::MAX);
+
+        // First leaf all-valid (def empty, at_max == len); second leaf has nulls at leaf level
+        // only (def >= 1) and same 2 struct slots -> agrees, returns None.
+        let rep1 = [0u8, 1, 0];
+        let def_ok = [1u8, 4, 2];
+        let levels_ok = vec![
+            LeafLevels {
+                def: &[],
+                rep: &[],
+                len: 2,
+                at_max: 2,
+            },
+            LeafLevels {
+                def: &def_ok,
+                rep: &rep1,
+                len: 3,
+                at_max: 1,
+            },
+        ];
+        assert!(
+            struct_validity(&struct_node, &leaves, &levels_ok, &mut scratch)
+                .unwrap()
+                .is_none()
+        );
+
+        // Second leaf disagrees on struct validity (row 1 has def=0 < node.def=1) -> must error.
+        let def_bad = [4u8, 4, 0];
+        let levels_bad = vec![
+            LeafLevels {
+                def: &[],
+                rep: &[],
+                len: 2,
+                at_max: 2,
+            },
+            LeafLevels {
+                def: &def_bad,
+                rep: &rep1,
+                len: 3,
+                at_max: 2,
+            },
+        ];
+        assert!(struct_validity(&struct_node, &leaves, &levels_bad, &mut scratch).is_err());
+
+        // List node at elem_def=2, slot_def=0, rep=1 with two repeated leaves.
+        let list_node = Node {
+            field: Field::new(
+                "l",
+                DataType::List(Box::new(Field::new("item", DataType::Int32, true))),
+                true,
+            ),
+            def: 2,
+            rep: 1,
+            slot_def: 0,
+            slot_rep: 0,
+            nullable: true,
+            leaves: 0..2,
+            kind: NodeKind::List {
+                layout: ListLayout::List,
+                element: Box::new(Node {
+                    field: Field::new("item", DataType::Int32, true),
+                    def: 3,
+                    rep: 1,
+                    slot_def: 2,
+                    slot_rep: 1,
+                    nullable: true,
+                    leaves: 0..1,
+                    kind: NodeKind::Leaf(0),
+                }),
+                pad: 0,
+            },
+        };
+        let list_leaves = vec![make_leaf(3, vec![2]), make_leaf(3, vec![2])];
+        let rep_l = [0u8, 1, 0];
+        // First leaf all-valid; second has leaf-level null (def=2 == elem_def) -> agrees.
+        let def_l_ok = [3u8, 2, 3];
+        let list_ok = vec![
+            LeafLevels {
+                def: &[],
+                rep: &rep_l,
+                len: 3,
+                at_max: 3,
+            },
+            LeafLevels {
+                def: &def_l_ok,
+                rep: &rep_l,
+                len: 3,
+                at_max: 2,
+            },
+        ];
+        let (offs, validity) =
+            lists::<i32>(&list_node, &list_leaves, &list_ok, &mut scratch).unwrap();
+        assert_eq!(offs, vec![0, 2, 3]);
+        assert!(validity.is_none());
+
+        // First leaf all-valid; second marks row 1 as null list (def=0 < present=1) -> must error.
+        let def_l_bad = [3u8, 3, 0];
+        let list_bad = vec![
+            LeafLevels {
+                def: &[],
+                rep: &rep_l,
+                len: 3,
+                at_max: 3,
+            },
+            LeafLevels {
+                def: &def_l_bad,
+                rep: &rep_l,
+                len: 3,
+                at_max: 2,
+            },
+        ];
+        assert!(lists::<i32>(&list_node, &list_leaves, &list_bad, &mut scratch).is_err());
+
+        // Symmetric: first has def_l_ok (leaf-null only), second is all-valid -> agrees.
+        let list_sym = vec![
+            LeafLevels {
+                def: &def_l_ok,
+                rep: &rep_l,
+                len: 3,
+                at_max: 2,
+            },
+            LeafLevels {
+                def: &[],
+                rep: &rep_l,
+                len: 3,
+                at_max: 3,
+            },
+        ];
+        let (offs, validity) =
+            lists::<i32>(&list_node, &list_leaves, &list_sym, &mut scratch).unwrap();
+        assert_eq!(offs, vec![0, 2, 3]);
+        assert!(validity.is_none());
     }
 }
