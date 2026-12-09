@@ -18,9 +18,9 @@ use par1_ir::{IrBatch, IrColumn};
 
 use super::adaptive::FilterFeedback;
 use super::{DecodeMetrics, FilterMetrics, RowGroupReport};
-use crate::column::ChunkOptions;
 #[cfg(test)]
 use crate::column::FlatLeafDecoder;
+use crate::column::{ChunkOptions, SharedPageCache};
 use crate::metadata::validate::ValidatedOffsetIndex;
 use crate::nested::BatchBudget;
 use crate::selection::OwnedSelectionCursor;
@@ -145,6 +145,10 @@ pub struct RowGroupDecoder {
     scratch_to_decode: Vec<usize>,
     /// Whether any active column (`0..active_columns`) is nested.
     has_nested_columns: bool,
+    /// Row-group-scoped decompressed page cache shared ONLY by physical leaves
+    /// present in both a `FilterOnly` flat column and an `OutputOnly` nested
+    /// column (`None` for all other row groups).
+    shared_pages: Option<(Arc<SharedPageCache>, Vec<usize>)>,
 }
 
 impl RowGroupDecoder {
@@ -167,6 +171,30 @@ impl RowGroupDecoder {
         let has_nested_columns = init.columns[..active_columns]
             .iter()
             .any(|c| c.nested.is_some());
+        let shared_pages = if has_nested_columns && dynamic {
+            let mut shared_leaves = Vec::new();
+            for col in &init.columns[..active_columns] {
+                if col.usage.is_filter_only()
+                    && col.nested.is_none()
+                    && let Some(leaf) = col.leaves.first()
+                {
+                    let leaf_idx = leaf.leaf;
+                    let used_in_nested_output =
+                        init.columns[..init.output_columns].iter().any(|o| {
+                            o.usage.is_output_only()
+                                && o.nested.is_some()
+                                && o.leaves.iter().any(|l| l.leaf == leaf_idx)
+                        });
+                    if used_in_nested_output && !shared_leaves.contains(&leaf_idx) {
+                        shared_leaves.push(leaf_idx);
+                    }
+                }
+            }
+            (!shared_leaves.is_empty())
+                .then(|| (Arc::new(SharedPageCache::default()), shared_leaves))
+        } else {
+            None
+        };
         let row_range = OwnedSelectionCursor::selected_bounds(&init.selection);
         let payload_page_trackers: Vec<PayloadPageTracker> = init
             .payload_page_indexes
@@ -243,6 +271,7 @@ impl RowGroupDecoder {
             dict_filter_budget: init.dict_filter_budget,
             scratch_to_decode: Vec::with_capacity(active_columns),
             has_nested_columns,
+            shared_pages,
         }
     }
 
@@ -596,6 +625,9 @@ impl RowGroupDecoder {
         self.metrics.rows_emitted = 0;
         self.ready_batches = resolved;
         self.stage = RowGroupStage::Drained;
+        if let Some((cache, _)) = &self.shared_pages {
+            cache.clear();
+        }
         Ok(())
     }
 
@@ -699,9 +731,17 @@ impl RowGroupDecoder {
                 self.metrics.rows_emitted += rows as u64;
                 Some(Ok(batch))
             }
-            Ok(None) => None,
+            Ok(None) => {
+                if let Some((cache, _)) = &self.shared_pages {
+                    cache.clear();
+                }
+                None
+            }
             Err(e) => {
                 self.stage = RowGroupStage::Failed;
+                if let Some((cache, _)) = &self.shared_pages {
+                    cache.clear();
+                }
                 Some(Err(e))
             }
         }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 
-use crate::column::{ChunkMeta, FlatLeafDecoder, NestedLeafDecoder, SparsePage};
+use crate::column::{ChunkMeta, ChunkOptions, FlatLeafDecoder, NestedLeafDecoder, SparsePage};
 use crate::nested::{BatchBudget, NestedDecoder, plan_rows};
 
 use super::types::{
@@ -17,6 +17,18 @@ use super::window_state::split_window;
 use super::{RowGroupDecoder, chunk_ended};
 
 impl RowGroupDecoder {
+    /// Returns `ChunkOptions` with this row group's [`SharedPageCache`]
+    /// attached if `leaf` is shared between a `FilterOnly` flat column and an
+    /// `OutputOnly` nested column, or `None` when `self.options` can be used
+    /// directly with zero overhead.
+    fn options_for_leaf(&self, leaf: usize) -> Option<ChunkOptions> {
+        let (cache, leaves) = self.shared_pages.as_ref()?;
+        leaves.contains(&leaf).then(|| ChunkOptions {
+            shared_pages: Some((Arc::clone(cache), leaf)),
+            ..self.options.clone()
+        })
+    }
+
     /// Opens the column decoder of `column` from `chunks`.
     fn open_column_decoder(
         &self,
@@ -40,13 +52,15 @@ impl RowGroupDecoder {
                 )));
             };
             let chunk = get_chunk(leaf.leaf)?;
+            let shared_opts = self.options_for_leaf(leaf.leaf);
+            let opts = shared_opts.as_ref().unwrap_or(&self.options);
             let decoder = match &chunk.bytes {
                 ChunkBytes::Contiguous(bytes) => FlatLeafDecoder::try_new(
                     bytes.clone(),
                     &leaf.descriptor,
                     &chunk.meta,
                     &column.ir_type,
-                    &self.options,
+                    opts,
                 )?,
                 ChunkBytes::Sparse {
                     dict_prefix,
@@ -59,7 +73,7 @@ impl RowGroupDecoder {
                         &leaf.descriptor,
                         &chunk.meta,
                         &column.ir_type,
-                        &self.options,
+                        opts,
                     )?;
                     if *skipped_pages > 0 {
                         d.record_pages_skipped(*skipped_pages);
@@ -78,13 +92,15 @@ impl RowGroupDecoder {
                 chunk.meta.num_values,
                 self.options.max_page_size,
             );
+            let shared_opts = self.options_for_leaf(leaf.leaf);
+            let opts = shared_opts.as_ref().unwrap_or(&self.options);
             let leaf_decoder = match &chunk.bytes {
                 ChunkBytes::Contiguous(bytes) => NestedLeafDecoder::try_new(
                     bytes.clone(),
                     &leaf.descriptor,
                     &chunk.meta,
                     &plan.data_type,
-                    &self.options,
+                    opts,
                     shape,
                 )?,
                 ChunkBytes::Sparse {
@@ -98,7 +114,7 @@ impl RowGroupDecoder {
                         &leaf.descriptor,
                         &chunk.meta,
                         &plan.data_type,
-                        &self.options,
+                        opts,
                         shape,
                     )?;
                     if *skipped_pages > 0 {

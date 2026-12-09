@@ -3350,3 +3350,136 @@ fn join_following_windows_coalesces_sparse_nested_outputs_and_respects_budget() 
     let (got_slice, _) = drive_batches(&mut dec, &src);
     assert_batches_eq_exact(&got_slice, &expected_slice.batches, "offset+limit nested");
 }
+
+#[test]
+fn shared_page_cache_avoids_duplicate_decompression_for_decoupled_struct_filters() {
+    use arrow_array::Float64Array;
+
+    let n = 600usize;
+    let names_fields = Fields::from(vec![
+        Field::new("primary", DataType::Utf8, true),
+        Field::new("lang", DataType::Utf8, true),
+    ]);
+    let primary: ArrayRef = Arc::new(StringArray::from_iter((0..n).map(|i| {
+        if i % 40 == 7 {
+            Some(format!("San Francisco District {i:04}"))
+        } else {
+            Some(format!("Other Place Name Entry {i:04}"))
+        }
+    })));
+    let lang: ArrayRef = Arc::new(StringArray::from_iter(
+        (0..n).map(|i| Some(if i % 2 == 0 { "en" } else { "es" })),
+    ));
+    let names_struct: ArrayRef =
+        Arc::new(StructArray::new(names_fields, vec![primary, lang], None));
+
+    let bbox_fields = Fields::from(vec![
+        Field::new("xmin", DataType::Float64, false),
+        Field::new("xmax", DataType::Float64, false),
+    ]);
+    let xmin: ArrayRef = Arc::new(Float64Array::from_iter_values((0..n).map(|i| i as f64)));
+    let xmax: ArrayRef = Arc::new(Float64Array::from_iter_values(
+        (0..n).map(|i| (i as f64) + 1.0),
+    ));
+    let bbox_struct: ArrayRef = Arc::new(StructArray::new(bbox_fields, vec![xmin, xmax], None));
+
+    let batch = RecordBatch::try_from_iter([("names", names_struct), ("bbox", bbox_struct)])
+        .expect("build batch");
+
+    // Dictionary-encoded ZSTD for `names.*` and PLAIN ZSTD for `bbox.*`.
+    let props = WriterProperties::builder()
+        .set_compression(CompressionCodec::ZSTD.into())
+        .set_page_checksum_enabled(true)
+        .set_dictionary_enabled(true)
+        .set_column_dictionary_enabled(ColumnPath::new(vec!["bbox".into(), "xmin".into()]), false)
+        .set_column_dictionary_enabled(ColumnPath::new(vec!["bbox".into(), "xmax".into()]), false)
+        .set_max_row_group_row_count(Some(n))
+        .build();
+    let file = write_par1_rgs(std::slice::from_ref(&batch), props);
+    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+
+    // 1. Decoupled dictionary-encoded `names.primary` LIKE filter + projected
+    //    `names` struct: shared `primary` dict+data pages must decompress once.
+    let like_filter = Filter::Column {
+        target: ColumnTarget::Path(vec!["names".into(), "primary".into()]),
+        predicate: ColumnPredicate::Like {
+            pattern: Bytes::from_static(b"%San %"),
+            escape: Some(b'\\'),
+            negated: false,
+        },
+        null_allowed: false,
+    };
+    let expected_names = evaluate_file(
+        &file,
+        &meta,
+        &ReferenceQuery {
+            projection: Projection::names(["names"]),
+            filters: vec![like_filter.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
+        let src = RecordingSource::new(file.clone(), IoHints::LOCAL);
+        let mut dec = FileDecoderBuilder::new(meta.clone())
+            .with_projection(Projection::names(["names"]))
+            .with_filter(like_filter.clone())
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_verify_checksums(true)
+            .with_fetch_policy(policy)
+            .build()
+            .unwrap();
+        let (got, _) = drive_batches(&mut dec, &src);
+        assert_batches_eq_exact(&got, &expected_names.batches, "shared dict struct filter");
+        let metrics = dec.metrics();
+        // 2 leaves (`primary`, `lang`), each with 1 dict + 1 data page = 4
+        // pages max (without SharedPageCache, `primary` would decompress twice
+        // -> 6 pages).
+        assert!(
+            metrics.pages_decompressed <= 4,
+            "{policy:?}: expected shared dict+data pages to decompress once (<= 4 total), got {}",
+            metrics.pages_decompressed
+        );
+    }
+
+    // 2. Decoupled PLAIN ZSTD `bbox.xmin` range filter + projected `bbox`
+    //    struct: shared `xmin` data page must decompress once (2 total across
+    //    `xmin` + `xmax`, not 3).
+    let range_filter = Filter::Column {
+        target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
+        predicate: ColumnPredicate::Range {
+            lower: Some((ScalarValue::Float64(450.0), true)),
+            upper: None,
+        },
+        null_allowed: false,
+    };
+    let expected_bbox = evaluate_file(
+        &file,
+        &meta,
+        &ReferenceQuery {
+            projection: Projection::names(["bbox"]),
+            filters: vec![range_filter.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
+        let src = RecordingSource::new(file.clone(), IoHints::LOCAL);
+        let mut dec = FileDecoderBuilder::new(meta.clone())
+            .with_projection(Projection::names(["bbox"]))
+            .with_filter(range_filter.clone())
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_verify_checksums(true)
+            .with_fetch_policy(policy)
+            .build()
+            .unwrap();
+        let (got, _) = drive_batches(&mut dec, &src);
+        assert_batches_eq_exact(&got, &expected_bbox.batches, "shared plain struct filter");
+        let metrics = dec.metrics();
+        assert_eq!(
+            metrics.pages_decompressed, 2,
+            "{policy:?}: expected 1 decompression for shared xmin + 1 for xmax = 2, got {}",
+            metrics.pages_decompressed
+        );
+    }
+}

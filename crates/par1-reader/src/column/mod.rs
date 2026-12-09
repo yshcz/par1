@@ -64,7 +64,7 @@ use nested_leaf::{NestedLeaf, NestedLeafDecode};
 #[cfg(test)]
 pub(crate) use nested_leaf::{PAGE_BYTES, ROW_END_BITS};
 use page::Pages;
-pub(crate) use page::{PageMetrics, PagePool, SparsePage};
+pub(crate) use page::{PageMetrics, PagePool, SharedPageCache, SparsePage};
 use value::{DynValueDecoder, NullValues};
 
 use crate::selection::WindowSelection;
@@ -169,6 +169,9 @@ pub(crate) struct ChunkOptions {
     pub(crate) max_batch_bytes: Option<usize>,
     /// Optional reader-wide recycling pool for decompressed page buffers.
     pub(crate) page_pool: Option<std::sync::Arc<PagePool>>,
+    /// Optional row-group-scoped decompressed page cache for leaves shared
+    /// between a decoupled `FilterOnly` column and an `OutputOnly` nested column.
+    pub(crate) shared_pages: Option<(std::sync::Arc<SharedPageCache>, usize)>,
 }
 
 /// The default of [`ChunkOptions::max_row_bytes`]: 1 GiB.
@@ -184,6 +187,7 @@ impl Default for ChunkOptions {
             v2_always_compressed: false,
             max_batch_bytes: None,
             page_pool: None,
+            shared_pages: None,
         }
     }
 }
@@ -380,6 +384,9 @@ impl FlatLeafDecoder {
         .with_v2_always_compressed(options.v2_always_compressed);
         if let Some(pool) = &options.page_pool {
             pages = pages.with_page_pool(std::sync::Arc::clone(pool));
+        }
+        if let Some((cache, leaf)) = &options.shared_pages {
+            pages = pages.with_shared_pages(std::sync::Arc::clone(cache), *leaf);
         }
         let pool = pages.pool().cloned();
         let inner: Box<dyn FlatLeafDecode> = match build_decoder(
@@ -621,6 +628,9 @@ fn pages(data: ::bytes::Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Res
     if let Some(pool) = &options.page_pool {
         pages = pages.with_page_pool(std::sync::Arc::clone(pool));
     }
+    if let Some((cache, leaf)) = &options.shared_pages {
+        pages = pages.with_shared_pages(std::sync::Arc::clone(cache), *leaf);
+    }
     Ok(pages)
 }
 
@@ -731,6 +741,9 @@ impl NestedLeafDecoder {
         .with_v2_always_compressed(options.v2_always_compressed);
         if let Some(pool) = &options.page_pool {
             pages = pages.with_page_pool(std::sync::Arc::clone(pool));
+        }
+        if let Some((cache, leaf)) = &options.shared_pages {
+            pages = pages.with_shared_pages(std::sync::Arc::clone(cache), *leaf);
         }
         let values = build_decoder(column, data_type, options.utf8, None, false, None)?
             .unwrap_or_else(|| Box::new(NullValues));
