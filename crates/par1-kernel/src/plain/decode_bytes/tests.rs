@@ -878,3 +878,108 @@ fn utf8_error_precedes_truncation_and_offset_overflow() {
         Err(ParquetError::EOF(_))
     ));
 }
+
+#[test]
+fn fixed_stride_long_blocks_match_view_of_and_validate_utf8() {
+    // Exercise boundary widths 13, 20 (timestamps), 36 (UUIDs), and 64 across
+    // multiple EQUAL_BLOCK=32 blocks plus tail, with non-zero base and buffer id.
+    for width in [13usize, 20, 36, 64] {
+        let count = EQUAL_BLOCK * 2 + 7;
+        let values: Vec<Vec<u8>> = (0..count)
+            .map(|i| {
+                let mut v = vec![b'a' + (i % 26) as u8; width];
+                v[0] = b'0' + (i % 10) as u8;
+                v[width - 1] = b'A' + ((i / 10) % 26) as u8;
+                v
+            })
+            .collect();
+        let page = page_of(&values);
+        let base = 128usize;
+        let buf_id = 5u32;
+
+        let mut want = Vec::with_capacity(count);
+        let mut off = base;
+        for v in &values {
+            want.push(view_of(v, buf_id, (off + 4) as u32));
+            off += 4 + v.len();
+        }
+
+        for utf8 in [false, true] {
+            let mut got = Vec::new();
+            let (consumed, any_long) =
+                decode_views_long(&page, count, utf8, buf_id, base, &mut got).unwrap();
+            assert_eq!(consumed, page.len());
+            assert!(any_long);
+            assert_eq!(got, want, "decode_views_long width={width} utf8={utf8}");
+
+            let mut avail = Vec::new();
+            let summary =
+                decode_views_available(&page, count, utf8, buf_id, base, &mut avail).unwrap();
+            assert_eq!(summary.values, count);
+            assert_eq!(summary.bytes, page.len());
+            assert!(summary.any_long);
+            assert_eq!(summary.next_needed, 0);
+            assert_eq!(
+                avail, want,
+                "decode_views_available width={width} utf8={utf8}"
+            );
+        }
+
+        // Exact multiple of EQUAL_BLOCK with invalid UTF-8 inside block 1 must fail
+        // with invalid UTF-8 (even if a subsequent value is truncated).
+        let mut bad_vals = values[..EQUAL_BLOCK + 1].to_vec();
+        bad_vals[17][5] = 0xFF;
+        let mut bad_page = page_of(&bad_vals);
+        bad_page.pop(); // truncate last value
+        let mut views = Vec::new();
+        let err = decode_views_long(&bad_page, EQUAL_BLOCK + 1, true, buf_id, base, &mut views)
+            .unwrap_err();
+        assert!(
+            matches!(err, ParquetError::General(ref m) if m == "invalid UTF-8 in a byte array value"),
+            "expected UTF-8 error before EOF, got {err:?}"
+        );
+        assert!(views.is_empty());
+
+        let err =
+            decode_views_available(&bad_page, EQUAL_BLOCK + 1, true, buf_id, base, &mut views)
+                .unwrap_err();
+        assert!(
+            matches!(err, ParquetError::General(ref m) if m == "invalid UTF-8 in a byte array value"),
+            "expected UTF-8 error in decode_views_available, got {err:?}"
+        );
+        assert!(views.is_empty());
+    }
+
+    // Boundary check: `base + page.len() == u32::MAX` (and within 3 bytes)
+    // must not overflow on the final post-increment inside `long_blocks`.
+    let values: Vec<Vec<u8>> = (0..EQUAL_BLOCK)
+        .map(|i| vec![b'a' + (i % 26) as u8; 16])
+        .collect();
+    let page = page_of(&values);
+    for slack in [0usize, 1, 3, 4] {
+        let base = u32::MAX as usize - page.len() - slack;
+        let mut want = Vec::with_capacity(EQUAL_BLOCK);
+        let mut off = base;
+        for v in &values {
+            want.push(view_of(v, 2, (off + 4) as u32));
+            off += 4 + v.len();
+        }
+        for utf8 in [false, true] {
+            let mut got = Vec::new();
+            let (consumed, any_long) =
+                decode_views_long(&page, EQUAL_BLOCK, utf8, 2, base, &mut got).unwrap();
+            assert_eq!(consumed, page.len());
+            assert!(any_long);
+            assert_eq!(got, want, "slack={slack} utf8={utf8}");
+
+            let mut avail = Vec::new();
+            let summary =
+                decode_views_available(&page, EQUAL_BLOCK, utf8, 2, base, &mut avail).unwrap();
+            assert_eq!(summary.values, EQUAL_BLOCK);
+            assert_eq!(summary.bytes, page.len());
+            assert!(summary.any_long);
+            assert_eq!(summary.next_needed, 0);
+            assert_eq!(avail, want, "avail slack={slack} utf8={utf8}");
+        }
+    }
+}
