@@ -72,18 +72,20 @@ pub struct ArrowColumnConverter {
     data_type: DataType,
     plan: ColumnPlan,
     cache: DictionaryCache,
-    buf_cache: SharedBufCache,
+    buf_caches: Vec<SharedBufCache>,
 }
 
 impl ArrowColumnConverter {
     /// Sets the type that every column converted by this instance must match.
     pub fn new(data_type: DataType) -> Self {
-        let plan = ColumnPlan::for_type(&data_type);
+        let mut n_caches = 0;
+        let plan = ColumnPlan::for_type(&data_type, &mut n_caches);
+        let buf_caches = (0..n_caches).map(|_| SharedBufCache::default()).collect();
         Self {
             data_type,
             plan,
             cache: DictionaryCache::default(),
-            buf_cache: SharedBufCache::default(),
+            buf_caches,
         }
     }
 
@@ -107,11 +109,11 @@ impl ArrowColumnConverter {
     fn convert_inner<const TRUSTED: bool>(&mut self, column: IrColumn) -> Result<ArrayRef> {
         self.cache.begin();
         convert_planned::<TRUSTED>(
-            self.plan,
+            &self.plan,
             column,
             &self.data_type,
             &mut self.cache,
-            &mut self.buf_cache,
+            &mut self.buf_caches,
         )
     }
 }
@@ -148,14 +150,13 @@ impl ArrowBatchConverter {
     }
 
     fn from_parts(native: Arc<Schema>, arrow: SchemaRef) -> Self {
+        let mut n_caches = 0;
         let plans: Vec<ColumnPlan> = arrow
             .fields()
             .iter()
-            .map(|f| ColumnPlan::for_type(f.data_type()))
+            .map(|f| ColumnPlan::for_type(f.data_type(), &mut n_caches))
             .collect();
-        let buf_caches = (0..plans.len())
-            .map(|_| SharedBufCache::default())
-            .collect();
+        let buf_caches = (0..n_caches).map(|_| SharedBufCache::default()).collect();
         Self {
             native,
             arrow,

@@ -25,7 +25,9 @@ use arrow_buffer::{
     ArrowNativeType, BooleanBuffer, Buffer, IntervalDayTime, IntervalMonthDayNano, NullBuffer,
     OffsetBuffer, RunEndBuffer, ScalarBuffer, i256,
 };
-use arrow_schema::{ArrowError, DataType as A, FieldRef, IntervalUnit, SchemaRef, TimeUnit};
+use arrow_schema::{
+    ArrowError, DataType as A, FieldRef, Fields, IntervalUnit, SchemaRef, TimeUnit,
+};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::SharedBuffer;
 use par1_ir::column::{ColumnData as C, DayTime, Int256, MonthDayNano, Offsets, Scalar, Values};
@@ -331,21 +333,15 @@ struct Window {
     nulls: Option<NullBuffer>,
 }
 
-fn list<const TRUSTED: bool, O: OffsetSizeTrait>(
+fn build_list<const TRUSTED: bool, O: OffsetSizeTrait>(
     field: &FieldRef,
     offsets: Values<O>,
     sizes: Option<Values<O>>,
-    child: IrColumn,
-    window: Window,
-    cache: &mut DictionaryCache,
+    values: ArrayRef,
+    offset: usize,
+    len: usize,
+    nulls: Option<NullBuffer>,
 ) -> Result<ArrayRef> {
-    let Window {
-        remaining,
-        offset,
-        len,
-        nulls,
-    } = window;
-    let values = convert::<TRUSTED>(child, field.data_type(), remaining, cache, None)?;
     if let Some(sizes) = sizes {
         let offsets = scalar_cached(offsets, offset, len, None)?;
         let sizes = scalar_cached(sizes, offset, len, None)?;
@@ -398,6 +394,110 @@ fn list<const TRUSTED: bool, O: OffsetSizeTrait>(
             .map_err(arrow_error)?
     };
     Ok(Arc::new(array))
+}
+
+fn build_fixed_size_list<const TRUSTED: bool>(
+    field: &FieldRef,
+    size: i32,
+    child: ArrayRef,
+    nulls: Option<NullBuffer>,
+    len: usize,
+) -> Result<ArrayRef> {
+    let array = if TRUSTED && (field.is_nullable() || child.logical_null_count() == 0) {
+        debug_assert!(
+            FixedSizeListArray::try_new_with_length(
+                Arc::clone(field),
+                size,
+                Arc::clone(&child),
+                nulls.clone(),
+                len
+            )
+            .is_ok()
+        );
+        // SAFETY: assembly checked every list size, inserting valid
+        // default elements where padding a non-nullable child; the
+        // check above excludes unmasked logical nulls.
+        unsafe { FixedSizeListArray::new_unchecked(Arc::clone(field), size, child, nulls, len) }
+    } else {
+        FixedSizeListArray::try_new_with_length(Arc::clone(field), size, child, nulls, len)
+            .map_err(arrow_error)?
+    };
+    Ok(Arc::new(array))
+}
+
+fn build_struct<const TRUSTED: bool>(
+    fields: &Fields,
+    children: Vec<ArrayRef>,
+    nulls: Option<NullBuffer>,
+    len: usize,
+) -> Result<StructArray> {
+    if TRUSTED
+        && fields
+            .iter()
+            .zip(&children)
+            .all(|(field, child)| field.is_nullable() || child.logical_null_count() == 0)
+    {
+        debug_assert!(
+            StructArray::try_new_with_length(fields.clone(), children.clone(), nulls.clone(), len)
+                .is_ok()
+        );
+        // SAFETY: assembly checks child lengths and supplies required
+        // child defaults at slots masked by a null ancestor;
+        // required fields have no logical nulls.
+        Ok(unsafe { StructArray::new_unchecked_with_length(fields.clone(), children, nulls, len) })
+    } else {
+        StructArray::try_new_with_length(fields.clone(), children, nulls, len).map_err(arrow_error)
+    }
+}
+
+fn build_map<const TRUSTED: bool>(
+    field: &FieldRef,
+    sorted: bool,
+    offsets: OffsetBuffer<i32>,
+    entries: StructArray,
+    nulls: Option<NullBuffer>,
+) -> Result<ArrayRef> {
+    let array = if TRUSTED
+        && !field.is_nullable()
+        && entries.null_count() == 0
+        && entries.fields().first().is_some_and(|f| !f.is_nullable())
+    {
+        debug_assert!(
+            MapArray::try_new(
+                Arc::clone(field),
+                offsets.clone(),
+                entries.clone(),
+                nulls.clone(),
+                sorted
+            )
+            .is_ok()
+        );
+        // SAFETY: assembly validates entry lengths and rejects null
+        // keys; neither the entries field nor key field is nullable.
+        unsafe { MapArray::new_unchecked(Arc::clone(field), offsets, entries, nulls, sorted) }
+    } else {
+        MapArray::try_new(Arc::clone(field), offsets, entries, nulls, sorted)
+            .map_err(arrow_error)?
+    };
+    Ok(Arc::new(array))
+}
+
+fn list<const TRUSTED: bool, O: OffsetSizeTrait>(
+    field: &FieldRef,
+    offsets: Values<O>,
+    sizes: Option<Values<O>>,
+    child: IrColumn,
+    window: Window,
+    cache: &mut DictionaryCache,
+) -> Result<ArrayRef> {
+    let Window {
+        remaining,
+        offset,
+        len,
+        nulls,
+    } = window;
+    let values = convert::<TRUSTED>(child, field.data_type(), remaining, cache, None)?;
+    build_list::<TRUSTED, O>(field, offsets, sizes, values, offset, len, nulls)
 }
 
 fn dictionary<const TRUSTED: bool>(
@@ -476,12 +576,9 @@ fn run_ends<T: RunEndIndexType>(
     }))
 }
 
-/// Pre-computed per-column conversion plan cached inside [`ArrowBatchConverter`]
-/// and [`ArrowColumnConverter`] so flat columns dispatch directly without
-/// per-batch depth tracking, schema-compatibility checks, or `DataType::clone`
-/// on non-parameterized primitives.
+/// Pre-computed leaf conversion plan inside [`ColumnPlan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ColumnPlan {
+enum LeafPlan {
     Null,
     Boolean,
     Int8,
@@ -523,92 +620,443 @@ enum ColumnPlan {
     BinaryView,
     Utf8View,
     FixedSizeBinary(i32),
-    Complex,
+}
+
+/// Pre-computed recursive per-column conversion plan cached inside
+/// [`ArrowBatchConverter`] and [`ArrowColumnConverter`] so both flat and
+/// nested columns dispatch directly without per-batch depth tracking,
+/// compatibility checks, or `DataType::clone` on non-parameterized primitives,
+/// while assigning every leaf its own [`SharedBufCache`] slot.
+#[derive(Debug, Clone)]
+enum ColumnPlan {
+    Leaf {
+        plan: LeafPlan,
+        cache_idx: usize,
+    },
+    Struct {
+        fields: Fields,
+        children: Vec<ColumnPlan>,
+    },
+    List {
+        field: FieldRef,
+        large: bool,
+        view: bool,
+        child: Box<ColumnPlan>,
+    },
+    FixedSizeList {
+        field: FieldRef,
+        size: i32,
+        child: Box<ColumnPlan>,
+    },
+    Map {
+        entries: FieldRef,
+        fields: Fields,
+        sorted: bool,
+        key: Box<ColumnPlan>,
+        value: Box<ColumnPlan>,
+    },
+    Complex {
+        remaining: usize,
+        cache_idx: usize,
+    },
 }
 
 impl ColumnPlan {
-    fn for_type(data_type: &A) -> Self {
+    fn for_type(data_type: &A, next_cache: &mut usize) -> Self {
+        Self::for_type_with_depth(data_type, MAX_TYPE_DEPTH, next_cache)
+    }
+
+    fn alloc_cache(next_cache: &mut usize) -> usize {
+        let idx = *next_cache;
+        *next_cache += 1;
+        idx
+    }
+
+    fn for_type_with_depth(data_type: &A, remaining: usize, next_cache: &mut usize) -> Self {
+        let Ok(child_remaining) = next_depth(remaining) else {
+            return Self::Complex {
+                remaining,
+                cache_idx: Self::alloc_cache(next_cache),
+            };
+        };
+        let leaf = |plan: LeafPlan, next_cache: &mut usize| Self::Leaf {
+            plan,
+            cache_idx: Self::alloc_cache(next_cache),
+        };
         match data_type {
-            A::Null => Self::Null,
-            A::Boolean => Self::Boolean,
-            A::Int8 => Self::Int8,
-            A::Int16 => Self::Int16,
-            A::Int32 => Self::Int32,
-            A::Int64 => Self::Int64,
-            A::UInt8 => Self::UInt8,
-            A::UInt16 => Self::UInt16,
-            A::UInt32 => Self::UInt32,
-            A::UInt64 => Self::UInt64,
-            A::Float16 => Self::Float16,
-            A::Float32 => Self::Float32,
-            A::Float64 => Self::Float64,
-            A::Date32 => Self::Date32,
-            A::Date64 => Self::Date64,
-            A::Time32(TimeUnit::Second) => Self::Time32Second,
-            A::Time32(TimeUnit::Millisecond) => Self::Time32Millisecond,
-            A::Time64(TimeUnit::Microsecond) => Self::Time64Microsecond,
-            A::Time64(TimeUnit::Nanosecond) => Self::Time64Nanosecond,
-            A::Duration(TimeUnit::Second) => Self::DurationSecond,
-            A::Duration(TimeUnit::Millisecond) => Self::DurationMillisecond,
-            A::Duration(TimeUnit::Microsecond) => Self::DurationMicrosecond,
-            A::Duration(TimeUnit::Nanosecond) => Self::DurationNanosecond,
+            A::Null => leaf(LeafPlan::Null, next_cache),
+            A::Boolean => leaf(LeafPlan::Boolean, next_cache),
+            A::Int8 => leaf(LeafPlan::Int8, next_cache),
+            A::Int16 => leaf(LeafPlan::Int16, next_cache),
+            A::Int32 => leaf(LeafPlan::Int32, next_cache),
+            A::Int64 => leaf(LeafPlan::Int64, next_cache),
+            A::UInt8 => leaf(LeafPlan::UInt8, next_cache),
+            A::UInt16 => leaf(LeafPlan::UInt16, next_cache),
+            A::UInt32 => leaf(LeafPlan::UInt32, next_cache),
+            A::UInt64 => leaf(LeafPlan::UInt64, next_cache),
+            A::Float16 => leaf(LeafPlan::Float16, next_cache),
+            A::Float32 => leaf(LeafPlan::Float32, next_cache),
+            A::Float64 => leaf(LeafPlan::Float64, next_cache),
+            A::Date32 => leaf(LeafPlan::Date32, next_cache),
+            A::Date64 => leaf(LeafPlan::Date64, next_cache),
+            A::Time32(TimeUnit::Second) => leaf(LeafPlan::Time32Second, next_cache),
+            A::Time32(TimeUnit::Millisecond) => leaf(LeafPlan::Time32Millisecond, next_cache),
+            A::Time64(TimeUnit::Microsecond) => leaf(LeafPlan::Time64Microsecond, next_cache),
+            A::Time64(TimeUnit::Nanosecond) => leaf(LeafPlan::Time64Nanosecond, next_cache),
+            A::Duration(TimeUnit::Second) => leaf(LeafPlan::DurationSecond, next_cache),
+            A::Duration(TimeUnit::Millisecond) => leaf(LeafPlan::DurationMillisecond, next_cache),
+            A::Duration(TimeUnit::Microsecond) => leaf(LeafPlan::DurationMicrosecond, next_cache),
+            A::Duration(TimeUnit::Nanosecond) => leaf(LeafPlan::DurationNanosecond, next_cache),
             A::Timestamp(unit, tz) => {
                 let has_tz = tz.is_some();
-                match unit {
-                    TimeUnit::Second => Self::TimestampSecond { has_tz },
-                    TimeUnit::Millisecond => Self::TimestampMillisecond { has_tz },
-                    TimeUnit::Microsecond => Self::TimestampMicrosecond { has_tz },
-                    TimeUnit::Nanosecond => Self::TimestampNanosecond { has_tz },
-                }
+                let plan = match unit {
+                    TimeUnit::Second => LeafPlan::TimestampSecond { has_tz },
+                    TimeUnit::Millisecond => LeafPlan::TimestampMillisecond { has_tz },
+                    TimeUnit::Microsecond => LeafPlan::TimestampMicrosecond { has_tz },
+                    TimeUnit::Nanosecond => LeafPlan::TimestampNanosecond { has_tz },
+                };
+                leaf(plan, next_cache)
             }
             A::Decimal32(..) if PrimitiveArray::<Decimal32Type>::is_compatible(data_type) => {
-                Self::Decimal32
+                leaf(LeafPlan::Decimal32, next_cache)
             }
             A::Decimal64(..) if PrimitiveArray::<Decimal64Type>::is_compatible(data_type) => {
-                Self::Decimal64
+                leaf(LeafPlan::Decimal64, next_cache)
             }
             A::Decimal128(..) if PrimitiveArray::<Decimal128Type>::is_compatible(data_type) => {
-                Self::Decimal128
+                leaf(LeafPlan::Decimal128, next_cache)
             }
             A::Decimal256(..) if PrimitiveArray::<Decimal256Type>::is_compatible(data_type) => {
-                Self::Decimal256
+                leaf(LeafPlan::Decimal256, next_cache)
             }
-            A::Interval(IntervalUnit::YearMonth) => Self::IntervalYearMonth,
-            A::Interval(IntervalUnit::DayTime) => Self::IntervalDayTime,
-            A::Interval(IntervalUnit::MonthDayNano) => Self::IntervalMonthDayNano,
-            A::Binary => Self::Binary,
-            A::Utf8 => Self::Utf8,
-            A::LargeBinary => Self::LargeBinary,
-            A::LargeUtf8 => Self::LargeUtf8,
-            A::BinaryView => Self::BinaryView,
-            A::Utf8View => Self::Utf8View,
-            A::FixedSizeBinary(w) if usize::try_from(*w).is_ok() => Self::FixedSizeBinary(*w),
-            _ => Self::Complex,
+            A::Interval(IntervalUnit::YearMonth) => leaf(LeafPlan::IntervalYearMonth, next_cache),
+            A::Interval(IntervalUnit::DayTime) => leaf(LeafPlan::IntervalDayTime, next_cache),
+            A::Interval(IntervalUnit::MonthDayNano) => {
+                leaf(LeafPlan::IntervalMonthDayNano, next_cache)
+            }
+            A::Binary => leaf(LeafPlan::Binary, next_cache),
+            A::Utf8 => leaf(LeafPlan::Utf8, next_cache),
+            A::LargeBinary => leaf(LeafPlan::LargeBinary, next_cache),
+            A::LargeUtf8 => leaf(LeafPlan::LargeUtf8, next_cache),
+            A::BinaryView => leaf(LeafPlan::BinaryView, next_cache),
+            A::Utf8View => leaf(LeafPlan::Utf8View, next_cache),
+            A::FixedSizeBinary(w) if usize::try_from(*w).is_ok() => {
+                leaf(LeafPlan::FixedSizeBinary(*w), next_cache)
+            }
+            A::Struct(fields) => {
+                let children = fields
+                    .iter()
+                    .map(|f| Self::for_type_with_depth(f.data_type(), child_remaining, next_cache))
+                    .collect();
+                Self::Struct {
+                    fields: fields.clone(),
+                    children,
+                }
+            }
+            A::List(field) => Self::List {
+                field: Arc::clone(field),
+                large: false,
+                view: false,
+                child: Box::new(Self::for_type_with_depth(
+                    field.data_type(),
+                    child_remaining,
+                    next_cache,
+                )),
+            },
+            A::LargeList(field) => Self::List {
+                field: Arc::clone(field),
+                large: true,
+                view: false,
+                child: Box::new(Self::for_type_with_depth(
+                    field.data_type(),
+                    child_remaining,
+                    next_cache,
+                )),
+            },
+            A::ListView(field) => Self::List {
+                field: Arc::clone(field),
+                large: false,
+                view: true,
+                child: Box::new(Self::for_type_with_depth(
+                    field.data_type(),
+                    child_remaining,
+                    next_cache,
+                )),
+            },
+            A::LargeListView(field) => Self::List {
+                field: Arc::clone(field),
+                large: true,
+                view: true,
+                child: Box::new(Self::for_type_with_depth(
+                    field.data_type(),
+                    child_remaining,
+                    next_cache,
+                )),
+            },
+            A::FixedSizeList(field, size) if usize::try_from(*size).is_ok() => {
+                Self::FixedSizeList {
+                    field: Arc::clone(field),
+                    size: *size,
+                    child: Box::new(Self::for_type_with_depth(
+                        field.data_type(),
+                        child_remaining,
+                        next_cache,
+                    )),
+                }
+            }
+            A::Map(entries, sorted) => {
+                if let A::Struct(fields) = entries.data_type()
+                    && fields.len() == 2
+                    && let Ok(entry_remaining) = next_depth(child_remaining)
+                {
+                    let key = Self::for_type_with_depth(
+                        fields[0].data_type(),
+                        entry_remaining,
+                        next_cache,
+                    );
+                    let value = Self::for_type_with_depth(
+                        fields[1].data_type(),
+                        entry_remaining,
+                        next_cache,
+                    );
+                    Self::Map {
+                        entries: Arc::clone(entries),
+                        fields: fields.clone(),
+                        sorted: *sorted,
+                        key: Box::new(key),
+                        value: Box::new(value),
+                    }
+                } else {
+                    Self::Complex {
+                        remaining,
+                        cache_idx: Self::alloc_cache(next_cache),
+                    }
+                }
+            }
+            _ => Self::Complex {
+                remaining,
+                cache_idx: Self::alloc_cache(next_cache),
+            },
         }
     }
 }
 
-/// Converts a single top-level column using its pre-computed [`ColumnPlan`]
-/// and per-column [`SharedBufCache`], bypassing depth checks, compatibility
-/// checks, and `DataType::clone` on flat columns.
+/// Converts a single column (flat or nested) using its pre-computed
+/// [`ColumnPlan`] and per-leaf [`SharedBufCache`] slice, bypassing depth
+/// checks, compatibility checks, and `DataType::clone` on non-parameterized
+/// primitives.
 #[inline]
 fn convert_planned<const TRUSTED: bool>(
-    plan: ColumnPlan,
+    plan: &ColumnPlan,
     column: IrColumn,
     data_type: &A,
     dict_cache: &mut DictionaryCache,
-    buf_cache: &mut SharedBufCache,
+    buf_caches: &mut [SharedBufCache],
 ) -> Result<ArrayRef> {
-    if plan == ColumnPlan::Complex {
-        return convert::<TRUSTED>(
+    match plan {
+        ColumnPlan::Complex {
+            remaining,
+            cache_idx,
+        } => convert::<TRUSTED>(
             column,
             data_type,
-            MAX_TYPE_DEPTH,
+            *remaining,
             dict_cache,
-            Some(buf_cache),
-        );
+            buf_caches.get_mut(*cache_idx),
+        ),
+        ColumnPlan::Leaf { plan, cache_idx } => convert_leaf_planned::<TRUSTED>(
+            *plan,
+            column,
+            data_type,
+            buf_caches.get_mut(*cache_idx),
+        ),
+        ColumnPlan::Struct { fields, children } => {
+            let (data, offset, len, nulls) = column.into_parts();
+            let C::Struct(ir_children) = data else {
+                return Err(invalid());
+            };
+            if ir_children.len() != children.len() {
+                return Err(invalid());
+            }
+            let nulls = nulls.map(|n| validity::<TRUSTED>(n, None));
+            let mut out = Vec::with_capacity(ir_children.len());
+            for ((child_col, child_plan), field) in
+                ir_children.into_iter().zip(children).zip(fields.iter())
+            {
+                out.push(convert_planned::<TRUSTED>(
+                    child_plan,
+                    child_col.slice(offset, len)?,
+                    field.data_type(),
+                    dict_cache,
+                    buf_caches,
+                )?);
+            }
+            Ok(Arc::new(build_struct::<TRUSTED>(fields, out, nulls, len)?))
+        }
+        ColumnPlan::List {
+            field,
+            large,
+            view,
+            child,
+        } => {
+            let (data, offset, len, nulls) = column.into_parts();
+            let nulls = nulls.map(|n| validity::<TRUSTED>(n, None));
+            match (*large, *view, data) {
+                (
+                    false,
+                    false,
+                    C::List {
+                        offsets: Offsets::I32(o),
+                        sizes: None,
+                        child: ir_child,
+                    },
+                ) => {
+                    let values = convert_planned::<TRUSTED>(
+                        child,
+                        *ir_child,
+                        field.data_type(),
+                        dict_cache,
+                        buf_caches,
+                    )?;
+                    build_list::<TRUSTED, i32>(field, o, None, values, offset, len, nulls)
+                }
+                (
+                    true,
+                    false,
+                    C::List {
+                        offsets: Offsets::I64(o),
+                        sizes: None,
+                        child: ir_child,
+                    },
+                ) => {
+                    let values = convert_planned::<TRUSTED>(
+                        child,
+                        *ir_child,
+                        field.data_type(),
+                        dict_cache,
+                        buf_caches,
+                    )?;
+                    build_list::<TRUSTED, i64>(field, o, None, values, offset, len, nulls)
+                }
+                (
+                    false,
+                    true,
+                    C::List {
+                        offsets: Offsets::I32(o),
+                        sizes: Some(Offsets::I32(s)),
+                        child: ir_child,
+                    },
+                ) => {
+                    let values = convert_planned::<TRUSTED>(
+                        child,
+                        *ir_child,
+                        field.data_type(),
+                        dict_cache,
+                        buf_caches,
+                    )?;
+                    build_list::<TRUSTED, i32>(field, o, Some(s), values, offset, len, nulls)
+                }
+                (
+                    true,
+                    true,
+                    C::List {
+                        offsets: Offsets::I64(o),
+                        sizes: Some(Offsets::I64(s)),
+                        child: ir_child,
+                    },
+                ) => {
+                    let values = convert_planned::<TRUSTED>(
+                        child,
+                        *ir_child,
+                        field.data_type(),
+                        dict_cache,
+                        buf_caches,
+                    )?;
+                    build_list::<TRUSTED, i64>(field, o, Some(s), values, offset, len, nulls)
+                }
+                _ => Err(invalid()),
+            }
+        }
+        ColumnPlan::FixedSizeList { field, size, child } => {
+            let (data, offset, len, nulls) = column.into_parts();
+            let C::FixedSizeList {
+                size: ir_size,
+                child: ir_child,
+            } = data
+            else {
+                return Err(invalid());
+            };
+            if usize::try_from(*size) != Ok(ir_size) {
+                return Err(invalid());
+            }
+            let nulls = nulls.map(|n| validity::<TRUSTED>(n, None));
+            let child_offset = offset.checked_mul(ir_size).ok_or_else(invalid)?;
+            let child_len = len.checked_mul(ir_size).ok_or_else(invalid)?;
+            let values = convert_planned::<TRUSTED>(
+                child,
+                ir_child.slice(child_offset, child_len)?,
+                field.data_type(),
+                dict_cache,
+                buf_caches,
+            )?;
+            build_fixed_size_list::<TRUSTED>(field, *size, values, nulls, len)
+        }
+        ColumnPlan::Map {
+            entries,
+            fields,
+            sorted,
+            key,
+            value,
+        } => {
+            let (data, offset, len, nulls) = column.into_parts();
+            let C::List {
+                offsets: Offsets::I32(o),
+                sizes: None,
+                child,
+            } = data
+            else {
+                return Err(invalid());
+            };
+            let nulls = nulls.map(|n| validity::<TRUSTED>(n, None));
+            let offsets = self::offsets::<TRUSTED, i32>(o, offset, len, None)?;
+            let (child_data, child_offset, child_len, child_nulls) = child.into_parts();
+            let C::Struct(mut entry_children) = child_data else {
+                return Err(invalid());
+            };
+            if entry_children.len() != 2 {
+                return Err(invalid());
+            }
+            let val_col = entry_children.pop().ok_or_else(invalid)?;
+            let key_col = entry_children.pop().ok_or_else(invalid)?;
+            let keys = convert_planned::<TRUSTED>(
+                key,
+                key_col.slice(child_offset, child_len)?,
+                fields[0].data_type(),
+                dict_cache,
+                buf_caches,
+            )?;
+            let vals = convert_planned::<TRUSTED>(
+                value,
+                val_col.slice(child_offset, child_len)?,
+                fields[1].data_type(),
+                dict_cache,
+                buf_caches,
+            )?;
+            let child_nulls = child_nulls.map(|n| validity::<TRUSTED>(n, None));
+            let entries_struct =
+                build_struct::<TRUSTED>(fields, vec![keys, vals], child_nulls, child_len)?;
+            build_map::<TRUSTED>(entries, *sorted, offsets, entries_struct, nulls)
+        }
     }
+}
 
+#[inline]
+fn convert_leaf_planned<const TRUSTED: bool>(
+    plan: LeafPlan,
+    column: IrColumn,
+    data_type: &A,
+    buf_cache: Option<&mut SharedBufCache>,
+) -> Result<ArrayRef> {
     let (data, offset, len, nulls) = column.into_parts();
     let nulls = nulls.map(|n| validity::<TRUSTED>(n, None));
 
@@ -622,7 +1070,7 @@ fn convert_planned<const TRUSTED: bool>(
         };
         ($t:ty, param = $v:expr) => {{
             let array = primitive_unchecked_type::<TRUSTED, $t>(
-                scalar_cached($v, offset, len, Some(buf_cache))?,
+                scalar_cached($v, offset, len, buf_cache)?,
                 len,
                 nulls,
             )?;
@@ -646,7 +1094,7 @@ fn convert_planned<const TRUSTED: bool>(
         }};
         ($t:ty, $v:expr) => {
             Arc::new(primitive_unchecked_type::<TRUSTED, $t>(
-                scalar_cached($v, offset, len, Some(buf_cache))?,
+                scalar_cached($v, offset, len, buf_cache)?,
                 len,
                 nulls,
             )?)
@@ -654,9 +1102,9 @@ fn convert_planned<const TRUSTED: bool>(
     }
 
     let array: ArrayRef = match (plan, data) {
-        (ColumnPlan::Null, C::Null) => Arc::new(NullArray::new(len)),
-        (ColumnPlan::Boolean, C::Boolean(values)) => {
-            let values = BooleanBuffer::new(buffer_cached(values, Some(buf_cache)), offset, len);
+        (LeafPlan::Null, C::Null) => Arc::new(NullArray::new(len)),
+        (LeafPlan::Boolean, C::Boolean(values)) => {
+            let values = BooleanBuffer::new(buffer_cached(values, buf_cache), offset, len);
             let array = if TRUSTED {
                 debug_assert!(nulls.as_ref().is_none_or(|n| n.len() == len));
                 // SAFETY: value and validity windows have the same length.
@@ -666,57 +1114,57 @@ fn convert_planned<const TRUSTED: bool>(
             };
             Arc::new(array)
         }
-        (ColumnPlan::Int8, C::Int8(v)) => flat_prim!(Int8Type, v),
-        (ColumnPlan::Int16, C::Int16(v)) => flat_prim!(Int16Type, v),
-        (ColumnPlan::Int32, C::Int32(v)) => flat_prim!(Int32Type, v),
-        (ColumnPlan::Int64, C::Int64(v)) => flat_prim!(Int64Type, v),
-        (ColumnPlan::UInt8, C::UInt8(v)) => flat_prim!(UInt8Type, v),
-        (ColumnPlan::UInt16, C::UInt16(v)) => flat_prim!(UInt16Type, v),
-        (ColumnPlan::UInt32, C::UInt32(v)) => flat_prim!(UInt32Type, v),
-        (ColumnPlan::UInt64, C::UInt64(v)) => flat_prim!(UInt64Type, v),
-        (ColumnPlan::Float16, C::Float16(v)) => {
-            flat_prim!(Float16Type, buffer = buffer_cached(v, Some(buf_cache)))
+        (LeafPlan::Int8, C::Int8(v)) => flat_prim!(Int8Type, v),
+        (LeafPlan::Int16, C::Int16(v)) => flat_prim!(Int16Type, v),
+        (LeafPlan::Int32, C::Int32(v)) => flat_prim!(Int32Type, v),
+        (LeafPlan::Int64, C::Int64(v)) => flat_prim!(Int64Type, v),
+        (LeafPlan::UInt8, C::UInt8(v)) => flat_prim!(UInt8Type, v),
+        (LeafPlan::UInt16, C::UInt16(v)) => flat_prim!(UInt16Type, v),
+        (LeafPlan::UInt32, C::UInt32(v)) => flat_prim!(UInt32Type, v),
+        (LeafPlan::UInt64, C::UInt64(v)) => flat_prim!(UInt64Type, v),
+        (LeafPlan::Float16, C::Float16(v)) => {
+            flat_prim!(Float16Type, buffer = buffer_cached(v, buf_cache))
         }
-        (ColumnPlan::Float32, C::Float32(v)) => flat_prim!(Float32Type, v),
-        (ColumnPlan::Float64, C::Float64(v)) => flat_prim!(Float64Type, v),
-        (ColumnPlan::Date32, C::Int32(v)) => flat_prim!(Date32Type, v),
-        (ColumnPlan::Date64, C::Int64(v)) => flat_prim!(Date64Type, v),
-        (ColumnPlan::Time32Second, C::Int32(v)) => flat_prim!(Time32SecondType, v),
-        (ColumnPlan::Time32Millisecond, C::Int32(v)) => flat_prim!(Time32MillisecondType, v),
-        (ColumnPlan::Time64Microsecond, C::Int64(v)) => flat_prim!(Time64MicrosecondType, v),
-        (ColumnPlan::Time64Nanosecond, C::Int64(v)) => flat_prim!(Time64NanosecondType, v),
-        (ColumnPlan::DurationSecond, C::Int64(v)) => flat_prim!(DurationSecondType, v),
-        (ColumnPlan::DurationMillisecond, C::Int64(v)) => flat_prim!(DurationMillisecondType, v),
-        (ColumnPlan::DurationMicrosecond, C::Int64(v)) => flat_prim!(DurationMicrosecondType, v),
-        (ColumnPlan::DurationNanosecond, C::Int64(v)) => flat_prim!(DurationNanosecondType, v),
-        (ColumnPlan::TimestampSecond { has_tz: false }, C::Int64(v)) => {
+        (LeafPlan::Float32, C::Float32(v)) => flat_prim!(Float32Type, v),
+        (LeafPlan::Float64, C::Float64(v)) => flat_prim!(Float64Type, v),
+        (LeafPlan::Date32, C::Int32(v)) => flat_prim!(Date32Type, v),
+        (LeafPlan::Date64, C::Int64(v)) => flat_prim!(Date64Type, v),
+        (LeafPlan::Time32Second, C::Int32(v)) => flat_prim!(Time32SecondType, v),
+        (LeafPlan::Time32Millisecond, C::Int32(v)) => flat_prim!(Time32MillisecondType, v),
+        (LeafPlan::Time64Microsecond, C::Int64(v)) => flat_prim!(Time64MicrosecondType, v),
+        (LeafPlan::Time64Nanosecond, C::Int64(v)) => flat_prim!(Time64NanosecondType, v),
+        (LeafPlan::DurationSecond, C::Int64(v)) => flat_prim!(DurationSecondType, v),
+        (LeafPlan::DurationMillisecond, C::Int64(v)) => flat_prim!(DurationMillisecondType, v),
+        (LeafPlan::DurationMicrosecond, C::Int64(v)) => flat_prim!(DurationMicrosecondType, v),
+        (LeafPlan::DurationNanosecond, C::Int64(v)) => flat_prim!(DurationNanosecondType, v),
+        (LeafPlan::TimestampSecond { has_tz: false }, C::Int64(v)) => {
             flat_prim!(TimestampSecondType, v)
         }
-        (ColumnPlan::TimestampSecond { has_tz: true }, C::Int64(v)) => {
+        (LeafPlan::TimestampSecond { has_tz: true }, C::Int64(v)) => {
             flat_prim!(TimestampSecondType, param = v)
         }
-        (ColumnPlan::TimestampMillisecond { has_tz: false }, C::Int64(v)) => {
+        (LeafPlan::TimestampMillisecond { has_tz: false }, C::Int64(v)) => {
             flat_prim!(TimestampMillisecondType, v)
         }
-        (ColumnPlan::TimestampMillisecond { has_tz: true }, C::Int64(v)) => {
+        (LeafPlan::TimestampMillisecond { has_tz: true }, C::Int64(v)) => {
             flat_prim!(TimestampMillisecondType, param = v)
         }
-        (ColumnPlan::TimestampMicrosecond { has_tz: false }, C::Int64(v)) => {
+        (LeafPlan::TimestampMicrosecond { has_tz: false }, C::Int64(v)) => {
             flat_prim!(TimestampMicrosecondType, v)
         }
-        (ColumnPlan::TimestampMicrosecond { has_tz: true }, C::Int64(v)) => {
+        (LeafPlan::TimestampMicrosecond { has_tz: true }, C::Int64(v)) => {
             flat_prim!(TimestampMicrosecondType, param = v)
         }
-        (ColumnPlan::TimestampNanosecond { has_tz: false }, C::Int64(v)) => {
+        (LeafPlan::TimestampNanosecond { has_tz: false }, C::Int64(v)) => {
             flat_prim!(TimestampNanosecondType, v)
         }
-        (ColumnPlan::TimestampNanosecond { has_tz: true }, C::Int64(v)) => {
+        (LeafPlan::TimestampNanosecond { has_tz: true }, C::Int64(v)) => {
             flat_prim!(TimestampNanosecondType, param = v)
         }
-        (ColumnPlan::Decimal32, C::Int32(v)) => flat_prim!(Decimal32Type, param = v),
-        (ColumnPlan::Decimal64, C::Int64(v)) => flat_prim!(Decimal64Type, param = v),
-        (ColumnPlan::Decimal128, C::Decimal128(v)) => flat_prim!(Decimal128Type, param = v),
-        (ColumnPlan::Decimal256, C::Decimal256(v)) => {
+        (LeafPlan::Decimal32, C::Int32(v)) => flat_prim!(Decimal32Type, param = v),
+        (LeafPlan::Decimal64, C::Int64(v)) => flat_prim!(Decimal64Type, param = v),
+        (LeafPlan::Decimal128, C::Decimal128(v)) => flat_prim!(Decimal128Type, param = v),
+        (LeafPlan::Decimal256, C::Decimal256(v)) => {
             const {
                 assert!(size_of::<Int256>() == size_of::<i256>());
                 assert!(align_of::<Int256>() == align_of::<i256>());
@@ -725,11 +1173,11 @@ fn convert_planned<const TRUSTED: bool>(
             }
             flat_prim!(
                 Decimal256Type,
-                param_buffer = layout_buffer_cached(v, Some(buf_cache))
+                param_buffer = layout_buffer_cached(v, buf_cache)
             )
         }
-        (ColumnPlan::IntervalYearMonth, C::YearMonth(v)) => flat_prim!(IntervalYearMonthType, v),
-        (ColumnPlan::IntervalDayTime, C::DayTime(v)) => {
+        (LeafPlan::IntervalYearMonth, C::YearMonth(v)) => flat_prim!(IntervalYearMonthType, v),
+        (LeafPlan::IntervalDayTime, C::DayTime(v)) => {
             const {
                 assert!(size_of::<DayTime>() == size_of::<IntervalDayTime>());
                 assert!(align_of::<DayTime>() == align_of::<IntervalDayTime>());
@@ -740,10 +1188,10 @@ fn convert_planned<const TRUSTED: bool>(
             }
             flat_prim!(
                 IntervalDayTimeType,
-                buffer = layout_buffer_cached(v, Some(buf_cache))
+                buffer = layout_buffer_cached(v, buf_cache)
             )
         }
-        (ColumnPlan::IntervalMonthDayNano, C::MonthDayNano(v)) => {
+        (LeafPlan::IntervalMonthDayNano, C::MonthDayNano(v)) => {
             const {
                 assert!(size_of::<MonthDayNano>() == size_of::<IntervalMonthDayNano>());
                 assert!(align_of::<MonthDayNano>() == align_of::<IntervalMonthDayNano>());
@@ -758,91 +1206,62 @@ fn convert_planned<const TRUSTED: bool>(
             }
             flat_prim!(
                 IntervalMonthDayNanoType,
-                buffer = layout_buffer_cached(v, Some(buf_cache))
+                buffer = layout_buffer_cached(v, buf_cache)
             )
         }
         (
-            ColumnPlan::Binary,
+            LeafPlan::Binary,
             C::Binary {
                 offsets: Offsets::I32(o),
                 values,
             },
         ) => {
-            return byte_array::<TRUSTED, BinaryType>(
-                o,
-                values,
-                offset,
-                len,
-                nulls,
-                Some(buf_cache),
-            );
+            return byte_array::<TRUSTED, BinaryType>(o, values, offset, len, nulls, buf_cache);
         }
         (
-            ColumnPlan::Utf8,
+            LeafPlan::Utf8,
             C::Binary {
                 offsets: Offsets::I32(o),
                 values,
             },
         ) => {
-            return byte_array::<TRUSTED, Utf8Type>(o, values, offset, len, nulls, Some(buf_cache));
+            return byte_array::<TRUSTED, Utf8Type>(o, values, offset, len, nulls, buf_cache);
         }
         (
-            ColumnPlan::LargeBinary,
+            LeafPlan::LargeBinary,
             C::Binary {
                 offsets: Offsets::I64(o),
                 values,
             },
         ) => {
             return byte_array::<TRUSTED, LargeBinaryType>(
-                o,
-                values,
-                offset,
-                len,
-                nulls,
-                Some(buf_cache),
+                o, values, offset, len, nulls, buf_cache,
             );
         }
         (
-            ColumnPlan::LargeUtf8,
+            LeafPlan::LargeUtf8,
             C::Binary {
                 offsets: Offsets::I64(o),
                 values,
             },
         ) => {
-            return byte_array::<TRUSTED, LargeUtf8Type>(
-                o,
-                values,
-                offset,
-                len,
-                nulls,
-                Some(buf_cache),
-            );
+            return byte_array::<TRUSTED, LargeUtf8Type>(o, values, offset, len, nulls, buf_cache);
         }
-        (ColumnPlan::BinaryView, C::View { views, buffers }) => {
+        (LeafPlan::BinaryView, C::View { views, buffers }) => {
             return view_array::<TRUSTED, BinaryViewType>(
-                views,
-                buffers,
-                offset,
-                len,
-                nulls,
-                Some(buf_cache),
+                views, buffers, offset, len, nulls, buf_cache,
             );
         }
-        (ColumnPlan::Utf8View, C::View { views, buffers }) => {
+        (LeafPlan::Utf8View, C::View { views, buffers }) => {
             return view_array::<TRUSTED, StringViewType>(
-                views,
-                buffers,
-                offset,
-                len,
-                nulls,
-                Some(buf_cache),
+                views, buffers, offset, len, nulls, buf_cache,
             );
         }
-        (ColumnPlan::FixedSizeBinary(w), C::FixedSizeBinary { width, values })
+        (LeafPlan::FixedSizeBinary(w), C::FixedSizeBinary { width, values })
             if usize::try_from(w) == Ok(width) =>
         {
-            let values = buffer_cached(values, Some(buf_cache))
-                .slice_with_length(offset * width, len * width);
+            let values =
+                buffer_cached(values, buf_cache).slice_with_length(offset * width, len * width);
             let array = if TRUSTED {
                 debug_assert!(
                     FixedSizeBinaryArray::try_new_with_len(w, values.clone(), nulls.clone(), len)
@@ -1098,28 +1517,7 @@ fn convert<const TRUSTED: bool>(
                 cache,
                 None,
             )?;
-            let array = if TRUSTED && (field.is_nullable() || child.logical_null_count() == 0) {
-                debug_assert!(
-                    FixedSizeListArray::try_new_with_length(
-                        Arc::clone(field),
-                        *n,
-                        Arc::clone(&child),
-                        nulls.clone(),
-                        len
-                    )
-                    .is_ok()
-                );
-                // SAFETY: assembly checked every list size, inserting valid
-                // default elements where padding a non-nullable child; the
-                // check above excludes unmasked logical nulls.
-                unsafe {
-                    FixedSizeListArray::new_unchecked(Arc::clone(field), *n, child, nulls, len)
-                }
-            } else {
-                FixedSizeListArray::try_new_with_length(Arc::clone(field), *n, child, nulls, len)
-                    .map_err(arrow_error)?
-            };
-            Arc::new(array)
+            return build_fixed_size_list::<TRUSTED>(field, *n, child, nulls, len);
         }
         (A::Struct(fields), C::Struct(children)) if fields.len() == children.len() => {
             let mut out = Vec::with_capacity(children.len());
@@ -1132,33 +1530,7 @@ fn convert<const TRUSTED: bool>(
                     None,
                 )?);
             }
-            let children = out;
-            let array = if TRUSTED
-                && fields
-                    .iter()
-                    .zip(&children)
-                    .all(|(field, child)| field.is_nullable() || child.logical_null_count() == 0)
-            {
-                debug_assert!(
-                    StructArray::try_new_with_length(
-                        fields.clone(),
-                        children.clone(),
-                        nulls.clone(),
-                        len
-                    )
-                    .is_ok()
-                );
-                // SAFETY: assembly checks child lengths and supplies required
-                // child defaults at slots masked by a null ancestor;
-                // required fields have no logical nulls.
-                unsafe {
-                    StructArray::new_unchecked_with_length(fields.clone(), children, nulls, len)
-                }
-            } else {
-                StructArray::try_new_with_length(fields.clone(), children, nulls, len)
-                    .map_err(arrow_error)?
-            };
-            Arc::new(array)
+            Arc::new(build_struct::<TRUSTED>(fields, out, nulls, len)?)
         }
         (
             A::Map(field, sorted),
@@ -1175,30 +1547,7 @@ fn convert<const TRUSTED: bool>(
                 .downcast_ref::<StructArray>()
                 .ok_or_else(invalid)?
                 .clone();
-            let array = if TRUSTED
-                && !field.is_nullable()
-                && entries.fields().first().is_some_and(|f| !f.is_nullable())
-            {
-                debug_assert!(
-                    MapArray::try_new(
-                        Arc::clone(field),
-                        offsets.clone(),
-                        entries.clone(),
-                        nulls.clone(),
-                        *sorted
-                    )
-                    .is_ok()
-                );
-                // SAFETY: assembly validates entry lengths and rejects null
-                // keys; neither the entries field nor key field is nullable.
-                unsafe {
-                    MapArray::new_unchecked(Arc::clone(field), offsets, entries, nulls, *sorted)
-                }
-            } else {
-                MapArray::try_new(Arc::clone(field), offsets, entries, nulls, *sorted)
-                    .map_err(arrow_error)?
-            };
-            Arc::new(array)
+            return build_map::<TRUSTED>(field, *sorted, offsets, entries, nulls);
         }
         (A::Dictionary(kt, vt), C::Dictionary { keys, values }) => {
             let values = cache.values::<TRUSTED>(values, vt, remaining)?;
@@ -1313,25 +1662,17 @@ fn batch_with_plans<const TRUSTED: bool>(
     buf_caches: &mut [SharedBufCache],
 ) -> Result<RecordBatch> {
     let (_, columns, row_count) = batch.into_parts();
-    if columns.len() != schema.fields().len()
-        || columns.len() != plans.len()
-        || columns.len() != buf_caches.len()
-    {
+    if columns.len() != schema.fields().len() || columns.len() != plans.len() {
         return Err(invalid());
     }
     let mut arrays = Vec::with_capacity(columns.len());
-    for (((column, field), &plan), buf_cache) in columns
-        .into_iter()
-        .zip(schema.fields())
-        .zip(plans)
-        .zip(buf_caches)
-    {
+    for ((column, field), plan) in columns.into_iter().zip(schema.fields()).zip(plans) {
         arrays.push(convert_planned::<TRUSTED>(
             plan,
             column,
             field.data_type(),
             dict_cache,
-            buf_cache,
+            buf_caches,
         )?);
     }
     finish_record_batch::<TRUSTED>(schema, arrays, row_count)
