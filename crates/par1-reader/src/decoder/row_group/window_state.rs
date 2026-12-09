@@ -347,56 +347,6 @@ impl RowGroupDecoder {
         self.orig_rg_cursor += lead;
     }
 
-    /// Avoids planning/assembling rejected rows in nested payloads. Flat
-    /// payload decoders already take the selection directly.
-    fn trim_nested_payload_window(&mut self, win: &mut RowWindow) {
-        if win.sel.is_all()
-            || self.active_filters.is_none()
-            || !self.columns[..self.output_columns]
-                .iter()
-                .zip(&win.columns)
-                .any(|(col, win_col)| {
-                    col.usage.is_output_only() && col.nested.is_some() && win_col.is_undecoded()
-                })
-        {
-            return;
-        }
-        let Some(bounds) = win.sel.selected_bounds() else {
-            return;
-        };
-        // Require substantial savings per split. Index hints must not turn a
-        // scattered mask into many tiny nested plans and output batches.
-        // Base this on the original window cap, not on each shrinking tail.
-        let min_gap = self.window_rows.div_ceil(8);
-        let trackers = &self.payload_page_trackers;
-        let split_at = if trackers.iter().any(|t| t.nested_min_page_rows.is_some()) {
-            win.sel.find_page_skipping_gap(|gap| {
-                if gap.len() < min_gap {
-                    return false;
-                }
-                let gap = win.rg_start + gap.start..win.rg_start + gap.end;
-                trackers.iter().any(|t| t.nested_page_fits(&gap))
-            })
-        } else {
-            None
-        };
-        // Offsets only identify a profitable split in a gap already proven
-        // empty by the predicate. Readers advance using actual decoded rows.
-        let start = if bounds.start >= min_gap {
-            bounds.start
-        } else {
-            0
-        };
-        let end = split_at.unwrap_or_else(|| {
-            if win.sel.len() - bounds.end >= min_gap {
-                bounds.end
-            } else {
-                win.sel.len()
-            }
-        });
-        self.trim_payload_window(win, start..end);
-    }
-
     /// Produces the next non-empty [`IrBatch`] (coalescing small surviving
     /// windows up to `self.batch_size`), or `Ok(None)` when the row group or
     /// `limit_remaining` is exhausted.
@@ -493,7 +443,6 @@ impl RowGroupDecoder {
                 if self.dynamic {
                     self.truncate_terminal_payload_window(&mut win);
                 }
-                self.trim_nested_payload_window(&mut win);
                 self.ensure_output_columns_decoded(&mut win)?;
             }
 

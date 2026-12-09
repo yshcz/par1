@@ -234,7 +234,6 @@ pub(crate) struct HandoffStats {
 #[derive(Debug)]
 pub(super) struct PayloadPageTracker {
     oi: ValidatedOffsetIndex,
-    pub(super) nested_min_page_rows: Option<usize>,
     highest_evaluated: Option<usize>,
     pub(super) evaluated_pages: usize,
     highest_touched: Option<usize>,
@@ -242,27 +241,14 @@ pub(super) struct PayloadPageTracker {
 }
 
 impl PayloadPageTracker {
-    pub(super) fn new(oi: ValidatedOffsetIndex, nested_output: bool) -> Self {
-        let nested_min_page_rows = if nested_output {
-            oi.pages.iter().map(|page| page.row_count).min()
-        } else {
-            None
-        };
+    pub(super) fn new(oi: ValidatedOffsetIndex) -> Self {
         Self {
             oi,
-            nested_min_page_rows,
             highest_evaluated: None,
             evaluated_pages: 0,
             highest_touched: None,
             touched_pages: 0,
         }
-    }
-
-    pub(super) fn nested_page_fits(&self, gap: &Range<usize>) -> bool {
-        if self.nested_min_page_rows.is_none_or(|min| gap.len() < min) {
-            return false;
-        }
-        self.oi.has_page_within(gap)
     }
 
     pub(super) fn reset(&mut self) {

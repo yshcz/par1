@@ -124,8 +124,9 @@ impl RowGroupDecoder {
     /// Whether the output columns of a filtered window can be deferred and
     /// read once across consecutive windows: dynamic filters are active, there
     /// is no `OFFSET`/`LIMIT` that could cut mid-span, every output column is
-    /// flat, and at least one output column is output-only so joining
-    /// amortizes undecoded output reads across windows.
+    /// either flat or an output-only nested column (which decodes selectively
+    /// over the joined selection), and at least one output column is
+    /// output-only so joining amortizes undecoded output reads across windows.
     fn joins_filtered_windows(&self) -> bool {
         self.dynamic
             && self.active_filters.is_some()
@@ -134,7 +135,7 @@ impl RowGroupDecoder {
             && self.limit_remaining.is_none()
             && self.columns[..self.output_columns]
                 .iter()
-                .all(|c| c.nested.is_none())
+                .all(|c| c.nested.is_none() || c.usage.is_output_only())
             && self.columns[..self.output_columns]
                 .iter()
                 .any(|c| c.usage.is_output_only())

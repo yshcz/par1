@@ -3199,3 +3199,154 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
     let total_rows: usize = got.iter().map(RecordBatch::num_rows).sum();
     assert!(total_rows > 0, "RG 0 and RG 2 must emit matching rows");
 }
+
+#[test]
+fn join_following_windows_coalesces_sparse_nested_outputs_and_respects_budget() {
+    use arrow_array::ListArray;
+    use arrow_buffer::OffsetBuffer;
+
+    let rows = 2_000usize;
+    let hits: [usize; 10] = [5, 290, 510, 770, 1020, 1280, 1510, 1790, 1950, 1995];
+
+    let k: ArrayRef = Arc::new(Int32Array::from_iter_values((0..rows).map(|i| {
+        if hits.contains(&i) {
+            42
+        } else {
+            i as i32 + 100
+        }
+    })));
+    let struct_fields = Fields::from(vec![
+        Field::new("a", DataType::Int32, true),
+        Field::new("label", DataType::Utf8, true),
+    ]);
+    let sa: ArrayRef = Arc::new(Int32Array::from_iter(
+        (0..rows).map(|i| if i % 13 == 0 { None } else { Some(i as i32) }),
+    ));
+    let sl: ArrayRef =
+        Arc::new(StringArray::from_iter((0..rows).map(|i| {
+            Some(format!("struct_payload_row_{i:04}_beyond_inline"))
+        })));
+    let s_col: ArrayRef = Arc::new(StructArray::new(struct_fields, vec![sa, sl], None));
+
+    let item_field = Arc::new(Field::new("item", DataType::Utf8, true));
+    let mut offsets = vec![0i32];
+    let mut vals: Vec<Option<String>> = Vec::new();
+    for i in 0..rows {
+        let count = (i % 4) + 1;
+        for j in 0..count {
+            vals.push(Some(format!("list_entry_{i:04}_{j}_long_value")));
+        }
+        offsets.push(vals.len() as i32);
+    }
+    let l_col: ArrayRef = Arc::new(ListArray::new(
+        item_field,
+        OffsetBuffer::new(offsets.into()),
+        Arc::new(StringArray::from(vals)),
+        None,
+    ));
+
+    let batch = RecordBatch::try_from_iter([("k", k), ("s", s_col), ("l", l_col)]).unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows))
+        .set_data_page_row_count_limit(128)
+        .build();
+    let file = write_par1_rgs(&[batch], props);
+    let mut open = OpenConfig::default();
+    open.schema.force_view_types = true;
+    let meta = ReaderMetadata::open(&file, open).unwrap();
+
+    let pred = Filter::Column {
+        target: ColumnTarget::Name("k".into()),
+        predicate: ColumnPredicate::Eq(ScalarValue::Int32(42)),
+        null_allowed: false,
+    };
+
+    // 1. Both FilterOnly (k not projected) and FilterAndOutput (k projected)
+    //    coalesce all 10 sparse hits across the 2000-row RG into a single batch.
+    for (label, proj) in [
+        ("output_only_nested", Projection::names(["s", "l"])),
+        (
+            "flat_filter_plus_nested",
+            Projection::names(["k", "s", "l"]),
+        ),
+    ] {
+        let expected = evaluate_file(
+            &file,
+            &meta,
+            &ReferenceQuery {
+                projection: proj.clone(),
+                filters: vec![pred.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let src = RecordingSource::new(file.clone(), IoHints::LOCAL);
+        let mut dec = FileDecoderBuilder::new(meta.clone())
+            .with_projection(proj)
+            .with_filter(pred.clone())
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_batch_size(256)
+            .with_fetch_policy(FetchPolicy::RowGroup)
+            .build()
+            .unwrap();
+        let (got, _) = drive_batches(&mut dec, &src);
+        assert_batches_eq_exact(&got, &expected.batches, label);
+        assert_eq!(
+            got.len(),
+            1,
+            "{label}: sparse multi-window RG should coalesce into 1 batch"
+        );
+        assert_eq!(got[0].num_rows(), hits.len());
+    }
+
+    // 2. Small batch_size caps survivors per batch without losing rows.
+    let expected_all = evaluate_file(
+        &file,
+        &meta,
+        &ReferenceQuery {
+            projection: Projection::names(["s", "l"]),
+            filters: vec![pred.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let src = RecordingSource::new(file.clone(), IoHints::LOCAL);
+    let mut dec = FileDecoderBuilder::new(meta.clone())
+        .with_projection(Projection::names(["s", "l"]))
+        .with_filter(pred.clone())
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_batch_size(4)
+        .with_fetch_policy(FetchPolicy::RowGroup)
+        .build()
+        .unwrap();
+    let (got, _) = drive_batches(&mut dec, &src);
+    assert_batches_eq_exact(&got, &expected_all.batches, "capped batch_size=4");
+    assert!(got.iter().all(|b| b.num_rows() <= 4));
+
+    // 3. OFFSET + LIMIT remains exact when nested outputs are present.
+    let expected_slice = evaluate_file(
+        &file,
+        &meta,
+        &ReferenceQuery {
+            projection: Projection::names(["s", "l"]),
+            filters: vec![pred.clone()],
+            offset: 2,
+            limit: Some(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let src = RecordingSource::new(file, IoHints::LOCAL);
+    let mut dec = FileDecoderBuilder::new(meta)
+        .with_projection(Projection::names(["s", "l"]))
+        .with_filter(pred)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_batch_size(256)
+        .with_offset(2)
+        .with_limit(5)
+        .with_fetch_policy(FetchPolicy::RowGroup)
+        .build()
+        .unwrap();
+    let (got_slice, _) = drive_batches(&mut dec, &src);
+    assert_batches_eq_exact(&got_slice, &expected_slice.batches, "offset+limit nested");
+}
