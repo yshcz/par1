@@ -766,6 +766,44 @@ impl NestedLeafDecoder {
         self.guard(|inner| inner.extend_uncompacted(rows, limit))
     }
 
+    /// Prepares the leaf for a selective read spanning `window_rows` rows with
+    /// `selected_rows` active rows.
+    pub(crate) fn begin_selected(
+        &mut self,
+        compact_views: bool,
+        selected_rows: usize,
+        window_rows: usize,
+    ) {
+        self.inner
+            .begin_selected(compact_views, selected_rows, window_rows);
+    }
+
+    /// Extends lookahead levels during a selective read, starting with smaller
+    /// level blocks when `sparse` is set.
+    pub(crate) fn extend_selected(
+        &mut self,
+        rows: usize,
+        limit: Limit,
+        sparse: bool,
+    ) -> Result<bool> {
+        self.guard(|inner| inner.extend_selected(rows, limit, sparse))
+    }
+
+    /// Commits the next `rows` surviving rows into the current selective batch.
+    pub(crate) fn take_selected(&mut self, rows: usize) -> Result<usize> {
+        self.guard(|inner| inner.take_selected(rows))
+    }
+
+    /// Estimated retained bytes accumulated in the current selective batch.
+    pub(crate) fn selected_bytes(&self) -> u64 {
+        self.inner.selected_bytes()
+    }
+
+    /// Finalizes the current selective batch into `out`.
+    pub(crate) fn finish_selected(&mut self, out: &mut LeafBatch) -> Result<()> {
+        self.guard(|inner| inner.finish_selected(out))
+    }
+
     /// Compacts consumed levels and row ends out of the lookahead buffer.
     pub(crate) fn compact_ahead(&mut self) {
         self.inner.compact_ahead();

@@ -362,12 +362,16 @@ impl RowGroupDecoder {
     }
 
     /// Opens every column in `to_decode`, flushes its deferred `pending_skips`,
-    /// and plans any nested `BatchBudget` across them (splitting `win` on a
-    /// budget short read).
+    /// Opens columns in `to_decode`, flushes their `pending_skips`, and when
+    /// `plan_nested` is set plans dense nested `BatchBudget` across them
+    /// (splitting `win` on a budget short read). Selective nested outputs skip
+    /// dense planning here because `NestedDecoder::read_selected_ir` skips
+    /// unselected gap pages and plans only surviving runs.
     fn prepare_columns_for_decode(
         &mut self,
         win: &mut RowWindow,
         to_decode: &[usize],
+        plan_nested: bool,
     ) -> Result<()> {
         for &c in to_decode {
             self.ensure_column_open(c)?;
@@ -392,7 +396,7 @@ impl RowGroupDecoder {
             }
         }
 
-        if self.has_nested_columns {
+        if plan_nested && self.has_nested_columns {
             let mut nested: Vec<&mut NestedDecoder> = open
                 .columns
                 .iter_mut()
@@ -417,7 +421,7 @@ impl RowGroupDecoder {
     /// Prepares and densely decodes every column index in `to_decode` into
     /// `win.columns`.
     fn decode_dense_columns(&mut self, win: &mut RowWindow, to_decode: &[usize]) -> Result<()> {
-        self.prepare_columns_for_decode(win, to_decode)?;
+        self.prepare_columns_for_decode(win, to_decode, true)?;
 
         let Some(open) = self.stage.as_open_mut() else {
             return Err(ParquetError::General(
@@ -499,7 +503,7 @@ impl RowGroupDecoder {
         }
 
         let res = (|| -> Result<()> {
-            self.prepare_columns_for_decode(win, &to_decode)?;
+            self.prepare_columns_for_decode(win, &to_decode, win.sel.is_all())?;
 
             let Some(open) = self.stage.as_open_mut() else {
                 return Err(ParquetError::General(
@@ -530,14 +534,16 @@ impl RowGroupDecoder {
                         win.columns[c] = WindowColumn::Selected(array);
                     }
                     ColumnDecoder::Nested(d) => {
-                        let array = d.read_ir(want)?;
-                        if array.is_empty() {
+                        let compact_views = !win.shared_view_columns.contains(&c);
+                        let (array, consumed) = d.read_selected_ir(&win.sel, compact_views)?;
+                        if consumed == 0 {
                             return Err(chunk_ended(&self.columns[c], self.row_group));
                         }
-                        if array.len() < want {
-                            split_window(win, array.len(), &mut open.pending_windows);
+                        if consumed < want {
+                            split_window(win, consumed, &mut open.pending_windows);
                         }
-                        win.columns[c] = WindowColumn::Dense(array);
+                        debug_assert_eq!(array.len(), win.sel.selected_count());
+                        win.columns[c] = WindowColumn::Selected(array);
                     }
                 }
             }

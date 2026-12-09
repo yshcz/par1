@@ -89,6 +89,7 @@ use par1_ir::IrColumn;
 use par1_ir::schema::{DataType, Field, IntervalUnit, ParquetField, ParquetFieldKind};
 
 use crate::column::{LeafBatch, LeafLevels, LeafShape, LevelCost, Limit, NestedLeafDecoder};
+use crate::selection::WindowSelection;
 use assemble::Scratch;
 
 /// The rows of a batch of flat columns that the soft target of a batch
@@ -826,6 +827,197 @@ fn plan_leaves(
     Ok(lo)
 }
 
+/// Outcome of planning a single surviving run during [`NestedDecoder::read_selected_ir`].
+enum SelectedRunPlan {
+    /// Commit `rows` surviving rows.
+    Take(usize),
+    /// The remaining batch budget cannot hold the next surviving row; stop at
+    /// the current synchronized row boundary without losing lookahead state.
+    BudgetFull,
+    /// Every leaf reached the end of its chunk cleanly.
+    Ended,
+}
+
+/// Plans how many rows (`0..=run_len`) of the next surviving run fit within
+/// `budget` across all `leaves` in lockstep without desynchronizing them.
+fn plan_selected_run(
+    leaves: &mut [NestedLeafDecoder],
+    run_len: usize,
+    emitted_rows: usize,
+    used_bytes: u64,
+    budget: &BatchBudget,
+    sparse: bool,
+    field_name: &str,
+) -> Result<SelectedRunPlan> {
+    let row = || format!("A row of field {field_name:?}");
+    let rows_differ = |counts: &[usize]| {
+        ParquetError::General(format!(
+            "The leaves of field {field_name:?} hold different numbers of rows: {counts:?}"
+        ))
+    };
+    let target = budget.target;
+    let remaining = target.saturating_sub(used_bytes);
+    let bytes = |leaves: &[NestedLeafDecoder], rows: usize| {
+        leaves
+            .iter()
+            .map(|l| l.bytes(rows))
+            .fold(0, u64::saturating_add)
+    };
+    let flat_bytes = |leaves: &[NestedLeafDecoder], rows: usize| {
+        leaves
+            .iter()
+            .filter(|l| !l.is_repeated())
+            .map(|l| l.bytes(rows))
+            .fold(0, u64::saturating_add)
+    };
+
+    if emitted_rows == 0 {
+        let max_row = budget.max_row;
+        let all_ready_one = leaves.iter().all(|l| l.ready() >= 1);
+        let mut cost = leaves
+            .iter()
+            .map(NestedLeafDecoder::first_row)
+            .fold(0, u64::saturating_add);
+        if !all_ready_one || cost > max_row {
+            for leaf in leaves.iter_mut() {
+                let others = cost.saturating_sub(leaf.first_row());
+                let limit = Limit {
+                    bytes: max_row.saturating_sub(others),
+                    values: false,
+                };
+                let whole = leaf.extend_selected(1, limit, sparse)?;
+                cost = others.saturating_add(leaf.first_row());
+                if !whole || cost > max_row {
+                    return Err(row_too_large(cost, max_row, &row()));
+                }
+            }
+        }
+        if leaves.iter().any(|l| l.ready() == 0) {
+            let avail: Vec<usize> = leaves.iter().map(|l| l.ready().min(1)).collect();
+            if avail.iter().any(|&a| a != avail[0]) {
+                return Err(rows_differ(&avail));
+            }
+            return Ok(SelectedRunPlan::Ended);
+        }
+    } else {
+        if remaining == 0 {
+            return Ok(SelectedRunPlan::BudgetFull);
+        }
+        let all_ready_one = leaves.iter().all(|l| l.ready() >= 1);
+        if !all_ready_one {
+            let mut held = leaves
+                .iter()
+                .map(|l| l.held(true))
+                .fold(0, u64::saturating_add);
+            if held > remaining {
+                return Ok(SelectedRunPlan::BudgetFull);
+            }
+            for leaf in leaves.iter_mut() {
+                if !leaf.is_repeated() || leaf.ready() >= 1 {
+                    continue;
+                }
+                let others = held.saturating_sub(leaf.held(true));
+                let limit = Limit {
+                    bytes: remaining.saturating_sub(others),
+                    values: true,
+                };
+                if !leaf.extend_selected(1, limit, sparse)? {
+                    return Ok(SelectedRunPlan::BudgetFull);
+                }
+                held = others.saturating_add(leaf.held(true));
+            }
+        }
+        if leaves.iter().any(|l| l.ready() == 0) {
+            let avail: Vec<usize> = leaves.iter().map(|l| l.ready().min(1)).collect();
+            if avail.iter().any(|&a| a != avail[0]) {
+                return Err(rows_differ(&avail));
+            }
+            return Ok(SelectedRunPlan::Ended);
+        }
+        if bytes(leaves, 1) > remaining {
+            return Ok(SelectedRunPlan::BudgetFull);
+        }
+    }
+
+    let mut held = leaves
+        .iter()
+        .map(|l| l.held(true))
+        .fold(0, u64::saturating_add);
+    let repeated_count = leaves.iter().filter(|l| l.is_repeated()).count();
+    if run_len > 1 && held <= remaining {
+        if repeated_count == 1 {
+            if let Some(leaf) = leaves.iter_mut().find(|l| l.is_repeated())
+                && leaf.ready() < run_len
+            {
+                let limit = Limit {
+                    bytes: remaining,
+                    values: true,
+                };
+                leaf.extend_selected(run_len, limit, sparse)?;
+                held = leaf.held(true);
+            }
+        } else if repeated_count > 1 {
+            let mut ready_min = leaves
+                .iter()
+                .map(NestedLeafDecoder::ready)
+                .fold(run_len, usize::min)
+                .max(1);
+            let mut step = if ready_min < run_len {
+                let row1 = bytes(leaves, 1).max(1);
+                let est = usize::try_from(remaining / row1).unwrap_or(usize::MAX);
+                (est / 4).clamp(2, 512).max(ready_min.saturating_mul(2))
+            } else {
+                ready_min
+            };
+            while ready_min < run_len && held <= remaining {
+                let rows = step.min(run_len);
+                let mut short = false;
+                for leaf in leaves.iter_mut() {
+                    if !leaf.is_repeated() {
+                        continue;
+                    }
+                    let others = held.saturating_sub(leaf.held(true));
+                    let limit = Limit {
+                        bytes: remaining.saturating_sub(others),
+                        values: true,
+                    };
+                    leaf.extend_selected(rows, limit, sparse)?;
+                    held = others.saturating_add(leaf.held(true));
+                    short |= leaf.ready() < rows;
+                }
+                ready_min = rows;
+                step = rows.saturating_mul(2);
+                if short
+                    || (held.saturating_add(flat_bytes(leaves, rows)) > remaining
+                        && bytes(leaves, rows) > remaining)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    let ready = leaves
+        .iter()
+        .map(NestedLeafDecoder::ready)
+        .fold(run_len, usize::min)
+        .max(1);
+    if held.saturating_add(flat_bytes(leaves, ready)) <= remaining
+        || bytes(leaves, ready) <= remaining
+    {
+        return Ok(SelectedRunPlan::Take(ready));
+    }
+    let (mut lo, mut hi) = (1, ready - 1);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        match bytes(leaves, mid) <= remaining {
+            true => lo = mid,
+            false => hi = mid - 1,
+        }
+    }
+    Ok(SelectedRunPlan::Take(lo))
+}
+
 /// The reader of a nested field: a reader per leaf, the same rows read from
 /// each, and the field's array assembled from their levels and values.
 ///
@@ -943,6 +1135,264 @@ impl NestedDecoder {
         self.scratch
             .release(KEEP_BYTES.max(most.saturating_mul(4 * 8)));
         Ok(array)
+    }
+
+    /// Selectively reads `sel`, returning the assembled array of selected rows
+    /// and the number of input rows consumed (`<= sel.len()`).
+    #[cfg(test)]
+    pub(crate) fn read_selected(
+        &mut self,
+        sel: &WindowSelection,
+        compact_views: bool,
+    ) -> Result<(ArrayRef, usize)> {
+        let (column, consumed) = self.read_selected_ir(sel, compact_views)?;
+        // SAFETY: the leaves validated offsets, views, UTF-8, and keys.
+        // Assembly checks the level streams agree, builds bounded offsets,
+        // validates child lengths and map keys, and fills absent slots.
+        let array = unsafe { self.converter.convert_trusted(column) }?;
+        Ok((array, consumed))
+    }
+
+    /// Selectively reads `sel` without decoding unselected gaps, enforcing
+    /// [`BatchBudget`] in lockstep across all leaves and assembling only
+    /// surviving rows.
+    pub(crate) fn read_selected_ir(
+        &mut self,
+        sel: &WindowSelection,
+        compact_views: bool,
+    ) -> Result<(IrColumn, usize)> {
+        self.planned = None;
+        let n = sel
+            .len()
+            .min(usize::try_from(self.rows_left()).unwrap_or(usize::MAX));
+        if n == 0 {
+            let empty = self.read_ir(0)?;
+            return Ok((empty, 0));
+        }
+
+        let mask = match sel {
+            WindowSelection::All(_) => {
+                let col = self.read_ir(n)?;
+                let consumed = col.len();
+                return Ok((col, consumed));
+            }
+            WindowSelection::None(_) => {
+                let skipped = self.skip(n)?;
+                let empty = self.read_ir(0)?;
+                return Ok((empty, skipped));
+            }
+            WindowSelection::Mask { .. } => {
+                let m = sel
+                    .as_mask_slice()
+                    .expect("Mask variant has a MaskSlice")
+                    .subslice(0, n);
+                if m.is_empty() {
+                    let skipped = self.skip(n)?;
+                    let empty = self.read_ir(0)?;
+                    return Ok((empty, skipped));
+                }
+                if m.selected() == n {
+                    let col = self.read_ir(n)?;
+                    let consumed = col.len();
+                    return Ok((col, consumed));
+                }
+                // For dense masks (>= 50% selected unless runs are very long)
+                // or scattered medium-selectivity masks (>= 10% selected with
+                // tiny runs) on non-trivial windows, vectorized dense decode +
+                // compact avoids per-run dispatch and level-copy overhead.
+                // Skip any leading unselected gap first so `read_ir` always
+                // begins on a surviving row and never triggers `max_row_bytes`
+                // on an unselected leading row.
+                let sel_rows = m.selected();
+                let avg_run = sel.avg_run_len();
+                if n >= 64
+                    && ((sel_rows.saturating_mul(2) >= n && avg_run < 256.0)
+                        || (sel_rows.saturating_mul(10) >= n && avg_run < 8.0))
+                {
+                    let (first, last) = m.selected_bounds().map_or((0, n), |b| (b.start, b.end));
+                    let mut skipped = 0usize;
+                    if first > 0 {
+                        let field_name = self.field.root.field.name().to_owned();
+                        let mut first_s = None;
+                        for leaf in &mut self.leaves {
+                            let s = leaf.skip(first)?;
+                            if let Some(prev) = first_s {
+                                if s != prev {
+                                    return Err(ParquetError::General(format!(
+                                        "The leaves of field {field_name:?} hold different numbers of rows: {:?}",
+                                        [prev, s]
+                                    )));
+                                }
+                            } else {
+                                first_s = Some(s);
+                            }
+                        }
+                        skipped = first_s.unwrap_or(0);
+                        if skipped < first {
+                            let empty = self.read_ir(0)?;
+                            return Ok((empty, skipped));
+                        }
+                    }
+                    let dense = self.read_ir(last - skipped)?;
+                    let taken = dense.len();
+                    let sub_sel = sel.slice(skipped, taken);
+                    let compacted = crate::compact::compact_column(
+                        dense,
+                        self.field.root.field.data_type(),
+                        &sub_sel,
+                    )?;
+                    let mut total_consumed = skipped + taken;
+                    if total_consumed == last && last < n {
+                        let tail = n - last;
+                        let field_name = self.field.root.field.name().to_owned();
+                        let mut tail_s = None;
+                        for leaf in &mut self.leaves {
+                            let s = leaf.skip(tail)?;
+                            if let Some(prev) = tail_s {
+                                if s != prev {
+                                    return Err(ParquetError::General(format!(
+                                        "The leaves of field {field_name:?} hold different numbers of rows: {:?}",
+                                        [prev, s]
+                                    )));
+                                }
+                            } else {
+                                tail_s = Some(s);
+                            }
+                        }
+                        total_consumed += tail_s.unwrap_or(0);
+                    }
+                    return Ok((compacted, total_consumed));
+                }
+                m
+            }
+        };
+
+        let selected_count = mask.selected();
+        let sparse_hint = selected_count.saturating_mul(8) <= n;
+        for leaf in &mut self.leaves {
+            leaf.begin_selected(compact_views, selected_count, n);
+        }
+
+        let field = Arc::clone(&self.field);
+        let field_name = field.root.field.name();
+        let rows_differ = |counts: &[usize]| {
+            ParquetError::General(format!(
+                "The leaves of field {field_name:?} hold different numbers of rows: {counts:?}"
+            ))
+        };
+
+        let mut pos = 0usize;
+        let mut emitted_rows = 0usize;
+        let mut used_bytes = 0u64;
+        let mut stopped_early = false;
+
+        for run in mask.iter_runs() {
+            let gap = run.start - pos;
+            if gap > 0 {
+                let mut skipped_first = None;
+                for leaf in &mut self.leaves {
+                    let s = leaf.skip(gap)?;
+                    if let Some(first) = skipped_first {
+                        if s != first {
+                            return Err(rows_differ(&[first, s]));
+                        }
+                    } else {
+                        skipped_first = Some(s);
+                    }
+                }
+                let skipped = skipped_first.unwrap_or(0);
+                pos += skipped;
+                if skipped < gap {
+                    stopped_early = true;
+                    break;
+                }
+            }
+
+            let run_len = run.end - run.start;
+            let take = match plan_selected_run(
+                &mut self.leaves,
+                run_len,
+                emitted_rows,
+                used_bytes,
+                &self.budget,
+                sparse_hint,
+                field_name,
+            )? {
+                SelectedRunPlan::Take(rows) => rows,
+                SelectedRunPlan::BudgetFull | SelectedRunPlan::Ended => {
+                    stopped_early = true;
+                    break;
+                }
+            };
+
+            let mut taken_first = None;
+            for leaf in &mut self.leaves {
+                let t = leaf.take_selected(take)?;
+                if let Some(first) = taken_first {
+                    if t != first {
+                        return Err(rows_differ(&[first, t]));
+                    }
+                } else {
+                    taken_first = Some(t);
+                }
+            }
+            let taken = taken_first.unwrap_or(0);
+            pos += taken;
+            emitted_rows += taken;
+            used_bytes = self
+                .leaves
+                .iter()
+                .map(NestedLeafDecoder::selected_bytes)
+                .fold(0, u64::saturating_add);
+            if taken < run_len {
+                stopped_early = true;
+                break;
+            }
+        }
+
+        if !stopped_early && pos < n {
+            let tail = n - pos;
+            let mut skipped_first = None;
+            for leaf in &mut self.leaves {
+                let s = leaf.skip(tail)?;
+                if let Some(first) = skipped_first {
+                    if s != first {
+                        return Err(rows_differ(&[first, s]));
+                    }
+                } else {
+                    skipped_first = Some(s);
+                }
+            }
+            pos += skipped_first.unwrap_or(0);
+        }
+
+        for (leaf, batch) in self.leaves.iter_mut().zip(&mut self.batches) {
+            leaf.finish_selected(batch)?;
+        }
+        if self.batches.iter().any(|b| b.rows != emitted_rows) {
+            let counts: Vec<usize> = self.batches.iter().map(|b| b.rows).collect();
+            return Err(self.rows_differ(&counts));
+        }
+        let levels: Vec<LeafLevels<'_>> =
+            self.leaves.iter().map(NestedLeafDecoder::levels).collect();
+        let array = assemble::assemble(
+            &self.field.root,
+            &self.field.leaves,
+            &levels,
+            &mut self.batches,
+            &mut self.scratch,
+        )?;
+        let most = levels.iter().map(|l| l.len).max().unwrap_or(0);
+        if array.len() != emitted_rows {
+            return Err(ParquetError::General(format!(
+                "The levels of field {:?} make {} values of {emitted_rows} rows",
+                self.name(),
+                array.len()
+            )));
+        }
+        self.scratch
+            .release(KEEP_BYTES.max(most.saturating_mul(4 * 8)));
+        Ok((array, pos))
     }
 
     /// Skips the next rows, at most `n`, and returns how many it skipped:
