@@ -541,7 +541,8 @@ fn validity_word(block: &[u8; BLOCK], k: usize, max: u8) -> u64 {
 /// Direct safe SWAR + `POPCNT` `count_max` for `bit_width == 2` (`max` in `1..=3`),
 /// validating `<= max` and counting `== max` 32 levels at a time without
 /// unpacking to `[u8; 64]`.
-fn count_max_bw2(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
+#[inline(always)]
+fn count_max_bw2_impl(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
     const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
     let mut left = n;
     let mut count = 0usize;
@@ -612,10 +613,26 @@ fn count_max_bw2(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<u
     Ok(count)
 }
 
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "popcnt")]
+fn count_max_bw2_popcnt(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
+    count_max_bw2_impl(decoder, max, n)
+}
+
+fn count_max_bw2(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if std::is_x86_feature_detected!("popcnt") {
+        // SAFETY: `popcnt` verified above.
+        return unsafe { count_max_bw2_popcnt(decoder, max, n) };
+    }
+    count_max_bw2_impl(decoder, max, n)
+}
+
 /// Direct safe SWAR + `POPCNT` `count_max` for `bit_width == 3` (`max` in `4..=7`),
 /// validating `<= max` and counting `== max` 16 levels (48 bits) at a time
 /// without unpacking to `[u8; 64]`.
-fn count_max_bw3(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
+#[inline(always)]
+fn count_max_bw3_impl(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
     // Low bit of each of the 16 3-bit lanes in bits `0..48` (`0, 3, 6, ..., 45`).
     const LANE0: u64 = 0x0000_2492_4924_9249;
     let mut left = n;
@@ -701,6 +718,21 @@ fn count_max_bw3(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<u
         left -= run.len();
     }
     Ok(count)
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "popcnt")]
+fn count_max_bw3_popcnt(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
+    count_max_bw3_impl(decoder, max, n)
+}
+
+fn count_max_bw3(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if std::is_x86_feature_detected!("popcnt") {
+        // SAFETY: `popcnt` verified above.
+        return unsafe { count_max_bw3_popcnt(decoder, max, n) };
+    }
+    count_max_bw3_impl(decoder, max, n)
 }
 
 #[cfg(test)]

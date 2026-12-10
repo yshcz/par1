@@ -276,35 +276,22 @@ fn select_nth_bit_portable(mut mask: u64, mut n: usize) -> usize {
 }
 
 /// BMI2 `pdep`-accelerated `select_nth_bit`.
-///
-/// # Safety
-/// Caller must verify BMI2 support (via `crate::cpu::has_fast_bmi2()`).
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "bmi2")]
 #[inline]
-unsafe fn select_nth_bit_bmi2(mask: u64, n: usize) -> usize {
+fn select_nth_bit_bmi2(mask: u64, n: usize) -> usize {
     debug_assert!(n < mask.count_ones() as usize);
     std::arch::x86_64::_pdep_u64(1u64 << n, mask).trailing_zeros() as usize
 }
 
 /// Direct bit-word row skipping for `bit_width == 1` (`max_level >= 1`).
-fn skip_rows_bw1(
+#[inline(always)]
+fn skip_rows_bw1_impl<const BMI2: bool>(
     decoder: &mut HybridDecoder<'_>,
     max_level: u8,
     rows: usize,
     max: usize,
 ) -> Result<RowSkip> {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    let use_bmi2 = crate::cpu::has_fast_bmi2();
-    let select_bit = |mask: u64, n: usize| -> usize {
-        #[cfg(all(target_arch = "x86_64", not(miri)))]
-        if use_bmi2 {
-            // SAFETY: `use_bmi2` verified fast BMI2 support once above.
-            return unsafe { select_nth_bit_bmi2(mask, n) };
-        }
-        select_nth_bit_portable(mask, n)
-    };
-
     let mut skip = RowSkip {
         levels: 0,
         rows: 0,
@@ -363,7 +350,24 @@ fn skip_rows_bw1(
                     let zeros = (!word) & valid_mask;
                     let zc = zeros.count_ones() as usize;
                     if zc > rem {
-                        let pos = done + select_bit(zeros, rem);
+                        let bit_idx = {
+                            #[cfg(all(target_arch = "x86_64", not(miri)))]
+                            {
+                                if BMI2 {
+                                    // SAFETY: `BMI2 == true` is only instantiated
+                                    // inside `skip_rows_bw1_popcnt_bmi2`.
+                                    unsafe { select_nth_bit_bmi2(zeros, rem) }
+                                } else {
+                                    select_nth_bit_portable(zeros, rem)
+                                }
+                            }
+                            #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+                            {
+                                let _ = BMI2;
+                                select_nth_bit_portable(zeros, rem)
+                            }
+                        };
+                        let pos = done + bit_idx;
                         decoder.skip(pos)?;
                         skip.levels += pos;
                         skip.rows = rows;
@@ -383,8 +387,49 @@ fn skip_rows_bw1(
     Ok(skip)
 }
 
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "popcnt,bmi2")]
+fn skip_rows_bw1_popcnt_bmi2(
+    decoder: &mut HybridDecoder<'_>,
+    max_level: u8,
+    rows: usize,
+    max: usize,
+) -> Result<RowSkip> {
+    skip_rows_bw1_impl::<true>(decoder, max_level, rows, max)
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "popcnt")]
+fn skip_rows_bw1_popcnt(
+    decoder: &mut HybridDecoder<'_>,
+    max_level: u8,
+    rows: usize,
+    max: usize,
+) -> Result<RowSkip> {
+    skip_rows_bw1_impl::<false>(decoder, max_level, rows, max)
+}
+
+fn skip_rows_bw1(
+    decoder: &mut HybridDecoder<'_>,
+    max_level: u8,
+    rows: usize,
+    max: usize,
+) -> Result<RowSkip> {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if std::is_x86_feature_detected!("popcnt") {
+        if crate::cpu::has_fast_bmi2() {
+            // SAFETY: `popcnt` and fast `bmi2` verified above.
+            return unsafe { skip_rows_bw1_popcnt_bmi2(decoder, max_level, rows, max) };
+        }
+        // SAFETY: `popcnt` verified above.
+        return unsafe { skip_rows_bw1_popcnt(decoder, max_level, rows, max) };
+    }
+    skip_rows_bw1_impl::<false>(decoder, max_level, rows, max)
+}
+
 /// Direct 2-bit SWAR row skipping for `bit_width == 2` (`max_level >= 2`).
-fn skip_rows_bw2(
+#[inline(always)]
+fn skip_rows_bw2_impl<const BMI2: bool>(
     decoder: &mut HybridDecoder<'_>,
     max_level: u8,
     rows: usize,
@@ -392,16 +437,6 @@ fn skip_rows_bw2(
 ) -> Result<RowSkip> {
     const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
     let exact_width = max_level >= 3;
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    let use_bmi2 = crate::cpu::has_fast_bmi2();
-    let select_bit = |mask: u64, n: usize| -> usize {
-        #[cfg(all(target_arch = "x86_64", not(miri)))]
-        if use_bmi2 {
-            // SAFETY: `use_bmi2` verified fast BMI2 support once above.
-            return unsafe { select_nth_bit_bmi2(mask, n) };
-        }
-        select_nth_bit_portable(mask, n)
-    };
 
     let mut skip = RowSkip {
         levels: 0,
@@ -466,7 +501,23 @@ fn skip_rows_bw2(
                     let zeros = !(word | (word >> 1)) & valid_even;
                     let zc = zeros.count_ones() as usize;
                     if zc > rem {
-                        let bit_idx = select_bit(zeros, rem);
+                        let bit_idx = {
+                            #[cfg(all(target_arch = "x86_64", not(miri)))]
+                            {
+                                if BMI2 {
+                                    // SAFETY: `BMI2 == true` is only instantiated
+                                    // inside `skip_rows_bw2_popcnt_bmi2`.
+                                    unsafe { select_nth_bit_bmi2(zeros, rem) }
+                                } else {
+                                    select_nth_bit_portable(zeros, rem)
+                                }
+                            }
+                            #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+                            {
+                                let _ = BMI2;
+                                select_nth_bit_portable(zeros, rem)
+                            }
+                        };
                         if bad != 0 {
                             let prefix_mask = if bit_idx == 0 {
                                 0
@@ -498,6 +549,46 @@ fn skip_rows_bw2(
         }
     }
     Ok(skip)
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "popcnt,bmi2")]
+fn skip_rows_bw2_popcnt_bmi2(
+    decoder: &mut HybridDecoder<'_>,
+    max_level: u8,
+    rows: usize,
+    max: usize,
+) -> Result<RowSkip> {
+    skip_rows_bw2_impl::<true>(decoder, max_level, rows, max)
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "popcnt")]
+fn skip_rows_bw2_popcnt(
+    decoder: &mut HybridDecoder<'_>,
+    max_level: u8,
+    rows: usize,
+    max: usize,
+) -> Result<RowSkip> {
+    skip_rows_bw2_impl::<false>(decoder, max_level, rows, max)
+}
+
+fn skip_rows_bw2(
+    decoder: &mut HybridDecoder<'_>,
+    max_level: u8,
+    rows: usize,
+    max: usize,
+) -> Result<RowSkip> {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if std::is_x86_feature_detected!("popcnt") {
+        if crate::cpu::has_fast_bmi2() {
+            // SAFETY: `popcnt` and fast `bmi2` verified above.
+            return unsafe { skip_rows_bw2_popcnt_bmi2(decoder, max_level, rows, max) };
+        }
+        // SAFETY: `popcnt` verified above.
+        return unsafe { skip_rows_bw2_popcnt(decoder, max_level, rows, max) };
+    }
+    skip_rows_bw2_impl::<false>(decoder, max_level, rows, max)
 }
 
 /// The number of `levels` at or above `v`.
