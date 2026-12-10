@@ -778,7 +778,7 @@ fn plan_leaves(
         let mut step = if ready_min < n && held <= target {
             let row1 = bytes(leaves, 1).max(1);
             let est = usize::try_from(target / row1).unwrap_or(usize::MAX);
-            (est / 4).clamp(2, 512).max(ready_min.saturating_mul(2))
+            (est / 4).clamp(2, 2048).max(ready_min.saturating_mul(2))
         } else {
             ready_min
         };
@@ -1208,9 +1208,14 @@ impl NestedDecoder {
                 // `max_row_bytes` on an unselected leading row.
                 let sel_rows = m.selected();
                 let avg_run = sel.avg_run_len();
+                let any_sparse = self.leaves.iter().any(NestedLeafDecoder::is_sparse);
                 if n >= 64
                     && ((sel_rows.saturating_mul(2) >= n && avg_run < 256.0)
-                        || (sel_rows.saturating_mul(10) >= n && avg_run < 8.0))
+                        || (sel_rows.saturating_mul(10) >= n && avg_run < 8.0)
+                        || (n >= 256
+                            && !any_sparse
+                            && sel_rows.saturating_mul(20) >= n
+                            && avg_run < 3.0))
                 {
                     let (first, last) = m.selected_bounds().map_or((0, n), |b| (b.start, b.end));
                     let mut skipped = 0usize;

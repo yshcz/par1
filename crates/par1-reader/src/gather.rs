@@ -611,36 +611,94 @@ pub(crate) fn list_ranges<O: GatherOffset>(
 }
 
 /// Copies lanes and validity in the same traversal of one source's ranges.
-fn gather_child_lanes<T: Scalar>(
-    values: &[T],
+const INPLACE_CHILD_SHRINK_BYTES: usize = 512 * 1024;
+
+fn compact_runs_nulls(
     validity: Option<Mask<'_>>,
     runs: &[Range<usize>],
     len: usize,
+) -> Result<Option<IrNulls>> {
+    let Some(mask) = validity else {
+        return Ok(None);
+    };
+    let mut valid = Validity::new(len)?;
+    for run in runs {
+        valid.copy(mask, run.start, run.len());
+    }
+    valid.finish()
+}
+
+fn gather_child_lanes_owned<T: Scalar>(
+    values: Values<T>,
+    offset: usize,
+    child_len: usize,
+    nulls: Option<IrNulls>,
+    runs: &[Range<usize>],
+    len: usize,
 ) -> Result<(Values<T>, Option<IrNulls>)> {
+    let compacted_nulls = compact_runs_nulls(nulls.as_ref().map(IrNulls::mask), runs, len)?;
+    let mut prev_end = 0usize;
+    let mut monotonic = true;
+    for run in runs {
+        if run.start > run.end || run.end > child_len {
+            return Err(invalid());
+        }
+        if run.start < prev_end {
+            monotonic = false;
+        }
+        prev_end = run.end;
+    }
+
+    if let Values::Owned(mut vec) = values {
+        if offset.saturating_add(child_len) > vec.len() {
+            return Err(invalid());
+        }
+        let cap_bytes = vec.capacity().saturating_mul(size_of::<T>());
+        if monotonic
+            && (cap_bytes <= INPLACE_CHILD_SHRINK_BYTES || len.saturating_mul(4) >= vec.capacity())
+        {
+            let mut dst = 0usize;
+            for run in runs {
+                let src_start = offset + run.start;
+                let src_end = offset + run.end;
+                let rlen = src_end - src_start;
+                if dst != src_start {
+                    if rlen == 1 {
+                        vec[dst] = vec[src_start];
+                    } else {
+                        vec.copy_within(src_start..src_end, dst);
+                    }
+                }
+                dst += rlen;
+            }
+            debug_assert_eq!(dst, len);
+            vec.truncate(dst);
+            return Ok((Values::Owned(vec), compacted_nulls));
+        }
+        let slice = &vec[offset..offset + child_len];
+        let mut out = Vec::new();
+        reserve(&mut out, len)?;
+        for run in runs {
+            out.extend_from_slice(&slice[run.clone()]);
+        }
+        return Ok((Values::Owned(out), compacted_nulls));
+    }
+
+    let slice = values
+        .as_slice()?
+        .get(offset..offset + child_len)
+        .ok_or_else(invalid)?;
     let mut out = Vec::new();
     reserve(&mut out, len)?;
-    let mut copy = |run: &Range<usize>| -> Result<()> {
-        out.extend_from_slice(values.get(run.clone()).ok_or_else(invalid)?);
-        Ok(())
-    };
-    let nulls = if let Some(mask) = validity {
-        let mut valid = Validity::new(len)?;
-        for run in runs {
-            copy(run)?;
-            valid.copy(mask, run.start, run.len());
-        }
-        valid.finish()?
-    } else {
-        for run in runs {
-            copy(run)?;
-        }
-        None
-    };
-    Ok((Values::Owned(out), nulls))
+    for run in runs {
+        out.extend_from_slice(&slice[run.clone()]);
+    }
+    Ok((Values::Owned(out), compacted_nulls))
 }
 
 /// Gathers the ordinary list's translated child ranges from a single column.
-/// Scalar children have one typed slice and one validity window for all runs.
+/// Scalar, view, struct, and ordinary list children compact directly without
+/// multi-source span vectors or view-buffer remapping.
 pub(crate) fn gather_child(
     child: IrColumn,
     field: &Field,
@@ -650,37 +708,121 @@ pub(crate) fn gather_child(
     if runs.is_empty() {
         return Ok(IrColumn::new_empty(field.data_type())?);
     }
-    let offset = child.offset();
-    let validity = child.nulls().map(IrNulls::mask);
-    macro_rules! lanes {
-        ($kind:ident, $values:expr) => {{
-            child.validate_layout(field.data_type())?;
-            let slice = $values
-                .as_slice()?
-                .get(offset..offset + child.len())
-                .ok_or_else(invalid)?;
-            let (values, nulls) = gather_child_lanes(slice, validity, runs, len)?;
-            return Ok(IrColumn::new(C::$kind(values), 0, len, nulls)?);
-        }};
-    }
-    match child.data() {
-        C::Int8(v) => lanes!(Int8, v),
-        C::Int16(v) => lanes!(Int16, v),
-        C::Int32(v) => lanes!(Int32, v),
-        C::Int64(v) => lanes!(Int64, v),
-        C::UInt8(v) => lanes!(UInt8, v),
-        C::UInt16(v) => lanes!(UInt16, v),
-        C::UInt32(v) => lanes!(UInt32, v),
-        C::UInt64(v) => lanes!(UInt64, v),
-        C::Float16(v) => lanes!(Float16, v),
-        C::Float32(v) => lanes!(Float32, v),
-        C::Float64(v) => lanes!(Float64, v),
-        C::Decimal128(v) => lanes!(Decimal128, v),
-        C::Decimal256(v) => lanes!(Decimal256, v),
-        C::YearMonth(v) => lanes!(YearMonth, v),
-        C::DayTime(v) => lanes!(DayTime, v),
-        C::MonthDayNano(v) => lanes!(MonthDayNano, v),
-        _ => {}
+    if matches!(
+        child.data(),
+        C::Int8(_)
+            | C::Int16(_)
+            | C::Int32(_)
+            | C::Int64(_)
+            | C::UInt8(_)
+            | C::UInt16(_)
+            | C::UInt32(_)
+            | C::UInt64(_)
+            | C::Float16(_)
+            | C::Float32(_)
+            | C::Float64(_)
+            | C::Decimal128(_)
+            | C::Decimal256(_)
+            | C::YearMonth(_)
+            | C::DayTime(_)
+            | C::MonthDayNano(_)
+            | C::View { .. }
+            | C::Struct(_)
+    ) || (matches!(child.data(), C::List { sizes: None, .. })
+        && matches!(field.data_type(), D::List(_) | D::LargeList(_) | D::Map(..)))
+    {
+        child.validate_layout(field.data_type())?;
+        let (data, offset, child_len, nulls) = child.into_parts();
+        macro_rules! lanes {
+            ($kind:ident, $values:expr) => {{
+                let (values, nulls) =
+                    gather_child_lanes_owned($values, offset, child_len, nulls, runs, len)?;
+                return Ok(IrColumn::new(C::$kind(values), 0, len, nulls)?);
+            }};
+        }
+        match data {
+            C::Int8(v) => lanes!(Int8, v),
+            C::Int16(v) => lanes!(Int16, v),
+            C::Int32(v) => lanes!(Int32, v),
+            C::Int64(v) => lanes!(Int64, v),
+            C::UInt8(v) => lanes!(UInt8, v),
+            C::UInt16(v) => lanes!(UInt16, v),
+            C::UInt32(v) => lanes!(UInt32, v),
+            C::UInt64(v) => lanes!(UInt64, v),
+            C::Float16(v) => lanes!(Float16, v),
+            C::Float32(v) => lanes!(Float32, v),
+            C::Float64(v) => lanes!(Float64, v),
+            C::Decimal128(v) => lanes!(Decimal128, v),
+            C::Decimal256(v) => lanes!(Decimal256, v),
+            C::YearMonth(v) => lanes!(YearMonth, v),
+            C::DayTime(v) => lanes!(DayTime, v),
+            C::MonthDayNano(v) => lanes!(MonthDayNano, v),
+            C::View { views, buffers } => {
+                let (views, nulls) =
+                    gather_child_lanes_owned(views, offset, child_len, nulls, runs, len)?;
+                return Ok(IrColumn::new(C::View { views, buffers }, 0, len, nulls)?);
+            }
+            C::Struct(children) => {
+                let D::Struct(fields) = field.data_type() else {
+                    return Err(invalid());
+                };
+                if children.len() != fields.len() {
+                    return Err(invalid());
+                }
+                let mut out_children = Vec::with_capacity(children.len());
+                for (c, f) in children.into_iter().zip(fields) {
+                    let sliced = if offset == 0 && c.len() == child_len {
+                        c
+                    } else {
+                        c.slice(offset, child_len)?
+                    };
+                    out_children.push(gather_child(sliced, f, runs, len)?);
+                }
+                let nulls = compact_runs_nulls(nulls.as_ref().map(IrNulls::mask), runs, len)?;
+                return Ok(IrColumn::new(C::Struct(out_children), 0, len, nulls)?);
+            }
+            C::List {
+                offsets,
+                sizes: None,
+                child: inner,
+            } => {
+                let (D::List(inner_field) | D::LargeList(inner_field) | D::Map(inner_field, _)) =
+                    field.data_type()
+                else {
+                    return Err(invalid());
+                };
+                let end = offset + child_len;
+                macro_rules! gather_nested_list {
+                    ($variant:ident, $values:expr) => {{
+                        let source = $values.as_slice()?.get(offset..=end).ok_or_else(invalid)?;
+                        let plan = list_ranges(source, inner.len(), len, runs.iter().cloned())?;
+                        (
+                            Offsets::$variant(Values::Owned(plan.offsets)),
+                            plan.child_runs,
+                            plan.child_len,
+                        )
+                    }};
+                }
+                let (inner_offsets, inner_runs, inner_len) = match (offsets, field.data_type()) {
+                    (Offsets::I32(v), D::List(_) | D::Map(..)) => gather_nested_list!(I32, v),
+                    (Offsets::I64(v), D::LargeList(_)) => gather_nested_list!(I64, v),
+                    _ => return Err(invalid()),
+                };
+                let nulls = compact_runs_nulls(nulls.as_ref().map(IrNulls::mask), runs, len)?;
+                let gathered_inner = gather_child(*inner, inner_field, &inner_runs, inner_len)?;
+                return Ok(IrColumn::new(
+                    C::List {
+                        offsets: inner_offsets,
+                        sizes: None,
+                        child: Box::new(gathered_inner),
+                    },
+                    0,
+                    len,
+                    nulls,
+                )?);
+            }
+            _ => unreachable!("matched above"),
+        }
     }
     let child = share_view_backing(child)?;
     let mut spans = Vec::new();
