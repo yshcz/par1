@@ -1249,24 +1249,28 @@ impl NestedDecoder {
                     let consumed = col.len();
                     return Ok((col, consumed));
                 }
-                // For dense masks (>= 50% selected unless runs are very long)
-                // or scattered medium-selectivity masks (>= 10% selected with
-                // short runs) on non-trivial windows, vectorized dense decode +
-                // compact avoids per-span value-decode and skip dispatch
-                // overhead. Skip leading and trailing unselected gaps first so
-                // `read_ir` always begins on a surviving row and never triggers
-                // `max_row_bytes` on an unselected leading row.
+                // Cost-aware dense+compact crossover: when scattered selection
+                // is dense enough that skipping unselected values costs more
+                // than single-pass SIMD/zero-copy dense decode + compaction,
+                // read the tight active span densely and compact.
+                // - Non-repeated Struct (F = 1): >= 20% with short runs (< 4)
+                //   or >= 50% with non-giant runs (< 256).
+                // - Repeated List / Map / FixedSizeList: >= 50% scattered
+                //   (avg_run < 64) where skipping <= 50% of values cannot
+                //   amortize level-mask projection and selective gather/compaction.
                 let sel_rows = m.selected();
                 let avg_run = sel.avg_run_len();
+                let any_repeated = self.leaves.iter().any(NestedLeafDecoder::is_repeated);
                 let any_sparse = self.leaves.iter().any(NestedLeafDecoder::is_sparse);
-                if n >= 64
-                    && ((sel_rows.saturating_mul(2) >= n && avg_run < 256.0)
-                        || (sel_rows.saturating_mul(10) >= n && avg_run < 8.0)
-                        || (n >= 256
-                            && !any_sparse
-                            && sel_rows.saturating_mul(20) >= n
-                            && avg_run < 3.0))
-                {
+                let use_dense_compact = !any_sparse
+                    && n >= 64
+                    && if any_repeated {
+                        sel_rows.saturating_mul(2) >= n && avg_run < 64.0
+                    } else {
+                        (sel_rows.saturating_mul(5) >= n && avg_run < 4.0)
+                            || (sel_rows.saturating_mul(2) >= n && avg_run < 256.0)
+                    };
+                if use_dense_compact {
                     let (first, last) = m.selected_bounds().map_or((0, n), |b| (b.start, b.end));
                     let skipped = self.flush_deferred_skip(first)?;
                     if skipped < first {

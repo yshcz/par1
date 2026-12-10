@@ -917,6 +917,30 @@ pub(super) trait ValueDecoder: Send + 'static {
         Ok(SelectPage::Fallback)
     }
 
+    /// Decodes only the non-null values selected by `value_mask` (length equal
+    /// to the total encoded values in the current block) directly in one pass,
+    /// optionally spreading surviving values into `slots` when some surviving
+    /// slots are null (`slots.valid == value_mask.selected()`).
+    ///
+    /// Returns `Ok(true)` when handled, or `Ok(false)` with no state modified
+    /// to let the caller fall back to per-run decoding.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal single-pass masked value decoder reusing caller scratch"
+    )]
+    fn select_masked_values<'a>(
+        &mut self,
+        _values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        _page: &PageCtx<'_>,
+        _value_mask: &MaskSlice<'_>,
+        _slots: Option<&Slots<'_>>,
+        _scratch: &mut BitBufferBuilder,
+        _scratch_keys: &mut Vec<u32>,
+        _batch: &mut Batch,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Finishes a selective batch (e.g. compacting sparse byte-view buffers).
     fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
         self.finish_ir(len, nulls)
@@ -1017,6 +1041,20 @@ pub(super) trait DynValueDecoder: Send + 'static {
         values: &mut dyn Any,
         ctx: &mut SelectCtx<'_, '_>,
     ) -> Result<SelectPage>;
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal single-pass masked value decoder reusing caller scratch"
+    )]
+    fn select_masked_values(
+        &mut self,
+        values: &mut dyn Any,
+        page: &PageCtx<'_>,
+        value_mask: &MaskSlice<'_>,
+        slots: Option<&Slots<'_>>,
+        scratch: &mut BitBufferBuilder,
+        scratch_keys: &mut Vec<u32>,
+        batch: &mut Batch,
+    ) -> Result<bool>;
     fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn>;
     fn supports_sparse_dict(&self) -> bool;
     fn resolve_sparse_dict(
@@ -1145,6 +1183,31 @@ impl<F: ValueDecoder> DynValueDecoder for F {
             .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
             .expect("page values type matches decoder");
         ValueDecoder::select_page(self, values, ctx)
+    }
+
+    fn select_masked_values(
+        &mut self,
+        values: &mut dyn Any,
+        page: &PageCtx<'_>,
+        value_mask: &MaskSlice<'_>,
+        slots: Option<&Slots<'_>>,
+        scratch: &mut BitBufferBuilder,
+        scratch_keys: &mut Vec<u32>,
+        batch: &mut Batch,
+    ) -> Result<bool> {
+        let values = values
+            .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
+            .expect("page values type matches decoder");
+        ValueDecoder::select_masked_values(
+            self,
+            values,
+            page,
+            value_mask,
+            slots,
+            scratch,
+            scratch_keys,
+            batch,
+        )
     }
 
     fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
