@@ -451,8 +451,65 @@ impl Views {
     /// Isolation so non-ASCII `> 12B` strings accumulate contiguously in
     /// `self.packed` and are validated in bulk via [`Self::flush_packed_utf8`],
     /// while non-ASCII inline (`<= 12B`) strings stage into `staged_inline`.
-    #[inline]
+    #[inline(always)]
     pub(super) fn push_direct_pack_isolated(
+        &mut self,
+        slice: &[u8],
+        est: usize,
+        need_utf8: bool,
+        packed_mark: &mut usize,
+        staged_inline: &mut StagedUtf8,
+    ) -> Result<()> {
+        let len = slice.len();
+        if len <= 12 {
+            let view = view_of(slice, 0, 0);
+            if self.views.len() == self.views.capacity() {
+                reserve(&mut self.views, 1)?;
+            }
+            self.views.push(view);
+            if need_utf8 && (view & INLINE_HIGH_MASK) != 0 {
+                staged_inline.push(slice)?;
+            }
+            return Ok(());
+        }
+        let need_nul = need_utf8 && slice[len - 1] >= 0x80;
+        let alloc_len = len + usize::from(need_nul);
+        let start = self.packed.len();
+        if let Some(buf_idx) = self.packed_index
+            && self.packed.capacity() - start >= alloc_len
+            && self.views.len() < self.views.capacity()
+            && u32::try_from(start.saturating_add(alloc_len)).is_ok()
+        {
+            // SAFETY: `self.packed` has at least `alloc_len` bytes of spare
+            // capacity, `slice` does not alias `self.packed`, and `self.views`
+            // has spare capacity for at least one `u128`.
+            unsafe {
+                let dst = self.packed.as_mut_ptr().add(start);
+                std::ptr::copy_nonoverlapping(slice.as_ptr(), dst, len);
+                if need_nul {
+                    *dst.add(len) = 0;
+                }
+                self.packed.set_len(start + alloc_len);
+                let vlen = self.views.len();
+                *self.views.as_mut_ptr().add(vlen) = view_of(slice, buf_idx, start as u32);
+                self.views.set_len(vlen + 1);
+            }
+            if !need_utf8 {
+                if *packed_mark == start {
+                    *packed_mark = start + alloc_len;
+                }
+            } else if start + alloc_len - *packed_mark >= (64 << 10) {
+                staged_inline.flush()?;
+                self.flush_packed_utf8(packed_mark)?;
+            }
+            return Ok(());
+        }
+        self.push_direct_pack_isolated_slow(slice, est, need_utf8, packed_mark, staged_inline)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_direct_pack_isolated_slow(
         &mut self,
         slice: &[u8],
         est: usize,
@@ -462,14 +519,6 @@ impl Views {
     ) -> Result<()> {
         if self.views.len() == self.views.capacity() {
             reserve(&mut self.views, 1)?;
-        }
-        if slice.len() <= 12 {
-            let view = view_of(slice, 0, 0);
-            self.views.push(view);
-            if need_utf8 && (view & INLINE_HIGH_MASK) != 0 {
-                staged_inline.push(slice)?;
-            }
-            return Ok(());
         }
         let need_nul = need_utf8 && slice.last().is_some_and(|&b| b >= 0x80);
         let alloc_len = slice.len().checked_add(usize::from(need_nul));
@@ -611,8 +660,22 @@ impl Views {
         n: usize,
         page: &PageCtx<'_>,
     ) -> Result<()> {
-        const CHUNK: usize = 256;
         let input = rest(data, *pos);
+        let est = page_supply(input.len(), n, page.rows_left);
+        *pos += self.decode_plain_direct_pack_slice(input, n, est)?;
+        Ok(())
+    }
+
+    /// Decodes `n` consecutive PLAIN values from the front of `input` directly
+    /// into `self.views` / `self.packed`, returning the input bytes consumed.
+    #[inline(never)]
+    pub(super) fn decode_plain_direct_pack_slice(
+        &mut self,
+        input: &[u8],
+        n: usize,
+        est: usize,
+    ) -> Result<usize> {
+        const CHUNK: usize = 256;
         if n > input.len() / 4 {
             if self.utf8 {
                 check_truncated_plain_utf8(input, n).map_err(|_| invalid_utf8())?;
@@ -623,7 +686,6 @@ impl Views {
             )));
         }
         reserve(&mut self.views, n)?;
-        let est = page_supply(input.len(), n, page.rows_left);
         let utf8 = self.utf8;
         let mut cur = 0usize;
         let mut left = n;
@@ -671,20 +733,44 @@ impl Views {
             if chunk_long_bytes > 0
                 && u32::try_from(self.packed.len().saturating_add(chunk_long_bytes)).is_ok()
             {
-                self.ensure_packed_room(chunk_long_bytes, est)?;
-            }
-            for &(start, len) in &spans[..k] {
-                let slice = &input[start..start + len];
-                if len <= 12 {
-                    self.views.push(view_of(slice, 0, 0));
-                } else {
-                    self.push_packed_long(slice, est)?;
+                let buf_idx = self.ensure_packed_room(chunk_long_bytes, est)?;
+                let mut dst_len = self.packed.len();
+                let mut vlen = self.views.len();
+                debug_assert!(self.packed.capacity() - dst_len >= chunk_long_bytes);
+                debug_assert!(self.views.capacity() - vlen >= k);
+                // SAFETY: `ensure_packed_room` reserved `chunk_long_bytes` in
+                // `self.packed`, `reserve(&mut self.views, n)` reserved `k`
+                // slots in `self.views`, and `dst_len + chunk_long_bytes <= u32::MAX`.
+                unsafe {
+                    let pbase = self.packed.as_mut_ptr();
+                    let vbase = self.views.as_mut_ptr();
+                    for &(start, len) in &spans[..k] {
+                        let slice = &input[start..start + len];
+                        if len <= 12 {
+                            *vbase.add(vlen) = view_of(slice, 0, 0);
+                        } else {
+                            std::ptr::copy_nonoverlapping(slice.as_ptr(), pbase.add(dst_len), len);
+                            *vbase.add(vlen) = view_of(slice, buf_idx, dst_len as u32);
+                            dst_len += len;
+                        }
+                        vlen += 1;
+                    }
+                    self.packed.set_len(dst_len);
+                    self.views.set_len(vlen);
+                }
+            } else {
+                for &(start, len) in &spans[..k] {
+                    let slice = &input[start..start + len];
+                    if len <= 12 {
+                        self.views.push(view_of(slice, 0, 0));
+                    } else {
+                        self.push_packed_long(slice, est)?;
+                    }
                 }
             }
             left -= k;
         }
-        *pos += cur;
-        Ok(())
+        Ok(cur)
     }
 
     /// Spreads the `taken` views a [`ValueDecoder::spaced`] call appended after
@@ -1145,7 +1231,8 @@ impl ValueDecoder for Views {
                 } else {
                     0
                 };
-                select_delta_bytes(
+                let mut staged = StagedUtf8::new();
+                let res = select_delta_bytes(
                     ctx.nullable,
                     ctx.levels,
                     d,
@@ -1158,14 +1245,29 @@ impl ValueDecoder for Views {
                             Ok(DictEmit::Continue)
                         }
                         Some((at_opt, slice)) => {
-                            if direct_pack && at_opt.is_some() {
-                                self.push_direct_pack_view(slice, est, utf8)
+                            let emit = if direct_pack && at_opt.is_some() {
+                                self.push_direct_pack_view(slice, est, false)
                             } else {
-                                self.push_strict_view(page, at_opt, slice, utf8)
+                                self.push_strict_view(page, at_opt, slice, false)
                             }
+                            .map_err(|error| {
+                                if utf8 && !validate_run(slice) {
+                                    invalid_utf8()
+                                } else {
+                                    error
+                                }
+                            })?;
+                            if utf8 && matches!(emit, DictEmit::Continue) {
+                                staged.push(slice)?;
+                            }
+                            Ok(emit)
                         }
                     },
-                )?
+                );
+                if utf8 {
+                    staged.flush()?;
+                }
+                res?
             }
         };
         Ok(SelectPage::Handled { consumed_rows })

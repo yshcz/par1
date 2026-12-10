@@ -83,10 +83,26 @@ impl Views {
                 max_end[buf_idx] = max_end[buf_idx].max(off.saturating_add(len));
             }
         }
+        let dict_start = self.dict_shift.map(|s| s as usize);
+        let dict_end = dict_start.map(|s| s + self.dict_buf_count);
+        // Shared chunk-wide dictionary buffers (<= 1 MiB) are reused across all
+        // batches by refcount; keep them zero-copy whenever this batch retains
+        // at least 20% of the buffer's bytes instead of duplicating strings per
+        // batch.
+        let keep_shared_dict = |i: usize, r: usize, b_len: usize| -> bool {
+            dict_start
+                .zip(dict_end)
+                .is_some_and(|(s, e)| i >= s && i < e)
+                && b_len <= (1 << 20)
+                && r.saturating_mul(5) >= b_len
+        };
         let any_sparse = self.buffers.iter().enumerate().any(|(i, buf)| {
-            retained[i] == 0
+            let r = retained[i];
+            let b_len = buf.bytes().len();
+            r == 0
                 || (!self.is_kept(i)
-                    && retained[i].saturating_mul(4) < buf.bytes().len().saturating_mul(3))
+                    && !keep_shared_dict(i, r, b_len)
+                    && r.saturating_mul(4) < b_len.saturating_mul(3))
         });
         if !any_sparse {
             self.keep_buffers.clear();
@@ -101,8 +117,6 @@ impl Views {
             Pack,
         }
 
-        let dict_start = self.dict_shift.map(|s| s as usize);
-        let dict_end = dict_start.map(|s| s + self.dict_buf_count);
         let mut plans = vec![Plan::Drop; n_bufs];
         let mut new_buffers = Vec::new();
         let mut sparse_total = 0usize;
@@ -112,7 +126,8 @@ impl Views {
                 continue;
             }
             let b_len = buf.bytes().len();
-            let keep = self.keep_buffers.get(i).copied().unwrap_or(false);
+            let keep =
+                self.keep_buffers.get(i).copied().unwrap_or(false) || keep_shared_dict(i, r, b_len);
             if keep || r.saturating_mul(4) >= b_len.saturating_mul(3) {
                 let new_idx = u32::try_from(new_buffers.len())
                     .map_err(|_| ParquetError::General("too many view buffers".to_string()))?;

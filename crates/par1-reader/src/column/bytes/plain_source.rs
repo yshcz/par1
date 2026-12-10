@@ -28,6 +28,12 @@ pub(crate) trait PlainSource {
 
     /// Skips `count` PLAIN byte-array values starting at `*pos`.
     fn skip_values(&mut self, pos: &mut usize, count: usize) -> Result<()>;
+
+    /// Whether [`Self::avail`] already holds the complete page slice.
+    #[inline(always)]
+    fn is_complete(&self) -> bool {
+        false
+    }
 }
 
 /// [`PlainSource`] over an already-materialized page byte slice.
@@ -62,6 +68,11 @@ impl PlainSource for SliceSource<'_> {
     fn skip_values(&mut self, pos: &mut usize, count: usize) -> Result<()> {
         *pos += skip(rest(self.data, *pos), count)?;
         Ok(())
+    }
+
+    #[inline(always)]
+    fn is_complete(&self) -> bool {
+        true
     }
 }
 

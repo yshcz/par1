@@ -393,6 +393,21 @@ impl PlainSelectSink for DirectPackSink<'_> {
         count: usize,
         batch: &mut Batch,
     ) -> Result<Option<usize>> {
+        const BULK_RUN_THRESHOLD: usize = 8;
+        if count >= BULK_RUN_THRESHOLD && source.is_complete() {
+            if self.validate_utf8 {
+                self.staged_inline.flush()?;
+                self.views.flush_packed_utf8(self.packed_mark)?;
+            }
+            let input = source.avail().get(*pos..).unwrap_or_default();
+            let consumed = self
+                .views
+                .decode_plain_direct_pack_slice(input, count, self.est)?;
+            *pos += consumed;
+            *self.packed_mark = self.views.packed_len();
+            batch.valid(count);
+            return Ok(None);
+        }
         for _ in 0..count {
             let _ = self.emit_valid_one(source, pos)?;
         }
