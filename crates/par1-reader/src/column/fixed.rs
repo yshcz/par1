@@ -1727,6 +1727,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         keys: &[u32],
         slots: usize,
         slots_validity: Option<&[u8]>,
+        cursor_out: Option<&mut Option<super::value::SparseDictCursor>>,
     ) -> Result<()> {
         if keys.is_empty() {
             return self.nulls(slots);
@@ -1745,21 +1746,13 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
             .and_then(|n| n.checked_mul(width))
             .ok_or_else(|| ParquetError::EOF("dictionary byte offset overflow".to_string()))?;
 
-        let want_stream = max_key.saturating_add(1).saturating_mul(8) < dict_len.saturating_mul(7)
-            && pages.supports_streaming(&dict_header.body);
-
-        enum FixedDictSource {
-            Full(PageBuffer),
-            Stream(Box<super::page::DecompressingPage>),
-        }
-        impl FixedDictSource {
-            fn bytes(&self) -> &[u8] {
-                match self {
-                    Self::Full(b) => b.as_slice(),
-                    Self::Stream(dp) => dp.avail(),
-                }
-            }
-        }
+        let uncomp = dict_header.body.uncompressed_size();
+        let want_stream = pages.supports_streaming(&dict_header.body)
+            && if uncomp > (256 << 10) {
+                max_key.saturating_add(1).saturating_mul(16) < dict_len.saturating_mul(15)
+            } else {
+                max_key.saturating_add(1).saturating_mul(8) < dict_len.saturating_mul(7)
+            };
 
         let src = if want_stream {
             match pages.begin_decompress(&dict_header.body)? {
@@ -1769,15 +1762,18 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                     } else {
                         pages.fill_decompressing_to(&mut dp, need_bytes)?;
                     }
-                    FixedDictSource::Stream(Box::new(dp))
+                    super::value::SparseDictCursor::Stream(Box::new(dp))
                 }
-                None => FixedDictSource::Full(pages.body(&dict_header.body)?),
+                None => super::value::SparseDictCursor::Full(pages.body(&dict_header.body)?),
             }
         } else {
-            FixedDictSource::Full(pages.body(&dict_header.body)?)
+            super::value::SparseDictCursor::Full(pages.body(&dict_header.body)?)
         };
 
-        let avail = src.bytes();
+        let avail = match &src {
+            super::value::SparseDictCursor::Full(b) => b.as_slice(),
+            super::value::SparseDictCursor::Stream(dp) => dp.avail(),
+        };
         if avail.len() < need_bytes {
             return Err(ParquetError::EOF(format!(
                 "PLAIN fixed dictionary page holds {} bytes, need at least {need_bytes}",
@@ -1791,7 +1787,19 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
             let off = (k as usize) * width;
             self.kind.decode_one(&avail[off..off + width], out)?;
         }
-        drop(src);
+        if let Some(slot) = cursor_out {
+            *slot = Some(match src {
+                super::value::SparseDictCursor::Full(b) => super::value::SparseDictCursor::Full(b),
+                super::value::SparseDictCursor::Stream(dp) if dp.is_done() => {
+                    super::value::SparseDictCursor::Full(dp.into_page_buffer()?)
+                }
+                super::value::SparseDictCursor::Stream(dp) => {
+                    super::value::SparseDictCursor::Stream(dp)
+                }
+            });
+        } else {
+            drop(src);
+        }
 
         if let Some(bits) = slots_validity {
             let slots_spec = Slots {

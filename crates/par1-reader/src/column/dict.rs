@@ -1486,6 +1486,7 @@ impl DynValueDecoder for DictFamily {
         _keys: &[u32],
         _slots: usize,
         _slots_validity: Option<&[u8]>,
+        _cursor_out: Option<&mut Option<super::value::SparseDictCursor>>,
     ) -> Result<()> {
         unreachable!("resolve_sparse_dict called when supports_sparse_dict is false")
     }

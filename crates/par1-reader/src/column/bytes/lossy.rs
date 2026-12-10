@@ -680,6 +680,7 @@ impl ValueDecoder for LossyViews {
         keys: &[u32],
         slots: usize,
         slots_validity: Option<&[u8]>,
+        cursor_out: Option<&mut Option<super::super::value::SparseDictCursor>>,
     ) -> Result<()> {
         super::sparse_dict::resolve_sparse_dict_views(
             &mut self.inner,
@@ -689,6 +690,7 @@ impl ValueDecoder for LossyViews {
             slots,
             slots_validity,
             super::sparse_dict::SparseUtf8Mode::Replace,
+            cursor_out,
         )
     }
 

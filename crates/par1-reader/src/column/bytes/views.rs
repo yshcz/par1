@@ -962,6 +962,7 @@ impl ValueDecoder for Views {
         keys: &[u32],
         slots: usize,
         slots_validity: Option<&[u8]>,
+        cursor_out: Option<&mut Option<super::super::value::SparseDictCursor>>,
     ) -> Result<()> {
         let mode = if self.utf8 {
             super::sparse_dict::SparseUtf8Mode::Strict
@@ -976,6 +977,7 @@ impl ValueDecoder for Views {
             slots,
             slots_validity,
             mode,
+            cursor_out,
         )
     }
 
