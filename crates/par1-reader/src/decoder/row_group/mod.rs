@@ -131,6 +131,9 @@ pub struct RowGroupDecoder {
     /// Per-leaf payload page survival trackers for
     /// [`RowGroupReport::pages_survival_ratio`].
     payload_page_trackers: Vec<PayloadPageTracker>,
+    /// Validated `OffsetIndex` per payload leaf so contiguous chunks can skip
+    /// whole unselected V1 data pages without decoding levels or bodies.
+    pub(super) leaf_offset_indexes: HashMap<usize, ValidatedOffsetIndex>,
     /// Accumulated `Projection::None` rows carried from earlier `FilterFirst`
     /// windows when handing off mid-RG to [`Iterator::next`].
     carried_proj_none_rows: usize,
@@ -196,11 +199,12 @@ impl RowGroupDecoder {
             None
         };
         let row_range = OwnedSelectionCursor::selected_bounds(&init.selection);
-        let payload_page_trackers: Vec<PayloadPageTracker> = init
-            .payload_page_indexes
-            .into_iter()
-            .map(|(_, oi)| PayloadPageTracker::new(oi))
-            .collect();
+        let mut leaf_offset_indexes = HashMap::with_capacity(init.payload_page_indexes.len());
+        let mut payload_page_trackers = Vec::with_capacity(init.payload_page_indexes.len());
+        for (leaf, oi) in init.payload_page_indexes {
+            leaf_offset_indexes.insert(leaf, oi.clone());
+            payload_page_trackers.push(PayloadPageTracker::new(oi));
+        }
         let chunk_bytes: u64 = init.chunks.values().map(|c| c.bytes.byte_len()).sum();
         let rows = init.selection.selected_rows().min(init.batch_size);
         let batches: usize = init
@@ -265,6 +269,7 @@ impl RowGroupDecoder {
             chunk_bytes,
             leaf_page_indexes: init.leaf_page_indexes,
             payload_page_trackers,
+            leaf_offset_indexes,
             carried_proj_none_rows: 0,
             carried_proj_none_rg_end: 0,
             dictionary_pruning: init.dictionary_pruning,

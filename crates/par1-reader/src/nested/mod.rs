@@ -682,6 +682,11 @@ pub(crate) fn plan_rows(
     let Some(budget) = columns.first().map(|c| c.budget) else {
         return Ok(want);
     };
+    for column in columns.iter_mut() {
+        if column.deferred_skip > 0 {
+            column.flush_deferred_skip(0)?;
+        }
+    }
     let n = columns
         .iter()
         .map(|c| usize::try_from(c.rows_left()).unwrap_or(usize::MAX))
@@ -1043,6 +1048,10 @@ pub(crate) struct NestedDecoder {
     budget: BatchBudget,
     /// The rows the last plan fixed, until a read or skip.
     planned: Option<usize>,
+    /// Trailing unselected rows from a prior window deferred so they coalesce
+    /// with the next window's leading skip into a single `leaf.skip`, enabling
+    /// whole-page `OffsetIndex` skipping across window boundaries.
+    deferred_skip: usize,
 }
 
 impl NestedDecoder {
@@ -1068,7 +1077,45 @@ impl NestedDecoder {
             scratch: Scratch::new(budget.max_row()),
             budget: *budget,
             planned: None,
+            deferred_skip: 0,
         }
+    }
+
+    /// Flushes `self.deferred_skip + extra` across all leaves in lockstep,
+    /// returning how many of the `extra` rows were actually skipped.
+    fn flush_deferred_skip(&mut self, extra: usize) -> Result<usize> {
+        let deferred = std::mem::take(&mut self.deferred_skip);
+        let total = deferred.saturating_add(extra);
+        if total == 0 {
+            return Ok(0);
+        }
+        let mut skipped_first = None;
+        for leaf in &mut self.leaves {
+            let s = leaf.skip(total)?;
+            if let Some(prev) = skipped_first {
+                if s != prev {
+                    return Err(self.rows_differ(&[prev, s]));
+                }
+            } else {
+                skipped_first = Some(s);
+            }
+        }
+        Ok(skipped_first.unwrap_or(0).saturating_sub(deferred))
+    }
+
+    /// Defers `tail` trailing unselected rows when strictly more rows remain
+    /// in every leaf after `tail`, or skips immediately at row-group end so
+    /// leaf row-count mismatches are still caught.
+    fn skip_or_defer_tail(&mut self, tail: usize) -> Result<usize> {
+        if tail == 0 {
+            return Ok(0);
+        }
+        let need = (self.deferred_skip.saturating_add(tail)) as u64;
+        if self.leaves.iter().all(|l| l.rows_left() > need) {
+            self.deferred_skip += tail;
+            return Ok(tail);
+        }
+        self.flush_deferred_skip(tail)
     }
 
     fn name(&self) -> &str {
@@ -1105,6 +1152,9 @@ impl NestedDecoder {
     }
 
     pub(crate) fn read_ir(&mut self, n: usize) -> Result<IrColumn> {
+        if self.deferred_skip > 0 && n > 0 {
+            self.flush_deferred_skip(0)?;
+        }
         let rows = match self.planned {
             Some(planned) if planned >= n => n,
             _ => self.plan(n)?,
@@ -1180,7 +1230,7 @@ impl NestedDecoder {
                 return Ok((col, consumed));
             }
             WindowSelection::None(_) => {
-                let skipped = self.skip(n)?;
+                let skipped = self.skip_or_defer_tail(n)?;
                 let empty = self.read_ir(0)?;
                 return Ok((empty, skipped));
             }
@@ -1190,7 +1240,7 @@ impl NestedDecoder {
                     .expect("Mask variant has a MaskSlice")
                     .subslice(0, n);
                 if m.is_empty() {
-                    let skipped = self.skip(n)?;
+                    let skipped = self.skip_or_defer_tail(n)?;
                     let empty = self.read_ir(0)?;
                     return Ok((empty, skipped));
                 }
@@ -1218,28 +1268,10 @@ impl NestedDecoder {
                             && avg_run < 3.0))
                 {
                     let (first, last) = m.selected_bounds().map_or((0, n), |b| (b.start, b.end));
-                    let mut skipped = 0usize;
-                    if first > 0 {
-                        let field_name = self.field.root.field.name().to_owned();
-                        let mut first_s = None;
-                        for leaf in &mut self.leaves {
-                            let s = leaf.skip(first)?;
-                            if let Some(prev) = first_s {
-                                if s != prev {
-                                    return Err(ParquetError::General(format!(
-                                        "The leaves of field {field_name:?} hold different numbers of rows: {:?}",
-                                        [prev, s]
-                                    )));
-                                }
-                            } else {
-                                first_s = Some(s);
-                            }
-                        }
-                        skipped = first_s.unwrap_or(0);
-                        if skipped < first {
-                            let empty = self.read_ir(0)?;
-                            return Ok((empty, skipped));
-                        }
+                    let skipped = self.flush_deferred_skip(first)?;
+                    if skipped < first {
+                        let empty = self.read_ir(0)?;
+                        return Ok((empty, skipped));
                     }
                     let dense = self.read_ir(last - skipped)?;
                     let taken = dense.len();
@@ -1251,23 +1283,7 @@ impl NestedDecoder {
                     )?;
                     let mut total_consumed = skipped + taken;
                     if total_consumed == last && last < n {
-                        let tail = n - last;
-                        let field_name = self.field.root.field.name().to_owned();
-                        let mut tail_s = None;
-                        for leaf in &mut self.leaves {
-                            let s = leaf.skip(tail)?;
-                            if let Some(prev) = tail_s {
-                                if s != prev {
-                                    return Err(ParquetError::General(format!(
-                                        "The leaves of field {field_name:?} hold different numbers of rows: {:?}",
-                                        [prev, s]
-                                    )));
-                                }
-                            } else {
-                                tail_s = Some(s);
-                            }
-                        }
-                        total_consumed += tail_s.unwrap_or(0);
+                        total_consumed += self.skip_or_defer_tail(n - last)?;
                     }
                     return Ok((compacted, total_consumed));
                 }
@@ -1303,22 +1319,12 @@ impl NestedDecoder {
         let mut stopped_early = false;
 
         if use_batched_mask {
-            // Skip any leading unselected gap so row 0 of the batch sits on a
-            // surviving row for exact `max_row_bytes` enforcement.
+            // Skip any leading unselected gap (coalesced with prior window's
+            // deferred tail skip) so row 0 of the batch sits on a surviving
+            // row for exact `max_row_bytes` enforcement.
             let first = mask.selected_bounds().map_or(n, |b| b.start);
-            if first > 0 {
-                let mut skipped_first = None;
-                for leaf in &mut self.leaves {
-                    let s = leaf.skip(first)?;
-                    if let Some(prev) = skipped_first {
-                        if s != prev {
-                            return Err(rows_differ(&[prev, s]));
-                        }
-                    } else {
-                        skipped_first = Some(s);
-                    }
-                }
-                let skipped = skipped_first.unwrap_or(0);
+            if first > 0 || self.deferred_skip > 0 {
+                let skipped = self.flush_deferred_skip(first)?;
                 pos += skipped;
                 if skipped < first {
                     stopped_early = true;
@@ -1414,21 +1420,12 @@ impl NestedDecoder {
             }
 
             if !stopped_early && pos < n {
-                let tail = n - pos;
-                let mut skipped_first = None;
-                for leaf in &mut self.leaves {
-                    let s = leaf.skip(tail)?;
-                    if let Some(prev) = skipped_first {
-                        if s != prev {
-                            return Err(rows_differ(&[prev, s]));
-                        }
-                    } else {
-                        skipped_first = Some(s);
-                    }
-                }
-                pos += skipped_first.unwrap_or(0);
+                pos += self.skip_or_defer_tail(n - pos)?;
             }
         } else {
+            if self.deferred_skip > 0 {
+                self.flush_deferred_skip(0)?;
+            }
             // Ultra-sparse path (`< 5%` selectivity with large gaps): advance
             // repeated leaves per run and process non-repeated sibling leaves
             // in one single-pass `take_selected_mask` over `0..pos`.
@@ -1597,15 +1594,7 @@ impl NestedDecoder {
     /// fewer only at the end of the chunks.
     pub(crate) fn skip(&mut self, n: usize) -> Result<usize> {
         self.planned = None;
-        let mut rows = Vec::with_capacity(self.leaves.len());
-        for leaf in &mut self.leaves {
-            rows.push(leaf.skip(n)?);
-        }
-        let first = rows.first().copied().unwrap_or(0);
-        if rows.iter().any(|&r| r != first) {
-            return Err(self.rows_differ(&rows));
-        }
-        Ok(first)
+        self.flush_deferred_skip(n)
     }
 
     /// The rows of the row group not read or skipped yet.
@@ -1615,6 +1604,7 @@ impl NestedDecoder {
             .map(NestedLeafDecoder::rows_left)
             .min()
             .unwrap_or(0)
+            .saturating_sub(self.deferred_skip as u64)
     }
 
     /// Returns and resets page-level counters across all leaves since the last call.
