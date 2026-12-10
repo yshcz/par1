@@ -6,7 +6,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_kernel::plain::decode_bytes::skip;
 
 use super::super::page::{DecompressingPage, Pages};
-use super::super::value::rest;
+use crate::column::value::rest;
 
 /// Byte source for PLAIN `BYTE_ARRAY` scans and predicate evaluators.
 ///
@@ -141,7 +141,7 @@ impl PlainSource for StreamSource<'_> {
 /// Skips `n` PLAIN byte-array values starting at `*val_pos` in `page`,
 /// filling `tile_step`-sized tiles on demand so unselected tails are never
 /// decompressed.
-pub(in super::super) fn skip_plain_bytes_streamed(
+pub(crate) fn skip_plain_bytes_streamed(
     pages: &Pages,
     page: &mut DecompressingPage,
     val_pos: &mut usize,

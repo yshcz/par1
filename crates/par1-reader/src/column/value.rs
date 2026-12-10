@@ -19,6 +19,7 @@ use par1_kernel::delta::{
 };
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
+use par1_kernel::validity::pext_u64_portable;
 
 use super::flat_leaf::{DictEvalState, DictSelectCtx};
 use super::page::{DataHeader, DecompressingPage, DictionaryHeader, Page, PageBuffer, Pages};
@@ -351,7 +352,7 @@ pub(super) struct Dictionary {
     pub(super) pending: Option<DictionaryHeader>,
     pub(super) decoded: Option<Arc<dyn Any + Send + Sync>>,
     pub(super) eval: Option<DictEvalState>,
-    /// Set once dictionary pre-evaluation is permanently disabled for this
+    /// Set once dictionary mask caching is permanently disabled for this
     /// chunk (for example budget exceeded, overflow, or lossy entries).
     pub(super) eval_disabled: bool,
     /// Set once a non-empty sparse dictionary resolution has decompressed the
@@ -406,7 +407,7 @@ pub(super) fn values_of<'a, F: ValueDecoder>(
             None => Err(not_decoded(e)),
         },
         e => {
-            let dictionary = DictionaryCtx { dictionary, pages };
+            let dictionary = DictCtl { dictionary, pages };
             match decoder.encoded(e, section, dictionary) {
                 Some(decoder) => Ok(Values::Encoded(decoder?)),
                 None => Err(not_decoded(e)),
@@ -431,15 +432,15 @@ pub(super) fn next_data_page(
     Ok(None)
 }
 
-/// The dictionary of a chunk, for a value decoder that builds the decoder
-/// of a dictionary-encoded page: see [`Self::get`].
-pub(super) struct DictionaryCtx<'c> {
+/// Control handle for a chunk's dictionary, passed to a value decoder that
+/// builds the decoder of a dictionary-encoded page: see [`Self::get`].
+pub(super) struct DictCtl<'c> {
     pub(super) dictionary: &'c mut Dictionary,
     pub(super) pages: &'c mut Pages,
 }
 
-impl<'c> DictionaryCtx<'c> {
-    /// Creates a dictionary context borrowing `dictionary` and `pages`.
+impl<'c> DictCtl<'c> {
+    /// Creates a dictionary control handle borrowing `dictionary` and `pages`.
     pub(super) fn new(dictionary: &'c mut Dictionary, pages: &'c mut Pages) -> Self {
         Self { dictionary, pages }
     }
@@ -455,18 +456,18 @@ impl<'c> DictionaryCtx<'c> {
                 .downcast::<D>()
                 .expect("dictionary type matches decoder"));
         }
-        if let Some(eval) = self.dictionary.eval.as_mut()
-            && let Some((body, len)) = eval.take_body()
+        if let Some(state) = self.dictionary.eval.as_mut()
+            && let Some((body, len)) = state.take_body()
         {
             let dict = Arc::new(decode(&body, len)?);
             self.dictionary.decoded = Some(Arc::clone(&dict) as Arc<dyn Any + Send + Sync>);
             // A dictionary that copied its entries out no longer needs the
-            // body, which filter evaluation allocated outside the pool
+            // body, which dictionary filtering allocated outside the pool.
             self.pages.recycle(body);
             return Ok(dict);
         }
         // Keep the lightweight header slice in `pending` (no extra heap
-        // allocation) so a later `eval_dict_filter` can still open the
+        // allocation) so a later dictionary filter can still open the
         // dictionary if needed, without pinning the decompressed body on
         // unfiltered or output-only chunks.
         let Some(header) = self.dictionary.pending.as_ref() else {
@@ -510,7 +511,7 @@ impl<'c> DictionaryCtx<'c> {
 pub(super) fn indices<'a, D: Send + Sync + 'static>(
     encoding: Encoding,
     section: &'a [u8],
-    dictionary: DictionaryCtx<'_>,
+    dictionary: DictCtl<'_>,
     decode: impl FnOnce(&PageBuffer, usize) -> Result<D>,
 ) -> Option<Result<Indices<'a, D>>> {
     match encoding {
@@ -579,23 +580,23 @@ impl Lossy {
 /// How byte-view decoders own long (`> 12B`) string bytes for the current
 /// data page slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum ViewPackMode {
+pub(super) enum BufMode {
     /// Reference `page.buffer` directly; if `finish_selected_ir` runs later,
-    /// `compact_sparse_buffers` decides whether to retain or compact it.
+    /// `compact_sparse_buffers` decides whether to pin or pack it.
     #[default]
-    Default,
-    /// Page-lifetime zero-copy mode: reference `page.buffer` directly and mark
-    /// its slot kept so `compact_sparse_buffers` skips it without scanning or
+    Auto,
+    /// Page-lifetime zero-copy mode: pin `page.buffer` directly and mark its
+    /// slot kept so `compact_sparse_buffers` skips it without scanning or
     /// copying.
-    ZeroCopy,
-    /// Single-pass direct-pack mode: never register `page.buffer`; copy
-    /// surviving `> 12B` strings directly into a compact pooled arena while
-    /// L1-hot and mark that arena kept.
-    DirectPack,
+    Pin,
+    /// Single-pass pack mode: never register `page.buffer`; copy surviving
+    /// `> 12B` strings directly into a compact pooled arena while L1-hot and
+    /// mark that arena kept.
+    Pack,
 }
 
-/// The page that values come from.
-pub(super) struct PageCtx<'a> {
+/// Control block for the page that values come from.
+pub(super) struct PageCtl<'a> {
     /// The body of the page, levels included.
     pub(super) buffer: &'a PageBuffer,
     /// Where the values section starts in `buffer`.
@@ -605,8 +606,8 @@ pub(super) struct PageCtx<'a> {
     /// The rows of the page not read yet, those being decoded included: at
     /// least its values left.
     pub(super) rows_left: usize,
-    /// Byte-view buffer ownership strategy for this page slice.
-    pub(super) pack_mode: ViewPackMode,
+    /// Byte-view buffer ownership mode for this page slice.
+    pub(super) buf_mode: BufMode,
 }
 
 /// The validity of some slots of a page: bit `i` of `bits` is slot `i`, and
@@ -758,13 +759,34 @@ impl Batch {
 /// The most rows a read reserves room for before decoding them.
 pub(super) const MAX_RESERVE: usize = 1 << 16;
 
-/// Context passed into [`ValueDecoder::select_page`] and [`select_dict_indices`],
-/// reusing caller scratch buffers without heap allocations.
-pub(super) struct SelectCtx<'a, 'l> {
+/// Control block passed into [`ValueDecoder::select_page`] and
+/// [`select_dict_indices`], reusing caller scratch buffers without heap
+/// allocations.
+pub(super) struct SelectCtl<'a, 'l> {
     pub(super) nullable: bool,
     pub(super) levels: &'a mut LevelDecoder<'l>,
-    pub(super) page: &'a PageCtx<'a>,
+    pub(super) page: &'a PageCtl<'a>,
     pub(super) sel: &'a MaskSlice<'a>,
+    pub(super) scratch: &'a mut BitBufferBuilder,
+    pub(super) scratch_keys: &'a mut Vec<u32>,
+    pub(super) batch: &'a mut Batch,
+}
+
+/// Projected value-coordinate selection mask passed into
+/// [`ValueDecoder::decode_masked`].
+pub(super) struct ValueMask<'a> {
+    /// Packed selection bitmap over the encoded non-null values in the current
+    /// block (`1` = decode, `0` = skip).
+    pub(super) vals: MaskSlice<'a>,
+    /// Optional surviving-slot validity when some surviving slots are null
+    /// (`slots.valid == vals.selected()`).
+    pub(super) slots: Option<Slots<'a>>,
+}
+
+/// Control block passed into [`ValueDecoder::decode_masked`], bundling page
+/// metadata and reusable caller scratch buffers.
+pub(super) struct DecodeCtl<'a> {
+    pub(super) page: &'a PageCtl<'a>,
     pub(super) scratch: &'a mut BitBufferBuilder,
     pub(super) scratch_keys: &'a mut Vec<u32>,
     pub(super) batch: &'a mut Batch,
@@ -793,7 +815,7 @@ pub(super) trait ValueDecoder: Send + 'static {
         &self,
         encoding: Encoding,
         section: &'a [u8],
-        dictionary: DictionaryCtx<'_>,
+        dictionary: DictCtl<'_>,
     ) -> Option<Result<Self::Encoded<'a>>>;
 
     /// The decoder of the values section `section` of a page in `encoding`,
@@ -817,7 +839,7 @@ pub(super) trait ValueDecoder: Send + 'static {
     fn dense<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         n: usize,
     ) -> Result<usize>;
 
@@ -827,7 +849,7 @@ pub(super) trait ValueDecoder: Send + 'static {
     fn spaced<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize>;
 
@@ -856,12 +878,12 @@ pub(super) trait ValueDecoder: Send + 'static {
             data: body.as_slice(),
             pos: 0,
         };
-        let page = PageCtx {
+        let page = PageCtl {
             buffer: body,
             values_start: 0,
             id: u64::MAX,
             rows_left: n,
-            pack_mode: ViewPackMode::Default,
+            buf_mode: BufMode::Auto,
         };
         let taken = self.dense(&mut values, &page, n)?;
         if taken < n {
@@ -896,49 +918,42 @@ pub(super) trait ValueDecoder: Send + 'static {
     fn eval_select_dict_page<'a>(
         &mut self,
         _values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        _ctx: &mut DictSelectCtx<'_, '_>,
+        _ctl: &mut DictSelectCtx<'_, '_>,
     ) -> Result<bool> {
         Ok(false)
     }
 
     /// Optional encoding-specialized scattered selective decode for
-    /// `ctx.sel.len()` rows of the current data page
-    /// (`ctx.sel.len() <= ctx.page.rows_left`).
+    /// `ctl.sel.len()` rows of the current data page
+    /// (`ctl.sel.len() <= ctl.page.rows_left`).
     ///
-    /// When [`SelectPage::Handled`] is returned, `ctx.levels`, `values`,
-    /// `ctx.batch`, and `self` have advanced by `consumed_rows` window rows
-    /// (with only selected rows emitted into `self` and `ctx.batch`). When
-    /// [`SelectPage::Fallback`] is returned, zero state was modified.
+    /// When [`MaskedStep::Done`] is returned, `ctl.levels`, `values`,
+    /// `ctl.batch`, and `self` have advanced by `consumed_rows` window rows
+    /// (with only selected rows emitted into `self` and `ctl.batch`). When
+    /// [`MaskedStep::Fallback`] is returned, zero state was modified.
     fn select_page<'a>(
         &mut self,
         _values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        _ctx: &mut SelectCtx<'_, '_>,
-    ) -> Result<SelectPage> {
-        Ok(SelectPage::Fallback)
+        _ctl: &mut SelectCtl<'_, '_>,
+    ) -> Result<MaskedStep> {
+        Ok(MaskedStep::Fallback)
     }
 
-    /// Decodes only the non-null values selected by `value_mask` (length equal
+    /// Decodes only the non-null values selected by `mask.vals` (length equal
     /// to the total encoded values in the current block) directly in one pass,
-    /// optionally spreading surviving values into `slots` when some surviving
-    /// slots are null (`slots.valid == value_mask.selected()`).
+    /// optionally spreading surviving values into `mask.slots` when some
+    /// surviving slots are null (`slots.valid == mask.vals.selected()`).
     ///
-    /// Returns `Ok(true)` when handled, or `Ok(false)` with no state modified
-    /// to let the caller fall back to per-run decoding.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal single-pass masked value decoder reusing caller scratch"
-    )]
-    fn select_masked_values<'a>(
+    /// Returns [`MaskedStep::Done`] with the number of decoded values when
+    /// handled, or [`MaskedStep::Fallback`] with no state modified to let the
+    /// caller fall back to per-run decoding.
+    fn decode_masked<'a>(
         &mut self,
         _values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        _page: &PageCtx<'_>,
-        _value_mask: &MaskSlice<'_>,
-        _slots: Option<&Slots<'_>>,
-        _scratch: &mut BitBufferBuilder,
-        _scratch_keys: &mut Vec<u32>,
-        _batch: &mut Batch,
-    ) -> Result<bool> {
-        Ok(false)
+        _mask: &ValueMask<'_>,
+        _ctl: &mut DecodeCtl<'_>,
+    ) -> Result<MaskedStep> {
+        Ok(MaskedStep::Fallback)
     }
 
     /// Finishes a selective batch (e.g. compacting sparse byte-view buffers).
@@ -1010,11 +1025,11 @@ pub(super) trait DynValueDecoder: Send + 'static {
 
     fn max_rows(&self) -> usize;
     fn reserve(&mut self, rows: usize) -> Result<()>;
-    fn dense(&mut self, values: &mut dyn Any, page: &PageCtx<'_>, n: usize) -> Result<usize>;
+    fn dense(&mut self, values: &mut dyn Any, page: &PageCtl<'_>, n: usize) -> Result<usize>;
     fn spaced(
         &mut self,
         values: &mut dyn Any,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize>;
     fn nulls(&mut self, n: usize) -> Result<()>;
@@ -1034,27 +1049,19 @@ pub(super) trait DynValueDecoder: Send + 'static {
     fn eval_select_dict_page(
         &mut self,
         values: &mut dyn Any,
-        ctx: &mut DictSelectCtx<'_, '_>,
+        ctl: &mut DictSelectCtx<'_, '_>,
     ) -> Result<bool>;
     fn select_page(
         &mut self,
         values: &mut dyn Any,
-        ctx: &mut SelectCtx<'_, '_>,
-    ) -> Result<SelectPage>;
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal single-pass masked value decoder reusing caller scratch"
-    )]
-    fn select_masked_values(
+        ctl: &mut SelectCtl<'_, '_>,
+    ) -> Result<MaskedStep>;
+    fn decode_masked(
         &mut self,
         values: &mut dyn Any,
-        page: &PageCtx<'_>,
-        value_mask: &MaskSlice<'_>,
-        slots: Option<&Slots<'_>>,
-        scratch: &mut BitBufferBuilder,
-        scratch_keys: &mut Vec<u32>,
-        batch: &mut Batch,
-    ) -> Result<bool>;
+        mask: &ValueMask<'_>,
+        ctl: &mut DecodeCtl<'_>,
+    ) -> Result<MaskedStep>;
     fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn>;
     fn supports_sparse_dict(&self) -> bool;
     fn resolve_sparse_dict(
@@ -1097,7 +1104,7 @@ impl<F: ValueDecoder> DynValueDecoder for F {
         ValueDecoder::reserve(self, rows)
     }
 
-    fn dense(&mut self, values: &mut dyn Any, page: &PageCtx<'_>, n: usize) -> Result<usize> {
+    fn dense(&mut self, values: &mut dyn Any, page: &PageCtl<'_>, n: usize) -> Result<usize> {
         let values = values
             .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
             .expect("page values type matches decoder");
@@ -1107,7 +1114,7 @@ impl<F: ValueDecoder> DynValueDecoder for F {
     fn spaced(
         &mut self,
         values: &mut dyn Any,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
         let values = values
@@ -1166,48 +1173,35 @@ impl<F: ValueDecoder> DynValueDecoder for F {
     fn eval_select_dict_page(
         &mut self,
         values: &mut dyn Any,
-        ctx: &mut DictSelectCtx<'_, '_>,
+        ctl: &mut DictSelectCtx<'_, '_>,
     ) -> Result<bool> {
         let values = values
             .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
             .expect("page values type matches decoder");
-        ValueDecoder::eval_select_dict_page(self, values, ctx)
+        ValueDecoder::eval_select_dict_page(self, values, ctl)
     }
 
     fn select_page(
         &mut self,
         values: &mut dyn Any,
-        ctx: &mut SelectCtx<'_, '_>,
-    ) -> Result<SelectPage> {
+        ctl: &mut SelectCtl<'_, '_>,
+    ) -> Result<MaskedStep> {
         let values = values
             .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
             .expect("page values type matches decoder");
-        ValueDecoder::select_page(self, values, ctx)
+        ValueDecoder::select_page(self, values, ctl)
     }
 
-    fn select_masked_values(
+    fn decode_masked(
         &mut self,
         values: &mut dyn Any,
-        page: &PageCtx<'_>,
-        value_mask: &MaskSlice<'_>,
-        slots: Option<&Slots<'_>>,
-        scratch: &mut BitBufferBuilder,
-        scratch_keys: &mut Vec<u32>,
-        batch: &mut Batch,
-    ) -> Result<bool> {
+        mask: &ValueMask<'_>,
+        ctl: &mut DecodeCtl<'_>,
+    ) -> Result<MaskedStep> {
         let values = values
             .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
             .expect("page values type matches decoder");
-        ValueDecoder::select_masked_values(
-            self,
-            values,
-            page,
-            value_mask,
-            slots,
-            scratch,
-            scratch_keys,
-            batch,
-        )
+        ValueDecoder::decode_masked(self, values, mask, ctl)
     }
 
     fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
@@ -1261,11 +1255,12 @@ impl<F: ValueDecoder> DynValueDecoder for F {
     }
 }
 
-/// Outcome of [`ValueDecoder::select_page`].
-pub(super) enum SelectPage {
-    /// Specialized scattered fast path consumed `consumed_rows` window rows.
-    Handled { consumed_rows: usize },
-    /// No specialized scattered fast path applies; zero rows were consumed.
+/// Outcome of [`ValueDecoder::select_page`] and [`ValueDecoder::decode_masked`].
+pub(super) enum MaskedStep {
+    /// Specialized masked fast path completed and advanced by `usize` rows or
+    /// selected values.
+    Done(usize),
+    /// No specialized masked fast path applies; zero state was modified.
     Fallback,
 }
 
@@ -1278,21 +1273,6 @@ pub(super) enum DictEmit {
     Stop,
 }
 
-/// Compresses the selected bits of `sel_word` (`sel_word & valid_word`) down
-/// to dense validity-index coordinates (`0..valid_word.count_ones()`).
-#[inline(always)]
-fn compress_selected_to_dense_portable(sel_word: u64, valid_word: u64) -> u64 {
-    let mut sv = sel_word & valid_word;
-    let mut dense_mask = 0u64;
-    while sv != 0 {
-        let tz = sv.trailing_zeros();
-        let dense_idx = (valid_word & ((1u64 << tz) - 1)).count_ones();
-        dense_mask |= 1u64 << dense_idx;
-        sv &= sv - 1;
-    }
-    dense_mask
-}
-
 /// [`select_dict_runs_nullable_with`] with one hardware `pext` per mixed-null
 /// word.
 ///
@@ -1302,7 +1282,7 @@ fn compress_selected_to_dense_portable(sel_word: u64, valid_word: u64) -> u64 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2")]
 unsafe fn select_dict_runs_nullable_bmi2<T: Copy + Default>(
-    ctx: &mut SelectCtx<'_, '_>,
+    ctx: &mut SelectCtl<'_, '_>,
     indices: &mut HybridDecoder<'_>,
     out: &mut Vec<T>,
     select_dense: impl FnMut(
@@ -1324,7 +1304,7 @@ unsafe fn select_dict_runs_nullable_bmi2<T: Copy + Default>(
 /// caller without per-word feature checks.
 #[inline(always)]
 fn select_dict_runs_nullable_with<T: Copy + Default>(
-    ctx: &mut SelectCtx<'_, '_>,
+    ctx: &mut SelectCtl<'_, '_>,
     indices: &mut HybridDecoder<'_>,
     out: &mut Vec<T>,
     mut select_dense: impl FnMut(
@@ -1498,7 +1478,7 @@ fn select_dict_runs_nullable_with<T: Copy + Default>(
 ///   scatter gathered values backward in-place with `T::default()` at null
 ///   slots.
 pub(super) fn select_dict_runs<T: Copy + Default>(
-    ctx: &mut SelectCtx<'_, '_>,
+    ctx: &mut SelectCtl<'_, '_>,
     indices: &mut HybridDecoder<'_>,
     out: &mut Vec<T>,
     mut select_dense: impl FnMut(
@@ -1547,13 +1527,7 @@ pub(super) fn select_dict_runs<T: Copy + Default>(
         // SAFETY: `has_fast_bmi2()` verified BMI2 support once for this call.
         return unsafe { select_dict_runs_nullable_bmi2(ctx, indices, out, select_dense) };
     }
-    select_dict_runs_nullable_with(
-        ctx,
-        indices,
-        out,
-        select_dense,
-        compress_selected_to_dense_portable,
-    )
+    select_dict_runs_nullable_with(ctx, indices, out, select_dense, pext_u64_portable)
 }
 
 /// Shared 64-bit word-mask dictionary selection driver for decoders that never
@@ -1567,7 +1541,7 @@ pub(super) fn select_dict_runs<T: Copy + Default>(
 ///   marking validity once per chunk.
 /// - Never clones `ctx.levels` or `indices`.
 pub(super) fn select_dict_indices_all(
-    ctx: &mut SelectCtx<'_, '_>,
+    ctx: &mut SelectCtl<'_, '_>,
     indices: &mut HybridDecoder<'_>,
     dict_len: usize,
     mut emit: impl FnMut(Option<u32>) -> Result<()>,
@@ -1734,7 +1708,7 @@ pub(super) fn select_dict_indices_all(
 /// - Rewinds `ctx.levels` and `indices` to the exact row if `emit` returns
 ///   [`DictEmit::Stop`].
 pub(super) fn select_dict_indices(
-    ctx: &mut SelectCtx<'_, '_>,
+    ctx: &mut SelectCtl<'_, '_>,
     indices: &mut HybridDecoder<'_>,
     dict_len: usize,
     mut emit: impl FnMut(Option<u32>) -> Result<DictEmit>,
@@ -1887,7 +1861,7 @@ impl ValueDecoder for NullValues {
         &self,
         _encoding: Encoding,
         _section: &[u8],
-        _dictionary: DictionaryCtx<'_>,
+        _dictionary: DictCtl<'_>,
     ) -> Option<Result<()>> {
         Some(Ok(()))
     }
@@ -1903,7 +1877,7 @@ impl ValueDecoder for NullValues {
     fn dense(
         &mut self,
         _values: &mut Values<'_, (), ()>,
-        _page: &PageCtx<'_>,
+        _page: &PageCtl<'_>,
         n: usize,
     ) -> Result<usize> {
         Ok(n)
@@ -1912,7 +1886,7 @@ impl ValueDecoder for NullValues {
     fn spaced(
         &mut self,
         _values: &mut Values<'_, (), ()>,
-        _page: &PageCtx<'_>,
+        _page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
         Ok(slots.len)
@@ -1982,7 +1956,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                compress_selected_to_dense_portable(sel, valid),
+                pext_u64_portable(sel, valid),
                 expected,
                 "portable sel={sel:#x} valid={valid:#x}"
             );

@@ -44,11 +44,13 @@ use par1_kernel::levels::{LevelDecoder, count_eq, mask};
 use par1_kernel::rle::HybridDecoder;
 #[cfg(target_endian = "little")]
 use par1_kernel::validity::compact_copy_into;
+use par1_kernel::validity::pext_u64_portable;
 
+use super::flat_leaf::{ExtentMask, PageExtent, choose_nested_buf_mode};
 use super::page::{DataHeader, DataKind, PageMetrics, Pages, PinnedPage, SparsePage, v2_levels};
 use super::value::{
-    Batch, Dictionary, DynValueDecoder, ErasedValues, PageCtx, PendingSparseDict,
-    SPARSE_DICT_MIN_ENTRIES, Slots, ViewPackMode, known, next_data_page, rest,
+    Batch, BufMode, DecodeCtl, Dictionary, DynValueDecoder, ErasedValues, MaskedStep, PageCtl,
+    PendingSparseDict, SPARSE_DICT_MIN_ENTRIES, Slots, ValueMask, known, next_data_page, rest,
 };
 use crate::selection::MaskSlice;
 
@@ -315,7 +317,7 @@ impl Limit {
 }
 
 /// The operations of a nested leaf reader, whatever its value decoder.
-pub(super) trait NestedLeafDecode: Send {
+pub(crate) trait NestedLeafDecode: Send {
     /// Decodes levels ahead until the next `rows` rows (at most those left)
     /// are whole in the buffer, or the chunk ends: `true`; or until the
     /// bytes held ([`Self::held`]) pass `limit`: `false`. Decodes no value,
@@ -877,7 +879,7 @@ impl SelectedLevels {
 
 /// The reader of a leaf column chunk of a nested field whose values `family`
 /// decodes.
-pub(super) struct NestedLeaf {
+pub(crate) struct NestedLeaf {
     pages: Pages,
     family: Box<dyn DynValueDecoder>,
     shape: LeafShape,
@@ -898,8 +900,8 @@ pub(super) struct NestedLeaf {
     selected: SelectedLevels,
     /// Whether the active selective read should compact sparse view buffers.
     selected_compact_views: bool,
-    /// View packing mode chosen for the active selective read.
-    selected_pack_mode: ViewPackMode,
+    /// Byte-view buffer ownership mode chosen for the active selective read.
+    selected_buf_mode: BufMode,
     /// Surviving row count hint for the active selective window (used to decide
     /// whether dictionary-encoded data pages defer full dictionary decoding).
     selected_rows_hint: usize,
@@ -921,7 +923,7 @@ pub(super) struct NestedLeaf {
     /// Reusable packed validity bitmap for surviving output slots when
     /// `max_def > slot_def`.
     slot_val_bits: BitBufferBuilder,
-    /// Scratch buffer for dictionary index decoding in `select_masked_values`.
+    /// Scratch buffer for dictionary index decoding in `decode_masked`.
     scratch_keys: Vec<u32>,
     batch: Batch,
     /// The rows of the row group.
@@ -949,7 +951,7 @@ pub(super) struct NestedLeaf {
 }
 
 impl NestedLeaf {
-    pub(super) fn new(
+    pub(crate) fn new(
         pages: Pages,
         rows: u64,
         shape: LeafShape,
@@ -1004,7 +1006,7 @@ impl NestedLeaf {
             ahead: Ahead::default(),
             selected: SelectedLevels::default(),
             selected_compact_views: false,
-            selected_pack_mode: ViewPackMode::Default,
+            selected_buf_mode: BufMode::Auto,
             selected_rows_hint: 0,
             selected_window_rows: 0,
             selected_initial_rows_left: rows,
@@ -1443,7 +1445,7 @@ impl NestedLeaf {
     /// Passes the next `levels` levels of the buffer: reads the values of
     /// their slots into the batch if `read`, else skips them. Returns the
     /// levels at the maximum.
-    fn consume(&mut self, levels: usize, read: bool, pack_mode: ViewPackMode) -> Result<usize> {
+    fn consume(&mut self, levels: usize, read: bool, buf_mode: BufMode) -> Result<usize> {
         let mut at = self.ahead.head;
         let end = at + levels;
         let mut at_max = 0;
@@ -1472,8 +1474,9 @@ impl NestedLeaf {
                         scratch: &mut self.scratch,
                         selected_dict: &mut self.selected_dict,
                         prefer_cached: !self.selected.active || !self.selected_compact_views,
+                        buf_mode,
                     };
-                    take_values(page, t, def, &self.shape, &mut sink, pack_mode)?
+                    take_values(page, t, def, &self.shape, &mut sink)?
                 }
                 false => {
                     if t < page.buffered || page.levels_left > 0 {
@@ -1516,7 +1519,7 @@ impl NestedLeaf {
             return Ok((0, 0));
         };
         let levels = usize::try_from(end.at - self.ahead.head_at()).unwrap_or(usize::MAX);
-        let at_max = self.consume(levels, read, ViewPackMode::Default)?;
+        let at_max = self.consume(levels, read, BufMode::Auto)?;
         let a = &mut self.ahead;
         a.last = a.head..a.head + levels;
         a.head += levels;
@@ -1527,7 +1530,7 @@ impl NestedLeaf {
     }
 
     /// Commits `rows` buffered rows of a repeated leaf into `self.selected`
-    /// and decodes their values with `self.selected_pack_mode`.
+    /// and decodes their values with `self.selected_buf_mode`.
     fn take_selected_repeated(&mut self, rows: usize) -> Result<usize> {
         let rows = rows.min(self.ahead.ready());
         let Some(end) = rows
@@ -1545,7 +1548,7 @@ impl NestedLeaf {
         }
         let levels = usize::try_from(end.at - self.ahead.head_at()).unwrap_or(usize::MAX);
         let head = self.ahead.head;
-        let at_max = self.consume(levels, true, self.selected_pack_mode)?;
+        let at_max = self.consume(levels, true, self.selected_buf_mode)?;
         let a = &mut self.ahead;
         self.selected
             .rep
@@ -1606,7 +1609,7 @@ impl NestedLeaf {
     /// non-repeated leaf, preserving the `selected.all_max` fast path.
     fn take_selected_flat_from_front(&mut self, take: usize) -> Result<()> {
         let max_def = self.shape.max_def;
-        let pack_mode = self.selected_pack_mode;
+        let buf_mode = self.selected_buf_mode;
         let prefer_cached = !self.selected_compact_views;
         let Self {
             loaded,
@@ -1648,14 +1651,14 @@ impl NestedLeaf {
                         )?;
                         family.reserve(take)?;
                         batch.reserve(take)?;
-                        let ctx = PageCtx {
+                        let page_ctl = PageCtl {
                             buffer,
                             values_start: page.values_start,
                             id: page.id,
                             rows_left: page.buffered + page.levels_left,
-                            pack_mode,
+                            buf_mode,
                         };
-                        let t = family.dense(values.as_mut(), &ctx, take)?;
+                        let t = family.dense(values.as_mut(), &page_ctl, take)?;
                         if t < take {
                             return Err(too_large(total));
                         }
@@ -1684,8 +1687,9 @@ impl NestedLeaf {
                 scratch,
                 selected_dict,
                 prefer_cached,
+                buf_mode,
             };
-            let valid = take_values(page, take, def, shape, &mut sink, pack_mode)?;
+            let valid = take_values(page, take, def, shape, &mut sink)?;
             selected.len += take;
             selected.at_max += valid;
             selected.rows += take;
@@ -1705,8 +1709,9 @@ impl NestedLeaf {
             scratch,
             selected_dict,
             prefer_cached,
+            buf_mode,
         };
-        let valid = take_values(page, take, def, shape, &mut sink, pack_mode)?;
+        let valid = take_values(page, take, def, shape, &mut sink)?;
         selected.len += take;
         selected.at_max += valid;
         selected.rows += take;
@@ -1735,8 +1740,8 @@ impl NestedLeaf {
 
     /// Processes `mask` across a non-repeated leaf in one page-at-a-time loop,
     /// skipping whole unselected pages without decompression and projecting
-    /// mixed pages from `row_mask` to a packed `value_mask` for
-    /// [`ValueDecoder::select_masked_values`].
+    /// mixed pages from `row_mask` to a packed [`ValueMask`] for
+    /// [`ValueDecoder::decode_masked`].
     fn take_selected_mask_flat(&mut self, mask: MaskSlice<'_>) -> Result<usize> {
         let n = self.left(mask.len());
         if n == 0 {
@@ -1744,7 +1749,7 @@ impl NestedLeaf {
         }
         let max_def = self.shape.max_def;
         let slot_def = self.shape.slot_def();
-        let pack_mode = self.selected_pack_mode;
+        let buf_mode = self.selected_buf_mode;
         let prefer_cached = !self.selected_compact_views;
         let mut row = 0usize;
         let mut taken_rows = 0usize;
@@ -1817,7 +1822,7 @@ impl NestedLeaf {
             if sel_rows == active_len {
                 self.take_selected_flat_from_front(active_len)?;
             } else if max_def == 0 {
-                let handled = {
+                let step = {
                     let Self {
                         loaded,
                         family,
@@ -1827,7 +1832,6 @@ impl NestedLeaf {
                         scratch,
                         scratch_keys,
                         selected_dict,
-                        slot_val_bits,
                         ..
                     } = self;
                     let page = loaded.front_mut().expect("front page present");
@@ -1839,19 +1843,15 @@ impl NestedLeaf {
                         scratch,
                         selected_dict,
                         prefer_cached,
+                        buf_mode,
                     };
-                    dispatch_masked_values(
-                        page,
-                        &active_sub,
-                        sel_rows,
-                        true,
-                        slot_val_bits,
-                        scratch_keys,
-                        &mut sink,
-                        pack_mode,
-                    )?
+                    let val_mask = ValueMask {
+                        vals: active_sub,
+                        slots: None,
+                    };
+                    dispatch_masked_values(page, &val_mask, scratch_keys, &mut sink)?
                 };
-                if handled {
+                if matches!(step, MaskedStep::Done(_)) {
                     self.selected.len += sel_rows;
                     self.selected.at_max += sel_rows;
                     self.selected.rows += sel_rows;
@@ -1910,7 +1910,6 @@ impl NestedLeaf {
                         scratch,
                         scratch_keys,
                         selected_dict,
-                        slot_val_bits,
                         ..
                     } = self;
                     let page = loaded.front_mut().expect("front page present");
@@ -1922,18 +1921,14 @@ impl NestedLeaf {
                         scratch,
                         selected_dict,
                         prefer_cached,
+                        buf_mode,
                     };
-                    let handled = dispatch_masked_values(
-                        page,
-                        &active_sub,
-                        sel_rows,
-                        true,
-                        slot_val_bits,
-                        scratch_keys,
-                        &mut sink,
-                        pack_mode,
-                    )?;
-                    if !handled {
+                    let val_mask = ValueMask {
+                        vals: active_sub,
+                        slots: None,
+                    };
+                    let step = dispatch_masked_values(page, &val_mask, scratch_keys, &mut sink)?;
+                    if matches!(step, MaskedStep::Fallback) {
                         let mut page_pos = 0usize;
                         for run in active_sub.runs_in(0, active_len) {
                             if run.start > page_pos {
@@ -1943,7 +1938,7 @@ impl NestedLeaf {
                                     run.start - page_pos,
                                 )?;
                             }
-                            take_all_max_values(page, run.end - run.start, &mut sink, pack_mode)?;
+                            take_all_max_values(page, run.end - run.start, &mut sink)?;
                             page_pos = run.end;
                         }
                         if page_pos < active_len {
@@ -1985,7 +1980,7 @@ impl NestedLeaf {
                         .def
                         .decode(active_len - k, &mut ahead.def)?;
                     let def_slice = &ahead.def[..active_len];
-                    let proj = project_level_mask_to_values(
+                    let proj = project_mask(
                         def_slice,
                         &active_sub,
                         max_def,
@@ -2002,7 +1997,14 @@ impl NestedLeaf {
                     } else {
                         copy_selected_bytes(def_slice, &active_sub, &mut selected.def);
                     }
-                    let val_mask = MaskSlice::from_words(value_mask_words, proj.total_vals);
+                    let val_mask = ValueMask {
+                        vals: MaskSlice::from_words(value_mask_words, proj.total_vals),
+                        slots: (!proj.all_slots_valid).then(|| Slots {
+                            bits: slot_val_bits.as_slice(),
+                            len: proj.total_slots,
+                            valid: proj.sel_vals,
+                        }),
+                    };
                     let mut sink = ValuesSink {
                         family: family.as_mut(),
                         pages,
@@ -2011,18 +2013,10 @@ impl NestedLeaf {
                         scratch,
                         selected_dict,
                         prefer_cached,
+                        buf_mode,
                     };
-                    let handled = dispatch_masked_values(
-                        page,
-                        &val_mask,
-                        proj.total_slots,
-                        proj.all_slots_valid,
-                        slot_val_bits,
-                        scratch_keys,
-                        &mut sink,
-                        pack_mode,
-                    )?;
-                    if !handled {
+                    let step = dispatch_masked_values(page, &val_mask, scratch_keys, &mut sink)?;
+                    if matches!(step, MaskedStep::Fallback) {
                         let mut page_pos = 0usize;
                         for run in active_sub.runs_in(0, active_len) {
                             if run.start > page_pos {
@@ -2037,14 +2031,7 @@ impl NestedLeaf {
                             }
                             let run_end = run.end;
                             let run_len = run_end - run.start;
-                            take_values(
-                                page,
-                                run_len,
-                                &def_slice[run],
-                                shape,
-                                &mut sink,
-                                pack_mode,
-                            )?;
+                            take_values(page, run_len, &def_slice[run], shape, &mut sink)?;
                             page_pos = run_end;
                         }
                         if page_pos < active_len {
@@ -2104,7 +2091,7 @@ impl NestedLeaf {
                     self.selected_charged_id = Some(p.id);
                 }
             }
-            let at_max = self.consume(levels, true, self.selected_pack_mode)?;
+            let at_max = self.consume(levels, true, self.selected_buf_mode)?;
             let a = &mut self.ahead;
             self.selected
                 .rep
@@ -2136,7 +2123,7 @@ impl NestedLeaf {
                 self.selected.retained_bytes.saturating_add(retained_add);
             a.head = end_idx;
         } else {
-            self.consume(levels, false, ViewPackMode::Default)?;
+            self.consume(levels, false, BufMode::Auto)?;
             self.ahead.head = end_idx;
         }
         Ok(())
@@ -2144,8 +2131,9 @@ impl NestedLeaf {
 
     /// Flushes a batched block `[block_start..end_idx)` (at most `SCAN_BLOCK`
     /// levels) marked by `block_sel_bits` during
-    /// [`Self::take_selected_mask_repeated`], projecting `level_mask -> value_mask`
-    /// per loaded page slice and decoding via `ValueDecoder::select_masked_values`.
+    /// [`Self::take_selected_mask_repeated`], classifying each page slice via
+    /// [`PageExtent`], projecting `level_mask -> value_mask`, and decoding via
+    /// [`ValueDecoder::decode_masked`].
     fn flush_masked_repeated_block(
         &mut self,
         block_start: usize,
@@ -2164,7 +2152,7 @@ impl NestedLeaf {
         let used_words = levels.div_ceil(64);
 
         if block_sel_rows == 0 {
-            self.consume(levels, false, ViewPackMode::Default)?;
+            self.consume(levels, false, BufMode::Auto)?;
             self.ahead.head = end_idx;
             return Ok(());
         }
@@ -2184,11 +2172,11 @@ impl NestedLeaf {
 
         let max_def = self.shape.max_def;
         let slot_def = self.shape.slot_def();
-        let pack_mode = self.selected_pack_mode;
+        let buf_mode = self.selected_buf_mode;
         let prefer_cached = !self.selected_compact_views;
         let level_mask = MaskSlice::from_words(&block_sel_bits[..used_words], levels);
 
-        compact_aligned_level_bytes(
+        pack_levels(
             &self.ahead.rep[block_start..end_idx],
             (max_def > 0).then(|| &self.ahead.def[block_start..end_idx]),
             &block_sel_bits[..used_words],
@@ -2231,53 +2219,28 @@ impl NestedLeaf {
                 let t = page.buffered.min(end_idx - at);
                 let is_page_tail = t == page.buffered && page.levels_left == 0;
                 let rel_start = at - block_start;
-                let page_lmask = level_mask.subslice(rel_start, t);
+                let extent =
+                    PageExtent::classify(Some(level_mask), rel_start, t, is_page_tail, false, true);
                 let def_slice = ahead.def.get(at..at + t).unwrap_or_default();
-                let sel_lv = page_lmask.selected();
 
-                if sel_lv == 0 {
-                    if !is_page_tail {
-                        let values = if max_def == 0 {
-                            t
-                        } else {
-                            count_eq(def_slice, max_def)
-                        };
-                        if values > 0 {
-                            skip_leaf_values(
-                                family.as_mut(),
-                                &mut page.pinned.get_mut().values,
-                                values,
-                            )?;
+                match extent.mask {
+                    ExtentMask::Hole => {
+                        if !extent.is_page_tail {
+                            let values = if max_def == 0 {
+                                t
+                            } else {
+                                count_eq(def_slice, max_def)
+                            };
+                            if values > 0 {
+                                skip_leaf_values(
+                                    family.as_mut(),
+                                    &mut page.pinned.get_mut().values,
+                                    values,
+                                )?;
+                            }
                         }
                     }
-                } else if sel_lv == t {
-                    let mut sink = ValuesSink {
-                        family: family.as_mut(),
-                        pages,
-                        dictionary,
-                        batch,
-                        scratch,
-                        selected_dict,
-                        prefer_cached,
-                    };
-                    at_max += take_values(page, t, def_slice, shape, &mut sink, pack_mode)?;
-                } else {
-                    let active_t = if is_page_tail {
-                        page_lmask.last_selected_row().expect("sel_lv > 0") + 1
-                    } else {
-                        t
-                    };
-                    let active_lmask = if active_t < t {
-                        page_lmask.truncate_unselected_tail(active_t)
-                    } else {
-                        page_lmask
-                    };
-                    let active_def = if def_slice.is_empty() || active_t == t {
-                        def_slice
-                    } else {
-                        &def_slice[..active_t]
-                    };
-                    if max_def == 0 {
+                    ExtentMask::Full => {
                         let mut sink = ValuesSink {
                             family: family.as_mut(),
                             pages,
@@ -2286,83 +2249,125 @@ impl NestedLeaf {
                             scratch,
                             selected_dict,
                             prefer_cached,
+                            buf_mode,
                         };
-                        let handled = dispatch_masked_values(
-                            page,
-                            &active_lmask,
-                            sel_lv,
-                            true,
-                            slot_val_bits,
-                            scratch_keys,
-                            &mut sink,
-                            pack_mode,
-                        )?;
-                        if handled {
-                            at_max += sel_lv;
+                        at_max += take_values(page, t, def_slice, shape, &mut sink)?;
+                    }
+                    ExtentMask::Masked {
+                        active: active_lmask,
+                        ..
+                    } => {
+                        let active_t = active_lmask.len();
+                        let sel_lv = active_lmask.selected();
+                        let active_def = if def_slice.is_empty() || active_t == t {
+                            def_slice
                         } else {
-                            let mut p = 0usize;
-                            for run in active_lmask.runs_in(0, active_t) {
-                                if run.start > p {
+                            &def_slice[..active_t]
+                        };
+                        if max_def == 0 {
+                            let mut sink = ValuesSink {
+                                family: family.as_mut(),
+                                pages,
+                                dictionary,
+                                batch,
+                                scratch,
+                                selected_dict,
+                                prefer_cached,
+                                buf_mode,
+                            };
+                            let val_mask = ValueMask {
+                                vals: active_lmask,
+                                slots: None,
+                            };
+                            let step =
+                                dispatch_masked_values(page, &val_mask, scratch_keys, &mut sink)?;
+                            if matches!(step, MaskedStep::Done(_)) {
+                                at_max += sel_lv;
+                            } else {
+                                let mut p = 0usize;
+                                for run in active_lmask.runs_in(0, active_t) {
+                                    if run.start > p {
+                                        skip_leaf_values(
+                                            sink.family,
+                                            &mut page.pinned.get_mut().values,
+                                            run.start - p,
+                                        )?;
+                                    }
+                                    at_max += take_values(
+                                        page,
+                                        run.end - run.start,
+                                        &[],
+                                        shape,
+                                        &mut sink,
+                                    )?;
+                                    p = run.end;
+                                }
+                                if p < active_t {
                                     skip_leaf_values(
                                         sink.family,
                                         &mut page.pinned.get_mut().values,
-                                        run.start - p,
+                                        active_t - p,
                                     )?;
                                 }
-                                at_max += take_values(
-                                    page,
-                                    run.end - run.start,
-                                    &[],
-                                    shape,
-                                    &mut sink,
-                                    pack_mode,
-                                )?;
-                                p = run.end;
                             }
-                            if p < active_t {
-                                skip_leaf_values(
-                                    sink.family,
-                                    &mut page.pinned.get_mut().values,
-                                    active_t - p,
-                                )?;
-                            }
-                        }
-                    } else {
-                        let proj = project_level_mask_to_values(
-                            active_def,
-                            &active_lmask,
-                            max_def,
-                            slot_def,
-                            value_mask_words,
-                            slot_val_bits,
-                        );
-                        let val_mask = MaskSlice::from_words(value_mask_words, proj.total_vals);
-                        let mut sink = ValuesSink {
-                            family: family.as_mut(),
-                            pages,
-                            dictionary,
-                            batch,
-                            scratch,
-                            selected_dict,
-                            prefer_cached,
-                        };
-                        let handled = dispatch_masked_values(
-                            page,
-                            &val_mask,
-                            proj.total_slots,
-                            proj.all_slots_valid,
-                            slot_val_bits,
-                            scratch_keys,
-                            &mut sink,
-                            pack_mode,
-                        )?;
-                        if handled {
-                            at_max += proj.sel_vals;
                         } else {
-                            let mut p = 0usize;
-                            for run in active_lmask.runs_in(0, active_t) {
-                                if run.start > p {
-                                    let skip_vals = count_eq(&active_def[p..run.start], max_def);
+                            let proj = project_mask(
+                                active_def,
+                                &active_lmask,
+                                max_def,
+                                slot_def,
+                                value_mask_words,
+                                slot_val_bits,
+                            );
+                            let val_mask = ValueMask {
+                                vals: MaskSlice::from_words(value_mask_words, proj.total_vals),
+                                slots: (!proj.all_slots_valid).then(|| Slots {
+                                    bits: slot_val_bits.as_slice(),
+                                    len: proj.total_slots,
+                                    valid: proj.sel_vals,
+                                }),
+                            };
+                            let mut sink = ValuesSink {
+                                family: family.as_mut(),
+                                pages,
+                                dictionary,
+                                batch,
+                                scratch,
+                                selected_dict,
+                                prefer_cached,
+                                buf_mode,
+                            };
+                            let step =
+                                dispatch_masked_values(page, &val_mask, scratch_keys, &mut sink)?;
+                            if matches!(step, MaskedStep::Done(_)) {
+                                at_max += proj.sel_vals;
+                            } else {
+                                let mut p = 0usize;
+                                for run in active_lmask.runs_in(0, active_t) {
+                                    if run.start > p {
+                                        let skip_vals =
+                                            count_eq(&active_def[p..run.start], max_def);
+                                        if skip_vals > 0 {
+                                            skip_leaf_values(
+                                                sink.family,
+                                                &mut page.pinned.get_mut().values,
+                                                skip_vals,
+                                            )?;
+                                        }
+                                    }
+                                    let run_end = run.end;
+                                    let run_len = run_end - run.start;
+                                    at_max += take_values(
+                                        page,
+                                        run_len,
+                                        &active_def[run],
+                                        shape,
+                                        &mut sink,
+                                    )?;
+                                    p = run_end;
+                                }
+                                if p < active_t {
+                                    let skip_vals = count_eq(&active_def[p..active_t], max_def);
                                     if skip_vals > 0 {
                                         skip_leaf_values(
                                             sink.family,
@@ -2371,29 +2376,11 @@ impl NestedLeaf {
                                         )?;
                                     }
                                 }
-                                let run_end = run.end;
-                                let run_len = run_end - run.start;
-                                at_max += take_values(
-                                    page,
-                                    run_len,
-                                    &active_def[run],
-                                    shape,
-                                    &mut sink,
-                                    pack_mode,
-                                )?;
-                                p = run_end;
-                            }
-                            if p < active_t {
-                                let skip_vals = count_eq(&active_def[p..active_t], max_def);
-                                if skip_vals > 0 {
-                                    skip_leaf_values(
-                                        sink.family,
-                                        &mut page.pinned.get_mut().values,
-                                        skip_vals,
-                                    )?;
-                                }
                             }
                         }
+                    }
+                    ExtentMask::Runs { .. } => {
+                        unreachable!("PageExtent::classify with clustered=false never yields Runs")
                     }
                 }
 
@@ -2466,7 +2453,7 @@ impl NestedLeaf {
     /// Processes `mask` across a repeated leaf in 4096-level blocks using SIMD
     /// `mask::eq(rep, 0)` row boundary detection, batching per-level selection
     /// bits into a stack `[u64; SCAN_BLOCK / 64]` mask and projecting them to
-    /// `ValueDecoder::select_masked_values`, while skipping unselected gaps via
+    /// [`ValueDecoder::decode_masked`], while skipping unselected gaps via
     /// `skip_stream` and enforcing `max_row_bytes` on every surviving row.
     fn take_selected_mask_repeated(
         &mut self,
@@ -2498,21 +2485,21 @@ impl NestedLeaf {
 
         let mut row = 0usize;
         let mut cur = self.ahead.head;
-        let mut acc = RepeatedBlockAccum::new(cur);
+        let mut walk = LevelWalk::new(cur);
         let mut est_lpr = 8usize;
 
         'outer: while row < n {
             if cur == self.ahead.rep.len() {
-                if acc.rows >= 4 {
-                    est_lpr = ((cur - acc.start) / acc.rows).clamp(1, 64);
+                if walk.rows >= 4 {
+                    est_lpr = ((cur - walk.start) / walk.rows).clamp(1, 64);
                 }
-                acc.flush(self, cur)?;
+                walk.flush(self, cur)?;
                 self.ahead.rep.clear();
                 self.ahead.def.clear();
                 self.ahead.head = 0;
                 self.ahead.offset = self.stream;
                 cur = 0;
-                acc.start = 0;
+                walk.start = 0;
 
                 // At a clean buffer boundary on an unselected run, skip
                 // sparse omitted pages, whole OffsetIndex/V2 pages, or
@@ -2603,24 +2590,24 @@ impl NestedLeaf {
                         if want0 && base - cur > safe_levels {
                             self.check_row_hard_limit(cur, base, max_row_bytes)?;
                         }
-                        acc.record_row(self, cur, base, want0)?;
+                        walk.record_row(self, cur, base, want0)?;
                         row += 1;
                         // The remaining 63 `0`s (`base + 1..=base + 63`) each
                         // close a single-level row and leave row `row + 63`
                         // open at `base + 63`.
                         const BULK: usize = SCAN_CHUNK - 1;
-                        if base + BULK - acc.start > SCAN_BLOCK {
-                            acc.flush(self, base)?;
+                        if base + BULK - walk.start > SCAN_BLOCK {
+                            walk.flush(self, base)?;
                         }
                         let (raw_w, _) = mask.word_at(row);
                         let w63 = raw_w & ((1u64 << BULK) - 1);
                         if w63 != 0 {
-                            or_bits_at(&mut acc.bits, base - acc.start, w63, BULK);
+                            or_bits_at(&mut walk.bits, base - walk.start, w63, BULK);
                             let ones = w63.count_ones() as usize;
-                            acc.sel_rows += ones;
-                            acc.sel_levels += ones;
+                            walk.sel_rows += ones;
+                            walk.sel_levels += ones;
                         }
-                        acc.rows += BULK;
+                        walk.rows += BULK;
                         cur = base + BULK;
                         row += BULK;
                         self.rows_begun += SCAN_CHUNK as u64;
@@ -2635,7 +2622,7 @@ impl NestedLeaf {
                         if want && z - cur > safe_levels {
                             self.check_row_hard_limit(cur, z, max_row_bytes)?;
                         }
-                        acc.record_row(self, cur, z, want)?;
+                        walk.record_row(self, cur, z, want)?;
                         cur = z;
                         row += 1;
                         if row == n {
@@ -2660,7 +2647,7 @@ impl NestedLeaf {
                     if want && row_end - cur > safe_levels {
                         self.check_row_hard_limit(cur, row_end, max_row_bytes)?;
                     }
-                    acc.record_row(self, cur, row_end, want)?;
+                    walk.record_row(self, cur, row_end, want)?;
                     cur = row_end;
                     row += 1;
                     closed_row = true;
@@ -2670,7 +2657,7 @@ impl NestedLeaf {
                 }
 
                 // Flush completed block before `cur`.
-                acc.flush(self, cur)?;
+                walk.flush(self, cur)?;
 
                 if self.ahead.ended {
                     let want = mask.bit(row);
@@ -2678,7 +2665,7 @@ impl NestedLeaf {
                     if want && row_end - cur > safe_levels {
                         self.check_row_hard_limit(cur, row_end, max_row_bytes)?;
                     }
-                    acc.record_row(self, cur, row_end, want)?;
+                    walk.record_row(self, cur, row_end, want)?;
                     cur = row_end;
                     row += 1;
                     break 'outer;
@@ -2690,14 +2677,14 @@ impl NestedLeaf {
                 if !mask.bit(row) {
                     let open_levels = self.ahead.rep.len() - cur;
                     if open_levels > 0 {
-                        self.consume(open_levels, false, ViewPackMode::Default)?;
+                        self.consume(open_levels, false, BufMode::Auto)?;
                     }
                     self.ahead.rep.clear();
                     self.ahead.def.clear();
                     self.ahead.head = 0;
                     self.ahead.offset = self.stream;
                     cur = 0;
-                    acc.start = 0;
+                    walk.start = 0;
                     let (starts, at_start) = self.skip_stream(0)?;
                     debug_assert_eq!(starts, 0);
                     self.ahead.offset = self.stream;
@@ -2723,7 +2710,7 @@ impl NestedLeaf {
                     self.ahead.offset += drop as u64;
                     self.ahead.head = 0;
                     cur -= drop;
-                    acc.start -= drop;
+                    walk.start -= drop;
                 }
                 if max_row_bytes != u64::MAX {
                     let row_start_at = self.ahead.offset + cur as u64;
@@ -2784,7 +2771,7 @@ impl NestedLeaf {
                     if want && row_end - cur > safe_levels {
                         self.check_row_hard_limit(cur, row_end, max_row_bytes)?;
                     }
-                    acc.record_row(self, cur, row_end, want)?;
+                    walk.record_row(self, cur, row_end, want)?;
                     cur = row_end;
                     row += 1;
                     break 'outer;
@@ -2793,7 +2780,7 @@ impl NestedLeaf {
             }
         }
 
-        acc.flush(self, cur)?;
+        walk.flush(self, cur)?;
         self.ahead.scanned = self.ahead.head;
         self.ahead.open = false;
         self.ahead.ends.clear();
@@ -2970,7 +2957,7 @@ impl NestedLeaf {
         // The whole buffer, the row it ends in, and rows after it
         let ended = self.ahead.ended;
         let rest = self.ahead.rep.len() - self.ahead.head;
-        self.consume(rest, false, ViewPackMode::Default)?;
+        self.consume(rest, false, BufMode::Auto)?;
         let a = &mut self.ahead;
         a.rep.clear();
         a.def.clear();
@@ -3069,14 +3056,14 @@ impl NestedLeaf {
                             )?;
                             family.reserve(take)?;
                             batch.reserve(take)?;
-                            let ctx = PageCtx {
+                            let page_ctl = PageCtl {
                                 buffer,
                                 values_start: page.values_start,
                                 id: page.id,
                                 rows_left: page.buffered + page.levels_left,
-                                pack_mode: ViewPackMode::Default,
+                                buf_mode: BufMode::Auto,
                             };
-                            let t = family.dense(values.as_mut(), &ctx, take)?;
+                            let t = family.dense(values.as_mut(), &page_ctl, take)?;
                             if t < take {
                                 return Err(too_large(total));
                             }
@@ -3102,8 +3089,9 @@ impl NestedLeaf {
                     scratch,
                     selected_dict,
                     prefer_cached: true,
+                    buf_mode: BufMode::Auto,
                 };
-                at_max += take_values(page, take, def, shape, &mut sink, ViewPackMode::Default)?;
+                at_max += take_values(page, take, def, shape, &mut sink)?;
                 page.levels_left -= take;
                 rows += take;
                 self.cursor_row += take as u64;
@@ -3122,8 +3110,9 @@ impl NestedLeaf {
                 scratch,
                 selected_dict,
                 prefer_cached: true,
+                buf_mode: BufMode::Auto,
             };
-            at_max += take_values(page, take, def, shape, &mut sink, ViewPackMode::Default)?;
+            at_max += take_values(page, take, def, shape, &mut sink)?;
             page.levels_left -= take;
             rows += take;
             self.cursor_row += take as u64;
@@ -3204,9 +3193,9 @@ impl NestedLeaf {
     }
 }
 
-/// Stack accumulator for up to [`SCAN_BLOCK`] repeated levels during
+/// Stack walker for up to [`SCAN_BLOCK`] repeated levels during
 /// [`NestedLeaf::take_selected_mask_repeated`].
-struct RepeatedBlockAccum {
+struct LevelWalk {
     start: usize,
     rows: usize,
     sel_rows: usize,
@@ -3214,7 +3203,7 @@ struct RepeatedBlockAccum {
     bits: [u64; SCAN_BLOCK / 64],
 }
 
-impl RepeatedBlockAccum {
+impl LevelWalk {
     #[inline]
     fn new(start: usize) -> Self {
         Self {
@@ -3386,63 +3375,6 @@ fn count_mask_runs(mask: &MaskSlice<'_>) -> usize {
     runs
 }
 
-/// Compresses the bits of `src` at positions where `mask` is `1` into the low
-/// `mask.count_ones()` bits of the result (portable 3-way smallest-loop
-/// algorithm: deletes `0`-bits of `mask` when near-full, otherwise iterates
-/// whichever of `src & mask` or `mask & !src` has fewer set bits).
-#[inline(always)]
-fn extract_bits_portable(src: u64, mask: u64) -> u64 {
-    let sv = src & mask;
-    if sv == 0 {
-        return 0;
-    }
-    let ones = mask.count_ones();
-    let all = if ones == 64 {
-        u64::MAX
-    } else {
-        (1u64 << ones) - 1
-    };
-    if sv == mask {
-        return all;
-    }
-    let zeros_in_mask = 64 - ones;
-    let sv_ones = sv.count_ones();
-    let sv_zeros = ones - sv_ones;
-    if zeros_in_mask <= sv_ones && zeros_in_mask <= sv_zeros {
-        extract_bits_delete_zeros(src, mask)
-    } else if sv_ones <= sv_zeros {
-        extract_bits_loop(sv, mask)
-    } else {
-        all & !extract_bits_loop(mask & !src, mask)
-    }
-}
-
-#[inline(always)]
-fn extract_bits_delete_zeros(mut out: u64, mask: u64) -> u64 {
-    let mut zeros = !mask;
-    let mut removed = 0u32;
-    while zeros != 0 {
-        let k = zeros.trailing_zeros() - removed;
-        zeros &= zeros - 1;
-        let lo = (1u64 << k) - 1;
-        out = (out & lo) | ((out >> 1) & !lo);
-        removed += 1;
-    }
-    out
-}
-
-#[inline(always)]
-fn extract_bits_loop(mut active: u64, mask: u64) -> u64 {
-    let mut out = 0u64;
-    while active != 0 {
-        let tz = active.trailing_zeros();
-        let dense_idx = (mask & ((1u64 << tz) - 1)).count_ones();
-        out |= 1u64 << dense_idx;
-        active &= active - 1;
-    }
-    out
-}
-
 /// Packed 64-bit word builder for projected value-selection bitmaps.
 struct WordMaskBuilder<'a> {
     words: &'a mut Vec<u64>,
@@ -3550,7 +3482,7 @@ struct ProjectedMask {
 /// words (`value_mask_words`) and surviving slot validity (`slot_val_bits` when
 /// `max_def > slot_def` and at least one surviving slot is null).
 #[inline(never)]
-fn project_level_mask_to_values(
+fn project_mask(
     def: &[u8],
     level_mask: &MaskSlice<'_>,
     max_def: u8,
@@ -3562,7 +3494,7 @@ fn project_level_mask_to_values(
     if par1_kernel::cpu::has_fast_bmi2() {
         // SAFETY: `has_fast_bmi2()` verified BMI2 support once for this call.
         return unsafe {
-            project_level_mask_to_values_bmi2(
+            project_mask_bmi2(
                 def,
                 level_mask,
                 max_def,
@@ -3572,20 +3504,20 @@ fn project_level_mask_to_values(
             )
         };
     }
-    project_level_mask_to_values_with(
+    project_mask_with(
         def,
         level_mask,
         max_def,
         slot_def,
         value_mask_words,
         slot_val_bits,
-        extract_bits_portable,
+        pext_u64_portable,
     )
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2")]
-unsafe fn project_level_mask_to_values_bmi2(
+unsafe fn project_mask_bmi2(
     def: &[u8],
     level_mask: &MaskSlice<'_>,
     max_def: u8,
@@ -3593,7 +3525,7 @@ unsafe fn project_level_mask_to_values_bmi2(
     value_mask_words: &mut Vec<u64>,
     slot_val_bits: &mut BitBufferBuilder,
 ) -> ProjectedMask {
-    project_level_mask_to_values_with(
+    project_mask_with(
         def,
         level_mask,
         max_def,
@@ -3605,7 +3537,7 @@ unsafe fn project_level_mask_to_values_bmi2(
 }
 
 #[inline(always)]
-fn project_level_mask_to_values_with(
+fn project_mask_with(
     def: &[u8],
     level_mask: &MaskSlice<'_>,
     max_def: u8,
@@ -3702,6 +3634,7 @@ fn project_level_mask_to_values_with(
     if !need_slots {
         total_slots = sel_vals;
     }
+    debug_assert!(!all_slots_valid || total_slots == sel_vals);
     ProjectedMask {
         total_vals,
         sel_vals,
@@ -3710,11 +3643,11 @@ fn project_level_mask_to_values_with(
     }
 }
 
-/// Compacts selected `rep` (and optional `def`) bytes directly from aligned
+/// Packs selected `rep` (and optional `def`) bytes directly from aligned
 /// 64-bit mask words into pre-reserved output buffers, handling full words in
 /// one 64-byte copy and partial words via intra-word run copies.
 #[inline(never)]
-fn compact_aligned_level_bytes(
+fn pack_levels(
     src_rep: &[u8],
     src_def: Option<&[u8]>,
     words: &[u64],
@@ -3811,30 +3744,24 @@ fn copy_selected_bytes(src: &[u8], mask: &MaskSlice<'_>, dst: &mut Vec<u8>) {
 }
 
 /// Masked value decode shared by non-repeated and repeated nested
-/// leaves. Returns `Ok(true)` if handled or `Ok(false)` with zero value-stream
-/// state modified so the caller can fall back to per-run decoding.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared masked-value dispatch reusing caller scratch buffers"
-)]
+/// leaves. Returns [`MaskedStep::Done`] if handled or [`MaskedStep::Fallback`]
+/// with zero value-stream state modified so the caller can fall back to per-run
+/// decoding.
 fn dispatch_masked_values(
     page: &mut LeafPage,
-    value_mask: &MaskSlice<'_>,
-    total_slots: usize,
-    all_slots_valid: bool,
-    slot_val_bits: &BitBufferBuilder,
+    mask: &ValueMask<'_>,
     scratch_keys: &mut Vec<u32>,
     sink: &mut ValuesSink<'_>,
-    pack_mode: ViewPackMode,
-) -> Result<bool> {
-    let total_vals = value_mask.len();
-    let sel_vals = value_mask.selected();
+) -> Result<MaskedStep> {
+    let total_vals = mask.vals.len();
+    let sel_vals = mask.vals.selected();
+    let total_slots = mask.slots.as_ref().map_or(sel_vals, |s| s.len);
     if total_slots == 0 {
         debug_assert_eq!(sel_vals, 0);
         if total_vals > 0 {
             skip_leaf_values(sink.family, &mut page.pinned.get_mut().values, total_vals)?;
         }
-        return Ok(true);
+        return Ok(MaskedStep::Done(0));
     }
     let total = sink
         .batch
@@ -3854,7 +3781,7 @@ fn dispatch_masked_values(
                 sink.selected_dict.push_nulls(total_slots);
             } else {
                 let mut pos = 0usize;
-                for run in value_mask.runs_in(0, total_vals) {
+                for run in mask.vals.runs_in(0, total_vals) {
                     if run.start > pos {
                         indices.skip(run.start - pos)?;
                     }
@@ -3868,14 +3795,12 @@ fn dispatch_masked_values(
                 if pos < total_vals {
                     indices.skip(total_vals - pos)?;
                 }
-                if all_slots_valid {
-                    sink.selected_dict.push_valid(total_slots);
-                } else {
-                    sink.selected_dict
-                        .push_bits(slot_val_bits.as_slice(), total_slots);
+                match &mask.slots {
+                    None => sink.selected_dict.push_valid(total_slots),
+                    Some(slots) => sink.selected_dict.push_bits(slots.bits, slots.len),
                 }
             }
-            Ok(true)
+            Ok(MaskedStep::Done(sel_vals))
         }
         LeafValues::Materialized(values) => {
             sink.selected_dict.flush(
@@ -3894,63 +3819,48 @@ fn dispatch_masked_values(
                 }
                 sink.family.nulls(total_slots)?;
                 sink.batch.null(total_slots);
-                return Ok(true);
+                return Ok(MaskedStep::Done(0));
             }
-            let ctx = PageCtx {
+            let page_ctl = PageCtl {
                 buffer,
                 values_start: page.values_start,
                 id: page.id,
                 rows_left: page.buffered + page.levels_left,
-                pack_mode,
+                buf_mode: sink.buf_mode,
             };
             if sel_vals == total_vals {
-                if all_slots_valid {
-                    let t = sink.family.dense(values.as_mut(), &ctx, total_slots)?;
-                    if t < total_slots {
-                        return Err(too_large(total));
+                match &mask.slots {
+                    None => {
+                        let t = sink.family.dense(values.as_mut(), &page_ctl, total_slots)?;
+                        if t < total_slots {
+                            return Err(too_large(total));
+                        }
+                        sink.batch.valid(total_slots);
                     }
-                    sink.batch.valid(total_slots);
-                } else {
-                    let slots = Slots {
-                        bits: slot_val_bits.as_slice(),
-                        len: total_slots,
-                        valid: sel_vals,
-                    };
-                    let t = sink.family.spaced(values.as_mut(), &ctx, &slots)?;
-                    if t < total_slots {
-                        return Err(too_large(total));
+                    Some(slots) => {
+                        let t = sink.family.spaced(values.as_mut(), &page_ctl, slots)?;
+                        if t < total_slots {
+                            return Err(too_large(total));
+                        }
+                        sink.batch.bits(slots.bits, slots.len, slots.valid);
                     }
-                    sink.batch
-                        .bits(slot_val_bits.as_slice(), total_slots, sel_vals);
                 }
-                return Ok(true);
+                return Ok(MaskedStep::Done(sel_vals));
             }
-            let slots = (!all_slots_valid).then(|| Slots {
-                bits: slot_val_bits.as_slice(),
-                len: total_slots,
-                valid: sel_vals,
-            });
-            sink.family.select_masked_values(
-                values.as_mut(),
-                &ctx,
-                value_mask,
-                slots.as_ref(),
-                sink.scratch,
+            let mut ctl = DecodeCtl {
+                page: &page_ctl,
+                scratch: sink.scratch,
                 scratch_keys,
-                sink.batch,
-            )
+                batch: sink.batch,
+            };
+            sink.family.decode_masked(values.as_mut(), mask, &mut ctl)
         }
     }
 }
 
 /// Decodes `count` non-null values directly into `sink` (used as fallback when
 /// all rows in a non-repeated page slice had `def == max_def`).
-fn take_all_max_values(
-    page: &mut LeafPage,
-    count: usize,
-    sink: &mut ValuesSink<'_>,
-    pack_mode: ViewPackMode,
-) -> Result<()> {
+fn take_all_max_values(page: &mut LeafPage, count: usize, sink: &mut ValuesSink<'_>) -> Result<()> {
     let total = sink
         .batch
         .len()
@@ -3976,14 +3886,14 @@ fn take_all_max_values(
             )?;
             sink.family.reserve(count)?;
             sink.batch.reserve(count)?;
-            let ctx = PageCtx {
+            let page_ctl = PageCtl {
                 buffer,
                 values_start: page.values_start,
                 id: page.id,
                 rows_left: page.buffered + page.levels_left,
-                pack_mode,
+                buf_mode: sink.buf_mode,
             };
-            let t = sink.family.dense(values.as_mut(), &ctx, count)?;
+            let t = sink.family.dense(values.as_mut(), &page_ctl, count)?;
             if t < count {
                 return Err(too_large(total));
             }
@@ -4007,8 +3917,9 @@ fn skip_leaf_values(
     }
 }
 
-/// Output state passed to [`take_values`] so materialized and deferred
-/// dictionary-key pages share one slot-validity pipeline.
+/// Output state passed to [`take_values`] and [`dispatch_masked_values`] so
+/// materialized and deferred dictionary-key pages share one slot-validity
+/// pipeline.
 struct ValuesSink<'a> {
     family: &'a mut dyn DynValueDecoder,
     pages: &'a mut Pages,
@@ -4017,6 +3928,7 @@ struct ValuesSink<'a> {
     scratch: &'a mut BitBufferBuilder,
     selected_dict: &'a mut PendingSparseDict,
     prefer_cached: bool,
+    buf_mode: BufMode,
 }
 
 /// Decodes the values of the slots of the next `take` levels of `page`,
@@ -4028,7 +3940,6 @@ fn take_values(
     def: &[u8],
     shape: &LeafShape,
     sink: &mut ValuesSink<'_>,
-    pack_mode: ViewPackMode,
 ) -> Result<usize> {
     let max_def = shape.max_def;
     let slot_def = shape.slot_def();
@@ -4087,15 +3998,15 @@ fn take_values(
             )?;
             sink.family.reserve(slots)?;
             sink.batch.reserve(slots)?;
-            let ctx = PageCtx {
+            let page_ctl = PageCtl {
                 buffer,
                 values_start: page.values_start,
                 id: page.id,
                 rows_left: page.buffered + page.levels_left,
-                pack_mode,
+                buf_mode: sink.buf_mode,
             };
             if valid == slots {
-                let t = sink.family.dense(values.as_mut(), &ctx, slots)?;
+                let t = sink.family.dense(values.as_mut(), &page_ctl, slots)?;
                 if t < slots {
                     return Err(too_large(total));
                 }
@@ -4109,7 +4020,7 @@ fn take_values(
                     len: slots,
                     valid,
                 };
-                let t = sink.family.spaced(values.as_mut(), &ctx, &bits)?;
+                let t = sink.family.spaced(values.as_mut(), &page_ctl, &bits)?;
                 if t < slots {
                     return Err(too_large(total));
                 }
@@ -4183,13 +4094,7 @@ impl NestedLeafDecode for NestedLeaf {
         self.selected_initial_rows_left = self.rows_left;
         self.selected_charged_id = None;
         self.selected_dict.clear();
-        self.selected_pack_mode = if !compact_views {
-            ViewPackMode::Default
-        } else if selected_rows.saturating_mul(8) < window_rows {
-            ViewPackMode::DirectPack
-        } else {
-            ViewPackMode::ZeroCopy
-        };
+        self.selected_buf_mode = choose_nested_buf_mode(compact_views, selected_rows, window_rows);
         if self.repeated() {
             self.ahead.compact();
         }
@@ -4670,51 +4575,8 @@ mod tests {
         }
     }
 
-    fn extract_bits_scalar(src: u64, mask: u64) -> u64 {
-        let mut out = 0u64;
-        let mut dst = 0u32;
-        for bit in 0..64u32 {
-            if (mask >> bit) & 1 != 0 {
-                if (src >> bit) & 1 != 0 {
-                    out |= 1u64 << dst;
-                }
-                dst += 1;
-            }
-        }
-        out
-    }
-
     #[test]
-    fn extract_bits_matches_scalar() {
-        let mut rng = StdRng::seed_from_u64(42);
-        let edge_masks = [
-            0u64,
-            u64::MAX,
-            1,
-            1u64 << 63,
-            0x5555_5555_5555_5555,
-            0xAAAA_AAAA_AAAA_AAAA,
-            u64::MAX - 1,
-            u64::MAX ^ (1u64 << 63),
-        ];
-        for &m in &edge_masks {
-            for &s in &edge_masks {
-                assert_eq!(extract_bits_portable(s, m), extract_bits_scalar(s, m));
-            }
-        }
-        for _ in 0..2000 {
-            let s: u64 = rng.random();
-            let m: u64 = match rng.random_range(0..5) {
-                0 => rng.random::<u64>() & rng.random::<u64>() & rng.random::<u64>(),
-                1 => rng.random::<u64>() | rng.random::<u64>() | rng.random::<u64>(),
-                _ => rng.random(),
-            };
-            assert_eq!(extract_bits_portable(s, m), extract_bits_scalar(s, m));
-        }
-    }
-
-    #[test]
-    fn project_level_mask_matches_reference() {
+    fn project_mask_matches_reference() {
         let mut rng = StdRng::seed_from_u64(1337);
         let lengths = [0usize, 1, 7, 63, 64, 65, 127, 128, 129, 195];
         for &len in &lengths {
@@ -4774,7 +4636,7 @@ mod tests {
                     let mut vm_words = Vec::new();
                     let mut slot_bits = BitBufferBuilder::new(0);
                     let proj = if use_dispatched {
-                        project_level_mask_to_values(
+                        project_mask(
                             &def,
                             &lmask,
                             max_def,
@@ -4783,14 +4645,14 @@ mod tests {
                             &mut slot_bits,
                         )
                     } else {
-                        project_level_mask_to_values_with(
+                        project_mask_with(
                             &def,
                             &lmask,
                             max_def,
                             slot_def,
                             &mut vm_words,
                             &mut slot_bits,
-                            extract_bits_portable,
+                            pext_u64_portable,
                         )
                     };
                     assert_eq!(proj.total_vals, ref_val_bits.len());
@@ -4817,7 +4679,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_aligned_level_bytes_and_bit_ops_match_reference() {
+    fn pack_levels_and_bit_ops_match_reference() {
         let mut rng = StdRng::seed_from_u64(99);
         for len in [0usize, 1, 63, 64, 65, 192, 257] {
             let mut words = vec![0u64; len.div_ceil(64)];
@@ -4865,7 +4727,7 @@ mod tests {
 
             let mut dst_rep = Vec::new();
             let mut dst_def = Vec::new();
-            compact_aligned_level_bytes(
+            pack_levels(
                 &src_rep,
                 Some(&src_def),
                 &words,

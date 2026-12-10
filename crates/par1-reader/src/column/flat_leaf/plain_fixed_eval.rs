@@ -13,7 +13,7 @@
 //! - Narrowed [`WindowSelection::Mask`] windows skip zero-selected pages
 //!   without decompression, skip `w == 0` 64-row words without touching page
 //!   bytes, scalar-probe sparse (`pop <= 8`) words, truncate dead page tails
-//!   via [`PageDemand`], and defer trailing skips.
+//!   via [`PageExtent`], and defer trailing skips.
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::{Encoding, Type as PhysicalType};
@@ -35,7 +35,7 @@ use par1_kernel::plain::decode::{
 use super::super::page::DataHeader;
 use super::super::value::Batch;
 use super::FlatLeaf;
-use super::demand::{PageDemand, PageMask};
+use super::demand::{ExtentMask, PageExtent};
 use super::dict_eval::deposit_dense_bits;
 use super::page_decoder::PageDecoder;
 use super::plain_eval::PlainEvalMode;
@@ -310,7 +310,7 @@ fn eval_dense_chunk<S: PlainFixedSpec>(
 }
 
 /// Evaluates `n` contiguous non-null rows starting at `pos` with no prior
-/// selection mask (`PageMask::All`).
+/// selection mask (`ExtentMask::Full`).
 fn eval_all_non_null<S: PlainFixedSpec>(
     data: &[u8],
     mut pos: usize,
@@ -556,7 +556,7 @@ fn eval_mixed_null_chunk<S: PlainFixedSpec>(
 fn eval_fixed_page_demand<S: PlainFixedSpec>(
     data: &[u8],
     mut pos: usize,
-    demand: PageDemand<'_>,
+    demand: PageExtent<'_>,
     nullable: bool,
     levels: &mut LevelDecoder<'_>,
     scratch: &mut BitBufferBuilder,
@@ -574,8 +574,8 @@ fn eval_fixed_page_demand<S: PlainFixedSpec>(
     let mut dense_words = [0u64; 4];
 
     match demand.mask {
-        PageMask::All => {
-            let k = demand.span;
+        ExtentMask::Full => {
+            let k = demand.len;
             if !nullable {
                 pos = eval_all_non_null::<S>(data, pos, k, pred, out, sink)?;
                 return Ok((pos, 0));
@@ -627,7 +627,7 @@ fn eval_fixed_page_demand<S: PlainFixedSpec>(
             }
             Ok((pos, 0))
         }
-        PageMask::Narrowed { active, dead_tail } => {
+        ExtentMask::Masked { active, dead_tail } => {
             let eval_rows = active.len();
             if !nullable {
                 pos =
@@ -711,7 +711,7 @@ fn eval_fixed_page_demand<S: PlainFixedSpec>(
             };
             Ok((pos, deferred))
         }
-        PageMask::Empty | PageMask::Clustered { .. } => unreachable!(),
+        ExtentMask::Hole | ExtentMask::Runs { .. } => unreachable!(),
     }
 }
 
@@ -788,13 +788,13 @@ impl FlatLeaf {
 
     fn eval_loaded_fixed_page<S: PlainFixedSpec>(
         &mut self,
-        demand: PageDemand<'_>,
+        demand: PageExtent<'_>,
         pred: Option<PrimPred<'_, S::Out>>,
         null_allowed: bool,
         out: &mut BitBufferBuilder,
         sink: Option<&mut FixedSink<S::Out>>,
     ) -> Result<bool> {
-        let k = demand.span;
+        let k = demand.len;
         {
             let Self {
                 page,
@@ -886,8 +886,8 @@ impl FlatLeaf {
                 let fp_left = page.rows_left();
                 let span = fp_left.min(n - done);
                 let demand =
-                    PageDemand::for_window(sel_mask, done, span, span == fp_left, false, true);
-                if demand.is_empty() {
+                    PageExtent::classify(sel_mask, done, span, span == fp_left, false, true);
+                if demand.is_hole() {
                     let s = self.skip_rows_deferred(span)?;
                     out.append_n(s, false);
                     done += s;
@@ -916,9 +916,8 @@ impl FlatLeaf {
                 }
 
                 let k = header.rows.min(n - done);
-                let demand =
-                    PageDemand::for_window(sel_mask, done, k, k == header.rows, false, true);
-                if demand.is_empty() {
+                let demand = PageExtent::classify(sel_mask, done, k, k == header.rows, false, true);
+                if demand.is_hole() {
                     if demand.is_page_tail {
                         out.append_n(header.rows, false);
                         done += header.rows;
@@ -941,8 +940,8 @@ impl FlatLeaf {
 
             let page_rows = self.page.as_ref().expect("materialized above").rows_left();
             let k = (n - done).min(page_rows);
-            let demand = PageDemand::for_window(sel_mask, done, k, k == page_rows, false, true);
-            if demand.is_empty() {
+            let demand = PageExtent::classify(sel_mask, done, k, k == page_rows, false, true);
+            if demand.is_hole() {
                 if demand.is_page_tail {
                     self.retire_page_now()?;
                     out.append_n(k, false);

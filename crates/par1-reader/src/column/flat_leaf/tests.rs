@@ -8,7 +8,7 @@ use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::ColumnData;
 use par1_ir::schema::DataType;
 
-use super::super::bytes::Views;
+use super::super::bytes::{MAX_BATCH_PINNED_WASTE_BYTES, Views};
 use super::super::fixed::{Fixed, Native};
 use super::super::page::{PageMetrics, Pages};
 use super::*;
@@ -688,9 +688,9 @@ fn view_pack_mode_two_tier_density_and_pinned_waste_budget() {
     let total_rows = 10_000usize;
     let empty_budget = ViewRetentionBudget::default();
 
-    // Below 16.7% -> DirectPack.
+    // Below 16.7% -> Pack.
     assert_eq!(
-        decide_view_pack_mode(
+        decide_buf_mode(
             true,
             500,
             total_rows,
@@ -699,10 +699,10 @@ fn view_pack_mode_two_tier_density_and_pinned_waste_budget() {
             page_bytes,
             empty_budget
         ),
-        ViewPackMode::DirectPack
+        BufMode::Pack
     );
     assert_eq!(
-        decide_view_pack_mode(
+        decide_buf_mode(
             true,
             1666,
             total_rows,
@@ -711,12 +711,12 @@ fn view_pack_mode_two_tier_density_and_pinned_waste_budget() {
             page_bytes,
             empty_budget
         ),
-        ViewPackMode::DirectPack
+        BufMode::Pack
     );
 
-    // >= 16.7% (Tier 2: 16.7% .. 49.9%) -> ZeroCopy while within 4 MiB cumulative waste cap.
+    // >= 16.7% (Tier 2: 16.7% .. 49.9%) -> Pin while within 4 MiB cumulative waste cap.
     assert_eq!(
-        decide_view_pack_mode(
+        decide_buf_mode(
             true,
             1667,
             total_rows,
@@ -725,10 +725,10 @@ fn view_pack_mode_two_tier_density_and_pinned_waste_budget() {
             page_bytes,
             empty_budget
         ),
-        ViewPackMode::ZeroCopy
+        BufMode::Pin
     );
     assert_eq!(
-        decide_view_pack_mode(
+        decide_buf_mode(
             true,
             2500,
             total_rows,
@@ -737,18 +737,18 @@ fn view_pack_mode_two_tier_density_and_pinned_waste_budget() {
             page_bytes,
             empty_budget
         ),
-        ViewPackMode::ZeroCopy
+        BufMode::Pin
     );
 
     // Accumulate 25% selectivity across 1 MiB pages (256 KiB live, 768 KiB waste each):
-    // 5 pages = 3.75 MiB waste (<= 4 MiB -> ZeroCopy); 6th page = 4.5 MiB (> 4 MiB -> DirectPack).
+    // 5 pages = 3.75 MiB waste (<= 4 MiB -> Pin); 6th page = 4.5 MiB (> 4 MiB -> Pack).
     let mut budget = ViewRetentionBudget::default();
     for page_idx in 0..5usize {
         assert_eq!(
-            decide_view_pack_mode(
+            decide_buf_mode(
                 true, 2500, total_rows, total_rows, false, page_bytes, budget
             ),
-            ViewPackMode::ZeroCopy,
+            BufMode::Pin,
             "page {page_idx} should stay within 4 MiB waste budget"
         );
         let (live, waste) = estimate_pinned_bytes(page_bytes, 2500, total_rows, false);
@@ -757,19 +757,19 @@ fn view_pack_mode_two_tier_density_and_pinned_waste_budget() {
     }
     assert!(budget.pinned_waste_bytes <= MAX_BATCH_PINNED_WASTE_BYTES);
     assert_eq!(
-        decide_view_pack_mode(
+        decide_buf_mode(
             true, 2500, total_rows, total_rows, false, page_bytes, budget
         ),
-        ViewPackMode::DirectPack,
-        "6th 25% 1 MiB page exceeds 4 MiB cumulative waste cap and must fall back to DirectPack"
+        BufMode::Pack,
+        "6th 25% 1 MiB page exceeds 4 MiB cumulative waste cap and must fall back to Pack"
     );
 
-    // Dense Tier 1 (>= 50%) stays ZeroCopy even when Tier 2 waste budget is full.
+    // Dense Tier 1 (>= 50%) stays Pin even when Tier 2 waste budget is full.
     assert_eq!(
-        decide_view_pack_mode(
+        decide_buf_mode(
             true, 6000, total_rows, total_rows, false, page_bytes, budget
         ),
-        ViewPackMode::ZeroCopy
+        BufMode::Pin
     );
 }
 

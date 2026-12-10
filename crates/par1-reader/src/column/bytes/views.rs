@@ -28,12 +28,7 @@ use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::spread_in_place;
 use par1_kernel::utf8::{validate_masked_u32, validate_run};
 
-use super::super::flat_leaf::{DictLookup, DictSelectCtx, eval_select_dict_rows};
 use super::super::page::{PageBuffer, PagePool, pooled_bytes};
-use super::super::value::{
-    ByteValues, DictEmit, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage, Slots,
-    ValueDecoder, Values, ViewPackMode, indices, reserve, rest, select_dict_runs,
-};
 use super::plain_source::SliceSource;
 use super::select::{
     select_delta_bytes, select_plain_bytes_from, select_plain_views_direct_pack_from,
@@ -43,24 +38,28 @@ use super::utf8_run::{INLINE_HIGH_MASK, StagedUtf8, invalid_utf8};
 use super::{
     KEPT_ROOM, MAX_BUILT_BYTES, any_long, fit, page_supply, rows_taken, skip_values, takes_one,
 };
-use crate::selection::MaskSlice;
+use crate::column::flat_leaf::{DictLookup, DictSelectCtx, eval_select_dict_rows};
+use crate::column::value::{
+    BufMode, ByteValues, DecodeCtl, DictCtl, DictEmit, Indices, Lossy, MaskedStep, PageCtl,
+    SelectCtl, Slots, ValueDecoder, ValueMask, Values, indices, reserve, rest, select_dict_runs,
+};
 
 /// Maximum cumulative unselected bytes a single column may pin across
 /// `ZeroCopy` page buffers within one selective batch (`4 MiB`).
-pub(in super::super) const MAX_BATCH_PINNED_WASTE_BYTES: usize = 4 << 20;
+pub(crate) const MAX_BATCH_PINNED_WASTE_BYTES: usize = 4 << 20;
 
 /// Per-column-per-batch zero-copy retention counters used by
-/// `decide_view_pack_mode` to bound cumulative pinned waste bytes.
+/// `decide_view_buf_mode` to bound cumulative pinned waste bytes.
 #[derive(Debug, Clone, Copy, Default)]
-pub(in super::super) struct ViewRetentionBudget {
-    pub(in super::super) pinned_live_bytes: usize,
-    pub(in super::super) pinned_waste_bytes: usize,
+pub(crate) struct ViewRetentionBudget {
+    pub(crate) pinned_live_bytes: usize,
+    pub(crate) pinned_waste_bytes: usize,
 }
 
 /// Byte arrays as views (`Utf8View` with `utf8`, `BinaryView`): values of
 /// more than 12 bytes point into the page buffers, and into the dictionary
 /// page. The array keeps a buffer only if a value points into it.
-pub(in super::super) struct Views {
+pub(crate) struct Views {
     pub(super) views: Vec<u128>,
     pub(super) buffers: Vec<Storage<u8>>,
     /// Parallel to `buffers` when non-empty: buffers already approved for
@@ -93,13 +92,13 @@ pub(in super::super) struct Views {
 }
 
 impl Views {
-    pub(in super::super) fn new(utf8: bool) -> Self {
+    pub(crate) fn new(utf8: bool) -> Self {
         Self::with_max_built(utf8, MAX_BUILT_BYTES)
     }
 
     /// The family whose batches hold at most `max_built` bytes of built
     /// values (and at least one value).
-    pub(in super::super) fn with_max_built(utf8: bool, max_built: usize) -> Self {
+    pub(crate) fn with_max_built(utf8: bool, max_built: usize) -> Self {
         Self {
             views: Vec::new(),
             buffers: Vec::new(),
@@ -121,14 +120,14 @@ impl Views {
     /// Snapshot of cumulative zero-copy live and waste bytes pinned by this
     /// column in the current batch.
     #[inline]
-    pub(in super::super) fn retention_budget(&self) -> ViewRetentionBudget {
+    pub(crate) fn retention_budget(&self) -> ViewRetentionBudget {
         self.retention
     }
 
     /// Records additional estimated `(live_bytes, waste_bytes)` pinned by a
     /// `ZeroCopy` page or slab slice in the current batch.
     #[inline]
-    pub(in super::super) fn record_pinned_bytes(&mut self, live_bytes: usize, waste_bytes: usize) {
+    pub(crate) fn record_pinned_bytes(&mut self, live_bytes: usize, waste_bytes: usize) {
         self.retention.pinned_live_bytes =
             self.retention.pinned_live_bytes.saturating_add(live_bytes);
         self.retention.pinned_waste_bytes = self
@@ -138,7 +137,7 @@ impl Views {
     }
 
     /// The family whose compaction buffers come from, and return to, `pool`.
-    pub(in super::super) fn with_page_pool(mut self, pool: Option<Arc<PagePool>>) -> Self {
+    pub(crate) fn with_page_pool(mut self, pool: Option<Arc<PagePool>>) -> Self {
         self.pool = pool;
         self
     }
@@ -179,12 +178,12 @@ impl Views {
     /// it gives the index in `buffers` that the views of long values name:
     /// the page's, or the next, which the page then takes if one of them is
     /// long. `decode` returns whether one is, `None` if it does not tell.
-    pub(in super::super) fn page_views(
+    pub(crate) fn page_views(
         &mut self,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         decode: impl FnOnce(&mut Vec<u128>, u32) -> Result<Option<bool>>,
     ) -> Result<()> {
-        let keep = page.pack_mode == ViewPackMode::ZeroCopy;
+        let keep = page.buf_mode == BufMode::Pin;
         let (index, registered) = match self.page {
             Some((id, index)) if id == page.id => (index, true),
             _ => (self.next_buffer()?, false),
@@ -210,7 +209,7 @@ impl Views {
     /// Marks the currently registered page buffer for `page_id` as kept so
     /// `compact_sparse_buffers` skips scanning and copying it at batch finish.
     /// Returns `true` if `page_id` is registered in this batch's buffers.
-    pub(in super::super) fn mark_page_kept(&mut self, page_id: u64) -> bool {
+    pub(crate) fn mark_page_kept(&mut self, page_id: u64) -> bool {
         if let Some((id, index)) = self.page
             && id == page_id
         {
@@ -405,18 +404,14 @@ impl Views {
 
     /// Pre-reserves space for `additional` view slots.
     #[inline]
-    pub(in super::super) fn reserve_views(&mut self, additional: usize) -> Result<()> {
+    pub(crate) fn reserve_views(&mut self, additional: usize) -> Result<()> {
         reserve(&mut self.views, additional)
     }
 
     /// Appends a pre-validated byte slice directly into `self.views` /
     /// `self.packed` without registering a page buffer.
     #[inline]
-    pub(in super::super) fn push_direct_pack_bytes(
-        &mut self,
-        slice: &[u8],
-        est: usize,
-    ) -> Result<()> {
+    pub(crate) fn push_direct_pack_bytes(&mut self, slice: &[u8], est: usize) -> Result<()> {
         if self.views.len() == self.views.capacity() {
             reserve(&mut self.views, 1)?;
         }
@@ -583,7 +578,7 @@ impl Views {
 
     /// Appends one null view placeholder (`0`).
     #[inline]
-    pub(in super::super) fn push_null_view(&mut self) -> Result<()> {
+    pub(crate) fn push_null_view(&mut self) -> Result<()> {
         if self.views.len() == self.views.capacity() {
             reserve(&mut self.views, 1)?;
         }
@@ -659,7 +654,7 @@ impl Views {
         data: &[u8],
         pos: &mut usize,
         n: usize,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
     ) -> Result<()> {
         let input = rest(data, *pos);
         let est = page_supply(input.len(), n, page.rows_left);
@@ -789,7 +784,7 @@ impl Views {
     }
 
     /// The index of the first buffer of `dict` in the batch, adding them
-    /// first. When `keep` is set (dense `ViewPackMode::ZeroCopy` slices),
+    /// first. When `keep` is set (dense `BufMode::Pin` slices),
     /// marks the dictionary's backing buffers so `compact_sparse_buffers`
     /// keeps them zero-copy instead of copying surviving strings per batch.
     fn dict_buffers(&mut self, dict: &ViewDictionary, keep: bool) -> Result<u32> {
@@ -819,8 +814,8 @@ impl Views {
 
     /// Ensures `page.buffer` is registered in `self.buffers` and returns its
     /// buffer index.
-    pub(in super::super) fn ensure_page_buffer(&mut self, page: &PageCtx<'_>) -> Result<u32> {
-        let keep = page.pack_mode == ViewPackMode::ZeroCopy;
+    pub(crate) fn ensure_page_buffer(&mut self, page: &PageCtl<'_>) -> Result<u32> {
+        let keep = page.buf_mode == BufMode::Pin;
         if let Some((id, idx)) = self.page
             && id == page.id
         {
@@ -839,7 +834,7 @@ impl Views {
     /// or copied into `self.built` (when `section_offset` is `None`).
     fn push_strict_view(
         &mut self,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         section_offset: Option<usize>,
         slice: &[u8],
         check_utf8: bool,
@@ -908,7 +903,7 @@ impl ValueDecoder for Views {
         &self,
         encoding: Encoding,
         section: &'a [u8],
-        dictionary: DictionaryCtx<'_>,
+        dictionary: DictCtl<'_>,
     ) -> Option<Result<Self::Encoded<'a>>> {
         indices(encoding, section, dictionary, |page, n| {
             self.dictionary(page, n)
@@ -926,13 +921,13 @@ impl ValueDecoder for Views {
     fn dense<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         n: usize,
     ) -> Result<usize> {
         let utf8 = self.utf8;
         match values {
             Values::Plain { data, pos } => {
-                if page.pack_mode == ViewPackMode::DirectPack {
+                if page.buf_mode == BufMode::Pack {
                     self.decode_plain_direct_pack(data, pos, n, page)?;
                 } else {
                     let (base, input) = (page.values_start + *pos, rest(data, *pos));
@@ -944,7 +939,7 @@ impl ValueDecoder for Views {
                 }
             }
             Values::Encoded(Indices { indices, dict }) => {
-                let shift = self.dict_buffers(dict, page.pack_mode == ViewPackMode::ZeroCopy)?;
+                let shift = self.dict_buffers(dict, page.buf_mode == BufMode::Pin)?;
                 decode_dict_views(indices, dict, shift, n, &mut self.views)?;
             }
             Values::Other(ByteValues::Length(d)) => {
@@ -978,13 +973,13 @@ impl ValueDecoder for Views {
     fn spaced<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
         match values {
             Values::Encoded(Indices { indices, dict }) => {
                 let validity = slots.validity(slots.len)?;
-                let shift = self.dict_buffers(dict, page.pack_mode == ViewPackMode::ZeroCopy)?;
+                let shift = self.dict_buffers(dict, page.buf_mode == BufMode::Pin)?;
                 decode_dict_views_spaced(indices, dict, shift, &validity, &mut self.views)?;
                 Ok(slots.len)
             }
@@ -1055,7 +1050,7 @@ impl ValueDecoder for Views {
         keys: &[u32],
         slots: usize,
         slots_validity: Option<&[u8]>,
-        cursor_out: Option<&mut Option<super::super::value::SparseDictCursor>>,
+        cursor_out: Option<&mut Option<crate::column::value::SparseDictCursor>>,
     ) -> Result<()> {
         let mode = if self.utf8 {
             super::sparse_dict::SparseUtf8Mode::Strict
@@ -1077,12 +1072,12 @@ impl ValueDecoder for Views {
     fn gather_sparse_dict_cached(
         &mut self,
         pages: &mut super::super::page::Pages,
-        dictionary: &mut super::super::value::Dictionary,
+        dictionary: &mut crate::column::value::Dictionary,
         keys: &[u32],
         slots: usize,
         slots_validity: Option<&[u8]>,
     ) -> Result<()> {
-        let dict = DictionaryCtx::new(dictionary, pages).get(|page, n| self.dictionary(page, n))?;
+        let dict = DictCtl::new(dictionary, pages).get(|page, n| self.dictionary(page, n))?;
         self.gather_from_view_dict(&dict, keys, slots, slots_validity)
     }
 
@@ -1107,12 +1102,12 @@ impl ValueDecoder for Views {
                 data: body.as_slice(),
                 pos: 0,
             };
-            let page = PageCtx {
+            let page = PageCtl {
                 buffer: body,
                 values_start: 0,
                 id: u64::MAX,
                 rows_left: n,
-                pack_mode: ViewPackMode::Default,
+                buf_mode: BufMode::Auto,
             };
             let taken = self.dense(&mut values, &page, n)?;
             if taken < n {
@@ -1128,14 +1123,14 @@ impl ValueDecoder for Views {
     fn select_page<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        ctx: &mut SelectCtx<'_, '_>,
-    ) -> Result<SelectPage> {
+        ctx: &mut SelectCtl<'_, '_>,
+    ) -> Result<MaskedStep> {
         reserve(&mut self.views, ctx.sel.selected())?;
         let page = ctx.page;
         let utf8 = self.utf8;
         let consumed_rows = match values {
             Values::Plain { data, pos } => {
-                let direct_pack = page.pack_mode == ViewPackMode::DirectPack;
+                let direct_pack = page.buf_mode == BufMode::Pack;
                 let mut source = SliceSource::new(data);
                 if direct_pack {
                     let est =
@@ -1206,7 +1201,7 @@ impl ValueDecoder for Views {
                 }
             }
             Values::Encoded(Indices { indices, dict }) => {
-                let shift = self.dict_buffers(dict, page.pack_mode == ViewPackMode::ZeroCopy)?;
+                let shift = self.dict_buffers(dict, page.buf_mode == BufMode::Pin)?;
                 select_dict_runs(
                     ctx,
                     indices,
@@ -1219,7 +1214,7 @@ impl ValueDecoder for Views {
                 )?
             }
             Values::Other(d) => {
-                let direct_pack = page.pack_mode == ViewPackMode::DirectPack;
+                let direct_pack = page.buf_mode == BufMode::Pack;
                 let est = if direct_pack {
                     page_supply(
                         page.buffer
@@ -1271,64 +1266,60 @@ impl ValueDecoder for Views {
                 res?
             }
         };
-        Ok(SelectPage::Handled { consumed_rows })
+        Ok(MaskedStep::Done(consumed_rows))
     }
 
-    fn select_masked_values<'a>(
+    fn decode_masked<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
-        value_mask: &MaskSlice<'_>,
-        slots: Option<&Slots<'_>>,
-        scratch: &mut par1_ir::bitmap::BitBufferBuilder,
-        scratch_keys: &mut Vec<u32>,
-        batch: &mut super::super::value::Batch,
-    ) -> Result<bool> {
-        let sel_vals = value_mask.selected();
+        mask: &ValueMask<'_>,
+        ctl: &mut DecodeCtl<'_>,
+    ) -> Result<MaskedStep> {
+        let sel_vals = mask.vals.selected();
         if sel_vals == 0 {
-            let total_vals = value_mask.len();
+            let total_vals = mask.vals.len();
             if total_vals > 0 {
                 self.skip(values, total_vals)?;
             }
-            if let Some(slots) = slots {
+            if let Some(slots) = mask.slots.as_ref() {
                 self.nulls(slots.len)?;
-                batch.null(slots.len);
+                ctl.batch.null(slots.len);
             }
-            return Ok(true);
+            return Ok(MaskedStep::Done(0));
         }
-        let out_slots = slots.map_or(sel_vals, |s| s.len);
+        let out_slots = mask.slots.as_ref().map_or(sel_vals, |s| s.len);
         reserve(&mut self.views, out_slots)?;
         let start = self.views.len();
         let mut empty_levels = par1_kernel::levels::LevelDecoder::rle(&[], 0)?;
-        let mut tmp_batch = super::super::value::Batch::default();
+        let mut tmp_batch = crate::column::value::Batch::default();
         let outcome = self.select_page(
             values,
-            &mut SelectCtx {
+            &mut SelectCtl {
                 nullable: false,
                 levels: &mut empty_levels,
-                page,
-                sel: value_mask,
-                scratch,
-                scratch_keys,
+                page: ctl.page,
+                sel: &mask.vals,
+                scratch: ctl.scratch,
+                scratch_keys: ctl.scratch_keys,
                 batch: &mut tmp_batch,
             },
         )?;
-        let SelectPage::Handled { consumed_rows } = outcome else {
-            return Ok(false);
+        let MaskedStep::Done(consumed_rows) = outcome else {
+            return Ok(MaskedStep::Fallback);
         };
-        if consumed_rows < value_mask.len() {
+        if consumed_rows < mask.vals.len() {
             return Err(ParquetError::General(
                 "nested byte-view batch exceeded 2 GiB buffer limit during selective decode"
                     .to_string(),
             ));
         }
-        if let Some(slots) = slots {
+        if let Some(slots) = mask.slots.as_ref() {
             self.spread(start, slots, sel_vals)?;
-            batch.bits(slots.bits, slots.len, slots.valid);
+            ctl.batch.bits(slots.bits, slots.len, slots.valid);
         } else {
-            batch.valid(sel_vals);
+            ctl.batch.valid(sel_vals);
         }
-        Ok(true)
+        Ok(MaskedStep::Done(sel_vals))
     }
 
     fn supports_dict_select(&self) -> bool {

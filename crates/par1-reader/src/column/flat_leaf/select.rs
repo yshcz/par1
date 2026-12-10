@@ -1,7 +1,7 @@
 //! Bitmask-driven selective row decoding for [`FlatLeaf`].
 //!
 //! Given a [`WindowSelection`] (all, none, or a narrowed `Mask`), inspects each
-//! page's [`PageDemand`] first and chooses the cheapest path:
+//! page's [`PageExtent`] first and chooses the cheapest path:
 //!
 //! 1. **Zero-selected page**: skip header/body entirely without decompression.
 //! 2. **Sparse `PLAIN` byte-array views (`DirectPack`)**: open a
@@ -27,12 +27,12 @@ use super::super::bytes::{
 };
 use super::super::page::DataHeader;
 use super::super::value::{
-    Batch, DynValueDecoder, MAX_RESERVE, PageCtx, PendingSparseDict, SPARSE_DICT_MIN_ENTRIES,
-    SelectCtx, SelectPage, ViewPackMode, known,
+    Batch, BufMode, DynValueDecoder, MAX_RESERVE, MaskedStep, PageCtl, PendingSparseDict,
+    SPARSE_DICT_MIN_ENTRIES, SelectCtl, known,
 };
-use super::demand::{PageDemand, PageMask};
+use super::demand::{ExtentMask, PageExtent, estimate_pinned_bytes};
 use super::page_decoder::{PageDecoder, PageStage, sparse_page_mismatch};
-use super::{FlatLeaf, estimate_pinned_bytes, read_page_on};
+use super::{FlatLeaf, read_page_on};
 use crate::compact::compact_column;
 use crate::selection::{MaskSlice, MaskSliceRuns, WindowSelection};
 
@@ -52,7 +52,7 @@ fn read_page_clustered(
     nullable: bool,
     span: usize,
     runs: MaskSliceRuns<'_>,
-    pack_mode: ViewPackMode,
+    pack_mode: BufMode,
 ) -> Result<(usize, bool)> {
     let (all_valid, saved_levels) = if !nullable {
         (true, None)
@@ -80,12 +80,12 @@ fn read_page_clustered(
             unreachable!("caller guarantees Materialized stage");
         };
         let (decoders, buffer) = data.pinned.split_mut();
-        let mut ctx = PageCtx {
+        let mut ctx = PageCtl {
             buffer,
             values_start: data.values_start,
             id: data.id,
             rows_left: total_rows - *rows_consumed,
-            pack_mode,
+            buf_mode: pack_mode,
         };
         for run in runs {
             if run.start > pos {
@@ -237,7 +237,7 @@ impl FlatLeaf {
     fn can_stream_plain_direct_pack(
         &mut self,
         header: &DataHeader,
-        demand: &PageDemand<'_>,
+        demand: &PageExtent<'_>,
         compact_views: bool,
     ) -> bool {
         if !compact_views
@@ -254,8 +254,7 @@ impl FlatLeaf {
             return false;
         };
         let budget = views.retention_budget();
-        demand.view_pack_mode(true, header.rows, false, page_bytes, budget)
-            == ViewPackMode::DirectPack
+        demand.buf_mode(true, header.rows, false, page_bytes, budget) == BufMode::Pack
     }
 
     /// Promotes a deferred [`PageStage::Parsed`] or [`PageStage::LevelsOpened`]
@@ -278,7 +277,7 @@ impl FlatLeaf {
         else {
             return Ok(false);
         };
-        let demand = PageDemand::for_window(
+        let demand = PageExtent::classify(
             Some(full_mask),
             consumed,
             span,
@@ -325,7 +324,7 @@ impl FlatLeaf {
         }
 
         let is_page_tail = span == page_rows_left;
-        let demand = PageDemand::for_window(
+        let demand = PageExtent::classify(
             Some(full_mask),
             consumed,
             span,
@@ -333,22 +332,22 @@ impl FlatLeaf {
             clustered,
             true,
         );
-        debug_assert!(!demand.is_empty());
+        debug_assert!(!demand.is_hole());
 
         let Some(views) = self.values.as_views() else {
             return Ok(false);
         };
         let budget = views.retention_budget();
-        let pack_mode = demand.view_pack_mode(compact_views, total_rows, false, page_bytes, budget);
-        if pack_mode != ViewPackMode::DirectPack {
+        let pack_mode = demand.buf_mode(compact_views, total_rows, false, page_bytes, budget);
+        if pack_mode != BufMode::Pack {
             return Ok(false);
         }
 
         let active = match demand.mask {
-            PageMask::Narrowed { active, .. } => active,
-            PageMask::Clustered { full, offset } => full.subslice(offset, span),
-            PageMask::All => full_mask.subslice(consumed, span),
-            PageMask::Empty => unreachable!("caller verifies any_in"),
+            ExtentMask::Masked { active, .. } => active,
+            ExtentMask::Runs { full, offset } => full.subslice(offset, span),
+            ExtentMask::Full => full_mask.subslice(consumed, span),
+            ExtentMask::Hole => unreachable!("caller verifies any_in"),
         };
         let bounds = active.selected_bounds().expect("caller verifies any_in");
         let selected = active.selected();
@@ -740,7 +739,7 @@ impl FlatLeaf {
                 }
 
                 let span = header.rows.min(total - consumed);
-                let demand = PageDemand::for_window(
+                let demand = PageExtent::classify(
                     Some(full_mask),
                     consumed,
                     span,
@@ -748,7 +747,7 @@ impl FlatLeaf {
                     clustered,
                     need_view_pack_count,
                 );
-                if demand.is_empty() {
+                if demand.is_hole() {
                     if demand.is_page_tail {
                         consumed += header.rows;
                         self.cursor_row += header.rows as u64;
@@ -800,7 +799,7 @@ impl FlatLeaf {
                 )?;
                 let page_rows = self.page.as_ref().expect("materialized above").rows_left();
                 let span = page_rows.min(total - consumed);
-                let demand = PageDemand::for_window(
+                let demand = PageExtent::classify(
                     Some(full_mask),
                     consumed,
                     span,
@@ -808,7 +807,7 @@ impl FlatLeaf {
                     clustered,
                     need_view_pack_count,
                 );
-                if demand.is_empty() {
+                if demand.is_hole() {
                     let s = self.skip_rows(span)?;
                     consumed += s;
                     if s < span {
@@ -830,16 +829,11 @@ impl FlatLeaf {
                 let data = page.as_materialized_mut().expect("materialized above");
                 let page_bytes = data.buffer().len();
                 let was_shared = data.shared_zero_copy;
-                let mode = demand.view_pack_mode(
-                    compact_views,
-                    total_rows,
-                    was_shared,
-                    page_bytes,
-                    budget,
-                );
-                if mode == ViewPackMode::ZeroCopy {
+                let mode =
+                    demand.buf_mode(compact_views, total_rows, was_shared, page_bytes, budget);
+                if mode == BufMode::Pin {
                     data.shared_zero_copy = true;
-                    let selected = demand.selected_count().unwrap_or(demand.span);
+                    let selected = demand.selected_count().unwrap_or(demand.len);
                     let (live, waste) =
                         estimate_pinned_bytes(page_bytes, selected, total_rows, was_shared);
                     if let Some(views) = self.values.as_views() {
@@ -855,17 +849,17 @@ impl FlatLeaf {
                         .expect("materialized above")
                         .shared_zero_copy = true;
                 }
-                ViewPackMode::Default
+                BufMode::Auto
             };
 
             // Fast path when every row in the page slice is selected.
-            if matches!(demand.mask, PageMask::All) {
-                let got = self.read_page(demand.span, pack_mode)?;
+            if matches!(demand.mask, ExtentMask::Full) {
+                let got = self.read_page(demand.len, pack_mode)?;
                 consumed += got;
                 self.cursor_row += got as u64;
                 self.rows_left -= got as u64;
                 self.retire_page_if_empty()?;
-                if got < demand.span {
+                if got < demand.len {
                     break;
                 }
                 continue;
@@ -873,7 +867,7 @@ impl FlatLeaf {
 
             if clustered {
                 let tail_rows = demand.dead_tail();
-                let active_span = demand.span - tail_rows;
+                let active_span = demand.len - tail_rows;
                 let runs = demand
                     .clustered_runs(active_span)
                     .expect("non-empty non-All clustered demand");
@@ -917,7 +911,7 @@ impl FlatLeaf {
                 continue;
             }
 
-            let PageMask::Narrowed {
+            let ExtentMask::Masked {
                 active: page_mask,
                 dead_tail,
             } = demand.mask
@@ -941,14 +935,14 @@ impl FlatLeaf {
                 let page_rows_left = page.rows_left();
                 let data = page.as_materialized_mut().expect("materialized above");
                 let (decoders, buffer) = data.pinned.split_mut();
-                let page_ctx = PageCtx {
+                let page_ctx = PageCtl {
                     buffer,
                     values_start: data.values_start,
                     id: data.id,
                     rows_left: page_rows_left,
-                    pack_mode,
+                    buf_mode: pack_mode,
                 };
-                let mut select_ctx = SelectCtx {
+                let mut select_ctx = SelectCtl {
                     nullable: *max_def > 0,
                     levels: &mut decoders.levels,
                     page: &page_ctx,
@@ -961,7 +955,7 @@ impl FlatLeaf {
             };
 
             match outcome {
-                SelectPage::Handled { consumed_rows } => {
+                MaskedStep::Done(consumed_rows) => {
                     if consumed_rows > 0 {
                         self.page
                             .as_mut()
@@ -983,7 +977,7 @@ impl FlatLeaf {
                         self.rows_left -= dead_tail as u64;
                     }
                 }
-                SelectPage::Fallback => {
+                MaskedStep::Fallback => {
                     // If earlier pages already populated `self.batch`, end the
                     // batch at this page boundary as a short read.
                     if self.batch.len() > 0 {
@@ -998,7 +992,7 @@ impl FlatLeaf {
                         }
                     }
                     let active_len = bounds.end - bounds.start;
-                    let got = self.read_page(active_len, ViewPackMode::Default)?;
+                    let got = self.read_page(active_len, BufMode::Auto)?;
                     consumed += got;
                     self.cursor_row += got as u64;
                     self.rows_left -= got as u64;
@@ -1009,7 +1003,7 @@ impl FlatLeaf {
                     let active_sel = page_mask.subslice(bounds.start, got).to_window_selection();
                     let compacted = compact_column(raw, data_type, &active_sel)?;
                     if got == active_len {
-                        let trail = demand.span - bounds.end;
+                        let trail = demand.len - bounds.end;
                         if trail > 0 {
                             if demand.is_page_tail {
                                 self.retire_page_now()?;

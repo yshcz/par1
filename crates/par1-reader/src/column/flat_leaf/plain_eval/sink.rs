@@ -5,7 +5,7 @@ use par1_format::errors::Result;
 use par1_kernel::plain::decode_bytes::{inline_view, long_view};
 
 use super::super::super::bytes::Views;
-use super::super::super::value::{Batch, PageCtx, reserve};
+use super::super::super::value::{Batch, PageCtl, reserve};
 
 /// The 16-byte view of the value of `len` bytes at `start` of `data`, after
 /// its 4-byte length prefix: inline up to 12 bytes, else at `at` of `buffer`.
@@ -72,7 +72,7 @@ pub(super) enum ChunkViewSink<'a> {
     },
     Adaptive {
         views: &'a mut Views,
-        ctx: &'a PageCtx<'a>,
+        ctx: &'a PageCtl<'a>,
         est: usize,
     },
 }

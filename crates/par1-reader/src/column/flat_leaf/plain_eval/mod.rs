@@ -11,7 +11,7 @@
 //! - Narrowed [`WindowSelection::Mask`] windows skip zero-selected pages
 //!   without decompression, skip unselected gaps without UTF-8 or predicate
 //!   work, stage scattered UTF-8 checks across gaps via `StagedUtf8`,
-//!   truncate dead page tails via [`PageDemand`], and defer trailing skips.
+//!   truncate dead page tails via [`PageExtent`], and defer trailing skips.
 //! - In [`PlainEvalMode::Select`], dense surviving pages stay zero-copy via
 //!   `Views::page_views`, while sparse passing chunks direct-pack long
 //!   (`> 12B`) surviving strings into a pooled arena.
@@ -29,10 +29,10 @@ use par1_ir::{Bitmap, IrColumn};
 
 use super::super::bytes::plain_source::{SliceSource, StreamSource};
 use super::super::bytes::{ViewRetentionBudget, page_supply, skip_plain_bytes_streamed};
-use super::super::value::{PageCtx, ViewPackMode, reserve};
-use super::demand::{PageDemand, PageMask};
+use super::super::value::{BufMode, PageCtl, reserve};
+use super::demand::{ExtentMask, PageExtent};
 use super::page_decoder::{PageDecoder, PageStage};
-use super::{FlatLeaf, decide_view_pack_mode, estimate_pinned_bytes};
+use super::{FlatLeaf, decide_buf_mode, estimate_pinned_bytes};
 use crate::filter::compile::BytesPred;
 use crate::selection::WindowSelection;
 use plan::{PlainEvalPlan, plan_plain_eval};
@@ -85,15 +85,15 @@ impl<'a> PlainEvalConfig<'a> {
 
 impl FlatLeaf {
     /// Evaluates one page slice of an open [`PageStage::Decompressing`] page
-    /// using [`StreamSource`] and [`PageDemand`].
+    /// using [`StreamSource`] and [`PageExtent`].
     fn eval_stream_page(
         &mut self,
-        demand: PageDemand<'_>,
+        demand: PageExtent<'_>,
         cfg: PlainEvalConfig<'_>,
         out: &mut BitBufferBuilder,
         hits: &mut Vec<usize>,
     ) -> Result<()> {
-        let k = demand.span;
+        let k = demand.len;
         let select = cfg.select();
         {
             let Self {
@@ -125,7 +125,7 @@ impl FlatLeaf {
             }
 
             match demand.mask {
-                PageMask::All => {
+                ExtentMask::Full => {
                     let valid = if nullable {
                         scratch.truncate(0);
                         let nulls = levels.decoder_mut().decode_validity(k, scratch)?;
@@ -210,7 +210,7 @@ impl FlatLeaf {
                         )?;
                     }
                 }
-                PageMask::Narrowed {
+                ExtentMask::Masked {
                     active: active_sel,
                     dead_tail,
                 } => {
@@ -264,7 +264,7 @@ impl FlatLeaf {
                         *deferred_value_skips += deferred;
                     }
                 }
-                PageMask::Empty | PageMask::Clustered { .. } => unreachable!(),
+                ExtentMask::Hole | ExtentMask::Runs { .. } => unreachable!(),
             }
             page.advance(k);
         }
@@ -274,17 +274,17 @@ impl FlatLeaf {
     }
 
     /// Evaluates one page slice of an open [`PageStage::Materialized`] page
-    /// using [`SliceSource`] and [`PageDemand`]. Returns `Ok(false)` without
+    /// using [`SliceSource`] and [`PageExtent`]. Returns `Ok(false)` without
     /// advancing levels if the page is not `PLAIN` or exceeds `u32` view
     /// offsets.
     fn eval_loaded_page(
         &mut self,
-        demand: PageDemand<'_>,
+        demand: PageExtent<'_>,
         cfg: PlainEvalConfig<'_>,
         out: &mut BitBufferBuilder,
         hits: &mut Vec<usize>,
     ) -> Result<bool> {
-        let k = demand.span;
+        let k = demand.len;
         let select = cfg.select();
         self.flush_deferred_value_skips()?;
 
@@ -307,7 +307,7 @@ impl FlatLeaf {
                 return Ok(false);
             };
             // Guard `u32` view offsets BEFORE advancing `decoders.levels`.
-            if matches!(demand.mask, PageMask::All)
+            if matches!(demand.mask, ExtentMask::Full)
                 && cfg.want_empty.is_some()
                 && select
                 && decoder.as_views().is_some()
@@ -330,7 +330,7 @@ impl FlatLeaf {
 
             let mut source = SliceSource::new(data);
             let (end, deferred) = match demand.mask {
-                PageMask::All => {
+                ExtentMask::Full => {
                     if let Some(want_empty) = cfg.want_empty {
                         let end = if let Some(views) = decoder.as_views().filter(|_| select) {
                             let base = data_page.values_start;
@@ -338,12 +338,12 @@ impl FlatLeaf {
                                 base.checked_add(data.len())
                                     .is_some_and(|end| u32::try_from(end).is_ok())
                             );
-                            let ctx = PageCtx {
+                            let ctx = PageCtl {
                                 buffer,
                                 values_start: base,
                                 id: data_page.id,
                                 rows_left: page_rows_left,
-                                pack_mode: ViewPackMode::Default,
+                                buf_mode: BufMode::Auto,
                             };
                             let mut end = *pos;
                             views.page_views(&ctx, |dst, index| {
@@ -396,12 +396,12 @@ impl FlatLeaf {
                         };
                         (end, 0)
                     } else {
-                        let ctx = PageCtx {
+                        let ctx = PageCtl {
                             buffer,
                             values_start: data_page.values_start,
                             id: data_page.id,
                             rows_left: page_rows_left,
-                            pack_mode: ViewPackMode::Default,
+                            buf_mode: BufMode::Auto,
                         };
                         let supply =
                             page_supply(data.len().saturating_sub(*pos), k, page_rows_left);
@@ -439,7 +439,7 @@ impl FlatLeaf {
                             let views = decoder.as_views().expect("checked above");
                             let page_bytes = buffer.len();
                             let was_shared = data_page.shared_zero_copy;
-                            if decide_view_pack_mode(
+                            if decide_buf_mode(
                                 true,
                                 passed,
                                 k,
@@ -447,7 +447,7 @@ impl FlatLeaf {
                                 was_shared,
                                 page_bytes,
                                 views.retention_budget(),
-                            ) == ViewPackMode::ZeroCopy
+                            ) == BufMode::Pin
                                 && views.mark_page_kept(data_page.id)
                             {
                                 data_page.shared_zero_copy = true;
@@ -463,7 +463,7 @@ impl FlatLeaf {
                         (end, 0)
                     }
                 }
-                PageMask::Narrowed {
+                ExtentMask::Masked {
                     active: active_sel,
                     dead_tail,
                 } => {
@@ -478,18 +478,18 @@ impl FlatLeaf {
                         let budget = decoder
                             .as_views()
                             .map_or_else(ViewRetentionBudget::default, |v| v.retention_budget());
-                        demand.view_pack_mode(true, page_total_rows, was_shared, page_bytes, budget)
+                        demand.buf_mode(true, page_total_rows, was_shared, page_bytes, budget)
                     } else {
-                        ViewPackMode::DirectPack
+                        BufMode::Pack
                     };
-                    let res = if select && pack_mode == ViewPackMode::ZeroCopy {
+                    let res = if select && pack_mode == BufMode::Pin {
                         let base = data_page.values_start;
-                        let ctx = PageCtx {
+                        let ctx = PageCtl {
                             buffer,
                             values_start: base,
                             id: data_page.id,
                             rows_left: page_rows_left,
-                            pack_mode: ViewPackMode::ZeroCopy,
+                            buf_mode: BufMode::Pin,
                         };
                         let views = decoder.as_views().expect("views checked above");
                         let mut result = (*pos, 0usize);
@@ -571,7 +571,7 @@ impl FlatLeaf {
                     }
                     if demand.is_page_tail { (res.0, 0) } else { res }
                 }
-                PageMask::Empty | PageMask::Clustered { .. } => unreachable!(),
+                ExtentMask::Hole | ExtentMask::Runs { .. } => unreachable!(),
             };
 
             *pos = end;
@@ -647,8 +647,8 @@ impl FlatLeaf {
                 let span = fp_left.min(n - done);
                 let is_decompressing = page.is_decompressing();
                 let demand =
-                    PageDemand::for_window(sel_mask, done, span, span == fp_left, false, true);
-                if demand.is_empty() {
+                    PageExtent::classify(sel_mask, done, span, span == fp_left, false, true);
+                if demand.is_hole() {
                     let s = self.skip_rows(span)?;
                     out.append_n(s, false);
                     done += s;
@@ -714,9 +714,8 @@ impl FlatLeaf {
                 }
 
                 let k = header.rows.min(n - done);
-                let demand =
-                    PageDemand::for_window(sel_mask, done, k, k == header.rows, false, true);
-                if demand.is_empty() {
+                let demand = PageExtent::classify(sel_mask, done, k, k == header.rows, false, true);
+                if demand.is_hole() {
                     if demand.is_page_tail {
                         out.append_n(header.rows, false);
                         done += header.rows;
@@ -756,8 +755,8 @@ impl FlatLeaf {
 
             let page_rows = self.page.as_ref().expect("materialized above").rows_left();
             let k = (n - done).min(page_rows);
-            let demand = PageDemand::for_window(sel_mask, done, k, k == page_rows, false, true);
-            if demand.is_empty() {
+            let demand = PageExtent::classify(sel_mask, done, k, k == page_rows, false, true);
+            if demand.is_hole() {
                 if demand.is_page_tail {
                     self.retire_page_now()?;
                     out.append_n(k, false);

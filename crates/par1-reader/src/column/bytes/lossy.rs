@@ -31,15 +31,15 @@ use par1_kernel::dict::gather::{OffsetDictionary, ViewDictionary};
 use par1_kernel::plain::decode_bytes::{Taken, each, view_of};
 use par1_kernel::rle::HybridDecoder;
 
-use super::super::flat_leaf::DictSelectCtx;
 use super::super::page::PageBuffer;
-use super::super::value::{
-    ByteValues, DictEmit, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage, Slots,
-    ValueDecoder, Values, ViewPackMode, indices, reserve, rest,
-};
 use super::{
     ByteOffset, MAX_BUILT_BYTES, Offsets, Views, max_offset, select_delta_bytes,
     select_plain_bytes, takes_one,
+};
+use crate::column::flat_leaf::DictSelectCtx;
+use crate::column::value::{
+    BufMode, ByteValues, DictCtl, DictEmit, Indices, Lossy, MaskedStep, PageCtl, SelectCtl, Slots,
+    ValueDecoder, Values, indices, reserve, rest,
 };
 
 #[cold]
@@ -121,19 +121,19 @@ fn each_value<D>(
 
 /// Strings as offsets `O` into one values buffer, with invalid UTF-8
 /// replaced.
-pub(in crate::column) struct LossyOffsets<O: ByteOffset> {
+pub(crate) struct LossyOffsets<O: ByteOffset> {
     /// The string family, which reads a call of valid values.
     inner: Offsets<O>,
 }
 
 impl<O: ByteOffset> LossyOffsets<O> {
-    pub(in crate::column) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::with_max_bytes(usize::MAX)
     }
 
     /// The family whose batches hold at most `max_bytes` bytes of values,
     /// replaced (and at least one value).
-    pub(in crate::column) fn with_max_bytes(max_bytes: usize) -> Self {
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
             inner: Offsets::with_max_bytes(true, max_bytes),
         }
@@ -208,7 +208,7 @@ impl<O: ByteOffset> ValueDecoder for LossyOffsets<O> {
         &self,
         encoding: Encoding,
         section: &'a [u8],
-        dictionary: DictionaryCtx<'_>,
+        dictionary: DictCtl<'_>,
     ) -> Option<Result<Self::Encoded<'a>>> {
         indices(encoding, section, dictionary, |page, n| {
             self.dictionary(page, n)
@@ -230,7 +230,7 @@ impl<O: ByteOffset> ValueDecoder for LossyOffsets<O> {
     fn dense<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         n: usize,
     ) -> Result<usize> {
         match self.inner.dense(values, page, n) {
@@ -242,7 +242,7 @@ impl<O: ByteOffset> ValueDecoder for LossyOffsets<O> {
     fn spaced<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
         let start = self.inner.offsets.len() - 1;
@@ -287,12 +287,12 @@ impl<O: ByteOffset> ValueDecoder for LossyOffsets<O> {
                 data: body.as_slice(),
                 pos: 0,
             };
-            let page = PageCtx {
+            let page = PageCtl {
                 buffer: body,
                 values_start: 0,
                 id: u64::MAX,
                 rows_left: n,
-                pack_mode: ViewPackMode::Default,
+                buf_mode: BufMode::Auto,
             };
             let taken = self.dense(&mut values, &page, n)?;
             if taken < n {
@@ -308,8 +308,8 @@ impl<O: ByteOffset> ValueDecoder for LossyOffsets<O> {
     fn select_page<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        ctx: &mut SelectCtx<'_, '_>,
-    ) -> Result<SelectPage> {
+        ctx: &mut SelectCtl<'_, '_>,
+    ) -> Result<MaskedStep> {
         if matches!(values, Values::Encoded(_)) {
             return self.inner.select_page(values, ctx);
         }
@@ -381,7 +381,7 @@ impl<O: ByteOffset> ValueDecoder for LossyOffsets<O> {
             )?,
             Values::Encoded(_) => unreachable!(),
         };
-        Ok(SelectPage::Handled { consumed_rows })
+        Ok(MaskedStep::Done(consumed_rows))
     }
 }
 
@@ -396,19 +396,19 @@ fn inline_replaced(value: &[u8]) -> u128 {
 }
 
 /// Strings as views (`Utf8View`), with invalid UTF-8 replaced.
-pub(in crate::column) struct LossyViews {
+pub(crate) struct LossyViews {
     /// The string family, which reads a call of valid values.
     inner: Views,
 }
 
 impl LossyViews {
-    pub(in crate::column) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::with_max_built(MAX_BUILT_BYTES)
     }
 
     /// The family whose batches hold at most `max_built` bytes of built
     /// values, replaced ones included (and at least one value).
-    pub(in crate::column) fn with_max_built(max_built: usize) -> Self {
+    pub(crate) fn with_max_built(max_built: usize) -> Self {
         Self {
             inner: Views::with_max_built(true, max_built),
         }
@@ -426,7 +426,7 @@ impl LossyViews {
     fn replace(
         &mut self,
         values: &mut Values<'_, Indices<'_, ViewDictionary>, ByteValues<'_>>,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         n: usize,
         error: ParquetError,
     ) -> Result<usize> {
@@ -452,7 +452,7 @@ impl LossyViews {
     fn replace_values(
         &mut self,
         values: &mut Values<'_, Indices<'_, ViewDictionary>, ByteValues<'_>>,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         n: usize,
         max_built: usize,
     ) -> Option<Result<usize>> {
@@ -594,7 +594,7 @@ impl ValueDecoder for LossyViews {
         &self,
         encoding: Encoding,
         section: &'a [u8],
-        dictionary: DictionaryCtx<'_>,
+        dictionary: DictCtl<'_>,
     ) -> Option<Result<Self::Encoded<'a>>> {
         indices(encoding, section, dictionary, |page, n| {
             self.dictionary(page, n)
@@ -616,18 +616,18 @@ impl ValueDecoder for LossyViews {
     fn dense<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         n: usize,
     ) -> Result<usize> {
         // Keep the strict attempt atomic so `replace` can re-read from the
         // original cursor on invalid UTF-8 without leaving direct-packed bytes.
-        let strict_page = if page.pack_mode == ViewPackMode::DirectPack {
-            PageCtx {
-                pack_mode: ViewPackMode::Default,
+        let strict_page = if page.buf_mode == BufMode::Pack {
+            PageCtl {
+                buf_mode: BufMode::Auto,
                 ..*page
             }
         } else {
-            PageCtx { ..*page }
+            PageCtl { ..*page }
         };
         match self.inner.dense(values, &strict_page, n) {
             Ok(taken) => Ok(taken),
@@ -638,7 +638,7 @@ impl ValueDecoder for LossyViews {
     fn spaced<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
         if let Values::Encoded(_) = values {
@@ -680,7 +680,7 @@ impl ValueDecoder for LossyViews {
         keys: &[u32],
         slots: usize,
         slots_validity: Option<&[u8]>,
-        cursor_out: Option<&mut Option<super::super::value::SparseDictCursor>>,
+        cursor_out: Option<&mut Option<crate::column::value::SparseDictCursor>>,
     ) -> Result<()> {
         super::sparse_dict::resolve_sparse_dict_views(
             &mut self.inner,
@@ -697,12 +697,12 @@ impl ValueDecoder for LossyViews {
     fn gather_sparse_dict_cached(
         &mut self,
         pages: &mut super::super::page::Pages,
-        dictionary: &mut super::super::value::Dictionary,
+        dictionary: &mut crate::column::value::Dictionary,
         keys: &[u32],
         slots: usize,
         slots_validity: Option<&[u8]>,
     ) -> Result<()> {
-        let dict = DictionaryCtx::new(dictionary, pages).get(|page, n| self.dictionary(page, n))?;
+        let dict = DictCtl::new(dictionary, pages).get(|page, n| self.dictionary(page, n))?;
         self.inner
             .gather_from_view_dict(&dict, keys, slots, slots_validity)
     }
@@ -728,12 +728,12 @@ impl ValueDecoder for LossyViews {
                 data: body.as_slice(),
                 pos: 0,
             };
-            let page = PageCtx {
+            let page = PageCtl {
                 buffer: body,
                 values_start: 0,
                 id: u64::MAX,
                 rows_left: n,
-                pack_mode: ViewPackMode::Default,
+                buf_mode: BufMode::Auto,
             };
             let taken = self.dense(&mut values, &page, n)?;
             if taken < n {
@@ -749,8 +749,8 @@ impl ValueDecoder for LossyViews {
     fn select_page<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        ctx: &mut SelectCtx<'_, '_>,
-    ) -> Result<SelectPage> {
+        ctx: &mut SelectCtl<'_, '_>,
+    ) -> Result<MaskedStep> {
         if matches!(values, Values::Encoded(_)) {
             return self.inner.select_page(values, ctx);
         }
@@ -844,7 +844,7 @@ impl ValueDecoder for LossyViews {
             )?,
             Values::Encoded(_) => unreachable!(),
         };
-        Ok(SelectPage::Handled { consumed_rows })
+        Ok(MaskedStep::Done(consumed_rows))
     }
 
     fn supports_dict_select(&self) -> bool {

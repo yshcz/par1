@@ -14,10 +14,10 @@ use par1_kernel::spread::spread_in_place;
 use par1_kernel::utf8::validate_run;
 
 use super::super::page::{DecompressingPage, DictionaryHeader, Pages};
-use super::super::value::{Slots, SparseDictCursor, reserve};
 use super::lossy::{replaced_len, write_replaced};
 use super::utf8_run::invalid_utf8;
 use super::views::Views;
+use crate::column::value::{Slots, SparseDictCursor, reserve};
 
 /// UTF-8 handling policy for sparse `PLAIN` byte-array dictionary resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -49,7 +49,7 @@ impl Views {
     /// within their bounding span (`span * 3 <= retained * 4`), copies that
     /// contiguous span once into a new owned buffer and rebases the upper 64
     /// bits of each view rather than copying each string individually.
-    pub(in super::super) fn compact_sparse_buffers(&mut self) -> Result<()> {
+    pub(crate) fn compact_sparse_buffers(&mut self) -> Result<()> {
         self.seal_packed();
         if self.buffers.is_empty() {
             self.keep_buffers.clear();

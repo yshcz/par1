@@ -159,6 +159,7 @@ impl WindowSelection {
         if len == 0 {
             return Self::None(0);
         }
+
         let selected = mask.valid_count();
         if selected == 0 {
             return Self::None(len);
@@ -166,6 +167,7 @@ impl WindowSelection {
         if selected == len {
             return Self::All(len);
         }
+
         let chunks = BitChunks::new(mask.bytes(), mask.offset(), len);
         let mut words = Vec::with_capacity(len.div_ceil(64));
         let mut first_set = usize::MAX;
@@ -179,6 +181,7 @@ impl WindowSelection {
             }
             words.push(w);
         }
+
         let rem = chunks.remainder_len();
         if rem > 0 {
             let w = chunks.remainder_bits() & tail_mask(rem);
@@ -191,6 +194,7 @@ impl WindowSelection {
             }
             words.push(w);
         }
+
         Self::Mask {
             words,
             len,

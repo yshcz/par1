@@ -30,7 +30,7 @@ use par1_kernel::rle::HybridDecoder;
 use super::super::page::{DataHeader, PinnedPage};
 use super::super::value::{known, rest};
 use super::FlatLeaf;
-use super::demand::{PageDemand, PageMask};
+use super::demand::{ExtentMask, PageExtent};
 use super::page_decoder::{
     DictKeysDecoders, PageDecoder, PageStage, decode_page_levels, validate_sparse_location,
 };
@@ -455,15 +455,8 @@ impl FlatLeaf {
                         let header = page.unmaterialized_header().expect("checked");
                         let k = (n - done).min(page_rows);
                         let skip_for_sel = mode == DictEvalMode::FilterOnly
-                            && PageDemand::for_window(
-                                sel_mask,
-                                done,
-                                k,
-                                k == page_rows,
-                                false,
-                                true,
-                            )
-                            .is_empty();
+                            && PageExtent::classify(sel_mask, done, k, k == page_rows, false, true)
+                                .is_hole();
                         if can_whole_page_skip(self.max_def > 0, header, &cache) || skip_for_sel {
                             out.append_n(k, false);
                             if let PageStage::LevelsOpened { levels, .. } = &mut page.stage
@@ -510,10 +503,10 @@ impl FlatLeaf {
                             }
                             let k = n.min(page_rows);
                             let demand =
-                                PageDemand::for_window(sel_mask, 0, k, k == page_rows, false, true);
+                                PageExtent::classify(sel_mask, 0, k, k == page_rows, false, true);
                             match demand.mask {
-                                PageMask::Empty => out.append_n(k, false),
-                                PageMask::All => {
+                                ExtentMask::Hole => out.append_n(k, false),
+                                ExtentMask::Full => {
                                     let dk = pinned.get_mut();
                                     let mut eval_levels = dk.levels.clone();
                                     let mut eval_indices = dk.indices.clone();
@@ -528,7 +521,7 @@ impl FlatLeaf {
                                         &mut out,
                                     )?;
                                 }
-                                PageMask::Narrowed { active, dead_tail } => {
+                                ExtentMask::Masked { active, dead_tail } => {
                                     let dk = pinned.get_mut();
                                     let mut eval_levels = dk.levels.clone();
                                     let mut eval_indices = dk.indices.clone();
@@ -546,7 +539,7 @@ impl FlatLeaf {
                                         out.append_n(dead_tail, false);
                                     }
                                 }
-                                PageMask::Clustered { .. } => unreachable!(),
+                                ExtentMask::Runs { .. } => unreachable!(),
                             }
                             let mask = out.finish_bitmap();
                             debug_assert_eq!(mask.len(), k);
@@ -558,7 +551,7 @@ impl FlatLeaf {
                         }
                         DictEvalMode::FilterOnly => {
                             let k = (n - done).min(page_rows);
-                            let demand = PageDemand::for_window(
+                            let demand = PageExtent::classify(
                                 sel_mask,
                                 done,
                                 k,
@@ -568,7 +561,7 @@ impl FlatLeaf {
                             );
                             let dk = pinned.get_mut();
                             match demand.mask {
-                                PageMask::Empty => {
+                                ExtentMask::Hole => {
                                     if !demand.is_page_tail {
                                         let dense = if self.max_def > 0 {
                                             dk.levels.count_max(k)?
@@ -582,7 +575,7 @@ impl FlatLeaf {
                                     }
                                     out.append_n(k, false);
                                 }
-                                PageMask::All => {
+                                ExtentMask::Full => {
                                     let valid = eval_dict_keys(
                                         self.max_def > 0,
                                         &mut dk.levels,
@@ -595,7 +588,7 @@ impl FlatLeaf {
                                     )?;
                                     *values_consumed += valid;
                                 }
-                                PageMask::Narrowed { active, dead_tail } => {
+                                ExtentMask::Masked { active, dead_tail } => {
                                     let valid = eval_dict_keys_selected(
                                         self.max_def > 0,
                                         &mut dk.levels,
@@ -622,7 +615,7 @@ impl FlatLeaf {
                                         }
                                     }
                                 }
-                                PageMask::Clustered { .. } => unreachable!(),
+                                ExtentMask::Runs { .. } => unreachable!(),
                             }
                             page.advance(k);
                             done += k;
@@ -648,7 +641,7 @@ impl FlatLeaf {
                                     break;
                                 }
                                 let k = n.min(page_rows);
-                                let demand = PageDemand::for_window(
+                                let demand = PageExtent::classify(
                                     sel_mask,
                                     0,
                                     k,
@@ -657,8 +650,8 @@ impl FlatLeaf {
                                     true,
                                 );
                                 match demand.mask {
-                                    PageMask::Empty => out.append_n(k, false),
-                                    PageMask::All | PageMask::Narrowed { .. } => {
+                                    ExtentMask::Hole => out.append_n(k, false),
+                                    ExtentMask::Full | ExtentMask::Masked { .. } => {
                                         let (mut eval_levels, mut eval_indices) = {
                                             let data = self
                                                 .page
@@ -673,7 +666,7 @@ impl FlatLeaf {
                                             (decoders.levels.clone(), indices.clone())
                                         };
                                         match demand.mask {
-                                            PageMask::All => {
+                                            ExtentMask::Full => {
                                                 eval_dict_keys(
                                                     self.max_def > 0,
                                                     &mut eval_levels,
@@ -685,7 +678,7 @@ impl FlatLeaf {
                                                     &mut out,
                                                 )?;
                                             }
-                                            PageMask::Narrowed { active, dead_tail } => {
+                                            ExtentMask::Masked { active, dead_tail } => {
                                                 eval_dict_keys_selected(
                                                     self.max_def > 0,
                                                     &mut eval_levels,
@@ -703,7 +696,7 @@ impl FlatLeaf {
                                             _ => unreachable!(),
                                         }
                                     }
-                                    PageMask::Clustered { .. } => unreachable!(),
+                                    ExtentMask::Runs { .. } => unreachable!(),
                                 }
                                 let mask = out.finish_bitmap();
                                 debug_assert_eq!(mask.len(), k);
@@ -711,7 +704,7 @@ impl FlatLeaf {
                             }
                             DictEvalMode::FilterOnly => {
                                 let k = (n - done).min(page_rows);
-                                let demand = PageDemand::for_window(
+                                let demand = PageExtent::classify(
                                     sel_mask,
                                     done,
                                     k,
@@ -730,7 +723,7 @@ impl FlatLeaf {
                                     .dictionary_indices_mut(decoders.values.as_mut())
                                     .expect("checked");
                                 match demand.mask {
-                                    PageMask::Empty => {
+                                    ExtentMask::Hole => {
                                         if !demand.is_page_tail {
                                             let dense = if self.max_def > 0 {
                                                 decoders.levels.count_max(k)?
@@ -743,7 +736,7 @@ impl FlatLeaf {
                                         }
                                         out.append_n(k, false);
                                     }
-                                    PageMask::All => {
+                                    ExtentMask::Full => {
                                         eval_dict_keys(
                                             self.max_def > 0,
                                             &mut decoders.levels,
@@ -755,7 +748,7 @@ impl FlatLeaf {
                                             &mut out,
                                         )?;
                                     }
-                                    PageMask::Narrowed { active, dead_tail } => {
+                                    ExtentMask::Masked { active, dead_tail } => {
                                         eval_dict_keys_selected(
                                             self.max_def > 0,
                                             &mut decoders.levels,
@@ -780,7 +773,7 @@ impl FlatLeaf {
                                             }
                                         }
                                     }
-                                    PageMask::Clustered { .. } => unreachable!(),
+                                    ExtentMask::Runs { .. } => unreachable!(),
                                 }
                                 page.advance(k);
                                 done += k;
@@ -856,9 +849,8 @@ impl FlatLeaf {
             }
             if mode == DictEvalMode::FilterOnly {
                 let k = header.rows.min(n - done);
-                let demand =
-                    PageDemand::for_window(sel_mask, done, k, k == header.rows, false, true);
-                if demand.is_empty() {
+                let demand = PageExtent::classify(sel_mask, done, k, k == header.rows, false, true);
+                if demand.is_hole() {
                     if demand.is_page_tail {
                         out.append_n(header.rows, false);
                         done += header.rows;

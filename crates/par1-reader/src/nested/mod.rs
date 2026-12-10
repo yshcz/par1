@@ -11,7 +11,7 @@
 //! the memory of a batch. Its rows are fixed before any value is decoded
 //! ([`plan_rows`]): every leaf of the nested columns of the batch decodes the
 //! levels of the rows to come into a buffer it keeps (see
-//! `crate::column::NestedLeafDecoder::extend`), the batch takes the most rows
+//! `NestedLeafDecoder::extend_uncompacted`), the batch takes the most rows
 //! whose estimate, summed over the leaves, is within a soft target, and
 //! every column, nested or flat, reads that many rows. Levels decoded past
 //! the batch stay buffered for the next ones: each level is decoded once.
@@ -19,7 +19,7 @@
 //! ## The estimate
 //!
 //! A level is estimated, in bits, at what the assembly of the field makes of
-//! it (see [`crate::column::LevelCost`]), from a table by definition level
+//! it (see [`LevelCost`]), from a table by definition level
 //! and one by repetition level built here for each leaf:
 //! - 16 bits of levels (its definition and repetition levels);
 //! - a validity bit for each node above that may have a validity (a
@@ -88,7 +88,9 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrColumn;
 use par1_ir::schema::{DataType, Field, IntervalUnit, ParquetField, ParquetFieldKind};
 
-use crate::column::{LeafBatch, LeafLevels, LeafShape, LevelCost, Limit, NestedLeafDecoder};
+use crate::column::{
+    LeafBatch, LeafLevels, LeafShape, LevelCost, Limit, NestedLeafDecoder, PageMetrics, SparsePage,
+};
 use crate::selection::WindowSelection;
 use assemble::Scratch;
 
@@ -333,7 +335,7 @@ impl PathNode {
 
 /// The most bytes besides its value that a distinct value of the
 /// dictionary of a batch of a dictionary leaf costs while the batch is
-/// built (see `crate::column::dict`): its share of the interner's hash
+/// built (see `crate::value::dict`): its share of the interner's hash
 /// table, at most a quarter full once it grows, of lanes of at most 64/3
 /// bytes (86), its copy in the interner's page beyond the value (16), and
 /// the positions and ids that renumbering keeps of it (16).
@@ -683,8 +685,8 @@ pub(crate) fn plan_rows(
         return Ok(want);
     };
     for column in columns.iter_mut() {
-        if column.deferred_skip > 0 {
-            column.flush_deferred_skip(0)?;
+        if !column.pending_skip.is_empty() {
+            column.flush_pending_skip(0)?;
         }
     }
     let n = columns
@@ -1026,6 +1028,106 @@ fn plan_selected_run(
     Ok(SelectedRunPlan::Take(lo))
 }
 
+/// Trailing unselected rows deferred across selective window boundaries so
+/// consecutive skips coalesce into one `leaf.skip` (enabling whole-page
+/// `OffsetIndex` skipping across windows).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PendingSkip(usize);
+
+impl PendingSkip {
+    #[inline]
+    fn rows(self) -> usize {
+        self.0
+    }
+
+    #[inline]
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    fn defer(&mut self, rows: usize) {
+        self.0 = self.0.saturating_add(rows);
+    }
+
+    #[inline]
+    fn take(&mut self) -> usize {
+        std::mem::take(&mut self.0)
+    }
+}
+
+/// Execution mode chosen for one selective window of a [`NestedDecoder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadMode {
+    /// Zero rows selected in the window; skip or defer the whole span.
+    Empty,
+    /// Every row in the window is selected; read densely without masking.
+    Full,
+    /// Scattered selection dense enough that a dense read over the tight
+    /// active span followed by column compaction beats selective decoding.
+    FullCompact,
+    /// Leaf-local batched mask pass (`take_selected_mask`) with page-level
+    /// extent classification and masked value decoding.
+    WalkMasked,
+    /// Ultra-sparse repeated window (`< 5%` selectivity with large gaps):
+    /// jump across gaps per run on repeated leaves and batch non-repeated
+    /// siblings in one mask pass.
+    SparseJump,
+}
+
+/// Selects the [`ReadMode`] for `n` window rows of `sel` given whether any
+/// leaf is repeated (`max_rep > 0`) or backed by sparse `OffsetIndex` pages.
+fn choose_read_mode(
+    sel: &WindowSelection,
+    n: usize,
+    any_repeated: bool,
+    any_sparse: bool,
+) -> ReadMode {
+    let m = match sel {
+        WindowSelection::All(_) => return ReadMode::Full,
+        WindowSelection::None(_) => return ReadMode::Empty,
+        WindowSelection::Mask { .. } => sel
+            .as_mask_slice()
+            .expect("Mask variant has a MaskSlice")
+            .subslice(0, n),
+    };
+    let selected = m.selected();
+    if selected == 0 {
+        return ReadMode::Empty;
+    }
+    if selected == n {
+        return ReadMode::Full;
+    }
+    // Cost-aware dense+compact crossover: when scattered selection is dense
+    // enough that skipping unselected values costs more than single-pass
+    // SIMD/zero-copy dense decode + compaction, read the tight active span
+    // densely and compact.
+    // - Non-repeated Struct (F = 1): >= 20% with short runs (< 4) or >= 50%
+    //   with non-giant runs (< 256).
+    // - Repeated List / Map / FixedSizeList: >= 50% scattered (avg_run < 64)
+    //   where skipping <= 50% of values cannot amortize level-mask projection
+    //   and selective gather/compaction.
+    let avg_run = sel.avg_run_len();
+    let use_full_compact = !any_sparse
+        && n >= 64
+        && if any_repeated {
+            selected.saturating_mul(2) >= n && avg_run < 64.0
+        } else {
+            (selected.saturating_mul(5) >= n && avg_run < 4.0)
+                || (selected.saturating_mul(2) >= n && avg_run < 256.0)
+        };
+    if use_full_compact {
+        return ReadMode::FullCompact;
+    }
+    let unselected = n.saturating_sub(selected);
+    let small_gaps = (unselected as f64) * avg_run <= 32.0 * (selected.max(1) as f64);
+    if !any_repeated || selected.saturating_mul(20) >= n || small_gaps {
+        ReadMode::WalkMasked
+    } else {
+        ReadMode::SparseJump
+    }
+}
+
 /// The reader of a nested field: a reader per leaf, the same rows read from
 /// each, and the field's array assembled from their levels and values.
 ///
@@ -1048,10 +1150,9 @@ pub(crate) struct NestedDecoder {
     budget: BatchBudget,
     /// The rows the last plan fixed, until a read or skip.
     planned: Option<usize>,
-    /// Trailing unselected rows from a prior window deferred so they coalesce
-    /// with the next window's leading skip into a single `leaf.skip`, enabling
-    /// whole-page `OffsetIndex` skipping across window boundaries.
-    deferred_skip: usize,
+    /// Deferred trailing unselected rows awaiting coalescing with the next
+    /// skip or read.
+    pending_skip: PendingSkip,
 }
 
 impl NestedDecoder {
@@ -1077,15 +1178,15 @@ impl NestedDecoder {
             scratch: Scratch::new(budget.max_row()),
             budget: *budget,
             planned: None,
-            deferred_skip: 0,
+            pending_skip: PendingSkip::default(),
         }
     }
 
-    /// Flushes `self.deferred_skip + extra` across all leaves in lockstep,
+    /// Flushes `self.pending_skip + extra` across all leaves in lockstep,
     /// returning how many of the `extra` rows were actually skipped.
-    fn flush_deferred_skip(&mut self, extra: usize) -> Result<usize> {
-        let deferred = std::mem::take(&mut self.deferred_skip);
-        let total = deferred.saturating_add(extra);
+    fn flush_pending_skip(&mut self, extra: usize) -> Result<usize> {
+        let pending = self.pending_skip.take();
+        let total = pending.saturating_add(extra);
         if total == 0 {
             return Ok(0);
         }
@@ -1100,22 +1201,22 @@ impl NestedDecoder {
                 skipped_first = Some(s);
             }
         }
-        Ok(skipped_first.unwrap_or(0).saturating_sub(deferred))
+        Ok(skipped_first.unwrap_or(0).saturating_sub(pending))
     }
 
     /// Defers `tail` trailing unselected rows when strictly more rows remain
     /// in every leaf after `tail`, or skips immediately at row-group end so
     /// leaf row-count mismatches are still caught.
-    fn skip_or_defer_tail(&mut self, tail: usize) -> Result<usize> {
+    fn defer_or_skip_tail(&mut self, tail: usize) -> Result<usize> {
         if tail == 0 {
             return Ok(0);
         }
-        let need = (self.deferred_skip.saturating_add(tail)) as u64;
+        let need = (self.pending_skip.rows().saturating_add(tail)) as u64;
         if self.leaves.iter().all(|l| l.rows_left() > need) {
-            self.deferred_skip += tail;
+            self.pending_skip.defer(tail);
             return Ok(tail);
         }
-        self.flush_deferred_skip(tail)
+        self.flush_pending_skip(tail)
     }
 
     fn name(&self) -> &str {
@@ -1152,8 +1253,8 @@ impl NestedDecoder {
     }
 
     pub(crate) fn read_ir(&mut self, n: usize) -> Result<IrColumn> {
-        if self.deferred_skip > 0 && n > 0 {
-            self.flush_deferred_skip(0)?;
+        if !self.pending_skip.is_empty() && n > 0 {
+            self.flush_pending_skip(0)?;
         }
         let rows = match self.planned {
             Some(planned) if planned >= n => n,
@@ -1223,78 +1324,53 @@ impl NestedDecoder {
             return Ok((empty, 0));
         }
 
-        let mask = match sel {
-            WindowSelection::All(_) => {
+        let any_repeated = self.leaves.iter().any(NestedLeafDecoder::is_repeated);
+        let any_sparse = self.leaves.iter().any(NestedLeafDecoder::is_sparse);
+        let mode = choose_read_mode(sel, n, any_repeated, any_sparse);
+
+        match mode {
+            ReadMode::Full => {
                 let col = self.read_ir(n)?;
                 let consumed = col.len();
                 return Ok((col, consumed));
             }
-            WindowSelection::None(_) => {
-                let skipped = self.skip_or_defer_tail(n)?;
+            ReadMode::Empty => {
+                let skipped = self.defer_or_skip_tail(n)?;
                 let empty = self.read_ir(0)?;
                 return Ok((empty, skipped));
             }
-            WindowSelection::Mask { .. } => {
+            ReadMode::FullCompact => {
                 let m = sel
                     .as_mask_slice()
-                    .expect("Mask variant has a MaskSlice")
+                    .expect("FullCompact requires a Mask window")
                     .subslice(0, n);
-                if m.is_empty() {
-                    let skipped = self.skip_or_defer_tail(n)?;
+                let (first, last) = m.selected_bounds().map_or((0, n), |b| (b.start, b.end));
+                let skipped = self.flush_pending_skip(first)?;
+                if skipped < first {
                     let empty = self.read_ir(0)?;
                     return Ok((empty, skipped));
                 }
-                if m.selected() == n {
-                    let col = self.read_ir(n)?;
-                    let consumed = col.len();
-                    return Ok((col, consumed));
+                let dense = self.read_ir(last - skipped)?;
+                let taken = dense.len();
+                let sub_sel = sel.slice(skipped, taken);
+                let compacted = crate::compact::compact_column(
+                    dense,
+                    self.field.root.field.data_type(),
+                    &sub_sel,
+                )?;
+                let mut total_consumed = skipped + taken;
+                if total_consumed == last && last < n {
+                    total_consumed += self.defer_or_skip_tail(n - last)?;
                 }
-                // Cost-aware dense+compact crossover: when scattered selection
-                // is dense enough that skipping unselected values costs more
-                // than single-pass SIMD/zero-copy dense decode + compaction,
-                // read the tight active span densely and compact.
-                // - Non-repeated Struct (F = 1): >= 20% with short runs (< 4)
-                //   or >= 50% with non-giant runs (< 256).
-                // - Repeated List / Map / FixedSizeList: >= 50% scattered
-                //   (avg_run < 64) where skipping <= 50% of values cannot
-                //   amortize level-mask projection and selective gather/compaction.
-                let sel_rows = m.selected();
-                let avg_run = sel.avg_run_len();
-                let any_repeated = self.leaves.iter().any(NestedLeafDecoder::is_repeated);
-                let any_sparse = self.leaves.iter().any(NestedLeafDecoder::is_sparse);
-                let use_dense_compact = !any_sparse
-                    && n >= 64
-                    && if any_repeated {
-                        sel_rows.saturating_mul(2) >= n && avg_run < 64.0
-                    } else {
-                        (sel_rows.saturating_mul(5) >= n && avg_run < 4.0)
-                            || (sel_rows.saturating_mul(2) >= n && avg_run < 256.0)
-                    };
-                if use_dense_compact {
-                    let (first, last) = m.selected_bounds().map_or((0, n), |b| (b.start, b.end));
-                    let skipped = self.flush_deferred_skip(first)?;
-                    if skipped < first {
-                        let empty = self.read_ir(0)?;
-                        return Ok((empty, skipped));
-                    }
-                    let dense = self.read_ir(last - skipped)?;
-                    let taken = dense.len();
-                    let sub_sel = sel.slice(skipped, taken);
-                    let compacted = crate::compact::compact_column(
-                        dense,
-                        self.field.root.field.data_type(),
-                        &sub_sel,
-                    )?;
-                    let mut total_consumed = skipped + taken;
-                    if total_consumed == last && last < n {
-                        total_consumed += self.skip_or_defer_tail(n - last)?;
-                    }
-                    return Ok((compacted, total_consumed));
-                }
-                m
+                return Ok((compacted, total_consumed));
             }
-        };
+            ReadMode::WalkMasked | ReadMode::SparseJump => {}
+        }
 
+        let mask = sel
+            .as_mask_slice()
+            .expect("WalkMasked/SparseJump requires a Mask window")
+            .subslice(0, n);
         let selected_count = mask.selected();
         let sparse_hint = selected_count.saturating_mul(8) <= n;
         for leaf in &mut self.leaves {
@@ -1309,26 +1385,20 @@ impl NestedDecoder {
             ))
         };
 
-        let any_repeated = self.leaves.iter().any(NestedLeafDecoder::is_repeated);
         let any_flat = self.leaves.iter().any(|l| !l.is_repeated());
-        let avg_run = sel.avg_run_len();
-        let unselected = n.saturating_sub(selected_count);
-        let small_gaps = (unselected as f64) * avg_run <= 32.0 * (selected_count.max(1) as f64);
-        let use_batched_mask =
-            !any_repeated || selected_count.saturating_mul(20) >= n || small_gaps;
 
         let mut pos = 0usize;
         let mut emitted_rows = 0usize;
         let mut used_bytes = 0u64;
         let mut stopped_early = false;
 
-        if use_batched_mask {
+        if mode == ReadMode::WalkMasked {
             // Skip any leading unselected gap (coalesced with prior window's
-            // deferred tail skip) so row 0 of the batch sits on a surviving
+            // pending tail skip) so row 0 of the batch sits on a surviving
             // row for exact `max_row_bytes` enforcement.
             let first = mask.selected_bounds().map_or(n, |b| b.start);
-            if first > 0 || self.deferred_skip > 0 {
-                let skipped = self.flush_deferred_skip(first)?;
+            if first > 0 || !self.pending_skip.is_empty() {
+                let skipped = self.flush_pending_skip(first)?;
                 pos += skipped;
                 if skipped < first {
                     stopped_early = true;
@@ -1424,11 +1494,11 @@ impl NestedDecoder {
             }
 
             if !stopped_early && pos < n {
-                pos += self.skip_or_defer_tail(n - pos)?;
+                pos += self.defer_or_skip_tail(n - pos)?;
             }
         } else {
-            if self.deferred_skip > 0 {
-                self.flush_deferred_skip(0)?;
+            if !self.pending_skip.is_empty() {
+                self.flush_pending_skip(0)?;
             }
             // Ultra-sparse path (`< 5%` selectivity with large gaps): advance
             // repeated leaves per run and process non-repeated sibling leaves
@@ -1598,7 +1668,7 @@ impl NestedDecoder {
     /// fewer only at the end of the chunks.
     pub(crate) fn skip(&mut self, n: usize) -> Result<usize> {
         self.planned = None;
-        self.flush_deferred_skip(n)
+        self.flush_pending_skip(n)
     }
 
     /// The rows of the row group not read or skipped yet.
@@ -1608,12 +1678,12 @@ impl NestedDecoder {
             .map(NestedLeafDecoder::rows_left)
             .min()
             .unwrap_or(0)
-            .saturating_sub(self.deferred_skip as u64)
+            .saturating_sub(self.pending_skip.rows() as u64)
     }
 
     /// Returns and resets page-level counters across all leaves since the last call.
-    pub(crate) fn take_page_metrics(&mut self) -> crate::column::PageMetrics {
-        let mut metrics = crate::column::PageMetrics::default();
+    pub(crate) fn take_page_metrics(&mut self) -> PageMetrics {
+        let mut metrics = PageMetrics::default();
         for leaf in &mut self.leaves {
             metrics.add(leaf.take_page_metrics());
         }
@@ -1622,11 +1692,7 @@ impl NestedDecoder {
 
     /// Appends additional sparse data pages to the leaf whose Parquet column
     /// index is `leaf_col`.
-    pub(crate) fn push_sparse_pages(
-        &mut self,
-        leaf_col: usize,
-        pages: Vec<crate::column::SparsePage>,
-    ) {
+    pub(crate) fn push_sparse_pages(&mut self, leaf_col: usize, pages: Vec<SparsePage>) {
         for (nested_leaf, decoder) in self.field.leaves.iter().zip(&mut self.leaves) {
             if nested_leaf.column == leaf_col {
                 decoder.push_sparse_pages(pages);
