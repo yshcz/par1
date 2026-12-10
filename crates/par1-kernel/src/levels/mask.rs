@@ -101,6 +101,57 @@ mod sse2 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod avx2 {
+    use std::arch::x86_64::{
+        _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_max_epu8, _mm256_movemask_epi8,
+        _mm256_set1_epi8,
+    };
+
+    /// The bits of the 64 `levels` equal to `v`, using 32-byte AVX2 comparisons.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(crate) fn eq(levels: &[u8; 64], v: u8) -> u64 {
+        let ptr = levels.as_ptr();
+        let needle = _mm256_set1_epi8(v as i8);
+        // SAFETY: `levels` is 64 bytes, so offsets 0 and 32 are valid for
+        // unaligned 32-byte loads.
+        let a = unsafe { _mm256_loadu_si256(ptr.cast()) };
+        // SAFETY: as above.
+        let b = unsafe { _mm256_loadu_si256(ptr.add(32).cast()) };
+        let lo = _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, needle)) as u32;
+        let hi = _mm256_movemask_epi8(_mm256_cmpeq_epi8(b, needle)) as u32;
+        u64::from(lo) | (u64::from(hi) << 32)
+    }
+
+    /// The bits of the 64 `levels` at or above `v`, using 32-byte AVX2 comparisons.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(crate) fn ge(levels: &[u8; 64], v: u8) -> u64 {
+        let ptr = levels.as_ptr();
+        let needle = _mm256_set1_epi8(v as i8);
+        // SAFETY: `levels` is 64 bytes, so offsets 0 and 32 are valid for
+        // unaligned 32-byte loads.
+        let a = unsafe { _mm256_loadu_si256(ptr.cast()) };
+        // SAFETY: as above.
+        let b = unsafe { _mm256_loadu_si256(ptr.add(32).cast()) };
+        // `max(x, v) == x` exactly when `x >= v`, unsigned.
+        let lo = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(a, needle), a)) as u32;
+        let hi = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(b, needle), b)) as u32;
+        u64::from(lo) | (u64::from(hi) << 32)
+    }
+
+    /// The bits of the 64 `levels` at or below `v`, using 32-byte AVX2 comparisons.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(crate) fn le(levels: &[u8; 64], v: u8) -> u64 {
+        match v.checked_add(1) {
+            Some(above) => !ge(levels, above),
+            None => u64::MAX,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,6 +181,24 @@ mod tests {
             assert_eq!(eq(&chunk, v) & bits, reference(&levels, |l| l == v));
             assert_eq!(ge(&chunk, v) & bits, reference(&levels, |l| l >= v));
             assert_eq!(le(&chunk, v) & bits, reference(&levels, |l| l <= v));
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 support verified above.
+                assert_eq!(
+                    unsafe { avx2::eq(&chunk, v) } & bits,
+                    reference(&levels, |l| l == v)
+                );
+                // SAFETY: AVX2 support verified above.
+                assert_eq!(
+                    unsafe { avx2::ge(&chunk, v) } & bits,
+                    reference(&levels, |l| l >= v)
+                );
+                // SAFETY: AVX2 support verified above.
+                assert_eq!(
+                    unsafe { avx2::le(&chunk, v) } & bits,
+                    reference(&levels, |l| l <= v)
+                );
+            }
         }
     }
 }
