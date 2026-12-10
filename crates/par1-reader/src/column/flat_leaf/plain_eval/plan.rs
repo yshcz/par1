@@ -3,8 +3,8 @@
 
 use super::super::super::bytes::ViewRetentionBudget;
 use super::super::super::page::DataHeader;
-use super::super::super::value::ViewPackMode;
-use super::super::demand::PageDemand;
+use super::super::super::value::BufMode;
+use super::super::demand::PageExtent;
 use super::{PlainEvalConfig, PlainEvalMode};
 
 /// Execution strategy for a newly opened `PLAIN` byte-array page.
@@ -22,13 +22,13 @@ pub(super) enum PlainEvalPlan {
 /// configuration.
 pub(super) fn plan_plain_eval(
     header: &DataHeader,
-    demand: &PageDemand<'_>,
+    demand: &PageExtent<'_>,
     supports_streaming: bool,
     has_sel_mask: bool,
     cfg: PlainEvalConfig<'_>,
     budget: ViewRetentionBudget,
 ) -> PlainEvalPlan {
-    let k = demand.span;
+    let k = demand.len;
     let select = cfg.mode == PlainEvalMode::Select;
     let uncompressed = header.body.uncompressed_size();
     let page_is_streamable = uncompressed >= (64 << 10) && supports_streaming;
@@ -40,8 +40,7 @@ pub(super) fn plan_plain_eval(
         && cfg.want_empty != Some(true)
         && (cfg.want_empty.is_none() || demand.is_page_tail)
         && has_sel_mask
-        && demand.view_pack_mode(true, header.rows, false, uncompressed, budget)
-            == ViewPackMode::DirectPack;
+        && demand.buf_mode(true, header.rows, false, uncompressed, budget) == BufMode::Pack;
 
     let tiny_not_empty_prefix = cfg.want_empty == Some(false)
         && !has_sel_mask

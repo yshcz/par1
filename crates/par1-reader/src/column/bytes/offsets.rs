@@ -11,10 +11,6 @@ use par1_kernel::spread::spread_offsets_in_place;
 use par1_kernel::utf8::validate_run;
 
 use super::super::page::PageBuffer;
-use super::super::value::{
-    ByteValues, DictEmit, DictionaryCtx, Indices, Lossy, PageCtx, SelectCtx, SelectPage, Slots,
-    ValueDecoder, Values, ViewPackMode, indices, reserve, rest, select_dict_indices,
-};
 use super::plain_source::SliceSource;
 use super::select::{select_delta_bytes, select_plain_bytes_from};
 use super::utf8_run::invalid_utf8;
@@ -22,8 +18,12 @@ use super::{
     COPY_SLACK, MAX_BUILT_BYTES, MAX_GUESS_BYTES, Utf8Check, fit, page_supply, rows_taken,
     skip_values, takes_one,
 };
+use crate::column::value::{
+    BufMode, ByteValues, DictCtl, DictEmit, Indices, Lossy, MaskedStep, PageCtl, SelectCtl, Slots,
+    ValueDecoder, Values, indices, reserve, rest, select_dict_indices,
+};
 
-pub(in super::super) trait ByteOffset: par1_ir::Offset {
+pub(crate) trait ByteOffset: par1_ir::Offset {
     fn storage(offsets: Vec<Self>) -> IrOffsets;
 }
 
@@ -48,7 +48,7 @@ pub(super) fn max_offset<O: par1_ir::Offset>() -> usize {
 /// Byte arrays as offsets `O` into one values buffer. With `utf8`, every
 /// value is checked to be UTF-8, once, by the kernel that reads it from the
 /// page.
-pub(in super::super) struct Offsets<O: ByteOffset> {
+pub(crate) struct Offsets<O: ByteOffset> {
     /// Starts with 0, and ends with `values.len()`.
     pub(super) offsets: Vec<O>,
     pub(super) values: Vec<u8>,
@@ -58,13 +58,13 @@ pub(in super::super) struct Offsets<O: ByteOffset> {
 }
 
 impl<O: ByteOffset> Offsets<O> {
-    pub(in super::super) fn new(utf8: bool) -> Self {
+    pub(crate) fn new(utf8: bool) -> Self {
         Self::with_max_bytes(utf8, usize::MAX)
     }
 
     /// The family whose batches hold at most `max_bytes` bytes of values
     /// (and at least one value).
-    pub(in super::super) fn with_max_bytes(utf8: bool, max_bytes: usize) -> Self {
+    pub(crate) fn with_max_bytes(utf8: bool, max_bytes: usize) -> Self {
         Self {
             offsets: vec![O::ZERO],
             values: Vec::new(),
@@ -210,7 +210,7 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
         &self,
         encoding: Encoding,
         section: &'a [u8],
-        dictionary: DictionaryCtx<'_>,
+        dictionary: DictCtl<'_>,
     ) -> Option<Result<Self::Encoded<'a>>> {
         indices(encoding, section, dictionary, |page, n| {
             self.dictionary(page, n)
@@ -228,7 +228,7 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
     fn dense<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         n: usize,
     ) -> Result<usize> {
         let room = self.max_bytes.saturating_sub(self.values.len());
@@ -261,7 +261,7 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
     fn spaced<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
         // The offsets end with the start of the next value
@@ -317,12 +317,12 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
                 data: body.as_slice(),
                 pos: 0,
             };
-            let page = PageCtx {
+            let page = PageCtl {
                 buffer: body,
                 values_start: 0,
                 id: u64::MAX,
                 rows_left: n,
-                pack_mode: ViewPackMode::Default,
+                buf_mode: BufMode::Auto,
             };
             let taken = self.dense(&mut values, &page, n)?;
             if taken < n {
@@ -338,8 +338,8 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
     fn select_page<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        ctx: &mut SelectCtx<'_, '_>,
-    ) -> Result<SelectPage> {
+        ctx: &mut SelectCtl<'_, '_>,
+    ) -> Result<MaskedStep> {
         let utf8 = self.utf8;
         let max_off = max_offset::<O>();
         let plain_limit = self.max_bytes.min(max_off);
@@ -410,6 +410,6 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
                 )?
             }
         };
-        Ok(SelectPage::Handled { consumed_rows })
+        Ok(MaskedStep::Done(consumed_rows))
     }
 }

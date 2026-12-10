@@ -83,6 +83,84 @@ pub fn compact_copy_into<T: Copy>(values: &[T], mask: &BitChunks<'_>, out: &mut 
     unsafe { out.set_len(out.len() + written) };
 }
 
+/// Compresses the bits of `src` at positions where `mask` is `1` into the low
+/// `mask.count_ones()` bits of the result using a portable three-way
+/// smallest-loop algorithm: deletes `0`-bits of `mask` when near-full,
+/// otherwise iterates whichever of `src & mask` or `mask & !src` has fewer set
+/// bits.
+#[inline(always)]
+pub fn pext_u64_portable(src: u64, mask: u64) -> u64 {
+    let sv = src & mask;
+    if sv == 0 {
+        return 0;
+    }
+    let ones = mask.count_ones();
+    let all = if ones == 64 {
+        u64::MAX
+    } else {
+        (1u64 << ones) - 1
+    };
+    if sv == mask {
+        return all;
+    }
+    let zeros_in_mask = 64 - ones;
+    let sv_ones = sv.count_ones();
+    let sv_zeros = ones - sv_ones;
+    if zeros_in_mask <= sv_ones && zeros_in_mask <= sv_zeros {
+        pext_u64_delete_zeros(src, mask)
+    } else if sv_ones <= sv_zeros {
+        pext_u64_loop(sv, mask)
+    } else {
+        all & !pext_u64_loop(mask & !src, mask)
+    }
+}
+
+/// Compresses the bits of `src` at positions where `mask` is `1` into the low
+/// `mask.count_ones()` bits of the result, using BMI2 `_pext_u64` on `x86_64`
+/// CPUs with fast BMI2 and [`pext_u64_portable`] elsewhere.
+#[inline(always)]
+pub fn pext_u64(src: u64, mask: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::has_fast_bmi2() {
+        // SAFETY: `has_fast_bmi2()` verified BMI2 support.
+        return unsafe { pext_u64_bmi2(src, mask) };
+    }
+    pext_u64_portable(src, mask)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+#[inline]
+unsafe fn pext_u64_bmi2(src: u64, mask: u64) -> u64 {
+    std::arch::x86_64::_pext_u64(src, mask)
+}
+
+#[inline(always)]
+fn pext_u64_delete_zeros(mut out: u64, mask: u64) -> u64 {
+    let mut zeros = !mask;
+    let mut removed = 0u32;
+    while zeros != 0 {
+        let k = zeros.trailing_zeros() - removed;
+        zeros &= zeros - 1;
+        let lo = (1u64 << k) - 1;
+        out = (out & lo) | ((out >> 1) & !lo);
+        removed += 1;
+    }
+    out
+}
+
+#[inline(always)]
+fn pext_u64_loop(mut active: u64, mask: u64) -> u64 {
+    let mut out = 0u64;
+    while active != 0 {
+        let tz = active.trailing_zeros();
+        let dense_idx = (mask & ((1u64 << tz) - 1)).count_ones();
+        out |= 1u64 << dense_idx;
+        active &= active - 1;
+    }
+    out
+}
+
 pub(crate) fn count_set_bits(chunks: &BitChunks<'_>) -> usize {
     let words = chunks
         .iter()
@@ -683,5 +761,51 @@ pub(crate) mod tests {
         check_compaction_copy::<12>(112);
         check_compaction_copy::<16>(116);
         check_compaction_copy::<32>(132);
+    }
+
+    #[test]
+    fn pext_u64_matches_scalar_reference() {
+        let scalar = |src: u64, mask: u64| -> u64 {
+            let mut out = 0u64;
+            let mut dst = 0u32;
+            for bit in 0..64u32 {
+                if (mask >> bit) & 1 != 0 {
+                    if (src >> bit) & 1 != 0 {
+                        out |= 1u64 << dst;
+                    }
+                    dst += 1;
+                }
+            }
+            out
+        };
+        let edges = [
+            0u64,
+            u64::MAX,
+            1,
+            1u64 << 63,
+            0x5555_5555_5555_5555,
+            0xAAAA_AAAA_AAAA_AAAA,
+            u64::MAX - 1,
+            u64::MAX ^ (1u64 << 63),
+        ];
+        for &m in &edges {
+            for &s in &edges {
+                let want = scalar(s, m);
+                assert_eq!(pext_u64_portable(s, m), want);
+                assert_eq!(pext_u64(s, m), want);
+            }
+        }
+        let mut rng = StdRng::seed_from_u64(42);
+        for _ in 0..2000 {
+            let s: u64 = rng.random();
+            let m: u64 = match rng.random_range(0..5) {
+                0 => rng.random::<u64>() & rng.random::<u64>() & rng.random::<u64>(),
+                1 => rng.random::<u64>() | rng.random::<u64>() | rng.random::<u64>(),
+                _ => rng.random(),
+            };
+            let want = scalar(s, m);
+            assert_eq!(pext_u64_portable(s, m), want);
+            assert_eq!(pext_u64(s, m), want);
+        }
     }
 }

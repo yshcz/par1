@@ -7,8 +7,8 @@ use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::decode_bytes::view_of;
 
 use super::super::page::{PageBuffer, PagePool, Pages};
-use super::super::value::{Batch, DictEmit, PageCtx, ValueDecoder, ViewPackMode};
 use super::*;
+use crate::column::value::{Batch, BufMode, DictEmit, PageCtl, ValueDecoder};
 use crate::selection::WindowSelection;
 use arrow_buffer::BooleanBuffer;
 
@@ -404,12 +404,12 @@ fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() 
         }
         let mut views = Views::new(true).with_page_pool(Some(Arc::clone(&pool)));
         let page_buf = PageBuffer::from_vec(data.clone());
-        let page_ctx = PageCtx {
+        let page_ctx = PageCtl {
             buffer: &page_buf,
             values_start: 0,
             id: 0,
             rows_left: count,
-            pack_mode: ViewPackMode::DirectPack,
+            buf_mode: BufMode::Pack,
         };
         let mut pos = 0;
         views
@@ -452,12 +452,12 @@ fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() 
     frame(&mut bad_split, &tail);
     let mut views = Views::new(true);
     let bad_split_buf = PageBuffer::from_vec(bad_split.clone());
-    let bad_split_ctx = PageCtx {
+    let bad_split_ctx = PageCtl {
         buffer: &bad_split_buf,
         values_start: 0,
         id: 0,
         rows_left: 2,
-        pack_mode: ViewPackMode::DirectPack,
+        buf_mode: BufMode::Pack,
     };
     let mut pos = 0;
     let err = views
@@ -471,12 +471,12 @@ fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() 
     bad_before_eof.extend_from_slice(&10u32.to_le_bytes());
     bad_before_eof.extend_from_slice(b"short");
     let bad_eof_buf = PageBuffer::from_vec(bad_before_eof.clone());
-    let bad_eof_ctx = PageCtx {
+    let bad_eof_ctx = PageCtl {
         buffer: &bad_eof_buf,
         values_start: 0,
         id: 0,
         rows_left: 2,
-        pack_mode: ViewPackMode::DirectPack,
+        buf_mode: BufMode::Pack,
     };
     let mut views = Views::new(true);
     let mut pos = 0;
@@ -487,12 +487,12 @@ fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() 
 
     // Even when `n > input.len() / 4` (truncated page claiming many rows),
     // invalid UTF-8 in an earlier complete value must take precedence over EOF.
-    let bad_eof_ctx_many = PageCtx {
+    let bad_eof_ctx_many = PageCtl {
         buffer: &bad_eof_buf,
         values_start: 0,
         id: 0,
         rows_left: 1000,
-        pack_mode: ViewPackMode::DirectPack,
+        buf_mode: BufMode::Pack,
     };
     let mut views = Views::new(true);
     let mut pos = 0;
@@ -637,8 +637,8 @@ fn select_plain_views_streamed_corrupt_tail_and_utf8_precedence() {
 
 #[test]
 fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
-    use super::super::value::SelectCtx;
     use super::utf8_run::StagedUtf8;
+    use crate::column::value::SelectCtl;
 
     // 1. StagedUtf8 directly: adjacent truncated lead + stray continuation must NEVER heal.
     for (a, b) in [
@@ -687,7 +687,7 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
     //    sequences (both inline <= 12B and long > 12B) must always fail, while
     //    valid multi-byte strings mixed with unselected garbage bytes succeed
     //    with exact payload bytes (no leaked NUL separator).
-    for pack_mode in [ViewPackMode::DirectPack, ViewPackMode::ZeroCopy] {
+    for buf_mode in [BufMode::Pack, BufMode::Pin] {
         // Adjacent long strings ending in 0xC2 and starting with 0x80.
         for (a, b) in [
             (
@@ -718,15 +718,15 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
             let err = views
                 .select_page(
                     &mut values,
-                    &mut SelectCtx {
+                    &mut SelectCtl {
                         nullable: false,
                         levels: &mut levels,
-                        page: &PageCtx {
+                        page: &PageCtl {
                             buffer: &page_buf,
                             values_start: 0,
                             id: 1,
                             rows_left: 3,
-                            pack_mode,
+                            buf_mode,
                         },
                         sel: &sel,
                         scratch: &mut scratch,
@@ -774,15 +774,15 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
         views
             .select_page(
                 &mut values,
-                &mut SelectCtx {
+                &mut SelectCtl {
                     nullable: false,
                     levels: &mut levels,
-                    page: &PageCtx {
+                    page: &PageCtl {
                         buffer: &page_buf,
                         values_start: 0,
                         id: 2,
                         rows_left: keep.len(),
-                        pack_mode,
+                        buf_mode,
                     },
                     sel: &sel,
                     scratch: &mut scratch,
@@ -819,7 +819,7 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
                 }
             })
             .collect();
-        assert_eq!(got, expected, "{pack_mode:?}");
+        assert_eq!(got, expected, "{buf_mode:?}");
 
         // Error precedence: invalid UTF-8 (inline or long) precedes later truncation EOF.
         for bad in [b"bad\xff".as_slice(), b"0123456789abc\xff".as_slice()] {
@@ -840,15 +840,15 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
             let err = views
                 .select_page(
                     &mut values,
-                    &mut SelectCtx {
+                    &mut SelectCtl {
                         nullable: false,
                         levels: &mut levels,
-                        page: &PageCtx {
+                        page: &PageCtl {
                             buffer: &page_buf,
                             values_start: 0,
                             id: 3,
                             rows_left: 3,
-                            pack_mode,
+                            buf_mode,
                         },
                         sel: &sel,
                         scratch: &mut scratch,

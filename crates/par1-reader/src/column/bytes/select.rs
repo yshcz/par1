@@ -17,10 +17,10 @@ use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::decode_bytes::{decode_views_available, view_of};
 
-use super::super::value::{Batch, ByteValues, DictEmit};
 use super::plain_source::{PlainSource, SliceSource};
 use super::utf8_run::StagedUtf8;
 use super::views::Views;
+use crate::column::value::{Batch, ByteValues, DictEmit};
 use crate::selection::MaskSlice;
 
 /// Reads the next PLAIN `(val_start, val_end)` byte range starting at `p`,
@@ -456,7 +456,7 @@ impl PlainSelectSink for DirectPackSink<'_> {
     clippy::too_many_arguments,
     reason = "run-driven DirectPack PLAIN selective decode reusing caller state"
 )]
-pub(in super::super) fn select_plain_views_direct_pack_from<S: PlainSource>(
+pub(crate) fn select_plain_views_direct_pack_from<S: PlainSource>(
     nullable: bool,
     levels: &mut LevelDecoder<'_>,
     source: &mut S,
@@ -643,7 +643,7 @@ impl<F: Fn(usize) -> usize> PlainSelectSink for ZeroCopySink<'_, F> {
     clippy::too_many_arguments,
     reason = "run-driven ZeroCopy PLAIN selective decode reusing caller state"
 )]
-pub(in super::super) fn select_plain_views_zero_copy_from<S: PlainSource>(
+pub(crate) fn select_plain_views_zero_copy_from<S: PlainSource>(
     nullable: bool,
     validate_utf8: bool,
     levels: &mut LevelDecoder<'_>,

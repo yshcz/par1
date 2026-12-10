@@ -76,12 +76,11 @@ use par1_kernel::spread::spread_in_place;
 use super::flat_leaf::DictSelectCtx;
 use super::page::{PageBuffer, Pages};
 use super::value::{
-    Dictionary, DictionaryCtx, DynValueDecoder, ErasedValues, Indices, Lossy, PageCtx, SelectCtx,
-    SelectPage, Slots, indices, known, select_dict_indices_all,
+    DecodeCtl, DictCtl, Dictionary, DynValueDecoder, ErasedValues, Indices, Lossy, MaskedStep,
+    PageCtl, SelectCtl, Slots, ValueMask, indices, known, select_dict_indices_all,
 };
 
 use crate::gather::{Span, gather as gather_spans, null_count};
-
 /// The dictionary page of a chunk: its PLAIN body and number of values, and
 /// its values once a page selects from them.
 pub(super) struct DictPage {
@@ -1222,7 +1221,7 @@ impl DynValueDecoder for DictFamily {
     ) -> Result<ErasedValues> {
         match known(encoding)? {
             e @ (Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY) => {
-                let ctx = DictionaryCtx { dictionary, pages };
+                let ctx = DictCtl::new(dictionary, pages);
                 let ix = indices(e, section, ctx, |body, len| {
                     Ok(DictPage {
                         body: body.clone(),
@@ -1257,7 +1256,7 @@ impl DynValueDecoder for DictFamily {
         }
     }
 
-    fn dense(&mut self, values: &mut dyn Any, page: &PageCtx<'_>, n: usize) -> Result<usize> {
+    fn dense(&mut self, values: &mut dyn Any, page: &PageCtl<'_>, n: usize) -> Result<usize> {
         let values = values
             .downcast_mut::<DictPageValues>()
             .expect("page values type matches DictFamily");
@@ -1292,7 +1291,7 @@ impl DynValueDecoder for DictFamily {
     fn spaced(
         &mut self,
         values: &mut dyn Any,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
         let values = values
@@ -1405,7 +1404,7 @@ impl DynValueDecoder for DictFamily {
     fn eval_select_dict_page(
         &mut self,
         _values: &mut dyn Any,
-        _ctx: &mut DictSelectCtx<'_, '_>,
+        _ctl: &mut DictSelectCtx<'_, '_>,
     ) -> Result<bool> {
         Ok(false)
     }
@@ -1413,32 +1412,32 @@ impl DynValueDecoder for DictFamily {
     fn select_page(
         &mut self,
         values: &mut dyn Any,
-        ctx: &mut SelectCtx<'_, '_>,
-    ) -> Result<SelectPage> {
+        ctl: &mut SelectCtl<'_, '_>,
+    ) -> Result<MaskedStep> {
         debug_assert!(self.short_reads, "select_page is flat-leaf only");
         let values = values
             .downcast_mut::<DictPageValues>()
             .expect("page values type matches DictFamily");
-        let batch_before = ctx.batch.len();
+        let batch_before = ctl.batch.len();
         let outcome =
             match values {
                 DictPageValues::Keys(ix) => {
                     let dict = Arc::clone(&ix.dict);
                     match self.enter_dict(&dict)? {
-                        None => SelectPage::Handled { consumed_rows: 0 },
+                        None => MaskedStep::Done(0),
                         Some(Kind::Keys) => {
                             let consumed_rows =
-                                select_dict_indices_all(ctx, &mut ix.indices, dict.len, |key| {
+                                select_dict_indices_all(ctl, &mut ix.indices, dict.len, |key| {
                                     match key {
                                         None => self.keys.push_null(),
                                         Some(k) => self.keys.push_index(k),
                                     }
                                 })?;
-                            SelectPage::Handled { consumed_rows }
+                            MaskedStep::Done(consumed_rows)
                         }
                         Some(Kind::Indices) => {
                             let consumed_rows =
-                                select_dict_indices_all(ctx, &mut ix.indices, dict.len, |key| {
+                                select_dict_indices_all(ctl, &mut ix.indices, dict.len, |key| {
                                     match key {
                                         None => {
                                             super::value::reserve(&mut self.indices, 1)?;
@@ -1452,36 +1451,32 @@ impl DynValueDecoder for DictFamily {
                                     }
                                     Ok(())
                                 })?;
-                            SelectPage::Handled { consumed_rows }
+                            MaskedStep::Done(consumed_rows)
                         }
                         Some(Kind::Values) => unreachable!("enter_dict never returns Values"),
                     }
                 }
                 DictPageValues::Inner(v) => {
                     if !self.enter_values()? {
-                        SelectPage::Handled { consumed_rows: 0 }
+                        MaskedStep::Done(0)
                     } else {
-                        self.inner.select_page(v.as_mut(), ctx)?
+                        self.inner.select_page(v.as_mut(), ctl)?
                     }
                 }
             };
-        if let SelectPage::Handled { .. } = outcome {
-            self.len += ctx.batch.len() - batch_before;
+        if let MaskedStep::Done(_) = outcome {
+            self.len += ctl.batch.len() - batch_before;
         }
         Ok(outcome)
     }
 
-    fn select_masked_values(
+    fn decode_masked(
         &mut self,
         _values: &mut dyn Any,
-        _page: &PageCtx<'_>,
-        _value_mask: &crate::selection::MaskSlice<'_>,
-        _slots: Option<&Slots<'_>>,
-        _scratch: &mut par1_ir::bitmap::BitBufferBuilder,
-        _scratch_keys: &mut Vec<u32>,
-        _batch: &mut super::value::Batch,
-    ) -> Result<bool> {
-        Ok(false)
+        _mask: &ValueMask<'_>,
+        _ctl: &mut DecodeCtl<'_>,
+    ) -> Result<MaskedStep> {
+        Ok(MaskedStep::Fallback)
     }
 
     fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {

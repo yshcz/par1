@@ -32,9 +32,9 @@ use rand::prelude::*;
 
 use super::{BatchBudget, NestedDecoder, NestedField, plan_rows};
 use crate::FileDecoderBuilder;
+use crate::column::{ChunkMeta, ChunkOptions};
 use crate::column::{
-    ChunkMeta, ChunkOptions, LeafBatch, LeafLevels, LeafShape, LevelCost, Limit, NestedLeafDecoder,
-    PAGE_BYTES, ROW_END_BITS,
+    LeafBatch, LeafLevels, LeafShape, LevelCost, Limit, NestedLeafDecoder, PAGE_BYTES, ROW_END_BITS,
 };
 use crate::metadata::{OpenConfig, ReaderMetadata};
 
@@ -2137,4 +2137,82 @@ fn read_selected_batched_mask_matches_reference_across_selectivities_and_budgets
             }
         }
     }
+}
+
+#[test]
+fn choose_read_mode_and_pending_skip_cover_all_regimes() {
+    use super::{PendingSkip, ReadMode, choose_read_mode};
+    use crate::selection::WindowSelection;
+    use arrow_buffer::BooleanBuffer;
+
+    let mut pending = PendingSkip::default();
+    assert!(pending.is_empty());
+    pending.defer(12);
+    pending.defer(30);
+    assert!(!pending.is_empty());
+    assert_eq!(pending.rows(), 42);
+    assert_eq!(pending.take(), 42);
+    assert!(pending.is_empty());
+
+    assert_eq!(
+        choose_read_mode(&WindowSelection::All(1024), 1024, true, false),
+        ReadMode::Full
+    );
+    assert_eq!(
+        choose_read_mode(&WindowSelection::None(1024), 1024, true, false),
+        ReadMode::Empty
+    );
+
+    // 50% alternating scattered: FullCompact for both repeated and non-repeated
+    // when not backed by sparse OffsetIndex pages; WalkMasked when sparse.
+    let alt: Vec<bool> = (0..1024).map(|i| i % 2 == 0).collect();
+    let alt_sel = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(alt));
+    assert_eq!(
+        choose_read_mode(&alt_sel, 1024, true, false),
+        ReadMode::FullCompact
+    );
+    assert_eq!(
+        choose_read_mode(&alt_sel, 1024, false, false),
+        ReadMode::FullCompact
+    );
+    assert_eq!(
+        choose_read_mode(&alt_sel, 1024, true, true),
+        ReadMode::WalkMasked
+    );
+
+    // 25% short-run scattered (1 on, 3 off): FullCompact for non-repeated, WalkMasked for repeated.
+    let qtr: Vec<bool> = (0..1024).map(|i| i % 4 == 0).collect();
+    let qtr_sel = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(qtr));
+    assert_eq!(
+        choose_read_mode(&qtr_sel, 1024, false, false),
+        ReadMode::FullCompact
+    );
+    assert_eq!(
+        choose_read_mode(&qtr_sel, 1024, true, false),
+        ReadMode::WalkMasked
+    );
+
+    // 10% scattered: WalkMasked for both repeated and non-repeated.
+    let ten: Vec<bool> = (0..1024).map(|i| i % 10 == 0).collect();
+    let ten_sel = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(ten));
+    assert_eq!(
+        choose_read_mode(&ten_sel, 1024, true, false),
+        ReadMode::WalkMasked
+    );
+    assert_eq!(
+        choose_read_mode(&ten_sel, 1024, false, false),
+        ReadMode::WalkMasked
+    );
+
+    // 1% with large gaps (every 100 rows): SparseJump for repeated, WalkMasked for non-repeated.
+    let ultra: Vec<bool> = (0..2000).map(|i| i % 100 == 0).collect();
+    let ultra_sel = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(ultra));
+    assert_eq!(
+        choose_read_mode(&ultra_sel, 2000, true, false),
+        ReadMode::SparseJump
+    );
+    assert_eq!(
+        choose_read_mode(&ultra_sel, 2000, false, false),
+        ReadMode::WalkMasked
+    );
 }

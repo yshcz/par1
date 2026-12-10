@@ -45,16 +45,17 @@ use par1_kernel::spread::spread_in_place;
 #[cfg(target_endian = "little")]
 use par1_kernel::validity::compact_copy_into;
 
-use super::flat_leaf::{DictSelectCtx, eval_select_dict_rows};
 use super::page::PageBuffer;
-use super::value::{
-    Batch, ByteValues, DictionaryCtx, FlbaValues, Indices, IntValues, Lossy, Never, PageCtx,
-    SelectCtx, SelectPage, Slots, ValueDecoder, Values, ViewPackMode, indices, reserve, rest,
-    select_dict_indices_all, select_dict_runs,
-};
 #[cfg(target_endian = "little")]
 use crate::compact::for_each_selected_validity;
 use crate::selection::MaskSlice;
+
+use super::flat_leaf::{DictSelectCtx, eval_select_dict_rows};
+use super::value::{
+    Batch, BufMode, ByteValues, DecodeCtl, DictCtl, FlbaValues, Indices, IntValues, Lossy,
+    MaskedStep, Never, PageCtl, SelectCtl, Slots, ValueDecoder, ValueMask, Values, indices,
+    reserve, rest, select_dict_indices_all, select_dict_runs,
+};
 
 fn eof(n: usize, width: usize, len: usize) -> ParquetError {
     ParquetError::EOF(format!(
@@ -1623,7 +1624,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         &self,
         encoding: Encoding,
         section: &'a [u8],
-        dictionary: DictionaryCtx<'_>,
+        dictionary: DictCtl<'_>,
     ) -> Option<Result<Self::Encoded<'a>>> {
         indices(encoding, section, dictionary, |page, n| {
             self.decode_fixed_dict(page, n)
@@ -1648,7 +1649,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
     fn dense<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         n: usize,
     ) -> Result<usize> {
         match values {
@@ -1657,7 +1658,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                 if K::ZERO_COPY_PLAIN
                     && n > 0
                     && matches!(self.batch, FixedBatch::Empty)
-                    && page.pack_mode != ViewPackMode::DirectPack
+                    && page.buf_mode != BufMode::Pack
                 {
                     let width = size_of::<K::T>();
                     let input = rest(data, *pos);
@@ -1707,7 +1708,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
     fn spaced<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        _page: &PageCtx<'_>,
+        _page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
         let validity = slots.validity(slots.len)?;
@@ -1880,7 +1881,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
             return self.nulls(slots);
         }
         let dict =
-            DictionaryCtx::new(dictionary, pages).get(|page, n| self.decode_fixed_dict(page, n))?;
+            DictCtl::new(dictionary, pages).get(|page, n| self.decode_fixed_dict(page, n))?;
         if let Some(lossy) = &dict.lossy {
             lossy.check(keys)?;
         }
@@ -1929,8 +1930,8 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
     fn select_page<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        ctx: &mut SelectCtx<'_, '_>,
-    ) -> Result<SelectPage> {
+        ctx: &mut SelectCtl<'_, '_>,
+    ) -> Result<MaskedStep> {
         match values {
             Values::Plain { data, pos } => {
                 // Native PLAIN gathers across page boundaries even for dense
@@ -1938,10 +1939,10 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                 if !self.kind.gather_dense_plain()
                     && ctx.sel.selected().saturating_mul(4) >= ctx.sel.len()
                 {
-                    return Ok(SelectPage::Fallback);
+                    return Ok(MaskedStep::Fallback);
                 }
                 let Some(width) = self.kind.fixed_width() else {
-                    return Ok(SelectPage::Fallback);
+                    return Ok(MaskedStep::Fallback);
                 };
                 self.batch
                     .ensure_owned(&mut self.pending_reserve, ctx.sel.selected())?;
@@ -1958,9 +1959,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                         };
                         self.compact_non_null_plain(data, pos, &prefix, ctx.batch)?;
                         if leading == sel.len() {
-                            return Ok(SelectPage::Handled {
-                                consumed_rows: leading,
-                            });
+                            return Ok(MaskedStep::Done(leading));
                         }
                         sel = sel.subslice(leading, sel.len() - leading);
                     }
@@ -1976,9 +1975,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                         self.skip_nullable_plain(data, pos, ctx.levels, bounds.start)?;
                         self.compact_dense_nullable_plain(data, pos, &active, ctx)?;
                         self.skip_nullable_plain(data, pos, ctx.levels, trailing)?;
-                        return Ok(SelectPage::Handled {
-                            consumed_rows: ctx.sel.len(),
-                        });
+                        return Ok(MaskedStep::Done(ctx.sel.len()));
                     }
                     sel
                 } else {
@@ -2008,7 +2005,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                     },
                 )?;
                 let consumed_rows = ctx.sel.len() - sel.len() + consumed_rows;
-                Ok(SelectPage::Handled { consumed_rows })
+                Ok(MaskedStep::Done(consumed_rows))
             }
             Values::Encoded(Indices { indices, dict }) => {
                 let dict_values = dict.values.as_slice();
@@ -2031,7 +2028,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                         select_dict_dense_counted(idx, dict_values, words, off, len, known, out)
                     })?
                 };
-                Ok(SelectPage::Handled { consumed_rows })
+                Ok(MaskedStep::Done(consumed_rows))
             }
             Values::Other(values) if K::SELECT_OTHER => {
                 self.select_other(
@@ -2042,49 +2039,43 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                     ctx.scratch,
                     ctx.batch,
                 )?;
-                Ok(SelectPage::Handled {
-                    consumed_rows: ctx.sel.len(),
-                })
+                Ok(MaskedStep::Done(ctx.sel.len()))
             }
-            Values::Other(_) => Ok(SelectPage::Fallback),
+            Values::Other(_) => Ok(MaskedStep::Fallback),
         }
     }
 
-    fn select_masked_values<'a>(
+    fn decode_masked<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
-        value_mask: &MaskSlice<'_>,
-        slots: Option<&Slots<'_>>,
-        scratch: &mut BitBufferBuilder,
-        scratch_keys: &mut Vec<u32>,
-        batch: &mut Batch,
-    ) -> Result<bool> {
-        let sel_vals = value_mask.selected();
+        mask: &ValueMask<'_>,
+        ctl: &mut DecodeCtl<'_>,
+    ) -> Result<MaskedStep> {
+        let sel_vals = mask.vals.selected();
         if sel_vals == 0 {
-            let total_vals = value_mask.len();
+            let total_vals = mask.vals.len();
             if total_vals > 0 {
                 self.skip(values, total_vals)?;
             }
-            if let Some(slots) = slots {
+            if let Some(slots) = mask.slots.as_ref() {
                 self.nulls(slots.len)?;
-                batch.null(slots.len);
+                ctl.batch.null(slots.len);
             }
-            return Ok(true);
+            return Ok(MaskedStep::Done(0));
         }
         match values {
             Values::Plain { .. } => {
                 if (!self.kind.gather_dense_plain()
-                    && sel_vals.saturating_mul(4) >= value_mask.len())
+                    && sel_vals.saturating_mul(4) >= mask.vals.len())
                     || self.kind.fixed_width().is_none()
                 {
-                    return Ok(false);
+                    return Ok(MaskedStep::Fallback);
                 }
             }
-            Values::Other(_) if !K::SELECT_OTHER => return Ok(false),
+            Values::Other(_) if !K::SELECT_OTHER => return Ok(MaskedStep::Fallback),
             _ => {}
         }
-        let out_slots = slots.map_or(sel_vals, |s| s.len);
+        let out_slots = mask.slots.as_ref().map_or(sel_vals, |s| s.len);
         let start = match &self.batch {
             FixedBatch::Empty => 0,
             FixedBatch::ZeroCopy { len, .. } => *len,
@@ -2096,30 +2087,30 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         let mut tmp_batch = Batch::default();
         let outcome = self.select_page(
             values,
-            &mut SelectCtx {
+            &mut SelectCtl {
                 nullable: false,
                 levels: &mut empty_levels,
-                page,
-                sel: value_mask,
-                scratch,
-                scratch_keys,
+                page: ctl.page,
+                sel: &mask.vals,
+                scratch: ctl.scratch,
+                scratch_keys: ctl.scratch_keys,
                 batch: &mut tmp_batch,
             },
         )?;
-        let SelectPage::Handled { consumed_rows } = outcome else {
-            return Ok(false);
+        let MaskedStep::Done(consumed_rows) = outcome else {
+            return Ok(MaskedStep::Fallback);
         };
-        debug_assert_eq!(consumed_rows, value_mask.len());
-        if let Some(slots) = slots {
+        debug_assert_eq!(consumed_rows, mask.vals.len());
+        if let Some(slots) = mask.slots.as_ref() {
             let FixedBatch::Owned(out) = &mut self.batch else {
                 unreachable!()
             };
             spread_in_place(out, start, &slots.validity(slots.len)?)?;
-            batch.bits(slots.bits, slots.len, slots.valid);
+            ctl.batch.bits(slots.bits, slots.len, slots.valid);
         } else {
-            batch.valid(sel_vals);
+            ctl.batch.valid(sel_vals);
         }
-        Ok(true)
+        Ok(MaskedStep::Done(sel_vals))
     }
 
     fn supports_dict_select(&self) -> bool {
@@ -2185,7 +2176,7 @@ impl<K: Plain> Fixed<K> {
         data: &[u8],
         pos: &mut usize,
         sel: &MaskSlice<'_>,
-        ctx: &mut SelectCtx<'_, '_>,
+        ctx: &mut SelectCtl<'_, '_>,
     ) -> Result<()> {
         ctx.scratch.truncate(0);
         let nulls = ctx.levels.decode_validity(sel.len(), ctx.scratch)?;
@@ -2810,7 +2801,7 @@ impl ValueDecoder for Bool {
         &self,
         encoding: Encoding,
         section: &'a [u8],
-        _dictionary: DictionaryCtx<'_>,
+        _dictionary: DictCtl<'_>,
     ) -> Option<Result<RleBoolDecoder<'a>>> {
         // A page of nulls only may have no values at all, not even the
         // length of the runs
@@ -2834,7 +2825,7 @@ impl ValueDecoder for Bool {
     fn dense<'a>(
         &mut self,
         values: &mut Values<'a, RleBoolDecoder<'a>, Never>,
-        _page: &PageCtx<'_>,
+        _page: &PageCtl<'_>,
         n: usize,
     ) -> Result<usize> {
         decode_bools(values, n, &mut self.values)?;
@@ -2844,7 +2835,7 @@ impl ValueDecoder for Bool {
     fn spaced<'a>(
         &mut self,
         values: &mut Values<'a, RleBoolDecoder<'a>, Never>,
-        _page: &PageCtx<'_>,
+        _page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
         self.dense.truncate(0);
@@ -3054,7 +3045,7 @@ impl ValueDecoder for FixedBinary {
         &self,
         encoding: Encoding,
         section: &'a [u8],
-        dictionary: DictionaryCtx<'_>,
+        dictionary: DictCtl<'_>,
     ) -> Option<Result<Self::Encoded<'a>>> {
         indices(encoding, section, dictionary, |page, n| {
             let mut dict = Vec::new();
@@ -3079,7 +3070,7 @@ impl ValueDecoder for FixedBinary {
     fn dense<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        _page: &PageCtx<'_>,
+        _page: &PageCtl<'_>,
         n: usize,
     ) -> Result<usize> {
         match values {
@@ -3098,7 +3089,7 @@ impl ValueDecoder for FixedBinary {
     fn spaced<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
+        page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
         let start = self.values.len();
@@ -3163,12 +3154,12 @@ impl ValueDecoder for FixedBinary {
                 data: body.as_slice(),
                 pos: 0,
             };
-            let page = PageCtx {
+            let page = PageCtl {
                 buffer: body,
                 values_start: 0,
                 id: u64::MAX,
                 rows_left: n,
-                pack_mode: ViewPackMode::Default,
+                buf_mode: BufMode::Auto,
             };
             let taken = self.dense(&mut values, &page, n)?;
             if taken < n {
@@ -3184,13 +3175,13 @@ impl ValueDecoder for FixedBinary {
     fn select_page<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        ctx: &mut SelectCtx<'_, '_>,
-    ) -> Result<SelectPage> {
+        ctx: &mut SelectCtl<'_, '_>,
+    ) -> Result<MaskedStep> {
         let width = self.width;
         match values {
             Values::Plain { data, pos } => {
                 if ctx.sel.selected().saturating_mul(4) >= ctx.sel.len() {
-                    return Ok(SelectPage::Fallback);
+                    return Ok(MaskedStep::Fallback);
                 }
                 let bytes = self.bytes(ctx.sel.selected())?;
                 reserve(&mut self.values, bytes)?;
@@ -3213,7 +3204,7 @@ impl ValueDecoder for FixedBinary {
                         Ok(())
                     },
                 )?;
-                Ok(SelectPage::Handled { consumed_rows })
+                Ok(MaskedStep::Done(consumed_rows))
             }
             Values::Encoded(Indices { indices, dict }) => {
                 let dict_len = dict.len() / width;
@@ -3230,43 +3221,39 @@ impl ValueDecoder for FixedBinary {
                     }
                     Ok(())
                 })?;
-                Ok(SelectPage::Handled { consumed_rows })
+                Ok(MaskedStep::Done(consumed_rows))
             }
-            Values::Other(_) => Ok(SelectPage::Fallback),
+            Values::Other(_) => Ok(MaskedStep::Fallback),
         }
     }
 
-    fn select_masked_values<'a>(
+    fn decode_masked<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        page: &PageCtx<'_>,
-        value_mask: &MaskSlice<'_>,
-        slots: Option<&Slots<'_>>,
-        scratch: &mut BitBufferBuilder,
-        scratch_keys: &mut Vec<u32>,
-        batch: &mut Batch,
-    ) -> Result<bool> {
-        let sel_vals = value_mask.selected();
+        mask: &ValueMask<'_>,
+        ctl: &mut DecodeCtl<'_>,
+    ) -> Result<MaskedStep> {
+        let sel_vals = mask.vals.selected();
         if sel_vals == 0 {
-            let total_vals = value_mask.len();
+            let total_vals = mask.vals.len();
             if total_vals > 0 {
                 self.skip(values, total_vals)?;
             }
-            if let Some(slots) = slots {
+            if let Some(slots) = mask.slots.as_ref() {
                 self.nulls(slots.len)?;
-                batch.null(slots.len);
+                ctl.batch.null(slots.len);
             }
-            return Ok(true);
+            return Ok(MaskedStep::Done(0));
         }
         match values {
-            Values::Plain { .. } if sel_vals.saturating_mul(4) >= value_mask.len() => {
-                return Ok(false);
+            Values::Plain { .. } if sel_vals.saturating_mul(4) >= mask.vals.len() => {
+                return Ok(MaskedStep::Fallback);
             }
-            Values::Other(_) => return Ok(false),
+            Values::Other(_) => return Ok(MaskedStep::Fallback),
             _ => {}
         }
         let width = self.width;
-        let out_slots = slots.map_or(sel_vals, |s| s.len);
+        let out_slots = mask.slots.as_ref().map_or(sel_vals, |s| s.len);
         let bytes = self.bytes(out_slots)?;
         reserve(&mut self.values, bytes)?;
         let start = self.values.len();
@@ -3274,27 +3261,27 @@ impl ValueDecoder for FixedBinary {
         let mut tmp_batch = Batch::default();
         let outcome = self.select_page(
             values,
-            &mut SelectCtx {
+            &mut SelectCtl {
                 nullable: false,
                 levels: &mut empty_levels,
-                page,
-                sel: value_mask,
-                scratch,
-                scratch_keys,
+                page: ctl.page,
+                sel: &mask.vals,
+                scratch: ctl.scratch,
+                scratch_keys: ctl.scratch_keys,
                 batch: &mut tmp_batch,
             },
         )?;
-        let SelectPage::Handled { consumed_rows } = outcome else {
-            return Ok(false);
+        let MaskedStep::Done(consumed_rows) = outcome else {
+            return Ok(MaskedStep::Fallback);
         };
-        debug_assert_eq!(consumed_rows, value_mask.len());
-        if let Some(slots) = slots {
+        debug_assert_eq!(consumed_rows, mask.vals.len());
+        if let Some(slots) = mask.slots.as_ref() {
             spread_fixed(&mut self.values, start, width, slots);
-            batch.bits(slots.bits, slots.len, slots.valid);
+            ctl.batch.bits(slots.bits, slots.len, slots.valid);
         } else {
-            batch.valid(sel_vals);
+            ctl.batch.valid(sel_vals);
         }
-        Ok(true)
+        Ok(MaskedStep::Done(sel_vals))
     }
 }
 
@@ -3391,15 +3378,15 @@ mod tests {
                 let outcome = fixed
                     .select_page(
                         &mut values,
-                        &mut SelectCtx {
+                        &mut SelectCtl {
                             nullable,
                             levels: &mut levels,
-                            page: &PageCtx {
+                            page: &PageCtl {
                                 buffer: &body,
                                 values_start: 1,
                                 id: start as u64,
                                 rows_left: PAGE_ROWS,
-                                pack_mode: ViewPackMode::Default,
+                                buf_mode: BufMode::Auto,
                             },
                             sel: &mask.subslice(start, PAGE_ROWS),
                             scratch: &mut scratch,
@@ -3408,12 +3395,7 @@ mod tests {
                         },
                     )
                     .unwrap();
-                assert!(matches!(
-                    outcome,
-                    SelectPage::Handled {
-                        consumed_rows: PAGE_ROWS
-                    }
-                ));
+                assert!(matches!(outcome, MaskedStep::Done(PAGE_ROWS)));
                 assert!(matches!(values, Values::Plain { pos, .. } if pos == body.len()));
                 if nullable {
                     // Run the original scalar gather on the same span regardless
@@ -3470,15 +3452,15 @@ mod tests {
                     let mut empty = Fixed::new(Native::new(), layout);
                     let outcome = empty.select_page(
                         &mut truncated,
-                        &mut SelectCtx {
+                        &mut SelectCtl {
                             nullable,
                             levels: &mut levels,
-                            page: &PageCtx {
+                            page: &PageCtl {
                                 buffer: &body,
                                 values_start: 1,
                                 id: start as u64,
                                 rows_left: PAGE_ROWS,
-                                pack_mode: ViewPackMode::Default,
+                                buf_mode: BufMode::Auto,
                             },
                             sel: &mask.subslice(start, PAGE_ROWS),
                             scratch: &mut scratch,
@@ -3617,10 +3599,10 @@ mod tests {
         //    `Storage::Shared` pointing directly into the page buffer and converts into
         //    Arrow `ScalarBuffer<i64>` with the exact same pointer (zero copy).
         let mut aligned =
-            super::super::page::AlignedBuf::try_with_capacity(expected.len() * 8).unwrap();
+            crate::column::page::AlignedBuf::try_with_capacity(expected.len() * 8).unwrap();
         let raw_bytes: Vec<u8> = expected.iter().flat_map(|v| v.to_le_bytes()).collect();
         aligned.write_prefix(&raw_bytes);
-        let pool = super::super::page::PagePool::for_columns(1);
+        let pool = crate::column::page::PagePool::for_columns(1);
         let aligned_page = PageBuffer::from_pooled_aligned(aligned, raw_bytes.len(), &pool);
         let page_ptr = aligned_page.as_ptr();
 
@@ -3630,12 +3612,12 @@ mod tests {
             data: aligned_page.as_slice(),
             pos: 0,
         };
-        let ctx = PageCtx {
+        let ctx = PageCtl {
             buffer: &aligned_page,
             values_start: 0,
             id: 1,
             rows_left: expected.len(),
-            pack_mode: ViewPackMode::Default,
+            buf_mode: BufMode::Auto,
         };
         assert_eq!(
             fixed.dense(&mut vals, &ctx, expected.len()).unwrap(),
@@ -3663,12 +3645,12 @@ mod tests {
             data: &misaligned_page.as_slice()[3..],
             pos: 0,
         };
-        let ctx = PageCtx {
+        let ctx = PageCtl {
             buffer: &misaligned_page,
             values_start: 3,
             id: 2,
             rows_left: expected.len(),
-            pack_mode: ViewPackMode::Default,
+            buf_mode: BufMode::Auto,
         };
         assert_eq!(
             fixed.dense(&mut vals, &ctx, expected.len()).unwrap(),
@@ -3690,12 +3672,12 @@ mod tests {
             data: aligned_page.as_slice(),
             pos: 0,
         };
-        let ctx = PageCtx {
+        let ctx = PageCtl {
             buffer: &aligned_page,
             values_start: 0,
             id: 3,
             rows_left: expected.len(),
-            pack_mode: ViewPackMode::Default,
+            buf_mode: BufMode::Auto,
         };
         fixed.dense(&mut vals_a, &ctx, 100).unwrap();
         assert!(matches!(fixed.batch, FixedBatch::ZeroCopy { len: 100, .. }));
@@ -3757,7 +3739,7 @@ mod tests {
         let outcome = fixed
             .select_page(
                 &mut vals,
-                &mut SelectCtx {
+                &mut SelectCtl {
                     nullable: false,
                     levels: &mut levels,
                     page: &ctx,
@@ -3768,7 +3750,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(matches!(outcome, SelectPage::Handled { consumed_rows: 4 }));
+        assert!(matches!(outcome, MaskedStep::Done(4)));
         let col_sel = fixed.finish_ir(10, None).unwrap();
         let mut want_sel = expected[..8].to_vec();
         want_sel.extend_from_slice(&[expected[8], expected[10]]);
@@ -3850,15 +3832,15 @@ mod tests {
                 let out = d_fixed
                     .select_page(
                         &mut d_vals,
-                        &mut SelectCtx {
+                        &mut SelectCtl {
                             nullable,
                             levels: &mut d_levels,
-                            page: &PageCtx {
+                            page: &PageCtl {
                                 buffer: &d_buf,
                                 values_start: 0,
                                 id: 10,
                                 rows_left: ROWS - off,
-                                pack_mode: ViewPackMode::Default,
+                                buf_mode: BufMode::Auto,
                             },
                             sel: &sub,
                             scratch: &mut scratch,
@@ -3867,9 +3849,7 @@ mod tests {
                         },
                     )
                     .unwrap();
-                assert!(
-                    matches!(out, SelectPage::Handled { consumed_rows } if consumed_rows == len)
-                );
+                assert!(matches!(out, MaskedStep::Done(consumed_rows) if consumed_rows == len));
             }
             let (n, nulls) = d_batch.take_ir();
             assert_eq!(n, mask.selected());
@@ -3917,15 +3897,15 @@ mod tests {
                 let out = b_fixed
                     .select_page(
                         &mut b_vals,
-                        &mut SelectCtx {
+                        &mut SelectCtl {
                             nullable,
                             levels: &mut b_levels,
-                            page: &PageCtx {
+                            page: &PageCtl {
                                 buffer: &b_buf,
                                 values_start: 0,
                                 id: 11,
                                 rows_left: ROWS - off,
-                                pack_mode: ViewPackMode::Default,
+                                buf_mode: BufMode::Auto,
                             },
                             sel: &sub,
                             scratch: &mut scratch,
@@ -3934,9 +3914,7 @@ mod tests {
                         },
                     )
                     .unwrap();
-                assert!(
-                    matches!(out, SelectPage::Handled { consumed_rows } if consumed_rows == len)
-                );
+                assert!(matches!(out, MaskedStep::Done(consumed_rows) if consumed_rows == len));
             }
             let (n, nulls) = b_batch.take_ir();
             assert_eq!(n, mask.selected());

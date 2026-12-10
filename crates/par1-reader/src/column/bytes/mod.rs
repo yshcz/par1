@@ -19,21 +19,21 @@
 mod compact;
 mod lossy;
 mod offsets;
-pub(super) mod plain_source;
+pub(crate) mod plain_source;
 mod select;
 mod sparse_dict;
 #[cfg(test)]
 mod tests;
-pub(super) mod utf8_run;
+pub(crate) mod utf8_run;
 mod views;
 
-pub(super) use lossy::{LossyOffsets, LossyViews};
+pub(crate) use lossy::{LossyOffsets, LossyViews};
 use offsets::max_offset;
-pub(super) use offsets::{ByteOffset, Offsets};
-pub(super) use plain_source::skip_plain_bytes_streamed;
-pub(super) use select::select_plain_views_direct_pack_from;
+pub(crate) use offsets::{ByteOffset, Offsets};
+pub(crate) use plain_source::skip_plain_bytes_streamed;
+pub(crate) use select::select_plain_views_direct_pack_from;
 use select::{select_delta_bytes, select_plain_bytes};
-pub(super) use views::{MAX_BATCH_PINNED_WASTE_BYTES, ViewRetentionBudget, Views};
+pub(crate) use views::{MAX_BATCH_PINNED_WASTE_BYTES, ViewRetentionBudget, Views};
 
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::Result;
@@ -85,7 +85,7 @@ fn rows_taken(slots: &Slots<'_>, taken: usize) -> usize {
 /// at most, of the `rows` the page has left (at least its values) in
 /// `rest` bytes: all the bytes after their lengths if they are all its
 /// values, else their share of them.
-pub(super) fn page_supply(rest: usize, n: usize, rows: usize) -> usize {
+pub(crate) fn page_supply(rest: usize, n: usize, rows: usize) -> usize {
     let bytes = rest.saturating_sub(n.saturating_mul(4));
     if n >= rows {
         return bytes;
