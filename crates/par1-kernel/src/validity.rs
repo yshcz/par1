@@ -48,6 +48,23 @@ pub fn compact_into<T: Copy, O: Copy>(
     }
 }
 
+/// Compacts the 64 `u32` lanes of `src` selected by `w` into `dst` (which must
+/// hold at least 64 writable `u32` slots to accommodate SIMD overshoot) and
+/// returns the number of lanes written.
+#[inline]
+pub(crate) fn compact_u32_word(w: u64, src: &[u32; 64], dst: &mut [u32]) -> usize {
+    debug_assert!(dst.len() >= 64);
+    #[cfg(target_arch = "x86_64")]
+    if allow_simd() && avx2::available() {
+        // SAFETY: `dst` has at least 64 writable `u32` slots, `size_of::<u32>() == 4`,
+        // and `avx2::available()` confirmed AVX2 + POPCNT.
+        return unsafe { avx2::compact_word(w, src, dst.as_mut_ptr()) };
+    }
+    // SAFETY: `dst` has at least 64 writable `u32` slots, and the identity
+    // mapping preserves the representation of `u32`.
+    unsafe { compact_word::<u32, u32, true>(w, src, dst.as_mut_ptr(), &|v| v) }
+}
+
 /// Appends the values selected by `mask` in order, without converting them.
 /// The mask must have one bit per value in `values`.
 #[inline]
@@ -445,7 +462,7 @@ mod avx2 {
     /// 8, and the CPU has the features [`available`] checks.
     #[target_feature(enable = "avx2,popcnt")]
     #[inline]
-    unsafe fn compact_word<T: Copy>(w: u64, rows: &[T; 64], dst: *mut T) -> usize {
+    pub(super) unsafe fn compact_word<T: Copy>(w: u64, rows: &[T; 64], dst: *mut T) -> usize {
         if w == u64::MAX {
             // SAFETY: `dst` is writable for the 64 values, which `rows` is
             // not part of, as it is borrowed. Copied as bytes, since `dst`

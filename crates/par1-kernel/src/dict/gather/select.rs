@@ -7,6 +7,7 @@ use par1_format::errors::{ParquetError, Result};
 use crate::bitpack::{BitPackedSlice, low_bits, read_u64_le, unpack_stream_max};
 use crate::buffers::reserve;
 use crate::rle::{HybridDecoder, Run};
+use crate::validity::compact_u32_word;
 
 use super::{BLOCK, Source, check_indices, check_max, eof, gather_to};
 
@@ -198,6 +199,7 @@ fn select_packed<S: Source + ?Sized>(
     prepared: &S::Prepared,
     prefetch: bool,
     block: &mut [u32; BLOCK],
+    compact_buf: &mut [u32; BLOCK + 64],
     keys_buf: &mut [u32; 64],
     dst: &mut [MaybeUninit<S::Out>],
 ) -> Result<usize> {
@@ -331,16 +333,20 @@ fn select_packed<S: Source + ?Sized>(
                 for &(dw, dwidth) in &dense_words[..n_dense] {
                     let full = low_bits(dwidth as u32);
                     if dw == full {
-                        if out_k != base {
-                            block.copy_within(base..base + dwidth, out_k);
-                        }
+                        compact_buf[out_k..out_k + dwidth]
+                            .copy_from_slice(&block[base..base + dwidth]);
                         out_k += dwidth;
+                    } else if dwidth == 64 {
+                        let chunk: &[u32; 64] = block[base..base + 64]
+                            .try_into()
+                            .expect("dwidth == 64 fits in block");
+                        out_k += compact_u32_word(dw, chunk, &mut compact_buf[out_k..]);
                     } else {
                         let mut bits = dw;
                         while bits != 0 {
                             let i = bits.trailing_zeros() as usize;
                             bits &= bits - 1;
-                            block[out_k] = block[base + i];
+                            compact_buf[out_k] = block[base + i];
                             out_k += 1;
                         }
                     }
@@ -350,14 +356,14 @@ fn select_packed<S: Source + ?Sized>(
                 if max as usize >= dict.len() {
                     // Unselected keys may exceed `dict.len()`; validate only
                     // the compacted selected keys so dense matches sparse.
-                    check_indices(&block[..chunk_sel], dict.len())?;
+                    check_indices(&compact_buf[..chunk_sel], dict.len())?;
                 }
-                // SAFETY: every key in `block[..chunk_sel]` is `< dict.len()`.
+                // SAFETY: every key in `compact_buf[..chunk_sel]` is `< dict.len()`.
                 unsafe {
                     gather_to_prefetch(
                         dict,
                         prepared,
-                        &block[..chunk_sel],
+                        &compact_buf[..chunk_sel],
                         &mut dst[dst_pos..dst_pos + chunk_sel],
                         prefetch,
                     );
@@ -394,6 +400,7 @@ fn select_dict_to<S: Source + ?Sized>(
     let prepared = dict.prepare();
     let prefetch = dict.table_bytes() > 128 * 1024;
     let mut block = [0u32; BLOCK];
+    let mut compact_buf = [0u32; BLOCK + 64];
     let mut keys_buf = [0u32; 64];
     let mut mask_pos = 0usize;
     let mut dst_pos = 0usize;
@@ -439,6 +446,7 @@ fn select_dict_to<S: Source + ?Sized>(
                     &prepared,
                     prefetch,
                     &mut block,
+                    &mut compact_buf,
                     &mut keys_buf,
                     &mut dst[dst_pos..],
                 )?;
