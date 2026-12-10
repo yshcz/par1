@@ -2050,6 +2050,78 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         }
     }
 
+    fn select_masked_values<'a>(
+        &mut self,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        page: &PageCtx<'_>,
+        value_mask: &MaskSlice<'_>,
+        slots: Option<&Slots<'_>>,
+        scratch: &mut BitBufferBuilder,
+        scratch_keys: &mut Vec<u32>,
+        batch: &mut Batch,
+    ) -> Result<bool> {
+        let sel_vals = value_mask.selected();
+        if sel_vals == 0 {
+            let total_vals = value_mask.len();
+            if total_vals > 0 {
+                self.skip(values, total_vals)?;
+            }
+            if let Some(slots) = slots {
+                self.nulls(slots.len)?;
+                batch.null(slots.len);
+            }
+            return Ok(true);
+        }
+        match values {
+            Values::Plain { .. } => {
+                if (!self.kind.gather_dense_plain()
+                    && sel_vals.saturating_mul(4) >= value_mask.len())
+                    || self.kind.fixed_width().is_none()
+                {
+                    return Ok(false);
+                }
+            }
+            Values::Other(_) if !K::SELECT_OTHER => return Ok(false),
+            _ => {}
+        }
+        let out_slots = slots.map_or(sel_vals, |s| s.len);
+        let start = match &self.batch {
+            FixedBatch::Empty => 0,
+            FixedBatch::ZeroCopy { len, .. } => *len,
+            FixedBatch::Owned(v) => v.len(),
+        };
+        self.batch
+            .ensure_owned(&mut self.pending_reserve, out_slots)?;
+        let mut empty_levels = LevelDecoder::rle(&[], 0)?;
+        let mut tmp_batch = Batch::default();
+        let outcome = self.select_page(
+            values,
+            &mut SelectCtx {
+                nullable: false,
+                levels: &mut empty_levels,
+                page,
+                sel: value_mask,
+                scratch,
+                scratch_keys,
+                batch: &mut tmp_batch,
+            },
+        )?;
+        let SelectPage::Handled { consumed_rows } = outcome else {
+            return Ok(false);
+        };
+        debug_assert_eq!(consumed_rows, value_mask.len());
+        if let Some(slots) = slots {
+            let FixedBatch::Owned(out) = &mut self.batch else {
+                unreachable!()
+            };
+            spread_in_place(out, start, &slots.validity(slots.len)?)?;
+            batch.bits(slots.bits, slots.len, slots.valid);
+        } else {
+            batch.valid(sel_vals);
+        }
+        Ok(true)
+    }
+
     fn supports_dict_select(&self) -> bool {
         true
     }
@@ -3162,6 +3234,67 @@ impl ValueDecoder for FixedBinary {
             }
             Values::Other(_) => Ok(SelectPage::Fallback),
         }
+    }
+
+    fn select_masked_values<'a>(
+        &mut self,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        page: &PageCtx<'_>,
+        value_mask: &MaskSlice<'_>,
+        slots: Option<&Slots<'_>>,
+        scratch: &mut BitBufferBuilder,
+        scratch_keys: &mut Vec<u32>,
+        batch: &mut Batch,
+    ) -> Result<bool> {
+        let sel_vals = value_mask.selected();
+        if sel_vals == 0 {
+            let total_vals = value_mask.len();
+            if total_vals > 0 {
+                self.skip(values, total_vals)?;
+            }
+            if let Some(slots) = slots {
+                self.nulls(slots.len)?;
+                batch.null(slots.len);
+            }
+            return Ok(true);
+        }
+        match values {
+            Values::Plain { .. } if sel_vals.saturating_mul(4) >= value_mask.len() => {
+                return Ok(false);
+            }
+            Values::Other(_) => return Ok(false),
+            _ => {}
+        }
+        let width = self.width;
+        let out_slots = slots.map_or(sel_vals, |s| s.len);
+        let bytes = self.bytes(out_slots)?;
+        reserve(&mut self.values, bytes)?;
+        let start = self.values.len();
+        let mut empty_levels = LevelDecoder::rle(&[], 0)?;
+        let mut tmp_batch = Batch::default();
+        let outcome = self.select_page(
+            values,
+            &mut SelectCtx {
+                nullable: false,
+                levels: &mut empty_levels,
+                page,
+                sel: value_mask,
+                scratch,
+                scratch_keys,
+                batch: &mut tmp_batch,
+            },
+        )?;
+        let SelectPage::Handled { consumed_rows } = outcome else {
+            return Ok(false);
+        };
+        debug_assert_eq!(consumed_rows, value_mask.len());
+        if let Some(slots) = slots {
+            spread_fixed(&mut self.values, start, width, slots);
+            batch.bits(slots.bits, slots.len, slots.valid);
+        } else {
+            batch.valid(sel_vals);
+        }
+        Ok(true)
     }
 }
 

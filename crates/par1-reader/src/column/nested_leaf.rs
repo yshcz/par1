@@ -42,6 +42,8 @@ use par1_kernel::levels::nested::{
 };
 use par1_kernel::levels::{LevelDecoder, count_eq, mask};
 use par1_kernel::rle::HybridDecoder;
+#[cfg(target_endian = "little")]
+use par1_kernel::validity::compact_copy_into;
 
 use super::page::{DataHeader, DataKind, PageMetrics, Pages, PinnedPage, SparsePage, v2_levels};
 use super::value::{
@@ -913,6 +915,14 @@ pub(super) struct NestedLeaf {
     selected_dict: PendingSparseDict,
     /// The validity of the slots being decoded, reused.
     scratch: BitBufferBuilder,
+    /// Reusable packed value-selection bitmap (`1` = decode this encoded value,
+    /// `0` = skip it) projected from row/level selection masks.
+    value_mask_words: Vec<u64>,
+    /// Reusable packed validity bitmap for surviving output slots when
+    /// `max_def > slot_def`.
+    slot_val_bits: BitBufferBuilder,
+    /// Scratch buffer for dictionary index decoding in `select_masked_values`.
+    scratch_keys: Vec<u32>,
     batch: Batch,
     /// The rows of the row group.
     num_rows: u64,
@@ -1001,6 +1011,9 @@ impl NestedLeaf {
             selected_charged_id: None,
             selected_dict: PendingSparseDict::default(),
             scratch: BitBufferBuilder::new(0),
+            value_mask_words: Vec::new(),
+            slot_val_bits: BitBufferBuilder::new(0),
+            scratch_keys: Vec::new(),
             batch: Batch::default(),
             num_rows: rows,
             rows_left: rows,
@@ -1721,13 +1734,18 @@ impl NestedLeaf {
     }
 
     /// Processes `mask` across a non-repeated leaf in one page-at-a-time loop,
-    /// skipping whole unselected pages without decompression and decoding
-    /// surviving runs directly from each loaded page.
+    /// skipping whole unselected pages without decompression and projecting
+    /// mixed pages from `row_mask` to a packed `value_mask` for
+    /// [`ValueDecoder::select_masked_values`].
     fn take_selected_mask_flat(&mut self, mask: MaskSlice<'_>) -> Result<usize> {
         let n = self.left(mask.len());
         if n == 0 {
             return Ok(0);
         }
+        let max_def = self.shape.max_def;
+        let slot_def = self.shape.slot_def();
+        let pack_mode = self.selected_pack_mode;
+        let prefer_cached = !self.selected_compact_views;
         let mut row = 0usize;
         let mut taken_rows = 0usize;
         while row < n {
@@ -1783,25 +1801,273 @@ impl NestedLeaf {
                 .expect("front page present")
                 .levels_left
                 .min(n - row);
-            if !mask.any_in(row, span) {
+            let sub = mask.subslice(row, span);
+            let Some(bounds) = sub.selected_bounds() else {
                 self.skip_flat_in_front(span)?;
                 row += span;
                 self.cursor_row += span as u64;
                 continue;
+            };
+            if bounds.start > 0 {
+                self.skip_flat_in_front(bounds.start)?;
             }
-            let mut page_pos = 0usize;
-            for run in mask.runs_in(row, span) {
-                if run.start > page_pos {
-                    self.skip_flat_in_front(run.start - page_pos)?;
+            let active_len = bounds.len();
+            let active_sub = sub.subslice(bounds.start, active_len);
+            let sel_rows = active_sub.selected();
+            if sel_rows == active_len {
+                self.take_selected_flat_from_front(active_len)?;
+            } else if max_def == 0 {
+                let handled = {
+                    let Self {
+                        loaded,
+                        family,
+                        pages,
+                        dictionary,
+                        batch,
+                        scratch,
+                        scratch_keys,
+                        selected_dict,
+                        slot_val_bits,
+                        ..
+                    } = self;
+                    let page = loaded.front_mut().expect("front page present");
+                    let mut sink = ValuesSink {
+                        family: family.as_mut(),
+                        pages,
+                        dictionary,
+                        batch,
+                        scratch,
+                        selected_dict,
+                        prefer_cached,
+                    };
+                    dispatch_masked_values(
+                        page,
+                        &active_sub,
+                        sel_rows,
+                        true,
+                        slot_val_bits,
+                        scratch_keys,
+                        &mut sink,
+                        pack_mode,
+                    )?
+                };
+                if handled {
+                    self.selected.len += sel_rows;
+                    self.selected.at_max += sel_rows;
+                    self.selected.rows += sel_rows;
+                    self.loaded
+                        .front_mut()
+                        .expect("front page present")
+                        .levels_left -= active_len;
+                } else {
+                    let mut page_pos = 0usize;
+                    for run in active_sub.runs_in(0, active_len) {
+                        if run.start > page_pos {
+                            self.skip_flat_in_front(run.start - page_pos)?;
+                        }
+                        self.take_selected_flat_from_front(run.end - run.start)?;
+                        page_pos = run.end;
+                    }
+                    if page_pos < active_len {
+                        self.skip_flat_in_front(active_len - page_pos)?;
+                    }
                 }
-                let run_len = run.end - run.start;
-                self.take_selected_flat_from_front(run_len)?;
-                taken_rows += run_len;
-                page_pos = run.end;
+            } else if sel_rows >= count_mask_runs(&active_sub).saturating_mul(16) {
+                // Clustered runs (>= 16 rows/run): per-run `def.count_max(gap)`
+                // + bulk `take_selected_flat_from_front(run)` avoids unpacking
+                // `def` across dead gaps.
+                let mut page_pos = 0usize;
+                for run in active_sub.runs_in(0, active_len) {
+                    if run.start > page_pos {
+                        self.skip_flat_in_front(run.start - page_pos)?;
+                    }
+                    self.take_selected_flat_from_front(run.end - run.start)?;
+                    page_pos = run.end;
+                }
+                if page_pos < active_len {
+                    self.skip_flat_in_front(active_len - page_pos)?;
+                }
+            } else {
+                let k = if self.selected.all_max {
+                    self.loaded
+                        .front_mut()
+                        .expect("front page present")
+                        .pinned
+                        .get_mut()
+                        .def
+                        .skip_max_runs(active_len)?
+                } else {
+                    0
+                };
+                if k == active_len {
+                    let Self {
+                        loaded,
+                        selected,
+                        family,
+                        pages,
+                        dictionary,
+                        batch,
+                        scratch,
+                        scratch_keys,
+                        selected_dict,
+                        slot_val_bits,
+                        ..
+                    } = self;
+                    let page = loaded.front_mut().expect("front page present");
+                    let mut sink = ValuesSink {
+                        family: family.as_mut(),
+                        pages,
+                        dictionary,
+                        batch,
+                        scratch,
+                        selected_dict,
+                        prefer_cached,
+                    };
+                    let handled = dispatch_masked_values(
+                        page,
+                        &active_sub,
+                        sel_rows,
+                        true,
+                        slot_val_bits,
+                        scratch_keys,
+                        &mut sink,
+                        pack_mode,
+                    )?;
+                    if !handled {
+                        let mut page_pos = 0usize;
+                        for run in active_sub.runs_in(0, active_len) {
+                            if run.start > page_pos {
+                                skip_leaf_values(
+                                    sink.family,
+                                    &mut page.pinned.get_mut().values,
+                                    run.start - page_pos,
+                                )?;
+                            }
+                            take_all_max_values(page, run.end - run.start, &mut sink, pack_mode)?;
+                            page_pos = run.end;
+                        }
+                        if page_pos < active_len {
+                            skip_leaf_values(
+                                sink.family,
+                                &mut page.pinned.get_mut().values,
+                                active_len - page_pos,
+                            )?;
+                        }
+                    }
+                    selected.len += sel_rows;
+                    selected.at_max += sel_rows;
+                    selected.rows += sel_rows;
+                    page.levels_left -= active_len;
+                } else {
+                    let Self {
+                        loaded,
+                        ahead,
+                        selected,
+                        shape,
+                        family,
+                        pages,
+                        dictionary,
+                        batch,
+                        scratch,
+                        scratch_keys,
+                        selected_dict,
+                        value_mask_words,
+                        slot_val_bits,
+                        ..
+                    } = self;
+                    let page = loaded.front_mut().expect("front page present");
+                    ahead.def.clear();
+                    if k > 0 {
+                        ahead.def.resize(k, max_def);
+                    }
+                    page.pinned
+                        .get_mut()
+                        .def
+                        .decode(active_len - k, &mut ahead.def)?;
+                    let def_slice = &ahead.def[..active_len];
+                    let proj = project_level_mask_to_values(
+                        def_slice,
+                        &active_sub,
+                        max_def,
+                        slot_def,
+                        value_mask_words,
+                        slot_val_bits,
+                    );
+                    if selected.all_max {
+                        if proj.sel_vals < sel_rows {
+                            selected.def.resize(selected.len, max_def);
+                            selected.all_max = false;
+                            copy_selected_bytes(def_slice, &active_sub, &mut selected.def);
+                        }
+                    } else {
+                        copy_selected_bytes(def_slice, &active_sub, &mut selected.def);
+                    }
+                    let val_mask = MaskSlice::from_words(value_mask_words, proj.total_vals);
+                    let mut sink = ValuesSink {
+                        family: family.as_mut(),
+                        pages,
+                        dictionary,
+                        batch,
+                        scratch,
+                        selected_dict,
+                        prefer_cached,
+                    };
+                    let handled = dispatch_masked_values(
+                        page,
+                        &val_mask,
+                        proj.total_slots,
+                        proj.all_slots_valid,
+                        slot_val_bits,
+                        scratch_keys,
+                        &mut sink,
+                        pack_mode,
+                    )?;
+                    if !handled {
+                        let mut page_pos = 0usize;
+                        for run in active_sub.runs_in(0, active_len) {
+                            if run.start > page_pos {
+                                let skip_vals = count_eq(&def_slice[page_pos..run.start], max_def);
+                                if skip_vals > 0 {
+                                    skip_leaf_values(
+                                        sink.family,
+                                        &mut page.pinned.get_mut().values,
+                                        skip_vals,
+                                    )?;
+                                }
+                            }
+                            let run_end = run.end;
+                            let run_len = run_end - run.start;
+                            take_values(
+                                page,
+                                run_len,
+                                &def_slice[run],
+                                shape,
+                                &mut sink,
+                                pack_mode,
+                            )?;
+                            page_pos = run_end;
+                        }
+                        if page_pos < active_len {
+                            let skip_vals = count_eq(&def_slice[page_pos..active_len], max_def);
+                            if skip_vals > 0 {
+                                skip_leaf_values(
+                                    sink.family,
+                                    &mut page.pinned.get_mut().values,
+                                    skip_vals,
+                                )?;
+                            }
+                        }
+                    }
+                    selected.len += sel_rows;
+                    selected.at_max += proj.sel_vals;
+                    selected.rows += sel_rows;
+                    page.levels_left -= active_len;
+                }
             }
-            if page_pos < span {
-                self.skip_flat_in_front(span - page_pos)?;
+            if bounds.end < span {
+                self.skip_flat_in_front(span - bounds.end)?;
             }
+            taken_rows += sel_rows;
             row += span;
             self.cursor_row += span as u64;
         }
@@ -1876,6 +2142,296 @@ impl NestedLeaf {
         Ok(())
     }
 
+    /// Flushes a batched block `[block_start..end_idx)` (at most `SCAN_BLOCK`
+    /// levels) marked by `block_sel_bits` during
+    /// [`Self::take_selected_mask_repeated`], projecting `level_mask -> value_mask`
+    /// per loaded page slice and decoding via `ValueDecoder::select_masked_values`.
+    fn flush_masked_repeated_block(
+        &mut self,
+        block_start: usize,
+        end_idx: usize,
+        block_rows: usize,
+        block_sel_rows: usize,
+        block_sel_levels: usize,
+        block_sel_bits: &mut [u64; SCAN_BLOCK / 64],
+    ) -> Result<()> {
+        if end_idx <= block_start {
+            return Ok(());
+        }
+        let levels = end_idx - block_start;
+        debug_assert_eq!(self.ahead.head, block_start);
+        debug_assert!(levels <= SCAN_BLOCK);
+        let used_words = levels.div_ceil(64);
+
+        if block_sel_rows == 0 {
+            self.consume(levels, false, ViewPackMode::Default)?;
+            self.ahead.head = end_idx;
+            return Ok(());
+        }
+        if block_sel_rows == block_rows {
+            block_sel_bits[..used_words].fill(0);
+            return self.flush_masked_repeated_span(block_start, end_idx, block_rows, true);
+        }
+
+        let end_at = self.ahead.offset + end_idx as u64;
+        let mut page_bytes = 0u64;
+        for p in &self.loaded {
+            if p.carried_from <= end_at && self.selected_charged_id.is_none_or(|id| p.id > id) {
+                page_bytes = page_bytes.saturating_add(p.held);
+                self.selected_charged_id = Some(p.id);
+            }
+        }
+
+        let max_def = self.shape.max_def;
+        let slot_def = self.shape.slot_def();
+        let pack_mode = self.selected_pack_mode;
+        let prefer_cached = !self.selected_compact_views;
+        let level_mask = MaskSlice::from_words(&block_sel_bits[..used_words], levels);
+
+        compact_aligned_level_bytes(
+            &self.ahead.rep[block_start..end_idx],
+            (max_def > 0).then(|| &self.ahead.def[block_start..end_idx]),
+            &block_sel_bits[..used_words],
+            block_sel_levels,
+            &mut self.selected.rep,
+            &mut self.selected.def,
+        );
+
+        let mut at = block_start;
+        let mut at_max = 0usize;
+        {
+            let Self {
+                loaded,
+                ahead,
+                shape,
+                family,
+                pages,
+                dictionary,
+                batch,
+                scratch,
+                scratch_keys,
+                selected_dict,
+                value_mask_words,
+                slot_val_bits,
+                ..
+            } = self;
+
+            while at < end_idx {
+                while loaded
+                    .front()
+                    .is_some_and(|p| p.buffered == 0 && p.levels_left == 0)
+                {
+                    loaded.pop_front();
+                }
+                let Some(page) = loaded.front_mut().filter(|p| p.buffered > 0) else {
+                    return Err(ParquetError::General(
+                        "levels ahead of a leaf column without their page".to_string(),
+                    ));
+                };
+                let t = page.buffered.min(end_idx - at);
+                let is_page_tail = t == page.buffered && page.levels_left == 0;
+                let rel_start = at - block_start;
+                let page_lmask = level_mask.subslice(rel_start, t);
+                let def_slice = ahead.def.get(at..at + t).unwrap_or_default();
+                let sel_lv = page_lmask.selected();
+
+                if sel_lv == 0 {
+                    if !is_page_tail {
+                        let values = if max_def == 0 {
+                            t
+                        } else {
+                            count_eq(def_slice, max_def)
+                        };
+                        if values > 0 {
+                            skip_leaf_values(
+                                family.as_mut(),
+                                &mut page.pinned.get_mut().values,
+                                values,
+                            )?;
+                        }
+                    }
+                } else if sel_lv == t {
+                    let mut sink = ValuesSink {
+                        family: family.as_mut(),
+                        pages,
+                        dictionary,
+                        batch,
+                        scratch,
+                        selected_dict,
+                        prefer_cached,
+                    };
+                    at_max += take_values(page, t, def_slice, shape, &mut sink, pack_mode)?;
+                } else {
+                    let active_t = if is_page_tail {
+                        page_lmask.last_selected_row().expect("sel_lv > 0") + 1
+                    } else {
+                        t
+                    };
+                    let active_lmask = if active_t < t {
+                        page_lmask.truncate_unselected_tail(active_t)
+                    } else {
+                        page_lmask
+                    };
+                    let active_def = if def_slice.is_empty() || active_t == t {
+                        def_slice
+                    } else {
+                        &def_slice[..active_t]
+                    };
+                    if max_def == 0 {
+                        let mut sink = ValuesSink {
+                            family: family.as_mut(),
+                            pages,
+                            dictionary,
+                            batch,
+                            scratch,
+                            selected_dict,
+                            prefer_cached,
+                        };
+                        let handled = dispatch_masked_values(
+                            page,
+                            &active_lmask,
+                            sel_lv,
+                            true,
+                            slot_val_bits,
+                            scratch_keys,
+                            &mut sink,
+                            pack_mode,
+                        )?;
+                        if handled {
+                            at_max += sel_lv;
+                        } else {
+                            let mut p = 0usize;
+                            for run in active_lmask.runs_in(0, active_t) {
+                                if run.start > p {
+                                    skip_leaf_values(
+                                        sink.family,
+                                        &mut page.pinned.get_mut().values,
+                                        run.start - p,
+                                    )?;
+                                }
+                                at_max += take_values(
+                                    page,
+                                    run.end - run.start,
+                                    &[],
+                                    shape,
+                                    &mut sink,
+                                    pack_mode,
+                                )?;
+                                p = run.end;
+                            }
+                            if p < active_t {
+                                skip_leaf_values(
+                                    sink.family,
+                                    &mut page.pinned.get_mut().values,
+                                    active_t - p,
+                                )?;
+                            }
+                        }
+                    } else {
+                        let proj = project_level_mask_to_values(
+                            active_def,
+                            &active_lmask,
+                            max_def,
+                            slot_def,
+                            value_mask_words,
+                            slot_val_bits,
+                        );
+                        let val_mask = MaskSlice::from_words(value_mask_words, proj.total_vals);
+                        let mut sink = ValuesSink {
+                            family: family.as_mut(),
+                            pages,
+                            dictionary,
+                            batch,
+                            scratch,
+                            selected_dict,
+                            prefer_cached,
+                        };
+                        let handled = dispatch_masked_values(
+                            page,
+                            &val_mask,
+                            proj.total_slots,
+                            proj.all_slots_valid,
+                            slot_val_bits,
+                            scratch_keys,
+                            &mut sink,
+                            pack_mode,
+                        )?;
+                        if handled {
+                            at_max += proj.sel_vals;
+                        } else {
+                            let mut p = 0usize;
+                            for run in active_lmask.runs_in(0, active_t) {
+                                if run.start > p {
+                                    let skip_vals = count_eq(&active_def[p..run.start], max_def);
+                                    if skip_vals > 0 {
+                                        skip_leaf_values(
+                                            sink.family,
+                                            &mut page.pinned.get_mut().values,
+                                            skip_vals,
+                                        )?;
+                                    }
+                                }
+                                let run_end = run.end;
+                                let run_len = run_end - run.start;
+                                at_max += take_values(
+                                    page,
+                                    run_len,
+                                    &active_def[run],
+                                    shape,
+                                    &mut sink,
+                                    pack_mode,
+                                )?;
+                                p = run_end;
+                            }
+                            if p < active_t {
+                                let skip_vals = count_eq(&active_def[p..active_t], max_def);
+                                if skip_vals > 0 {
+                                    skip_leaf_values(
+                                        sink.family,
+                                        &mut page.pinned.get_mut().values,
+                                        skip_vals,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                page.buffered -= t;
+                at += t;
+            }
+            while loaded
+                .front()
+                .is_some_and(|p| p.buffered == 0 && p.levels_left == 0)
+            {
+                loaded.pop_front();
+            }
+        }
+
+        block_sel_bits[..used_words].fill(0);
+        self.selected.len += block_sel_levels;
+        self.selected.at_max += at_max;
+        self.selected.rows += block_sel_rows;
+        let per_val = self
+            .value_bits
+            .div_ceil(8)
+            .saturating_add(self.shape.cost.weight.max(8));
+        let val_bytes = (at_max as u64).saturating_mul(per_val);
+        let level_bytes = (block_sel_levels as u64)
+            .saturating_mul(1 + u64::from(max_def > 0))
+            .saturating_add((block_sel_rows as u64).saturating_mul(8));
+        let retained_add = if self.selected_compact_views {
+            level_bytes.saturating_add(val_bytes)
+        } else {
+            level_bytes
+                .saturating_add(val_bytes)
+                .saturating_add(page_bytes)
+        };
+        self.selected.retained_bytes = self.selected.retained_bytes.saturating_add(retained_add);
+        self.ahead.head = end_idx;
+        Ok(())
+    }
+
     /// Maximum hard bits (excluding value bytes) any single level of this
     /// repeated leaf can contribute.
     fn max_level_hard_bits(&self) -> u64 {
@@ -1908,9 +2464,10 @@ impl NestedLeaf {
     }
 
     /// Processes `mask` across a repeated leaf in 4096-level blocks using SIMD
-    /// `mask::eq(rep, 0)` row boundary detection, bypassing per-run `Costs`,
-    /// `Ends`, and `row_end` overhead while skipping unselected gaps and values
-    /// and enforcing `max_row_bytes` on every surviving row.
+    /// `mask::eq(rep, 0)` row boundary detection, batching per-level selection
+    /// bits into a stack `[u64; SCAN_BLOCK / 64]` mask and projecting them to
+    /// `ValueDecoder::select_masked_values`, while skipping unselected gaps via
+    /// `skip_stream` and enforcing `max_row_bytes` on every surviving row.
     fn take_selected_mask_repeated(
         &mut self,
         mask: MaskSlice<'_>,
@@ -1941,31 +2498,28 @@ impl NestedLeaf {
 
         let mut row = 0usize;
         let mut cur = self.ahead.head;
-        let mut span_start = cur;
-        let mut span_selected = mask.bit(0);
-        let mut span_rows = 0usize;
+        let mut acc = RepeatedBlockAccum::new(cur);
+        let mut est_lpr = 8usize;
 
         'outer: while row < n {
             if cur == self.ahead.rep.len() {
-                self.flush_masked_repeated_span(span_start, cur, span_rows, span_selected)?;
-                span_rows = 0;
+                if acc.rows >= 4 {
+                    est_lpr = ((cur - acc.start) / acc.rows).clamp(1, 64);
+                }
+                acc.flush(self, cur)?;
                 self.ahead.rep.clear();
                 self.ahead.def.clear();
                 self.ahead.head = 0;
                 self.ahead.offset = self.stream;
                 cur = 0;
-                span_start = 0;
+                acc.start = 0;
 
-                // At a clean page/buffer boundary on an unselected run, skip
-                // sparse omitted pages or whole unselected pages directly.
+                // At a clean buffer boundary on an unselected run, skip
+                // sparse omitted pages, whole OffsetIndex/V2 pages, or
+                // intra-page gaps directly without unpacking levels into `ahead`.
                 if !mask.bit(row) {
-                    let gap = mask
-                        .subslice(row, n - row)
-                        .selected_bounds()
-                        .map_or(n - row, |b| b.start);
-                    if self.pages.is_sparse()
-                        || (gap >= 16 && self.loaded.iter().all(|p| p.levels_left == 0))
-                    {
+                    let gap = mask.leading_zeros_from(row).min(n - row);
+                    if self.pages.is_sparse() || gap >= 16 {
                         if self.ahead.ended {
                             break 'outer;
                         }
@@ -1983,7 +2537,6 @@ impl NestedLeaf {
                         if skipped < gap || row >= n {
                             break 'outer;
                         }
-                        span_selected = mask.bit(row);
                         continue 'outer;
                     }
                 }
@@ -1991,8 +2544,15 @@ impl NestedLeaf {
                 if self.ahead.ended {
                     break 'outer;
                 }
+                let block_cap = match rows_before_zero_word(&mask, row, 512) {
+                    Some(rows_to_gap) => rows_to_gap
+                        .saturating_mul(est_lpr)
+                        .saturating_add(est_lpr.saturating_mul(2))
+                        .clamp(SPARSE_SCAN_BLOCK, SCAN_BLOCK),
+                    None => SCAN_BLOCK,
+                };
                 while cur == self.ahead.rep.len() {
-                    if !self.decode_block(SCAN_BLOCK)? {
+                    if !self.decode_block(block_cap)? {
                         if !self.pages.is_sparse() {
                             self.ahead.ended = true;
                         }
@@ -2032,6 +2592,41 @@ impl NestedLeaf {
                         (bits, rem)
                     };
                     let base = scan_pos;
+                    if chunk_len == SCAN_CHUNK
+                        && zero_bits == u64::MAX
+                        && row + SCAN_CHUNK < n
+                        && self.rows_begun + (SCAN_CHUNK as u64) <= self.num_rows
+                        && safe_levels >= 1
+                    {
+                        // First `0` at `base` closes the open row `cur..base`.
+                        let want0 = mask.bit(row);
+                        if want0 && base - cur > safe_levels {
+                            self.check_row_hard_limit(cur, base, max_row_bytes)?;
+                        }
+                        acc.record_row(self, cur, base, want0)?;
+                        row += 1;
+                        // The remaining 63 `0`s (`base + 1..=base + 63`) each
+                        // close a single-level row and leave row `row + 63`
+                        // open at `base + 63`.
+                        const BULK: usize = SCAN_CHUNK - 1;
+                        if base + BULK - acc.start > SCAN_BLOCK {
+                            acc.flush(self, base)?;
+                        }
+                        let (raw_w, _) = mask.word_at(row);
+                        let w63 = raw_w & ((1u64 << BULK) - 1);
+                        if w63 != 0 {
+                            or_bits_at(&mut acc.bits, base - acc.start, w63, BULK);
+                            let ones = w63.count_ones() as usize;
+                            acc.sel_rows += ones;
+                            acc.sel_levels += ones;
+                        }
+                        acc.rows += BULK;
+                        cur = base + BULK;
+                        row += BULK;
+                        self.rows_begun += SCAN_CHUNK as u64;
+                        scan_pos = base + SCAN_CHUNK;
+                        continue;
+                    }
                     while zero_bits != 0 {
                         let tz = zero_bits.trailing_zeros() as usize;
                         zero_bits &= zero_bits - 1;
@@ -2040,20 +2635,9 @@ impl NestedLeaf {
                         if want && z - cur > safe_levels {
                             self.check_row_hard_limit(cur, z, max_row_bytes)?;
                         }
-                        if want != span_selected {
-                            self.flush_masked_repeated_span(
-                                span_start,
-                                cur,
-                                span_rows,
-                                span_selected,
-                            )?;
-                            span_start = cur;
-                            span_rows = 0;
-                            span_selected = want;
-                        }
+                        acc.record_row(self, cur, z, want)?;
                         cur = z;
                         row += 1;
-                        span_rows += 1;
                         if row == n {
                             break 'outer;
                         }
@@ -2061,8 +2645,6 @@ impl NestedLeaf {
                         if self.rows_begun > self.num_rows {
                             return Err(too_many_rows(self.num_rows));
                         }
-                        // If we just closed a row and still have zero_bits in
-                        // this chunk, keep scanning inside the same 64B chunk.
                     }
                     scan_pos = base + chunk_len;
                 }
@@ -2078,25 +2660,17 @@ impl NestedLeaf {
                     if want && row_end - cur > safe_levels {
                         self.check_row_hard_limit(cur, row_end, max_row_bytes)?;
                     }
-                    if want != span_selected {
-                        self.flush_masked_repeated_span(span_start, cur, span_rows, span_selected)?;
-                        span_start = cur;
-                        span_rows = 0;
-                        span_selected = want;
-                    }
+                    acc.record_row(self, cur, row_end, want)?;
                     cur = row_end;
                     row += 1;
-                    span_rows += 1;
                     closed_row = true;
                 }
                 if closed_row {
                     continue 'outer;
                 }
 
-                // Flush completed span before `cur`.
-                self.flush_masked_repeated_span(span_start, cur, span_rows, span_selected)?;
-                span_start = cur;
-                span_rows = 0;
+                // Flush completed block before `cur`.
+                acc.flush(self, cur)?;
 
                 if self.ahead.ended {
                     let want = mask.bit(row);
@@ -2104,15 +2678,9 @@ impl NestedLeaf {
                     if want && row_end - cur > safe_levels {
                         self.check_row_hard_limit(cur, row_end, max_row_bytes)?;
                     }
-                    if want != span_selected {
-                        self.flush_masked_repeated_span(span_start, cur, span_rows, span_selected)?;
-                        span_start = cur;
-                        span_rows = 0;
-                        span_selected = want;
-                    }
+                    acc.record_row(self, cur, row_end, want)?;
                     cur = row_end;
                     row += 1;
-                    span_rows += 1;
                     break 'outer;
                 }
 
@@ -2129,8 +2697,7 @@ impl NestedLeaf {
                     self.ahead.head = 0;
                     self.ahead.offset = self.stream;
                     cur = 0;
-                    span_start = 0;
-                    span_rows = 0;
+                    acc.start = 0;
                     let (starts, at_start) = self.skip_stream(0)?;
                     debug_assert_eq!(starts, 0);
                     self.ahead.offset = self.stream;
@@ -2144,7 +2711,6 @@ impl NestedLeaf {
                     if row >= n {
                         break 'outer;
                     }
-                    span_selected = mask.bit(row);
                     continue 'outer;
                 }
 
@@ -2157,7 +2723,7 @@ impl NestedLeaf {
                     self.ahead.offset += drop as u64;
                     self.ahead.head = 0;
                     cur -= drop;
-                    span_start -= drop;
+                    acc.start -= drop;
                 }
                 if max_row_bytes != u64::MAX {
                     let row_start_at = self.ahead.offset + cur as u64;
@@ -2189,9 +2755,20 @@ impl NestedLeaf {
                 }
 
                 let prev_len = self.ahead.rep.len();
+                let cont_cap = if prev_len - cur < SCAN_BLOCK / 2
+                    && let Some(rows_to_gap) = rows_before_zero_word(&mask, row, 128)
+                    && rows_to_gap <= 64
+                {
+                    rows_to_gap
+                        .saturating_mul(est_lpr)
+                        .saturating_add(est_lpr.saturating_mul(2))
+                        .clamp(SPARSE_SCAN_BLOCK, SCAN_BLOCK)
+                } else {
+                    SCAN_BLOCK
+                };
                 let mut got_more = false;
                 while self.ahead.rep.len() == prev_len {
-                    if !self.decode_block(SCAN_BLOCK)? {
+                    if !self.decode_block(cont_cap)? {
                         if !self.pages.is_sparse() {
                             self.ahead.ended = true;
                         }
@@ -2207,22 +2784,16 @@ impl NestedLeaf {
                     if want && row_end - cur > safe_levels {
                         self.check_row_hard_limit(cur, row_end, max_row_bytes)?;
                     }
-                    if want != span_selected {
-                        self.flush_masked_repeated_span(span_start, cur, span_rows, span_selected)?;
-                        span_start = cur;
-                        span_rows = 0;
-                        span_selected = want;
-                    }
+                    acc.record_row(self, cur, row_end, want)?;
                     cur = row_end;
                     row += 1;
-                    span_rows += 1;
                     break 'outer;
                 }
                 scan_pos = prev_len;
             }
         }
 
-        self.flush_masked_repeated_span(span_start, cur, span_rows, span_selected)?;
+        acc.flush(self, cur)?;
         self.ahead.scanned = self.ahead.head;
         self.ahead.open = false;
         self.ahead.ends.clear();
@@ -2633,6 +3204,795 @@ impl NestedLeaf {
     }
 }
 
+/// Stack accumulator for up to [`SCAN_BLOCK`] repeated levels during
+/// [`NestedLeaf::take_selected_mask_repeated`].
+struct RepeatedBlockAccum {
+    start: usize,
+    rows: usize,
+    sel_rows: usize,
+    sel_levels: usize,
+    bits: [u64; SCAN_BLOCK / 64],
+}
+
+impl RepeatedBlockAccum {
+    #[inline]
+    fn new(start: usize) -> Self {
+        Self {
+            start,
+            rows: 0,
+            sel_rows: 0,
+            sel_levels: 0,
+            bits: [0u64; SCAN_BLOCK / 64],
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self, leaf: &mut NestedLeaf, cur: usize) -> Result<()> {
+        if cur > self.start {
+            leaf.flush_masked_repeated_block(
+                self.start,
+                cur,
+                self.rows,
+                self.sel_rows,
+                self.sel_levels,
+                &mut self.bits,
+            )?;
+            self.start = cur;
+            self.rows = 0;
+            self.sel_rows = 0;
+            self.sel_levels = 0;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn record_row(
+        &mut self,
+        leaf: &mut NestedLeaf,
+        cur: usize,
+        row_end: usize,
+        want: bool,
+    ) -> Result<()> {
+        let rlen = row_end - cur;
+        if row_end - self.start > SCAN_BLOCK {
+            self.flush(leaf, cur)?;
+            if rlen > SCAN_BLOCK {
+                leaf.flush_masked_repeated_span(cur, row_end, 1, want)?;
+                self.start = row_end;
+                return Ok(());
+            }
+        }
+        if want {
+            set_bit_range(&mut self.bits, cur - self.start, rlen);
+            self.sel_rows += 1;
+            self.sel_levels += rlen;
+        }
+        self.rows += 1;
+        Ok(())
+    }
+}
+
+/// ORs the low `count` (`<= 63`) bits of `bits` into `words` starting at bit
+/// `start` (`start + count <= words.len() * 64`).
+#[inline(always)]
+fn or_bits_at(words: &mut [u64], start: usize, bits: u64, count: usize) {
+    debug_assert!(count < 64 && start + count <= words.len() * 64);
+    let wi = start >> 6;
+    let bi = start & 63;
+    words[wi] |= bits << bi;
+    if bi + count > 64 {
+        words[wi + 1] |= bits >> (64 - bi);
+    }
+}
+
+/// Sets `count` consecutive bits starting at `start` in `words`.
+#[inline(always)]
+fn set_bit_range(words: &mut [u64], start: usize, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let first_word = start >> 6;
+    let first_bit = start & 63;
+    if count <= 64 - first_bit {
+        let mask = if count == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << count) - 1) << first_bit
+        };
+        words[first_word] |= mask;
+        return;
+    }
+    set_bit_range_multi(words, start, count);
+}
+
+#[inline(never)]
+fn set_bit_range_multi(words: &mut [u64], start: usize, count: usize) {
+    let end = start + count;
+    let first_word = start >> 6;
+    let first_bit = start & 63;
+    let last_word = (end - 1) >> 6;
+    let last_bit = (end - 1) & 63;
+    words[first_word] |= u64::MAX << first_bit;
+    for w in &mut words[first_word + 1..last_word] {
+        *w = u64::MAX;
+    }
+    let tail = if last_bit == 63 {
+        u64::MAX
+    } else {
+        (1u64 << (last_bit + 1)) - 1
+    };
+    words[last_word] |= tail;
+}
+
+/// Scans forward from `row` up to `max_scan` rows looking for a clustered gap
+/// of at least 128 consecutive unselected rows; returns the row distance to the
+/// start of that gap so [`NestedLeaf::take_selected_mask_repeated`] avoids
+/// eagerly decoding unselected trailing levels into the gap without triggering
+/// false positives on 5% scattered masks.
+#[inline]
+fn rows_before_zero_word(mask: &MaskSlice<'_>, row: usize, max_scan: usize) -> Option<usize> {
+    let total_rem = mask.len().saturating_sub(row);
+    let limit = total_rem.min(max_scan);
+    let mut off = 0usize;
+    let mut zero_run = 0usize;
+    let mut gap_start = 0usize;
+    while off < limit || (zero_run > 0 && off < total_rem) {
+        let (w, width) = mask.word_at(row + off);
+        if w == 0 {
+            if zero_run == 0 {
+                gap_start = off;
+            }
+            zero_run += width;
+            if zero_run >= 128 {
+                return Some(gap_start);
+            }
+        } else {
+            let lead = w.trailing_zeros() as usize;
+            if zero_run > 0 && zero_run + lead >= 128 {
+                return Some(gap_start);
+            }
+            let trail = if width == 64 {
+                w.leading_zeros() as usize
+            } else {
+                0
+            };
+            if trail > 0 {
+                gap_start = off + (64 - trail);
+                zero_run = trail;
+            } else {
+                zero_run = 0;
+            }
+        }
+        off += width;
+    }
+    None
+}
+
+/// Counts maximal contiguous runs of `1` bits in `mask` (one pass over packed
+/// 64-bit words, ~50 ns per 8,192-row page).
+#[inline]
+fn count_mask_runs(mask: &MaskSlice<'_>) -> usize {
+    let len = mask.len();
+    let mut runs = 0usize;
+    let mut prev_msb = 0u64;
+    let mut pos = 0usize;
+    while pos < len {
+        let (w, width) = mask.word_at(pos);
+        let shifted = (w << 1) | prev_msb;
+        runs += (w & !shifted).count_ones() as usize;
+        prev_msb = if width == 64 { w >> 63 } else { 0 };
+        pos += width;
+    }
+    runs
+}
+
+/// Compresses the bits of `src` at positions where `mask` is `1` into the low
+/// `mask.count_ones()` bits of the result (portable 3-way smallest-loop
+/// algorithm: deletes `0`-bits of `mask` when near-full, otherwise iterates
+/// whichever of `src & mask` or `mask & !src` has fewer set bits).
+#[inline(always)]
+fn extract_bits_portable(src: u64, mask: u64) -> u64 {
+    let sv = src & mask;
+    if sv == 0 {
+        return 0;
+    }
+    let ones = mask.count_ones();
+    let all = if ones == 64 {
+        u64::MAX
+    } else {
+        (1u64 << ones) - 1
+    };
+    if sv == mask {
+        return all;
+    }
+    let zeros_in_mask = 64 - ones;
+    let sv_ones = sv.count_ones();
+    let sv_zeros = ones - sv_ones;
+    if zeros_in_mask <= sv_ones && zeros_in_mask <= sv_zeros {
+        extract_bits_delete_zeros(src, mask)
+    } else if sv_ones <= sv_zeros {
+        extract_bits_loop(sv, mask)
+    } else {
+        all & !extract_bits_loop(mask & !src, mask)
+    }
+}
+
+#[inline(always)]
+fn extract_bits_delete_zeros(mut out: u64, mask: u64) -> u64 {
+    let mut zeros = !mask;
+    let mut removed = 0u32;
+    while zeros != 0 {
+        let k = zeros.trailing_zeros() - removed;
+        zeros &= zeros - 1;
+        let lo = (1u64 << k) - 1;
+        out = (out & lo) | ((out >> 1) & !lo);
+        removed += 1;
+    }
+    out
+}
+
+#[inline(always)]
+fn extract_bits_loop(mut active: u64, mask: u64) -> u64 {
+    let mut out = 0u64;
+    while active != 0 {
+        let tz = active.trailing_zeros();
+        let dense_idx = (mask & ((1u64 << tz) - 1)).count_ones();
+        out |= 1u64 << dense_idx;
+        active &= active - 1;
+    }
+    out
+}
+
+/// Packed 64-bit word builder for projected value-selection bitmaps.
+struct WordMaskBuilder<'a> {
+    words: &'a mut Vec<u64>,
+    cur: u64,
+    used: u32,
+    len: usize,
+    selected: usize,
+}
+
+impl<'a> WordMaskBuilder<'a> {
+    #[inline]
+    fn new(words: &'a mut Vec<u64>) -> Self {
+        words.clear();
+        Self {
+            words,
+            cur: 0,
+            used: 0,
+            len: 0,
+            selected: 0,
+        }
+    }
+
+    #[inline]
+    fn push_bits(&mut self, bits: u64, count: u32) {
+        if count == 0 {
+            return;
+        }
+        self.len += count as usize;
+        self.selected += bits.count_ones() as usize;
+        let avail = 64 - self.used;
+        if count < avail {
+            self.cur |= bits << self.used;
+            self.used += count;
+        } else {
+            self.words.push(self.cur | (bits << self.used));
+            let rem = count - avail;
+            self.cur = if rem == 0 { 0 } else { bits >> avail };
+            self.used = rem;
+        }
+    }
+
+    #[inline]
+    fn push_zeros(&mut self, mut count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.len += count;
+        let avail = (64 - self.used) as usize;
+        if count < avail {
+            self.used += count as u32;
+            return;
+        }
+        self.words.push(self.cur);
+        count -= avail;
+        self.cur = 0;
+        let full = count / 64;
+        if full > 0 {
+            self.words.resize(self.words.len() + full, 0);
+        }
+        self.used = (count % 64) as u32;
+    }
+
+    #[inline]
+    fn push_ones(&mut self, mut count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.len += count;
+        self.selected += count;
+        let avail = (64 - self.used) as usize;
+        if count < avail {
+            self.cur |= ((1u64 << count) - 1) << self.used;
+            self.used += count as u32;
+            return;
+        }
+        self.words.push(self.cur | (u64::MAX << self.used));
+        count -= avail;
+        let full = count / 64;
+        if full > 0 {
+            self.words.resize(self.words.len() + full, u64::MAX);
+        }
+        let rem = count % 64;
+        self.cur = if rem == 0 { 0 } else { (1u64 << rem) - 1 };
+        self.used = rem as u32;
+    }
+
+    #[inline]
+    fn finish(self) -> (usize, usize) {
+        if self.used > 0 {
+            self.words.push(self.cur);
+        }
+        (self.len, self.selected)
+    }
+}
+
+/// Result of projecting `(def, level_mask)` to value coordinates.
+struct ProjectedMask {
+    total_vals: usize,
+    sel_vals: usize,
+    total_slots: usize,
+    all_slots_valid: bool,
+}
+
+/// Projects `level_mask` across `def` (`max_def > 0`) into packed value-selection
+/// words (`value_mask_words`) and surviving slot validity (`slot_val_bits` when
+/// `max_def > slot_def` and at least one surviving slot is null).
+#[inline(never)]
+fn project_level_mask_to_values(
+    def: &[u8],
+    level_mask: &MaskSlice<'_>,
+    max_def: u8,
+    slot_def: u8,
+    value_mask_words: &mut Vec<u64>,
+    slot_val_bits: &mut BitBufferBuilder,
+) -> ProjectedMask {
+    #[cfg(target_arch = "x86_64")]
+    if par1_kernel::cpu::has_fast_bmi2() {
+        // SAFETY: `has_fast_bmi2()` verified BMI2 support once for this call.
+        return unsafe {
+            project_level_mask_to_values_bmi2(
+                def,
+                level_mask,
+                max_def,
+                slot_def,
+                value_mask_words,
+                slot_val_bits,
+            )
+        };
+    }
+    project_level_mask_to_values_with(
+        def,
+        level_mask,
+        max_def,
+        slot_def,
+        value_mask_words,
+        slot_val_bits,
+        extract_bits_portable,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+unsafe fn project_level_mask_to_values_bmi2(
+    def: &[u8],
+    level_mask: &MaskSlice<'_>,
+    max_def: u8,
+    slot_def: u8,
+    value_mask_words: &mut Vec<u64>,
+    slot_val_bits: &mut BitBufferBuilder,
+) -> ProjectedMask {
+    project_level_mask_to_values_with(
+        def,
+        level_mask,
+        max_def,
+        slot_def,
+        value_mask_words,
+        slot_val_bits,
+        |src, mask| std::arch::x86_64::_pext_u64(src, mask),
+    )
+}
+
+#[inline(always)]
+fn project_level_mask_to_values_with(
+    def: &[u8],
+    level_mask: &MaskSlice<'_>,
+    max_def: u8,
+    slot_def: u8,
+    value_mask_words: &mut Vec<u64>,
+    slot_val_bits: &mut BitBufferBuilder,
+    extract: impl Fn(u64, u64) -> u64,
+) -> ProjectedMask {
+    let len = def.len();
+    debug_assert_eq!(len, level_mask.len());
+    let mut vm = WordMaskBuilder::new(value_mask_words);
+    let need_slots = max_def > slot_def;
+    let mut total_slots = 0usize;
+    let mut all_slots_valid = true;
+
+    let mut i = 0usize;
+    while i < len {
+        let rem = len - i;
+        let (sel_word, width) = level_mask.word_at(i);
+        debug_assert_eq!(width, rem.min(64));
+        let (val_word, slot_word) = if rem >= 64 {
+            let chunk: &[u8; 64] = def[i..i + 64].try_into().expect("rem >= 64");
+            let vw = mask::eq(chunk, max_def);
+            let sw = if !need_slots {
+                vw
+            } else if slot_def == 0 {
+                u64::MAX
+            } else {
+                mask::ge(chunk, slot_def)
+            };
+            (vw, sw)
+        } else {
+            let (chunk, valid_bits) = mask::pad(&def[i..len]);
+            let vw = mask::eq(&chunk, max_def) & valid_bits;
+            let sw = if !need_slots {
+                vw
+            } else if slot_def == 0 {
+                valid_bits
+            } else {
+                mask::ge(&chunk, slot_def) & valid_bits
+            };
+            (vw, sw)
+        };
+
+        let width_mask = if width == 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+
+        if val_word == width_mask {
+            vm.push_bits(sel_word, width as u32);
+        } else if val_word != 0 {
+            let val_cnt = val_word.count_ones();
+            if sel_word == 0 {
+                vm.push_zeros(val_cnt as usize);
+            } else if sel_word == width_mask {
+                vm.push_ones(val_cnt as usize);
+            } else {
+                vm.push_bits(extract(sel_word, val_word), val_cnt);
+            }
+        }
+
+        if need_slots {
+            let sel_slot = sel_word & slot_word;
+            if sel_slot != 0 {
+                let slot_cnt = sel_slot.count_ones() as usize;
+                let sel_valid = sel_slot & val_word;
+                if sel_valid == sel_slot {
+                    if !all_slots_valid {
+                        slot_val_bits.append_n(slot_cnt, true);
+                    }
+                } else {
+                    if all_slots_valid {
+                        slot_val_bits.truncate(0);
+                        slot_val_bits.append_n(total_slots, true);
+                        all_slots_valid = false;
+                    }
+                    if sel_valid == 0 {
+                        slot_val_bits.append_n(slot_cnt, false);
+                    } else {
+                        let sbits = extract(val_word, sel_slot);
+                        slot_val_bits.append_word(sbits, slot_cnt);
+                    }
+                }
+                total_slots += slot_cnt;
+            }
+        }
+
+        i += width;
+    }
+
+    let (total_vals, sel_vals) = vm.finish();
+    if !need_slots {
+        total_slots = sel_vals;
+    }
+    ProjectedMask {
+        total_vals,
+        sel_vals,
+        total_slots,
+        all_slots_valid,
+    }
+}
+
+/// Compacts selected `rep` (and optional `def`) bytes directly from aligned
+/// 64-bit mask words into pre-reserved output buffers, handling full words in
+/// one 64-byte copy and partial words via intra-word run copies.
+#[inline(never)]
+fn compact_aligned_level_bytes(
+    src_rep: &[u8],
+    src_def: Option<&[u8]>,
+    words: &[u64],
+    expected: usize,
+    dst_rep: &mut Vec<u8>,
+    dst_def: &mut Vec<u8>,
+) {
+    debug_assert!(src_def.is_none_or(|d| d.len() == src_rep.len()));
+    dst_rep.reserve(expected);
+    let rep_old = dst_rep.len();
+    let rep_dst = dst_rep.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    let rep_src = src_rep.as_ptr();
+
+    let (def_old, def_dst, def_src) = match src_def {
+        Some(def) => {
+            dst_def.reserve(expected);
+            (
+                dst_def.len(),
+                dst_def.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
+                Some(def.as_ptr()),
+            )
+        }
+        None => (0, std::ptr::null_mut(), None),
+    };
+
+    let mut out = 0usize;
+    for (wi, &word) in words.iter().enumerate() {
+        if word == 0 {
+            continue;
+        }
+        let base = wi * 64;
+        if word == u64::MAX {
+            debug_assert!(base + 64 <= src_rep.len());
+            debug_assert!(out + 64 <= expected);
+            // SAFETY: every set bit in `words` lies within `0..src_rep.len()`,
+            // total set bits equal `expected`, and both destination vectors
+            // reserved at least `expected` spare bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(rep_src.add(base), rep_dst.add(out), 64);
+                if let Some(d_src) = def_src {
+                    std::ptr::copy_nonoverlapping(d_src.add(base), def_dst.add(out), 64);
+                }
+            }
+            out += 64;
+            continue;
+        }
+        let mut w = word;
+        while w != 0 {
+            let tz = w.trailing_zeros() as usize;
+            let shifted = w >> tz;
+            let run = shifted.trailing_ones() as usize;
+            debug_assert!(base + tz + run <= src_rep.len());
+            debug_assert!(out + run <= expected);
+            // SAFETY: as above; `base + tz..base + tz + run` lies within `src_rep`
+            // (and `src_def` when present) and `out..out + run` within reserved spare capacity.
+            unsafe {
+                std::ptr::copy_nonoverlapping(rep_src.add(base + tz), rep_dst.add(out), run);
+                if let Some(d_src) = def_src {
+                    std::ptr::copy_nonoverlapping(d_src.add(base + tz), def_dst.add(out), run);
+                }
+            }
+            out += run;
+            if tz + run >= 64 {
+                break;
+            }
+            w = (shifted >> run) << (tz + run);
+        }
+    }
+    debug_assert_eq!(out, expected);
+    // SAFETY: exactly `out` bytes were initialized at `dst_rep[rep_old..]`
+    // (and `dst_def[def_old..]` when `src_def.is_some()`).
+    unsafe {
+        dst_rep.set_len(rep_old + out);
+        if def_src.is_some() {
+            dst_def.set_len(def_old + out);
+        }
+    }
+}
+
+/// Copies the bytes of `src` at bit positions selected by `mask` into `dst`.
+#[inline]
+fn copy_selected_bytes(src: &[u8], mask: &MaskSlice<'_>, dst: &mut Vec<u8>) {
+    #[cfg(target_endian = "little")]
+    {
+        compact_copy_into(src, &mask.bit_chunks(), dst);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        dst.reserve(mask.selected());
+        for run in mask.runs_in(0, src.len()) {
+            dst.extend_from_slice(&src[run.start..run.end]);
+        }
+    }
+}
+
+/// Masked value decode shared by non-repeated and repeated nested
+/// leaves. Returns `Ok(true)` if handled or `Ok(false)` with zero value-stream
+/// state modified so the caller can fall back to per-run decoding.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared masked-value dispatch reusing caller scratch buffers"
+)]
+fn dispatch_masked_values(
+    page: &mut LeafPage,
+    value_mask: &MaskSlice<'_>,
+    total_slots: usize,
+    all_slots_valid: bool,
+    slot_val_bits: &BitBufferBuilder,
+    scratch_keys: &mut Vec<u32>,
+    sink: &mut ValuesSink<'_>,
+    pack_mode: ViewPackMode,
+) -> Result<bool> {
+    let total_vals = value_mask.len();
+    let sel_vals = value_mask.selected();
+    if total_slots == 0 {
+        debug_assert_eq!(sel_vals, 0);
+        if total_vals > 0 {
+            skip_leaf_values(sink.family, &mut page.pinned.get_mut().values, total_vals)?;
+        }
+        return Ok(true);
+    }
+    let total = sink
+        .batch
+        .len()
+        .saturating_add(sink.selected_dict.slots)
+        .saturating_add(total_slots);
+    if total > sink.family.max_rows() {
+        return Err(too_large(total));
+    }
+    let (decoders, buffer) = page.pinned.split_mut();
+    match &mut decoders.values {
+        LeafValues::DictKeys { indices, dict_len } => {
+            if sel_vals == 0 {
+                if total_vals > 0 {
+                    indices.skip(total_vals)?;
+                }
+                sink.selected_dict.push_nulls(total_slots);
+            } else {
+                let mut pos = 0usize;
+                for run in value_mask.runs_in(0, total_vals) {
+                    if run.start > pos {
+                        indices.skip(run.start - pos)?;
+                    }
+                    indices.decode_checked(
+                        run.end - run.start,
+                        *dict_len,
+                        &mut sink.selected_dict.keys,
+                    )?;
+                    pos = run.end;
+                }
+                if pos < total_vals {
+                    indices.skip(total_vals - pos)?;
+                }
+                if all_slots_valid {
+                    sink.selected_dict.push_valid(total_slots);
+                } else {
+                    sink.selected_dict
+                        .push_bits(slot_val_bits.as_slice(), total_slots);
+                }
+            }
+            Ok(true)
+        }
+        LeafValues::Materialized(values) => {
+            sink.selected_dict.flush(
+                sink.family,
+                sink.pages,
+                sink.dictionary,
+                sink.batch,
+                sink.prefer_cached,
+                true,
+            )?;
+            sink.family.reserve(total_slots)?;
+            sink.batch.reserve(total_slots)?;
+            if sel_vals == 0 {
+                if total_vals > 0 {
+                    sink.family.skip(values.as_mut(), total_vals)?;
+                }
+                sink.family.nulls(total_slots)?;
+                sink.batch.null(total_slots);
+                return Ok(true);
+            }
+            let ctx = PageCtx {
+                buffer,
+                values_start: page.values_start,
+                id: page.id,
+                rows_left: page.buffered + page.levels_left,
+                pack_mode,
+            };
+            if sel_vals == total_vals {
+                if all_slots_valid {
+                    let t = sink.family.dense(values.as_mut(), &ctx, total_slots)?;
+                    if t < total_slots {
+                        return Err(too_large(total));
+                    }
+                    sink.batch.valid(total_slots);
+                } else {
+                    let slots = Slots {
+                        bits: slot_val_bits.as_slice(),
+                        len: total_slots,
+                        valid: sel_vals,
+                    };
+                    let t = sink.family.spaced(values.as_mut(), &ctx, &slots)?;
+                    if t < total_slots {
+                        return Err(too_large(total));
+                    }
+                    sink.batch
+                        .bits(slot_val_bits.as_slice(), total_slots, sel_vals);
+                }
+                return Ok(true);
+            }
+            let slots = (!all_slots_valid).then(|| Slots {
+                bits: slot_val_bits.as_slice(),
+                len: total_slots,
+                valid: sel_vals,
+            });
+            sink.family.select_masked_values(
+                values.as_mut(),
+                &ctx,
+                value_mask,
+                slots.as_ref(),
+                sink.scratch,
+                scratch_keys,
+                sink.batch,
+            )
+        }
+    }
+}
+
+/// Decodes `count` non-null values directly into `sink` (used as fallback when
+/// all rows in a non-repeated page slice had `def == max_def`).
+fn take_all_max_values(
+    page: &mut LeafPage,
+    count: usize,
+    sink: &mut ValuesSink<'_>,
+    pack_mode: ViewPackMode,
+) -> Result<()> {
+    let total = sink
+        .batch
+        .len()
+        .saturating_add(sink.selected_dict.slots)
+        .saturating_add(count);
+    if total > sink.family.max_rows() {
+        return Err(too_large(total));
+    }
+    let (decoders, buffer) = page.pinned.split_mut();
+    match &mut decoders.values {
+        LeafValues::DictKeys { indices, dict_len } => {
+            indices.decode_checked(count, *dict_len, &mut sink.selected_dict.keys)?;
+            sink.selected_dict.push_valid(count);
+        }
+        LeafValues::Materialized(values) => {
+            sink.selected_dict.flush(
+                sink.family,
+                sink.pages,
+                sink.dictionary,
+                sink.batch,
+                sink.prefer_cached,
+                true,
+            )?;
+            sink.family.reserve(count)?;
+            sink.batch.reserve(count)?;
+            let ctx = PageCtx {
+                buffer,
+                values_start: page.values_start,
+                id: page.id,
+                rows_left: page.buffered + page.levels_left,
+                pack_mode,
+            };
+            let t = sink.family.dense(values.as_mut(), &ctx, count)?;
+            if t < count {
+                return Err(too_large(total));
+            }
+            sink.batch.valid(count);
+        }
+    }
+    Ok(())
+}
+
 /// Skips `values` non-null entries on either a materialized or deferred
 /// dictionary-key value decoder.
 #[inline]
@@ -2825,12 +4185,10 @@ impl NestedLeafDecode for NestedLeaf {
         self.selected_dict.clear();
         self.selected_pack_mode = if !compact_views {
             ViewPackMode::Default
-        } else if selected_rows.saturating_mul(16) < window_rows {
+        } else if selected_rows.saturating_mul(8) < window_rows {
             ViewPackMode::DirectPack
-        } else if selected_rows.saturating_mul(8) >= window_rows {
-            ViewPackMode::ZeroCopy
         } else {
-            ViewPackMode::Default
+            ViewPackMode::ZeroCopy
         };
         if self.repeated() {
             self.ahead.compact();
@@ -3309,6 +4667,222 @@ mod tests {
                 let got = costs.chunk(&rep, &def, row_starts_all, start, open, 4096, &mut got_ends);
                 assert_eq!(got, want, "mode={mode} max_rep={max_rep} max_def={max_def}");
             }
+        }
+    }
+
+    fn extract_bits_scalar(src: u64, mask: u64) -> u64 {
+        let mut out = 0u64;
+        let mut dst = 0u32;
+        for bit in 0..64u32 {
+            if (mask >> bit) & 1 != 0 {
+                if (src >> bit) & 1 != 0 {
+                    out |= 1u64 << dst;
+                }
+                dst += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn extract_bits_matches_scalar() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let edge_masks = [
+            0u64,
+            u64::MAX,
+            1,
+            1u64 << 63,
+            0x5555_5555_5555_5555,
+            0xAAAA_AAAA_AAAA_AAAA,
+            u64::MAX - 1,
+            u64::MAX ^ (1u64 << 63),
+        ];
+        for &m in &edge_masks {
+            for &s in &edge_masks {
+                assert_eq!(extract_bits_portable(s, m), extract_bits_scalar(s, m));
+            }
+        }
+        for _ in 0..2000 {
+            let s: u64 = rng.random();
+            let m: u64 = match rng.random_range(0..5) {
+                0 => rng.random::<u64>() & rng.random::<u64>() & rng.random::<u64>(),
+                1 => rng.random::<u64>() | rng.random::<u64>() | rng.random::<u64>(),
+                _ => rng.random(),
+            };
+            assert_eq!(extract_bits_portable(s, m), extract_bits_scalar(s, m));
+        }
+    }
+
+    #[test]
+    fn project_level_mask_matches_reference() {
+        let mut rng = StdRng::seed_from_u64(1337);
+        let lengths = [0usize, 1, 7, 63, 64, 65, 127, 128, 129, 195];
+        for &len in &lengths {
+            for trial in 0..24 {
+                let bit_off = rng.random_range(0..64usize);
+                let total_bits = bit_off + len;
+                let mut raw_words = vec![0u64; total_bits.div_ceil(64).max(1)];
+                let p_sel = [0.0, 0.05, 0.5, 0.95, 1.0][trial % 5];
+                for i in 0..total_bits {
+                    if rng.random_bool(p_sel) {
+                        raw_words[i >> 6] |= 1u64 << (i & 63);
+                    }
+                }
+                let full = MaskSlice::from_words(&raw_words, total_bits);
+                let lmask = full.subslice(bit_off, len);
+
+                let max_def = rng.random_range(1..=4u8);
+                let slot_def = match trial % 3 {
+                    0 => 0,
+                    1 => max_def,
+                    _ => rng.random_range(0..max_def),
+                };
+                let def: Vec<u8> = (0..len)
+                    .map(|_| match trial % 4 {
+                        0 => max_def,
+                        1 => 0,
+                        _ => rng.random_range(0..=max_def),
+                    })
+                    .collect();
+
+                // Scalar reference in value and slot coordinates.
+                let mut ref_val_bits = Vec::new();
+                let mut ref_slot_valid = Vec::new();
+                for (i, &d) in def.iter().enumerate() {
+                    let sel = lmask.bit(i);
+                    if d == max_def {
+                        ref_val_bits.push(sel);
+                    }
+                    if max_def > slot_def && sel && d >= slot_def {
+                        ref_slot_valid.push(d == max_def);
+                    }
+                }
+                let ref_sel_vals = ref_val_bits.iter().filter(|&&b| b).count();
+                let ref_total_slots = if max_def > slot_def {
+                    ref_slot_valid.len()
+                } else {
+                    ref_sel_vals
+                };
+                let ref_all_valid = if max_def > slot_def {
+                    ref_slot_valid.iter().all(|&v| v)
+                } else {
+                    true
+                };
+
+                // Check both dispatched path (BMI2 on x86_64) and explicit portable path.
+                for use_dispatched in [true, false] {
+                    let mut vm_words = Vec::new();
+                    let mut slot_bits = BitBufferBuilder::new(0);
+                    let proj = if use_dispatched {
+                        project_level_mask_to_values(
+                            &def,
+                            &lmask,
+                            max_def,
+                            slot_def,
+                            &mut vm_words,
+                            &mut slot_bits,
+                        )
+                    } else {
+                        project_level_mask_to_values_with(
+                            &def,
+                            &lmask,
+                            max_def,
+                            slot_def,
+                            &mut vm_words,
+                            &mut slot_bits,
+                            extract_bits_portable,
+                        )
+                    };
+                    assert_eq!(proj.total_vals, ref_val_bits.len());
+                    assert_eq!(proj.sel_vals, ref_sel_vals);
+                    assert_eq!(proj.total_slots, ref_total_slots);
+                    assert_eq!(proj.all_slots_valid, ref_all_valid);
+
+                    let got_vm = MaskSlice::from_words(&vm_words, proj.total_vals);
+                    assert_eq!(got_vm.selected(), ref_sel_vals);
+                    for (vi, &want) in ref_val_bits.iter().enumerate() {
+                        assert_eq!(got_vm.bit(vi), want, "len={len} trial={trial} vi={vi}");
+                    }
+                    if !proj.all_slots_valid {
+                        let sslice = slot_bits.as_slice();
+                        assert_eq!(slot_bits.len(), ref_slot_valid.len());
+                        for (si, &want) in ref_slot_valid.iter().enumerate() {
+                            let got = (sslice[si >> 3] >> (si & 7)) & 1 != 0;
+                            assert_eq!(got, want, "len={len} trial={trial} si={si}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_aligned_level_bytes_and_bit_ops_match_reference() {
+        let mut rng = StdRng::seed_from_u64(99);
+        for len in [0usize, 1, 63, 64, 65, 192, 257] {
+            let mut words = vec![0u64; len.div_ceil(64)];
+            let mut ref_bits = vec![false; len];
+            // Populate via `set_bit_range` and `or_bits_at`.
+            let mut pos = 0usize;
+            while pos < len {
+                let step = rng.random_range(1..=70).min(len - pos);
+                match rng.random_range(0..3) {
+                    0 => {
+                        set_bit_range(&mut words, pos, step);
+                        ref_bits[pos..pos + step].fill(true);
+                    }
+                    1 => {
+                        let cnt = step.min(63);
+                        let raw: u64 = rng.random::<u64>() & ((1u64 << cnt) - 1);
+                        or_bits_at(&mut words, pos, raw, cnt);
+                        for k in 0..cnt {
+                            if (raw >> k) & 1 != 0 {
+                                ref_bits[pos + k] = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                pos += step;
+            }
+            for (i, &want) in ref_bits.iter().enumerate() {
+                let got = (words[i >> 6] >> (i & 63)) & 1 != 0;
+                assert_eq!(got, want, "len={len} i={i}");
+            }
+
+            let src_rep: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(3)).collect();
+            let src_def: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(5)).collect();
+            let expected_rep: Vec<u8> = src_rep
+                .iter()
+                .zip(&ref_bits)
+                .filter_map(|(&v, &b)| b.then_some(v))
+                .collect();
+            let expected_def: Vec<u8> = src_def
+                .iter()
+                .zip(&ref_bits)
+                .filter_map(|(&v, &b)| b.then_some(v))
+                .collect();
+
+            let mut dst_rep = Vec::new();
+            let mut dst_def = Vec::new();
+            compact_aligned_level_bytes(
+                &src_rep,
+                Some(&src_def),
+                &words,
+                expected_rep.len(),
+                &mut dst_rep,
+                &mut dst_def,
+            );
+            assert_eq!(dst_rep, expected_rep);
+            assert_eq!(dst_def, expected_def);
+
+            let mask = MaskSlice::from_words(&words, len);
+            let want_runs = ref_bits
+                .iter()
+                .enumerate()
+                .filter(|&(i, &b)| b && (i == 0 || !ref_bits[i - 1]))
+                .count();
+            assert_eq!(count_mask_runs(&mask), want_runs);
         }
     }
 }

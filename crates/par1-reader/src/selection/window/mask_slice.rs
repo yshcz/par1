@@ -269,6 +269,30 @@ impl<'a> MaskSlice<'a> {
         (self.selected > 0).then_some(self.last_set)
     }
 
+    /// Number of consecutive unselected (`0`) bits starting at `offset` (up to
+    /// `self.len - offset`), stopping at the first non-zero word without
+    /// popcounting the remaining suffix.
+    #[inline]
+    pub(crate) fn leading_zeros_from(&self, offset: usize) -> usize {
+        let start = offset.min(self.len);
+        let rem = self.len - start;
+        if rem == 0 || self.selected == 0 || start > self.last_set {
+            return rem;
+        }
+        if start <= self.first_set {
+            return self.first_set - start;
+        }
+        let mut pos = start;
+        while pos < self.len {
+            let (w, width) = self.word_at(pos);
+            if w != 0 {
+                return (pos - start) + w.trailing_zeros() as usize;
+            }
+            pos += width;
+        }
+        rem
+    }
+
     /// Truncates this slice to `new_len` rows when every bit in
     /// `new_len..self.len` is known to be zero, avoiding a recount.
     #[inline]
@@ -465,5 +489,49 @@ impl Iterator for MaskSliceRuns<'_> {
         }
         self.pos = end;
         Some(start..end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leading_zeros_from_matches_linear_scan() {
+        for &(len, bit_off) in &[
+            (0usize, 0usize),
+            (1, 0),
+            (64, 0),
+            (130, 0),
+            (130, 17),
+            (195, 63),
+        ] {
+            let total = len + bit_off;
+            let mut words = vec![0u64; total.div_ceil(64).max(1)];
+            // Empty mask.
+            let empty = MaskSlice::from_words(&words, total).subslice(bit_off, len);
+            for off in 0..=len + 2 {
+                assert_eq!(empty.leading_zeros_from(off), len.saturating_sub(off));
+            }
+            // Sparse bits across word boundaries.
+            for &pos in &[0usize, 1, 31, 63, 64, 127, 129, 194] {
+                if pos < len {
+                    let idx = bit_off + pos;
+                    words[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+            let mask = MaskSlice::from_words(&words, total).subslice(bit_off, len);
+            for off in 0..=len + 2 {
+                let start = off.min(len);
+                let expected = (start..len)
+                    .position(|i| mask.bit(i))
+                    .unwrap_or(len - start);
+                assert_eq!(
+                    mask.leading_zeros_from(off),
+                    expected,
+                    "len={len} bit_off={bit_off} off={off}"
+                );
+            }
+        }
     }
 }

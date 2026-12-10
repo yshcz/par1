@@ -43,6 +43,7 @@ use super::utf8_run::{INLINE_HIGH_MASK, StagedUtf8, invalid_utf8};
 use super::{
     KEPT_ROOM, MAX_BUILT_BYTES, any_long, fit, page_supply, rows_taken, skip_values, takes_one,
 };
+use crate::selection::MaskSlice;
 
 /// Maximum cumulative unselected bytes a single column may pin across
 /// `ZeroCopy` page buffers within one selective batch (`4 MiB`).
@@ -1271,6 +1272,63 @@ impl ValueDecoder for Views {
             }
         };
         Ok(SelectPage::Handled { consumed_rows })
+    }
+
+    fn select_masked_values<'a>(
+        &mut self,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        page: &PageCtx<'_>,
+        value_mask: &MaskSlice<'_>,
+        slots: Option<&Slots<'_>>,
+        scratch: &mut par1_ir::bitmap::BitBufferBuilder,
+        scratch_keys: &mut Vec<u32>,
+        batch: &mut super::super::value::Batch,
+    ) -> Result<bool> {
+        let sel_vals = value_mask.selected();
+        if sel_vals == 0 {
+            let total_vals = value_mask.len();
+            if total_vals > 0 {
+                self.skip(values, total_vals)?;
+            }
+            if let Some(slots) = slots {
+                self.nulls(slots.len)?;
+                batch.null(slots.len);
+            }
+            return Ok(true);
+        }
+        let out_slots = slots.map_or(sel_vals, |s| s.len);
+        reserve(&mut self.views, out_slots)?;
+        let start = self.views.len();
+        let mut empty_levels = par1_kernel::levels::LevelDecoder::rle(&[], 0)?;
+        let mut tmp_batch = super::super::value::Batch::default();
+        let outcome = self.select_page(
+            values,
+            &mut SelectCtx {
+                nullable: false,
+                levels: &mut empty_levels,
+                page,
+                sel: value_mask,
+                scratch,
+                scratch_keys,
+                batch: &mut tmp_batch,
+            },
+        )?;
+        let SelectPage::Handled { consumed_rows } = outcome else {
+            return Ok(false);
+        };
+        if consumed_rows < value_mask.len() {
+            return Err(ParquetError::General(
+                "nested byte-view batch exceeded 2 GiB buffer limit during selective decode"
+                    .to_string(),
+            ));
+        }
+        if let Some(slots) = slots {
+            self.spread(start, slots, sel_vals)?;
+            batch.bits(slots.bits, slots.len, slots.valid);
+        } else {
+            batch.valid(sel_vals);
+        }
+        Ok(true)
     }
 
     fn supports_dict_select(&self) -> bool {

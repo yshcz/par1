@@ -1471,6 +1471,19 @@ impl DynValueDecoder for DictFamily {
         Ok(outcome)
     }
 
+    fn select_masked_values(
+        &mut self,
+        _values: &mut dyn Any,
+        _page: &PageCtx<'_>,
+        _value_mask: &crate::selection::MaskSlice<'_>,
+        _slots: Option<&Slots<'_>>,
+        _scratch: &mut par1_ir::bitmap::BitBufferBuilder,
+        _scratch_keys: &mut Vec<u32>,
+        _batch: &mut super::value::Batch,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
         self.finish_ir(len, nulls)
     }
