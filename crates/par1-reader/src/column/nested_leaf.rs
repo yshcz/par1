@@ -1623,6 +1623,7 @@ impl NestedLeaf {
                             dictionary,
                             batch,
                             prefer_cached,
+                            true,
                         )?;
                         family.reserve(take)?;
                         batch.reserve(take)?;
@@ -2476,7 +2477,14 @@ impl NestedLeaf {
                             selected_dict.push_valid(take);
                         }
                         LeafValues::Materialized(values) => {
-                            selected_dict.flush(family.as_mut(), pages, dictionary, batch, true)?;
+                            selected_dict.flush(
+                                family.as_mut(),
+                                pages,
+                                dictionary,
+                                batch,
+                                true,
+                                false,
+                            )?;
                             family.reserve(take)?;
                             batch.reserve(take)?;
                             let ctx = PageCtx {
@@ -2701,6 +2709,7 @@ fn take_values(
                 sink.dictionary,
                 sink.batch,
                 sink.prefer_cached,
+                true,
             )?;
             sink.family.reserve(slots)?;
             sink.batch.reserve(slots)?;
@@ -2849,12 +2858,14 @@ impl NestedLeafDecode for NestedLeaf {
     }
 
     fn finish_selected(&mut self, out: &mut LeafBatch) -> Result<()> {
+        let retain_cursor = self.rows_left > 0;
         self.selected_dict.flush(
             self.family.as_mut(),
             &mut self.pages,
             &mut self.dictionary,
             &mut self.batch,
             !self.selected_compact_views,
+            retain_cursor,
         )?;
         self.last_read = (self.selected.len, self.selected.at_max);
         let (len, nulls) = self.batch.take_ir();
@@ -2951,6 +2962,7 @@ impl NestedLeafDecode for NestedLeaf {
             &mut self.dictionary,
             &mut self.batch,
             true,
+            false,
         )?;
         self.last_read = (levels, at_max);
         let (len, nulls) = self.batch.take_ir();

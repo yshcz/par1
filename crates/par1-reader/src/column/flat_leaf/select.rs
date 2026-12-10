@@ -681,6 +681,7 @@ impl FlatLeaf {
                     &mut self.dictionary,
                     &mut self.batch,
                     !compact_views,
+                    true,
                 )?;
                 if is_decompressing
                     && self.read_selected_stream_page(
@@ -779,6 +780,7 @@ impl FlatLeaf {
                     &mut self.dictionary,
                     &mut self.batch,
                     !compact_views,
+                    true,
                 )?;
                 if self.can_stream_plain_direct_pack(&header, &demand, compact_views)
                     && self.open_plain_stream(header.clone())?
@@ -794,6 +796,7 @@ impl FlatLeaf {
                     &mut self.dictionary,
                     &mut self.batch,
                     !compact_views,
+                    true,
                 )?;
                 let page_rows = self.page.as_ref().expect("materialized above").rows_left();
                 let span = page_rows.min(total - consumed);
@@ -1024,12 +1027,14 @@ impl FlatLeaf {
             }
         }
 
+        let retain_cursor = self.rows_left > 0;
         pending_dict.flush(
             self.values.as_mut(),
             &mut self.pages,
             &mut self.dictionary,
             &mut self.batch,
             !compact_views,
+            retain_cursor,
         )?;
         if consumed == 0 && total > 0 {
             return Err(ParquetError::General(format!(

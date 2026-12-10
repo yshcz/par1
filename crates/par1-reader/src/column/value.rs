@@ -21,8 +21,17 @@ use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
 
 use super::flat_leaf::{DictEvalState, DictSelectCtx};
-use super::page::{DataHeader, DictionaryHeader, Page, PageBuffer, Pages};
+use super::page::{DataHeader, DecompressingPage, DictionaryHeader, Page, PageBuffer, Pages};
 use crate::selection::MaskSlice;
+
+/// Partially or fully decompressed dictionary page retained across batches
+/// after a sparse dictionary resolution so subsequent batches (or a transition
+/// to full dictionary decoding) finish or reuse it without decompressing the
+/// dictionary page a second time.
+pub(super) enum SparseDictCursor {
+    Stream(Box<DecompressingPage>),
+    Full(PageBuffer),
+}
 
 /// Minimum dictionary entry count to consider deferred sparse dictionary
 /// resolution on selective reads (tiny dictionaries are cheap to decode whole).
@@ -98,6 +107,7 @@ impl PendingSparseDict {
         dictionary: &mut Dictionary,
         batch: &mut Batch,
         prefer_cached: bool,
+        retain_cursor: bool,
     ) -> Result<()> {
         if self.slots == 0 {
             return Ok(());
@@ -125,7 +135,14 @@ impl PendingSparseDict {
                         "sparse dictionary flush without pending dictionary header".to_string(),
                     )
                 })?;
-                family.resolve_sparse_dict(pages, dict_hdr, &self.keys, slots, slots_val)?;
+                let mut cursor_slot = None;
+                let cursor_out = retain_cursor.then_some(&mut cursor_slot);
+                family.resolve_sparse_dict(
+                    pages, dict_hdr, &self.keys, slots, slots_val, cursor_out,
+                )?;
+                if let Some(cursor) = cursor_slot {
+                    dictionary.sparse_cursor = Some(cursor);
+                }
                 dictionary.sparse_resolved = true;
             }
             if self.all_valid {
@@ -341,6 +358,9 @@ pub(super) struct Dictionary {
     /// dictionary page for this chunk, so a second batch materializes and
     /// caches `decoded` instead of re-decompressing the dictionary.
     pub(super) sparse_resolved: bool,
+    /// Resumable partially or fully decompressed dictionary page retained after
+    /// an earlier sparse resolution when more rows remain in the chunk.
+    pub(super) sparse_cursor: Option<SparseDictCursor>,
 }
 
 impl Dictionary {
@@ -352,6 +372,7 @@ impl Dictionary {
             eval: None,
             eval_disabled: false,
             sparse_resolved: false,
+            sparse_cursor: None,
         }
     }
 
@@ -462,7 +483,19 @@ impl<'c> DictionaryCtx<'c> {
                 )));
             }
         }
-        let body = self.pages.body(&header.body)?;
+        let body = if let Some(cursor) = self.dictionary.sparse_cursor.take() {
+            match cursor {
+                SparseDictCursor::Full(buf) => buf,
+                SparseDictCursor::Stream(mut dp) => {
+                    if !dp.is_done() {
+                        self.pages.finish_decompressing(&mut dp)?;
+                    }
+                    dp.into_page_buffer()?
+                }
+            }
+        } else {
+            self.pages.body(&header.body)?
+        };
         let len = header.num_values as usize;
         let dict = Arc::new(decode(&body, len)?);
         self.dictionary.decoded = Some(Arc::clone(&dict) as Arc<dyn Any + Send + Sync>);
@@ -907,6 +940,7 @@ pub(super) trait ValueDecoder: Send + 'static {
         _keys: &[u32],
         _slots: usize,
         _slots_validity: Option<&[u8]>,
+        _cursor_out: Option<&mut Option<SparseDictCursor>>,
     ) -> Result<()> {
         unreachable!("resolve_sparse_dict called when supports_sparse_dict is false")
     }
@@ -992,6 +1026,7 @@ pub(super) trait DynValueDecoder: Send + 'static {
         keys: &[u32],
         slots: usize,
         slots_validity: Option<&[u8]>,
+        cursor_out: Option<&mut Option<SparseDictCursor>>,
     ) -> Result<()>;
     fn gather_sparse_dict_cached(
         &mut self,
@@ -1127,8 +1162,17 @@ impl<F: ValueDecoder> DynValueDecoder for F {
         keys: &[u32],
         slots: usize,
         slots_validity: Option<&[u8]>,
+        cursor_out: Option<&mut Option<SparseDictCursor>>,
     ) -> Result<()> {
-        ValueDecoder::resolve_sparse_dict(self, pages, dict_header, keys, slots, slots_validity)
+        ValueDecoder::resolve_sparse_dict(
+            self,
+            pages,
+            dict_header,
+            keys,
+            slots,
+            slots_validity,
+            cursor_out,
+        )
     }
 
     fn gather_sparse_dict_cached(
