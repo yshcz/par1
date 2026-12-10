@@ -283,8 +283,13 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     let state = filtered.dictionary.eval.as_ref().unwrap();
     assert!(state.body.is_none(), "ordinary decode must take the body");
     assert_eq!(state.body_bytes, 0);
-    // `FixedDict` copies the entries, so the body goes back to the pool
+    // On little-endian aligned dictionaries, `FixedDict` borrows `body`
+    // zero-copy instead of copying and recycling it; on big-endian it copies
+    // the entries and returns `body` to the pool.
+    #[cfg(not(target_endian = "little"))]
     assert!(filtered.pages.kept_capacity() >= dict_body.len());
+    #[cfg(target_endian = "little")]
+    let _ = dict_body;
 
     // With room for a second filter, gather matching rows while evaluating
     // the new static mask on the rest of the page.

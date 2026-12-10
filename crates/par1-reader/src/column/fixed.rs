@@ -1451,10 +1451,43 @@ impl<T: DecimalNative + Scalar> Plain for ByteDecimal<T> {
     }
 }
 
+/// Backing storage for a decoded [`FixedDict`].
+///
+/// Aligned little-endian `PLAIN` dictionaries of [`Native`] primitives borrow
+/// the pooled [`PageBuffer`] directly with zero allocation and zero copy;
+/// unaligned pages or converting codecs fall back to an owned `Vec<T>`.
+enum FixedDictValues<T> {
+    Owned(Vec<T>),
+    Borrowed { buf: PageBuffer, len: usize },
+}
+
+impl<T: Scalar> FixedDictValues<T> {
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Borrowed { buf, len } => {
+                if *len == 0 {
+                    return &[];
+                }
+                let byte_len = *len * size_of::<T>();
+                // SAFETY: `FixedDictValues::Borrowed` is only constructed on
+                // little-endian targets when `buf.as_slice()[..byte_len]` is
+                // aligned to `align_of::<T>()` and has exact byte length
+                // `len * size_of::<T>()`, and `T: Scalar` has no padding or
+                // invalid bit patterns.
+                let (head, slice, tail) = unsafe { buf.as_slice()[..byte_len].align_to::<T>() };
+                debug_assert!(head.is_empty() && tail.is_empty() && slice.len() == *len);
+                slice
+            }
+        }
+    }
+}
+
 /// The decoded dictionary page of a [`Fixed`] family: its values, and the
 /// entries a read must not return.
 pub(super) struct FixedDict<T> {
-    values: Vec<T>,
+    values: FixedDictValues<T>,
     lossy: Option<Lossy>,
 }
 
@@ -1554,6 +1587,31 @@ impl<K: Plain> Fixed<K> {
             FixedBatch::ZeroCopy { .. } => panic!("expected Owned batch"),
         }
     }
+    fn decode_fixed_dict(&self, page: &PageBuffer, n: usize) -> Result<FixedDict<K::T>> {
+        #[cfg(target_endian = "little")]
+        if K::ZERO_COPY_PLAIN
+            && let Some(byte_len) = n.checked_mul(size_of::<K::T>())
+        {
+            let raw = page.as_slice();
+            if raw.len() >= byte_len
+                && (n == 0 || (raw.as_ptr() as usize).is_multiple_of(align_of::<K::T>()))
+            {
+                return Ok(FixedDict {
+                    values: FixedDictValues::Borrowed {
+                        buf: page.clone(),
+                        len: n,
+                    },
+                    lossy: None,
+                });
+            }
+        }
+        let mut values = Vec::new();
+        let lossy = self.kind.decode_dictionary(page, n, &mut values)?;
+        Ok(FixedDict {
+            values: FixedDictValues::Owned(values),
+            lossy,
+        })
+    }
 }
 
 impl<K: Plain> ValueDecoder for Fixed<K> {
@@ -1568,9 +1626,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         dictionary: DictionaryCtx<'_>,
     ) -> Option<Result<Self::Encoded<'a>>> {
         indices(encoding, section, dictionary, |page, n| {
-            let mut values = Vec::new();
-            let lossy = self.kind.decode_dictionary(page, n, &mut values)?;
-            Ok(FixedDict { values, lossy })
+            self.decode_fixed_dict(page, n)
         })
     }
 
@@ -1637,7 +1693,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                     lossy.check_next(indices, n, &mut self.scratch.indices)?;
                 }
                 let out = self.batch.ensure_owned(&mut self.pending_reserve, n)?;
-                decode_dict(indices, &dict.values, n, out)?;
+                decode_dict(indices, dict.values.as_slice(), n, out)?;
             }
             Values::Other(d) => {
                 let out = self.batch.ensure_owned(&mut self.pending_reserve, n)?;
@@ -1666,7 +1722,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                 if let Some(lossy) = &dict.lossy {
                     lossy.check_next(indices, validity.valid_count(), &mut self.scratch.indices)?;
                 }
-                decode_dict_spaced(indices, &dict.values, &validity, out)?;
+                decode_dict_spaced(indices, dict.values.as_slice(), &validity, out)?;
             }
             Values::Other(d) => {
                 let start = out.len();
@@ -1823,21 +1879,19 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         if keys.is_empty() {
             return self.nulls(slots);
         }
-        let dict = DictionaryCtx::new(dictionary, pages).get(|page, n| {
-            let mut values = Vec::new();
-            let lossy = self.kind.decode_dictionary(page, n, &mut values)?;
-            Ok(FixedDict { values, lossy })
-        })?;
+        let dict =
+            DictionaryCtx::new(dictionary, pages).get(|page, n| self.decode_fixed_dict(page, n))?;
         if let Some(lossy) = &dict.lossy {
             lossy.check(keys)?;
         }
+        let dict_slice = dict.values.as_slice();
         let out = self.batch.ensure_owned(&mut self.pending_reserve, slots)?;
         let start = out.len();
         for &k in keys {
-            let &v = dict.values.get(k as usize).ok_or_else(|| {
+            let &v = dict_slice.get(k as usize).ok_or_else(|| {
                 ParquetError::General(format!(
                     "dictionary index {k} out of range for dictionary of {} entries",
-                    dict.values.len()
+                    dict_slice.len()
                 ))
             })?;
             out.push(v);
@@ -1957,7 +2011,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                 Ok(SelectPage::Handled { consumed_rows })
             }
             Values::Encoded(Indices { indices, dict }) => {
-                let dict_values = &dict.values;
+                let dict_values = dict.values.as_slice();
                 let out = self
                     .batch
                     .ensure_owned(&mut self.pending_reserve, ctx.sel.selected())?;
@@ -3762,6 +3816,42 @@ mod tests {
                 assert_eq!(b_fixed.owned_values()[out_i].to_bits(), want.to_bits());
             }
         }
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn fixed_dict_borrows_aligned_page_buffer_and_falls_back_when_unaligned() {
+        let vals: Vec<f64> = (0..128).map(|i| (i as f64) * 1.5 - 32.0).collect();
+        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let aligned_page = PageBuffer::from_vec(raw.clone());
+        let fixed = Fixed::new(Native::<f64>::new(), ColumnData::Float64);
+
+        // Aligned little-endian page borrows `PageBuffer` zero-copy.
+        let borrowed = fixed.decode_fixed_dict(&aligned_page, vals.len()).unwrap();
+        assert!(matches!(borrowed.values, FixedDictValues::Borrowed { .. }));
+        assert_eq!(
+            borrowed.values.as_slice().as_ptr().cast::<u8>(),
+            aligned_page.as_slice().as_ptr()
+        );
+        assert_eq!(borrowed.values.as_slice(), vals.as_slice());
+
+        // Unaligned byte offset falls back safely to owned decoding.
+        let mut padded = vec![0xAAu8; 1];
+        padded.extend_from_slice(&raw);
+        let unaligned_bytes = ::bytes::Bytes::from(padded).slice(1..);
+        let unaligned_page = PageBuffer::borrowed(unaligned_bytes);
+        let owned = fixed
+            .decode_fixed_dict(&unaligned_page, vals.len())
+            .unwrap();
+        assert!(matches!(owned.values, FixedDictValues::Owned(_)));
+        assert_eq!(owned.values.as_slice(), vals.as_slice());
+
+        // Truncated dictionary page still returns EOF.
+        let short_page = PageBuffer::from_vec(raw[..raw.len() - 4].to_vec());
+        assert!(matches!(
+            fixed.decode_fixed_dict(&short_page, vals.len()),
+            Err(ParquetError::EOF(_))
+        ));
     }
 
     #[cfg(target_endian = "little")]

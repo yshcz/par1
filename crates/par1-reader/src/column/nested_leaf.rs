@@ -347,6 +347,8 @@ pub(super) trait NestedLeafDecode: Send {
     fn compact_ahead(&mut self);
     /// Whether this leaf has lists above it (`max_rep > 0`).
     fn is_repeated(&self) -> bool;
+    /// Whether this leaf is backed by sparse `OffsetIndex`-selected pages.
+    fn is_sparse(&self) -> bool;
     /// The rows whole in the buffer.
     fn ready(&self) -> usize;
     /// The estimated bytes held ahead: of the levels decoded ahead, and the
@@ -2890,6 +2892,10 @@ impl NestedLeafDecode for NestedLeaf {
 
     fn is_repeated(&self) -> bool {
         self.repeated()
+    }
+
+    fn is_sparse(&self) -> bool {
+        self.pages.is_sparse()
     }
 
     fn ready(&self) -> usize {

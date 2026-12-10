@@ -838,6 +838,11 @@ impl NestedLeafDecoder {
         self.inner.is_repeated()
     }
 
+    /// Whether this leaf is backed by sparse `OffsetIndex`-selected pages.
+    pub(crate) fn is_sparse(&self) -> bool {
+        self.inner.is_sparse()
+    }
+
     /// The rows whose levels are whole ahead.
     pub(crate) fn ready(&self) -> usize {
         self.inner.ready()

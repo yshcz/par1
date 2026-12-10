@@ -56,22 +56,22 @@ pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) ->
                 pack_selected_bits(bits.iter_padded(), sel)?.into_vec(),
             ))
         }
-        C::Int8(v) => compact!(Int8, &v),
-        C::Int16(v) => compact!(Int16, &v),
-        C::Int32(v) => compact!(Int32, &v),
-        C::Int64(v) => compact!(Int64, &v),
-        C::UInt8(v) => compact!(UInt8, &v),
-        C::UInt16(v) => compact!(UInt16, &v),
-        C::UInt32(v) => compact!(UInt32, &v),
-        C::UInt64(v) => compact!(UInt64, &v),
-        C::Float16(v) => compact!(Float16, &v),
-        C::Float32(v) => compact!(Float32, &v),
-        C::Float64(v) => compact!(Float64, &v),
-        C::Decimal128(v) => compact!(Decimal128, &v),
-        C::Decimal256(v) => compact!(Decimal256, &v),
-        C::YearMonth(v) => compact!(YearMonth, &v),
-        C::DayTime(v) => compact!(DayTime, &v),
-        C::MonthDayNano(v) => compact!(MonthDayNano, &v),
+        C::Int8(v) => compact!(Int8, v),
+        C::Int16(v) => compact!(Int16, v),
+        C::Int32(v) => compact!(Int32, v),
+        C::Int64(v) => compact!(Int64, v),
+        C::UInt8(v) => compact!(UInt8, v),
+        C::UInt16(v) => compact!(UInt16, v),
+        C::UInt32(v) => compact!(UInt32, v),
+        C::UInt64(v) => compact!(UInt64, v),
+        C::Float16(v) => compact!(Float16, v),
+        C::Float32(v) => compact!(Float32, v),
+        C::Float64(v) => compact!(Float64, v),
+        C::Decimal128(v) => compact!(Decimal128, v),
+        C::Decimal256(v) => compact!(Decimal256, v),
+        C::YearMonth(v) => compact!(YearMonth, v),
+        C::DayTime(v) => compact!(DayTime, v),
+        C::MonthDayNano(v) => compact!(MonthDayNano, v),
         C::FixedSizeBinary { width, values } => {
             let count = sel
                 .selected_count()
@@ -110,7 +110,7 @@ pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) ->
             }
         },
         C::View { views, buffers } => C::View {
-            views: compact_lanes(&views, offset..end, sel)?,
+            views: compact_lanes(views, offset..end, sel)?,
             buffers,
         },
         C::Struct(children) => {
@@ -214,13 +214,13 @@ fn reserve_compact<T>(out: &mut Vec<T>, len: usize) -> Result<()> {
     })
 }
 
-fn compact_lanes<T: Scalar>(
-    values: &Values<T>,
-    window: std::ops::Range<usize>,
-    sel: &WindowSelection,
-) -> Result<Values<T>> {
-    let mut out = Vec::new();
-    reserve_compact(&mut out, sel.selected_count())?;
+/// Maximum owned buffer capacity compacted in-place when `< 25%` of entries
+/// survive; larger overly-sparse buffers copy into a tight `Vec` to avoid
+/// pinning dead memory in output batches.
+const INPLACE_SHRINK_BYTES: usize = 512 * 1024;
+
+#[inline]
+fn copy_selected_lanes<T: Scalar>(src: &[T], sel: &WindowSelection, out: &mut Vec<T>) {
     #[cfg(target_endian = "little")]
     let mask = sel.as_mask_slice().expect("scattered selection");
     #[cfg(target_endian = "little")]
@@ -229,9 +229,74 @@ fn compact_lanes<T: Scalar>(
     let bitmap = sel.to_mask();
     #[cfg(not(target_endian = "little"))]
     let chunks = par1_ir::bit::BitChunks::new(bitmap.mask().bytes(), 0, bitmap.len());
-    compact_copy_into(
+    compact_copy_into(src, &chunks, out);
+}
+
+fn compact_lanes<T: Scalar>(
+    values: Values<T>,
+    window: std::ops::Range<usize>,
+    sel: &WindowSelection,
+) -> Result<Values<T>> {
+    let selected = sel.selected_count();
+    if let Values::Owned(mut vec) = values {
+        if window.start > window.end || window.end > vec.len() {
+            return Err(invalid_layout());
+        }
+        let cap_bytes = vec.capacity().saturating_mul(size_of::<T>());
+        if cap_bytes <= INPLACE_SHRINK_BYTES || selected.saturating_mul(4) >= vec.capacity() {
+            if sel.avg_run_len() < 8.0 {
+                #[cfg(target_endian = "little")]
+                let mask = sel.as_mask_slice().expect("scattered selection");
+                #[cfg(target_endian = "little")]
+                let chunks = mask.bit_chunks();
+                #[cfg(not(target_endian = "little"))]
+                let bitmap = sel.to_mask();
+                #[cfg(not(target_endian = "little"))]
+                let chunks = par1_ir::bit::BitChunks::new(bitmap.mask().bytes(), 0, bitmap.len());
+                let mut dst = 0usize;
+                let mut base = window.start;
+                for mut bits in chunks.iter_padded() {
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        vec[dst] = vec[base + tz];
+                        dst += 1;
+                    }
+                    base += 64;
+                }
+                debug_assert_eq!(dst, selected);
+                vec.truncate(dst);
+            } else {
+                let mut dst = 0usize;
+                for run in sel.iter_runs() {
+                    let src_start = window.start + run.start;
+                    let src_end = window.start + run.end;
+                    let rlen = src_end - src_start;
+                    if dst != src_start {
+                        if rlen == 1 {
+                            vec[dst] = vec[src_start];
+                        } else {
+                            vec.copy_within(src_start..src_end, dst);
+                        }
+                    }
+                    dst += rlen;
+                }
+                debug_assert_eq!(dst, selected);
+                vec.truncate(dst);
+            }
+            return Ok(Values::Owned(vec));
+        }
+        let mut out = Vec::new();
+        reserve_compact(&mut out, selected)?;
+        copy_selected_lanes(&vec[window], sel, &mut out);
+        return Ok(Values::Owned(out));
+    }
+
+    let mut out = Vec::new();
+    reserve_compact(&mut out, selected)?;
+    copy_selected_lanes(
         values.as_slice()?.get(window).ok_or_else(invalid_layout)?,
-        &chunks,
+        sel,
         &mut out,
     );
     Ok(Values::Owned(out))

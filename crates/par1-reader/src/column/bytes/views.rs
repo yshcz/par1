@@ -573,7 +573,13 @@ impl Views {
         let len = packed.len();
         let cap = packed.capacity();
         if cap.saturating_sub(len) > len.saturating_add(KEPT_ROOM) {
-            let mut exact = Vec::with_capacity(len);
+            let max_cap = len.saturating_add(KEPT_ROOM);
+            let mut exact = self
+                .pool
+                .as_ref()
+                .and_then(|pool| pool.acquire_within(len, max_cap))
+                .unwrap_or_else(|| Vec::with_capacity(len));
+            exact.clear();
             exact.extend_from_slice(&packed);
             if let Some(pool) = self.pool.as_ref()
                 && cap >= 4096
