@@ -983,3 +983,83 @@ fn fixed_stride_long_blocks_match_view_of_and_validate_utf8() {
         }
     }
 }
+
+#[test]
+fn fused_ascii_check_catches_non_ascii_at_every_offset_in_blocks_and_chunks() {
+    // 1. `long_blocks` (width 36 UUID-like): valid UTF-8 and invalid UTF-8 at
+    //    every byte position 0..36 inside the 2nd EQUAL_BLOCK.
+    let base_vals: Vec<Vec<u8>> = (0..EQUAL_BLOCK * 2)
+        .map(|i| vec![b'a' + (i % 26) as u8; 36])
+        .collect();
+    for bad_off in 0..36usize {
+        let mut vals = base_vals.clone();
+        vals[EQUAL_BLOCK + 5][bad_off] = 0x80; // lone continuation byte
+        let page = page_of(&vals);
+        let mut views = Vec::new();
+        assert!(
+            decode_views_long(&page, vals.len(), true, 0, 0, &mut views).is_err(),
+            "long_blocks failed to reject invalid UTF-8 at offset {bad_off}"
+        );
+        assert!(
+            decode_views_available(&page, vals.len(), true, 0, 0, &mut views).is_err(),
+            "decode_views_available failed to reject invalid UTF-8 at offset {bad_off}"
+        );
+        // Binary mode must still accept the same bytes.
+        assert!(decode_views_long(&page, vals.len(), false, 0, 0, &mut views).is_ok());
+    }
+    // Valid multi-byte UTF-8 inside `long_blocks` must succeed.
+    let mut valid_utf8_long = base_vals;
+    valid_utf8_long[EQUAL_BLOCK + 3][10] = 0xC3;
+    valid_utf8_long[EQUAL_BLOCK + 3][11] = 0xA9; // 'é'
+    let page = page_of(&valid_utf8_long);
+    let mut views = Vec::new();
+    assert!(decode_views_long(&page, valid_utf8_long.len(), true, 0, 0, &mut views).is_ok());
+
+    // 2. `inline_blocks` (width 8): invalid UTF-8 at every byte offset 0..8
+    //    must be rejected; valid UTF-8 accepted.
+    let inline_base: Vec<Vec<u8>> = (0..EQUAL_BLOCK + 16)
+        .map(|_| b"abcdefgh".to_vec())
+        .collect();
+    for bad_off in 0..8usize {
+        let mut vals = inline_base.clone();
+        vals[19][bad_off] = 0xFF;
+        let page = page_of(&vals);
+        let mut views = Vec::new();
+        assert!(
+            decode_views_long(&page, vals.len(), true, 0, 0, &mut views).is_err(),
+            "inline_blocks failed to reject invalid UTF-8 at offset {bad_off}"
+        );
+    }
+    let mut valid_inline = inline_base;
+    valid_inline[19][6] = 0xC3;
+    valid_inline[19][7] = 0xA9;
+    let page = page_of(&valid_inline);
+    let mut views = Vec::new();
+    assert!(decode_views_long(&page, valid_inline.len(), true, 0, 0, &mut views).is_ok());
+
+    // 3. Inline-only variable-length UTF8_CHUNK (no `inline_blocks` / `long_blocks`
+    //    prefix): pure ASCII skips full UTF-8 scan; a single invalid byte in
+    //    any length 1..=12 must be rejected, and valid multi-byte UTF-8 accepted.
+    let short_vals: Vec<Vec<u8>> = (0..UTF8_CHUNK + 30)
+        .map(|i| vec![b'a' + (i % 26) as u8; (i % 12) + 1])
+        .collect();
+    let ascii_page = page_of(&short_vals);
+    let mut views = Vec::new();
+    assert!(decode_views_long(&ascii_page, short_vals.len(), true, 0, 0, &mut views).is_ok());
+
+    for bad_idx in [0usize, 11, UTF8_CHUNK - 1, UTF8_CHUNK, UTF8_CHUNK + 29] {
+        let mut bad_vals = short_vals.clone();
+        let last = bad_vals[bad_idx].len() - 1;
+        bad_vals[bad_idx][last] = 0xFE;
+        let page = page_of(&bad_vals);
+        let mut v = Vec::new();
+        assert!(
+            decode_views_long(&page, bad_vals.len(), true, 0, 0, &mut v).is_err(),
+            "inline chunk failed to reject invalid UTF-8 at index {bad_idx}"
+        );
+        assert!(
+            decode_views_available(&page, bad_vals.len(), true, 0, 0, &mut v).is_err(),
+            "available inline chunk failed to reject invalid UTF-8 at index {bad_idx}"
+        );
+    }
+}
