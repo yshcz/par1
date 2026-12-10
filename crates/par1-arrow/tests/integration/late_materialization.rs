@@ -1608,11 +1608,6 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
             let oi = index.offset_index(0, leaf).unwrap();
             let pages = &oi.page_locations;
             boundaries.push(pages[1].first_row_index);
-            // Sequential V1 List skips may need to decode repetition levels.
-            // Struct and V2 List can skip using their page headers alone.
-            if leaf == 3 && version == WriterVersion::PARQUET_1_0 {
-                continue;
-            }
             let corrupt_loc = pages
                 .windows(2)
                 .find(|pair| pair[0].first_row_index >= 16 && pair[1].first_row_index <= 48)
@@ -1678,15 +1673,26 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
             }
         }
 
-        let mut wrong_rows = (*index.offset_index(0, 3).unwrap()).clone();
-        let actual_start = wrong_rows.page_locations[1].first_row_index;
+        let actual_start = index.offset_index(0, 3).unwrap().page_locations[1].first_row_index;
         assert!(actual_start > 1);
-        wrong_rows.page_locations[1].first_row_index -= 1;
-        let wrong_index = meta.clone().with_page_index(Arc::new(OverridePageIndex {
-            inner: Arc::clone(index),
-            override_offset: HashMap::from([((0, 3), Arc::new(wrong_rows))]),
-        }));
-        let got = FileDecoderBuilder::new(wrong_index)
+        let probe_meta = if version == WriterVersion::PARQUET_2_0 {
+            // Data Page v2 headers carry authoritative `num_rows`, so a shifted
+            // monotonic `OffsetIndex` must not misalign contiguous reads.
+            let mut wrong_rows = (*index.offset_index(0, 3).unwrap()).clone();
+            wrong_rows.page_locations[1].first_row_index -= 1;
+            meta.clone().with_page_index(Arc::new(OverridePageIndex {
+                inner: Arc::clone(index),
+                override_offset: HashMap::from([((0, 3), Arc::new(wrong_rows))]),
+            }))
+        } else {
+            // Data Page v1 headers lack `num_rows`, so contiguous skipping
+            // trusts a validated `OffsetIndex`; callers recover from a broken
+            // index by opening with `PageIndexPolicy::Skip`.
+            let mut skip_index = OpenConfig::default();
+            skip_index.page_index = PageIndexPolicy::Skip;
+            ReaderMetadata::open(&clean, skip_index).unwrap()
+        };
+        let got = FileDecoderBuilder::new(probe_meta)
             .with_filter(Filter::Column {
                 target: ColumnTarget::Name("k".into()),
                 predicate: ColumnPredicate::Eq(ScalarValue::Int32(actual_start as i32)),
@@ -1704,7 +1710,7 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
         assert_batches_eq_exact(
             &got,
             &[batch.slice(actual_start as usize, 1)],
-            "monotonic but incorrect List index must not affect row alignment",
+            &format!("{version:?}: row alignment must match expected row"),
         );
 
         for truncated in [false, true] {

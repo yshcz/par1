@@ -29,6 +29,8 @@ use par1_format::page_header::{
 };
 use par1_format::types::CompressionCodec;
 
+use crate::metadata::validate::ValidatedOffsetIndex;
+
 pub(super) use decompressing::DecompressingPage;
 use pool::LocalPageCache;
 pub(crate) use pool::PagePool;
@@ -269,6 +271,11 @@ pub(super) struct Pages {
     /// leaf and its enclosing `OutputOnly` nested leaf (`None` for all other
     /// leaves).
     shared_pages: Option<(Arc<SharedPageCache>, usize)>,
+    /// Optional validated `OffsetIndex` attached to a contiguous chunk so
+    /// whole-page row bounds are known without decoding skipped V1 pages.
+    offset_index: Option<ValidatedOffsetIndex>,
+    /// Next expected data page ordinal in `offset_index` for contiguous reads.
+    data_page_ordinal: usize,
     /// Pages decompressed via `Decompressor` since the last [`Self::take_metrics`].
     pages_decompressed: u64,
     /// Data pages completely skipped since the last [`Self::take_metrics`].
@@ -546,6 +553,8 @@ impl Pages {
             pool: None,
             local_cache: LocalPageCache::default(),
             shared_pages: None,
+            offset_index: None,
+            data_page_ordinal: 0,
             pages_decompressed: 0,
             pages_skipped: 0,
         }
@@ -560,6 +569,13 @@ impl Pages {
     /// Attaches a row-group-scoped [`SharedPageCache`] for physical `leaf`.
     pub(super) fn with_shared_pages(mut self, cache: Arc<SharedPageCache>, leaf: usize) -> Self {
         self.shared_pages = Some((cache, leaf));
+        self
+    }
+
+    /// Attaches a validated `OffsetIndex` so contiguous chunks know per-page
+    /// row counts for whole-page skipping.
+    pub(super) fn with_offset_index(mut self, offset_index: ValidatedOffsetIndex) -> Self {
+        self.offset_index = Some(offset_index);
         self
     }
 
@@ -630,6 +646,27 @@ impl Pages {
         self
     }
 
+    /// Matches a contiguous data page at `header_offset` against the attached
+    /// `OffsetIndex` to supply validated per-page row bounds.
+    fn match_contiguous_location(
+        offset_index: Option<&ValidatedOffsetIndex>,
+        ordinal: &mut usize,
+        header_offset: u64,
+    ) -> Option<PageLocationMeta> {
+        let oi = offset_index?;
+        let idx = *ordinal;
+        let page = oi.pages.get(idx)?;
+        if page.offset != header_offset {
+            return None;
+        }
+        *ordinal = idx + 1;
+        Some(PageLocationMeta {
+            page_ordinal: idx as u32,
+            first_row_index: page.first_row_index as u64,
+            row_count: page.row_count as u64,
+        })
+    }
+
     /// The header of the next dictionary or data page, or `None` once this
     /// source is exhausted.
     pub(super) fn next(&mut self) -> Result<Option<Page>> {
@@ -695,26 +732,36 @@ impl Pages {
                     PageKind::DataPage(d) => {
                         self.data_seen = true;
                         let rows = claim_values(values_left, d.num_values);
+                        let location = Self::match_contiguous_location(
+                            self.offset_index.as_ref(),
+                            &mut self.data_page_ordinal,
+                            header_offset,
+                        );
                         let data = data_header_from(
                             &header,
                             chunk.slice(start..end),
                             header_offset,
                             rows,
                             self.v2_always_compressed,
-                            None,
+                            location,
                         )?;
                         return Ok(Some(Page::Data(data)));
                     }
                     PageKind::DataPageV2(d) => {
                         self.data_seen = true;
                         let rows = claim_values(values_left, d.num_values);
+                        let location = Self::match_contiguous_location(
+                            self.offset_index.as_ref(),
+                            &mut self.data_page_ordinal,
+                            header_offset,
+                        );
                         let data = data_header_from(
                             &header,
                             chunk.slice(start..end),
                             header_offset,
                             rows,
                             self.v2_always_compressed,
-                            None,
+                            location,
                         )?;
                         return Ok(Some(Page::Data(data)));
                     }

@@ -172,6 +172,9 @@ pub(crate) struct ChunkOptions {
     /// Optional row-group-scoped decompressed page cache for leaves shared
     /// between a decoupled `FilterOnly` column and an `OutputOnly` nested column.
     pub(crate) shared_pages: Option<(std::sync::Arc<SharedPageCache>, usize)>,
+    /// Optional validated `OffsetIndex` for contiguous chunks so skipped V1
+    /// data pages can be bypassed without decompressing or decoding levels.
+    pub(crate) offset_index: Option<crate::metadata::validate::ValidatedOffsetIndex>,
 }
 
 /// The default of [`ChunkOptions::max_row_bytes`]: 1 GiB.
@@ -188,6 +191,7 @@ impl Default for ChunkOptions {
             max_batch_bytes: None,
             page_pool: None,
             shared_pages: None,
+            offset_index: None,
         }
     }
 }
@@ -630,6 +634,9 @@ fn pages(data: ::bytes::Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Res
     }
     if let Some((cache, leaf)) = &options.shared_pages {
         pages = pages.with_shared_pages(std::sync::Arc::clone(cache), *leaf);
+    }
+    if let Some(oi) = &options.offset_index {
+        pages = pages.with_offset_index(oi.clone());
     }
     Ok(pages)
 }

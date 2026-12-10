@@ -1199,7 +1199,9 @@ impl NestedLeaf {
             if header.rows == 0 {
                 continue;
             }
-            if let Some(loc) = header.location {
+            if self.pages.is_sparse()
+                && let Some(loc) = header.location
+            {
                 let expected = if self.repeated() {
                     self.rows_begun
                 } else {
@@ -1461,15 +1463,19 @@ impl NestedLeaf {
                     take_values(page, t, def, &self.shape, &mut sink, pack_mode)?
                 }
                 false => {
-                    let values = count_eq(def, self.shape.max_def);
-                    if values > 0 {
-                        skip_leaf_values(
-                            self.family.as_mut(),
-                            &mut page.pinned.get_mut().values,
-                            values,
-                        )?;
+                    if t < page.buffered || page.levels_left > 0 {
+                        let values = count_eq(def, self.shape.max_def);
+                        if values > 0 {
+                            skip_leaf_values(
+                                self.family.as_mut(),
+                                &mut page.pinned.get_mut().values,
+                                values,
+                            )?;
+                        }
+                        values
+                    } else {
+                        0
                     }
-                    values
                 }
             };
             page.buffered -= t;
@@ -1700,13 +1706,15 @@ impl NestedLeaf {
     #[inline]
     fn skip_flat_in_front(&mut self, count: usize) -> Result<()> {
         let page = self.loaded.front_mut().expect("front page present");
-        let decoders = page.pinned.get_mut();
-        let values = match self.shape.max_def {
-            0 => count,
-            _ => decoders.def.count_max(count)?,
-        };
-        if values > 0 {
-            skip_leaf_values(self.family.as_mut(), &mut decoders.values, values)?;
+        if count < page.levels_left {
+            let decoders = page.pinned.get_mut();
+            let values = match self.shape.max_def {
+                0 => count,
+                _ => decoders.def.count_max(count)?,
+            };
+            if values > 0 {
+                skip_leaf_values(self.family.as_mut(), &mut decoders.values, values)?;
+            }
         }
         page.levels_left -= count;
         Ok(())
@@ -1741,7 +1749,8 @@ impl NestedLeaf {
                     if header.rows == 0 {
                         continue;
                     }
-                    if let Some(loc) = header.location
+                    if self.pages.is_sparse()
+                        && let Some(loc) = header.location
                         && loc.first_row_index > self.cursor_row
                     {
                         let gap = usize::try_from(loc.first_row_index - self.cursor_row)
@@ -2260,7 +2269,9 @@ impl NestedLeaf {
                     if header.rows == 0 {
                         continue;
                     }
-                    if let Some(loc) = header.location {
+                    if self.pages.is_sparse()
+                        && let Some(loc) = header.location
+                    {
                         let current_row = self.rows_begun + starts as u64;
                         if loc.first_row_index > current_row {
                             let gap = usize::try_from(loc.first_row_index - current_row)
@@ -2276,23 +2287,18 @@ impl NestedLeaf {
                             starts += gap;
                             self.fresh = true;
                         }
-                        if (loc.row_count as usize) <= rows - starts {
-                            starts += loc.row_count as usize;
-                            self.stream += header.rows as u64;
-                            self.fresh = true;
-                            self.pages.record_page_skipped();
-                            if starts == rows && self.rows_begun + (starts as u64) < self.num_rows {
-                                return Ok((starts, true));
-                            }
-                            continue;
-                        }
                     }
-                    // A Data Page v2 of a column with repetition holds whole
-                    // rows: its last row ends with it
-                    if let DataKind::V2 { num_rows, .. } = header.kind
-                        && num_rows as usize <= rows - starts
+                    // Prefer the authoritative `num_rows` inside a Data Page v2
+                    // header over the footer `OffsetIndex`; Data Page v1 lacks
+                    // `num_rows`, so fall back to the validated `OffsetIndex`.
+                    let page_rows = match header.kind {
+                        DataKind::V2 { num_rows, .. } => Some(num_rows as usize),
+                        DataKind::V1 { .. } => header.location.map(|loc| loc.row_count as usize),
+                    };
+                    if let Some(page_rows) = page_rows
+                        && page_rows <= rows - starts
                     {
-                        starts += num_rows as usize;
+                        starts += page_rows;
                         self.stream += header.rows as u64;
                         self.fresh = true;
                         self.pages.record_page_skipped();
@@ -2319,14 +2325,17 @@ impl NestedLeaf {
                     return Err(not_a_row_start(r));
                 }
             }
+            debug_assert_eq!(page.buffered, 0);
             let skip = decoders.rep.skip_rows(rows - starts, page.levels_left)?;
             starts += skip.rows;
-            let values = decoders.def.count_max(skip.levels)?;
-            if values > 0 {
-                skip_leaf_values(self.family.as_mut(), &mut decoders.values, values)?;
-            }
             page.levels_left -= skip.levels;
             self.stream += skip.levels as u64;
+            if page.levels_left > 0 {
+                let values = decoders.def.count_max(skip.levels)?;
+                if values > 0 {
+                    skip_leaf_values(self.family.as_mut(), &mut decoders.values, values)?;
+                }
+            }
             if skip.at_row_start
                 || (page.row_bounded
                     && page.levels_left == 0
@@ -2574,7 +2583,8 @@ impl NestedLeaf {
                         }
                         break;
                     };
-                    if let Some(loc) = header.location
+                    if self.pages.is_sparse()
+                        && let Some(loc) = header.location
                         && loc.first_row_index > self.cursor_row
                     {
                         let gap = usize::try_from(loc.first_row_index - self.cursor_row)
@@ -2604,13 +2614,15 @@ impl NestedLeaf {
                 break;
             };
             let take = (n - rows).min(page.levels_left);
-            let decoders = page.pinned.get_mut();
-            let values = match self.shape.max_def {
-                0 => take,
-                _ => decoders.def.count_max(take)?,
-            };
-            if values > 0 {
-                skip_leaf_values(self.family.as_mut(), &mut decoders.values, values)?;
+            if take < page.levels_left {
+                let decoders = page.pinned.get_mut();
+                let values = match self.shape.max_def {
+                    0 => take,
+                    _ => decoders.def.count_max(take)?,
+                };
+                if values > 0 {
+                    skip_leaf_values(self.family.as_mut(), &mut decoders.values, values)?;
+                }
             }
             page.levels_left -= take;
             rows += take;

@@ -17,14 +17,24 @@ use super::window_state::split_window;
 use super::{RowGroupDecoder, chunk_ended};
 
 impl RowGroupDecoder {
-    /// Returns `ChunkOptions` with this row group's [`SharedPageCache`]
-    /// attached if `leaf` is shared between a `FilterOnly` flat column and an
-    /// `OutputOnly` nested column, or `None` when `self.options` can be used
-    /// directly with zero overhead.
-    fn options_for_leaf(&self, leaf: usize) -> Option<ChunkOptions> {
-        let (cache, leaves) = self.shared_pages.as_ref()?;
-        leaves.contains(&leaf).then(|| ChunkOptions {
-            shared_pages: Some((Arc::clone(cache), leaf)),
+    /// Returns `ChunkOptions` with this row group's [`SharedPageCache`] and/or
+    /// validated `OffsetIndex` attached for `leaf`, or `None` when
+    /// `self.options` can be used directly with zero overhead.
+    fn options_for_leaf(&self, leaf: usize, include_offset_index: bool) -> Option<ChunkOptions> {
+        let shared = self
+            .shared_pages
+            .as_ref()
+            .filter(|(_, leaves)| leaves.contains(&leaf))
+            .map(|(cache, _)| (Arc::clone(cache), leaf));
+        let offset_index = include_offset_index
+            .then(|| self.leaf_offset_indexes.get(&leaf).cloned())
+            .flatten();
+        if shared.is_none() && offset_index.is_none() {
+            return None;
+        }
+        Some(ChunkOptions {
+            shared_pages: shared,
+            offset_index,
             ..self.options.clone()
         })
     }
@@ -52,7 +62,7 @@ impl RowGroupDecoder {
                 )));
             };
             let chunk = get_chunk(leaf.leaf)?;
-            let shared_opts = self.options_for_leaf(leaf.leaf);
+            let shared_opts = self.options_for_leaf(leaf.leaf, false);
             let opts = shared_opts.as_ref().unwrap_or(&self.options);
             let decoder = match &chunk.bytes {
                 ChunkBytes::Contiguous(bytes) => FlatLeafDecoder::try_new(
@@ -92,7 +102,7 @@ impl RowGroupDecoder {
                 chunk.meta.num_values,
                 self.options.max_page_size,
             );
-            let shared_opts = self.options_for_leaf(leaf.leaf);
+            let shared_opts = self.options_for_leaf(leaf.leaf, true);
             let opts = shared_opts.as_ref().unwrap_or(&self.options);
             let leaf_decoder = match &chunk.bytes {
                 ChunkBytes::Contiguous(bytes) => NestedLeafDecoder::try_new(
