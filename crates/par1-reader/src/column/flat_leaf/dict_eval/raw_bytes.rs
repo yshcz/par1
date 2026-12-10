@@ -33,7 +33,6 @@ pub(crate) enum RawDictBytesMode {
 }
 
 enum DictAnchorKind<'a> {
-    Eq,
     StartsWith,
     EndsWith,
     Contains,
@@ -49,18 +48,6 @@ struct DictAnchor<'a> {
 
 fn dict_anchor(pred: &BytesPred) -> Option<DictAnchor<'_>> {
     match pred {
-        BytesPred::Eq(rhs) if !rhs.is_empty() => Some(DictAnchor {
-            needle: rhs.as_ref(),
-            pair: RarePair::from_needle(rhs.as_ref()),
-            negated: false,
-            kind: DictAnchorKind::Eq,
-        }),
-        BytesPred::NotEq(rhs) if !rhs.is_empty() => Some(DictAnchor {
-            needle: rhs.as_ref(),
-            pair: RarePair::from_needle(rhs.as_ref()),
-            negated: true,
-            kind: DictAnchorKind::Eq,
-        }),
         BytesPred::StartsWith(prefix) if !prefix.is_empty() => Some(DictAnchor {
             needle: prefix.as_ref(),
             pair: RarePair::from_needle(prefix.as_ref()),
@@ -84,6 +71,27 @@ fn dict_anchor(pred: &BytesPred) -> Option<DictAnchor<'_>> {
                     None => DictAnchorKind::Contains,
                 },
             }),
+    }
+}
+
+#[inline(always)]
+fn write_chunk_words(
+    mask: &mut [u64],
+    chunk_base: usize,
+    count: usize,
+    raw_match: &[u64; CHUNK / 64],
+    neg_xor: u64,
+) {
+    let word_base = chunk_base / 64;
+    let words = count.div_ceil(64);
+    for w in 0..words {
+        let bits_in_word = (count - w * 64).min(64);
+        let word_mask = if bits_in_word == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits_in_word) - 1
+        };
+        mask[word_base + w] = (raw_match[w] ^ neg_xor) & word_mask;
     }
 }
 
@@ -118,7 +126,16 @@ pub(super) fn eval_raw_plain_dict_bytes(
         return Err(truncated(body.len()));
     }
 
-    let anchor = dict_anchor(pred);
+    let direct_eq: Option<(&[u8], bool)> = match pred {
+        BytesPred::Eq(rhs) => Some((rhs.as_ref(), false)),
+        BytesPred::NotEq(rhs) => Some((rhs.as_ref(), true)),
+        _ => None,
+    };
+    let anchor = if direct_eq.is_some() {
+        None
+    } else {
+        dict_anchor(pred)
+    };
     let mut mask = vec![0u64; dict_len.div_ceil(64)];
     let mut val_ends = [0usize; CHUNK];
     let mut masked_prefixes = [0usize; CHUNK];
@@ -130,6 +147,52 @@ pub(super) fn eval_raw_plain_dict_bytes(
         let count = (dict_len - chunk_base).min(CHUNK);
         let chunk_start = pos;
         let mut nm = 0usize;
+
+        if let Some((rhs, negated)) = direct_eq {
+            let mut raw_match = [0u64; CHUNK / 64];
+            let rhs_len = rhs.len();
+            for i in 0..count {
+                let Some(hdr) = body.get(pos..).and_then(<[u8]>::first_chunk::<4>) else {
+                    if utf8_mode == RawDictBytesMode::Utf8Strict
+                        && !validate_masked_u32(&body[chunk_start..pos], &masked_prefixes[..nm])
+                    {
+                        return Err(invalid_utf8());
+                    }
+                    return Err(truncated(body.len()));
+                };
+                let len_u32 = u32::from_le_bytes(*hdr);
+                let len = len_u32 as usize;
+                let start = pos + 4;
+                let Some(end) = start.checked_add(len).filter(|&e| e <= body.len()) else {
+                    if utf8_mode == RawDictBytesMode::Utf8Strict
+                        && !validate_masked_u32(&body[chunk_start..pos], &masked_prefixes[..nm])
+                    {
+                        return Err(invalid_utf8());
+                    }
+                    return Err(truncated(body.len()));
+                };
+                if len == rhs_len && &body[start..end] == rhs {
+                    raw_match[i / 64] |= 1u64 << (i % 64);
+                }
+                masked_prefixes[nm] = pos - chunk_start;
+                nm += usize::from(len_u32 & 0x8080_8080 != 0);
+                pos = end;
+            }
+            let chunk = &body[chunk_start..pos];
+            if utf8_mode != RawDictBytesMode::Binary
+                && !validate_masked_u32(chunk, &masked_prefixes[..nm])
+            {
+                return match utf8_mode {
+                    RawDictBytesMode::Utf8Strict => Err(invalid_utf8()),
+                    RawDictBytesMode::Utf8Replace => Ok(None),
+                    RawDictBytesMode::Binary => unreachable!(),
+                };
+            }
+            let neg_xor = if negated { u64::MAX } else { 0 };
+            write_chunk_words(&mut mask, chunk_base, count, &raw_match, neg_xor);
+            chunk_base += count;
+            continue;
+        }
 
         for slot in &mut val_ends[..count] {
             let Some(hdr) = body.get(pos..).and_then(<[u8]>::first_chunk::<4>) else {
@@ -211,11 +274,6 @@ pub(super) fn eval_raw_plain_dict_bytes(
                     val_ends[val_idx - 1] + 4
                 };
                 let matched = match spec.kind {
-                    DictAnchorKind::Eq => {
-                        cand_start == val_start
-                            && cand_end == val_end
-                            && &chunk[val_start..val_end] == spec.needle
-                    }
                     DictAnchorKind::StartsWith => {
                         cand_start == val_start
                             && cand_end <= val_end
@@ -269,17 +327,7 @@ pub(super) fn eval_raw_plain_dict_bytes(
             0
         };
 
-        let word_base = chunk_base / 64;
-        let words = count.div_ceil(64);
-        for w in 0..words {
-            let bits_in_word = (count - w * 64).min(64);
-            let word_mask = if bits_in_word == 64 {
-                u64::MAX
-            } else {
-                (1u64 << bits_in_word) - 1
-            };
-            mask[word_base + w] = (raw_match[w] ^ neg_xor) & word_mask;
-        }
+        write_chunk_words(&mut mask, chunk_base, count, &raw_match, neg_xor);
         chunk_base += count;
     }
 
