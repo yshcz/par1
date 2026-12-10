@@ -680,15 +680,85 @@ pub fn check_nesting_bounded(def: &[u8], rep: &[u8], list_defs: &[u8], prev_def:
     check_nesting_inner::<true>(def, rep, list_defs, prev_def)
 }
 
-#[inline]
-fn all_ge(levels: &[u8], v: u8) -> bool {
+#[inline(always)]
+fn mask_eq<const AVX2: bool>(levels: &[u8; 64], v: u8) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if AVX2 {
+        // SAFETY: `AVX2 == true` is only instantiated inside a caller with AVX2 enabled.
+        return unsafe { mask::avx2::eq(levels, v) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = AVX2;
+    mask::eq(levels, v)
+}
+
+#[inline(always)]
+fn mask_ge<const AVX2: bool>(levels: &[u8; 64], v: u8) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if AVX2 {
+        // SAFETY: `AVX2 == true` is only instantiated inside a caller with AVX2 enabled.
+        return unsafe { mask::avx2::ge(levels, v) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = AVX2;
+    mask::ge(levels, v)
+}
+
+#[inline(always)]
+fn mask_le<const AVX2: bool>(levels: &[u8; 64], v: u8) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if AVX2 {
+        // SAFETY: `AVX2 == true` is only instantiated inside a caller with AVX2 enabled.
+        return unsafe { mask::avx2::le(levels, v) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = AVX2;
+    mask::le(levels, v)
+}
+
+#[inline(always)]
+fn low_bits(n: usize) -> u64 {
+    if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
+}
+
+#[inline(always)]
+fn all_ge_impl<const AVX2: bool>(levels: &[u8], v: u8) -> bool {
     let (chunks, rest) = levels.as_chunks::<64>();
     for c in chunks {
-        if mask::ge(c, v) != u64::MAX {
+        if mask_ge::<AVX2>(c, v) != u64::MAX {
             return false;
         }
     }
     rest.iter().all(|&x| x >= v)
+}
+
+#[inline(always)]
+fn check_nesting_fast<const BOUNDED: bool, const AVX2: bool>(
+    def: &[u8],
+    rep: &[u8],
+    list_defs: &[u8],
+    prev_def: u8,
+) -> bool {
+    let top_need = *list_defs.last().unwrap();
+    if BOUNDED && prev_def >= top_need && all_ge_impl::<AVX2>(def, top_need) {
+        return false;
+    }
+    match *list_defs {
+        [l0] => nesting_bad_1_impl::<BOUNDED, AVX2>(def, rep, l0, prev_def),
+        [l0, l1] => nesting_bad_2_impl::<BOUNDED, AVX2>(def, rep, l0, l1, prev_def),
+        _ => nesting_bad_ascending(def, rep, list_defs, prev_def),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn check_nesting_fast_avx2<const BOUNDED: bool>(
+    def: &[u8],
+    rep: &[u8],
+    list_defs: &[u8],
+    prev_def: u8,
+) -> bool {
+    check_nesting_fast::<BOUNDED, true>(def, rep, list_defs, prev_def)
 }
 
 fn check_nesting_inner<const BOUNDED: bool>(
@@ -718,15 +788,18 @@ fn check_nesting_inner<const BOUNDED: bool>(
         return check_nesting_slow(def, rep, list_defs, prev_def);
     }
 
-    let top_need = *list_defs.last().unwrap();
-    if BOUNDED && prev_def >= top_need && all_ge(def, top_need) {
-        return Ok(());
-    }
-
-    let bad = match *list_defs {
-        [l0] => nesting_bad_1::<BOUNDED>(def, rep, l0, prev_def),
-        [l0, l1] => nesting_bad_2::<BOUNDED>(def, rep, l0, l1, prev_def),
-        _ => nesting_bad_ascending(def, rep, list_defs, prev_def),
+    let bad = {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified above.
+            unsafe { check_nesting_fast_avx2::<BOUNDED>(def, rep, list_defs, prev_def) }
+        } else {
+            check_nesting_fast::<BOUNDED, false>(def, rep, list_defs, prev_def)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            check_nesting_fast::<BOUNDED, false>(def, rep, list_defs, prev_def)
+        }
     };
     if !bad {
         return Ok(());
@@ -757,17 +830,23 @@ fn check_nesting_slow(def: &[u8], rep: &[u8], list_defs: &[u8], prev_def: u8) ->
 }
 
 /// 64-byte SIMD bitmask nesting check for a single list level `[l0]`.
-fn nesting_bad_1<const BOUNDED: bool>(def: &[u8], rep: &[u8], l0: u8, prev_def: u8) -> bool {
+#[inline(always)]
+fn nesting_bad_1_impl<const BOUNDED: bool, const AVX2: bool>(
+    def: &[u8],
+    rep: &[u8],
+    l0: u8,
+    prev_def: u8,
+) -> bool {
     let mut prev_ge = u64::from(prev_def >= l0);
     let (def_chunks, def_rest) = def.as_chunks::<64>();
     let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
     for (d, r) in def_chunks.iter().zip(rep_chunks) {
-        let ge = mask::ge(d, l0);
+        let ge = mask_ge::<AVX2>(d, l0);
         let ok = ge & ((ge << 1) | prev_ge);
         let bad = if BOUNDED {
-            mask::ge(r, 1) & !ok
+            mask_ge::<AVX2>(r, 1) & !ok
         } else {
-            (mask::eq(r, 1) & !ok) | mask::ge(r, 2)
+            (mask_eq::<AVX2>(r, 1) & !ok) | mask_ge::<AVX2>(r, 2)
         };
         if bad != 0 {
             return true;
@@ -779,18 +858,19 @@ fn nesting_bad_1<const BOUNDED: bool>(def: &[u8], rep: &[u8], l0: u8, prev_def: 
     }
     let (d, bits) = mask::pad(def_rest);
     let (r, _) = mask::pad(rep_rest);
-    let ge = mask::ge(&d, l0);
+    let ge = mask_ge::<AVX2>(&d, l0);
     let ok = ge & ((ge << 1) | prev_ge);
     let bad = if BOUNDED {
-        mask::ge(&r, 1) & !ok
+        mask_ge::<AVX2>(&r, 1) & !ok
     } else {
-        (mask::eq(&r, 1) & !ok) | mask::ge(&r, 2)
+        (mask_eq::<AVX2>(&r, 1) & !ok) | mask_ge::<AVX2>(&r, 2)
     };
     (bad & bits) != 0
 }
 
 /// 64-byte SIMD bitmask nesting check for two ascending list levels `[l0, l1]`.
-fn nesting_bad_2<const BOUNDED: bool>(
+#[inline(always)]
+fn nesting_bad_2_impl<const BOUNDED: bool, const AVX2: bool>(
     def: &[u8],
     rep: &[u8],
     l0: u8,
@@ -802,13 +882,13 @@ fn nesting_bad_2<const BOUNDED: bool>(
     let (def_chunks, def_rest) = def.as_chunks::<64>();
     let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
     for (d, r) in def_chunks.iter().zip(rep_chunks) {
-        let ge0 = mask::ge(d, l0);
+        let ge0 = mask_ge::<AVX2>(d, l0);
         let ok0 = ge0 & ((ge0 << 1) | prev_ge0);
-        let ge1 = mask::ge(d, l1);
+        let ge1 = mask_ge::<AVX2>(d, l1);
         let ok1 = ge1 & ((ge1 << 1) | prev_ge1);
-        let bad = (mask::ge(r, 1) & !ok0)
-            | (mask::ge(r, 2) & !ok1)
-            | if BOUNDED { 0 } else { mask::ge(r, 3) };
+        let bad = (mask_ge::<AVX2>(r, 1) & !ok0)
+            | (mask_ge::<AVX2>(r, 2) & !ok1)
+            | if BOUNDED { 0 } else { mask_ge::<AVX2>(r, 3) };
         if bad != 0 {
             return true;
         }
@@ -820,13 +900,13 @@ fn nesting_bad_2<const BOUNDED: bool>(
     }
     let (d, bits) = mask::pad(def_rest);
     let (r, _) = mask::pad(rep_rest);
-    let ge0 = mask::ge(&d, l0);
+    let ge0 = mask_ge::<AVX2>(&d, l0);
     let ok0 = ge0 & ((ge0 << 1) | prev_ge0);
-    let ge1 = mask::ge(&d, l1);
+    let ge1 = mask_ge::<AVX2>(&d, l1);
     let ok1 = ge1 & ((ge1 << 1) | prev_ge1);
-    let bad = (mask::ge(&r, 1) & !ok0)
-        | (mask::ge(&r, 2) & !ok1)
-        | if BOUNDED { 0 } else { mask::ge(&r, 3) };
+    let bad = (mask_ge::<AVX2>(&r, 1) & !ok0)
+        | (mask_ge::<AVX2>(&r, 2) & !ok1)
+        | if BOUNDED { 0 } else { mask_ge::<AVX2>(&r, 3) };
     (bad & bits) != 0
 }
 
@@ -950,37 +1030,92 @@ pub fn slot_bits(
     if slot_def == 0 && levels.rep.is_none() {
         // Every level is a slot: whole words of comparisons
         return Ok(append_words(out, n, |out| {
-            let (chunks, rest) = def.as_chunks::<64>();
-            let mut set = 0;
-            for c in chunks {
-                let word = mask::ge(c, level);
-                set += word.count_ones() as usize;
-                out.push(word, 64);
-            }
-            let (c, bits) = mask::pad(rest);
-            let word = mask::ge(&c, level) & bits;
-            set += word.count_ones() as usize;
-            out.push(word, rest.len());
-            ((n, set), n)
+            let r = slot_bits_all_slots(def, level, out);
+            (r, n)
         }));
     }
 
+    let slot_rep = levels.slot_rep;
     #[cfg(target_arch = "x86_64")]
-    if crate::cpu::has_fast_bmi2() && std::is_x86_feature_detected!("popcnt") {
-        let slot_rep = levels.slot_rep;
+    if std::is_x86_feature_detected!("popcnt") {
+        let avx2 = std::is_x86_feature_detected!("avx2");
+        let bmi2 = crate::cpu::has_fast_bmi2();
         return Ok(append_words(out, n, |out| {
-            // SAFETY: BMI2 and POPCNT are available
-            let r = unsafe { slot_bits_pext(def, levels.rep, slot_def, slot_rep, level, out) };
+            let r = match (avx2, bmi2) {
+                // SAFETY: AVX2, fast BMI2, and POPCNT verified above.
+                (true, true) => unsafe {
+                    slot_bits_avx2_pext(def, levels.rep, slot_def, slot_rep, level, out)
+                },
+                // SAFETY: AVX2 and POPCNT verified above.
+                (true, false) => unsafe {
+                    slot_bits_avx2_swar(def, levels.rep, slot_def, slot_rep, level, out)
+                },
+                // SAFETY: fast BMI2 and POPCNT verified above.
+                (false, true) => unsafe {
+                    slot_bits_pext(def, levels.rep, slot_def, slot_rep, level, out)
+                },
+                // SAFETY: POPCNT verified above.
+                (false, false) => unsafe {
+                    slot_bits_popcnt(def, levels.rep, slot_def, slot_rep, level, out)
+                },
+            };
             (r, r.0)
         }));
     }
 
     // Portable SIMD + SWAR bit-compression, a chunk of 64 levels at a time
-    let slot_rep = levels.slot_rep;
     Ok(append_words(out, n, |out| {
-        let r = slot_bits_swar(def, levels.rep, slot_def, slot_rep, level, out);
+        let r = slot_bits_impl::<false, false>(def, levels.rep, slot_def, slot_rep, level, out);
         (r, r.0)
     }))
+}
+
+#[inline(always)]
+fn slot_bits_all_slots_impl<const AVX2: bool>(
+    def: &[u8],
+    level: u8,
+    out: &mut BitSink<'_>,
+) -> (usize, usize) {
+    let (chunks, rest) = def.as_chunks::<64>();
+    let mut set = 0;
+    for c in chunks {
+        let word = mask_ge::<AVX2>(c, level);
+        set += word.count_ones() as usize;
+        out.push(word, 64);
+    }
+    if !rest.is_empty() {
+        let (c, bits) = mask::pad(rest);
+        let word = mask_ge::<AVX2>(&c, level) & bits;
+        set += word.count_ones() as usize;
+        out.push(word, rest.len());
+    }
+    (def.len(), set)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+fn slot_bits_all_slots_avx2(def: &[u8], level: u8, out: &mut BitSink<'_>) -> (usize, usize) {
+    slot_bits_all_slots_impl::<true>(def, level, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+fn slot_bits_all_slots_popcnt(def: &[u8], level: u8, out: &mut BitSink<'_>) -> (usize, usize) {
+    slot_bits_all_slots_impl::<false>(def, level, out)
+}
+
+#[inline]
+fn slot_bits_all_slots(def: &[u8], level: u8, out: &mut BitSink<'_>) -> (usize, usize) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("popcnt") {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 and POPCNT verified above.
+            return unsafe { slot_bits_all_slots_avx2(def, level, out) };
+        }
+        // SAFETY: POPCNT verified above.
+        return unsafe { slot_bits_all_slots_popcnt(def, level, out) };
+    }
+    slot_bits_all_slots_impl::<false>(def, level, out)
 }
 
 /// Extracts the bits of `x` selected by `m` and packs them into the low
@@ -1012,9 +1147,10 @@ fn compress_bits_u64(mut x: u64, mut m: u64) -> u64 {
     x
 }
 
-/// The compaction of [`slot_bits`] without `pext`, using 64-byte SIMD masks
-/// and portable SWAR [`compress_bits_u64`].
-fn slot_bits_swar(
+/// The compaction of [`slot_bits`], parameterized by BMI2 `PEXT` and AVX2
+/// 32-byte level mask comparisons.
+#[inline(always)]
+fn slot_bits_impl<const PEXT: bool, const AVX2: bool>(
     def: &[u8],
     rep: Option<&[u8]>,
     slot_def: u8,
@@ -1024,49 +1160,107 @@ fn slot_bits_swar(
 ) -> (usize, usize) {
     let mut acc = (0, 0);
     let (chunks, rest) = def.as_chunks::<64>();
-    let (d, bits) = mask::pad(rest);
     match rep {
         None => {
             for d in chunks {
-                let is_slot = mask::ge(d, slot_def);
-                swar_chunk(d, is_slot, level, &mut acc, out);
+                let is_slot = mask_ge::<AVX2>(d, slot_def);
+                slot_bits_chunk::<PEXT, AVX2>(d, is_slot, level, &mut acc, out);
             }
-            swar_chunk(&d, mask::ge(&d, slot_def) & bits, level, &mut acc, out);
+            if !rest.is_empty() {
+                let (d, bits) = mask::pad(rest);
+                let is_slot = mask_ge::<AVX2>(&d, slot_def) & bits;
+                slot_bits_chunk::<PEXT, AVX2>(&d, is_slot, level, &mut acc, out);
+            }
         }
         Some(rep) => {
             let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
             for (d, r) in chunks.iter().zip(rep_chunks) {
-                let is_slot = mask::ge(d, slot_def) & mask::le(r, slot_rep);
-                swar_chunk(d, is_slot, level, &mut acc, out);
+                let is_slot = mask_ge::<AVX2>(d, slot_def) & mask_le::<AVX2>(r, slot_rep);
+                slot_bits_chunk::<PEXT, AVX2>(d, is_slot, level, &mut acc, out);
             }
-            let r = mask::pad(rep_rest).0;
-            let is_slot = mask::ge(&d, slot_def) & mask::le(&r, slot_rep) & bits;
-            swar_chunk(&d, is_slot, level, &mut acc, out);
+            if !rest.is_empty() {
+                let (d, bits) = mask::pad(rest);
+                let (r, _) = mask::pad(rep_rest);
+                let is_slot = mask_ge::<AVX2>(&d, slot_def) & mask_le::<AVX2>(&r, slot_rep) & bits;
+                slot_bits_chunk::<PEXT, AVX2>(&d, is_slot, level, &mut acc, out);
+            }
         }
     }
     acc
 }
 
-/// A chunk of [`slot_bits_swar`], its slots `is_slot`: adds its slots and
+/// A chunk of [`slot_bits_impl`], its slots `is_slot`: adds its slots and
 /// bits set to `acc`.
 #[inline(always)]
-fn swar_chunk(
+fn slot_bits_chunk<const PEXT: bool, const AVX2: bool>(
     d: &[u8; 64],
     is_slot: u64,
     level: u8,
     acc: &mut (usize, usize),
     out: &mut BitSink<'_>,
 ) {
-    let word = compress_bits_u64(mask::ge(d, level), is_slot);
+    #[cfg(target_arch = "x86_64")]
+    if PEXT {
+        let valid = mask_ge::<AVX2>(d, level);
+        // SAFETY: `PEXT == true` is only instantiated with BMI2 enabled.
+        let word = unsafe { std::arch::x86_64::_pext_u64(valid, is_slot) };
+        let k = is_slot.count_ones() as usize;
+        acc.0 += k;
+        acc.1 += word.count_ones() as usize;
+        out.push(word, k);
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = PEXT;
+
+    if is_slot == 0 {
+        return;
+    }
+    let valid = mask_ge::<AVX2>(d, level);
+    if is_slot == u64::MAX {
+        acc.0 += 64;
+        acc.1 += valid.count_ones() as usize;
+        out.push(valid, 64);
+        return;
+    }
     let k = is_slot.count_ones() as usize;
     acc.0 += k;
+    if (valid & is_slot) == is_slot {
+        acc.1 += k;
+        out.push(low_bits(k), k);
+        return;
+    }
+    let word = compress_bits_u64(valid, is_slot);
     acc.1 += word.count_ones() as usize;
     out.push(word, k);
 }
 
-/// The compaction of [`slot_bits`] with `pext`, a chunk of 64 levels at a
-/// time: the bits of the levels at or above `level` gathered at the slots'.
-/// `rep`, if given, has the length of `def`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2,popcnt")]
+fn slot_bits_avx2_pext(
+    def: &[u8],
+    rep: Option<&[u8]>,
+    slot_def: u8,
+    slot_rep: u8,
+    level: u8,
+    out: &mut BitSink<'_>,
+) -> (usize, usize) {
+    slot_bits_impl::<true, true>(def, rep, slot_def, slot_rep, level, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+fn slot_bits_avx2_swar(
+    def: &[u8],
+    rep: Option<&[u8]>,
+    slot_def: u8,
+    slot_rep: u8,
+    level: u8,
+    out: &mut BitSink<'_>,
+) -> (usize, usize) {
+    slot_bits_impl::<false, true>(def, rep, slot_def, slot_rep, level, out)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2,popcnt")]
 fn slot_bits_pext(
@@ -1077,48 +1271,20 @@ fn slot_bits_pext(
     level: u8,
     out: &mut BitSink<'_>,
 ) -> (usize, usize) {
-    let mut acc = (0, 0);
-    let (chunks, rest) = def.as_chunks::<64>();
-    let (d, bits) = mask::pad(rest);
-    match rep {
-        None => {
-            for d in chunks {
-                let is_slot = mask::ge(d, slot_def);
-                pext_chunk(d, is_slot, level, &mut acc, out);
-            }
-            pext_chunk(&d, mask::ge(&d, slot_def) & bits, level, &mut acc, out);
-        }
-        Some(rep) => {
-            let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
-            for (d, r) in chunks.iter().zip(rep_chunks) {
-                let is_slot = mask::ge(d, slot_def) & mask::le(r, slot_rep);
-                pext_chunk(d, is_slot, level, &mut acc, out);
-            }
-            let r = mask::pad(rep_rest).0;
-            let is_slot = mask::ge(&d, slot_def) & mask::le(&r, slot_rep) & bits;
-            pext_chunk(&d, is_slot, level, &mut acc, out);
-        }
-    }
-    acc
+    slot_bits_impl::<true, false>(def, rep, slot_def, slot_rep, level, out)
 }
 
-/// A chunk of [`slot_bits_pext`], its slots `is_slot`: adds its slots and
-/// bits set to `acc`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "bmi2,popcnt")]
-#[inline]
-fn pext_chunk(
-    d: &[u8; 64],
-    is_slot: u64,
+#[target_feature(enable = "popcnt")]
+fn slot_bits_popcnt(
+    def: &[u8],
+    rep: Option<&[u8]>,
+    slot_def: u8,
+    slot_rep: u8,
     level: u8,
-    acc: &mut (usize, usize),
     out: &mut BitSink<'_>,
-) {
-    let word = std::arch::x86_64::_pext_u64(mask::ge(d, level), is_slot);
-    let k = is_slot.count_ones() as usize;
-    acc.0 += k;
-    acc.1 += word.count_ones() as usize;
-    out.push(word, k);
+) -> (usize, usize) {
+    slot_bits_impl::<false, false>(def, rep, slot_def, slot_rep, level, out)
 }
 
 /// The number of slots of `levels` (see [`SlotLevels`]).
@@ -1150,6 +1316,10 @@ pub struct ListLevels {
     /// The repetition level of the elements.
     pub rep: u8,
 }
+
+/// Maximum level count for single-pass [`list_offsets`], reserving up to
+/// `rep.len()` slots directly instead of running a separate start-counting pass.
+const LIST_OFFSETS_ONE_PASS_MAX: usize = 16_384;
 
 /// Appends the offsets of the lists of the levels `def` and `rep` of a leaf
 /// below a list node to `offsets`, and their validity (set when a list is
@@ -1194,6 +1364,36 @@ pub fn list_offsets<O: Offset>(
             rep.len(),
             8 * size_of::<O>()
         )));
+    }
+    if rep.is_empty() {
+        return Ok(0);
+    }
+
+    if rep.len() <= LIST_OFFSETS_ONE_PASS_MAX {
+        reserve(offsets, rep.len())?;
+        if let Some(v) = validity.as_deref_mut() {
+            v.try_reserve(rep.len())?;
+        }
+        let len = offsets.len();
+        offsets.truncate(len - 1);
+        let window = offsets.spare_capacity_mut();
+        let lists = match validity.as_deref_mut() {
+            Some(v) => offset_window_for::<O, true>(def, rep, list, base, window, v),
+            None => offset_window_for::<O, false>(def, rep, list, base, window, &mut DummyBits),
+        };
+        if lists == 0 {
+            offsets.push(O::usize_as(base));
+            return Ok(0);
+        }
+        debug_assert!(lists <= rep.len());
+        if let Some(first) = window.first_mut() {
+            first.write(O::usize_as(base));
+        }
+        // SAFETY: `offset_window_for` wrote `window[0..=lists]`, and
+        // `reserve(offsets, rep.len())` ensured capacity for at least
+        // `1 + rep.len() >= 1 + lists` slots past `len - 1`.
+        unsafe { offsets.set_len(len + lists) };
+        return Ok(lists);
     }
 
     let (slot_def, list_rep) = (list.slot_def, list.rep);
@@ -1263,7 +1463,7 @@ impl Bits for DummyBits {
     fn word(&mut self, _word: u64, _k: usize) {}
 }
 
-/// [`offset_window`], with POPCNT (a count per list start), and BMI2 if
+/// [`offset_window`], with AVX2, POPCNT (a count per list start), and BMI2 if
 /// available (`pext` for the validity of a chunk's lists), on x86_64.
 #[inline(always)]
 fn offset_window_for<O: Offset, const VALID: bool>(
@@ -1276,6 +1476,28 @@ fn offset_window_for<O: Offset, const VALID: bool>(
 ) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
+        #[target_feature(enable = "avx2,bmi2,popcnt")]
+        fn avx2_bmi2<O: Offset, const VALID: bool>(
+            def: Option<&[u8]>,
+            rep: &[u8],
+            list: ListLevels,
+            base: usize,
+            window: &mut [std::mem::MaybeUninit<O>],
+            bits_out: &mut impl Bits,
+        ) -> usize {
+            offset_window::<O, VALID, true, true>(def, rep, list, base, window, bits_out)
+        }
+        #[target_feature(enable = "avx2,popcnt")]
+        fn avx2_popcnt<O: Offset, const VALID: bool>(
+            def: Option<&[u8]>,
+            rep: &[u8],
+            list: ListLevels,
+            base: usize,
+            window: &mut [std::mem::MaybeUninit<O>],
+            bits_out: &mut impl Bits,
+        ) -> usize {
+            offset_window::<O, VALID, false, true>(def, rep, list, base, window, bits_out)
+        }
         #[target_feature(enable = "bmi2,popcnt")]
         fn bmi2<O: Offset, const VALID: bool>(
             def: Option<&[u8]>,
@@ -1285,7 +1507,7 @@ fn offset_window_for<O: Offset, const VALID: bool>(
             window: &mut [std::mem::MaybeUninit<O>],
             bits_out: &mut impl Bits,
         ) -> usize {
-            offset_window::<O, VALID, true>(def, rep, list, base, window, bits_out)
+            offset_window::<O, VALID, true, false>(def, rep, list, base, window, bits_out)
         }
         #[target_feature(enable = "popcnt")]
         fn popcnt<O: Offset, const VALID: bool>(
@@ -1296,18 +1518,32 @@ fn offset_window_for<O: Offset, const VALID: bool>(
             window: &mut [std::mem::MaybeUninit<O>],
             bits_out: &mut impl Bits,
         ) -> usize {
-            offset_window::<O, VALID, false>(def, rep, list, base, window, bits_out)
+            offset_window::<O, VALID, false, false>(def, rep, list, base, window, bits_out)
         }
         if std::is_x86_feature_detected!("popcnt") {
-            if VALID && crate::cpu::has_fast_bmi2() {
-                // SAFETY: BMI2 and POPCNT are available
-                return unsafe { bmi2::<O, VALID>(def, rep, list, base, window, bits_out) };
-            }
-            // SAFETY: POPCNT is available
-            return unsafe { popcnt::<O, VALID>(def, rep, list, base, window, bits_out) };
+            let avx2 = std::is_x86_feature_detected!("avx2");
+            let use_bmi2 = VALID && crate::cpu::has_fast_bmi2();
+            return match (avx2, use_bmi2) {
+                // SAFETY: AVX2, fast BMI2, and POPCNT are available
+                (true, true) => unsafe {
+                    avx2_bmi2::<O, VALID>(def, rep, list, base, window, bits_out)
+                },
+                // SAFETY: AVX2 and POPCNT are available
+                (true, false) => unsafe {
+                    avx2_popcnt::<O, VALID>(def, rep, list, base, window, bits_out)
+                },
+                // SAFETY: fast BMI2 and POPCNT are available
+                (false, true) => unsafe {
+                    bmi2::<O, VALID>(def, rep, list, base, window, bits_out)
+                },
+                // SAFETY: POPCNT is available
+                (false, false) => unsafe {
+                    popcnt::<O, VALID>(def, rep, list, base, window, bits_out)
+                },
+            };
         }
     }
-    offset_window::<O, VALID, false>(def, rep, list, base, window, bits_out)
+    offset_window::<O, VALID, false, false>(def, rep, list, base, window, bits_out)
 }
 
 /// The loop of [`list_offsets`]: writes the elements before each list start
@@ -1320,7 +1556,7 @@ fn offset_window_for<O: Offset, const VALID: bool>(
 /// which vectorizes), then a step per list start, its offset the elements
 /// before it.
 #[inline(always)]
-fn offset_window<O: Offset, const VALID: bool, const PEXT: bool>(
+fn offset_window<O: Offset, const VALID: bool, const PEXT: bool, const AVX2: bool>(
     def: Option<&[u8]>,
     rep: &[u8],
     list: ListLevels,
@@ -1333,7 +1569,7 @@ fn offset_window<O: Offset, const VALID: bool, const PEXT: bool>(
         elem_def,
         rep: list_rep,
     } = list;
-    let present = elem_def.saturating_sub(1);
+    let present_def = elem_def.saturating_sub(1);
     let mut w = Window {
         elems: base,
         k: 0,
@@ -1345,34 +1581,43 @@ fn offset_window<O: Offset, const VALID: bool, const PEXT: bool>(
         // its repetition level is at most the elements'
         None => {
             let (chunks, rest) = rep.as_chunks::<64>();
-            let masks = |r: &[u8; 64], bits: u64| {
-                let start = !mask::ge(r, list_rep) & bits;
-                let elem = mask::le(r, list_rep) & bits;
-                (start, elem, u64::MAX)
-            };
             for r in chunks {
-                w.chunk::<O, VALID, PEXT>(masks(r, u64::MAX), window, bits_out);
+                let start = !mask_ge::<AVX2>(r, list_rep);
+                let elem = mask_le::<AVX2>(r, list_rep);
+                w.chunk::<O, VALID, PEXT>((start, elem, u64::MAX), window, bits_out);
             }
-            let (r, bits) = mask::pad(rest);
-            w.chunk::<O, VALID, PEXT>(masks(&r, bits), window, bits_out);
+            if !rest.is_empty() {
+                let (r, bits) = mask::pad(rest);
+                let start = !mask_ge::<AVX2>(&r, list_rep) & bits;
+                let elem = mask_le::<AVX2>(&r, list_rep) & bits;
+                w.chunk::<O, VALID, PEXT>((start, elem, u64::MAX), window, bits_out);
+            }
         }
         Some(def) => {
-            let masks = |d: &[u8; 64], r: &[u8; 64], bits: u64| {
-                let start = mask::ge(d, slot_def) & !mask::ge(r, list_rep) & bits;
-                let elem = mask::ge(d, elem_def) & mask::le(r, list_rep) & bits;
-                let present = match VALID {
-                    true => mask::ge(d, present),
-                    false => 0,
-                };
-                (start, elem, present)
-            };
             let (chunks, rest) = def.as_chunks::<64>();
             let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
             for (d, r) in chunks.iter().zip(rep_chunks) {
-                w.chunk::<O, VALID, PEXT>(masks(d, r, u64::MAX), window, bits_out);
+                let start = mask_ge::<AVX2>(d, slot_def) & !mask_ge::<AVX2>(r, list_rep);
+                let elem = mask_ge::<AVX2>(d, elem_def) & mask_le::<AVX2>(r, list_rep);
+                let present = if VALID && start != 0 {
+                    mask_ge::<AVX2>(d, present_def)
+                } else {
+                    0
+                };
+                w.chunk::<O, VALID, PEXT>((start, elem, present), window, bits_out);
             }
-            let (d, bits) = mask::pad(rest);
-            w.chunk::<O, VALID, PEXT>(masks(&d, &mask::pad(rep_rest).0, bits), window, bits_out);
+            if !rest.is_empty() {
+                let (d, bits) = mask::pad(rest);
+                let (r, _) = mask::pad(rep_rest);
+                let start = mask_ge::<AVX2>(&d, slot_def) & !mask_ge::<AVX2>(&r, list_rep) & bits;
+                let elem = mask_ge::<AVX2>(&d, elem_def) & mask_le::<AVX2>(&r, list_rep) & bits;
+                let present = if VALID && start != 0 {
+                    mask_ge::<AVX2>(&d, present_def)
+                } else {
+                    0
+                };
+                w.chunk::<O, VALID, PEXT>((start, elem, present), window, bits_out);
+            }
         }
     }
     if let Some(slot) = window.get_mut(w.k) {
@@ -1406,23 +1651,44 @@ impl Window {
         window: &mut [std::mem::MaybeUninit<O>],
         bits_out: &mut impl Bits,
     ) {
+        if start == 0 {
+            self.elems += elem.count_ones() as usize;
+            return;
+        }
         let n = start.count_ones() as usize;
         let elems = self.elems;
         // The slots of the chunk's starts, all in the window, as the
-        // caller counted them; none is written if they were not
+        // caller reserved room for them; none is written if they were not
         if let Some(slots) = window.get_mut(self.k..self.k + n) {
-            let mut m = start;
-            for slot in slots.iter_mut() {
-                let p = m.trailing_zeros();
-                let before = (elem & ((1u64 << p) - 1)).count_ones() as usize;
-                // At most `base + rep.len()`, checked by the caller to fit `O`
-                slot.write(O::usize_as(elems + before));
-                m &= m - 1;
+            if elem == 0 {
+                let off = O::usize_as(elems);
+                for slot in slots.iter_mut() {
+                    slot.write(off);
+                }
+            } else if start == u64::MAX && elem == u64::MAX {
+                for (i, slot) in slots.iter_mut().enumerate() {
+                    slot.write(O::usize_as(elems + i));
+                }
+            } else {
+                let mut m = start;
+                for slot in slots.iter_mut() {
+                    // `isolate_lowest_one` keeps only the lowest set bit (`blsi`);
+                    // subtracting 1 masks every strictly lower bit.
+                    let before_mask = m.isolate_lowest_one().wrapping_sub(1);
+                    let before = (elem & before_mask).count_ones() as usize;
+                    // At most `base + rep.len()`, checked by the caller to fit `O`
+                    slot.write(O::usize_as(elems + before));
+                    m &= m - 1;
+                }
             }
         }
         self.k += n;
         if VALID {
-            let valid = {
+            let valid = if start == u64::MAX {
+                present
+            } else if (present & start) == start {
+                low_bits(n)
+            } else {
                 #[cfg(target_arch = "x86_64")]
                 if PEXT {
                     // SAFETY: the caller has BMI2 with `PEXT`
@@ -1432,6 +1698,7 @@ impl Window {
                 }
                 #[cfg(not(target_arch = "x86_64"))]
                 {
+                    let _ = PEXT;
                     compress_bits_u64(present, start)
                 }
             };
@@ -2126,5 +2393,164 @@ mod tests {
                 "expected invalid level 3 error at bad_pos={bad_pos}"
             );
         }
+    }
+
+    #[test]
+    fn list_offsets_one_pass_and_chunk_fast_paths_match_reference() {
+        fn ref_list_offsets(
+            def: Option<&[u8]>,
+            rep: &[u8],
+            list: ListLevels,
+            base: i32,
+        ) -> (Vec<i32>, Vec<bool>) {
+            let mut offs = vec![base];
+            let mut valid = Vec::new();
+            let mut elems = base;
+            let mut started = false;
+            let present_def = list.elem_def.saturating_sub(1);
+            for i in 0..rep.len() {
+                let d = def.map_or(u8::MAX, |s| s[i]);
+                let r = rep[i];
+                if d >= list.slot_def && r < list.rep {
+                    if started {
+                        offs.push(elems);
+                    }
+                    started = true;
+                    valid.push(d >= present_def);
+                }
+                if d >= list.elem_def && r <= list.rep {
+                    elems += 1;
+                }
+            }
+            if started {
+                offs.push(elems);
+            }
+            (offs, valid)
+        }
+
+        let list = ListLevels {
+            slot_def: 1,
+            elem_def: 3,
+            rep: 1,
+        };
+
+        // 1. Zero starts (`start == 0` everywhere) must leave offsets and validity untouched.
+        let def_zero_starts = vec![0u8; 200];
+        let rep_zero_starts = vec![0u8; 200];
+        let mut offs = vec![7i32];
+        let mut val = BitBufferBuilder::new(0);
+        val.append(true);
+        let n = list_offsets(
+            Some(&def_zero_starts),
+            &rep_zero_starts,
+            list,
+            Some(&mut val),
+            &mut offs,
+        )
+        .unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(offs, vec![7i32]);
+        assert_eq!(bits(&val), vec![true]);
+
+        // 2. All empty/null lists (`elem == 0` fast path), all 1-element lists
+        //    (`start == u64::MAX && elem == u64::MAX` fast path), and long
+        //    multi-element lists (`start == 0` continuation chunks).
+        let patterns: Vec<(Option<Vec<u8>>, Vec<u8>)> = vec![
+            (Some(vec![1u8; 256]), vec![0u8; 256]), // all null lists (`elem == 0`)
+            (Some(vec![2u8; 256]), vec![0u8; 256]), // all empty lists (`elem == 0`)
+            (Some(vec![3u8; 256]), vec![0u8; 256]), // 1-elem per list (`start == elem == MAX`)
+            (None, vec![0u8; 256]),                 // def=None, 1-elem per list
+            (Some(vec![3u8; 256]), {
+                let mut r = vec![1u8; 256];
+                r[0] = 0;
+                r[192] = 0;
+                r
+            }), // long continuation chunks (`start == 0`)
+        ];
+        for (def, rep) in &patterns {
+            let (want_offs, want_val) = ref_list_offsets(def.as_deref(), rep, list, 5);
+            let mut got_offs = vec![5i32];
+            let mut got_val = BitBufferBuilder::new(0);
+            let count =
+                list_offsets(def.as_deref(), rep, list, Some(&mut got_val), &mut got_offs).unwrap();
+            assert_eq!(count, want_val.len());
+            assert_eq!(got_offs, want_offs);
+            assert_eq!(bits(&got_val), want_val);
+        }
+
+        // 3. Exact 1-pass / 2-pass boundary (`LIST_OFFSETS_ONE_PASS_MAX` and `+ 1`).
+        let mut rng = StdRng::seed_from_u64(0xB416_0004);
+        for len in [
+            LIST_OFFSETS_ONE_PASS_MAX - 1,
+            LIST_OFFSETS_ONE_PASS_MAX,
+            LIST_OFFSETS_ONE_PASS_MAX + 1,
+        ] {
+            let mut def = Vec::with_capacity(len);
+            let mut rep = Vec::with_capacity(len);
+            for i in 0..len {
+                let d = rng.random_range(0..=3u8);
+                let r = if i == 0 || d < 3 {
+                    0
+                } else {
+                    rng.random_range(0..=1u8)
+                };
+                def.push(d);
+                rep.push(r);
+            }
+            let (want_offs, want_val) = ref_list_offsets(Some(&def), &rep, list, 11);
+            let mut got_offs = vec![11i32];
+            let mut got_val = BitBufferBuilder::new(0);
+            let count =
+                list_offsets(Some(&def), &rep, list, Some(&mut got_val), &mut got_offs).unwrap();
+            assert_eq!(count, want_val.len(), "len={len}");
+            assert_eq!(got_offs, want_offs, "len={len}");
+            assert_eq!(bits(&got_val), want_val, "len={len}");
+        }
+    }
+
+    #[test]
+    fn slot_bits_chunk_fast_paths_match_reference() {
+        // Exercise `is_slot == 0`, `is_slot == u64::MAX`, all-valid slots
+        // `(valid & is_slot) == is_slot`, and mixed chunks with tails.
+        let mut def = Vec::new();
+        let mut rep = Vec::new();
+        // Chunk 0: is_slot == 0 (all def < slot_def)
+        def.extend(std::iter::repeat_n(0u8, 64));
+        rep.extend(std::iter::repeat_n(0u8, 64));
+        // Chunk 1: is_slot == u64::MAX, mixed validity
+        for i in 0..64u8 {
+            def.push(if i % 3 == 0 { 1 } else { 2 });
+            rep.push(0);
+        }
+        // Chunk 2: partial slots, all slots valid (`(valid & is_slot) == is_slot`)
+        for i in 0..64u8 {
+            def.push(2);
+            rep.push(u8::from(i % 2 != 0));
+        }
+        // Tail: 17 mixed levels
+        for i in 0..17u8 {
+            def.push(i % 3);
+            rep.push(i % 2);
+        }
+
+        let levels = SlotLevels {
+            len: def.len(),
+            def: Some(&def),
+            rep: Some(&rep),
+            slot_def: 1,
+            slot_rep: 0,
+        };
+        let mut got = BitBufferBuilder::new(0);
+        let (slots, set) = slot_bits(&levels, 2, &mut got).unwrap();
+
+        let want: Vec<bool> = def
+            .iter()
+            .zip(&rep)
+            .filter(|&(&d, &r)| d >= 1 && r == 0)
+            .map(|(&d, _)| d >= 2)
+            .collect();
+        assert_eq!(slots, want.len());
+        assert_eq!(set, want.iter().filter(|&&b| b).count());
+        assert_eq!(bits(&got), want);
     }
 }
