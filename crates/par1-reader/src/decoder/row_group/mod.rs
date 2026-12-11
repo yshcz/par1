@@ -19,13 +19,14 @@ use par1_ir::{IrBatch, IrColumn};
 use super::adaptive::FilterFeedback;
 use super::{DecodeMetrics, FilterMetrics, RowGroupReport};
 #[cfg(test)]
-use crate::column::FlatLeafDecoder;
-use crate::column::{ChunkOptions, SharedPageCache};
+use crate::flat::FlatLeafDecoder;
 use crate::metadata::validate::ValidatedOffsetIndex;
 use crate::nested::BatchBudget;
+use crate::page::SharedPageCache;
 use crate::selection::OwnedSelectionCursor;
 #[cfg(test)]
 use crate::selection::RowSelection;
+use crate::value::ChunkOptions;
 
 pub(super) use types::ActiveFilters;
 #[cfg(test)]

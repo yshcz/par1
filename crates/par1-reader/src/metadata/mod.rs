@@ -31,11 +31,11 @@ use crate::schema::{
     SchemaMapping, SchemaOptions as IrOptions, parquet_to_requested, parquet_to_schema,
 };
 
-pub use crate::column::Utf8Mode;
 use crate::io::{
     IoBudget, IoHints, IoIntent, IoRequest, RangeKind, ReadAt, RequestId, Requester, SyncDispatcher,
 };
 use crate::settings::{Projection, resolve_projection};
+pub use crate::value::Utf8Mode;
 
 /// Maps names, paths and Parquet `field_id`s to Parquet leaf column
 /// indices, and leaves to their native fields, for one file.

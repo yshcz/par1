@@ -11,22 +11,24 @@ use par1_format::types::CompressionCodec;
 use par1_ir::schema::{ParquetField, ParquetFieldKind};
 
 use super::ParquetReader;
-use crate::column::{ChunkMeta, ChunkOptions, FlatLeafDecoder, NestedLeafDecoder};
 use crate::decoder::{
     BoundColumn, BoundLeaf, ColumnUsage, FileDecoder, FilterBinding, PlannedRowGroup, ReadSettings,
     SkipReason,
 };
 use crate::filter::compile::{CompileContext, CompiledFilter, CompiledFilters};
 use crate::filter::{Filter, FilterOrder};
+use crate::flat::FlatLeafDecoder;
 use crate::io::{IoHints, ReadAt};
 use crate::metadata::{ReaderMetadata, Utf8Mode};
 use crate::nested::NestedField;
+use crate::nested::leaf::NestedLeafDecoder;
 use crate::nyi;
 use crate::schema::SchemaMapping;
 use crate::settings::{
     FetchPolicy, Projection, PruningOptions, ResolvedProjection, RowGroupSpec, VirtualColumn,
     resolve_projection,
 };
+use crate::value::{ChunkMeta, ChunkOptions};
 
 /// The settings of one read over a [`ReaderMetadata`], and the builder of
 /// its [`FileDecoder`] or [`ParquetReader`].

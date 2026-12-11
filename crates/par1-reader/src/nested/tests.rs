@@ -30,13 +30,13 @@ use par1_kernel::levels::count_eq;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rand::prelude::*;
 
-use super::{BatchBudget, NestedDecoder, NestedField, plan_rows};
-use crate::FileDecoderBuilder;
-use crate::column::{ChunkMeta, ChunkOptions};
-use crate::column::{
+use super::leaf::{
     LeafBatch, LeafLevels, LeafShape, LevelCost, Limit, NestedLeafDecoder, PAGE_BYTES, ROW_END_BITS,
 };
+use super::{BatchBudget, NestedDecoder, NestedField, plan_rows};
+use crate::FileDecoderBuilder;
 use crate::metadata::{OpenConfig, ReaderMetadata};
+use crate::value::{ChunkMeta, ChunkOptions};
 
 /// The leaf of `optional group l (LIST) { repeated group list { optional
 /// int32 element; } }`: definition level 3, repetition level 1, elements
@@ -679,7 +679,7 @@ fn pages_are_charged_when_loaded_and_pages_without_levels_never_are() {
     let mut leaf = reader_of(data.clone(), values, 1, &DataType::Int32, zstd).unwrap();
     assert!(!leaf.extend(1, limit(64 << 10)).unwrap());
     let held = leaf.held(false);
-    let max_first_page = crate::column::PagePool::max_fit_capacity(1 << 20) as u64;
+    let max_first_page = crate::page::PagePool::max_fit_capacity(1 << 20) as u64;
     assert!(
         held > 1 << 20 && held < max_first_page + (64 << 10) + 2 * PAGE_BYTES,
         "{held}"

@@ -39,7 +39,7 @@
 //!   (the footer's uncompressed size over its values), counted against the
 //!   soft target only, as it is a guess;
 //! - a data page loaded, its decompressed body and
-//!   [`PAGE_BYTES`](crate::column::PAGE_BYTES), charged to the row being
+//!   [`PAGE_BYTES`](leaf::PAGE_BYTES), charged to the row being
 //!   scanned when it is loaded, as soon as it is;
 //! - a row, where it ends in the buffer of levels ahead (40 bytes, a block
 //!   of row ends of its own at most).
@@ -73,6 +73,7 @@
 //! that grows with the rows they pass.
 
 mod assemble;
+pub(crate) mod leaf;
 
 #[cfg(test)]
 mod tests;
@@ -88,11 +89,10 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrColumn;
 use par1_ir::schema::{DataType, Field, IntervalUnit, ParquetField, ParquetFieldKind};
 
-use crate::column::{
-    LeafBatch, LeafLevels, LeafShape, LevelCost, Limit, NestedLeafDecoder, PageMetrics, SparsePage,
-};
+use crate::page::{PageMetrics, SparsePage};
 use crate::selection::WindowSelection;
 use assemble::Scratch;
+use leaf::{LeafBatch, LeafLevels, LeafShape, LevelCost, Limit, NestedLeafDecoder};
 
 /// The rows of a batch of flat columns that the soft target of a batch
 /// holds (see the [module documentation](self)).
