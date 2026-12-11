@@ -12,13 +12,15 @@ use par1_ir::{Bitmap, IrColumn, IrNulls, Mask};
 use super::super::adaptive::{FilterFeedback, rank_adaptive_filters};
 use super::types::{ActiveFilters, BoundColumn, FilterBinding, RowWindow, WindowColumn};
 use super::{RowGroupDecoder, checked_batch, chunk_ended};
-use crate::column::{DictEvalMode, DictFilterKey, IrDictFilterOutcome, PlainEvalMode};
 use crate::compact::{
     compact_column, compact_ir_nulls, compact_shared_column, compact_sparse_view_column,
 };
 use crate::filter::FilterOrder;
 use crate::filter::compile::{BytesPred, CompiledColumnPredicate, CompiledFilter, TypedPredicate};
 use crate::filter::eval::{eval_batch_evaluator, eval_column, eval_column_evaluator, struct_leaf};
+use crate::flat::{
+    DictEvalMode, DictFilterKey, DictFilterOutcome as IrDictFilterOutcome, PlainEvalMode,
+};
 use crate::selection::WindowSelection;
 
 impl RowGroupDecoder {

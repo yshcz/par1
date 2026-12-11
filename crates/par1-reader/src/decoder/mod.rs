@@ -31,18 +31,19 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrBatch;
 use par1_ir::schema::Schema as IrSchema;
 
-use crate::column::{ChunkOptions, PagePool};
 use crate::filter::compile::CompiledFilters;
 use crate::filter::{Filter, FilterOrder};
 use crate::io::{IoHints, IoIntent, IoRequest, RangeKind, RequestId};
 use crate::metadata::validate::validate_offset_index;
 use crate::metadata::{BloomFilterLoader, PageIndexLoader, PageIndexProvider, ReaderMetadata};
+use crate::page::PagePool;
 use crate::pruning::StatisticsTrustPolicy;
 use crate::pruning::bloom::{BloomPruningResult, bloom_probe_targets, eval_bloom_filters};
 use crate::pruning::page_index::{PageIndexPruning, eval_page_index_with_provider};
 use crate::pruning::stats::{RowGroupStatsOutcome, eval_row_group_stats};
 use crate::selection::RowSelection;
 use crate::settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
+use crate::value::ChunkOptions;
 use adaptive::AdaptiveFeedback;
 use filter_first::FilterFirstBatchStep;
 use plan::{
@@ -104,7 +105,7 @@ impl Default for ReadSettings {
             prefetch_bytes: 64 * 1024 * 1024,
             io_hints: None,
             verify_checksums: false,
-            max_row_bytes: crate::column::DEFAULT_MAX_ROW_BYTES,
+            max_row_bytes: crate::value::DEFAULT_MAX_ROW_BYTES,
         }
     }
 }

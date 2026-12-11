@@ -18,8 +18,8 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_kernel::levels::nested::{ListLevels, SlotLevels, count_slots, list_offsets, slot_bits};
 
+use super::leaf::{LeafBatch, LeafLevels};
 use super::{ListLayout, NestedLeaf, Node, NodeKind};
-use crate::column::{LeafBatch, LeafLevels};
 
 /// The buffers of the checks of the leaves after the first, reused from
 /// batch to batch, and the limit on the padding of fixed-size lists.
@@ -694,7 +694,7 @@ mod tests {
 
     #[test]
     fn all_valid_short_circuits_detect_sibling_disagreements() {
-        use crate::column::{LeafShape, LevelCost};
+        use super::super::leaf::{LeafShape, LevelCost};
 
         let make_leaf = |max_def: u8, list_defs: Vec<u8>| NestedLeaf {
             column: 0,

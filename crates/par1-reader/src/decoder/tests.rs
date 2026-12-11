@@ -11,8 +11,9 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rand::prelude::*;
 
 use super::{BoundColumn, RowGroupDecoder};
-use crate::column::tests::{TestChunk, byte_limited_reader};
-use crate::column::{ChunkMeta, ChunkOptions, FlatLeafDecoder};
+use crate::flat::FlatLeafDecoder;
+use crate::flat::tests::{TestChunk, byte_limited_reader};
+use crate::value::{ChunkMeta, ChunkOptions};
 
 /// A file of one row group of a `Utf8`, a `LargeBinary` and a `Utf8`
 /// column, with nulls, and the arrow-rs reader's batch of it.

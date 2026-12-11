@@ -52,21 +52,22 @@
 //!
 //! [Apache Parquet]: https://parquet.apache.org/
 
-mod column;
 mod compact;
 pub mod decoder;
 pub mod filter;
+mod flat;
 mod gather;
 pub mod io;
 pub mod metadata;
 mod nested;
+mod page;
 pub mod pruning;
 pub mod reader;
 mod schema;
 pub mod selection;
 pub mod settings;
+mod value;
 
-pub use column::Utf8Mode;
 pub use decoder::{
     DecodeMetrics, FileDecoder, FilterMetrics, MemoryUsage, PollDecode, RowGroupDecoder,
     RowGroupReport, SkipReason,
@@ -87,6 +88,7 @@ pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter
 pub use reader::{FileDecoderBuilder, ParquetReader};
 pub use selection::{RowSelection, RowSelector};
 pub use settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
+pub use value::Utf8Mode;
 
 // The types of the format that the reader's API takes and returns, so that a
 // user need not name `par1_format`.

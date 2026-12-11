@@ -6,8 +6,11 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 
-use crate::column::{ChunkMeta, ChunkOptions, FlatLeafDecoder, NestedLeafDecoder, SparsePage};
+use crate::flat::FlatLeafDecoder;
+use crate::nested::leaf::NestedLeafDecoder;
 use crate::nested::{BatchBudget, NestedDecoder, plan_rows};
+use crate::page::SparsePage;
+use crate::value::{ChunkMeta, ChunkOptions};
 
 use super::types::{
     BoundColumn, ChunkBytes, ColumnCursor, ColumnDecoder, LeafChunk, OpenRowGroup, RowGroupStage,

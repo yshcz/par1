@@ -14,12 +14,14 @@ use par1_ir::schema::{DataType as IrType, Schema as IrSchema};
 use super::super::adaptive::{AdaptiveFeedback, ColdFilterKey, FilterFeedback, cold_filter_keys};
 use super::super::ranges::pages_for_row_range;
 use super::super::{DecodeMetrics, FilterMetrics};
-use crate::column::{ChunkMeta, ChunkOptions, FlatLeafDecoder, PageMetrics, SparsePage};
 use crate::filter::FilterOrder;
 use crate::filter::compile::{CompiledFilter, CompiledFilters};
+use crate::flat::FlatLeafDecoder;
 use crate::metadata::validate::ValidatedOffsetIndex;
 use crate::nested::{BatchBudget, NestedDecoder, NestedField};
+use crate::page::{PageMetrics, SparsePage};
 use crate::selection::{RowSelection, WindowSelection};
+use crate::value::{ChunkMeta, ChunkOptions};
 
 /// How a bound column or leaf chunk is used by this read (2-bit
 /// `FILTER | OUTPUT` flags).

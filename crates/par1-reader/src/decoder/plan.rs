@@ -16,13 +16,14 @@ use super::ranges::{
 use super::row_group::{
     ActiveFilters, BoundColumn, ChunkBytes, ColumnUsage, LeafChunk, RowGroupDecoder, RowWindow,
 };
-use crate::column::{ChunkMeta, SparsePage};
 use crate::filter::compile::CompiledFilter;
 use crate::io::{IoHints, IoIntent, RequestId};
 use crate::metadata::validate::{ValidatedOffsetIndex, validate_offset_index};
 use crate::metadata::{BloomFilterLoader, PageIndexLoader, PageIndexProvider, ReaderMetadata};
+use crate::page::SparsePage;
 use crate::selection::RowSelection;
 use crate::settings::FetchPolicy;
+use crate::value::ChunkMeta;
 
 /// Which pipeline stage owns an in-flight [`IoRequest`](crate::IoRequest).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
