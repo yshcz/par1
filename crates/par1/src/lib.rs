@@ -299,9 +299,9 @@ pub use writer::{
 // The reader.
 #[cfg(feature = "reader")]
 pub use reader::{
-    AsyncReadAt, BatchFilter, BloomFilterLoader, ColumnFilter, ColumnPred, ColumnTarget,
-    DecodeMetrics, DynamicFilter, FetchId, FetchPolicy, FieldMatching, FileDecoder, Filter,
-    FilterMetrics, FilterOrder, IoBudget, IoFetch, IoFuture, IoHints, IoIntent, IoRequest,
+    AsyncParquetReader, AsyncReadAt, BatchFilter, BloomFilterLoader, ColumnFilter, ColumnPred,
+    ColumnTarget, DecodeMetrics, DynamicFilter, FetchId, FetchPolicy, FieldMatching, FileDecoder,
+    Filter, FilterMetrics, FilterOrder, IoBudget, IoFetch, IoFuture, IoHints, IoIntent, IoRequest,
     IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder, OpenOptions, PageIndexLoader,
     PageIndexPolicy, PageIndexProvider, ParquetPageIndex, ParquetReader, PollDecode,
     PreparedMetadata, Projection, PruningOptions, RangeKind, ReadAt, ReadOptions, RequestId,
@@ -461,6 +461,14 @@ mod reader_tests {
         let _: fn(&Reader) -> &PreparedMetadata = ParquetReader::metadata;
         let _: fn(&Reader) -> DecodeMetrics = ParquetReader::metrics;
         let _: fn(Reader) -> File = ParquetReader::into_inner;
+
+        // `AsyncParquetReader`
+        type AsyncSource = Box<dyn AsyncReadAt>;
+        type AsyncReader = AsyncParquetReader<AsyncSource>;
+        let _: fn(AsyncSource, FileDecoder) -> AsyncReader = AsyncParquetReader::from_decoder;
+        let _: fn(&AsyncReader) -> &PreparedMetadata = AsyncParquetReader::metadata;
+        let _: fn(&AsyncReader) -> DecodeMetrics = AsyncParquetReader::metrics;
+        let _: fn(AsyncReader) -> AsyncSource = AsyncParquetReader::into_inner;
 
         // `PreparedMetadata`
         let _: fn(&PreparedMetadata) -> &LeafMapping = PreparedMetadata::leaf_mapping;

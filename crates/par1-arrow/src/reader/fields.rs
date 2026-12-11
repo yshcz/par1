@@ -169,6 +169,8 @@ impl OpenOptions {
 
     /// Sets the file's length, if known (from a listing): saves
     /// [`ParquetReader::open_metadata`](super::ParquetReader::open_metadata)
+    /// and
+    /// [`AsyncParquetReader::open_metadata`](super::AsyncParquetReader::open_metadata)
     /// from querying the source. A [`MetadataDecoder`] takes the length as an
     /// argument instead.
     pub fn with_file_size(mut self, file_size: u64) -> Self {
@@ -302,7 +304,8 @@ impl LeafMapping {
 /// Prepared metadata of an opened Parquet file, with its mapped Arrow fields.
 ///
 /// Load one from a source with
-/// [`ParquetReader::open_metadata`](super::ParquetReader::open_metadata),
+/// [`ParquetReader::open_metadata`](super::ParquetReader::open_metadata) or
+/// [`AsyncParquetReader::open_metadata`](super::AsyncParquetReader::open_metadata),
 /// drive a [`MetadataDecoder`] directly, or build from a cached footer with
 /// [`Self::try_new`].
 #[derive(Debug, Clone)]

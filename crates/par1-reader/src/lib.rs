@@ -5,7 +5,8 @@
 //! sub-fields, row-group selection, filters, `offset`, `limit`, and batch
 //! size), so metadata parsed once can be shared across reads
 //! (`Clone + Send + Sync`). [`ParquetReader`] drives reads synchronously over
-//! any [`ReadAt`] source; callers with an async or custom I/O
+//! any [`ReadAt`] source, and [`AsyncParquetReader`] drives reads
+//! asynchronously over any [`AsyncReadAt`] source; callers with a custom I/O
 //! loop can drive [`FileDecoder`] and [`IoScheduler`] directly and decode each
 //! [`RowGroupDecoder`] from owned bytes (`Send + 'static`).
 //!
@@ -89,7 +90,7 @@ pub use metadata::{
     PageIndexPolicy, PageIndexProvider, ParquetPageIndex, PreparedMetadata, SchemaOptions,
 };
 pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};
-pub use reader::{ParquetReader, ReadOptions};
+pub use reader::{AsyncParquetReader, ParquetReader, ReadOptions};
 pub use selection::{RowSelection, RowSelector};
 pub use settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
 pub use value::Utf8Mode;
@@ -138,5 +139,6 @@ const _: () = {
     send_sync_static::<dyn AsyncReadAt>();
     send_static::<IoFuture<bytes::Bytes>>();
     send::<ParquetReader<std::fs::File>>();
+    send::<AsyncParquetReader<Box<dyn AsyncReadAt>>>();
     send::<IoScheduler>();
 };

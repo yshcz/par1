@@ -1,12 +1,15 @@
-//! High-level read entry points: [`ReadOptions`] for configuring a read and
+//! High-level read entry points: [`ReadOptions`] for configuring a read,
 //! [`ParquetReader`] for iterating [`IrBatch`]es synchronously from any
-//! [`ReadAt`] source.
+//! [`ReadAt`] source, and [`AsyncParquetReader`] for streaming [`IrBatch`]es
+//! asynchronously from any [`AsyncReadAt`] source.
 //!
 //! Together they sit at the top of the reader stack, driving a
 //! [`FileDecoder`] (and [`MetadataDecoder`] during open) through
 //! [`IoScheduler`](crate::IoScheduler).
 
 mod builder;
+#[cfg(test)]
+mod tests;
 
 pub use builder::ReadOptions;
 
@@ -15,11 +18,15 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use par1_format::errors::Result;
+use par1_format::metadata::FOOTER_TAIL_LEN;
 use par1_ir::IrBatch;
 use par1_ir::schema::Schema as IrSchema;
 
 use crate::decoder::{DecodeMetrics, FileDecoder, PollDecode};
-use crate::io::{IoBudget, IoHints, IoRequest, ReadAt, RequestId, Requester, SyncDispatcher};
+use crate::io::{
+    AsyncDispatcher, AsyncReadAt, IoBudget, IoHints, IoRequest, ReadAt, RequestId, Requester,
+    SyncDispatcher,
+};
 use crate::metadata::{MetadataDecoder, OpenOptions, PreparedMetadata};
 
 /// Reads native batches from a [`ReadAt`] source on the calling thread.
@@ -196,5 +203,177 @@ impl<R: ReadAt> Iterator for ParquetReader<R> {
             self.done = true;
         }
         next
+    }
+}
+
+/// Reads native batches asynchronously from an [`AsyncReadAt`] source.
+///
+/// Requests are coalesced, split, budgeted, and pipelined across concurrent
+/// [`AsyncReadAt::read_ranges`] futures through an
+/// [`IoScheduler`](crate::IoScheduler) with the source's
+/// [`AsyncReadAt::hints`] (or those of [`ReadOptions::with_io_hints`]).
+///
+/// Active fetch futures live inside the reader rather than on the stack frame
+/// of [`Self::next_batch`], so dropping a pending `next_batch` future (for
+/// example inside a `select!`) keeps in-flight reads intact for the next call.
+/// A failed prefetch is declined and read again when needed; a failed required
+/// read returns the error and ends the reader (later [`Self::next_batch`]
+/// calls return `Ok(None)`).
+#[derive(Debug)]
+pub struct AsyncParquetReader<R: ?Sized> {
+    decoder: FileDecoder,
+    dispatcher: AsyncDispatcher,
+    done: bool,
+    source: R,
+}
+
+impl<R: AsyncReadAt + ?Sized> AsyncParquetReader<R> {
+    /// Opens `source` asynchronously: reads and parses its footer, and its
+    /// page index if `options` ask for it. Fails on an I/O error or an invalid
+    /// footer.
+    ///
+    /// When [`OpenOptions::file_size`] is unset and
+    /// [`AsyncReadAt::read_suffix`] is supported, the file length and initial
+    /// tail are fetched in a single suffix request; otherwise
+    /// [`AsyncReadAt::size`] is awaited first. Follow-up reads (remainder of a
+    /// large footer or out-of-tail page indexes) run through an
+    /// [`IoScheduler`](crate::IoScheduler) with the source's hints.
+    ///
+    /// Embedded `ARROW:schema` metadata is ignored. To apply an explicit
+    /// schema hint, call [`PreparedMetadata::with_schema_hint`] on the result.
+    pub async fn open_metadata(source: &R, options: OpenOptions) -> Result<PreparedMetadata> {
+        Self::open_metadata_with_hints(source, options, source.hints()).await
+    }
+
+    async fn open_metadata_with_hints(
+        source: &R,
+        options: OpenOptions,
+        hints: IoHints,
+    ) -> Result<PreparedMetadata> {
+        let footer_size_hint = options
+            .footer_size_hint()
+            .unwrap_or_else(|| hints.footer_prefetch());
+        let suffix_len = footer_size_hint.max(FOOTER_TAIL_LEN as u64);
+        let options = options.with_footer_size_hint(footer_size_hint);
+        let mut decoder = if let Some(file_size) = options.file_size() {
+            MetadataDecoder::new(file_size, options)
+        } else if let Some(suffix) = source.read_suffix(suffix_len) {
+            let (file_size, tail) = suffix.await?;
+            MetadataDecoder::from_suffix(file_size, tail, options)?
+        } else {
+            let file_size = source.size().await?;
+            MetadataDecoder::new(file_size, options)
+        };
+        let mut dispatcher = AsyncDispatcher::new(hints, IoBudget::default());
+        loop {
+            if let Some(metadata) = decoder.poll_metadata()? {
+                return Ok(metadata);
+            }
+            dispatcher.round(source, &mut decoder).await?;
+        }
+    }
+
+    /// The schema of the batches.
+    pub fn schema(&self) -> &Arc<IrSchema> {
+        self.decoder.schema()
+    }
+
+    /// The metadata of the file.
+    pub fn metadata(&self) -> &PreparedMetadata {
+        self.decoder.metadata()
+    }
+
+    /// The counters of the read so far.
+    pub fn metrics(&self) -> DecodeMetrics {
+        self.decoder.metrics()
+    }
+}
+
+impl<R: AsyncReadAt> AsyncParquetReader<R> {
+    /// Opens `source` asynchronously and reads every column of every row with
+    /// default options.
+    pub async fn open(source: R) -> Result<Self> {
+        Self::open_with(source, ReadOptions::default()).await
+    }
+
+    /// Opens `source` asynchronously with default [`OpenOptions`] and
+    /// configures the read with `options`.
+    ///
+    /// If `options` sets [`ReadOptions::with_io_hints`], those hints also
+    /// govern opening the footer. For custom [`OpenOptions`] (or to reuse
+    /// metadata across reads), call [`Self::open_metadata`] followed by
+    /// [`Self::from_metadata`].
+    pub async fn open_with(source: R, options: ReadOptions) -> Result<Self> {
+        let hints = options.io_hints().unwrap_or_else(|| source.hints());
+        let metadata =
+            Self::open_metadata_with_hints(&source, OpenOptions::default(), hints).await?;
+        Self::from_metadata(source, metadata, options)
+    }
+
+    /// Configures an async reader over `source` using already opened
+    /// `metadata` and `options`, without performing metadata I/O.
+    pub fn from_metadata(
+        source: R,
+        metadata: PreparedMetadata,
+        options: ReadOptions,
+    ) -> Result<Self> {
+        Ok(Self::from_decoder(
+            source,
+            FileDecoder::try_new(metadata, options)?,
+        ))
+    }
+
+    /// An async reader that runs `decoder` over `source`.
+    pub fn from_decoder(source: R, mut decoder: FileDecoder) -> Self {
+        let source_hints = source.hints();
+        decoder.set_default_io_hints(source_hints);
+        let settings = decoder.settings();
+        let hints = settings.io_hints.unwrap_or(source_hints);
+        let budget = IoBudget::new().with_max_buffered_bytes(settings.prefetch_bytes);
+        Self {
+            decoder,
+            dispatcher: AsyncDispatcher::new(hints, budget),
+            done: false,
+            source,
+        }
+    }
+
+    /// The source.
+    pub fn into_inner(self) -> R {
+        self.source
+    }
+
+    /// Reads and returns the next batch, or `Ok(None)` once the read has
+    /// finished (or after a prior error).
+    ///
+    /// Cancellation-safe: dropping the returned future while pending preserves
+    /// all in-flight fetches inside this reader.
+    pub async fn next_batch(&mut self) -> Result<Option<IrBatch>> {
+        if self.done {
+            return Ok(None);
+        }
+        let result = self.step().await;
+        if !matches!(result, Ok(Some(_))) {
+            self.done = true;
+        }
+        result
+    }
+
+    async fn step(&mut self) -> Result<Option<IrBatch>> {
+        loop {
+            match self.decoder.poll_batch()? {
+                PollDecode::Ready(batch) => {
+                    self.dispatcher.progressed();
+                    return Ok(Some(batch));
+                }
+                PollDecode::RowGroupSkipped { .. } => self.dispatcher.progressed(),
+                PollDecode::NeedIo => {
+                    self.dispatcher
+                        .round(&self.source, &mut self.decoder)
+                        .await?;
+                }
+                PollDecode::Finished => return Ok(None),
+            }
+        }
     }
 }

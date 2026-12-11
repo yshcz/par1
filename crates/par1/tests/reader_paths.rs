@@ -29,6 +29,8 @@ macro_rules! check_module_paths {
     use reader::{decoder, filter, io, metadata, pruning, selection, settings};
     same_types!(reader, reader::reader; ReadOptions);
     let _: Option<reader::ParquetReader<File>> = None::<reader::reader::ParquetReader<File>>;
+    let _: Option<reader::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>> =
+        None::<reader::reader::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>>;
 
     same_types!(reader, decoder;
         DecodeMetrics, FileDecoder, FilterMetrics, MemoryUsage, RowGroupDecoder,
@@ -93,6 +95,8 @@ fn reader_root_paths() {
     let _: par1::Result<()> = reader::Result::Ok(());
     let _: Option<par1::IoFuture<u64>> = None::<reader::IoFuture<u64>>;
     let _: Option<par1::ParquetReader<File>> = None::<reader::ParquetReader<File>>;
+    let _: Option<par1::AsyncParquetReader<Box<dyn par1::AsyncReadAt>>> =
+        None::<reader::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>>;
     let _: Option<par1::PollDecode<()>> = None::<reader::PollDecode<()>>;
     let _: Option<par1::StatisticsConverter<'_>> = None::<reader::StatisticsConverter<'_>>;
 }

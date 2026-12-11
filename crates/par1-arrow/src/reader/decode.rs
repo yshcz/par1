@@ -8,9 +8,9 @@ use arrow_schema::SchemaRef;
 use bytes::Bytes;
 
 use super::{
-    DecodeMetrics, FetchPolicy, Filter, FilterOrder, IoHints, IoRequest, MemoryUsage, OpenOptions,
-    PollDecode, PreparedMetadata, Projection, PruningOptions, ReadAt, RequestId, Result,
-    RowGroupReport, RowGroupSpec, VirtualColumn,
+    AsyncReadAt, DecodeMetrics, FetchPolicy, Filter, FilterOrder, IoFuture, IoHints, IoRequest,
+    MemoryUsage, OpenOptions, PollDecode, PreparedMetadata, Projection, PruningOptions, ReadAt,
+    RequestId, Result, RowGroupReport, RowGroupSpec, VirtualColumn,
 };
 
 /// Temporarily overrides `hints()` while `open_with` reads the file footer.
@@ -29,6 +29,28 @@ impl<R: ReadAt> ReadAt for HintedSource<R> {
     }
 
     fn read_ranges(&self, ranges: &[Range<u64>]) -> io::Result<Vec<Bytes>> {
+        self.inner.read_ranges(ranges)
+    }
+
+    fn hints(&self) -> IoHints {
+        self.hints
+    }
+}
+
+impl<R: AsyncReadAt> AsyncReadAt for HintedSource<R> {
+    fn size(&self) -> IoFuture<u64> {
+        self.inner.size()
+    }
+
+    fn read_at(&self, range: Range<u64>) -> IoFuture<Bytes> {
+        self.inner.read_at(range)
+    }
+
+    fn read_suffix(&self, len: u64) -> Option<IoFuture<(u64, Bytes)>> {
+        self.inner.read_suffix(len)
+    }
+
+    fn read_ranges(&self, ranges: &[Range<u64>]) -> Vec<IoFuture<Bytes>> {
         self.inner.read_ranges(ranges)
     }
 
@@ -303,6 +325,7 @@ impl Iterator for RowGroupDecoder {
 
 /// Declarative options for an Arrow Parquet read, passed to
 /// [`ParquetReader::open_with`], [`ParquetReader::from_metadata`],
+/// [`AsyncParquetReader::open_with`], [`AsyncParquetReader::from_metadata`],
 /// or [`FileDecoder::try_new`].
 #[derive(Debug, Clone, Default)]
 pub struct ReadOptions {
@@ -421,7 +444,8 @@ impl ReadOptions {
         self
     }
 
-    /// Overrides the source's [`ReadAt::hints`] for this read.
+    /// Overrides the source's [`ReadAt::hints`] or [`AsyncReadAt::hints`] for
+    /// this read.
     pub fn with_io_hints(mut self, hints: IoHints) -> Self {
         self.native = self.native.with_io_hints(hints);
         self
@@ -545,6 +569,129 @@ impl<R: ReadAt> Iterator for ParquetReader<R> {
     }
 }
 
+/// An asynchronous Arrow reader over an [`AsyncReadAt`] source.
+#[derive(Debug)]
+pub struct AsyncParquetReader<R: ?Sized> {
+    metadata: PreparedMetadata,
+    converter: ArrowBatchConverter,
+    done: bool,
+    native: par1_reader::AsyncParquetReader<R>,
+}
+
+impl<R: AsyncReadAt + ?Sized> AsyncParquetReader<R> {
+    /// Reads the footer and optionally the page index asynchronously, then
+    /// maps the Arrow schema.
+    pub async fn open_metadata(source: &R, options: OpenOptions) -> Result<PreparedMetadata> {
+        let use_embedded_arrow_schema = options.schema().use_embedded_arrow_schema();
+        let native = par1_reader::AsyncParquetReader::open_metadata(source, options.into()).await?;
+        PreparedMetadata::from_opened(native, use_embedded_arrow_schema)
+    }
+
+    /// The projected Arrow schema.
+    pub fn schema(&self) -> &SchemaRef {
+        self.converter.schema()
+    }
+
+    /// The metadata from which this reader was configured.
+    pub fn metadata(&self) -> &PreparedMetadata {
+        &self.metadata
+    }
+
+    /// Current decoding metrics.
+    pub fn metrics(&self) -> DecodeMetrics {
+        self.native.metrics()
+    }
+}
+
+impl<R: AsyncReadAt> AsyncParquetReader<R> {
+    /// Opens a file asynchronously and reads every row and column with default
+    /// options.
+    pub async fn open(source: R) -> Result<Self> {
+        Self::open_with(source, ReadOptions::default()).await
+    }
+
+    /// Opens a file asynchronously with default [`OpenOptions`] and configures
+    /// the read with `options`.
+    ///
+    /// If `options` sets [`ReadOptions::with_io_hints`], those hints also
+    /// govern opening the footer. For custom [`OpenOptions`] (or to reuse
+    /// metadata across reads), call [`Self::open_metadata`] followed by
+    /// [`Self::from_metadata`].
+    pub async fn open_with(source: R, options: ReadOptions) -> Result<Self> {
+        let (source, metadata) = match options.io_hints() {
+            Some(hints) => {
+                let hinted = HintedSource {
+                    inner: source,
+                    hints,
+                };
+                let metadata =
+                    AsyncParquetReader::open_metadata(&hinted, OpenOptions::default()).await?;
+                (hinted.inner, metadata)
+            }
+            None => {
+                let metadata = Self::open_metadata(&source, OpenOptions::default()).await?;
+                (source, metadata)
+            }
+        };
+        Self::from_metadata(source, metadata, options)
+    }
+
+    /// Configures an async reader over `source` using already opened
+    /// `metadata` and `options`, without performing metadata I/O.
+    pub fn from_metadata(
+        source: R,
+        metadata: PreparedMetadata,
+        options: ReadOptions,
+    ) -> Result<Self> {
+        Ok(Self::from_decoder(
+            source,
+            FileDecoder::try_new(metadata, options)?,
+        ))
+    }
+
+    /// Drives an already configured decoder asynchronously over `source`.
+    pub fn from_decoder(source: R, decoder: FileDecoder) -> Self {
+        Self {
+            metadata: decoder.metadata,
+            converter: decoder.converter,
+            done: decoder.failed,
+            native: par1_reader::AsyncParquetReader::from_decoder(source, decoder.native),
+        }
+    }
+
+    /// Returns the source this reader owns.
+    pub fn into_inner(self) -> R {
+        self.native.into_inner()
+    }
+
+    /// Reads and returns the next Arrow batch, or `Ok(None)` once the read has
+    /// finished (or after a prior error).
+    ///
+    /// Cancellation-safe: dropping the returned future while pending preserves
+    /// all in-flight fetches inside this reader.
+    pub async fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        if self.done {
+            return Ok(None);
+        }
+        let Some(batch) = (match self.native.next_batch().await {
+            Ok(batch) => batch,
+            Err(error) => {
+                self.done = true;
+                return Err(error);
+            }
+        }) else {
+            self.done = true;
+            return Ok(None);
+        };
+        // SAFETY: the native reader yields validated decoder batches.
+        let result = unsafe { self.converter.convert_trusted(batch) };
+        if result.is_err() {
+            self.done = true;
+        }
+        result.map(Some)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,7 +773,10 @@ mod tests {
 
     #[test]
     fn open_with_forwards_full_io_hints_to_footer_reads() {
+        use std::future::{Future, ready};
+        use std::pin::pin;
         use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Waker};
 
         struct RecordingSource {
             bytes: Bytes,
@@ -650,6 +800,28 @@ mod tests {
 
             fn read_at(&self, range: Range<u64>) -> io::Result<Bytes> {
                 self.record(&range)
+            }
+
+            fn hints(&self) -> IoHints {
+                IoHints::REMOTE
+            }
+        }
+
+        impl AsyncReadAt for RecordingSource {
+            fn size(&self) -> IoFuture<u64> {
+                Box::pin(ready(Ok(self.bytes.len() as u64)))
+            }
+
+            fn read_at(&self, range: Range<u64>) -> IoFuture<Bytes> {
+                Box::pin(ready(self.record(&range)))
+            }
+
+            fn read_suffix(&self, len: u64) -> Option<IoFuture<(u64, Bytes)>> {
+                let size = self.bytes.len() as u64;
+                let start = size.saturating_sub(len);
+                Some(Box::pin(ready(
+                    self.bytes.read_at(start..size).map(|tail| (size, tail)),
+                )))
             }
 
             fn hints(&self) -> IoHints {
@@ -682,10 +854,11 @@ mod tests {
             .with_max_fetch(cap)
             .with_concurrency(4);
 
+        // Sync open_with respects max_fetch during footer reads.
         let sync_max = Arc::new(AtomicU64::new(0));
         let sync_reads = Arc::new(AtomicUsize::new(0));
         let sync_src = RecordingSource {
-            bytes,
+            bytes: bytes.clone(),
             max_read: Arc::clone(&sync_max),
             reads: Arc::clone(&sync_reads),
         };
@@ -697,5 +870,29 @@ mod tests {
             sync_reader.collect::<Result<Vec<_>>>().unwrap()[0].num_rows(),
             3
         );
+
+        // Async open_with respects max_fetch during footer reads.
+        let async_max = Arc::new(AtomicU64::new(0));
+        let async_reads = Arc::new(AtomicUsize::new(0));
+        let async_src = RecordingSource {
+            bytes,
+            max_read: Arc::clone(&async_max),
+            reads: Arc::clone(&async_reads),
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(res) = pin!(AsyncParquetReader::open_with(
+            async_src,
+            ReadOptions::new().with_io_hints(hints)
+        ))
+        .poll(&mut cx) else {
+            panic!("ready source must complete immediately");
+        };
+        let mut async_reader = res.unwrap();
+        assert!(async_max.load(Ordering::Relaxed) <= cap);
+        assert!(async_reads.load(Ordering::Relaxed) >= 8);
+        let Poll::Ready(next) = pin!(async_reader.next_batch()).poll(&mut cx) else {
+            panic!("ready source must complete immediately");
+        };
+        assert_eq!(next.unwrap().unwrap().num_rows(), 3);
     }
 }
