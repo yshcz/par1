@@ -11,7 +11,7 @@ use par1_ir::column::Int256;
 use par1_ir::schema::{DataType, IntervalUnit};
 
 use super::super::pattern::{CompiledContains, LoweredLike, compile_like};
-use super::super::{ColumnPredicate, ScalarValue};
+use super::super::{ColumnPred, ScalarValue};
 use super::bind_float::{bind_float16, bind_float32, bind_float64};
 use super::{BytesPred, MS_PER_DAY, OrdPred, TypedPred};
 
@@ -45,7 +45,7 @@ pub(super) fn null_fold_no_points(negated: bool, null_allowed: bool) -> TypedPre
     }
 }
 
-/// A bound of a [`ColumnPredicate::Range`] with its scalar read by `scalar`.
+/// A bound of a [`ColumnPred::Range`] with its scalar read by `scalar`.
 pub(super) fn bind_bound<T>(
     bound: Option<&(ScalarValue, bool)>,
     scalar: impl Fn(&ScalarValue) -> Result<T>,
@@ -55,12 +55,12 @@ pub(super) fn bind_bound<T>(
         .transpose()
 }
 
-/// Binds a non-`IsNull`/non-`IsNotNull` [`ColumnPredicate`] to `val_ty` and
+/// Binds a non-`IsNull`/non-`IsNotNull` [`ColumnPred`] to `val_ty` and
 /// `physical`.
 pub(super) fn bind_predicate(
     val_ty: &DataType,
     physical: PhysicalType,
-    predicate: &ColumnPredicate,
+    predicate: &ColumnPred,
     null_allowed: bool,
 ) -> Result<TypedPred> {
     match val_ty {
@@ -203,7 +203,7 @@ pub(super) fn bind_predicate(
             bind_bytes(predicate, null_allowed, Some(8), false)
         }
         other => Err(ParquetError::InvalidInput(format!(
-            "ColumnPredicate is not supported for column type {other:?}"
+            "ColumnPred is not supported for column type {other:?}"
         ))),
     }
 }
@@ -220,11 +220,11 @@ fn scalar_as_bool(s: &ScalarValue) -> Result<bool> {
     }
 }
 
-fn bind_bool(predicate: &ColumnPredicate, null_allowed: bool) -> Result<TypedPred> {
+fn bind_bool(predicate: &ColumnPred, null_allowed: bool) -> Result<TypedPred> {
     match predicate {
-        ColumnPredicate::Eq(s) => Ok(TypedPred::Bool(OrdPred::Eq(scalar_as_bool(s)?))),
-        ColumnPredicate::NotEq(s) => Ok(TypedPred::Bool(OrdPred::NotEq(scalar_as_bool(s)?))),
-        ColumnPredicate::Range { lower, upper } => {
+        ColumnPred::Eq(s) => Ok(TypedPred::Bool(OrdPred::Eq(scalar_as_bool(s)?))),
+        ColumnPred::NotEq(s) => Ok(TypedPred::Bool(OrdPred::NotEq(scalar_as_bool(s)?))),
+        ColumnPred::Range { lower, upper } => {
             let lower_bound = bind_bound(lower.as_ref(), scalar_as_bool)?;
             let upper_bound = bind_bound(upper.as_ref(), scalar_as_bool)?;
             let lo = match lower_bound {
@@ -247,7 +247,7 @@ fn bind_bool(predicate: &ColumnPredicate, null_allowed: bool) -> Result<TypedPre
                 Ok(TypedPred::Bool(OrdPred::Eq(lo)))
             }
         }
-        ColumnPredicate::In(vs) => {
+        ColumnPred::In(vs) => {
             let mut vals: Vec<bool> = vs.iter().map(scalar_as_bool).collect::<Result<_>>()?;
             vals.sort_unstable();
             vals.dedup();
@@ -258,7 +258,7 @@ fn bind_bool(predicate: &ColumnPredicate, null_allowed: bool) -> Result<TypedPre
                 _ => unreachable!(),
             }
         }
-        ColumnPredicate::NotIn(vs) => {
+        ColumnPred::NotIn(vs) => {
             let mut vals: Vec<bool> = vs.iter().map(scalar_as_bool).collect::<Result<_>>()?;
             vals.sort_unstable();
             vals.dedup();
@@ -269,15 +269,15 @@ fn bind_bool(predicate: &ColumnPredicate, null_allowed: bool) -> Result<TypedPre
                 _ => unreachable!(),
             }
         }
-        ColumnPredicate::StartsWith(_)
-        | ColumnPredicate::EndsWith(_)
-        | ColumnPredicate::Contains(_)
-        | ColumnPredicate::NotContains(_)
-        | ColumnPredicate::Like { .. } => Err(ParquetError::InvalidInput(
+        ColumnPred::StartsWith(_)
+        | ColumnPred::EndsWith(_)
+        | ColumnPred::Contains(_)
+        | ColumnPred::NotContains(_)
+        | ColumnPred::Like { .. } => Err(ParquetError::InvalidInput(
             "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
                 .to_string(),
         )),
-        ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
+        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
     }
 }
 
@@ -296,7 +296,7 @@ fn scalar_as_i128(s: &ScalarValue) -> Result<i128> {
 }
 
 fn bind_int_domain<T: Ord + Copy>(
-    predicate: &ColumnPredicate,
+    predicate: &ColumnPred,
     null_allowed: bool,
     dom_min: i128,
     dom_max: i128,
@@ -304,7 +304,7 @@ fn bind_int_domain<T: Ord + Copy>(
     wrap: fn(OrdPred<T>) -> TypedPred,
 ) -> Result<TypedPred> {
     match predicate {
-        ColumnPredicate::Eq(s) => {
+        ColumnPred::Eq(s) => {
             let v = scalar_as_i128(s)?;
             if v < dom_min || v > dom_max {
                 Ok(null_fold_empty(null_allowed))
@@ -312,7 +312,7 @@ fn bind_int_domain<T: Ord + Copy>(
                 Ok(wrap(OrdPred::Eq(cast(v))))
             }
         }
-        ColumnPredicate::NotEq(s) => {
+        ColumnPred::NotEq(s) => {
             let v = scalar_as_i128(s)?;
             if v < dom_min || v > dom_max {
                 Ok(null_fold_non_null_tautology(null_allowed))
@@ -320,7 +320,7 @@ fn bind_int_domain<T: Ord + Copy>(
                 Ok(wrap(OrdPred::NotEq(cast(v))))
             }
         }
-        ColumnPredicate::Range { lower, upper } => {
+        ColumnPred::Range { lower, upper } => {
             let lower_bound = bind_bound(lower.as_ref(), scalar_as_i128)?;
             let upper_bound = bind_bound(upper.as_ref(), scalar_as_i128)?;
             let lo = match lower_bound {
@@ -356,8 +356,8 @@ fn bind_int_domain<T: Ord + Copy>(
                 }))
             }
         }
-        ColumnPredicate::In(vs) | ColumnPredicate::NotIn(vs) => {
-            let negated = matches!(predicate, ColumnPredicate::NotIn(_));
+        ColumnPred::In(vs) | ColumnPred::NotIn(vs) => {
+            let negated = matches!(predicate, ColumnPred::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 let v = scalar_as_i128(s)?;
@@ -370,15 +370,15 @@ fn bind_int_domain<T: Ord + Copy>(
             Ok(OrdPred::of_set(vals, negated)
                 .map_or_else(|| null_fold_no_points(negated, null_allowed), wrap))
         }
-        ColumnPredicate::StartsWith(_)
-        | ColumnPredicate::EndsWith(_)
-        | ColumnPredicate::Contains(_)
-        | ColumnPredicate::NotContains(_)
-        | ColumnPredicate::Like { .. } => Err(ParquetError::InvalidInput(
+        ColumnPred::StartsWith(_)
+        | ColumnPred::EndsWith(_)
+        | ColumnPred::Contains(_)
+        | ColumnPred::NotContains(_)
+        | ColumnPred::Like { .. } => Err(ParquetError::InvalidInput(
             "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
                 .to_string(),
         )),
-        ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
+        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
     }
 }
 
@@ -394,26 +394,26 @@ fn ms_to_exact_day(ms: i128) -> Option<i32> {
     i32::try_from(ms.div_euclid(MS_PER_DAY)).ok()
 }
 
-fn bind_date64_from_days(predicate: &ColumnPredicate, null_allowed: bool) -> Result<TypedPred> {
+fn bind_date64_from_days(predicate: &ColumnPred, null_allowed: bool) -> Result<TypedPred> {
     let day_min = i128::from(i32::MIN);
     let day_max = i128::from(i32::MAX);
 
     match predicate {
-        ColumnPredicate::Eq(s) => {
+        ColumnPred::Eq(s) => {
             let ms = scalar_as_i128(s)?;
             match ms_to_exact_day(ms) {
                 Some(d) => Ok(TypedPred::Date64FromDays(OrdPred::Eq(d))),
                 None => Ok(null_fold_empty(null_allowed)),
             }
         }
-        ColumnPredicate::NotEq(s) => {
+        ColumnPred::NotEq(s) => {
             let ms = scalar_as_i128(s)?;
             match ms_to_exact_day(ms) {
                 Some(d) => Ok(TypedPred::Date64FromDays(OrdPred::NotEq(d))),
                 None => Ok(null_fold_non_null_tautology(null_allowed)),
             }
         }
-        ColumnPredicate::Range { lower, upper } => {
+        ColumnPred::Range { lower, upper } => {
             // Smallest integer day `d` with `d * MS_PER_DAY >= ms` (or `> ms`).
             let lo = match lower {
                 None => day_min,
@@ -458,8 +458,8 @@ fn bind_date64_from_days(predicate: &ColumnPredicate, null_allowed: bool) -> Res
                 }))
             }
         }
-        ColumnPredicate::In(vs) | ColumnPredicate::NotIn(vs) => {
-            let negated = matches!(predicate, ColumnPredicate::NotIn(_));
+        ColumnPred::In(vs) | ColumnPred::NotIn(vs) => {
+            let negated = matches!(predicate, ColumnPred::NotIn(_));
             let mut days = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 if let Some(d) = ms_to_exact_day(scalar_as_i128(s)?) {
@@ -473,15 +473,15 @@ fn bind_date64_from_days(predicate: &ColumnPredicate, null_allowed: bool) -> Res
                 TypedPred::Date64FromDays,
             ))
         }
-        ColumnPredicate::StartsWith(_)
-        | ColumnPredicate::EndsWith(_)
-        | ColumnPredicate::Contains(_)
-        | ColumnPredicate::NotContains(_)
-        | ColumnPredicate::Like { .. } => Err(ParquetError::InvalidInput(
+        ColumnPred::StartsWith(_)
+        | ColumnPred::EndsWith(_)
+        | ColumnPred::Contains(_)
+        | ColumnPred::NotContains(_)
+        | ColumnPred::Like { .. } => Err(ParquetError::InvalidInput(
             "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
                 .to_string(),
         )),
-        ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
+        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
     }
 }
 
@@ -518,7 +518,7 @@ fn scalar_as_decimal(s: &ScalarValue) -> Result<DecimalScalar> {
 }
 
 fn bind_decimal_domain<T: Ord + Copy>(
-    predicate: &ColumnPredicate,
+    predicate: &ColumnPred,
     null_allowed: bool,
     dom_min: Int256,
     dom_max: Int256,
@@ -526,19 +526,19 @@ fn bind_decimal_domain<T: Ord + Copy>(
     wrap: fn(OrdPred<T>) -> TypedPred,
 ) -> Result<TypedPred> {
     match predicate {
-        ColumnPredicate::Eq(s) => match scalar_as_decimal(s)? {
+        ColumnPred::Eq(s) => match scalar_as_decimal(s)? {
             DecimalScalar::InRange(v) if v >= dom_min && v <= dom_max => {
                 Ok(wrap(OrdPred::Eq(cast(v))))
             }
             _ => Ok(null_fold_empty(null_allowed)),
         },
-        ColumnPredicate::NotEq(s) => match scalar_as_decimal(s)? {
+        ColumnPred::NotEq(s) => match scalar_as_decimal(s)? {
             DecimalScalar::InRange(v) if v >= dom_min && v <= dom_max => {
                 Ok(wrap(OrdPred::NotEq(cast(v))))
             }
             _ => Ok(null_fold_non_null_tautology(null_allowed)),
         },
-        ColumnPredicate::Range { lower, upper } => {
+        ColumnPred::Range { lower, upper } => {
             let lower_bound = bind_bound(lower.as_ref(), scalar_as_decimal)?;
             let upper_bound = bind_bound(upper.as_ref(), scalar_as_decimal)?;
             let lo = match lower_bound {
@@ -594,8 +594,8 @@ fn bind_decimal_domain<T: Ord + Copy>(
                 }))
             }
         }
-        ColumnPredicate::In(vs) | ColumnPredicate::NotIn(vs) => {
-            let negated = matches!(predicate, ColumnPredicate::NotIn(_));
+        ColumnPred::In(vs) | ColumnPred::NotIn(vs) => {
+            let negated = matches!(predicate, ColumnPred::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 if let DecimalScalar::InRange(v) = scalar_as_decimal(s)?
@@ -610,15 +610,15 @@ fn bind_decimal_domain<T: Ord + Copy>(
             Ok(OrdPred::of_set(vals, negated)
                 .map_or_else(|| null_fold_no_points(negated, null_allowed), wrap))
         }
-        ColumnPredicate::StartsWith(_)
-        | ColumnPredicate::EndsWith(_)
-        | ColumnPredicate::Contains(_)
-        | ColumnPredicate::NotContains(_)
-        | ColumnPredicate::Like { .. } => Err(ParquetError::InvalidInput(
+        ColumnPred::StartsWith(_)
+        | ColumnPred::EndsWith(_)
+        | ColumnPred::Contains(_)
+        | ColumnPred::NotContains(_)
+        | ColumnPred::Like { .. } => Err(ParquetError::InvalidInput(
             "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
                 .to_string(),
         )),
-        ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
+        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
     }
 }
 
@@ -635,27 +635,27 @@ fn scalar_as_bytes(s: &ScalarValue) -> Result<Bytes> {
 }
 
 fn bind_bytes(
-    predicate: &ColumnPredicate,
+    predicate: &ColumnPred,
     null_allowed: bool,
     fixed_width: Option<usize>,
     utf8: bool,
 ) -> Result<TypedPred> {
     match predicate {
-        ColumnPredicate::Eq(s) => {
+        ColumnPred::Eq(s) => {
             let b = scalar_as_bytes(s)?;
             if fixed_width.is_some_and(|w| b.len() != w) {
                 return Ok(null_fold_empty(null_allowed));
             }
             Ok(TypedPred::Bytes(BytesPred::Eq(b)))
         }
-        ColumnPredicate::NotEq(s) => {
+        ColumnPred::NotEq(s) => {
             let b = scalar_as_bytes(s)?;
             if fixed_width.is_some_and(|w| b.len() != w) {
                 return Ok(null_fold_non_null_tautology(null_allowed));
             }
             Ok(TypedPred::Bytes(BytesPred::NotEq(b)))
         }
-        ColumnPredicate::Range { lower, upper } => {
+        ColumnPred::Range { lower, upper } => {
             let lo = bind_bound(lower.as_ref(), scalar_as_bytes)?;
             let hi = bind_bound(upper.as_ref(), scalar_as_bytes)?;
             // `< b""` is always empty for unsigned byte slices.
@@ -688,8 +688,8 @@ fn bind_bytes(
                 upper: hi,
             }))
         }
-        ColumnPredicate::In(vs) | ColumnPredicate::NotIn(vs) => {
-            let negated = matches!(predicate, ColumnPredicate::NotIn(_));
+        ColumnPred::In(vs) | ColumnPred::NotIn(vs) => {
+            let negated = matches!(predicate, ColumnPred::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 let b = scalar_as_bytes(s)?;
@@ -704,7 +704,7 @@ fn bind_bytes(
                 TypedPred::Bytes,
             ))
         }
-        ColumnPredicate::StartsWith(prefix) => {
+        ColumnPred::StartsWith(prefix) => {
             if prefix.is_empty() {
                 Ok(null_fold_non_null_tautology(null_allowed))
             } else if fixed_width.is_some_and(|w| prefix.len() > w) {
@@ -713,7 +713,7 @@ fn bind_bytes(
                 Ok(TypedPred::Bytes(BytesPred::StartsWith(prefix.clone())))
             }
         }
-        ColumnPredicate::EndsWith(suffix) => {
+        ColumnPred::EndsWith(suffix) => {
             if suffix.is_empty() {
                 Ok(null_fold_non_null_tautology(null_allowed))
             } else if fixed_width.is_some_and(|w| suffix.len() > w) {
@@ -722,7 +722,7 @@ fn bind_bytes(
                 Ok(TypedPred::Bytes(BytesPred::EndsWith(suffix.clone())))
             }
         }
-        ColumnPredicate::Contains(needle) => {
+        ColumnPred::Contains(needle) => {
             if needle.is_empty() {
                 Ok(null_fold_non_null_tautology(null_allowed))
             } else if fixed_width.is_some_and(|w| needle.len() > w) {
@@ -733,7 +733,7 @@ fn bind_bytes(
                 )))
             }
         }
-        ColumnPredicate::NotContains(needle) => {
+        ColumnPred::NotContains(needle) => {
             if needle.is_empty() {
                 Ok(null_fold_empty(null_allowed))
             } else if fixed_width.is_some_and(|w| needle.len() > w) {
@@ -744,7 +744,7 @@ fn bind_bytes(
                 )))
             }
         }
-        ColumnPredicate::Like {
+        ColumnPred::Like {
             pattern,
             escape,
             negated,
@@ -811,6 +811,6 @@ fn bind_bytes(
                 }
             }
         }
-        ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
+        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
     }
 }

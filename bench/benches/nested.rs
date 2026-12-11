@@ -32,8 +32,8 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1::arrow::reader::{
-    ColumnPredicate, ColumnTarget, FileDecoderBuilder, Filter, OpenConfig, PageIndexPolicy,
-    Projection, ReaderMetadata, ScalarValue,
+    ColumnPred, ColumnTarget, FileDecoderBuilder, Filter, OpenConfig, PageIndexPolicy, Projection,
+    ReaderMetadata, ScalarValue,
 };
 use par1::arrow::writer::{
     ColumnPath, Compression, EnabledStatistics, Encoding, ParquetWriter, WriterProperties,
@@ -652,19 +652,19 @@ enum IntPred {
 impl IntPred {
     fn to_par1(self, leaf: usize) -> Filter {
         let predicate = match self {
-            Self::Lt(v) => ColumnPredicate::Range {
+            Self::Lt(v) => ColumnPred::Range {
                 lower: None,
                 upper: Some((ScalarValue::Int32(v), false)),
             },
-            Self::Eq(v) => ColumnPredicate::Eq(ScalarValue::Int32(v)),
-            Self::Le(v) => ColumnPredicate::Range {
+            Self::Eq(v) => ColumnPred::Eq(ScalarValue::Int32(v)),
+            Self::Le(v) => ColumnPred::Range {
                 lower: None,
                 upper: Some((ScalarValue::Int32(v), true)),
             },
         };
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Leaf(leaf),
-            predicate,
+            pred: predicate,
             null_allowed: false,
         }
     }

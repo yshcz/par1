@@ -13,8 +13,8 @@
 //!   filter checks ([`StatisticsConverter`], [`check_bloom_filter`]).
 
 mod decode;
-mod eval;
 mod fields;
+mod filter_adapter;
 pub mod pruning;
 mod settings_impl;
 
@@ -26,16 +26,14 @@ pub use fields::{
 
 pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};
 pub use settings_impl::{
-    ArrayEvaluator, BatchEvaluator, Filter, RowGroupSpec, RowSelection, VirtualColumn,
+    ArrayFilter, BatchFilter, Filter, RowGroupSpec, RowSelection, VirtualColumn,
 };
 
 pub use par1_format::errors::{ParquetError, Result};
 pub use par1_reader::decoder::{
     DecodeMetrics, FilterMetrics, MemoryUsage, PollDecode, RowGroupReport, SkipReason,
 };
-pub use par1_reader::filter::{
-    ColumnPredicate, ColumnTarget, DynamicColumnFilter, FilterOrder, ScalarValue,
-};
+pub use par1_reader::filter::{ColumnPred, ColumnTarget, DynamicFilter, FilterOrder, ScalarValue};
 pub use par1_reader::io;
 pub use par1_reader::io::{
     AsyncReadAt, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler, PhysicalRead,
@@ -70,11 +68,11 @@ pub mod metadata {
     };
 }
 
-/// Column and batch predicates.
+/// Column and batch filters.
 pub mod filter {
     pub use super::{
-        ArrayEvaluator, BatchEvaluator, ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter,
-        FilterOrder, ScalarValue,
+        ArrayFilter, BatchFilter, ColumnPred, ColumnTarget, DynamicFilter, Filter, FilterOrder,
+        ScalarValue,
     };
 }
 
@@ -99,8 +97,8 @@ const _: () = {
     send_static::<ParquetReader<std::fs::File>>();
     send_sync_static::<ReaderMetadata>();
     send_sync_static::<Filter>();
-    send_sync_static::<dyn ArrayEvaluator>();
-    send_sync_static::<dyn BatchEvaluator>();
+    send_sync_static::<dyn ArrayFilter>();
+    send_sync_static::<dyn BatchFilter>();
     send_sync_static::<RowGroupReport>();
     send_sync_static::<FilterMetrics>();
     clone::<ReaderMetadata>();

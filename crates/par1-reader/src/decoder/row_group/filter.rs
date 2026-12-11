@@ -59,7 +59,7 @@ impl RowGroupDecoder {
         if let Some(m) = self.filter_metrics.get_mut(id) {
             m.rows_in = m.rows_in.saturating_add(rows_in);
             m.rows_out = m.rows_out.saturating_add(rows_out);
-            m.eval_nanos = m.eval_nanos.saturating_add(run_nanos);
+            m.run_nanos = m.run_nanos.saturating_add(run_nanos);
         }
         if let Some(ev) = self.filter_eval_rows.get_mut(id) {
             *ev = ev.saturating_add(rows_scanned.max(rows_in));
@@ -327,7 +327,7 @@ impl RowGroupDecoder {
 
     /// Chooses the [`DictFilterMode`] for running filter `filter_id` against
     /// dictionary-encoded `col_idx` across both built-in predicates and user
-    /// [`IrColumnEvaluator`](crate::filter::IrColumnEvaluator) hooks.
+    /// [`ColumnFilter`](crate::filter::ColumnFilter) hooks.
     fn choose_dict_filter_mode(
         &self,
         win: &RowWindow,
@@ -427,7 +427,7 @@ impl RowGroupDecoder {
 
     /// Runs active filters on `win` starting at `win.next_filter_pos`,
     /// preserving `FilterOrder::Fixed` registration order, snapshotting
-    /// `DynamicColumnFilter` at window start, sharing decoded columns in
+    /// `DynamicFilter` at window start, sharing decoded columns in
     /// `win.columns`, measuring execution time excluding column decode and
     /// initialization overhead, and periodically reordering under
     /// `FilterOrder::Adaptive`.
@@ -436,7 +436,7 @@ impl RowGroupDecoder {
         let mut dynamic_gen_changed = false;
 
         // Before running window filters from scratch, check if any
-        // DynamicColumnFilter generation advanced since setup or the prior window
+        // DynamicFilter generation advanced since setup or the prior window
         // (e.g. during chunk I/O or after hand-off) so stale prior stats are
         // invalidated before selecting window 0's execution order.
         if win.next_filter_pos == 0 {
@@ -544,7 +544,7 @@ impl RowGroupDecoder {
                         let step = self.flat_decoder_mut(col_idx)?.filter_dict_hook(
                             &win.sel,
                             &dict,
-                            filter.null_matches(),
+                            filter.passes_null(),
                             &mut |dict_col| {
                                 run_column_filter(
                                     dict_col,

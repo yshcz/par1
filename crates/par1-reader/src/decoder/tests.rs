@@ -229,9 +229,9 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
     };
     let mut reader = FileDecoderBuilder::new(meta)
         .with_projection(Projection::names(["id"]))
-        .with_filter(Filter::ColumnEval {
+        .with_filter(Filter::Column {
             target: ColumnTarget::Name("id".into()),
-            evaluator: Arc::new(evaluator),
+            filter: Arc::new(evaluator),
         })
         .with_batch_size(7)
         .build_reader(file)
@@ -262,7 +262,7 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
 #[test]
 fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
     use super::PollDecode;
-    use crate::filter::{ColumnPredicate, ColumnTarget, Filter, ScalarValue};
+    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
     use crate::metadata::{OpenConfig, ReaderMetadata};
     use crate::reader::FileDecoderBuilder;
     use crate::{FetchPolicy, PruningOptions};
@@ -273,9 +273,9 @@ fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
         let mut builder = FileDecoderBuilder::new(meta.clone())
             .with_fetch_policy(FetchPolicy::RowGroup)
             .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_filter(Filter::Column {
+            .with_filter(Filter::Pred {
                 target: ColumnTarget::Name("id".into()),
-                predicate: ColumnPredicate::Eq(ScalarValue::Int64(0)),
+                pred: ColumnPred::Eq(ScalarValue::Int64(0)),
                 null_allowed: false,
             });
         if let Some(limit) = limit {
@@ -311,7 +311,7 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
     use par1_arrow::writer::{EnabledStatistics, ParquetWriter, WriterProperties};
 
     use super::{LoadingRowGroup, PollDecode};
-    use crate::filter::{ColumnPredicate, ColumnTarget, Filter, ScalarValue};
+    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
     use crate::metadata::{OpenConfig, PageIndexPolicy, ReaderMetadata};
     use crate::reader::FileDecoderBuilder;
     use crate::{FetchPolicy, Projection, PruningOptions};
@@ -359,9 +359,9 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
         .with_fetch_policy(FetchPolicy::FilterFirst)
         .with_pruning(PruningOptions::DECODE_ONLY)
         .with_projection(Projection::names(["id"]))
-        .with_filter(Filter::Column {
+        .with_filter(Filter::Pred {
             target: ColumnTarget::Name("keep".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Bool(true)),
+            pred: ColumnPred::Eq(ScalarValue::Bool(true)),
             null_allowed: false,
         })
         .with_limit(2)
@@ -801,15 +801,14 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     use super::adaptive::{AdaptiveFeedback, cold_filter_keys, rank_adaptive_filters};
     use crate::filter::compile::{CompileCtl, FilterPlan};
     use crate::filter::{
-        ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter, FilterOrder, IrColumnEvaluator,
-        ScalarValue,
+        ColumnFilter, ColumnPred, ColumnTarget, DynamicFilter, Filter, FilterOrder, ScalarValue,
     };
     use crate::metadata::{OpenConfig, ReaderMetadata};
     use crate::settings::Projection;
 
     struct DummyArrayFilter;
-    impl IrColumnEvaluator for DummyArrayFilter {
-        fn evaluate(&self, values: &IrColumn, _: &IrType) -> par1_format::errors::Result<Bitmap> {
+    impl ColumnFilter for DummyArrayFilter {
+        fn filter(&self, values: &IrColumn, _: &IrType) -> par1_format::errors::Result<Bitmap> {
             let mut mask = BitBufferBuilder::new(values.len());
             mask.append_n(values.len(), true);
             Ok(mask.finish_bitmap())
@@ -817,11 +816,11 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     }
 
     struct StubDyn(AtomicU64);
-    impl DynamicColumnFilter for StubDyn {
+    impl DynamicFilter for StubDyn {
         fn generation(&self) -> u64 {
             self.0.load(Ordering::SeqCst)
         }
-        fn current(&self) -> Option<ColumnPredicate> {
+        fn current(&self) -> Option<ColumnPred> {
             None
         }
     }
@@ -892,57 +891,57 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
         // id 0: Batch (tier 5)
         Filter::Batch {
             projection: Projection::names(["fixed_small", "varlen_plain"]),
-            evaluator: Arc::new(|batch: &IrBatch| {
+            filter: Arc::new(|batch: &IrBatch| {
                 let mut mask = BitBufferBuilder::new(batch.row_count());
                 mask.append_n(batch.row_count(), true);
                 Ok(mask.finish_bitmap())
             }),
         },
         // id 1: Column hook (tier 4)
-        Filter::ColumnEval {
+        Filter::Column {
             target: ColumnTarget::Name("fixed_small".into()),
-            evaluator: Arc::new(DummyArrayFilter),
+            filter: Arc::new(DummyArrayFilter),
         },
         // id 2: Variable-width PLAIN BYTE_ARRAY (tier 3, size 150)
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Name("varlen_plain".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"s1"))),
+            pred: ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"s1"))),
             null_allowed: false,
         },
         // id 3: Fixed-width PLAIN (tier 2, size 300, id 3)
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Name("fixed_large".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Int64(200)),
+            pred: ColumnPred::Eq(ScalarValue::Int64(200)),
             null_allowed: false,
         },
         // id 4: Fixed-width PLAIN (tier 2, size 300, id 4 -> tie-breaks after id 3)
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Name("fixed_small".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Int32(20)),
+            pred: ColumnPred::Eq(ScalarValue::Int32(20)),
             null_allowed: false,
         },
         // id 5: Dict-encoded (tier 1, size 800)
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Name("dict_large".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"x"))),
+            pred: ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"x"))),
             null_allowed: false,
         },
         // id 6: Dict-encoded (tier 1, size 200 -> before id 5)
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Name("dict_small".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"a"))),
+            pred: ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"a"))),
             null_allowed: false,
         },
         // id 7: IsNull (tier 0, even though compressed size is 9000)
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Name("null_col".into()),
-            predicate: ColumnPredicate::IsNull,
+            pred: ColumnPred::IsNull,
             null_allowed: false,
         },
         // id 8: Dynamic on dict_small (tier 1, size 200, id 8 -> after id 6)
-        Filter::DynamicColumn {
+        Filter::Dynamic {
             target: ColumnTarget::Name("dict_small".into()),
-            source: Arc::clone(&dyn_src) as Arc<dyn DynamicColumnFilter>,
+            source: Arc::clone(&dyn_src) as Arc<dyn DynamicFilter>,
         },
     ];
 
@@ -975,19 +974,19 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     metrics[7] = FilterMetrics {
         rows_in: 1000,
         rows_out: 1000,
-        eval_nanos: 1000,
+        run_nanos: 1000,
     };
     eval_rows[7] = 1000;
     metrics[8] = FilterMetrics {
         rows_in: 1000,
         rows_out: 1000,
-        eval_nanos: 500,
+        run_nanos: 500,
     };
     eval_rows[8] = 1000;
     metrics[3] = FilterMetrics {
         rows_in: 1000,
         rows_out: 500,
-        eval_nanos: 2000,
+        run_nanos: 2000,
     };
     eval_rows[3] = 1000;
     // Filter 2 ran second after Filter 3 cut rows_in to 500, scanned full 1000-row
@@ -995,7 +994,7 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     metrics[2] = FilterMetrics {
         rows_in: 500,
         rows_out: 25,
-        eval_nanos: 2000,
+        run_nanos: 2000,
     };
     eval_rows[2] = 1000;
 
@@ -1014,19 +1013,19 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     let after_gen = fb.rank_filters(&keys);
     assert_eq!(after_gen, vec![2, 3, 6, 8, 5, 4, 1, 0, 7]);
 
-    // Coarse timer (eval_nanos == 0) still ranks higher drop rate first, and
+    // Coarse timer (run_nanos == 0) still ranks higher drop rate first, and
     // repeating record_filter_metrics / record_survival_ratio stays bounded and finite.
     let mut coarse = AdaptiveFeedback::default();
     let coarse_m = vec![
         FilterMetrics {
             rows_in: 500,
             rows_out: 450,
-            eval_nanos: 0,
+            run_nanos: 0,
         },
         FilterMetrics {
             rows_in: 500,
             rows_out: 10,
-            eval_nanos: 0,
+            run_nanos: 0,
         },
     ];
     for _ in 0..500 {
@@ -1082,7 +1081,7 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
     use arrow_array::{Int64Array, StringViewArray};
     use par1_ir::column::ColumnData;
 
-    use crate::filter::{ColumnPredicate, ColumnTarget, Filter, FilterOrder, ScalarValue};
+    use crate::filter::{ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue};
     use crate::metadata::{OpenConfig, ReaderMetadata};
     use crate::reader::FileDecoderBuilder;
     use crate::{FetchPolicy, Projection, PruningOptions};
@@ -1096,9 +1095,9 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
     let want: Vec<i64> = (0..ROWS)
         .filter(|i| i % 37 == 0 && !(2000..5000).contains(i) && i % 2 == 0)
         .collect();
-    let eq = |column: &str| Filter::Column {
+    let eq = |column: &str| Filter::Pred {
         target: ColumnTarget::Name(column.into()),
-        predicate: ColumnPredicate::Eq(ScalarValue::Int32(0)),
+        pred: ColumnPred::Eq(ScalarValue::Int32(0)),
         null_allowed: false,
     };
 
@@ -1163,16 +1162,14 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     use par1_arrow::writer::{ParquetWriter, WriterProperties};
     use par1_ir::column::ColumnData;
 
-    use crate::filter::{
-        ColumnPredicate, ColumnTarget, Filter, FilterOrder, IrColumnEvaluator, ScalarValue,
-    };
+    use crate::filter::{ColumnFilter, ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue};
     use crate::metadata::{OpenConfig, ReaderMetadata};
     use crate::reader::FileDecoderBuilder;
     use crate::{FetchPolicy, Projection, PruningOptions};
 
     struct ContainsMarker;
-    impl IrColumnEvaluator for ContainsMarker {
-        fn evaluate(
+    impl ColumnFilter for ContainsMarker {
+        fn filter(
             &self,
             column: &par1_ir::IrColumn,
             _data_type: &par1_ir::schema::DataType,
@@ -1276,14 +1273,14 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
             let mut reader = FileDecoderBuilder::new(meta.clone())
                 .with_projection(Projection::names(["url", "id", "payload"]))
                 .with_filters([
-                    Filter::Column {
+                    Filter::Pred {
                         target: ColumnTarget::Name("gate".into()),
-                        predicate: ColumnPredicate::Eq(ScalarValue::Int32(0)),
+                        pred: ColumnPred::Eq(ScalarValue::Int32(0)),
                         null_allowed: false,
                     },
-                    Filter::ColumnEval {
+                    Filter::Column {
                         target: ColumnTarget::Name("url".into()),
-                        evaluator: Arc::new(ContainsMarker),
+                        filter: Arc::new(ContainsMarker),
                     },
                 ])
                 .with_filter_order(order)
@@ -1378,9 +1375,9 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     assert!(want_case2.len() > 80 && want_case2.len() < BATCH);
     let mut reader = FileDecoderBuilder::new(meta)
         .with_projection(Projection::names(["phrase", "id", "payload"]))
-        .with_filter(Filter::Column {
+        .with_filter(Filter::Pred {
             target: ColumnTarget::Name("phrase".into()),
-            predicate: ColumnPredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
+            pred: ColumnPred::NotEq(ScalarValue::Bytes(Bytes::new())),
             null_allowed: false,
         })
         .with_fetch_policy(FetchPolicy::RowGroup)

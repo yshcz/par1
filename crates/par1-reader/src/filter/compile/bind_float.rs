@@ -4,7 +4,7 @@
 
 use par1_format::errors::{ParquetError, Result};
 
-use super::super::{ColumnPredicate, ScalarValue};
+use super::super::{ColumnPred, ScalarValue};
 use super::bind::{bind_bound, null_fold_empty, null_fold_no_points, null_fold_non_null_tautology};
 use super::{F16, FloatPred, TypedPred};
 
@@ -152,9 +152,9 @@ fn binary16_bounds_match_search_over_representable_values() {
     check(-0.0);
 }
 
-pub(super) fn bind_float16(predicate: &ColumnPredicate, null_allowed: bool) -> Result<TypedPred> {
+pub(super) fn bind_float16(predicate: &ColumnPred, null_allowed: bool) -> Result<TypedPred> {
     match predicate {
-        ColumnPredicate::Eq(s) => {
+        ColumnPred::Eq(s) => {
             let x = scalar_as_f64(s)?;
             if x.is_nan() {
                 return Ok(null_fold_empty(null_allowed));
@@ -164,7 +164,7 @@ pub(super) fn bind_float16(predicate: &ColumnPredicate, null_allowed: bool) -> R
                 None => Ok(null_fold_empty(null_allowed)),
             }
         }
-        ColumnPredicate::NotEq(s) => {
+        ColumnPred::NotEq(s) => {
             let x = scalar_as_f64(s)?;
             if x.is_nan() {
                 return Ok(null_fold_non_null_tautology(null_allowed));
@@ -174,7 +174,7 @@ pub(super) fn bind_float16(predicate: &ColumnPredicate, null_allowed: bool) -> R
                 None => Ok(null_fold_non_null_tautology(null_allowed)),
             }
         }
-        ColumnPredicate::Range { lower, upper } => {
+        ColumnPred::Range { lower, upper } => {
             let lower_bound = bind_bound(lower.as_ref(), scalar_as_f64)?;
             let upper_bound = bind_bound(upper.as_ref(), scalar_as_f64)?;
             let lo = match lower_bound {
@@ -216,8 +216,8 @@ pub(super) fn bind_float16(predicate: &ColumnPredicate, null_allowed: bool) -> R
                 upper: hi.filter(|&v| v < F16::INFINITY).map(|v| (v, true)),
             }))
         }
-        ColumnPredicate::In(vs) | ColumnPredicate::NotIn(vs) => {
-            let negated = matches!(predicate, ColumnPredicate::NotIn(_));
+        ColumnPred::In(vs) | ColumnPred::NotIn(vs) => {
+            let negated = matches!(predicate, ColumnPred::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 let x = scalar_as_f64(s)?;
@@ -234,15 +234,15 @@ pub(super) fn bind_float16(predicate: &ColumnPredicate, null_allowed: bool) -> R
                 TypedPred::Float16,
             ))
         }
-        ColumnPredicate::StartsWith(_)
-        | ColumnPredicate::EndsWith(_)
-        | ColumnPredicate::Contains(_)
-        | ColumnPredicate::NotContains(_)
-        | ColumnPredicate::Like { .. } => Err(ParquetError::InvalidInput(
+        ColumnPred::StartsWith(_)
+        | ColumnPred::EndsWith(_)
+        | ColumnPred::Contains(_)
+        | ColumnPred::NotContains(_)
+        | ColumnPred::Like { .. } => Err(ParquetError::InvalidInput(
             "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
                 .to_string(),
         )),
-        ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
+        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
     }
 }
 
@@ -298,9 +298,9 @@ fn upper_f32_bound(x: f64, inclusive: bool) -> Option<(f32, bool)> {
     }
 }
 
-pub(super) fn bind_float32(predicate: &ColumnPredicate, null_allowed: bool) -> Result<TypedPred> {
+pub(super) fn bind_float32(predicate: &ColumnPred, null_allowed: bool) -> Result<TypedPred> {
     match predicate {
-        ColumnPredicate::Eq(s) => {
+        ColumnPred::Eq(s) => {
             let x = scalar_as_f64(s)?;
             if x.is_nan() {
                 return Ok(null_fold_empty(null_allowed));
@@ -310,7 +310,7 @@ pub(super) fn bind_float32(predicate: &ColumnPredicate, null_allowed: bool) -> R
                 None => Ok(null_fold_empty(null_allowed)),
             }
         }
-        ColumnPredicate::NotEq(s) => {
+        ColumnPred::NotEq(s) => {
             let x = scalar_as_f64(s)?;
             if x.is_nan() {
                 return Ok(null_fold_non_null_tautology(null_allowed));
@@ -320,7 +320,7 @@ pub(super) fn bind_float32(predicate: &ColumnPredicate, null_allowed: bool) -> R
                 None => Ok(null_fold_non_null_tautology(null_allowed)),
             }
         }
-        ColumnPredicate::Range { lower, upper } => {
+        ColumnPred::Range { lower, upper } => {
             let lower_bound = bind_bound(lower.as_ref(), scalar_as_f64)?;
             let upper_bound = bind_bound(upper.as_ref(), scalar_as_f64)?;
             let lo = match lower_bound {
@@ -360,8 +360,8 @@ pub(super) fn bind_float32(predicate: &ColumnPredicate, null_allowed: bool) -> R
                 upper: hi.filter(|&(v, inc)| !(v == f32::INFINITY && inc)),
             }))
         }
-        ColumnPredicate::In(vs) | ColumnPredicate::NotIn(vs) => {
-            let negated = matches!(predicate, ColumnPredicate::NotIn(_));
+        ColumnPred::In(vs) | ColumnPred::NotIn(vs) => {
+            let negated = matches!(predicate, ColumnPred::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 let x = scalar_as_f64(s)?;
@@ -378,21 +378,21 @@ pub(super) fn bind_float32(predicate: &ColumnPredicate, null_allowed: bool) -> R
                 TypedPred::Float32,
             ))
         }
-        ColumnPredicate::StartsWith(_)
-        | ColumnPredicate::EndsWith(_)
-        | ColumnPredicate::Contains(_)
-        | ColumnPredicate::NotContains(_)
-        | ColumnPredicate::Like { .. } => Err(ParquetError::InvalidInput(
+        ColumnPred::StartsWith(_)
+        | ColumnPred::EndsWith(_)
+        | ColumnPred::Contains(_)
+        | ColumnPred::NotContains(_)
+        | ColumnPred::Like { .. } => Err(ParquetError::InvalidInput(
             "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
                 .to_string(),
         )),
-        ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
+        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
     }
 }
 
-pub(super) fn bind_float64(predicate: &ColumnPredicate, null_allowed: bool) -> Result<TypedPred> {
+pub(super) fn bind_float64(predicate: &ColumnPred, null_allowed: bool) -> Result<TypedPred> {
     match predicate {
-        ColumnPredicate::Eq(s) => {
+        ColumnPred::Eq(s) => {
             let x = scalar_as_f64(s)?;
             if x.is_nan() {
                 Ok(null_fold_empty(null_allowed))
@@ -402,7 +402,7 @@ pub(super) fn bind_float64(predicate: &ColumnPredicate, null_allowed: bool) -> R
                 ))))
             }
         }
-        ColumnPredicate::NotEq(s) => {
+        ColumnPred::NotEq(s) => {
             let x = scalar_as_f64(s)?;
             if x.is_nan() {
                 Ok(null_fold_non_null_tautology(null_allowed))
@@ -412,7 +412,7 @@ pub(super) fn bind_float64(predicate: &ColumnPredicate, null_allowed: bool) -> R
                 )))
             }
         }
-        ColumnPredicate::Range { lower, upper } => {
+        ColumnPred::Range { lower, upper } => {
             let lower_bound = bind_bound(lower.as_ref(), scalar_as_f64)?;
             let upper_bound = bind_bound(upper.as_ref(), scalar_as_f64)?;
             let lo = match lower_bound {
@@ -446,8 +446,8 @@ pub(super) fn bind_float64(predicate: &ColumnPredicate, null_allowed: bool) -> R
                 upper: hi.filter(|&(v, inc)| !(v == f64::INFINITY && inc)),
             }))
         }
-        ColumnPredicate::In(vs) | ColumnPredicate::NotIn(vs) => {
-            let negated = matches!(predicate, ColumnPredicate::NotIn(_));
+        ColumnPred::In(vs) | ColumnPred::NotIn(vs) => {
+            let negated = matches!(predicate, ColumnPred::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 let x = scalar_as_f64(s)?;
@@ -462,14 +462,14 @@ pub(super) fn bind_float64(predicate: &ColumnPredicate, null_allowed: bool) -> R
                 TypedPred::Float64,
             ))
         }
-        ColumnPredicate::StartsWith(_)
-        | ColumnPredicate::EndsWith(_)
-        | ColumnPredicate::Contains(_)
-        | ColumnPredicate::NotContains(_)
-        | ColumnPredicate::Like { .. } => Err(ParquetError::InvalidInput(
+        ColumnPred::StartsWith(_)
+        | ColumnPred::EndsWith(_)
+        | ColumnPred::Contains(_)
+        | ColumnPred::NotContains(_)
+        | ColumnPred::Like { .. } => Err(ParquetError::InvalidInput(
             "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
                 .to_string(),
         )),
-        ColumnPredicate::IsNull | ColumnPredicate::IsNotNull => unreachable!(),
+        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
     }
 }

@@ -85,7 +85,7 @@ fn float_sql_semantics_zero_nan_and_f16() {
         eval_predicate_on_array(
             &f64_arr,
             None,
-            &ColumnPredicate::Eq(ScalarValue::Float64(0.0)),
+            &ColumnPred::Eq(ScalarValue::Float64(0.0)),
             false
         )
         .unwrap(),
@@ -95,7 +95,7 @@ fn float_sql_semantics_zero_nan_and_f16() {
         eval_predicate_on_array(
             &f64_arr,
             None,
-            &ColumnPredicate::Eq(ScalarValue::Float64(f64::NAN)),
+            &ColumnPred::Eq(ScalarValue::Float64(f64::NAN)),
             false
         )
         .unwrap(),
@@ -106,7 +106,7 @@ fn float_sql_semantics_zero_nan_and_f16() {
         eval_predicate_on_array(
             &f64_arr,
             None,
-            &ColumnPredicate::NotEq(ScalarValue::Float64(5.0)),
+            &ColumnPred::NotEq(ScalarValue::Float64(5.0)),
             false
         )
         .unwrap(),
@@ -116,7 +116,7 @@ fn float_sql_semantics_zero_nan_and_f16() {
         eval_predicate_on_array(
             &f64_arr,
             None,
-            &ColumnPredicate::NotEq(ScalarValue::Float64(0.0)),
+            &ColumnPred::NotEq(ScalarValue::Float64(0.0)),
             false
         )
         .unwrap(),
@@ -126,7 +126,7 @@ fn float_sql_semantics_zero_nan_and_f16() {
         eval_predicate_on_array(
             &f64_arr,
             None,
-            &ColumnPredicate::NotEq(ScalarValue::Float64(f64::NAN)),
+            &ColumnPred::NotEq(ScalarValue::Float64(f64::NAN)),
             false
         )
         .unwrap(),
@@ -137,7 +137,7 @@ fn float_sql_semantics_zero_nan_and_f16() {
         eval_predicate_on_array(
             &f64_arr,
             None,
-            &ColumnPredicate::Range {
+            &ColumnPred::Range {
                 lower: Some((ScalarValue::Float64(0.0), true)),
                 upper: Some((ScalarValue::Float64(0.0), true)),
             },
@@ -150,7 +150,7 @@ fn float_sql_semantics_zero_nan_and_f16() {
         eval_predicate_on_array(
             &f64_arr,
             None,
-            &ColumnPredicate::Range {
+            &ColumnPred::Range {
                 lower: None,
                 upper: None,
             },
@@ -162,26 +162,20 @@ fn float_sql_semantics_zero_nan_and_f16() {
     // In / NotIn: NaN fails In([NaN, 5.0]) and passes NotIn([NaN, 5.0]).
     let set = Arc::from([ScalarValue::Float64(f64::NAN), ScalarValue::Float64(0.0)]);
     assert_eq!(
-        eval_predicate_on_array(
-            &f64_arr,
-            None,
-            &ColumnPredicate::In(Arc::clone(&set)),
-            false
-        )
-        .unwrap(),
+        eval_predicate_on_array(&f64_arr, None, &ColumnPred::In(Arc::clone(&set)), false).unwrap(),
         vec![true, true, false, false, false]
     );
     assert_eq!(
-        eval_predicate_on_array(&f64_arr, None, &ColumnPredicate::NotIn(set), false).unwrap(),
+        eval_predicate_on_array(&f64_arr, None, &ColumnPred::NotIn(set), false).unwrap(),
         vec![false, false, true, true, false]
     );
     // IsNull / IsNotNull: NaN is NOT NULL!
     assert_eq!(
-        eval_predicate_on_array(&f64_arr, None, &ColumnPredicate::IsNull, false).unwrap(),
+        eval_predicate_on_array(&f64_arr, None, &ColumnPred::IsNull, false).unwrap(),
         vec![false, false, false, false, true]
     );
     assert_eq!(
-        eval_predicate_on_array(&f64_arr, None, &ColumnPredicate::IsNotNull, false).unwrap(),
+        eval_predicate_on_array(&f64_arr, None, &ColumnPred::IsNotNull, false).unwrap(),
         vec![true, true, true, true, false]
     );
 
@@ -221,9 +215,9 @@ fn float_sql_semantics_zero_nan_and_f16() {
     let res = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(Filter::Pred {
             target: ColumnTarget::Name("f32".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Float32(0.0)),
+            pred: ColumnPred::Eq(ScalarValue::Float32(0.0)),
             null_allowed: false,
         }),
     )
@@ -253,9 +247,9 @@ fn float_sql_semantics_zero_nan_and_f16() {
     let res_f16 = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(Filter::Pred {
             target: ColumnTarget::Name("f16".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Float32(1.0001_f32)),
+            pred: ColumnPred::Eq(ScalarValue::Float32(1.0001_f32)),
             null_allowed: false,
         }),
     )
@@ -266,9 +260,9 @@ fn float_sql_semantics_zero_nan_and_f16() {
     let res_f16_bytes = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(Filter::Pred {
             target: ColumnTarget::Name("f16".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::copy_from_slice(
+            pred: ColumnPred::Eq(ScalarValue::Bytes(Bytes::copy_from_slice(
                 &F16::from_f32(0.0).to_le_bytes(),
             ))),
             null_allowed: false,
@@ -305,9 +299,9 @@ fn uint8_out_of_domain_with_null_allowed() {
     let res = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(Filter::Pred {
             target: ColumnTarget::Name("u".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Int32(-1)),
+            pred: ColumnPred::Eq(ScalarValue::Int32(-1)),
             null_allowed: true,
         }),
     )
@@ -318,9 +312,9 @@ fn uint8_out_of_domain_with_null_allowed() {
     let res_false = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(Filter::Pred {
             target: ColumnTarget::Name("u".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Int32(-1)),
+            pred: ColumnPred::Eq(ScalarValue::Int32(-1)),
             null_allowed: false,
         }),
     )
@@ -332,14 +326,14 @@ fn uint8_out_of_domain_with_null_allowed() {
         &file,
         &meta,
         &ReferenceQuery::new()
-            .with_filter(Filter::Column {
+            .with_filter(Filter::Pred {
                 target: ColumnTarget::Name("u".into()),
-                predicate: ColumnPredicate::IsNull,
+                pred: ColumnPred::IsNull,
                 null_allowed: false,
             })
-            .with_filter(Filter::Column {
+            .with_filter(Filter::Pred {
                 target: ColumnTarget::Name("u".into()),
-                predicate: ColumnPredicate::Eq(ScalarValue::Int32(7)),
+                pred: ColumnPred::Eq(ScalarValue::Int32(7)),
                 null_allowed: true,
             }),
     )
@@ -418,9 +412,9 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
         evaluate_file(
             &file,
             &meta,
-            &ReferenceQuery::new().with_filter(Filter::Column {
+            &ReferenceQuery::new().with_filter(Filter::Pred {
                 target: ColumnTarget::Path(vec!["s".into(), "x".into()]),
-                predicate: ColumnPredicate::Eq(ScalarValue::Int32(0)),
+                pred: ColumnPred::Eq(ScalarValue::Int32(0)),
                 null_allowed: false,
             }),
         )
@@ -428,9 +422,9 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
         evaluate_batches(
             &meta,
             std::slice::from_ref(&batch),
-            &ReferenceQuery::new().with_filter(Filter::Column {
+            &ReferenceQuery::new().with_filter(Filter::Pred {
                 target: ColumnTarget::Path(vec!["s".into(), "x".into()]),
-                predicate: ColumnPredicate::Eq(ScalarValue::Int32(0)),
+                pred: ColumnPred::Eq(ScalarValue::Int32(0)),
                 null_allowed: false,
             }),
         )
@@ -443,9 +437,9 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
     let res_null = evaluate_batches(
         &meta,
         std::slice::from_ref(&batch),
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(Filter::Pred {
             target: ColumnTarget::Path(vec!["s".into(), "x".into()]),
-            predicate: ColumnPredicate::IsNull,
+            pred: ColumnPred::IsNull,
             null_allowed: false,
         }),
     )
@@ -482,9 +476,9 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
     let res_deep = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(Filter::Pred {
             target: ColumnTarget::Path(vec!["outer".into(), "inner".into(), "k".into()]),
-            predicate: ColumnPredicate::Eq(ScalarValue::Int32(0)),
+            pred: ColumnPred::Eq(ScalarValue::Int32(0)),
             null_allowed: false,
         }),
     )
@@ -497,9 +491,9 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
         &meta,
         &ReferenceQuery::new()
             .with_projection(Projection::paths([["s", "y"]]))
-            .with_filter(Filter::Column {
+            .with_filter(Filter::Pred {
                 target: ColumnTarget::Path(vec!["s".into(), "x".into()]),
-                predicate: ColumnPredicate::Eq(ScalarValue::Int32(0)),
+                pred: ColumnPred::Eq(ScalarValue::Int32(0)),
                 null_allowed: true,
             }),
     )
@@ -520,9 +514,9 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
     let res_eval_no_null = evaluate_batches(
         &meta,
         std::slice::from_ref(&batch),
-        &ReferenceQuery::new().with_filter(Filter::ColumnEval {
+        &ReferenceQuery::new().with_filter(Filter::Column {
             target: ColumnTarget::Path(vec!["s".into(), "x".into()]),
-            evaluator: Arc::new(EvenEval { allow_null: false }),
+            filter: Arc::new(EvenEval { allow_null: false }),
         }),
     )
     .unwrap();
@@ -531,9 +525,9 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
     let res_eval_with_null = evaluate_batches(
         &meta,
         &[batch],
-        &ReferenceQuery::new().with_filter(Filter::ColumnEval {
+        &ReferenceQuery::new().with_filter(Filter::Column {
             target: ColumnTarget::Path(vec!["s".into(), "x".into()]),
-            evaluator: Arc::new(EvenEval { allow_null: true }),
+            filter: Arc::new(EvenEval { allow_null: true }),
         }),
     )
     .unwrap();
@@ -578,22 +572,19 @@ fn decimals_and_empty_be_bytes_zero() {
     // Empty BYTE_ARRAY decimal == 0 (must not panic).
     let empty_zero = ScalarValue::Bytes(Bytes::new());
     assert_eq!(
-        eval_predicate_on_array(&d32, None, &ColumnPredicate::Eq(empty_zero.clone()), false)
-            .unwrap(),
+        eval_predicate_on_array(&d32, None, &ColumnPred::Eq(empty_zero.clone()), false).unwrap(),
         vec![false, true, false, false, false, false]
     );
     assert_eq!(
-        eval_predicate_on_array(&d64, None, &ColumnPredicate::Eq(empty_zero.clone()), false)
-            .unwrap(),
+        eval_predicate_on_array(&d64, None, &ColumnPred::Eq(empty_zero.clone()), false).unwrap(),
         vec![false, true, false, false]
     );
     assert_eq!(
-        eval_predicate_on_array(&d128, None, &ColumnPredicate::Eq(empty_zero.clone()), false)
-            .unwrap(),
+        eval_predicate_on_array(&d128, None, &ColumnPred::Eq(empty_zero.clone()), false).unwrap(),
         vec![false, true, false, false, false]
     );
     assert_eq!(
-        eval_predicate_on_array(&d256, None, &ColumnPredicate::Eq(empty_zero), false).unwrap(),
+        eval_predicate_on_array(&d256, None, &ColumnPred::Eq(empty_zero), false).unwrap(),
         vec![false, true, false, false, false]
     );
 
@@ -603,7 +594,7 @@ fn decimals_and_empty_be_bytes_zero() {
         eval_predicate_on_array(
             &d32,
             None,
-            &ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(&[0x80]))),
+            &ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(&[0x80]))),
             false
         )
         .unwrap(),
@@ -613,7 +604,7 @@ fn decimals_and_empty_be_bytes_zero() {
         eval_predicate_on_array(
             &d32,
             None,
-            &ColumnPredicate::Range {
+            &ColumnPred::Range {
                 lower: Some((ScalarValue::Bytes(Bytes::from_static(&[0x00, 0x7f])), false)),
                 upper: Some((ScalarValue::Bytes(Bytes::from_static(&[0x01, 0x00])), true)),
             },
@@ -627,7 +618,7 @@ fn decimals_and_empty_be_bytes_zero() {
         eval_predicate_on_array(
             &d128,
             None,
-            &ColumnPredicate::Eq(ScalarValue::Int128(128)),
+            &ColumnPred::Eq(ScalarValue::Int128(128)),
             false
         )
         .unwrap(),
@@ -638,7 +629,7 @@ fn decimals_and_empty_be_bytes_zero() {
         eval_predicate_on_array(
             &d256,
             None,
-            &ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::copy_from_slice(
+            &ColumnPred::Eq(ScalarValue::Bytes(Bytes::copy_from_slice(
                 &huge.to_be_bytes()
             ))),
             false
@@ -653,7 +644,7 @@ fn decimals_and_empty_be_bytes_zero() {
         eval_predicate_on_array(
             &d256,
             None,
-            &ColumnPredicate::Range {
+            &ColumnPred::Range {
                 lower: None,
                 upper: Some((ScalarValue::Bytes(Bytes::from(above_max)), false)),
             },
@@ -714,7 +705,7 @@ fn bytes_views_and_dictionary_predicates() {
             eval_predicate_on_array(
                 arr,
                 None,
-                &ColumnPredicate::StartsWith(Bytes::from_static(b"alpha")),
+                &ColumnPred::StartsWith(Bytes::from_static(b"alpha")),
                 false
             )
             .unwrap(),
@@ -724,7 +715,7 @@ fn bytes_views_and_dictionary_predicates() {
             eval_predicate_on_array(
                 arr,
                 None,
-                &ColumnPredicate::EndsWith(Bytes::from_static(b"_one")),
+                &ColumnPred::EndsWith(Bytes::from_static(b"_one")),
                 false
             )
             .unwrap(),
@@ -734,7 +725,7 @@ fn bytes_views_and_dictionary_predicates() {
             eval_predicate_on_array(
                 arr,
                 None,
-                &ColumnPredicate::EndsWith(Bytes::from_static("漢".as_bytes())),
+                &ColumnPred::EndsWith(Bytes::from_static("漢".as_bytes())),
                 true
             )
             .unwrap(),
@@ -747,21 +738,21 @@ fn bytes_views_and_dictionary_predicates() {
         eval_predicate_on_array(
             &dict_arr,
             None,
-            &ColumnPredicate::StartsWith(Bytes::from_static(b"alpha")),
+            &ColumnPred::StartsWith(Bytes::from_static(b"alpha")),
             false
         )
         .unwrap(),
         vec![true, true, false, false, false]
     );
     assert_eq!(
-        eval_predicate_on_array(&dict_arr, None, &ColumnPredicate::IsNull, false).unwrap(),
+        eval_predicate_on_array(&dict_arr, None, &ColumnPred::IsNull, false).unwrap(),
         vec![false, false, false, true, true]
     );
     assert_eq!(
         eval_predicate_on_array(
             &dict_arr,
             None,
-            &ColumnPredicate::EndsWith(Bytes::from_static(b"_one")),
+            &ColumnPred::EndsWith(Bytes::from_static(b"_one")),
             true
         )
         .unwrap(),
@@ -777,8 +768,8 @@ struct EvenEval {
     allow_null: bool,
 }
 
-impl ArrayEvaluator for EvenEval {
-    fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray> {
+impl ArrayFilter for EvenEval {
+    fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
         let a = values.as_any().downcast_ref::<Int32Array>().unwrap();
         // Deliberately emit a NULL boolean on value == 99 (must count as false).
         Ok((0..a.len())
@@ -792,7 +783,7 @@ impl ArrayEvaluator for EvenEval {
             .collect())
     }
 
-    fn null_matches(&self) -> bool {
+    fn passes_null(&self) -> bool {
         self.allow_null
     }
 }
@@ -802,13 +793,13 @@ struct ToggleDynamic {
     threshold: Option<i32>,
 }
 
-impl DynamicColumnFilter for ToggleDynamic {
+impl DynamicFilter for ToggleDynamic {
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
     }
 
-    fn current(&self) -> Option<ColumnPredicate> {
-        self.threshold.map(|t| ColumnPredicate::Range {
+    fn current(&self) -> Option<ColumnPred> {
+        self.threshold.map(|t| ColumnPred::Range {
             lower: Some((ScalarValue::Int32(t), true)),
             upper: None,
         })
@@ -858,9 +849,9 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
         &meta,
         &ReferenceQuery::new()
             .with_row_groups([0])
-            .with_filter(Filter::ColumnEval {
+            .with_filter(Filter::Column {
                 target: ColumnTarget::Name("x".into()),
-                evaluator: Arc::new(EvenEval { allow_null: true }),
+                filter: Arc::new(EvenEval { allow_null: true }),
             }),
     )
     .unwrap();
@@ -877,7 +868,7 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
     let res_dyn_none = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::DynamicColumn {
+        &ReferenceQuery::new().with_filter(Filter::Dynamic {
             target: ColumnTarget::Name("x".into()),
             source: dyn_none,
         }),
@@ -893,7 +884,7 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
     let res_dyn_some = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::DynamicColumn {
+        &ReferenceQuery::new().with_filter(Filter::Dynamic {
             target: ColumnTarget::Name("x".into()),
             source: dyn_some,
         }),
@@ -907,7 +898,7 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
     // Filter::Batch: x + y >= 12 (NULL when x is NULL -> counts as false).
     let batch_filter = Filter::Batch {
         projection: Projection::names(["x", "y"]),
-        evaluator: Arc::new(|b: &RecordBatch| {
+        filter: Arc::new(|b: &RecordBatch| {
             let x = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
             let y = b.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
             Ok((0..b.num_rows())
@@ -934,9 +925,9 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
         &meta,
         &ReferenceQuery::new()
             .with_projection(Projection::None)
-            .with_filter(Filter::Column {
+            .with_filter(Filter::Pred {
                 target: ColumnTarget::Name("y".into()),
-                predicate: ColumnPredicate::Range {
+                pred: ColumnPred::Range {
                     lower: Some((ScalarValue::Int32(4), true)),
                     upper: None,
                 },
@@ -969,9 +960,9 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
         &meta,
         &ReferenceQuery::new()
             .with_row_group_specs(plan)
-            .with_filter(Filter::Column {
+            .with_filter(Filter::Pred {
                 target: ColumnTarget::Name("x".into()),
-                predicate: ColumnPredicate::Range {
+                pred: ColumnPred::Range {
                     lower: Some((ScalarValue::Int32(8), true)),
                     upper: None,
                 },
@@ -1065,9 +1056,9 @@ fn broad_arrow_type_matrix_and_exact_comparison() {
     let res = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(Filter::Pred {
             target: ColumnTarget::Name("u64".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Int128(i128::from(u64::MAX))),
+            pred: ColumnPred::Eq(ScalarValue::Int128(i128::from(u64::MAX))),
             null_allowed: false,
         }),
     )
@@ -1078,20 +1069,15 @@ fn broad_arrow_type_matrix_and_exact_comparison() {
 
     // Null column: IsNull selects all 3 rows; Eq with null_allowed=false selects 0.
     assert_eq!(
-        eval_predicate_on_array(
-            batch.column(10).as_ref(),
-            None,
-            &ColumnPredicate::IsNull,
-            false
-        )
-        .unwrap(),
+        eval_predicate_on_array(batch.column(10).as_ref(), None, &ColumnPred::IsNull, false)
+            .unwrap(),
         vec![true, true, true]
     );
     assert_eq!(
         eval_predicate_on_array(
             batch.column(10).as_ref(),
             None,
-            &ColumnPredicate::Eq(ScalarValue::Int32(0)),
+            &ColumnPred::Eq(ScalarValue::Int32(0)),
             false
         )
         .unwrap(),
@@ -1144,9 +1130,9 @@ fn broad_arrow_type_matrix_and_exact_comparison() {
     let res_views = evaluate_file(
         &view_file,
         &view_meta,
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(Filter::Pred {
             target: ColumnTarget::Leaf(1),
-            predicate: ColumnPredicate::StartsWith(Bytes::from_static(b"longer_")),
+            pred: ColumnPred::StartsWith(Bytes::from_static(b"longer_")),
             null_allowed: false,
         }),
     )
@@ -1247,20 +1233,14 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
         writer.close().unwrap();
         let file = Bytes::from(out);
 
-        let preds: Vec<(&str, ColumnPredicate)> = vec![
+        let preds: Vec<(&str, ColumnPred)> = vec![
+            ("sv", ColumnPred::Contains(Bytes::from_static(b"google"))),
+            ("sv", ColumnPred::NotContains(Bytes::from_static(b"google"))),
+            ("sv", ColumnPred::Contains(Bytes::new())),
+            ("sv", ColumnPred::NotContains(Bytes::new())),
             (
                 "sv",
-                ColumnPredicate::Contains(Bytes::from_static(b"google")),
-            ),
-            (
-                "sv",
-                ColumnPredicate::NotContains(Bytes::from_static(b"google")),
-            ),
-            ("sv", ColumnPredicate::Contains(Bytes::new())),
-            ("sv", ColumnPredicate::NotContains(Bytes::new())),
-            (
-                "sv",
-                ColumnPredicate::Like {
+                ColumnPred::Like {
                     pattern: Bytes::from_static(b"%google%"),
                     escape: Some(b'\\'),
                     negated: false,
@@ -1268,7 +1248,7 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
             ),
             (
                 "sv",
-                ColumnPredicate::Like {
+                ColumnPred::Like {
                     pattern: Bytes::from_static(b"%Google%"),
                     escape: Some(b'\\'),
                     negated: true,
@@ -1276,7 +1256,7 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
             ),
             (
                 "sv",
-                ColumnPredicate::Like {
+                ColumnPred::Like {
                     pattern: Bytes::from_static(b"a_b%c_"),
                     escape: Some(b'\\'),
                     negated: false,
@@ -1284,7 +1264,7 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
             ),
             (
                 "sv",
-                ColumnPredicate::Like {
+                ColumnPred::Like {
                     pattern: Bytes::from_static(b"a\\%b\\_c\\\\tail"),
                     escape: Some(b'\\'),
                     negated: false,
@@ -1292,7 +1272,7 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
             ),
             (
                 "sv",
-                ColumnPredicate::Like {
+                ColumnPred::Like {
                     pattern: Bytes::from_static(b"foo%bar"),
                     escape: Some(b'\\'),
                     negated: false,
@@ -1300,7 +1280,7 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
             ),
             (
                 "sv",
-                ColumnPredicate::Like {
+                ColumnPred::Like {
                     pattern: Bytes::from_static(b"foo%bar"),
                     escape: Some(b'\\'),
                     negated: true,
@@ -1308,7 +1288,7 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
             ),
             (
                 "sv",
-                ColumnPredicate::Like {
+                ColumnPred::Like {
                     pattern: Bytes::from_static(b"https://%"),
                     escape: Some(b'\\'),
                     negated: true,
@@ -1316,7 +1296,7 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
             ),
             (
                 "bv",
-                ColumnPredicate::Like {
+                ColumnPred::Like {
                     pattern: Bytes::from_static(b"a_b"),
                     escape: None,
                     negated: false,
@@ -1324,7 +1304,7 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
             ),
             (
                 "bv",
-                ColumnPredicate::Like {
+                ColumnPred::Like {
                     pattern: Bytes::from_static(b"%\xff%"),
                     escape: None,
                     negated: false,
@@ -1332,7 +1312,7 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
             ),
             (
                 "fx",
-                ColumnPredicate::Like {
+                ColumnPred::Like {
                     pattern: Bytes::from_static(b"go_gle"),
                     escape: None,
                     negated: false,
@@ -1340,11 +1320,11 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
             ),
             (
                 "fx",
-                ColumnPredicate::Contains(Bytes::from_static(b"too_long_needle")),
+                ColumnPred::Contains(Bytes::from_static(b"too_long_needle")),
             ),
             (
                 "dict",
-                ColumnPredicate::Like {
+                ColumnPred::Like {
                     pattern: Bytes::from_static(b"%Google%"),
                     escape: Some(b'\\'),
                     negated: false,
@@ -1352,7 +1332,7 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
             ),
             (
                 "dict",
-                ColumnPredicate::Like {
+                ColumnPred::Like {
                     pattern: Bytes::from_static(b"a\\%b\\_c"),
                     escape: Some(b'\\'),
                     negated: false,
@@ -1362,9 +1342,9 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
 
         for (col, pred) in preds {
             for null_allowed in [false, true] {
-                let filter = Filter::Column {
+                let filter = Filter::Pred {
                     target: ColumnTarget::Name(col.into()),
-                    predicate: pred.clone(),
+                    pred: pred.clone(),
                     null_allowed,
                 };
                 let meta = open_meta(&file);

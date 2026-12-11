@@ -44,8 +44,8 @@ use arrow_schema::{DataType, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1::arrow::reader::{
-    ColumnPredicate, ColumnTarget, FileDecoderBuilder, Filter, OpenConfig, PageIndexPolicy,
-    Projection, ReaderMetadata, ScalarValue,
+    ColumnPred, ColumnTarget, FileDecoderBuilder, Filter, OpenConfig, PageIndexPolicy, Projection,
+    ReaderMetadata, ScalarValue,
 };
 use parquet::DecodeResult;
 use parquet::arrow::ProjectionMask;
@@ -136,51 +136,51 @@ impl Pred {
     fn to_par1_filter(self) -> Filter {
         let target = ColumnTarget::Name(self.column().to_owned());
         match self {
-            Self::EqI16(_, v) => Filter::Column {
+            Self::EqI16(_, v) => Filter::Pred {
                 target,
-                predicate: ColumnPredicate::Eq(ScalarValue::Int32(i32::from(v))),
+                pred: ColumnPred::Eq(ScalarValue::Int32(i32::from(v))),
                 null_allowed: false,
             },
-            Self::NeqI16(_, v) => Filter::Column {
+            Self::NeqI16(_, v) => Filter::Pred {
                 target,
-                predicate: ColumnPredicate::NotEq(ScalarValue::Int32(i32::from(v))),
+                pred: ColumnPred::NotEq(ScalarValue::Int32(i32::from(v))),
                 null_allowed: false,
             },
-            Self::InI16(_, a, b) => Filter::Column {
+            Self::InI16(_, a, b) => Filter::Pred {
                 target,
-                predicate: ColumnPredicate::In(Arc::from([
+                pred: ColumnPred::In(Arc::from([
                     ScalarValue::Int32(i32::from(a)),
                     ScalarValue::Int32(i32::from(b)),
                 ])),
                 null_allowed: false,
             },
-            Self::EqI32(_, v) => Filter::Column {
+            Self::EqI32(_, v) => Filter::Pred {
                 target,
-                predicate: ColumnPredicate::Eq(ScalarValue::Int32(v)),
+                pred: ColumnPred::Eq(ScalarValue::Int32(v)),
                 null_allowed: false,
             },
-            Self::EqI64(_, v) => Filter::Column {
+            Self::EqI64(_, v) => Filter::Pred {
                 target,
-                predicate: ColumnPredicate::Eq(ScalarValue::Int64(v)),
+                pred: ColumnPred::Eq(ScalarValue::Int64(v)),
                 null_allowed: false,
             },
-            Self::NotEmpty(_) => Filter::Column {
+            Self::NotEmpty(_) => Filter::Pred {
                 target,
-                predicate: ColumnPredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
+                pred: ColumnPred::NotEq(ScalarValue::Bytes(Bytes::new())),
                 null_allowed: false,
             },
-            Self::Like(_, pat) => Filter::Column {
+            Self::Like(_, pat) => Filter::Pred {
                 target,
-                predicate: ColumnPredicate::Like {
+                pred: ColumnPred::Like {
                     pattern: Bytes::from_static(pat.as_bytes()),
                     escape: Some(b'\\'),
                     negated: false,
                 },
                 null_allowed: false,
             },
-            Self::NotLike(_, pat) => Filter::Column {
+            Self::NotLike(_, pat) => Filter::Pred {
                 target,
-                predicate: ColumnPredicate::Like {
+                pred: ColumnPred::Like {
                     pattern: Bytes::from_static(pat.as_bytes()),
                     escape: Some(b'\\'),
                     negated: true,

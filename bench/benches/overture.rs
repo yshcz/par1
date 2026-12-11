@@ -43,8 +43,8 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1::arrow::reader::{
-    ColumnPredicate, ColumnTarget, FileDecoderBuilder, Filter, OpenConfig, PageIndexPolicy,
-    Projection, ReaderMetadata, ScalarValue,
+    ColumnPred, ColumnTarget, FileDecoderBuilder, Filter, OpenConfig, PageIndexPolicy, Projection,
+    ReaderMetadata, ScalarValue,
 };
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
@@ -223,71 +223,69 @@ impl Pred {
             ColumnTarget::Path(path.iter().map(|&s| s.to_owned()).collect())
         };
         match self {
-            Self::EqStr(_, v) => Filter::Column {
+            Self::EqStr(_, v) => Filter::Pred {
                 target,
-                predicate: ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(
-                    v.as_bytes(),
-                ))),
+                pred: ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(v.as_bytes()))),
                 null_allowed: false,
             },
-            Self::InStr(_, vals) => Filter::Column {
+            Self::InStr(_, vals) => Filter::Pred {
                 target,
-                predicate: ColumnPredicate::In(
+                pred: ColumnPred::In(
                     vals.iter()
                         .map(|&v| ScalarValue::Bytes(Bytes::from_static(v.as_bytes())))
                         .collect(),
                 ),
                 null_allowed: false,
             },
-            Self::LikeStr(_, pat) => Filter::Column {
+            Self::LikeStr(_, pat) => Filter::Pred {
                 target,
-                predicate: ColumnPredicate::Like {
+                pred: ColumnPred::Like {
                     pattern: Bytes::from_static(pat.as_bytes()),
                     escape: Some(b'\\'),
                     negated: false,
                 },
                 null_allowed: false,
             },
-            Self::GeI32(_, v) => Filter::Column {
+            Self::GeI32(_, v) => Filter::Pred {
                 target,
-                predicate: ColumnPredicate::Range {
+                pred: ColumnPred::Range {
                     lower: Some((ScalarValue::Int32(v), true)),
                     upper: None,
                 },
                 null_allowed: false,
             },
-            Self::IsNotNull(_) => Filter::Column {
+            Self::IsNotNull(_) => Filter::Pred {
                 target,
-                predicate: ColumnPredicate::IsNotNull,
+                pred: ColumnPred::IsNotNull,
                 null_allowed: false,
             },
-            Self::GtF64(_, v) => Filter::Column {
+            Self::GtF64(_, v) => Filter::Pred {
                 target,
-                predicate: ColumnPredicate::Range {
+                pred: ColumnPred::Range {
                     lower: Some((ScalarValue::Float64(v), false)),
                     upper: None,
                 },
                 null_allowed: false,
             },
-            Self::LtF64(_, v) => Filter::Column {
+            Self::LtF64(_, v) => Filter::Pred {
                 target,
-                predicate: ColumnPredicate::Range {
+                pred: ColumnPred::Range {
                     lower: None,
                     upper: Some((ScalarValue::Float64(v), false)),
                 },
                 null_allowed: false,
             },
-            Self::GeF64(_, v) => Filter::Column {
+            Self::GeF64(_, v) => Filter::Pred {
                 target,
-                predicate: ColumnPredicate::Range {
+                pred: ColumnPred::Range {
                     lower: Some((ScalarValue::Float64(v), true)),
                     upper: None,
                 },
                 null_allowed: false,
             },
-            Self::LeF64(_, v) => Filter::Column {
+            Self::LeF64(_, v) => Filter::Pred {
                 target,
-                predicate: ColumnPredicate::Range {
+                pred: ColumnPred::Range {
                     lower: None,
                     upper: Some((ScalarValue::Float64(v), true)),
                 },

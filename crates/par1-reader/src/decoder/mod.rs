@@ -222,7 +222,7 @@ pub struct FilterMetrics {
     pub rows_out: u64,
     /// Accumulated filter execution time in nanoseconds, excluding one-time
     /// column initialization overhead.
-    pub eval_nanos: u64,
+    pub run_nanos: u64,
 }
 
 impl FilterMetrics {

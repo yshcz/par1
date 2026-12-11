@@ -30,8 +30,8 @@ use arrow_schema::{ArrowError, Field, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1::arrow::reader::{
-    ColumnPredicate, ColumnTarget, DecodeMetrics, FetchPolicy, FileDecoderBuilder, Filter,
-    OpenConfig, PageIndexPolicy, Projection, ReadAt, ReaderMetadata, ScalarValue,
+    ColumnPred, ColumnTarget, DecodeMetrics, FetchPolicy, FileDecoderBuilder, Filter, OpenConfig,
+    PageIndexPolicy, Projection, ReadAt, ReaderMetadata, ScalarValue,
 };
 use par1::arrow::writer::{
     ColumnPath, Compression, EnabledStatistics, Encoding, ParquetWriter, WriterProperties,
@@ -112,27 +112,27 @@ impl Test {
 
     fn par1(self, leaf: usize) -> Filter {
         let predicate = match self {
-            Self::NonEmpty => ColumnPredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
-            Self::I32Lt(v) => ColumnPredicate::Range {
+            Self::NonEmpty => ColumnPred::NotEq(ScalarValue::Bytes(Bytes::new())),
+            Self::I32Lt(v) => ColumnPred::Range {
                 lower: None,
                 upper: Some((ScalarValue::Int32(v), false)),
             },
-            Self::I64Lt(v) => ColumnPredicate::Range {
+            Self::I64Lt(v) => ColumnPred::Range {
                 lower: None,
                 upper: Some((ScalarValue::Int64(v), false)),
             },
-            Self::F64Gt(v) => ColumnPredicate::Range {
+            Self::F64Gt(v) => ColumnPred::Range {
                 lower: Some((ScalarValue::Float64(v), false)),
                 upper: None,
             },
-            Self::TimestampGe(v) => ColumnPredicate::Range {
+            Self::TimestampGe(v) => ColumnPred::Range {
                 lower: Some((ScalarValue::Int64(v), true)),
                 upper: None,
             },
         };
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Leaf(leaf),
-            predicate,
+            pred: predicate,
             null_allowed: false,
         }
     }

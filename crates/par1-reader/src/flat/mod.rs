@@ -1321,7 +1321,7 @@ impl FlatLeafDecoder {
         })
     }
 
-    /// Offloads an opaque [`IrColumnEvaluator`](crate::filter::IrColumnEvaluator) hook
+    /// Offloads an opaque [`ColumnFilter`](crate::filter::ColumnFilter) hook
     /// onto the chunk's dictionary page when the next pages are dictionary-encoded.
     pub(crate) fn filter_dict_hook(
         &mut self,

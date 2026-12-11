@@ -6,7 +6,7 @@ use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{ConvertedType, SortOrder, Type as PhysicalType};
 use par1_ir::schema::{DataType, ParquetField, ParquetFieldKind};
 
-use super::super::{ColumnPredicate, ColumnTarget};
+use super::super::{ColumnPred, ColumnTarget};
 use super::bind::bind_predicate;
 use super::{BytesPred, CompileCtl, CompiledPred, PruneCaps, ResolvedTarget, TypedPred};
 
@@ -181,7 +181,7 @@ pub(crate) fn find_struct_leaf<'a>(
 }
 
 // ---------------------------------------------------------------------------
-// ColumnPredicate compilation, domain binding, folding & capability guards
+// ColumnPred compilation, domain binding, folding & capability guards
 
 /// Compiles `pred` against `target` and `descriptor`, performing domain
 /// binding, NULL-aware constant folding, and [`PruneCaps`] analysis.
@@ -189,7 +189,7 @@ pub(crate) fn compile_pred(
     target: &ResolvedTarget,
     descriptor: &ColumnDescriptor,
     utf8_replace: bool,
-    pred: &ColumnPredicate,
+    pred: &ColumnPred,
     null_allowed: bool,
 ) -> Result<CompiledPred> {
     let val_ty = target.value_type();
@@ -197,7 +197,7 @@ pub(crate) fn compile_pred(
 
     // Fast path for IsNull / IsNotNull (valid on every non-repeated leaf type).
     match pred {
-        ColumnPredicate::IsNull => {
+        ColumnPred::IsNull => {
             let typed = if matches!(val_ty, DataType::Null) {
                 TypedPred::AlwaysTrue
             } else {
@@ -210,7 +210,7 @@ pub(crate) fn compile_pred(
                 caps: PruneCaps::NONE,
             });
         }
-        ColumnPredicate::IsNotNull => {
+        ColumnPred::IsNotNull => {
             let typed = if matches!(val_ty, DataType::Null) {
                 if null_allowed {
                     TypedPred::AlwaysTrue
