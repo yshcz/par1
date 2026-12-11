@@ -13,31 +13,32 @@ use par1_ir::schema::DataType;
 use par1_ir::{Bitmap, IrColumn};
 
 use super::super::FlatLeaf;
-use super::cache::{
-    DictEvalMode, DictFilterCache, DictFilterKey, DictFilterOutcome, retained_dictionary_bytes,
-};
-use super::scan::{deposit_dense_to_rows_portable, eval_dict_keys_selected};
+use super::cache::{DictEvalMode, DictFilterOutcome};
+use super::scan::eval_dict_keys_selected;
 use crate::page::{PageBuffer, Pages};
 use crate::selection::{MaskSlice, WindowSelection};
+use crate::value::dict_filter::{
+    DictCacheKey, DictMaskCache, deposit_dense_to_rows_portable, retained_dictionary_bytes,
+};
 use crate::value::fixed::{Fixed, Native};
 
 #[test]
 fn dict_filter_cache_handles_zero_single_multi_and_wide_masks() {
     // Empty dictionary
-    let empty = DictFilterCache::from_mask(&BitBufferBuilder::new(0).finish_bitmap(), false);
+    let empty = DictMaskCache::from_mask(&BitBufferBuilder::new(0).finish_bitmap(), false);
     assert_eq!(empty.dict_len, 0);
     assert_eq!(empty.match_count, 0);
     assert_eq!(empty.single_hit, None);
-    assert!(!empty.null_matches);
+    assert!(!empty.passes_null);
 
     // Zero matches across >64 entries with tail bits
     let mut b = BitBufferBuilder::new(131);
     b.append_n(131, false);
-    let zero = DictFilterCache::from_mask(&b.finish_bitmap(), true);
+    let zero = DictMaskCache::from_mask(&b.finish_bitmap(), true);
     assert_eq!(zero.dict_len, 131);
     assert_eq!(zero.match_count, 0);
     assert_eq!(zero.single_hit, None);
-    assert!(zero.null_matches);
+    assert!(zero.passes_null);
     for i in 0..131 {
         assert!(!zero.matches_key(i));
     }
@@ -45,7 +46,7 @@ fn dict_filter_cache_handles_zero_single_multi_and_wide_masks() {
     // A full word has no tail slot to store.
     let mut full = BitBufferBuilder::new(64);
     full.append_n(64, true);
-    let full = DictFilterCache::from_mask(&full.finish_bitmap(), false);
+    let full = DictMaskCache::from_mask(&full.finish_bitmap(), false);
     assert_eq!(full.match_count, 64);
     assert_eq!(full.mask, [u64::MAX]);
 
@@ -54,7 +55,7 @@ fn dict_filter_cache_handles_zero_single_multi_and_wide_masks() {
     for i in 0..131 {
         b.append(i == 130);
     }
-    let single = DictFilterCache::from_mask(&b.finish_bitmap(), false);
+    let single = DictMaskCache::from_mask(&b.finish_bitmap(), false);
     assert_eq!(single.match_count, 1);
     assert_eq!(single.single_hit, Some(130));
     assert!(single.matches_key(130));
@@ -66,7 +67,7 @@ fn dict_filter_cache_handles_zero_single_multi_and_wide_masks() {
     for i in 0..131 {
         b.append(i == 3 || i == 64 || i == 130);
     }
-    let multi = DictFilterCache::from_mask(&b.finish_bitmap(), false);
+    let multi = DictMaskCache::from_mask(&b.finish_bitmap(), false);
     assert_eq!(multi.match_count, 3);
     assert_eq!(multi.single_hit, None);
     for i in 0..131u32 {
@@ -140,7 +141,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
         FlatLeaf::new(pages, 8, 0, values)
     };
 
-    // 1. Unfiltered read must NOT populate `dictionary.eval` (no pinned body).
+    // 1. Unfiltered read must NOT populate `dictionary.filter` (no pinned body).
     let mut unfiltered = make_leaf();
     let to_arrow = |column| {
         par1_arrow::convert::column_to_arrow(column, &arrow_schema::DataType::Int32).unwrap()
@@ -148,17 +149,17 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     let arr = to_arrow(unfiltered.read_rows(8).unwrap());
     assert_eq!(arr.len(), 8);
     assert!(unfiltered.dictionary.decoded.is_some());
-    assert!(unfiltered.dictionary.eval.is_none());
+    assert!(unfiltered.dictionary.filter.is_none());
 
-    let key0 = DictFilterKey {
+    let key0 = DictCacheKey {
         filter_id: 0,
         target_type: DataType::Int32,
     };
-    let key1 = DictFilterKey {
+    let key1 = DictCacheKey {
         filter_id: 1,
         target_type: DataType::Int32,
     };
-    let entry_bytes = DictFilterCache::entry_bytes(3);
+    let entry_bytes = DictMaskCache::entry_bytes(3);
     let mut never_eval = |_: &IrColumn| -> Result<Bitmap> {
         panic!("cache hit or budget rejection must not invoke the evaluator");
     };
@@ -182,7 +183,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
         DictFilterOutcome::Fallback
     ));
     assert!(rejected.dictionary.pending.is_some());
-    assert!(rejected.dictionary.eval.is_none());
+    assert!(rejected.dictionary.filter.is_none());
     assert_eq!(rejected.pages.kept_capacity(), 0);
     assert_eq!(
         to_arrow(rejected.read_rows(8).unwrap()).to_data(),
@@ -224,7 +225,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
         .unwrap();
     assert!(matches!(out0, DictFilterOutcome::Evaluated(ref m) if m.count_set() == 2));
     assert_eq!(eval_calls.get(), 1);
-    let state = filtered.dictionary.eval.as_ref().unwrap();
+    let state = filtered.dictionary.filter.as_ref().unwrap();
     assert!(state.body.is_some());
     assert!(state.body_bytes >= dict_body.len());
     assert_eq!(state.cache.len(), 1);
@@ -245,7 +246,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
             .unwrap(),
         DictFilterOutcome::Fallback
     ));
-    assert_eq!(filtered.dictionary.eval.as_ref().unwrap().cache.len(), 1);
+    assert_eq!(filtered.dictionary.filter.as_ref().unwrap().cache.len(), 1);
     let out1 = filtered
         .eval_dict_filter_rows(
             &WindowSelection::All(2),
@@ -280,7 +281,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
         arr.slice(4, 2).to_data()
     );
     assert!(filtered.dictionary.decoded.is_some());
-    let state = filtered.dictionary.eval.as_ref().unwrap();
+    let state = filtered.dictionary.filter.as_ref().unwrap();
     assert!(state.body.is_none(), "ordinary decode must take the body");
     assert_eq!(state.body_bytes, 0);
     // On little-endian aligned dictionaries, `FixedDict` borrows `body`
@@ -463,7 +464,7 @@ fn eval_dict_keys_selected_nullable_sparse_dense_and_oob_contract() {
             let encoded_idx = encode_bitpacked_rle(bw, &dense_keys);
             let encoded_lv = encode_1bit_levels(&valid);
             for null_matches in [false, true] {
-                let cache = DictFilterCache::from_mask(&dict_bm, null_matches);
+                let cache = DictMaskCache::from_mask(&dict_bm, null_matches);
                 for sel in sel_slices {
                     let mut levels = if nullable {
                         LevelDecoder::rle(&encoded_lv, 1).unwrap()
@@ -513,7 +514,7 @@ fn eval_dict_keys_selected_nullable_sparse_dense_and_oob_contract() {
     for d in 0..dict_len {
         dict_bits.append(d == 5);
     }
-    let cache = DictFilterCache::from_mask(&dict_bits.finish_bitmap(), false);
+    let cache = DictMaskCache::from_mask(&dict_bits.finish_bitmap(), false);
     let mut keys = vec![5u32; 192];
     keys[10] = 15; // unselected in zero word 0
     keys[70] = 15; // unselected in sparse word 1
@@ -578,7 +579,7 @@ fn eval_dict_keys_selected_nullable_sparse_dense_and_oob_contract() {
         let mut db = BitBufferBuilder::new(2);
         db.append(m0);
         db.append(m1);
-        let bin_cache = DictFilterCache::from_mask(&db.finish_bitmap(), false);
+        let bin_cache = DictMaskCache::from_mask(&db.finish_bitmap(), false);
         for &bit_off in &[0usize, 1, 13, 63, 64] {
             for &len in &[1usize, 7, 63, 64, 65, 131, bin_rows] {
                 let sel_sub = full_sel.subslice(bit_off, len);
@@ -688,7 +689,7 @@ fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
             .map(|i| i == 66 || i == 90)
             .collect::<BooleanBuffer>(),
     );
-    let key = DictFilterKey {
+    let key = DictCacheKey {
         filter_id: 0,
         target_type: DataType::Int32,
     };
@@ -802,7 +803,7 @@ fn raw_plain_dict_bytes_matches_reference_across_all_predicates() {
     .unwrap();
     assert_eq!(empty_cache.dict_len, 0);
     assert_eq!(empty_cache.match_count, 0);
-    assert!(empty_cache.null_matches);
+    assert!(empty_cache.passes_null);
 
     // 305 entries (> 256 chunk boundary, non-multiple-of-64 tail), including
     // empty strings, 1-byte strings, UTF-8 multi-byte strings, long strings
@@ -895,7 +896,7 @@ fn raw_plain_dict_bytes_matches_reference_across_all_predicates() {
                 for s in &slices {
                     ref_bits.append(match_bytes_pred(s, pred));
                 }
-                let expected = DictFilterCache::from_mask(&ref_bits.finish_bitmap(), null_matches);
+                let expected = DictMaskCache::from_mask(&ref_bits.finish_bitmap(), null_matches);
                 assert_eq!(
                     got.dict_len, expected.dict_len,
                     "pred={pred:?} mode={mode:?}"
@@ -909,7 +910,7 @@ fn raw_plain_dict_bytes_matches_reference_across_all_predicates() {
                     "pred={pred:?} mode={mode:?}"
                 );
                 assert_eq!(got.mask, expected.mask, "pred={pred:?} mode={mode:?}");
-                assert_eq!(got.null_matches, expected.null_matches);
+                assert_eq!(got.passes_null, expected.passes_null);
             }
         }
     }
@@ -1040,7 +1041,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
 
     // 20_005 distinct strings (>= 20_000 threshold) with only 16 active rows
     // (<= 1024 threshold): raw byte evaluation must bypass the guard, avoid
-    // materializing `DictEvalState.array`, and never invoke the fallback `eval`.
+    // materializing `DictFilterState.array`, and never invoke the fallback `eval`.
     let owned: Vec<String> = (0..20_005).map(|i| format!("place_{i:05}")).collect();
     let slices: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
     let page_keys: Vec<u32> = (0..32)
@@ -1055,15 +1056,15 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
 
     let pred1 = BytesPred::Eq(Bytes::from_static(b"place_12345"));
     let pred2 = BytesPred::StartsWith(Bytes::from_static(b"place_1234"));
-    let key1 = DictFilterKey {
+    let key1 = DictCacheKey {
         filter_id: 1,
         target_type: DataType::Utf8View,
     };
-    let key2 = DictFilterKey {
+    let key2 = DictCacheKey {
         filter_id: 2,
         target_type: DataType::Utf8View,
     };
-    let key3 = DictFilterKey {
+    let key3 = DictCacheKey {
         filter_id: 3,
         target_type: DataType::Utf8View,
     };
@@ -1107,7 +1108,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
     };
     assert_eq!(mask1.len(), 16);
     assert_eq!(mask1.count_set(), 4); // rows 0, 5, 10, 15
-    let state = leaf.dictionary.eval.as_ref().unwrap();
+    let state = leaf.dictionary.filter.as_ref().unwrap();
     assert!(state.array.is_none(), "must not materialize IrColumn");
     assert_eq!(state.cache.len(), 1);
 
@@ -1128,7 +1129,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
     };
     assert_eq!(mask2.len(), 16);
     assert_eq!(mask2.count_set(), 3); // rows 20, 25, 30
-    let state = leaf.dictionary.eval.as_ref().unwrap();
+    let state = leaf.dictionary.filter.as_ref().unwrap();
     assert!(
         state.array.is_none(),
         "second raw predicate must keep array None"
@@ -1136,7 +1137,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
     assert_eq!(state.cache.len(), 2);
 
     // A subsequent non-raw filter on a smaller dictionary lazily materializes
-    // `DictEvalState.array` from the retained body.
+    // `DictFilterState.array` from the retained body.
     let small_slices = &slices[..64];
     let small_keys: Vec<u32> = (0..16).collect();
     let small_chunk = build_rle_dict_byte_chunk(small_slices, &[&small_keys]);
@@ -1158,7 +1159,15 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
             &mut never_eval,
         )
         .unwrap();
-    assert!(small_leaf.dictionary.eval.as_ref().unwrap().array.is_none());
+    assert!(
+        small_leaf
+            .dictionary
+            .filter
+            .as_ref()
+            .unwrap()
+            .array
+            .is_none()
+    );
 
     let eval_calls = Cell::new(0usize);
     let out3 = small_leaf
@@ -1185,7 +1194,15 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
     assert_eq!(eval_calls.get(), 1);
     assert_eq!(mask3.count_set(), 1);
     assert!(mask3.mask().is_valid(2)); // global row 10 is index 2 in second window
-    assert!(small_leaf.dictionary.eval.as_ref().unwrap().array.is_some());
+    assert!(
+        small_leaf
+            .dictionary
+            .filter
+            .as_ref()
+            .unwrap()
+            .array
+            .is_some()
+    );
 }
 
 #[test]
@@ -1206,7 +1223,7 @@ fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
 
     let target = "bad\u{FFFD}val";
     let pred = BytesPred::Eq(Bytes::copy_from_slice(target.as_bytes()));
-    let key = DictFilterKey {
+    let key = DictCacheKey {
         filter_id: 9,
         target_type: DataType::Utf8View,
     };
@@ -1244,5 +1261,5 @@ fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
     };
     let got: Vec<bool> = (0..keys.len()).map(|i| mask.mask().is_valid(i)).collect();
     assert_eq!(got, vec![false, true, false, true, false, true]);
-    assert!(leaf.dictionary.eval.as_ref().unwrap().array.is_some());
+    assert!(leaf.dictionary.filter.as_ref().unwrap().array.is_some());
 }

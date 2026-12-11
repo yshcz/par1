@@ -18,10 +18,9 @@ use crate::compact::{
 use crate::filter::FilterOrder;
 use crate::filter::compile::{BytesPred, CompiledColumnPredicate, CompiledFilter, TypedPredicate};
 use crate::filter::eval::{eval_batch_evaluator, eval_column, eval_column_evaluator, struct_leaf};
-use crate::flat::{
-    DictEvalMode, DictFilterKey, DictFilterOutcome as IrDictFilterOutcome, PlainEvalMode,
-};
+use crate::flat::{DictEvalMode, DictFilterOutcome as IrDictFilterOutcome, PlainEvalMode};
 use crate::selection::WindowSelection;
+use crate::value::dict_filter::DictCacheKey;
 
 impl RowGroupDecoder {
     /// Runs active filters on `win` if any remain, without cloning
@@ -466,7 +465,7 @@ impl RowGroupDecoder {
     ) -> Result<bool> {
         self.open_and_flush_column(col_idx)?;
         let want = win.sel.len();
-        let key = DictFilterKey {
+        let key = DictCacheKey {
             filter_id,
             target_type: self.columns[col_idx].ir_type.clone(),
         };

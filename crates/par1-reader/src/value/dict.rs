@@ -73,7 +73,7 @@ use par1_kernel::dict::{ByteDictionary, FixedDictionary};
 use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::spread_in_place;
 
-use crate::flat::DictSelectCtx;
+use super::dict_filter::DictSelectCtl;
 use crate::gather::{Span, gather as gather_spans, null_count};
 use crate::page::{PageBuffer, Pages};
 
@@ -1405,7 +1405,7 @@ impl DynValueDecoder for DictFamily {
     fn eval_select_dict_page(
         &mut self,
         _values: &mut dyn Any,
-        _ctl: &mut DictSelectCtx<'_, '_>,
+        _ctl: &mut DictSelectCtl<'_, '_>,
     ) -> Result<bool> {
         Ok(false)
     }

@@ -1,10 +1,11 @@
 //! Value-decoding contracts ([`ValueDecoder`]), encoding families ([`fixed`],
 //! [`bytes`], [`dict`]), page-local selection extents ([`extent`]), dictionary
-//! filter contracts and `(PhysicalType, DataType)` decoder
+//! filter contracts ([`dict_filter`]), and `(PhysicalType, DataType)` decoder
 //! construction ([`factory`]) shared by [`crate::flat`] and [`crate::nested`].
 
 pub(crate) mod bytes;
 pub(crate) mod dict;
+pub(crate) mod dict_filter;
 pub(crate) mod extent;
 pub(crate) mod factory;
 pub(crate) mod fixed;
@@ -34,9 +35,9 @@ use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
 use par1_kernel::validity::pext_u64_portable;
 
-use crate::flat::{DictEvalState, DictSelectCtx};
 use crate::page::{DataHeader, DecompressingPage, DictionaryHeader, Page, PageBuffer, Pages};
 use crate::selection::MaskSlice;
+use dict_filter::{DictFilterState, DictSelectCtl};
 
 /// Partially or fully decompressed dictionary page retained across batches
 /// after a sparse dictionary resolution so subsequent batches (or a transition
@@ -364,10 +365,10 @@ pub(crate) struct Indices<'a, D> {
 pub(crate) struct Dictionary {
     pub(crate) pending: Option<DictionaryHeader>,
     pub(crate) decoded: Option<Arc<dyn Any + Send + Sync>>,
-    pub(crate) eval: Option<DictEvalState>,
+    pub(crate) filter: Option<DictFilterState>,
     /// Set once dictionary mask caching is permanently disabled for this
     /// chunk (for example budget exceeded, overflow, or lossy entries).
-    pub(crate) eval_disabled: bool,
+    pub(crate) filter_disabled: bool,
     /// Set once a non-empty sparse dictionary resolution has decompressed the
     /// dictionary page for this chunk, so a second batch materializes and
     /// caches `decoded` instead of re-decompressing the dictionary.
@@ -383,8 +384,8 @@ impl Dictionary {
         Self {
             pending: None,
             decoded: None,
-            eval: None,
-            eval_disabled: false,
+            filter: None,
+            filter_disabled: false,
             sparse_resolved: false,
             sparse_cursor: None,
         }
@@ -470,7 +471,7 @@ impl<'c> DictCtl<'c> {
                 .downcast::<D>()
                 .expect("dictionary type matches decoder"));
         }
-        if let Some(state) = self.dictionary.eval.as_mut()
+        if let Some(state) = self.dictionary.filter.as_mut()
             && let Some((body, len)) = state.take_body()
         {
             let dict = Arc::new(decode(&body, len)?);
@@ -932,7 +933,7 @@ pub(crate) trait ValueDecoder: Send + 'static {
     fn eval_select_dict_page<'a>(
         &mut self,
         _values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        _ctl: &mut DictSelectCtx<'_, '_>,
+        _ctl: &mut DictSelectCtl<'_, '_>,
     ) -> Result<bool> {
         Ok(false)
     }
@@ -1063,7 +1064,7 @@ pub(crate) trait DynValueDecoder: Send + 'static {
     fn eval_select_dict_page(
         &mut self,
         values: &mut dyn Any,
-        ctl: &mut DictSelectCtx<'_, '_>,
+        ctl: &mut DictSelectCtl<'_, '_>,
     ) -> Result<bool>;
     fn select_page(
         &mut self,
@@ -1187,7 +1188,7 @@ impl<F: ValueDecoder> DynValueDecoder for F {
     fn eval_select_dict_page(
         &mut self,
         values: &mut dyn Any,
-        ctl: &mut DictSelectCtx<'_, '_>,
+        ctl: &mut DictSelectCtl<'_, '_>,
     ) -> Result<bool> {
         let values = values
             .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()

@@ -26,8 +26,7 @@ mod select;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome, RawDictBytesMode};
-pub(crate) use dict_eval::{DictEvalState, DictLookup, DictSelectCtx, eval_select_dict_rows};
+pub(crate) use dict_eval::{DictEvalMode, DictFilterOutcome, RawDictBytesMode};
 pub(super) use null_leaf::NullFlatLeaf;
 pub(crate) use plain_eval::PlainEvalMode;
 pub(crate) use plain_fixed_eval::PlainFixedKind;
@@ -52,6 +51,7 @@ use crate::filter::compile::{BytesPred, TypedPredicate};
 use crate::page::{DataHeader, PageBuffer, PageMetrics, Pages, PinnedPage, SparsePage, v2_levels};
 use crate::selection::WindowSelection;
 use crate::value::bytes::ViewRetentionBudget;
+use crate::value::dict_filter::DictCacheKey;
 use crate::value::{
     Batch, BufMode, Dictionary, DynValueDecoder, MAX_RESERVE, PageCtl, Slots, next_data_page, rest,
 };
@@ -93,7 +93,7 @@ pub(crate) trait FlatLeafDecode: Send {
         &mut self,
         sel: &WindowSelection,
         mode: DictEvalMode,
-        key: &DictFilterKey,
+        key: &DictCacheKey,
         null_matches: bool,
         dict_budget_bytes: usize,
         raw_bytes: Option<(&BytesPred, RawDictBytesMode)>,
@@ -891,7 +891,7 @@ impl FlatLeafDecode for FlatLeaf {
         &mut self,
         sel: &WindowSelection,
         mode: DictEvalMode,
-        key: &DictFilterKey,
+        key: &DictCacheKey,
         null_matches: bool,
         dict_budget_bytes: usize,
         raw_bytes: Option<(&BytesPred, RawDictBytesMode)>,
@@ -1287,7 +1287,7 @@ impl FlatLeafDecoder {
         &mut self,
         sel: &WindowSelection,
         mode: DictEvalMode,
-        key: &DictFilterKey,
+        key: &DictCacheKey,
         null_matches: bool,
         dict_budget_bytes: usize,
         bytes_pred: Option<&crate::filter::compile::BytesPred>,
