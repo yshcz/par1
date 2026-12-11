@@ -25,12 +25,7 @@ mod dispatch;
 mod request;
 mod scheduler;
 
-#[expect(
-    unused_imports,
-    reason = "wired up by upcoming async metadata open and async reader"
-)]
-pub(crate) use dispatch::AsyncDispatcher;
-pub(crate) use dispatch::{Requester, SyncDispatcher};
+pub(crate) use dispatch::{AsyncDispatcher, Requester, SyncDispatcher};
 pub use request::{IoIntent, IoRequest, RangeKind, RequestId};
 pub use scheduler::{FetchId, IoBudget, IoFetch, IoScheduler};
 

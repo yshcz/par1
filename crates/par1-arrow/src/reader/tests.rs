@@ -64,10 +64,10 @@ fn adapters_retain_dictionary_hints_and_sliced_selections() {
 
     let selected = BooleanBuffer::from(vec![false, false, true, false, true]).slice(1, 4);
     let mut reader = ParquetReader::from_metadata(
-        file,
-        metadata,
+        file.clone(),
+        metadata.clone(),
         ReadOptions::new().with_row_group_specs(vec![
-            RowGroupSpec::all(0).with_selection(RowSelection::from_mask(selected)),
+            RowGroupSpec::all(0).with_selection(RowSelection::from_mask(selected.clone())),
         ]),
     )
     .unwrap();
@@ -88,4 +88,48 @@ fn adapters_retain_dictionary_hints_and_sliced_selections() {
         assert_eq!(values.value(usize::try_from(*key).unwrap()), "two");
     }
     assert!(reader.next().is_none());
+
+    // Async mirror preserves embedded Arrow dictionary schema hints and yields
+    // identical batches.
+    #[derive(Clone)]
+    struct ReadyAsync(Bytes);
+    impl AsyncReadAt for ReadyAsync {
+        fn size(&self) -> IoFuture<u64> {
+            Box::pin(std::future::ready(ReadAt::size(&self.0)))
+        }
+        fn read_at(&self, range: std::ops::Range<u64>) -> IoFuture<Bytes> {
+            Box::pin(std::future::ready(ReadAt::read_at(&self.0, range)))
+        }
+        fn read_suffix(&self, len: u64) -> Option<IoFuture<(u64, Bytes)>> {
+            let size = self.0.len() as u64;
+            let tail = ReadAt::read_at(&self.0, size.saturating_sub(len)..size);
+            Some(Box::pin(std::future::ready(tail.map(|t| (size, t)))))
+        }
+    }
+    fn block_ready<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => panic!("unexpected Pending"),
+        }
+    }
+    let async_src = ReadyAsync(file);
+    let async_dyn: &dyn AsyncReadAt = &async_src;
+    let async_meta = block_ready(AsyncParquetReader::open_metadata(
+        async_dyn,
+        OpenOptions::default(),
+    ))
+    .unwrap();
+    assert_eq!(async_meta.arrow_schema(), metadata.arrow_schema());
+    let mut async_reader = block_ready(AsyncParquetReader::open_with(
+        async_src,
+        ReadOptions::new().with_row_group_specs(vec![
+            RowGroupSpec::all(0).with_selection(RowSelection::from_mask(selected)),
+        ]),
+    ))
+    .unwrap();
+    let async_output = block_ready(async_reader.next_batch()).unwrap().unwrap();
+    assert_eq!(async_output, output);
+    assert!(block_ready(async_reader.next_batch()).unwrap().is_none());
 }

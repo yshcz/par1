@@ -1,0 +1,456 @@
+use std::collections::VecDeque;
+use std::future::Future;
+use std::io;
+use std::ops::Range;
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+
+use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use bytes::Bytes;
+use par1_arrow::writer::{EnabledStatistics, ParquetWriter as ArrowWriter, WriterProperties};
+use par1_format::errors::ParquetError;
+use par1_ir::column::ColumnData;
+
+use super::{AsyncParquetReader, ParquetReader, ReadOptions};
+use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
+use crate::io::{AsyncReadAt, IoFuture, IoHints, ReadAt};
+use crate::metadata::{OpenOptions, PageIndexPolicy, SchemaOptions};
+use crate::settings::Projection;
+
+fn make_two_rg_parquet() -> Bytes {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+    ]));
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(10))
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let mut buf = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(&schema), Some(props)).unwrap();
+    for start in [0i64, 100] {
+        let ids: Int64Array = (start..start + 10).collect();
+        let names: StringArray = (start..start + 10)
+            .map(|i| (i % 3 != 0).then(|| format!("row-{i}")))
+            .collect();
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(names)])
+            .unwrap();
+        writer.write(&batch).unwrap();
+    }
+    writer.finish().unwrap();
+    Bytes::from(buf)
+}
+
+#[derive(Default)]
+struct Counters {
+    size_calls: AtomicUsize,
+    suffix_calls: AtomicUsize,
+    read_calls: AtomicUsize,
+    suffix_lens: Mutex<Vec<u64>>,
+    ranges: Mutex<Vec<Range<u64>>>,
+}
+
+#[derive(Clone)]
+struct RecordingAsyncSource {
+    data: Bytes,
+    hints: IoHints,
+    allow_suffix: bool,
+    fail_reads: bool,
+    counters: Arc<Counters>,
+}
+
+impl RecordingAsyncSource {
+    fn new(data: Bytes, allow_suffix: bool) -> Self {
+        Self {
+            data,
+            hints: IoHints::REMOTE,
+            allow_suffix,
+            fail_reads: false,
+            counters: Arc::new(Counters::default()),
+        }
+    }
+
+    fn with_hints(mut self, hints: IoHints) -> Self {
+        self.hints = hints;
+        self
+    }
+
+    fn with_fail_reads(mut self, fail_reads: bool) -> Self {
+        self.fail_reads = fail_reads;
+        self
+    }
+}
+
+impl AsyncReadAt for RecordingAsyncSource {
+    fn size(&self) -> IoFuture<u64> {
+        self.counters.size_calls.fetch_add(1, Ordering::Relaxed);
+        let len = self.data.len() as u64;
+        Box::pin(std::future::ready(Ok(len)))
+    }
+
+    fn read_at(&self, range: Range<u64>) -> IoFuture<Bytes> {
+        self.counters.read_calls.fetch_add(1, Ordering::Relaxed);
+        self.counters.ranges.lock().unwrap().push(range.clone());
+        if self.fail_reads {
+            return Box::pin(std::future::ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "injected read error",
+            ))));
+        }
+        let res = ReadAt::read_at(&self.data, range);
+        Box::pin(std::future::ready(res))
+    }
+
+    fn read_suffix(&self, len: u64) -> Option<IoFuture<(u64, Bytes)>> {
+        if !self.allow_suffix {
+            return None;
+        }
+        self.counters.suffix_calls.fetch_add(1, Ordering::Relaxed);
+        self.counters.suffix_lens.lock().unwrap().push(len);
+        let size = self.data.len() as u64;
+        let start = size.saturating_sub(len);
+        let res = ReadAt::read_at(&self.data, start..size).map(|tail| (size, tail));
+        Some(Box::pin(std::future::ready(res)))
+    }
+
+    fn hints(&self) -> IoHints {
+        self.hints
+    }
+}
+
+/// Polls an immediately-completing future (no timer/executor needed).
+fn block_ready<F: Future>(fut: F) -> F::Output {
+    let mut fut = pin!(fut);
+    let mut cx = Context::from_waker(Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(out) => out,
+        Poll::Pending => panic!("future unexpectedly returned Pending"),
+    }
+}
+
+/// Future resolved manually by a test to drive pending/cancellation paths.
+struct GateSlot {
+    result: Option<io::Result<Bytes>>,
+    waker: Option<Waker>,
+}
+
+struct GateFuture(Arc<Mutex<GateSlot>>);
+
+impl Future for GateFuture {
+    type Output = io::Result<Bytes>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut slot = self.0.lock().unwrap();
+        if let Some(res) = slot.result.take() {
+            return Poll::Ready(res);
+        }
+        slot.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+type PendingRead = (Range<u64>, Arc<Mutex<GateSlot>>);
+
+#[derive(Clone)]
+struct GatedAsyncSource {
+    data: Bytes,
+    pending: Arc<Mutex<VecDeque<PendingRead>>>,
+    launched: Arc<AtomicUsize>,
+}
+
+impl GatedAsyncSource {
+    fn new(data: Bytes) -> Self {
+        Self {
+            data,
+            pending: Arc::new(Mutex::new(VecDeque::new())),
+            launched: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn release_one(&self) -> bool {
+        let Some((range, slot)) = self.pending.lock().unwrap().pop_front() else {
+            return false;
+        };
+        let bytes = ReadAt::read_at(&self.data, range);
+        let waker = {
+            let mut guard = slot.lock().unwrap();
+            guard.result = Some(bytes);
+            guard.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+        true
+    }
+}
+
+impl AsyncReadAt for GatedAsyncSource {
+    fn size(&self) -> IoFuture<u64> {
+        Box::pin(std::future::ready(Ok(self.data.len() as u64)))
+    }
+
+    fn read_at(&self, range: Range<u64>) -> IoFuture<Bytes> {
+        self.launched.fetch_add(1, Ordering::Relaxed);
+        let slot = Arc::new(Mutex::new(GateSlot {
+            result: None,
+            waker: None,
+        }));
+        self.pending
+            .lock()
+            .unwrap()
+            .push_back((range, Arc::clone(&slot)));
+        Box::pin(GateFuture(slot))
+    }
+
+    fn hints(&self) -> IoHints {
+        IoHints::REMOTE.with_coalesce_gap(0).with_concurrency(4)
+    }
+}
+
+fn collect_ids(batch: &par1_ir::IrBatch) -> Vec<i64> {
+    let col = batch.column(0).unwrap();
+    let ColumnData::Int64(vals) = col.data() else {
+        panic!("expected INT64 column 0");
+    };
+    vals.as_slice().unwrap()[col.offset()..col.offset() + col.len()].to_vec()
+}
+
+#[test]
+fn async_open_metadata_uses_suffix_size_and_file_size_paths() {
+    let data = make_two_rg_parquet();
+    let file_size = data.len() as u64;
+
+    // 1. Suffix supported, file_size unknown: single suffix request, 0 size/read_at.
+    let src_suffix = RecordingAsyncSource::new(data.clone(), true);
+    let meta = block_ready(AsyncParquetReader::open_metadata(
+        &src_suffix,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
+    ))
+    .unwrap();
+    assert_eq!(meta.file_size(), file_size);
+    assert!(meta.page_index().is_some());
+    assert_eq!(src_suffix.counters.suffix_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(src_suffix.counters.size_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(src_suffix.counters.read_calls.load(Ordering::Relaxed), 0);
+
+    // 2. Suffix supported with tiny footer_size_hint (< 8): clamps suffix read to 8
+    //    and fetches remaining footer + page index through AsyncDispatcher.
+    let src_tiny = RecordingAsyncSource::new(data.clone(), true);
+    let meta_tiny = block_ready(AsyncParquetReader::open_metadata(
+        &src_tiny,
+        OpenOptions::new()
+            .with_footer_size_hint(4)
+            .with_page_index(PageIndexPolicy::Required),
+    ))
+    .unwrap();
+    assert_eq!(meta_tiny.file_size(), file_size);
+    assert!(meta_tiny.page_index().is_some());
+    assert_eq!(
+        src_tiny.counters.suffix_lens.lock().unwrap().as_slice(),
+        &[8]
+    );
+    assert_eq!(src_tiny.counters.size_calls.load(Ordering::Relaxed), 0);
+    assert!(src_tiny.counters.read_calls.load(Ordering::Relaxed) >= 1);
+
+    // 3. Suffix unsupported, file_size unknown: falls back to size() + read_at().
+    let src_no_suffix = RecordingAsyncSource::new(data.clone(), false);
+    let meta_no_suffix = block_ready(AsyncParquetReader::open_metadata(
+        &src_no_suffix,
+        OpenOptions::default(),
+    ))
+    .unwrap();
+    assert_eq!(meta_no_suffix.file_size(), file_size);
+    assert_eq!(
+        src_no_suffix.counters.suffix_calls.load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(src_no_suffix.counters.size_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(src_no_suffix.counters.read_calls.load(Ordering::Relaxed), 1);
+
+    // 4. Known file_size skips both read_suffix() and size().
+    let src_known = RecordingAsyncSource::new(data.clone(), true);
+    let meta_known = block_ready(AsyncParquetReader::open_metadata(
+        &src_known,
+        OpenOptions::new().with_file_size(file_size),
+    ))
+    .unwrap();
+    assert_eq!(meta_known.file_size(), file_size);
+    assert_eq!(src_known.counters.suffix_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(src_known.counters.size_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(src_known.counters.read_calls.load(Ordering::Relaxed), 1);
+
+    // 5. Trait object references (`&dyn ReadAt` / `&dyn AsyncReadAt`).
+    let sync_dyn: &dyn ReadAt = &data;
+    let sync_meta = ParquetReader::open_metadata(sync_dyn, OpenOptions::default()).unwrap();
+    let async_dyn: &dyn AsyncReadAt = &src_suffix;
+    let async_meta = block_ready(AsyncParquetReader::open_metadata(
+        async_dyn,
+        OpenOptions::default(),
+    ))
+    .unwrap();
+    assert_eq!(sync_meta.file_size(), async_meta.file_size());
+    assert_eq!(sync_meta.schema(), async_meta.schema());
+}
+
+#[test]
+fn async_reader_matches_sync_across_open_open_with_and_from_metadata() {
+    let data = make_two_rg_parquet();
+
+    // open()
+    let sync_all: Vec<i64> = ParquetReader::open(data.clone())
+        .unwrap()
+        .flat_map(|b| collect_ids(&b.unwrap()))
+        .collect();
+    let mut async_reader = block_ready(AsyncParquetReader::open(RecordingAsyncSource::new(
+        data.clone(),
+        true,
+    )))
+    .unwrap();
+    let mut async_all = Vec::new();
+    while let Some(batch) = block_ready(async_reader.next_batch()).unwrap() {
+        async_all.extend(collect_ids(&batch));
+    }
+    assert_eq!(async_all, sync_all);
+    assert_eq!(async_all.len(), 20);
+    assert!(block_ready(async_reader.next_batch()).unwrap().is_none());
+
+    // open_with() respects custom io_hints during footer open as well.
+    let custom_hints = IoHints::REMOTE.with_footer_prefetch(32);
+    let opts = ReadOptions::new()
+        .with_projection(Projection::names(["id"]))
+        .with_filter(Filter::Pred {
+            target: ColumnTarget::Name("id".into()),
+            pred: ColumnPred::Range {
+                lower: Some((ScalarValue::Int64(103), true)),
+                upper: Some((ScalarValue::Int64(107), false)),
+            },
+            null_allowed: false,
+        })
+        .with_batch_size(2)
+        .with_io_hints(custom_hints);
+    let src = RecordingAsyncSource::new(data.clone(), true);
+    let mut filtered =
+        block_ready(AsyncParquetReader::open_with(src.clone(), opts.clone())).unwrap();
+    assert_eq!(src.counters.suffix_lens.lock().unwrap().as_slice(), &[32]);
+    let mut got = Vec::new();
+    while let Some(batch) = block_ready(filtered.next_batch()).unwrap() {
+        assert_eq!(batch.num_columns(), 1);
+        got.extend(collect_ids(&batch));
+    }
+    assert_eq!(got, vec![103, 104, 105, 106]);
+
+    // Sync open_with() matches identically.
+    let sync_got: Vec<i64> = ParquetReader::open_with(data.clone(), opts)
+        .unwrap()
+        .flat_map(|b| collect_ids(&b.unwrap()))
+        .collect();
+    assert_eq!(sync_got, got);
+
+    // Cached PreparedMetadata reused across row groups without extra metadata I/O.
+    let shared = Arc::new(RecordingAsyncSource::new(data, true));
+    let meta = block_ready(AsyncParquetReader::open_metadata(
+        &shared,
+        OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true)),
+    ))
+    .unwrap();
+    let suffix_after_open = shared.counters.suffix_calls.load(Ordering::Relaxed);
+    let mut r1 = AsyncParquetReader::from_metadata(
+        Arc::clone(&shared),
+        meta.clone(),
+        ReadOptions::new().with_row_groups([1]),
+    )
+    .unwrap();
+    let mut rg1_ids = Vec::new();
+    while let Some(batch) = block_ready(r1.next_batch()).unwrap() {
+        rg1_ids.extend(collect_ids(&batch));
+    }
+    assert_eq!(rg1_ids, (100..110).collect::<Vec<_>>());
+    assert_eq!(
+        shared.counters.suffix_calls.load(Ordering::Relaxed),
+        suffix_after_open
+    );
+    assert_eq!(r1.metrics().rows_emitted, 10);
+    let _inner: Arc<RecordingAsyncSource> = r1.into_inner();
+}
+
+#[test]
+fn async_reader_ends_after_required_error() {
+    let data = make_two_rg_parquet();
+    let ok_src = RecordingAsyncSource::new(data.clone(), true);
+    let meta = block_ready(AsyncParquetReader::open_metadata(
+        &ok_src,
+        OpenOptions::default(),
+    ))
+    .unwrap();
+    let bad_src = RecordingAsyncSource::new(data, true)
+        .with_hints(IoHints::REMOTE.with_coalesce_gap(0))
+        .with_fail_reads(true);
+    let mut reader =
+        AsyncParquetReader::from_metadata(bad_src, meta, ReadOptions::default()).unwrap();
+    let err = block_ready(reader.next_batch()).unwrap_err();
+    assert!(matches!(err, ParquetError::Io(_)));
+    // Subsequent calls return Ok(None) cleanly.
+    assert!(block_ready(reader.next_batch()).unwrap().is_none());
+}
+
+#[test]
+fn async_reader_next_batch_is_cancellation_safe() {
+    let data = make_two_rg_parquet();
+    let meta = ParquetReader::open_metadata(&data, OpenOptions::default()).unwrap();
+    let gated = GatedAsyncSource::new(data);
+    let mut reader = AsyncParquetReader::from_metadata(
+        gated.clone(),
+        meta,
+        ReadOptions::new()
+            .with_projection(Projection::names(["id"]))
+            .with_row_groups([0]),
+    )
+    .unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Poll once -> Pending, then drop the future mid-flight.
+    {
+        let mut fut = pin!(reader.next_batch());
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    let launched_before_drop = gated.launched.load(Ordering::Relaxed);
+    assert!(launched_before_drop >= 1);
+
+    // Resolve all pending fetches and drive a fresh `next_batch()` future to
+    // completion without re-issuing the already-launched read.
+    let mut got = Vec::new();
+    loop {
+        while gated.release_one() {}
+        let mut fut = pin!(reader.next_batch());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(Some(batch))) => got.extend(collect_ids(&batch)),
+            Poll::Ready(Ok(None)) => break,
+            Poll::Ready(Err(e)) => panic!("unexpected error: {e}"),
+            Poll::Pending => assert!(gated.release_one(), "stalled with no pending fetches"),
+        }
+    }
+    assert_eq!(got, (0..10).collect::<Vec<_>>());
+    assert_eq!(gated.launched.load(Ordering::Relaxed), launched_before_drop);
+}
+
+#[test]
+fn async_reader_futures_are_send() {
+    fn assert_send<F: Future + Send>(_: &F) {}
+
+    let data = make_two_rg_parquet();
+    let src = RecordingAsyncSource::new(data, true);
+    {
+        let f_meta = AsyncParquetReader::open_metadata(&src, OpenOptions::default());
+        assert_send(&f_meta);
+    }
+    let f_open = AsyncParquetReader::open(src.clone());
+    assert_send(&f_open);
+    let f_open_with = AsyncParquetReader::open_with(src, ReadOptions::default());
+    assert_send(&f_open_with);
+    let mut reader = block_ready(f_open).unwrap();
+    let f_next = reader.next_batch();
+    assert_send(&f_next);
+}

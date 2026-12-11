@@ -6,6 +6,8 @@
 //! `offset`/`limit`, and batch size):
 //! - **Synchronous**: [`ParquetReader`] drives I/O and yields Arrow
 //!   `RecordBatch`es over any [`ReadAt`] source.
+//! - **Asynchronous**: [`AsyncParquetReader`] pipelines I/O and yields Arrow
+//!   `RecordBatch`es over any [`AsyncReadAt`] source.
 //! - **Pull-driven**: [`FileDecoder`] + [`IoScheduler`] let
 //!   callers schedule physical reads externally and hand owned row-group bytes
 //!   to [`RowGroupDecoder`] tasks (`Send + 'static`).
@@ -18,7 +20,7 @@ mod filter_adapter;
 pub mod pruning;
 mod settings_impl;
 
-pub use decode::{FileDecoder, ParquetReader, ReadOptions, RowGroupDecoder};
+pub use decode::{AsyncParquetReader, FileDecoder, ParquetReader, ReadOptions, RowGroupDecoder};
 pub use fields::{
     BloomFilterLoader, LeafMapping, MetadataDecoder, OpenOptions, PageIndexLoader,
     PreparedMetadata, SchemaOptions,
@@ -45,10 +47,10 @@ pub use par1_reader::metadata::{
 pub use par1_reader::selection::RowSelector;
 pub use par1_reader::settings::{FetchPolicy, Projection, PruningOptions};
 
-/// Reader configuration and synchronous driver.
+/// Reader configuration and sync/async drivers.
 #[expect(clippy::module_inception, reason = "preserve the public module path")]
 pub mod reader {
-    pub use super::{ParquetReader, ReadOptions};
+    pub use super::{AsyncParquetReader, ParquetReader, ReadOptions};
 }
 
 /// File and row group decoder state machines.
@@ -95,6 +97,7 @@ const _: () = {
     send_static::<FileDecoder>();
     send_static::<RowGroupDecoder>();
     send_static::<ParquetReader<std::fs::File>>();
+    send_static::<AsyncParquetReader<Box<dyn AsyncReadAt>>>();
     send_sync_static::<PreparedMetadata>();
     send_sync_static::<OpenOptions>();
     send_sync_static::<SchemaOptions>();

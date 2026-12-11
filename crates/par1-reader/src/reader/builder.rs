@@ -31,6 +31,8 @@ use crate::value::{ChunkMeta, ChunkOptions};
 /// Declarative options for a Parquet read, passed to
 /// [`ParquetReader::open_with`](crate::ParquetReader::open_with),
 /// [`ParquetReader::from_metadata`](crate::ParquetReader::from_metadata),
+/// [`AsyncParquetReader::open_with`](crate::AsyncParquetReader::open_with),
+/// [`AsyncParquetReader::from_metadata`](crate::AsyncParquetReader::from_metadata),
 /// or [`FileDecoder::try_new`].
 ///
 /// Setting a scalar field twice keeps the last value; filters added with

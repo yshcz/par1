@@ -300,6 +300,8 @@ impl OpenOptions {
 
     /// Sets the file's length, if known (from a listing): saves
     /// [`ParquetReader::open_metadata`](crate::ParquetReader::open_metadata)
+    /// and
+    /// [`AsyncParquetReader::open_metadata`](crate::AsyncParquetReader::open_metadata)
     /// from querying the source. A [`MetadataDecoder`] takes the length as an
     /// argument instead.
     pub fn with_file_size(mut self, file_size: u64) -> Self {
@@ -427,7 +429,8 @@ impl PageIndexProvider for ParquetPageIndex {
 ///
 /// Holds no I/O handle and clones cheaply via reference counts, so it can live
 /// in a metadata cache and serve many reads. Load one from a source with
-/// [`ParquetReader::open_metadata`](crate::ParquetReader::open_metadata),
+/// [`ParquetReader::open_metadata`](crate::ParquetReader::open_metadata) or
+/// [`AsyncParquetReader::open_metadata`](crate::AsyncParquetReader::open_metadata),
 /// drive a [`MetadataDecoder`] directly, or build from a cached footer with
 /// [`Self::try_new`].
 #[derive(Debug, Clone)]
@@ -553,6 +556,7 @@ impl PreparedMetadata {
 
     /// The length of the file in bytes, as
     /// [`ParquetReader::open_metadata`](crate::ParquetReader::open_metadata),
+    /// [`AsyncParquetReader::open_metadata`](crate::AsyncParquetReader::open_metadata),
     /// a [`MetadataDecoder`], or the caller of [`Self::try_new`] gave it.
     ///
     /// A read checks every byte range it asks for against it: a column
@@ -859,8 +863,10 @@ enum Step {
 /// is checked against the file's size before anything is asked for, so that
 /// no request ends past the end of the file.
 ///
-/// [`ParquetReader::open_metadata`](crate::ParquetReader::open_metadata)
-/// drives one over a [`ReadAt`](crate::ReadAt) source.
+/// [`ParquetReader::open_metadata`](crate::ParquetReader::open_metadata) and
+/// [`AsyncParquetReader::open_metadata`](crate::AsyncParquetReader::open_metadata)
+/// drive one over a [`ReadAt`](crate::ReadAt) or
+/// [`AsyncReadAt`](crate::AsyncReadAt) source.
 #[derive(Debug)]
 pub struct MetadataDecoder {
     file_size: u64,

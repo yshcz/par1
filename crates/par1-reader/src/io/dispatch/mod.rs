@@ -251,13 +251,6 @@ impl fmt::Debug for AsyncDispatcher {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired up by upcoming async metadata open and async reader"
-    )
-)]
 impl AsyncDispatcher {
     pub(crate) fn new(hints: IoHints, budget: IoBudget) -> Self {
         Self {
