@@ -35,7 +35,7 @@ use crate::filter::compile::FilterPlan;
 use crate::filter::{Filter, FilterOrder};
 use crate::io::{IoHints, IoIntent, IoRequest, RangeKind, RequestId};
 use crate::metadata::validate::validate_offset_index;
-use crate::metadata::{BloomFilterLoader, PageIndexLoader, PageIndexProvider, ReaderMetadata};
+use crate::metadata::{BloomFilterLoader, PageIndexLoader, PageIndexProvider, PreparedMetadata};
 use crate::page::PagePool;
 use crate::pruning::StatisticsTrustPolicy;
 use crate::pruning::bloom::{BloomPruningResult, bloom_probe_targets, probe_bloom};
@@ -63,7 +63,7 @@ use row_group::{FilterChain, HandoffStats, RowGroupInit};
 /// slices, ordinary decoder state, and spare hash table capacity are excluded.
 const MAX_DICT_FILTER_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
-/// The settings a [`FileDecoderBuilder`](crate::FileDecoderBuilder) gathers, read by the
+/// The settings [`ReadOptions`](crate::ReadOptions) gathers, read by the
 /// [`FileDecoder`].
 #[derive(Debug, Clone)]
 pub(crate) struct ReadSettings {
@@ -102,7 +102,7 @@ impl Default for ReadSettings {
             batch_bytes: 16 * 1024 * 1024,
             window_bytes: 16 * 1024 * 1024,
             fetch_policy: FetchPolicy::default(),
-            prefetch_bytes: 64 * 1024 * 1024,
+            prefetch_bytes: 192 * 1024 * 1024,
             io_hints: None,
             verify_checksums: false,
             max_row_bytes: crate::value::DEFAULT_MAX_ROW_BYTES,
@@ -130,7 +130,7 @@ pub enum SkipReason {
     FilteredOut,
     /// The limit was reached before it.
     LimitReached,
-    /// The offset ([`FileDecoderBuilder::with_offset`](crate::FileDecoderBuilder::with_offset)) skips every row of it.
+    /// The offset ([`ReadOptions::with_offset`](crate::ReadOptions::with_offset)) skips every row of it.
     OffsetSkipped,
 }
 
@@ -303,7 +303,7 @@ struct Outstanding {
 /// (statistics, bloom filters, page index), late-materialization fetch
 /// policies, `offset` and `limit`, and logical byte-range requests.
 ///
-/// Built by [`FileDecoderBuilder::build`](crate::FileDecoderBuilder::build).
+/// Built by [`FileDecoder::try_new`].
 /// It emits byte-range requests through [`Self::drain_requests`] and receives
 /// answers by [`RequestId`]. It runs either via [`Self::poll_batch`] (decoding
 /// batches in place, including [`FetchPolicy::FilterFirst`] late
@@ -316,7 +316,7 @@ struct Outstanding {
 /// # The plan
 ///
 /// The row groups are read in the order of the plan
-/// ([`FileDecoderBuilder::with_row_groups`](crate::FileDecoderBuilder::with_row_groups)),
+/// ([`ReadOptions::with_row_groups`](crate::ReadOptions::with_row_groups)),
 /// one [`RowGroupDecoder`] per row group. For unfiltered or statically proven
 /// row groups, offset and limit are applied directly from footer counts and
 /// selections without I/O; for dynamically filtered row groups, surviving rows
@@ -325,7 +325,7 @@ struct Outstanding {
 /// changes.
 ///
 /// Chunk ranges are computed from page offsets and compressed sizes (never from
-/// `file_offset`) and checked against [`ReaderMetadata::file_size`]. For old
+/// `file_offset`) and checked against [`PreparedMetadata::file_size`]. For old
 /// parquet-mr files whose chunk sizes omit the dictionary page header
 /// (PARQUET-816), chunk ranges are padded by 100 bytes within the file. When a
 /// validated `OffsetIndex` is available and only a subset of pages is needed,
@@ -342,7 +342,7 @@ struct Outstanding {
 /// a declined required request) ends the read: every later poll fails.
 #[derive(Debug)]
 pub struct FileDecoder {
-    metadata: ReaderMetadata,
+    metadata: PreparedMetadata,
     schema: Arc<IrSchema>,
     settings: ReadSettings,
     /// Storage hints used when `settings.io_hints` is `None`.
@@ -398,7 +398,7 @@ impl FileDecoder {
         reason = "internal constructor receiving builder-resolved plan and filter bindings"
     )]
     pub(crate) fn new(
-        metadata: ReaderMetadata,
+        metadata: PreparedMetadata,
         schema: Arc<IrSchema>,
         settings: ReadSettings,
         columns: Arc<[BoundColumn]>,
@@ -411,7 +411,7 @@ impl FileDecoder {
         let active_leaves: usize = columns.iter().map(|c| c.leaves.len().max(1)).sum();
         let chunk_options = ChunkOptions {
             verify_checksums: settings.verify_checksums,
-            utf8: metadata.schema_options().utf8_mode,
+            utf8: metadata.schema_options().utf8_mode(),
             max_row_bytes: settings.max_row_bytes,
             v2_always_compressed: writer.marks_compressed_v2_pages_uncompressed(),
             page_pool: Some(PagePool::for_columns(active_leaves)),
@@ -456,7 +456,7 @@ impl FileDecoder {
     }
 
     /// Supplies source storage hints used by [`FetchPolicy::Adaptive`] when
-    /// [`FileDecoderBuilder::with_io_hints`](crate::FileDecoderBuilder::with_io_hints)
+    /// [`ReadOptions::with_io_hints`](crate::ReadOptions::with_io_hints)
     /// was not explicitly configured.
     pub(crate) fn set_default_io_hints(&mut self, hints: IoHints) {
         self.default_io_hints = hints;
@@ -473,7 +473,7 @@ impl FileDecoder {
     }
 
     /// The metadata of the file read.
-    pub fn metadata(&self) -> &ReaderMetadata {
+    pub fn metadata(&self) -> &PreparedMetadata {
         &self.metadata
     }
 
@@ -1667,7 +1667,7 @@ impl FileDecoder {
         }
     }
 
-    /// Uses attached `ReaderMetadata::page_index()` (0 I/O), or lazily runs
+    /// Uses attached `PreparedMetadata::page_index()` (0 I/O), or lazily runs
     /// `PageIndexLoader` when beneficial, then transitions into data fetch.
     fn enter_page_index_or_fetch(
         &mut self,
@@ -1679,7 +1679,7 @@ impl FileDecoder {
     ) -> Result<Option<PollDecode<RowGroupDecoder>>> {
         let run_ci_pruning = self.settings.pruning.page_index && filter_chain.is_some();
 
-        // Fast path: ReaderMetadata already carries a PageIndexProvider -> 0 I/O.
+        // Fast path: PreparedMetadata already carries a PageIndexProvider -> 0 I/O.
         if let Some(attached) = self.metadata.page_index().cloned() {
             return self.apply_page_index_and_start_fetch(
                 plan_idx,

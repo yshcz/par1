@@ -49,11 +49,11 @@ fn native_metadata_remaps_keep_the_footer_and_page_provider() {
 
     use par1_format::metadata::{FileMetaData, ParquetMetaData};
 
-    use crate::metadata::{ParquetPageIndex, ReaderMetadata};
+    use crate::metadata::{ParquetPageIndex, PreparedMetadata};
 
     let file = FileMetaData::new(2, 0, None, None, Arc::new(nested_schema()), None);
     let parquet = Arc::new(ParquetMetaData::new(file, Arc::from([])));
-    let metadata = ReaderMetadata::try_new(Arc::clone(&parquet), 100, Default::default())
+    let metadata = PreparedMetadata::try_new(Arc::clone(&parquet), 100, Default::default())
         .unwrap()
         .with_page_index(Arc::new(ParquetPageIndex::default()));
     let requested = par1_ir::schema::Schema::new(vec![metadata.schema().fields()[1].clone()]);
@@ -89,7 +89,7 @@ fn metadata_accepts_the_deepest_supported_group_schemas_inner() {
 
     use par1_format::metadata::{FileMetaData, ParquetMetaData};
 
-    use crate::metadata::ReaderMetadata;
+    use crate::metadata::PreparedMetadata;
 
     fn nested_structs(depth: usize, repetition: Repetition) -> SchemaDescriptor {
         let mut node = PrimitiveType::builder("leaf", Physical::INT32)
@@ -116,7 +116,7 @@ fn metadata_accepts_the_deepest_supported_group_schemas_inner() {
         let open = |kv| {
             let footer = FileMetaData::new(2, 0, None, kv, Arc::clone(&schema), None);
             let parquet = Arc::new(ParquetMetaData::new(footer, Arc::from([])));
-            ReaderMetadata::try_new(parquet, 100, Default::default()).unwrap()
+            PreparedMetadata::try_new(parquet, 100, Default::default()).unwrap()
         };
         let metadata = open(None);
         assert_eq!(

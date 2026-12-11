@@ -1,13 +1,13 @@
 //! An [Apache Parquet] reader producing native columnar batches.
 //!
-//! Opening a file ([`ReaderMetadata`]) is separate from configuring a read
-//! ([`FileDecoderBuilder`]: column [`Projection`] including nested sub-fields,
-//! row-group selection, `offset`, `limit`, and batch size), so metadata parsed
-//! once can be shared across reads (`Clone + Send + Sync`). [`ParquetReader`]
-//! drives a read synchronously over any [`ReadAt`] source; callers with an
-//! async or custom I/O loop can drive [`FileDecoder`] and [`IoScheduler`]
-//! directly and decode each [`RowGroupDecoder`] from owned bytes
-//! (`Send + 'static`).
+//! Opening a file's metadata ([`PreparedMetadata`]) is separate from
+//! configuring a read ([`ReadOptions`]: column [`Projection`] including nested
+//! sub-fields, row-group selection, filters, `offset`, `limit`, and batch
+//! size), so metadata parsed once can be shared across reads
+//! (`Clone + Send + Sync`). [`ParquetReader`] drives reads synchronously over
+//! any [`ReadAt`] source; callers with an async or custom I/O
+//! loop can drive [`FileDecoder`] and [`IoScheduler`] directly and decode each
+//! [`RowGroupDecoder`] from owned bytes (`Send + 'static`).
 //!
 //! Supports Data Page v1 and v2; flat primitives, decimals, temporals,
 //! strings/binaries/views, `Dictionary` targets, and nested `Struct`,
@@ -26,7 +26,7 @@
 //!
 //! ```no_run
 //! use par1_ir::IrBatch;
-//! use par1_reader::{FileDecoderBuilder, OpenConfig, ParquetReader, Projection, ReaderMetadata, Result};
+//! use par1_reader::{OpenOptions, ParquetReader, Projection, ReadOptions, Result};
 //!
 //! # fn main() -> Result<()> {
 //! # let path = "data.parquet";
@@ -35,15 +35,19 @@
 //!     let batch: IrBatch = batch?;
 //! }
 //!
-//! // Open metadata once, then project two columns with offset and limit.
-//! let file = std::fs::File::open(path)?;
-//! let meta = ReaderMetadata::open(&file, OpenConfig::default())?;
-//! let reader = FileDecoderBuilder::new(meta)
+//! // Single-file read with options.
+//! let options = ReadOptions::new()
 //!     .with_projection(Projection::names(["id", "name"]))
 //!     .with_offset(100)
-//!     .with_limit(1000)
-//!     .build_reader(file)?;
-//! for batch in reader {
+//!     .with_limit(1000);
+//! for batch in ParquetReader::open_with(std::fs::File::open(path)?, options.clone())? {
+//!     let batch: IrBatch = batch?;
+//! }
+//!
+//! // Open metadata once, then reuse across reads.
+//! let file = std::fs::File::open(path)?;
+//! let meta = ParquetReader::open_metadata(&file, OpenOptions::default())?;
+//! for batch in ParquetReader::from_metadata(&file, meta, options)? {
 //!     let batch: IrBatch = batch?;
 //! }
 //! # Ok(())
@@ -81,11 +85,11 @@ pub use io::{
     RangeKind, ReadAt, RequestId,
 };
 pub use metadata::{
-    BloomFilterLoader, FieldMatching, LeafMapping, MetadataDecoder, OpenConfig, PageIndexLoader,
-    PageIndexPolicy, PageIndexProvider, ParquetPageIndex, ReaderMetadata, SchemaOptions,
+    BloomFilterLoader, FieldMatching, LeafMapping, MetadataDecoder, OpenOptions, PageIndexLoader,
+    PageIndexPolicy, PageIndexProvider, ParquetPageIndex, PreparedMetadata, SchemaOptions,
 };
 pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};
-pub use reader::{FileDecoderBuilder, ParquetReader};
+pub use reader::{ParquetReader, ReadOptions};
 pub use selection::{RowSelection, RowSelector};
 pub use settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
 pub use value::Utf8Mode;
@@ -116,9 +120,15 @@ const _: () = {
     clone::<FilterMetrics>();
     send::<FilterMetrics>();
     send::<FileDecoder>();
-    clone::<ReaderMetadata>();
-    send::<ReaderMetadata>();
-    sync::<ReaderMetadata>();
+    clone::<PreparedMetadata>();
+    send::<PreparedMetadata>();
+    sync::<PreparedMetadata>();
+    clone::<OpenOptions>();
+    send::<OpenOptions>();
+    clone::<SchemaOptions>();
+    send::<SchemaOptions>();
+    clone::<ReadOptions>();
+    send::<ReadOptions>();
     send_sync_static::<Filter>();
     send_sync_static::<dyn ColumnFilter>();
     send_sync_static::<dyn BatchFilter>();

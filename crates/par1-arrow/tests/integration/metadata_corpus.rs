@@ -1,6 +1,6 @@
 //! Opening a corpus of real Parquet files: every file under the directory
 //! named by `PAR1_PARQUET_CORPUS` (recursively, the files ending in
-//! `.parquet`, any case) is opened by [`ReaderMetadata::open`] from a
+//! `.parquet`, any case) is opened by [`ParquetReader::open_metadata`] from a
 //! `File` and by arrow-rs's `ArrowReaderMetadata::load`, with the embedded
 //! Arrow schema and without. Both must fail, or give the same Arrow
 //! schemas, except for the files in [`DIFFERENT_ON_PURPOSE`]; and no read
@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_schema::{Fields, Schema};
 use bytes::Bytes;
-use par1_arrow::reader::{IoHints, OpenConfig, ReadAt, ReaderMetadata};
+use par1_arrow::reader::{IoHints, OpenOptions, ParquetReader, ReadAt, SchemaOptions};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 
 /// The environment variable naming the corpus directory.
@@ -174,10 +174,10 @@ fn ours(path: &Path) -> Result<Schemas, String> {
         size,
         past_end: AtomicBool::new(false),
     };
-    let with = ReaderMetadata::open(&source, OpenConfig::default());
-    let mut options = OpenConfig::default();
-    options.schema.use_embedded_arrow_schema = false;
-    let without = ReaderMetadata::open(&source, options);
+    let with = ParquetReader::open_metadata(&source, OpenOptions::default());
+    let options =
+        OpenOptions::new().with_schema(SchemaOptions::new().with_use_embedded_arrow_schema(false));
+    let without = ParquetReader::open_metadata(&source, options);
     assert!(
         !source.past_end.load(Ordering::Relaxed),
         "{}: a read past the end",

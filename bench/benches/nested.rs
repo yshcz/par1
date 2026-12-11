@@ -32,8 +32,8 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1::arrow::reader::{
-    ColumnPred, ColumnTarget, FileDecoderBuilder, Filter, OpenConfig, PageIndexPolicy, Projection,
-    ReaderMetadata, ScalarValue,
+    ColumnPred, ColumnTarget, Filter, OpenOptions, PageIndexPolicy, ParquetReader,
+    PreparedMetadata, Projection, ReadOptions, ScalarValue,
 };
 use par1::arrow::writer::{
     ColumnPath, Compression, EnabledStatistics, Encoding, ParquetWriter, WriterProperties,
@@ -139,7 +139,7 @@ fn rand_utf8(rng: &mut StdRng, min_len: usize, max_len: usize) -> String {
 
 struct BuiltFixture {
     bytes: Bytes,
-    par1_meta: ReaderMetadata,
+    par1_meta: PreparedMetadata,
     pq_meta: ArrowReaderMetadata,
 }
 
@@ -150,9 +150,8 @@ fn write_fixture(batch: &RecordBatch, props: WriterProperties) -> BuiltFixture {
     writer.close().unwrap();
 
     let bytes = Bytes::from(buf);
-    let mut config = OpenConfig::default();
-    config.page_index = PageIndexPolicy::Optional;
-    let par1_meta = ReaderMetadata::open(&bytes, config).unwrap();
+    let options = OpenOptions::new().with_page_index(PageIndexPolicy::Optional);
+    let par1_meta = ParquetReader::open_metadata(&bytes, options).unwrap();
     let pq_meta = ArrowReaderMetadata::load(
         &bytes,
         ArrowReaderOptions::new().with_page_index_policy(ParquetPageIndexPolicy::Optional),
@@ -1015,12 +1014,12 @@ fn run_old(case: &Case, fix: &BuiltFixture, mut on_batch: impl FnMut(&RecordBatc
 
 fn run_new(case: &Case, fix: &BuiltFixture, mut on_batch: impl FnMut(&RecordBatch)) -> usize {
     let col_name = fix.par1_meta.arrow_schema().field(case.output_col).name();
-    let reader = FileDecoderBuilder::new(fix.par1_meta.clone())
+    let options = ReadOptions::new()
         .with_projection(Projection::names([col_name]))
         .with_filter(case.pred.to_par1(case.filter_col))
-        .with_batch_size(BATCH_SIZE)
-        .build_reader(fix.bytes.clone())
-        .unwrap();
+        .with_batch_size(BATCH_SIZE);
+    let reader =
+        ParquetReader::from_metadata(fix.bytes.clone(), fix.par1_meta.clone(), options).unwrap();
 
     let mut rows = 0usize;
     for batch in reader {

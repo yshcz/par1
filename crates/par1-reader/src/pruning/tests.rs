@@ -65,7 +65,7 @@ fn stat_strings(column: &IrColumn) -> Vec<Option<&str>> {
 
 use crate::filter::compile::{CompileCtl, F16, FilterPlan, FilterProg};
 use crate::filter::{ColumnPred, ColumnTarget, DynamicFilter, Filter, FilterOrder, ScalarValue};
-use crate::metadata::{PageIndexProvider, ReaderMetadata, SchemaOptions, Utf8Mode};
+use crate::metadata::{PageIndexProvider, PreparedMetadata, SchemaOptions, Utf8Mode};
 use crate::settings::Projection;
 
 // ---------------------------------------------------------------------------
@@ -173,7 +173,7 @@ fn make_reader_metadata(
     column_orders: Option<Vec<ColumnOrder>>,
     row_groups: Vec<RowGroupMetaData>,
     options: SchemaOptions,
-) -> ReaderMetadata {
+) -> PreparedMetadata {
     let total_rows: i64 = row_groups.iter().map(|rg| rg.num_rows).sum();
     let file_meta = FileMetaData::new(
         2,
@@ -184,7 +184,7 @@ fn make_reader_metadata(
         column_orders,
     );
     let parquet = Arc::new(ParquetMetaData::new(file_meta, row_groups.into()));
-    ReaderMetadata::try_new(parquet, 1024, options).unwrap()
+    PreparedMetadata::try_new(parquet, 1024, options).unwrap()
 }
 
 fn single_col_rg(num_rows: i64, stats: Option<Statistics>) -> RowGroupMetaData {
@@ -194,7 +194,7 @@ fn single_col_rg(num_rows: i64, stats: Option<Statistics>) -> RowGroupMetaData {
     rg
 }
 
-fn compile_for_meta(meta: &ReaderMetadata, filters: &[Filter], utf8_replace: bool) -> FilterPlan {
+fn compile_for_meta(meta: &PreparedMetadata, filters: &[Filter], utf8_replace: bool) -> FilterPlan {
     let ctx = CompileCtl {
         parquet_schema: meta.parquet_schema(),
         mapping: meta.leaf_mapping().mapping(),
@@ -204,7 +204,7 @@ fn compile_for_meta(meta: &ReaderMetadata, filters: &[Filter], utf8_replace: boo
 }
 
 fn eval_single_predicate(
-    meta: &ReaderMetadata,
+    meta: &PreparedMetadata,
     rg_idx: usize,
     pred: ColumnPred,
     null_allowed: bool,
@@ -1127,10 +1127,7 @@ fn utf8_replace_mode_disables_order_pruning_and_replacement_char_eq() {
     )
     .with_null_count(Some(0));
 
-    let opts = SchemaOptions {
-        utf8_mode: Utf8Mode::Replace,
-        ..Default::default()
-    };
+    let opts = SchemaOptions::new().with_utf8_mode(Utf8Mode::Replace);
     let meta = make_reader_metadata(
         schema,
         Some("par1"),
@@ -2079,10 +2076,7 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
         Some("par1"),
         Some(s_orders),
         vec![rg_s],
-        SchemaOptions {
-            utf8_mode: Utf8Mode::Replace,
-            ..Default::default()
-        },
+        SchemaOptions::new().with_utf8_mode(Utf8Mode::Replace),
     )
     .with_page_index(Arc::new(pi_s));
     let lt_u10000 = vec![Filter::Pred {
@@ -2869,7 +2863,7 @@ fn build_single_leaf_page_index_meta(
     boundary_order: BoundaryOrder,
     pages: &[PageSpec],
 ) -> (
-    ReaderMetadata,
+    PreparedMetadata,
     Arc<ColumnIndex>,
     crate::metadata::validate::ValidatedOffsetIndex,
 ) {
@@ -2925,7 +2919,7 @@ fn build_single_leaf_page_index_meta(
 }
 
 fn resolve_all_pages<'a>(
-    meta: &'a ReaderMetadata,
+    meta: &'a PreparedMetadata,
     validated_oi: &crate::metadata::validate::ValidatedOffsetIndex,
     ci: &'a ColumnIndex,
 ) -> Vec<super::trust::ResolvedStats<'a>> {
@@ -2947,7 +2941,7 @@ fn resolve_all_pages<'a>(
     reason = "test helper comparing binary search against linear baseline"
 )]
 fn assert_bsearch_matches_linear(
-    meta: &ReaderMetadata,
+    meta: &PreparedMetadata,
     validated_oi: &crate::metadata::validate::ValidatedOffsetIndex,
     ci: &ColumnIndex,
     static_filters: &[Filter],
@@ -3884,10 +3878,7 @@ fn page_index_boundary_order_corrupt_and_guard_fallbacks() {
             None,
         ),
         ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED),
-        SchemaOptions {
-            utf8_mode: Utf8Mode::Replace,
-            ..Default::default()
-        },
+        SchemaOptions::new().with_utf8_mode(Utf8Mode::Replace),
         BoundaryOrder::ASCENDING,
         &utf8_pages,
     );

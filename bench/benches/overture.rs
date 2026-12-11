@@ -43,8 +43,8 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1::arrow::reader::{
-    ColumnPred, ColumnTarget, FileDecoderBuilder, Filter, OpenConfig, PageIndexPolicy, Projection,
-    ReaderMetadata, ScalarValue,
+    ColumnPred, ColumnTarget, Filter, OpenOptions, PageIndexPolicy, ParquetReader,
+    PreparedMetadata, Projection, ReadOptions, ScalarValue, SchemaOptions,
 };
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
@@ -549,11 +549,11 @@ fn load_parquet_metadata(bytes: &Bytes, view_types: bool) -> ArrowReaderMetadata
         .expect("parquet metadata schema remap failed")
 }
 
-fn load_par1_metadata(bytes: &Bytes, view_types: bool) -> ReaderMetadata {
-    let mut config = OpenConfig::default();
-    config.page_index = PageIndexPolicy::Optional;
-    config.schema.force_view_types = view_types;
-    ReaderMetadata::open(bytes, config).expect("par1 metadata loading failed")
+fn load_par1_metadata(bytes: &Bytes, view_types: bool) -> PreparedMetadata {
+    let options = OpenOptions::new()
+        .with_page_index(PageIndexPolicy::Optional)
+        .with_schema(SchemaOptions::new().with_force_view_types(view_types));
+    ParquetReader::open_metadata(bytes, options).expect("par1 metadata loading failed")
 }
 
 fn leaf_indices_for_path(schema: &SchemaDescriptor, path: &[&str]) -> Vec<usize> {
@@ -600,7 +600,7 @@ fn exact_leaf_index(schema: &SchemaDescriptor, path: &[&str]) -> usize {
 struct Fixture {
     bytes: Bytes,
     pq_meta: ArrowReaderMetadata,
-    par1_meta: ReaderMetadata,
+    par1_meta: PreparedMetadata,
     view_types: bool,
 }
 
@@ -738,13 +738,15 @@ impl<'a> PreparedQuery<'a> {
     }
 
     fn run_new(&self, fixture: &Fixture, mut visit: impl FnMut(&RecordBatch)) -> usize {
-        let mut builder = FileDecoderBuilder::new(fixture.par1_meta.clone())
+        let mut options = ReadOptions::new()
             .with_batch_size(BATCH_SIZE)
             .with_projection(self.par1_projection.clone());
         for filter in &self.par1_filters {
-            builder = builder.with_filter(filter.clone());
+            options = options.with_filter(filter.clone());
         }
-        let reader = builder.build_reader(fixture.bytes.clone()).unwrap();
+        let reader =
+            ParquetReader::from_metadata(fixture.bytes.clone(), fixture.par1_meta.clone(), options)
+                .unwrap();
         let mut rows = 0;
         for batch in reader {
             let batch = black_box(batch.unwrap());

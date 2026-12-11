@@ -9,8 +9,8 @@ use par1::ir::column::{ColumnData, Values};
 use par1::ir::schema::{DataType, Field, Schema};
 use par1::ir::{IrBatch, IrColumn};
 use par1::{
-    ColumnPred, ColumnTarget, FileDecoderBuilder, Filter, OpenConfig, ParquetWriter, Projection,
-    ReaderMetadata, Result, ScalarValue,
+    ColumnPred, ColumnTarget, Filter, ParquetReader, ParquetWriter, Projection, ReadOptions,
+    Result, ScalarValue,
 };
 
 #[test]
@@ -38,15 +38,14 @@ fn native_facade_projects_and_filters() -> Result<()> {
     writer.close()?;
 
     let file = Bytes::from(file);
-    let metadata = ReaderMetadata::open(&file, OpenConfig::default())?;
-    let mut reader = FileDecoderBuilder::new(metadata)
+    let options = ReadOptions::new()
         .with_projection(Projection::names(["payload"]))
         .with_filter(Filter::Pred {
             target: ColumnTarget::Name("id".into()),
             pred: ColumnPred::Eq(ScalarValue::Int32(1)),
             null_allowed: false,
-        })
-        .build_reader(file)?;
+        });
+    let mut reader = ParquetReader::open_with(file, options)?;
     let output = reader.next().expect("batch with matching rows")?;
     assert_eq!(output.row_count(), 2);
     assert_eq!(

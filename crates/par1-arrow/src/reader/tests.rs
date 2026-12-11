@@ -23,12 +23,12 @@ fn adapters_retain_dictionary_hints_and_sliced_selections() {
     let mut file = Vec::new();
     let mut writer = ParquetWriter::try_new(&mut file, schema, None).unwrap();
     writer.write(&input).unwrap();
-    writer.close().unwrap();
+    writer.finish().unwrap();
     let file = Bytes::from(file);
 
-    let via_open = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let via_open = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let mut decoder =
-        MetadataDecoder::from_suffix(file.len() as u64, file.clone(), OpenConfig::default())
+        MetadataDecoder::from_suffix(file.len() as u64, file.clone(), OpenOptions::default())
             .unwrap();
     let metadata = decoder.poll_metadata().unwrap().unwrap();
     assert_eq!(via_open.arrow_schema(), metadata.arrow_schema());
@@ -63,12 +63,14 @@ fn adapters_retain_dictionary_hints_and_sliced_selections() {
     );
 
     let selected = BooleanBuffer::from(vec![false, false, true, false, true]).slice(1, 4);
-    let mut reader = FileDecoderBuilder::new(metadata)
-        .with_row_group_specs(vec![
+    let mut reader = ParquetReader::from_metadata(
+        file,
+        metadata,
+        ReadOptions::new().with_row_group_specs(vec![
             RowGroupSpec::all(0).with_selection(RowSelection::from_mask(selected)),
-        ])
-        .build_reader(file)
-        .unwrap();
+        ]),
+    )
+    .unwrap();
     let output = reader.next().unwrap().unwrap();
     assert!(Arc::ptr_eq(output.schema_ref(), reader.schema()));
     let dictionary = output

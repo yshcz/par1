@@ -4,7 +4,7 @@ use crate::convert::column_to_arrow;
 use arrow_array::{ArrayRef, BooleanArray, UInt64Array};
 use arrow_schema::{DataType, FieldRef};
 
-use super::{ParquetError, ReaderMetadata, Result};
+use super::{ParquetError, PreparedMetadata, Result};
 pub use par1_reader::pruning::{StatisticsTrustPolicy, check_bloom_filter};
 
 fn wrong_type() -> ParquetError {
@@ -22,7 +22,7 @@ pub struct StatisticsConverter<'a> {
 impl<'a> StatisticsConverter<'a> {
     /// A converter for leaf `leaf_index` of `metadata`. Fails if the leaf
     /// does not exist.
-    pub fn try_new(metadata: &'a ReaderMetadata, leaf_index: usize) -> Result<Self> {
+    pub fn try_new(metadata: &'a PreparedMetadata, leaf_index: usize) -> Result<Self> {
         let field = metadata
             .leaf_mapping()
             .arrow_field_for_leaf(leaf_index)
@@ -35,7 +35,7 @@ impl<'a> StatisticsConverter<'a> {
 
     /// A converter for the flat top-level column `name` of the Arrow schema
     /// (see [`LeafMapping::leaf_for_name`](super::LeafMapping::leaf_for_name)). Fails if there is none.
-    pub fn for_name(metadata: &'a ReaderMetadata, name: &str) -> Result<Self> {
+    pub fn for_name(metadata: &'a PreparedMetadata, name: &str) -> Result<Self> {
         let leaf = metadata.leaf_mapping().leaf_for_name(name).ok_or_else(|| {
             ParquetError::InvalidInput(format!("The file has no primitive column {name:?}"))
         })?;

@@ -23,7 +23,7 @@ use par1_ir::{IrColumn, IrNulls};
 
 use crate::filter::ScalarValue;
 use crate::filter::compile::unwrap_dictionary_value;
-use crate::metadata::ReaderMetadata;
+use crate::metadata::PreparedMetadata;
 
 use self::stat_columns::stat_column;
 use self::trust::{
@@ -71,7 +71,7 @@ pub enum StatisticsTrustPolicy {
 /// min/max columns use the value type `V`.
 #[derive(Debug, Clone, Copy)]
 pub struct StatisticsConverter<'a> {
-    metadata: &'a ReaderMetadata,
+    metadata: &'a PreparedMetadata,
     leaf: usize,
     field: &'a IrField,
     policy: StatisticsTrustPolicy,
@@ -81,7 +81,7 @@ pub struct StatisticsConverter<'a> {
 impl<'a> StatisticsConverter<'a> {
     /// A converter for leaf `leaf_index` of `metadata`. Fails if the leaf
     /// does not exist.
-    pub fn try_new(metadata: &'a ReaderMetadata, leaf_index: usize) -> Result<Self> {
+    pub fn try_new(metadata: &'a PreparedMetadata, leaf_index: usize) -> Result<Self> {
         let field = metadata
             .leaf_mapping()
             .field_for_leaf(leaf_index)
@@ -99,7 +99,7 @@ impl<'a> StatisticsConverter<'a> {
 
     /// A converter for the flat top-level column `name` of the schema
     /// (see [`LeafMapping::leaf_for_name`](crate::LeafMapping::leaf_for_name)). Fails if there is none.
-    pub fn for_name(metadata: &'a ReaderMetadata, name: &str) -> Result<Self> {
+    pub fn for_name(metadata: &'a PreparedMetadata, name: &str) -> Result<Self> {
         let leaf = metadata.leaf_mapping().leaf_for_name(name).ok_or_else(|| {
             ParquetError::InvalidInput(format!("The file has no primitive column {name:?}"))
         })?;

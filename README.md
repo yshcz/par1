@@ -110,27 +110,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Reading
 
-Read an entire file with defaults via `ParquetReader::open`, or configure projection and filter pushdown with `FileDecoderBuilder`:
+Read an entire file with defaults via `ParquetReader::open`, or configure projection and filter pushdown with `ReadOptions`:
 
 ```rust
 use std::fs::File;
 
 use par1::arrow::reader::{
-    ColumnPredicate, ColumnTarget, FileDecoderBuilder, Filter, OpenConfig, Projection,
-    ReaderMetadata, ScalarValue,
+    ColumnPred, ColumnTarget, Filter, OpenOptions, ParquetReader, Projection, ReadOptions,
+    ScalarValue,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = File::open("example.parquet")?;
-    let metadata = ReaderMetadata::open(&file, OpenConfig::default())?;
-    let reader = FileDecoderBuilder::new(metadata)
+    let metadata = ParquetReader::open_metadata(&file, OpenOptions::default())?;
+    let options = ReadOptions::new()
         .with_projection(Projection::Names(vec!["name".into()]))
-        .with_filter(Filter::Column {
+        .with_filter(Filter::Pred {
             target: ColumnTarget::Name("id".into()),
-            predicate: ColumnPredicate::Gt(ScalarValue::Int64(1)),
+            pred: ColumnPred::Gt(ScalarValue::Int64(1)),
             null_allowed: false,
-        })
-        .build_reader(file)?;
+        });
+    let reader = ParquetReader::from_metadata(file, metadata, options)?;
 
     for batch in reader {
         let batch = batch?;

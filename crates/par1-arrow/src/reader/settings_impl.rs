@@ -40,7 +40,7 @@ where
 
 /// An Arrow caller's filter. A row must pass all registered filters.
 ///
-/// Register it with [`FileDecoderBuilder::with_filter`](super::FileDecoderBuilder::with_filter).
+/// Register it with [`ReadOptions::with_filter`](super::ReadOptions::with_filter).
 /// The hooks are not available through a native filter:
 ///
 /// ```compile_fail

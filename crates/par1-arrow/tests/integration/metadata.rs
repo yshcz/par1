@@ -210,9 +210,11 @@ fn footer_len(file: &[u8]) -> u64 {
     u64::from(u32::from_le_bytes(len.try_into().unwrap())) + 8
 }
 
-fn config(hint: Option<u64>) -> OpenConfig {
-    let mut config = OpenConfig::default();
-    config.footer_size_hint = hint;
+fn config(hint: Option<u64>) -> OpenOptions {
+    let mut config = OpenOptions::default();
+    if let Some(hint) = hint {
+        config = config.with_footer_size_hint(hint);
+    }
     config
 }
 
@@ -243,17 +245,17 @@ fn opens_arrow_rs_and_par1_files_like_arrow_rs() {
             (None, 1),
         ] {
             let bytes = Counting::new(file.clone());
-            let ours = ReaderMetadata::open(&bytes, config(hint)).unwrap();
+            let ours = ParquetReader::open_metadata(&bytes, config(hint)).unwrap();
             assert_eq!(ours.arrow_schema(), &expected, "{writer} {hint:?}");
             assert_eq!(bytes.reads(), reads, "{writer}, Bytes, hint {hint:?}");
 
             let source = Counting::new(temp.open());
-            let ours = ReaderMetadata::open(&source, config(hint)).unwrap();
+            let ours = ParquetReader::open_metadata(&source, config(hint)).unwrap();
             assert_eq!(ours.arrow_schema(), &expected, "{writer} {hint:?}");
             assert_eq!(source.reads(), reads, "{writer}, File, hint {hint:?}");
             assert!(!source.past_end.load(Ordering::Relaxed));
         }
-        let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
         assert_eq!(meta.parquet_metadata().file_metadata.num_rows, 40);
         assert_eq!(meta.parquet_schema().num_columns(), 10);
         assert!(meta.page_index().is_none());
@@ -265,9 +267,9 @@ fn opens_arrow_rs_and_par1_files_like_arrow_rs() {
 
         // Without the embedded schema: arrow-rs then drops the key-value
         // metadata too, so only the fields compare.
-        let mut no_hints = OpenConfig::default();
-        no_hints.schema.use_embedded_arrow_schema = false;
-        let ours = ReaderMetadata::open(&file, no_hints).unwrap();
+        let no_hints = OpenOptions::new()
+            .with_schema(SchemaOptions::new().with_use_embedded_arrow_schema(false));
+        let ours = ParquetReader::open_metadata(&file, no_hints).unwrap();
         let expected = theirs(
             &file,
             ArrowReaderOptions::new().with_skip_arrow_metadata(true),
@@ -305,7 +307,7 @@ fn opens_arrow_rs_and_par1_files_like_arrow_rs() {
 fn a_requested_schema_reads_some_columns() {
     let batch = wide_batch(10);
     let file = arrow_rs_file(&batch, 100, None);
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let requested = Schema::new(vec![
         Field::new("name", DataType::LargeUtf8, true),
         Field::new("id", DataType::Int64, true),
@@ -348,9 +350,9 @@ fn a_requested_schema_reads_some_columns() {
     assert!(e.to_string().contains("missing"), "{e}");
 
     // By position.
-    let mut options = OpenConfig::default();
-    options.schema.field_matching = FieldMatching::Position;
-    let meta = ReaderMetadata::open(&file, options).unwrap();
+    let options = OpenOptions::new()
+        .with_schema(SchemaOptions::new().with_field_matching(FieldMatching::Position));
+    let meta = ParquetReader::open_metadata(&file, options).unwrap();
     let renamed = Schema::new(vec![Field::new("first", DataType::Int64, false)]);
     let ours = meta
         .with_requested_schema(Arc::new(renamed.clone()))
@@ -385,7 +387,7 @@ fn a_requested_schema_reads_some_columns() {
 
 /// The leaf of `StatisticsConverter::for_name(meta, name)`, which is not
 /// built beyond its lookup.
-fn converter_leaf(meta: &ReaderMetadata, name: &str) -> Option<usize> {
+fn converter_leaf(meta: &PreparedMetadata, name: &str) -> Option<usize> {
     StatisticsConverter::for_name(meta, name)
         .ok()
         .map(|c| c.leaf_index())
@@ -416,7 +418,7 @@ fn schema_options_map_to_the_arrow_types() {
     ));
 
     let types = |options: SchemaOptions| {
-        let meta = ReaderMetadata::try_new(Arc::clone(&parquet), 1000, options).unwrap();
+        let meta = PreparedMetadata::try_new(Arc::clone(&parquet), 1000, options).unwrap();
         let schema = meta.arrow_schema();
         (
             schema.field(0).data_type().clone(),
@@ -430,9 +432,9 @@ fn schema_options_map_to_the_arrow_types() {
             DataType::Binary
         )
     );
-    let mut options = SchemaOptions::default();
-    options.int96_time_unit = TimeUnit::Millisecond;
-    options.binary_as_string = true;
+    let options = SchemaOptions::new()
+        .with_int96_time_unit(TimeUnit::Millisecond)
+        .with_binary_as_string(true);
     assert_eq!(
         types(options),
         (
@@ -440,9 +442,9 @@ fn schema_options_map_to_the_arrow_types() {
             DataType::Utf8
         )
     );
-    let mut options = SchemaOptions::default();
-    options.int96_timezone = Some("UTC".into());
-    options.force_view_types = true;
+    let options = SchemaOptions::new()
+        .with_int96_timezone("UTC")
+        .with_force_view_types(true);
     assert_eq!(
         types(options),
         (
@@ -457,7 +459,7 @@ fn schema_options_map_to_the_arrow_types() {
 
 /// Drives `decoder` over `file` without a scheduler, checking each range
 /// against the file.
-fn drive(decoder: &mut MetadataDecoder, file: &[u8]) -> Result<ReaderMetadata> {
+fn drive(decoder: &mut MetadataDecoder, file: &[u8]) -> Result<PreparedMetadata> {
     for _ in 0..100 {
         if let Some(meta) = decoder.poll_metadata()? {
             return Ok(meta);
@@ -574,7 +576,7 @@ fn hostile_trailers_are_errors() {
     for (what, bytes) in cases {
         for hint in [Some(0), Some(16), None] {
             let source = Counting::new(bytes.clone());
-            let e = ReaderMetadata::open(&source, config(hint)).unwrap_err();
+            let e = ParquetReader::open_metadata(&source, config(hint)).unwrap_err();
             assert!(!source.past_end.load(Ordering::Relaxed), "{what}");
             // At most the tail and one footer read, never a huge one.
             assert!(source.reads() <= 2, "{what}: {} reads", source.reads());
@@ -595,9 +597,8 @@ fn hostile_trailers_are_errors() {
         }
     }
     // A file size larger than the source: the read fails, as I/O.
-    let mut lying = OpenConfig::default();
-    lying.file_size = Some(file.len() as u64 + 100);
-    let e = ReaderMetadata::open(&file, lying).unwrap_err();
+    let lying = OpenOptions::new().with_file_size(file.len() as u64 + 100);
+    let e = ParquetReader::open_metadata(&file, lying).unwrap_err();
     assert!(matches!(e, ParquetError::Io(_)), "{e}");
 }
 
@@ -611,10 +612,9 @@ fn open_any_way(bytes: &Bytes) -> usize {
         PageIndexPolicy::Required,
     ] {
         for hint in [Some(16), None] {
-            let mut options = config(hint);
-            options.page_index = policy;
+            let options = config(hint).with_page_index(policy);
             let source = Counting::new(bytes.clone());
-            if let Ok(meta) = ReaderMetadata::open(&source, options) {
+            if let Ok(meta) = ParquetReader::open_metadata(&source, options) {
                 opened += 1;
                 let _ = meta.memory_size();
             }
@@ -679,12 +679,11 @@ fn the_page_index_matches_arrow_rs() {
         // The whole file in the tail, or the footer only: the indexes, next
         // to each other, are then one coalesced read.
         for (hint, reads) in [(None, 1), (Some(footer_len(&file)), 2)] {
-            let mut options = config(hint);
-            options.page_index = policy;
+            let options = config(hint).with_page_index(policy);
             let source = Counting::new(temp.open());
-            let meta = ReaderMetadata::open(&source, options.clone()).unwrap();
+            let meta = ParquetReader::open_metadata(&source, options.clone()).unwrap();
             assert_eq!(source.reads(), reads, "{policy:?} {hint:?}");
-            let bytes = ReaderMetadata::open(&file, options).unwrap();
+            let bytes = ParquetReader::open_metadata(&file, options).unwrap();
             assert_eq!(
                 bytes.page_index().unwrap().memory_size(),
                 meta.page_index().unwrap().memory_size()
@@ -746,12 +745,11 @@ fn a_file_without_a_page_index() {
         .set_offset_index_disabled(true)
         .build();
     let file = arrow_rs_file(&batch, 100, Some(props));
-    let mut options = OpenConfig::default();
-    options.page_index = PageIndexPolicy::Optional;
-    let meta = ReaderMetadata::open(&file, options.clone()).unwrap();
+    let options = OpenOptions::new().with_page_index(PageIndexPolicy::Optional);
+    let meta = ParquetReader::open_metadata(&file, options.clone()).unwrap();
     assert!(meta.page_index().is_none());
-    options.page_index = PageIndexPolicy::Required;
-    let e = ReaderMetadata::open(&file, options).unwrap_err();
+    let options = options.with_page_index(PageIndexPolicy::Required);
+    let e = ParquetReader::open_metadata(&file, options).unwrap_err();
     assert!(e.to_string().contains("page index"), "{e}");
 }
 
@@ -763,9 +761,8 @@ fn column_index_histograms_of_another_length_than_the_leaf_are_left_out() {
     use par1_format::metadata::{ColumnIndexBuilder, write_column_index};
 
     let file = arrow_rs_file(&wide_batch(60), 25, None);
-    let mut options = OpenConfig::default();
-    options.page_index = PageIndexPolicy::Required;
-    let meta = ReaderMetadata::open(&file, options).unwrap();
+    let options = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
+    let meta = ParquetReader::open_metadata(&file, options).unwrap();
     // `name`: optional, levels 0 and 1 of definition, 0 of repetition.
     let leaf = &meta.parquet_schema().columns()[1];
     assert_eq!((leaf.max_def_level(), leaf.max_rep_level()), (1, 0));
@@ -790,7 +787,7 @@ fn column_index_histograms_of_another_length_than_the_leaf_are_left_out() {
     row_groups[0].columns[1].column_index_offset = Some(file.len() as i64);
     row_groups[0].columns[1].column_index_length = Some(index.len() as i32);
     parquet.row_groups = row_groups.into();
-    let meta = ReaderMetadata::try_new(
+    let meta = PreparedMetadata::try_new(
         Arc::new(parquet),
         grown.len() as u64,
         SchemaOptions::default(),
@@ -822,7 +819,7 @@ fn answer(loader: &mut PageIndexLoader, file: &[u8]) -> Vec<IoRequest> {
 #[test]
 fn the_loader_reads_only_its_targets() {
     let file = arrow_rs_file(&wide_batch(60), 25, None);
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let parquet = meta.parquet_metadata();
 
     let mut loader = PageIndexLoader::new(&meta, &[(1, 0), (2, 3), (1, 0)], false, true).unwrap();
@@ -885,7 +882,7 @@ fn the_loader_reads_only_its_targets() {
 #[test]
 fn hostile_index_locations_are_left_out() {
     let file = arrow_rs_file(&wide_batch(60), 25, None);
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let mut parquet = meta.parquet_metadata().as_ref().clone();
     let mut row_groups: Vec<RowGroupMetaData> = parquet.row_groups.to_vec();
     // Column 1 claims the column index of column 0; column 2 a negative
@@ -901,7 +898,7 @@ fn hostile_index_locations_are_left_out() {
     row_groups[0].columns[5].column_index_length = Some(i32::MAX);
     // Column 6 is left alone.
     parquet.row_groups = row_groups.into();
-    let meta = ReaderMetadata::try_new(
+    let meta = PreparedMetadata::try_new(
         Arc::new(parquet),
         file.len() as u64,
         SchemaOptions::default(),
@@ -991,14 +988,14 @@ fn nested_schema() -> SchemaRef {
     ]))
 }
 
-fn resolve(meta: &ReaderMetadata, projection: Projection) -> Result<Vec<usize>> {
+fn resolve(meta: &PreparedMetadata, projection: Projection) -> Result<Vec<usize>> {
     meta.leaf_mapping().resolve_projection(&projection)
 }
 
 #[test]
 fn projections_resolve_like_projection_masks() {
     let file = arrow_rs_file(&RecordBatch::new_empty(nested_schema()), 100, None);
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let theirs = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new()).unwrap();
     let descr = theirs.metadata().file_metadata().schema_descr();
     assert_eq!(descr.num_columns(), 9);
@@ -1103,18 +1100,17 @@ fn projections_resolve_like_projection_masks() {
         let e = resolve(&meta, projection.clone()).unwrap_err();
         assert!(matches!(e, ParquetError::InvalidInput(_)), "{e}");
         assert!(e.to_string().contains(named), "{projection:?}: {e}");
-        // The builder checks the projection before anything else.
-        let e = FileDecoderBuilder::new(meta.clone())
-            .with_projection(projection)
-            .build()
+        // The decoder checks the projection before anything else.
+        let e = FileDecoder::try_new(meta.clone(), ReadOptions::new().with_projection(projection))
             .unwrap_err();
         assert!(matches!(e, ParquetError::InvalidInput(_)), "{e}");
     }
     // A nested projection builds.
-    FileDecoderBuilder::new(meta.clone())
-        .with_projection(Projection::paths([["s", "x"]]))
-        .build()
-        .unwrap();
+    FileDecoder::try_new(
+        meta.clone(),
+        ReadOptions::new().with_projection(Projection::paths([["s", "x"]])),
+    )
+    .unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -1210,15 +1206,15 @@ fn drive_bloom_loader(
 
 /// Returns a copy of `meta` with `edit` applied to its cloned `ParquetMetaData`.
 fn edit_metadata(
-    meta: &ReaderMetadata,
+    meta: &PreparedMetadata,
     file_size: u64,
     edit: impl FnOnce(&mut Vec<RowGroupMetaData>),
-) -> ReaderMetadata {
+) -> PreparedMetadata {
     let mut parquet = meta.parquet_metadata().as_ref().clone();
     let mut row_groups = parquet.row_groups.to_vec();
     edit(&mut row_groups);
     parquet.row_groups = row_groups.into();
-    ReaderMetadata::try_new(Arc::new(parquet), file_size, SchemaOptions::default()).unwrap()
+    PreparedMetadata::try_new(Arc::new(parquet), file_size, SchemaOptions::default()).unwrap()
 }
 
 #[test]
@@ -1229,7 +1225,7 @@ fn bloom_loader_reads_one_rtt_and_two_rtt_real_files() {
 
     for position in [BloomFilterPosition::AfterRowGroup, BloomFilterPosition::End] {
         let file = bloom_test_file(position);
-        let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
         let parquet = meta.parquet_metadata();
         assert_eq!(parquet.num_row_groups(), 2);
         // Sanity-check test setup: col 0 is > 256B, col 1 fits in <= 256B, col 2 has none.
@@ -1376,7 +1372,7 @@ fn bloom_loader_clamps_header_probe_near_eof() {
     use par1_kernel::bloom::hash_bytes;
 
     let base_file = bloom_test_file(par1_arrow::writer::BloomFilterPosition::End);
-    let base_meta = ReaderMetadata::open(&base_file, OpenConfig::default()).unwrap();
+    let base_meta = ParquetReader::open_metadata(&base_file, OpenOptions::default()).unwrap();
 
     // Place a 1-block filter (16B header + 32B bitset = 48B) 50 bytes before EOF.
     let mut sbbf = Sbbf::new_with_num_of_bytes(32);
@@ -1460,7 +1456,8 @@ fn bloom_loader_omits_corrupt_out_of_bounds_and_failed_targets() {
     writer.close().unwrap();
 
     // Parse the real footer first, then append synthetic corrupt payloads.
-    let base_meta = ReaderMetadata::open(&Bytes::from(out.clone()), OpenConfig::default()).unwrap();
+    let base_meta =
+        ParquetReader::open_metadata(&Bytes::from(out.clone()), OpenOptions::default()).unwrap();
 
     let corrupt_header_offset = out.len() as i64;
     let corrupt_header_bytes = [0xffu8; 64];
@@ -1579,7 +1576,7 @@ fn bloom_loader_omits_corrupt_out_of_bounds_and_failed_targets() {
 #[test]
 fn bloom_loader_rejects_protocol_errors_and_handles_empty_targets() {
     let file = bloom_test_file(par1_arrow::writer::BloomFilterPosition::End);
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
 
     // Out-of-bounds targets fail `new`.
     assert!(matches!(
@@ -1686,7 +1683,7 @@ fn check_bloom_filter_matches_par1_writer_across_types_and_signed_zero() {
     writer.close().unwrap();
 
     let file = Bytes::from(out);
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let targets: Vec<(usize, usize)> = (0..7).map(|c| (0, c)).collect();
     let mut loader = BloomFilterLoader::new(&meta, &targets).unwrap();
     let (_, loaded) = drive_bloom_loader(&mut loader, &file);

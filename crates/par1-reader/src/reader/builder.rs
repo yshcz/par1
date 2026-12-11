@@ -1,7 +1,6 @@
-//! Read configuration and construction: [`FileDecoderBuilder`] resolves projections,
-//! validates column decoders, compiles filters, builds row-group plans, and
-//! produces either a [`FileDecoder`] (for custom or async drivers) or a
-//! synchronous [`ParquetReader`].
+//! Read configuration ([`ReadOptions`]) and decoder construction: resolves
+//! projections, validates column decoders, compiles filters, and builds
+//! row-group plans for [`FileDecoder::try_new`].
 
 use std::sync::Arc;
 
@@ -10,7 +9,6 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::types::CompressionCodec;
 use par1_ir::schema::{ParquetField, ParquetFieldKind};
 
-use super::ParquetReader;
 use crate::decoder::{
     BoundColumn, BoundLeaf, ColumnUsage, FileDecoder, FilterBinding, PlannedRowGroup, ReadSettings,
     SkipReason,
@@ -18,8 +16,8 @@ use crate::decoder::{
 use crate::filter::compile::{CompileCtl, FilterPlan, FilterProg};
 use crate::filter::{Filter, FilterOrder};
 use crate::flat::FlatLeafDecoder;
-use crate::io::{IoHints, ReadAt};
-use crate::metadata::{ReaderMetadata, Utf8Mode};
+use crate::io::IoHints;
+use crate::metadata::{PreparedMetadata, Utf8Mode};
 use crate::nested::NestedField;
 use crate::nested::leaf::NestedLeafDecoder;
 use crate::nyi;
@@ -30,24 +28,28 @@ use crate::settings::{
 };
 use crate::value::{ChunkMeta, ChunkOptions};
 
-/// The settings of one read over a [`ReaderMetadata`], and the builder of
-/// its [`FileDecoder`] or [`ParquetReader`].
+/// Declarative options for a Parquet read, passed to
+/// [`ParquetReader::open_with`](crate::ParquetReader::open_with),
+/// [`ParquetReader::from_metadata`](crate::ParquetReader::from_metadata),
+/// or [`FileDecoder::try_new`].
 ///
-/// A setting given twice keeps the last value, except filters, which add up
-/// (all of them must pass).
-#[derive(Debug, Clone)]
-pub struct FileDecoderBuilder {
-    metadata: ReaderMetadata,
+/// Setting a scalar field twice keeps the last value; filters added with
+/// [`Self::with_filter`] or [`Self::with_filters`] accumulate conjunctively
+/// (a row must pass every filter). Clone and reuse across files or row groups.
+#[derive(Debug, Clone, Default)]
+pub struct ReadOptions {
     settings: ReadSettings,
 }
 
-impl FileDecoderBuilder {
-    /// A read of every column and row of the file of `metadata`.
-    pub fn new(metadata: ReaderMetadata) -> Self {
-        Self {
-            metadata,
-            settings: ReadSettings::default(),
-        }
+impl ReadOptions {
+    /// Default options reading every column and row.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Explicit [`IoHints`] override, if set.
+    pub fn io_hints(&self) -> Option<IoHints> {
+        self.settings.io_hints
     }
 
     /// Decodes the columns of `projection` (default: all).
@@ -144,13 +146,14 @@ impl FileDecoderBuilder {
     }
 
     /// The bytes the reader may hold ahead of decoding, buffered or in flight,
-    /// before declining prefetches (default: 64 MiB).
+    /// before declining prefetches (default: 192 MiB).
     pub fn with_prefetch_bytes(mut self, max_bytes: u64) -> Self {
         self.settings.prefetch_bytes = max_bytes;
         self
     }
 
-    /// Overrides the source's [`ReadAt::hints`] for this read.
+    /// Overrides the source's [`ReadAt::hints`](crate::ReadAt::hints) or
+    /// [`AsyncReadAt::hints`](crate::AsyncReadAt::hints) for this read.
     pub fn with_io_hints(mut self, hints: IoHints) -> Self {
         self.settings.io_hints = Some(hints);
         self
@@ -164,26 +167,22 @@ impl FileDecoderBuilder {
     }
 
     /// The limit on the estimated bytes of one row of the nested columns
-    /// ([`ChunkOptions::max_row_bytes`]), for tests until the builder has
-    /// it.
+    /// ([`ChunkOptions::max_row_bytes`]), for tests until `ReadOptions`
+    /// exposes it.
     #[cfg(test)]
     pub(crate) fn with_max_row_bytes(mut self, max_bytes: usize) -> Self {
         self.settings.max_row_bytes = max_bytes;
         self
     }
+}
 
-    /// Builds the decoder of the read.
-    ///
-    /// Fails on a setting that does not fit the file: a column that does
-    /// not exist, a row group that does not exist, a selection whose length
-    /// is not its row group's, an invalid filter target or scalar, or a zero
-    /// `batch_size`, `batch_bytes`, or `window_bytes`
-    /// ([`ParquetError::InvalidInput`]).
-    ///
-    /// Returns [`ParquetError::NYI`], naming it, for what is not built yet:
-    /// a projected or filter column with levels deeper than 255, or virtual
-    /// columns.
-    pub fn build(self) -> Result<FileDecoder> {
+struct DecoderBuilder {
+    metadata: PreparedMetadata,
+    settings: ReadSettings,
+}
+
+impl DecoderBuilder {
+    fn build(self) -> Result<FileDecoder> {
         let resolved;
         let projection = if matches!(self.settings.projection, Projection::All) {
             self.metadata.leaf_mapping().mapping()
@@ -215,7 +214,7 @@ impl FileDecoderBuilder {
             let ctl = CompileCtl {
                 parquet_schema: self.metadata.parquet_schema(),
                 mapping: self.metadata.leaf_mapping().mapping(),
-                utf8_replace: self.metadata.schema_options().utf8_mode == Utf8Mode::Replace,
+                utf8_replace: self.metadata.schema_options().utf8_mode() == Utf8Mode::Replace,
             };
             Some(Arc::new(FilterPlan::compile(
                 &ctl,
@@ -242,7 +241,7 @@ impl FileDecoderBuilder {
     /// Fails with [`ParquetError::NYI`] on a setting not built yet.
     fn check_supported(&self) -> Result<()> {
         if !self.settings.virtual_columns.is_empty() {
-            return nyi("Virtual columns (FileDecoderBuilder::with_virtual_columns)");
+            return nyi("Virtual columns (ReadOptions::with_virtual_columns)");
         }
         Ok(())
     }
@@ -406,7 +405,7 @@ impl FileDecoderBuilder {
         let leaves = self.metadata.parquet_schema().columns();
         let options = ChunkOptions {
             verify_checksums: self.settings.verify_checksums,
-            utf8: self.metadata.schema_options().utf8_mode,
+            utf8: self.metadata.schema_options().utf8_mode(),
             ..ChunkOptions::default()
         };
         // A decoder of no bytes: making it checks the column and its type.
@@ -528,19 +527,13 @@ impl FileDecoderBuilder {
         Ok(plan)
     }
 
-    /// The projection resolved against the metadata's Arrow schema (see
+    /// The projection resolved against the metadata's mapped schema (see
     /// [`resolve_projection`]).
-    pub(crate) fn resolve_projection(&self) -> Result<ResolvedProjection> {
+    fn resolve_projection(&self) -> Result<ResolvedProjection> {
         resolve_projection(
             self.metadata.leaf_mapping().mapping(),
             &self.settings.projection,
         )
-    }
-
-    /// Builds a reader of the read over `source`, with the errors of
-    /// [`Self::build`].
-    pub fn build_reader<R: ReadAt>(self, source: R) -> Result<ParquetReader<R>> {
-        Ok(ParquetReader::from_decoder(source, self.build()?))
     }
 }
 
@@ -574,9 +567,23 @@ fn field_leaves(field: &ParquetField) -> Vec<usize> {
 }
 
 impl FileDecoder {
-    /// A builder of a read over `metadata`; the same as [`FileDecoderBuilder::new`].
-    pub fn builder(metadata: ReaderMetadata) -> FileDecoderBuilder {
-        FileDecoderBuilder::new(metadata)
+    /// Builds a pull-driven decoder for `metadata` with `options`.
+    ///
+    /// Fails on a setting that does not fit the file: a column that does not
+    /// exist, a row group that does not exist, a selection whose length is not
+    /// its row group's, an invalid filter target or scalar, or a zero
+    /// `batch_size`, `batch_bytes`, or `window_bytes`
+    /// ([`ParquetError::InvalidInput`]).
+    ///
+    /// Returns [`ParquetError::NYI`], naming it, for what is not built yet: a
+    /// projected or filter column with levels deeper than 255, or virtual
+    /// columns.
+    pub fn try_new(metadata: PreparedMetadata, options: ReadOptions) -> Result<Self> {
+        DecoderBuilder {
+            metadata,
+            settings: options.settings,
+        }
+        .build()
     }
 }
 
@@ -584,7 +591,8 @@ impl FileDecoder {
 mod tests {
     use super::*;
     use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
-    use crate::metadata::OpenConfig;
+    use crate::metadata::OpenOptions;
+    use crate::reader::ParquetReader;
     use arrow_array::{Float32Array, Int32Array, RecordBatch, StructArray};
     use arrow_schema::{DataType as ArrowType, Field as ArrowField, Fields as ArrowFields, Schema};
     use parquet::arrow::ArrowWriter;
@@ -619,9 +627,9 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         let file = Bytes::from(buf);
-        let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
 
-        let builder = FileDecoderBuilder::new(meta)
+        let options = ReadOptions::new()
             .with_filter(Filter::Pred {
                 target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
                 pred: ColumnPred::Range {
@@ -646,12 +654,16 @@ mod tests {
                 },
                 null_allowed: false,
             });
+        let builder = DecoderBuilder {
+            metadata: meta,
+            settings: options.settings,
+        };
 
         let proj = builder.resolve_projection().unwrap();
         let ctl = CompileCtl {
             parquet_schema: builder.metadata.parquet_schema(),
             mapping: builder.metadata.leaf_mapping().mapping(),
-            utf8_replace: builder.metadata.schema_options().utf8_mode == Utf8Mode::Replace,
+            utf8_replace: builder.metadata.schema_options().utf8_mode() == Utf8Mode::Replace,
         };
         let plan = FilterPlan::compile(
             &ctl,

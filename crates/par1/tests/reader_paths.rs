@@ -27,7 +27,7 @@ macro_rules! same_traits {
 macro_rules! check_module_paths {
     ($column_filter:ident, $batch_filter:ident) => {{
     use reader::{decoder, filter, io, metadata, pruning, selection, settings};
-    same_types!(reader, reader::reader; FileDecoderBuilder);
+    same_types!(reader, reader::reader; ReadOptions);
     let _: Option<reader::ParquetReader<File>> = None::<reader::reader::ParquetReader<File>>;
 
     same_types!(reader, decoder;
@@ -49,8 +49,8 @@ macro_rules! check_module_paths {
     let _: Option<reader::IoFuture<u64>> = None::<io::IoFuture<u64>>;
 
     same_types!(reader, metadata;
-        BloomFilterLoader, FieldMatching, LeafMapping, MetadataDecoder, OpenConfig,
-        PageIndexLoader, PageIndexPolicy, ParquetPageIndex, ReaderMetadata, SchemaOptions,
+        BloomFilterLoader, FieldMatching, LeafMapping, MetadataDecoder, OpenOptions,
+        PageIndexLoader, PageIndexPolicy, ParquetPageIndex, PreparedMetadata, SchemaOptions,
         Utf8Mode,
     );
     same_traits!(reader, metadata; PageIndexProvider);
@@ -79,10 +79,11 @@ fn native_reader_module_paths() {
 fn reader_root_paths() {
     same_types!(par1, reader;
         BloomFilterLoader, ColumnPred, ColumnTarget, DecodeMetrics, FetchId, FetchPolicy,
-        FieldMatching, FileDecoder, FileDecoderBuilder, Filter, FilterMetrics, FilterOrder,
+        FieldMatching, FileDecoder, Filter, FilterMetrics, FilterOrder,
         IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage,
-        MetadataDecoder, OpenConfig, PageIndexLoader, PageIndexPolicy, ParquetError,
-        ParquetPageIndex, Projection, PruningOptions, RangeKind, ReaderMetadata, RequestId,
+        MetadataDecoder, OpenOptions, PageIndexLoader, PageIndexPolicy, ParquetError,
+        ParquetPageIndex, PreparedMetadata, Projection, PruningOptions, RangeKind, ReadOptions,
+        RequestId,
         RowGroupDecoder, RowGroupReport, RowGroupSpec, RowSelection, RowSelector, ScalarValue,
         SchemaOptions, SkipReason, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
     );
@@ -106,8 +107,8 @@ fn reader_native_signatures() {
     let _: fn(&mut Reader) -> NextBatch = Reader::next;
     let _: fn(&mut par1::RowGroupDecoder) -> NextBatch = par1::RowGroupDecoder::next_batch;
     let _: fn(&mut par1::FileDecoder) -> DecodeBatch = par1::FileDecoder::poll_batch;
-    let _: fn(&par1::ReaderMetadata, &Schema) -> par1::Result<par1::ReaderMetadata> =
-        par1::ReaderMetadata::with_requested_schema;
+    let _: fn(&par1::PreparedMetadata, &Schema) -> par1::Result<par1::PreparedMetadata> =
+        par1::PreparedMetadata::with_requested_schema;
     let _: fn(Mask<'_>) -> par1::RowSelection = par1::RowSelection::from_mask;
     let _: fn(&par1::RowSelection) -> Bitmap = par1::RowSelection::to_mask;
     let _: fn(&par1::StatisticsConverter<'_>, &[usize]) -> par1::Result<IrColumn> =
@@ -129,9 +130,9 @@ fn reader_arrow_signatures() {
     let _: fn(&mut Reader) -> NextBatch = Reader::next;
     let _: fn(&mut reader::RowGroupDecoder) -> NextBatch = reader::RowGroupDecoder::next;
     let _: fn(&mut reader::FileDecoder) -> DecodeBatch = reader::FileDecoder::poll_batch;
-    let _: fn(&reader::ReaderMetadata) -> &SchemaRef = metadata::ReaderMetadata::arrow_schema;
-    let _: fn(&reader::ReaderMetadata, SchemaRef) -> reader::Result<reader::ReaderMetadata> =
-        metadata::ReaderMetadata::with_requested_schema;
+    let _: fn(&reader::PreparedMetadata) -> &SchemaRef = metadata::PreparedMetadata::arrow_schema;
+    let _: fn(&reader::PreparedMetadata, SchemaRef) -> reader::Result<reader::PreparedMetadata> =
+        metadata::PreparedMetadata::with_requested_schema;
     let _: fn(&reader::LeafMapping, usize) -> Option<&FieldRef> =
         metadata::LeafMapping::arrow_field_for_leaf;
     let _: fn(BooleanBuffer) -> reader::RowSelection = selection::RowSelection::from_mask;
@@ -144,7 +145,7 @@ fn reader_arrow_signatures() {
 
     type Targets<'a> = &'a [(usize, usize)];
     let _: fn(
-        &metadata::ReaderMetadata,
+        &metadata::PreparedMetadata,
         Targets<'_>,
     ) -> reader::Result<metadata::BloomFilterLoader> = metadata::BloomFilterLoader::new;
     let _: fn(&pruning::StatisticsConverter<'_>, &[usize]) -> reader::Result<ArrayRef> =

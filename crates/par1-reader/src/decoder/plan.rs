@@ -19,7 +19,7 @@ use super::row_group::{
 use crate::filter::compile::FilterProg;
 use crate::io::{IoHints, IoIntent, RequestId};
 use crate::metadata::validate::{ValidatedOffsetIndex, validate_offset_index};
-use crate::metadata::{BloomFilterLoader, PageIndexLoader, PageIndexProvider, ReaderMetadata};
+use crate::metadata::{BloomFilterLoader, PageIndexLoader, PageIndexProvider, PreparedMetadata};
 use crate::page::SparsePage;
 use crate::selection::RowSelection;
 use crate::settings::FetchPolicy;
@@ -520,7 +520,7 @@ fn estimate_selected_bytes(leaves: &[LeafFetchPlan], selection: &RowSelection) -
 /// Validates chunk ranges and optional `OffsetIndex` for every unique leaf
 /// needed by `active_cols` in `row_group`.
 pub(crate) fn prepare_leaf_plans(
-    metadata: &ReaderMetadata,
+    metadata: &PreparedMetadata,
     row_group: usize,
     columns: &[BoundColumn],
     output_columns: usize,

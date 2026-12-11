@@ -8,24 +8,66 @@ use arrow_schema::SchemaRef;
 use bytes::Bytes;
 
 use super::{
-    DecodeMetrics, FetchPolicy, Filter, FilterOrder, IoHints, IoRequest, MemoryUsage, OpenConfig,
-    PollDecode, Projection, PruningOptions, ReadAt, ReaderMetadata, RequestId, Result,
+    DecodeMetrics, FetchPolicy, Filter, FilterOrder, IoHints, IoRequest, MemoryUsage, OpenOptions,
+    PollDecode, PreparedMetadata, Projection, PruningOptions, ReadAt, RequestId, Result,
     RowGroupReport, RowGroupSpec, VirtualColumn,
 };
+
+/// Temporarily overrides `hints()` while `open_with` reads the file footer.
+struct HintedSource<R> {
+    inner: R,
+    hints: IoHints,
+}
+
+impl<R: ReadAt> ReadAt for HintedSource<R> {
+    fn size(&self) -> io::Result<u64> {
+        self.inner.size()
+    }
+
+    fn read_at(&self, range: Range<u64>) -> io::Result<Bytes> {
+        self.inner.read_at(range)
+    }
+
+    fn read_ranges(&self, ranges: &[Range<u64>]) -> io::Result<Vec<Bytes>> {
+        self.inner.read_ranges(ranges)
+    }
+
+    fn hints(&self) -> IoHints {
+        self.hints
+    }
+}
 
 /// A caller-driven decoder yielding Arrow batches or independent row groups.
 #[derive(Debug)]
 pub struct FileDecoder {
     native: par1_reader::FileDecoder,
-    metadata: ReaderMetadata,
+    metadata: PreparedMetadata,
     converter: ArrowBatchConverter,
     failed: bool,
 }
 
 impl FileDecoder {
-    /// Configures a file read using already opened metadata.
-    pub fn builder(metadata: ReaderMetadata) -> FileDecoderBuilder {
-        FileDecoderBuilder::new(metadata)
+    /// Builds a pull-driven Arrow decoder for `metadata` with `options`.
+    pub fn try_new(metadata: PreparedMetadata, options: ReadOptions) -> Result<Self> {
+        let native = par1_reader::FileDecoder::try_new(metadata.native.clone(), options.native)?;
+
+        // An unprojected read retains the native metadata's schema. Its
+        // Arrow counterpart was already assembled when opening that metadata.
+        let converter = if Arc::ptr_eq(native.schema(), metadata.native.schema()) {
+            ArrowBatchConverter::with_schemas(
+                Arc::clone(native.schema()),
+                Arc::clone(metadata.arrow_schema()),
+            )
+        } else {
+            ArrowBatchConverter::try_new(Arc::clone(native.schema()))?
+        };
+
+        Ok(Self {
+            native,
+            metadata,
+            converter,
+            failed: false,
+        })
     }
 
     /// The projected Arrow schema.
@@ -34,7 +76,7 @@ impl FileDecoder {
     }
 
     /// The metadata from which this decoder was configured.
-    pub fn metadata(&self) -> &ReaderMetadata {
+    pub fn metadata(&self) -> &PreparedMetadata {
         &self.metadata
     }
 
@@ -259,46 +301,23 @@ impl Iterator for RowGroupDecoder {
     }
 }
 
-/// Configures a decoder with Arrow output using already opened metadata.
-#[derive(Debug, Clone)]
-pub struct FileDecoderBuilder {
-    native: par1_reader::FileDecoderBuilder,
-    metadata: ReaderMetadata,
+/// Declarative options for an Arrow Parquet read, passed to
+/// [`ParquetReader::open_with`], [`ParquetReader::from_metadata`],
+/// or [`FileDecoder::try_new`].
+#[derive(Debug, Clone, Default)]
+pub struct ReadOptions {
+    native: par1_reader::ReadOptions,
 }
 
-impl FileDecoderBuilder {
-    /// Configures a read with all columns and rows by default.
-    pub fn new(metadata: ReaderMetadata) -> Self {
-        Self {
-            native: par1_reader::FileDecoderBuilder::new(metadata.native.clone()),
-            metadata,
-        }
+impl ReadOptions {
+    /// Default options reading every column and row.
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Builds a pull-driven file decoder.
-    pub fn build(self) -> Result<FileDecoder> {
-        let native = self.native.build()?;
-        // An unprojected read retains the native metadata's schema. Its
-        // Arrow counterpart was already assembled when opening that metadata.
-        let converter = if Arc::ptr_eq(native.schema(), self.metadata.native.schema()) {
-            ArrowBatchConverter::with_schemas(
-                Arc::clone(native.schema()),
-                Arc::clone(self.metadata.arrow_schema()),
-            )
-        } else {
-            ArrowBatchConverter::try_new(Arc::clone(native.schema()))?
-        };
-        Ok(FileDecoder {
-            native,
-            metadata: self.metadata,
-            converter,
-            failed: false,
-        })
-    }
-
-    /// Builds a synchronous reader over `source`.
-    pub fn build_reader<R: ReadAt>(self, source: R) -> Result<ParquetReader<R>> {
-        Ok(ParquetReader::from_decoder(source, self.build()?))
+    /// Explicit [`IoHints`] override, if set.
+    pub fn io_hints(&self) -> Option<IoHints> {
+        self.native.io_hints()
     }
 
     /// Decodes the columns of `projection` (default: all).
@@ -418,28 +437,20 @@ impl FileDecoderBuilder {
 
 /// A synchronous Arrow reader over a [`ReadAt`] source.
 #[derive(Debug)]
-pub struct ParquetReader<R> {
-    native: par1_reader::ParquetReader<R>,
-    metadata: ReaderMetadata,
+pub struct ParquetReader<R: ?Sized> {
+    metadata: PreparedMetadata,
     converter: ArrowBatchConverter,
     done: bool,
+    native: par1_reader::ParquetReader<R>,
 }
 
-impl<R: ReadAt> ParquetReader<R> {
-    /// Opens a file and reads every row and column with default options.
-    pub fn open(source: R) -> Result<Self> {
-        let metadata = ReaderMetadata::open(&source, OpenConfig::default())?;
-        FileDecoderBuilder::new(metadata).build_reader(source)
-    }
-
-    /// Drives an already configured decoder synchronously over `source`.
-    pub fn from_decoder(source: R, decoder: FileDecoder) -> Self {
-        Self {
-            native: par1_reader::ParquetReader::from_decoder(source, decoder.native),
-            metadata: decoder.metadata,
-            converter: decoder.converter,
-            done: decoder.failed,
-        }
+impl<R: ReadAt + ?Sized> ParquetReader<R> {
+    /// Reads the footer and optionally the page index synchronously, then maps
+    /// the Arrow schema.
+    pub fn open_metadata(source: &R, options: OpenOptions) -> Result<PreparedMetadata> {
+        let use_embedded_arrow_schema = options.schema().use_embedded_arrow_schema();
+        let native = par1_reader::ParquetReader::open_metadata(source, options.into())?;
+        PreparedMetadata::from_opened(native, use_embedded_arrow_schema)
     }
 
     /// The projected Arrow schema.
@@ -448,13 +459,68 @@ impl<R: ReadAt> ParquetReader<R> {
     }
 
     /// The metadata from which this reader was configured.
-    pub fn metadata(&self) -> &ReaderMetadata {
+    pub fn metadata(&self) -> &PreparedMetadata {
         &self.metadata
     }
 
     /// Current decoding metrics.
     pub fn metrics(&self) -> DecodeMetrics {
         self.native.metrics()
+    }
+}
+
+impl<R: ReadAt> ParquetReader<R> {
+    /// Opens a file and reads every row and column with default options.
+    pub fn open(source: R) -> Result<Self> {
+        Self::open_with(source, ReadOptions::default())
+    }
+
+    /// Opens a file with default [`OpenOptions`] and configures the read with
+    /// `options`.
+    ///
+    /// If `options` sets [`ReadOptions::with_io_hints`], those hints also
+    /// govern opening the footer. For custom [`OpenOptions`] (or to reuse
+    /// metadata across reads), call [`Self::open_metadata`] followed by
+    /// [`Self::from_metadata`].
+    pub fn open_with(source: R, options: ReadOptions) -> Result<Self> {
+        let (source, metadata) = match options.io_hints() {
+            Some(hints) => {
+                let hinted = HintedSource {
+                    inner: source,
+                    hints,
+                };
+                let metadata = ParquetReader::open_metadata(&hinted, OpenOptions::default())?;
+                (hinted.inner, metadata)
+            }
+            None => {
+                let metadata = Self::open_metadata(&source, OpenOptions::default())?;
+                (source, metadata)
+            }
+        };
+        Self::from_metadata(source, metadata, options)
+    }
+
+    /// Configures a reader over `source` using already opened `metadata` and
+    /// `options`, without performing metadata I/O.
+    pub fn from_metadata(
+        source: R,
+        metadata: PreparedMetadata,
+        options: ReadOptions,
+    ) -> Result<Self> {
+        Ok(Self::from_decoder(
+            source,
+            FileDecoder::try_new(metadata, options)?,
+        ))
+    }
+
+    /// Drives an already configured decoder synchronously over `source`.
+    pub fn from_decoder(source: R, decoder: FileDecoder) -> Self {
+        Self {
+            metadata: decoder.metadata,
+            converter: decoder.converter,
+            done: decoder.failed,
+            native: par1_reader::ParquetReader::from_decoder(source, decoder.native),
+        }
     }
 
     /// Returns the source this reader owns.
@@ -506,7 +572,7 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         let file = Bytes::from(file);
-        let original = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let original = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
         let requested = original
             .with_requested_schema(Arc::new(Schema::new(vec![Field::new(
                 "s",
@@ -520,10 +586,15 @@ mod tests {
         ));
         for metadata in [original, requested] {
             let expected = Arc::clone(metadata.arrow_schema());
-            let builder = FileDecoderBuilder::new(metadata.clone());
-            let reader = builder.clone().build_reader(file.clone()).unwrap();
+            let reader = ParquetReader::from_metadata(
+                file.clone(),
+                metadata.clone(),
+                ReadOptions::default(),
+            )
+            .unwrap();
             assert!(Arc::ptr_eq(&expected, reader.schema()));
-            let mut decoder = builder.build().unwrap();
+            let mut decoder =
+                FileDecoder::try_new(metadata.clone(), ReadOptions::default()).unwrap();
             let row_group = loop {
                 match decoder.poll_row_group().unwrap() {
                     PollDecode::Ready(row_group) => break row_group,
@@ -543,12 +614,88 @@ mod tests {
                 }
             };
             assert!(Arc::ptr_eq(&expected, row_group.schema()));
-            let projected = FileDecoderBuilder::new(metadata)
-                .with_projection(Projection::None)
-                .build()
-                .unwrap();
+            let projected = FileDecoder::try_new(
+                metadata,
+                ReadOptions::new().with_projection(Projection::None),
+            )
+            .unwrap();
             assert!(projected.schema().fields().is_empty());
             assert!(!Arc::ptr_eq(&expected, projected.schema()));
         }
+    }
+
+    #[test]
+    fn open_with_forwards_full_io_hints_to_footer_reads() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        struct RecordingSource {
+            bytes: Bytes,
+            max_read: Arc<AtomicU64>,
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl RecordingSource {
+            fn record(&self, range: &Range<u64>) -> io::Result<Bytes> {
+                let len = range.end.saturating_sub(range.start);
+                self.max_read.fetch_max(len, Ordering::Relaxed);
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.bytes.read_at(range.clone())
+            }
+        }
+
+        impl ReadAt for RecordingSource {
+            fn size(&self) -> io::Result<u64> {
+                Ok(self.bytes.len() as u64)
+            }
+
+            fn read_at(&self, range: Range<u64>) -> io::Result<Bytes> {
+                self.record(&range)
+            }
+
+            fn hints(&self) -> IoHints {
+                IoHints::REMOTE
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new(
+                "pad".to_string(),
+                Some("x".repeat(4096)),
+            )]))
+            .build();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let bytes = Bytes::from(buf);
+
+        let cap = 512u64;
+        let hints = IoHints::REMOTE
+            .with_footer_prefetch(16)
+            .with_max_fetch(cap)
+            .with_concurrency(4);
+
+        let sync_max = Arc::new(AtomicU64::new(0));
+        let sync_reads = Arc::new(AtomicUsize::new(0));
+        let sync_src = RecordingSource {
+            bytes,
+            max_read: Arc::clone(&sync_max),
+            reads: Arc::clone(&sync_reads),
+        };
+        let sync_reader =
+            ParquetReader::open_with(sync_src, ReadOptions::new().with_io_hints(hints)).unwrap();
+        assert!(sync_max.load(Ordering::Relaxed) <= cap);
+        assert!(sync_reads.load(Ordering::Relaxed) >= 8);
+        assert_eq!(
+            sync_reader.collect::<Result<Vec<_>>>().unwrap()[0].num_rows(),
+            3
+        );
     }
 }

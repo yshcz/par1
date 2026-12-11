@@ -27,7 +27,7 @@ use crate::filter::compile::{
 use crate::metadata::validate::{
     ValidatedOffsetIndex, chunk_range, pad_range, validate_column_index, validate_offset_index,
 };
-use crate::metadata::{PageIndexProvider, ReaderMetadata};
+use crate::metadata::{PageIndexProvider, PreparedMetadata};
 use crate::pruning::stats::{PruningResult, next_prefix, prune_stats_pred};
 use crate::pruning::trust::{ResolvedStats, StatValueRef, resolve_page_stats};
 use crate::selection::RowSelection;
@@ -57,7 +57,7 @@ pub(crate) enum PageIndexPruning {
 /// Prunes pages for `row_group` using the page index attached to `metadata`.
 #[cfg(test)]
 pub(crate) fn prune_pages_attached(
-    metadata: &ReaderMetadata,
+    metadata: &PreparedMetadata,
     row_group: usize,
     plan: &FilterPlan,
     skip_filter: &[bool],
@@ -79,13 +79,13 @@ pub(crate) fn prune_pages_attached(
 }
 
 /// Prunes pages for `row_group` against active static and dynamic filters using
-/// `provider` (either attached to `ReaderMetadata` or lazily loaded by
+/// `provider` (either attached to `PreparedMetadata` or lazily loaded by
 /// `PageIndexLoader`).
 ///
 /// Missing or invalid page indexes on one column are ignored so other columns
 /// continue pruning.
 pub(crate) fn prune_pages(
-    metadata: &ReaderMetadata,
+    metadata: &PreparedMetadata,
     provider: &dyn PageIndexProvider,
     row_group: usize,
     compiled_filters: &FilterPlan,

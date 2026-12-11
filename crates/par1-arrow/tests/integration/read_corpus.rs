@@ -18,7 +18,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 use arrow_array::{RecordBatch, RecordBatchReader};
-use par1_arrow::reader::{FileDecoderBuilder, ParquetError, ParquetReader, ReaderMetadata};
+use par1_arrow::reader::{ParquetError, ParquetReader, ReadOptions};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 /// The environment variable naming the corpus directory.
@@ -210,13 +210,15 @@ fn ours(path: &Path) -> (Option<arrow_schema::SchemaRef>, Stream) {
         Ok(file) => file,
         Err(e) => return (None, Stream::ended(End::Failed(e.to_string()))),
     };
-    let metadata = match ReaderMetadata::open(&file, Default::default()) {
+    let metadata = match ParquetReader::open_metadata(&file, Default::default()) {
         Ok(metadata) => metadata,
         Err(e) => return (None, Stream::ended(ours_end(e))),
     };
-    let reader = FileDecoderBuilder::new(metadata)
-        .with_batch_size(BATCH_SIZE)
-        .build_reader(file);
+    let reader = ParquetReader::from_metadata(
+        file,
+        metadata,
+        ReadOptions::new().with_batch_size(BATCH_SIZE),
+    );
     let mut reader: ParquetReader<File> = match reader {
         Ok(reader) => reader,
         Err(e) => return (None, Stream::ended(ours_end(e))),
