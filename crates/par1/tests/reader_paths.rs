@@ -42,8 +42,8 @@ macro_rules! check_module_paths {
     same_traits!(reader, filter; $column_filter, $batch_filter, DynamicFilter);
 
     same_types!(reader, io;
-        IoBudget, IoHints, IoIntent, IoRequest, IoScheduler, PhysicalRead, PhysicalReadId,
-        RangeKind, RequestId,
+        FetchId, IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler, RangeKind,
+        RequestId,
     );
     same_traits!(reader, io; AsyncReadAt, ReadAt);
     let _: Option<reader::IoFuture<u64>> = None::<io::IoFuture<u64>>;
@@ -78,11 +78,11 @@ fn native_reader_module_paths() {
 #[test]
 fn reader_root_paths() {
     same_types!(par1, reader;
-        BloomFilterLoader, ColumnPred, ColumnTarget, DecodeMetrics, FetchPolicy, FieldMatching, FileDecoder,
-        FileDecoderBuilder, Filter, FilterMetrics, FilterOrder, IoBudget, IoHints, IoIntent,
-        IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder, OpenConfig,
-        PageIndexLoader, PageIndexPolicy, ParquetError, ParquetPageIndex, PhysicalRead,
-        PhysicalReadId, Projection, PruningOptions, RangeKind, ReaderMetadata, RequestId,
+        BloomFilterLoader, ColumnPred, ColumnTarget, DecodeMetrics, FetchId, FetchPolicy,
+        FieldMatching, FileDecoder, FileDecoderBuilder, Filter, FilterMetrics, FilterOrder,
+        IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage,
+        MetadataDecoder, OpenConfig, PageIndexLoader, PageIndexPolicy, ParquetError,
+        ParquetPageIndex, Projection, PruningOptions, RangeKind, ReaderMetadata, RequestId,
         RowGroupDecoder, RowGroupReport, RowGroupSpec, RowSelection, RowSelector, ScalarValue,
         SchemaOptions, SkipReason, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
     );

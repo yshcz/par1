@@ -36,8 +36,8 @@ pub use par1_reader::decoder::{
 pub use par1_reader::filter::{ColumnPred, ColumnTarget, DynamicFilter, FilterOrder, ScalarValue};
 pub use par1_reader::io;
 pub use par1_reader::io::{
-    AsyncReadAt, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler, PhysicalRead,
-    PhysicalReadId, RangeKind, ReadAt, RequestId,
+    AsyncReadAt, FetchId, IoBudget, IoFetch, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,
+    RangeKind, ReadAt, RequestId,
 };
 pub use par1_reader::metadata::{
     FieldMatching, PageIndexPolicy, PageIndexProvider, ParquetPageIndex, Utf8Mode,

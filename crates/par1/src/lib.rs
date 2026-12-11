@@ -300,14 +300,14 @@ pub use writer::{
 #[cfg(feature = "reader")]
 pub use reader::{
     AsyncReadAt, BatchFilter, BloomFilterLoader, ColumnFilter, ColumnPred, ColumnTarget,
-    DecodeMetrics, DynamicFilter, FetchPolicy, FieldMatching, FileDecoder, FileDecoderBuilder,
-    Filter, FilterMetrics, FilterOrder, IoBudget, IoFuture, IoHints, IoIntent, IoRequest,
-    IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder, OpenConfig, PageIndexLoader,
-    PageIndexPolicy, PageIndexProvider, ParquetPageIndex, ParquetReader, PhysicalRead,
-    PhysicalReadId, PollDecode, Projection, PruningOptions, RangeKind, ReadAt, ReaderMetadata,
-    RequestId, RowGroupDecoder, RowGroupReport, RowGroupSpec, RowSelection, RowSelector,
-    ScalarValue, SchemaOptions, SkipReason, StatisticsConverter, StatisticsTrustPolicy, Utf8Mode,
-    VirtualColumn, check_bloom_filter,
+    DecodeMetrics, DynamicFilter, FetchId, FetchPolicy, FieldMatching, FileDecoder,
+    FileDecoderBuilder, Filter, FilterMetrics, FilterOrder, IoBudget, IoFetch, IoFuture, IoHints,
+    IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder, OpenConfig,
+    PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetPageIndex, ParquetReader,
+    PollDecode, Projection, PruningOptions, RangeKind, ReadAt, ReaderMetadata, RequestId,
+    RowGroupDecoder, RowGroupReport, RowGroupSpec, RowSelection, RowSelector, ScalarValue,
+    SchemaOptions, SkipReason, StatisticsConverter, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
+    check_bloom_filter,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -504,7 +504,7 @@ mod reader_tests {
             RangeKind::ColumnChunk,
             SkipReason::OffsetSkipped,
         );
-        let _: Option<(PhysicalRead, PhysicalReadId, &dyn ReadAt, &dyn AsyncReadAt)> = None;
+        let _: Option<(IoFetch, FetchId, &dyn ReadAt, &dyn AsyncReadAt)> = None;
         let _: fn(IoHints, IoBudget) -> IoScheduler = IoScheduler::new;
         let _: Option<IoFuture<u64>> = None;
 
