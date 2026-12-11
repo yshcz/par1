@@ -4,11 +4,9 @@
 use par1_ir::column::Int256;
 
 use super::bind::{null_fold_empty, null_fold_non_null_tautology};
-use super::{
-    CompiledColumnPredicate, OrdPred, PruningCapabilities, ResolvedTarget, TypedPredicate,
-};
+use super::{CompiledPred, OrdPred, PruneCaps, ResolvedTarget, TypedPred};
 
-impl CompiledColumnPredicate {
+impl CompiledPred {
     /// Conjunction (`self AND other`) of two predicates on the **same leaf**,
     /// preserving NULL acceptability accurately (e.g. `IsNull AND Eq(7, true)`
     /// folds to `IsNull`, not `AlwaysFalse`).
@@ -20,49 +18,47 @@ impl CompiledColumnPredicate {
         if self.target.leaf != other.target.leaf {
             return None;
         }
-        let caps = self.capabilities.intersect(other.capabilities);
+        let caps = self.caps.intersect(other.caps);
         let null_ok = self.passes_null() && other.passes_null();
 
         // Trivial absorbing/identity cases.
-        if matches!(self.predicate, TypedPredicate::AlwaysFalse)
-            || matches!(other.predicate, TypedPredicate::AlwaysFalse)
+        if matches!(self.pred, TypedPred::AlwaysFalse)
+            || matches!(other.pred, TypedPred::AlwaysFalse)
         {
             return Some(Self::folded(
                 self.target.clone(),
-                TypedPredicate::AlwaysFalse,
+                TypedPred::AlwaysFalse,
                 false,
             ));
         }
-        if matches!(self.predicate, TypedPredicate::AlwaysTrue) {
+        if matches!(self.pred, TypedPred::AlwaysTrue) {
             return Some(other.clone());
         }
-        if matches!(other.predicate, TypedPredicate::AlwaysTrue) {
+        if matches!(other.pred, TypedPred::AlwaysTrue) {
             return Some(self.clone());
         }
 
         // `IsNull AND P`: non-NULL never passes; NULL passes iff `P.passes_null()`.
-        if matches!(self.predicate, TypedPredicate::IsNull)
-            || matches!(other.predicate, TypedPredicate::IsNull)
-        {
+        if matches!(self.pred, TypedPred::IsNull) || matches!(other.pred, TypedPred::IsNull) {
             return Some(Self::folded(
                 self.target.clone(),
                 if null_ok {
-                    TypedPredicate::IsNull
+                    TypedPred::IsNull
                 } else {
-                    TypedPredicate::AlwaysFalse
+                    TypedPred::AlwaysFalse
                 },
                 false,
             ));
         }
 
         // `IsNotNull AND P`: drops NULL acceptability from `P`.
-        if matches!(self.predicate, TypedPredicate::IsNotNull) {
+        if matches!(self.pred, TypedPred::IsNotNull) {
             return Some(Self {
                 null_allowed: false,
                 ..other.clone()
             });
         }
-        if matches!(other.predicate, TypedPredicate::IsNotNull) {
+        if matches!(other.pred, TypedPred::IsNotNull) {
             return Some(Self {
                 null_allowed: false,
                 ..self.clone()
@@ -72,8 +68,7 @@ impl CompiledColumnPredicate {
         // Same-domain discrete `OrdPred` intersection (Eq/Range).
         macro_rules! intersect_ord {
             ($variant:ident, $min:expr, $max:expr) => {
-                if let (TypedPredicate::$variant(a), TypedPredicate::$variant(b)) =
-                    (&self.predicate, &other.predicate)
+                if let (TypedPred::$variant(a), TypedPred::$variant(b)) = (&self.pred, &other.pred)
                     && let Some(merged) = intersect_ord_pred(a, b, $min, $max)
                 {
                     let pred = match merged {
@@ -91,22 +86,15 @@ impl CompiledColumnPredicate {
                                 null_ok,
                             ));
                         }
-                        OrdMerge::Pred(p) => TypedPredicate::$variant(p),
+                        OrdMerge::Pred(p) => TypedPred::$variant(p),
                     };
-                    let can_bloom = (self.capabilities.can_prune_bloom
-                        || other.capabilities.can_prune_bloom)
-                        && matches!(
-                            pred,
-                            TypedPredicate::$variant(OrdPred::Eq(_) | OrdPred::In(_))
-                        );
+                    let bloom = (self.caps.bloom || other.caps.bloom)
+                        && matches!(pred, TypedPred::$variant(OrdPred::Eq(_) | OrdPred::In(_)));
                     return Some(Self {
                         target: self.target.clone(),
-                        predicate: pred,
+                        pred,
                         null_allowed: null_ok,
-                        capabilities: PruningCapabilities {
-                            can_prune_bloom: can_bloom,
-                            ..caps
-                        },
+                        caps: PruneCaps { bloom, ..caps },
                     });
                 }
             };
@@ -130,12 +118,12 @@ impl CompiledColumnPredicate {
         None
     }
 
-    fn folded(target: ResolvedTarget, predicate: TypedPredicate, null_allowed: bool) -> Self {
+    fn folded(target: ResolvedTarget, pred: TypedPred, null_allowed: bool) -> Self {
         Self {
             target,
-            predicate,
+            pred,
             null_allowed,
-            capabilities: PruningCapabilities::NONE,
+            caps: PruneCaps::NONE,
         }
     }
 }

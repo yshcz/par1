@@ -1179,7 +1179,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
     use par1_kernel::rle::encode_levels;
 
     use super::super::{DictFilterMode, FilterMode, FilterStep, PlainFixedKind};
-    use crate::filter::compile::{BytesPred, OrdPred, TypedPredicate};
+    use crate::filter::compile::{BytesPred, OrdPred, TypedPred};
     use crate::value::dict_filter::DictCacheKey;
 
     /// Packs `levels` MSB-first into deprecated Parquet v1 `BIT_PACKED` bytes.
@@ -1360,7 +1360,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
                 }
 
                 // 1c. filter_fixed (Consume + Select)
-                let pred = TypedPredicate::Int32(OrdPred::Range {
+                let pred = TypedPred::Int32(OrdPred::Range {
                     lower: Some(-50),
                     upper: Some(250),
                 });

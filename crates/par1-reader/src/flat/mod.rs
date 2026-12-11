@@ -42,7 +42,7 @@ use par1_ir::schema::DataType;
 use par1_ir::{Bitmap, IrColumn};
 use par1_kernel::levels::LevelDecoder;
 
-use crate::filter::compile::{BytesPred, TypedPredicate};
+use crate::filter::compile::{BytesPred, TypedPred};
 use crate::page::{DataHeader, PageBuffer, PageMetrics, Pages, PinnedPage, SparsePage, v2_levels};
 use crate::selection::WindowSelection;
 use crate::value::bytes::ViewRetentionBudget;
@@ -99,7 +99,7 @@ pub(crate) enum FilterStep {
     /// passing rows into `values` in the same pass.
     Selected { mask: Bitmap, values: IrColumn },
     /// Offload did not apply (zero rows consumed); caller falls back to
-    /// decoding and host-side [`crate::filter::eval`].
+    /// decoding and host-side [`crate::filter::run`].
     Fallback,
 }
 
@@ -117,7 +117,7 @@ pub(crate) struct PredFilterCtl<'a> {
     /// Active window selection.
     pub(crate) sel: &'a WindowSelection,
     /// Compiled predicate to match.
-    pub(crate) pred: &'a TypedPredicate,
+    pub(crate) pred: &'a TypedPred,
     /// Whether logically NULL rows pass.
     pub(crate) null_allowed: bool,
     /// Whether this column is an exclusive filter-only leaf (no output or later
@@ -187,7 +187,7 @@ pub(crate) trait FlatLeafDecode: Send {
         &mut self,
         sel: &WindowSelection,
         kind: PlainFixedKind,
-        pred: &TypedPredicate,
+        pred: &TypedPred,
         null_allowed: bool,
         mode: FilterMode,
     ) -> Result<FilterStep>;
@@ -941,7 +941,7 @@ impl FlatLeafDecode for FlatLeaf {
         &mut self,
         sel: &WindowSelection,
         kind: PlainFixedKind,
-        pred: &TypedPredicate,
+        pred: &TypedPred,
         null_allowed: bool,
         mode: FilterMode,
     ) -> Result<FilterStep> {
@@ -1276,18 +1276,18 @@ impl FlatLeafDecoder {
         let plain_bytes = self.plain_bytes;
         let raw_dict_bytes = self.raw_dict_bytes;
         let plain_fixed = self.plain_fixed;
-        let is_null_only = matches!(ctl.pred, TypedPredicate::IsNull | TypedPredicate::IsNotNull);
+        let is_null_only = matches!(ctl.pred, TypedPred::IsNull | TypedPred::IsNotNull);
 
         self.guard(|inner, _| {
             if is_null_only && ctl.exclusive_filter_only {
-                let keep_nulls = matches!(ctl.pred, TypedPredicate::IsNull);
+                let keep_nulls = matches!(ctl.pred, TypedPred::IsNull);
                 let mask = inner.filter_nulls(ctl.sel.len(), keep_nulls)?;
                 return Ok(FilterStep::Consumed(mask));
             }
 
             if !is_null_only && let Some(dict) = &ctl.dict {
                 let raw_bytes = match ctl.pred {
-                    TypedPredicate::Bytes(pred) => raw_dict_bytes.map(|m| (pred, m)),
+                    TypedPred::Bytes(pred) => raw_dict_bytes.map(|m| (pred, m)),
                     _ => None,
                 };
                 let step = inner.filter_dict(
@@ -1309,7 +1309,7 @@ impl FlatLeafDecoder {
             } else {
                 FilterMode::Select
             };
-            if let TypedPredicate::Bytes(bytes_pred) = ctl.pred {
+            if let TypedPred::Bytes(bytes_pred) = ctl.pred {
                 if let Some(utf8) = plain_bytes {
                     return inner.filter_bytes(ctl.sel, bytes_pred, ctl.null_allowed, utf8, mode);
                 }
@@ -1321,7 +1321,7 @@ impl FlatLeafDecoder {
         })
     }
 
-    /// Offloads an opaque [`ColumnFilter`](crate::filter::IrColumnEvaluator) hook
+    /// Offloads an opaque [`IrColumnEvaluator`](crate::filter::IrColumnEvaluator) hook
     /// onto the chunk's dictionary page when the next pages are dictionary-encoded.
     pub(crate) fn filter_dict_hook(
         &mut self,

@@ -391,9 +391,9 @@ impl FileDecoder {
                     let win_range = win.rg_start..win.rg_start + win.sel.len();
                     let next_prefetch_range = ff.rg.peek_next_filter_window_range();
                     let filters_already_done = self
-                        .compiled_filters
+                        .filter_plan
                         .as_ref()
-                        .is_none_or(|cf| win.next_filter_pos >= cf.filters().len());
+                        .is_none_or(|plan| win.next_filter_pos >= plan.filters().len());
 
                     if filters_already_done {
                         self.finish_filter_first_step(win)?;

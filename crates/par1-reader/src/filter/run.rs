@@ -1,4 +1,8 @@
-//! Residual predicates over native column windows.
+//! Host-side filter execution over materialized native columns and batches.
+//!
+//! Runs when a predicate cannot be satisfied by metadata pruning or page-level
+//! offload (for example multi-column batch hooks, struct-nested leaves, or
+//! non-`PLAIN` / non-dictionary encodings).
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{BitChunks, get_bit};
@@ -8,9 +12,7 @@ use par1_ir::schema::DataType;
 use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls, Mask};
 use par1_kernel::filter::{MatchPrimitive, PrimPred};
 
-use super::compile::{
-    BytesPred, CompiledColumnPredicate, FloatPred, MS_PER_DAY_I64, OrdPred, TypedPredicate,
-};
+use super::compile::{BytesPred, CompiledPred, FloatPred, MS_PER_DAY_I64, OrdPred, TypedPred};
 use super::{IrBatchEvaluator, IrColumnEvaluator};
 use crate::metadata::value_types::F16;
 
@@ -67,17 +69,17 @@ pub(crate) fn struct_leaf<'a>(mut column: &'a IrColumn, path: &[usize]) -> Resul
     })
 }
 
-pub(crate) fn eval_column(
+pub(crate) fn filter_column(
     column: &IrColumn,
     ancestor: Option<Mask<'_>>,
-    compiled: &CompiledColumnPredicate,
+    compiled: &CompiledPred,
 ) -> Result<Bitmap> {
     eval_predicate(
         column,
         0,
         column.len(),
         ancestor,
-        &compiled.predicate,
+        &compiled.pred,
         compiled.null_allowed,
     )
 }
@@ -87,29 +89,29 @@ impl LeafWindow<'_> {
         self.ancestors.as_ref().map(Ancestors::mask)
     }
 
-    pub(crate) fn eval(&self, compiled: &CompiledColumnPredicate) -> Result<Bitmap> {
+    pub(crate) fn filter(&self, compiled: &CompiledPred) -> Result<Bitmap> {
         eval_predicate(
             self.column,
             self.start,
             self.len,
             self.ancestor_mask(),
-            &compiled.predicate,
+            &compiled.pred,
             compiled.null_allowed,
         )
     }
 }
 
-/// Evaluates a callback on `start..start + len`, with `ancestor` in that
-/// window's coordinates. A proper slice or an ancestor mask with nulls needs
-/// shared input storage: the callback gets a shallow column with its own
-/// window and validity, leaving the decoder's original column intact.
-pub(crate) fn eval_column_evaluator(
+/// Runs a [`IrColumnEvaluator`] hook over `start..start + len`, applying `ancestor`
+/// struct-null validity in window coordinates. A proper slice or an ancestor
+/// mask with nulls requires shared backing so the hook receives a shallow
+/// column with its own window and validity without mutating the decoder's copy.
+pub(crate) fn run_column_filter(
     column: &IrColumn,
     data_type: &DataType,
     start: usize,
     len: usize,
     ancestor: Option<Mask<'_>>,
-    evaluator: &dyn IrColumnEvaluator,
+    filter: &dyn IrColumnEvaluator,
 ) -> Result<Bitmap> {
     let own = validity(column, start, len)?;
     if ancestor.is_some_and(|v| v.len() != len) {
@@ -131,15 +133,11 @@ pub(crate) fn eval_column_evaluator(
     } else {
         None
     };
-    let pass = evaluator.evaluate(effective.as_ref().unwrap_or(column), data_type)?;
+    let pass = filter.evaluate(effective.as_ref().unwrap_or(column), data_type)?;
     check_mask_len(&pass, len)?;
-    let fill = if evaluator.null_matches() {
-        u64::MAX
-    } else {
-        0
-    };
+    let fill = if filter.null_matches() { u64::MAX } else { 0 };
     if matches!(column.data(), C::Dictionary { .. }) {
-        let is_null = eval_predicate(column, start, len, ancestor, &TypedPredicate::IsNull, false)?;
+        let is_null = eval_predicate(column, start, len, ancestor, &TypedPred::IsNull, false)?;
         if is_null.count_set() == 0 {
             return Ok(pass);
         }
@@ -206,11 +204,8 @@ fn apply_ancestor(column: IrColumn, ancestor: Mask<'_>) -> Result<IrColumn> {
     )?)
 }
 
-pub(crate) fn eval_batch_evaluator(
-    batch: &IrBatch,
-    evaluator: &dyn IrBatchEvaluator,
-) -> Result<Bitmap> {
-    let pass = evaluator.evaluate(batch)?;
+pub(crate) fn run_batch_filter(batch: &IrBatch, filter: &dyn IrBatchEvaluator) -> Result<Bitmap> {
+    let pass = filter.evaluate(batch)?;
     check_mask_len(&pass, batch.row_count())?;
     Ok(pass)
 }
@@ -744,10 +739,10 @@ fn eval_predicate(
     start: usize,
     len: usize,
     ancestor: Option<Mask<'_>>,
-    pred: &TypedPredicate,
+    pred: &TypedPred,
     null_allowed: bool,
 ) -> Result<Bitmap> {
-    use TypedPredicate as P;
+    use TypedPred as P;
     match pred {
         P::AlwaysTrue => return Ok(constant(len, true)),
         P::AlwaysFalse => return Ok(constant(len, false)),
@@ -932,7 +927,7 @@ mod tests {
             Some(IrNulls::from_valid_bits(own)),
         )
         .unwrap();
-        let pred = TypedPredicate::Int32(OrdPred::Range {
+        let pred = TypedPred::Int32(OrdPred::Range {
             lower: Some(22),
             upper: Some(110),
         });
@@ -1022,7 +1017,7 @@ mod tests {
                             5,
                             len,
                             Some(mask),
-                            &TypedPredicate::Bytes(pred.clone()),
+                            &TypedPred::Bytes(pred.clone()),
                             null_passes,
                         )
                         .unwrap();
@@ -1217,12 +1212,12 @@ mod tests {
             valid([true, false, true, true]),
         )
         .unwrap();
-        let eq = TypedPredicate::Bytes(BytesPred::Eq(Bytes::new()));
+        let eq = TypedPred::Bytes(BytesPred::Eq(Bytes::new()));
         assert_eq!(
             actual(&eval_predicate(&col, 1, 3, None, &eq, true).unwrap()),
             [true, false, false]
         );
-        let prefix = TypedPredicate::Bytes(BytesPred::StartsWith(Bytes::from_static(b"b")));
+        let prefix = TypedPred::Bytes(BytesPred::StartsWith(Bytes::from_static(b"b")));
         assert_eq!(
             actual(&eval_predicate(&col, 1, 3, None, &prefix, false).unwrap()),
             [false, true, false]
@@ -1242,7 +1237,7 @@ mod tests {
         let outer =
             IrColumn::new(C::Struct(vec![inner]), 2, 3, valid([true, false, true])).unwrap();
         let view = struct_leaf(&outer, &[0, 0]).unwrap();
-        let pred = TypedPredicate::Int32(OrdPred::Eq(16));
+        let pred = TypedPred::Int32(OrdPred::Eq(16));
         let pass = eval_predicate(
             view.column,
             view.start,
@@ -1258,7 +1253,7 @@ mod tests {
             view.start,
             view.len,
             view.ancestor_mask(),
-            &TypedPredicate::IsNull,
+            &TypedPred::IsNull,
             false,
         )
         .unwrap();
@@ -1289,7 +1284,7 @@ mod tests {
             );
             Ok(constant(input.len(), true))
         };
-        let pass = eval_column_evaluator(
+        let pass = run_column_filter(
             view.column,
             &DataType::Int32,
             view.start,
@@ -1329,17 +1324,10 @@ mod tests {
         .unwrap()
         .into_shared();
         let ancestor = bits([false, true, true, true]);
-        let nulls = eval_predicate(
-            &col,
-            0,
-            4,
-            Some(ancestor.mask()),
-            &TypedPredicate::IsNull,
-            false,
-        )
-        .unwrap();
+        let nulls =
+            eval_predicate(&col, 0, 4, Some(ancestor.mask()), &TypedPred::IsNull, false).unwrap();
         assert_eq!(actual(&nulls), [true, true, true, false]);
-        let eq = TypedPredicate::Int32(OrdPred::Eq(7));
+        let eq = TypedPred::Int32(OrdPred::Eq(7));
         let pass = eval_predicate(&col, 0, 4, Some(ancestor.mask()), &eq, false).unwrap();
         assert_eq!(actual(&pass), [false, false, false, true]);
         let dtype = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int32));
@@ -1350,8 +1338,7 @@ mod tests {
             );
             Ok(constant(input.len(), true))
         };
-        let pass =
-            eval_column_evaluator(&col, &dtype, 0, 4, Some(ancestor.mask()), &callback).unwrap();
+        let pass = run_column_filter(&col, &dtype, 0, 4, Some(ancestor.mask()), &callback).unwrap();
         assert_eq!(actual(&pass), [false, false, false, true]);
     }
 
@@ -1364,12 +1351,12 @@ mod tests {
             None,
         )
         .unwrap();
-        let eq = TypedPredicate::Float16(FloatPred::Eq(F16::ZERO));
+        let eq = TypedPred::Float16(FloatPred::Eq(F16::ZERO));
         assert_eq!(
             actual(&eval_predicate(&col, 0, 5, None, &eq, false).unwrap()),
             [true, true, false, false, false]
         );
-        let range = TypedPredicate::Float16(FloatPred::Range {
+        let range = TypedPred::Float16(FloatPred::Range {
             lower: None,
             upper: None,
         });
@@ -1402,14 +1389,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            actual(&eval_column_evaluator(&col, &DataType::Date64, 0, 2, None, &Select).unwrap()),
+            actual(&run_column_filter(&col, &DataType::Date64, 0, 2, None, &Select).unwrap()),
             [false, true]
         );
         let short = |_: &IrColumn, _: &DataType| Ok(constant(1, true));
-        assert!(eval_column_evaluator(&col, &DataType::Date64, 0, 2, None, &short).is_err());
+        assert!(run_column_filter(&col, &DataType::Date64, 0, 2, None, &short).is_err());
         let batch = IrBatch::with_schema(Schema::new(vec![]), vec![], 2).unwrap();
         let short = |_: &IrBatch| Ok(constant(1, true));
-        assert!(eval_batch_evaluator(&batch, &short).is_err());
+        assert!(run_batch_filter(&batch, &short).is_err());
     }
 
     #[test]

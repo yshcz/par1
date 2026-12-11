@@ -1,10 +1,9 @@
-//! Compilation, target resolution, `ScalarValue` domain binding,
-//! NULL-aware constant folding, and pruning-capability analysis for
-//! [`Filter`]s.
+//! Filter compilation: target resolution, `ScalarValue` domain binding,
+//! NULL-aware constant folding, and pruning-capability ([`PruneCaps`]) analysis.
 //!
-//! Uses native schema and projection mapping, and the value
-//! helpers of `crate::metadata::value_types` (never on the rest of `metadata`,
-//! nor on `pruning`, `column`, `nested`, or `decoder`).
+//! Lowers caller-supplied [`Filter`]s into [`FilterPlan`] / [`FilterProg`]
+//! using native schema mapping and `crate::metadata::value_types` (with zero
+//! dependencies on `pruning`, `page`, `value`, `flat`, `nested`, or `decoder`).
 
 mod bind;
 mod bind_float;
@@ -31,17 +30,16 @@ use crate::settings::{ResolvedProjection, resolve_projection};
 pub(crate) use crate::metadata::value_types::F16;
 #[cfg(test)]
 pub(crate) use target::find_struct_leaf;
-pub(crate) use target::{compile_column_predicate, resolve_target};
+pub(crate) use target::{compile_pred, resolve_target};
 
 /// Milliseconds per day for `INT32 DATE -> Date64` scaling.
 pub(crate) const MS_PER_DAY: i128 = 86_400_000;
 /// Milliseconds per day as `i64`.
 pub(crate) const MS_PER_DAY_I64: i64 = 86_400_000;
 
-/// Inputs needed to compile a read's filters without depending on `metadata`,
-/// `pruning`, `column`, `nested`, `decoder`, or `reader`.
+/// Schema inputs passed to filter compilation.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct CompileContext<'a> {
+pub(crate) struct CompileCtl<'a> {
     /// Parquet file schema descriptor.
     pub(crate) parquet_schema: &'a SchemaDescriptor,
     /// Resolved native schema mapping and assembly trees.
@@ -78,21 +76,21 @@ pub(crate) fn unwrap_dictionary_value(mut dt: &DataType) -> &DataType {
     dt
 }
 
-/// Explicit pruning eligibility flags computed at filter compile time.
+/// Explicit metadata-pruning eligibility flags computed at compile time.
 ///
-/// Downstream pruning layers (`pruning/{stats,page_index,bloom}`) must obey
-/// these flags. NULL-only pruning (`IsNull`/`IsNotNull` via `null_count`)
-/// remains valid even when all value-based flags are `false`.
+/// Downstream pruning tiers (`pruning/{stats,page_index,bloom}`) obey these
+/// flags. NULL-only pruning (`IsNull`/`IsNotNull` via `null_count`) remains
+/// sound even when all value-based flags are `false`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PruningCapabilities {
-    /// Whether order-based statistics / Page Index pruning (`Range`,
+pub(crate) struct PruneCaps {
+    /// Whether order-based statistics / page-index pruning (`Range`,
     /// `StartsWith`, and `min`/`max` ordering) is sound.
-    pub(crate) can_prune_stats_order: bool,
-    /// Whether equality-based statistics / Page Index pruning (`Eq`, `NotEq`,
+    pub(crate) stats_order: bool,
+    /// Whether equality-based statistics / page-index pruning (`Eq`, `NotEq`,
     /// `In`, `NotIn` via `min`/`max` bounds) is sound.
-    pub(crate) can_prune_stats_eq: bool,
-    /// Whether Bloom filter (`Sbbf`) pruning is sound for this predicate.
-    pub(crate) can_prune_bloom: bool,
+    pub(crate) stats_eq: bool,
+    /// Whether bloom filter (`Sbbf`) probing is sound for this predicate.
+    pub(crate) bloom: bool,
     /// Optional inclusive physical `INT32` domain `[lo, hi]` required on a
     /// row group or page's trusted `(min, max)` statistics before pruning is
     /// sound (used for `INT32 -> Int8/Int16/UInt8/UInt16` narrowing targets so
@@ -100,12 +98,12 @@ pub(crate) struct PruningCapabilities {
     pub(crate) domain_guard: Option<(i32, i32)>,
 }
 
-impl PruningCapabilities {
+impl PruneCaps {
     /// All value-based pruning disabled (NULL-only pruning may still apply).
     pub(crate) const NONE: Self = Self {
-        can_prune_stats_order: false,
-        can_prune_stats_eq: false,
-        can_prune_bloom: false,
+        stats_order: false,
+        stats_eq: false,
+        bloom: false,
         domain_guard: None,
     };
 
@@ -121,9 +119,9 @@ impl PruningCapabilities {
             (None, None) => None,
         };
         Self {
-            can_prune_stats_order: self.can_prune_stats_order && other.can_prune_stats_order,
-            can_prune_stats_eq: self.can_prune_stats_eq && other.can_prune_stats_eq,
-            can_prune_bloom: self.can_prune_bloom && other.can_prune_bloom,
+            stats_order: self.stats_order && other.stats_order,
+            stats_eq: self.stats_eq && other.stats_eq,
+            bloom: self.bloom && other.bloom,
             domain_guard,
         }
     }
@@ -286,7 +284,7 @@ impl BytesPred {
 
 /// Bound, domain-normalized predicate for a compiled single-column filter.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum TypedPredicate {
+pub(crate) enum TypedPred {
     /// Every row passes (including NULLs).
     AlwaysTrue,
     /// No row passes (including NULLs).
@@ -335,7 +333,7 @@ pub(crate) enum TypedPredicate {
     Bytes(BytesPred),
 }
 
-impl TypedPredicate {
+impl TypedPred {
     /// The number of values an `Eq` (one) or `In` predicate accepts; `None`
     /// for any other predicate.
     pub(crate) fn point_count(&self) -> Option<usize> {
@@ -363,98 +361,98 @@ impl TypedPredicate {
     }
 }
 
-/// A compiled single-column structured predicate ready for pruning and
-/// residual evaluation.
+/// A compiled single-column structured predicate ready for metadata pruning,
+/// page-level offload, and host fallback matching.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct CompiledColumnPredicate {
-    /// Resolved leaf target and struct-ancestor lineage.
+pub(crate) struct CompiledPred {
+    /// Resolved leaf target and logical type.
     pub(crate) target: ResolvedTarget,
     /// Domain-bound, NULL-aware folded predicate.
-    pub(crate) predicate: TypedPredicate,
+    pub(crate) pred: TypedPred,
     /// Whether a logically NULL value passes (`false` for canonical
     /// `AlwaysFalse`/`IsNull`/`IsNotNull`, `true` for `AlwaysTrue`).
     pub(crate) null_allowed: bool,
-    /// Pruning eligibility flags for stats, page index, and Bloom filters.
-    pub(crate) capabilities: PruningCapabilities,
+    /// Metadata pruning eligibility flags (stats, page index, bloom filters).
+    pub(crate) caps: PruneCaps,
 }
 
-impl CompiledColumnPredicate {
+impl CompiledPred {
     /// Whether a logically NULL row passes this predicate.
     #[inline]
     pub(crate) fn passes_null(&self) -> bool {
-        match self.predicate {
-            TypedPredicate::AlwaysTrue | TypedPredicate::IsNull => true,
-            TypedPredicate::AlwaysFalse | TypedPredicate::IsNotNull => false,
+        match self.pred {
+            TypedPred::AlwaysTrue | TypedPred::IsNull => true,
+            TypedPred::AlwaysFalse | TypedPred::IsNotNull => false,
             _ => self.null_allowed,
         }
     }
 }
 
-/// One compiled filter, preserving its caller registration `id`.
+/// One compiled filter program, preserving its caller registration `id`.
 #[derive(Clone)]
-pub(crate) enum CompiledFilter {
+pub(crate) enum FilterProg {
     /// Compiled structured single-column predicate.
-    Column {
+    Pred {
         /// Registration order index (`0..filters.len()`).
         id: usize,
         /// Compiled predicate.
-        compiled: CompiledColumnPredicate,
+        pred: CompiledPred,
     },
-    /// Opaque single-column array evaluator.
-    ColumnEval {
+    /// Dynamically tightening single-column predicate sampled per boundary.
+    Dynamic {
         /// Registration order index.
         id: usize,
         /// Resolved single-column target.
         target: ResolvedTarget,
-        /// Caller evaluator.
-        evaluator: Arc<dyn IrColumnEvaluator>,
-    },
-    /// Dynamic single-column predicate evaluated via per-boundary snapshots.
-    DynamicColumn {
-        /// Registration order index.
-        id: usize,
-        /// Resolved single-column target.
-        target: ResolvedTarget,
-        /// Caller dynamic predicate source.
+        /// Dynamic predicate source.
         source: Arc<dyn DynamicColumnFilter>,
         /// Parquet column descriptor retained for on-demand snapshot binding.
         descriptor: Arc<ColumnDescriptor>,
         /// `Utf8Mode::Replace` flag retained for on-demand snapshot binding.
         utf8_replace: bool,
     },
-    /// Opaque multi-column batch evaluator.
+    /// Opaque single-column filter hook.
+    Column {
+        /// Registration order index.
+        id: usize,
+        /// Resolved single-column target.
+        target: ResolvedTarget,
+        /// Caller filter hook.
+        filter: Arc<dyn IrColumnEvaluator>,
+    },
+    /// Opaque multi-column batch filter hook.
     Batch {
         /// Registration order index.
         id: usize,
-        /// Resolved projection the evaluator receives.
+        /// Resolved projection supplied to the hook.
         projection: ResolvedProjection,
-        /// Caller evaluator.
-        evaluator: Arc<dyn IrBatchEvaluator>,
+        /// Caller filter hook.
+        filter: Arc<dyn IrBatchEvaluator>,
     },
 }
 
-impl CompiledFilter {
+impl FilterProg {
     /// Registration order index (`0..filters.len()`).
     #[inline]
     pub(crate) fn id(&self) -> usize {
         match self {
-            Self::Column { id, .. }
-            | Self::ColumnEval { id, .. }
-            | Self::DynamicColumn { id, .. }
+            Self::Pred { id, .. }
+            | Self::Dynamic { id, .. }
+            | Self::Column { id, .. }
             | Self::Batch { id, .. } => *id,
         }
     }
 
-    /// Compiles a snapshot `predicate` from a [`Self::DynamicColumn`] filter
-    /// with `null_allowed = false` (dynamic filters have no `null_allowed`).
+    /// Compiles a snapshot `pred` from a [`Self::Dynamic`] filter with
+    /// `null_allowed = false`.
     ///
-    /// Returns `Ok(None)` when `predicate` is `None` (passes all rows for this
+    /// Returns `Ok(None)` when `pred` is `None` (passes all rows for this
     /// snapshot without folding permanently).
     pub(crate) fn compile_dynamic_snapshot(
         &self,
-        predicate: Option<&ColumnPredicate>,
-    ) -> Result<Option<CompiledColumnPredicate>> {
-        let Self::DynamicColumn {
+        pred: Option<&ColumnPredicate>,
+    ) -> Result<Option<CompiledPred>> {
+        let Self::Dynamic {
             target,
             descriptor,
             utf8_replace,
@@ -462,21 +460,21 @@ impl CompiledFilter {
         } = self
         else {
             return Err(ParquetError::General(
-                "compile_dynamic_snapshot called on non-DynamicColumn filter".to_string(),
+                "compile_dynamic_snapshot called on non-Dynamic filter".to_string(),
             ));
         };
-        let Some(pred) = predicate else {
+        let Some(pred) = pred else {
             return Ok(None);
         };
-        compile_column_predicate(target, descriptor, *utf8_replace, pred, false).map(Some)
+        compile_pred(target, descriptor, *utf8_replace, pred, false).map(Some)
     }
 
-    /// The predicate a [`Self::DynamicColumn`] filter has now, compiled, for
-    /// pruning. `None` for any other filter, for a source without a predicate
-    /// yet, and for a predicate that does not compile: pruning then keeps
-    /// everything, and evaluating the rows reports the error.
-    pub(crate) fn dynamic_snapshot(&self) -> Option<CompiledColumnPredicate> {
-        let Self::DynamicColumn { source, .. } = self else {
+    /// Compiles the current snapshot of a [`Self::Dynamic`] filter for
+    /// metadata pruning. Returns `None` for any other filter, for an empty
+    /// snapshot, or if binding fails (keeping the unit so row-level execution
+    /// surfaces the error).
+    pub(crate) fn dynamic_snapshot(&self) -> Option<CompiledPred> {
+        let Self::Dynamic { source, .. } = self else {
             return None;
         };
         self.compile_dynamic_snapshot(source.current().as_ref())
@@ -491,26 +489,26 @@ impl CompiledFilter {
     }
 }
 
-impl fmt::Debug for CompiledFilter {
+impl fmt::Debug for FilterProg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Column { id, compiled } => f
-                .debug_struct("Column")
+            Self::Pred { id, pred } => f
+                .debug_struct("Pred")
                 .field("id", id)
-                .field("compiled", compiled)
+                .field("pred", pred)
                 .finish(),
-            Self::ColumnEval { id, target, .. } => f
-                .debug_struct("ColumnEval")
-                .field("id", id)
-                .field("target", target)
-                .finish_non_exhaustive(),
-            Self::DynamicColumn {
+            Self::Dynamic {
                 id, target, source, ..
             } => f
-                .debug_struct("DynamicColumn")
+                .debug_struct("Dynamic")
                 .field("id", id)
                 .field("target", target)
                 .field("generation", &source.generation())
+                .finish_non_exhaustive(),
+            Self::Column { id, target, .. } => f
+                .debug_struct("Column")
+                .field("id", id)
+                .field("target", target)
                 .finish_non_exhaustive(),
             Self::Batch { id, projection, .. } => f
                 .debug_struct("Batch")
@@ -523,23 +521,22 @@ impl fmt::Debug for CompiledFilter {
 
 /// All compiled filters of a read, preserving caller registration order.
 #[derive(Debug, Clone)]
-pub(crate) struct CompiledFilters {
-    filters: Vec<CompiledFilter>,
+pub(crate) struct FilterPlan {
+    filters: Vec<FilterProg>,
     order: FilterOrder,
-    /// The static column predicates with those of the same leaf merged; see
-    /// [`Self::pruning_column_predicates`].
-    merged_static: Vec<CompiledColumnPredicate>,
-    /// `true` iff static column predicates prove no row can pass (ignoring row
-    /// groups with `apply_filters = false`).
+    /// Static predicates with same-leaf predicates merged for metadata pruning.
+    merged_static: Vec<CompiledPred>,
+    /// `true` iff static predicates prove no row can pass (ignoring row groups
+    /// with `apply_filters = false`).
     statically_false: bool,
 }
 
-impl CompiledFilters {
-    /// Compiles `filters` against `ctx`, preserving caller registration order
+impl FilterPlan {
+    /// Compiles `filters` against `ctl`, preserving caller registration order
     /// (so `FilterOrder::Fixed` never reorders `Filter::Batch` behind
     /// single-column filters).
     pub(crate) fn compile(
-        ctx: &CompileContext<'_>,
+        ctl: &CompileCtl<'_>,
         filters: &[Filter],
         order: FilterOrder,
     ) -> Result<Self> {
@@ -550,63 +547,61 @@ impl CompiledFilters {
             match filter {
                 Filter::Column {
                     target,
-                    predicate,
+                    predicate: pred,
                     null_allowed,
                 } => {
-                    let resolved = resolve_target(ctx, target)?;
-                    let descriptor = ctx.parquet_schema.column(resolved.leaf);
-                    let pred = compile_column_predicate(
-                        &resolved,
-                        descriptor,
-                        ctx.utf8_replace,
-                        predicate,
-                        *null_allowed,
-                    )?;
-                    if matches!(pred.predicate, TypedPredicate::AlwaysFalse) {
+                    let resolved = resolve_target(ctl, target)?;
+                    let descriptor = ctl.parquet_schema.column(resolved.leaf);
+                    let pred =
+                        compile_pred(&resolved, descriptor, ctl.utf8_replace, pred, *null_allowed)?;
+                    if matches!(pred.pred, TypedPred::AlwaysFalse) {
                         statically_false = true;
                     }
-                    compiled.push(CompiledFilter::Column { id, compiled: pred });
-                }
-                Filter::ColumnEval { target, evaluator } => {
-                    let target = resolve_target(ctx, target)?;
-                    compiled.push(CompiledFilter::ColumnEval {
-                        id,
-                        target,
-                        evaluator: Arc::clone(evaluator),
-                    });
+                    compiled.push(FilterProg::Pred { id, pred });
                 }
                 Filter::DynamicColumn { target, source } => {
-                    let resolved = resolve_target(ctx, target)?;
-                    let descriptor = Arc::clone(&ctx.parquet_schema.columns()[resolved.leaf]);
-                    compiled.push(CompiledFilter::DynamicColumn {
+                    let resolved = resolve_target(ctl, target)?;
+                    let descriptor = Arc::clone(&ctl.parquet_schema.columns()[resolved.leaf]);
+                    compiled.push(FilterProg::Dynamic {
                         id,
                         target: resolved,
                         source: Arc::clone(source),
                         descriptor,
-                        utf8_replace: ctx.utf8_replace,
+                        utf8_replace: ctl.utf8_replace,
+                    });
+                }
+                Filter::ColumnEval {
+                    target,
+                    evaluator: filter,
+                } => {
+                    let target = resolve_target(ctl, target)?;
+                    compiled.push(FilterProg::Column {
+                        id,
+                        target,
+                        filter: Arc::clone(filter),
                     });
                 }
                 Filter::Batch {
                     projection,
-                    evaluator,
+                    evaluator: filter,
                 } => {
-                    let projection = resolve_projection(ctx.mapping, projection)?;
-                    compiled.push(CompiledFilter::Batch {
+                    let projection = resolve_projection(ctl.mapping, projection)?;
+                    compiled.push(FilterProg::Batch {
                         id,
                         projection,
-                        evaluator: Arc::clone(evaluator),
+                        filter: Arc::clone(filter),
                     });
                 }
             }
         }
 
-        // Merging the static predicates of a leaf also finds those that
-        // contradict each other; `compiled` keeps the caller's order.
+        // Merging same-leaf static predicates also exposes contradictions;
+        // `compiled` preserves caller registration order.
         let merged_static = merge_static(&compiled, &[]);
         let statically_false = statically_false
             || merged_static
                 .iter()
-                .any(|p| matches!(p.predicate, TypedPredicate::AlwaysFalse));
+                .any(|p| matches!(p.pred, TypedPred::AlwaysFalse));
 
         Ok(Self {
             filters: compiled,
@@ -616,13 +611,13 @@ impl CompiledFilters {
         })
     }
 
-    /// Compiled filters in exact caller registration order.
+    /// Compiled filter programs in exact caller registration order.
     #[inline]
-    pub(crate) fn filters(&self) -> &[CompiledFilter] {
+    pub(crate) fn filters(&self) -> &[FilterProg] {
         &self.filters
     }
 
-    /// Filter evaluation order requested by the caller.
+    /// Filter execution order requested by the caller.
     #[inline]
     pub(crate) fn order(&self) -> FilterOrder {
         self.order
@@ -634,41 +629,36 @@ impl CompiledFilters {
         self.statically_false
     }
 
-    /// Returns static single-column predicates with same-leaf predicates
-    /// opportunistically merged for pruning (e.g. `IsNull AND Eq(7, true)` ->
-    /// `IsNull`, `x >= 10 AND x <= 20` -> `Range [10, 20]`).
+    /// Static single-column predicates with same-leaf predicates merged for
+    /// pruning (e.g. `IsNull AND Eq(7, true)` -> `IsNull`,
+    /// `x >= 10 AND x <= 20` -> `Range [10, 20]`).
     #[inline]
-    pub(crate) fn pruning_column_predicates(&self) -> &[CompiledColumnPredicate] {
+    pub(crate) fn pruning_preds(&self) -> &[CompiledPred] {
         &self.merged_static
     }
 
-    /// [`Self::pruning_column_predicates`] of the filters that `skip` (indexed
-    /// by [`CompiledFilter::id`]) does not mark: a filter already proven to
-    /// match every row of a row group must not tighten the others there.
-    pub(crate) fn merged_static(&self, skip: &[bool]) -> Vec<CompiledColumnPredicate> {
+    /// Merged static predicates excluding filters already proven `AllMatched`
+    /// in `skip` (indexed by [`FilterProg::id`]).
+    pub(crate) fn merged_static(&self, skip: &[bool]) -> Vec<CompiledPred> {
         merge_static(&self.filters, skip)
     }
 
-    /// The compiled predicates that the dynamic filters not marked in `skip`
-    /// have now; see [`CompiledFilter::dynamic_snapshot`].
-    pub(crate) fn dynamic_snapshots(
-        &self,
-        skip: &[bool],
-    ) -> impl Iterator<Item = CompiledColumnPredicate> {
+    /// Current compiled snapshots of dynamic filters not marked in `skip`.
+    pub(crate) fn dynamic_snapshots(&self, skip: &[bool]) -> impl Iterator<Item = CompiledPred> {
         self.filters
             .iter()
             .filter(move |cf| !cf.is_skipped(skip))
-            .filter_map(CompiledFilter::dynamic_snapshot)
+            .filter_map(FilterProg::dynamic_snapshot)
     }
 }
 
-/// The static column predicates of `filters` that `skip` does not mark, in
-/// registration order, each merged into an earlier one of the same leaf when
-/// [`CompiledColumnPredicate::intersect`] can express the conjunction.
-fn merge_static(filters: &[CompiledFilter], skip: &[bool]) -> Vec<CompiledColumnPredicate> {
-    let mut out: Vec<CompiledColumnPredicate> = Vec::new();
+/// Merges static predicates of `filters` not marked in `skip` into earlier
+/// predicates on the same leaf whenever [`CompiledPred::intersect`] simplifies
+/// their conjunction.
+fn merge_static(filters: &[FilterProg], skip: &[bool]) -> Vec<CompiledPred> {
+    let mut out: Vec<CompiledPred> = Vec::new();
     for cf in filters {
-        let CompiledFilter::Column { compiled: pred, .. } = cf else {
+        let FilterProg::Pred { pred, .. } = cf else {
             continue;
         };
         if cf.is_skipped(skip) {

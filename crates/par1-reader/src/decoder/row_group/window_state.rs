@@ -48,9 +48,9 @@ impl RowGroupDecoder {
         let open = self.stage.as_open()?;
         if let Some(pending) = open.pending_windows.front() {
             let needs_filter = self
-                .active_filters
+                .filter_chain
                 .as_ref()
-                .is_some_and(|af| pending.next_filter_pos < af.eval_order.len());
+                .is_some_and(|chain| pending.next_filter_pos < chain.run_order.len());
             if !needs_filter {
                 return None;
             }
@@ -88,9 +88,9 @@ impl RowGroupDecoder {
             return;
         };
         let filters = self
-            .active_filters
+            .filter_chain
             .as_ref()
-            .map_or(0, |af| af.eval_order.len());
+            .map_or(0, |chain| chain.run_order.len());
         let head_selected = head.sel.selected_count();
         let mut offset = self.offset_remaining.saturating_sub(head_selected);
         let mut limit = self
@@ -366,7 +366,7 @@ impl RowGroupDecoder {
 
         // Fast path: Projection::None without active filters emits one 0-column
         // batch for all selected rows in the row group (subject to limit).
-        if self.output_columns == 0 && self.active_filters.is_none() {
+        if self.output_columns == 0 && self.filter_chain.is_none() {
             let available = self.cursor.remaining_selected();
             let take = match self.limit_remaining {
                 Some(lim) => available.min(lim),

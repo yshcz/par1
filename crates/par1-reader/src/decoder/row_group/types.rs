@@ -15,7 +15,7 @@ use super::super::adaptive::{AdaptiveFeedback, ColdFilterKey, FilterFeedback, co
 use super::super::ranges::pages_for_row_range;
 use super::super::{DecodeMetrics, FilterMetrics};
 use crate::filter::FilterOrder;
-use crate::filter::compile::{CompiledFilter, CompiledFilters};
+use crate::filter::compile::{FilterPlan, FilterProg};
 use crate::flat::FlatLeafDecoder;
 use crate::metadata::validate::ValidatedOffsetIndex;
 use crate::nested::{BatchBudget, NestedDecoder, NestedField};
@@ -126,10 +126,10 @@ impl BoundColumn {
     }
 }
 
-/// Pre-resolved column index binding for one [`CompiledFilter`].
+/// Pre-resolved column index binding for one [`FilterProg`].
 #[derive(Debug, Clone)]
 pub(crate) enum FilterBinding {
-    /// Single-column filter (`Column`, `ColumnEval`, `DynamicColumn`): reads
+    /// Single-column filter (`Pred`, `Column`, `Dynamic`): reads
     /// `BoundColumn[col_idx]` and walks `struct_path` (empty for flat leaves).
     Single {
         col_idx: usize,
@@ -142,15 +142,14 @@ pub(crate) enum FilterBinding {
     },
 }
 
-/// Active filter configuration for one [`RowGroupDecoder`].
+/// Ordered chain of filters active on one [`RowGroupDecoder`].
 #[derive(Debug, Clone)]
-pub(crate) struct ActiveFilters {
-    pub(crate) compiled: Arc<CompiledFilters>,
-    /// Indexed by `CompiledFilter::id()`: `true` when RG statistics already
+pub(crate) struct FilterChain {
+    pub(crate) plan: Arc<FilterPlan>,
+    /// Indexed by [`FilterProg::id`]: `true` when row-group statistics already
     /// proved this static filter `AllMatched` on this row group.
     pub(crate) skip_filter: Vec<bool>,
-    /// Indexed by `CompiledFilter::id()`: `BoundColumn` binding for each
-    /// filter.
+    /// Indexed by [`FilterProg::id`]: `BoundColumn` binding for each filter.
     pub(crate) bindings: Arc<[FilterBinding]>,
     /// Cold-start static ordering keys indexed by registration order (`0..n`);
     /// populated only under [`FilterOrder::Adaptive`].
@@ -158,17 +157,17 @@ pub(crate) struct ActiveFilters {
     /// Cross-row-group feedback prior indexed by registration order (`0..n`);
     /// populated only under [`FilterOrder::Adaptive`].
     pub(super) prior_feedback: Vec<FilterFeedback>,
-    /// Snapshot of each [`CompiledFilter::DynamicColumn`]'s generation taken
-    /// when `prior_feedback` was captured, so any later generation bump
-    /// (including during chunk I/O or after hand-off) invalidates stale prior
-    /// statistics before window 0 runs.
+    /// Snapshot of each [`FilterProg::Dynamic`]'s generation taken when
+    /// `prior_feedback` was captured, so any later generation bump (including
+    /// during chunk I/O or after hand-off) invalidates stale prior statistics
+    /// before window 0 runs.
     pub(crate) initial_dynamic_generations: Vec<Option<u64>>,
-    /// Filter indices (`0..compiled.filters().len()`) in execution order
+    /// Filter indices (`0..plan.filters().len()`) in execution order
     /// (strictly `0..n` for [`FilterOrder::Fixed`]).
-    pub(crate) eval_order: Vec<usize>,
+    pub(crate) run_order: Vec<usize>,
 }
 
-impl ActiveFilters {
+impl FilterChain {
     /// The column and struct path filter `id` reads, which must be a
     /// single-column filter.
     pub(super) fn single_binding(&self, id: usize) -> Result<(usize, &[usize])> {
@@ -184,39 +183,39 @@ impl ActiveFilters {
     }
 
     pub(in super::super) fn new(
-        compiled: Arc<CompiledFilters>,
+        plan: Arc<FilterPlan>,
         skip_filter: Vec<bool>,
         bindings: Arc<[FilterBinding]>,
         rg_meta: &RowGroupMetaData,
         schema_descr: &SchemaDescriptor,
         adaptive: &AdaptiveFeedback,
     ) -> Self {
-        let n = compiled.filters().len();
-        let initial_dynamic_generations: Vec<Option<u64>> = compiled
+        let n = plan.filters().len();
+        let initial_dynamic_generations: Vec<Option<u64>> = plan
             .filters()
             .iter()
-            .map(|cf| match cf {
-                CompiledFilter::DynamicColumn { source, .. } => Some(source.generation()),
+            .map(|prog| match prog {
+                FilterProg::Dynamic { source, .. } => Some(source.generation()),
                 _ => None,
             })
             .collect();
-        let (cold_keys, prior_feedback, eval_order) = if compiled.order() == FilterOrder::Adaptive {
-            let cold_keys = cold_filter_keys(&compiled, rg_meta, schema_descr);
-            let eval_order = adaptive.rank_filters(&cold_keys);
+        let (cold_keys, prior_feedback, run_order) = if plan.order() == FilterOrder::Adaptive {
+            let cold_keys = cold_filter_keys(&plan, rg_meta, schema_descr);
+            let run_order = adaptive.rank_filters(&cold_keys);
             let mut prior = adaptive.filters().to_vec();
             prior.resize(n, FilterFeedback::default());
-            (cold_keys, prior, eval_order)
+            (cold_keys, prior, run_order)
         } else {
             (Vec::new(), Vec::new(), (0..n).collect())
         };
         Self {
-            compiled,
+            plan,
             skip_filter,
             bindings,
             cold_keys,
             prior_feedback,
             initial_dynamic_generations,
-            eval_order,
+            run_order,
         }
     }
 }
@@ -438,7 +437,7 @@ pub(super) enum WindowColumn {
     /// only the `sel.selected_count()` selected rows of `sel`.
     Selected(IrColumn),
     /// `columns[c].decoder` has consumed `sel` via a non-materializing filter
-    /// fast path (`eval_nulls` or dictionary key evaluation / 0-match skip);
+    /// offload (`filter_nulls`, dictionary key matching, or `PLAIN` consume);
     /// no column was materialized and `pending_skips` must not be incremented
     /// for `sel`.
     Consumed,
@@ -470,8 +469,8 @@ pub(crate) struct RowWindow {
     /// once when filters finish on this window slice).
     pub(super) pre_filter_sel: Option<WindowSelection>,
     pub(super) columns: Vec<WindowColumn>,
-    /// Position in `ActiveFilters::eval_order` to resume from (`usize::MAX` or
-    /// `eval_order.len()` when all filters have already run on `sel`).
+    /// Position in [`FilterChain::run_order`] to resume from (`usize::MAX` or
+    /// `run_order.len()` when all filters have already run on `sel`).
     pub(crate) next_filter_pos: usize,
     /// Whether any non-consuming dictionary peek evaluated this window.
     pub(super) peeked: bool,
@@ -538,7 +537,7 @@ pub(crate) struct RowGroupInit {
     pub(crate) batch_bytes: usize,
     pub(crate) window_rows: usize,
     pub(crate) options: ChunkOptions,
-    pub(crate) active_filters: Option<ActiveFilters>,
+    pub(crate) filter_chain: Option<FilterChain>,
     pub(crate) offset_remaining: usize,
     pub(crate) limit_remaining: Option<usize>,
     /// Validated `OffsetIndex`es of active indexed leaves so window extraction

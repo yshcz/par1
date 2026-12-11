@@ -10,7 +10,7 @@ use super::filter_dict::RawDictBytesMode;
 use super::filter_fixed::PlainFixedKind;
 use super::page::sparse_page_mismatch;
 use super::{DictFilterMode, FilterMode, FilterStep, FlatLeafDecode};
-use crate::filter::compile::{BytesPred, TypedPredicate};
+use crate::filter::compile::{BytesPred, TypedPred};
 use crate::page::{DataHeader, Page, PageMetrics, Pages, SparsePage};
 use crate::selection::WindowSelection;
 use crate::value::dict_filter::DictCacheKey;
@@ -148,7 +148,7 @@ impl FlatLeafDecode for NullFlatLeaf {
         &mut self,
         _: &WindowSelection,
         _: PlainFixedKind,
-        _: &TypedPredicate,
+        _: &TypedPred,
         _: bool,
         _: FilterMode,
     ) -> Result<FilterStep> {

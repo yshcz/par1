@@ -1,8 +1,8 @@
 //! Dictionary-page mask caching and key-stream filtering for [`FlatLeaf`].
 //!
 //! Splits filtering into two layers:
-//! - **Dictionary cache** ([`DictMaskCache`]): matches a [`ColumnPred`](crate::filter::ColumnPredicate)
-//!   or [`ColumnFilter`](crate::filter::IrColumnEvaluator) once per dictionary page,
+//! - **Dictionary cache** ([`DictMaskCache`]): matches a [`ColumnPredicate`](crate::filter::ColumnPredicate)
+//!   or [`IrColumnEvaluator`](crate::filter::IrColumnEvaluator) once per dictionary page,
 //!   caching a packed key-match bitset (`u64` bitset for `<= 64` entries,
 //!   general bitmap otherwise) or bypassing whole pages when zero entries match.
 //! - **Key-stream scan** ([`scan`]): matches `RLE_DICTIONARY` data pages

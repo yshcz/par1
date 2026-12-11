@@ -7,11 +7,10 @@ use par1_format::metadata::{FileMetaData, RowGroupMetaData};
 use super::StatisticsTrustPolicy;
 use super::trust::{ResolvedStats, StatValueRef, resolve_row_group_stats};
 use crate::filter::compile::{
-    BytesPred, CompiledColumnPredicate, CompiledFilter, CompiledFilters, FloatPred, OrdPred,
-    PruningCapabilities, TypedPredicate,
+    BytesPred, CompiledPred, FilterPlan, FilterProg, FloatPred, OrdPred, PruneCaps, TypedPred,
 };
 
-/// Result of evaluating one predicate against row-group or page statistics.
+/// 3-value metadata pruning outcome for one predicate on a row group or page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PruningResult {
     /// Zero values in the unit can satisfy the predicate.
@@ -31,38 +30,39 @@ pub(crate) enum RowGroupStatsOutcome {
     /// A dynamic filter snapshot proved no row in the row group can pass.
     DynamicExcluded,
     /// Every active filter is statically proven `AllMatched` with no opaque or
-    /// dynamic filters; row-level filter evaluation can be skipped.
+    /// dynamic filters; row-level filter execution can be skipped.
     AllMatched,
-    /// Row group survives statistics pruning and needs further evaluation.
+    /// Row group survives statistics pruning and needs further filtering.
     Partial,
 }
 
-/// Detailed row-group statistics evaluation result, including which individual
-/// static filters were proven `AllMatched` so they can be skipped per row group.
+/// Detailed row-group statistics pruning result, recording which individual
+/// static filters were proven `AllMatched` so they can be skipped for this row
+/// group.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RowGroupStatsEval {
+pub(crate) struct RowGroupStatsPrune {
     /// Overall row-group outcome.
     pub(crate) outcome: RowGroupStatsOutcome,
-    /// Indexed by `CompiledFilter::id()`: `true` iff that static filter was
+    /// Indexed by [`FilterProg::id`]: `true` iff that static filter was
     /// proven `AllMatched` on this row group.
     pub(crate) matched_filters: Vec<bool>,
 }
 
 // ---------------------------------------------------------------------------
-// Unified 3-value statistics evaluation
+// Unified 3-value statistics pruning
 
-/// Evaluates one compiled predicate against validated row-group or page
-/// statistics using unified 3-value semantics:
+/// Checks one compiled predicate against validated row-group or page
+/// statistics using 3-value semantics:
 /// - 0 passable values -> [`PruningResult::AllExcluded`]
 /// - 0 failable values -> [`PruningResult::AllMatched`]
 /// - otherwise -> [`PruningResult::Partial`]
-pub(crate) fn eval_stats_predicate(
-    compiled: &CompiledColumnPredicate,
+pub(crate) fn prune_stats_pred(
+    compiled: &CompiledPred,
     stats: &ResolvedStats<'_>,
 ) -> PruningResult {
-    match &compiled.predicate {
-        TypedPredicate::AlwaysTrue => return PruningResult::AllMatched,
-        TypedPredicate::AlwaysFalse => return PruningResult::AllExcluded,
+    match &compiled.pred {
+        TypedPred::AlwaysTrue => return PruningResult::AllMatched,
+        TypedPred::AlwaysFalse => return PruningResult::AllExcluded,
         _ => {}
     }
 
@@ -89,19 +89,18 @@ pub(crate) fn eval_stats_predicate(
     }
 }
 
-/// Evaluates all active filters in `compiled_filters` against `rg_meta`'s
-/// footer statistics.
-pub(crate) fn eval_row_group_stats(
+/// Prunes `rg_meta` against footer statistics for every filter in `plan`.
+pub(crate) fn prune_row_group(
     file_meta: &FileMetaData,
     rg_meta: &RowGroupMetaData,
-    compiled_filters: &CompiledFilters,
+    plan: &FilterPlan,
     policy: StatisticsTrustPolicy,
-) -> RowGroupStatsEval {
-    let filter_count = compiled_filters.filters().len();
+) -> RowGroupStatsPrune {
+    let filter_count = plan.filters().len();
     let mut matched_filters = vec![false; filter_count];
 
-    if compiled_filters.is_statically_false() {
-        return RowGroupStatsEval {
+    if plan.is_statically_false() {
+        return RowGroupStatsPrune {
             outcome: RowGroupStatsOutcome::Excluded,
             matched_filters,
         };
@@ -109,17 +108,17 @@ pub(crate) fn eval_row_group_stats(
 
     let schema = &file_meta.schema_descr;
 
-    // Evaluate merged same-leaf static predicates first so conjunctions like
+    // Check merged same-leaf static predicates first so conjunctions like
     // `IsNull AND Eq(7, true)` or `x >= 10 AND x <= 20` can exclude the row group.
-    for merged in compiled_filters.pruning_column_predicates() {
+    for merged in plan.pruning_preds() {
         let leaf = merged.target.leaf;
         let Some(chunk) = rg_meta.columns.get(leaf) else {
             continue;
         };
         let descr = schema.column(leaf);
         let resolved = resolve_row_group_stats(file_meta, leaf, descr, chunk, policy);
-        if eval_stats_predicate(merged, &resolved) == PruningResult::AllExcluded {
-            return RowGroupStatsEval {
+        if prune_stats_pred(merged, &resolved) == PruningResult::AllExcluded {
+            return RowGroupStatsPrune {
                 outcome: RowGroupStatsOutcome::Excluded,
                 matched_filters,
             };
@@ -127,19 +126,19 @@ pub(crate) fn eval_row_group_stats(
     }
 
     let mut all_matched = true;
-    for filter in compiled_filters.filters() {
+    for filter in plan.filters() {
         match filter {
-            CompiledFilter::Column { id, compiled } => {
-                let leaf = compiled.target.leaf;
+            FilterProg::Pred { id, pred } => {
+                let leaf = pred.target.leaf;
                 let Some(chunk) = rg_meta.columns.get(leaf) else {
                     all_matched = false;
                     continue;
                 };
                 let descr = schema.column(leaf);
                 let resolved = resolve_row_group_stats(file_meta, leaf, descr, chunk, policy);
-                match eval_stats_predicate(compiled, &resolved) {
+                match prune_stats_pred(pred, &resolved) {
                     PruningResult::AllExcluded => {
-                        return RowGroupStatsEval {
+                        return RowGroupStatsPrune {
                             outcome: RowGroupStatsOutcome::Excluded,
                             matched_filters,
                         };
@@ -152,7 +151,7 @@ pub(crate) fn eval_row_group_stats(
                     }
                 }
             }
-            CompiledFilter::DynamicColumn { target, .. } => {
+            FilterProg::Dynamic { target, .. } => {
                 // Dynamic filters may tighten later, so they never allow
                 // proving RG-wide `AllMatched`; a snapshot that proves
                 // `AllExcluded` is sound because dynamic bounds only tighten.
@@ -163,15 +162,15 @@ pub(crate) fn eval_row_group_stats(
                     let descr = schema.column(target.leaf);
                     let resolved =
                         resolve_row_group_stats(file_meta, target.leaf, descr, chunk, policy);
-                    if eval_stats_predicate(&compiled, &resolved) == PruningResult::AllExcluded {
-                        return RowGroupStatsEval {
+                    if prune_stats_pred(&compiled, &resolved) == PruningResult::AllExcluded {
+                        return RowGroupStatsPrune {
                             outcome: RowGroupStatsOutcome::DynamicExcluded,
                             matched_filters,
                         };
                     }
                 }
             }
-            CompiledFilter::ColumnEval { .. } | CompiledFilter::Batch { .. } => {
+            FilterProg::Column { .. } | FilterProg::Batch { .. } => {
                 all_matched = false;
             }
         }
@@ -183,7 +182,7 @@ pub(crate) fn eval_row_group_stats(
         RowGroupStatsOutcome::Partial
     };
 
-    RowGroupStatsEval {
+    RowGroupStatsPrune {
         outcome,
         matched_filters,
     }
@@ -210,8 +209,8 @@ pub(super) fn stats_in_domain(stats: &ResolvedStats<'_>, (lo, hi): (i32, i32)) -
 }
 
 /// Evaluates `(non_null_can_pass, non_null_can_fail)` assuming `!stats.all_null`.
-fn eval_non_null(compiled: &CompiledColumnPredicate, stats: &ResolvedStats<'_>) -> (bool, bool) {
-    let caps = compiled.capabilities;
+fn eval_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (bool, bool) {
+    let caps = compiled.caps;
     if let Some(guard) = caps.domain_guard
         && !stats_in_domain(stats, guard)
     {
@@ -222,21 +221,21 @@ fn eval_non_null(compiled: &CompiledColumnPredicate, stats: &ResolvedStats<'_>) 
     fn ord<'a, T: Ord + Copy>(
         pred: &OrdPred<T>,
         stats: &ResolvedStats<'a>,
-        caps: PruningCapabilities,
+        caps: PruneCaps,
         get: impl Fn(StatValueRef<'a>) -> Option<T>,
     ) -> (bool, bool) {
         eval_ord_non_null(
             pred,
             stats.min.and_then(&get),
             stats.max.and_then(&get),
-            caps.can_prune_stats_order,
-            caps.can_prune_stats_eq,
+            caps.stats_order,
+            caps.stats_eq,
         )
     }
     fn float<'a, T: Copy + PartialOrd>(
         pred: &FloatPred<T>,
         stats: &ResolvedStats<'a>,
-        caps: PruningCapabilities,
+        caps: PruneCaps,
         get: impl Fn(StatValueRef<'a>) -> Option<T>,
     ) -> (bool, bool) {
         eval_float_non_null(
@@ -248,37 +247,37 @@ fn eval_non_null(compiled: &CompiledColumnPredicate, stats: &ResolvedStats<'_>) 
             caps,
         )
     }
-    match &compiled.predicate {
-        TypedPredicate::AlwaysTrue | TypedPredicate::IsNotNull => (true, false),
-        TypedPredicate::AlwaysFalse | TypedPredicate::IsNull => (false, true),
-        TypedPredicate::Bool(p) => ord(p, stats, caps, StatValueRef::as_bool),
-        TypedPredicate::Int8(p) => ord(p, stats, caps, |v| i8::try_from(v.as_i32()?).ok()),
-        TypedPredicate::Int16(p) => ord(p, stats, caps, |v| i16::try_from(v.as_i32()?).ok()),
-        TypedPredicate::Int32(p) | TypedPredicate::Date64FromDays(p) => {
+    match &compiled.pred {
+        TypedPred::AlwaysTrue | TypedPred::IsNotNull => (true, false),
+        TypedPred::AlwaysFalse | TypedPred::IsNull => (false, true),
+        TypedPred::Bool(p) => ord(p, stats, caps, StatValueRef::as_bool),
+        TypedPred::Int8(p) => ord(p, stats, caps, |v| i8::try_from(v.as_i32()?).ok()),
+        TypedPred::Int16(p) => ord(p, stats, caps, |v| i16::try_from(v.as_i32()?).ok()),
+        TypedPred::Int32(p) | TypedPred::Date64FromDays(p) => {
             ord(p, stats, caps, StatValueRef::as_i32)
         }
-        TypedPredicate::Int64(p) => ord(p, stats, caps, StatValueRef::as_i64),
-        TypedPredicate::UInt8(p) => ord(p, stats, caps, |v| u8::try_from(v.as_u32()?).ok()),
-        TypedPredicate::UInt16(p) => ord(p, stats, caps, |v| u16::try_from(v.as_u32()?).ok()),
-        TypedPredicate::UInt32(p) => ord(p, stats, caps, StatValueRef::as_u32),
-        TypedPredicate::UInt64(p) => ord(p, stats, caps, StatValueRef::as_u64),
-        TypedPredicate::Decimal32(p) => ord(p, stats, caps, |v| {
+        TypedPred::Int64(p) => ord(p, stats, caps, StatValueRef::as_i64),
+        TypedPred::UInt8(p) => ord(p, stats, caps, |v| u8::try_from(v.as_u32()?).ok()),
+        TypedPred::UInt16(p) => ord(p, stats, caps, |v| u16::try_from(v.as_u32()?).ok()),
+        TypedPred::UInt32(p) => ord(p, stats, caps, StatValueRef::as_u32),
+        TypedPred::UInt64(p) => ord(p, stats, caps, StatValueRef::as_u64),
+        TypedPred::Decimal32(p) => ord(p, stats, caps, |v| {
             i32::try_from(v.as_decimal()?.to_i128()?).ok()
         }),
-        TypedPredicate::Decimal64(p) => ord(p, stats, caps, |v| {
+        TypedPred::Decimal64(p) => ord(p, stats, caps, |v| {
             i64::try_from(v.as_decimal()?.to_i128()?).ok()
         }),
-        TypedPredicate::Decimal128(p) => ord(p, stats, caps, |v| v.as_decimal()?.to_i128()),
-        TypedPredicate::Decimal256(p) => ord(p, stats, caps, StatValueRef::as_decimal),
-        TypedPredicate::Float16(p) => float(p, stats, caps, StatValueRef::as_f16),
-        TypedPredicate::Float32(p) => float(p, stats, caps, StatValueRef::as_f32),
-        TypedPredicate::Float64(p) => float(p, stats, caps, StatValueRef::as_f64),
-        TypedPredicate::Bytes(p) => eval_bytes_non_null(
+        TypedPred::Decimal128(p) => ord(p, stats, caps, |v| v.as_decimal()?.to_i128()),
+        TypedPred::Decimal256(p) => ord(p, stats, caps, StatValueRef::as_decimal),
+        TypedPred::Float16(p) => float(p, stats, caps, StatValueRef::as_f16),
+        TypedPred::Float32(p) => float(p, stats, caps, StatValueRef::as_f32),
+        TypedPred::Float64(p) => float(p, stats, caps, StatValueRef::as_f64),
+        TypedPred::Bytes(p) => eval_bytes_non_null(
             p,
             stats.min.and_then(StatValueRef::as_bytes),
             stats.max.and_then(StatValueRef::as_bytes),
-            caps.can_prune_stats_order,
-            caps.can_prune_stats_eq,
+            caps.stats_order,
+            caps.stats_eq,
         ),
     }
 }
@@ -361,10 +360,10 @@ fn eval_float_non_null<T: Copy + PartialOrd>(
     max: Option<T>,
     has_nans: bool,
     all_nans: bool,
-    caps: PruningCapabilities,
+    caps: PruneCaps,
 ) -> (bool, bool) {
-    let can_order = caps.can_prune_stats_order;
-    let can_eq = caps.can_prune_stats_eq;
+    let can_order = caps.stats_order;
+    let can_eq = caps.stats_eq;
     // Separate `NaN` behavior from regular (finite/inf) behavior:
     // - Eq / Range / In: NaN ALWAYS fails (`nan_pass = false, nan_fail = has_nans`).
     // - NotEq / NotIn: NaN ALWAYS passes (`nan_pass = has_nans, nan_fail = false`).

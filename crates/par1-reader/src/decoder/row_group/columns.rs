@@ -1,5 +1,6 @@
-//! Lazy column-decoder opening, chunk/sparse-page delivery, deferred skip
-//! flushing, and dense/selective column decoding for [`RowGroupDecoder`].
+//! Column-decoder lifecycle for [`RowGroupDecoder`]: lazy opening from
+//! contiguous or sparse chunks, incremental page delivery, deferred skip
+//! flushing, and dense/selective decoding into [`RowWindow`] slots.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -386,15 +387,14 @@ impl RowGroupDecoder {
         }
         debug_assert_eq!(array.len(), win.sel.selected_count());
         win.columns[col_idx] =
-            Self::filter_selected_column(&self.columns[col_idx], self.dynamic, array);
+            Self::selected_window_column(&self.columns[col_idx], self.dynamic, array);
         Ok(())
     }
 
-    /// Opens every column in `to_decode`, flushes its deferred `pending_skips`,
-    /// Opens columns in `to_decode`, flushes their `pending_skips`, and when
-    /// `plan_nested` is set plans dense nested `BatchBudget` across them
-    /// (splitting `win` on a budget short read). Selective nested outputs skip
-    /// dense planning here because `NestedDecoder::read_selected_ir` skips
+    /// Opens columns in `to_decode`, flushes their deferred `pending_skips`,
+    /// and when `plan_nested` is set plans dense nested `BatchBudget` across
+    /// them (splitting `win` on a budget short read). Selective nested outputs
+    /// skip dense planning here because `NestedDecoder::read_selected_ir` skips
     /// unselected gap pages and plans only surviving runs.
     fn prepare_columns_for_decode(
         &mut self,
@@ -471,7 +471,7 @@ impl RowGroupDecoder {
             if array.len() < want {
                 split_window(win, array.len(), &mut open.pending_windows);
             }
-            win.columns[c] = Self::filter_column(&self.columns[c], self.dynamic, array);
+            win.columns[c] = Self::dense_window_column(&self.columns[c], self.dynamic, array);
         }
 
         Ok(())
@@ -525,7 +525,7 @@ impl RowGroupDecoder {
             return Ok(());
         }
 
-        if win.sel.is_all() && self.active_filters.is_none() {
+        if win.sel.is_all() && self.filter_chain.is_none() {
             let res = self.decode_dense_columns(win, &to_decode);
             self.scratch_to_decode = to_decode;
             return res;

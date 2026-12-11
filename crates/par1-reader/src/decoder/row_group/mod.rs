@@ -28,9 +28,9 @@ use crate::selection::OwnedSelectionCursor;
 use crate::selection::RowSelection;
 use crate::value::ChunkOptions;
 
-pub(super) use types::ActiveFilters;
 #[cfg(test)]
 use types::ColumnDecoder;
+pub(super) use types::FilterChain;
 pub(crate) use types::{
     BoundColumn, BoundLeaf, ChunkBytes, ColumnUsage, FilterBinding, HandoffStats, LeafChunk,
     RowGroupInit, RowWindow, WindowFilterStep,
@@ -91,8 +91,8 @@ pub struct RowGroupDecoder {
     limit_remaining: Option<usize>,
     /// Whether this decoder runs row filters dynamically.
     dynamic: bool,
-    active_filters: Option<ActiveFilters>,
-    /// Per-filter evaluation counters since hand-off, indexed by registration
+    filter_chain: Option<FilterChain>,
+    /// Per-filter runtime counters since hand-off, indexed by registration
     /// order (`0..num_filters`), reported in [`RowGroupReport::filter_metrics`].
     filter_metrics: Vec<FilterMetrics>,
     /// Per-filter scanned row counts aligned with `filter_metrics`.
@@ -102,9 +102,9 @@ pub struct RowGroupDecoder {
     rg_adaptive_stats: Vec<FilterFeedback>,
     /// Last observed `DynamicColumnFilter::generation()` per filter index.
     dynamic_generations: Vec<Option<u64>>,
-    /// Number of filtered windows evaluated in this row group (controls
+    /// Number of filtered windows processed in this row group (controls
     /// periodic reordering cadence under [`FilterOrder::Adaptive`]).
-    windows_evaluated: u64,
+    windows_filtered: u64,
     schema: Arc<IrSchema>,
     estimated_memory_bytes: usize,
     metrics: DecodeMetrics,
@@ -116,7 +116,7 @@ pub struct RowGroupDecoder {
     /// `output_columns..` are filter-only.
     output_columns: usize,
     /// Number of columns actually opened for this RG (`columns.len()` when
-    /// `active_filters.is_some()`, else `output_columns`).
+    /// `filter_chain.is_some()`, else `output_columns`).
     active_columns: usize,
     options: ChunkOptions,
     stage: RowGroupStage,
@@ -158,15 +158,15 @@ pub struct RowGroupDecoder {
 impl RowGroupDecoder {
     /// Creates a row group decoder from a [`RowGroupInit`].
     pub(crate) fn new(init: RowGroupInit) -> Self {
-        let dynamic = init.active_filters.is_some();
+        let dynamic = init.filter_chain.is_some();
         let num_filters = init
-            .active_filters
+            .filter_chain
             .as_ref()
-            .map_or(0, |af| af.compiled.filters().len());
+            .map_or(0, |chain| chain.plan.filters().len());
         let dynamic_generations = init
-            .active_filters
+            .filter_chain
             .as_ref()
-            .map_or_else(Vec::new, |af| af.initial_dynamic_generations.clone());
+            .map_or_else(Vec::new, |chain| chain.initial_dynamic_generations.clone());
         let active_columns = if dynamic {
             init.columns.len()
         } else {
@@ -243,12 +243,12 @@ impl RowGroupDecoder {
             offset_remaining: init.offset_remaining,
             limit_remaining: init.limit_remaining,
             dynamic,
-            active_filters: init.active_filters,
+            filter_chain: init.filter_chain,
             filter_metrics: vec![FilterMetrics::default(); num_filters],
             filter_eval_rows: vec![0; num_filters],
             rg_adaptive_stats: vec![FilterFeedback::default(); num_filters],
             dynamic_generations,
-            windows_evaluated: 0,
+            windows_filtered: 0,
             schema: init.schema,
             estimated_memory_bytes: usize::try_from(chunk_bytes)
                 .unwrap_or(usize::MAX)
@@ -333,7 +333,7 @@ impl RowGroupDecoder {
             batch_bytes: 16 * 1024 * 1024,
             window_rows: batch_size.max(1),
             options: ChunkOptions::default(),
-            active_filters: None,
+            filter_chain: None,
             offset_remaining: 0,
             limit_remaining: None,
             leaf_page_indexes: Vec::new(),
