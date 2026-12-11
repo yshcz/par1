@@ -6,11 +6,10 @@ use par1_ir::column::ColumnData;
 use par1_ir::schema::DataType;
 use par1_ir::{Bitmap, IrColumn};
 
-use super::FlatLeafDecode;
-use super::filter_bytes::PlainEvalMode;
-use super::filter_dict::{DictEvalMode, DictFilterOutcome, RawDictBytesMode};
+use super::filter_dict::RawDictBytesMode;
 use super::filter_fixed::PlainFixedKind;
 use super::page::sparse_page_mismatch;
+use super::{DictFilterMode, FilterMode, FilterStep, FlatLeafDecode};
 use crate::filter::compile::{BytesPred, TypedPredicate};
 use crate::page::{DataHeader, Page, PageMetrics, Pages, SparsePage};
 use crate::selection::WindowSelection;
@@ -18,7 +17,7 @@ use crate::value::dict_filter::DictCacheKey;
 
 /// The reader of a top-level flat leaf read as `Null`: it counts rows, and
 /// decompresses and decodes nothing.
-pub(in super::super) struct NullFlatLeaf {
+pub(super) struct NullFlatLeaf {
     pages: Pages,
     page_rows: usize,
     rows_left: u64,
@@ -27,7 +26,7 @@ pub(in super::super) struct NullFlatLeaf {
 }
 
 impl NullFlatLeaf {
-    pub(in super::super) fn new(pages: Pages, rows: u64) -> Self {
+    pub(super) fn new(pages: Pages, rows: u64) -> Self {
         Self {
             pages,
             page_rows: 0,
@@ -134,46 +133,46 @@ impl FlatLeafDecode for NullFlatLeaf {
         self.advance(n, true)
     }
 
-    fn eval_plain_bytes(
+    fn filter_bytes(
         &mut self,
         _: &WindowSelection,
         _: &BytesPred,
         _: bool,
         _: bool,
-        _: PlainEvalMode,
-    ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
-        Ok(None)
+        _: FilterMode,
+    ) -> Result<FilterStep> {
+        Ok(FilterStep::Fallback)
     }
 
-    fn eval_plain_fixed(
+    fn filter_fixed(
         &mut self,
         _: &WindowSelection,
         _: PlainFixedKind,
         _: &TypedPredicate,
         _: bool,
-        _: PlainEvalMode,
-    ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
-        Ok(None)
+        _: FilterMode,
+    ) -> Result<FilterStep> {
+        Ok(FilterStep::Fallback)
     }
 
-    fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
+    fn filter_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
         let rows = self.advance(n, true)?;
         let mut out = BitBufferBuilder::new(rows);
         out.append_n(rows, keep_nulls);
         Ok(out.finish_bitmap())
     }
 
-    fn eval_dict_filter(
+    fn filter_dict(
         &mut self,
         _sel: &WindowSelection,
-        _mode: DictEvalMode,
+        _mode: DictFilterMode,
         _key: &DictCacheKey,
-        _null_matches: bool,
+        _passes_null: bool,
         _dict_budget_bytes: usize,
         _raw_bytes: Option<(&BytesPred, RawDictBytesMode)>,
-        _eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
-    ) -> Result<DictFilterOutcome> {
-        Ok(DictFilterOutcome::Fallback)
+        _match_dict: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
+    ) -> Result<FilterStep> {
+        Ok(FilterStep::Fallback)
     }
 
     fn rows_left(&self) -> u64 {

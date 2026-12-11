@@ -1,18 +1,14 @@
-//! Dictionary-level predicate evaluation and caching for [`FlatLeaf`].
+//! Dictionary-page mask caching and key-stream filtering for [`FlatLeaf`].
 //!
-//! Splits evaluation into two layers:
-//! - `cache` ([`DictMaskCache`]): evaluates a [`ColumnPredicate`](crate::filter::ColumnPredicate)
-//!   once per dictionary page, caching a key-match mask (`u64` bitset for
-//!   `<= 64` entries, general bitmap otherwise) or a whole-page skip verdict
-//!   when zero dictionary entries match.
-//! - `scan`: evaluates `RLE_DICTIONARY` data pages directly in
-//!   [`PageStage::DictKeysOpened`] without building decoded values—skipping
-//!   whole pages on zero matches, using a zero-unpack 64-bit `BitChunks` fast
-//!   path for 1-bit boolean dictionaries, and fusing bitpack unpack + bounds +
-//!   predicate matching for wider keys. Also supports `FilterAndOutput` by
-//!   gathering only surviving keys in the same pass.
+//! Splits filtering into two layers:
+//! - **Dictionary cache** ([`DictMaskCache`]): matches a [`ColumnPred`](crate::filter::ColumnPredicate)
+//!   or [`ColumnFilter`](crate::filter::IrColumnEvaluator) once per dictionary page,
+//!   caching a packed key-match bitset (`u64` bitset for `<= 64` entries,
+//!   general bitmap otherwise) or bypassing whole pages when zero entries match.
+//! - **Key-stream scan** ([`scan`]): matches `RLE_DICTIONARY` data pages
+//!   directly in [`PageStage::DictKeysOpened`] without building decoded values,
+//!   and supports fused select-gather ([`DictFilterMode::Select`]) in one pass.
 
-mod cache;
 mod raw_bytes;
 mod scan;
 #[cfg(test)]
@@ -27,10 +23,10 @@ use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::{Bitmap, IrColumn};
 use par1_kernel::rle::HybridDecoder;
 
-use super::FlatLeaf;
 use super::page::{
     DictKeysDecoders, PageDecoder, PageStage, decode_page_levels, validate_sparse_location,
 };
+use super::{DictFilterMode, FilterStep, FlatLeaf};
 use crate::filter::compile::BytesPred;
 use crate::page::{DataHeader, PinnedPage};
 use crate::selection::WindowSelection;
@@ -43,7 +39,6 @@ use crate::value::{known, rest};
 use raw_bytes::eval_raw_plain_dict_bytes;
 use scan::{eval_dict_keys, eval_dict_keys_selected};
 
-pub(crate) use cache::{DictEvalMode, DictFilterOutcome};
 pub(crate) use raw_bytes::RawDictBytesMode;
 
 impl FlatLeaf {
@@ -100,7 +95,7 @@ impl FlatLeaf {
     /// dictionaries directly over the raw decompressed page without allocating
     /// an [`IrColumn`] or `ViewDictionary`, falling back to materialized
     /// decoding only when `Utf8Replace` encounters invalid UTF-8.
-    fn get_or_eval_dict_filter(
+    fn get_or_build_dict_mask(
         &mut self,
         key: &DictCacheKey,
         null_matches: bool,
@@ -351,31 +346,31 @@ impl FlatLeaf {
         clippy::too_many_arguments,
         reason = "internal dictionary filter entry point with optional raw byte predicate fast path"
     )]
-    pub(super) fn eval_dict_filter_rows(
+    pub(super) fn filter_dict_rows(
         &mut self,
         sel: &WindowSelection,
-        mode: DictEvalMode,
+        mode: DictFilterMode,
         key: &DictCacheKey,
         null_matches: bool,
         dict_budget_bytes: usize,
         raw_bytes: Option<(&BytesPred, RawDictBytesMode)>,
         eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
-    ) -> Result<DictFilterOutcome> {
-        let mode = if mode == DictEvalMode::Select && !self.values.supports_dict_select() {
-            DictEvalMode::PeekMask
+    ) -> Result<FilterStep> {
+        let mode = if mode == DictFilterMode::Select && !self.values.supports_dict_select() {
+            DictFilterMode::Peek
         } else {
             mode
         };
         let n = sel
             .len()
             .min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
-        let n = if mode == DictEvalMode::Select {
+        let n = if mode == DictFilterMode::Select {
             n.min(self.values.max_rows())
         } else {
             n
         };
         if n == 0 || self.dictionary.filter_disabled {
-            return Ok(DictFilterOutcome::Fallback);
+            return Ok(FilterStep::Fallback);
         }
         let active_rows = sel.selected_count();
         let sel_mask = sel.as_mask_slice().map(|m| m.subslice(0, n));
@@ -389,7 +384,7 @@ impl FlatLeaf {
             if let Some(page) = self.page.as_mut() {
                 if let Some(header) = page.unmaterialized_header() {
                     if !is_dict_encoding(header.encoding) {
-                        return Ok(DictFilterOutcome::Fallback);
+                        return Ok(FilterStep::Fallback);
                     }
                     break;
                 }
@@ -399,13 +394,13 @@ impl FlatLeaf {
                         .dictionary_indices_mut(data.values_mut())
                         .is_none()
                     {
-                        return Ok(DictFilterOutcome::Fallback);
+                        return Ok(FilterStep::Fallback);
                     }
                     break;
                 }
             }
             let Some(header) = self.next_data_page()? else {
-                return Ok(DictFilterOutcome::Fallback);
+                return Ok(FilterStep::Fallback);
             };
             validate_sparse_location(&header, self.cursor_row)?;
             if header.rows == 0 {
@@ -414,12 +409,12 @@ impl FlatLeaf {
             let is_dict = is_dict_encoding(header.encoding);
             self.stashed = Some(header);
             if !is_dict {
-                return Ok(DictFilterOutcome::Fallback);
+                return Ok(FilterStep::Fallback);
             }
             break;
         }
 
-        let Some(cache) = self.get_or_eval_dict_filter(
+        let Some(cache) = self.get_or_build_dict_mask(
             key,
             null_matches,
             active_rows,
@@ -428,7 +423,7 @@ impl FlatLeaf {
             eval,
         )?
         else {
-            return Ok(DictFilterOutcome::Fallback);
+            return Ok(FilterStep::Fallback);
         };
 
         let mut out = BitBufferBuilder::new(n);
@@ -454,7 +449,7 @@ impl FlatLeaf {
                     PageStage::Parsed { .. } | PageStage::LevelsOpened { .. } => {
                         let header = page.unmaterialized_header().expect("checked");
                         let k = (n - done).min(page_rows);
-                        let skip_for_sel = mode == DictEvalMode::FilterOnly
+                        let skip_for_sel = mode == DictFilterMode::Consume
                             && PageExtent::classify(sel_mask, done, k, k == page_rows, false, true)
                                 .is_hole();
                         if can_whole_page_skip(self.max_def > 0, header, &cache) || skip_for_sel {
@@ -472,9 +467,9 @@ impl FlatLeaf {
                             continue;
                         }
                         match mode {
-                            DictEvalMode::SkipOnly => break,
-                            DictEvalMode::PeekMask if done > 0 => break,
-                            DictEvalMode::FilterOnly | DictEvalMode::PeekMask => {
+                            DictFilterMode::PruneOnly => break,
+                            DictFilterMode::Peek if done > 0 => break,
+                            DictFilterMode::Consume | DictFilterMode::Peek => {
                                 let page = self.page.take().expect("checked");
                                 let rows_consumed = page.rows_consumed;
                                 let (PageStage::Parsed { header, .. }
@@ -485,7 +480,7 @@ impl FlatLeaf {
                                 self.load_dict_keys_only(header, rows_consumed)?;
                                 continue;
                             }
-                            DictEvalMode::Select => {
+                            DictFilterMode::Select => {
                                 self.materialize_page()?;
                                 continue;
                             }
@@ -496,8 +491,8 @@ impl FlatLeaf {
                         values_consumed,
                         ..
                     } => match mode {
-                        DictEvalMode::SkipOnly => break,
-                        DictEvalMode::PeekMask => {
+                        DictFilterMode::PruneOnly => break,
+                        DictFilterMode::Peek => {
                             if done > 0 {
                                 break;
                             }
@@ -543,13 +538,13 @@ impl FlatLeaf {
                             }
                             let mask = out.finish_bitmap();
                             debug_assert_eq!(mask.len(), k);
-                            return Ok(DictFilterOutcome::Peeked(mask));
+                            return Ok(FilterStep::Peeked(mask));
                         }
-                        DictEvalMode::Select => {
+                        DictFilterMode::Select => {
                             self.materialize_page()?;
                             continue;
                         }
-                        DictEvalMode::FilterOnly => {
+                        DictFilterMode::Consume => {
                             let k = (n - done).min(page_rows);
                             let demand = PageExtent::classify(
                                 sel_mask,
@@ -630,13 +625,13 @@ impl FlatLeaf {
                             .values
                             .dictionary_indices_mut(data.values_mut())
                             .is_some();
-                        if !is_dict_page || mode == DictEvalMode::SkipOnly {
+                        if !is_dict_page || mode == DictFilterMode::PruneOnly {
                             break;
                         }
                         self.flush_deferred_value_skips()?;
                         match mode {
-                            DictEvalMode::SkipOnly => unreachable!(),
-                            DictEvalMode::PeekMask => {
+                            DictFilterMode::PruneOnly => unreachable!(),
+                            DictFilterMode::Peek => {
                                 if done > 0 {
                                     break;
                                 }
@@ -700,9 +695,9 @@ impl FlatLeaf {
                                 }
                                 let mask = out.finish_bitmap();
                                 debug_assert_eq!(mask.len(), k);
-                                return Ok(DictFilterOutcome::Peeked(mask));
+                                return Ok(FilterStep::Peeked(mask));
                             }
-                            DictEvalMode::FilterOnly => {
+                            DictFilterMode::Consume => {
                                 let k = (n - done).min(page_rows);
                                 let demand = PageExtent::classify(
                                     sel_mask,
@@ -780,7 +775,7 @@ impl FlatLeaf {
                                 self.cursor_row += k as u64;
                                 self.retire_page_if_empty()?;
                             }
-                            DictEvalMode::Select => {
+                            DictFilterMode::Select => {
                                 let k = (n - done).min(page_rows);
                                 let handled = {
                                     let Self {
@@ -847,7 +842,7 @@ impl FlatLeaf {
                 }
                 continue;
             }
-            if mode == DictEvalMode::FilterOnly {
+            if mode == DictFilterMode::Consume {
                 let k = header.rows.min(n - done);
                 let demand = PageExtent::classify(sel_mask, done, k, k == header.rows, false, true);
                 if demand.is_hole() {
@@ -866,38 +861,41 @@ impl FlatLeaf {
                 }
             }
             match mode {
-                DictEvalMode::SkipOnly => {
+                DictFilterMode::PruneOnly => {
                     self.stashed = Some(header);
                     break;
                 }
-                DictEvalMode::FilterOnly => {
+                DictFilterMode::Consume => {
                     self.load_dict_keys_only(header, 0)?;
                 }
-                DictEvalMode::PeekMask => {
+                DictFilterMode::Peek => {
                     if done > 0 {
                         self.stashed = Some(header);
                         break;
                     }
                     self.load_dict_keys_only(header, 0)?;
                 }
-                DictEvalMode::Select => {
+                DictFilterMode::Select => {
                     self.load(&header)?;
                 }
             }
         }
 
         if done == 0 {
-            return Ok(DictFilterOutcome::Fallback);
+            return Ok(FilterStep::Fallback);
         }
         self.rows_left -= done as u64;
         let mask = out.finish_bitmap();
         debug_assert_eq!(mask.len(), done);
-        if mode == DictEvalMode::Select {
+        if mode == DictFilterMode::Select {
             let (len, nulls) = self.batch.take_ir();
             debug_assert_eq!(len, mask.count_set());
             let array = self.values.finish_ir(len, nulls)?;
-            return Ok(DictFilterOutcome::Selected { array, mask });
+            return Ok(FilterStep::Selected {
+                values: array,
+                mask,
+            });
         }
-        Ok(DictFilterOutcome::Evaluated(mask))
+        Ok(FilterStep::Consumed(mask))
     }
 }

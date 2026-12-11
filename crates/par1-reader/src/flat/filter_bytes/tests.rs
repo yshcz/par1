@@ -5,8 +5,7 @@ use par1_format::types::Encoding;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::{Bitmap, IrColumn};
 
-use super::super::FlatLeaf;
-use super::PlainEvalMode;
+use super::super::{FilterMode, FilterStep, FlatLeaf};
 use super::pred::match_bytes_pred;
 use super::scan::{eval_plain_chunked, walk_plain};
 use super::sink::{ChunkViewSink, plain_view};
@@ -17,6 +16,24 @@ use crate::selection::WindowSelection;
 use crate::value::Batch;
 use crate::value::bytes::Views;
 use crate::value::bytes::plain_source::SliceSource;
+
+impl FlatLeaf {
+    fn test_filter_bytes(
+        &mut self,
+        sel: &WindowSelection,
+        pred: &BytesPred,
+        null_allowed: bool,
+        utf8: bool,
+        mode: FilterMode,
+    ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
+        match self.filter_bytes_rows(sel, pred, null_allowed, utf8, mode)? {
+            FilterStep::Consumed(mask) => Ok(Some((mask, None))),
+            FilterStep::Selected { mask, values } => Ok(Some((mask, Some(values)))),
+            FilterStep::Fallback => Ok(None),
+            FilterStep::Peeked(_) => unreachable!("PLAIN bytes never peeks"),
+        }
+    }
+}
 
 fn page(values: &[Option<&[u8]>]) -> (Vec<u8>, Vec<u8>) {
     let mut data = Vec::new();
@@ -363,12 +380,12 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
         let mut all_strings = Vec::new();
         for _ in 0..3 {
             let (m, col) = leaf
-                .eval_plain_bytes_rows(
+                .test_filter_bytes(
                     &WindowSelection::All(3000),
                     &contains_google,
                     false,
                     true,
-                    PlainEvalMode::Select,
+                    FilterMode::Select,
                 )
                 .unwrap()
                 .unwrap();
@@ -409,12 +426,12 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
         );
         let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
         let (m, col) = leaf
-            .eval_plain_bytes_rows(
+            .test_filter_bytes(
                 &narrow_sel,
                 &contains_google,
                 false,
                 true,
-                PlainEvalMode::Select,
+                FilterMode::Select,
             )
             .unwrap()
             .unwrap();
@@ -447,12 +464,12 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
         );
         let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
         let (m, col) = leaf
-            .eval_plain_bytes_rows(
+            .test_filter_bytes(
                 &narrow_sel,
                 &not_contains_google,
                 false,
                 true,
-                PlainEvalMode::Select,
+                FilterMode::Select,
             )
             .unwrap()
             .unwrap();
@@ -486,12 +503,12 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
         while sp_mask.len() < sp_rows {
             let step = (sp_rows - sp_mask.len()).min(8192);
             let (m, col) = leaf
-                .eval_plain_bytes_rows(
+                .test_filter_bytes(
                     &WindowSelection::All(step),
                     &not_empty,
                     false,
                     true,
-                    PlainEvalMode::Select,
+                    FilterMode::Select,
                 )
                 .unwrap()
                 .unwrap();
@@ -514,22 +531,22 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
         );
         let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
         let (m0, c0) = leaf
-            .eval_plain_bytes_rows(
+            .test_filter_bytes(
                 &WindowSelection::All(6000),
                 &not_empty,
                 false,
                 true,
-                PlainEvalMode::Select,
+                FilterMode::Select,
             )
             .unwrap()
             .unwrap();
         let (m1, c1) = leaf
-            .eval_plain_bytes_rows(
+            .test_filter_bytes(
                 &WindowSelection::All(rows - 6000),
                 &not_empty,
                 false,
                 true,
-                PlainEvalMode::Select,
+                FilterMode::Select,
             )
             .unwrap()
             .unwrap();
@@ -573,12 +590,12 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
         );
         let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
         let (m, _) = leaf
-            .eval_plain_bytes_rows(
+            .test_filter_bytes(
                 &WindowSelection::All(1000),
                 &contains_google,
                 false,
                 true,
-                PlainEvalMode::Consume,
+                FilterMode::Consume,
             )
             .unwrap()
             .unwrap();
@@ -794,12 +811,12 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
             while got_mask.len() < rows {
                 let step = (rows - got_mask.len()).min(1_800);
                 let (m, col) = leaf
-                    .eval_plain_bytes_rows(
+                    .test_filter_bytes(
                         &WindowSelection::All(step),
                         &contains_google,
                         true,
                         true,
-                        PlainEvalMode::Select,
+                        FilterMode::Select,
                     )
                     .unwrap()
                     .unwrap();
@@ -830,12 +847,12 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
             );
             let mut leaf = FlatLeaf::new(pages, rows as u64, 1, Views::new(true));
             let (m0, _) = leaf
-                .eval_plain_bytes_rows(
+                .test_filter_bytes(
                     &WindowSelection::All(600),
                     &contains_google,
                     false,
                     true,
-                    PlainEvalMode::Consume,
+                    FilterMode::Consume,
                 )
                 .unwrap()
                 .unwrap();
@@ -845,7 +862,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
                 .collect();
             assert_eq!(bits(&m0), exp0);
             // `eval_nulls` accumulates `deferred_value_skips > 0` on PageStage::Decompressing.
-            let nulls_m = leaf.eval_nulls_rows(500, false).unwrap();
+            let nulls_m = leaf.filter_nulls_rows(500, false).unwrap();
             assert_eq!(bits(&nulls_m), valid[600..1100]);
             // `materialize_page` via `read_rows` must flush deferred skips accurately.
             let rest = leaf.read_rows(rows - 1100).unwrap();
@@ -862,12 +879,12 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
             );
             let mut leaf = FlatLeaf::new(pages, rows as u64, 1, Views::new(true));
             let _ = leaf
-                .eval_plain_bytes_rows(
+                .test_filter_bytes(
                     &WindowSelection::All(400),
                     &contains_google,
                     false,
                     true,
-                    PlainEvalMode::Consume,
+                    FilterMode::Consume,
                 )
                 .unwrap()
                 .unwrap();
@@ -942,12 +959,12 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
         );
         let mut leaf = FlatLeaf::new(pages, n_rows as u64, 0, Views::new(true));
         let err = leaf
-            .eval_plain_bytes_rows(
+            .test_filter_bytes(
                 &WindowSelection::All(n_rows),
                 &contains_google,
                 false,
                 true,
-                PlainEvalMode::Select,
+                FilterMode::Select,
             )
             .unwrap_err();
         match err {
@@ -959,7 +976,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
         }
     }
 
-    // E. `PlainEvalMode::Select` on an uncompressed page compacts sparse
+    // E. `FilterMode::Select` on an uncompressed page compacts sparse
     //    adaptive chunks via `finish_selected_ir` instead of pinning the whole page.
     let mut uncomp_raw = Vec::new();
     let uncomp_rows = 4_000usize;
@@ -998,12 +1015,12 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
     );
     let mut leaf = FlatLeaf::new(pages, uncomp_rows as u64, 0, Views::new(true));
     let (m, col) = leaf
-        .eval_plain_bytes_rows(
+        .test_filter_bytes(
             &WindowSelection::All(uncomp_rows),
             &contains_google,
             false,
             true,
-            PlainEvalMode::Select,
+            FilterMode::Select,
         )
         .unwrap()
         .unwrap();
@@ -1098,32 +1115,32 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
     );
     let mut leaf = FlatLeaf::new(pages, dense_rows as u64, 0, Views::new(true));
     let (_, c0) = leaf
-        .eval_plain_bytes_rows(
+        .test_filter_bytes(
             &WindowSelection::All(3_000),
             &not_empty,
             false,
             true,
-            PlainEvalMode::Select,
+            FilterMode::Select,
         )
         .unwrap()
         .unwrap();
     let (_, c1) = leaf
-        .eval_plain_bytes_rows(
+        .test_filter_bytes(
             &WindowSelection::All(8_192),
             &not_empty,
             false,
             true,
-            PlainEvalMode::Select,
+            FilterMode::Select,
         )
         .unwrap()
         .unwrap();
     let (_, c2) = leaf
-        .eval_plain_bytes_rows(
+        .test_filter_bytes(
             &WindowSelection::All(dense_rows - 11_192),
             &not_empty,
             false,
             true,
-            PlainEvalMode::Select,
+            FilterMode::Select,
         )
         .unwrap()
         .unwrap();
@@ -1145,12 +1162,12 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
     );
     let mut tiny_leaf = FlatLeaf::new(tiny_pages, dense_rows as u64, 0, Views::new(true));
     let (_, tiny_col) = tiny_leaf
-        .eval_plain_bytes_rows(
+        .test_filter_bytes(
             &WindowSelection::All(64),
             &not_empty,
             false,
             true,
-            PlainEvalMode::Select,
+            FilterMode::Select,
         )
         .unwrap()
         .unwrap();
@@ -1185,22 +1202,22 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
         let mut leaf = FlatLeaf::new(pages, sp_rows as u64, 0, Views::new(true));
         let first = sp_rows / 2;
         let (_, s0) = leaf
-            .eval_plain_bytes_rows(
+            .test_filter_bytes(
                 &WindowSelection::All(first),
                 &not_empty,
                 false,
                 true,
-                PlainEvalMode::Select,
+                FilterMode::Select,
             )
             .unwrap()
             .unwrap();
         let (_, s1) = leaf
-            .eval_plain_bytes_rows(
+            .test_filter_bytes(
                 &WindowSelection::All(sp_rows - first),
                 &not_empty,
                 false,
                 true,
-                PlainEvalMode::Select,
+                FilterMode::Select,
             )
             .unwrap()
             .unwrap();
@@ -1227,22 +1244,22 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
     let pages = Pages::new(adap_chunk, 0, adap_rows as u64, None, 4 << 20, false);
     let mut leaf = FlatLeaf::new(pages, adap_rows as u64, 0, Views::new(true));
     let (_, a0) = leaf
-        .eval_plain_bytes_rows(
+        .test_filter_bytes(
             &WindowSelection::All(3_000),
             &not_contains_google,
             false,
             true,
-            PlainEvalMode::Select,
+            FilterMode::Select,
         )
         .unwrap()
         .unwrap();
     let (_, a1) = leaf
-        .eval_plain_bytes_rows(
+        .test_filter_bytes(
             &WindowSelection::All(3_000),
             &not_contains_google,
             false,
             true,
-            PlainEvalMode::Select,
+            FilterMode::Select,
         )
         .unwrap()
         .unwrap();
@@ -1269,12 +1286,12 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
     let pages = Pages::new(cl_chunk, 0, cl_rows as u64, None, 4 << 20, false);
     let mut leaf = FlatLeaf::new(pages, cl_rows as u64, 0, Views::new(true));
     let (cl_m, cl_col) = leaf
-        .eval_plain_bytes_rows(
+        .test_filter_bytes(
             &WindowSelection::All(cl_rows),
             &contains_google,
             false,
             true,
-            PlainEvalMode::Select,
+            FilterMode::Select,
         )
         .unwrap()
         .unwrap();
@@ -1311,12 +1328,12 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
     );
     let mut leaf = FlatLeaf::new(pages, sp_uncomp_rows as u64, 0, Views::new(true));
     let (sp_m, sp_col) = leaf
-        .eval_plain_bytes_rows(
+        .test_filter_bytes(
             &WindowSelection::All(sp_uncomp_rows),
             &not_empty,
             false,
             true,
-            PlainEvalMode::Select,
+            FilterMode::Select,
         )
         .unwrap()
         .unwrap();
@@ -1495,12 +1512,12 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                 );
                 let mut leaf = FlatLeaf::new(pages, rows as u64, u8::from(v2), Views::new(true));
                 let (m, _) = leaf
-                    .eval_plain_bytes_rows(
+                    .test_filter_bytes(
                         &WindowSelection::All(rows),
                         pred,
                         false,
                         true,
-                        PlainEvalMode::Select,
+                        FilterMode::Select,
                     )
                     .unwrap()
                     .unwrap();
@@ -1560,15 +1577,15 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                     let mut leaf =
                         FlatLeaf::new(pages, rows as u64, u8::from(v2), Views::new(true));
                     assert!(
-                        leaf.eval_plain_bytes_rows(
+                        leaf.test_filter_bytes(
                             &WindowSelection::All(rows),
                             pred,
                             false,
                             true,
-                            PlainEvalMode::Consume,
+                            FilterMode::Consume,
                         )
                         .is_err(),
-                        "{codec:?} v2={v2} {name} eval_plain_bytes_rows must reject invalid UTF-8"
+                        "{codec:?} v2={v2} {name} filter_bytes_rows must reject invalid UTF-8"
                     );
                 }
 

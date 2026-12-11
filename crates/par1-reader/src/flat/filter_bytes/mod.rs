@@ -1,6 +1,6 @@
-//! Page-wide raw-buffer byte-array predicate evaluation on `PLAIN` pages.
+//! Page-wide raw-buffer byte-array predicate offload on `PLAIN` pages.
 //!
-//! Evaluates [`BytesPred`] directly over materialized or streamed `PLAIN` page
+//! Matches [`BytesPred`] directly over materialized or streamed `PLAIN` page
 //! bytes via [`PlainSource`](crate::value::bytes::plain_source::PlainSource)
 //! without constructing views or offset arrays for rejected rows:
 //! - `= ''` / `<> ''` on dense windows uses a 16-byte all-zero fast path and
@@ -12,7 +12,7 @@
 //!   without decompression, skip unselected gaps without UTF-8 or predicate
 //!   work, stage scattered UTF-8 checks across gaps via `StagedUtf8`,
 //!   truncate dead page tails via [`PageExtent`], and defer trailing skips.
-//! - In [`PlainEvalMode::Select`], dense surviving pages stay zero-copy via
+//! - In [`FilterMode::Select`], dense surviving pages stay zero-copy via
 //!   `Views::page_views`, while sparse passing chunks direct-pack long
 //!   (`> 12B`) surviving strings into a pooled arena.
 
@@ -25,46 +25,34 @@ mod tests;
 
 use par1_format::errors::Result;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::{Bitmap, IrColumn};
 
 use super::page::{PageDecoder, PageStage};
-use super::{FlatLeaf, decide_buf_mode, estimate_pinned_bytes};
+use super::{FilterMode, FilterStep, FlatLeaf};
 use crate::filter::compile::BytesPred;
 use crate::selection::WindowSelection;
 use crate::value::bytes::plain_source::{SliceSource, StreamSource};
 use crate::value::bytes::{ViewRetentionBudget, page_supply, skip_plain_bytes_streamed};
-use crate::value::extent::{ExtentMask, PageExtent};
+use crate::value::extent::{ExtentMask, PageExtent, decide_buf_mode, estimate_pinned_bytes};
 use crate::value::{BufMode, PageCtl, reserve};
-use plan::{PlainEvalPlan, plan_plain_eval};
+use plan::{PlainPagePlan, plan_plain_page};
 use pred::{empty_comparison, is_dense_survival_pred, is_plain, keep_not_empty_zero_copy};
 use scan::{eval_plain_chunked, eval_plain_selected_mask, walk_plain};
 use sink::{ChunkViewSink, plain_view};
 
-/// What [`FlatLeaf::eval_plain_bytes_rows`] makes of the rows it evaluates,
-/// which it consumes either way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PlainEvalMode {
-    /// Only the mask, as for a column only filtered.
-    Consume,
-    /// The mask and the views of the rows that pass, for a column read as
-    /// views that is also output.
-    Select,
-}
-
-/// Immutable per-call predicate configuration passed across page evaluators.
+/// Immutable per-call predicate control block passed across page matchers.
 #[derive(Clone, Copy)]
-pub(super) struct PlainEvalConfig<'a> {
+pub(super) struct PlainFilterCtl<'a> {
     pub(super) pred: &'a BytesPred,
     pub(super) null_allowed: bool,
     pub(super) utf8: bool,
-    pub(super) mode: PlainEvalMode,
+    pub(super) mode: FilterMode,
     pub(super) want_empty: Option<bool>,
     pub(super) dense_survival: bool,
 }
 
-impl<'a> PlainEvalConfig<'a> {
+impl<'a> PlainFilterCtl<'a> {
     #[inline]
-    fn new(pred: &'a BytesPred, null_allowed: bool, utf8: bool, mode: PlainEvalMode) -> Self {
+    fn new(pred: &'a BytesPred, null_allowed: bool, utf8: bool, mode: FilterMode) -> Self {
         let want_empty = empty_comparison(pred);
         let dense_survival = is_dense_survival_pred(pred, want_empty);
         Self {
@@ -79,7 +67,7 @@ impl<'a> PlainEvalConfig<'a> {
 
     #[inline]
     fn select(self) -> bool {
-        self.mode == PlainEvalMode::Select
+        self.mode == FilterMode::Select
     }
 }
 
@@ -89,7 +77,7 @@ impl FlatLeaf {
     fn eval_stream_page(
         &mut self,
         demand: PageExtent<'_>,
-        cfg: PlainEvalConfig<'_>,
+        cfg: PlainFilterCtl<'_>,
         out: &mut BitBufferBuilder,
         hits: &mut Vec<usize>,
     ) -> Result<()> {
@@ -280,7 +268,7 @@ impl FlatLeaf {
     fn eval_loaded_page(
         &mut self,
         demand: PageExtent<'_>,
-        cfg: PlainEvalConfig<'_>,
+        cfg: PlainFilterCtl<'_>,
         out: &mut BitBufferBuilder,
         hits: &mut Vec<usize>,
     ) -> Result<bool> {
@@ -583,48 +571,44 @@ impl FlatLeaf {
         Ok(true)
     }
 
-    /// Evaluates a byte-array predicate `pred` on the active rows of `sel`
-    /// while their pages are `PLAIN`, consuming the evaluated prefix.
+    /// Matches a byte-array predicate `pred` on active rows of `sel` while
+    /// their pages are `PLAIN`, consuming the matched prefix.
     ///
-    /// Returns `None`, having read no row, when the next page is not `PLAIN`
-    /// (or, for [`PlainEvalMode::Select`], the column is not read as views);
-    /// otherwise returns `(mask, array)` where `mask.len() <= sel.len()` is in
-    /// full-window coordinates (with unselected rows cleared to `false`) and,
-    /// in [`PlainEvalMode::Select`], `array` holds exactly the `mask.count_set()`
-    /// passing rows.
-    pub(super) fn eval_plain_bytes_rows(
+    /// Returns [`FilterStep::Fallback`] (consuming zero rows) when the next
+    /// page is not `PLAIN` (or, for [`FilterMode::Select`], the column is not
+    /// read as views).
+    pub(super) fn filter_bytes_rows(
         &mut self,
         sel: &WindowSelection,
         pred: &BytesPred,
         null_allowed: bool,
         utf8: bool,
-        mode: PlainEvalMode,
-    ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
-        let cfg = PlainEvalConfig::new(pred, null_allowed, utf8, mode);
+        mode: FilterMode,
+    ) -> Result<FilterStep> {
+        let cfg = PlainFilterCtl::new(pred, null_allowed, utf8, mode);
         if cfg.select() && self.values.as_views().is_none() {
-            return Ok(None);
+            return Ok(FilterStep::Fallback);
         }
         debug_assert_eq!(self.batch.len(), 0, "no read in progress");
         let n = sel
             .len()
             .min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
         if n == 0 {
-            return Ok(None);
+            return Ok(FilterStep::Fallback);
         }
         if sel.is_empty() {
             let skipped = self.skip_rows_deferred(n)?;
             if skipped == 0 {
-                return Ok(None);
+                return Ok(FilterStep::Fallback);
             }
             let mut out = BitBufferBuilder::new(skipped);
             out.append_n(skipped, false);
             let mask = out.finish_bitmap();
-            let array = if cfg.select() {
-                Some(self.values.finish_ir(0, None)?)
-            } else {
-                None
-            };
-            return Ok(Some((mask, array)));
+            if cfg.select() {
+                let values = self.values.finish_ir(0, None)?;
+                return Ok(FilterStep::Selected { mask, values });
+            }
+            return Ok(FilterStep::Consumed(mask));
         }
 
         let sel_mask = sel.as_mask_slice().map(|m| m.subslice(0, n));
@@ -677,7 +661,7 @@ impl FlatLeaf {
                         .values
                         .as_views()
                         .map_or_else(ViewRetentionBudget::default, |v| v.retention_budget());
-                    let plan = plan_plain_eval(
+                    let plan = plan_plain_page(
                         &deferred_header,
                         &demand,
                         self.pages.supports_streaming(&deferred_header.body),
@@ -685,7 +669,7 @@ impl FlatLeaf {
                         cfg,
                         budget,
                     );
-                    if plan == PlainEvalPlan::StreamDirectPack
+                    if plan == PlainPagePlan::StreamDirectPack
                         && self.open_plain_stream_at(deferred_header, rows_consumed)?
                     {
                         continue;
@@ -736,7 +720,7 @@ impl FlatLeaf {
                     .values
                     .as_views()
                     .map_or_else(ViewRetentionBudget::default, |v| v.retention_budget());
-                let plan = plan_plain_eval(
+                let plan = plan_plain_page(
                     &header,
                     &demand,
                     self.pages.supports_streaming(&header.body),
@@ -744,7 +728,7 @@ impl FlatLeaf {
                     cfg,
                     budget,
                 );
-                if plan == PlainEvalPlan::StreamDirectPack
+                if plan == PlainPagePlan::StreamDirectPack
                     && self.open_plain_stream(header.clone())?
                 {
                     continue;
@@ -783,17 +767,16 @@ impl FlatLeaf {
         }
 
         if done == 0 {
-            return Ok(None);
+            return Ok(FilterStep::Fallback);
         }
         let mask = out.finish_bitmap();
         debug_assert_eq!(mask.len(), done);
-        let array = if cfg.select() {
+        if cfg.select() {
             let (len, nulls) = self.batch.take_ir();
             debug_assert_eq!(len, mask.count_set());
-            Some(self.values.finish_selected_ir(len, nulls)?)
-        } else {
-            None
-        };
-        Ok(Some((mask, array)))
+            let values = self.values.finish_selected_ir(len, nulls)?;
+            return Ok(FilterStep::Selected { mask, values });
+        }
+        Ok(FilterStep::Consumed(mask))
     }
 }

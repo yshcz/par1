@@ -1,21 +1,21 @@
-//! Top-level (non-repeated) leaf column reader ([`FlatLeaf`]).
+//! Top-level (non-repeated) leaf column reader ([`FlatLeafDecoder`] /
+//! [`FlatLeaf`]).
 //!
-//! Orchestrates the page lifecycle, definition-level decoding, and pushdown
-//! dispatch for any flat column, generic over the [`ValueDecoder`] that writes
-//! values directly into the output batch's buffers.
+//! Orchestrates the page lifecycle, definition-level decoding, and page-level
+//! filter offload for any flat column, generic over the [`ValueDecoder`] that
+//! writes values straight into the output batch's buffers.
 //!
-//! Each active data page moves lazily through [`PageStage`] (`Parsed` →
-//! `Decompressing` | `DictKeysOpened` | `Materialized`), allowing the driver
-//! to skip unopened pages, evaluate predicates before full decoding, and route
-//! work to specialized submodules:
-//! - `filter_dict`: dictionary-level predicate caching and key-stream filtering.
-//! - `filter_bytes` / `filter_fixed`: raw-buffer predicate evaluation on
+//! Each active data page moves monotonically through [`PageStage`] (`Parsed` →
+//! `LevelsOpened` | `Decompressing` | `DictKeysOpened` | `Materialized`),
+//! letting the driver skip unopened pages, offload predicates before full value
+//! decoding, and route work to specialized submodules:
+//! - [`filter_null`]: definition-level-only `IsNull` / `IsNotNull` scans.
+//! - [`filter_dict`]: dictionary-page mask caching and key-stream filtering.
+//! - [`filter_bytes`] / [`filter_fixed`]: raw-buffer predicate matching on
 //!   `PLAIN` byte-array and fixed-width pages.
-//! - `filter_null` / `null_leaf`: definition-level-only `IS [NOT] NULL` scans
-//!   and all-null leaf fast paths.
-//! - `select`: bitmask-driven selective row materialization.
+//! - [`null_leaf`]: zero-decompression fast path for `Null`-typed leaves.
+//! - [`select`]: bitmask-driven selective row materialization.
 
-pub(super) use crate::value::extent::{decide_buf_mode, estimate_pinned_bytes};
 mod filter_bytes;
 mod filter_dict;
 mod filter_fixed;
@@ -26,14 +26,9 @@ mod select;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use filter_bytes::PlainEvalMode;
-pub(crate) use filter_dict::{DictEvalMode, DictFilterOutcome, RawDictBytesMode};
+pub(crate) use filter_dict::RawDictBytesMode;
 pub(crate) use filter_fixed::PlainFixedKind;
-pub(super) use null_leaf::NullFlatLeaf;
 
-use crate::value::{
-    ChunkMeta, ChunkOptions, Utf8Mode, build_decoder, open_pages, open_sparse_pages,
-};
 #[cfg(test)]
 use arrow_array::ArrayRef;
 #[cfg(test)]
@@ -52,13 +47,86 @@ use crate::page::{DataHeader, PageBuffer, PageMetrics, Pages, PinnedPage, Sparse
 use crate::selection::WindowSelection;
 use crate::value::bytes::ViewRetentionBudget;
 use crate::value::dict_filter::DictCacheKey;
+use crate::value::extent::{decide_buf_mode, estimate_pinned_bytes};
 use crate::value::{
-    Batch, BufMode, Dictionary, DynValueDecoder, MAX_RESERVE, PageCtl, Slots, next_data_page, rest,
+    Batch, BufMode, ChunkMeta, ChunkOptions, Dictionary, DynValueDecoder, MAX_RESERVE, PageCtl,
+    Slots, Utf8Mode, build_decoder, next_data_page, open_pages, open_sparse_pages, rest,
 };
+use null_leaf::NullFlatLeaf;
 use page::{
     DataDecoders, DataPage, PageDecoder, PageStage, decode_page_levels,
     extract_owned_stream_levels, validate_sparse_location,
 };
+
+/// How a page-level `PLAIN` filter handles passing values (the page cursor
+/// always advances across the filtered prefix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilterMode {
+    /// Emit only the pass bitmap (exclusive filter-only column).
+    Consume,
+    /// Emit both the pass bitmap and the compacted values of passing rows.
+    Select,
+}
+
+/// How a dictionary-page filter interacts with value decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DictFilterMode {
+    /// Bypass whole zero-match dictionary pages without decompressing; fall
+    /// back to row-level decoding if any entry (or NULL) can match.
+    PruneOnly,
+    /// Match keys directly without materializing values (exclusive filter-only).
+    Consume,
+    /// Bypass whole zero-match pages; on matching pages match cloned cursors
+    /// and return [`FilterStep::Peeked`] without advancing the column cursor.
+    Peek,
+    /// Bypass whole zero-match pages; on matching pages match keys and gather
+    /// only passing values in one pass ([`FilterStep::Selected`]), downgrading
+    /// to [`Self::Peek`] when the decoder lacks fused selection.
+    Select,
+}
+
+/// Outcome of one page-level filter offload attempt on a flat leaf.
+///
+/// Mirrors [`MaskedStep`](crate::value::MaskedStep): each variant states both
+/// the resulting pass mask and how the decoder's cursor moved.
+pub(crate) enum FilterStep {
+    /// Consumed `mask.len()` rows (cursor advanced) without materializing values.
+    Consumed(Bitmap),
+    /// Matched `mask.len()` rows without advancing the cursor or building
+    /// values; caller leaves the column undecoded for later selective gather.
+    Peeked(Bitmap),
+    /// Consumed `mask.len()` rows (cursor advanced) and materialized only the
+    /// passing rows into `values` in the same pass.
+    Selected { mask: Bitmap, values: IrColumn },
+    /// Offload did not apply (zero rows consumed); caller falls back to
+    /// decoding and host-side [`crate::filter::eval`].
+    Fallback,
+}
+
+/// Dictionary-cache offload parameters shared by [`PredFilterCtl`] and
+/// [`FlatLeafDecoder::filter_dict_hook`].
+pub(crate) struct DictFilterCtl<'a> {
+    pub(crate) mode: DictFilterMode,
+    pub(crate) key: &'a DictCacheKey,
+    pub(crate) budget_bytes: usize,
+}
+
+/// Control block for offloading a compiled single-column predicate onto a
+/// [`FlatLeafDecoder`].
+pub(crate) struct PredFilterCtl<'a> {
+    /// Active window selection.
+    pub(crate) sel: &'a WindowSelection,
+    /// Compiled predicate to match.
+    pub(crate) pred: &'a TypedPredicate,
+    /// Whether logically NULL rows pass.
+    pub(crate) null_allowed: bool,
+    /// Whether this column is an exclusive filter-only leaf (no output or later
+    /// filter needs its values).
+    pub(crate) exclusive_filter_only: bool,
+    /// Optional dictionary-cache offload parameters (`None` disables dictionary
+    /// offload, e.g. for dynamic filters or when dictionary pruning is off).
+    pub(crate) dict: Option<DictFilterCtl<'a>>,
+}
 
 /// The operations of a top-level flat leaf column reader, whatever its
 /// [`ValueDecoder`].
@@ -79,53 +147,50 @@ pub(crate) trait FlatLeafDecode: Send {
     fn skip_deferred(&mut self, n: usize) -> Result<usize> {
         self.skip(n)
     }
-    /// Evaluates `IsNull` (`keep_nulls = true`) or `IsNotNull`
+    /// Matches `IsNull` (`keep_nulls = true`) or `IsNotNull`
     /// (`keep_nulls = false`) on the next `n` rows without decoding values,
     /// advancing the cursor by the returned mask's length.
-    fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap>;
-    /// Evaluates a predicate over the chunk's dictionary page on the next
-    /// dictionary-encoded rows (up to `n`).
+    fn filter_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap>;
+    /// Attempts dictionary-page mask filtering on the next dictionary-encoded
+    /// rows of `sel`.
     #[expect(
         clippy::too_many_arguments,
         reason = "internal trait method carrying optional raw byte-predicate fast path"
     )]
-    fn eval_dict_filter(
+    fn filter_dict(
         &mut self,
         sel: &WindowSelection,
-        mode: DictEvalMode,
+        mode: DictFilterMode,
         key: &DictCacheKey,
-        null_matches: bool,
+        passes_null: bool,
         dict_budget_bytes: usize,
         raw_bytes: Option<(&BytesPred, RawDictBytesMode)>,
-        eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
-    ) -> Result<DictFilterOutcome>;
-    /// Evaluates `pred` on the active rows of `sel` while their pages are
-    /// `PLAIN` byte arrays, checking strings for UTF-8 with `utf8`, and
-    /// consumes the evaluated prefix; returns `None`, having read no row, if
-    /// the next page is not `PLAIN`. With [`PlainEvalMode::Select`], also
-    /// returns the view column of the rows that pass.
-    fn eval_plain_bytes(
+        match_dict: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
+    ) -> Result<FilterStep>;
+    /// Matches `pred` on the active rows of `sel` directly over `PLAIN`
+    /// byte-array pages, checking strings for UTF-8 with `utf8`, and consumes
+    /// the matched prefix; returns [`FilterStep::Fallback`] (consuming zero
+    /// rows) when the next page is not `PLAIN`.
+    fn filter_bytes(
         &mut self,
         sel: &WindowSelection,
         pred: &BytesPred,
         null_allowed: bool,
         utf8: bool,
-        mode: PlainEvalMode,
-    ) -> Result<Option<(Bitmap, Option<IrColumn>)>>;
-    /// Evaluates a primitive `pred` on the active rows of `sel` while their
-    /// pages are `PLAIN` fixed-width values of `kind`, consuming the evaluated
-    /// prefix; returns `None`, having read no row, if the next page is not
-    /// `PLAIN` or the predicate/kind pair is unsupported. With
-    /// [`PlainEvalMode::Select`], also returns the compacted column of passing
-    /// rows.
-    fn eval_plain_fixed(
+        mode: FilterMode,
+    ) -> Result<FilterStep>;
+    /// Matches a primitive `pred` on the active rows of `sel` directly over
+    /// `PLAIN` fixed-width pages of `kind`, consuming the matched prefix;
+    /// returns [`FilterStep::Fallback`] (consuming zero rows) when the next
+    /// page is not `PLAIN` or the predicate/kind pair is unsupported.
+    fn filter_fixed(
         &mut self,
         sel: &WindowSelection,
         kind: PlainFixedKind,
         pred: &TypedPredicate,
         null_allowed: bool,
-        mode: PlainEvalMode,
-    ) -> Result<Option<(Bitmap, Option<IrColumn>)>>;
+        mode: FilterMode,
+    ) -> Result<FilterStep>;
     fn rows_left(&self) -> u64;
     /// Returns and resets page-level counters accumulated since the last call.
     fn take_page_metrics(&mut self) -> PageMetrics;
@@ -148,7 +213,7 @@ fn read_page_on(
     batch: &mut Batch,
     nullable: bool,
     want: usize,
-    pack_mode: BufMode,
+    buf_mode: BufMode,
 ) -> Result<usize> {
     let total_rows = page.total_rows;
     let rows_consumed = &mut page.rows_consumed;
@@ -156,16 +221,16 @@ fn read_page_on(
         return Ok(0);
     };
     let (decoders, buffer) = data.pinned.split_mut();
-    let mut ctx = PageCtl {
+    let mut ctl = PageCtl {
         buffer,
         values_start: data.values_start,
         id: data.id,
         rows_left: total_rows - *rows_consumed,
-        buf_mode: pack_mode,
+        buf_mode,
     };
 
     if !nullable {
-        let t = decoder.dense(decoders.values.as_mut(), &ctx, want)?;
+        let t = decoder.dense(decoders.values.as_mut(), &ctl, want)?;
         *rows_consumed += t;
         batch.valid(t);
         return Ok(t);
@@ -177,7 +242,7 @@ fn read_page_on(
     let m = decoders.levels.skip_max_runs(want)?;
     let mut done = 0;
     if m > 0 {
-        let t = decoder.dense(decoders.values.as_mut(), &ctx, m)?;
+        let t = decoder.dense(decoders.values.as_mut(), &ctl, m)?;
         *rows_consumed += t;
         batch.valid(t);
         done = t;
@@ -193,13 +258,13 @@ fn read_page_on(
         return Ok(done);
     }
 
-    ctx.rows_left = total_rows - *rows_consumed;
+    ctl.rows_left = total_rows - *rows_consumed;
     let saved = decoders.levels.clone();
     scratch.truncate(0);
     let nulls = decoders.levels.decode_validity(rest, scratch)?;
     let valid = rest - nulls;
     let rows = if nulls == 0 {
-        decoder.dense(decoders.values.as_mut(), &ctx, rest)?
+        decoder.dense(decoders.values.as_mut(), &ctl, rest)?
     } else if valid == 0 {
         decoder.nulls(rest)?;
         rest
@@ -209,7 +274,7 @@ fn read_page_on(
             len: rest,
             valid,
         };
-        decoder.spaced(decoders.values.as_mut(), &ctx, &slots)?
+        decoder.spaced(decoders.values.as_mut(), &ctl, &slots)?
     };
 
     if rows < rest {
@@ -861,50 +926,50 @@ impl FlatLeafDecode for FlatLeaf {
         self.skip_rows_deferred(n)
     }
 
-    fn eval_plain_bytes(
+    fn filter_bytes(
         &mut self,
         sel: &WindowSelection,
         pred: &BytesPred,
         null_allowed: bool,
         utf8: bool,
-        mode: PlainEvalMode,
-    ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
-        self.eval_plain_bytes_rows(sel, pred, null_allowed, utf8, mode)
+        mode: FilterMode,
+    ) -> Result<FilterStep> {
+        self.filter_bytes_rows(sel, pred, null_allowed, utf8, mode)
     }
 
-    fn eval_plain_fixed(
+    fn filter_fixed(
         &mut self,
         sel: &WindowSelection,
         kind: PlainFixedKind,
         pred: &TypedPredicate,
         null_allowed: bool,
-        mode: PlainEvalMode,
-    ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
-        self.eval_plain_fixed_rows(sel, kind, pred, null_allowed, mode)
+        mode: FilterMode,
+    ) -> Result<FilterStep> {
+        self.filter_fixed_rows(sel, kind, pred, null_allowed, mode)
     }
 
-    fn eval_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
-        self.eval_nulls_rows(n, keep_nulls)
+    fn filter_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
+        self.filter_nulls_rows(n, keep_nulls)
     }
 
-    fn eval_dict_filter(
+    fn filter_dict(
         &mut self,
         sel: &WindowSelection,
-        mode: DictEvalMode,
+        mode: DictFilterMode,
         key: &DictCacheKey,
-        null_matches: bool,
+        passes_null: bool,
         dict_budget_bytes: usize,
         raw_bytes: Option<(&BytesPred, RawDictBytesMode)>,
-        eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
-    ) -> Result<DictFilterOutcome> {
-        self.eval_dict_filter_rows(
+        match_dict: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
+    ) -> Result<FilterStep> {
+        self.filter_dict_rows(
             sel,
             mode,
             key,
-            null_matches,
+            passes_null,
             dict_budget_bytes,
             raw_bytes,
-            eval,
+            match_dict,
         )
     }
 
@@ -933,8 +998,8 @@ impl FlatLeafDecode for FlatLeaf {
 /// The reader of one flat column chunk, held in memory, into Arrow arrays of
 /// one type.
 ///
-/// Reads are batches of rows ([`Self::read`]), mixed freely with skips
-/// ([`Self::skip`]); either crosses page boundaries. Each data page is
+/// Reads are batches of rows ([`Self::read_ir`]), mixed freely with skips
+/// ([`Self::skip_deferred`]); either crosses page boundaries. Each data page is
 /// decoded straight into the buffers of the batch being built, and the
 /// batch becomes the array without a copy. A page that a skip passes
 /// entirely is neither decompressed nor checksummed, and the dictionary page
@@ -951,8 +1016,8 @@ impl FlatLeafDecode for FlatLeaf {
 /// For an Arrow dictionary target, the keys of a batch of dictionary-encoded
 /// pages are their indices, and its values the dictionary page's, decoded
 /// once and shared by the batches of the chunk; a batch of other pages
-/// makes a dictionary of its distinct values (see `dict`). A batch holds the
-/// rows of one of the two kinds, so it ends where they change.
+/// makes a dictionary of its distinct values (see `crate::value::dict`). A batch
+/// holds the rows of one of the two kinds, so it ends where they change.
 ///
 /// Values follow the arrow-rs reader, but for an `INT96` timestamp that
 /// the target unit cannot hold in an `i64` (for nanoseconds, outside
@@ -1037,8 +1102,8 @@ impl FlatLeafDecoder {
     /// page, of the leaf `column`, into arrays of `data_type`.
     ///
     /// `data_type` is one the Parquet type of `column` reads as (see
-    /// [`crate::schema`] for the mapping of accepted targets). The reader takes ownership of a decompressor for the
-    /// chunk's codec.
+    /// [`crate::schema`] for the mapping of accepted targets). The reader takes
+    /// ownership of a decompressor for the chunk's codec.
     ///
     /// # Errors
     ///
@@ -1167,24 +1232,6 @@ impl FlatLeafDecoder {
     }
 
     /// Reads the next rows, at most `n`, as an array of the target type.
-    ///
-    /// `n` is the batch size: it bounds the memory of the batch, which the
-    /// chunk's claims cannot (a few bytes of a page can stand for billions
-    /// of nulls).
-    ///
-    /// Returns fewer than `n` rows only at the end of the chunk (an empty
-    /// array once it is exhausted), when the next value would overflow the
-    /// 32-bit offsets of a `Utf8` or `Binary` array, when the values of a
-    /// `FixedSizeBinary` array would pass 2 GiB, when those of
-    /// `DELTA_BYTE_ARRAY` pages in a `LargeUtf8` or `LargeBinary` array
-    /// would (a value of a few bytes of such a page can repeat a long value
-    /// before it), when strings whose invalid UTF-8 is replaced would pass
-    /// 2 GiB once replaced (the values of a `Utf8` or `LargeUtf8` batch, the
-    /// values copied to a `Utf8View` batch: those built from
-    /// `DELTA_BYTE_ARRAY` pages and the replaced ones of more than 12
-    /// bytes), or, for an Arrow dictionary, where the pages change from
-    /// dictionary-encoded ones to others or back; the next read goes on
-    /// from there.
     #[cfg(test)]
     pub(crate) fn read(&mut self, n: usize) -> Result<ArrayRef> {
         let column = self.read_ir(n)?;
@@ -1218,43 +1265,82 @@ impl FlatLeafDecoder {
         self.guard(|inner, data_type| inner.read_selected(sel, data_type, compact_views))
     }
 
-    /// Evaluates `pred` on the active rows of `sel` directly over `PLAIN`
-    /// byte-array pages and consumes the evaluated prefix, checking strings for
-    /// UTF-8 as a read would; a null row passes with `null_allowed`. Returns
-    /// `None`, having read no row, for a column of another type or a next page
-    /// of another encoding; otherwise returns the full-window mask of the rows
-    /// evaluated and, with [`PlainEvalMode::Select`] (views only), the view
-    /// column of the rows that pass.
-    pub(crate) fn eval_plain_bytes_ir(
+    /// Offloads a compiled single-column predicate onto the leaf's page stream,
+    /// trying nullability, dictionary mask caching, `PLAIN` byte-array, and
+    /// `PLAIN` fixed-width paths in order before returning [`FilterStep::Fallback`].
+    pub(crate) fn filter_pred(
         &mut self,
-        sel: &WindowSelection,
-        pred: &crate::filter::compile::BytesPred,
-        null_allowed: bool,
-        mode: PlainEvalMode,
-    ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
-        let Some(utf8) = self.plain_bytes else {
-            return Ok(None);
-        };
-        self.guard(|inner, _| inner.eval_plain_bytes(sel, pred, null_allowed, utf8, mode))
+        ctl: &PredFilterCtl<'_>,
+        match_dict: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
+    ) -> Result<FilterStep> {
+        let plain_bytes = self.plain_bytes;
+        let raw_dict_bytes = self.raw_dict_bytes;
+        let plain_fixed = self.plain_fixed;
+        let is_null_only = matches!(ctl.pred, TypedPredicate::IsNull | TypedPredicate::IsNotNull);
+
+        self.guard(|inner, _| {
+            if is_null_only && ctl.exclusive_filter_only {
+                let keep_nulls = matches!(ctl.pred, TypedPredicate::IsNull);
+                let mask = inner.filter_nulls(ctl.sel.len(), keep_nulls)?;
+                return Ok(FilterStep::Consumed(mask));
+            }
+
+            if !is_null_only && let Some(dict) = &ctl.dict {
+                let raw_bytes = match ctl.pred {
+                    TypedPredicate::Bytes(pred) => raw_dict_bytes.map(|m| (pred, m)),
+                    _ => None,
+                };
+                let step = inner.filter_dict(
+                    ctl.sel,
+                    dict.mode,
+                    dict.key,
+                    ctl.null_allowed,
+                    dict.budget_bytes,
+                    raw_bytes,
+                    match_dict,
+                )?;
+                if !matches!(step, FilterStep::Fallback) {
+                    return Ok(step);
+                }
+            }
+
+            let mode = if ctl.exclusive_filter_only {
+                FilterMode::Consume
+            } else {
+                FilterMode::Select
+            };
+            if let TypedPredicate::Bytes(bytes_pred) = ctl.pred {
+                if let Some(utf8) = plain_bytes {
+                    return inner.filter_bytes(ctl.sel, bytes_pred, ctl.null_allowed, utf8, mode);
+                }
+            } else if !is_null_only && let Some(kind) = plain_fixed {
+                return inner.filter_fixed(ctl.sel, kind, ctl.pred, ctl.null_allowed, mode);
+            }
+
+            Ok(FilterStep::Fallback)
+        })
     }
 
-    /// Evaluates a primitive `pred` on the active rows of `sel` directly over
-    /// `PLAIN` fixed-width pages without constructing full-window value arrays
-    /// for rejected rows; with [`PlainEvalMode::Select`], fuses SIMD evaluation
-    /// with compress-store compaction into the returned column. Returns `None`,
-    /// having read no row, when the column type, predicate, or next page is not
-    /// eligible.
-    pub(crate) fn eval_plain_fixed_ir(
+    /// Offloads an opaque [`ColumnFilter`](crate::filter::IrColumnEvaluator) hook
+    /// onto the chunk's dictionary page when the next pages are dictionary-encoded.
+    pub(crate) fn filter_dict_hook(
         &mut self,
         sel: &WindowSelection,
-        pred: &crate::filter::compile::TypedPredicate,
-        null_allowed: bool,
-        mode: PlainEvalMode,
-    ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
-        let Some(kind) = self.plain_fixed else {
-            return Ok(None);
-        };
-        self.guard(|inner, _| inner.eval_plain_fixed(sel, kind, pred, null_allowed, mode))
+        dict: &DictFilterCtl<'_>,
+        passes_null: bool,
+        match_dict: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
+    ) -> Result<FilterStep> {
+        self.guard(|inner, _| {
+            inner.filter_dict(
+                sel,
+                dict.mode,
+                dict.key,
+                passes_null,
+                dict.budget_bytes,
+                None,
+                match_dict,
+            )
+        })
     }
 
     /// Skips the next rows, at most `n`, and returns how many it skipped:
@@ -1269,42 +1355,6 @@ impl FlatLeafDecoder {
     /// to tiled streaming decompression without eager whole-page loading.
     pub(crate) fn skip_deferred(&mut self, n: usize) -> Result<usize> {
         self.guard(|inner, _| inner.skip_deferred(n))
-    }
-
-    /// Evaluates `IsNull` (`keep_nulls = true`) or `IsNotNull` (`keep_nulls = false`)
-    /// on the next `n` rows without decoding values.
-    pub(crate) fn eval_nulls_ir(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
-        self.guard(|inner, _| inner.eval_nulls(n, keep_nulls))
-    }
-
-    /// Attempts dictionary-level predicate evaluation on the next dictionary-encoded
-    /// rows of `sel`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal decoder entry point forwarding optional raw byte-predicate fast path"
-    )]
-    pub(crate) fn eval_dict_filter_ir(
-        &mut self,
-        sel: &WindowSelection,
-        mode: DictEvalMode,
-        key: &DictCacheKey,
-        null_matches: bool,
-        dict_budget_bytes: usize,
-        bytes_pred: Option<&crate::filter::compile::BytesPred>,
-        eval: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
-    ) -> Result<DictFilterOutcome> {
-        let raw_bytes = bytes_pred.zip(self.raw_dict_bytes);
-        self.guard(|inner, _| {
-            inner.eval_dict_filter(
-                sel,
-                mode,
-                key,
-                null_matches,
-                dict_budget_bytes,
-                raw_bytes,
-                eval,
-            )
-        })
     }
 
     /// The address of the body of the data page being read, if any.
@@ -1340,9 +1390,9 @@ impl FlatLeafDecoder {
 }
 
 /// Whether `column` read as `target` with `utf8` holds plain byte arrays
-/// whose `PLAIN` pages [`FlatLeafDecoder::eval_plain_bytes_ir`] can walk, and
-/// if so whether their values are checked for UTF-8. Replaced strings are
-/// left out: the decoder is the one to tell what a replaced value becomes.
+/// whose `PLAIN` pages [`FlatLeafDecoder::filter_pred`] can match directly, and
+/// if so whether their values are checked for UTF-8. Replaced strings are left
+/// out: the decoder is the one to tell what a replaced value becomes.
 fn plain_bytes(column: &ColumnDescriptor, target: &DataType, utf8: Utf8Mode) -> Option<bool> {
     if column.physical_type() != PhysicalType::BYTE_ARRAY {
         return None;
