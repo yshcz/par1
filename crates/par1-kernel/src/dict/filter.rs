@@ -1,16 +1,16 @@
 //! Dictionary-key predicate matching for `RLE_DICTIONARY` data pages.
 //!
 //! Rather than gathering values only to discard rejected rows, the reader
-//! evaluates a single-column predicate once against the dictionary page to
-//! obtain a compact key-match representation ([`DictKeyPred`]), then evaluates
-//! each data page's key stream straight into packed 64-bit bitmap words:
+//! matches a single-column predicate once against the dictionary page to obtain
+//! a compact key-match representation ([`DictKeyPred`]), then matches each data
+//! page's key stream straight into packed 64-bit bitmap words:
 //!
 //! - **Small dictionaries (`<= 64` entries)**: the entire match set fits in one
 //!   `u64` bitmask; [`match_keys_bitset64`] and [`match_keys_bitset64_words`]
 //!   test keys directly in AVX2 / NEON registers without memory lookups.
-//! - **Fused bit-packed key evaluation**: [`eval_bitpacked_dict_keys`] unpacks
+//! - **Fused bit-packed key matching**: [`match_bitpacked_keys`] unpacks
 //!   bit-packed `RLE_DICTIONARY` groups, validates key bounds (`key < dict_len`),
-//!   and evaluates [`DictKeyPred`] (single key, 64-entry bitset, or general
+//!   and matches [`DictKeyPred`] (single key, 64-entry bitset, or general
 //!   bitmap) in one pass directly into output bitmap words.
 
 use par1_format::errors::{ParquetError, Result};
@@ -1180,15 +1180,15 @@ fn eval_bitpacked_w<const W: usize>(
     Ok(())
 }
 
-/// Evaluates `len` bit-packed dictionary keys of `bit_width` bits starting at
+/// Matches `len` bit-packed dictionary keys of `bit_width` bits starting at
 /// value index `offset` in `slice`, validating that every key is `< dict_len`
 /// and writing `len.div_ceil(64)` little-endian match words into `out` (with
-/// bits `>= len` zeroed).
+/// trailing bits `>= len` zeroed).
 ///
 /// # Panics
 ///
 /// Panics if `out.len() < len.div_ceil(64)`.
-pub fn eval_bitpacked_dict_keys(
+pub fn match_bitpacked_keys(
     bit_width: u8,
     slice: BitPackedSlice<'_>,
     offset: usize,
@@ -1411,7 +1411,7 @@ mod tests {
     }
 
     #[test]
-    fn eval_bitpacked_dict_keys_fused_differential_and_oob() {
+    fn match_bitpacked_keys_fused_differential_and_oob() {
         fn pack_dyn(bw: u8, values: &[u32]) -> Vec<u8> {
             let nbytes = packed_len(values.len(), bw).unwrap();
             let mut out = vec![0u8; nbytes];
@@ -1483,10 +1483,8 @@ mod tests {
                     ] {
                         for &pred in &preds {
                             let mut got = vec![0xDEAD_BEEFu64; nw];
-                            eval_bitpacked_dict_keys(
-                                bw, slice, offset, len, dict_len, pred, &mut got,
-                            )
-                            .unwrap();
+                            match_bitpacked_keys(bw, slice, offset, len, dict_len, pred, &mut got)
+                                .unwrap();
                             let mut exp = vec![0u64; nw];
                             for i in 0..len {
                                 if pred.matches(keys[offset + i]) {
@@ -1519,7 +1517,7 @@ mod tests {
             DictKeyPred::Wide(&wide),
         ] {
             assert!(
-                eval_bitpacked_dict_keys(
+                match_bitpacked_keys(
                     4,
                     BitPackedSlice::new(&packed),
                     0,
@@ -1579,10 +1577,8 @@ mod tests {
                         let slice = BitPackedSlice::from_stream(&stream, packed.len());
                         for pred in preds {
                             let mut got = [0xDEAD_BEEFu64];
-                            eval_bitpacked_dict_keys(
-                                bw, slice, offset, len, dict_len, pred, &mut got,
-                            )
-                            .unwrap();
+                            match_bitpacked_keys(bw, slice, offset, len, dict_len, pred, &mut got)
+                                .unwrap();
                             let mut exp = 0u64;
                             for i in 0..len {
                                 if pred.matches(keys[offset + i]) {
@@ -1606,7 +1602,7 @@ mod tests {
                             for pred in preds {
                                 let mut out = [0u64];
                                 assert!(
-                                    eval_bitpacked_dict_keys(
+                                    match_bitpacked_keys(
                                         bw, bad_slice, offset, len, dict_len, pred, &mut out,
                                     )
                                     .is_err(),

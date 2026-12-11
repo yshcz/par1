@@ -6,7 +6,7 @@ use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::{ColumnData as C, Offsets, Scalar, Values};
 use par1_ir::schema::DataType;
 use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls, Mask};
-use par1_kernel::filter::{FilterPrimitive, PrimPred};
+use par1_kernel::filter::{MatchPrimitive, PrimPred};
 
 use super::compile::{
     BytesPred, CompiledColumnPredicate, FloatPred, MS_PER_DAY_I64, OrdPred, TypedPredicate,
@@ -464,7 +464,7 @@ pub(crate) fn float_pred_to_prim<T: Copy>(p: &FloatPred<T>) -> PrimPred<'_, T> {
     }
 }
 
-fn eval_prim_words<T: FilterPrimitive>(
+fn eval_prim_words<T: MatchPrimitive>(
     values: &[T],
     valid: Validity<'_>,
     pred: PrimPred<'_, T>,
@@ -474,16 +474,16 @@ fn eval_prim_words<T: FilterPrimitive>(
     if n_words <= STACK_WORDS {
         let mut stack = [0u64; STACK_WORDS];
         let words = &mut stack[..n_words];
-        T::eval_words_into(values, pred, words);
+        T::match_words_into(values, pred, words);
         valid.apply(values.len(), words.iter().copied())
     } else {
         let mut words = vec![0u64; n_words];
-        T::eval_words_into(values, pred, &mut words);
+        T::match_words_into(values, pred, &mut words);
         valid.apply(values.len(), words.into_iter())
     }
 }
 
-fn eval_prim_ord<T: FilterPrimitive + Ord>(
+fn eval_prim_ord<T: MatchPrimitive + Ord>(
     values: &[T],
     valid: Validity<'_>,
     predicate: &OrdPred<T>,
@@ -494,7 +494,7 @@ fn eval_prim_ord<T: FilterPrimitive + Ord>(
     }
 }
 
-fn eval_prim_float<T: FilterPrimitive + PartialOrd>(
+fn eval_prim_float<T: MatchPrimitive + PartialOrd>(
     values: &[T],
     valid: Validity<'_>,
     predicate: &FloatPred<T>,

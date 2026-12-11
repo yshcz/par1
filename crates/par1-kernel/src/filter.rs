@@ -16,7 +16,7 @@ use crate::bitpack::low_bits;
 /// broadcast before falling back to binary search / linear scan.
 pub const SMALL_IN_MAX: usize = 8;
 
-/// Primitive predicate evaluated directly into packed little-endian `u64`
+/// Primitive value predicate matched directly into packed little-endian `u64`
 /// bitmask words (`1` = match, `0` = non-match).
 #[derive(Debug, Clone, Copy)]
 pub enum PrimPred<'a, T> {
@@ -51,28 +51,28 @@ pub enum PrimPred<'a, T> {
     NotNan,
 }
 
-/// Primitive types supporting register-resident SIMD comparison into `u64`
+/// Primitive types supporting register-resident SIMD matching into packed `u64`
 /// bitmask words.
-pub trait FilterPrimitive: Copy + Sized {
-    /// Evaluates `pred` over `values`, writing `values.len().div_ceil(64)`
+pub trait MatchPrimitive: Copy + Sized {
+    /// Matches `pred` against `values`, writing `values.len().div_ceil(64)`
     /// little-endian bitmask words into `out[..values.len().div_ceil(64)]`
-    /// with bits at positions `>= values.len()` zeroed.
+    /// with trailing bits at positions `>= values.len()` zeroed.
     ///
     /// # Panics
     ///
     /// Panics if `out.len() < values.len().div_ceil(64)`.
-    fn eval_words_into(values: &[Self], pred: PrimPred<'_, Self>, out: &mut [u64]);
+    fn match_words_into(values: &[Self], pred: PrimPred<'_, Self>, out: &mut [u64]);
 
-    /// Evaluates `pred` over a single chunk of at most 64 elements, returning a
-    /// `u64` bitmask with bits at positions `>= chunk.len()` zeroed.
+    /// Matches `pred` against a chunk of at most 64 elements, returning a
+    /// packed `u64` bitmask with bits at positions `>= chunk.len()` zeroed.
     #[inline]
-    fn eval_word(chunk: &[Self], pred: PrimPred<'_, Self>) -> u64 {
+    fn match_word(chunk: &[Self], pred: PrimPred<'_, Self>) -> u64 {
         debug_assert!(chunk.len() <= 64);
         if chunk.is_empty() {
             return 0;
         }
         let mut word = [0u64; 1];
-        Self::eval_words_into(chunk, pred, &mut word);
+        Self::match_words_into(chunk, pred, &mut word);
         word[0]
     }
 }
@@ -1629,11 +1629,11 @@ mod neon {
     );
 }
 
-macro_rules! impl_filter_primitive {
+macro_rules! impl_match_primitive {
     ($t:ty, $fn_name:ident, $scalar:ident) => {
-        impl FilterPrimitive for $t {
+        impl MatchPrimitive for $t {
             #[inline]
-            fn eval_words_into(values: &[Self], pred: PrimPred<'_, Self>, out: &mut [u64]) {
+            fn match_words_into(values: &[Self], pred: PrimPred<'_, Self>, out: &mut [u64]) {
                 #[cfg(all(target_arch = "x86_64", not(miri)))]
                 {
                     x86::$fn_name(values, pred, out);
@@ -1654,16 +1654,16 @@ macro_rules! impl_filter_primitive {
     };
 }
 
-impl_filter_primitive!(i8, eval_i8, match_int_scalar);
-impl_filter_primitive!(u8, eval_u8, match_int_scalar);
-impl_filter_primitive!(i16, eval_i16, match_int_scalar);
-impl_filter_primitive!(u16, eval_u16, match_int_scalar);
-impl_filter_primitive!(i32, eval_i32, match_int_scalar);
-impl_filter_primitive!(u32, eval_u32, match_int_scalar);
-impl_filter_primitive!(i64, eval_i64, match_int_scalar);
-impl_filter_primitive!(u64, eval_u64, match_int_scalar);
-impl_filter_primitive!(f32, eval_f32, match_float_scalar);
-impl_filter_primitive!(f64, eval_f64, match_float_scalar);
+impl_match_primitive!(i8, eval_i8, match_int_scalar);
+impl_match_primitive!(u8, eval_u8, match_int_scalar);
+impl_match_primitive!(i16, eval_i16, match_int_scalar);
+impl_match_primitive!(u16, eval_u16, match_int_scalar);
+impl_match_primitive!(i32, eval_i32, match_int_scalar);
+impl_match_primitive!(u32, eval_u32, match_int_scalar);
+impl_match_primitive!(i64, eval_i64, match_int_scalar);
+impl_match_primitive!(u64, eval_u64, match_int_scalar);
+impl_match_primitive!(f32, eval_f32, match_float_scalar);
+impl_match_primitive!(f64, eval_f64, match_float_scalar);
 
 // ---------------------------------------------------------------------------
 // SIMD compress-store compaction (values + packed u64 bitmask -> dense Vec<T>)
@@ -2149,7 +2149,7 @@ mod tests {
 
     use super::*;
 
-    fn check_int<T: FilterPrimitive + Ord + std::fmt::Debug>(
+    fn check_int<T: MatchPrimitive + Ord + std::fmt::Debug>(
         all_values: &[T],
         edges: &[T],
         label: &str,
@@ -2218,7 +2218,7 @@ mod tests {
             let mut exp = vec![0u64; n_words];
             for (name, pred) in &preds {
                 got.fill(0xDEAD_BEEF);
-                T::eval_words_into(slice, *pred, &mut got);
+                T::match_words_into(slice, *pred, &mut got);
                 eval_words_scalar(slice, &mut exp, |v| match_int_scalar(v, *pred));
                 assert_eq!(got, exp, "{label} {name} len={len}");
             }
@@ -2340,7 +2340,7 @@ mod tests {
                     PrimPred::GtEq(e),
                     PrimPred::NotNan,
                 ] {
-                    f32::eval_words_into(slice, pred, &mut got);
+                    f32::match_words_into(slice, pred, &mut got);
                     eval_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
                     assert_eq!(got, exp, "f32 {pred:?} len={len}");
                 }
@@ -2353,14 +2353,14 @@ mod tests {
                         hi: 1.5,
                         hi_inc,
                     };
-                    f32::eval_words_into(slice, pred, &mut got);
+                    f32::match_words_into(slice, pred, &mut got);
                     eval_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
                     assert_eq!(got, exp, "f32 {pred:?} len={len}");
                 }
             }
             for s in &f32_sets {
                 for pred in [PrimPred::In(s.as_slice()), PrimPred::NotIn(s.as_slice())] {
-                    f32::eval_words_into(slice, pred, &mut got);
+                    f32::match_words_into(slice, pred, &mut got);
                     eval_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
                     assert_eq!(got, exp, "f32 {pred:?} len={len}");
                 }
@@ -2413,7 +2413,7 @@ mod tests {
                     PrimPred::GtEq(e),
                     PrimPred::NotNan,
                 ] {
-                    f64::eval_words_into(slice, pred, &mut got);
+                    f64::match_words_into(slice, pred, &mut got);
                     eval_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
                     assert_eq!(got, exp, "f64 {pred:?} len={len}");
                 }
@@ -2426,14 +2426,14 @@ mod tests {
                         hi: 1.5,
                         hi_inc,
                     };
-                    f64::eval_words_into(slice, pred, &mut got);
+                    f64::match_words_into(slice, pred, &mut got);
                     eval_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
                     assert_eq!(got, exp, "f64 {pred:?} len={len}");
                 }
             }
             for s in &f64_sets {
                 for pred in [PrimPred::In(s.as_slice()), PrimPred::NotIn(s.as_slice())] {
-                    f64::eval_words_into(slice, pred, &mut got);
+                    f64::match_words_into(slice, pred, &mut got);
                     eval_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
                     assert_eq!(got, exp, "f64 {pred:?} len={len}");
                 }

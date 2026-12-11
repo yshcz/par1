@@ -5,7 +5,7 @@
 //! materialized `PLAIN` page bytes without constructing full-window
 //! value vectors for rejected rows:
 //! - In [`PlainEvalMode::Consume`] (`FilterOnly`), evaluates L2-hot tiles
-//!   directly into bitmask words via [`FilterPrimitive`] with zero heap value
+//!   directly into bitmask words via [`MatchPrimitive`] with zero heap value
 //!   buffer allocation.
 //! - In [`PlainEvalMode::Select`] (`FilterAndOutput`), fuses SIMD comparison
 //!   with [`compact_by_mask`] compress-store in a single L1-hot pass directly
@@ -23,7 +23,7 @@ use par1_ir::column::{ColumnData, IrColumn, IrNulls, Scalar, Values as Storage};
 use par1_ir::schema::{DataType, TimeUnit};
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::filter::{
-    CompactPrimitive, FilterPrimitive, PrimPred, compact_by_mask, match_float_scalar,
+    CompactPrimitive, MatchPrimitive, PrimPred, compact_by_mask, match_float_scalar,
     match_int_scalar,
 };
 use par1_kernel::levels::LevelDecoder;
@@ -101,7 +101,7 @@ impl PlainFixedKind {
 
 /// Specification of one raw-buffer fixed `PLAIN` physical/logical mapping.
 trait PlainFixedSpec {
-    type Out: FilterPrimitive + CompactPrimitive + Scalar + Default;
+    type Out: MatchPrimitive + CompactPrimitive + Scalar + Default;
     const PHYS_WIDTH: usize;
     const NATIVE_LE: bool;
 
@@ -287,11 +287,11 @@ fn eval_dense_chunk<S: PlainFixedSpec>(
             // `raw` is aligned to `align_of::<S::Out>()` and has `count * S::PHYS_WIDTH`
             // bytes, and `S::Out` is a primitive with no invalid bit patterns.
             let slice = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<S::Out>(), count) };
-            S::Out::eval_words_into(slice, p, &mut words[..n_words]);
+            S::Out::match_words_into(slice, p, &mut words[..n_words]);
             return true;
         }
         S::decode_chunk(raw, &mut tmp[..count]);
-        S::Out::eval_words_into(&tmp[..count], p, &mut words[..n_words]);
+        S::Out::match_words_into(&tmp[..count], p, &mut words[..n_words]);
         false
     } else {
         for (i, w) in words[..n_words].iter_mut().enumerate() {
@@ -431,7 +431,7 @@ fn eval_selected_non_null<S: PlainFixedSpec>(
             &tmp[..w_len]
         };
         let cmp_w = match pred {
-            Some(p) => S::Out::eval_word(slice, p),
+            Some(p) => S::Out::match_word(slice, p),
             None => low_bits(w_len as u32),
         };
         let hit_w = cmp_w & sel_w;

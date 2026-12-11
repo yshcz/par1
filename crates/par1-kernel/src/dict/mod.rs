@@ -1,4 +1,4 @@
-//! Dictionary encoding, decoding, and predicate evaluation kernels.
+//! Dictionary encoding, decoding, and key-matching kernels.
 //!
 //! Split cleanly between the write path and the read path:
 //!
@@ -10,7 +10,7 @@
 //!   buffers.
 //! - **Read-side key & filter fast paths**: [`keys`] extracts normalized
 //!   dictionary key arrays directly when the output stays dictionary-encoded,
-//!   and [`filter`] evaluates predicates directly on dictionary index streams
+//!   and [`filter`] matches predicates directly on dictionary index streams
 //!   without materializing rejected values.
 
 pub mod bytes;
@@ -22,7 +22,7 @@ pub mod keys;
 
 pub use bytes::ByteDictionary;
 pub use filter::{
-    DictKeyPred, eval_bitpacked_dict_keys, match_keys_bitset64, match_keys_bitset64_words,
+    DictKeyPred, match_bitpacked_keys, match_keys_bitset64, match_keys_bitset64_words,
 };
 pub use fixed::{Bits, FixedDictionary, FixedValue};
 
