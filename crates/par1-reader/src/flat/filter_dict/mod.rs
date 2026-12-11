@@ -28,7 +28,7 @@ use par1_ir::{Bitmap, IrColumn};
 use par1_kernel::rle::HybridDecoder;
 
 use super::FlatLeaf;
-use super::page_decoder::{
+use super::page::{
     DictKeysDecoders, PageDecoder, PageStage, decode_page_levels, validate_sparse_location,
 };
 use crate::filter::compile::BytesPred;

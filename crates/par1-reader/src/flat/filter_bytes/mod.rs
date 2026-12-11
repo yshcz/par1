@@ -27,7 +27,7 @@ use par1_format::errors::Result;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::{Bitmap, IrColumn};
 
-use super::page_decoder::{PageDecoder, PageStage};
+use super::page::{PageDecoder, PageStage};
 use super::{FlatLeaf, decide_buf_mode, estimate_pinned_bytes};
 use crate::filter::compile::BytesPred;
 use crate::selection::WindowSelection;

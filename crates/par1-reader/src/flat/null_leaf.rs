@@ -7,10 +7,10 @@ use par1_ir::schema::DataType;
 use par1_ir::{Bitmap, IrColumn};
 
 use super::FlatLeafDecode;
-use super::dict_eval::{DictEvalMode, DictFilterOutcome, RawDictBytesMode};
-use super::page_decoder::sparse_page_mismatch;
-use super::plain_eval::PlainEvalMode;
-use super::plain_fixed_eval::PlainFixedKind;
+use super::filter_bytes::PlainEvalMode;
+use super::filter_dict::{DictEvalMode, DictFilterOutcome, RawDictBytesMode};
+use super::filter_fixed::PlainFixedKind;
+use super::page::sparse_page_mismatch;
 use crate::filter::compile::{BytesPred, TypedPredicate};
 use crate::page::{DataHeader, Page, PageMetrics, Pages, SparsePage};
 use crate::selection::WindowSelection;

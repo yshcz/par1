@@ -1178,9 +1178,9 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
     use par1_kernel::levels::level_bit_width;
     use par1_kernel::rle::encode_levels;
 
-    use super::super::dict_eval::{DictEvalMode, DictFilterOutcome};
-    use super::super::plain_eval::PlainEvalMode;
-    use super::super::plain_fixed_eval::PlainFixedKind;
+    use super::super::filter_bytes::PlainEvalMode;
+    use super::super::filter_dict::{DictEvalMode, DictFilterOutcome};
+    use super::super::filter_fixed::PlainFixedKind;
     use crate::filter::compile::{BytesPred, OrdPred, TypedPredicate};
     use crate::value::dict_filter::DictCacheKey;
 
@@ -1269,8 +1269,8 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
         let bw = level_bit_width(max_def);
 
         // 1. Fixed-width Int32 across V1 RLE, V1 BIT_PACKED, and V2 (mixed + all-max):
-        //    verifies read_rows, null_eval (IsNull/IsNotNull + load_v2_levels_only),
-        //    skip_max_runs, and plain_fixed_eval.
+        //    verifies read_rows, filter_null (IsNull/IsNotNull + load_v2_levels_only),
+        //    skip_max_runs, and filter_fixed.
         for (is_all_max, defs) in [(false, &mixed_defs), (true, &all_max_defs)] {
             let mut dense_vals = Vec::new();
             let mut expected: Vec<Option<i32>> = Vec::with_capacity(rows);
@@ -1333,7 +1333,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
                     }
                 }
 
-                // 1b. null_eval (IsNull and IsNotNull — exercises load_v2_levels_only on v2)
+                // 1b. filter_null (IsNull and IsNotNull — exercises load_v2_levels_only on v2)
                 for is_null in [true, false] {
                     let pages = Pages::new(
                         chunk.clone(),
@@ -1357,11 +1357,11 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
                         .collect();
                     assert_eq!(
                         got, want,
-                        "null_eval max_def={max_def} fmt={fmt} is_null={is_null}"
+                        "filter_null max_def={max_def} fmt={fmt} is_null={is_null}"
                     );
                 }
 
-                // 1c. plain_fixed_eval (Consume + Select)
+                // 1c. filter_fixed (Consume + Select)
                 let pred = TypedPredicate::Int32(OrdPred::Range {
                     lower: Some(-50),
                     upper: Some(250),
@@ -1415,7 +1415,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
             }
         }
 
-        // 2. Streaming PLAIN Utf8View (V1 RLE, V1 BIT_PACKED, V2) via plain_eval:
+        // 2. Streaming PLAIN Utf8View (V1 RLE, V1 BIT_PACKED, V2) via filter_bytes:
         //    specifically exercises `extract_owned_stream_levels`, `decode_v1_level_bounds`
         //    with `packed_len(n, level_bit_width(max_def))`, and `OwnedLevels::from_v1(..., max_def)`.
         let mut plain_bytes_raw = Vec::new();
@@ -1488,10 +1488,10 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
                 .iter()
                 .map(|e| e.as_deref().is_some_and(|s| s.contains("needle-long")))
                 .collect();
-            assert_eq!(got, want, "plain_eval stream max_def={max_def} fmt={fmt}");
+            assert_eq!(got, want, "filter_bytes stream max_def={max_def} fmt={fmt}");
         }
 
-        // 3. Dictionary-encoded page with `max_def` (dict_eval FilterOnly + Select).
+        // 3. Dictionary-encoded page with `max_def` (filter_dict FilterOnly + Select).
         let dict_vals = [10i32, 20, 30, 40];
         let dict_raw: Vec<u8> = dict_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut dict_chunk = Vec::new();
@@ -1574,7 +1574,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
             };
             let got: Vec<bool> = (0..rows).map(|i| mask.mask().is_valid(i)).collect();
             let want: Vec<bool> = dict_expected.iter().map(|&e| e == Some(20)).collect();
-            assert_eq!(got, want, "dict_eval max_def={max_def} mode={mode:?}");
+            assert_eq!(got, want, "filter_dict max_def={max_def} mode={mode:?}");
             if mode == DictEvalMode::Select {
                 let col = selected.unwrap();
                 let ColumnData::Int32(vs) = col.data() else {

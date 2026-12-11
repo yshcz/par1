@@ -20,7 +20,7 @@ use par1_ir::IrColumn;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::schema::DataType;
 
-use super::page_decoder::{PageDecoder, PageStage, sparse_page_mismatch};
+use super::page::{PageDecoder, PageStage, sparse_page_mismatch};
 use super::{FlatLeaf, read_page_on};
 use crate::compact::compact_column;
 use crate::page::DataHeader;
