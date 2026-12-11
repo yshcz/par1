@@ -1,4 +1,4 @@
-//! Nullability predicate evaluation (`IsNull` / `IsNotNull`) for [`FlatLeaf`],
+//! Nullability predicate offload (`IsNull` / `IsNotNull`) for [`FlatLeaf`],
 //! exploiting page header metadata and uncompressed Data Page v2 levels before
 //! touching page value payloads.
 
@@ -68,7 +68,7 @@ fn append_null_eval(
 }
 
 impl FlatLeaf {
-    pub(super) fn eval_nulls_rows(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
+    pub(super) fn filter_nulls_rows(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
         let n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
         let mut out = BitBufferBuilder::new(n);
         let mut done = 0usize;

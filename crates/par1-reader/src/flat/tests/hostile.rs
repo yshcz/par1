@@ -686,33 +686,33 @@ impl crate::flat::FlatLeafDecode for Panics {
     fn skip(&mut self, _: usize) -> Result<usize> {
         Ok(0)
     }
-    fn eval_nulls(&mut self, _: usize, _: bool) -> Result<par1_ir::Bitmap> {
+    fn filter_nulls(&mut self, _: usize, _: bool) -> Result<par1_ir::Bitmap> {
         Ok(par1_ir::bitmap::BitBufferBuilder::new(0).finish_bitmap())
     }
-    fn eval_plain_bytes(
+    fn filter_bytes(
         &mut self,
         _: &crate::selection::WindowSelection,
         _: &crate::filter::compile::BytesPred,
         _: bool,
         _: bool,
-        _: crate::flat::PlainEvalMode,
-    ) -> Result<Option<(par1_ir::Bitmap, Option<par1_ir::IrColumn>)>> {
-        Ok(None)
+        _: crate::flat::FilterMode,
+    ) -> Result<crate::flat::FilterStep> {
+        Ok(crate::flat::FilterStep::Fallback)
     }
-    fn eval_plain_fixed(
+    fn filter_fixed(
         &mut self,
         _: &crate::selection::WindowSelection,
         _: crate::flat::PlainFixedKind,
         _: &crate::filter::compile::TypedPredicate,
         _: bool,
-        _: crate::flat::PlainEvalMode,
-    ) -> Result<Option<(par1_ir::Bitmap, Option<par1_ir::IrColumn>)>> {
-        Ok(None)
+        _: crate::flat::FilterMode,
+    ) -> Result<crate::flat::FilterStep> {
+        Ok(crate::flat::FilterStep::Fallback)
     }
-    fn eval_dict_filter(
+    fn filter_dict(
         &mut self,
         _: &crate::selection::WindowSelection,
-        _: crate::flat::DictEvalMode,
+        _: crate::flat::DictFilterMode,
         _: &DictCacheKey,
         _: bool,
         _: usize,
@@ -721,8 +721,8 @@ impl crate::flat::FlatLeafDecode for Panics {
             crate::flat::RawDictBytesMode,
         )>,
         _: &mut dyn FnMut(&par1_ir::IrColumn) -> Result<par1_ir::Bitmap>,
-    ) -> Result<crate::flat::DictFilterOutcome> {
-        Ok(crate::flat::DictFilterOutcome::Fallback)
+    ) -> Result<crate::flat::FilterStep> {
+        Ok(crate::flat::FilterStep::Fallback)
     }
     fn rows_left(&self) -> u64 {
         1

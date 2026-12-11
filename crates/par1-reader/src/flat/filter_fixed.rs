@@ -1,15 +1,13 @@
-//! Page-wide raw-buffer primitive predicate evaluation on `PLAIN` pages.
+//! Page-wide raw-buffer primitive predicate offload on `PLAIN` pages.
 //!
-//! Evaluates fixed-width primitive predicates (`i32`, `u32`, `i64`, `u64`,
+//! Matches fixed-width primitive predicates (`i32`, `u32`, `i64`, `u64`,
 //! `f32`, `f64`, and narrowed `INT32 -> i16/u16/i8/u8`) directly over
-//! materialized `PLAIN` page bytes without constructing full-window
-//! value vectors for rejected rows:
-//! - In [`PlainEvalMode::Consume`] (`FilterOnly`), evaluates L2-hot tiles
-//!   directly into bitmask words via [`MatchPrimitive`] with zero heap value
-//!   buffer allocation.
-//! - In [`PlainEvalMode::Select`] (`FilterAndOutput`), fuses SIMD comparison
-//!   with [`compact_by_mask`] compress-store in a single L1-hot pass directly
-//!   into the surviving output [`IrColumn`].
+//! materialized `PLAIN` page bytes without building full-window value vectors
+//! for rejected rows:
+//! - In [`FilterMode::Consume`], matches L2-hot tiles straight into bitmask
+//!   words via [`MatchPrimitive`] with zero heap value allocation.
+//! - In [`FilterMode::Select`], fuses SIMD matching with [`compact_by_mask`]
+//!   compress-store in one L1-hot pass straight into the output [`IrColumn`].
 //! - Narrowed [`WindowSelection::Mask`] windows skip zero-selected pages
 //!   without decompression, skip `w == 0` 64-row words without touching page
 //!   bytes, scalar-probe sparse (`pop <= 8`) words, truncate dead page tails
@@ -17,7 +15,6 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::{Encoding, Type as PhysicalType};
-use par1_ir::Bitmap;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::{ColumnData, IrColumn, IrNulls, Scalar, Values as Storage};
 use par1_ir::schema::{DataType, TimeUnit};
@@ -32,9 +29,8 @@ use par1_kernel::plain::decode::{
     narrow_i32_bytes_to_u16,
 };
 
-use super::FlatLeaf;
-use super::filter_bytes::PlainEvalMode;
 use super::page::PageDecoder;
+use super::{FilterMode, FilterStep, FlatLeaf};
 use crate::filter::compile::TypedPredicate;
 use crate::filter::eval::{float_pred_to_prim, ord_pred_to_prim};
 use crate::page::DataHeader;
@@ -249,7 +245,7 @@ fn extract_bits_words(words: &[u64; 4], bit_pos: usize) -> u64 {
     }
 }
 
-/// Output accumulator for [`PlainEvalMode::Select`].
+/// Output accumulator for [`FilterMode::Select`].
 struct FixedSink<T> {
     values: Vec<T>,
     batch: Batch,
@@ -716,73 +712,55 @@ fn eval_fixed_page_demand<S: PlainFixedSpec>(
 }
 
 impl FlatLeaf {
-    /// Evaluates a primitive predicate directly over `PLAIN` pages of `kind`
-    /// without materializing rejected values, optionally compacting surviving
-    /// values straight into an [`IrColumn`] under [`PlainEvalMode::Select`].
-    pub(super) fn eval_plain_fixed_rows(
+    /// Matches a primitive predicate directly over `PLAIN` pages of `kind`
+    /// without materializing rejected values, optionally compacting passing
+    /// values straight into an [`IrColumn`] under [`FilterMode::Select`].
+    pub(super) fn filter_fixed_rows(
         &mut self,
         sel: &WindowSelection,
         kind: PlainFixedKind,
         pred: &TypedPredicate,
         null_allowed: bool,
-        mode: PlainEvalMode,
-    ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
+        mode: FilterMode,
+    ) -> Result<FilterStep> {
         match (kind, pred) {
             (PlainFixedKind::I32, TypedPredicate::Int32(p) | TypedPredicate::Decimal32(p)) => {
-                self.eval_plain_fixed_typed::<SpecI32>(sel, ord_pred_to_prim(p), null_allowed, mode)
+                self.filter_fixed_typed::<SpecI32>(sel, ord_pred_to_prim(p), null_allowed, mode)
             }
             (PlainFixedKind::U32, TypedPredicate::UInt32(p)) => {
-                self.eval_plain_fixed_typed::<SpecU32>(sel, ord_pred_to_prim(p), null_allowed, mode)
+                self.filter_fixed_typed::<SpecU32>(sel, ord_pred_to_prim(p), null_allowed, mode)
             }
             (PlainFixedKind::I64, TypedPredicate::Int64(p) | TypedPredicate::Decimal64(p)) => {
-                self.eval_plain_fixed_typed::<SpecI64>(sel, ord_pred_to_prim(p), null_allowed, mode)
+                self.filter_fixed_typed::<SpecI64>(sel, ord_pred_to_prim(p), null_allowed, mode)
             }
             (PlainFixedKind::U64, TypedPredicate::UInt64(p)) => {
-                self.eval_plain_fixed_typed::<SpecU64>(sel, ord_pred_to_prim(p), null_allowed, mode)
+                self.filter_fixed_typed::<SpecU64>(sel, ord_pred_to_prim(p), null_allowed, mode)
             }
             (PlainFixedKind::F32, TypedPredicate::Float32(p)) => self
-                .eval_plain_fixed_typed::<SpecF32>(
+                .filter_fixed_typed::<SpecF32>(
                     sel,
                     Some(float_pred_to_prim(p)),
                     null_allowed,
                     mode,
                 ),
             (PlainFixedKind::F64, TypedPredicate::Float64(p)) => self
-                .eval_plain_fixed_typed::<SpecF64>(
+                .filter_fixed_typed::<SpecF64>(
                     sel,
                     Some(float_pred_to_prim(p)),
                     null_allowed,
                     mode,
                 ),
             (PlainFixedKind::I32ToI16, TypedPredicate::Int16(p)) => self
-                .eval_plain_fixed_typed::<SpecI32ToI16>(
-                    sel,
-                    ord_pred_to_prim(p),
-                    null_allowed,
-                    mode,
-                ),
+                .filter_fixed_typed::<SpecI32ToI16>(sel, ord_pred_to_prim(p), null_allowed, mode),
             (PlainFixedKind::I32ToU16, TypedPredicate::UInt16(p)) => self
-                .eval_plain_fixed_typed::<SpecI32ToU16>(
-                    sel,
-                    ord_pred_to_prim(p),
-                    null_allowed,
-                    mode,
-                ),
-            (PlainFixedKind::I32ToI8, TypedPredicate::Int8(p)) => self
-                .eval_plain_fixed_typed::<SpecI32ToI8>(
-                    sel,
-                    ord_pred_to_prim(p),
-                    null_allowed,
-                    mode,
-                ),
-            (PlainFixedKind::I32ToU8, TypedPredicate::UInt8(p)) => self
-                .eval_plain_fixed_typed::<SpecI32ToU8>(
-                    sel,
-                    ord_pred_to_prim(p),
-                    null_allowed,
-                    mode,
-                ),
-            _ => Ok(None),
+                .filter_fixed_typed::<SpecI32ToU16>(sel, ord_pred_to_prim(p), null_allowed, mode),
+            (PlainFixedKind::I32ToI8, TypedPredicate::Int8(p)) => {
+                self.filter_fixed_typed::<SpecI32ToI8>(sel, ord_pred_to_prim(p), null_allowed, mode)
+            }
+            (PlainFixedKind::I32ToU8, TypedPredicate::UInt8(p)) => {
+                self.filter_fixed_typed::<SpecI32ToU8>(sel, ord_pred_to_prim(p), null_allowed, mode)
+            }
+            _ => Ok(FilterStep::Fallback),
         }
     }
 
@@ -836,35 +814,34 @@ impl FlatLeaf {
         Ok(true)
     }
 
-    fn eval_plain_fixed_typed<S: PlainFixedSpec>(
+    fn filter_fixed_typed<S: PlainFixedSpec>(
         &mut self,
         sel: &WindowSelection,
         pred: Option<PrimPred<'_, S::Out>>,
         null_allowed: bool,
-        mode: PlainEvalMode,
-    ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
+        mode: FilterMode,
+    ) -> Result<FilterStep> {
         debug_assert_eq!(self.batch.len(), 0, "no read in progress");
         let n = sel
             .len()
             .min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
         if n == 0 {
-            return Ok(None);
+            return Ok(FilterStep::Fallback);
         }
-        let select = mode == PlainEvalMode::Select;
+        let select = mode == FilterMode::Select;
         if sel.is_empty() {
             let skipped = self.skip_rows_deferred(n)?;
             if skipped == 0 {
-                return Ok(None);
+                return Ok(FilterStep::Fallback);
             }
             let mut out = BitBufferBuilder::new(skipped);
             out.append_n(skipped, false);
             let mask = out.finish_bitmap();
-            let array = if select {
-                Some(S::wrap_column(Vec::new(), None)?)
-            } else {
-                None
-            };
-            return Ok(Some((mask, array)));
+            if select {
+                let values = S::wrap_column(Vec::new(), None)?;
+                return Ok(FilterStep::Selected { mask, values });
+            }
+            return Ok(FilterStep::Consumed(mask));
         }
 
         let sel_mask = sel.as_mask_slice().map(|m| m.subslice(0, n));
@@ -887,6 +864,7 @@ impl FlatLeaf {
                 let span = fp_left.min(n - done);
                 let demand =
                     PageExtent::classify(sel_mask, done, span, span == fp_left, false, true);
+
                 if demand.is_hole() {
                     let s = self.skip_rows_deferred(span)?;
                     out.append_n(s, false);
@@ -974,20 +952,20 @@ impl FlatLeaf {
         }
 
         if done == 0 {
-            return Ok(None);
+            return Ok(FilterStep::Fallback);
         }
         let mask = out.finish_bitmap();
         debug_assert_eq!(mask.len(), done);
-        let array = match sink {
+        match sink {
             Some(mut s) => {
                 let (len, nulls) = s.batch.take_ir();
                 debug_assert_eq!(len, mask.count_set());
                 debug_assert_eq!(s.values.len(), len);
-                Some(S::wrap_column(s.values, nulls)?)
+                let values = S::wrap_column(s.values, nulls)?;
+                Ok(FilterStep::Selected { mask, values })
             }
-            None => None,
-        };
-        Ok(Some((mask, array)))
+            None => Ok(FilterStep::Consumed(mask)),
+        }
     }
 }
 
@@ -1006,6 +984,15 @@ mod tests {
     use crate::filter::compile::{FloatPred, OrdPred};
     use crate::page::Pages;
     use crate::value::fixed::{Fixed, NarrowI32, Native};
+    use par1_ir::Bitmap;
+
+    fn unwrap_fixed_step(step: FilterStep) -> (Bitmap, Option<IrColumn>) {
+        match step {
+            FilterStep::Consumed(mask) => (mask, None),
+            FilterStep::Selected { mask, values } => (mask, Some(values)),
+            _ => panic!("expected Consumed or Selected"),
+        }
+    }
 
     fn v1_header(uncompressed_len: usize, compressed_len: usize, rows: usize) -> Vec<u8> {
         let mut h = Vec::new();
@@ -1168,7 +1155,7 @@ mod tests {
                 };
                 for null_allowed in [false, true] {
                     for sel in &sels {
-                        for mode in [PlainEvalMode::Consume, PlainEvalMode::Select] {
+                        for mode in [FilterMode::Consume, FilterMode::Select] {
                             let pages = Pages::new(
                                 chunk.clone(),
                                 0,
@@ -1183,16 +1170,16 @@ mod tests {
                                 u8::from(nullable),
                                 Fixed::new(NarrowI32::<i16>::new(), ColumnData::Int16),
                             );
-                            let (mask, col) = leaf
-                                .eval_plain_fixed_rows(
+                            let (mask, col) = unwrap_fixed_step(
+                                leaf.filter_fixed_rows(
                                     sel,
                                     PlainFixedKind::I32ToI16,
                                     &pred_i16,
                                     null_allowed,
                                     mode,
                                 )
-                                .unwrap()
-                                .unwrap();
+                                .unwrap(),
+                            );
                             assert_eq!(mask.len(), rows);
                             let mut exp_bits = Vec::with_capacity(rows);
                             let mut exp_vals: Vec<Option<i16>> = Vec::new();
@@ -1223,7 +1210,7 @@ mod tests {
                                 got_bits, exp_bits,
                                 "v2={v2} nullable={nullable} null_allowed={null_allowed} mode={mode:?}"
                             );
-                            if mode == PlainEvalMode::Select {
+                            if mode == FilterMode::Select {
                                 let col = col.unwrap();
                                 assert_eq!(col.len(), exp_vals.len());
                                 let ColumnData::Int16(vals) = col.data() else {
@@ -1247,7 +1234,7 @@ mod tests {
             }
         }
 
-        // Verify f64 IEEE 754 NaN and -0.0 == +0.0 semantics through filter_fixed.
+        // Verify f64 IEEE 754 NaN and -0.0 == +0.0 semantics through plain_fixed_eval.
         let f64_vals: Vec<f64> = (0..150)
             .map(|i| match i % 6 {
                 0 => -0.0,
@@ -1271,16 +1258,16 @@ mod tests {
             0,
             Fixed::new(Native::<f64>::new(), ColumnData::Float64),
         );
-        let (mask, col) = leaf
-            .eval_plain_fixed_rows(
+        let (mask, col) = unwrap_fixed_step(
+            leaf.filter_fixed_rows(
                 &WindowSelection::All(f64_vals.len()),
                 PlainFixedKind::F64,
                 &pred_f64,
                 false,
-                PlainEvalMode::Select,
+                FilterMode::Select,
             )
-            .unwrap()
-            .unwrap();
+            .unwrap(),
+        );
         let col = col.unwrap();
         let ColumnData::Float64(vals) = col.data() else {
             panic!("expected Float64");
@@ -1336,7 +1323,7 @@ mod tests {
             upper: Some(400),
         });
 
-        for mode in [PlainEvalMode::Consume, PlainEvalMode::Select] {
+        for mode in [FilterMode::Consume, FilterMode::Select] {
             let pages = Pages::new(
                 chunk.clone(),
                 0,
@@ -1351,16 +1338,16 @@ mod tests {
                 0,
                 Fixed::new(Native::<i32>::new(), ColumnData::Int32),
             );
-            let (mask, col) = leaf
-                .eval_plain_fixed_rows(&sel, PlainFixedKind::I32, &pred, false, mode)
-                .unwrap()
-                .unwrap();
+            let (mask, col) = unwrap_fixed_step(
+                leaf.filter_fixed_rows(&sel, PlainFixedKind::I32, &pred, false, mode)
+                    .unwrap(),
+            );
             assert_eq!(mask.len(), total_rows);
             assert_eq!(mask.count_set(), 16);
             let metrics = leaf.pages.take_metrics();
             assert_eq!(metrics.pages_decompressed, 1);
             assert_eq!(metrics.pages_skipped, 1);
-            if mode == PlainEvalMode::Select {
+            if mode == FilterMode::Select {
                 let col = col.unwrap();
                 let ColumnData::Int32(vals) = col.data() else {
                     panic!("expected Int32");

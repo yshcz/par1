@@ -11,7 +11,7 @@ use crate::filter::pattern::{CompiledLike, RarePair};
 use crate::page::DataHeader;
 
 #[cold]
-pub(crate) fn truncated(len: usize) -> ParquetError {
+pub(in super::super) fn truncated(len: usize) -> ParquetError {
     ParquetError::EOF(format!(
         "PLAIN byte array value past the end of a page of {len} bytes"
     ))
@@ -38,15 +38,15 @@ pub(super) fn is_dense_survival_pred(pred: &BytesPred, want_empty_opt: Option<bo
         )
 }
 
-pub(crate) struct AnchorSpec<'a> {
-    pub(crate) needle: &'a [u8],
-    pub(crate) pair: RarePair,
-    pub(crate) negated: bool,
-    pub(crate) full_like: Option<&'a CompiledLike>,
+pub(in super::super) struct AnchorSpec<'a> {
+    pub(in super::super) needle: &'a [u8],
+    pub(in super::super) pair: RarePair,
+    pub(in super::super) negated: bool,
+    pub(in super::super) full_like: Option<&'a CompiledLike>,
 }
 
 #[inline]
-pub(crate) fn anchor_spec(pred: &BytesPred) -> Option<AnchorSpec<'_>> {
+pub(in super::super) fn anchor_spec(pred: &BytesPred) -> Option<AnchorSpec<'_>> {
     match pred {
         BytesPred::Contains(c) => Some(AnchorSpec {
             needle: &c.needle,
@@ -71,7 +71,7 @@ pub(crate) fn anchor_spec(pred: &BytesPred) -> Option<AnchorSpec<'_>> {
 }
 
 #[inline]
-pub(crate) fn match_bytes_pred(slice: &[u8], pred: &BytesPred) -> bool {
+pub(in super::super) fn match_bytes_pred(slice: &[u8], pred: &BytesPred) -> bool {
     match pred {
         BytesPred::Eq(rhs) => slice == rhs.as_ref(),
         BytesPred::NotEq(rhs) => slice != rhs.as_ref(),
@@ -192,7 +192,7 @@ pub(super) fn is_plain(header: &DataHeader) -> bool {
     header.encoding.known() == Some(Encoding::PLAIN)
 }
 
-/// Whether a `PLAIN` `<> ''` zero-copy slice in [`super::PlainEvalMode::Select`]
+/// Whether a `PLAIN` `<> ''` zero-copy slice in [`super::FilterMode::Select`]
 /// should mark its page buffer as kept so `finish_selected_ir` skips
 /// compaction. Every non-empty string byte in `slice_bytes` survives `<> ''`
 /// (only the `4 * k` length prefixes are non-payload), so `slice_bytes >= 8 * k`

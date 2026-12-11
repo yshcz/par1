@@ -12,13 +12,13 @@ use par1_kernel::levels::{LevelDecoder, level_bit_width};
 use par1_kernel::rle::HybridDecoder;
 
 use crate::page::{
-    DataHeader, DataKind, DecompressingPage, PageLocationMeta, Pages, PinnedPage, PinnedSlice,
-    v2_levels,
+    DataHeader, DataKind, DecompressingPage, PageBuffer, PageLocationMeta, Pages, PinnedPage,
+    PinnedSlice, v2_levels,
 };
 use crate::value::{ErasedValues, known};
 
 /// Decoders pinned inside a [`DataPage`], borrowing from its owning
-/// [`PageBuffer`](crate::page::PageBuffer) via [`PinnedPage`].
+/// [`PageBuffer`] via [`PinnedPage`].
 pub(super) struct DataDecoders {
     /// The definition levels (none, at maximum level 0).
     pub(super) levels: LevelDecoder<'static>,
@@ -35,7 +35,7 @@ pub(super) struct DataPage {
     pub(super) pinned: PinnedPage<DataDecoders>,
     pub(super) values_start: usize,
     pub(super) id: u64,
-    /// Non-null values whose definition levels were consumed by `eval_nulls`
+    /// Non-null values whose definition levels were consumed by `filter_nulls`
     /// without advancing `values`; flushed before any value read or discarded
     /// for free when the page ends.
     pub(super) deferred_value_skips: usize,
@@ -56,7 +56,7 @@ impl DataPage {
     }
 
     #[inline]
-    pub(super) fn buffer(&self) -> &crate::page::PageBuffer {
+    pub(super) fn buffer(&self) -> &PageBuffer {
         self.pinned.owner()
     }
 }

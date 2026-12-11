@@ -12,8 +12,7 @@ use par1_ir::column::{ColumnData as C, ColumnData};
 use par1_ir::schema::DataType;
 use par1_ir::{Bitmap, IrColumn};
 
-use super::super::FlatLeaf;
-use super::cache::{DictEvalMode, DictFilterOutcome};
+use super::super::{DictFilterMode, FilterStep, FlatLeaf};
 use super::scan::eval_dict_keys_selected;
 use crate::page::{PageBuffer, Pages};
 use crate::selection::{MaskSlice, WindowSelection};
@@ -141,7 +140,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
         FlatLeaf::new(pages, 8, 0, values)
     };
 
-    // 1. Unfiltered read must NOT populate `dictionary.filter` (no pinned body).
+    // 1. Unfiltered read must NOT populate `dictionary.eval` (no pinned body).
     let mut unfiltered = make_leaf();
     let to_arrow = |column| {
         par1_arrow::convert::column_to_arrow(column, &arrow_schema::DataType::Int32).unwrap()
@@ -170,9 +169,9 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     let mut rejected = make_leaf();
     assert!(matches!(
         rejected
-            .eval_dict_filter_rows(
+            .filter_dict_rows(
                 &WindowSelection::All(2),
-                DictEvalMode::FilterOnly,
+                DictFilterMode::Consume,
                 &key0,
                 false,
                 dict_body.len() + entry_bytes,
@@ -180,7 +179,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
                 &mut never_eval
             )
             .unwrap(),
-        DictFilterOutcome::Fallback
+        FilterStep::Fallback
     ));
     assert!(rejected.dictionary.pending.is_some());
     assert!(rejected.dictionary.filter.is_none());
@@ -213,9 +212,9 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
         Ok(b.finish_bitmap())
     };
     let out0 = filtered
-        .eval_dict_filter_rows(
+        .filter_dict_rows(
             &WindowSelection::All(2),
-            DictEvalMode::FilterOnly,
+            DictFilterMode::Consume,
             &key0,
             false,
             budget,
@@ -223,7 +222,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
             &mut |dict| eval(dict, 20),
         )
         .unwrap();
-    assert!(matches!(out0, DictFilterOutcome::Evaluated(ref m) if m.count_set() == 2));
+    assert!(matches!(out0, FilterStep::Consumed(ref m) if m.count_set() == 2));
     assert_eq!(eval_calls.get(), 1);
     let state = filtered.dictionary.filter.as_ref().unwrap();
     assert!(state.body.is_some());
@@ -234,9 +233,9 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     // the original entry available for the second half of the same page.
     assert!(matches!(
         filtered
-            .eval_dict_filter_rows(
+            .filter_dict_rows(
                 &WindowSelection::All(2),
-                DictEvalMode::FilterOnly,
+                DictFilterMode::Consume,
                 &key1,
                 false,
                 budget,
@@ -244,13 +243,13 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
                 &mut never_eval
             )
             .unwrap(),
-        DictFilterOutcome::Fallback
+        FilterStep::Fallback
     ));
     assert_eq!(filtered.dictionary.filter.as_ref().unwrap().cache.len(), 1);
     let out1 = filtered
-        .eval_dict_filter_rows(
+        .filter_dict_rows(
             &WindowSelection::All(2),
-            DictEvalMode::FilterOnly,
+            DictFilterMode::Consume,
             &key0,
             false,
             budget,
@@ -258,15 +257,15 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
             &mut never_eval,
         )
         .unwrap();
-    assert!(matches!(out1, DictFilterOutcome::Evaluated(ref m) if m.count_set() == 2));
+    assert!(matches!(out1, FilterStep::Consumed(ref m) if m.count_set() == 2));
 
     // Repeat the miss on the next page and compare ordinary fallback
     // rows with the same rows from the unfiltered decode.
     assert!(matches!(
         filtered
-            .eval_dict_filter_rows(
+            .filter_dict_rows(
                 &WindowSelection::All(2),
-                DictEvalMode::FilterOnly,
+                DictFilterMode::Consume,
                 &key1,
                 false,
                 budget,
@@ -274,7 +273,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
                 &mut never_eval
             )
             .unwrap(),
-        DictFilterOutcome::Fallback
+        FilterStep::Fallback
     ));
     assert_eq!(
         to_arrow(filtered.read_rows(2).unwrap()).to_data(),
@@ -295,9 +294,9 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     // With room for a second filter, gather matching rows while evaluating
     // the new static mask on the rest of the page.
     let out2 = filtered
-        .eval_dict_filter_rows(
+        .filter_dict_rows(
             &WindowSelection::All(2),
-            DictEvalMode::Select,
+            DictFilterMode::Select,
             &key1,
             false,
             1 << 20,
@@ -307,8 +306,8 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
         .unwrap();
     assert!(matches!(
         out2,
-        DictFilterOutcome::Selected { ref array, ref mask }
-        if array.len() == 2 && mask.count_set() == 2
+        FilterStep::Selected { ref values, ref mask }
+        if values.len() == 2 && mask.count_set() == 2
     ));
     assert_eq!(eval_calls.get(), 2);
 }
@@ -694,9 +693,9 @@ fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
         target_type: DataType::Int32,
     };
     let outcome = leaf
-        .eval_dict_filter_rows(
+        .filter_dict_rows(
             &sel,
-            DictEvalMode::FilterOnly,
+            DictFilterMode::Consume,
             &key,
             false,
             1 << 20,
@@ -713,7 +712,7 @@ fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
             },
         )
         .unwrap();
-    let DictFilterOutcome::Evaluated(mask) = outcome else {
+    let FilterStep::Consumed(mask) = outcome else {
         panic!("expected Evaluated");
     };
     assert_eq!(mask.len(), 128);
@@ -1076,9 +1075,9 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
     let mut tiny_budget = make_leaf();
     assert!(matches!(
         tiny_budget
-            .eval_dict_filter_rows(
+            .filter_dict_rows(
                 &WindowSelection::All(16),
-                DictEvalMode::FilterOnly,
+                DictFilterMode::Consume,
                 &key1,
                 false,
                 16,
@@ -1086,16 +1085,16 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
                 &mut never_eval,
             )
             .unwrap(),
-        DictFilterOutcome::Fallback
+        FilterStep::Fallback
     ));
 
     // Normal budget evaluates 16 active rows on 20_005-entry dictionary without
     // building `array`.
     let mut leaf = make_leaf();
     let out1 = leaf
-        .eval_dict_filter_rows(
+        .filter_dict_rows(
             &WindowSelection::All(16),
-            DictEvalMode::FilterOnly,
+            DictFilterMode::Consume,
             &key1,
             false,
             16 << 20,
@@ -1103,7 +1102,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
             &mut never_eval,
         )
         .unwrap();
-    let DictFilterOutcome::Evaluated(mask1) = out1 else {
+    let FilterStep::Consumed(mask1) = out1 else {
         panic!("expected Evaluated on large raw-bytes dictionary");
     };
     assert_eq!(mask1.len(), 16);
@@ -1114,9 +1113,9 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
 
     // Second raw predicate on the same chunk also keeps `array == None`.
     let out2 = leaf
-        .eval_dict_filter_rows(
+        .filter_dict_rows(
             &WindowSelection::All(16),
-            DictEvalMode::FilterOnly,
+            DictFilterMode::Consume,
             &key2,
             false,
             16 << 20,
@@ -1124,7 +1123,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
             &mut never_eval,
         )
         .unwrap();
-    let DictFilterOutcome::Evaluated(mask2) = out2 else {
+    let FilterStep::Consumed(mask2) = out2 else {
         panic!("expected Evaluated for second raw-bytes predicate");
     };
     assert_eq!(mask2.len(), 16);
@@ -1149,9 +1148,9 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
     );
     let pred_small = BytesPred::Eq(Bytes::from_static(b"place_00003"));
     let _ = small_leaf
-        .eval_dict_filter_rows(
+        .filter_dict_rows(
             &WindowSelection::All(8),
-            DictEvalMode::FilterOnly,
+            DictFilterMode::Consume,
             &key1,
             false,
             4 << 20,
@@ -1171,9 +1170,9 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
 
     let eval_calls = Cell::new(0usize);
     let out3 = small_leaf
-        .eval_dict_filter_rows(
+        .filter_dict_rows(
             &WindowSelection::All(8),
-            DictEvalMode::FilterOnly,
+            DictFilterMode::Consume,
             &key3,
             false,
             4 << 20,
@@ -1188,7 +1187,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
             },
         )
         .unwrap();
-    let DictFilterOutcome::Evaluated(mask3) = out3 else {
+    let FilterStep::Consumed(mask3) = out3 else {
         panic!("expected Evaluated after lazy materialization");
     };
     assert_eq!(eval_calls.get(), 1);
@@ -1228,9 +1227,9 @@ fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
         target_type: DataType::Utf8View,
     };
     let out = leaf
-        .eval_dict_filter_rows(
+        .filter_dict_rows(
             &WindowSelection::All(keys.len()),
-            DictEvalMode::FilterOnly,
+            DictFilterMode::Consume,
             &key,
             false,
             4 << 20,
@@ -1256,7 +1255,7 @@ fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
             },
         )
         .unwrap();
-    let DictFilterOutcome::Evaluated(mask) = out else {
+    let FilterStep::Consumed(mask) = out else {
         panic!("expected Evaluated via lossy fallback");
     };
     let got: Vec<bool> = (0..keys.len()).map(|i| mask.mask().is_valid(i)).collect();
