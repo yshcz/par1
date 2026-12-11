@@ -37,47 +37,20 @@ pub type IoFuture<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'stat
 /// What a source tells the reader about its storage.
 ///
 /// The presets balance the number of reads against the bytes read. A source
-/// with different costs can start from a preset and change its fields:
+/// with different costs can start from a preset and override fields:
 ///
 /// ```
 /// # use par1_reader::io::IoHints;
-/// let mut hints = IoHints::REMOTE;
-/// hints.coalesce_gap = 0; // the client coalesces already
+/// let hints = IoHints::REMOTE.with_coalesce_gap(0); // the client coalesces already
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct IoHints {
-    /// Largest gap eligible for coalescing, subject to the other limits.
-    /// A value of 0 still allows touching or overlapping ranges to merge.
-    pub coalesce_gap: u64,
-    /// Maximum gap bytes as an integer percentage of the unique explicitly
-    /// requested bytes in a coalesced group. `Some(25)` allows one gap byte
-    /// per four requested bytes; `Some(0)` disallows positive gaps. `None`
-    /// applies only the absolute gap, size, and budget limits.
-    ///
-    /// The scheduler counts gaps added at the ends of the group and does not
-    /// subtract them when later requests cover those bytes, so it may stop
-    /// short of the configured maximum. The limit does not account for reads
-    /// of the same bytes by different groups.
-    pub max_coalesce_overread_percent: Option<u8>,
-    /// A fetch larger than this many bytes is split into several; 0 means
-    /// no limit.
-    ///
-    /// Splitting is for stores where several range requests in parallel are
-    /// faster than one large one (object stores). It costs one copy: a
-    /// logical request read in splits is copied into one buffer. A local
-    /// file, read sequentially, gains nothing from it.
-    pub max_fetch: u64,
-    /// The number of requests worth having in flight on one file at once;
-    /// 0 counts as 1.
-    pub concurrency: usize,
-    /// The size of the first read of the file's tail when the footer's
-    /// length is not known. A value below 8 (the footer's length and magic)
-    /// reads those 8 bytes first.
-    pub footer_prefetch: u64,
-    /// The bytes are in memory already (a buffer, an mmap): every request is
-    /// answered at once, without coalescing and without a byte budget.
-    pub in_memory: bool,
+    coalesce_gap: u64,
+    max_coalesce_overread_percent: Option<u8>,
+    max_fetch: u64,
+    concurrency: usize,
+    footer_prefetch: u64,
+    in_memory: bool,
 }
 
 impl IoHints {
@@ -93,11 +66,11 @@ impl IoHints {
     };
 
     /// An object store: coalesce within 1 MiB and with up to 25% overread,
-    /// requests up to 16 MiB, 16 in flight, a 512 KiB footer guess.
+    /// requests up to 8 MiB, 16 in flight, a 512 KiB footer guess.
     pub const REMOTE: Self = Self {
         coalesce_gap: 1024 * 1024,
         max_coalesce_overread_percent: Some(25),
-        max_fetch: 16 * 1024 * 1024,
+        max_fetch: 8 * 1024 * 1024,
         concurrency: 16,
         footer_prefetch: 512 * 1024,
         in_memory: false,
@@ -113,6 +86,105 @@ impl IoHints {
         footer_prefetch: 64 * 1024,
         in_memory: true,
     };
+
+    /// Sets the largest gap eligible for coalescing, subject to the other
+    /// limits. A value of 0 still allows touching or overlapping ranges to
+    /// merge.
+    pub const fn with_coalesce_gap(self, coalesce_gap: u64) -> Self {
+        Self {
+            coalesce_gap,
+            ..self
+        }
+    }
+
+    /// Sets the maximum gap bytes as an integer percentage of the unique
+    /// explicitly requested bytes in a coalesced group. `Some(25)` allows one
+    /// gap byte per four requested bytes; `Some(0)` disallows positive gaps.
+    /// `None` applies only the absolute gap, size, and budget limits.
+    ///
+    /// The scheduler counts gaps added at the ends of the group and does not
+    /// subtract them when later requests cover those bytes, so it may stop
+    /// short of the configured maximum. The limit does not account for reads
+    /// of the same bytes by different groups.
+    pub const fn with_max_coalesce_overread_percent(
+        self,
+        max_coalesce_overread_percent: Option<u8>,
+    ) -> Self {
+        Self {
+            max_coalesce_overread_percent,
+            ..self
+        }
+    }
+
+    /// Sets the largest fetch size in bytes before a read is split into
+    /// several; 0 means no limit.
+    ///
+    /// Splitting is for stores where several range requests in parallel are
+    /// faster than one large one (object stores). It costs one copy: a
+    /// logical request read in splits is copied into one buffer. A local
+    /// file, read sequentially, gains nothing from it.
+    pub const fn with_max_fetch(self, max_fetch: u64) -> Self {
+        Self { max_fetch, ..self }
+    }
+
+    /// Sets the number of requests worth having in flight on one file at once;
+    /// 0 counts as 1.
+    pub const fn with_concurrency(self, concurrency: usize) -> Self {
+        Self {
+            concurrency,
+            ..self
+        }
+    }
+
+    /// Sets the size of the first read of the file's tail when the footer's
+    /// length is not known. A value below 8 (the footer's length and magic)
+    /// reads those 8 bytes first.
+    pub const fn with_footer_prefetch(self, footer_prefetch: u64) -> Self {
+        Self {
+            footer_prefetch,
+            ..self
+        }
+    }
+
+    /// Sets whether the bytes are in memory already (a buffer or mmap): every
+    /// request is answered at once, without coalescing and without a byte
+    /// budget.
+    pub const fn with_in_memory(self, in_memory: bool) -> Self {
+        Self { in_memory, ..self }
+    }
+
+    /// Largest gap eligible for coalescing, in bytes.
+    pub const fn coalesce_gap(&self) -> u64 {
+        self.coalesce_gap
+    }
+
+    /// Maximum gap bytes as an integer percentage of unique requested bytes in
+    /// a coalesced group, or `None` when uncapped.
+    pub const fn max_coalesce_overread_percent(&self) -> Option<u8> {
+        self.max_coalesce_overread_percent
+    }
+
+    /// Largest fetch size in bytes before splitting; 0 means no limit.
+    pub const fn max_fetch(&self) -> u64 {
+        self.max_fetch
+    }
+
+    /// Number of requests worth having in flight on one file at once; 0 counts
+    /// as 1.
+    pub const fn concurrency(&self) -> usize {
+        self.concurrency
+    }
+
+    /// Size of the first tail read when the footer's length is not known.
+    pub const fn footer_prefetch(&self) -> u64 {
+        self.footer_prefetch
+    }
+
+    /// Whether the bytes are in memory already (answered immediately without
+    /// coalescing or a byte budget).
+    pub const fn in_memory(&self) -> bool {
+        self.in_memory
+    }
 }
 
 /// A source of positioned, synchronous reads (`pread`): no cursor, shared

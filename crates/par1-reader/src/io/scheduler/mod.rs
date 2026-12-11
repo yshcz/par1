@@ -132,38 +132,80 @@ pub struct IoFetch {
 
 /// The memory and concurrency limits of an [`IoScheduler`].
 ///
-/// Start from the default and change fields:
+/// Start from [`Self::new`] (or [`Default::default`]) and override limits:
 ///
 /// ```
 /// # use par1_reader::io::IoBudget;
-/// let mut budget = IoBudget::default();
-/// budget.max_buffered_bytes = 0; // never prefetch
+/// let budget = IoBudget::new().with_max_buffered_bytes(0); // never prefetch
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct IoBudget {
-    /// The bytes of all fetches in flight at once. A fetch larger than this
-    /// is still handed out when nothing else is in flight, so that reading
-    /// cannot stall; 0 thus means one fetch at a time. Coalescing never builds
-    /// a merged read larger than this.
-    pub max_in_flight_bytes: u64,
-    /// The bytes the decoder holds plus the bytes the scheduler has committed
-    /// to (see [`IoScheduler::committed_bytes`]) before a prefetch is declined
-    /// instead of fetched; 0 declines every prefetch.
-    pub max_buffered_bytes: u64,
-    /// The fetches in flight at once. The scheduler uses the smaller of this
-    /// and [`IoHints::concurrency`]; 0 counts as 1.
-    pub max_concurrency: usize,
+    max_in_flight_bytes: u64,
+    max_buffered_bytes: u64,
+    max_concurrency: usize,
 }
 
-/// 64 MiB in flight, 64 MiB buffered, and the concurrency of the hints.
-impl Default for IoBudget {
-    fn default() -> Self {
+impl IoBudget {
+    /// 128 MiB in flight, 192 MiB buffered, and the concurrency of the hints.
+    pub const fn new() -> Self {
         Self {
-            max_in_flight_bytes: 64 * 1024 * 1024,
-            max_buffered_bytes: 64 * 1024 * 1024,
+            max_in_flight_bytes: 128 * 1024 * 1024,
+            max_buffered_bytes: 192 * 1024 * 1024,
             max_concurrency: usize::MAX,
         }
+    }
+
+    /// Sets the byte limit across all fetches in flight at once. A fetch larger
+    /// than this is still handed out when nothing else is in flight, so that
+    /// reading cannot stall; 0 thus means one fetch at a time. Coalescing never
+    /// builds a merged read larger than this.
+    pub const fn with_max_in_flight_bytes(self, max_in_flight_bytes: u64) -> Self {
+        Self {
+            max_in_flight_bytes,
+            ..self
+        }
+    }
+
+    /// Sets the limit on bytes the decoder holds plus bytes the scheduler has
+    /// committed to (see [`IoScheduler::committed_bytes`]) before a prefetch is
+    /// declined instead of fetched; 0 declines every prefetch.
+    pub const fn with_max_buffered_bytes(self, max_buffered_bytes: u64) -> Self {
+        Self {
+            max_buffered_bytes,
+            ..self
+        }
+    }
+
+    /// Sets the maximum number of fetches in flight at once. The scheduler uses
+    /// the smaller of this and [`IoHints::concurrency`]; 0 counts as 1.
+    pub const fn with_max_concurrency(self, max_concurrency: usize) -> Self {
+        Self {
+            max_concurrency,
+            ..self
+        }
+    }
+
+    /// Byte limit across all fetches in flight at once.
+    pub const fn max_in_flight_bytes(&self) -> u64 {
+        self.max_in_flight_bytes
+    }
+
+    /// Limit on decoder-held plus scheduler-committed bytes before prefetches
+    /// are declined.
+    pub const fn max_buffered_bytes(&self) -> u64 {
+        self.max_buffered_bytes
+    }
+
+    /// Maximum fetches in flight at once (bounded by [`IoHints::concurrency`]).
+    pub const fn max_concurrency(&self) -> usize {
+        self.max_concurrency
+    }
+}
+
+/// 128 MiB in flight, 192 MiB buffered, and the concurrency of the hints.
+impl Default for IoBudget {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -219,7 +261,7 @@ enum Mode {
 impl IoScheduler {
     /// A scheduler for a source with `hints`, within `budget`.
     pub fn new(hints: IoHints, budget: IoBudget) -> Self {
-        let mode = if hints.in_memory {
+        let mode = if hints.in_memory() {
             Mode::Bypass(BypassState::default())
         } else {
             Mode::Coalescing(Box::new(CoalescingState::new(hints, budget)))

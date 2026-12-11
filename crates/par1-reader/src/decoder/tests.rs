@@ -484,13 +484,8 @@ fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() 
     //    `idle_rounds >= 2`.
     let mut decoder = FileDecoderBuilder::new(meta).build().unwrap();
     decoder.start_head_with_prefetch(&[0, 1, 2]).unwrap();
-    let mut dispatcher = SyncDispatcher::new(
-        IoHints::LOCAL,
-        IoBudget {
-            max_buffered_bytes: 0,
-            ..IoBudget::default()
-        },
-    );
+    let mut dispatcher =
+        SyncDispatcher::new(IoHints::LOCAL, IoBudget::new().with_max_buffered_bytes(0));
     let mut batches = Vec::new();
     loop {
         match decoder.poll_batch().unwrap() {

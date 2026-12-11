@@ -131,11 +131,11 @@ fn a_shrunk_file_is_an_error() {
 
 #[test]
 fn hints_can_be_changed() {
-    let mut hints = IoHints::REMOTE;
-    hints.coalesce_gap = 0;
-    assert_eq!(hints.max_fetch, 16 * 1024 * 1024);
-    assert_eq!(IoHints::LOCAL.coalesce_gap, 16 * 1024);
-    const { assert!(IoHints::IN_MEMORY.in_memory && !IoHints::LOCAL.in_memory) };
+    let hints = IoHints::REMOTE.with_coalesce_gap(0);
+    assert_eq!(hints.coalesce_gap(), 0);
+    assert_eq!(hints.max_fetch(), 8 * 1024 * 1024);
+    assert_eq!(IoHints::LOCAL.coalesce_gap(), 16 * 1024);
+    const { assert!(IoHints::IN_MEMORY.in_memory() && !IoHints::LOCAL.in_memory()) };
 }
 
 /// An async source over bytes, to check that the trait's shape works.
