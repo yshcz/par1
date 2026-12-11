@@ -8,7 +8,7 @@ use std::io;
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 
-use super::{IoBudget, IoHints, IoIntent, IoRequest, IoScheduler, PhysicalRead, ReadAt, RequestId};
+use super::{IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler, ReadAt, RequestId};
 
 /// The side of the request protocol a sync loop answers: a decoder or a
 /// loader.
@@ -30,7 +30,7 @@ pub(crate) trait Requester {
 pub(crate) struct SyncDispatcher {
     scheduler: IoScheduler,
     requests: Vec<IoRequest>,
-    reads: Vec<PhysicalRead>,
+    reads: Vec<IoFetch>,
     completed: Vec<(RequestId, Bytes)>,
     declined: Vec<RequestId>,
     failed: Vec<(RequestId, IoIntent)>,
@@ -80,7 +80,7 @@ impl SyncDispatcher {
         decoder.drain_requests(&mut self.requests);
         self.scheduler.enqueue(self.requests.drain(..))?;
         self.scheduler
-            .next_reads(decoder.buffered_bytes(), &mut self.reads);
+            .next_fetches(decoder.buffered_bytes(), &mut self.reads);
         self.scheduler.drain_declined(&mut self.declined);
         for id in self.declined.drain(..) {
             decoder.decline(id)?;

@@ -9,7 +9,7 @@
 //!   represent logical Parquet byte ranges emitted by decoders and metadata
 //!   loaders.
 //! - **Scheduling** ([`IoScheduler`], [`IoBudget`]) turns logical requests into
-//!   coalesced, split, and memory-budgeted [`PhysicalRead`]s and delivers the
+//!   coalesced, split, and memory-budgeted [`IoFetch`]es and delivers the
 //!   resulting bytes back to each [`RequestId`].
 
 use std::fs::File;
@@ -27,7 +27,7 @@ mod scheduler;
 
 pub(crate) use dispatch::{Requester, SyncDispatcher};
 pub use request::{IoIntent, IoRequest, RangeKind, RequestId};
-pub use scheduler::{IoBudget, IoScheduler, PhysicalRead, PhysicalReadId};
+pub use scheduler::{FetchId, IoBudget, IoFetch, IoScheduler};
 
 /// The future of an [`AsyncReadAt`] request: boxed, `Send` and `'static`, so
 /// that the trait stays dyn-compatible and a caller can spawn the future on
@@ -60,14 +60,14 @@ pub struct IoHints {
     /// short of the configured maximum. The limit does not account for reads
     /// of the same bytes by different groups.
     pub max_coalesce_overread_percent: Option<u8>,
-    /// A request larger than this many bytes is split into several; 0 means
+    /// A fetch larger than this many bytes is split into several; 0 means
     /// no limit.
     ///
     /// Splitting is for stores where several range requests in parallel are
     /// faster than one large one (object stores). It costs one copy: a
-    /// logical request read in pieces is copied into one buffer. A local
+    /// logical request read in splits is copied into one buffer. A local
     /// file, read sequentially, gains nothing from it.
-    pub max_request: u64,
+    pub max_fetch: u64,
     /// The number of requests worth having in flight on one file at once;
     /// 0 counts as 1.
     pub concurrency: usize,
@@ -86,7 +86,7 @@ impl IoHints {
     pub const LOCAL: Self = Self {
         coalesce_gap: 16 * 1024,
         max_coalesce_overread_percent: None,
-        max_request: 0,
+        max_fetch: 0,
         concurrency: 8,
         footer_prefetch: 64 * 1024,
         in_memory: false,
@@ -97,7 +97,7 @@ impl IoHints {
     pub const REMOTE: Self = Self {
         coalesce_gap: 1024 * 1024,
         max_coalesce_overread_percent: Some(25),
-        max_request: 16 * 1024 * 1024,
+        max_fetch: 16 * 1024 * 1024,
         concurrency: 16,
         footer_prefetch: 512 * 1024,
         in_memory: false,
@@ -108,7 +108,7 @@ impl IoHints {
     pub const IN_MEMORY: Self = Self {
         coalesce_gap: 0,
         max_coalesce_overread_percent: None,
-        max_request: 0,
+        max_fetch: 0,
         concurrency: 1,
         footer_prefetch: 64 * 1024,
         in_memory: true,

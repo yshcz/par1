@@ -25,10 +25,10 @@ fn required(id: u64, range: Range<u64>) -> IoRequest {
     request(id, range, IoIntent::Required, 0)
 }
 
-fn hints(coalesce_gap: u64, max_request: u64, concurrency: usize) -> IoHints {
+fn hints(coalesce_gap: u64, max_fetch: u64, concurrency: usize) -> IoHints {
     let mut h = IoHints::LOCAL;
     h.coalesce_gap = coalesce_gap;
-    h.max_request = max_request;
+    h.max_fetch = max_fetch;
     h.concurrency = concurrency;
     h
 }
@@ -48,15 +48,15 @@ fn file(len: usize) -> Bytes {
         .into()
 }
 
-fn ranges(reads: &[PhysicalRead]) -> Vec<Range<u64>> {
-    reads.iter().map(|r| r.range.clone()).collect()
+fn ranges(fetches: &[IoFetch]) -> Vec<Range<u64>> {
+    fetches.iter().map(|f| f.range.clone()).collect()
 }
 
-/// Completes `read` with the bytes of `data`.
-fn complete(p: &mut IoScheduler, read: &PhysicalRead, data: &Bytes) -> Vec<(RequestId, Bytes)> {
+/// Completes `fetch` with the bytes of `data`.
+fn complete(p: &mut IoScheduler, fetch: &IoFetch, data: &Bytes) -> Vec<(RequestId, Bytes)> {
     let mut out = Vec::new();
-    let bytes = data.slice(read.range.start as usize..read.range.end as usize);
-    p.complete(read.id, bytes, &mut out).unwrap();
+    let bytes = data.slice(fetch.range.start as usize..fetch.range.end as usize);
+    p.complete(fetch.id, bytes, &mut out).unwrap();
     out
 }
 
@@ -76,7 +76,7 @@ fn neighbours_coalesce_within_the_gap() {
     ])
     .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [0..200, 211..300, 600..700]);
     assert_eq!(p.in_flight_count(), 3);
     assert_eq!(p.in_flight_bytes(), 200 + 89 + 100);
@@ -111,7 +111,7 @@ fn remote_gap_must_be_small_relative_to_the_requested_bytes() {
         p.enqueue([required(0, 0..page), required(1, second.clone())])
             .unwrap();
         let mut reads = Vec::new();
-        p.next_reads(0, &mut reads);
+        p.next_fetches(0, &mut reads);
         if page == MIB {
             // The positive gap is exactly 25% of the two pages combined.
             assert_eq!(ranges(&reads), [0..second.end]);
@@ -125,7 +125,7 @@ fn remote_gap_must_be_small_relative_to_the_requested_bytes() {
 fn both_directions_share_the_gap_budget_and_overlapping_bytes_count_once() {
     let mut p = IoScheduler::new(IoHints::REMOTE, unlimited());
     p.enqueue([
-        request(0, 60..100, IoIntent::Required, 0), // seed in the middle
+        request(0, 60..100, IoIntent::Required, 0), // initial request in the middle
         request(1, 120..160, IoIntent::Required, 1), // 20 gap bytes, 80 useful
         request(2, 120..160, IoIntent::Required, 1), // duplicate gives no credit
         request(3, 130..160, IoIntent::Required, 1), // overlap gives no credit
@@ -133,7 +133,7 @@ fn both_directions_share_the_gap_budget_and_overlapping_bytes_count_once() {
     ])
     .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [60..160, 42..52]);
 }
 
@@ -147,7 +147,7 @@ fn coalescing_prefetches_share_the_gap_budget() {
     ])
     .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [100..160, 168..176]);
     assert!(drain(&mut p).is_empty());
 }
@@ -164,7 +164,7 @@ fn prefetches_can_reuse_bytes_in_a_required_bridge() {
     ])
     .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [0..100]);
     assert_eq!(drain(&mut p), [RequestId(4)]);
     let mut got = complete(&mut p, &reads[0], &file(120));
@@ -181,33 +181,33 @@ fn empty_ranges_do_not_pay_for_gap_bytes() {
     p.enqueue([required(0, 10..10), required(1, 11..11)])
         .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [10..10, 11..11]);
     assert_eq!(p.in_flight_bytes(), 0);
     for r in &reads {
         assert_eq!(complete(&mut p, r, &file(20)).len(), 1);
     }
-    assert!(p.live.is_empty());
+    assert!(coalescing(&p).live.is_empty());
 }
 
 #[test]
 fn density_comparison_handles_large_offsets_and_lengths() {
     let mut h = IoHints::REMOTE;
     h.coalesce_gap = u64::MAX;
-    h.max_request = 0;
+    h.max_fetch = 0;
     let mut p = IoScheduler::new(h, unlimited());
     let n = 1 << 61;
     p.enqueue([required(0, n..5 * n - 1), required(1, 6 * n - 1..u64::MAX)])
         .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [n..u64::MAX]);
 }
 
 #[test]
-fn oversized_seed_can_still_serve_contained_requests() {
+fn oversized_initial_request_can_still_serve_contained_requests() {
     let mut h = IoHints::REMOTE;
-    h.max_request = 0;
+    h.max_fetch = 0;
     let mut p = IoScheduler::new(h, budget(50, 0));
     p.enqueue([
         required(0, 0..100),
@@ -217,11 +217,11 @@ fn oversized_seed_can_still_serve_contained_requests() {
     ])
     .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [0..100]);
     assert_eq!(complete(&mut p, &reads[0], &file(101)).len(), 3);
     reads.clear();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [100..101]);
 }
 
@@ -232,7 +232,7 @@ fn slices_share_the_read_buffer() {
     p.enqueue([required(0, 10..20), required(1, 20..50)])
         .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [10..50]);
     let buffer = data.slice(10..50);
     let mut out = Vec::new();
@@ -253,7 +253,7 @@ fn large_requests_are_split() {
     ])
     .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     // Two in flight (the concurrency); the rest waits.
     assert_eq!(ranges(&reads), [0..300, 300..600]);
     let mut got = complete(&mut p, &reads[1], &data);
@@ -269,7 +269,7 @@ fn large_requests_are_split() {
     );
 
     let mut more = Vec::new();
-    p.next_reads(0, &mut more);
+    p.next_fetches(0, &mut more);
     assert_eq!(ranges(&more), [600..900, 900..1000]);
     assert!(complete(&mut p, &more[1], &data).is_empty());
     assert_eq!(
@@ -284,7 +284,7 @@ fn coalescing_stops_at_the_request_limit() {
     p.enqueue((0..5).map(|i| required(i, i * 100..i * 100 + 50)))
         .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [0..250, 300..450]);
 }
 
@@ -301,7 +301,7 @@ fn required_goes_before_prefetch_and_priority_orders() {
     let mut order = Vec::new();
     loop {
         let mut reads = Vec::new();
-        p.next_reads(0, &mut reads);
+        p.next_fetches(0, &mut reads);
         if reads.is_empty() {
             break;
         }
@@ -327,18 +327,18 @@ fn the_byte_budget_holds_reads_back() {
     .unwrap();
     let data = file(1000);
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [0..100]);
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(reads.len(), 1, "nothing more fits");
     complete(&mut p, &reads[0], &data);
     reads.clear();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [200..300]);
     complete(&mut p, &reads[0], &data);
     reads.clear();
     // Larger than the budget, but nothing is in flight: it goes.
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [400..1000]);
 }
 
@@ -356,12 +356,12 @@ fn a_later_read_never_overtakes_the_rest_of_a_split_request() {
     .unwrap();
     let data = file(1010);
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     // 10 more bytes would fit, but the third piece of request 0 comes first.
     assert_eq!(ranges(&reads), [0..100, 100..200]);
     complete(&mut p, &reads[0], &data);
     let mut more = Vec::new();
-    p.next_reads(0, &mut more);
+    p.next_fetches(0, &mut more);
     // The third piece first, then the next request behind it.
     assert_eq!(ranges(&more), [200..300, 1000..1010]);
     complete(&mut p, &reads[1], &data);
@@ -386,7 +386,7 @@ fn prefetch_is_declined_under_memory_pressure() {
     ])
     .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(350, &mut reads);
+    p.next_fetches(350, &mut reads);
     // 350 + 100 fits 500; 350 + 100 + 100 does not; 1600 exceeds the
     // in-flight budget on its own.
     assert_eq!(ranges(&reads), [0..100]);
@@ -407,14 +407,11 @@ fn invalid_input_is_an_error_and_changes_nothing() {
     let (start, end) = (9, 3);
     assert!(p.enqueue([required(1, start..end)]).is_err());
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [0..10]);
 
     let mut out = Vec::new();
-    assert!(
-        p.complete(PhysicalReadId(99), Bytes::new(), &mut out)
-            .is_err()
-    );
+    assert!(p.complete(FetchId(99), Bytes::new(), &mut out).is_err());
     assert!(matches!(
         p.complete(reads[0].id, Bytes::from_static(b"short"), &mut out),
         Err(ParquetError::EOF(_))
@@ -448,7 +445,7 @@ fn in_memory_reads_each_request_at_once() {
     ])
     .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(u64::MAX, &mut reads);
+    p.next_fetches(u64::MAX, &mut reads);
     assert_eq!(ranges(&reads), [5..15, 10..20, 0..10]);
     let mut declined = Vec::new();
     p.drain_declined(&mut declined);
@@ -474,64 +471,30 @@ fn drain(p: &mut IoScheduler) -> Vec<RequestId> {
     out
 }
 
+fn coalescing(p: &IoScheduler) -> &CoalescingState {
+    match &p.mode {
+        Mode::Coalescing(state) => state,
+        Mode::Bypass(_) => panic!("expected coalescing mode"),
+    }
+}
+
 /// The counters of the scheduler against its structures.
 fn check_invariants(p: &IoScheduler) {
-    let in_flight: u64 = p.in_flight.values().map(|piece| piece.len).sum();
-    assert_eq!(p.in_flight_bytes, in_flight);
-    let mut held = 0;
-    let mut undelivered = 0;
-    for (&id, g) in &p.groups {
-        let pieces: u64 = g.pieces.keys().map(|&i| g.span.piece_bytes(i)).sum();
-        assert_eq!(
-            g.held,
-            g.span.bytes_from(g.next_piece) + pieces,
-            "group {id}"
-        );
-        held += g.held;
-        let open = g.members.iter().filter(|m| !m.done).count();
-        assert_eq!(g.undelivered, open);
-        assert!(open > 0, "a group whose members are all done is dropped");
-        undelivered += open;
-        assert_eq!(
-            p.ready.contains(&g.ready),
-            g.next_piece < g.span.num_pieces,
-            "group {id}"
-        );
-    }
-    assert_eq!(p.held_bytes, held);
-    assert_eq!(
-        p.ready.len(),
-        p.groups
-            .values()
-            .filter(|g| g.next_piece < g.span.num_pieces)
-            .count()
-    );
-    for piece in p.in_flight.values() {
-        if let Some(g) = p.groups.get(&piece.group) {
-            assert!(piece.index < g.next_piece && !g.pieces.contains_key(&piece.index));
-        }
-    }
-    for q in [&p.required, &p.prefetch] {
-        assert_eq!(q.by_offset.len(), q.by_priority.len());
-    }
-    assert_eq!(
-        p.live.len(),
-        p.required.by_offset.len() + p.prefetch.by_offset.len() + undelivered
-    );
+    p.assert_invariants();
 }
 
 #[test]
 fn zero_hints_mean_no_limit_or_one() {
-    // `max_request == 0`: no split.
+    // `max_fetch == 0`: no split.
     let mut p = IoScheduler::new(hints(0, 0, 0), unlimited());
     p.enqueue([required(0, 0..10_000), required(1, 20_000..30_000)])
         .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     // Concurrency 0 counts as 1.
     assert_eq!(ranges(&reads), [0..10_000]);
-    assert_eq!(IoHints::LOCAL.max_request, 0);
-    assert_eq!(IoHints::IN_MEMORY.max_request, 0);
+    assert_eq!(IoHints::LOCAL.max_fetch, 0);
+    assert_eq!(IoHints::IN_MEMORY.max_fetch, 0);
 }
 
 /// Hands out, and completes (or fails, if longer than 1000 bytes), every
@@ -540,7 +503,7 @@ fn run_to_end(p: &mut IoScheduler) -> usize {
     let mut reads = Vec::new();
     let mut out = Vec::new();
     loop {
-        p.next_reads(0, &mut reads);
+        p.next_fetches(0, &mut reads);
         if reads.is_empty() {
             return out.len();
         }
@@ -564,7 +527,7 @@ fn planning_is_incremental() {
         p.enqueue((0..n).map(|i| required(i, i * 100..i * 100 + 10)))
             .unwrap();
         assert_eq!(run_to_end(&mut p) as u64, n);
-        p.steps
+        coalescing(&p).steps
     };
     // `n` required requests one after the other, each inside the start of
     // `n` long prefetches that no required read can take: each read looks
@@ -576,15 +539,15 @@ fn planning_is_incremental() {
         for i in 0..n {
             p.enqueue([required(i, 0..100)]).unwrap();
             let mut reads = Vec::new();
-            p.next_reads(0, &mut reads);
+            p.next_fetches(0, &mut reads);
             assert_eq!(ranges(&reads), [0..100]);
             let mut out = Vec::new();
             p.complete(reads[0].id, file(100), &mut out).unwrap();
             assert_eq!(out.len(), 1);
         }
         run_to_end(&mut p);
-        assert!(p.live.is_empty());
-        p.steps
+        assert!(coalescing(&p).live.is_empty());
+        coalescing(&p).steps
     };
     for work in [&at_once as &dyn Fn(u64) -> u64, &past_prefetches] {
         let small = work(2_000);
@@ -606,7 +569,7 @@ fn the_prefetch_budget_counts_committed_bytes() {
     p.enqueue([request(0, 0..90, IoIntent::Prefetch, 5)])
         .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [0..10]);
     assert!(complete(&mut p, &reads[0], &data).is_empty());
     assert_eq!(p.committed_bytes(), 90);
@@ -614,7 +577,7 @@ fn the_prefetch_budget_counts_committed_bytes() {
     p.enqueue([request(1, 200..290, IoIntent::Prefetch, 0)])
         .unwrap();
     reads.clear();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(drain(&mut p), [RequestId(1)]);
     assert_eq!(ranges(&reads), [10..20]);
     check_invariants(&p);
@@ -626,7 +589,7 @@ fn a_required_request_never_makes_a_large_prefetch_required() {
     p.enqueue([prefetch(0, 0..1_000_000), required(1, 5..15)])
         .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [5..15]);
     assert_eq!(drain(&mut p), [RequestId(0)]);
 
@@ -642,7 +605,7 @@ fn a_required_request_never_makes_a_large_prefetch_required() {
     ])
     .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [100..200]);
     assert_eq!(drain(&mut p), [RequestId(2), RequestId(3), RequestId(4)]);
     let mut got: Vec<RequestId> = complete(&mut p, &reads[0], &data)
@@ -664,12 +627,12 @@ fn coalesced_prefetches_fit_the_budget() {
         .unwrap();
     let data = file(400);
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [0..200]);
     assert!(drain(&mut p).is_empty(), "each prefetch fits on its own");
     complete(&mut p, &reads[0], &data);
     reads.clear();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [200..400]);
 
     // The memory budget caps coalescing too.
@@ -677,7 +640,7 @@ fn coalesced_prefetches_fit_the_budget() {
     p.enqueue((0..4).map(|i| prefetch(i, i * 100..i * 100 + 100)))
         .unwrap();
     reads.clear();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [0..200]);
     assert_eq!(drain(&mut p), [RequestId(2), RequestId(3)]);
 }
@@ -695,7 +658,7 @@ fn a_failed_read_frees_its_slot_and_reports_its_requests() {
     ])
     .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [0..100, 100..200]);
     let mut failed = Vec::new();
     p.fail(reads[0].id, &mut failed).unwrap();
@@ -715,7 +678,7 @@ fn a_failed_read_frees_its_slot_and_reports_its_requests() {
         [(RequestId(2), data.slice(150..160))]
     );
     reads.clear();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [500..510, 600..610]);
     // Failing every read in flight does not stall the scheduler.
     failed.clear();
@@ -725,11 +688,14 @@ fn a_failed_read_frees_its_slot_and_reports_its_requests() {
     assert_eq!(failed.len(), 2);
     p.enqueue([required(0, 0..10)]).unwrap();
     reads.clear();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(ranges(&reads), [0..10]);
     complete(&mut p, &reads[0], &data);
     check_invariants(&p);
-    assert_eq!((p.committed_bytes(), p.groups.len()), (0, 0));
+    assert_eq!(
+        (p.committed_bytes(), coalescing(&p).merged.entries.len()),
+        (0, 0)
+    );
 }
 
 #[test]
@@ -738,7 +704,7 @@ fn a_huge_request_creates_its_pieces_as_they_go_out() {
     p.enqueue([required(0, 0..1 << 62), required(1, 10..20)])
         .unwrap();
     let mut reads = Vec::new();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert_eq!(reads.len(), 4);
     assert_eq!(p.committed_bytes(), 1 << 62);
     let data = Bytes::from(vec![7; 1 << 20]);
@@ -748,14 +714,14 @@ fn a_huge_request_creates_its_pieces_as_they_go_out() {
     let mut failed = Vec::new();
     p.fail(reads[1].id, &mut failed).unwrap();
     assert_eq!(failed, [(RequestId(0), IoIntent::Required)]);
-    // The group is gone; the reads still in flight free their slots.
-    assert!(p.groups.is_empty() && p.ready.is_empty());
+    // The merged read is gone; the fetches still in flight free their slots.
+    assert!(coalescing(&p).merged.entries.is_empty() && coalescing(&p).merged.ready.is_empty());
     for r in &reads[2..] {
         p.complete(r.id, data.clone(), &mut out).unwrap();
     }
     assert_eq!((p.committed_bytes(), p.in_flight_count()), (0, 0));
     reads.clear();
-    p.next_reads(0, &mut reads);
+    p.next_fetches(0, &mut reads);
     assert!(reads.is_empty());
 }
 
@@ -840,12 +806,12 @@ fn model_check_seed(seed: u64, seen: &mut Seen) {
     let data = file(size);
     let size = size as u64;
     let in_memory = rng.chance(10);
-    let max_request = if rng.chance(20) {
+    let max_fetch = if rng.chance(20) {
         0
     } else {
         1 + rng.below(700)
     };
-    let mut h = hints(rng.below(300), max_request, rng.below(5) as usize);
+    let mut h = hints(rng.below(300), max_fetch, rng.below(5) as usize);
     h.in_memory = in_memory;
     h.max_coalesce_overread_percent = [None, Some(0), Some(25), Some(50)][seed as usize % 4];
     let budget = IoBudget {
@@ -879,7 +845,7 @@ fn model_check_seed(seed: u64, seen: &mut Seen) {
     let by_id: HashMap<RequestId, IoRequest> = requests.iter().map(|r| (r.id, r.clone())).collect();
 
     let mut to_enqueue = requests.into_iter().peekable();
-    let mut in_flight: Vec<PhysicalRead> = Vec::new();
+    let mut in_flight: Vec<IoFetch> = Vec::new();
     let mut done: HashSet<RequestId> = HashSet::new();
     let (mut delivered, mut declined, mut failed) = (0, 0, 0);
     let mut out = Vec::new();
@@ -901,10 +867,13 @@ fn model_check_seed(seed: u64, seen: &mut Seen) {
             }
             1 => {
                 let buffered = rng.below(5000);
-                let groups_before = p.next_group;
+                let merged_before = match &p.mode {
+                    Mode::Coalescing(state) => state.merged.next_id,
+                    Mode::Bypass(_) => 0,
+                };
                 let before = in_flight.len();
                 let mut reads = Vec::new();
-                p.next_reads(buffered, &mut reads);
+                p.next_fetches(buffered, &mut reads);
                 for r in &reads {
                     let covering = by_id
                         .values()
@@ -917,22 +886,32 @@ fn model_check_seed(seed: u64, seen: &mut Seen) {
                             .any(|q| q.range.start < r.range.start && q.range.end > r.range.start),
                     );
                     assert!(r.range.end <= size, "seed {seed}");
-                    if !in_memory && max_request > 0 {
-                        assert!(r.range.end - r.range.start <= max_request, "seed {seed}");
+                    if !in_memory && max_fetch > 0 {
+                        assert!(r.range.end - r.range.start <= max_fetch, "seed {seed}");
                     }
                 }
                 if !in_memory {
-                    check_new_groups(&p, groups_before, buffered, budget, h, seed, seen);
-                    // A read that serves only prefetches goes out once no
+                    let state = coalescing(&p);
+                    check_new_merged(&p, state, merged_before, buffered, budget, h, seed, seen);
+                    // A fetch that serves only prefetches goes out once no
                     // required request waits.
                     let prefetch_only = reads.iter().any(|r| {
-                        p.groups
-                            .get(&p.in_flight[&r.id].group)
-                            .is_some_and(|g| g.ready.0)
+                        state
+                            .merged
+                            .entries
+                            .get(&state.in_flight.entries[&r.id].value.merged)
+                            .is_some_and(|g| g.dispatch_key.class == IoClass::Prefetch)
                     });
                     if prefetch_only {
-                        assert!(p.required.by_offset.is_empty(), "seed {seed}");
-                        assert!(p.ready.iter().all(|k| k.0), "seed {seed}");
+                        assert!(state.required.by_offset.is_empty(), "seed {seed}");
+                        assert!(
+                            state
+                                .merged
+                                .ready
+                                .iter()
+                                .all(|k| k.class == IoClass::Prefetch),
+                            "seed {seed}"
+                        );
                     }
                 }
                 in_flight.extend(reads);
@@ -999,42 +978,58 @@ fn model_check_seed(seed: u64, seen: &mut Seen) {
         by_id.len(),
         "seed {seed}: stalled"
     );
-    assert!(
-        p.groups.is_empty() && p.ready.is_empty() && p.live.is_empty(),
-        "seed {seed}"
-    );
+    match &p.mode {
+        Mode::Coalescing(state) => assert!(
+            state.merged.entries.is_empty()
+                && state.merged.ready.is_empty()
+                && state.live.is_empty(),
+            "seed {seed}"
+        ),
+        Mode::Bypass(state) => assert!(
+            state.pending.is_empty() && state.in_flight.is_empty() && state.live.is_empty(),
+            "seed {seed}"
+        ),
+    }
     seen.declined += declined;
     seen.failed += failed;
 }
 
-/// The groups created by the last `next_reads`: a prefetch group fits the
-/// prefetch budget with every committed byte counted, and a required group
-/// covers exactly the hull of the required bytes.
-fn check_new_groups(
+/// The merged reads created by the last `next_fetches`: a prefetch read fits
+/// the prefetch budget with every committed byte counted, and a required read
+/// covers exactly the hull of its required bytes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "model check helper inspecting one next_fetches step"
+)]
+fn check_new_merged(
     p: &IoScheduler,
-    groups_before: u64,
+    state: &CoalescingState,
+    merged_before: u64,
     buffered: u64,
     budget: IoBudget,
     h: IoHints,
     seed: u64,
     seen: &mut Seen,
 ) {
-    let new: Vec<&Group> = (groups_before..p.next_group)
-        .filter_map(|id| p.groups.get(&id))
+    let new: Vec<&MergedRead> = (merged_before..state.merged.next_id)
+        .filter_map(|id| state.merged.entries.get(&MergedId(id)))
         .collect();
     // An empty prefetch costs nothing, and is never declined.
-    if new.iter().any(|g| g.ready.0 && g.span.end > g.span.start) {
+    if new
+        .iter()
+        .any(|g| g.dispatch_key.class == IoClass::Prefetch && g.extent.end > g.extent.start)
+    {
         assert!(
             buffered.saturating_add(p.committed_bytes()) <= budget.max_buffered_bytes,
             "seed {seed}"
         );
     }
     for g in new {
-        let span = g.span.end - g.span.start;
+        let span = g.extent.len();
         if let Some(percent) = h.max_coalesce_overread_percent {
-            let mut ranges: Vec<_> = g.members.iter().map(|m| &m.range).collect();
+            let mut ranges: Vec<_> = g.waiters.iter().map(Waiter::range).collect();
             ranges.sort_unstable_by_key(|r| r.start);
-            let (mut end, mut useful) = (g.span.start, 0);
+            let (mut end, mut useful) = (g.extent.start.0, 0);
             for range in ranges {
                 useful += range.end.saturating_sub(range.start.max(end));
                 end = end.max(range.end);
@@ -1044,19 +1039,224 @@ fn check_new_groups(
                 "seed {seed}: span {span}, useful {useful}, cap {percent}%"
             );
         }
-        if g.ready.0 {
+        if g.dispatch_key.class == IoClass::Prefetch {
             assert!(
-                g.members.iter().all(|m| m.intent == IoIntent::Prefetch),
+                g.waiters.iter().all(|w| w.intent == IoIntent::Prefetch),
                 "seed {seed}"
             );
             assert!(span <= budget.max_in_flight_bytes, "seed {seed}");
             continue;
         }
-        let required = g.members.iter().filter(|m| m.intent == IoIntent::Required);
-        let start = required.clone().map(|m| m.range.start).min().unwrap();
-        let end = required.map(|m| m.range.end).max().unwrap();
-        assert_eq!(g.span.start, start, "seed {seed}");
-        assert_eq!(g.span.end, end, "seed {seed}");
-        seen.mixed += usize::from(g.members.iter().any(|m| m.intent == IoIntent::Prefetch));
+        let required = g.waiters.iter().filter(|w| w.intent == IoIntent::Required);
+        let start = required.clone().map(|w| w.start).min().unwrap();
+        let end = required.map(|w| w.end).max().unwrap();
+        assert_eq!(g.extent.start, start, "seed {seed}");
+        assert_eq!(g.extent.end, end, "seed {seed}");
+        seen.mixed += usize::from(g.waiters.iter().any(|w| w.intent == IoIntent::Prefetch));
     }
+}
+
+#[test]
+fn in_memory_large_overlapping_ranges_do_not_overflow_accounting() {
+    let mut p = IoScheduler::new(IoHints::IN_MEMORY, unlimited());
+    p.enqueue([required(0, 0..u64::MAX), required(1, 0..u64::MAX)])
+        .unwrap();
+    let mut reads = Vec::new();
+    p.next_fetches(0, &mut reads);
+    assert_eq!(reads.len(), 2);
+    assert_eq!(p.in_flight_count(), 2);
+    assert_eq!(p.in_flight_bytes(), u64::MAX);
+    assert_eq!(p.committed_bytes(), u64::MAX);
+    check_invariants(&p);
+
+    let mut failed = Vec::new();
+    p.fail(reads[0].id, &mut failed).unwrap();
+    assert_eq!(failed, [(RequestId(0), IoIntent::Required)]);
+    // Exact `u128` tracking keeps the second full-width range accounted for.
+    assert_eq!(p.in_flight_count(), 1);
+    assert_eq!(p.in_flight_bytes(), u64::MAX);
+    assert_eq!(p.committed_bytes(), u64::MAX);
+    check_invariants(&p);
+
+    failed.clear();
+    p.fail(reads[1].id, &mut failed).unwrap();
+    assert_eq!(failed, [(RequestId(1), IoIntent::Required)]);
+    assert_eq!(
+        (
+            p.in_flight_count(),
+            p.in_flight_bytes(),
+            p.committed_bytes()
+        ),
+        (0, 0, 0)
+    );
+    check_invariants(&p);
+}
+
+#[test]
+fn in_memory_validates_inputs_and_preserves_state_on_error() {
+    let mut p = IoScheduler::new(IoHints::IN_MEMORY, unlimited());
+    p.enqueue([]).unwrap();
+    p.enqueue([required(0, 0..10)]).unwrap();
+    assert!(p.enqueue([required(1, 0..5), required(0, 5..6)]).is_err());
+    assert!(p.enqueue([required(1, 0..5), required(1, 5..6)]).is_err());
+    let (start, end) = (8, 2);
+    assert!(
+        p.enqueue([required(1, 0..5), required(2, start..end)])
+            .is_err()
+    );
+    check_invariants(&p);
+
+    // Rolled-back id `1` is free to enqueue after failed batches.
+    p.enqueue([prefetch(1, 10..15)]).unwrap();
+    let mut reads = Vec::new();
+    p.next_fetches(0, &mut reads);
+    assert_eq!(ranges(&reads), [0..10, 10..15]);
+
+    let mut out = Vec::new();
+    assert!(p.complete(FetchId(99), Bytes::new(), &mut out).is_err());
+    assert!(matches!(
+        p.complete(reads[0].id, Bytes::from_static(b"short"), &mut out),
+        Err(ParquetError::EOF(_))
+    ));
+    assert!(matches!(
+        p.complete(reads[0].id, file(11), &mut out),
+        Err(ParquetError::InvalidInput(_))
+    ));
+    assert_eq!(p.in_flight_count(), 2);
+    check_invariants(&p);
+
+    p.complete(reads[0].id, file(10), &mut out).unwrap();
+    assert_eq!(out, [(RequestId(0), file(10))]);
+    let mut failed = Vec::new();
+    p.fail(reads[1].id, &mut failed).unwrap();
+    assert_eq!(failed, [(RequestId(1), IoIntent::Prefetch)]);
+    assert!(p.fail(reads[1].id, &mut failed).is_err());
+    assert_eq!((p.in_flight_count(), p.committed_bytes()), (0, 0));
+    check_invariants(&p);
+
+    // Completed and failed ids can be reused.
+    p.enqueue([required(0, 0..1), required(1, 1..2)]).unwrap();
+    check_invariants(&p);
+}
+
+#[test]
+fn coalescing_large_overlapping_reads_do_not_overflow_held_bytes() {
+    let quarter = 1u64 << 62;
+    let mut p = IoScheduler::new(hints(0, quarter, 2), unlimited());
+    // Slot 1 takes the small fetch; slot 2 opens merged read 1 (`100..u64::MAX`)
+    // with `3 * quarter - 101` bytes remaining in `held_bytes`.
+    p.enqueue([
+        request(0, 0..10, IoIntent::Required, 1),
+        request(1, 100..u64::MAX, IoIntent::Required, 2),
+    ])
+    .unwrap();
+    let mut reads = Vec::new();
+    p.next_fetches(0, &mut reads);
+    assert_eq!(reads.len(), 2);
+    assert_eq!(reads[0].range, 0..10);
+    let mut out = Vec::new();
+    p.complete(reads[0].id, file(10), &mut out).unwrap();
+    assert_eq!(out.len(), 1);
+    check_invariants(&p);
+
+    // Higher-priority merged read 2 (`100..u64::MAX`) forms while read 1 still
+    // holds `~0.75 * u64::MAX`, pushing `held_bytes` well above `u64::MAX`.
+    p.enqueue([request(2, 100..u64::MAX, IoIntent::Required, 0)])
+        .unwrap();
+    let mut more = Vec::new();
+    p.next_fetches(0, &mut more);
+    assert_eq!(more.len(), 1);
+    assert_eq!(p.in_flight_bytes(), 2 * quarter);
+    assert_eq!(p.committed_bytes(), u64::MAX);
+    assert!(coalescing(&p).merged.held_bytes() > u128::from(u64::MAX));
+    check_invariants(&p);
+
+    let mut failed = Vec::new();
+    p.fail(reads[1].id, &mut failed).unwrap();
+    check_invariants(&p);
+    p.fail(more[0].id, &mut failed).unwrap();
+    check_invariants(&p);
+    assert_eq!(
+        (
+            p.in_flight_count(),
+            p.in_flight_bytes(),
+            p.committed_bytes()
+        ),
+        (0, 0, 0)
+    );
+}
+
+#[test]
+fn split_merged_read_releases_completed_splits_lazily_on_complete_and_fail() {
+    let data = file(400);
+    let mut p = IoScheduler::new(hints(0, 100, 4), unlimited());
+    let mut batch = vec![
+        request(0, 0..400, IoIntent::Required, 0), // initial request: spans splits 0..=3
+        request(1, 50..250, IoIntent::Required, 1), // spans splits 0..=2
+        request(2, 150..350, IoIntent::Prefetch, 1), // spans splits 1..=3
+    ];
+    for i in 0..20u64 {
+        let start = (i * 17) % 390;
+        batch.push(request(10 + i, start..start + 5, IoIntent::Required, 1));
+    }
+    p.enqueue(batch).unwrap();
+
+    let mut reads = Vec::new();
+    p.next_fetches(0, &mut reads);
+    assert_eq!(ranges(&reads), [0..100, 100..200, 200..300, 300..400]);
+    check_invariants(&p);
+
+    // Complete split 0 and split 2: both stay buffered for multi-split waiters.
+    complete(&mut p, &reads[0], &data);
+    check_invariants(&p);
+    complete(&mut p, &reads[2], &data);
+    check_invariants(&p);
+    assert_eq!(
+        coalescing(&p).merged.entries[&MergedId(0)].completed.len(),
+        2
+    );
+
+    // Failing split 1 cancels requests 0, 1, and 2; splits 0 and 2 have no
+    // remaining undone waiters and must be dropped immediately.
+    let mut failed = Vec::new();
+    p.fail(reads[1].id, &mut failed).unwrap();
+    check_invariants(&p);
+    assert!(
+        coalescing(&p).merged.entries[&MergedId(0)]
+            .completed
+            .is_empty()
+    );
+
+    // Complete split 3: delivers remaining single-split waiters without
+    // buffering split 3.
+    complete(&mut p, &reads[3], &data);
+    check_invariants(&p);
+    assert!(coalescing(&p).merged.entries.is_empty());
+    assert_eq!((p.in_flight_count(), p.committed_bytes()), (0, 0));
+}
+
+#[test]
+fn enqueue_empty_and_rollback_preserve_existing_live_ids() {
+    let mut p = IoScheduler::new(hints(0, 100, 4), unlimited());
+    p.enqueue([]).unwrap();
+    p.enqueue([required(10, 0..10)]).unwrap();
+    assert!(
+        p.enqueue([required(11, 10..20), required(10, 20..30)])
+            .is_err()
+    );
+    assert!(
+        p.enqueue([required(11, 10..20), required(11, 20..30)])
+            .is_err()
+    );
+    let (start, end) = (30, 20);
+    assert!(
+        p.enqueue([required(11, 10..20), required(12, start..end)])
+            .is_err()
+    );
+    check_invariants(&p);
+
+    // `10` is still live, while rolled-back `11` is available again.
+    assert!(p.enqueue([required(10, 0..10)]).is_err());
+    p.enqueue([required(11, 10..20)]).unwrap();
+    check_invariants(&p);
 }

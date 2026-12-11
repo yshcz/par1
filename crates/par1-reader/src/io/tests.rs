@@ -133,7 +133,7 @@ fn a_shrunk_file_is_an_error() {
 fn hints_can_be_changed() {
     let mut hints = IoHints::REMOTE;
     hints.coalesce_gap = 0;
-    assert_eq!(hints.max_request, 16 * 1024 * 1024);
+    assert_eq!(hints.max_fetch, 16 * 1024 * 1024);
     assert_eq!(IoHints::LOCAL.coalesce_gap, 16 * 1024);
     const { assert!(IoHints::IN_MEMORY.in_memory && !IoHints::LOCAL.in_memory) };
 }

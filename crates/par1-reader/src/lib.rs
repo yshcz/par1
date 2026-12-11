@@ -77,8 +77,8 @@ pub use filter::{
     ScalarValue,
 };
 pub use io::{
-    AsyncReadAt, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler, PhysicalRead,
-    PhysicalReadId, RangeKind, ReadAt, RequestId,
+    AsyncReadAt, FetchId, IoBudget, IoFetch, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,
+    RangeKind, ReadAt, RequestId,
 };
 pub use metadata::{
     BloomFilterLoader, FieldMatching, LeafMapping, MetadataDecoder, OpenConfig, PageIndexLoader,
