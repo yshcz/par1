@@ -30,8 +30,8 @@ use arrow_schema::{ArrowError, Field, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1::arrow::reader::{
-    ColumnPred, ColumnTarget, DecodeMetrics, FetchPolicy, FileDecoderBuilder, Filter, OpenConfig,
-    PageIndexPolicy, Projection, ReadAt, ReaderMetadata, ScalarValue,
+    ColumnPred, ColumnTarget, DecodeMetrics, FetchPolicy, Filter, OpenOptions, PageIndexPolicy,
+    ParquetReader, PreparedMetadata, Projection, ReadAt, ReadOptions, ScalarValue,
 };
 use par1::arrow::writer::{
     ColumnPath, Compression, EnabledStatistics, Encoding, ParquetWriter, WriterProperties,
@@ -531,7 +531,7 @@ fn data_batch(data: Data, rows: usize) -> RecordBatch {
 struct Fixture {
     input: RecordBatch,
     file: Bytes,
-    par1_meta: ReaderMetadata,
+    par1_meta: PreparedMetadata,
     pq_meta: ArrowReaderMetadata,
 }
 
@@ -611,9 +611,8 @@ fn build_fixture(data: Data, page_index: bool, rows: usize, codec: Compression) 
         }
     }
     let file = Bytes::from(file);
-    let mut config = OpenConfig::default();
-    config.page_index = PageIndexPolicy::Optional;
-    let par1_meta = ReaderMetadata::open(&file, config).unwrap();
+    let open_options = OpenOptions::new().with_page_index(PageIndexPolicy::Optional);
+    let par1_meta = ParquetReader::open_metadata(&file, open_options).unwrap();
     let options =
         ArrowReaderOptions::new().with_page_index_policy(ParquetPageIndexPolicy::Optional);
     let pq_meta = ArrowReaderMetadata::load(&file, options).unwrap();
@@ -717,18 +716,19 @@ fn par1_read(
     push: bool,
     visit: impl FnMut(&RecordBatch),
 ) -> (usize, DecodeMetrics) {
-    let mut builder = FileDecoderBuilder::new(fixture.par1_meta.clone())
+    let mut options = ReadOptions::new()
         .with_batch_size(BATCH_ROWS)
         .with_fetch_policy(policy);
     if push {
-        builder = builder
+        options = options
             .with_projection(Projection::roots(plan.roots.iter().copied()))
             .with_filters(plan.tests.iter().map(|t| t.test.par1(t.leaf)));
         if let Some(limit) = plan.case.limit {
-            builder = builder.with_limit(limit);
+            options = options.with_limit(limit);
         }
     }
-    let mut reader = builder.build_reader(source).unwrap();
+    let mut reader =
+        ParquetReader::from_metadata(source, fixture.par1_meta.clone(), options).unwrap();
     let rows = plan.drain(&mut reader, push, visit);
     (rows, reader.metrics())
 }

@@ -209,13 +209,13 @@ fn two_rg_file() -> (Bytes, Vec<RecordBatch>) {
 
 #[test]
 fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
-    use crate::{ColumnTarget, FileDecoderBuilder, Filter, Projection, ReaderMetadata};
+    use crate::{ColumnTarget, Filter, ParquetReader, Projection, ReadOptions};
     use par1_ir::bitmap::BitBufferBuilder;
     use par1_ir::column::ColumnData;
     use par1_ir::schema::DataType as IrType;
 
     let (file, _) = two_rg_file();
-    let meta = ReaderMetadata::open(&file, Default::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, Default::default()).unwrap();
     let evaluator = |column: &par1_ir::IrColumn, ty: &IrType| {
         assert_eq!(*ty, IrType::Int64);
         let ColumnData::Int64(values) = column.data() else {
@@ -227,15 +227,18 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
         }
         Ok(selected.finish_bitmap())
     };
-    let mut reader = FileDecoderBuilder::new(meta)
-        .with_projection(Projection::names(["id"]))
-        .with_filter(Filter::Column {
-            target: ColumnTarget::Name("id".into()),
-            filter: Arc::new(evaluator),
-        })
-        .with_batch_size(7)
-        .build_reader(file)
-        .unwrap();
+    let mut reader = ParquetReader::from_metadata(
+        file,
+        meta,
+        ReadOptions::new()
+            .with_projection(Projection::names(["id"]))
+            .with_filter(Filter::Column {
+                target: ColumnTarget::Name("id".into()),
+                filter: Arc::new(evaluator),
+            })
+            .with_batch_size(7),
+    )
+    .unwrap();
     let schema = Arc::clone(reader.schema());
     let mut seen = Vec::new();
     for batch in reader.by_ref() {
@@ -263,14 +266,14 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
 fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
     use super::PollDecode;
     use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
-    use crate::metadata::{OpenConfig, ReaderMetadata};
-    use crate::reader::FileDecoderBuilder;
-    use crate::{FetchPolicy, PruningOptions};
+    use crate::metadata::OpenOptions;
+    use crate::reader::{ParquetReader, ReadOptions};
+    use crate::{FetchPolicy, FileDecoder, PruningOptions};
 
     let (file, _) = two_rg_file();
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     for (limit, expected) in [(Some(1), None), (None, Some(0.5))] {
-        let mut builder = FileDecoderBuilder::new(meta.clone())
+        let mut options = ReadOptions::new()
             .with_fetch_policy(FetchPolicy::RowGroup)
             .with_pruning(PruningOptions::DECODE_ONLY)
             .with_filter(Filter::Pred {
@@ -279,9 +282,9 @@ fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
                 null_allowed: false,
             });
         if let Some(limit) = limit {
-            builder = builder.with_limit(limit);
+            options = options.with_limit(limit);
         }
-        let mut decoder = builder.build().unwrap();
+        let mut decoder = FileDecoder::try_new(meta.clone(), options).unwrap();
         let mut emitted = 0;
         loop {
             match decoder.poll_batch().unwrap() {
@@ -312,9 +315,9 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
 
     use super::{LoadingRowGroup, PollDecode};
     use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
-    use crate::metadata::{OpenConfig, PageIndexPolicy, ReaderMetadata};
-    use crate::reader::FileDecoderBuilder;
-    use crate::{FetchPolicy, Projection, PruningOptions};
+    use crate::metadata::{OpenOptions, PageIndexPolicy};
+    use crate::reader::{ParquetReader, ReadOptions};
+    use crate::{FetchPolicy, FileDecoder, Projection, PruningOptions};
 
     const ROWS: usize = 192;
     let schema = Arc::new(Schema::new(vec![
@@ -339,11 +342,8 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     let file = Bytes::from(out);
-    let open = OpenConfig {
-        page_index: PageIndexPolicy::Required,
-        ..Default::default()
-    };
-    let meta = ReaderMetadata::open(&file, open).unwrap();
+    let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
+    let meta = ParquetReader::open_metadata(&file, open).unwrap();
     assert_eq!(
         meta.page_index()
             .unwrap()
@@ -353,20 +353,22 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
             .len(),
         3
     );
-    let mut decoder = FileDecoderBuilder::new(meta)
-        .with_batch_size(ROWS)
-        .with_prefetch_bytes(0)
-        .with_fetch_policy(FetchPolicy::FilterFirst)
-        .with_pruning(PruningOptions::DECODE_ONLY)
-        .with_projection(Projection::names(["id"]))
-        .with_filter(Filter::Pred {
-            target: ColumnTarget::Name("keep".into()),
-            pred: ColumnPred::Eq(ScalarValue::Bool(true)),
-            null_allowed: false,
-        })
-        .with_limit(2)
-        .build()
-        .unwrap();
+    let mut decoder = FileDecoder::try_new(
+        meta,
+        ReadOptions::new()
+            .with_batch_size(ROWS)
+            .with_prefetch_bytes(0)
+            .with_fetch_policy(FetchPolicy::FilterFirst)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_projection(Projection::names(["id"]))
+            .with_filter(Filter::Pred {
+                target: ColumnTarget::Name("keep".into()),
+                pred: ColumnPred::Eq(ScalarValue::Bool(true)),
+                null_allowed: false,
+            })
+            .with_limit(2),
+    )
+    .unwrap();
     loop {
         match decoder.poll_batch().unwrap() {
             PollDecode::Ready(batch) => {
@@ -403,16 +405,17 @@ fn slice_for(file: &Bytes, range: &std::ops::Range<u64>) -> Bytes {
 #[test]
 fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() {
     use super::PollDecode;
+    use crate::FileDecoder;
     use crate::io::{IoBudget, IoHints, IoIntent, SyncDispatcher};
-    use crate::metadata::{OpenConfig, ReaderMetadata};
-    use crate::reader::FileDecoderBuilder;
+    use crate::metadata::OpenOptions;
+    use crate::reader::{ParquetReader, ReadOptions};
 
     let (file, expected) = two_rg_file();
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
 
     // 1. Manual protocol: decline slot 0 (Prefetch), verify no immediate re-issue,
     //    complete slots 1 & 2, verify single fresh Required upgrade on poll.
-    let mut decoder = FileDecoderBuilder::new(meta.clone()).build().unwrap();
+    let mut decoder = FileDecoder::try_new(meta.clone(), ReadOptions::default()).unwrap();
     decoder.start_head_with_prefetch(&[0, 1]).unwrap();
     let mut reqs = Vec::new();
     decoder.drain_requests(&mut reqs);
@@ -482,7 +485,7 @@ fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() 
     // 2. Real SyncDispatcher + IoScheduler with `max_buffered_bytes = 0`
     //    (declines every prefetch): must recover on round 2 without hitting
     //    `idle_rounds >= 2`.
-    let mut decoder = FileDecoderBuilder::new(meta).build().unwrap();
+    let mut decoder = FileDecoder::try_new(meta, ReadOptions::default()).unwrap();
     decoder.start_head_with_prefetch(&[0, 1, 2]).unwrap();
     let mut dispatcher =
         SyncDispatcher::new(IoHints::LOCAL, IoBudget::new().with_max_buffered_bytes(0));
@@ -510,16 +513,17 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
     use par1_format::errors::ParquetError;
 
     use super::PollDecode;
+    use crate::FileDecoder;
     use crate::io::IoIntent;
-    use crate::metadata::{OpenConfig, ReaderMetadata};
-    use crate::reader::FileDecoderBuilder;
+    use crate::metadata::OpenOptions;
+    use crate::reader::{ParquetReader, ReadOptions};
 
     let (file, expected) = two_rg_file();
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
 
     // 1. Failed Prefetch counts as declined: no error, no immediate re-issue,
     //    upgrades to fresh Required on next poll, and completes without error.
-    let mut decoder = FileDecoderBuilder::new(meta.clone()).build().unwrap();
+    let mut decoder = FileDecoder::try_new(meta.clone(), ReadOptions::default()).unwrap();
     decoder.start_head_with_prefetch(&[0]).unwrap();
     let mut reqs = Vec::new();
     decoder.drain_requests(&mut reqs);
@@ -558,7 +562,7 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
     assert_eq!(got, vec![expected[0].clone()]);
 
     // 2. Declined Required still fails the read immediately and on next poll.
-    let mut dec_req = FileDecoderBuilder::new(meta.clone()).build().unwrap();
+    let mut dec_req = FileDecoder::try_new(meta.clone(), ReadOptions::default()).unwrap();
     assert!(matches!(
         dec_req.poll_row_group().unwrap(),
         PollDecode::NeedIo
@@ -575,7 +579,7 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
     ));
 
     // 3. Failed Required still fails the next poll with `ParquetError::Io`.
-    let mut fail_req = FileDecoderBuilder::new(meta).build().unwrap();
+    let mut fail_req = FileDecoder::try_new(meta, ReadOptions::default()).unwrap();
     assert!(matches!(
         fail_req.poll_row_group().unwrap(),
         PollDecode::NeedIo
@@ -594,15 +598,16 @@ fn abandoned_prefetch_and_required_requests_preserve_memory_accounting() {
     use std::io;
 
     use super::{PollDecode, SkipReason};
-    use crate::metadata::{OpenConfig, ReaderMetadata};
-    use crate::reader::FileDecoderBuilder;
+    use crate::FileDecoder;
+    use crate::metadata::OpenOptions;
+    use crate::reader::{ParquetReader, ReadOptions};
 
     let (file, _) = two_rg_file();
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
 
     // Case 1: skip_row_group abandons both Prefetch and Required in-flight
     // requests and drops buffered bytes from already-completed slots.
-    let mut decoder = FileDecoderBuilder::new(meta.clone()).build().unwrap();
+    let mut decoder = FileDecoder::try_new(meta.clone(), ReadOptions::default()).unwrap();
     decoder.start_head_with_prefetch(&[0]).unwrap();
     let mut reqs = Vec::new();
     decoder.drain_requests(&mut reqs);
@@ -635,7 +640,7 @@ fn abandoned_prefetch_and_required_requests_preserve_memory_accounting() {
 
     // Case 2: tighten_limit(0) abandons undrained + drained requests without error
     // and accepts `complete` on abandoned Prefetch/Required requests.
-    let mut decoder = FileDecoderBuilder::new(meta).build().unwrap();
+    let mut decoder = FileDecoder::try_new(meta, ReadOptions::default()).unwrap();
     decoder.start_head_with_prefetch(&[0, 1]).unwrap();
     let mut reqs = Vec::new();
     decoder.drain_requests(&mut reqs);
@@ -656,21 +661,20 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     use std::io;
 
     use super::{PollDecode, SkipReason};
+    use crate::FileDecoder;
     use crate::io::IoIntent;
-    use crate::metadata::{OpenConfig, ReaderMetadata};
-    use crate::reader::FileDecoderBuilder;
+    use crate::metadata::OpenOptions;
+    use crate::reader::{ParquetReader, ReadOptions};
 
     let (file, expected) = two_rg_file();
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
 
     // Plan [0, 1, 1]: abandon plan_idx=0 (RG 0) while keeping its drained
     // requests in flight, then process plan_idx=1 (first RG 1) and plan_idx=2
     // (second RG 1) with independent `plan_idx` ownership and late answers to
     // plan_idx=0's abandoned requests arriving mid-flight.
-    let mut decoder = FileDecoderBuilder::new(meta)
-        .with_row_groups([0, 1, 1])
-        .build()
-        .unwrap();
+    let mut decoder =
+        FileDecoder::try_new(meta, ReadOptions::new().with_row_groups([0, 1, 1])).unwrap();
     decoder.start_head_with_prefetch(&[0]).unwrap();
     assert_eq!(decoder.head.as_ref().unwrap().plan_idx(), 0);
     let mut rg0_reqs = Vec::new();
@@ -798,7 +802,8 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     use crate::filter::{
         ColumnFilter, ColumnPred, ColumnTarget, DynamicFilter, Filter, FilterOrder, ScalarValue,
     };
-    use crate::metadata::{OpenConfig, ReaderMetadata};
+    use crate::metadata::OpenOptions;
+    use crate::reader::ParquetReader;
     use crate::settings::Projection;
 
     struct DummyArrayFilter;
@@ -848,7 +853,7 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     let bytes = Bytes::from(out);
-    let meta = ReaderMetadata::open(&bytes, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default()).unwrap();
 
     // Synthesize controlled RowGroupMetaData sizes & encoding_stats to verify
     // every cold-start tier, compressed-size tie-break, and registration tie-break.
@@ -1077,16 +1082,15 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
     use par1_ir::column::ColumnData;
 
     use crate::filter::{ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue};
-    use crate::metadata::{OpenConfig, ReaderMetadata};
-    use crate::reader::FileDecoderBuilder;
+    use crate::metadata::{OpenOptions, SchemaOptions};
+    use crate::reader::{ParquetReader, ReadOptions};
     use crate::{FetchPolicy, Projection, PruningOptions};
 
     const ROWS: i64 = 20_000;
     const BATCH: usize = 128;
     let file = sparse_filter_file(ROWS);
-    let mut config = OpenConfig::default();
-    config.schema.force_view_types = true;
-    let meta = ReaderMetadata::open(&file, config).unwrap();
+    let config = OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true));
+    let meta = ParquetReader::open_metadata(&file, config).unwrap();
     let want: Vec<i64> = (0..ROWS)
         .filter(|i| i % 37 == 0 && !(2000..5000).contains(i) && i % 2 == 0)
         .collect();
@@ -1098,7 +1102,7 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
 
     for order in [FilterOrder::Fixed, FilterOrder::Adaptive] {
         for limit in [None, Some(want.len() - 3)] {
-            let mut builder = FileDecoderBuilder::new(meta.clone())
+            let mut options = ReadOptions::new()
                 .with_projection(Projection::names(["id", "s"]))
                 .with_filters([eq("key"), eq("gate")])
                 .with_filter_order(order)
@@ -1108,9 +1112,10 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
                 // Windows of a few rows, most of them without a survivor
                 .with_window_bytes(512);
             if let Some(limit) = limit {
-                builder = builder.with_limit(limit);
+                options = options.with_limit(limit);
             }
-            let mut reader = builder.build_reader(file.clone()).unwrap();
+            let mut reader =
+                ParquetReader::from_metadata(file.clone(), meta.clone(), options).unwrap();
             let mut convert =
                 par1_arrow::convert::ArrowBatchConverter::try_new(Arc::clone(reader.schema()))
                     .unwrap();
@@ -1158,8 +1163,8 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     use par1_ir::column::ColumnData;
 
     use crate::filter::{ColumnFilter, ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue};
-    use crate::metadata::{OpenConfig, ReaderMetadata};
-    use crate::reader::FileDecoderBuilder;
+    use crate::metadata::{OpenOptions, SchemaOptions};
+    use crate::reader::{ParquetReader, ReadOptions};
     use crate::{FetchPolicy, Projection, PruningOptions};
 
     struct ContainsMarker;
@@ -1252,9 +1257,8 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     writer.close().unwrap();
     let file = Bytes::from(out);
 
-    let mut config = OpenConfig::default();
-    config.schema.force_view_types = true;
-    let meta = ReaderMetadata::open(&file, config).unwrap();
+    let config = OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true));
+    let meta = ParquetReader::open_metadata(&file, config).unwrap();
 
     // Case 1: Materialized FilterAndOutput (`url` via Column hook) + FilterOnly
     // (`gate == 0` creating empty windows where `url` stays Undecoded) +
@@ -1265,27 +1269,30 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     assert!(want_case1.len() > 20 && want_case1.len() < BATCH);
     for order in [FilterOrder::Fixed, FilterOrder::Adaptive] {
         for batch_bytes in [64 << 20, 4096] {
-            let mut reader = FileDecoderBuilder::new(meta.clone())
-                .with_projection(Projection::names(["url", "id", "payload"]))
-                .with_filters([
-                    Filter::Pred {
-                        target: ColumnTarget::Name("gate".into()),
-                        pred: ColumnPred::Eq(ScalarValue::Int32(0)),
-                        null_allowed: false,
-                    },
-                    Filter::Column {
-                        target: ColumnTarget::Name("url".into()),
-                        filter: Arc::new(ContainsMarker),
-                    },
-                ])
-                .with_filter_order(order)
-                .with_fetch_policy(FetchPolicy::RowGroup)
-                .with_pruning(PruningOptions::DECODE_ONLY)
-                .with_batch_size(BATCH)
-                .with_batch_bytes(batch_bytes)
-                .with_window_bytes(2048)
-                .build_reader(file.clone())
-                .unwrap();
+            let mut reader = ParquetReader::from_metadata(
+                file.clone(),
+                meta.clone(),
+                ReadOptions::new()
+                    .with_projection(Projection::names(["url", "id", "payload"]))
+                    .with_filters([
+                        Filter::Pred {
+                            target: ColumnTarget::Name("gate".into()),
+                            pred: ColumnPred::Eq(ScalarValue::Int32(0)),
+                            null_allowed: false,
+                        },
+                        Filter::Column {
+                            target: ColumnTarget::Name("url".into()),
+                            filter: Arc::new(ContainsMarker),
+                        },
+                    ])
+                    .with_filter_order(order)
+                    .with_fetch_policy(FetchPolicy::RowGroup)
+                    .with_pruning(PruningOptions::DECODE_ONLY)
+                    .with_batch_size(BATCH)
+                    .with_batch_bytes(batch_bytes)
+                    .with_window_bytes(2048),
+            )
+            .unwrap();
             let mut convert =
                 par1_arrow::convert::ArrowBatchConverter::try_new(Arc::clone(reader.schema()))
                     .unwrap();
@@ -1368,19 +1375,22 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     // OutputOnly (`id`, `payload`).
     let want_case2: Vec<i64> = (0..ROWS).filter(|i| i % 37 == 0).collect();
     assert!(want_case2.len() > 80 && want_case2.len() < BATCH);
-    let mut reader = FileDecoderBuilder::new(meta)
-        .with_projection(Projection::names(["phrase", "id", "payload"]))
-        .with_filter(Filter::Pred {
-            target: ColumnTarget::Name("phrase".into()),
-            pred: ColumnPred::NotEq(ScalarValue::Bytes(Bytes::new())),
-            null_allowed: false,
-        })
-        .with_fetch_policy(FetchPolicy::RowGroup)
-        .with_pruning(PruningOptions::DECODE_ONLY)
-        .with_batch_size(BATCH)
-        .with_window_bytes(4096)
-        .build_reader(file)
-        .unwrap();
+    let mut reader = ParquetReader::from_metadata(
+        file,
+        meta,
+        ReadOptions::new()
+            .with_projection(Projection::names(["phrase", "id", "payload"]))
+            .with_filter(Filter::Pred {
+                target: ColumnTarget::Name("phrase".into()),
+                pred: ColumnPred::NotEq(ScalarValue::Bytes(Bytes::new())),
+                null_allowed: false,
+            })
+            .with_fetch_policy(FetchPolicy::RowGroup)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_batch_size(BATCH)
+            .with_window_bytes(4096),
+    )
+    .unwrap();
     let mut convert =
         par1_arrow::convert::ArrowBatchConverter::try_new(Arc::clone(reader.schema())).unwrap();
     let (mut got_phrases, mut got_ids, mut got_payloads) = (Vec::new(), Vec::new(), Vec::new());

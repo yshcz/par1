@@ -462,7 +462,7 @@ fn random_leaves(rng: &mut StdRng, file: &Bytes, p: f64) -> Option<Vec<usize>> {
     if !rng.random_bool(p) {
         return None;
     }
-    let metadata = ReaderMetadata::open(file, OpenConfig::default()).unwrap();
+    let metadata = ParquetReader::open_metadata(file, OpenOptions::default()).unwrap();
     let mapping = metadata.leaf_mapping();
     let all = mapping.resolve_projection(&Projection::All).unwrap();
     let picked: Vec<usize> = all.into_iter().filter(|_| rng.random_bool(0.5)).collect();
@@ -502,24 +502,24 @@ fn theirs(file: &Bytes, read: &Read) -> Vec<RecordBatch> {
 }
 
 fn ours(file: &Bytes, read: &Read) -> Result<Vec<RecordBatch>> {
-    let mut metadata = ReaderMetadata::open(file, OpenConfig::default())?;
+    let mut metadata = ParquetReader::open_metadata(file, OpenOptions::default())?;
     if let Some(schema) = &read.schema {
         metadata = metadata.with_requested_schema(Arc::clone(schema))?;
     }
-    let mut builder = FileDecoderBuilder::new(metadata).with_batch_size(read.batch_size);
+    let mut options = ReadOptions::new().with_batch_size(read.batch_size);
     if let Some(roots) = &read.roots {
-        builder = builder.with_projection(Projection::roots(roots.iter().copied()));
+        options = options.with_projection(Projection::roots(roots.iter().copied()));
     }
     if let Some(leaves) = &read.leaves {
-        builder = builder.with_projection(Projection::leaves(leaves.iter().copied()));
+        options = options.with_projection(Projection::leaves(leaves.iter().copied()));
     }
     if let Some(offset) = read.offset {
-        builder = builder.with_offset(offset);
+        options = options.with_offset(offset);
     }
     if let Some(limit) = read.limit {
-        builder = builder.with_limit(limit);
+        options = options.with_limit(limit);
     }
-    builder.build_reader(file.clone())?.collect()
+    ParquetReader::from_metadata(file.clone(), metadata, options)?.collect()
 }
 
 /// Asserts that the two sequences of batches hold the same rows, whatever
@@ -605,7 +605,7 @@ fn delta_and_split_leaves_match_arrow_rs() {
             ..Settings::random(&mut rng)
         };
         let file = write_arrow_rs(&batch, &settings, &mut rng);
-        let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
         for rg in metadata.parquet_metadata().row_groups.iter() {
             for c in &rg.columns {
                 seen.extend(c.encodings().map(|e| e.to_string()));
@@ -937,9 +937,9 @@ fn invalid_utf8_of_leaves_is_replaced() {
             Field::new("l", list_of(string.clone(), true), true),
             Field::new("s", struct_of(vec![field("b", string, true)]), true),
         ]));
-        let mut config = OpenConfig::default();
-        config.schema.utf8_mode = Utf8Mode::Replace;
-        let metadata = ReaderMetadata::open(&file, config)
+        let config =
+            OpenOptions::new().with_schema(SchemaOptions::new().with_utf8_mode(Utf8Mode::Replace));
+        let metadata = ParquetReader::open_metadata(&file, config)
             .unwrap()
             .with_requested_schema(Arc::clone(&schema))
             .unwrap();
@@ -957,12 +957,14 @@ fn invalid_utf8_of_leaves_is_replaced() {
             })
             .collect();
         for batch_size in [1, 7, 4096] {
-            let got: Vec<RecordBatch> = FileDecoderBuilder::new(metadata.clone())
-                .with_batch_size(batch_size)
-                .build_reader(file.clone())
-                .unwrap()
-                .collect::<Result<_>>()
-                .unwrap();
+            let got: Vec<RecordBatch> = ParquetReader::from_metadata(
+                file.clone(),
+                metadata.clone(),
+                ReadOptions::new().with_batch_size(batch_size),
+            )
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap();
             assert_same_rows(&got, &want, &(case, batch_size));
         }
     }
@@ -1094,7 +1096,7 @@ fn v1_levels(levels: &[i16], max: i16, out: &mut Vec<u8>) {
 /// and every page of `max_levels` levels at most; and the number of pages
 /// that start inside a row.
 fn repaged(file: &Bytes, rng: &mut StdRng, max_levels: usize) -> (Bytes, usize) {
-    let meta = ReaderMetadata::open(file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(file, OpenOptions::default()).unwrap();
     let parquet = meta.parquet_metadata();
     let schema = parquet.file_metadata.schema_descr.clone();
     let mut out = b"PAR1".to_vec();
@@ -1228,10 +1230,12 @@ fn rows_spanning_pages_match_arrow_rs() {
 /// error. A panic fails the test, naming `context`.
 fn read_corrupt(file: Bytes, batch_size: usize, context: &dyn std::fmt::Debug) -> Result<()> {
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
-        let metadata = ReaderMetadata::open(&file, OpenConfig::default())?;
-        let reader = FileDecoderBuilder::new(metadata)
-            .with_batch_size(batch_size)
-            .build_reader(file.clone())?;
+        let metadata = ParquetReader::open_metadata(&file, OpenOptions::default())?;
+        let reader = ParquetReader::from_metadata(
+            file.clone(),
+            metadata,
+            ReadOptions::new().with_batch_size(batch_size),
+        )?;
         for batch in reader {
             batch?;
         }
@@ -1248,7 +1252,7 @@ fn read_corrupt(file: Bytes, batch_size: usize, context: &dyn std::fmt::Debug) -
 
 /// The byte ranges of the column chunks of `file`.
 fn chunk_ranges(file: &Bytes) -> Vec<std::ops::Range<usize>> {
-    let meta = ReaderMetadata::open(file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(file, OpenOptions::default()).unwrap();
     let mut out = Vec::new();
     for rg in meta.parquet_metadata().row_groups.iter() {
         for c in &rg.columns {
@@ -1307,8 +1311,8 @@ fn corrupted_nested_chunks_fail_without_panics() {
 /// `file` (of two columns of one shape) with the chunk of leaf `leaf` of the
 /// first column and that of the same leaf of the second swapped in the
 /// footer of the par1 reader.
-fn swapped(file: &Bytes, leaves: usize, leaf: usize) -> ReaderMetadata {
-    let meta = ReaderMetadata::open(file, OpenConfig::default()).unwrap();
+fn swapped(file: &Bytes, leaves: usize, leaf: usize) -> PreparedMetadata {
+    let meta = ParquetReader::open_metadata(file, OpenOptions::default()).unwrap();
     let mut parquet = meta.parquet_metadata().as_ref().clone();
     let mut groups = parquet.row_groups.to_vec();
     for rg in &mut groups {
@@ -1324,7 +1328,7 @@ fn swapped(file: &Bytes, leaves: usize, leaf: usize) -> ReaderMetadata {
         }
     }
     parquet.row_groups = groups.into();
-    ReaderMetadata::try_new(
+    PreparedMetadata::try_new(
         Arc::new(parquet),
         file.len() as u64,
         SchemaOptions::default(),
@@ -1371,10 +1375,12 @@ fn leaves_that_disagree_are_an_error() {
         };
         let file = write_arrow_rs(&batch, &settings, &mut rng);
         let metadata = swapped(&file, leaves, 1);
-        let read = FileDecoderBuilder::new(metadata)
-            .with_batch_size(64)
-            .build_reader(file.clone())
-            .unwrap();
+        let read = ParquetReader::from_metadata(
+            file.clone(),
+            metadata,
+            ReadOptions::new().with_batch_size(64),
+        )
+        .unwrap();
         let error = read
             .collect::<Result<Vec<_>>>()
             .expect_err("swapped leaves read without an error");
@@ -1403,11 +1409,11 @@ fn row_counts_of_leaves_are_checked() {
         other_encodings: false,
     };
     let file = write_arrow_rs(&batch, &settings, &mut rng);
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let patched = |edit: &dyn Fn(&mut ParquetMetaData)| {
         let mut parquet = meta.parquet_metadata().as_ref().clone();
         edit(&mut parquet);
-        ReaderMetadata::try_new(
+        PreparedMetadata::try_new(
             Arc::new(parquet),
             file.len() as u64,
             SchemaOptions::default(),
@@ -1421,11 +1427,11 @@ fn row_counts_of_leaves_are_checked() {
             groups[0].num_rows = rows;
             p.row_groups = groups.into();
         });
-        let mut builder = FileDecoderBuilder::new(metadata).with_batch_size(7);
+        let mut options = ReadOptions::new().with_batch_size(7);
         if let Some(offset) = offset {
-            builder = builder.with_offset(offset);
+            options = options.with_offset(offset);
         }
-        let read = builder.build_reader(file.clone()).unwrap();
+        let read = ParquetReader::from_metadata(file.clone(), metadata, options).unwrap();
         let result = read.collect::<Result<Vec<_>>>();
         assert!(result.is_err(), "{rows} {offset:?}");
     }
@@ -1514,7 +1520,7 @@ fn leaf_projections_match_arrow_rs() {
         let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap();
         let settings = Settings::random(&mut rng);
         let file = write_arrow_rs(&batch, &settings, &mut rng);
-        let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
         let mapping = metadata.leaf_mapping();
         let all = mapping.resolve_projection(&Projection::All).unwrap();
         // Every leaf alone, then random sets
@@ -1555,7 +1561,7 @@ fn partial_map_projections_match_arrow_rs() {
         (vec![3, 1], vec![0, 1, 3]),
         (vec![0], vec![0, 1, 2, 3]),
     ] {
-        let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
         let leaves = metadata
             .leaf_mapping()
             .resolve_projection(&Projection::leaves(named.clone()))
@@ -1568,13 +1574,16 @@ fn partial_map_projections_match_arrow_rs() {
                 ..Read::all(100)
             },
         );
-        let ours: Vec<RecordBatch> = FileDecoderBuilder::new(metadata)
-            .with_batch_size(100)
-            .with_projection(Projection::leaves(named.clone()))
-            .build_reader(file.clone())
-            .unwrap()
-            .collect::<Result<_>>()
-            .unwrap();
+        let ours: Vec<RecordBatch> = ParquetReader::from_metadata(
+            file.clone(),
+            metadata,
+            ReadOptions::new()
+                .with_batch_size(100)
+                .with_projection(Projection::leaves(named.clone())),
+        )
+        .unwrap()
+        .collect::<Result<_>>()
+        .unwrap();
         assert_same_rows(&ours, &theirs, &named);
     }
 }

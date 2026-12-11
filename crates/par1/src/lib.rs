@@ -201,8 +201,8 @@
 //! # fn main() {}
 //! ```
 //!
-//! Opening a file ([`ReaderMetadata`]) is separate from configuring a read
-//! ([`FileDecoderBuilder`]: columns, row groups, offset and limit, batch size), so
+//! Opening a file ([`PreparedMetadata`]) is separate from configuring a read
+//! ([`ReadOptions`]: columns, row groups, offset and limit, batch size), so
 //! that metadata read once serves many reads. [`FileDecoder`], which
 //! [`ParquetReader`] drives, decouples I/O scheduling from decoding so callers
 //! with their own I/O loop can drive it directly and decode each
@@ -300,11 +300,11 @@ pub use writer::{
 #[cfg(feature = "reader")]
 pub use reader::{
     AsyncReadAt, BatchFilter, BloomFilterLoader, ColumnFilter, ColumnPred, ColumnTarget,
-    DecodeMetrics, DynamicFilter, FetchId, FetchPolicy, FieldMatching, FileDecoder,
-    FileDecoderBuilder, Filter, FilterMetrics, FilterOrder, IoBudget, IoFetch, IoFuture, IoHints,
-    IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder, OpenConfig,
-    PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetPageIndex, ParquetReader,
-    PollDecode, Projection, PruningOptions, RangeKind, ReadAt, ReaderMetadata, RequestId,
+    DecodeMetrics, DynamicFilter, FetchId, FetchPolicy, FieldMatching, FileDecoder, Filter,
+    FilterMetrics, FilterOrder, IoBudget, IoFetch, IoFuture, IoHints, IoIntent, IoRequest,
+    IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder, OpenOptions, PageIndexLoader,
+    PageIndexPolicy, PageIndexProvider, ParquetPageIndex, ParquetReader, PollDecode,
+    PreparedMetadata, Projection, PruningOptions, RangeKind, ReadAt, ReadOptions, RequestId,
     RowGroupDecoder, RowGroupReport, RowGroupSpec, RowSelection, RowSelector, ScalarValue,
     SchemaOptions, SkipReason, StatisticsConverter, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
     check_bloom_filter,
@@ -452,17 +452,21 @@ mod reader_tests {
 
         // `ParquetReader`
         let _: fn(File) -> Result<Reader> = ParquetReader::open;
+        let _: fn(File, ReadOptions) -> Result<Reader> = ParquetReader::open_with;
+        let _: fn(&File, OpenOptions) -> Result<PreparedMetadata> =
+            ParquetReader::<File>::open_metadata;
+        let _: fn(File, PreparedMetadata, ReadOptions) -> Result<Reader> =
+            ParquetReader::from_metadata;
         let _: fn(File, FileDecoder) -> Reader = ParquetReader::from_decoder;
-        let _: fn(&Reader) -> &ReaderMetadata = ParquetReader::metadata;
+        let _: fn(&Reader) -> &PreparedMetadata = ParquetReader::metadata;
         let _: fn(&Reader) -> DecodeMetrics = ParquetReader::metrics;
         let _: fn(Reader) -> File = ParquetReader::into_inner;
 
-        // `ReaderMetadata`
-        let _: fn(&File, OpenConfig) -> Result<ReaderMetadata> = ReaderMetadata::open::<File>;
-        let _: fn(&ReaderMetadata) -> &LeafMapping = ReaderMetadata::leaf_mapping;
-        let _: fn(&ReaderMetadata) -> u64 = ReaderMetadata::file_size;
-        let _: fn(_, u64, SchemaOptions) -> Result<ReaderMetadata> = ReaderMetadata::try_new;
-        let _: fn(u64, OpenConfig) -> MetadataDecoder = MetadataDecoder::new;
+        // `PreparedMetadata`
+        let _: fn(&PreparedMetadata) -> &LeafMapping = PreparedMetadata::leaf_mapping;
+        let _: fn(&PreparedMetadata) -> u64 = PreparedMetadata::file_size;
+        let _: fn(_, u64, SchemaOptions) -> Result<PreparedMetadata> = PreparedMetadata::try_new;
+        let _: fn(u64, OpenOptions) -> MetadataDecoder = MetadataDecoder::new;
         let _ = (
             SchemaOptions::default(),
             Utf8Mode::Strict,
@@ -473,19 +477,18 @@ mod reader_tests {
             IoBudget::default(),
         );
 
-        // `FileDecoderBuilder`
-        type B = FileDecoderBuilder;
-        let _: fn(ReaderMetadata) -> B = B::new;
-        let _: fn(B, Projection) -> B = B::with_projection;
-        let _: fn(B, Vec<VirtualColumn>) -> B = B::with_virtual_columns;
-        let _: fn(B, Vec<RowGroupSpec>) -> B = B::with_row_group_specs;
-        let _: fn(B, Filter) -> B = B::with_filter;
-        let _: fn(B, FilterOrder) -> B = B::with_filter_order;
-        let _: fn(B, PruningOptions) -> B = B::with_pruning;
-        let _: fn(B, FetchPolicy) -> B = B::with_fetch_policy;
-        let _: fn(B, IoHints) -> B = B::with_io_hints;
-        let _: fn(B) -> Result<FileDecoder> = B::build;
-        let _: fn(B, File) -> Result<Reader> = B::build_reader::<File>;
+        // `ReadOptions`
+        type O = ReadOptions;
+        let _: fn() -> O = O::new;
+        let _: fn(O, Projection) -> O = O::with_projection;
+        let _: fn(O, Vec<VirtualColumn>) -> O = O::with_virtual_columns;
+        let _: fn(O, Vec<RowGroupSpec>) -> O = O::with_row_group_specs;
+        let _: fn(O, Filter) -> O = O::with_filter;
+        let _: fn(O, FilterOrder) -> O = O::with_filter_order;
+        let _: fn(O, PruningOptions) -> O = O::with_pruning;
+        let _: fn(O, FetchPolicy) -> O = O::with_fetch_policy;
+        let _: fn(O, IoHints) -> O = O::with_io_hints;
+        let _: fn(PreparedMetadata, O) -> Result<FileDecoder> = FileDecoder::try_new;
         let _: fn(usize) -> RowSelection = RowSelection::all;
         let _: fn(Vec<RowSelector>) -> RowSelection = RowSelection::from_selectors;
 
@@ -513,7 +516,7 @@ mod reader_tests {
         let _: Option<(&dyn ColumnFilter, &dyn BatchFilter)> = None;
         let _: Option<(&dyn DynamicFilter, &dyn PageIndexProvider)> = None;
         type Targets<'a> = &'a [(usize, usize)];
-        let _: fn(&ReaderMetadata, Targets, bool, bool) -> Result<PageIndexLoader> =
+        let _: fn(&PreparedMetadata, Targets, bool, bool) -> Result<PageIndexLoader> =
             PageIndexLoader::new;
         // These helpers are available through the `reader` module.
         let _: Option<(

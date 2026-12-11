@@ -1,5 +1,5 @@
 //! Read configuration value types consumed by
-//! [`FileDecoderBuilder`](crate::FileDecoderBuilder): column selection ([`Projection`]),
+//! [`ReadOptions`](crate::ReadOptions): column selection ([`Projection`]),
 //! row-group plans ([`RowGroupSpec`]), fetch strategy ([`FetchPolicy`]),
 //! pruning toggles ([`PruningOptions`]), and synthesized columns
 //! ([`VirtualColumn`]).
@@ -13,9 +13,9 @@ use crate::selection::RowSelection;
 /// The columns of the file a read decodes.
 ///
 /// A *name* is the name of a top-level field of the read's
-/// [metadata schema](crate::ReaderMetadata::schema): the Parquet name,
+/// [metadata schema](crate::PreparedMetadata::schema): the Parquet name,
 /// unless a requested schema
-/// ([`ReaderMetadata::with_requested_schema`](crate::ReaderMetadata::with_requested_schema)) renamed the field, in which
+/// ([`PreparedMetadata::with_requested_schema`](crate::PreparedMetadata::with_requested_schema)) renamed the field, in which
 /// case only the new name selects it. A *path* is a Parquet column path,
 /// of Parquet names. These are the words of
 /// [`ColumnTarget`](crate::ColumnTarget) and
@@ -227,7 +227,7 @@ fn read_leaves(
 /// file's columns.
 ///
 /// Not implemented yet: configuring virtual columns on
-/// [`FileDecoderBuilder`](crate::FileDecoderBuilder) currently returns
+/// [`ReadOptions`](crate::ReadOptions) currently returns
 /// [`ParquetError::NYI`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

@@ -57,8 +57,8 @@ fn write_parquet_rgs(batches: &[RecordBatch]) -> Bytes {
     Bytes::from(out)
 }
 
-fn open_meta(bytes: &Bytes) -> ReaderMetadata {
-    ReaderMetadata::open(bytes, OpenConfig::default()).unwrap()
+fn open_meta(bytes: &Bytes) -> PreparedMetadata {
+    ParquetReader::open_metadata(bytes, OpenOptions::default()).unwrap()
 }
 
 fn collect_i32(batches: &[RecordBatch], col: usize) -> Vec<Option<i32>> {
@@ -1354,13 +1354,16 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
                     &ReferenceQuery::new().with_filter(filter.clone()),
                 )
                 .unwrap();
-                let got: Vec<RecordBatch> = FileDecoderBuilder::new(meta)
-                    .with_filter(filter)
-                    .with_pruning(PruningOptions::DECODE_ONLY)
-                    .build_reader(file.clone())
-                    .unwrap()
-                    .collect::<Result<Vec<_>>>()
-                    .unwrap();
+                let got: Vec<RecordBatch> = ParquetReader::from_metadata(
+                    file.clone(),
+                    meta,
+                    ReadOptions::new()
+                        .with_filter(filter)
+                        .with_pruning(PruningOptions::DECODE_ONLY),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
                 assert_batches_eq_exact(
                     &got,
                     &expected.batches,

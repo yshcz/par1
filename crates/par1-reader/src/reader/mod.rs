@@ -1,14 +1,14 @@
-//! High-level read entry points: [`FileDecoderBuilder`] for configuring a read over
-//! [`ReaderMetadata`], and [`ParquetReader`] for iterating [`IrBatch`]es
-//! synchronously from any [`ReadAt`] source.
+//! High-level read entry points: [`ReadOptions`] for configuring a read and
+//! [`ParquetReader`] for iterating [`IrBatch`]es synchronously from any
+//! [`ReadAt`] source.
 //!
 //! Together they sit at the top of the reader stack, driving a
-//! [`FileDecoder`] through [`IoScheduler`](crate::IoScheduler) over a
-//! [`ReadAt`] source.
+//! [`FileDecoder`] (and [`MetadataDecoder`] during open) through
+//! [`IoScheduler`](crate::IoScheduler).
 
 mod builder;
 
-pub use builder::FileDecoderBuilder;
+pub use builder::ReadOptions;
 
 use std::io;
 use std::sync::Arc;
@@ -19,23 +19,23 @@ use par1_ir::IrBatch;
 use par1_ir::schema::Schema as IrSchema;
 
 use crate::decoder::{DecodeMetrics, FileDecoder, PollDecode};
-use crate::io::{IoBudget, IoRequest, ReadAt, RequestId, Requester, SyncDispatcher};
-use crate::metadata::{OpenConfig, ReaderMetadata};
+use crate::io::{IoBudget, IoHints, IoRequest, ReadAt, RequestId, Requester, SyncDispatcher};
+use crate::metadata::{MetadataDecoder, OpenOptions, PreparedMetadata};
 
 /// Reads native batches from a [`ReadAt`] source on the calling thread.
 ///
 /// The decoder's requests go through an [`IoScheduler`](crate::IoScheduler)
 /// with the source's [`ReadAt::hints`] (or those of
-/// [`FileDecoderBuilder::with_io_hints`](crate::FileDecoderBuilder::with_io_hints)), and
-/// each round of physical reads goes to [`ReadAt::read_ranges`]. A failed
-/// prefetch is declined and read again when needed; a failed required read
-/// ends the read with its error. After an error the iterator ends.
+/// [`ReadOptions::with_io_hints`]), and each round of physical reads goes to
+/// [`ReadAt::read_ranges`]. A failed prefetch is declined and read again when
+/// needed; a failed required read ends the read with its error. After an error
+/// the iterator ends.
 #[derive(Debug)]
-pub struct ParquetReader<R> {
-    source: R,
+pub struct ParquetReader<R: ?Sized> {
     decoder: FileDecoder,
     dispatcher: SyncDispatcher,
     done: bool,
+    source: R,
 }
 
 impl Requester for FileDecoder {
@@ -60,12 +60,93 @@ impl Requester for FileDecoder {
     }
 }
 
+impl<R: ReadAt + ?Sized> ParquetReader<R> {
+    /// Opens `source` synchronously: reads and parses its footer, and its page
+    /// index if `options` ask for it. Fails on an I/O error or an invalid
+    /// footer.
+    ///
+    /// The file's length is [`OpenOptions::file_size`], or else
+    /// [`ReadAt::size`]; the first tail read is
+    /// [`OpenOptions::footer_size_hint`] bytes, or else the source's
+    /// [`IoHints::footer_prefetch`]. Reads go through an
+    /// [`IoScheduler`](crate::IoScheduler) with the source's hints.
+    ///
+    /// Embedded `ARROW:schema` metadata is ignored. To apply an explicit
+    /// schema hint, call [`PreparedMetadata::with_schema_hint`] on the result.
+    pub fn open_metadata(source: &R, options: OpenOptions) -> Result<PreparedMetadata> {
+        Self::open_metadata_with_hints(source, options, source.hints())
+    }
+
+    fn open_metadata_with_hints(
+        source: &R,
+        options: OpenOptions,
+        hints: IoHints,
+    ) -> Result<PreparedMetadata> {
+        let file_size = match options.file_size() {
+            Some(size) => size,
+            None => source.size()?,
+        };
+        let footer_size_hint = options
+            .footer_size_hint()
+            .unwrap_or_else(|| hints.footer_prefetch());
+        let mut decoder =
+            MetadataDecoder::new(file_size, options.with_footer_size_hint(footer_size_hint));
+        let mut dispatcher = SyncDispatcher::new(hints, IoBudget::default());
+        loop {
+            if let Some(metadata) = decoder.poll_metadata()? {
+                return Ok(metadata);
+            }
+            dispatcher.round(source, &mut decoder)?;
+        }
+    }
+
+    /// The schema of the batches.
+    pub fn schema(&self) -> &Arc<IrSchema> {
+        self.decoder.schema()
+    }
+
+    /// The metadata of the file.
+    pub fn metadata(&self) -> &PreparedMetadata {
+        self.decoder.metadata()
+    }
+
+    /// The counters of the read so far.
+    pub fn metrics(&self) -> DecodeMetrics {
+        self.decoder.metrics()
+    }
+}
+
 impl<R: ReadAt> ParquetReader<R> {
-    /// Opens `source` and reads every column of every row with the default
-    /// settings.
+    /// Opens `source` and reads every column of every row with default
+    /// options.
     pub fn open(source: R) -> Result<Self> {
-        let metadata = ReaderMetadata::open(&source, OpenConfig::default())?;
-        FileDecoderBuilder::new(metadata).build_reader(source)
+        Self::open_with(source, ReadOptions::default())
+    }
+
+    /// Opens `source` with default [`OpenOptions`] and configures the read
+    /// with `options`.
+    ///
+    /// If `options` sets [`ReadOptions::with_io_hints`], those hints also
+    /// govern opening the footer. For custom [`OpenOptions`] (or to reuse
+    /// metadata across reads), call [`Self::open_metadata`] followed by
+    /// [`Self::from_metadata`].
+    pub fn open_with(source: R, options: ReadOptions) -> Result<Self> {
+        let hints = options.io_hints().unwrap_or_else(|| source.hints());
+        let metadata = Self::open_metadata_with_hints(&source, OpenOptions::default(), hints)?;
+        Self::from_metadata(source, metadata, options)
+    }
+
+    /// Configures a reader over `source` using already opened `metadata` and
+    /// `options`, without performing metadata I/O.
+    pub fn from_metadata(
+        source: R,
+        metadata: PreparedMetadata,
+        options: ReadOptions,
+    ) -> Result<Self> {
+        Ok(Self::from_decoder(
+            source,
+            FileDecoder::try_new(metadata, options)?,
+        ))
     }
 
     /// A reader that runs `decoder` over `source`.
@@ -76,26 +157,11 @@ impl<R: ReadAt> ParquetReader<R> {
         let hints = settings.io_hints.unwrap_or(source_hints);
         let budget = IoBudget::new().with_max_buffered_bytes(settings.prefetch_bytes);
         Self {
-            source,
             decoder,
             dispatcher: SyncDispatcher::new(hints, budget),
             done: false,
+            source,
         }
-    }
-
-    /// The schema of the batches.
-    pub fn schema(&self) -> &Arc<IrSchema> {
-        self.decoder.schema()
-    }
-
-    /// The metadata of the file.
-    pub fn metadata(&self) -> &ReaderMetadata {
-        self.decoder.metadata()
-    }
-
-    /// The counters of the read so far.
-    pub fn metrics(&self) -> DecodeMetrics {
-        self.decoder.metrics()
     }
 
     /// The source.

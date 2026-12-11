@@ -55,19 +55,22 @@ fn dictionary_values_keep_identity_across_filtered_coalesced_batches() {
             .set_dictionary_enabled(true)
             .build(),
     );
-    let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     assert_eq!(metadata.parquet_metadata().row_groups.len(), 1);
-    let reader = FileDecoderBuilder::new(metadata)
-        .with_projection(Projection::names(["color"]))
-        .with_filter(Filter::Pred {
-            target: ColumnTarget::Name("keep".into()),
-            pred: ColumnPred::Eq(ScalarValue::Bool(true)),
-            null_allowed: false,
-        })
-        .with_batch_size(BATCH_SIZE)
-        .with_window_bytes(1)
-        .build_reader(file)
-        .unwrap();
+    let reader = ParquetReader::from_metadata(
+        file,
+        metadata,
+        ReadOptions::new()
+            .with_projection(Projection::names(["color"]))
+            .with_filter(Filter::Pred {
+                target: ColumnTarget::Name("keep".into()),
+                pred: ColumnPred::Eq(ScalarValue::Bool(true)),
+                null_allowed: false,
+            })
+            .with_batch_size(BATCH_SIZE)
+            .with_window_bytes(1),
+    )
+    .unwrap();
     let batches = reader.collect::<Result<Vec<_>>>().unwrap();
     assert_eq!(batches.len(), (ROWS / 2).div_ceil(BATCH_SIZE));
     assert_eq!(
@@ -381,7 +384,7 @@ fn selective_decode_all_encodings_selectivities_clustered_and_scattered_v1_and_v
             std::slice::from_ref(&batch),
             writer_props_all_encodings(version, n),
         );
-        let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
 
         // Also build a requested schema reading `str_dict` and `dict_fallback` as Arrow Dictionary.
         let mut dict_fields: Vec<Arc<Field>> = meta
@@ -422,13 +425,15 @@ fn selective_decode_all_encodings_selectivities_clustered_and_scattered_v1_and_v
                 )
                 .unwrap();
 
-                let dec = FileDecoderBuilder::new(meta.clone())
-                    .with_projection(payload_projection.clone())
-                    .with_filter(filter.clone())
-                    .with_pruning(PruningOptions::DECODE_ONLY)
-                    .with_batch_size(4096)
-                    .build()
-                    .unwrap();
+                let dec = FileDecoder::try_new(
+                    meta.clone(),
+                    ReadOptions::new()
+                        .with_projection(payload_projection.clone())
+                        .with_filter(filter.clone())
+                        .with_pruning(PruningOptions::DECODE_ONLY)
+                        .with_batch_size(4096),
+                )
+                .unwrap();
                 let got = drive_decoder(dec, &file);
                 assert_batches_eq_exact(
                     &got,
@@ -458,12 +463,14 @@ fn selective_decode_all_encodings_selectivities_clustered_and_scattered_v1_and_v
                     .with_filter(filter.clone()),
             )
             .unwrap();
-            let dec = FileDecoderBuilder::new(dict_meta.clone())
-                .with_projection(proj)
-                .with_filter(filter)
-                .with_pruning(PruningOptions::DECODE_ONLY)
-                .build()
-                .unwrap();
+            let dec = FileDecoder::try_new(
+                dict_meta.clone(),
+                ReadOptions::new()
+                    .with_projection(proj)
+                    .with_filter(filter)
+                    .with_pruning(PruningOptions::DECODE_ONLY),
+            )
+            .unwrap();
             let got = drive_decoder(dec, &file);
             assert_batches_eq_exact(
                 &got,
@@ -526,7 +533,7 @@ fn dense_scattered_plain_values_span_page_boundaries() {
             .set_max_row_group_row_count(Some(ROWS))
             .build(),
     );
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let parquet_schema = &meta.parquet_metadata().file_metadata.schema_descr;
     assert_eq!(
         parquet_schema.column(3).physical_type(),
@@ -559,15 +566,18 @@ fn dense_scattered_plain_values_span_page_boundaries() {
                     .with_filter(filter.clone()),
             )
             .unwrap();
-            let builder = || {
-                FileDecoderBuilder::new(meta.clone())
+            let options = || {
+                ReadOptions::new()
                     .with_projection(projection.clone())
                     .with_filter(filter.clone())
                     .with_pruning(PruningOptions::DECODE_ONLY)
                     .with_fetch_policy(FetchPolicy::RowGroup)
                     .with_batch_size(BATCH)
             };
-            let got = drive_decoder(builder().build().unwrap(), &file);
+            let got = drive_decoder(
+                FileDecoder::try_new(meta.clone(), options()).unwrap(),
+                &file,
+            );
             assert_batches_eq_exact(&got, &expected.batches, &format!("{cols:?}, {threshold}%"));
             assert!(got.iter().all(|b| b.num_rows() <= BATCH));
             if threshold == 50 {
@@ -576,8 +586,10 @@ fn dense_scattered_plain_values_span_page_boundaries() {
                     "{cols:?}: scattered selection split into {} batches",
                     got.len()
                 );
-                let limited =
-                    drive_decoder(builder().with_batch_bytes(4096).build().unwrap(), &file);
+                let limited = drive_decoder(
+                    FileDecoder::try_new(meta.clone(), options().with_batch_bytes(4096)).unwrap(),
+                    &file,
+                );
                 assert!(
                     limited.len() > got.len(),
                     "{cols:?}: byte budget did not split the output"
@@ -600,7 +612,7 @@ fn selective_decode_small_batch_bytes_mid_window_short_reads() {
         &[batch],
         writer_props_all_encodings(WriterVersion::PARQUET_2_0, n),
     );
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
 
     let proj = Projection::Names(vec![
         "str_plain".into(),
@@ -636,16 +648,16 @@ fn selective_decode_small_batch_bytes_mid_window_short_reads() {
             }
             let expected = evaluate_file(&file, &meta, &query).unwrap();
 
-            let mut b = FileDecoderBuilder::new(meta.clone())
+            let mut opts = ReadOptions::new()
                 .with_projection(proj.clone())
                 .with_filter(filter.clone())
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_batch_bytes(budget)
                 .with_offset(offset);
             if let Some(l) = limit {
-                b = b.with_limit(l);
+                opts = opts.with_limit(l);
             }
-            let got = drive_decoder(b.build().unwrap(), &file);
+            let got = drive_decoder(FileDecoder::try_new(meta.clone(), opts).unwrap(), &file);
             assert!(
                 got.len() > 1,
                 "small batch_bytes={budget} should split output across multiple batches ({label})"
@@ -703,7 +715,7 @@ fn native_delta_and_split_selections_span_pages() {
                 .set_max_row_group_row_count(Some(ROWS))
                 .build();
             let file = write_par1(&[batch], props);
-            let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+            let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
             let columns = &meta.parquet_metadata().row_groups[0].columns;
             assert!(columns[0].encodings.is_set(Encoding::DELTA_BINARY_PACKED));
             assert!(columns[1].encodings.is_set(Encoding::BYTE_STREAM_SPLIT));
@@ -728,16 +740,18 @@ fn native_delta_and_split_selections_span_pages() {
                 )
                 .unwrap();
                 for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
-                    let dec = FileDecoderBuilder::new(meta.clone())
-                        .with_projection(proj.clone())
-                        .with_filter(filter.clone())
-                        .with_fetch_policy(policy)
-                        .with_pruning(PruningOptions::DECODE_ONLY)
-                        .with_batch_size(BATCH)
-                        .with_offset(offset)
-                        .with_limit(limit)
-                        .build()
-                        .unwrap();
+                    let dec = FileDecoder::try_new(
+                        meta.clone(),
+                        ReadOptions::new()
+                            .with_projection(proj.clone())
+                            .with_filter(filter.clone())
+                            .with_fetch_policy(policy)
+                            .with_pruning(PruningOptions::DECODE_ONLY)
+                            .with_batch_size(BATCH)
+                            .with_offset(offset)
+                            .with_limit(limit),
+                    )
+                    .unwrap();
                     let got = drive_decoder(dec, &file);
                     let label =
                         format!("{version:?} {policy:?} nullable={nullable} offset={offset}");
@@ -833,7 +847,7 @@ fn selective_decode_float_signed_zero_and_nan_bits() {
         .set_max_row_group_row_count(Some(n))
         .build();
     let file = write_par1(&[batch], props);
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let proj = Projection::Names(vec![
         "f32_plain".into(),
         "f64_plain".into(),
@@ -864,12 +878,14 @@ fn selective_decode_float_signed_zero_and_nan_bits() {
                 .with_filter(filter.clone()),
         )
         .unwrap();
-        let dec = FileDecoderBuilder::new(meta.clone())
-            .with_projection(proj.clone())
-            .with_filter(filter)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .build()
-            .unwrap();
+        let dec = FileDecoder::try_new(
+            meta.clone(),
+            ReadOptions::new()
+                .with_projection(proj.clone())
+                .with_filter(filter)
+                .with_pruning(PruningOptions::DECODE_ONLY),
+        )
+        .unwrap();
         let got = drive_decoder(dec, &file);
         assert_batches_eq_exact(&got, &expected.batches, label);
 
@@ -1007,9 +1023,9 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
     ]));
 
     // 1) Utf8Mode::Replace on scattered rows containing invalid UTF-8 (`k == 1`).
-    let mut cfg_replace = OpenConfig::default();
-    cfg_replace.schema.utf8_mode = Utf8Mode::Replace;
-    let meta_replace = ReaderMetadata::open(&file, cfg_replace)
+    let cfg_replace =
+        OpenOptions::new().with_schema(SchemaOptions::new().with_utf8_mode(Utf8Mode::Replace));
+    let meta_replace = ParquetReader::open_metadata(&file, cfg_replace)
         .unwrap()
         .with_requested_schema(Arc::clone(&read_schema))
         .unwrap();
@@ -1033,12 +1049,14 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
             .with_filter(filter_bad.clone()),
     )
     .unwrap();
-    let dec = FileDecoderBuilder::new(meta_replace)
-        .with_projection(proj_all_str)
-        .with_filter(filter_bad.clone())
-        .with_pruning(PruningOptions::DECODE_ONLY)
-        .build()
-        .unwrap();
+    let dec = FileDecoder::try_new(
+        meta_replace,
+        ReadOptions::new()
+            .with_projection(proj_all_str)
+            .with_filter(filter_bad.clone())
+            .with_pruning(PruningOptions::DECODE_ONLY),
+    )
+    .unwrap();
     let got = drive_decoder(dec, &file);
     assert_batches_eq_exact(
         &got,
@@ -1049,7 +1067,7 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
     // 2) Utf8Mode::Strict with invalid UTF-8 only on unselected PLAIN rows (`k == 0`):
     //    PlainSelect jumps unselected rows without validating UTF-8 so reading
     //    `s_plain` and `v_plain` succeeds!
-    let meta_strict = ReaderMetadata::open(&file, OpenConfig::default())
+    let meta_strict = ParquetReader::open_metadata(&file, OpenOptions::default())
         .unwrap()
         .with_requested_schema(read_schema)
         .unwrap();
@@ -1059,12 +1077,14 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
         null_allowed: false,
     };
     let proj_plain = Projection::Names(vec!["s_plain".into(), "v_plain".into()]);
-    let dec_strict = FileDecoderBuilder::new(meta_strict.clone())
-        .with_projection(proj_plain)
-        .with_filter(filter_valid)
-        .with_pruning(PruningOptions::DECODE_ONLY)
-        .build()
-        .unwrap();
+    let dec_strict = FileDecoder::try_new(
+        meta_strict.clone(),
+        ReadOptions::new()
+            .with_projection(proj_plain)
+            .with_filter(filter_valid)
+            .with_pruning(PruningOptions::DECODE_ONLY),
+    )
+    .unwrap();
     let got_strict = drive_decoder(dec_strict, &file);
     let expected: Vec<_> = s_plain
         .iter()
@@ -1096,12 +1116,15 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
     assert_eq!(views, expected);
 
     for name in ["s_plain", "v_plain"] {
-        let mut reader = FileDecoderBuilder::new(meta_strict.clone())
-            .with_projection(Projection::names([name]))
-            .with_filter(filter_bad.clone())
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .build_reader(&file)
-            .unwrap();
+        let mut reader = ParquetReader::from_metadata(
+            &file,
+            meta_strict.clone(),
+            ReadOptions::new()
+                .with_projection(Projection::names([name]))
+                .with_filter(filter_bad.clone())
+                .with_pruning(PruningOptions::DECODE_ONLY),
+        )
+        .unwrap();
         let error = reader.next().unwrap().unwrap_err();
         assert!(
             matches!(error, ParquetError::General(ref msg) if msg == "invalid UTF-8 in string column"),
@@ -1146,7 +1169,7 @@ fn selective_decode_utf8_view_compacts_sparse_page_buffers() {
         .set_max_row_group_row_count(Some(n))
         .build();
     let file = write_par1(&[batch], props);
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let proj = Projection::Names(vec!["text".into()]);
 
     // Low selectivity (5%–8% out of ~200 KB page) in scattered, single-run
@@ -1170,12 +1193,14 @@ fn selective_decode_utf8_view_compacts_sparse_page_buffers() {
                 .with_filter(filter.clone()),
         )
         .unwrap();
-        let dec = FileDecoderBuilder::new(meta.clone())
-            .with_projection(proj.clone())
-            .with_filter(filter)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .build()
-            .unwrap();
+        let dec = FileDecoder::try_new(
+            meta.clone(),
+            ReadOptions::new()
+                .with_projection(proj.clone())
+                .with_filter(filter)
+                .with_pruning(PruningOptions::DECODE_ONLY),
+        )
+        .unwrap();
         let got = drive_decoder(dec, &file);
         assert_batches_eq_exact(&got, &expected.batches, label);
 
@@ -1219,12 +1244,14 @@ fn selective_decode_utf8_view_compacts_sparse_page_buffers() {
             .with_filter(filter_90.clone()),
     )
     .unwrap();
-    let dec_90 = FileDecoderBuilder::new(meta)
-        .with_projection(proj)
-        .with_filter(filter_90)
-        .with_pruning(PruningOptions::DECODE_ONLY)
-        .build()
-        .unwrap();
+    let dec_90 = FileDecoder::try_new(
+        meta,
+        ReadOptions::new()
+            .with_projection(proj)
+            .with_filter(filter_90)
+            .with_pruning(PruningOptions::DECODE_ONLY),
+    )
+    .unwrap();
     let got_90 = drive_decoder(dec_90, &file);
     assert_batches_eq_exact(&got_90, &expected_90.batches, "scattered-90%");
 }
@@ -1249,7 +1276,7 @@ fn self_filtered_view_dictionary_keeps_shared_buffers() {
         null_allowed: false,
     };
     let read = |file: &Bytes, label: &str| {
-        let meta = ReaderMetadata::open(file, OpenConfig::default()).unwrap();
+        let meta = ParquetReader::open_metadata(file, OpenOptions::default()).unwrap();
         let expected = evaluate_file(
             file,
             &meta,
@@ -1258,12 +1285,14 @@ fn self_filtered_view_dictionary_keeps_shared_buffers() {
                 .with_filter(not_empty.clone()),
         )
         .unwrap();
-        let dec = FileDecoderBuilder::new(meta)
-            .with_projection(Projection::Names(vec!["text".into()]))
-            .with_filter(not_empty.clone())
-            .with_batch_size(512)
-            .build()
-            .unwrap();
+        let dec = FileDecoder::try_new(
+            meta,
+            ReadOptions::new()
+                .with_projection(Projection::Names(vec!["text".into()]))
+                .with_filter(not_empty.clone())
+                .with_batch_size(512),
+        )
+        .unwrap();
         let got = drive_decoder(dec, file);
         assert_batches_eq_exact(&got, &expected.batches, label);
         got
@@ -1396,7 +1425,7 @@ fn plain_empty_comparisons_match_reference_and_check_utf8() {
             Field::new("id", DataType::Int32, false),
             Field::new("s", ty.clone(), true),
         ]));
-        ReaderMetadata::open(file, OpenConfig::default())
+        ParquetReader::open_metadata(file, OpenOptions::default())
             .unwrap()
             .with_requested_schema(schema)
             .unwrap()
@@ -1413,8 +1442,8 @@ fn plain_empty_comparisons_match_reference_and_check_utf8() {
             null_allowed,
         }
     };
-    let decoder = |meta: &ReaderMetadata, projection: &Projection, filter: &Filter| {
-        FileDecoderBuilder::new(meta.clone())
+    let read_options = |projection: &Projection, filter: &Filter| {
+        ReadOptions::new()
             .with_projection(projection.clone())
             .with_filter(filter.clone())
             .with_pruning(PruningOptions::DECODE_ONLY)
@@ -1441,13 +1470,15 @@ fn plain_empty_comparisons_match_reference_and_check_utf8() {
                             .with_filter(filter.clone()),
                     )
                     .unwrap();
-                    let dec = decoder(&meta, projection, &filter).build().unwrap();
+                    let dec = FileDecoder::try_new(meta.clone(), read_options(projection, &filter))
+                        .unwrap();
                     let got = drive_decoder(dec, &file);
                     assert_batches_eq_exact(&got, &expected.batches, &label);
-                    let dec = decoder(&meta, projection, &filter)
-                        .with_pruning(PruningOptions::default())
-                        .build()
-                        .unwrap();
+                    let dec = FileDecoder::try_new(
+                        meta.clone(),
+                        read_options(projection, &filter).with_pruning(PruningOptions::default()),
+                    )
+                    .unwrap();
                     let got = drive_decoder(dec, &file);
                     assert_batches_eq_exact(&got, &expected.batches, &format!("{label} pruned"));
                 }
@@ -1481,14 +1512,16 @@ fn plain_empty_comparisons_match_reference_and_check_utf8() {
                     .with_filters(filters.clone()),
             )
             .unwrap();
-            let dec = FileDecoderBuilder::new(meta.clone())
-                .with_projection(with_output.clone())
-                .with_filters(filters)
-                .with_filter_order(FilterOrder::Fixed)
-                .with_pruning(PruningOptions::DECODE_ONLY)
-                .with_batch_size(256)
-                .build()
-                .unwrap();
+            let dec = FileDecoder::try_new(
+                meta.clone(),
+                ReadOptions::new()
+                    .with_projection(with_output.clone())
+                    .with_filters(filters)
+                    .with_filter_order(FilterOrder::Fixed)
+                    .with_pruning(PruningOptions::DECODE_ONLY)
+                    .with_batch_size(256),
+            )
+            .unwrap();
             let got = drive_decoder(dec, &file);
             assert_batches_eq_exact(&got, &expected.batches, &label);
         }
@@ -1502,9 +1535,12 @@ fn plain_empty_comparisons_match_reference_and_check_utf8() {
     let meta = open(&file, &DataType::Utf8View);
     for want_empty in [false, true] {
         for projection in [&filter_only, &with_output] {
-            let mut reader = decoder(&meta, projection, &filter(want_empty, false))
-                .build_reader(&file)
-                .unwrap();
+            let mut reader = ParquetReader::from_metadata(
+                &file,
+                meta.clone(),
+                read_options(projection, &filter(want_empty, false)),
+            )
+            .unwrap();
             let error = reader
                 .find_map(Result::err)
                 .unwrap_or_else(|| panic!("empty={want_empty} {projection:?}: no error"));
@@ -1515,9 +1551,8 @@ fn plain_empty_comparisons_match_reference_and_check_utf8() {
         }
     }
     let meta = open(&file, &DataType::BinaryView);
-    let dec = decoder(&meta, &with_output, &filter(false, false))
-        .build()
-        .unwrap();
+    let dec =
+        FileDecoder::try_new(meta, read_options(&with_output, &filter(false, false))).unwrap();
     assert!(!drive_decoder(dec, &file).is_empty());
 }
 
@@ -1554,7 +1589,7 @@ fn selective_decode_utf8_view_keeps_zero_copy_across_dense_page_batches() {
             .set_max_row_group_row_count(Some(n))
             .build();
         let file = write_par1(&[batch], props);
-        let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
         let proj = Projection::Names(vec!["text".into()]);
         let filter = Filter::Pred {
             target: ColumnTarget::Name("keep_dense".into()),
@@ -1572,13 +1607,15 @@ fn selective_decode_utf8_view_keeps_zero_copy_across_dense_page_batches() {
         // Batch 0 reads 800 / 1200 rows (>= 50% of page) and promotes the page
         // to zero-copy; Batch 1 finishes the remaining 400 rows sharing the
         // exact same backing buffer pointer.
-        let dec = FileDecoderBuilder::new(meta)
-            .with_projection(proj)
-            .with_filter(filter)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_batch_size(800)
-            .build()
-            .unwrap();
+        let dec = FileDecoder::try_new(
+            meta,
+            ReadOptions::new()
+                .with_projection(proj)
+                .with_filter(filter)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_batch_size(800),
+        )
+        .unwrap();
         let got = drive_decoder(dec, &file);
         assert_batches_eq_exact(&got, &expected.batches, &format!("nullable={nullable}"));
         assert_eq!(got.len(), 2, "nullable={nullable}: expected 2 batches");
@@ -1787,7 +1824,7 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
         ];
 
         for (name, filter, proj) in filters {
-            let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+            let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
             let expected = evaluate_file(
                 &file,
                 &meta,
@@ -1796,13 +1833,15 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
                     .with_filter(filter.clone()),
             )
             .unwrap();
-            let dec = FileDecoderBuilder::new(meta)
-                .with_projection(proj)
-                .with_filter(filter)
-                .with_pruning(PruningOptions::DECODE_ONLY)
-                .with_batch_size(512)
-                .build()
-                .unwrap();
+            let dec = FileDecoder::try_new(
+                meta,
+                ReadOptions::new()
+                    .with_projection(proj)
+                    .with_filter(filter)
+                    .with_pruning(PruningOptions::DECODE_ONLY)
+                    .with_batch_size(512),
+            )
+            .unwrap();
             let got = drive_decoder(dec, &file);
             assert_batches_eq_exact(
                 &got,
@@ -1863,7 +1902,7 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
         .set_max_row_group_row_count(Some(n))
         .build();
     let file = write_par1(&[batch], props);
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let proj = Projection::Names(vec!["text".into(), "id".into()]);
     let filter = Filter::Pred {
         target: ColumnTarget::Name("text".into()),
@@ -1878,13 +1917,15 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
             .with_filter(filter.clone()),
     )
     .unwrap();
-    let dec = FileDecoderBuilder::new(meta)
-        .with_projection(proj)
-        .with_filter(filter)
-        .with_pruning(PruningOptions::DECODE_ONLY)
-        .with_batch_size(512)
-        .build()
-        .unwrap();
+    let dec = FileDecoder::try_new(
+        meta,
+        ReadOptions::new()
+            .with_projection(proj)
+            .with_filter(filter)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_batch_size(512),
+    )
+    .unwrap();
     let got = drive_decoder(dec, &file);
     assert_batches_eq_exact(&got, &expected.batches, "dict_to_plain_fallback");
 }
@@ -2022,7 +2063,7 @@ fn multi_filter_selected_aware_execution_matches_reference_and_skips_pages() {
         target: ColumnTarget::Name("url".into()),
         filter: Arc::new(ContainsEval("google", true)),
     };
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let expected = evaluate_file(
         &file,
         &meta,
@@ -2033,16 +2074,18 @@ fn multi_filter_selected_aware_execution_matches_reference_and_skips_pages() {
             .with_filter(f_url.clone()),
     )
     .unwrap();
-    let dec = FileDecoderBuilder::new(meta)
-        .with_projection(proj.clone())
-        .with_filter(f_phrase.clone())
-        .with_filter(f_title.clone())
-        .with_filter(f_url.clone())
-        .with_filter_order(FilterOrder::Fixed)
-        .with_pruning(PruningOptions::DECODE_ONLY)
-        .with_batch_size(512)
-        .build()
-        .unwrap();
+    let dec = FileDecoder::try_new(
+        meta,
+        ReadOptions::new()
+            .with_projection(proj.clone())
+            .with_filter(f_phrase.clone())
+            .with_filter(f_title.clone())
+            .with_filter(f_url.clone())
+            .with_filter_order(FilterOrder::Fixed)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_batch_size(512),
+    )
+    .unwrap();
     let (got, metrics) = drive_decoder_with_metrics(dec, &file);
     assert_batches_eq_exact(&got, &expected.batches, "q22_fixed_selected_aware");
     assert!(
@@ -2061,7 +2104,7 @@ fn multi_filter_selected_aware_execution_matches_reference_and_skips_pages() {
         projection: Projection::Names(vec!["user_id".into(), "phrase".into()]),
         filter: Arc::new(IdMatchesMod(20)),
     };
-    let meta2 = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta2 = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let expected2 = evaluate_file(
         &file,
         &meta2,
@@ -2072,16 +2115,18 @@ fn multi_filter_selected_aware_execution_matches_reference_and_skips_pages() {
             .with_filter(f_batch.clone()),
     )
     .unwrap();
-    let dec2 = FileDecoderBuilder::new(meta2)
-        .with_projection(proj)
-        .with_filter(f_phrase)
-        .with_filter(f_phrase2)
-        .with_filter(f_batch)
-        .with_filter_order(FilterOrder::Fixed)
-        .with_pruning(PruningOptions::DECODE_ONLY)
-        .with_batch_size(512)
-        .build()
-        .unwrap();
+    let dec2 = FileDecoder::try_new(
+        meta2,
+        ReadOptions::new()
+            .with_projection(proj)
+            .with_filter(f_phrase)
+            .with_filter(f_phrase2)
+            .with_filter(f_batch)
+            .with_filter_order(FilterOrder::Fixed)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_batch_size(512),
+    )
+    .unwrap();
     let got2 = drive_decoder(dec2, &file);
     assert_batches_eq_exact(&got2, &expected2.batches, "repeated_selected_and_batch");
 }
@@ -2168,7 +2213,7 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
         },
         null_allowed: false,
     };
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let expected = evaluate_file(
         &file,
         &meta,
@@ -2177,13 +2222,15 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
             .with_filter(f_url_google.clone()),
     )
     .unwrap();
-    let dec = FileDecoderBuilder::new(meta)
-        .with_projection(Projection::names(["url"]))
-        .with_filter(f_url_google.clone())
-        .with_pruning(PruningOptions::DECODE_ONLY)
-        .with_batch_size(2048)
-        .build()
-        .unwrap();
+    let dec = FileDecoder::try_new(
+        meta,
+        ReadOptions::new()
+            .with_projection(Projection::names(["url"]))
+            .with_filter(f_url_google.clone())
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_batch_size(2048),
+    )
+    .unwrap();
     let got = drive_decoder(dec, &file);
     assert_batches_eq_exact(&got, &expected.batches, "sparse_url_like_google");
     let mut retained_url_bytes = 0usize;
@@ -2212,7 +2259,7 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
         },
         null_allowed: true,
     };
-    let meta_c = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta_c = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let expected_c = evaluate_file(
         &file,
         &meta_c,
@@ -2221,13 +2268,15 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
             .with_filter(f_url_not_google_null.clone()),
     )
     .unwrap();
-    let dec_c = FileDecoderBuilder::new(meta_c)
-        .with_projection(Projection::names(["gate"]))
-        .with_filter(f_url_not_google_null)
-        .with_pruning(PruningOptions::DECODE_ONLY)
-        .with_batch_size(1024)
-        .build()
-        .unwrap();
+    let dec_c = FileDecoder::try_new(
+        meta_c,
+        ReadOptions::new()
+            .with_projection(Projection::names(["gate"]))
+            .with_filter(f_url_not_google_null)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_batch_size(1024),
+    )
+    .unwrap();
     let got_c = drive_decoder(dec_c, &file);
     assert_batches_eq_exact(&got_c, &expected_c.batches, "consume_only_not_like_null");
 
@@ -2259,7 +2308,7 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
     };
     let proj_all = Projection::names(["phrase", "title", "url", "gate"]);
     for order in [FilterOrder::Fixed, FilterOrder::Adaptive] {
-        let meta_q22 = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+        let meta_q22 = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
         let exp_q22 = evaluate_file(
             &file,
             &meta_q22,
@@ -2270,16 +2319,18 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
                 .with_filter(f_url_not.clone()),
         )
         .unwrap();
-        let dec_q22 = FileDecoderBuilder::new(meta_q22)
-            .with_projection(proj_all.clone())
-            .with_filter(f_phrase.clone())
-            .with_filter(f_title.clone())
-            .with_filter(f_url_not.clone())
-            .with_filter_order(order)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_batch_size(512)
-            .build()
-            .unwrap();
+        let dec_q22 = FileDecoder::try_new(
+            meta_q22,
+            ReadOptions::new()
+                .with_projection(proj_all.clone())
+                .with_filter(f_phrase.clone())
+                .with_filter(f_title.clone())
+                .with_filter(f_url_not.clone())
+                .with_filter_order(order)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_batch_size(512),
+        )
+        .unwrap();
         let (got_q22, metrics_q22) = drive_decoder_with_metrics(dec_q22, &file);
         assert_batches_eq_exact(&got_q22, &exp_q22.batches, &format!("q22_{order:?}"));
         assert!(
@@ -2295,7 +2346,7 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
         pred: ColumnPred::Eq(ScalarValue::Int32(1)),
         null_allowed: false,
     };
-    let meta_cl = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta_cl = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let exp_cl = evaluate_file(
         &file,
         &meta_cl,
@@ -2305,15 +2356,17 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
             .with_filter(f_url_google.clone()),
     )
     .unwrap();
-    let dec_cl = FileDecoderBuilder::new(meta_cl)
-        .with_projection(Projection::names(["url", "gate"]))
-        .with_filter(f_gate)
-        .with_filter(f_url_google.clone())
-        .with_filter_order(FilterOrder::Fixed)
-        .with_pruning(PruningOptions::DECODE_ONLY)
-        .with_batch_size(1024)
-        .build()
-        .unwrap();
+    let dec_cl = FileDecoder::try_new(
+        meta_cl,
+        ReadOptions::new()
+            .with_projection(Projection::names(["url", "gate"]))
+            .with_filter(f_gate)
+            .with_filter(f_url_google.clone())
+            .with_filter_order(FilterOrder::Fixed)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_batch_size(1024),
+    )
+    .unwrap();
     let got_cl = drive_decoder(dec_cl, &file);
     assert_batches_eq_exact(&got_cl, &exp_cl.batches, "clustered_selected_plain_like");
 
@@ -2353,16 +2406,19 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
 
     // 5a. Strict Utf8View on all rows MUST fail on row 1's invalid UTF-8 even
     //     though row 1 does not match "google".
-    let meta_strict = ReaderMetadata::open(&bin_file, OpenConfig::default())
+    let meta_strict = ParquetReader::open_metadata(&bin_file, OpenOptions::default())
         .unwrap()
         .with_requested_schema(utf8_target.clone())
         .unwrap();
-    let strict_res: Result<Vec<RecordBatch>> = FileDecoderBuilder::new(meta_strict)
-        .with_filter(f_raw_google.clone())
-        .with_pruning(PruningOptions::DECODE_ONLY)
-        .build_reader(bin_file.clone())
-        .unwrap()
-        .collect();
+    let strict_res: Result<Vec<RecordBatch>> = ParquetReader::from_metadata(
+        bin_file.clone(),
+        meta_strict,
+        ReadOptions::new()
+            .with_filter(f_raw_google.clone())
+            .with_pruning(PruningOptions::DECODE_ONLY),
+    )
+    .unwrap()
+    .collect();
     assert!(
         strict_res.is_err(),
         "Strict Utf8View must fail on invalid UTF-8 in non-matching active row"
@@ -2370,23 +2426,26 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
 
     // 5b. Narrowed selection (`id != 1`) drops row 1 before evaluating `raw`,
     //     so Strict Utf8View succeeds without validating unselected row 1.
-    let meta_narrow = ReaderMetadata::open(&bin_file, OpenConfig::default())
+    let meta_narrow = ParquetReader::open_metadata(&bin_file, OpenOptions::default())
         .unwrap()
         .with_requested_schema(utf8_target.clone())
         .unwrap();
-    let narrow_batches: Vec<RecordBatch> = FileDecoderBuilder::new(meta_narrow)
-        .with_filter(Filter::Pred {
-            target: ColumnTarget::Name("id".into()),
-            pred: ColumnPred::NotEq(ScalarValue::Int32(1)),
-            null_allowed: false,
-        })
-        .with_filter(f_raw_google.clone())
-        .with_filter_order(FilterOrder::Fixed)
-        .with_pruning(PruningOptions::DECODE_ONLY)
-        .build_reader(bin_file.clone())
-        .unwrap()
-        .collect::<Result<Vec<_>>>()
-        .unwrap();
+    let narrow_batches: Vec<RecordBatch> = ParquetReader::from_metadata(
+        bin_file.clone(),
+        meta_narrow,
+        ReadOptions::new()
+            .with_filter(Filter::Pred {
+                target: ColumnTarget::Name("id".into()),
+                pred: ColumnPred::NotEq(ScalarValue::Int32(1)),
+                null_allowed: false,
+            })
+            .with_filter(f_raw_google.clone())
+            .with_filter_order(FilterOrder::Fixed)
+            .with_pruning(PruningOptions::DECODE_ONLY),
+    )
+    .unwrap()
+    .collect::<Result<Vec<_>>>()
+    .unwrap();
     assert_eq!(
         narrow_batches
             .iter()
@@ -2396,37 +2455,43 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
     );
 
     // 5c. BinaryView succeeds on all rows including invalid UTF-8 row 1.
-    let meta_bin = ReaderMetadata::open(&bin_file, OpenConfig::default()).unwrap();
-    let bin_batches: Vec<RecordBatch> = FileDecoderBuilder::new(meta_bin)
-        .with_filter(f_raw_google.clone())
-        .with_pruning(PruningOptions::DECODE_ONLY)
-        .build_reader(bin_file.clone())
-        .unwrap()
-        .collect::<Result<Vec<_>>>()
-        .unwrap();
+    let meta_bin = ParquetReader::open_metadata(&bin_file, OpenOptions::default()).unwrap();
+    let bin_batches: Vec<RecordBatch> = ParquetReader::from_metadata(
+        bin_file.clone(),
+        meta_bin,
+        ReadOptions::new()
+            .with_filter(f_raw_google.clone())
+            .with_pruning(PruningOptions::DECODE_ONLY),
+    )
+    .unwrap()
+    .collect::<Result<Vec<_>>>()
+    .unwrap();
     assert_eq!(
         bin_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
         1
     );
 
     // 5d. Utf8Mode::Replace succeeds on all rows and matches replacement char.
-    let mut cfg_rep = OpenConfig::default();
-    cfg_rep.schema.utf8_mode = Utf8Mode::Replace;
-    let meta_rep = ReaderMetadata::open(&bin_file, cfg_rep)
+    let cfg_rep =
+        OpenOptions::new().with_schema(SchemaOptions::new().with_utf8_mode(Utf8Mode::Replace));
+    let meta_rep = ParquetReader::open_metadata(&bin_file, cfg_rep)
         .unwrap()
         .with_requested_schema(utf8_target)
         .unwrap();
-    let rep_batches: Vec<RecordBatch> = FileDecoderBuilder::new(meta_rep)
-        .with_filter(Filter::Pred {
-            target: ColumnTarget::Name("raw".into()),
-            pred: ColumnPred::Contains(Bytes::from_static("\u{FFFD}".as_bytes())),
-            null_allowed: false,
-        })
-        .with_pruning(PruningOptions::DECODE_ONLY)
-        .build_reader(bin_file)
-        .unwrap()
-        .collect::<Result<Vec<_>>>()
-        .unwrap();
+    let rep_batches: Vec<RecordBatch> = ParquetReader::from_metadata(
+        bin_file,
+        meta_rep,
+        ReadOptions::new()
+            .with_filter(Filter::Pred {
+                target: ColumnTarget::Name("raw".into()),
+                pred: ColumnPred::Contains(Bytes::from_static("\u{FFFD}".as_bytes())),
+                null_allowed: false,
+            })
+            .with_pruning(PruningOptions::DECODE_ONLY),
+    )
+    .unwrap()
+    .collect::<Result<Vec<_>>>()
+    .unwrap();
     assert_eq!(
         rep_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
         1
@@ -2463,7 +2528,7 @@ fn dense_selective_dict_views_keep_shared_buffer_while_sparse_compacts() {
         .set_max_row_group_row_count(Some(n))
         .build();
     let file = write_par1(&[batch], props);
-    let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let proj = Projection::Names(vec!["text".into()]);
 
     // Dense (50% across 2048-row batches): output batches must share the exact
@@ -2481,13 +2546,15 @@ fn dense_selective_dict_views_keep_shared_buffer_while_sparse_compacts() {
             .with_filter(dense_filter.clone()),
     )
     .unwrap();
-    let dense_dec = FileDecoderBuilder::new(meta.clone())
-        .with_projection(proj.clone())
-        .with_filter(dense_filter)
-        .with_batch_size(2048)
-        .with_pruning(PruningOptions::DECODE_ONLY)
-        .build()
-        .unwrap();
+    let dense_dec = FileDecoder::try_new(
+        meta.clone(),
+        ReadOptions::new()
+            .with_projection(proj.clone())
+            .with_filter(dense_filter)
+            .with_batch_size(2048)
+            .with_pruning(PruningOptions::DECODE_ONLY),
+    )
+    .unwrap();
     let dense_got = drive_decoder(dense_dec, &file);
     assert_batches_eq_exact(&dense_got, &dense_expected.batches, "dense-dict-50%");
     assert!(dense_got.len() >= 2);
@@ -2523,12 +2590,14 @@ fn dense_selective_dict_views_keep_shared_buffer_while_sparse_compacts() {
             .with_filter(sparse_filter.clone()),
     )
     .unwrap();
-    let sparse_dec = FileDecoderBuilder::new(meta)
-        .with_projection(proj)
-        .with_filter(sparse_filter)
-        .with_pruning(PruningOptions::DECODE_ONLY)
-        .build()
-        .unwrap();
+    let sparse_dec = FileDecoder::try_new(
+        meta,
+        ReadOptions::new()
+            .with_projection(proj)
+            .with_filter(sparse_filter)
+            .with_pruning(PruningOptions::DECODE_ONLY),
+    )
+    .unwrap();
     let sparse_got = drive_decoder(sparse_dec, &file);
     assert_batches_eq_exact(&sparse_got, &sparse_expected.batches, "sparse-dict-2%");
     let sparse_buf_bytes: usize = sparse_got

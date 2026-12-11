@@ -51,8 +51,9 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group};
 use par1::arrow::reader::{
-    ColumnPred, ColumnTarget, DecodeMetrics, FetchPolicy, FileDecoderBuilder, Filter, OpenConfig,
-    PageIndexPolicy, Projection, PruningOptions, ReaderMetadata, ScalarValue, SchemaOptions,
+    ColumnPred, ColumnTarget, DecodeMetrics, FetchPolicy, Filter, OpenOptions, PageIndexPolicy,
+    ParquetReader, PreparedMetadata, Projection, PruningOptions, ReadOptions, ScalarValue,
+    SchemaOptions,
 };
 use par1::arrow::writer::{
     BloomFilterProperties, ColumnPath, Compression, EnabledStatistics, Encoding, ParquetWriter,
@@ -358,8 +359,8 @@ struct Fixture {
     compression_name: &'static str,
     file_bytes: Bytes,
     meta_open_io: IoCounters,
-    par1_meta: ReaderMetadata,
-    par1_meta_view: ReaderMetadata,
+    par1_meta: PreparedMetadata,
+    par1_meta_view: PreparedMetadata,
     old_meta: ArrowReaderMetadata,
 }
 
@@ -734,16 +735,14 @@ fn build_fixture(rows: usize, extra_payloads: bool) -> Fixture {
     let file_bytes = Bytes::from(out);
     let remote = CountingRemoteSource::new(file_bytes.clone());
 
-    let mut open_cfg = OpenConfig::default();
-    open_cfg.page_index = PageIndexPolicy::Optional;
-    let par1_meta = ReaderMetadata::open(&remote, open_cfg.clone()).expect("open par1 metadata");
+    let open_opts = OpenOptions::new().with_page_index(PageIndexPolicy::Optional);
+    let par1_meta =
+        ParquetReader::open_metadata(&remote, open_opts.clone()).expect("open par1 metadata");
     let meta_open_io = remote.snapshot();
 
-    let mut view_schema = SchemaOptions::default();
-    view_schema.force_view_types = true;
-    open_cfg.schema = view_schema;
+    let view_opts = open_opts.with_schema(SchemaOptions::new().with_force_view_types(true));
     let par1_meta_view =
-        ReaderMetadata::open(&file_bytes, open_cfg).expect("open par1 Utf8View metadata");
+        ParquetReader::open_metadata(&file_bytes, view_opts).expect("open par1 Utf8View metadata");
 
     let old_opts = ArrowReaderOptions::new().with_page_index_policy(OldPageIndexPolicy::Optional);
     let old_meta = ArrowReaderMetadata::load(&file_bytes, old_opts).expect("open parquet metadata");
@@ -773,16 +772,17 @@ fn run_par1(
     } else {
         fixture.par1_meta.clone()
     };
-    let mut builder = FileDecoderBuilder::new(meta)
+    let mut options = ReadOptions::new()
         .with_projection(projection)
         .with_batch_size(BATCH_SIZE)
         .with_fetch_policy(policy)
         .with_pruning(PruningOptions::ALL);
     if let Some(f) = filter {
-        builder = builder.with_filter(f);
+        options = options.with_filter(f);
     }
 
-    let mut reader = builder.build_reader(&remote).expect("build par1 reader");
+    let mut reader =
+        ParquetReader::from_metadata(&remote, meta, options).expect("build par1 reader");
 
     let mut rows = 0usize;
     let mut first_batch_rounds = None;

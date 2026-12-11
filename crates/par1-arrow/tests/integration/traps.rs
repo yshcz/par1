@@ -11,7 +11,7 @@ use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringAr
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use par1_arrow::reader::{
-    FileDecoderBuilder, OpenConfig, ParquetError, ReaderMetadata, SchemaOptions,
+    OpenOptions, ParquetError, ParquetReader, PreparedMetadata, ReadOptions, SchemaOptions,
 };
 use par1_format::metadata::{MetadataOptions, ParquetMetaData, read_file_metadata, write_footer};
 use par1_format::page_header::{
@@ -79,10 +79,8 @@ fn edit_footer(file: &Bytes, edit: impl FnOnce(&mut ParquetMetaData)) -> Bytes {
 
 /// Every batch of `file` by par1.
 fn ours(file: &Bytes) -> Result<Vec<RecordBatch>, ParquetError> {
-    let metadata = ReaderMetadata::open(file, OpenConfig::default())?;
-    FileDecoderBuilder::new(metadata)
-        .build_reader(file.clone())?
-        .collect()
+    let metadata = ParquetReader::open_metadata(file, OpenOptions::default())?;
+    ParquetReader::from_metadata(file.clone(), metadata, ReadOptions::default())?.collect()
 }
 
 /// Every batch of `file` by arrow-rs.
@@ -323,7 +321,7 @@ fn dictionary_and_plain_pages_in_one_chunk() {
         .set_data_page_size_limit(4096)
         .build();
     let file = arrow_rs_file(&batch, props);
-    let metadata = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
+    let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let chunk = &metadata.parquet_metadata().row_groups[0].columns[0];
     let encodings: Vec<String> = chunk.encodings().map(|e| e.to_string()).collect();
     assert!(
@@ -505,7 +503,7 @@ fn logical_types_not_defined_on_the_physical_type_are_ignored() {
     edited.extend_from_slice(b"PAR1");
     let edited = Bytes::from(edited);
 
-    let metadata = ReaderMetadata::open(&edited, OpenConfig::default()).unwrap();
+    let metadata = ParquetReader::open_metadata(&edited, OpenOptions::default()).unwrap();
     let leaf = metadata.parquet_schema().column(0);
     assert_eq!(
         leaf.logical_type(),
@@ -520,8 +518,8 @@ fn logical_types_not_defined_on_the_physical_type_are_ignored() {
     let e = theirs(&edited).unwrap_err();
     assert!(e.to_string().contains("Uuid"), "{e}");
 
-    // The same metadata given to `ReaderMetadata::try_new` maps the same.
-    let again = ReaderMetadata::try_new(
+    // The same metadata given to `PreparedMetadata::try_new` maps the same.
+    let again = PreparedMetadata::try_new(
         Arc::clone(metadata.parquet_metadata()),
         edited.len() as u64,
         SchemaOptions::default(),

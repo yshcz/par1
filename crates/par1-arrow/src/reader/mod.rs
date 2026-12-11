@@ -1,12 +1,12 @@
 //! Arrow-facing Parquet reader facade over `par1-reader`.
 //!
-//! Separates immutable file metadata ([`ReaderMetadata`], parsed once and
+//! Separates immutable file metadata ([`PreparedMetadata`], parsed once and
 //! shared across reads) from per-read execution configured via
-//! [`FileDecoderBuilder`] (projection, pushdown [`Filter`]s, row selections,
+//! [`ReadOptions`] (projection, pushdown [`Filter`]s, row selections,
 //! `offset`/`limit`, and batch size):
 //! - **Synchronous**: [`ParquetReader`] drives I/O and yields Arrow
 //!   `RecordBatch`es over any [`ReadAt`] source.
-//! - **Pull-driven / async-friendly**: [`FileDecoder`] + [`IoScheduler`] let
+//! - **Pull-driven**: [`FileDecoder`] + [`IoScheduler`] let
 //!   callers schedule physical reads externally and hand owned row-group bytes
 //!   to [`RowGroupDecoder`] tasks (`Send + 'static`).
 //! - **Pruning helpers**: [`pruning`] exposes Arrow-typed statistics and Bloom
@@ -18,10 +18,10 @@ mod filter_adapter;
 pub mod pruning;
 mod settings_impl;
 
-pub use decode::{FileDecoder, FileDecoderBuilder, ParquetReader, RowGroupDecoder};
+pub use decode::{FileDecoder, ParquetReader, ReadOptions, RowGroupDecoder};
 pub use fields::{
-    BloomFilterLoader, LeafMapping, MetadataDecoder, OpenConfig, PageIndexLoader, ReaderMetadata,
-    SchemaOptions,
+    BloomFilterLoader, LeafMapping, MetadataDecoder, OpenOptions, PageIndexLoader,
+    PreparedMetadata, SchemaOptions,
 };
 
 pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};
@@ -48,7 +48,7 @@ pub use par1_reader::settings::{FetchPolicy, Projection, PruningOptions};
 /// Reader configuration and synchronous driver.
 #[expect(clippy::module_inception, reason = "preserve the public module path")]
 pub mod reader {
-    pub use super::{FileDecoderBuilder, ParquetReader};
+    pub use super::{ParquetReader, ReadOptions};
 }
 
 /// File and row group decoder state machines.
@@ -62,8 +62,8 @@ pub mod decoder {
 /// File metadata and pull-driven metadata loaders.
 pub mod metadata {
     pub use super::{
-        BloomFilterLoader, FieldMatching, LeafMapping, MetadataDecoder, OpenConfig,
-        PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetPageIndex, ReaderMetadata,
+        BloomFilterLoader, FieldMatching, LeafMapping, MetadataDecoder, OpenOptions,
+        PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetPageIndex, PreparedMetadata,
         SchemaOptions, Utf8Mode,
     };
 }
@@ -95,13 +95,19 @@ const _: () = {
     send_static::<FileDecoder>();
     send_static::<RowGroupDecoder>();
     send_static::<ParquetReader<std::fs::File>>();
-    send_sync_static::<ReaderMetadata>();
+    send_sync_static::<PreparedMetadata>();
+    send_sync_static::<OpenOptions>();
+    send_sync_static::<SchemaOptions>();
+    send_static::<ReadOptions>();
     send_sync_static::<Filter>();
     send_sync_static::<dyn ArrayFilter>();
     send_sync_static::<dyn BatchFilter>();
     send_sync_static::<RowGroupReport>();
     send_sync_static::<FilterMetrics>();
-    clone::<ReaderMetadata>();
+    clone::<PreparedMetadata>();
+    clone::<OpenOptions>();
+    clone::<SchemaOptions>();
+    clone::<ReadOptions>();
     clone::<RowGroupReport>();
     clone::<FilterMetrics>();
 };

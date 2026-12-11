@@ -751,7 +751,8 @@ fn keys_then_values(len: usize, copies: usize, rows: usize, fixed: bool) -> Byte
 /// once a segment of keys.
 #[test]
 fn keys_then_values_in_a_leaf_copy_no_value_per_slot() {
-    use crate::metadata::{OpenConfig, ReaderMetadata};
+    use crate::metadata::OpenOptions;
+    use crate::reader::{ParquetReader, ReadOptions};
     for (fixed, len, copies, rows) in [(false, 4096, 1000, 400), (true, 1024, 1000, 50)] {
         let file = keys_then_values(len, copies, rows, fixed);
         let value = match fixed {
@@ -766,18 +767,20 @@ fn keys_then_values_in_a_leaf_copy_no_value_per_slot() {
                 DataType::List(Arc::new(item)),
                 true,
             )]));
-            let metadata = ReaderMetadata::open(&file, OpenConfig::default())
+            let metadata = ParquetReader::open_metadata(&file, OpenOptions::default())
                 .unwrap()
                 .with_requested_schema(&par1_arrow::schema_from_arrow(&schema).unwrap())
                 .unwrap();
             let _ = crate::value::dict::most_built();
-            let batches: Vec<_> = crate::FileDecoderBuilder::new(metadata)
-                .with_batch_size(8192)
-                .build_reader(file.clone())
-                .unwrap()
-                .map(|batch| batch.and_then(par1_arrow::convert::batch_to_arrow))
-                .collect::<Result<_, _>>()
-                .unwrap();
+            let batches: Vec<_> = ParquetReader::from_metadata(
+                file.clone(),
+                metadata,
+                ReadOptions::new().with_batch_size(8192),
+            )
+            .unwrap()
+            .map(|batch| batch.and_then(par1_arrow::convert::batch_to_arrow))
+            .collect::<Result<_, _>>()
+            .unwrap();
             let most = crate::value::dict::most_built();
             assert_eq!(batches.len(), 1);
             // The values of the list: the dictionary's value once, and those

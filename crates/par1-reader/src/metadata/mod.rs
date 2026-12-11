@@ -1,12 +1,12 @@
 //! File opening, schema mapping, and metadata loaders.
 //!
-//! [`ReaderMetadata`] holds the parsed Parquet footer, derived native schema,
-//! [`LeafMapping`], and optional page indexes; it is cheap to clone and share
-//! across reads. [`MetadataDecoder`], [`PageIndexLoader`], and
+//! [`PreparedMetadata`] holds the parsed Parquet footer, derived native
+//! schema, [`LeafMapping`], and optional page indexes; it is cheap to clone
+//! and share across reads. [`MetadataDecoder`], [`PageIndexLoader`], and
 //! [`BloomFilterLoader`] fetch and decode footer/index structures incrementally
 //! using the same [`IoRequest`] protocol as [`FileDecoder`](crate::FileDecoder),
-//! while [`OpenConfig`] and [`SchemaOptions`] control how files and schemas are
-//! interpreted.
+//! while [`OpenOptions`] and [`SchemaOptions`] control how files and schemas
+//! are interpreted.
 
 pub(crate) mod validate;
 pub(crate) mod value_types;
@@ -31,9 +31,7 @@ use crate::schema::{
     SchemaMapping, SchemaOptions as IrOptions, parquet_to_requested, parquet_to_schema,
 };
 
-use crate::io::{
-    IoBudget, IoHints, IoIntent, IoRequest, RangeKind, ReadAt, RequestId, Requester, SyncDispatcher,
-};
+use crate::io::{IoHints, IoIntent, IoRequest, RangeKind, RequestId, Requester};
 use crate::settings::{Projection, resolve_projection};
 pub use crate::value::Utf8Mode;
 
@@ -44,9 +42,9 @@ pub use crate::value::Utf8Mode;
 /// ([`Projection`], [`ColumnTarget`](crate::ColumnTarget)):
 ///
 /// - a *name* is the name of a top-level field of the metadata schema
-///   ([`ReaderMetadata::schema`]), which is the Parquet name
+///   ([`PreparedMetadata::schema`]), which is the Parquet name
 ///   unless a requested schema
-///   ([`ReaderMetadata::with_requested_schema`]) renamed it. With
+///   ([`PreparedMetadata::with_requested_schema`]) renamed it. With
 ///   [`FieldMatching::Position`] and a requested schema that calls column
 ///   `c0` `a`, the name is `a`, and `c0` names nothing;
 /// - a *path* is a Parquet column path, one Parquet name per level, the
@@ -167,35 +165,101 @@ pub enum FieldMatching {
 
 /// How Parquet types map to native types.
 ///
-/// Start from the default and change fields:
+/// Start from [`Self::new`] (or [`Default::default`]) and override fields:
 ///
 /// ```
 /// # use par1_reader::SchemaOptions;
-/// let mut options = SchemaOptions::default();
-/// options.force_view_types = true;
+/// let options = SchemaOptions::new().with_force_view_types(true);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct SchemaOptions {
-    /// Read strings and binaries as `Utf8View` and `BinaryView` (default:
+    force_view_types: bool,
+    binary_as_string: bool,
+    utf8_mode: Utf8Mode,
+    int96_time_unit: TimeUnit,
+    int96_timezone: Option<Arc<str>>,
+    field_matching: FieldMatching,
+}
+
+impl SchemaOptions {
+    /// Default schema mapping options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reads strings and binaries as `Utf8View` and `BinaryView` (default:
     /// `false`).
-    pub force_view_types: bool,
-    /// Read a `BYTE_ARRAY` without a string annotation as a string, checked
+    pub fn with_force_view_types(mut self, force_view_types: bool) -> Self {
+        self.force_view_types = force_view_types;
+        self
+    }
+
+    /// Reads a `BYTE_ARRAY` without a string annotation as a string, checked
     /// by [`Self::utf8_mode`] (default: `false`).
-    pub binary_as_string: bool,
-    /// How strings are checked (default: [`Utf8Mode::Strict`]).
-    pub utf8_mode: Utf8Mode,
-    /// The unit of `INT96` timestamps (default: nanoseconds).
+    pub fn with_binary_as_string(mut self, binary_as_string: bool) -> Self {
+        self.binary_as_string = binary_as_string;
+        self
+    }
+
+    /// Sets how strings are checked (default: [`Utf8Mode::Strict`]).
+    pub fn with_utf8_mode(mut self, utf8_mode: Utf8Mode) -> Self {
+        self.utf8_mode = utf8_mode;
+        self
+    }
+
+    /// Sets the unit of `INT96` timestamps (default: nanoseconds).
     ///
     /// With this default and no [`Self::int96_timezone`], a schema hint may
     /// choose the type of each `INT96` leaf. Other units or a timezone
     /// override the hint.
-    pub int96_time_unit: TimeUnit,
-    /// The timezone of `INT96` timestamps (default: none); see
+    pub fn with_int96_time_unit(mut self, int96_time_unit: TimeUnit) -> Self {
+        self.int96_time_unit = int96_time_unit;
+        self
+    }
+
+    /// Sets the timezone of `INT96` timestamps (default: none); see
     /// [`Self::int96_time_unit`]. The values are not shifted.
-    pub int96_timezone: Option<Arc<str>>,
-    /// How a requested schema is matched (default: [`FieldMatching::Name`]).
-    pub field_matching: FieldMatching,
+    pub fn with_int96_timezone(mut self, timezone: impl Into<Arc<str>>) -> Self {
+        self.int96_timezone = Some(timezone.into());
+        self
+    }
+
+    /// Sets how a requested schema is matched (default:
+    /// [`FieldMatching::Name`]).
+    pub fn with_field_matching(mut self, field_matching: FieldMatching) -> Self {
+        self.field_matching = field_matching;
+        self
+    }
+
+    /// Whether strings and binaries are read as `Utf8View` and `BinaryView`.
+    pub fn force_view_types(&self) -> bool {
+        self.force_view_types
+    }
+
+    /// Whether unannotated `BYTE_ARRAY` columns are read as strings.
+    pub fn binary_as_string(&self) -> bool {
+        self.binary_as_string
+    }
+
+    /// How strings are checked.
+    pub fn utf8_mode(&self) -> Utf8Mode {
+        self.utf8_mode
+    }
+
+    /// The unit of `INT96` timestamps.
+    pub fn int96_time_unit(&self) -> TimeUnit {
+        self.int96_time_unit
+    }
+
+    /// The timezone of `INT96` timestamps, if set.
+    pub fn int96_timezone(&self) -> Option<&str> {
+        self.int96_timezone.as_deref()
+    }
+
+    /// How a requested schema is matched.
+    pub fn field_matching(&self) -> FieldMatching {
+        self.field_matching
+    }
 }
 
 impl Default for SchemaOptions {
@@ -211,40 +275,102 @@ impl Default for SchemaOptions {
     }
 }
 
-/// How a file is opened.
+/// How a file's metadata is opened.
 ///
-/// Start from the default and change fields:
+/// Start from [`Self::new`] (or [`Default::default`]) and override fields:
 ///
 /// ```
-/// # use par1_reader::{OpenConfig, PageIndexPolicy};
-/// let mut options = OpenConfig::default();
-/// options.page_index = PageIndexPolicy::Optional;
+/// # use par1_reader::{OpenOptions, PageIndexPolicy};
+/// let options = OpenOptions::new().with_page_index(PageIndexPolicy::Optional);
 /// ```
 #[derive(Debug, Clone, Default)]
-#[non_exhaustive]
-pub struct OpenConfig {
-    /// The file's length, if known (from a listing): saves
-    /// [`ReaderMetadata::open`] asking the source. A [`MetadataDecoder`]
-    /// takes the length as an argument instead.
-    pub file_size: Option<u64>,
-    /// The length of the first read of the file's tail, instead of the
+pub struct OpenOptions {
+    file_size: Option<u64>,
+    footer_size_hint: Option<u64>,
+    metadata: MetadataOptions,
+    page_index: PageIndexPolicy,
+    schema: SchemaOptions,
+}
+
+impl OpenOptions {
+    /// Default metadata opening options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the file's length, if known (from a listing): saves
+    /// [`ParquetReader::open_metadata`](crate::ParquetReader::open_metadata)
+    /// from querying the source. A [`MetadataDecoder`] takes the length as an
+    /// argument instead.
+    pub fn with_file_size(mut self, file_size: u64) -> Self {
+        self.file_size = Some(file_size);
+        self
+    }
+
+    /// Sets the length of the first read of the file's tail, instead of the
     /// source's [`footer_prefetch`](crate::IoHints::footer_prefetch); the
     /// footer's exact length, if known, saves a second read.
-    pub footer_size_hint: Option<u64>,
-    /// The footer fields to leave out.
-    pub metadata: MetadataOptions,
+    pub fn with_footer_size_hint(mut self, footer_size_hint: u64) -> Self {
+        self.footer_size_hint = Some(footer_size_hint);
+        self
+    }
+
+    /// Sets which footer fields are skipped while parsing metadata.
+    pub fn with_metadata(mut self, metadata: MetadataOptions) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    /// Sets whether the page index is loaded on open (default:
+    /// [`PageIndexPolicy::Skip`]).
+    pub fn with_page_index(mut self, page_index: PageIndexPolicy) -> Self {
+        self.page_index = page_index;
+        self
+    }
+
+    /// Sets how the schema is mapped.
+    pub fn with_schema(mut self, schema: SchemaOptions) -> Self {
+        self.schema = schema;
+        self
+    }
+
+    /// The configured file length, if any.
+    pub fn file_size(&self) -> Option<u64> {
+        self.file_size
+    }
+
+    /// The configured initial tail-read length, if any.
+    pub fn footer_size_hint(&self) -> Option<u64> {
+        self.footer_size_hint
+    }
+
+    /// The footer field decoding options.
+    pub fn metadata(&self) -> &MetadataOptions {
+        &self.metadata
+    }
+
     /// Whether the page index is loaded on open.
-    pub page_index: PageIndexPolicy,
+    pub fn page_index(&self) -> PageIndexPolicy {
+        self.page_index
+    }
+
     /// How the schema is mapped.
-    pub schema: SchemaOptions,
+    pub fn schema(&self) -> &SchemaOptions {
+        &self.schema
+    }
+
+    /// Mutable access to how the schema is mapped.
+    pub fn schema_mut(&mut self) -> &mut SchemaOptions {
+        &mut self.schema
+    }
 }
 
 /// Lookup interface for Parquet page indexes (`ColumnIndex` and `OffsetIndex`)
 /// keyed by `(row_group, leaf_column)`.
 ///
-/// [`ReaderMetadata`] keeps the page index separate from [`ParquetMetaData`] so
-/// a cached footer can be paired with lazily loaded indexes via
-/// [`ReaderMetadata::with_page_index`] without copying the footer. Lookups
+/// [`PreparedMetadata`] keeps the page index separate from [`ParquetMetaData`]
+/// so a cached footer can be paired with lazily loaded indexes via
+/// [`PreparedMetadata::with_page_index`] without copying the footer. Lookups
 /// return [`Arc`] handles so implementations backed by a shared or locked cache
 /// can release locks and evict entries while a read is still in flight.
 /// [`ParquetPageIndex`] is the built-in sparse in-memory implementation.
@@ -296,13 +422,16 @@ impl PageIndexProvider for ParquetPageIndex {
     }
 }
 
-/// The metadata of an opened file: its footer, its schema, the
-/// mapping between the two, and the page index if loaded.
+/// Prepared metadata of an opened Parquet file: its parsed footer, mapped
+/// native schema, leaf lookup, file size boundary, and optional page index.
 ///
-/// It holds no I/O handle, and cloning it is cheap (reference counts), so
-/// that it can live in a metadata cache and serve many reads.
+/// Holds no I/O handle and clones cheaply via reference counts, so it can live
+/// in a metadata cache and serve many reads. Load one from a source with
+/// [`ParquetReader::open_metadata`](crate::ParquetReader::open_metadata),
+/// drive a [`MetadataDecoder`] directly, or build from a cached footer with
+/// [`Self::try_new`].
 #[derive(Debug, Clone)]
-pub struct ReaderMetadata {
+pub struct PreparedMetadata {
     parquet: Arc<ParquetMetaData>,
     leaf_mapping: Arc<LeafMapping>,
     page_index: Option<Arc<dyn PageIndexProvider>>,
@@ -310,8 +439,8 @@ pub struct ReaderMetadata {
     file_size: u64,
 }
 
-impl ReaderMetadata {
-    /// The reader metadata of a footer parsed already, from a file of
+impl PreparedMetadata {
+    /// Prepares reader metadata from a footer parsed already, for a file of
     /// `file_size` bytes, with the native schema `options` give. Fails if the
     /// schema cannot be mapped.
     ///
@@ -349,43 +478,6 @@ impl ReaderMetadata {
             schema_options,
             file_size,
         })
-    }
-
-    /// Opens `source`: reads and parses its footer, and its page index if
-    /// `options` say so. Fails on an I/O error or an invalid footer.
-    ///
-    /// The file's length is [`OpenConfig::file_size`], or else
-    /// [`ReadAt::size`]; the first tail read is
-    /// [`OpenConfig::footer_size_hint`] bytes, or else the source's
-    /// [`IoHints::footer_prefetch`](crate::IoHints::footer_prefetch). The
-    /// reads go through an
-    /// [`IoScheduler`](crate::IoScheduler) with the source's hints.
-    ///
-    /// Embedded `ARROW:schema` metadata is ignored. To apply an explicit
-    /// schema hint, call [`Self::with_schema_hint`] on the opened metadata.
-    pub fn open<R: ReadAt + ?Sized>(source: &R, options: OpenConfig) -> Result<Self> {
-        let file_size = match options.file_size {
-            Some(size) => size,
-            None => source.size()?,
-        };
-        let hints = source.hints();
-        let footer_size_hint = options
-            .footer_size_hint
-            .or_else(|| Some(hints.footer_prefetch()));
-        let mut decoder = MetadataDecoder::new(
-            file_size,
-            OpenConfig {
-                footer_size_hint,
-                ..options
-            },
-        );
-        let mut dispatcher = SyncDispatcher::new(hints, IoBudget::default());
-        loop {
-            if let Some(metadata) = decoder.poll_metadata()? {
-                return Ok(metadata);
-            }
-            dispatcher.round(source, &mut decoder)?;
-        }
     }
 
     /// The Parquet metadata.
@@ -459,8 +551,9 @@ impl ReaderMetadata {
         )
     }
 
-    /// The length of the file in bytes, as [`Self::open`], a
-    /// [`MetadataDecoder`] or the caller of [`Self::try_new`] gave it.
+    /// The length of the file in bytes, as
+    /// [`ParquetReader::open_metadata`](crate::ParquetReader::open_metadata),
+    /// a [`MetadataDecoder`], or the caller of [`Self::try_new`] gave it.
     ///
     /// A read checks every byte range it asks for against it: a column
     /// chunk, or the projected column chunks of a row group together, that
@@ -747,11 +840,11 @@ enum Step {
     },
     /// The footer is parsed; waits for the page index.
     PageIndex {
-        metadata: ReaderMetadata,
+        metadata: PreparedMetadata,
         loader: PageIndexLoader,
     },
     /// The metadata is ready.
-    Done(ReaderMetadata),
+    Done(PreparedMetadata),
     /// The open failed: the error, until a poll returns it.
     Failed(Option<ParquetError>),
 }
@@ -761,16 +854,17 @@ enum Step {
 ///
 /// It asks for the tail of the file first, and for the rest of the footer
 /// once the tail gives its length, if the tail does not hold it all; then
-/// for the page index, if [`OpenConfig::page_index`] asks for it (the
+/// for the page index, if [`OpenOptions::page_index`] asks for it (the
 /// indexes that the tail holds are taken from it). Every length in the file
 /// is checked against the file's size before anything is asked for, so that
 /// no request ends past the end of the file.
 ///
-/// [`ReaderMetadata::open`] drives one over a [`ReadAt`].
+/// [`ParquetReader::open_metadata`](crate::ParquetReader::open_metadata)
+/// drives one over a [`ReadAt`](crate::ReadAt) source.
 #[derive(Debug)]
 pub struct MetadataDecoder {
     file_size: u64,
-    options: OpenConfig,
+    options: OpenOptions,
     /// The tail read so far, and its file offset.
     tail: Option<(u64, Bytes)>,
     step: Step,
@@ -779,15 +873,16 @@ pub struct MetadataDecoder {
 }
 
 impl MetadataDecoder {
-    /// A decoder for a file of `file_size` bytes; `options.file_size` is
-    /// not read. The first tail read is `options.footer_size_hint` bytes, or
+    /// A decoder for a file of `file_size` bytes; `options.file_size()` is
+    /// not read. The first tail read is `options.footer_size_hint()` bytes, or
     /// else the `footer_prefetch` of [`IoHints::LOCAL`](crate::IoHints::LOCAL)
     /// (a driver should pass the hint of its source, as
-    /// [`ReaderMetadata::open`] does); at least 8 bytes, at most the file.
+    /// [`ParquetReader::open_metadata`](crate::ParquetReader::open_metadata)
+    /// does); at least 8 bytes, at most the file.
     ///
     /// A file shorter than a Parquet file can be fails the first poll,
     /// without a request.
-    pub fn new(file_size: u64, options: OpenConfig) -> Self {
+    pub fn new(file_size: u64, options: OpenOptions) -> Self {
         let mut decoder = Self {
             file_size,
             options,
@@ -808,7 +903,7 @@ impl MetadataDecoder {
     /// tail is longer than the file, or the file is shorter than a Parquet
     /// file can be. A tail shorter than 8 bytes is read again, as
     /// [`Self::new`] would.
-    pub fn from_suffix(file_size: u64, tail: Bytes, options: OpenConfig) -> Result<Self> {
+    pub fn from_suffix(file_size: u64, tail: Bytes, options: OpenOptions) -> Result<Self> {
         let Some(offset) = file_size.checked_sub(tail.len() as u64) else {
             return Err(ParquetError::InvalidInput(format!(
                 "A {}-byte tail of a {file_size}-byte file",
@@ -880,7 +975,7 @@ impl MetadataDecoder {
     /// for it) is read and parsed; `None` while it waits for requests.
     ///
     /// Once it has returned an error, every later poll fails.
-    pub fn poll_metadata(&mut self) -> Result<Option<ReaderMetadata>> {
+    pub fn poll_metadata(&mut self) -> Result<Option<PreparedMetadata>> {
         if let Err(e) = self.advance() {
             self.requests.clear();
             self.step = Step::Failed(Some(e));
@@ -1003,7 +1098,7 @@ impl MetadataDecoder {
     /// ask for it.
     fn parse(&self, footer: &[u8]) -> Result<Step> {
         let parquet = read_file_metadata(footer, &self.options.metadata)?;
-        let metadata = ReaderMetadata::try_new(
+        let metadata = PreparedMetadata::try_new(
             Arc::new(parquet),
             self.file_size,
             self.options.schema.clone(),
@@ -1160,13 +1255,13 @@ impl ParquetPageIndex {
 
 /// Reads the page index of some `(row group, leaf column)` pairs, with the
 /// request protocol of [`FileDecoder`](crate::FileDecoder). The result goes
-/// to [`ReaderMetadata::with_page_index`].
+/// to [`PreparedMetadata::with_page_index`].
 ///
 /// It requests one range per index, the range its column chunk records;
 /// coalescing them is the driver's (an [`IoScheduler`](crate::IoScheduler)'s).
 /// A target whose chunk records no index of a kind has none. An index whose
 /// recorded range is negative, empty, ends past the end of the file
-/// ([`ReaderMetadata::file_size`]), or overlaps another requested one is
+/// ([`PreparedMetadata::file_size`]), or overlaps another requested one is
 /// invalid and not requested, as [`MetadataDecoder`] does: an index decodes
 /// only bytes of the file that no other index claims, so the work stays
 /// bounded by the file's size. An invalid index fails [`Self::finish`] and
@@ -1183,10 +1278,10 @@ pub struct PageIndexLoader {
 impl PageIndexLoader {
     /// A loader of the column indexes and/or offset indexes of `targets`,
     /// pairs of `(row group, leaf column)` of `metadata`, whose ranges are
-    /// checked against its [`ReaderMetadata::file_size`]. Fails if a target
+    /// checked against its [`PreparedMetadata::file_size`]. Fails if a target
     /// does not exist. A target named twice is loaded once.
     pub fn new(
-        metadata: &ReaderMetadata,
+        metadata: &PreparedMetadata,
         targets: &[(usize, usize)],
         load_column_index: bool,
         load_offset_index: bool,
@@ -1207,7 +1302,7 @@ impl PageIndexLoader {
     /// `OffsetIndex` for `oi_leaves`, avoiding unnecessary `ColumnIndex` reads
     /// on output-only columns.
     pub(crate) fn for_rg_leaves(
-        reader_metadata: &ReaderMetadata,
+        reader_metadata: &PreparedMetadata,
         row_group: usize,
         ci_leaves: &[usize],
         oi_leaves: &[usize],
@@ -1304,7 +1399,7 @@ impl PageIndexLoader {
     }
 
     /// A loader of every index of `metadata`.
-    fn for_all(metadata: &ReaderMetadata) -> Self {
+    fn for_all(metadata: &PreparedMetadata) -> Self {
         let num_columns = metadata.parquet_schema().num_columns();
         let targets = (0..metadata.parquet.num_row_groups())
             .flat_map(|rg| (0..num_columns).map(move |col| (rg, col)));
@@ -1313,7 +1408,7 @@ impl PageIndexLoader {
 
     /// A loader of the indexes of `targets`, which exist and are distinct.
     fn for_targets(
-        reader_metadata: &ReaderMetadata,
+        reader_metadata: &PreparedMetadata,
         targets: impl Iterator<Item = (usize, usize)>,
         load_column_index: bool,
         load_offset_index: bool,
@@ -1610,7 +1705,7 @@ fn decode_bloom_prefix(data: &[u8]) -> Option<Sbbf> {
 /// trip when a column chunk records `bloom_filter_length`, or up to two
 /// round trips when it is omitted (Parquet < 2.10).
 ///
-/// Every requested range is bounded by [`ReaderMetadata::file_size`]. Targets
+/// Every requested range is bounded by [`PreparedMetadata::file_size`]. Targets
 /// without a bloom filter, with out-of-bounds or corrupt metadata/headers, or
 /// whose I/O fails are omitted from [`Self::poll_filters`] without failing
 /// other valid targets, because a missing bloom filter only prunes less.
@@ -1627,9 +1722,9 @@ pub struct BloomFilterLoader {
 impl BloomFilterLoader {
     /// A loader of the bloom filters of `targets`, pairs of
     /// `(row group, leaf column)` of `metadata`, whose ranges are checked
-    /// against [`ReaderMetadata::file_size`]. Fails if a target does not
+    /// against [`PreparedMetadata::file_size`]. Fails if a target does not
     /// exist. A target named twice is loaded once.
-    pub fn new(metadata: &ReaderMetadata, targets: &[(usize, usize)]) -> Result<Self> {
+    pub fn new(metadata: &PreparedMetadata, targets: &[(usize, usize)]) -> Result<Self> {
         check_targets(&metadata.parquet, targets)?;
         let mut targets = targets.to_vec();
         targets.sort_unstable();

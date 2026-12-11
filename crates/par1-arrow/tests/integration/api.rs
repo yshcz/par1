@@ -23,12 +23,15 @@ fn read_all(path: &Path) -> Result<usize> {
 /// Two columns, from row 1 on, at most 1000 rows.
 fn read_some(path: &Path) -> Result<usize> {
     let file = std::fs::File::open(path)?;
-    let meta = ReaderMetadata::open(&file, OpenConfig::default())?; // reads the footer; cacheable
-    let reader = FileDecoderBuilder::new(meta)
-        .with_projection(Projection::names(["id", "name"]))
-        .with_offset(1)
-        .with_limit(1000)
-        .build_reader(file)?;
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default())?; // reads the footer; cacheable
+    let reader = ParquetReader::from_metadata(
+        file,
+        meta,
+        ReadOptions::new()
+            .with_projection(Projection::names(["id", "name"]))
+            .with_offset(1)
+            .with_limit(1000),
+    )?;
     let mut rows = 0;
     for batch in reader {
         rows += batch?.num_rows();
@@ -39,17 +42,19 @@ fn read_some(path: &Path) -> Result<usize> {
 /// The rows with `id > 100`.
 fn read_filtered(path: &Path) -> Result<usize> {
     let file = std::fs::File::open(path)?;
-    let meta = ReaderMetadata::open(&file, OpenConfig::default())?;
-    let reader = FileDecoderBuilder::new(meta)
-        .with_filter(Filter::Pred {
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default())?;
+    let reader = ParquetReader::from_metadata(
+        file,
+        meta,
+        ReadOptions::new().with_filter(Filter::Pred {
             target: ColumnTarget::Name("id".into()),
             pred: ColumnPred::Range {
                 lower: Some((ScalarValue::Int64(100), false)),
                 upper: None,
             },
             null_allowed: false,
-        })
-        .build_reader(file)?;
+        }),
+    )?;
     let mut rows = 0;
     for batch in reader {
         rows += batch?.num_rows();
@@ -109,10 +114,10 @@ fn metadata_opens_through_any_source() {
     let bytes = Bytes::from(small_file());
     let shared: Arc<dyn ReadAt> = Arc::new(bytes.clone());
     for source in [&bytes as &dyn ReadAt, &shared] {
-        let meta = ReaderMetadata::open(source, OpenConfig::default()).unwrap();
+        let meta = ParquetReader::open_metadata(source, OpenOptions::default()).unwrap();
         assert_eq!(meta.arrow_schema().fields().len(), 2);
     }
-    let e = MetadataDecoder::from_suffix(3, bytes.slice(..4), OpenConfig::default()).unwrap_err();
+    let e = MetadataDecoder::from_suffix(3, bytes.slice(..4), OpenOptions::default()).unwrap_err();
     assert!(matches!(e, ParquetError::InvalidInput(_)), "{e}");
 }
 
@@ -202,8 +207,8 @@ fn settings_values() {
     assert_eq!(FetchPolicy::default(), FetchPolicy::Adaptive);
     assert_eq!(FilterOrder::default(), FilterOrder::Adaptive);
     let options = SchemaOptions::default();
-    assert_eq!(options.utf8_mode, Utf8Mode::Strict);
-    assert_eq!(OpenConfig::default().page_index, PageIndexPolicy::Skip);
+    assert_eq!(options.utf8_mode(), Utf8Mode::Strict);
+    assert_eq!(OpenOptions::default().page_index(), PageIndexPolicy::Skip);
     assert_eq!(FieldMatching::default(), FieldMatching::Name);
     assert_eq!(
         StatisticsTrustPolicy::default(),
