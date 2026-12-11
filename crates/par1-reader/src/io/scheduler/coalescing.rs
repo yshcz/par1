@@ -36,17 +36,17 @@ struct CoalescingPolicy {
 
 impl CoalescingPolicy {
     fn new(hints: IoHints, budget: IoBudget) -> Self {
-        let split_len = match hints.max_fetch {
+        let split_len = match hints.max_fetch() {
             0 => u64::MAX,
             n => n,
         };
         Self {
-            coalesce_gap: hints.coalesce_gap,
-            max_overread_percent: hints.max_coalesce_overread_percent,
+            coalesce_gap: hints.coalesce_gap(),
+            max_overread_percent: hints.max_coalesce_overread_percent(),
             split_len,
-            concurrency: budget.max_concurrency.min(hints.concurrency).max(1),
-            max_in_flight_bytes: budget.max_in_flight_bytes,
-            max_buffered_bytes: budget.max_buffered_bytes,
+            concurrency: budget.max_concurrency().min(hints.concurrency()).max(1),
+            max_in_flight_bytes: budget.max_in_flight_bytes(),
+            max_buffered_bytes: budget.max_buffered_bytes(),
         }
     }
 

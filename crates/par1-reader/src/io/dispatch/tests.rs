@@ -165,10 +165,7 @@ fn a_round_without_reads_is_an_error_the_second_time() {
 #[test]
 fn reissued_declined_prefetches_do_not_spin() {
     let source = data();
-    let budget = IoBudget {
-        max_buffered_bytes: 0,
-        ..IoBudget::default()
-    };
+    let budget = IoBudget::new().with_max_buffered_bytes(0);
     let mut fake = Fake {
         to_request: vec![request(0..100, IoIntent::Prefetch)],
         reissue_declined: Some(0..100),

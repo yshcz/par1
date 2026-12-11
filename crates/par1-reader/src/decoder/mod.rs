@@ -1709,7 +1709,7 @@ impl FileDecoder {
             && dynamic
             && match self.settings.fetch_policy {
                 FetchPolicy::FilterFirst => true,
-                FetchPolicy::Adaptive => !hints.in_memory,
+                FetchPolicy::Adaptive => !hints.in_memory(),
                 FetchPolicy::RowGroup => false,
             };
         let need_oi = !ci_leaves.is_empty() || partial_selection || wants_filter_first_oi;

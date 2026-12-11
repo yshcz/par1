@@ -369,7 +369,9 @@ impl ReaderMetadata {
             None => source.size()?,
         };
         let hints = source.hints();
-        let footer_size_hint = options.footer_size_hint.or(Some(hints.footer_prefetch));
+        let footer_size_hint = options
+            .footer_size_hint
+            .or_else(|| Some(hints.footer_prefetch()));
         let mut decoder = MetadataDecoder::new(
             file_size,
             OpenConfig {
@@ -897,7 +899,7 @@ impl MetadataDecoder {
         let hint = self
             .options
             .footer_size_hint
-            .unwrap_or(IoHints::LOCAL.footer_prefetch);
+            .unwrap_or(IoHints::LOCAL.footer_prefetch());
         let len = hint.max(FOOTER_TAIL_LEN as u64).min(self.file_size);
         let range = self.file_size - len..self.file_size;
         let request = new_request(range.clone(), RangeKind::FooterTail, None);

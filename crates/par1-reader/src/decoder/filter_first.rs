@@ -233,7 +233,7 @@ impl FileDecoder {
         // bitmap run can cross many rejected rows before finding a candidate.
         const SCAN_ROWS: usize = 64 * 1024;
         const WORK: usize = 512;
-        if self.effective_io_hints().in_memory
+        if self.effective_io_hints().in_memory()
             || self.settings.prefetch_bytes == 0
             || self.requests.len() > WORK
         {
@@ -407,7 +407,7 @@ impl FileDecoder {
                         // Pipeline the next selected filter window as declinable prefetches,
                         // skipping Page Index / RowSelection gaps.
                         let hints = self.effective_io_hints();
-                        if !hints.in_memory
+                        if !hints.in_memory()
                             && self.settings.prefetch_bytes > 0
                             && let Some(next_range) = next_prefetch_range
                             && !next_range.is_empty()

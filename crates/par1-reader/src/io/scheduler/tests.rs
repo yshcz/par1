@@ -26,19 +26,17 @@ fn required(id: u64, range: Range<u64>) -> IoRequest {
 }
 
 fn hints(coalesce_gap: u64, max_fetch: u64, concurrency: usize) -> IoHints {
-    let mut h = IoHints::LOCAL;
-    h.coalesce_gap = coalesce_gap;
-    h.max_fetch = max_fetch;
-    h.concurrency = concurrency;
-    h
+    IoHints::LOCAL
+        .with_coalesce_gap(coalesce_gap)
+        .with_max_fetch(max_fetch)
+        .with_concurrency(concurrency)
 }
 
 fn unlimited() -> IoBudget {
-    IoBudget {
-        max_in_flight_bytes: u64::MAX,
-        max_buffered_bytes: u64::MAX,
-        max_concurrency: usize::MAX,
-    }
+    IoBudget::new()
+        .with_max_in_flight_bytes(u64::MAX)
+        .with_max_buffered_bytes(u64::MAX)
+        .with_max_concurrency(usize::MAX)
 }
 
 fn file(len: usize) -> Bytes {
@@ -192,9 +190,9 @@ fn empty_ranges_do_not_pay_for_gap_bytes() {
 
 #[test]
 fn density_comparison_handles_large_offsets_and_lengths() {
-    let mut h = IoHints::REMOTE;
-    h.coalesce_gap = u64::MAX;
-    h.max_fetch = 0;
+    let h = IoHints::REMOTE
+        .with_coalesce_gap(u64::MAX)
+        .with_max_fetch(0);
     let mut p = IoScheduler::new(h, unlimited());
     let n = 1 << 61;
     p.enqueue([required(0, n..5 * n - 1), required(1, 6 * n - 1..u64::MAX)])
@@ -206,8 +204,7 @@ fn density_comparison_handles_large_offsets_and_lengths() {
 
 #[test]
 fn oversized_initial_request_can_still_serve_contained_requests() {
-    let mut h = IoHints::REMOTE;
-    h.max_fetch = 0;
+    let h = IoHints::REMOTE.with_max_fetch(0);
     let mut p = IoScheduler::new(h, budget(50, 0));
     p.enqueue([
         required(0, 0..100),
@@ -493,8 +490,8 @@ fn zero_hints_mean_no_limit_or_one() {
     p.next_fetches(0, &mut reads);
     // Concurrency 0 counts as 1.
     assert_eq!(ranges(&reads), [0..10_000]);
-    assert_eq!(IoHints::LOCAL.max_fetch, 0);
-    assert_eq!(IoHints::IN_MEMORY.max_fetch, 0);
+    assert_eq!(IoHints::LOCAL.max_fetch(), 0);
+    assert_eq!(IoHints::IN_MEMORY.max_fetch(), 0);
 }
 
 /// Hands out, and completes (or fails, if longer than 1000 bytes), every
@@ -811,15 +808,14 @@ fn model_check_seed(seed: u64, seen: &mut Seen) {
     } else {
         1 + rng.below(700)
     };
-    let mut h = hints(rng.below(300), max_fetch, rng.below(5) as usize);
-    h.in_memory = in_memory;
-    h.max_coalesce_overread_percent = [None, Some(0), Some(25), Some(50)][seed as usize % 4];
-    let budget = IoBudget {
-        max_in_flight_bytes: rng.below(2500),
-        max_buffered_bytes: rng.below(4000),
-        max_concurrency: rng.below(6) as usize,
-    };
-    let concurrency = budget.max_concurrency.min(h.concurrency).max(1);
+    let h = hints(rng.below(300), max_fetch, rng.below(5) as usize)
+        .with_in_memory(in_memory)
+        .with_max_coalesce_overread_percent([None, Some(0), Some(25), Some(50)][seed as usize % 4]);
+    let budget = IoBudget::new()
+        .with_max_in_flight_bytes(rng.below(2500))
+        .with_max_buffered_bytes(rng.below(4000))
+        .with_max_concurrency(rng.below(6) as usize);
+    let concurrency = budget.max_concurrency().min(h.concurrency()).max(1);
     let fail_percent = rng.below(30);
     let mut p = IoScheduler::new(h, budget);
 
@@ -919,7 +915,7 @@ fn model_check_seed(seed: u64, seen: &mut Seen) {
                 if !in_memory && in_flight.len() > before {
                     assert!(in_flight.len() <= concurrency, "seed {seed}");
                     assert!(
-                        p.in_flight_bytes() <= budget.max_in_flight_bytes || in_flight.len() == 1,
+                        p.in_flight_bytes() <= budget.max_in_flight_bytes() || in_flight.len() == 1,
                         "seed {seed}"
                     );
                 }
@@ -1020,13 +1016,13 @@ fn check_new_merged(
         .any(|g| g.dispatch_key.class == IoClass::Prefetch && g.extent.end > g.extent.start)
     {
         assert!(
-            buffered.saturating_add(p.committed_bytes()) <= budget.max_buffered_bytes,
+            buffered.saturating_add(p.committed_bytes()) <= budget.max_buffered_bytes(),
             "seed {seed}"
         );
     }
     for g in new {
         let span = g.extent.len();
-        if let Some(percent) = h.max_coalesce_overread_percent {
+        if let Some(percent) = h.max_coalesce_overread_percent() {
             let mut ranges: Vec<_> = g.waiters.iter().map(Waiter::range).collect();
             ranges.sort_unstable_by_key(|r| r.start);
             let (mut end, mut useful) = (g.extent.start.0, 0);
@@ -1044,7 +1040,7 @@ fn check_new_merged(
                 g.waiters.iter().all(|w| w.intent == IoIntent::Prefetch),
                 "seed {seed}"
             );
-            assert!(span <= budget.max_in_flight_bytes, "seed {seed}");
+            assert!(span <= budget.max_in_flight_bytes(), "seed {seed}");
             continue;
         }
         let required = g.waiters.iter().filter(|w| w.intent == IoIntent::Required);

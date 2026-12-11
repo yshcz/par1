@@ -456,7 +456,7 @@ pub(crate) fn resolve_fetch_policy(
             }
         }
         FetchPolicy::Adaptive => {
-            if hints.in_memory || !has_output_only {
+            if hints.in_memory() || !has_output_only {
                 return FetchPolicy::RowGroup;
             }
             let (filter_bytes, payload_bytes) = estimate_selected_bytes(leaves, selection);
@@ -482,7 +482,7 @@ pub(crate) fn resolve_fetch_policy(
                     None => payload_bytes,
                 }
             };
-            if filter_share_small && est_saved > hints.coalesce_gap {
+            if filter_share_small && est_saved > hints.coalesce_gap() {
                 FetchPolicy::FilterFirst
             } else {
                 FetchPolicy::RowGroup

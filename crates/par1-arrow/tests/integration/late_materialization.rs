@@ -223,9 +223,10 @@ fn adaptive_unindexed_fetch_uses_complete_row_group_hits_before_offset() {
                 .iter()
                 .all(|c| c.column_index_offset.is_none() && c.offset_index_offset.is_none())
     }));
-    let mut hints = IoHints::REMOTE;
-    hints.coalesce_gap = 2 * payload_size / 3;
-    assert!(payload_size / 2 <= hints.coalesce_gap && hints.coalesce_gap < 3 * payload_size / 4);
+    let hints = IoHints::REMOTE.with_coalesce_gap(2 * payload_size / 3);
+    assert!(
+        payload_size / 2 <= hints.coalesce_gap() && hints.coalesce_gap() < 3 * payload_size / 4
+    );
     let mut decoder = FileDecoderBuilder::new(meta)
         .with_projection(Projection::Names(vec!["id".into()]))
         .with_filter(Filter::Pred {
@@ -475,10 +476,8 @@ fn remote_filter_first_bounds_physical_overread_and_keeps_dense_reads_coalesced(
             pred: ColumnPred::Eq(ScalarValue::Bool(true)),
             null_allowed: false,
         };
-        let mut uncapped = IoHints::REMOTE;
-        uncapped.max_coalesce_overread_percent = None;
-        let mut exact = uncapped;
-        exact.coalesce_gap = 0;
+        let uncapped = IoHints::REMOTE.with_max_coalesce_overread_percent(None);
+        let exact = uncapped.with_coalesce_gap(0);
         let (expected, useful, exact_calls) = read(exact, Some(filter.clone()), 4 * PAGE_ROWS);
         let (unbounded, old_bytes, _) = read(uncapped, Some(filter.clone()), 4 * PAGE_ROWS);
         let (bounded, new_bytes, new_calls) = read(IoHints::REMOTE, Some(filter), 4 * PAGE_ROWS);
@@ -554,8 +553,7 @@ fn filter_first_limits_required_payload_to_last_needed_survivor() {
     let index = metadata.page_index().unwrap().offset_index(0, 1).unwrap();
     assert_eq!(index.page_locations.len(), 8);
     assert_eq!(metadata.parquet_metadata().row_groups.len(), 2);
-    let mut hints = IoHints::REMOTE;
-    hints.coalesce_gap = 0;
+    let hints = IoHints::REMOTE.with_coalesce_gap(0);
     for offset in [0, 6] {
         for policy in [FetchPolicy::FilterFirst, FetchPolicy::RowGroup] {
             let source = RecordingSource::new(file.clone(), hints);
@@ -957,8 +955,7 @@ fn payload_lookahead_reduces_total_rounds_without_delaying_first_batch() {
         open.page_index = PageIndexPolicy::Required;
         let metadata = ReaderMetadata::open(&bytes, open).unwrap();
         let read = |budget| {
-            let mut hints = IoHints::REMOTE;
-            hints.coalesce_gap = 0;
+            let hints = IoHints::REMOTE.with_coalesce_gap(0);
             let source = RecordingSource::new(bytes.clone(), hints);
             let mut reader = FileDecoderBuilder::new(metadata.clone())
                 .with_projection(Projection::names(["payload"]))
@@ -2299,8 +2296,7 @@ fn mixed_handoff_dynamic_filter_projection_none_adaptive_and_budgets() {
     assert!(b_mem.is_empty());
     assert!(src_mem.bytes_overlapping(payload_rg0.clone()) > 0);
 
-    let mut remote_hints = IoHints::REMOTE;
-    remote_hints.coalesce_gap = 1024;
+    let remote_hints = IoHints::REMOTE.with_coalesce_gap(1024);
     let src_remote = RecordingSource::new(file.clone(), remote_hints);
     let mut dec_remote = FileDecoderBuilder::new(meta.clone())
         .with_filter(zero_filter)

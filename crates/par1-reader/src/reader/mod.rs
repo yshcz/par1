@@ -74,10 +74,7 @@ impl<R: ReadAt> ParquetReader<R> {
         decoder.set_default_io_hints(source_hints);
         let settings = decoder.settings();
         let hints = settings.io_hints.unwrap_or(source_hints);
-        let budget = IoBudget {
-            max_buffered_bytes: settings.prefetch_bytes,
-            ..IoBudget::default()
-        };
+        let budget = IoBudget::new().with_max_buffered_bytes(settings.prefetch_bytes);
         Self {
             source,
             decoder,
