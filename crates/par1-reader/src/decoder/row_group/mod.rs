@@ -2,8 +2,8 @@
 //! owns, including discontinuous [`RowSelection`] cursors, conjunctive row
 //! filters, short-read tail preservation, and small-batch coalescing.
 
-mod filter_exec;
-mod io_decode;
+mod columns;
+mod filter;
 mod join;
 mod types;
 mod window_state;
