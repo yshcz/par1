@@ -218,47 +218,47 @@ fn assert_matches_reference(
 
 struct MutableDynamicFilter {
     generation: AtomicU64,
-    pred: Mutex<Option<ColumnPredicate>>,
+    pred: Mutex<Option<ColumnPred>>,
 }
 
 impl MutableDynamicFilter {
-    fn new(initial: Option<ColumnPredicate>) -> Arc<Self> {
+    fn new(initial: Option<ColumnPred>) -> Arc<Self> {
         Arc::new(Self {
             generation: AtomicU64::new(0),
             pred: Mutex::new(initial),
         })
     }
 
-    fn set(&self, pred: Option<ColumnPredicate>) {
+    fn set(&self, pred: Option<ColumnPred>) {
         *self.pred.lock().unwrap() = pred;
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 }
 
-impl DynamicColumnFilter for MutableDynamicFilter {
+impl DynamicFilter for MutableDynamicFilter {
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }
 
-    fn current(&self) -> Option<ColumnPredicate> {
+    fn current(&self) -> Option<ColumnPred> {
         self.pred.lock().unwrap().clone()
     }
 }
 
-struct TracingArrayEvaluator {
+struct TracingArrayFilter {
     tag: &'static str,
     trace: Arc<Mutex<Vec<&'static str>>>,
     null_matches: bool,
     predicate: fn(&dyn Array) -> BooleanArray,
 }
 
-impl ArrayEvaluator for TracingArrayEvaluator {
-    fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray> {
+impl ArrayFilter for TracingArrayFilter {
+    fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
         self.trace.lock().unwrap().push(self.tag);
         Ok((self.predicate)(values))
     }
 
-    fn null_matches(&self) -> bool {
+    fn passes_null(&self) -> bool {
         self.null_matches
     }
 }
@@ -338,9 +338,9 @@ fn duplicate_reordered_plan_selections_offset_limit_and_mutations() {
         RowGroupSpec::all(1).with_selection(RowSelection::all(4)),
         RowGroupSpec::all(0).with_selection(RowSelection::from_ranges(4, std::iter::once(1..3))),
     ];
-    let filter = Filter::Column {
+    let filter = Filter::Pred {
         target: ColumnTarget::Name("id".into()),
-        predicate: ColumnPredicate::Range {
+        pred: ColumnPred::Range {
             lower: Some((ScalarValue::Int32(11), true)),
             upper: Some((ScalarValue::Int32(22), true)),
         },
@@ -468,9 +468,9 @@ fn mid_rg_poll_batch_to_poll_row_group_handoff_discontinuous_and_filtered() {
     assert_batches_eq_exact(&out_a, &expected_a.batches, "handoff discontinuous");
 
     // Case B: Active filter + OFFSET + LIMIT + mid-RG poll_batch -> poll_row_group.
-    let filter = Filter::Column {
+    let filter = Filter::Pred {
         target: ColumnTarget::Name("id".into()),
-        predicate: ColumnPredicate::NotEq(ScalarValue::Int32(1)),
+        pred: ColumnPred::NotEq(ScalarValue::Int32(1)),
         null_allowed: false,
     };
     let query_b = ReferenceQuery::new()
@@ -518,9 +518,9 @@ fn rg_fully_consumed_by_offset_advances_exact_remainder_to_fully_matched_next_rg
     // - RG 0 ([0, 1, 2, 3]): Partial -> 2 survivors [2, 3], 100% consumed by OFFSET 3!
     // - RG 1 ([10, 11, 12, 13]): AllMatched (fully_matched static RG!) -> must see remaining OFFSET 1
     //   (NOT 3, and NOT preempted before RG 0!), emitting [11, 12] under LIMIT 2!
-    let filter = Filter::Column {
+    let filter = Filter::Pred {
         target: ColumnTarget::Name("id".into()),
-        predicate: ColumnPredicate::Range {
+        pred: ColumnPred::Range {
             lower: Some((ScalarValue::Int32(2), true)),
             upper: None,
         },
@@ -567,7 +567,7 @@ fn rg_fully_consumed_by_offset_advances_exact_remainder_to_fully_matched_next_rg
 }
 
 // ---------------------------------------------------------------------------
-// 4. DynamicColumnFilter None -> x < 10 mid-RG + DynamicFilterPruned
+// 4. DynamicFilter None -> x < 10 mid-RG + DynamicFilterPruned
 
 #[test]
 fn dynamic_filter_tightens_mid_rg_and_prunes_later_rg() {
@@ -589,7 +589,7 @@ fn dynamic_filter_tightens_mid_rg_and_prunes_later_rg() {
 
     let dyn_filter = MutableDynamicFilter::new(None);
     let mut decoder = FileDecoderBuilder::new(meta)
-        .with_filter(Filter::DynamicColumn {
+        .with_filter(Filter::Dynamic {
             target: ColumnTarget::Name("x".into()),
             source: dyn_filter.clone(),
         })
@@ -616,7 +616,7 @@ fn dynamic_filter_tightens_mid_rg_and_prunes_later_rg() {
     );
 
     // Mid-RG transition: None -> x < 10.
-    dyn_filter.set(Some(ColumnPredicate::Range {
+    dyn_filter.set(Some(ColumnPred::Range {
         lower: None,
         upper: Some((ScalarValue::Int32(10), false)),
     }));
@@ -664,7 +664,7 @@ fn filter_order_fixed_runs_batch_before_column_eval() {
     let filters_fixed = vec![
         Filter::Batch {
             projection: Projection::names(["a", "b"]),
-            evaluator: Arc::new(move |b: &RecordBatch| {
+            filter: Arc::new(move |b: &RecordBatch| {
                 tf1.lock().unwrap().push("batch");
                 let col_a = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
                 Ok((0..col_a.len())
@@ -672,9 +672,9 @@ fn filter_order_fixed_runs_batch_before_column_eval() {
                     .collect())
             }),
         },
-        Filter::ColumnEval {
+        Filter::Column {
             target: ColumnTarget::Name("b".into()),
-            evaluator: Arc::new(TracingArrayEvaluator {
+            filter: Arc::new(TracingArrayFilter {
                 tag: "col_eval",
                 trace: tf2,
                 null_matches: false,
@@ -705,7 +705,7 @@ fn filter_order_fixed_runs_batch_before_column_eval() {
     let filters_adapt = vec![
         Filter::Batch {
             projection: Projection::names(["a", "b"]),
-            evaluator: Arc::new(move |b: &RecordBatch| {
+            filter: Arc::new(move |b: &RecordBatch| {
                 ta1.lock().unwrap().push("batch");
                 let col_a = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
                 Ok((0..col_a.len())
@@ -713,9 +713,9 @@ fn filter_order_fixed_runs_batch_before_column_eval() {
                     .collect())
             }),
         },
-        Filter::ColumnEval {
+        Filter::Column {
             target: ColumnTarget::Name("b".into()),
-            evaluator: Arc::new(TracingArrayEvaluator {
+            filter: Arc::new(TracingArrayFilter {
                 tag: "col_eval",
                 trace: ta2,
                 null_matches: false,
@@ -761,23 +761,23 @@ fn uint8_out_of_domain_null_allowed_and_is_null_conjunction() {
     let meta = ReaderMetadata::open(&bytes, OpenConfig::default()).unwrap();
 
     // UInt8 Eq(-1) + null_allowed = true -> keeps NULL rows only (RG 1 pruned!).
-    let q1 = ReferenceQuery::new().with_filter(Filter::Column {
+    let q1 = ReferenceQuery::new().with_filter(Filter::Pred {
         target: ColumnTarget::Name("u".into()),
-        predicate: ColumnPredicate::Eq(ScalarValue::Int64(-1)),
+        pred: ColumnPred::Eq(ScalarValue::Int64(-1)),
         null_allowed: true,
     });
     assert_matches_reference(&bytes, &meta, &q1, &[1, 3, 8], "uint8 eq(-1) null_allowed");
 
     // IsNull AND Eq(7, null_allowed = true) -> keeps NULL rows only.
     let q2 = ReferenceQuery::new().with_filters([
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Name("u".into()),
-            predicate: ColumnPredicate::IsNull,
+            pred: ColumnPred::IsNull,
             null_allowed: false,
         },
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Name("u".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Int32(7)),
+            pred: ColumnPred::Eq(ScalarValue::Int32(7)),
             null_allowed: true,
         },
     ]);
@@ -832,9 +832,9 @@ fn float_zero_sign_bits_and_nan_pruning_counterexamples() {
     assert_matches_reference(
         &td_bytes,
         &td_meta,
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(Filter::Pred {
             target: ColumnTarget::Name("f".into()),
-            predicate: ColumnPredicate::NotEq(ScalarValue::Float32(5.0)),
+            pred: ColumnPred::NotEq(ScalarValue::Float32(5.0)),
             null_allowed: false,
         }),
         &[1, 4],
@@ -845,9 +845,9 @@ fn float_zero_sign_bits_and_nan_pruning_counterexamples() {
     assert_matches_reference(
         &td_bytes,
         &td_meta,
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(Filter::Pred {
             target: ColumnTarget::Name("f".into()),
-            predicate: ColumnPredicate::IsNotNull,
+            pred: ColumnPred::IsNotNull,
             null_allowed: false,
         }),
         &[1, 4],
@@ -870,9 +870,9 @@ fn float_zero_sign_bits_and_nan_pruning_counterexamples() {
     assert_matches_reference(
         &ieee_bytes,
         &ieee_meta,
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(Filter::Pred {
             target: ColumnTarget::Name("f".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Float32(0.0)),
+            pred: ColumnPred::Eq(ScalarValue::Float32(0.0)),
             null_allowed: false,
         }),
         &[1, 4],
@@ -903,9 +903,9 @@ fn utf8_replace_mode_does_not_prune_invalid_utf8_order_predicate() {
     let meta = ReaderMetadata::open(&bytes, open_cfg).unwrap();
 
     // `s < U+10000`: invalid byte [F1] replaces to U+FFFD (< U+10000), so it MUST match!
-    let q = ReferenceQuery::new().with_filter(Filter::Column {
+    let q = ReferenceQuery::new().with_filter(Filter::Pred {
         target: ColumnTarget::Name("s".into()),
-        predicate: ColumnPredicate::Range {
+        pred: ColumnPred::Range {
             lower: None,
             upper: Some((
                 ScalarValue::Bytes(Bytes::from("\u{10000}".as_bytes().to_vec())),
@@ -973,9 +973,9 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
     assert_matches_reference(
         &dec_bytes,
         &dec_meta,
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(Filter::Pred {
             target: ColumnTarget::Name("d".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Int128(127)),
+            pred: ColumnPred::Eq(ScalarValue::Int128(127)),
             null_allowed: false,
         }),
         &[2],
@@ -1009,9 +1009,9 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
     assert_matches_reference(
         &mr150_bytes,
         &mr150_meta,
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(Filter::Pred {
             target: ColumnTarget::Name("s".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"target"))),
+            pred: ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"target"))),
             null_allowed: false,
         }),
         &[4],
@@ -1035,9 +1035,9 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
     let cdh_meta = ReaderMetadata::open(&cdh_source, OpenConfig::default()).unwrap();
     cdh_source.reset_counts();
     let cdh_dec = FileDecoderBuilder::new(cdh_meta)
-        .with_filter(Filter::Column {
+        .with_filter(Filter::Pred {
             target: ColumnTarget::Name("s".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"other"))),
+            pred: ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"other"))),
             null_allowed: false,
         })
         .build()
@@ -1084,9 +1084,9 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
     assert_matches_reference(
         &empty_dec_bytes,
         &empty_dec_meta,
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(Filter::Pred {
             target: ColumnTarget::Name("dec".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Int128(0)),
+            pred: ColumnPred::Eq(ScalarValue::Int128(0)),
             null_allowed: false,
         }),
         &[2],
@@ -1110,9 +1110,9 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
         assert_matches_reference(
             &f16_bytes,
             &f16_meta,
-            &ReferenceQuery::new().with_filter(Filter::Column {
+            &ReferenceQuery::new().with_filter(Filter::Pred {
                 target: ColumnTarget::Name("h".into()),
-                predicate: ColumnPredicate::Eq(ScalarValue::Float32(1.0001)),
+                pred: ColumnPred::Eq(ScalarValue::Float32(1.0001)),
                 null_allowed,
             }),
             &[2],
@@ -1156,9 +1156,9 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
     assert_matches_reference(
         &u8_wrap_bytes,
         &u8_wrap_meta,
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(Filter::Pred {
             target: ColumnTarget::Name("u".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Int32(0)),
+            pred: ColumnPred::Eq(ScalarValue::Int32(0)),
             null_allowed: false,
         }),
         &[2],
@@ -1203,9 +1203,9 @@ fn optional_struct_null_ancestor_synthesis_preserves_buffers() {
             &meta,
             &ReferenceQuery::new()
                 .with_projection(proj.clone())
-                .with_filter(Filter::Column {
+                .with_filter(Filter::Pred {
                     target: ColumnTarget::Path(vec!["s".into(), "x".into()]),
-                    predicate: ColumnPredicate::Eq(ScalarValue::Int32(0)),
+                    pred: ColumnPred::Eq(ScalarValue::Int32(0)),
                     null_allowed: false,
                 }),
             &[1, 3],
@@ -1218,9 +1218,9 @@ fn optional_struct_null_ancestor_synthesis_preserves_buffers() {
             &meta,
             &ReferenceQuery::new()
                 .with_projection(proj.clone())
-                .with_filter(Filter::Column {
+                .with_filter(Filter::Pred {
                     target: ColumnTarget::Path(vec!["s".into(), "x".into()]),
-                    predicate: ColumnPredicate::IsNull,
+                    pred: ColumnPred::IsNull,
                     null_allowed: false,
                 }),
             &[1, 3],
@@ -1231,9 +1231,9 @@ fn optional_struct_null_ancestor_synthesis_preserves_buffers() {
     // Verify original parent & child validity buffers remain intact on Projection::All
     // when selecting row 1 via `s.x IS NULL`.
     let reader = FileDecoderBuilder::new(meta)
-        .with_filter(Filter::Column {
+        .with_filter(Filter::Pred {
             target: ColumnTarget::Path(vec!["s".into(), "x".into()]),
-            predicate: ColumnPredicate::IsNull,
+            pred: ColumnPred::IsNull,
             null_allowed: false,
         })
         .build_reader(bytes)
@@ -1262,9 +1262,9 @@ fn projection_none_batch_list_map_column_eval_stats_skip_and_fully_matched_bypas
     let meta = ReaderMetadata::open(&bytes, OpenConfig::default()).unwrap();
     let q_none = ReferenceQuery::new()
         .with_projection(Projection::None)
-        .with_filter(Filter::Column {
+        .with_filter(Filter::Pred {
             target: ColumnTarget::Name("id".into()),
-            predicate: ColumnPredicate::Range {
+            pred: ColumnPred::Range {
                 lower: Some((ScalarValue::Int32(2), true)),
                 upper: Some((ScalarValue::Int32(21), true)),
             },
@@ -1295,9 +1295,9 @@ fn projection_none_batch_list_map_column_eval_stats_skip_and_fully_matched_bypas
 
     let dec = FileDecoderBuilder::new(c_meta.clone())
         .with_projection(Projection::names(["tag"]))
-        .with_filter(Filter::Column {
+        .with_filter(Filter::Pred {
             target: ColumnTarget::Name("id".into()),
-            predicate: ColumnPredicate::Range {
+            pred: ColumnPred::Range {
                 lower: Some((ScalarValue::Int32(10), true)),
                 upper: Some((ScalarValue::Int32(15), true)),
             },
@@ -1356,7 +1356,7 @@ fn projection_none_batch_list_map_column_eval_stats_skip_and_fully_matched_bypas
     // Keep rows where list is non-empty OR map is null, AND ColumnEval on `v` (`v >= 5`, null_matches=true).
     let batch_filter = Filter::Batch {
         projection: Projection::names(["xs", "mp"]),
-        evaluator: Arc::new(|b: &RecordBatch| {
+        filter: Arc::new(|b: &RecordBatch| {
             let xs = b.column(0).as_any().downcast_ref::<ListArray>().unwrap();
             let mp = b.column(1).as_any().downcast_ref::<MapArray>().unwrap();
             let mut out = Vec::with_capacity(b.num_rows());
@@ -1367,9 +1367,9 @@ fn projection_none_batch_list_map_column_eval_stats_skip_and_fully_matched_bypas
         }),
     };
     let trace = Arc::new(Mutex::new(Vec::new()));
-    let col_eval_filter = Filter::ColumnEval {
+    let col_eval_filter = Filter::Column {
         target: ColumnTarget::Name("v".into()),
-        evaluator: Arc::new(TracingArrayEvaluator {
+        filter: Arc::new(TracingArrayFilter {
             tag: "v_eval",
             trace,
             null_matches: true,
@@ -1448,9 +1448,9 @@ fn sparse_coalescing_view_dictionary_and_filtered_out_skip_reason() {
 
     // Sparse filter (matches ~1/5 of rows via In) forces multiple windows to coalesce
     // into batches of size 3 and 7 across Utf8View, BinaryView, and Dictionary.
-    let sparse_filter = Filter::Column {
+    let sparse_filter = Filter::Pred {
         target: ColumnTarget::Name("id".into()),
-        predicate: ColumnPredicate::In(Arc::from([
+        pred: ColumnPred::In(Arc::from([
             ScalarValue::Int32(1),
             ScalarValue::Int32(6),
             ScalarValue::Int32(11),
@@ -1480,9 +1480,9 @@ fn sparse_coalescing_view_dictionary_and_filtered_out_skip_reason() {
     no_stats.row_group_stats = false;
     let dec = FileDecoderBuilder::new(meta)
         .with_pruning(no_stats)
-        .with_filter(Filter::Column {
+        .with_filter(Filter::Pred {
             target: ColumnTarget::Name("id".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Int32(999)),
+            pred: ColumnPred::Eq(ScalarValue::Int32(999)),
             null_allowed: false,
         })
         .build()
@@ -1529,9 +1529,9 @@ fn tighten_limit_trims_dynamic_ready_batches_and_preserves_discontinuous_row_ran
     let bytes = write_parquet_rgs(&[rg0, rg1]);
     let meta = ReaderMetadata::open(&bytes, OpenConfig::default()).unwrap();
 
-    let filter = Filter::Column {
+    let filter = Filter::Pred {
         target: ColumnTarget::Name("x".into()),
-        predicate: ColumnPredicate::Range {
+        pred: ColumnPred::Range {
             lower: Some((ScalarValue::Int32(1), true)),
             upper: None,
         },
@@ -1668,7 +1668,7 @@ fn adaptive_filter_order_differential_matches_reference_eval() {
         write_parquet_rgs_with_props(&[make_rg(0, 400), make_rg(1, 400), make_rg(2, 400)], props);
     let meta = ReaderMetadata::open(&bytes, OpenConfig::default()).unwrap();
 
-    let dyn_source = MutableDynamicFilter::new(Some(ColumnPredicate::Range {
+    let dyn_source = MutableDynamicFilter::new(Some(ColumnPred::Range {
         lower: Some((ScalarValue::Int64(10), true)),
         upper: Some((ScalarValue::Int64(85), true)),
     }));
@@ -1676,7 +1676,7 @@ fn adaptive_filter_order_differential_matches_reference_eval() {
         // Intentionally put Batch and ColumnEval first so Adaptive reorders them.
         Filter::Batch {
             projection: Projection::names(["id", "score"]),
-            evaluator: Arc::new(|b: &RecordBatch| {
+            filter: Arc::new(|b: &RecordBatch| {
                 let ids = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
                 let scores = b.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
                 Ok((0..b.num_rows())
@@ -1684,9 +1684,9 @@ fn adaptive_filter_order_differential_matches_reference_eval() {
                     .collect())
             }),
         },
-        Filter::ColumnEval {
+        Filter::Column {
             target: ColumnTarget::Name("payload".into()),
-            evaluator: Arc::new(TracingArrayEvaluator {
+            filter: Arc::new(TracingArrayFilter {
                 tag: "payload_eval",
                 trace: Arc::new(Mutex::new(Vec::new())),
                 null_matches: false,
@@ -1696,18 +1696,18 @@ fn adaptive_filter_order_differential_matches_reference_eval() {
                 },
             }),
         },
-        Filter::DynamicColumn {
+        Filter::Dynamic {
             target: ColumnTarget::Name("score".into()),
-            source: Arc::clone(&dyn_source) as Arc<dyn DynamicColumnFilter>,
+            source: Arc::clone(&dyn_source) as Arc<dyn DynamicFilter>,
         },
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Name("opt_tag".into()),
-            predicate: ColumnPredicate::IsNotNull,
+            pred: ColumnPred::IsNotNull,
             null_allowed: false,
         },
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Name("opt_tag".into()),
-            predicate: ColumnPredicate::In(Arc::from([
+            pred: ColumnPred::In(Arc::from([
                 ScalarValue::Bytes(Bytes::from_static(b"t1")),
                 ScalarValue::Bytes(Bytes::from_static(b"t3")),
                 ScalarValue::Bytes(Bytes::from_static(b"t4")),
@@ -1827,19 +1827,19 @@ fn adaptive_cold_start_runs_is_null_and_column_before_batch_while_fixed_preserve
         vec![
             Filter::Batch {
                 projection: Projection::names(["opt_col", "fixed_col"]),
-                evaluator: Arc::new(move |b: &RecordBatch| {
+                filter: Arc::new(move |b: &RecordBatch| {
                     counter.fetch_add(1, Ordering::SeqCst);
                     Ok(BooleanArray::from(vec![true; b.num_rows()]))
                 }),
             },
-            Filter::Column {
+            Filter::Pred {
                 target: ColumnTarget::Name("fixed_col".into()),
-                predicate: ColumnPredicate::Eq(ScalarValue::Int32(999)),
+                pred: ColumnPred::Eq(ScalarValue::Int32(999)),
                 null_allowed: false,
             },
-            Filter::Column {
+            Filter::Pred {
                 target: ColumnTarget::Name("opt_col".into()),
-                predicate: ColumnPredicate::IsNull,
+                pred: ColumnPred::IsNull,
                 null_allowed: false,
             },
         ]
@@ -1920,18 +1920,18 @@ fn adaptive_reorders_within_rg_and_across_rgs_via_report_row_group() {
         let t0 = Arc::clone(&trace);
         let t1 = Arc::clone(&trace);
         vec![
-            Filter::ColumnEval {
+            Filter::Column {
                 target: ColumnTarget::Name("a".into()),
-                evaluator: Arc::new(TracingArrayEvaluator {
+                filter: Arc::new(TracingArrayFilter {
                     tag: "unselective",
                     trace: t0,
                     null_matches: false,
                     predicate: |arr| BooleanArray::from(vec![true; arr.len()]),
                 }),
             },
-            Filter::ColumnEval {
+            Filter::Column {
                 target: ColumnTarget::Name("b".into()),
-                evaluator: Arc::new(TracingArrayEvaluator {
+                filter: Arc::new(TracingArrayFilter {
                     tag: "selective",
                     trace: t1,
                     null_matches: false,
@@ -2087,17 +2087,17 @@ fn dropped_duplicated_and_reordered_reports_never_corrupt_offset_limit_or_adapti
     let meta = ReaderMetadata::open(&bytes, OpenConfig::default()).unwrap();
 
     let filters = vec![
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Name("k".into()),
-            predicate: ColumnPredicate::Range {
+            pred: ColumnPred::Range {
                 lower: Some((ScalarValue::Int32(0), true)),
                 upper: Some((ScalarValue::Int32(10), true)),
             },
             null_allowed: false,
         },
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Name("k".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Int32(2)),
+            pred: ColumnPred::Eq(ScalarValue::Int32(2)),
             null_allowed: false,
         },
     ];
@@ -2188,9 +2188,9 @@ fn pages_survival_ratio_ignores_offset_limit_and_resets_on_mid_rg_handoff() {
     // A) 100%-passing ColumnEval filter with OFFSET consuming all of RG 0 and
     // LIMIT stopping RG 1 after 1 page (64 rows of 512): both RGs must report
     // pages_survival_ratio == 1.0 (never 0.0 from OFFSET or 1/8 from LIMIT!).
-    let pass_all = Filter::ColumnEval {
+    let pass_all = Filter::Column {
         target: ColumnTarget::Name("id".into()),
-        evaluator: Arc::new(TracingArrayEvaluator {
+        filter: Arc::new(TracingArrayFilter {
             tag: "pass_all",
             trace: Arc::new(Mutex::new(Vec::new())),
             null_matches: false,
@@ -2234,9 +2234,9 @@ fn pages_survival_ratio_ignores_offset_limit_and_resets_on_mid_rg_handoff() {
     // Also verify OFFSET consuming 100% of a handed-out RG (without global
     // resolve-and-skip): use OFFSET = 500 on 1 RG so 12 rows remain and all 8
     // pages are evaluated with 100% filter pass -> ratio must be 1.0.
-    let pass_all2 = Filter::ColumnEval {
+    let pass_all2 = Filter::Column {
         target: ColumnTarget::Name("id".into()),
-        evaluator: Arc::new(TracingArrayEvaluator {
+        filter: Arc::new(TracingArrayFilter {
             tag: "pass_all2",
             trace: Arc::new(Mutex::new(Vec::new())),
             null_matches: false,
@@ -2273,9 +2273,9 @@ fn pages_survival_ratio_ignores_offset_limit_and_resets_on_mid_rg_handoff() {
     // 4 pages) passes 0%. After `poll_batch()` consumes the first half and hands
     // off the second half, the handed-out decoder's `into_report()` MUST report
     // `pages_survival_ratio == Some(0.0)` (no leakage from pre-handoff pages!).
-    let first_half_only = Filter::ColumnEval {
+    let first_half_only = Filter::Column {
         target: ColumnTarget::Name("id".into()),
-        evaluator: Arc::new(TracingArrayEvaluator {
+        filter: Arc::new(TracingArrayFilter {
             tag: "first_half",
             trace: Arc::new(Mutex::new(Vec::new())),
             null_matches: false,
@@ -2334,8 +2334,8 @@ fn post_handoff_dynamic_filter_generation_bump_invalidates_stale_adaptive_prior(
     let meta = ReaderMetadata::open(&bytes, OpenConfig::default()).unwrap();
 
     struct CountingPassEval(Arc<AtomicU64>);
-    impl ArrayEvaluator for CountingPassEval {
-        fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray> {
+    impl ArrayFilter for CountingPassEval {
+        fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(BooleanArray::from(vec![true; values.len()]))
         }
@@ -2344,19 +2344,19 @@ fn post_handoff_dynamic_filter_generation_bump_invalidates_stale_adaptive_prior(
     // Filter 0: ColumnEval on `b` (0 drops on RG 0 -> Bucket 2 in prior_feedback).
     // Filter 1: DynamicColumn on `a` (starts `a >= 0`, 0 drops on RG 0 -> Bucket 2
     // in prior_feedback; bumped to `a == -999` after RG 1 hand-off).
-    let dyn_filter = MutableDynamicFilter::new(Some(ColumnPredicate::Range {
+    let dyn_filter = MutableDynamicFilter::new(Some(ColumnPred::Range {
         lower: Some((ScalarValue::Int32(0), true)),
         upper: None,
     }));
     let eval_calls = Arc::new(AtomicU64::new(0));
     let filters = vec![
-        Filter::ColumnEval {
+        Filter::Column {
             target: ColumnTarget::Name("b".into()),
-            evaluator: Arc::new(CountingPassEval(Arc::clone(&eval_calls))),
+            filter: Arc::new(CountingPassEval(Arc::clone(&eval_calls))),
         },
-        Filter::DynamicColumn {
+        Filter::Dynamic {
             target: ColumnTarget::Name("a".into()),
-            source: Arc::clone(&dyn_filter) as Arc<dyn DynamicColumnFilter>,
+            source: Arc::clone(&dyn_filter) as Arc<dyn DynamicFilter>,
         },
     ];
 
@@ -2384,7 +2384,7 @@ fn post_handoff_dynamic_filter_generation_bump_invalidates_stale_adaptive_prior(
     assert!(eval_calls.load(Ordering::SeqCst) > 0);
     dec.report_row_group(rg0.into_report());
 
-    // 2. Poll RG 1 (ActiveFilters::new captures prior_feedback + initial
+    // 2. Poll RG 1 (FilterChain::new captures prior_feedback + initial
     //    dynamic generation 0 while RG 1 is prepared).
     let mut rg1 = loop {
         match dec.poll_row_group().unwrap() {
@@ -2394,9 +2394,9 @@ fn post_handoff_dynamic_filter_generation_bump_invalidates_stale_adaptive_prior(
         }
     };
 
-    // 3. Tighten DynamicColumnFilter AFTER hand-off and BEFORE RG 1 window 0.
+    // 3. Tighten DynamicFilter AFTER hand-off and BEFORE RG 1 window 0.
     eval_calls.store(0, Ordering::SeqCst);
-    dyn_filter.set(Some(ColumnPredicate::Eq(ScalarValue::Int32(-999))));
+    dyn_filter.set(Some(ColumnPred::Eq(ScalarValue::Int32(-999))));
 
     // RG 1 window 0 (32 rows, below MIN_ADAPTIVE_SAMPLES) must detect generation
     // 0 -> 1 before evaluating filters, invalidate the stale Bucket 2 prior for
@@ -2519,9 +2519,9 @@ fn dict_zero_match_skips_whole_pages_without_decompression_or_crc() {
         "expected multiple RLE_DICTIONARY data pages, got {num_data_pages}"
     );
 
-    let filter = Filter::Column {
+    let filter = Filter::Pred {
         target: ColumnTarget::Name("cat".into()),
-        predicate: ColumnPredicate::Eq(sv_str("never-present")),
+        pred: ColumnPred::Eq(sv_str("never-present")),
         null_allowed: false,
     };
 
@@ -2600,9 +2600,9 @@ fn dict_zero_match_skips_whole_pages_without_decompression_or_crc() {
         .with_batch_size(200)
         .with_pruning(PruningOptions::DECODE_ONLY)
         .with_verify_checksums(true)
-        .with_filter(Filter::Column {
+        .with_filter(Filter::Pred {
             target: ColumnTarget::Name("cat".into()),
-            predicate: ColumnPredicate::Eq(sv_str("absent")),
+            pred: ColumnPred::Eq(sv_str("absent")),
             null_allowed: true,
         })
         .build()
@@ -2691,27 +2691,27 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         (
             "single_hit_rle_filter_only",
             Projection::names(["payload"]),
-            vec![Filter::Column {
+            vec![Filter::Pred {
                 target: ColumnTarget::Name("k_rle".into()),
-                predicate: ColumnPredicate::Eq(ScalarValue::Int32(3)),
+                pred: ColumnPred::Eq(ScalarValue::Int32(3)),
                 null_allowed: false,
             }],
         ),
         (
             "single_hit_bp_filter_and_output",
             Projection::All,
-            vec![Filter::Column {
+            vec![Filter::Pred {
                 target: ColumnTarget::Name("k_bp".into()),
-                predicate: ColumnPredicate::Eq(ScalarValue::Int32(5)),
+                pred: ColumnPred::Eq(ScalarValue::Int32(5)),
                 null_allowed: false,
             }],
         ),
         (
             "multi_hit_in_utf8_filter_only",
             Projection::names(["payload"]),
-            vec![Filter::Column {
+            vec![Filter::Pred {
                 target: ColumnTarget::Name("s".into()),
-                predicate: ColumnPredicate::In(Arc::from([
+                pred: ColumnPred::In(Arc::from([
                     sv_str("tag-01"),
                     sv_str("tag-05"),
                     sv_str("tag-09"),
@@ -2722,27 +2722,27 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         (
             "float_eq_zero_preserves_neg_zero_and_excludes_nan",
             Projection::names(["f", "payload"]),
-            vec![Filter::Column {
+            vec![Filter::Pred {
                 target: ColumnTarget::Name("f".into()),
-                predicate: ColumnPredicate::Eq(ScalarValue::Float64(0.0)),
+                pred: ColumnPred::Eq(ScalarValue::Float64(0.0)),
                 null_allowed: false,
             }],
         ),
         (
             "float_not_eq_zero_keeps_nan_filter_only",
             Projection::names(["payload"]),
-            vec![Filter::Column {
+            vec![Filter::Pred {
                 target: ColumnTarget::Name("f".into()),
-                predicate: ColumnPredicate::NotEq(ScalarValue::Float64(0.0)),
+                pred: ColumnPred::NotEq(ScalarValue::Float64(0.0)),
                 null_allowed: false,
             }],
         ),
         (
             "dict_zero_match_with_null_allowed_true",
             Projection::names(["payload"]),
-            vec![Filter::Column {
+            vec![Filter::Pred {
                 target: ColumnTarget::Name("s".into()),
-                predicate: ColumnPredicate::Eq(sv_str("not-in-dict")),
+                pred: ColumnPred::Eq(sv_str("not-in-dict")),
                 null_allowed: true,
             }],
         ),
@@ -2762,9 +2762,9 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         .with_projection(Projection::names(["f"]))
         .with_batch_size(97)
         .with_pruning(PruningOptions::DECODE_ONLY)
-        .with_filter(Filter::Column {
+        .with_filter(Filter::Pred {
             target: ColumnTarget::Name("f".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Float64(0.0)),
+            pred: ColumnPred::Eq(ScalarValue::Float64(0.0)),
             null_allowed: false,
         })
         .build_reader(bytes.clone())
@@ -2788,17 +2788,17 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
     }
     assert!(neg_zeros > 0 && pos_zeros > 0);
 
-    // 2. ArrayEvaluator evaluated ONCE on dictionary across 16 windows (64 rows
+    // 2. ArrayFilter evaluated ONCE on dictionary across 16 windows (64 rows
     //    each) for BOTH FilterOnly and FilterAndOutput!
     struct CountingStringEval {
         calls: Arc<AtomicU64>,
         null_matches: bool,
     }
-    impl ArrayEvaluator for CountingStringEval {
-        fn null_matches(&self) -> bool {
+    impl ArrayFilter for CountingStringEval {
+        fn passes_null(&self) -> bool {
             self.null_matches
         }
-        fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray> {
+        fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let s = values.as_any().downcast_ref::<StringArray>().unwrap();
             Ok((0..s.len())
@@ -2816,9 +2816,9 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         ("col_eval_filter_and_output", Projection::All, true),
     ] {
         let calls = Arc::new(AtomicU64::new(0));
-        let filter = Filter::ColumnEval {
+        let filter = Filter::Column {
             target: ColumnTarget::Name("s".into()),
-            evaluator: Arc::new(CountingStringEval {
+            filter: Arc::new(CountingStringEval {
                 calls: Arc::clone(&calls),
                 null_matches,
             }),
@@ -2848,15 +2848,15 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
-            "{label}: ArrayEvaluator must run once on the dictionary, not per window"
+            "{label}: ArrayFilter must run once on the dictionary, not per window"
         );
     }
 
-    // 3. ArrayEvaluator on Arrow DataType::Dictionary(Int32, Utf8) target falls
+    // 3. ArrayFilter on Arrow DataType::Dictionary(Int32, Utf8) target falls
     //    back so evaluators downcasting to DictionaryArray<Int32Type> work.
     struct DictArrayExpectingEval;
-    impl ArrayEvaluator for DictArrayExpectingEval {
-        fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray> {
+    impl ArrayFilter for DictArrayExpectingEval {
+        fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
             let dict = values
                 .as_any()
                 .downcast_ref::<DictionaryArray<arrow_array::types::Int32Type>>()
@@ -2890,9 +2890,9 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         .with_projection(Projection::names(["payload"]))
         .with_batch_size(128)
         .with_pruning(PruningOptions::DECODE_ONLY)
-        .with_filter(Filter::ColumnEval {
+        .with_filter(Filter::Column {
             target: ColumnTarget::Name("s".into()),
-            evaluator: Arc::new(DictArrayExpectingEval),
+            filter: Arc::new(DictArrayExpectingEval),
         })
         .build_reader(bytes.clone())
         .unwrap()
@@ -2903,9 +2903,9 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         &meta,
         &ReferenceQuery {
             projection: Projection::names(["payload"]),
-            filters: vec![Filter::Column {
+            filters: vec![Filter::Pred {
                 target: ColumnTarget::Name("s".into()),
-                predicate: ColumnPredicate::Eq(sv_str("tag-03")),
+                pred: ColumnPred::Eq(sv_str("tag-03")),
                 null_allowed: false,
             }],
             ..Default::default()
@@ -2966,9 +2966,9 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
     let mut replace_cfg = OpenConfig::default();
     replace_cfg.schema.utf8_mode = Utf8Mode::Replace;
     let replace_meta = ReaderMetadata::open(&utf8_bad_bytes, replace_cfg.clone()).unwrap();
-    let replace_filter = Filter::Column {
+    let replace_filter = Filter::Pred {
         target: ColumnTarget::Name("txt".into()),
-        predicate: ColumnPredicate::Eq(sv_str("bad\u{FFFD}val")),
+        pred: ColumnPred::Eq(sv_str("bad\u{FFFD}val")),
         null_allowed: false,
     };
     for proj in [Projection::names(["id"]), Projection::All] {
@@ -2986,7 +2986,7 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         );
     }
 
-    // 4b. `ColumnPredicate::Like` under `Utf8Mode::Replace` on both dictionary
+    // 4b. `ColumnPred::Like` under `Utf8Mode::Replace` on both dictionary
     //     and PLAIN encodings must match post-replacement U+FFFD characters.
     let plain_bin_props = WriterProperties::builder()
         .set_dictionary_enabled(false)
@@ -3024,9 +3024,9 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         ] {
             let query = ReferenceQuery {
                 projection: Projection::All,
-                filters: vec![Filter::Column {
+                filters: vec![Filter::Pred {
                     target: ColumnTarget::Name("txt".into()),
-                    predicate: ColumnPredicate::Like {
+                    pred: ColumnPred::Like {
                         pattern: Bytes::copy_from_slice(pat),
                         escape: Some(b'\\'),
                         negated,
@@ -3123,25 +3123,22 @@ fn dict_mixed_rle_dictionary_and_plain_fallback_chunk() {
     // Test predicates hitting dict pages only, plain pages only, and both,
     // with window sizes straddling the dict -> plain page boundary.
     let filters = vec![
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Name("s".into()),
-            predicate: ColumnPredicate::In(Arc::from([
+            pred: ColumnPred::In(Arc::from([
                 sv_str("small-2"),
                 sv_str(&format!("unique-value-000500-{}", "x".repeat(24))),
             ])),
             null_allowed: false,
         },
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Name("s".into()),
-            predicate: ColumnPredicate::Eq(sv_str(&format!(
-                "unique-value-000777-{}",
-                "x".repeat(24)
-            ))),
+            pred: ColumnPred::Eq(sv_str(&format!("unique-value-000777-{}", "x".repeat(24)))),
             null_allowed: false,
         },
-        Filter::ColumnEval {
+        Filter::Column {
             target: ColumnTarget::Name("s".into()),
-            evaluator: Arc::new(TracingArrayEvaluator {
+            filter: Arc::new(TracingArrayFilter {
                 tag: "mixed",
                 trace: Arc::new(Mutex::new(Vec::new())),
                 null_matches: true,
@@ -3249,9 +3246,9 @@ fn dict_lossy_unused_entry_falls_back_without_error() {
     // overflowing entry, and matches exact expected rows (and matches reading
     // with dictionary_pages disabled).
     let sel = RowSelection::from_ranges(n, std::iter::once(0..128));
-    let filter = Filter::Column {
+    let filter = Filter::Pred {
         target: ColumnTarget::Name("dec".into()),
-        predicate: ColumnPredicate::Eq(ScalarValue::Int128(100)),
+        pred: ColumnPred::Eq(ScalarValue::Int128(100)),
         null_allowed: false,
     };
     let expected_ids: Vec<i32> = (0..128i32).filter(|&i| i % 13 != 0 && i % 2 == 0).collect();
@@ -3328,7 +3325,7 @@ fn dictionary_dynamic_filter_observes_tightening_during_snapshot() {
         generation: AtomicU64,
     }
 
-    impl DynamicColumnFilter for TightenDuringSnapshot {
+    impl DynamicFilter for TightenDuringSnapshot {
         fn generation(&self) -> u64 {
             let previous = self.generation.load(Ordering::SeqCst);
             let countdown = self.reads_until_tightening.load(Ordering::SeqCst);
@@ -3340,11 +3337,11 @@ fn dictionary_dynamic_filter_observes_tightening_during_snapshot() {
             previous
         }
 
-        fn current(&self) -> Option<ColumnPredicate> {
+        fn current(&self) -> Option<ColumnPred> {
             Some(if self.generation.load(Ordering::SeqCst) == 0 {
-                ColumnPredicate::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(2)]))
+                ColumnPred::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(2)]))
             } else {
-                ColumnPredicate::Eq(ScalarValue::Int32(2))
+                ColumnPred::Eq(ScalarValue::Int32(2))
             })
         }
     }
@@ -3374,9 +3371,9 @@ fn dictionary_dynamic_filter_observes_tightening_during_snapshot() {
             .with_fetch_policy(FetchPolicy::RowGroup)
             .with_filter_order(FilterOrder::Fixed)
             .with_pruning(pruning)
-            .with_filter(Filter::DynamicColumn {
+            .with_filter(Filter::Dynamic {
                 target: ColumnTarget::Name("k".into()),
-                source: Arc::clone(&source) as Arc<dyn DynamicColumnFilter>,
+                source: Arc::clone(&source) as Arc<dyn DynamicFilter>,
             })
             .build()
             .unwrap();
@@ -3432,16 +3429,16 @@ fn dynamic_filter_generation_bump_and_dictionary_budget_fail_open() {
     let bytes = write_parquet_rgs_with_props(&[batch], props);
     let meta = ReaderMetadata::open(&bytes, OpenConfig::default()).unwrap();
 
-    // A) DynamicColumnFilter uses the current predicate on each window.
-    let dyn_src = MutableDynamicFilter::new(Some(ColumnPredicate::Eq(ScalarValue::Int32(1))));
+    // A) DynamicFilter uses the current predicate on each window.
+    let dyn_src = MutableDynamicFilter::new(Some(ColumnPred::Eq(ScalarValue::Int32(1))));
     let mut dec = FileDecoderBuilder::new(meta.clone())
         .with_projection(Projection::All)
         .with_batch_size(32)
         .with_window_bytes(512)
         .with_pruning(PruningOptions::DECODE_ONLY)
-        .with_filter(Filter::DynamicColumn {
+        .with_filter(Filter::Dynamic {
             target: ColumnTarget::Name("k".into()),
-            source: Arc::clone(&dyn_src) as Arc<dyn DynamicColumnFilter>,
+            source: Arc::clone(&dyn_src) as Arc<dyn DynamicFilter>,
         })
         .build()
         .unwrap();
@@ -3458,31 +3455,31 @@ fn dynamic_filter_generation_bump_and_dictionary_budget_fail_open() {
     assert!(k0.values().iter().all(|&v| v == 1));
 
     // Bump generation 0 -> 1 to `k == 2`: the next window uses the new input.
-    dyn_src.set(Some(ColumnPredicate::Eq(ScalarValue::Int32(2))));
+    dyn_src.set(Some(ColumnPred::Eq(ScalarValue::Int32(2))));
     let b1 = rg.next().unwrap().unwrap();
     let k1 = b1.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
     assert!(!k1.is_empty());
     assert!(k1.values().iter().all(|&v| v == 2));
 
     // Bump generation 1 -> 2 to `k == 999` (0 matches): remaining pages yield 0 rows.
-    dyn_src.set(Some(ColumnPredicate::Eq(ScalarValue::Int32(999))));
+    dyn_src.set(Some(ColumnPred::Eq(ScalarValue::Int32(999))));
     let rem_rows: usize = rg.map(|b| b.unwrap().num_rows()).sum();
     assert_eq!(rem_rows, 0);
 
     // B) DictionaryMemoryBudget fail-open when prefetch_bytes == 0: falls back
     //    to row-level evaluation and matches reference_eval.
     struct CountingIntEval(Arc<AtomicU64>);
-    impl ArrayEvaluator for CountingIntEval {
-        fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray> {
+    impl ArrayFilter for CountingIntEval {
+        fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
             self.0.fetch_add(1, Ordering::SeqCst);
             let ints = values.as_any().downcast_ref::<Int32Array>().unwrap();
             Ok((0..ints.len()).map(|i| Some(ints.value(i) == 3)).collect())
         }
     }
     let calls = Arc::new(AtomicU64::new(0));
-    let filter = Filter::ColumnEval {
+    let filter = Filter::Column {
         target: ColumnTarget::Name("k".into()),
-        evaluator: Arc::new(CountingIntEval(Arc::clone(&calls))),
+        filter: Arc::new(CountingIntEval(Arc::clone(&calls))),
     };
     let expected = evaluate_file(
         &bytes,
@@ -3551,13 +3548,10 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
 
     let req_clean_meta = ReaderMetadata::open(&req_clean, OpenConfig::default()).unwrap();
     let req_corrupt_meta = ReaderMetadata::open(&req_corrupt, OpenConfig::default()).unwrap();
-    for (pred, expect_rows) in [
-        (ColumnPredicate::IsNull, 0usize),
-        (ColumnPredicate::IsNotNull, n),
-    ] {
-        let filter = Filter::Column {
+    for (pred, expect_rows) in [(ColumnPred::IsNull, 0usize), (ColumnPred::IsNotNull, n)] {
+        let filter = Filter::Pred {
             target: ColumnTarget::Name("req_col".into()),
-            predicate: pred.clone(),
+            pred: pred.clone(),
             null_allowed: false,
         };
         let expected = evaluate_file(
@@ -3648,12 +3642,12 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
     let v2_clean_meta = ReaderMetadata::open(&v2_clean, OpenConfig::default()).unwrap();
     let v2_corrupt_meta = ReaderMetadata::open(&v2_corrupt, OpenConfig::default()).unwrap();
     for (label, pred) in [
-        ("v2_is_null", ColumnPredicate::IsNull),
-        ("v2_is_not_null", ColumnPredicate::IsNotNull),
+        ("v2_is_null", ColumnPred::IsNull),
+        ("v2_is_not_null", ColumnPred::IsNotNull),
     ] {
-        let filter = Filter::Column {
+        let filter = Filter::Pred {
             target: ColumnTarget::Name("opt_col".into()),
-            predicate: pred,
+            pred,
             null_allowed: false,
         };
         let expected = evaluate_file(
@@ -3729,14 +3723,14 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
     let v1_bytes = write_par1_rgs_with_props(&[v2_batch], v1_props);
     let v1_meta = ReaderMetadata::open(&v1_bytes, OpenConfig::default()).unwrap();
     for (label, pred) in [
-        ("v1_is_null", ColumnPredicate::IsNull),
-        ("v1_is_not_null", ColumnPredicate::IsNotNull),
+        ("v1_is_null", ColumnPred::IsNull),
+        ("v1_is_not_null", ColumnPred::IsNotNull),
     ] {
         let query = ReferenceQuery {
             projection: Projection::names(["payload"]),
-            filters: vec![Filter::Column {
+            filters: vec![Filter::Pred {
                 target: ColumnTarget::Name("opt_col".into()),
-                predicate: pred,
+                pred,
                 null_allowed: false,
             }],
             ..Default::default()

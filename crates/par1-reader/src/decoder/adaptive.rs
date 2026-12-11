@@ -20,8 +20,8 @@ const MIN_ADAPTIVE_SAMPLES: f64 = 64.0;
 /// - tier 1: dictionary-encoded single-column predicate
 /// - tier 2: fixed-width single-column predicate
 /// - tier 3: variable-width (`BYTE_ARRAY`) single-column predicate
-/// - tier 4: `Filter::Column` (`IrColumnEvaluator` callback)
-/// - tier 5: `Filter::Batch` (`IrBatchEvaluator` callback)
+/// - tier 4: `Filter::Column` (`ColumnFilter` callback)
+/// - tier 5: `Filter::Batch` (`BatchFilter` callback)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ColdFilterKey {
     pub(super) tier: u8,
@@ -177,7 +177,7 @@ impl FilterFeedback {
         self.rows_dropped =
             (self.rows_dropped * DECAY + metrics.rows_dropped() as f64).min(MAX_ACCUM);
         self.rows_scanned = (self.rows_scanned * DECAY + scanned).min(MAX_ACCUM);
-        self.run_nanos = (self.run_nanos * DECAY + metrics.eval_nanos as f64).min(MAX_ACCUM);
+        self.run_nanos = (self.run_nanos * DECAY + metrics.run_nanos as f64).min(MAX_ACCUM);
     }
 
     /// Returns whether this filter has accumulated enough input rows for

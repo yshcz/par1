@@ -108,7 +108,7 @@ fn strings(values: &[Option<&str>]) -> IrColumn {
 fn eval_dynamic_snapshot(
     column: &IrColumn,
     filter: &FilterProg,
-    pred: Option<&ColumnPredicate>,
+    pred: Option<&ColumnPred>,
 ) -> Result<Bitmap> {
     let Some(snapshot) = filter.compile_dynamic_snapshot(pred)? else {
         return Ok(bits(std::iter::repeat_n(true, column.len())));
@@ -145,7 +145,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
         &target,
         descr.column(0),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Int32(-1)),
+        &ColumnPred::Eq(ScalarValue::Int32(-1)),
         true,
     )
     .unwrap();
@@ -157,7 +157,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
         &target,
         descr.column(0),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Int32(-1)),
+        &ColumnPred::Eq(ScalarValue::Int32(-1)),
         false,
     )
     .unwrap();
@@ -179,14 +179,14 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     let cfs = FilterPlan::compile(
         &ctx,
         &[
-            Filter::Column {
+            Filter::Pred {
                 target: ColumnTarget::Name("u".into()),
-                predicate: ColumnPredicate::IsNull,
+                pred: ColumnPred::IsNull,
                 null_allowed: false,
             },
-            Filter::Column {
+            Filter::Pred {
                 target: ColumnTarget::Name("u".into()),
-                predicate: ColumnPredicate::Eq(ScalarValue::Int32(7)),
+                pred: ColumnPred::Eq(ScalarValue::Int32(7)),
                 null_allowed: true,
             },
         ],
@@ -202,14 +202,14 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     let cfs_contra = FilterPlan::compile(
         &ctx,
         &[
-            Filter::Column {
+            Filter::Pred {
                 target: ColumnTarget::Name("u".into()),
-                predicate: ColumnPredicate::IsNull,
+                pred: ColumnPred::IsNull,
                 null_allowed: false,
             },
-            Filter::Column {
+            Filter::Pred {
                 target: ColumnTarget::Name("u".into()),
-                predicate: ColumnPredicate::Eq(ScalarValue::Int32(7)),
+                pred: ColumnPred::Eq(ScalarValue::Int32(7)),
                 null_allowed: false,
             },
         ],
@@ -226,7 +226,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
         &target,
         descr.column(0),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Int32(7)),
+        &ColumnPred::Eq(ScalarValue::Int32(7)),
         false,
     )
     .unwrap();
@@ -293,38 +293,35 @@ fn float_sql_semantics_f16_f32_f64() {
         C::Float64,
     );
 
-    let eval64 = |pred: ColumnPredicate, null_allowed: bool| {
+    let eval64 = |pred: ColumnPred, null_allowed: bool| {
         let c = compile_pred(&t64, descr.column(2), false, &pred, null_allowed).unwrap();
         bools(&filter_column(&arr64, None, &c).unwrap())
     };
 
     assert_eq!(
-        eval64(ColumnPredicate::Eq(ScalarValue::Float64(0.0)), false),
+        eval64(ColumnPred::Eq(ScalarValue::Float64(0.0)), false),
         vec![true, true, false, false, false]
     );
     assert_eq!(
-        eval64(ColumnPredicate::Eq(ScalarValue::Float64(f64::NAN)), false),
+        eval64(ColumnPred::Eq(ScalarValue::Float64(f64::NAN)), false),
         vec![false, false, false, false, false]
     );
     assert_eq!(
-        eval64(ColumnPredicate::Eq(ScalarValue::Float64(f64::NAN)), true),
+        eval64(ColumnPred::Eq(ScalarValue::Float64(f64::NAN)), true),
         vec![false, false, false, false, true]
     );
     assert_eq!(
-        eval64(ColumnPredicate::NotEq(ScalarValue::Float64(5.0)), false),
+        eval64(ColumnPred::NotEq(ScalarValue::Float64(5.0)), false),
         vec![true, true, true, false, false]
     );
     assert_eq!(
-        eval64(
-            ColumnPredicate::NotEq(ScalarValue::Float64(f64::NAN)),
-            false
-        ),
+        eval64(ColumnPred::NotEq(ScalarValue::Float64(f64::NAN)), false),
         vec![true, true, true, true, false]
     );
     // Unbounded Range still rejects NaN!
     assert_eq!(
         eval64(
-            ColumnPredicate::Range {
+            ColumnPred::Range {
                 lower: None,
                 upper: None,
             },
@@ -334,7 +331,7 @@ fn float_sql_semantics_f16_f32_f64() {
     );
     assert_eq!(
         eval64(
-            ColumnPredicate::In(Arc::from([
+            ColumnPred::In(Arc::from([
                 ScalarValue::Float64(f64::NAN),
                 ScalarValue::Float64(0.0),
             ])),
@@ -344,7 +341,7 @@ fn float_sql_semantics_f16_f32_f64() {
     );
     assert_eq!(
         eval64(
-            ColumnPredicate::NotIn(Arc::from([
+            ColumnPred::NotIn(Arc::from([
                 ScalarValue::Float64(f64::NAN),
                 ScalarValue::Float64(0.0),
             ])),
@@ -353,11 +350,11 @@ fn float_sql_semantics_f16_f32_f64() {
         vec![false, false, true, true, false]
     );
     assert_eq!(
-        eval64(ColumnPredicate::IsNull, false),
+        eval64(ColumnPred::IsNull, false),
         vec![false, false, false, false, true]
     );
     assert_eq!(
-        eval64(ColumnPredicate::IsNotNull, false),
+        eval64(ColumnPred::IsNotNull, false),
         vec![true, true, true, true, false]
     );
 
@@ -367,7 +364,7 @@ fn float_sql_semantics_f16_f32_f64() {
         &t32,
         descr.column(1),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Float64(1.000_000_000_1)),
+        &ColumnPred::Eq(ScalarValue::Float64(1.000_000_000_1)),
         true,
     )
     .unwrap();
@@ -379,7 +376,7 @@ fn float_sql_semantics_f16_f32_f64() {
         &t16,
         descr.column(0),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Float32(1.0001_f32)),
+        &ColumnPred::Eq(ScalarValue::Float32(1.0001_f32)),
         false,
     )
     .unwrap();
@@ -389,7 +386,7 @@ fn float_sql_semantics_f16_f32_f64() {
         &t16,
         descr.column(0),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Float32(1.0001_f32)),
+        &ColumnPred::Eq(ScalarValue::Float32(1.0001_f32)),
         true,
     )
     .unwrap();
@@ -421,7 +418,7 @@ fn float_sql_semantics_f16_f32_f64() {
     ];
 
     for &(lo, hi) in probe_bounds {
-        let pred = ColumnPredicate::Range {
+        let pred = ColumnPred::Range {
             lower: lo.map(|(v, inc)| (ScalarValue::Float64(v), inc)),
             upper: hi.map(|(v, inc)| (ScalarValue::Float64(v), inc)),
         };
@@ -481,7 +478,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         &t_strict,
         descr.column(0),
         false,
-        &ColumnPredicate::Range {
+        &ColumnPred::Range {
             lower: None,
             upper: Some((
                 ScalarValue::Bytes(Bytes::from_static("\u{10000}".as_bytes())),
@@ -504,7 +501,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         &t_rep,
         descr.column(0),
         true,
-        &ColumnPredicate::Range {
+        &ColumnPred::Range {
             lower: None,
             upper: Some((
                 ScalarValue::Bytes(Bytes::from_static("\u{10000}".as_bytes())),
@@ -522,7 +519,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         &t_rep,
         descr.column(0),
         true,
-        &ColumnPredicate::StartsWith(Bytes::from_static(b"abc")),
+        &ColumnPred::StartsWith(Bytes::from_static(b"abc")),
         false,
     )
     .unwrap();
@@ -534,7 +531,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         &t_rep,
         descr.column(0),
         true,
-        &ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(
+        &ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(
             "\u{FFFD}".as_bytes(),
         ))),
         false,
@@ -550,7 +547,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         &t_rep,
         descr.column(0),
         true,
-        &ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"abc"))),
+        &ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"abc"))),
         false,
     )
     .unwrap();
@@ -646,7 +643,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         &t_ba,
         descr.column(0),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::new())),
+        &ColumnPred::Eq(ScalarValue::Bytes(Bytes::new())),
         false,
     )
     .unwrap();
@@ -665,7 +662,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         &t_ba,
         descr.column(0),
         false,
-        &ColumnPredicate::Range {
+        &ColumnPred::Range {
             lower: Some((ScalarValue::Bytes(Bytes::from_static(&[0x80])), true)),
             upper: Some((ScalarValue::Bytes(Bytes::from_static(&[0x00, 0x80])), false)),
         },
@@ -687,7 +684,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         &t_flba,
         descr.column(1),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::copy_from_slice(
+        &ColumnPred::Eq(ScalarValue::Bytes(Bytes::copy_from_slice(
             &huge.to_be_bytes(),
         ))),
         false,
@@ -706,7 +703,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         &t_32,
         descr.column(2),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::new())),
+        &ColumnPred::Eq(ScalarValue::Bytes(Bytes::new())),
         false,
     )
     .unwrap();
@@ -721,7 +718,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         &t_64,
         descr.column(3),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Int128(-1)),
+        &ColumnPred::Eq(ScalarValue::Int128(-1)),
         false,
     )
     .unwrap();
@@ -792,7 +789,7 @@ fn date64_from_int32_days_and_int64_ms() {
         &t_days,
         descr.column(0),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Int64(-1)),
+        &ColumnPred::Eq(ScalarValue::Int64(-1)),
         true,
     )
     .unwrap();
@@ -807,7 +804,7 @@ fn date64_from_int32_days_and_int64_ms() {
         &t_days,
         descr.column(0),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Int64(-MS_PER_DAY_I64)),
+        &ColumnPred::Eq(ScalarValue::Int64(-MS_PER_DAY_I64)),
         false,
     )
     .unwrap();
@@ -823,7 +820,7 @@ fn date64_from_int32_days_and_int64_ms() {
         &t_days,
         descr.column(0),
         false,
-        &ColumnPredicate::Range {
+        &ColumnPred::Range {
             lower: Some((ScalarValue::Int64(-MS_PER_DAY_I64 - 1), true)),
             upper: Some((ScalarValue::Int64(-1), true)),
         },
@@ -841,7 +838,7 @@ fn date64_from_int32_days_and_int64_ms() {
         &t_days,
         descr.column(0),
         false,
-        &ColumnPredicate::Range {
+        &ColumnPred::Range {
             lower: Some((ScalarValue::Int64(-MS_PER_DAY_I64), false)),
             upper: Some((ScalarValue::Int64(MS_PER_DAY_I64), false)),
         },
@@ -859,7 +856,7 @@ fn date64_from_int32_days_and_int64_ms() {
         &t_days,
         descr.column(0),
         false,
-        &ColumnPredicate::Range {
+        &ColumnPred::Range {
             lower: Some((ScalarValue::Int64(1), false)),
             upper: Some((ScalarValue::Int64(MS_PER_DAY_I64 - 1), false)),
         },
@@ -873,7 +870,7 @@ fn date64_from_int32_days_and_int64_ms() {
         &t_days,
         descr.column(0),
         false,
-        &ColumnPredicate::Range {
+        &ColumnPred::Range {
             lower: Some((ScalarValue::Int64(-MS_PER_DAY_I64 - 1), true)),
             upper: Some((ScalarValue::Int64(1), false)),
         },
@@ -898,7 +895,7 @@ fn date64_from_int32_days_and_int64_ms() {
         &t_i64,
         descr.column(1),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Int64(-1)),
+        &ColumnPred::Eq(ScalarValue::Int64(-1)),
         false,
     )
     .unwrap();
@@ -966,7 +963,7 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
         &t_b,
         descr.column(0),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Bool(true)),
+        &ColumnPred::Eq(ScalarValue::Bool(true)),
         false,
     )
     .unwrap();
@@ -981,7 +978,7 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
         &t_96,
         descr.column(1),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Int64(100)),
+        &ColumnPred::Eq(ScalarValue::Int64(100)),
         false,
     )
     .unwrap();
@@ -993,7 +990,7 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
         &t_geo,
         descr.column(2),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"\x01\x02"))),
+        &ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"\x01\x02"))),
         false,
     )
     .unwrap();
@@ -1055,15 +1052,14 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
         &t,
         descr.column(0),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Int32(0)),
+        &ColumnPred::Eq(ScalarValue::Int32(0)),
         false,
     )
     .unwrap();
     assert_eq!(bools(&leaf.filter(&eq0).unwrap()), vec![true, false, false]);
 
     // s.x IS NULL -> row 1 is TRUE!
-    let is_null =
-        compile_pred(&t, descr.column(0), false, &ColumnPredicate::IsNull, false).unwrap();
+    let is_null = compile_pred(&t, descr.column(0), false, &ColumnPred::IsNull, false).unwrap();
     assert_eq!(
         bools(&leaf.filter(&is_null).unwrap()),
         vec![false, true, false]
@@ -1127,19 +1123,19 @@ fn repeated_leaf_and_invalid_targets_rejected() {
 
     // All three single-column filter variants reject repeated leaves via FilterPlan::compile.
     for filter in [
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Leaf(0),
-            predicate: ColumnPredicate::IsNull,
+            pred: ColumnPred::IsNull,
             null_allowed: false,
         },
-        Filter::ColumnEval {
+        Filter::Column {
             target: ColumnTarget::Leaf(0),
-            evaluator: Arc::new(Mod2Eval {
+            filter: Arc::new(Mod2Eval {
                 allow_null: false,
                 wrong_len: false,
             }),
         },
-        Filter::DynamicColumn {
+        Filter::Dynamic {
             target: ColumnTarget::Leaf(0),
             source: Arc::new(StubDynamic {
                 gen_num: AtomicU64::new(0),
@@ -1167,14 +1163,14 @@ fn repeated_leaf_and_invalid_targets_rejected() {
         utf8_replace: false,
     };
     for bad_pred in [
-        ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"hi"))),
-        ColumnPredicate::StartsWith(Bytes::from_static(b"hi")),
+        ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"hi"))),
+        ColumnPred::StartsWith(Bytes::from_static(b"hi")),
     ] {
         let err = FilterPlan::compile(
             &i32_ctx,
-            &[Filter::Column {
+            &[Filter::Pred {
                 target: ColumnTarget::Name("n".into()),
-                predicate: bad_pred,
+                pred: bad_pred,
                 null_allowed: false,
             }],
             FilterOrder::Adaptive,
@@ -1203,8 +1199,8 @@ fn int32_pass(column: &IrColumn, passes: impl Fn(i32) -> bool) -> Result<Bitmap>
     })))
 }
 
-impl IrColumnEvaluator for Mod2Eval {
-    fn evaluate(&self, values: &IrColumn, ty: &DataType) -> Result<Bitmap> {
+impl ColumnFilter for Mod2Eval {
+    fn filter(&self, values: &IrColumn, ty: &DataType) -> Result<Bitmap> {
         assert_eq!(*ty, DataType::Int32);
         if self.wrong_len {
             return Ok(bits([true]));
@@ -1212,22 +1208,22 @@ impl IrColumnEvaluator for Mod2Eval {
         int32_pass(values, |value| value != 99 && value % 2 == 0)
     }
 
-    fn null_matches(&self) -> bool {
+    fn passes_null(&self) -> bool {
         self.allow_null
     }
 }
 
 struct StubDynamic {
     gen_num: AtomicU64,
-    pred: Option<ColumnPredicate>,
+    pred: Option<ColumnPred>,
 }
 
-impl DynamicColumnFilter for StubDynamic {
+impl DynamicFilter for StubDynamic {
     fn generation(&self) -> u64 {
         self.gen_num.load(Ordering::Relaxed)
     }
 
-    fn current(&self) -> Option<ColumnPredicate> {
+    fn current(&self) -> Option<ColumnPred> {
         self.pred.clone()
     }
 }
@@ -1280,7 +1276,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         &t_s,
         descr.column(1),
         false,
-        &ColumnPredicate::StartsWith(Bytes::from_static(b"al")),
+        &ColumnPred::StartsWith(Bytes::from_static(b"al")),
         false,
     )
     .unwrap();
@@ -1301,14 +1297,8 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         bools(&filter_column(&dict_arr, Some(ancestor.mask()), &pred_sw).unwrap()),
         vec![true, false, false, false, false]
     );
-    let pred_is_null = compile_pred(
-        &t_s,
-        descr.column(1),
-        false,
-        &ColumnPredicate::IsNull,
-        false,
-    )
-    .unwrap();
+    let pred_is_null =
+        compile_pred(&t_s, descr.column(1), false, &ColumnPred::IsNull, false).unwrap();
     assert_eq!(
         bools(&filter_column(&dict_arr, Some(ancestor.mask()), &pred_is_null).unwrap()),
         vec![false, false, true, true, true]
@@ -1371,27 +1361,27 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     // FilterOrder::Fixed MUST preserve Filter::Batch before Filter::Column and DynamicColumn!
     let dyn_source = Arc::new(StubDynamic {
         gen_num: AtomicU64::new(1),
-        pred: Some(ColumnPredicate::Eq(ScalarValue::Int32(2))),
+        pred: Some(ColumnPred::Eq(ScalarValue::Int32(2))),
     });
     let compiled = FilterPlan::compile(
         &ctx,
         &[
             Filter::Batch {
                 projection: Projection::names(["x"]),
-                evaluator: Arc::new(batch_ok),
+                filter: Arc::new(batch_ok),
+            },
+            Filter::Pred {
+                target: ColumnTarget::Name("x".into()),
+                pred: ColumnPred::IsNotNull,
+                null_allowed: false,
+            },
+            Filter::Dynamic {
+                target: ColumnTarget::Name("x".into()),
+                source: Arc::clone(&dyn_source) as Arc<dyn DynamicFilter>,
             },
             Filter::Column {
                 target: ColumnTarget::Name("x".into()),
-                predicate: ColumnPredicate::IsNotNull,
-                null_allowed: false,
-            },
-            Filter::DynamicColumn {
-                target: ColumnTarget::Name("x".into()),
-                source: Arc::clone(&dyn_source) as Arc<dyn DynamicColumnFilter>,
-            },
-            Filter::ColumnEval {
-                target: ColumnTarget::Name("x".into()),
-                evaluator: Arc::new(Mod2Eval {
+                filter: Arc::new(Mod2Eval {
                     allow_null: false,
                     wrong_len: false,
                 }),
@@ -1468,8 +1458,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     // Dynamic IsNull still passes NULLs!
     assert_eq!(
         bools(
-            &eval_dynamic_snapshot(&x, &compiled.filters()[2], Some(&ColumnPredicate::IsNull))
-                .unwrap()
+            &eval_dynamic_snapshot(&x, &compiled.filters()[2], Some(&ColumnPred::IsNull)).unwrap()
         ),
         vec![false, false, true, false]
     );
@@ -1555,11 +1544,11 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         utf8_replace: false,
     };
 
-    let cases: &[(&str, ColumnPredicate)] = &[
+    let cases: &[(&str, ColumnPred)] = &[
         // Bool: exclusive `> true` lower is empty, mismatched upper must still fail.
         (
             "b",
-            ColumnPredicate::Range {
+            ColumnPred::Range {
                 lower: Some((ScalarValue::Bool(true), false)),
                 upper: Some((ScalarValue::Int32(1), true)),
             },
@@ -1567,7 +1556,7 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         // UInt8: exclusive `> 255` lower is empty, mismatched upper must still fail.
         (
             "u",
-            ColumnPredicate::Range {
+            ColumnPred::Range {
                 lower: Some((ScalarValue::Int32(255), false)),
                 upper: Some((ScalarValue::Bool(true), true)),
             },
@@ -1575,14 +1564,14 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         // Float16: NaN and `> +inf` lowers must still validate mismatched upper.
         (
             "f16",
-            ColumnPredicate::Range {
+            ColumnPred::Range {
                 lower: Some((ScalarValue::Float32(f32::NAN), true)),
                 upper: Some((ScalarValue::Bytes(Bytes::from_static(b"bad")), true)),
             },
         ),
         (
             "f16",
-            ColumnPredicate::Range {
+            ColumnPred::Range {
                 lower: Some((ScalarValue::Float64(f64::INFINITY), false)),
                 upper: Some((ScalarValue::Bool(false), true)),
             },
@@ -1590,7 +1579,7 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         // Float32: NaN lower must still validate mismatched upper.
         (
             "f32",
-            ColumnPredicate::Range {
+            ColumnPred::Range {
                 lower: Some((ScalarValue::Float32(f32::NAN), true)),
                 upper: Some((ScalarValue::Bool(true), true)),
             },
@@ -1598,14 +1587,14 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         // Float64: NaN and `> +inf` lowers must still validate mismatched upper.
         (
             "f64",
-            ColumnPredicate::Range {
+            ColumnPred::Range {
                 lower: Some((ScalarValue::Float64(f64::NAN), true)),
                 upper: Some((ScalarValue::Bytes(Bytes::from_static(b"bad")), true)),
             },
         ),
         (
             "f64",
-            ColumnPredicate::Range {
+            ColumnPred::Range {
                 lower: Some((ScalarValue::Float64(f64::INFINITY), false)),
                 upper: Some((ScalarValue::Int32(0), true)),
             },
@@ -1613,7 +1602,7 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         // Decimal: out-of-range lower (> i128::MAX) must still validate mismatched upper.
         (
             "d",
-            ColumnPredicate::Range {
+            ColumnPred::Range {
                 lower: Some((ScalarValue::Bytes(Bytes::from(vec![0x01; 33])), true)),
                 upper: Some((ScalarValue::Bool(true), true)),
             },
@@ -1635,7 +1624,7 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         &t_i,
         descr.column(t_i.leaf),
         false,
-        &ColumnPredicate::Eq(ScalarValue::Int32(10)),
+        &ColumnPred::Eq(ScalarValue::Int32(10)),
         false,
     )
     .unwrap();
@@ -1643,7 +1632,7 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         &t_i,
         descr.column(t_i.leaf),
         false,
-        &ColumnPredicate::Range {
+        &ColumnPred::Range {
             lower: Some((ScalarValue::Int32(0), true)),
             upper: Some((ScalarValue::Int32(20), true)),
         },
@@ -1711,7 +1700,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         &t_s,
         descr.column(t_s.leaf),
         false,
-        &ColumnPredicate::Contains(Bytes::new()),
+        &ColumnPred::Contains(Bytes::new()),
         false,
     )
     .unwrap();
@@ -1721,7 +1710,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         &t_s,
         descr.column(t_s.leaf),
         false,
-        &ColumnPredicate::NotContains(Bytes::new()),
+        &ColumnPred::NotContains(Bytes::new()),
         true,
     )
     .unwrap();
@@ -1732,7 +1721,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         &t_s,
         descr.column(t_s.leaf),
         false,
-        &ColumnPredicate::Like {
+        &ColumnPred::Like {
             pattern: Bytes::from_static(b"%google%"),
             escape: Some(b'\\'),
             negated: false,
@@ -1751,7 +1740,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         &t_s,
         descr.column(t_s.leaf),
         false,
-        &ColumnPredicate::Like {
+        &ColumnPred::Like {
             pattern: Bytes::from_static(b"%google%"),
             escape: Some(b'\\'),
             negated: true,
@@ -1770,7 +1759,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         &t_s,
         descr.column(t_s.leaf),
         false,
-        &ColumnPredicate::Like {
+        &ColumnPred::Like {
             pattern: Bytes::from_static(b"abc%"),
             escape: Some(b'\\'),
             negated: false,
@@ -1789,7 +1778,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         &t_s,
         descr.column(t_s.leaf),
         false,
-        &ColumnPredicate::Like {
+        &ColumnPred::Like {
             pattern: Bytes::from_static(b"exact"),
             escape: Some(b'\\'),
             negated: false,
@@ -1809,7 +1798,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         &t_fx,
         descr.column(t_fx.leaf),
         false,
-        &ColumnPredicate::Contains(Bytes::from_static(b"12345")),
+        &ColumnPred::Contains(Bytes::from_static(b"12345")),
         false,
     )
     .unwrap();
@@ -1819,7 +1808,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         &t_fx,
         descr.column(t_fx.leaf),
         false,
-        &ColumnPredicate::NotContains(Bytes::from_static(b"12345")),
+        &ColumnPred::NotContains(Bytes::from_static(b"12345")),
         false,
     )
     .unwrap();
@@ -1831,7 +1820,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
             &t_b,
             descr.column(t_b.leaf),
             false,
-            &ColumnPredicate::Like {
+            &ColumnPred::Like {
                 pattern: Bytes::from_static(b"%\xff_%"),
                 escape: None,
                 negated: false,
@@ -1845,7 +1834,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
             &t_s,
             descr.column(t_s.leaf),
             false,
-            &ColumnPredicate::Like {
+            &ColumnPred::Like {
                 pattern: Bytes::from_static(b"%\xff%"),
                 escape: Some(b'\\'),
                 negated: false,
@@ -1857,9 +1846,9 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
 
     // Non-bytes columns reject Contains / NotContains / Like.
     for pred in [
-        ColumnPredicate::Contains(Bytes::from_static(b"a")),
-        ColumnPredicate::NotContains(Bytes::from_static(b"a")),
-        ColumnPredicate::Like {
+        ColumnPred::Contains(Bytes::from_static(b"a")),
+        ColumnPred::NotContains(Bytes::from_static(b"a")),
+        ColumnPred::Like {
             pattern: Bytes::from_static(b"%a%"),
             escape: Some(b'\\'),
             negated: false,
@@ -1877,7 +1866,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
             &t_fx,
             descr.column(t_fx.leaf),
             false,
-            &ColumnPredicate::Like {
+            &ColumnPred::Like {
                 pattern: Bytes::from_static(pattern),
                 escape,
                 negated,

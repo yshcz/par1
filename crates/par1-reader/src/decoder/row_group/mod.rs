@@ -98,9 +98,9 @@ pub struct RowGroupDecoder {
     /// Per-filter scanned row counts aligned with `filter_metrics`.
     filter_eval_rows: Vec<u64>,
     /// Intra-RG cumulative adaptive stats per filter (not reset on hand-off;
-    /// reset per filter when a `DynamicColumnFilter` generation changes).
+    /// reset per filter when a `DynamicFilter` generation changes).
     rg_adaptive_stats: Vec<FilterFeedback>,
-    /// Last observed `DynamicColumnFilter::generation()` per filter index.
+    /// Last observed `DynamicFilter::generation()` per filter index.
     dynamic_generations: Vec<Option<u64>>,
     /// Number of filtered windows processed in this row group (controls
     /// periodic reordering cadence under [`FilterOrder::Adaptive`]).

@@ -13,7 +13,7 @@ use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls, Mask};
 use par1_kernel::filter::{MatchPrimitive, PrimPred};
 
 use super::compile::{BytesPred, CompiledPred, FloatPred, MS_PER_DAY_I64, OrdPred, TypedPred};
-use super::{IrBatchEvaluator, IrColumnEvaluator};
+use super::{BatchFilter, ColumnFilter};
 use crate::metadata::value_types::F16;
 
 /// A struct leaf window. The leaf's own offset and validity remain independent
@@ -101,7 +101,7 @@ impl LeafWindow<'_> {
     }
 }
 
-/// Runs a [`IrColumnEvaluator`] hook over `start..start + len`, applying `ancestor`
+/// Runs a [`ColumnFilter`] hook over `start..start + len`, applying `ancestor`
 /// struct-null validity in window coordinates. A proper slice or an ancestor
 /// mask with nulls requires shared backing so the hook receives a shallow
 /// column with its own window and validity without mutating the decoder's copy.
@@ -111,7 +111,7 @@ pub(crate) fn run_column_filter(
     start: usize,
     len: usize,
     ancestor: Option<Mask<'_>>,
-    filter: &dyn IrColumnEvaluator,
+    filter: &dyn ColumnFilter,
 ) -> Result<Bitmap> {
     let own = validity(column, start, len)?;
     if ancestor.is_some_and(|v| v.len() != len) {
@@ -133,9 +133,9 @@ pub(crate) fn run_column_filter(
     } else {
         None
     };
-    let pass = filter.evaluate(effective.as_ref().unwrap_or(column), data_type)?;
+    let pass = filter.filter(effective.as_ref().unwrap_or(column), data_type)?;
     check_mask_len(&pass, len)?;
-    let fill = if filter.null_matches() { u64::MAX } else { 0 };
+    let fill = if filter.passes_null() { u64::MAX } else { 0 };
     if matches!(column.data(), C::Dictionary { .. }) {
         let is_null = eval_predicate(column, start, len, ancestor, &TypedPred::IsNull, false)?;
         if is_null.count_set() == 0 {
@@ -204,8 +204,8 @@ fn apply_ancestor(column: IrColumn, ancestor: Mask<'_>) -> Result<IrColumn> {
     )?)
 }
 
-pub(crate) fn run_batch_filter(batch: &IrBatch, filter: &dyn IrBatchEvaluator) -> Result<Bitmap> {
-    let pass = filter.evaluate(batch)?;
+pub(crate) fn run_batch_filter(batch: &IrBatch, filter: &dyn BatchFilter) -> Result<Bitmap> {
+    let pass = filter.filter(batch)?;
     check_mask_len(&pass, batch.row_count())?;
     Ok(pass)
 }
@@ -1369,15 +1369,15 @@ mod tests {
     #[test]
     fn callback_masks_check_length_and_override_logical_nulls() {
         struct Select;
-        impl IrColumnEvaluator for Select {
-            fn evaluate(&self, values: &IrColumn, dtype: &DataType) -> Result<Bitmap> {
+        impl ColumnFilter for Select {
+            fn filter(&self, values: &IrColumn, dtype: &DataType) -> Result<Bitmap> {
                 assert_eq!(*dtype, DataType::Date64);
                 assert_eq!(values.nulls().unwrap().null_count(), 1);
                 bits([true, false, false, true])
                     .slice(1, 2)
                     .map_err(Into::into)
             }
-            fn null_matches(&self) -> bool {
+            fn passes_null(&self) -> bool {
                 true
             }
         }

@@ -9,31 +9,31 @@ use arrow_schema::{DataType, Field, FieldRef};
 use par1_ir::schema::{DataType as IrType, Field as IrField};
 
 use super::{
-    ColumnPredicate, ColumnTarget, DynamicColumnFilter, Projection, Result, RowSelector, eval,
+    ColumnPred, ColumnTarget, DynamicFilter, Projection, Result, RowSelector, filter_adapter,
 };
 
-/// An opaque predicate over an Arrow column or its dictionary values.
-pub trait ArrayEvaluator: Send + Sync {
+/// An opaque filter hook over an Arrow column or its dictionary values.
+pub trait ArrayFilter: Send + Sync {
     /// Returns one bit per input row; a NULL mask entry does not pass.
-    fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray>;
+    fn filter(&self, values: &dyn Array) -> Result<BooleanArray>;
 
-    /// Whether a NULL input value passes. Defaults to false.
-    fn null_matches(&self) -> bool {
+    /// Whether a NULL input value passes. Defaults to `false`.
+    fn passes_null(&self) -> bool {
         false
     }
 }
 
-/// An opaque predicate over projected Arrow columns in schema order.
-pub trait BatchEvaluator: Send + Sync {
+/// An opaque filter hook over projected Arrow columns in schema order.
+pub trait BatchFilter: Send + Sync {
     /// Returns one bit per input row; a NULL mask entry does not pass.
-    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray>;
+    fn filter(&self, batch: &RecordBatch) -> Result<BooleanArray>;
 }
 
-impl<F> BatchEvaluator for F
+impl<F> BatchFilter for F
 where
     F: Fn(&RecordBatch) -> Result<BooleanArray> + Send + Sync,
 {
-    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray> {
+    fn filter(&self, batch: &RecordBatch) -> Result<BooleanArray> {
         self(batch)
     }
 }
@@ -41,7 +41,7 @@ where
 /// An Arrow caller's filter. A row must pass all registered filters.
 ///
 /// Register it with [`FileDecoderBuilder::with_filter`](super::FileDecoderBuilder::with_filter).
-/// The callbacks are not available through a native filter:
+/// The hooks are not available through a native filter:
 ///
 /// ```compile_fail
 /// fn convert(filter: par1_arrow::reader::Filter) -> par1_reader::Filter {
@@ -52,62 +52,59 @@ where
 #[non_exhaustive]
 pub enum Filter {
     /// A structured predicate on one column.
-    Column {
+    Pred {
         /// The column.
         target: ColumnTarget,
         /// The predicate.
-        predicate: ColumnPredicate,
+        pred: ColumnPred,
         /// Whether NULL values also pass.
         null_allowed: bool,
     },
-    /// An opaque predicate on one column.
-    ColumnEval {
-        /// The column.
-        target: ColumnTarget,
-        /// The predicate.
-        evaluator: Arc<dyn ArrayEvaluator>,
-    },
     /// A predicate on one column that can tighten during the read.
-    DynamicColumn {
+    Dynamic {
         /// The column.
         target: ColumnTarget,
         /// The predicate source.
-        source: Arc<dyn DynamicColumnFilter>,
+        source: Arc<dyn DynamicFilter>,
     },
-    /// An opaque predicate over a projection.
+    /// An opaque filter hook on one column.
+    Column {
+        /// The column.
+        target: ColumnTarget,
+        /// The filter hook.
+        filter: Arc<dyn ArrayFilter>,
+    },
+    /// An opaque filter hook over a projection.
     Batch {
-        /// The columns supplied to the evaluator.
+        /// The columns supplied to the hook.
         projection: Projection,
-        /// The predicate.
-        evaluator: Arc<dyn BatchEvaluator>,
+        /// The filter hook.
+        filter: Arc<dyn BatchFilter>,
     },
 }
 
 impl Filter {
-    // Keep native callbacks private: their input must come from the decoder.
+    // Keep native hooks private: their input must come from the decoder.
     pub(super) fn into_native(self) -> par1_reader::filter::Filter {
         use par1_reader::filter::Filter as Native;
         match self {
-            Filter::Column {
+            Filter::Pred {
                 target,
-                predicate,
+                pred,
                 null_allowed,
-            } => Native::Column {
+            } => Native::Pred {
                 target,
-                predicate,
+                pred,
                 null_allowed,
             },
-            Filter::ColumnEval { target, evaluator } => Native::ColumnEval {
+            Filter::Dynamic { target, source } => Native::Dynamic { target, source },
+            Filter::Column { target, filter } => Native::Column {
                 target,
-                evaluator: eval::column_evaluator(evaluator),
+                filter: filter_adapter::column_filter(filter),
             },
-            Filter::DynamicColumn { target, source } => Native::DynamicColumn { target, source },
-            Filter::Batch {
+            Filter::Batch { projection, filter } => Native::Batch {
                 projection,
-                evaluator,
-            } => Native::Batch {
-                projection,
-                evaluator: eval::batch_evaluator(evaluator),
+                filter: filter_adapter::batch_filter(filter),
             },
         }
     }
@@ -116,24 +113,24 @@ impl Filter {
 impl fmt::Debug for Filter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Column {
+            Self::Pred {
                 target,
-                predicate,
+                pred,
                 null_allowed,
             } => f
-                .debug_struct("Column")
+                .debug_struct("Pred")
                 .field("target", target)
-                .field("predicate", predicate)
+                .field("pred", pred)
                 .field("null_allowed", null_allowed)
                 .finish(),
-            Self::ColumnEval { target, .. } => f
-                .debug_struct("ColumnEval")
-                .field("target", target)
-                .finish_non_exhaustive(),
-            Self::DynamicColumn { target, source } => f
-                .debug_struct("DynamicColumn")
+            Self::Dynamic { target, source } => f
+                .debug_struct("Dynamic")
                 .field("target", target)
                 .field("generation", &source.generation())
+                .finish_non_exhaustive(),
+            Self::Column { target, .. } => f
+                .debug_struct("Column")
+                .field("target", target)
                 .finish_non_exhaustive(),
             Self::Batch { projection, .. } => f
                 .debug_struct("Batch")

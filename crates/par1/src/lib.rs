@@ -299,15 +299,15 @@ pub use writer::{
 // The reader.
 #[cfg(feature = "reader")]
 pub use reader::{
-    AsyncReadAt, BloomFilterLoader, ColumnPredicate, ColumnTarget, DecodeMetrics,
-    DynamicColumnFilter, FetchPolicy, FieldMatching, FileDecoder, FileDecoderBuilder, Filter,
-    FilterMetrics, FilterOrder, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,
-    IrBatchEvaluator, IrColumnEvaluator, LeafMapping, MemoryUsage, MetadataDecoder, OpenConfig,
-    PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetPageIndex, ParquetReader,
-    PhysicalRead, PhysicalReadId, PollDecode, Projection, PruningOptions, RangeKind, ReadAt,
-    ReaderMetadata, RequestId, RowGroupDecoder, RowGroupReport, RowGroupSpec, RowSelection,
-    RowSelector, ScalarValue, SchemaOptions, SkipReason, StatisticsConverter,
-    StatisticsTrustPolicy, Utf8Mode, VirtualColumn, check_bloom_filter,
+    AsyncReadAt, BatchFilter, BloomFilterLoader, ColumnFilter, ColumnPred, ColumnTarget,
+    DecodeMetrics, DynamicFilter, FetchPolicy, FieldMatching, FileDecoder, FileDecoderBuilder,
+    Filter, FilterMetrics, FilterOrder, IoBudget, IoFuture, IoHints, IoIntent, IoRequest,
+    IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder, OpenConfig, PageIndexLoader,
+    PageIndexPolicy, PageIndexProvider, ParquetPageIndex, ParquetReader, PhysicalRead,
+    PhysicalReadId, PollDecode, Projection, PruningOptions, RangeKind, ReadAt, ReaderMetadata,
+    RequestId, RowGroupDecoder, RowGroupReport, RowGroupSpec, RowSelection, RowSelector,
+    ScalarValue, SchemaOptions, SkipReason, StatisticsConverter, StatisticsTrustPolicy, Utf8Mode,
+    VirtualColumn, check_bloom_filter,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -509,9 +509,9 @@ mod reader_tests {
         let _: Option<IoFuture<u64>> = None;
 
         // Filters and pruning.
-        let _: Option<(ColumnTarget, ColumnPredicate, ScalarValue)> = None;
-        let _: Option<(&dyn IrColumnEvaluator, &dyn IrBatchEvaluator)> = None;
-        let _: Option<(&dyn DynamicColumnFilter, &dyn PageIndexProvider)> = None;
+        let _: Option<(ColumnTarget, ColumnPred, ScalarValue)> = None;
+        let _: Option<(&dyn ColumnFilter, &dyn BatchFilter)> = None;
+        let _: Option<(&dyn DynamicFilter, &dyn PageIndexProvider)> = None;
         type Targets<'a> = &'a [(usize, usize)];
         let _: fn(&ReaderMetadata, Targets, bool, bool) -> Result<PageIndexLoader> =
             PageIndexLoader::new;

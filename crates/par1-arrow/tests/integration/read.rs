@@ -807,9 +807,9 @@ fn settings_not_built_yet_are_nyi() {
 
     // Supported settings, including filters, partial row selections,
     // FilterFirst, and byte budgets, build.
-    let filter = Filter::Column {
+    let filter = Filter::Pred {
         target: ColumnTarget::Name("id".into()),
-        predicate: ColumnPredicate::IsNotNull,
+        pred: ColumnPred::IsNotNull,
         null_allowed: false,
     };
     let decoder = b()

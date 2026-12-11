@@ -25,7 +25,7 @@ macro_rules! same_traits {
 }
 
 macro_rules! check_module_paths {
-    ($column_evaluator:ident, $batch_evaluator:ident) => {{
+    ($column_filter:ident, $batch_filter:ident) => {{
     use reader::{decoder, filter, io, metadata, pruning, selection, settings};
     same_types!(reader, reader::reader; FileDecoderBuilder);
     let _: Option<reader::ParquetReader<File>> = None::<reader::reader::ParquetReader<File>>;
@@ -37,9 +37,9 @@ macro_rules! check_module_paths {
     let _: Option<reader::PollDecode<()>> = None::<decoder::PollDecode<()>>;
 
     same_types!(reader, filter;
-        ColumnPredicate, ColumnTarget, Filter, FilterOrder, ScalarValue,
+        ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue,
     );
-    same_traits!(reader, filter; $column_evaluator, $batch_evaluator, DynamicColumnFilter);
+    same_traits!(reader, filter; $column_filter, $batch_filter, DynamicFilter);
 
     same_types!(reader, io;
         IoBudget, IoHints, IoIntent, IoRequest, IoScheduler, PhysicalRead, PhysicalReadId,
@@ -72,13 +72,13 @@ macro_rules! check_module_paths {
 
 #[test]
 fn native_reader_module_paths() {
-    check_module_paths!(IrColumnEvaluator, IrBatchEvaluator);
+    check_module_paths!(ColumnFilter, BatchFilter);
 }
 
 #[test]
 fn reader_root_paths() {
     same_types!(par1, reader;
-        BloomFilterLoader, ColumnPredicate, ColumnTarget, DecodeMetrics, FetchPolicy, FieldMatching, FileDecoder,
+        BloomFilterLoader, ColumnPred, ColumnTarget, DecodeMetrics, FetchPolicy, FieldMatching, FileDecoder,
         FileDecoderBuilder, Filter, FilterMetrics, FilterOrder, IoBudget, IoHints, IoIntent,
         IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder, OpenConfig,
         PageIndexLoader, PageIndexPolicy, ParquetError, ParquetPageIndex, PhysicalRead,
@@ -87,7 +87,7 @@ fn reader_root_paths() {
         SchemaOptions, SkipReason, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
     );
     same_traits!(par1, reader;
-        AsyncReadAt, DynamicColumnFilter, IrColumnEvaluator, IrBatchEvaluator, PageIndexProvider, ReadAt,
+        AsyncReadAt, BatchFilter, ColumnFilter, DynamicFilter, PageIndexProvider, ReadAt,
     );
     let _: par1::Result<()> = reader::Result::Ok(());
     let _: Option<par1::IoFuture<u64>> = None::<reader::IoFuture<u64>>;
@@ -122,7 +122,7 @@ fn reader_arrow_signatures() {
     use arrow_schema::{FieldRef, SchemaRef};
     use par1::arrow::reader::{self, filter, metadata, pruning, selection};
 
-    check_module_paths!(ArrayEvaluator, BatchEvaluator);
+    check_module_paths!(ArrayFilter, BatchFilter);
     type Reader = reader::ParquetReader<File>;
     type DecodeBatch = reader::Result<reader::PollDecode<RecordBatch>>;
     type NextBatch = Option<reader::Result<RecordBatch>>;
@@ -137,10 +137,10 @@ fn reader_arrow_signatures() {
     let _: fn(BooleanBuffer) -> reader::RowSelection = selection::RowSelection::from_mask;
     let _: fn(&reader::RowSelection) -> BooleanBuffer = selection::RowSelection::to_mask;
 
-    type ArrayEval = fn(&dyn filter::ArrayEvaluator, &dyn Array) -> reader::Result<BooleanArray>;
-    type BatchEval = fn(&dyn filter::BatchEvaluator, &RecordBatch) -> reader::Result<BooleanArray>;
-    let _: ArrayEval = |eval, array| eval.evaluate(array);
-    let _: BatchEval = |eval, batch| eval.evaluate(batch);
+    type ArrayFn = fn(&dyn filter::ArrayFilter, &dyn Array) -> reader::Result<BooleanArray>;
+    type BatchFn = fn(&dyn filter::BatchFilter, &RecordBatch) -> reader::Result<BooleanArray>;
+    let _: ArrayFn = |f, array| f.filter(array);
+    let _: BatchFn = |f, batch| f.filter(batch);
 
     type Targets<'a> = &'a [(usize, usize)];
     let _: fn(

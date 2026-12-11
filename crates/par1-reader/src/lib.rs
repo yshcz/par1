@@ -73,8 +73,8 @@ pub use decoder::{
     RowGroupReport, SkipReason,
 };
 pub use filter::{
-    ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter, FilterOrder, IrBatchEvaluator,
-    IrColumnEvaluator, ScalarValue,
+    BatchFilter, ColumnFilter, ColumnPred, ColumnTarget, DynamicFilter, Filter, FilterOrder,
+    ScalarValue,
 };
 pub use io::{
     AsyncReadAt, IoBudget, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler, PhysicalRead,
@@ -120,9 +120,9 @@ const _: () = {
     send::<ReaderMetadata>();
     sync::<ReaderMetadata>();
     send_sync_static::<Filter>();
-    send_sync_static::<dyn IrColumnEvaluator>();
-    send_sync_static::<dyn IrBatchEvaluator>();
-    send_sync_static::<dyn DynamicColumnFilter>();
+    send_sync_static::<dyn ColumnFilter>();
+    send_sync_static::<dyn BatchFilter>();
+    send_sync_static::<dyn DynamicFilter>();
     send_sync_static::<dyn PageIndexProvider>();
     send_sync_static::<dyn ReadAt>();
     send_sync_static::<dyn AsyncReadAt>();

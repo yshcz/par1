@@ -583,7 +583,7 @@ impl FileDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::filter::{ColumnPredicate, ColumnTarget, Filter, ScalarValue};
+    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
     use crate::metadata::OpenConfig;
     use arrow_array::{Float32Array, Int32Array, RecordBatch, StructArray};
     use arrow_schema::{DataType as ArrowType, Field as ArrowField, Fields as ArrowFields, Schema};
@@ -622,25 +622,25 @@ mod tests {
         let meta = ReaderMetadata::open(&file, OpenConfig::default()).unwrap();
 
         let builder = FileDecoderBuilder::new(meta)
-            .with_filter(Filter::Column {
+            .with_filter(Filter::Pred {
                 target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
-                predicate: ColumnPredicate::Range {
+                pred: ColumnPred::Range {
                     lower: Some((ScalarValue::Float32(-10.0), true)),
                     upper: None,
                 },
                 null_allowed: false,
             })
-            .with_filter(Filter::Column {
+            .with_filter(Filter::Pred {
                 target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
-                predicate: ColumnPredicate::Range {
+                pred: ColumnPred::Range {
                     lower: None,
                     upper: Some((ScalarValue::Float32(30.0), true)),
                 },
                 null_allowed: false,
             })
-            .with_filter(Filter::Column {
+            .with_filter(Filter::Pred {
                 target: ColumnTarget::Path(vec!["bbox".into(), "ymin".into()]),
-                predicate: ColumnPredicate::Range {
+                pred: ColumnPred::Range {
                     lower: Some((ScalarValue::Float32(0.0), true)),
                     upper: None,
                 },

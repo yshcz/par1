@@ -9,8 +9,8 @@ use par1::ir::column::{ColumnData, Values};
 use par1::ir::schema::{DataType, Field, Schema};
 use par1::ir::{IrBatch, IrColumn};
 use par1::{
-    ColumnPredicate, ColumnTarget, FileDecoderBuilder, Filter, OpenConfig, ParquetWriter,
-    Projection, ReaderMetadata, Result, ScalarValue,
+    ColumnPred, ColumnTarget, FileDecoderBuilder, Filter, OpenConfig, ParquetWriter, Projection,
+    ReaderMetadata, Result, ScalarValue,
 };
 
 #[test]
@@ -41,9 +41,9 @@ fn native_facade_projects_and_filters() -> Result<()> {
     let metadata = ReaderMetadata::open(&file, OpenConfig::default())?;
     let mut reader = FileDecoderBuilder::new(metadata)
         .with_projection(Projection::names(["payload"]))
-        .with_filter(Filter::Column {
+        .with_filter(Filter::Pred {
             target: ColumnTarget::Name("id".into()),
-            predicate: ColumnPredicate::Eq(ScalarValue::Int32(1)),
+            pred: ColumnPred::Eq(ScalarValue::Int32(1)),
             null_allowed: false,
         })
         .build_reader(file)?;

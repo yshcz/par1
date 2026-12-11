@@ -1,18 +1,17 @@
-//! Pushdown row filter primitives, organized in three tiers by how early the
-//! reader can evaluate them.
+//! Pushdown row filters organized into three execution tiers:
 //!
-//! 1. **Structured single-column predicates** ([`ColumnPredicate`]) —
-//!    inspected for statistics, page-index, bloom-filter, and dictionary
-//!    pruning as well as decode-time filtering.
-//! 2. **Opaque single-column evaluators** ([`IrColumnEvaluator`]) — evaluated per
-//!    decoded column.
-//! 3. **Multi-column evaluators** ([`IrBatchEvaluator`]) — evaluated over
-//!    assembled batches.
+//! 1. **Structured single-column predicates** ([`ColumnPred`]) — inspected for
+//!    statistics, page-index, and bloom-filter pruning, cached per dictionary
+//!    page, and offloaded directly onto `PLAIN` and dictionary page buffers.
+//! 2. **Opaque single-column filters** ([`ColumnFilter`]) — run per column
+//!    (and cached over dictionary pages when the column is dictionary-encoded).
+//! 3. **Multi-column batch filters** ([`BatchFilter`]) — run over assembled
+//!    projected batches.
 //!
-//! [`DynamicColumnFilter`] adds single-column predicates that tighten during a
-//! read (for example, top-K or hash-join pushdown). Query engines translate
-//! their own expressions into these `Send + Sync` evaluators so one filter
-//! instance can be shared across [`RowGroupDecoder`](crate::RowGroupDecoder)s.
+//! [`DynamicFilter`] adds structured single-column predicates that tighten
+//! during a read (for example top-K bounds or hash-join semi-join keys). All
+//! filter types are `Send + Sync` so one filter set can be shared across
+//! [`RowGroupDecoder`](crate::RowGroupDecoder)s.
 
 pub(crate) mod compile;
 pub(crate) mod pattern;
@@ -31,7 +30,7 @@ use par1_ir::{Bitmap, IrBatch, IrColumn};
 
 use crate::settings::Projection;
 
-/// The leaf column a single-column filter applies to.
+/// Identifies the leaf column targeted by a single-column filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ColumnTarget {
@@ -48,11 +47,11 @@ pub enum ColumnTarget {
     FieldId(i32),
 }
 
-/// A literal in the domain of a column.
+/// A typed literal in the domain of a column.
 ///
-/// Floats compare as SQL does: `-0.0 == +0.0`, and NaN satisfies neither
-/// [`ColumnPredicate::Eq`] nor [`ColumnPredicate::Range`]. Decimals are
-/// their unscaled value: `Int32`, `Int64` or `Int128`, or big-endian
+/// Floats compare with SQL semantics: `-0.0 == +0.0`, and `NaN` satisfies
+/// neither [`ColumnPred::Eq`] nor [`ColumnPred::Range`]. Decimals carry their
+/// unscaled integer value (`Int32`, `Int64`, or `Int128`) or big-endian
 /// `Bytes`.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -73,50 +72,49 @@ pub enum ScalarValue {
     Bytes(Bytes),
 }
 
-/// A single-column predicate the reader understands, so that it can prune
-/// by statistics, page index and bloom filters, evaluate once per
-/// dictionary entry, and evaluate during the decode.
+/// A structured single-column predicate understood by the reader across every
+/// tier: metadata pruning (statistics, page index, bloom filters), dictionary
+/// mask caching, and raw-buffer page offload.
 ///
-/// A NULL value satisfies only [`Self::IsNull`] (see
-/// [`Filter::Column::null_allowed`](Filter::Column)).
+/// A NULL value satisfies only [`Self::IsNull`] unless `null_allowed` is set
+/// on [`Filter::Pred`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
-pub enum ColumnPredicate {
+pub enum ColumnPred {
     /// The value is NULL.
     IsNull,
     /// The value is not NULL.
     IsNotNull,
-    /// The value equals this.
+    /// The value equals this literal.
     Eq(ScalarValue),
-    /// The value differs from this.
+    /// The value differs from this literal.
     NotEq(ScalarValue),
-    /// The value lies between the bounds; `true` makes a bound inclusive.
+    /// The value lies between optional bounds; `true` makes a bound inclusive.
     Range {
-        /// The lower bound, if any.
+        /// Optional lower bound and inclusivity flag.
         lower: Option<(ScalarValue, bool)>,
-        /// The upper bound, if any.
+        /// Optional upper bound and inclusivity flag.
         upper: Option<(ScalarValue, bool)>,
     },
-    /// The value is one of these.
+    /// The value belongs to this set.
     In(Arc<[ScalarValue]>),
-    /// The value is none of these.
+    /// The value does not belong to this set.
     NotIn(Arc<[ScalarValue]>),
-    /// The bytes of the value start with these.
+    /// The byte representation starts with this prefix.
     StartsWith(Bytes),
-    /// The bytes of the value end with these.
+    /// The byte representation ends with this suffix.
     EndsWith(Bytes),
-    /// The bytes of the value contain this substring.
+    /// The byte representation contains this substring.
     Contains(Bytes),
-    /// The bytes of the value do not contain this substring.
+    /// The byte representation does not contain this substring.
     NotContains(Bytes),
-    /// The value matches (or, when `negated`, does not match) a SQL `LIKE`
-    /// pattern where `%` matches zero or more elements, `_` matches one
-    /// Unicode scalar value on UTF-8 columns or one byte on binary columns,
-    /// and an optional `escape` byte quotes the following element.
+    /// Matches (or, when `negated`, rejects) a SQL `LIKE` pattern where `%`
+    /// matches zero or more elements, `_` matches one Unicode scalar value on
+    /// UTF-8 columns or one byte on binary columns, and an optional `escape`
+    /// byte quotes the following element.
     ///
     /// UTF-8 columns require an ASCII `escape` byte (`< 0x80`); binary columns
-    /// accept any byte. A trailing `escape` byte at the end of `pattern`
-    /// matches itself literally.
+    /// accept any byte. A trailing `escape` byte matches itself literally.
     Like {
         /// Raw pattern bytes.
         pattern: Bytes,
@@ -127,119 +125,120 @@ pub enum ColumnPredicate {
     },
 }
 
-/// An opaque predicate on a native column. The type is the resolved field
-/// type, including logical metadata not carried by the buffers themselves.
-pub trait IrColumnEvaluator: Send + Sync {
-    /// Evaluates the predicate; the result has one pass bit per input row.
-    fn evaluate(&self, values: &IrColumn, data_type: &DataType) -> Result<Bitmap>;
+/// Opaque single-column filter hook over a native [`IrColumn`].
+///
+/// `data_type` supplies the resolved logical type not carried by raw buffers.
+pub trait ColumnFilter: Send + Sync {
+    /// Runs the filter and returns one pass bit per input row.
+    fn filter(&self, values: &IrColumn, data_type: &DataType) -> Result<Bitmap>;
 
-    /// Whether a logically null input row passes. Defaults to false.
-    fn null_matches(&self) -> bool {
+    /// Whether a logically NULL input row passes. Defaults to `false`.
+    fn passes_null(&self) -> bool {
         false
     }
 }
 
-impl<F> IrColumnEvaluator for F
+impl<F> ColumnFilter for F
 where
     F: Fn(&IrColumn, &DataType) -> Result<Bitmap> + Send + Sync,
 {
-    fn evaluate(&self, values: &IrColumn, data_type: &DataType) -> Result<Bitmap> {
+    fn filter(&self, values: &IrColumn, data_type: &DataType) -> Result<Bitmap> {
         self(values, data_type)
     }
 }
 
-/// An opaque predicate on a native batch of a filter's projected columns.
-pub trait IrBatchEvaluator: Send + Sync {
-    /// Evaluates the predicate; the result has one pass bit per input row.
-    fn evaluate(&self, batch: &IrBatch) -> Result<Bitmap>;
+/// Opaque multi-column filter hook over a projected native [`IrBatch`].
+pub trait BatchFilter: Send + Sync {
+    /// Runs the filter and returns one pass bit per input row.
+    fn filter(&self, batch: &IrBatch) -> Result<Bitmap>;
 }
 
-impl<F> IrBatchEvaluator for F
+impl<F> BatchFilter for F
 where
     F: Fn(&IrBatch) -> Result<Bitmap> + Send + Sync,
 {
-    fn evaluate(&self, batch: &IrBatch) -> Result<Bitmap> {
+    fn filter(&self, batch: &IrBatch) -> Result<Bitmap> {
         self(batch)
     }
 }
 
-/// A single-column predicate that may tighten during the read (a top-N
-/// bound, the keys of a hash join's build side).
+/// Single-column predicate source that may tighten monotonically during a read
+/// (for example top-N bounds or hash-join build keys).
 ///
-/// For metadata pruning to be sound, each snapshot from [`Self::current`]
-/// during a read must accept the same rows as, or a subset of, every earlier
-/// snapshot, including rows with null values. `None` accepts all rows.
+/// For metadata pruning to remain sound, each snapshot returned by
+/// [`Self::current`] must accept the same rows as, or a subset of, every
+/// earlier snapshot, including NULL rows. `None` accepts all rows.
 ///
-/// Residual evaluation may sample a fresh [`Self::current`] snapshot for each
-/// row window. Dyn-compatible.
-pub trait DynamicColumnFilter: Send + Sync {
-    /// A version that grows whenever the predicate changes.
+/// Row-window execution may sample a fresh [`Self::current`] snapshot at each
+/// window boundary. Dyn-compatible.
+pub trait DynamicFilter: Send + Sync {
+    /// Monotonically increasing version bumped whenever the predicate tightens.
     ///
-    /// Changes invalidate adaptive filter-ordering feedback. Separate calls to
-    /// [`Self::generation`] and [`Self::current`] are not an atomic snapshot.
+    /// A generation change invalidates adaptive ordering feedback. Calls to
+    /// [`Self::generation`] and [`Self::current`] need not be atomic together.
     fn generation(&self) -> u64;
 
-    /// The predicate as it is now; `None` lets every row pass.
-    fn current(&self) -> Option<ColumnPredicate>;
+    /// Current predicate snapshot, or `None` when every row passes.
+    fn current(&self) -> Option<ColumnPred>;
 }
 
-/// One filter of a read. A row must pass all registered filters.
+/// One conjunctive filter registered on a read; a row must pass all filters.
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum Filter {
-    /// A structured predicate eligible for reader pushdown.
-    Column {
-        /// The column.
+    /// Structured single-column predicate eligible for pruning and page offload.
+    Pred {
+        /// Target leaf column.
         target: ColumnTarget,
-        /// The predicate.
-        predicate: ColumnPredicate,
-        /// Whether nulls also pass.
+        /// Structured predicate.
+        pred: ColumnPred,
+        /// Whether logically NULL rows also pass.
         null_allowed: bool,
     },
-    /// An opaque native predicate on one column.
-    ColumnEval {
-        /// The column.
+    /// Dynamically tightening single-column predicate.
+    Dynamic {
+        /// Target leaf column.
         target: ColumnTarget,
-        /// The predicate.
-        evaluator: Arc<dyn IrColumnEvaluator>,
+        /// Dynamic predicate source.
+        source: Arc<dyn DynamicFilter>,
     },
-    /// A structured predicate that can tighten while reading.
-    DynamicColumn {
-        /// The column.
+    /// Opaque single-column filter hook.
+    Column {
+        /// Target leaf column.
         target: ColumnTarget,
-        /// The current predicate source.
-        source: Arc<dyn DynamicColumnFilter>,
+        /// Filter hook.
+        filter: Arc<dyn ColumnFilter>,
     },
-    /// An opaque native predicate over a projection.
+    /// Opaque multi-column filter hook over a projection.
     Batch {
-        /// The columns the evaluator sees.
+        /// Columns supplied to the hook.
         projection: Projection,
-        /// The predicate.
-        evaluator: Arc<dyn IrBatchEvaluator>,
+        /// Filter hook.
+        filter: Arc<dyn BatchFilter>,
     },
 }
 
 impl fmt::Debug for Filter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Column {
+            Self::Pred {
                 target,
-                predicate,
+                pred,
                 null_allowed,
             } => f
-                .debug_struct("Column")
+                .debug_struct("Pred")
                 .field("target", target)
-                .field("predicate", predicate)
+                .field("pred", pred)
                 .field("null_allowed", null_allowed)
                 .finish(),
-            Self::ColumnEval { target, .. } => f
-                .debug_struct("ColumnEval")
-                .field("target", target)
-                .finish_non_exhaustive(),
-            Self::DynamicColumn { target, source } => f
-                .debug_struct("DynamicColumn")
+            Self::Dynamic { target, source } => f
+                .debug_struct("Dynamic")
                 .field("target", target)
                 .field("generation", &source.generation())
+                .finish_non_exhaustive(),
+            Self::Column { target, .. } => f
+                .debug_struct("Column")
+                .field("target", target)
                 .finish_non_exhaustive(),
             Self::Batch { projection, .. } => f
                 .debug_struct("Batch")
@@ -249,15 +248,15 @@ impl fmt::Debug for Filter {
     }
 }
 
-/// The order a read evaluates its filters in.
+/// Order in which a read runs its registered filter chain.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FilterOrder {
-    /// Starts from a static cost heuristic (nullability predicates,
-    /// dictionary-encoded columns, fixed-width columns, variable-width columns,
-    /// single-column evaluators, then batch evaluators, breaking ties by
-    /// compressed chunk size and registration order) and reorders filters by
-    /// measured evaluation cost per row dropped within and across row groups.
+    /// Starts from a static cost tier (nullability predicates, dictionary
+    /// columns, fixed-width columns, variable-width columns, column hooks, then
+    /// batch hooks, breaking ties by compressed chunk size and registration
+    /// order) and dynamically reorders by measured runtime cost per dropped row
+    /// within and across row groups.
     #[default]
     Adaptive,
     /// Strict caller registration order, never reordered.

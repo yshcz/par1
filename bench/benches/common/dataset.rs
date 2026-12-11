@@ -38,8 +38,8 @@ use arrow_schema::{DataType, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1::arrow::reader::{
-    ColumnPredicate, ColumnTarget, FileDecoderBuilder, Filter, OpenConfig, PageIndexPolicy,
-    Projection, PruningOptions, ReaderMetadata, ScalarValue,
+    ColumnPred, ColumnTarget, FileDecoderBuilder, Filter, OpenConfig, PageIndexPolicy, Projection,
+    PruningOptions, ReaderMetadata, ScalarValue,
 };
 use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::{
@@ -151,27 +151,27 @@ impl Pred {
     }
 
     fn to_par1(self) -> Filter {
-        let range = |lo, hi| ColumnPredicate::Range {
+        let range = |lo, hi| ColumnPred::Range {
             lower: lo,
             upper: hi,
         };
-        let predicate = match self {
+        let pred = match self {
             Self::GtI16(_, v) => range(Some((ScalarValue::Int32(i32::from(v)), false)), None),
             Self::GeI16(_, v) => range(Some((ScalarValue::Int32(i32::from(v)), true)), None),
             Self::BetweenIncI16(_, lo, hi) => range(
                 Some((ScalarValue::Int32(i32::from(lo)), true)),
                 Some((ScalarValue::Int32(i32::from(hi)), true)),
             ),
-            Self::InI16(_, vals) => ColumnPredicate::In(
+            Self::InI16(_, vals) => ColumnPred::In(
                 vals.iter()
                     .map(|&v| ScalarValue::Int32(i32::from(v)))
                     .collect(),
             ),
-            Self::EqI32(_, v) => ColumnPredicate::Eq(ScalarValue::Int32(v)),
-            Self::EqI64(_, v) => ColumnPredicate::Eq(ScalarValue::Int64(v)),
+            Self::EqI32(_, v) => ColumnPred::Eq(ScalarValue::Int32(v)),
+            Self::EqI64(_, v) => ColumnPred::Eq(ScalarValue::Int64(v)),
             Self::GeI64(_, v) => range(Some((ScalarValue::Int64(v), true)), None),
             Self::InI64(_, vals) => {
-                ColumnPredicate::In(vals.iter().map(|&v| ScalarValue::Int64(v)).collect())
+                ColumnPred::In(vals.iter().map(|&v| ScalarValue::Int64(v)).collect())
             }
             Self::GtF64(_, v) => range(Some((ScalarValue::Float64(v), false)), None),
             Self::RangeTsMicros(_, lo, hi) => range(
@@ -179,12 +179,12 @@ impl Pred {
                 Some((ScalarValue::Int64(hi), false)),
             ),
             Self::EqStr(_, s) => {
-                ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(s.as_bytes())))
+                ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(s.as_bytes())))
             }
         };
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Name(self.column().to_owned()),
-            predicate,
+            pred,
             null_allowed: false,
         }
     }

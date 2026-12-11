@@ -41,9 +41,9 @@ fn read_filtered(path: &Path) -> Result<usize> {
     let file = std::fs::File::open(path)?;
     let meta = ReaderMetadata::open(&file, OpenConfig::default())?;
     let reader = FileDecoderBuilder::new(meta)
-        .with_filter(Filter::Column {
+        .with_filter(Filter::Pred {
             target: ColumnTarget::Name("id".into()),
-            predicate: ColumnPredicate::Range {
+            pred: ColumnPred::Range {
                 lower: Some((ScalarValue::Int64(100), false)),
                 upper: None,
             },
@@ -118,49 +118,44 @@ fn metadata_opens_through_any_source() {
 
 struct Lowercase;
 
-impl ArrayEvaluator for Lowercase {
-    fn evaluate(&self, values: &dyn Array) -> Result<BooleanArray> {
+impl ArrayFilter for Lowercase {
+    fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
         Ok(BooleanArray::from(vec![true; values.len()]))
     }
 }
 
 struct Bound(u64);
 
-impl DynamicColumnFilter for Bound {
+impl DynamicFilter for Bound {
     fn generation(&self) -> u64 {
         self.0
     }
 
-    fn current(&self) -> Option<ColumnPredicate> {
-        Some(ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(
-            b"x",
-        ))))
+    fn current(&self) -> Option<ColumnPred> {
+        Some(ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"x"))))
     }
 }
 
 #[test]
 fn filters_take_evaluators_and_closures() {
     let filters = vec![
-        Filter::ColumnEval {
+        Filter::Column {
             target: ColumnTarget::Path(vec!["a".into(), "b.c".into()]),
-            evaluator: Arc::new(Lowercase),
+            filter: Arc::new(Lowercase),
         },
-        Filter::DynamicColumn {
+        Filter::Dynamic {
             target: ColumnTarget::FieldId(3),
             source: Arc::new(Bound(7)),
         },
         Filter::Batch {
             projection: Projection::leaves([0, 2]),
-            evaluator: Arc::new(|batch: &RecordBatch| {
+            filter: Arc::new(|batch: &RecordBatch| {
                 Ok(BooleanArray::from(vec![false; batch.num_rows()]))
             }),
         },
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Leaf(1),
-            predicate: ColumnPredicate::In(Arc::from([
-                ScalarValue::Int32(1),
-                ScalarValue::Int32(2),
-            ])),
+            pred: ColumnPred::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(2)])),
             null_allowed: true,
         },
     ];
@@ -172,7 +167,7 @@ fn filters_take_evaluators_and_closures() {
         text.contains("generation: 7") && text.contains("Leaf(1)"),
         "{text}"
     );
-    assert!(!Lowercase.null_matches());
+    assert!(!Lowercase.passes_null());
 }
 
 #[test]

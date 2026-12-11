@@ -356,8 +356,7 @@ impl FileDecoderBuilder {
         self
     }
 
-    /// The order the filters are evaluated in (default:
-    /// [`FilterOrder::Adaptive`]).
+    /// The order the filters run in (default: [`FilterOrder::Adaptive`]).
     pub fn with_filter_order(mut self, order: FilterOrder) -> Self {
         self.native = self.native.with_filter_order(order);
         self

@@ -20,9 +20,7 @@ use par1_ir::column::Int256;
 use par1_ir::schema::{DataType, LossyTarget};
 
 use super::pattern::{CompiledContains, CompiledLike};
-use super::{
-    ColumnPredicate, DynamicColumnFilter, Filter, FilterOrder, IrBatchEvaluator, IrColumnEvaluator,
-};
+use super::{BatchFilter, ColumnFilter, ColumnPred, DynamicFilter, Filter, FilterOrder};
 use crate::schema::SchemaMapping;
 use crate::settings::{ResolvedProjection, resolve_projection};
 
@@ -405,7 +403,7 @@ pub(crate) enum FilterProg {
         /// Resolved single-column target.
         target: ResolvedTarget,
         /// Dynamic predicate source.
-        source: Arc<dyn DynamicColumnFilter>,
+        source: Arc<dyn DynamicFilter>,
         /// Parquet column descriptor retained for on-demand snapshot binding.
         descriptor: Arc<ColumnDescriptor>,
         /// `Utf8Mode::Replace` flag retained for on-demand snapshot binding.
@@ -418,7 +416,7 @@ pub(crate) enum FilterProg {
         /// Resolved single-column target.
         target: ResolvedTarget,
         /// Caller filter hook.
-        filter: Arc<dyn IrColumnEvaluator>,
+        filter: Arc<dyn ColumnFilter>,
     },
     /// Opaque multi-column batch filter hook.
     Batch {
@@ -427,7 +425,7 @@ pub(crate) enum FilterProg {
         /// Resolved projection supplied to the hook.
         projection: ResolvedProjection,
         /// Caller filter hook.
-        filter: Arc<dyn IrBatchEvaluator>,
+        filter: Arc<dyn BatchFilter>,
     },
 }
 
@@ -450,7 +448,7 @@ impl FilterProg {
     /// snapshot without folding permanently).
     pub(crate) fn compile_dynamic_snapshot(
         &self,
-        pred: Option<&ColumnPredicate>,
+        pred: Option<&ColumnPred>,
     ) -> Result<Option<CompiledPred>> {
         let Self::Dynamic {
             target,
@@ -545,9 +543,9 @@ impl FilterPlan {
 
         for (id, filter) in filters.iter().enumerate() {
             match filter {
-                Filter::Column {
+                Filter::Pred {
                     target,
-                    predicate: pred,
+                    pred,
                     null_allowed,
                 } => {
                     let resolved = resolve_target(ctl, target)?;
@@ -559,7 +557,7 @@ impl FilterPlan {
                     }
                     compiled.push(FilterProg::Pred { id, pred });
                 }
-                Filter::DynamicColumn { target, source } => {
+                Filter::Dynamic { target, source } => {
                     let resolved = resolve_target(ctl, target)?;
                     let descriptor = Arc::clone(&ctl.parquet_schema.columns()[resolved.leaf]);
                     compiled.push(FilterProg::Dynamic {
@@ -570,10 +568,7 @@ impl FilterPlan {
                         utf8_replace: ctl.utf8_replace,
                     });
                 }
-                Filter::ColumnEval {
-                    target,
-                    evaluator: filter,
-                } => {
+                Filter::Column { target, filter } => {
                     let target = resolve_target(ctl, target)?;
                     compiled.push(FilterProg::Column {
                         id,
@@ -581,10 +576,7 @@ impl FilterPlan {
                         filter: Arc::clone(filter),
                     });
                 }
-                Filter::Batch {
-                    projection,
-                    evaluator: filter,
-                } => {
+                Filter::Batch { projection, filter } => {
                     let projection = resolve_projection(ctl.mapping, projection)?;
                     compiled.push(FilterProg::Batch {
                         id,

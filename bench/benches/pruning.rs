@@ -51,9 +51,8 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group};
 use par1::arrow::reader::{
-    ColumnPredicate, ColumnTarget, DecodeMetrics, FetchPolicy, FileDecoderBuilder, Filter,
-    OpenConfig, PageIndexPolicy, Projection, PruningOptions, ReaderMetadata, ScalarValue,
-    SchemaOptions,
+    ColumnPred, ColumnTarget, DecodeMetrics, FetchPolicy, FileDecoderBuilder, Filter, OpenConfig,
+    PageIndexPolicy, Projection, PruningOptions, ReaderMetadata, ScalarValue, SchemaOptions,
 };
 use par1::arrow::writer::{
     BloomFilterProperties, ColumnPath, Compression, EnabledStatistics, Encoding, ParquetWriter,
@@ -179,15 +178,15 @@ impl Int64Pred {
     /// Builds the corresponding `par1` column filter on `column_name`.
     fn to_par1_filter(self, column_name: &str) -> Filter {
         let predicate = match self {
-            Self::Eq(v) => ColumnPredicate::Eq(ScalarValue::Int64(v)),
-            Self::Range { lower, upper } => ColumnPredicate::Range {
+            Self::Eq(v) => ColumnPred::Eq(ScalarValue::Int64(v)),
+            Self::Range { lower, upper } => ColumnPred::Range {
                 lower: Some((ScalarValue::Int64(lower), true)),
                 upper: Some((ScalarValue::Int64(upper), false)),
             },
         };
-        Filter::Column {
+        Filter::Pred {
             target: ColumnTarget::Name(column_name.to_owned()),
-            predicate,
+            pred: predicate,
             null_allowed: false,
         }
     }
