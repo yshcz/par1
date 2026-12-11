@@ -6,9 +6,9 @@ use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_kernel::bitpack::{low_bits, read_u64_le, unpack_max_in_stream};
 use par1_kernel::dict::{
-    DictKeyPred, eval_bitpacked_dict_keys, match_keys_bitset64, match_keys_bitset64_words,
+    DictKeyPred, match_bitpacked_keys, match_keys_bitset64, match_keys_bitset64_words,
 };
-use par1_kernel::filter::{FilterPrimitive, PrimPred};
+use par1_kernel::filter::{MatchPrimitive, PrimPred};
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::{HybridDecoder, Run};
 
@@ -63,7 +63,7 @@ fn eval_key_chunk_words(keys: &[u32], cache: &DictFilterCache, out_words: &mut [
         return n_words;
     }
     if let Some(needle) = cache.single_hit {
-        u32::eval_words_into(keys, PrimPred::Eq(needle), &mut out_words[..n_words]);
+        u32::match_words_into(keys, PrimPred::Eq(needle), &mut out_words[..n_words]);
         return n_words;
     }
     if cache.dict_len <= 64 {
@@ -117,7 +117,7 @@ fn eval_keys_word64(keys: &[u32], cache: &DictFilterCache) -> u64 {
         return 0;
     }
     if let Some(needle) = cache.single_hit {
-        return u32::eval_word(keys, PrimPred::Eq(needle));
+        return u32::match_word(keys, PrimPred::Eq(needle));
     }
     if cache.dict_len <= 64 {
         return match_keys_bitset64(keys, cache.mask[0]);
@@ -199,7 +199,7 @@ fn eval_dense_keys(
                 }
                 if len <= 64 {
                     let mut word = 0u64;
-                    eval_bitpacked_dict_keys(
+                    match_bitpacked_keys(
                         bit_width,
                         data,
                         offset,
@@ -220,7 +220,7 @@ fn eval_dense_keys(
                 while pos < len {
                     let chunk = (len - pos).min(DICT_EVAL_CHUNK);
                     let n_words = chunk.div_ceil(64);
-                    eval_bitpacked_dict_keys(
+                    match_bitpacked_keys(
                         bit_width,
                         data,
                         offset + pos,
@@ -413,7 +413,7 @@ fn eval_dense_keys_selected(
                     }
 
                     let n_words = chunk_rows.div_ceil(64);
-                    match eval_bitpacked_dict_keys(
+                    match match_bitpacked_keys(
                         bit_width,
                         data,
                         offset + pos,
