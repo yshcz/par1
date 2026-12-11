@@ -8,28 +8,28 @@
 //! `Decompressing` | `DictKeysOpened` | `Materialized`), allowing the driver
 //! to skip unopened pages, evaluate predicates before full decoding, and route
 //! work to specialized submodules:
-//! - `dict_eval`: dictionary-level predicate caching and key-stream filtering.
-//! - `plain_eval` / `plain_fixed_eval`: raw-buffer predicate evaluation on
+//! - `filter_dict`: dictionary-level predicate caching and key-stream filtering.
+//! - `filter_bytes` / `filter_fixed`: raw-buffer predicate evaluation on
 //!   `PLAIN` byte-array and fixed-width pages.
-//! - `null_eval` / `null_leaf`: definition-level-only `IS [NOT] NULL` scans
+//! - `filter_null` / `null_leaf`: definition-level-only `IS [NOT] NULL` scans
 //!   and all-null leaf fast paths.
 //! - `select`: bitmask-driven selective row materialization.
 
 pub(super) use crate::value::extent::{decide_buf_mode, estimate_pinned_bytes};
-mod dict_eval;
-mod null_eval;
+mod filter_bytes;
+mod filter_dict;
+mod filter_fixed;
+mod filter_null;
 mod null_leaf;
-mod page_decoder;
-mod plain_eval;
-mod plain_fixed_eval;
+mod page;
 mod select;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use dict_eval::{DictEvalMode, DictFilterOutcome, RawDictBytesMode};
+pub(crate) use filter_bytes::PlainEvalMode;
+pub(crate) use filter_dict::{DictEvalMode, DictFilterOutcome, RawDictBytesMode};
+pub(crate) use filter_fixed::PlainFixedKind;
 pub(super) use null_leaf::NullFlatLeaf;
-pub(crate) use plain_eval::PlainEvalMode;
-pub(crate) use plain_fixed_eval::PlainFixedKind;
 
 use crate::value::{
     ChunkMeta, ChunkOptions, Utf8Mode, build_decoder, open_pages, open_sparse_pages,
@@ -55,7 +55,7 @@ use crate::value::dict_filter::DictCacheKey;
 use crate::value::{
     Batch, BufMode, Dictionary, DynValueDecoder, MAX_RESERVE, PageCtl, Slots, next_data_page, rest,
 };
-use page_decoder::{
+use page::{
     DataDecoders, DataPage, PageDecoder, PageStage, decode_page_levels,
     extract_owned_stream_levels, validate_sparse_location,
 };

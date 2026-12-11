@@ -786,7 +786,7 @@ fn build_rle_dict_byte_chunk(dict_entries: &[&[u8]], key_pages: &[&[u32]]) -> By
 
 #[test]
 fn raw_plain_dict_bytes_matches_reference_across_all_predicates() {
-    use super::super::plain_eval::pred::match_bytes_pred;
+    use super::super::filter_bytes::pred::match_bytes_pred;
     use super::raw_bytes::{RawDictBytesMode, eval_raw_plain_dict_bytes};
     use crate::filter::compile::BytesPred;
     use crate::filter::pattern::{CompiledContains, LoweredLike, compile_like};

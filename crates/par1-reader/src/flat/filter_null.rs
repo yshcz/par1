@@ -10,7 +10,7 @@ use par1_kernel::bitpack::low_bits;
 use par1_kernel::levels::LevelDecoder;
 
 use super::FlatLeaf;
-use super::page_decoder::{PageDecoder, PageStage, validate_sparse_location};
+use super::page::{PageDecoder, PageStage, validate_sparse_location};
 use crate::page::{DataHeader, DataKind};
 
 /// Returns whether a data page has a constant nullability result (`Some(true)`

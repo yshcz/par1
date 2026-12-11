@@ -33,8 +33,8 @@ use par1_kernel::plain::decode::{
 };
 
 use super::FlatLeaf;
-use super::page_decoder::PageDecoder;
-use super::plain_eval::PlainEvalMode;
+use super::filter_bytes::PlainEvalMode;
+use super::page::PageDecoder;
 use crate::filter::compile::TypedPredicate;
 use crate::filter::eval::{float_pred_to_prim, ord_pred_to_prim};
 use crate::page::DataHeader;
@@ -1247,7 +1247,7 @@ mod tests {
             }
         }
 
-        // Verify f64 IEEE 754 NaN and -0.0 == +0.0 semantics through plain_fixed_eval.
+        // Verify f64 IEEE 754 NaN and -0.0 == +0.0 semantics through filter_fixed.
         let f64_vals: Vec<f64> = (0..150)
             .map(|i| match i % 6 {
                 0 => -0.0,

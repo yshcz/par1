@@ -9,7 +9,7 @@
 use par1_format::errors::Result;
 use par1_kernel::utf8::{find_pair, validate_masked_u32, validate_masked_u32_and_find_pair};
 
-use super::super::plain_eval::pred::{anchor_spec, match_bytes_pred, truncated};
+use super::super::filter_bytes::pred::{anchor_spec, match_bytes_pred, truncated};
 use crate::filter::compile::BytesPred;
 use crate::filter::pattern::{CompiledLike, RarePair};
 use crate::value::bytes::utf8_run::invalid_utf8;

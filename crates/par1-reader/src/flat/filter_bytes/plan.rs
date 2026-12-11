@@ -10,10 +10,10 @@ use crate::value::extent::PageExtent;
 /// Execution strategy for a newly opened `PLAIN` byte-array page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PlainEvalPlan {
-    /// Open [`PageStage::Decompressing`](super::super::page_decoder::PageStage::Decompressing)
+    /// Open [`PageStage::Decompressing`](super::super::page::PageStage::Decompressing)
     /// and stream L2-hot tiles directly into `DirectPack` (or mask-only) output.
     StreamDirectPack,
-    /// Decompress the full page into [`PageStage::Materialized`](super::super::page_decoder::PageStage::Materialized).
+    /// Decompress the full page into [`PageStage::Materialized`](super::super::page::PageStage::Materialized).
     LoadFullPage,
 }
 
