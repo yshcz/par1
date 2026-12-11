@@ -15,7 +15,7 @@ use crate::decoder::{
     BoundColumn, BoundLeaf, ColumnUsage, FileDecoder, FilterBinding, PlannedRowGroup, ReadSettings,
     SkipReason,
 };
-use crate::filter::compile::{CompileContext, CompiledFilter, CompiledFilters};
+use crate::filter::compile::{CompileCtl, FilterPlan, FilterProg};
 use crate::filter::{Filter, FilterOrder};
 use crate::flat::FlatLeafDecoder;
 use crate::io::{IoHints, ReadAt};
@@ -103,8 +103,7 @@ impl FileDecoderBuilder {
         self
     }
 
-    /// The order the filters are evaluated in (default:
-    /// [`FilterOrder::Adaptive`]).
+    /// The order the filters run in (default: [`FilterOrder::Adaptive`]).
     pub fn with_filter_order(mut self, order: FilterOrder) -> Self {
         self.settings.filter_order = order;
         self
@@ -132,8 +131,7 @@ impl FileDecoderBuilder {
         self
     }
 
-    /// The target byte budget of each filter evaluation row window (default:
-    /// 16 MiB).
+    /// The target byte budget of each filter row window (default: 16 MiB).
     pub fn with_window_bytes(mut self, max_bytes: usize) -> Self {
         self.settings.window_bytes = max_bytes;
         self
@@ -211,23 +209,23 @@ impl FileDecoderBuilder {
             ));
         }
 
-        let compiled_filters = if self.settings.filters.is_empty() {
+        let filter_plan = if self.settings.filters.is_empty() {
             None
         } else {
-            let ctx = CompileContext {
+            let ctl = CompileCtl {
                 parquet_schema: self.metadata.parquet_schema(),
                 mapping: self.metadata.leaf_mapping().mapping(),
                 utf8_replace: self.metadata.schema_options().utf8_mode == Utf8Mode::Replace,
             };
-            Some(Arc::new(CompiledFilters::compile(
-                &ctx,
+            Some(Arc::new(FilterPlan::compile(
+                &ctl,
                 &self.settings.filters,
                 self.settings.filter_order,
             )?))
         };
 
         let (columns, output_columns, filter_bindings) =
-            self.build_columns_and_bindings(projection, compiled_filters.as_deref())?;
+            self.build_columns_and_bindings(projection, filter_plan.as_deref())?;
         let plan = self.plan()?;
         Ok(FileDecoder::new(
             self.metadata,
@@ -235,7 +233,7 @@ impl FileDecoderBuilder {
             self.settings,
             columns.into(),
             output_columns,
-            compiled_filters,
+            filter_plan,
             filter_bindings.into(),
             plan,
         ))
@@ -251,11 +249,11 @@ impl FileDecoderBuilder {
 
     /// Builds the unified column list (`0..output_columns` output,
     /// `output_columns..` filter-only), assigns [`ColumnUsage`] flags, and
-    /// creates one [`FilterBinding`] per compiled filter.
+    /// creates one [`FilterBinding`] per compiled [`FilterProg`].
     fn build_columns_and_bindings(
         &self,
         projection: &SchemaMapping,
-        compiled_filters: Option<&CompiledFilters>,
+        filter_plan: Option<&FilterPlan>,
     ) -> Result<(Vec<BoundColumn>, usize, Vec<FilterBinding>)> {
         let mut columns = Vec::with_capacity(projection.fields().len());
         let mut col_fields: Vec<ParquetField> = Vec::with_capacity(projection.fields().len());
@@ -265,16 +263,16 @@ impl FileDecoderBuilder {
         }
         let output_columns = columns.len();
 
-        let Some(compiled) = compiled_filters else {
+        let Some(plan) = filter_plan else {
             return Ok((columns, output_columns, Vec::new()));
         };
 
         let mapping = self.metadata.leaf_mapping().mapping();
-        let mut bindings = Vec::with_capacity(compiled.filters().len());
+        let mut bindings = Vec::with_capacity(plan.filters().len());
 
-        for cf in compiled.filters() {
-            match cf {
-                CompiledFilter::Column { compiled: pred, .. } => {
+        for prog in plan.filters() {
+            match prog {
+                FilterProg::Pred { pred, .. } => {
                     let binding = self.bind_single_leaf(
                         pred.target.leaf,
                         mapping,
@@ -283,18 +281,17 @@ impl FileDecoderBuilder {
                     )?;
                     bindings.push(binding);
                 }
-                CompiledFilter::ColumnEval { target, .. }
-                | CompiledFilter::DynamicColumn { target, .. } => {
+                FilterProg::Column { target, .. } | FilterProg::Dynamic { target, .. } => {
                     let binding =
                         self.bind_single_leaf(target.leaf, mapping, &mut columns, &mut col_fields)?;
-                    if matches!(cf, CompiledFilter::ColumnEval { .. })
+                    if matches!(prog, FilterProg::Column { .. })
                         && let FilterBinding::Single { col_idx, .. } = &binding
                     {
                         columns[*col_idx].share_for_callbacks = true;
                     }
                     bindings.push(binding);
                 }
-                CompiledFilter::Batch {
+                FilterProg::Batch {
                     projection: batch_proj,
                     ..
                 } => {
@@ -651,19 +648,19 @@ mod tests {
             });
 
         let proj = builder.resolve_projection().unwrap();
-        let ctx = CompileContext {
+        let ctl = CompileCtl {
             parquet_schema: builder.metadata.parquet_schema(),
             mapping: builder.metadata.leaf_mapping().mapping(),
             utf8_replace: builder.metadata.schema_options().utf8_mode == Utf8Mode::Replace,
         };
-        let compiled = CompiledFilters::compile(
-            &ctx,
+        let plan = FilterPlan::compile(
+            &ctl,
             &builder.settings.filters,
             builder.settings.filter_order,
         )
         .unwrap();
         let (columns, output_columns, bindings) = builder
-            .build_columns_and_bindings(&proj.mapping, Some(&compiled))
+            .build_columns_and_bindings(&proj.mapping, Some(&plan))
             .unwrap();
 
         // Projected outputs: 0=id (flat), 1=bbox (Struct, stays OUTPUT-only!).

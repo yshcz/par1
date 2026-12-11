@@ -6,7 +6,7 @@ use par1_format::errors::{ParquetError, Result};
 
 use super::super::{ColumnPredicate, ScalarValue};
 use super::bind::{bind_bound, null_fold_empty, null_fold_no_points, null_fold_non_null_tautology};
-use super::{F16, FloatPred, TypedPredicate};
+use super::{F16, FloatPred, TypedPred};
 
 // ---------------------------------------------------------------------------
 // Float16 / Float32 / Float64 binding (SQL float semantics, exact f16/f32 rounding)
@@ -152,10 +152,7 @@ fn binary16_bounds_match_search_over_representable_values() {
     check(-0.0);
 }
 
-pub(super) fn bind_float16(
-    predicate: &ColumnPredicate,
-    null_allowed: bool,
-) -> Result<TypedPredicate> {
+pub(super) fn bind_float16(predicate: &ColumnPredicate, null_allowed: bool) -> Result<TypedPred> {
     match predicate {
         ColumnPredicate::Eq(s) => {
             let x = scalar_as_f64(s)?;
@@ -163,7 +160,7 @@ pub(super) fn bind_float16(
                 return Ok(null_fold_empty(null_allowed));
             }
             match exact_f16(x) {
-                Some(v) => Ok(TypedPredicate::Float16(FloatPred::Eq(v))),
+                Some(v) => Ok(TypedPred::Float16(FloatPred::Eq(v))),
                 None => Ok(null_fold_empty(null_allowed)),
             }
         }
@@ -173,7 +170,7 @@ pub(super) fn bind_float16(
                 return Ok(null_fold_non_null_tautology(null_allowed));
             }
             match exact_f16(x) {
-                Some(v) => Ok(TypedPredicate::Float16(FloatPred::NotEq(v))),
+                Some(v) => Ok(TypedPred::Float16(FloatPred::NotEq(v))),
                 None => Ok(null_fold_non_null_tautology(null_allowed)),
             }
         }
@@ -209,12 +206,12 @@ pub(super) fn bind_float16(
                     return Ok(null_fold_empty(null_allowed));
                 }
                 if l == h {
-                    return Ok(TypedPredicate::Float16(FloatPred::Eq(l)));
+                    return Ok(TypedPred::Float16(FloatPred::Eq(l)));
                 }
             }
             // Note: even `[-inf, +inf]` MUST remain a `Range`, because `NaN`
             // fails `Range` in SQL semantics.
-            Ok(TypedPredicate::Float16(FloatPred::Range {
+            Ok(TypedPred::Float16(FloatPred::Range {
                 lower: lo.filter(|&v| v > F16::NEG_INFINITY).map(|v| (v, true)),
                 upper: hi.filter(|&v| v < F16::INFINITY).map(|v| (v, true)),
             }))
@@ -234,7 +231,7 @@ pub(super) fn bind_float16(
             vals.dedup();
             Ok(FloatPred::of_set(vals, negated).map_or_else(
                 || null_fold_no_points(negated, null_allowed),
-                TypedPredicate::Float16,
+                TypedPred::Float16,
             ))
         }
         ColumnPredicate::StartsWith(_)
@@ -301,10 +298,7 @@ fn upper_f32_bound(x: f64, inclusive: bool) -> Option<(f32, bool)> {
     }
 }
 
-pub(super) fn bind_float32(
-    predicate: &ColumnPredicate,
-    null_allowed: bool,
-) -> Result<TypedPredicate> {
+pub(super) fn bind_float32(predicate: &ColumnPredicate, null_allowed: bool) -> Result<TypedPred> {
     match predicate {
         ColumnPredicate::Eq(s) => {
             let x = scalar_as_f64(s)?;
@@ -312,7 +306,7 @@ pub(super) fn bind_float32(
                 return Ok(null_fold_empty(null_allowed));
             }
             match exact_f32(x) {
-                Some(v) => Ok(TypedPredicate::Float32(FloatPred::Eq(v))),
+                Some(v) => Ok(TypedPred::Float32(FloatPred::Eq(v))),
                 None => Ok(null_fold_empty(null_allowed)),
             }
         }
@@ -322,7 +316,7 @@ pub(super) fn bind_float32(
                 return Ok(null_fold_non_null_tautology(null_allowed));
             }
             match exact_f32(x) {
-                Some(v) => Ok(TypedPredicate::Float32(FloatPred::NotEq(v))),
+                Some(v) => Ok(TypedPred::Float32(FloatPred::NotEq(v))),
                 None => Ok(null_fold_non_null_tautology(null_allowed)),
             }
         }
@@ -358,10 +352,10 @@ pub(super) fn bind_float32(
                     return Ok(null_fold_empty(null_allowed));
                 }
                 if l == h {
-                    return Ok(TypedPredicate::Float32(FloatPred::Eq(l)));
+                    return Ok(TypedPred::Float32(FloatPred::Eq(l)));
                 }
             }
-            Ok(TypedPredicate::Float32(FloatPred::Range {
+            Ok(TypedPred::Float32(FloatPred::Range {
                 lower: lo.filter(|&(v, inc)| !(v == f32::NEG_INFINITY && inc)),
                 upper: hi.filter(|&(v, inc)| !(v == f32::INFINITY && inc)),
             }))
@@ -381,7 +375,7 @@ pub(super) fn bind_float32(
             vals.dedup();
             Ok(FloatPred::of_set(vals, negated).map_or_else(
                 || null_fold_no_points(negated, null_allowed),
-                TypedPredicate::Float32,
+                TypedPred::Float32,
             ))
         }
         ColumnPredicate::StartsWith(_)
@@ -396,17 +390,14 @@ pub(super) fn bind_float32(
     }
 }
 
-pub(super) fn bind_float64(
-    predicate: &ColumnPredicate,
-    null_allowed: bool,
-) -> Result<TypedPredicate> {
+pub(super) fn bind_float64(predicate: &ColumnPredicate, null_allowed: bool) -> Result<TypedPred> {
     match predicate {
         ColumnPredicate::Eq(s) => {
             let x = scalar_as_f64(s)?;
             if x.is_nan() {
                 Ok(null_fold_empty(null_allowed))
             } else {
-                Ok(TypedPredicate::Float64(FloatPred::Eq(canonical_zero_f64(
+                Ok(TypedPred::Float64(FloatPred::Eq(canonical_zero_f64(
                     x,
                 ))))
             }
@@ -416,7 +407,7 @@ pub(super) fn bind_float64(
             if x.is_nan() {
                 Ok(null_fold_non_null_tautology(null_allowed))
             } else {
-                Ok(TypedPredicate::Float64(FloatPred::NotEq(
+                Ok(TypedPred::Float64(FloatPred::NotEq(
                     canonical_zero_f64(x),
                 )))
             }
@@ -447,10 +438,10 @@ pub(super) fn bind_float64(
                     return Ok(null_fold_empty(null_allowed));
                 }
                 if l == h {
-                    return Ok(TypedPredicate::Float64(FloatPred::Eq(l)));
+                    return Ok(TypedPred::Float64(FloatPred::Eq(l)));
                 }
             }
-            Ok(TypedPredicate::Float64(FloatPred::Range {
+            Ok(TypedPred::Float64(FloatPred::Range {
                 lower: lo.filter(|&(v, inc)| !(v == f64::NEG_INFINITY && inc)),
                 upper: hi.filter(|&(v, inc)| !(v == f64::INFINITY && inc)),
             }))
@@ -468,7 +459,7 @@ pub(super) fn bind_float64(
             vals.dedup();
             Ok(FloatPred::of_set(vals, negated).map_or_else(
                 || null_fold_no_points(negated, null_allowed),
-                TypedPredicate::Float64,
+                TypedPred::Float64,
             ))
         }
         ColumnPredicate::StartsWith(_)

@@ -1,4 +1,4 @@
-//! Conjunctive [`ActiveFilters`] execution for [`RowGroupDecoder`]: page-level
+//! Conjunctive [`FilterChain`] execution for [`RowGroupDecoder`]: page-level
 //! offload dispatch (nullability, dictionary masks, `PLAIN` byte-array and
 //! fixed-width scans), host-side fallback execution, adaptive filter
 //! reordering, and live-column mask compaction.
@@ -11,34 +11,34 @@ use par1_ir::schema::DataType as IrType;
 use par1_ir::{IrColumn, IrNulls, Mask};
 
 use super::super::adaptive::{FilterFeedback, rank_adaptive_filters};
-use super::types::{ActiveFilters, BoundColumn, FilterBinding, RowWindow, WindowColumn};
+use super::types::{BoundColumn, FilterBinding, FilterChain, RowWindow, WindowColumn};
 use super::{RowGroupDecoder, checked_batch, chunk_ended};
 use crate::compact::{
     compact_column, compact_ir_nulls, compact_shared_column, compact_sparse_view_column,
 };
 use crate::filter::FilterOrder;
-use crate::filter::compile::{CompiledColumnPredicate, CompiledFilter, TypedPredicate};
-use crate::filter::eval::{eval_batch_evaluator, eval_column, eval_column_evaluator, struct_leaf};
+use crate::filter::compile::{CompiledPred, FilterProg, TypedPred};
+use crate::filter::run::{filter_column, run_batch_filter, run_column_filter, struct_leaf};
 use crate::flat::{DictFilterCtl, DictFilterMode, FilterStep, PredFilterCtl};
 use crate::selection::WindowSelection;
 use crate::value::dict_filter::DictCacheKey;
 
 impl RowGroupDecoder {
     /// Runs active filters on `win` if any remain, without cloning
-    /// [`ActiveFilters`] per window, records pre/post-filter payload page
+    /// [`FilterChain`] per window, records pre/post-filter payload page
     /// survival before `OFFSET`/`LIMIT`, and updates [`FilterOrder::Adaptive`]
     /// order at clean window boundaries.
     pub(super) fn run_active_filters_on_window(&mut self, win: &mut RowWindow) -> Result<()> {
-        let Some(mut chain) = self.active_filters.take() else {
+        let Some(mut chain) = self.filter_chain.take() else {
             return Ok(());
         };
-        let res = if win.next_filter_pos < chain.eval_order.len() {
+        let res = if win.next_filter_pos < chain.run_order.len() {
             self.run_window_filters(win, &mut chain)
         } else {
             Ok(())
         };
-        let filters_done = win.next_filter_pos >= chain.eval_order.len();
-        self.active_filters = Some(chain);
+        let filters_done = win.next_filter_pos >= chain.run_order.len();
+        self.filter_chain = Some(chain);
         res?;
         if filters_done {
             self.record_payload_pages_for_window(win);
@@ -70,7 +70,7 @@ impl RowGroupDecoder {
     }
 
     /// Whether no queued short-read tail is mid-way through filter execution,
-    /// so mutating `chain.eval_order` cannot skip or duplicate a filter.
+    /// so mutating `chain.run_order` cannot skip or duplicate a filter.
     fn can_reorder_filters(&self, num_filters: usize) -> bool {
         match self.stage.as_open() {
             Some(open) => open
@@ -82,19 +82,19 @@ impl RowGroupDecoder {
     }
 
     /// Whether `col_idx` is a filter-only column not referenced by any later
-    /// active filter in `chain.eval_order[cur_pos + 1..]`, making
+    /// active filter in `chain.run_order[cur_pos + 1..]`, making
     /// non-materializing page offloads sound.
     fn is_exclusive_filter_only(
         &self,
         col_idx: usize,
-        chain: &ActiveFilters,
+        chain: &FilterChain,
         cur_pos: usize,
     ) -> bool {
         if !self.columns[col_idx].usage.is_filter_only() {
             return false;
         }
-        for &later_idx in &chain.eval_order[cur_pos + 1..] {
-            let later_prog = &chain.compiled.filters()[later_idx];
+        for &later_idx in &chain.run_order[cur_pos + 1..] {
+            let later_prog = &chain.plan.filters()[later_idx];
             if chain.skip_filter[later_prog.id()] {
                 continue;
             }
@@ -148,7 +148,7 @@ impl RowGroupDecoder {
             win.columns[col_idx] = match values {
                 Some(values) if !win.sel.is_empty() => {
                     debug_assert_eq!(values.len(), win.sel.selected_count());
-                    Self::filter_selected_column(&self.columns[col_idx], self.dynamic, values)
+                    Self::selected_window_column(&self.columns[col_idx], self.dynamic, values)
                 }
                 _ => WindowColumn::Consumed,
             };
@@ -178,19 +178,19 @@ impl RowGroupDecoder {
     fn run_compiled_pred_filter(
         &mut self,
         win: &mut RowWindow,
-        chain: &ActiveFilters,
+        chain: &FilterChain,
         filter_id: usize,
         allow_dictionary_cache: bool,
         col_idx: usize,
         struct_path: &[usize],
-        compiled: &CompiledColumnPredicate,
+        compiled: &CompiledPred,
     ) -> Result<()> {
-        let keeps_all = match compiled.predicate {
-            TypedPredicate::AlwaysTrue => true,
-            TypedPredicate::IsNotNull => compiled.null_allowed,
+        let keeps_all = match compiled.pred {
+            TypedPred::AlwaysTrue => true,
+            TypedPred::IsNotNull => compiled.null_allowed,
             _ => false,
         };
-        if keeps_all || matches!(compiled.predicate, TypedPredicate::AlwaysFalse) {
+        if keeps_all || matches!(compiled.pred, TypedPred::AlwaysFalse) {
             let rows_in = win.sel.selected_count() as u64;
             let rows_scanned = win.sel.len() as u64;
             let rows_out = if keeps_all {
@@ -211,10 +211,7 @@ impl RowGroupDecoder {
             && self.columns[col_idx].nested.is_none();
 
         if flat_undecoded {
-            let is_null_only = matches!(
-                compiled.predicate,
-                TypedPredicate::IsNull | TypedPredicate::IsNotNull
-            );
+            let is_null_only = matches!(compiled.pred, TypedPred::IsNull | TypedPred::IsNotNull);
 
             // Try page-level offload (Null -> Dict -> PLAIN bytes -> PLAIN fixed)
             // before decoding values into a window column.
@@ -238,7 +235,7 @@ impl RowGroupDecoder {
             });
             let ctl = PredFilterCtl {
                 sel: &win.sel,
-                pred: &compiled.predicate,
+                pred: &compiled.pred,
                 null_allowed: compiled.null_allowed,
                 exclusive_filter_only,
                 dict,
@@ -246,7 +243,9 @@ impl RowGroupDecoder {
             let start = Instant::now();
             let step = self
                 .flat_decoder_mut(col_idx)?
-                .filter_pred(&ctl, &mut |dict_col| eval_column(dict_col, None, compiled))?;
+                .filter_pred(&ctl, &mut |dict_col| {
+                    filter_column(dict_col, None, compiled)
+                })?;
             let rows_scanned_all = matches!(step, FilterStep::Consumed(_) | FilterStep::Peeked(_));
             if self.apply_filter_step(win, col_idx, filter_id, step, rows_scanned_all, start)? {
                 return Ok(());
@@ -283,7 +282,7 @@ impl RowGroupDecoder {
             WindowColumn::Selected(arr) => {
                 debug_assert!(struct_path.is_empty());
                 debug_assert_eq!(arr.len(), win.sel.selected_count());
-                let rel_mask = eval_column(arr, None, compiled)?;
+                let rel_mask = filter_column(arr, None, compiled)?;
                 if exclusive_filter_only {
                     win.columns[col_idx] = WindowColumn::Consumed;
                 }
@@ -293,9 +292,9 @@ impl RowGroupDecoder {
             WindowColumn::Dense(arr) => {
                 let rows_scanned = win.sel.len() as u64;
                 let mask = if struct_path.is_empty() {
-                    eval_column(arr, None, compiled)?
+                    filter_column(arr, None, compiled)?
                 } else {
-                    struct_leaf(arr, struct_path)?.eval(compiled)?
+                    struct_leaf(arr, struct_path)?.filter(compiled)?
                 };
                 self.apply_window_mask(win, mask.mask())?;
                 self.record_window_sample(win, filter_id, rows_in, rows_scanned, start);
@@ -312,7 +311,7 @@ impl RowGroupDecoder {
     /// gather of the few survivors costs less than gathering every row and
     /// comparing views. Unknown until the filter ran on a window, in this row
     /// group or (with adaptive order) an earlier one.
-    fn view_peek_pays(&self, chain: &ActiveFilters, filter_id: usize) -> bool {
+    fn view_peek_pays(&self, chain: &FilterChain, filter_id: usize) -> bool {
         /// Above this pass ratio the second walk over the keys costs more
         /// than the views it saves.
         const MAX_PASS_RATIO: f64 = 0.5;
@@ -328,11 +327,11 @@ impl RowGroupDecoder {
 
     /// Chooses the [`DictFilterMode`] for running filter `filter_id` against
     /// dictionary-encoded `col_idx` across both built-in predicates and user
-    /// [`ColumnFilter`](crate::filter::IrColumnEvaluator) hooks.
+    /// [`IrColumnEvaluator`](crate::filter::IrColumnEvaluator) hooks.
     fn choose_dict_filter_mode(
         &self,
         win: &RowWindow,
-        chain: &ActiveFilters,
+        chain: &FilterChain,
         filter_id: usize,
         col_idx: usize,
         exclusive_filter_only: bool,
@@ -402,13 +401,13 @@ impl RowGroupDecoder {
         advanced
     }
 
-    /// Re-ranks `chain.eval_order` under [`FilterOrder::Adaptive`] from this
+    /// Re-ranks `chain.run_order` under [`FilterOrder::Adaptive`] from this
     /// row group's feedback, falling back to the prior feedback of filters
     /// without enough samples yet. Does nothing for fixed order, a single
     /// filter, or while a queued window is mid-way through filtering.
-    fn rerank_filters(&self, chain: &mut ActiveFilters) {
-        let num_filters = chain.eval_order.len();
-        if chain.compiled.order() != FilterOrder::Adaptive
+    fn rerank_filters(&self, chain: &mut FilterChain) {
+        let num_filters = chain.run_order.len();
+        if chain.plan.order() != FilterOrder::Adaptive
             || num_filters <= 1
             || !self.can_reorder_filters(num_filters)
         {
@@ -423,26 +422,26 @@ impl RowGroupDecoder {
                 }
             })
             .collect();
-        chain.eval_order = rank_adaptive_filters(&chain.cold_keys, &effective);
+        chain.run_order = rank_adaptive_filters(&chain.cold_keys, &effective);
     }
 
     /// Runs active filters on `win` starting at `win.next_filter_pos`,
     /// preserving `FilterOrder::Fixed` registration order, snapshotting
-    /// `DynamicFilter` at window start, sharing decoded columns in
+    /// `DynamicColumnFilter` at window start, sharing decoded columns in
     /// `win.columns`, measuring execution time excluding column decode and
     /// initialization overhead, and periodically reordering under
     /// `FilterOrder::Adaptive`.
-    fn run_window_filters(&mut self, win: &mut RowWindow, chain: &mut ActiveFilters) -> Result<()> {
-        let num_filters = chain.eval_order.len();
+    fn run_window_filters(&mut self, win: &mut RowWindow, chain: &mut FilterChain) -> Result<()> {
+        let num_filters = chain.run_order.len();
         let mut dynamic_gen_changed = false;
 
         // Before running window filters from scratch, check if any
-        // DynamicFilter generation advanced since setup or the prior window
+        // DynamicColumnFilter generation advanced since setup or the prior window
         // (e.g. during chunk I/O or after hand-off) so stale prior stats are
         // invalidated before selecting window 0's execution order.
         if win.next_filter_pos == 0 {
-            for prog in chain.compiled.filters() {
-                if let CompiledFilter::DynamicColumn { id, source, .. } = prog {
+            for prog in chain.plan.filters() {
+                if let FilterProg::Dynamic { id, source, .. } = prog {
                     dynamic_gen_changed |= self.refresh_dynamic_generation(
                         &mut chain.prior_feedback,
                         *id,
@@ -460,14 +459,14 @@ impl RowGroupDecoder {
                 win.next_filter_pos = num_filters;
                 break;
             }
-            let filter_idx = chain.eval_order[win.next_filter_pos];
-            let prog = &chain.compiled.filters()[filter_idx];
+            let filter_idx = chain.run_order[win.next_filter_pos];
+            let prog = &chain.plan.filters()[filter_idx];
             if chain.skip_filter[prog.id()] {
                 win.next_filter_pos += 1;
                 continue;
             }
             match prog {
-                CompiledFilter::Column { id, compiled } => {
+                FilterProg::Pred { id, pred: compiled } => {
                     let (col_idx, struct_path) = chain.single_binding(*id)?;
                     self.run_compiled_pred_filter(
                         win,
@@ -479,7 +478,7 @@ impl RowGroupDecoder {
                         compiled,
                     )?;
                 }
-                CompiledFilter::DynamicColumn { id, source, .. } => {
+                FilterProg::Dynamic { id, source, .. } => {
                     let id = *id;
                     dynamic_gen_changed |= self.refresh_dynamic_generation(
                         &mut chain.prior_feedback,
@@ -510,11 +509,7 @@ impl RowGroupDecoder {
                         self.record_filter_sample(id, rows_in, rows_in, rows_in, 0);
                     }
                 }
-                CompiledFilter::ColumnEval {
-                    id,
-                    evaluator: filter,
-                    target,
-                } => {
+                FilterProg::Column { id, filter, target } => {
                     let (col_idx, struct_path) = chain.single_binding(*id)?;
                     let exclusive_filter_only =
                         self.is_exclusive_filter_only(col_idx, chain, win.next_filter_pos);
@@ -551,7 +546,7 @@ impl RowGroupDecoder {
                             &dict,
                             filter.null_matches(),
                             &mut |dict_col| {
-                                eval_column_evaluator(
+                                run_column_filter(
                                     dict_col,
                                     &target.data_type,
                                     0,
@@ -585,7 +580,7 @@ impl RowGroupDecoder {
                         WindowColumn::Selected(arr) => {
                             debug_assert!(struct_path.is_empty());
                             debug_assert_eq!(arr.len(), win.sel.selected_count());
-                            let rel_mask = eval_column_evaluator(
+                            let rel_mask = run_column_filter(
                                 arr,
                                 &target.data_type,
                                 0,
@@ -601,7 +596,7 @@ impl RowGroupDecoder {
                         WindowColumn::Dense(arr) => {
                             let leaf = struct_leaf(arr, struct_path)?;
                             if win.sel.is_all() {
-                                let mask = eval_column_evaluator(
+                                let mask = run_column_filter(
                                     leaf.column,
                                     &target.data_type,
                                     leaf.start,
@@ -626,7 +621,7 @@ impl RowGroupDecoder {
                                 } else {
                                     None
                                 };
-                                let rel_mask = eval_column_evaluator(
+                                let rel_mask = run_column_filter(
                                     &compact_leaf,
                                     &target.data_type,
                                     0,
@@ -643,11 +638,7 @@ impl RowGroupDecoder {
                     }
                     self.record_window_sample(win, *id, rows_in, rows_in, start);
                 }
-                CompiledFilter::Batch {
-                    id,
-                    evaluator: filter,
-                    ..
-                } => {
+                FilterProg::Batch { id, filter, .. } => {
                     let FilterBinding::Batch {
                         schema,
                         col_indices,
@@ -698,7 +689,7 @@ impl RowGroupDecoder {
                         cols.push(col);
                     }
                     let batch = checked_batch(schema, cols, win.sel.selected_count())?;
-                    let mask = eval_batch_evaluator(&batch, filter.as_ref())?;
+                    let mask = run_batch_filter(&batch, filter.as_ref())?;
                     if win.sel.is_all() {
                         self.apply_window_mask(win, mask.mask())?;
                     } else {
@@ -710,10 +701,10 @@ impl RowGroupDecoder {
             win.next_filter_pos += 1;
         }
 
-        self.windows_evaluated = self.windows_evaluated.saturating_add(1);
+        self.windows_filtered = self.windows_filtered.saturating_add(1);
         if dynamic_gen_changed
-            || self.windows_evaluated <= 2
-            || self.windows_evaluated.is_multiple_of(4)
+            || self.windows_filtered <= 2
+            || self.windows_filtered.is_multiple_of(4)
         {
             self.rerank_filters(chain);
         }
@@ -721,7 +712,7 @@ impl RowGroupDecoder {
         Ok(())
     }
 
-    pub(super) fn filter_column(
+    pub(super) fn dense_window_column(
         column: &BoundColumn,
         filters_active: bool,
         data: IrColumn,
@@ -733,7 +724,7 @@ impl RowGroupDecoder {
         }
     }
 
-    pub(super) fn filter_selected_column(
+    pub(super) fn selected_window_column(
         column: &BoundColumn,
         filters_active: bool,
         data: IrColumn,
@@ -780,7 +771,7 @@ impl RowGroupDecoder {
                 if release_sparse_views {
                     compacted = compact_sparse_view_column(compacted, &[], 0, false)?;
                 }
-                *win_col = Self::filter_selected_column(&self.columns[c], self.dynamic, compacted);
+                *win_col = Self::selected_window_column(&self.columns[c], self.dynamic, compacted);
             }
         }
         Ok(())

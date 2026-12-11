@@ -14,9 +14,9 @@ use super::ranges::{
     pages_for_row_range, pages_for_selection,
 };
 use super::row_group::{
-    ActiveFilters, BoundColumn, ChunkBytes, ColumnUsage, LeafChunk, RowGroupDecoder, RowWindow,
+    BoundColumn, ChunkBytes, ColumnUsage, FilterChain, LeafChunk, RowGroupDecoder, RowWindow,
 };
-use crate::filter::compile::CompiledFilter;
+use crate::filter::compile::FilterProg;
 use crate::io::{IoHints, IoIntent, RequestId};
 use crate::metadata::validate::{ValidatedOffsetIndex, validate_offset_index};
 use crate::metadata::{BloomFilterLoader, PageIndexLoader, PageIndexProvider, ReaderMetadata};
@@ -95,7 +95,7 @@ pub(crate) struct BloomStage {
     pub(crate) plan_idx: usize,
     pub(crate) row_group: usize,
     pub(crate) base_selection: RowSelection,
-    pub(crate) active_filters: ActiveFilters,
+    pub(crate) filter_chain: FilterChain,
     pub(crate) for_batch: bool,
     pub(crate) loader: BloomFilterLoader,
     pub(crate) in_flight: usize,
@@ -107,7 +107,7 @@ pub(crate) struct PageIndexStage {
     pub(crate) plan_idx: usize,
     pub(crate) row_group: usize,
     pub(crate) base_selection: RowSelection,
-    pub(crate) active_filters: Option<ActiveFilters>,
+    pub(crate) filter_chain: Option<FilterChain>,
     pub(crate) for_batch: bool,
     pub(crate) loader: PageIndexLoader,
     pub(crate) in_flight: usize,
@@ -122,7 +122,7 @@ pub(crate) struct FetchAllStage {
     pub(crate) row_group: usize,
     pub(crate) selection: RowSelection,
     pub(crate) dynamic: bool,
-    pub(crate) active_filters: Option<ActiveFilters>,
+    pub(crate) filter_chain: Option<FilterChain>,
     pub(crate) offset_taken: usize,
     pub(crate) limit_taken: usize,
     pub(crate) leaves: Vec<LeafFetchPlan>,
@@ -723,16 +723,16 @@ pub(crate) fn compute_footer_batch_rows(
 
 /// Collects Parquet leaf indices targeted by active single-column filters (for
 /// lazy `ColumnIndex` loading).
-pub(crate) fn active_column_index_leaves(af: &ActiveFilters) -> Vec<usize> {
+pub(crate) fn active_column_index_leaves(chain: &FilterChain) -> Vec<usize> {
     let mut leaves = Vec::new();
-    for cf in af.compiled.filters() {
-        if af.skip_filter.get(cf.id()).copied().unwrap_or(false) {
+    for prog in chain.plan.filters() {
+        if chain.skip_filter.get(prog.id()).copied().unwrap_or(false) {
             continue;
         }
-        match cf {
-            CompiledFilter::Column { compiled, .. } => leaves.push(compiled.target.leaf),
-            CompiledFilter::DynamicColumn { target, .. } => leaves.push(target.leaf),
-            CompiledFilter::ColumnEval { .. } | CompiledFilter::Batch { .. } => {}
+        match prog {
+            FilterProg::Pred { pred, .. } => leaves.push(pred.target.leaf),
+            FilterProg::Dynamic { target, .. } => leaves.push(target.leaf),
+            FilterProg::Column { .. } | FilterProg::Batch { .. } => {}
         }
     }
     leaves.sort_unstable();

@@ -31,16 +31,16 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrBatch;
 use par1_ir::schema::Schema as IrSchema;
 
-use crate::filter::compile::CompiledFilters;
+use crate::filter::compile::FilterPlan;
 use crate::filter::{Filter, FilterOrder};
 use crate::io::{IoHints, IoIntent, IoRequest, RangeKind, RequestId};
 use crate::metadata::validate::validate_offset_index;
 use crate::metadata::{BloomFilterLoader, PageIndexLoader, PageIndexProvider, ReaderMetadata};
 use crate::page::PagePool;
 use crate::pruning::StatisticsTrustPolicy;
-use crate::pruning::bloom::{BloomPruningResult, bloom_probe_targets, eval_bloom_filters};
-use crate::pruning::page_index::{PageIndexPruning, eval_page_index_with_provider};
-use crate::pruning::stats::{RowGroupStatsOutcome, eval_row_group_stats};
+use crate::pruning::bloom::{BloomPruningResult, bloom_probe_targets, probe_bloom};
+use crate::pruning::page_index::{PageIndexPruning, prune_pages};
+use crate::pruning::stats::{RowGroupStatsOutcome, prune_row_group};
 use crate::selection::RowSelection;
 use crate::settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
 use crate::value::ChunkOptions;
@@ -54,8 +54,8 @@ use plan::{
 };
 use ranges::{chunk_range, pad_range};
 pub use row_group::RowGroupDecoder;
-use row_group::{ActiveFilters, HandoffStats, RowGroupInit};
 pub(crate) use row_group::{BoundColumn, BoundLeaf, ColumnUsage, FilterBinding};
+use row_group::{FilterChain, HandoffStats, RowGroupInit};
 
 /// Upper bound (16 MiB) on retained dictionary filter state per column.
 /// Charge the evaluation array, any separate decompressed body it keeps for
@@ -207,21 +207,21 @@ impl DecodeMetrics {
     }
 }
 
-/// Runtime evaluation counters for one filter over a row group.
+/// Runtime counters for one filter over a row group.
 ///
-/// Evaluation time excludes one-time column initialization (opening the column
+/// Run time excludes one-time column initialization (opening the column
 /// decoder, decoding its dictionary page, and reading column chunks or pages)
-/// so [`FilterOrder::Adaptive`] compares steady-state predicate cost per row
+/// so [`FilterOrder::Adaptive`] compares steady-state filter cost per row
 /// dropped.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FilterMetrics {
-    /// Selected rows entering this filter before evaluation.
+    /// Selected rows entering this filter before it runs.
     pub rows_in: u64,
     /// Selected rows still surviving after this filter ran.
     pub rows_out: u64,
-    /// Accumulated predicate evaluation time in nanoseconds, excluding
-    /// one-time column initialization overhead.
+    /// Accumulated filter execution time in nanoseconds, excluding one-time
+    /// column initialization overhead.
     pub eval_nanos: u64,
 }
 
@@ -353,7 +353,7 @@ pub struct FileDecoder {
     /// `output_columns..` are filter-only columns.
     columns: Arc<[BoundColumn]>,
     output_columns: usize,
-    compiled_filters: Option<Arc<CompiledFilters>>,
+    filter_plan: Option<Arc<FilterPlan>>,
     filter_bindings: Arc<[FilterBinding]>,
     chunk_options: ChunkOptions,
     /// Whether chunk ranges get the PARQUET-816 padding.
@@ -403,7 +403,7 @@ impl FileDecoder {
         settings: ReadSettings,
         columns: Arc<[BoundColumn]>,
         output_columns: usize,
-        compiled_filters: Option<Arc<CompiledFilters>>,
+        filter_plan: Option<Arc<FilterPlan>>,
         filter_bindings: Arc<[FilterBinding]>,
         plan: Vec<PlannedRowGroup>,
     ) -> Self {
@@ -437,7 +437,7 @@ impl FileDecoder {
             settings,
             columns,
             output_columns,
-            compiled_filters,
+            filter_plan,
             filter_bindings,
             chunk_options,
             pad_chunks,
@@ -854,14 +854,14 @@ impl FileDecoder {
     /// Reporting is optional and strictly advisory; missing, duplicated, or
     /// out-of-order reports are safe and never affect `offset` or `limit`.
     pub fn report_row_group(&mut self, report: RowGroupReport) {
-        if let Some(compiled) = &self.compiled_filters {
+        if let Some(plan) = &self.filter_plan {
             if let Some(ratio) = report.pages_survival_ratio {
                 self.adaptive.record_survival_ratio(ratio);
             }
             if let Some(hit) = report.predicate_hit {
                 self.adaptive.record_row_group_hit(hit);
             }
-            if report.filter_metrics.len() == compiled.filters().len() {
+            if report.filter_metrics.len() == plan.filters().len() {
                 self.adaptive
                     .record_filter_metrics(&report.filter_metrics, &report.filter_eval_rows);
             }
@@ -944,7 +944,7 @@ impl FileDecoder {
     /// [`Self::poll_batch`] untouched. Returns whether at least one upcoming
     /// occurrence changed.
     pub fn set_row_group_filter_enabled(&mut self, row_group: usize, enabled: bool) -> bool {
-        if self.compiled_filters.is_none() {
+        if self.filter_plan.is_none() {
             return false;
         }
         if self.caller_skipped.get(row_group).copied().unwrap_or(true) {
@@ -1451,7 +1451,7 @@ impl FileDecoder {
                         plan_idx,
                         row_group,
                         base_selection,
-                        active_filters,
+                        filter_chain,
                         for_batch: stage_for_batch,
                         mut loader,
                         ..
@@ -1464,11 +1464,11 @@ impl FileDecoder {
                         .collect();
                     let parquet = self.metadata.parquet_metadata();
                     let rg_meta = &parquet.row_groups[row_group];
-                    let res = eval_bloom_filters(
+                    let res = probe_bloom(
                         &parquet.file_metadata,
                         rg_meta,
-                        &active_filters.compiled,
-                        &active_filters.skip_filter,
+                        &filter_chain.plan,
+                        &filter_chain.skip_filter,
                         &by_leaf,
                         StatisticsTrustPolicy::SpecCompliant,
                     );
@@ -1486,7 +1486,7 @@ impl FileDecoder {
                                 plan_idx,
                                 row_group,
                                 base_selection,
-                                Some(active_filters),
+                                Some(filter_chain),
                                 for_batch && stage_for_batch,
                             )? {
                                 return Ok(poll);
@@ -1504,7 +1504,7 @@ impl FileDecoder {
                         plan_idx,
                         row_group,
                         base_selection,
-                        active_filters,
+                        filter_chain,
                         for_batch: stage_for_batch,
                         loader,
                         run_ci_pruning,
@@ -1515,7 +1515,7 @@ impl FileDecoder {
                         plan_idx,
                         row_group,
                         base_selection,
-                        active_filters,
+                        filter_chain,
                         for_batch && stage_for_batch,
                         Some(&loaded_pi),
                         run_ci_pruning,
@@ -1537,7 +1537,7 @@ impl FileDecoder {
                     };
                     debug_assert_eq!(fetch.plan_idx, planned.plan_idx);
                     let selection = std::mem::take(&mut fetch.selection);
-                    let active_filters = fetch.active_filters.take();
+                    let filter_chain = fetch.filter_chain.take();
                     let eff_batch = fetch.effective_batch_rows;
                     let win_rows = fetch.window_rows;
                     let leaf_page_indexes: Vec<_> = fetch
@@ -1551,7 +1551,7 @@ impl FileDecoder {
                         planned.row_group,
                         selection,
                         chunks,
-                        active_filters,
+                        filter_chain,
                         eff_batch,
                         win_rows,
                         leaf_page_indexes,
@@ -1592,13 +1592,13 @@ impl FileDecoder {
                 return Ok(self.skipped(row_group, SkipReason::LimitReached));
             }
 
-            if let Some(compiled) = &self.compiled_filters {
-                self.adaptive.sync_dynamic_generations(compiled);
+            if let Some(plan) = &self.filter_plan {
+                self.adaptive.sync_dynamic_generations(plan);
             }
 
             // Row-group statistics pruning (0 I/O).
-            let mut active_filters = match self.evaluate_rg_filters(&planned) {
-                Ok(af) => af,
+            let mut filter_chain = match self.prune_rg_filters(&planned) {
+                Ok(chain) => chain,
                 Err(reason) => {
                     self.pop_planned_row_group();
                     return Ok(self.skipped(row_group, reason));
@@ -1611,29 +1611,29 @@ impl FileDecoder {
 
             // Whole-SBBF bloom filter pruning (when enabled and eligible).
             if self.settings.pruning.bloom_filters
-                && let Some(af) = &active_filters
+                && let Some(chain) = &filter_chain
             {
                 let parquet = self.metadata.parquet_metadata();
                 let rg_meta = &parquet.row_groups[row_group];
                 let bloom_leaves = bloom_probe_targets(
                     &parquet.file_metadata,
                     rg_meta,
-                    &af.compiled,
-                    &af.skip_filter,
+                    &chain.plan,
+                    &chain.skip_filter,
                     StatisticsTrustPolicy::SpecCompliant,
                 );
                 if !bloom_leaves.is_empty() {
                     let targets: Vec<(usize, usize)> =
                         bloom_leaves.into_iter().map(|c| (row_group, c)).collect();
                     let loader = BloomFilterLoader::new(&self.metadata, &targets)?;
-                    let af = active_filters
+                    let chain = filter_chain
                         .take()
                         .expect("bloom targets come from filters");
                     self.head = Some(LoadingRowGroup::Bloom(BloomStage {
                         plan_idx: planned.plan_idx,
                         row_group,
                         base_selection,
-                        active_filters: af,
+                        filter_chain: chain,
                         for_batch,
                         loader,
                         in_flight: 0,
@@ -1650,7 +1650,7 @@ impl FileDecoder {
                         unreachable!("the bloom stage was just installed");
                     };
                     base_selection = stage.base_selection;
-                    active_filters = Some(stage.active_filters);
+                    filter_chain = Some(stage.filter_chain);
                 }
             }
 
@@ -1659,7 +1659,7 @@ impl FileDecoder {
                 planned.plan_idx,
                 row_group,
                 base_selection,
-                active_filters,
+                filter_chain,
                 for_batch,
             )? {
                 return Ok(poll);
@@ -1674,10 +1674,10 @@ impl FileDecoder {
         plan_idx: usize,
         row_group: usize,
         base_selection: RowSelection,
-        active_filters: Option<ActiveFilters>,
+        filter_chain: Option<FilterChain>,
         for_batch: bool,
     ) -> Result<Option<PollDecode<RowGroupDecoder>>> {
-        let run_ci_pruning = self.settings.pruning.page_index && active_filters.is_some();
+        let run_ci_pruning = self.settings.pruning.page_index && filter_chain.is_some();
 
         // Fast path: ReaderMetadata already carries a PageIndexProvider -> 0 I/O.
         if let Some(attached) = self.metadata.page_index().cloned() {
@@ -1685,7 +1685,7 @@ impl FileDecoder {
                 plan_idx,
                 row_group,
                 base_selection,
-                active_filters,
+                filter_chain,
                 for_batch,
                 Some(attached.as_ref()),
                 run_ci_pruning,
@@ -1693,10 +1693,10 @@ impl FileDecoder {
         }
 
         // Decide whether lazy PageIndexLoader I/O is worthwhile.
-        let dynamic = active_filters.is_some();
+        let dynamic = filter_chain.is_some();
         let all_leaves = active_rg_leaves(&self.columns, self.output_columns, dynamic);
         let ci_leaves = if run_ci_pruning {
-            active_filters
+            filter_chain
                 .as_ref()
                 .map_or_else(Vec::new, active_column_index_leaves)
         } else {
@@ -1723,7 +1723,7 @@ impl FileDecoder {
                     plan_idx,
                     row_group,
                     base_selection,
-                    active_filters,
+                    filter_chain,
                     for_batch,
                     loader,
                     in_flight: 0,
@@ -1738,16 +1738,16 @@ impl FileDecoder {
             plan_idx,
             row_group,
             base_selection,
-            active_filters,
+            filter_chain,
             for_batch,
             None,
             false,
         )
     }
 
-    /// Runs `eval_page_index_with_provider` (if enabled), reserves static
-    /// offset/limit when applicable, chooses `FetchAll` vs `FilterFirst`, and
-    /// enters the data fetch stage.
+    /// Runs [`prune_pages`] (if enabled), reserves static offset/limit when
+    /// applicable, chooses `FetchAll` vs `FilterFirst`, and enters the data
+    /// fetch stage.
     #[expect(
         clippy::too_many_arguments,
         reason = "internal stage hand-off carrying RG selection, filters, and optional provider"
@@ -1757,18 +1757,18 @@ impl FileDecoder {
         plan_idx: usize,
         row_group: usize,
         mut selection: RowSelection,
-        active_filters: Option<ActiveFilters>,
+        filter_chain: Option<FilterChain>,
         for_batch: bool,
         provider: Option<&dyn PageIndexProvider>,
         run_ci_pruning: bool,
     ) -> Result<Option<PollDecode<RowGroupDecoder>>> {
-        if run_ci_pruning && let (Some(prov), Some(af)) = (provider, &active_filters) {
-            match eval_page_index_with_provider(
+        if run_ci_pruning && let (Some(prov), Some(chain)) = (provider, &filter_chain) {
+            match prune_pages(
                 &self.metadata,
                 prov,
                 row_group,
-                &af.compiled,
-                &af.skip_filter,
+                &chain.plan,
+                &chain.skip_filter,
                 Some(&selection),
                 self.pad_chunks,
             ) {
@@ -1777,7 +1777,7 @@ impl FileDecoder {
                     // Record validated filter pages skipped when the whole RG is pruned.
                     let rg_meta = &self.metadata.parquet_metadata().row_groups[row_group];
                     let file_size = self.metadata.file_size();
-                    for leaf in active_column_index_leaves(af) {
+                    for leaf in active_column_index_leaves(chain) {
                         if let (Some(col_meta), Some(oi)) = (
                             rg_meta.columns.get(leaf),
                             prov.offset_index(row_group, leaf),
@@ -1822,7 +1822,7 @@ impl FileDecoder {
             self.settings.batch_bytes,
         );
 
-        if active_filters.is_none() {
+        if filter_chain.is_none() {
             // Static path: reserve global offset & limit in O(1).
             let (sliced, offset_taken, limit_taken) = match self.reserve_static(selection) {
                 Ok(reserved) => reserved,
@@ -1885,7 +1885,7 @@ impl FileDecoder {
                 row_group,
                 selection,
                 HashMap::new(),
-                active_filters,
+                filter_chain,
                 eff_batch,
                 eff_batch,
                 Vec::new(),
@@ -1941,7 +1941,7 @@ impl FileDecoder {
                 batch_bytes: self.settings.batch_bytes,
                 window_rows: win_rows,
                 options: self.chunk_options.clone(),
-                active_filters,
+                filter_chain,
                 offset_remaining: self.offset_left,
                 limit_remaining: self.limit_left,
                 leaf_page_indexes,
@@ -1978,7 +1978,7 @@ impl FileDecoder {
             row_group,
             selection,
             true,
-            active_filters,
+            filter_chain,
             0,
             0,
             leaves,
@@ -2001,7 +2001,7 @@ impl FileDecoder {
         row_group: usize,
         selection: RowSelection,
         dynamic: bool,
-        active_filters: Option<ActiveFilters>,
+        filter_chain: Option<FilterChain>,
         offset_taken: usize,
         limit_taken: usize,
         leaves: Vec<plan::LeafFetchPlan>,
@@ -2035,7 +2035,7 @@ impl FileDecoder {
             row_group,
             selection,
             dynamic,
-            active_filters,
+            filter_chain,
             offset_taken,
             limit_taken,
             leaves,
@@ -2048,49 +2048,49 @@ impl FileDecoder {
         }));
     }
 
-    /// Evaluates row-group statistics pruning for `planned`: returns
-    /// `Ok(None)` when no filters run (unfiltered, `!apply_filters`, or
-    /// statically proven `AllMatched`), `Ok(Some(ActiveFilters))` when residual
-    /// filtering is needed, or `Err(SkipReason)` when the row group is pruned.
-    fn evaluate_rg_filters(
+    /// Runs row-group statistics pruning for `planned`: returns `Ok(None)` when
+    /// no filters run (unfiltered, `!apply_filters`, or statically proven
+    /// `AllMatched`), `Ok(Some(FilterChain))` when residual filtering is
+    /// needed, or `Err(SkipReason)` when the row group is pruned.
+    fn prune_rg_filters(
         &self,
         planned: &PlannedRowGroup,
-    ) -> std::result::Result<Option<ActiveFilters>, SkipReason> {
+    ) -> std::result::Result<Option<FilterChain>, SkipReason> {
         if !planned.apply_filters {
             return Ok(None);
         }
-        let Some(compiled) = &self.compiled_filters else {
+        let Some(plan) = &self.filter_plan else {
             return Ok(None);
         };
-        if compiled.is_statically_false() {
+        if plan.is_statically_false() {
             return Err(SkipReason::StatsPruned);
         }
         let parquet = self.metadata.parquet_metadata();
         let rg_meta = &parquet.row_groups[planned.row_group];
         let schema_descr = &parquet.file_metadata.schema_descr;
         if !self.settings.pruning.row_group_stats {
-            return Ok(Some(ActiveFilters::new(
-                Arc::clone(compiled),
-                vec![false; compiled.filters().len()],
+            return Ok(Some(FilterChain::new(
+                Arc::clone(plan),
+                vec![false; plan.filters().len()],
                 Arc::clone(&self.filter_bindings),
                 rg_meta,
                 schema_descr,
                 &self.adaptive,
             )));
         }
-        let eval = eval_row_group_stats(
+        let pruned = prune_row_group(
             &parquet.file_metadata,
             rg_meta,
-            compiled,
+            plan,
             StatisticsTrustPolicy::SpecCompliant,
         );
-        match eval.outcome {
+        match pruned.outcome {
             RowGroupStatsOutcome::Excluded => Err(SkipReason::StatsPruned),
             RowGroupStatsOutcome::DynamicExcluded => Err(SkipReason::DynamicFilterPruned),
             RowGroupStatsOutcome::AllMatched => Ok(None),
-            RowGroupStatsOutcome::Partial => Ok(Some(ActiveFilters::new(
-                Arc::clone(compiled),
-                eval.matched_filters,
+            RowGroupStatsOutcome::Partial => Ok(Some(FilterChain::new(
+                Arc::clone(plan),
+                pruned.matched_filters,
                 Arc::clone(&self.filter_bindings),
                 rg_meta,
                 schema_descr,
@@ -2109,7 +2109,7 @@ impl FileDecoder {
         row_group: usize,
         selection: RowSelection,
         chunks: HashMap<usize, row_group::LeafChunk>,
-        active_filters: Option<ActiveFilters>,
+        filter_chain: Option<FilterChain>,
         effective_batch_rows: usize,
         window_rows: usize,
         leaf_page_indexes: Vec<crate::metadata::validate::ValidatedOffsetIndex>,
@@ -2119,7 +2119,7 @@ impl FileDecoder {
             true => usize::MAX,
             false => effective_batch_rows,
         };
-        let (offset_remaining, limit_remaining) = if active_filters.is_some() {
+        let (offset_remaining, limit_remaining) = if filter_chain.is_some() {
             (self.offset_left, self.limit_left)
         } else {
             (0, None)
@@ -2138,7 +2138,7 @@ impl FileDecoder {
             batch_bytes: self.settings.batch_bytes,
             window_rows,
             options: self.chunk_options.clone(),
-            active_filters,
+            filter_chain,
             offset_remaining,
             limit_remaining,
             leaf_page_indexes,

@@ -22,13 +22,13 @@ use par1_format::types::BoundaryOrder;
 use par1_ir::column::Int256;
 
 use crate::filter::compile::{
-    BytesPred, CompiledColumnPredicate, CompiledFilters, F16, FloatPred, OrdPred, TypedPredicate,
+    BytesPred, CompiledPred, F16, FilterPlan, FloatPred, OrdPred, TypedPred,
 };
 use crate::metadata::validate::{
     ValidatedOffsetIndex, chunk_range, pad_range, validate_column_index, validate_offset_index,
 };
 use crate::metadata::{PageIndexProvider, ReaderMetadata};
-use crate::pruning::stats::{PruningResult, eval_stats_predicate, next_prefix};
+use crate::pruning::stats::{PruningResult, next_prefix, prune_stats_pred};
 use crate::pruning::trust::{ResolvedStats, StatValueRef, resolve_page_stats};
 use crate::selection::RowSelection;
 
@@ -54,13 +54,12 @@ pub(crate) enum PageIndexPruning {
     },
 }
 
-/// Evaluates active single-column static and dynamic filters against
-/// `row_group`'s page index attached to `metadata`.
+/// Prunes pages for `row_group` using the page index attached to `metadata`.
 #[cfg(test)]
-pub(crate) fn eval_page_index(
+pub(crate) fn prune_pages_attached(
     metadata: &ReaderMetadata,
     row_group: usize,
-    compiled_filters: &CompiledFilters,
+    plan: &FilterPlan,
     skip_filter: &[bool],
     initial_selection: Option<&RowSelection>,
     pad_parquet_816: bool,
@@ -68,28 +67,28 @@ pub(crate) fn eval_page_index(
     let Some(provider) = metadata.page_index() else {
         return PageIndexPruning::Unchanged;
     };
-    eval_page_index_with_provider(
+    prune_pages(
         metadata,
         provider.as_ref(),
         row_group,
-        compiled_filters,
+        plan,
         skip_filter,
         initial_selection,
         pad_parquet_816,
     )
 }
 
-/// Evaluates active single-column static and dynamic filters against
-/// `row_group`'s page index supplied by `provider` (either attached to
-/// `ReaderMetadata` or lazily loaded by `PageIndexLoader`).
+/// Prunes pages for `row_group` against active static and dynamic filters using
+/// `provider` (either attached to `ReaderMetadata` or lazily loaded by
+/// `PageIndexLoader`).
 ///
-/// Missing or invalid page indexes on one column are gracefully ignored so
-/// other columns continue pruning.
-pub(crate) fn eval_page_index_with_provider(
+/// Missing or invalid page indexes on one column are ignored so other columns
+/// continue pruning.
+pub(crate) fn prune_pages(
     metadata: &ReaderMetadata,
     provider: &dyn PageIndexProvider,
     row_group: usize,
-    compiled_filters: &CompiledFilters,
+    compiled_filters: &FilterPlan,
     skip_filter: &[bool],
     initial_selection: Option<&RowSelection>,
     pad_parquet_816: bool,
@@ -107,7 +106,7 @@ pub(crate) fn eval_page_index_with_provider(
 
     // Group active predicates by Parquet leaf index, distinguishing static
     // predicates from dynamic snapshots so `by_dynamic` is exact.
-    let mut static_by_leaf: BTreeMap<usize, Vec<CompiledColumnPredicate>> = BTreeMap::new();
+    let mut static_by_leaf: BTreeMap<usize, Vec<CompiledPred>> = BTreeMap::new();
     for compiled in compiled_filters.merged_static(skip_filter) {
         static_by_leaf
             .entry(compiled.target.leaf)
@@ -115,7 +114,7 @@ pub(crate) fn eval_page_index_with_provider(
             .push(compiled);
     }
 
-    let mut dynamic_by_leaf: BTreeMap<usize, Vec<CompiledColumnPredicate>> = BTreeMap::new();
+    let mut dynamic_by_leaf: BTreeMap<usize, Vec<CompiledPred>> = BTreeMap::new();
     for compiled in compiled_filters.dynamic_snapshots(skip_filter) {
         dynamic_by_leaf
             .entry(compiled.target.leaf)
@@ -267,8 +266,8 @@ pub(super) fn eval_leaf_pages(
     descr: &ColumnDescriptor,
     validated_oi: &ValidatedOffsetIndex,
     ci: &ColumnIndex,
-    static_preds: &[CompiledColumnPredicate],
-    dynamic_preds: &[CompiledColumnPredicate],
+    static_preds: &[CompiledPred],
+    dynamic_preds: &[CompiledPred],
 ) -> (Vec<bool>, Vec<bool>) {
     let any_bsearch_candidate = ci.boundary_order() != BoundaryOrder::UNORDERED
         && static_preds
@@ -321,8 +320,8 @@ pub(super) fn eval_leaf_pages_linear(
     descr: &ColumnDescriptor,
     validated_oi: &ValidatedOffsetIndex,
     ci: &ColumnIndex,
-    static_preds: &[CompiledColumnPredicate],
-    dynamic_preds: &[CompiledColumnPredicate],
+    static_preds: &[CompiledPred],
+    dynamic_preds: &[CompiledPred],
 ) -> (Vec<bool>, Vec<bool>) {
     let num_pages = validated_oi.pages.len();
     let mut keep_static = vec![true; num_pages];
@@ -332,7 +331,7 @@ pub(super) fn eval_leaf_pages_linear(
         let page_value_count = (descr.max_rep_level() == 0).then_some(page.row_count as u64);
         let resolved = resolve_page_stats(file_meta, leaf, descr, ci, page_idx, page_value_count);
         for pred in static_preds {
-            if eval_stats_predicate(pred, &resolved) == PruningResult::AllExcluded {
+            if prune_stats_pred(pred, &resolved) == PruningResult::AllExcluded {
                 keep_static[page_idx] = false;
                 keep_all[page_idx] = false;
                 break;
@@ -340,7 +339,7 @@ pub(super) fn eval_leaf_pages_linear(
         }
         if keep_all[page_idx] {
             for pred in dynamic_preds {
-                if eval_stats_predicate(pred, &resolved) == PruningResult::AllExcluded {
+                if prune_stats_pred(pred, &resolved) == PruningResult::AllExcluded {
                     keep_all[page_idx] = false;
                     break;
                 }
@@ -356,7 +355,7 @@ pub(super) fn eval_leaf_pages_linear(
 fn apply_predicate(
     ordered: Option<&ValidatedOrderedColumn<'_>>,
     resolved: &[ResolvedStats<'_>],
-    pred: &CompiledColumnPredicate,
+    pred: &CompiledPred,
     keep: &mut [bool],
 ) {
     if let Some(ord) = ordered
@@ -369,7 +368,7 @@ fn apply_predicate(
     }
 
     for (page_idx, slot) in keep.iter_mut().enumerate() {
-        if *slot && eval_stats_predicate(pred, &resolved[page_idx]) == PruningResult::AllExcluded {
+        if *slot && prune_stats_pred(pred, &resolved[page_idx]) == PruningResult::AllExcluded {
             *slot = false;
         }
     }
@@ -377,34 +376,32 @@ fn apply_predicate(
 
 /// Whether `pred` is an interval/set predicate eligible for overlapping binary
 /// search when full-column monotonicity holds.
-fn is_binary_search_candidate(pred: &CompiledColumnPredicate) -> bool {
-    let caps = pred.capabilities;
-    if !caps.can_prune_stats_order {
+fn is_binary_search_candidate(pred: &CompiledPred) -> bool {
+    let caps = pred.caps;
+    if !caps.stats_order {
         return false;
     }
-    match &pred.predicate {
-        TypedPredicate::Bool(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
-        TypedPredicate::Int8(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
-        TypedPredicate::Int16(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
-        TypedPredicate::Int32(p) | TypedPredicate::Date64FromDays(p) => {
-            ord_pred_searchable(p, caps.can_prune_stats_eq)
-        }
-        TypedPredicate::Int64(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
-        TypedPredicate::UInt8(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
-        TypedPredicate::UInt16(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
-        TypedPredicate::UInt32(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
-        TypedPredicate::UInt64(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
-        TypedPredicate::Decimal32(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
-        TypedPredicate::Decimal64(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
-        TypedPredicate::Decimal128(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
-        TypedPredicate::Decimal256(p) => ord_pred_searchable(p, caps.can_prune_stats_eq),
-        TypedPredicate::Float16(p) => float_pred_searchable(p, caps.can_prune_stats_eq),
-        TypedPredicate::Float32(p) => float_pred_searchable(p, caps.can_prune_stats_eq),
-        TypedPredicate::Float64(p) => float_pred_searchable(p, caps.can_prune_stats_eq),
-        TypedPredicate::Bytes(p) => match p {
-            BytesPred::Eq(_) => caps.can_prune_stats_eq,
+    match &pred.pred {
+        TypedPred::Bool(p) => ord_pred_searchable(p, caps.stats_eq),
+        TypedPred::Int8(p) => ord_pred_searchable(p, caps.stats_eq),
+        TypedPred::Int16(p) => ord_pred_searchable(p, caps.stats_eq),
+        TypedPred::Int32(p) | TypedPred::Date64FromDays(p) => ord_pred_searchable(p, caps.stats_eq),
+        TypedPred::Int64(p) => ord_pred_searchable(p, caps.stats_eq),
+        TypedPred::UInt8(p) => ord_pred_searchable(p, caps.stats_eq),
+        TypedPred::UInt16(p) => ord_pred_searchable(p, caps.stats_eq),
+        TypedPred::UInt32(p) => ord_pred_searchable(p, caps.stats_eq),
+        TypedPred::UInt64(p) => ord_pred_searchable(p, caps.stats_eq),
+        TypedPred::Decimal32(p) => ord_pred_searchable(p, caps.stats_eq),
+        TypedPred::Decimal64(p) => ord_pred_searchable(p, caps.stats_eq),
+        TypedPred::Decimal128(p) => ord_pred_searchable(p, caps.stats_eq),
+        TypedPred::Decimal256(p) => ord_pred_searchable(p, caps.stats_eq),
+        TypedPred::Float16(p) => float_pred_searchable(p, caps.stats_eq),
+        TypedPred::Float32(p) => float_pred_searchable(p, caps.stats_eq),
+        TypedPred::Float64(p) => float_pred_searchable(p, caps.stats_eq),
+        TypedPred::Bytes(p) => match p {
+            BytesPred::Eq(_) => caps.stats_eq,
             BytesPred::Range { .. } | BytesPred::StartsWith(_) => true,
-            BytesPred::In(set) => caps.can_prune_stats_eq && set.len() <= MAX_BINARY_SEARCH_IN_LEN,
+            BytesPred::In(set) => caps.stats_eq && set.len() <= MAX_BINARY_SEARCH_IN_LEN,
             BytesPred::NotEq(_)
             | BytesPred::NotIn(_)
             | BytesPred::EndsWith(_)
@@ -412,10 +409,10 @@ fn is_binary_search_candidate(pred: &CompiledColumnPredicate) -> bool {
             | BytesPred::NotContains(_)
             | BytesPred::Like(_) => false,
         },
-        TypedPredicate::AlwaysTrue
-        | TypedPredicate::AlwaysFalse
-        | TypedPredicate::IsNull
-        | TypedPredicate::IsNotNull => false,
+        TypedPred::AlwaysTrue
+        | TypedPred::AlwaysFalse
+        | TypedPred::IsNull
+        | TypedPred::IsNotNull => false,
     }
 }
 
@@ -522,7 +519,7 @@ fn cmp_stat_sql(a: StatValueRef<'_>, b: StatValueRef<'_>) -> Option<Ordering> {
 /// not match the validated bounds.
 pub(super) fn try_eval_predicate_binary_search(
     ordered: &ValidatedOrderedColumn<'_>,
-    pred: &CompiledColumnPredicate,
+    pred: &CompiledPred,
     num_pages: usize,
 ) -> Option<Vec<bool>> {
     if !is_binary_search_candidate(pred) {
@@ -534,7 +531,7 @@ pub(super) fn try_eval_predicate_binary_search(
     let mut keep = vec![false; num_pages];
 
     if !pages.is_empty() {
-        if let Some(guard) = pred.capabilities.domain_guard
+        if let Some(guard) = pred.caps.domain_guard
             && !narrow_int_endpoints_fit(pages, order, guard)
         {
             return None;
@@ -546,8 +543,8 @@ pub(super) fn try_eval_predicate_binary_search(
             }
         };
 
-        match &pred.predicate {
-            TypedPredicate::Bool(p) => {
+        match &pred.pred {
+            TypedPred::Bool(p) => {
                 if !matches!(pages[0].min, StatValueRef::Bool(_)) {
                     return None;
                 }
@@ -556,7 +553,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     _ => unreachable!("validated Bool bounds"),
                 });
             }
-            TypedPredicate::Int8(p) => {
+            TypedPred::Int8(p) => {
                 if !matches!(pages[0].min, StatValueRef::Int32(_)) {
                     return None;
                 }
@@ -565,7 +562,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     _ => unreachable!("validated Int32 bounds for Int8"),
                 });
             }
-            TypedPredicate::Int16(p) => {
+            TypedPred::Int16(p) => {
                 if !matches!(pages[0].min, StatValueRef::Int32(_)) {
                     return None;
                 }
@@ -574,7 +571,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     _ => unreachable!("validated Int32 bounds for Int16"),
                 });
             }
-            TypedPredicate::Int32(p) | TypedPredicate::Date64FromDays(p) => {
+            TypedPred::Int32(p) | TypedPred::Date64FromDays(p) => {
                 if !matches!(pages[0].min, StatValueRef::Int32(_)) {
                     return None;
                 }
@@ -583,7 +580,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     _ => unreachable!("validated Int32 bounds"),
                 });
             }
-            TypedPredicate::Int64(p) => {
+            TypedPred::Int64(p) => {
                 if !matches!(pages[0].min, StatValueRef::Int64(_)) {
                     return None;
                 }
@@ -592,7 +589,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     _ => unreachable!("validated Int64 bounds"),
                 });
             }
-            TypedPredicate::UInt8(p) => {
+            TypedPred::UInt8(p) => {
                 if !matches!(pages[0].min, StatValueRef::UInt32(_)) {
                     return None;
                 }
@@ -601,7 +598,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     _ => unreachable!("validated UInt32 bounds for UInt8"),
                 });
             }
-            TypedPredicate::UInt16(p) => {
+            TypedPred::UInt16(p) => {
                 if !matches!(pages[0].min, StatValueRef::UInt32(_)) {
                     return None;
                 }
@@ -610,7 +607,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     _ => unreachable!("validated UInt32 bounds for UInt16"),
                 });
             }
-            TypedPredicate::UInt32(p) => {
+            TypedPred::UInt32(p) => {
                 if !matches!(pages[0].min, StatValueRef::UInt32(_)) {
                     return None;
                 }
@@ -619,7 +616,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     _ => unreachable!("validated UInt32 bounds"),
                 });
             }
-            TypedPredicate::UInt64(p) => {
+            TypedPred::UInt64(p) => {
                 if !matches!(pages[0].min, StatValueRef::UInt64(_)) {
                     return None;
                 }
@@ -628,7 +625,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     _ => unreachable!("validated UInt64 bounds"),
                 });
             }
-            TypedPredicate::Decimal32(p) => {
+            TypedPred::Decimal32(p) => {
                 if !decimal_endpoints_fit(pages, order, |d| {
                     d.to_i128().and_then(|x| i32::try_from(x).ok()).is_some()
                 }) {
@@ -639,7 +636,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     _ => unreachable!("validated Decimal32 bounds"),
                 });
             }
-            TypedPredicate::Decimal64(p) => {
+            TypedPred::Decimal64(p) => {
                 if !decimal_endpoints_fit(pages, order, |d| {
                     d.to_i128().and_then(|x| i64::try_from(x).ok()).is_some()
                 }) {
@@ -650,7 +647,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     _ => unreachable!("validated Decimal64 bounds"),
                 });
             }
-            TypedPredicate::Decimal128(p) => {
+            TypedPred::Decimal128(p) => {
                 if !decimal_endpoints_fit(pages, order, |d| d.to_i128().is_some()) {
                     return None;
                 }
@@ -659,7 +656,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     _ => unreachable!("validated Decimal128 bounds"),
                 });
             }
-            TypedPredicate::Decimal256(p) => {
+            TypedPred::Decimal256(p) => {
                 if !matches!(pages[0].min, StatValueRef::Decimal(_)) {
                     return None;
                 }
@@ -668,7 +665,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     _ => unreachable!("validated Decimal256 bounds"),
                 });
             }
-            TypedPredicate::Float16(p) => {
+            TypedPred::Float16(p) => {
                 if !matches!(pages[0].min, StatValueRef::Float16(_)) {
                     return None;
                 }
@@ -679,7 +676,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     _ => unreachable!("validated Float16 bounds"),
                 });
             }
-            TypedPredicate::Float32(p) => {
+            TypedPred::Float32(p) => {
                 if !matches!(pages[0].min, StatValueRef::Float32(_)) {
                     return None;
                 }
@@ -690,7 +687,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     _ => unreachable!("validated Float32 bounds"),
                 });
             }
-            TypedPredicate::Float64(p) => {
+            TypedPred::Float64(p) => {
                 if !matches!(pages[0].min, StatValueRef::Float64(_)) {
                     return None;
                 }
@@ -701,7 +698,7 @@ pub(super) fn try_eval_predicate_binary_search(
                     _ => unreachable!("validated Float64 bounds"),
                 });
             }
-            TypedPredicate::Bytes(p) => {
+            TypedPred::Bytes(p) => {
                 if !matches!(pages[0].min, StatValueRef::Bytes(_)) {
                     return None;
                 }

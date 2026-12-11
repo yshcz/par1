@@ -259,7 +259,7 @@ pub(crate) fn match_key_chunk_words(
             let i = k as usize;
             *flag = ((mask[i / 64] >> (i % 64)) & 1) as u8;
         }
-        out_words[idx] = crate::filter::eval::pack_flags64(&flags);
+        out_words[idx] = crate::filter::run::pack_flags64(&flags);
         idx += 1;
     }
     if !tail.is_empty() {
@@ -268,7 +268,7 @@ pub(crate) fn match_key_chunk_words(
             let i = k as usize;
             *flag = ((mask[i / 64] >> (i % 64)) & 1) as u8;
         }
-        out_words[idx] = crate::filter::eval::pack_flags64(&flags);
+        out_words[idx] = crate::filter::run::pack_flags64(&flags);
     }
     n_words
 }
@@ -308,7 +308,7 @@ pub(crate) fn match_keys_word64(keys: &[u32], cache: &DictMaskCache) -> u64 {
         let i = k as usize;
         *flag = ((mask[i / 64] >> (i % 64)) & 1) as u8;
     }
-    crate::filter::eval::pack_flags64(&flags)
+    crate::filter::run::pack_flags64(&flags)
 }
 
 #[cfg(target_arch = "x86_64")]

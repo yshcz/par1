@@ -13,13 +13,10 @@ use par1_ir::schema::{DataType, Field, FieldMatching, Schema, TimeUnit};
 use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls};
 
 use super::compile::{
-    BytesPred, CompileContext, CompiledFilter, CompiledFilters, F16, MS_PER_DAY_I64, OrdPred,
-    PruningCapabilities, TypedPredicate, compile_column_predicate, find_struct_leaf,
-    resolve_target,
+    BytesPred, CompileCtl, F16, FilterPlan, FilterProg, MS_PER_DAY_I64, OrdPred, PruneCaps,
+    TypedPred, compile_pred, find_struct_leaf, resolve_target,
 };
-use super::eval::{
-    eval_batch_evaluator, eval_column as eval_column_predicate, eval_column_evaluator, struct_leaf,
-};
+use super::run::{filter_column, run_batch_filter, run_column_filter, struct_leaf};
 use super::*;
 use crate::schema::{SchemaMapping, SchemaOptions, parquet_to_requested, parquet_to_schema};
 use crate::settings::Projection;
@@ -110,13 +107,13 @@ fn strings(values: &[Option<&str>]) -> IrColumn {
 
 fn eval_dynamic_snapshot(
     column: &IrColumn,
-    filter: &CompiledFilter,
-    predicate: Option<&ColumnPredicate>,
+    filter: &FilterProg,
+    pred: Option<&ColumnPredicate>,
 ) -> Result<Bitmap> {
-    let Some(snapshot) = filter.compile_dynamic_snapshot(predicate)? else {
+    let Some(snapshot) = filter.compile_dynamic_snapshot(pred)? else {
         return Ok(bits(std::iter::repeat_n(true, column.len())));
     };
-    eval_column_predicate(column, None, &snapshot)
+    filter_column(column, None, &snapshot)
 }
 
 // ---------------------------------------------------------------------------
@@ -136,7 +133,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
         None,
         None,
     )]);
-    let ctx = CompileContext {
+    let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
@@ -144,7 +141,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
 
     // UInt8 Eq(-1), null_allowed = true -> folds to IsNull (NOT AlwaysFalse!).
     let target = resolve_target(&ctx, &ColumnTarget::Name("u".into())).unwrap();
-    let compiled_true = compile_column_predicate(
+    let compiled_true = compile_pred(
         &target,
         descr.column(0),
         false,
@@ -152,11 +149,11 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
         true,
     )
     .unwrap();
-    assert_eq!(compiled_true.predicate, TypedPredicate::IsNull);
+    assert_eq!(compiled_true.pred, TypedPred::IsNull);
     assert!(compiled_true.passes_null());
 
     // UInt8 Eq(-1), null_allowed = false -> AlwaysFalse.
-    let compiled_false = compile_column_predicate(
+    let compiled_false = compile_pred(
         &target,
         descr.column(0),
         false,
@@ -164,22 +161,22 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
         false,
     )
     .unwrap();
-    assert_eq!(compiled_false.predicate, TypedPredicate::AlwaysFalse);
+    assert_eq!(compiled_false.pred, TypedPred::AlwaysFalse);
     assert!(!compiled_false.passes_null());
 
     // Evaluate both against [0, NULL, 255, NULL].
     let arr = lanes(&[Some(0), None, Some(255), None], C::UInt8);
     assert_eq!(
-        bools(&eval_column_predicate(&arr, None, &compiled_true).unwrap()),
+        bools(&filter_column(&arr, None, &compiled_true).unwrap()),
         vec![false, true, false, true]
     );
     assert_eq!(
-        bools(&eval_column_predicate(&arr, None, &compiled_false).unwrap()),
+        bools(&filter_column(&arr, None, &compiled_false).unwrap()),
         vec![false, false, false, false]
     );
 
     // IsNull AND Eq(7, null_allowed = true) -> intersects to IsNull (NOT statically_false!).
-    let cfs = CompiledFilters::compile(
+    let cfs = FilterPlan::compile(
         &ctx,
         &[
             Filter::Column {
@@ -197,12 +194,12 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     )
     .unwrap();
     assert!(!cfs.is_statically_false());
-    let merged = cfs.pruning_column_predicates();
+    let merged = cfs.pruning_preds();
     assert_eq!(merged.len(), 1);
-    assert_eq!(merged[0].predicate, TypedPredicate::IsNull);
+    assert_eq!(merged[0].pred, TypedPred::IsNull);
 
     // IsNull AND Eq(7, null_allowed = false) -> statically_false!
-    let cfs_contra = CompiledFilters::compile(
+    let cfs_contra = FilterPlan::compile(
         &ctx,
         &[
             Filter::Column {
@@ -225,7 +222,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     // target domain `(0, 255)` so conforming row groups/pages prune while
     // out-of-domain wrapping files fall back conservatively, and residual
     // evaluation remains exact.
-    let eq_7 = compile_column_predicate(
+    let eq_7 = compile_pred(
         &target,
         descr.column(0),
         false,
@@ -234,17 +231,17 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     )
     .unwrap();
     assert_eq!(
-        eq_7.capabilities,
-        PruningCapabilities {
-            can_prune_stats_order: true,
-            can_prune_stats_eq: true,
-            can_prune_bloom: true,
+        eq_7.caps,
+        PruneCaps {
+            stats_order: true,
+            stats_eq: true,
+            bloom: true,
             domain_guard: Some((0, 255)),
         }
     );
     let arr2 = lanes(&[Some(0), Some(7), None], C::UInt8);
     assert_eq!(
-        bools(&eval_column_predicate(&arr2, None, &eq_7).unwrap()),
+        bools(&filter_column(&arr2, None, &eq_7).unwrap()),
         vec![false, true, false]
     );
 }
@@ -283,7 +280,7 @@ fn float_sql_semantics_f16_f32_f64() {
             None,
         ),
     ]);
-    let ctx = CompileContext {
+    let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
@@ -297,9 +294,8 @@ fn float_sql_semantics_f16_f32_f64() {
     );
 
     let eval64 = |pred: ColumnPredicate, null_allowed: bool| {
-        let c =
-            compile_column_predicate(&t64, descr.column(2), false, &pred, null_allowed).unwrap();
-        bools(&eval_column_predicate(&arr64, None, &c).unwrap())
+        let c = compile_pred(&t64, descr.column(2), false, &pred, null_allowed).unwrap();
+        bools(&filter_column(&arr64, None, &c).unwrap())
     };
 
     assert_eq!(
@@ -367,7 +363,7 @@ fn float_sql_semantics_f16_f32_f64() {
 
     // f32: non-representable f64 folds to the exact bound.
     let t32 = resolve_target(&ctx, &ColumnTarget::Name("f32".into())).unwrap();
-    let f32_non_rep = compile_column_predicate(
+    let f32_non_rep = compile_pred(
         &t32,
         descr.column(1),
         false,
@@ -375,11 +371,11 @@ fn float_sql_semantics_f16_f32_f64() {
         true,
     )
     .unwrap();
-    assert_eq!(f32_non_rep.predicate, TypedPredicate::IsNull);
+    assert_eq!(f32_non_rep.pred, TypedPred::IsNull);
 
     // f16: non-representable f32 Eq folds to AlwaysFalse / IsNull.
     let t16 = resolve_target(&ctx, &ColumnTarget::Name("f16".into())).unwrap();
-    let f16_non_rep = compile_column_predicate(
+    let f16_non_rep = compile_pred(
         &t16,
         descr.column(0),
         false,
@@ -387,9 +383,9 @@ fn float_sql_semantics_f16_f32_f64() {
         false,
     )
     .unwrap();
-    assert_eq!(f16_non_rep.predicate, TypedPredicate::AlwaysFalse);
+    assert_eq!(f16_non_rep.pred, TypedPred::AlwaysFalse);
 
-    let f16_non_rep_null = compile_column_predicate(
+    let f16_non_rep_null = compile_pred(
         &t16,
         descr.column(0),
         false,
@@ -397,7 +393,7 @@ fn float_sql_semantics_f16_f32_f64() {
         true,
     )
     .unwrap();
-    assert_eq!(f16_non_rep_null.predicate, TypedPredicate::IsNull);
+    assert_eq!(f16_non_rep_null.pred, TypedPred::IsNull);
 
     // Exhaustive Float16 Range check against ALL 65,536 f16 bit patterns!
     let all_f16: Vec<F16> = (0u16..=u16::MAX).map(F16::from_bits).collect();
@@ -429,9 +425,8 @@ fn float_sql_semantics_f16_f32_f64() {
             lower: lo.map(|(v, inc)| (ScalarValue::Float64(v), inc)),
             upper: hi.map(|(v, inc)| (ScalarValue::Float64(v), inc)),
         };
-        let compiled =
-            compile_column_predicate(&t16, descr.column(0), false, &pred, false).unwrap();
-        let actual = eval_column_predicate(&all_f16_arr, None, &compiled).unwrap();
+        let compiled = compile_pred(&t16, descr.column(0), false, &pred, false).unwrap();
+        let actual = filter_column(&all_f16_arr, None, &compiled).unwrap();
         for (i, &v) in all_f16.iter().enumerate() {
             let vf = v.to_f64();
             let expected = if vf.is_nan() {
@@ -454,7 +449,7 @@ fn float_sql_semantics_f16_f32_f64() {
                 expected,
                 "f16 bits=0x{:04x} (val={vf}) mismatch for range lo={lo:?}, hi={hi:?}, compiled={:?}",
                 v.to_bits(),
-                compiled.predicate
+                compiled.pred
             );
         }
     }
@@ -476,13 +471,13 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
     )]);
 
     // Under Utf8Mode::Strict: Range and Eq have full capabilities.
-    let strict_ctx = CompileContext {
+    let strict_ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
     };
     let t_strict = resolve_target(&strict_ctx, &ColumnTarget::Name("s".into())).unwrap();
-    let range_strict = compile_column_predicate(
+    let range_strict = compile_pred(
         &t_strict,
         descr.column(0),
         false,
@@ -496,16 +491,16 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         false,
     )
     .unwrap();
-    assert!(range_strict.capabilities.can_prune_stats_order);
+    assert!(range_strict.caps.stats_order);
 
     // Under Utf8Mode::Replace: order pruning is DISABLED!
-    let replace_ctx = CompileContext {
+    let replace_ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: true,
     };
     let t_rep = resolve_target(&replace_ctx, &ColumnTarget::Name("s".into())).unwrap();
-    let range_rep = compile_column_predicate(
+    let range_rep = compile_pred(
         &t_rep,
         descr.column(0),
         true,
@@ -519,11 +514,11 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         false,
     )
     .unwrap();
-    assert!(!range_rep.capabilities.can_prune_stats_order);
-    assert!(!range_rep.capabilities.can_prune_bloom);
+    assert!(!range_rep.caps.stats_order);
+    assert!(!range_rep.caps.bloom);
 
     // StartsWith under Replace: order pruning disabled.
-    let sw_rep = compile_column_predicate(
+    let sw_rep = compile_pred(
         &t_rep,
         descr.column(0),
         true,
@@ -531,11 +526,11 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         false,
     )
     .unwrap();
-    assert!(!sw_rep.capabilities.can_prune_stats_order);
-    assert!(!sw_rep.capabilities.can_prune_bloom);
+    assert!(!sw_rep.caps.stats_order);
+    assert!(!sw_rep.caps.bloom);
 
     // Eq("\u{FFFD}") under Replace: ambiguous preimage -> disables stats_eq & bloom!
-    let eq_fffd = compile_column_predicate(
+    let eq_fffd = compile_pred(
         &t_rep,
         descr.column(0),
         true,
@@ -545,13 +540,13 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         false,
     )
     .unwrap();
-    assert!(!eq_fffd.capabilities.can_prune_stats_order);
-    assert!(!eq_fffd.capabilities.can_prune_stats_eq);
-    assert!(!eq_fffd.capabilities.can_prune_bloom);
+    assert!(!eq_fffd.caps.stats_order);
+    assert!(!eq_fffd.caps.stats_eq);
+    assert!(!eq_fffd.caps.bloom);
 
     // Eq("abc") under Replace: unique preimage -> stats_eq & bloom remain enabled,
     // while stats_order remains disabled.
-    let eq_abc = compile_column_predicate(
+    let eq_abc = compile_pred(
         &t_rep,
         descr.column(0),
         true,
@@ -559,15 +554,15 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         false,
     )
     .unwrap();
-    assert!(!eq_abc.capabilities.can_prune_stats_order);
-    assert!(eq_abc.capabilities.can_prune_stats_eq);
-    assert!(eq_abc.capabilities.can_prune_bloom);
+    assert!(!eq_abc.caps.stats_order);
+    assert!(eq_abc.caps.stats_eq);
+    assert!(eq_abc.caps.bloom);
 
     // Residual eval on post-replacement strings: [U+10000, U+FFFD, U+80000] + x < U+10000
     // MUST match the middle U+FFFD row!
     let replaced = strings(&[Some("\u{10000}"), Some("\u{FFFD}"), Some("\u{80000}")]);
     assert_eq!(
-        bools(&eval_column_predicate(&replaced, None, &range_rep).unwrap()),
+        bools(&filter_column(&replaced, None, &range_rep).unwrap()),
         vec![false, true, false]
     );
 }
@@ -639,7 +634,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         Field::new("d_i64", DataType::Decimal64(15, 3), true),
     ]);
     let mapping = requested_mapping(&descr, &req);
-    let ctx = CompileContext {
+    let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
@@ -647,7 +642,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
 
     // Variable-length BYTE_ARRAY DECIMAL disables Bloom pruning!
     let t_ba = resolve_target(&ctx, &ColumnTarget::Name("d_ba".into())).unwrap();
-    let eq_empty_zero = compile_column_predicate(
+    let eq_empty_zero = compile_pred(
         &t_ba,
         descr.column(0),
         false,
@@ -655,21 +650,18 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         false,
     )
     .unwrap();
-    assert_eq!(
-        eq_empty_zero.predicate,
-        TypedPredicate::Decimal128(OrdPred::Eq(0))
-    );
-    assert!(!eq_empty_zero.capabilities.can_prune_bloom);
-    assert!(eq_empty_zero.capabilities.can_prune_stats_eq);
+    assert_eq!(eq_empty_zero.pred, TypedPred::Decimal128(OrdPred::Eq(0)));
+    assert!(!eq_empty_zero.caps.bloom);
+    assert!(eq_empty_zero.caps.stats_eq);
 
     let d128_arr = lanes(&[Some(-128), Some(0), Some(128), None], C::Decimal128);
     assert_eq!(
-        bools(&eval_column_predicate(&d128_arr, None, &eq_empty_zero).unwrap()),
+        bools(&filter_column(&d128_arr, None, &eq_empty_zero).unwrap()),
         vec![false, true, false, false]
     );
 
     // Signed BE bytes: [0x80] == -128, [0x00, 0x80] == +128.
-    let range_ba = compile_column_predicate(
+    let range_ba = compile_pred(
         &t_ba,
         descr.column(0),
         false,
@@ -681,7 +673,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
     )
     .unwrap();
     assert_eq!(
-        bools(&eval_column_predicate(&d128_arr, None, &range_ba).unwrap()),
+        bools(&filter_column(&d128_arr, None, &range_ba).unwrap()),
         vec![true, true, false, false]
     );
 
@@ -691,7 +683,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         low: 0,
         high: 1 << 72,
     };
-    let eq_256 = compile_column_predicate(
+    let eq_256 = compile_pred(
         &t_flba,
         descr.column(1),
         false,
@@ -701,16 +693,16 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         false,
     )
     .unwrap();
-    assert!(eq_256.capabilities.can_prune_bloom);
+    assert!(eq_256.caps.bloom);
     let d256_arr = lanes(&[Some(Int256::ZERO), Some(huge), None], C::Decimal256);
     assert_eq!(
-        bools(&eval_column_predicate(&d256_arr, None, &eq_256).unwrap()),
+        bools(&filter_column(&d256_arr, None, &eq_256).unwrap()),
         vec![false, true, false]
     );
 
     // Decimal32 / Decimal64 with Int128 & empty bytes.
     let t_32 = resolve_target(&ctx, &ColumnTarget::Name("d_i32".into())).unwrap();
-    let c32 = compile_column_predicate(
+    let c32 = compile_pred(
         &t_32,
         descr.column(2),
         false,
@@ -720,12 +712,12 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
     .unwrap();
     let d32_arr = lanes(&[Some(-1), Some(0), Some(1)], C::Int32);
     assert_eq!(
-        bools(&eval_column_predicate(&d32_arr, None, &c32).unwrap()),
+        bools(&filter_column(&d32_arr, None, &c32).unwrap()),
         vec![false, true, false]
     );
 
     let t_64 = resolve_target(&ctx, &ColumnTarget::Name("d_i64".into())).unwrap();
-    let c64 = compile_column_predicate(
+    let c64 = compile_pred(
         &t_64,
         descr.column(3),
         false,
@@ -735,7 +727,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
     .unwrap();
     let d64_arr = lanes(&[Some(-1), Some(0), Some(1)], C::Int64);
     assert_eq!(
-        bools(&eval_column_predicate(&d64_arr, None, &c64).unwrap()),
+        bools(&filter_column(&d64_arr, None, &c64).unwrap()),
         vec![true, false, false]
     );
 }
@@ -775,7 +767,7 @@ fn date64_from_int32_days_and_int64_ms() {
         Field::new("d_from_i64", DataType::Date64, true),
     ]);
     let mapping = requested_mapping(&descr, &req);
-    let ctx = CompileContext {
+    let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
@@ -796,7 +788,7 @@ fn date64_from_int32_days_and_int64_ms() {
     );
 
     // Non-multiple of MS_PER_DAY: Eq(-1) folds to AlwaysFalse (or IsNull when null_allowed=true).
-    let eq_neg1 = compile_column_predicate(
+    let eq_neg1 = compile_pred(
         &t_days,
         descr.column(0),
         false,
@@ -804,14 +796,14 @@ fn date64_from_int32_days_and_int64_ms() {
         true,
     )
     .unwrap();
-    assert_eq!(eq_neg1.predicate, TypedPredicate::IsNull);
+    assert_eq!(eq_neg1.pred, TypedPred::IsNull);
     assert_eq!(
-        bools(&eval_column_predicate(&arr, None, &eq_neg1).unwrap()),
+        bools(&filter_column(&arr, None, &eq_neg1).unwrap()),
         vec![false, false, false, false, false, true]
     );
 
     // Exact negative day: Eq(-MS_PER_DAY) -> Date64FromDays(Eq(-1)).
-    let eq_day_neg1 = compile_column_predicate(
+    let eq_day_neg1 = compile_pred(
         &t_days,
         descr.column(0),
         false,
@@ -819,18 +811,15 @@ fn date64_from_int32_days_and_int64_ms() {
         false,
     )
     .unwrap();
+    assert_eq!(eq_day_neg1.pred, TypedPred::Date64FromDays(OrdPred::Eq(-1)));
     assert_eq!(
-        eq_day_neg1.predicate,
-        TypedPredicate::Date64FromDays(OrdPred::Eq(-1))
-    );
-    assert_eq!(
-        bools(&eval_column_predicate(&arr, None, &eq_day_neg1).unwrap()),
+        bools(&filter_column(&arr, None, &eq_day_neg1).unwrap()),
         vec![false, true, false, false, false, false]
     );
 
     // Negative & positive inclusive/exclusive Range checks:
     // Range [-MS_PER_DAY - 1, -1] => days [-1, -1] => Eq(-1)!
-    let r1 = compile_column_predicate(
+    let r1 = compile_pred(
         &t_days,
         descr.column(0),
         false,
@@ -841,17 +830,14 @@ fn date64_from_int32_days_and_int64_ms() {
         false,
     )
     .unwrap();
+    assert_eq!(r1.pred, TypedPred::Date64FromDays(OrdPred::Eq(-1)));
     assert_eq!(
-        r1.predicate,
-        TypedPredicate::Date64FromDays(OrdPred::Eq(-1))
-    );
-    assert_eq!(
-        bools(&eval_column_predicate(&arr, None, &r1).unwrap()),
+        bools(&filter_column(&arr, None, &r1).unwrap()),
         vec![false, true, false, false, false, false]
     );
 
     // Range (-MS_PER_DAY, MS_PER_DAY) => days [0, 0] => Eq(0)!
-    let r2 = compile_column_predicate(
+    let r2 = compile_pred(
         &t_days,
         descr.column(0),
         false,
@@ -862,14 +848,14 @@ fn date64_from_int32_days_and_int64_ms() {
         false,
     )
     .unwrap();
-    assert_eq!(r2.predicate, TypedPredicate::Date64FromDays(OrdPred::Eq(0)));
+    assert_eq!(r2.pred, TypedPred::Date64FromDays(OrdPred::Eq(0)));
     assert_eq!(
-        bools(&eval_column_predicate(&arr, None, &r2).unwrap()),
+        bools(&filter_column(&arr, None, &r2).unwrap()),
         vec![false, false, true, false, false, false]
     );
 
     // Range (1, MS_PER_DAY - 1) => empty (lo_day=1 > hi_day=0) => AlwaysFalse!
-    let r3 = compile_column_predicate(
+    let r3 = compile_pred(
         &t_days,
         descr.column(0),
         false,
@@ -880,10 +866,10 @@ fn date64_from_int32_days_and_int64_ms() {
         false,
     )
     .unwrap();
-    assert_eq!(r3.predicate, TypedPredicate::AlwaysFalse);
+    assert_eq!(r3.pred, TypedPred::AlwaysFalse);
 
     // Range [-MS_PER_DAY - 1, 1) => days [-1, 0]!
-    let r4 = compile_column_predicate(
+    let r4 = compile_pred(
         &t_days,
         descr.column(0),
         false,
@@ -895,20 +881,20 @@ fn date64_from_int32_days_and_int64_ms() {
     )
     .unwrap();
     assert_eq!(
-        r4.predicate,
-        TypedPredicate::Date64FromDays(OrdPred::Range {
+        r4.pred,
+        TypedPred::Date64FromDays(OrdPred::Range {
             lower: Some(-1),
             upper: Some(0),
         })
     );
     assert_eq!(
-        bools(&eval_column_predicate(&arr, None, &r4).unwrap()),
+        bools(&filter_column(&arr, None, &r4).unwrap()),
         vec![false, true, true, false, false, false]
     );
 
     // INT64 -> Date64 identity: Eq(-1) stays Int64(Eq(-1)) and matches -1 ms directly!
     let t_i64 = resolve_target(&ctx, &ColumnTarget::Name("d_from_i64".into())).unwrap();
-    let eq_i64 = compile_column_predicate(
+    let eq_i64 = compile_pred(
         &t_i64,
         descr.column(1),
         false,
@@ -916,10 +902,10 @@ fn date64_from_int32_days_and_int64_ms() {
         false,
     )
     .unwrap();
-    assert_eq!(eq_i64.predicate, TypedPredicate::Int64(OrdPred::Eq(-1)));
+    assert_eq!(eq_i64.pred, TypedPred::Int64(OrdPred::Eq(-1)));
     let arr_ms = lanes(&[Some(-1), Some(0), None], C::Int64);
     assert_eq!(
-        bools(&eval_column_predicate(&arr_ms, None, &eq_i64).unwrap()),
+        bools(&filter_column(&arr_ms, None, &eq_i64).unwrap()),
         vec![true, false, false]
     );
 }
@@ -968,7 +954,7 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
         ..SchemaOptions::default()
     };
     let mapping = parquet_to_schema(&descr, None, &opts, None).unwrap();
-    let ctx = CompileContext {
+    let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
@@ -976,7 +962,7 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
 
     // BOOLEAN: stats pruning allowed, Bloom pruning disabled.
     let t_b = resolve_target(&ctx, &ColumnTarget::Name("b".into())).unwrap();
-    let c_b = compile_column_predicate(
+    let c_b = compile_pred(
         &t_b,
         descr.column(0),
         false,
@@ -984,14 +970,14 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
         false,
     )
     .unwrap();
-    assert!(c_b.capabilities.can_prune_stats_order);
-    assert!(c_b.capabilities.can_prune_stats_eq);
-    assert!(!c_b.capabilities.can_prune_bloom);
+    assert!(c_b.caps.stats_order);
+    assert!(c_b.caps.stats_eq);
+    assert!(!c_b.caps.bloom);
 
     // INT96 (LossyTarget::Int96BelowUnit): all value pruning disabled.
     let t_96 = resolve_target(&ctx, &ColumnTarget::Name("ts96".into())).unwrap();
     assert!(t_96.lossy.is_some());
-    let c_96 = compile_column_predicate(
+    let c_96 = compile_pred(
         &t_96,
         descr.column(1),
         false,
@@ -999,11 +985,11 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
         false,
     )
     .unwrap();
-    assert_eq!(c_96.capabilities, PruningCapabilities::NONE);
+    assert_eq!(c_96.caps, PruneCaps::NONE);
 
     // GEOMETRY (SortOrder::UNDEFINED): all value pruning disabled.
     let t_geo = resolve_target(&ctx, &ColumnTarget::Name("geo".into())).unwrap();
-    let c_geo = compile_column_predicate(
+    let c_geo = compile_pred(
         &t_geo,
         descr.column(2),
         false,
@@ -1011,7 +997,7 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
         false,
     )
     .unwrap();
-    assert_eq!(c_geo.capabilities, PruningCapabilities::NONE);
+    assert_eq!(c_geo.caps, PruneCaps::NONE);
 }
 
 // ---------------------------------------------------------------------------
@@ -1036,7 +1022,7 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
             .unwrap(),
     );
     let (descr, mapping) = make_schema(vec![s_group]);
-    let ctx = CompileContext {
+    let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
@@ -1065,7 +1051,7 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
     assert!(leaf.ancestor_mask().is_some());
 
     // s.x == 0 (null_allowed = false) -> row 1 (s = NULL, slot 0) is FALSE!
-    let eq0 = compile_column_predicate(
+    let eq0 = compile_pred(
         &t,
         descr.column(0),
         false,
@@ -1073,14 +1059,13 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
         false,
     )
     .unwrap();
-    assert_eq!(bools(&leaf.eval(&eq0).unwrap()), vec![true, false, false]);
+    assert_eq!(bools(&leaf.filter(&eq0).unwrap()), vec![true, false, false]);
 
     // s.x IS NULL -> row 1 is TRUE!
     let is_null =
-        compile_column_predicate(&t, descr.column(0), false, &ColumnPredicate::IsNull, false)
-            .unwrap();
+        compile_pred(&t, descr.column(0), false, &ColumnPredicate::IsNull, false).unwrap();
     assert_eq!(
-        bools(&leaf.eval(&is_null).unwrap()),
+        bools(&leaf.filter(&is_null).unwrap()),
         vec![false, true, false]
     );
 
@@ -1122,7 +1107,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
             .unwrap(),
     );
     let (descr, mapping) = make_schema(vec![list_col]);
-    let ctx = CompileContext {
+    let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
@@ -1140,7 +1125,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
         resolve_target(&ctx, &ColumnTarget::Name("does_not_exist".into())).unwrap_err();
     assert!(matches!(err_missing, ParquetError::InvalidInput(_)));
 
-    // All three single-column filter variants reject repeated leaves via CompiledFilters::compile.
+    // All three single-column filter variants reject repeated leaves via FilterPlan::compile.
     for filter in [
         Filter::Column {
             target: ColumnTarget::Leaf(0),
@@ -1162,7 +1147,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
             }),
         },
     ] {
-        let err = CompiledFilters::compile(&ctx, &[filter], FilterOrder::Adaptive).unwrap_err();
+        let err = FilterPlan::compile(&ctx, &[filter], FilterOrder::Adaptive).unwrap_err();
         assert!(matches!(err, ParquetError::InvalidInput(_)));
     }
 
@@ -1176,7 +1161,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
         None,
         None,
     )]);
-    let i32_ctx = CompileContext {
+    let i32_ctx = CompileCtl {
         parquet_schema: &i32_descr,
         mapping: &i32_mapping,
         utf8_replace: false,
@@ -1185,7 +1170,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
         ColumnPredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"hi"))),
         ColumnPredicate::StartsWith(Bytes::from_static(b"hi")),
     ] {
-        let err = CompiledFilters::compile(
+        let err = FilterPlan::compile(
             &i32_ctx,
             &[Filter::Column {
                 target: ColumnTarget::Name("n".into()),
@@ -1283,7 +1268,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         ),
     ]);
     let mapping = requested_mapping(&descr, &req);
-    let ctx = CompileContext {
+    let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
@@ -1291,7 +1276,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
 
     // A null key, a null dictionary value, and a null ancestor.
     let t_s = resolve_target(&ctx, &ColumnTarget::Name("s".into())).unwrap();
-    let pred_sw = compile_column_predicate(
+    let pred_sw = compile_pred(
         &t_s,
         descr.column(1),
         false,
@@ -1313,10 +1298,10 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     .unwrap();
     let ancestor = bits([true, true, true, true, false]);
     assert_eq!(
-        bools(&eval_column_predicate(&dict_arr, Some(ancestor.mask()), &pred_sw).unwrap()),
+        bools(&filter_column(&dict_arr, Some(ancestor.mask()), &pred_sw).unwrap()),
         vec![true, false, false, false, false]
     );
-    let pred_is_null = compile_column_predicate(
+    let pred_is_null = compile_pred(
         &t_s,
         descr.column(1),
         false,
@@ -1325,7 +1310,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     )
     .unwrap();
     assert_eq!(
-        bools(&eval_column_predicate(&dict_arr, Some(ancestor.mask()), &pred_is_null).unwrap()),
+        bools(&filter_column(&dict_arr, Some(ancestor.mask()), &pred_is_null).unwrap()),
         vec![false, false, true, true, true]
     );
 
@@ -1340,7 +1325,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
             allow_null,
             wrong_len: false,
         };
-        let pass = eval_column_evaluator(
+        let pass = run_column_filter(
             &x,
             &DataType::Int32,
             0,
@@ -1352,7 +1337,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         assert_eq!(bools(&pass), expected);
     }
     assert!(matches!(
-        eval_column_evaluator(
+        run_column_filter(
             &x,
             &DataType::Int32,
             0,
@@ -1374,12 +1359,12 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     .unwrap();
     let batch_ok = |b: &IrBatch| int32_pass(b.column(0).unwrap(), |i| i >= 4);
     assert_eq!(
-        bools(&eval_batch_evaluator(&batch, &batch_ok).unwrap()),
+        bools(&run_batch_filter(&batch, &batch_ok).unwrap()),
         [false, true, false, true]
     );
     let batch_bad = |_: &IrBatch| Ok(bits([true]));
     assert!(matches!(
-        eval_batch_evaluator(&batch, &batch_bad),
+        run_batch_filter(&batch, &batch_bad),
         Err(ParquetError::InvalidInput(_))
     ));
 
@@ -1388,7 +1373,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         gen_num: AtomicU64::new(1),
         pred: Some(ColumnPredicate::Eq(ScalarValue::Int32(2))),
     });
-    let compiled = CompiledFilters::compile(
+    let compiled = FilterPlan::compile(
         &ctx,
         &[
             Filter::Batch {
@@ -1423,18 +1408,18 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     assert_eq!(compiled.filters()[3].id(), 3);
     assert!(matches!(
         compiled.filters()[0],
-        CompiledFilter::Batch { id: 0, .. }
+        FilterProg::Batch { id: 0, .. }
     ));
     assert!(matches!(
         compiled.filters()[1],
-        CompiledFilter::Column { id: 1, .. }
+        FilterProg::Pred { id: 1, .. }
     ));
     assert!(matches!(
         compiled.filters()[2],
-        CompiledFilter::DynamicColumn { id: 2, .. }
+        FilterProg::Dynamic { id: 2, .. }
     ));
-    if let CompiledFilter::Batch {
-        evaluator,
+    if let FilterProg::Batch {
+        filter: evaluator,
         projection,
         ..
     } = &compiled.filters()[0]
@@ -1446,25 +1431,26 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         )
         .unwrap();
         assert_eq!(
-            bools(&eval_batch_evaluator(&batch, evaluator.as_ref()).unwrap()),
+            bools(&run_batch_filter(&batch, evaluator.as_ref()).unwrap()),
             vec![false, true, false, true]
         );
     } else {
         panic!("expected Batch filter at index 0");
     }
-    if let CompiledFilter::ColumnEval {
-        evaluator, target, ..
+    if let FilterProg::Column {
+        filter: evaluator,
+        target,
+        ..
     } = &compiled.filters()[3]
     {
         assert_eq!(
             bools(
-                &eval_column_evaluator(&x, &target.data_type, 0, 4, None, evaluator.as_ref())
-                    .unwrap()
+                &run_column_filter(&x, &target.data_type, 0, 4, None, evaluator.as_ref()).unwrap()
             ),
             vec![true, false, false, true]
         );
     } else {
-        panic!("expected ColumnEval filter at index 3");
+        panic!("expected Column filter at index 3");
     }
 
     // Dynamic snapshot evaluation: None passes all; Some(Eq(2)) rejects NULLs (no null_allowed).
@@ -1563,7 +1549,7 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         ),
         dec,
     ]);
-    let ctx = CompileContext {
+    let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
@@ -1636,17 +1622,16 @@ fn range_validates_upper_even_when_lower_folds_empty() {
 
     for (col, pred) in cases {
         let target = resolve_target(&ctx, &ColumnTarget::Name((*col).into())).unwrap();
-        let err = compile_column_predicate(&target, descr.column(target.leaf), false, pred, false)
-            .unwrap_err();
+        let err = compile_pred(&target, descr.column(target.leaf), false, pred, false).unwrap_err();
         assert!(
             matches!(err, ParquetError::InvalidInput(_)),
             "column {col}: expected InvalidInput for mismatched upper, got {err:?}"
         );
     }
 
-    // Intersecting `Eq(10)` with `Range [0, 20]` on Int32 keeps `can_prune_bloom = true`.
+    // Intersecting `Eq(10)` with `Range [0, 20]` on Int32 keeps `bloom = true`.
     let t_i = resolve_target(&ctx, &ColumnTarget::Name("i".into())).unwrap();
-    let eq_10 = compile_column_predicate(
+    let eq_10 = compile_pred(
         &t_i,
         descr.column(t_i.leaf),
         false,
@@ -1654,7 +1639,7 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         false,
     )
     .unwrap();
-    let range_0_20 = compile_column_predicate(
+    let range_0_20 = compile_pred(
         &t_i,
         descr.column(t_i.leaf),
         false,
@@ -1666,8 +1651,8 @@ fn range_validates_upper_even_when_lower_folds_empty() {
     )
     .unwrap();
     let merged = eq_10.intersect(&range_0_20).unwrap();
-    assert_eq!(merged.predicate, TypedPredicate::Int32(OrdPred::Eq(10)));
-    assert!(merged.capabilities.can_prune_bloom);
+    assert_eq!(merged.pred, TypedPred::Int32(OrdPred::Eq(10)));
+    assert!(merged.caps.bloom);
 }
 
 #[test]
@@ -1710,7 +1695,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
             None,
         ),
     ]);
-    let ctx = CompileContext {
+    let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
@@ -1722,7 +1707,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
     let t_i = resolve_target(&ctx, &ColumnTarget::Name("i".into())).unwrap();
 
     // Empty Contains / NotContains fold to IsNotNull / AlwaysTrue / AlwaysFalse / IsNull.
-    let c_empty = compile_column_predicate(
+    let c_empty = compile_pred(
         &t_s,
         descr.column(t_s.leaf),
         false,
@@ -1730,9 +1715,9 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         false,
     )
     .unwrap();
-    assert_eq!(c_empty.predicate, TypedPredicate::IsNotNull);
+    assert_eq!(c_empty.pred, TypedPred::IsNotNull);
 
-    let nc_empty = compile_column_predicate(
+    let nc_empty = compile_pred(
         &t_s,
         descr.column(t_s.leaf),
         false,
@@ -1740,10 +1725,10 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         true,
     )
     .unwrap();
-    assert_eq!(nc_empty.predicate, TypedPredicate::IsNull);
+    assert_eq!(nc_empty.pred, TypedPred::IsNull);
 
     // LIKE '%google%' -> Contains("google") with value pruning disabled.
-    let like_contains = compile_column_predicate(
+    let like_contains = compile_pred(
         &t_s,
         descr.column(t_s.leaf),
         false,
@@ -1756,13 +1741,13 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
     )
     .unwrap();
     assert!(matches!(
-        like_contains.predicate,
-        TypedPredicate::Bytes(BytesPred::Contains(ref c)) if c.needle.as_ref() == b"google"
+        like_contains.pred,
+        TypedPred::Bytes(BytesPred::Contains(ref c)) if c.needle.as_ref() == b"google"
     ));
-    assert_eq!(like_contains.capabilities, PruningCapabilities::NONE);
+    assert_eq!(like_contains.caps, PruneCaps::NONE);
 
     // NOT LIKE '%google%' -> NotContains("google") with value pruning disabled.
-    let nlike_contains = compile_column_predicate(
+    let nlike_contains = compile_pred(
         &t_s,
         descr.column(t_s.leaf),
         false,
@@ -1775,13 +1760,13 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
     )
     .unwrap();
     assert!(matches!(
-        nlike_contains.predicate,
-        TypedPredicate::Bytes(BytesPred::NotContains(ref c)) if c.needle.as_ref() == b"google"
+        nlike_contains.pred,
+        TypedPred::Bytes(BytesPred::NotContains(ref c)) if c.needle.as_ref() == b"google"
     ));
-    assert_eq!(nlike_contains.capabilities, PruningCapabilities::NONE);
+    assert_eq!(nlike_contains.caps, PruneCaps::NONE);
 
     // LIKE 'abc%' lowers to StartsWith with order pruning preserved.
-    let like_prefix = compile_column_predicate(
+    let like_prefix = compile_pred(
         &t_s,
         descr.column(t_s.leaf),
         false,
@@ -1794,13 +1779,13 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
     )
     .unwrap();
     assert_eq!(
-        like_prefix.predicate,
-        TypedPredicate::Bytes(BytesPred::StartsWith(Bytes::from_static(b"abc")))
+        like_prefix.pred,
+        TypedPred::Bytes(BytesPred::StartsWith(Bytes::from_static(b"abc")))
     );
-    assert!(like_prefix.capabilities.can_prune_stats_order);
+    assert!(like_prefix.caps.stats_order);
 
     // LIKE 'exact' lowers to Eq with full eq + order + bloom pruning.
-    let like_exact = compile_column_predicate(
+    let like_exact = compile_pred(
         &t_s,
         descr.column(t_s.leaf),
         false,
@@ -1813,14 +1798,14 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
     )
     .unwrap();
     assert_eq!(
-        like_exact.predicate,
-        TypedPredicate::Bytes(BytesPred::Eq(Bytes::from_static(b"exact")))
+        like_exact.pred,
+        TypedPred::Bytes(BytesPred::Eq(Bytes::from_static(b"exact")))
     );
-    assert!(like_exact.capabilities.can_prune_stats_eq);
-    assert!(like_exact.capabilities.can_prune_bloom);
+    assert!(like_exact.caps.stats_eq);
+    assert!(like_exact.caps.bloom);
 
     // FixedSizeBinary folds impossible widths.
-    let fx_too_long = compile_column_predicate(
+    let fx_too_long = compile_pred(
         &t_fx,
         descr.column(t_fx.leaf),
         false,
@@ -1828,9 +1813,9 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         false,
     )
     .unwrap();
-    assert_eq!(fx_too_long.predicate, TypedPredicate::AlwaysFalse);
+    assert_eq!(fx_too_long.pred, TypedPred::AlwaysFalse);
 
-    let fx_not_too_long = compile_column_predicate(
+    let fx_not_too_long = compile_pred(
         &t_fx,
         descr.column(t_fx.leaf),
         false,
@@ -1838,11 +1823,11 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         false,
     )
     .unwrap();
-    assert_eq!(fx_not_too_long.predicate, TypedPredicate::IsNotNull);
+    assert_eq!(fx_not_too_long.pred, TypedPred::IsNotNull);
 
     // Binary allows arbitrary raw bytes in LIKE; UTF-8 rejects invalid UTF-8 pattern.
     assert!(
-        compile_column_predicate(
+        compile_pred(
             &t_b,
             descr.column(t_b.leaf),
             false,
@@ -1856,7 +1841,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         .is_ok()
     );
     assert!(matches!(
-        compile_column_predicate(
+        compile_pred(
             &t_s,
             descr.column(t_s.leaf),
             false,
@@ -1881,14 +1866,14 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         },
     ] {
         assert!(matches!(
-            compile_column_predicate(&t_i, descr.column(t_i.leaf), false, &pred, false),
+            compile_pred(&t_i, descr.column(t_i.leaf), false, &pred, false),
             Err(ParquetError::InvalidInput(_))
         ));
     }
 
     // FixedSizeBinary(4) LIKE lowering & impossible-width folding.
     let fx_like = |pattern: &'static [u8], escape: Option<u8>, negated: bool| {
-        compile_column_predicate(
+        compile_pred(
             &t_fx,
             descr.column(t_fx.leaf),
             false,
@@ -1900,44 +1885,38 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
             false,
         )
         .unwrap()
-        .predicate
+        .pred
     };
     assert_eq!(
         fx_like(b"abcd", Some(b'\\'), false),
-        TypedPredicate::Bytes(BytesPred::Eq(Bytes::from_static(b"abcd")))
+        TypedPred::Bytes(BytesPred::Eq(Bytes::from_static(b"abcd")))
     );
-    assert_eq!(
-        fx_like(b"abc", Some(b'\\'), false),
-        TypedPredicate::AlwaysFalse
-    );
-    assert_eq!(
-        fx_like(b"abc", Some(b'\\'), true),
-        TypedPredicate::IsNotNull
-    );
+    assert_eq!(fx_like(b"abc", Some(b'\\'), false), TypedPred::AlwaysFalse);
+    assert_eq!(fx_like(b"abc", Some(b'\\'), true), TypedPred::IsNotNull);
     assert_eq!(
         fx_like(b"ab%", Some(b'\\'), false),
-        TypedPredicate::Bytes(BytesPred::StartsWith(Bytes::from_static(b"ab")))
+        TypedPred::Bytes(BytesPred::StartsWith(Bytes::from_static(b"ab")))
     );
     assert_eq!(
         fx_like(b"abcde%", Some(b'\\'), false),
-        TypedPredicate::AlwaysFalse
+        TypedPred::AlwaysFalse
     );
     assert_eq!(
         fx_like(b"%cd", Some(b'\\'), false),
-        TypedPredicate::Bytes(BytesPred::EndsWith(Bytes::from_static(b"cd")))
+        TypedPred::Bytes(BytesPred::EndsWith(Bytes::from_static(b"cd")))
     );
     assert_eq!(
         fx_like(b"%abcde", Some(b'\\'), false),
-        TypedPredicate::AlwaysFalse
+        TypedPred::AlwaysFalse
     );
-    assert_eq!(fx_like(b"a_b", None, false), TypedPredicate::AlwaysFalse);
-    assert_eq!(fx_like(b"a_b", None, true), TypedPredicate::IsNotNull);
+    assert_eq!(fx_like(b"a_b", None, false), TypedPred::AlwaysFalse);
+    assert_eq!(fx_like(b"a_b", None, true), TypedPred::IsNotNull);
     assert!(matches!(
         fx_like(b"a_cd", None, false),
-        TypedPredicate::Bytes(BytesPred::Like(_))
+        TypedPred::Bytes(BytesPred::Like(_))
     ));
     assert!(matches!(
         fx_like(b"%_%", None, false),
-        TypedPredicate::Bytes(BytesPred::Like(_))
+        TypedPred::Bytes(BytesPred::Like(_))
     ));
 }

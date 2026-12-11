@@ -8,21 +8,18 @@ use par1_ir::schema::{DataType, ParquetField, ParquetFieldKind};
 
 use super::super::{ColumnPredicate, ColumnTarget};
 use super::bind::bind_predicate;
-use super::{
-    BytesPred, CompileContext, CompiledColumnPredicate, PruningCapabilities, ResolvedTarget,
-    TypedPredicate,
-};
+use super::{BytesPred, CompileCtl, CompiledPred, PruneCaps, ResolvedTarget, TypedPred};
 
 // ---------------------------------------------------------------------------
 // Target resolution & nested target policy
 
-/// Resolves `target` against `ctx`, rejecting missing/ambiguous targets and
+/// Resolves `target` against `ctl`, rejecting missing/ambiguous targets and
 /// repeated leaves (`max_rep_level > 0`) with [`ParquetError::InvalidInput`].
 pub(crate) fn resolve_target(
-    ctx: &CompileContext<'_>,
+    ctl: &CompileCtl<'_>,
     target: &ColumnTarget,
 ) -> Result<ResolvedTarget> {
-    let mapping = ctx.mapping;
+    let mapping = ctl.mapping;
     let leaf = match target {
         ColumnTarget::Leaf(idx) => {
             if mapping.field_for_leaf(*idx).is_none() {
@@ -75,7 +72,7 @@ pub(crate) fn resolve_target(
             let exact: Vec<usize> = candidates
                 .iter()
                 .copied()
-                .filter(|&leaf| ctx.parquet_schema.column(leaf).path().parts() == parts.as_slice())
+                .filter(|&leaf| ctl.parquet_schema.column(leaf).path().parts() == parts.as_slice())
                 .collect();
             match exact.as_slice() {
                 [leaf] => *leaf,
@@ -106,7 +103,7 @@ pub(crate) fn resolve_target(
             let exact: Vec<usize> = candidates
                 .iter()
                 .copied()
-                .filter(|&leaf| ctx.parquet_schema.column(leaf).primitive().field_id() == Some(*id))
+                .filter(|&leaf| ctl.parquet_schema.column(leaf).primitive().field_id() == Some(*id))
                 .collect();
             match exact.as_slice() {
                 [leaf] => *leaf,
@@ -130,7 +127,7 @@ pub(crate) fn resolve_target(
         }
     };
 
-    let descriptor = ctx.parquet_schema.column(leaf);
+    let descriptor = ctl.parquet_schema.column(leaf);
     if descriptor.max_rep_level() > 0 {
         return Err(ParquetError::InvalidInput(format!(
             "Single-column filter cannot target repeated leaf '{}' (max_rep_level = {}); \
@@ -186,93 +183,90 @@ pub(crate) fn find_struct_leaf<'a>(
 // ---------------------------------------------------------------------------
 // ColumnPredicate compilation, domain binding, folding & capability guards
 
-/// Compiles `predicate` against `target` and `descriptor`, performing domain
-/// binding, NULL-aware constant folding, and pruning-capability analysis.
-pub(crate) fn compile_column_predicate(
+/// Compiles `pred` against `target` and `descriptor`, performing domain
+/// binding, NULL-aware constant folding, and [`PruneCaps`] analysis.
+pub(crate) fn compile_pred(
     target: &ResolvedTarget,
     descriptor: &ColumnDescriptor,
     utf8_replace: bool,
-    predicate: &ColumnPredicate,
+    pred: &ColumnPredicate,
     null_allowed: bool,
-) -> Result<CompiledColumnPredicate> {
+) -> Result<CompiledPred> {
     let val_ty = target.value_type();
     let physical = descriptor.physical_type();
 
     // Fast path for IsNull / IsNotNull (valid on every non-repeated leaf type).
-    match predicate {
+    match pred {
         ColumnPredicate::IsNull => {
             let typed = if matches!(val_ty, DataType::Null) {
-                TypedPredicate::AlwaysTrue
+                TypedPred::AlwaysTrue
             } else {
-                TypedPredicate::IsNull
+                TypedPred::IsNull
             };
-            return Ok(CompiledColumnPredicate {
+            return Ok(CompiledPred {
                 target: target.clone(),
-                predicate: typed,
+                pred: typed,
                 null_allowed: false,
-                capabilities: PruningCapabilities::NONE,
+                caps: PruneCaps::NONE,
             });
         }
         ColumnPredicate::IsNotNull => {
             let typed = if matches!(val_ty, DataType::Null) {
                 if null_allowed {
-                    TypedPredicate::AlwaysTrue
+                    TypedPred::AlwaysTrue
                 } else {
-                    TypedPredicate::AlwaysFalse
+                    TypedPred::AlwaysFalse
                 }
             } else if null_allowed {
-                TypedPredicate::AlwaysTrue
+                TypedPred::AlwaysTrue
             } else {
-                TypedPredicate::IsNotNull
+                TypedPred::IsNotNull
             };
-            let is_always_true = matches!(typed, TypedPredicate::AlwaysTrue);
-            return Ok(CompiledColumnPredicate {
+            let is_always_true = matches!(typed, TypedPred::AlwaysTrue);
+            return Ok(CompiledPred {
                 target: target.clone(),
-                predicate: typed,
+                pred: typed,
                 null_allowed: is_always_true,
-                capabilities: PruningCapabilities::NONE,
+                caps: PruneCaps::NONE,
             });
         }
         _ => {}
     }
 
     // Bind scalar(s) to the target value domain with NULL-aware constant folding.
-    let typed = bind_predicate(val_ty, physical, predicate, null_allowed)?;
+    let typed = bind_predicate(val_ty, physical, pred, null_allowed)?;
 
     // Canonicalize null_allowed on folded terminal predicates.
     let effective_null_allowed = match typed {
-        TypedPredicate::AlwaysTrue => true,
-        TypedPredicate::AlwaysFalse | TypedPredicate::IsNull | TypedPredicate::IsNotNull => false,
+        TypedPred::AlwaysTrue => true,
+        TypedPred::AlwaysFalse | TypedPred::IsNull | TypedPred::IsNotNull => false,
         _ => null_allowed,
     };
 
-    let capabilities = compute_capabilities(target, descriptor, utf8_replace, &typed);
+    let caps = compute_caps(target, descriptor, utf8_replace, &typed);
 
-    Ok(CompiledColumnPredicate {
+    Ok(CompiledPred {
         target: target.clone(),
-        predicate: typed,
+        pred: typed,
         null_allowed: effective_null_allowed,
-        capabilities,
+        caps,
     })
 }
 
-/// Computes explicit pruning eligibility flags for a compiled predicate.
-fn compute_capabilities(
+/// Computes explicit metadata-pruning eligibility flags for a compiled predicate.
+fn compute_caps(
     target: &ResolvedTarget,
     descriptor: &ColumnDescriptor,
     utf8_replace: bool,
-    typed: &TypedPredicate,
-) -> PruningCapabilities {
+    typed: &TypedPred,
+) -> PruneCaps {
     // Folded terminal predicates do not need value-based stats or Bloom pruning
     // (IsNull/IsNotNull use null_count directly; AlwaysTrue/AlwaysFalse are constant).
     if matches!(
         typed,
-        TypedPredicate::AlwaysTrue
-            | TypedPredicate::AlwaysFalse
-            | TypedPredicate::IsNull
-            | TypedPredicate::IsNotNull
+        TypedPred::AlwaysTrue | TypedPred::AlwaysFalse | TypedPred::IsNull | TypedPred::IsNotNull
     ) {
-        return PruningCapabilities::NONE;
+        return PruneCaps::NONE;
     }
 
     let val_ty = target.value_type();
@@ -286,7 +280,7 @@ fn compute_capabilities(
         || descriptor.sort_order() == SortOrder::UNDEFINED
         || descriptor.converted_type() == Some(ConvertedType::INTERVAL);
     if is_lossy_or_undefined {
-        return PruningCapabilities::NONE;
+        return PruneCaps::NONE;
     }
 
     // Narrow integers backed by INT32 wrap out-of-range stored values to their
@@ -311,8 +305,8 @@ fn compute_capabilities(
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
         );
 
-    let mut can_prune_stats_order = !is_utf8_replace;
-    let mut can_prune_stats_eq = true;
+    let mut stats_order = !is_utf8_replace;
+    let mut stats_eq = true;
 
     // Bloom filters apply only to Eq/In, and never to BOOLEAN or variable-length
     // BYTE_ARRAY DECIMAL (multiple encodings of the same numeric value).
@@ -324,53 +318,53 @@ fn compute_capabilities(
                 | DataType::Decimal128(_, _)
                 | DataType::Decimal256(_, _)
         );
-    let mut can_prune_bloom = physical != PhysicalType::BOOLEAN
+    let mut bloom = physical != PhysicalType::BOOLEAN
         && !is_variable_byte_array_decimal
         && typed.point_count().is_some();
 
     // Predicate-specific restrictions on byte predicates.
-    if let TypedPredicate::Bytes(bp) = typed {
+    if let TypedPred::Bytes(bp) = typed {
         match bp {
             BytesPred::EndsWith(_)
             | BytesPred::Contains(_)
             | BytesPred::NotContains(_)
             | BytesPred::Like(_) => {
-                return PruningCapabilities::NONE;
+                return PruneCaps::NONE;
             }
             BytesPred::StartsWith(_) => {
-                can_prune_stats_eq = false;
-                can_prune_bloom = false;
+                stats_eq = false;
+                bloom = false;
             }
             BytesPred::Eq(b) | BytesPred::NotEq(b) => {
                 if is_utf8_replace && has_ambiguous_utf8_replace_preimage(b) {
-                    can_prune_stats_eq = false;
-                    can_prune_bloom = false;
+                    stats_eq = false;
+                    bloom = false;
                 }
             }
             BytesPred::In(vs) | BytesPred::NotIn(vs) => {
                 if is_utf8_replace && vs.iter().any(|b| has_ambiguous_utf8_replace_preimage(b)) {
-                    can_prune_stats_eq = false;
-                    can_prune_bloom = false;
+                    stats_eq = false;
+                    bloom = false;
                 }
             }
             BytesPred::Range { .. } => {
-                can_prune_stats_eq = false;
-                can_prune_bloom = false;
+                stats_eq = false;
+                bloom = false;
             }
         }
     }
 
     // `StartsWith`/`Range` don't use equality pruning, and `Eq`/`In` may still
-    // use order bounds (`v < min || v > max`), so keep `can_prune_stats_order`
+    // use order bounds (`v < min || v > max`), so keep `stats_order`
     // reflecting column order soundness (false for Utf8Mode::Replace).
     if is_utf8_replace {
-        can_prune_stats_order = false;
+        stats_order = false;
     }
 
-    PruningCapabilities {
-        can_prune_stats_order,
-        can_prune_stats_eq,
-        can_prune_bloom,
+    PruneCaps {
+        stats_order,
+        stats_eq,
+        bloom,
         domain_guard,
     }
 }

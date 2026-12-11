@@ -7,7 +7,7 @@ use par1_ir::schema::DataType as IrType;
 
 use super::super::coalesce::{IrColumnBudget, concat_ir_columns, unique_retained_column_bytes};
 use super::RowGroupDecoder;
-use super::types::{ActiveFilters, BoundColumn, FilterBinding, RowWindow, WindowColumn};
+use super::types::{BoundColumn, FilterBinding, FilterChain, RowWindow, WindowColumn};
 use crate::compact::{compact_column, compact_sparse_view_column};
 use crate::selection::WindowSelection;
 
@@ -63,7 +63,7 @@ impl JoinedFilterCols {
         next: &mut RowWindow,
         batch_bytes: usize,
     ) -> Result<bool> {
-        // Keep `WindowColumn::Selected` views (e.g. `PlainEvalMode::Select`
+        // Keep `WindowColumn::Selected` views (e.g. `FilterMode::Select`
         // sharing one 1 MiB page across joined windows) zero-copy while
         // unique pinned bytes stay within 2 MiB; compact ultra-sparse
         // multi-page scans once more pages accumulate.
@@ -129,7 +129,7 @@ impl RowGroupDecoder {
     /// output-only so joining amortizes undecoded output reads across windows.
     fn joins_filtered_windows(&self) -> bool {
         self.dynamic
-            && self.active_filters.is_some()
+            && self.filter_chain.is_some()
             && self.output_columns > 0
             && self.offset_remaining == 0
             && self.limit_remaining.is_none()
@@ -142,14 +142,14 @@ impl RowGroupDecoder {
     }
 
     /// Projected output columns (`0..self.output_columns`) referenced by at
-    /// least one active (non-skipped) filter in `af`.
-    fn actively_filtered_output_columns(&self, af: &ActiveFilters) -> Vec<usize> {
+    /// least one active (non-skipped) filter in `chain`.
+    fn actively_filtered_output_columns(&self, chain: &FilterChain) -> Vec<usize> {
         let mut cols = Vec::new();
-        for cf in af.compiled.filters() {
-            if af.skip_filter[cf.id()] {
+        for prog in chain.plan.filters() {
+            if chain.skip_filter[prog.id()] {
                 continue;
             }
-            match &af.bindings[cf.id()] {
+            match &chain.bindings[prog.id()] {
                 FilterBinding::Single { col_idx, .. } => {
                     if *col_idx < self.output_columns && !cols.contains(col_idx) {
                         cols.push(*col_idx);
@@ -174,9 +174,9 @@ impl RowGroupDecoder {
     /// or any state when empty).
     fn filtered_window_joinable(&self, win: &RowWindow, filtered_out_cols: &[usize]) -> bool {
         let filters = self
-            .active_filters
+            .filter_chain
             .as_ref()
-            .map_or(usize::MAX, |af| af.eval_order.len());
+            .map_or(usize::MAX, |chain| chain.run_order.len());
         if win.next_filter_pos < filters || win.peeked || win.pre_filter_sel.is_some() {
             return false;
         }
@@ -227,8 +227,8 @@ impl RowGroupDecoder {
         let filtered_out_cols = if all_output_only {
             Vec::new()
         } else {
-            match self.active_filters.as_ref() {
-                Some(af) => self.actively_filtered_output_columns(af),
+            match self.filter_chain.as_ref() {
+                Some(chain) => self.actively_filtered_output_columns(chain),
                 None => return Ok(()),
             }
         };

@@ -15,8 +15,8 @@
 //! instance can be shared across [`RowGroupDecoder`](crate::RowGroupDecoder)s.
 
 pub(crate) mod compile;
-pub(crate) mod eval;
 pub(crate) mod pattern;
+pub(crate) mod run;
 
 #[cfg(test)]
 mod tests;

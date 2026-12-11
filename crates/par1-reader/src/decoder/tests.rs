@@ -799,7 +799,7 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
 
     use super::FilterMetrics;
     use super::adaptive::{AdaptiveFeedback, cold_filter_keys, rank_adaptive_filters};
-    use crate::filter::compile::{CompileContext, CompiledFilters};
+    use crate::filter::compile::{CompileCtl, FilterPlan};
     use crate::filter::{
         ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter, FilterOrder, IrColumnEvaluator,
         ScalarValue,
@@ -807,8 +807,8 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     use crate::metadata::{OpenConfig, ReaderMetadata};
     use crate::settings::Projection;
 
-    struct DummyArrayEval;
-    impl IrColumnEvaluator for DummyArrayEval {
+    struct DummyArrayFilter;
+    impl IrColumnEvaluator for DummyArrayFilter {
         fn evaluate(&self, values: &IrColumn, _: &IrType) -> par1_format::errors::Result<Bitmap> {
             let mut mask = BitBufferBuilder::new(values.len());
             mask.append_n(values.len(), true);
@@ -898,10 +898,10 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
                 Ok(mask.finish_bitmap())
             }),
         },
-        // id 1: ColumnEval (tier 4)
+        // id 1: Column hook (tier 4)
         Filter::ColumnEval {
             target: ColumnTarget::Name("fixed_small".into()),
-            evaluator: Arc::new(DummyArrayEval),
+            evaluator: Arc::new(DummyArrayFilter),
         },
         // id 2: Variable-width PLAIN BYTE_ARRAY (tier 3, size 150)
         Filter::Column {
@@ -939,19 +939,19 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
             predicate: ColumnPredicate::IsNull,
             null_allowed: false,
         },
-        // id 8: DynamicColumn on dict_small (tier 1, size 200, id 8 -> after id 6)
+        // id 8: Dynamic on dict_small (tier 1, size 200, id 8 -> after id 6)
         Filter::DynamicColumn {
             target: ColumnTarget::Name("dict_small".into()),
             source: Arc::clone(&dyn_src) as Arc<dyn DynamicColumnFilter>,
         },
     ];
 
-    let ctx = CompileContext {
+    let ctl = CompileCtl {
         parquet_schema: meta.parquet_schema(),
         mapping: meta.leaf_mapping().mapping(),
         utf8_replace: false,
     };
-    let compiled = CompiledFilters::compile(&ctx, &filters, FilterOrder::Adaptive).unwrap();
+    let compiled = FilterPlan::compile(&ctl, &filters, FilterOrder::Adaptive).unwrap();
     let keys = cold_filter_keys(&compiled, &rg_meta, meta.parquet_schema());
 
     // Expected cold-start order:
@@ -959,7 +959,7 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     // tier 1 (dict): id 6 (200B), id 8 (200B, reg tiebreak), id 5 (800B)
     // tier 2 (fixed): id 3 (300B, id 3), id 4 (300B, id 4)
     // tier 3 (varlen): id 2 (150B)
-    // tier 4 (ColumnEval): id 1
+    // tier 4 (Column hook): id 1
     // tier 5 (Batch): id 0
     let cold_order = rank_adaptive_filters(&keys, &[]);
     assert_eq!(cold_order, vec![7, 6, 8, 5, 3, 4, 2, 1, 0]);
@@ -968,7 +968,7 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     // - Filter 2 (varlen) drops 95% of rows fast -> moves to #1 (Bucket 0)
     // - Filter 3 (fixed) drops 50% of rows at same per-row cost -> #2 (Bucket 0)
     // - Filter 7 (IsNull) drops 0% of rows -> pushed to end (Bucket 2)
-    // - Filter 8 (DynamicColumn) drops 0% of rows -> Bucket 2, until generation increments
+    // - Filter 8 (Dynamic) drops 0% of rows -> Bucket 2, until generation increments
     let mut fb = AdaptiveFeedback::default();
     let mut metrics = vec![FilterMetrics::default(); filters.len()];
     let mut eval_rows = vec![0u64; filters.len()];
@@ -1264,7 +1264,7 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     config.schema.force_view_types = true;
     let meta = ReaderMetadata::open(&file, config).unwrap();
 
-    // Case 1: Materialized FilterAndOutput (`url` via ColumnEval) + FilterOnly
+    // Case 1: Materialized FilterAndOutput (`url` via Column hook) + FilterOnly
     // (`gate == 0` creating empty windows where `url` stays Undecoded) +
     // OutputOnly (`id`, `payload`).
     let want_case1: Vec<i64> = (0..ROWS)
@@ -1372,7 +1372,7 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
         }
     }
 
-    // Case 2: Selected FilterAndOutput (`phrase <> ''` via PlainEvalMode::Select) +
+    // Case 2: Selected FilterAndOutput (`phrase <> ''` via FilterMode::Select) +
     // OutputOnly (`id`, `payload`).
     let want_case2: Vec<i64> = (0..ROWS).filter(|i| i % 37 == 0).collect();
     assert!(want_case2.len() > 80 && want_case2.len() < BATCH);

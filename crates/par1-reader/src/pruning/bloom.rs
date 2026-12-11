@@ -21,7 +21,7 @@ use super::StatisticsTrustPolicy;
 use super::stats::stats_in_domain;
 use super::trust::resolve_row_group_stats;
 use crate::filter::ScalarValue;
-use crate::filter::compile::{CompiledColumnPredicate, CompiledFilters, TypedPredicate};
+use crate::filter::compile::{CompiledPred, FilterPlan, TypedPred};
 use crate::metadata::value_types::{F16, is_decimal_column};
 
 /// Maximum `IN (...)` set cardinality probed against a bloom filter.
@@ -195,13 +195,13 @@ fn scalar_int<T: TryFrom<i128>>(value: &ScalarValue, what: &str) -> Result<T> {
 pub(crate) fn bloom_probe_targets(
     file_meta: &FileMetaData,
     rg_meta: &RowGroupMetaData,
-    compiled_filters: &CompiledFilters,
+    compiled_filters: &FilterPlan,
     skip_filter: &[bool],
     policy: StatisticsTrustPolicy,
 ) -> Vec<usize> {
     let schema = &file_meta.schema_descr;
     let mut leaves = Vec::new();
-    let mut consider = |pred: &CompiledColumnPredicate| {
+    let mut consider = |pred: &CompiledPred| {
         let leaf = pred.target.leaf;
         let Some(chunk) = rg_meta.columns.get(leaf) else {
             return;
@@ -237,10 +237,10 @@ pub(crate) fn bloom_probe_targets(
 /// Uses AND-conjunct short-circuiting across filters: an `In(S)` predicate
 /// excludes the row group only when ALL candidates (and equivalent `±0.0`
 /// encodings) miss.
-pub(crate) fn eval_bloom_filters(
+pub(crate) fn probe_bloom(
     file_meta: &FileMetaData,
     rg_meta: &RowGroupMetaData,
-    compiled_filters: &CompiledFilters,
+    compiled_filters: &FilterPlan,
     skip_filter: &[bool],
     filters_by_leaf: &HashMap<usize, Sbbf>,
     policy: StatisticsTrustPolicy,
@@ -267,7 +267,7 @@ fn probe_compiled_excluded(
     file_meta: &FileMetaData,
     rg_meta: &RowGroupMetaData,
     filters_by_leaf: &HashMap<usize, Sbbf>,
-    pred: &CompiledColumnPredicate,
+    pred: &CompiledPred,
     policy: StatisticsTrustPolicy,
 ) -> bool {
     let leaf = pred.target.leaf;
@@ -283,20 +283,20 @@ fn probe_compiled_excluded(
     if !is_bloom_eligible(pred, file_meta, leaf, descr, chunk, policy) {
         return false;
     }
-    !eval_bloom_predicate_any_hit(sbbf, descr, &pred.predicate)
+    !eval_bloom_predicate_any_hit(sbbf, descr, &pred.pred)
 }
 
 /// Whether `pred` is eligible for bloom filter pruning given the chunk's
 /// metadata and trusted row-group statistics.
 fn is_bloom_eligible(
-    pred: &CompiledColumnPredicate,
+    pred: &CompiledPred,
     file_meta: &FileMetaData,
     leaf: usize,
     descr: &ColumnDescriptor,
     chunk: &ColumnChunkMetaData,
     policy: StatisticsTrustPolicy,
 ) -> bool {
-    if !pred.capabilities.can_prune_bloom {
+    if !pred.caps.bloom {
         return false;
     }
     // If NULL passes the predicate, a Bloom miss on non-NULL values cannot
@@ -308,26 +308,22 @@ fn is_bloom_eligible(
     // Narrow-integer targets backed by INT32 require trusted row-group stats
     // proving every stored physical value lies inside the target domain so no
     // wrapped preimage can hide in the row group.
-    if let Some(guard) = pred.capabilities.domain_guard {
+    if let Some(guard) = pred.caps.domain_guard {
         let resolved = resolve_row_group_stats(file_meta, leaf, descr, chunk, policy);
         if !stats_in_domain(&resolved, guard) {
             return false;
         }
     }
-    !matches!(pred.predicate, TypedPredicate::Bool(_))
+    !matches!(pred.pred, TypedPred::Bool(_))
         && pred
-            .predicate
+            .pred
             .point_count()
             .is_some_and(|n| (1..=MAX_BLOOM_IN_VALUES).contains(&n))
 }
 
 /// Returns `true` if ANY candidate value of `pred` hits `sbbf` (or cannot be
 /// canonically encoded), and `false` only when ALL candidates miss.
-fn eval_bloom_predicate_any_hit(
-    sbbf: &Sbbf,
-    descr: &ColumnDescriptor,
-    pred: &TypedPredicate,
-) -> bool {
+fn eval_bloom_predicate_any_hit(sbbf: &Sbbf, descr: &ColumnDescriptor, pred: &TypedPred) -> bool {
     /// Whether `hit` holds for any of `points`, the values of an `Eq` or
     /// `In`; `true` for a predicate of another kind, which has none.
     fn any<T>(points: Option<&[T]>, hit: impl Fn(&T) -> bool) -> bool {
@@ -337,52 +333,48 @@ fn eval_bloom_predicate_any_hit(
     let type_length = descr.type_length();
     let decimal = |v: Int256| probe_decimal(sbbf, phys, type_length, v);
     match pred {
-        TypedPredicate::Int8(p) => {
+        TypedPred::Int8(p) => {
             phys != PhysicalType::INT32
                 || any(p.points(), |&v| {
                     probe_bytes(sbbf, &i32::from(v).to_le_bytes())
                 })
         }
-        TypedPredicate::Int16(p) => {
+        TypedPred::Int16(p) => {
             phys != PhysicalType::INT32
                 || any(p.points(), |&v| {
                     probe_bytes(sbbf, &i32::from(v).to_le_bytes())
                 })
         }
-        TypedPredicate::Int32(p) | TypedPredicate::Date64FromDays(p) => {
+        TypedPred::Int32(p) | TypedPred::Date64FromDays(p) => {
             phys != PhysicalType::INT32 || any(p.points(), |v| probe_bytes(sbbf, &v.to_le_bytes()))
         }
-        TypedPredicate::Int64(p) => any(p.points(), |&v| probe_int64_physical(sbbf, phys, v)),
-        TypedPredicate::UInt8(p) => {
+        TypedPred::Int64(p) => any(p.points(), |&v| probe_int64_physical(sbbf, phys, v)),
+        TypedPred::UInt8(p) => {
             phys != PhysicalType::INT32
                 || any(p.points(), |&v| {
                     probe_bytes(sbbf, &u32::from(v).to_le_bytes())
                 })
         }
-        TypedPredicate::UInt16(p) => {
+        TypedPred::UInt16(p) => {
             phys != PhysicalType::INT32
                 || any(p.points(), |&v| {
                     probe_bytes(sbbf, &u32::from(v).to_le_bytes())
                 })
         }
-        TypedPredicate::UInt32(p) => {
+        TypedPred::UInt32(p) => {
             phys != PhysicalType::INT32 || any(p.points(), |v| probe_bytes(sbbf, &v.to_le_bytes()))
         }
-        TypedPredicate::UInt64(p) => {
+        TypedPred::UInt64(p) => {
             phys != PhysicalType::INT64 || any(p.points(), |v| probe_bytes(sbbf, &v.to_le_bytes()))
         }
-        TypedPredicate::Float16(p) => any(p.points(), |&v| probe_f16(sbbf, v)),
-        TypedPredicate::Float32(p) => any(p.points(), |&v| probe_f32(sbbf, v)),
-        TypedPredicate::Float64(p) => any(p.points(), |&v| probe_f64(sbbf, v)),
-        TypedPredicate::Decimal32(p) => {
-            any(p.points(), |&v| decimal(Int256::from_i128(i128::from(v))))
-        }
-        TypedPredicate::Decimal64(p) => {
-            any(p.points(), |&v| decimal(Int256::from_i128(i128::from(v))))
-        }
-        TypedPredicate::Decimal128(p) => any(p.points(), |&v| decimal(Int256::from_i128(v))),
-        TypedPredicate::Decimal256(p) => any(p.points(), |&v| decimal(v)),
-        TypedPredicate::Bytes(p) => any(p.points(), |b| probe_bytes(sbbf, b.as_ref())),
+        TypedPred::Float16(p) => any(p.points(), |&v| probe_f16(sbbf, v)),
+        TypedPred::Float32(p) => any(p.points(), |&v| probe_f32(sbbf, v)),
+        TypedPred::Float64(p) => any(p.points(), |&v| probe_f64(sbbf, v)),
+        TypedPred::Decimal32(p) => any(p.points(), |&v| decimal(Int256::from_i128(i128::from(v)))),
+        TypedPred::Decimal64(p) => any(p.points(), |&v| decimal(Int256::from_i128(i128::from(v)))),
+        TypedPred::Decimal128(p) => any(p.points(), |&v| decimal(Int256::from_i128(v))),
+        TypedPred::Decimal256(p) => any(p.points(), |&v| decimal(v)),
+        TypedPred::Bytes(p) => any(p.points(), |b| probe_bytes(sbbf, b.as_ref())),
         // Any unexpected variant conservatively reports hit (`true`).
         _ => true,
     }

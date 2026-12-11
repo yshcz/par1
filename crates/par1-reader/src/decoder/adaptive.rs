@@ -7,7 +7,7 @@ use par1_format::schema::SchemaDescriptor;
 use par1_format::types::{Encoding, PageType, Type as PhysicalType};
 
 use super::FilterMetrics;
-use crate::filter::compile::{CompiledFilter, CompiledFilters, TypedPredicate};
+use crate::filter::compile::{FilterPlan, FilterProg, TypedPred};
 
 /// Minimum input rows a filter must observe before adaptive filter ordering
 /// overrides its cold-start static ordering with runtime cost-per-drop stats.
@@ -20,8 +20,8 @@ const MIN_ADAPTIVE_SAMPLES: f64 = 64.0;
 /// - tier 1: dictionary-encoded single-column predicate
 /// - tier 2: fixed-width single-column predicate
 /// - tier 3: variable-width (`BYTE_ARRAY`) single-column predicate
-/// - tier 4: `Filter::ColumnEval` (`ArrayEvaluator`)
-/// - tier 5: `Filter::Batch` (`BatchEvaluator`)
+/// - tier 4: `Filter::Column` (`IrColumnEvaluator` callback)
+/// - tier 5: `Filter::Batch` (`IrBatchEvaluator` callback)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ColdFilterKey {
     pub(super) tier: u8,
@@ -60,10 +60,10 @@ fn is_chunk_dictionary_encoded(chunk: &ColumnChunkMetaData) -> bool {
         || chunk.encodings.is_set(Encoding::PLAIN_DICTIONARY)
 }
 
-/// Computes cold-start static sort keys for every filter in `compiled` against
+/// Computes cold-start static sort keys for every filter in `plan` against
 /// `rg_meta` and `schema_descr`, indexed by registration order (`0..n`).
 pub(super) fn cold_filter_keys(
-    compiled: &CompiledFilters,
+    plan: &FilterPlan,
     rg_meta: &RowGroupMetaData,
     schema_descr: &SchemaDescriptor,
 ) -> Vec<ColdFilterKey> {
@@ -92,18 +92,17 @@ pub(super) fn cold_filter_keys(
         }
     };
 
-    compiled
-        .filters()
+    plan.filters()
         .iter()
-        .map(|cf| match cf {
-            CompiledFilter::Column { id, compiled: pred } => {
-                let leaf = pred.target.leaf;
+        .map(|prog| match prog {
+            FilterProg::Pred { id, pred: compiled } => {
+                let leaf = compiled.target.leaf;
                 let tier = if matches!(
-                    pred.predicate,
-                    TypedPredicate::IsNull
-                        | TypedPredicate::IsNotNull
-                        | TypedPredicate::AlwaysTrue
-                        | TypedPredicate::AlwaysFalse
+                    compiled.pred,
+                    TypedPred::IsNull
+                        | TypedPred::IsNotNull
+                        | TypedPred::AlwaysTrue
+                        | TypedPred::AlwaysFalse
                 ) {
                     0
                 } else {
@@ -115,17 +114,17 @@ pub(super) fn cold_filter_keys(
                     id: *id,
                 }
             }
-            CompiledFilter::DynamicColumn { id, target, .. } => ColdFilterKey {
+            FilterProg::Dynamic { id, target, .. } => ColdFilterKey {
                 tier: single_col_tier(target.leaf),
                 compressed_bytes: leaf_compressed(target.leaf),
                 id: *id,
             },
-            CompiledFilter::ColumnEval { id, target, .. } => ColdFilterKey {
+            FilterProg::Column { id, target, .. } => ColdFilterKey {
                 tier: 4,
                 compressed_bytes: leaf_compressed(target.leaf),
                 id: *id,
             },
-            CompiledFilter::Batch { id, projection, .. } => {
+            FilterProg::Batch { id, projection, .. } => {
                 let bytes = projection
                     .leaves
                     .iter()
@@ -145,8 +144,8 @@ pub(super) fn cold_filter_keys(
 pub(super) struct FilterFeedback {
     rows_in: f64,
     rows_dropped: f64,
-    rows_evaluated: f64,
-    eval_nanos: f64,
+    rows_scanned: f64,
+    run_nanos: f64,
 }
 
 impl FilterFeedback {
@@ -155,30 +154,30 @@ impl FilterFeedback {
         &mut self,
         rows_in: u64,
         rows_out: u64,
-        rows_evaluated: u64,
-        eval_nanos: u64,
+        rows_scanned: u64,
+        run_nanos: u64,
     ) {
         self.rows_in += rows_in as f64;
         self.rows_dropped += rows_in.saturating_sub(rows_out) as f64;
-        self.rows_evaluated += rows_evaluated.max(rows_in) as f64;
-        self.eval_nanos += eval_nanos as f64;
+        self.rows_scanned += rows_scanned.max(rows_in) as f64;
+        self.run_nanos += run_nanos as f64;
     }
 
     /// Merges one row group's filter metrics with exponential decay (`0.5`) so
     /// cross-row-group feedback adapts to shifting distributions and stays
     /// bounded even if reports are duplicated.
-    fn merge_row_group(&mut self, metrics: &FilterMetrics, eval_rows: u64) {
+    fn merge_row_group(&mut self, metrics: &FilterMetrics, scanned_rows: u64) {
         if metrics.rows_in == 0 {
             return;
         }
         const DECAY: f64 = 0.5;
         const MAX_ACCUM: f64 = 1e15;
-        let eval = eval_rows.max(metrics.rows_in) as f64;
+        let scanned = scanned_rows.max(metrics.rows_in) as f64;
         self.rows_in = (self.rows_in * DECAY + metrics.rows_in as f64).min(MAX_ACCUM);
         self.rows_dropped =
             (self.rows_dropped * DECAY + metrics.rows_dropped() as f64).min(MAX_ACCUM);
-        self.rows_evaluated = (self.rows_evaluated * DECAY + eval).min(MAX_ACCUM);
-        self.eval_nanos = (self.eval_nanos * DECAY + metrics.eval_nanos as f64).min(MAX_ACCUM);
+        self.rows_scanned = (self.rows_scanned * DECAY + scanned).min(MAX_ACCUM);
+        self.run_nanos = (self.run_nanos * DECAY + metrics.eval_nanos as f64).min(MAX_ACCUM);
     }
 
     /// Returns whether this filter has accumulated enough input rows for
@@ -219,14 +218,14 @@ fn filter_rank_key(id: usize, stats: &[FilterFeedback]) -> (u8, f64) {
     let Some(fb) = stats.get(id) else {
         return (1, 0.0);
     };
-    if !fb.has_min_samples() || !fb.rows_in.is_finite() || !fb.eval_nanos.is_finite() {
+    if !fb.has_min_samples() || !fb.rows_in.is_finite() || !fb.run_nanos.is_finite() {
         return (1, 0.0);
     }
-    let rows_eval = fb.rows_evaluated.max(fb.rows_in).max(1.0);
+    let rows_scanned = fb.rows_scanned.max(fb.rows_in).max(1.0);
     // Small floor ensures distinct drop rates still separate when a coarse
     // wall clock reports 0 ns on short windows.
-    let effective_nanos = fb.eval_nanos.max(rows_eval * 0.01).max(1.0);
-    let per_row_cost = effective_nanos / rows_eval;
+    let effective_nanos = fb.run_nanos.max(rows_scanned * 0.01).max(1.0);
+    let per_row_cost = effective_nanos / rows_scanned;
     if fb.rows_dropped > 0.0 {
         let drop_rate = (fb.rows_dropped / fb.rows_in).clamp(f64::MIN_POSITIVE, 1.0);
         (0, per_row_cost / drop_rate)
@@ -260,23 +259,23 @@ pub(super) struct AdaptiveFeedback {
     survival_ratio: Option<f64>,
     /// EWMA of whether complete row groups had at least one surviving row.
     row_group_hit_rate: Option<f64>,
-    /// Per-filter decayed evaluation feedback indexed by registration order.
+    /// Per-filter decayed runtime feedback indexed by registration order.
     filters: Vec<FilterFeedback>,
-    /// Last observed generation per filter for [`CompiledFilter::DynamicColumn`],
+    /// Last observed generation per filter for [`FilterProg::Dynamic`],
     /// so tightening a dynamic filter invalidates stale cross-RG feedback.
     dynamic_generations: Vec<Option<u64>>,
 }
 
 impl AdaptiveFeedback {
-    /// Clears stale cross-RG feedback for any [`CompiledFilter::DynamicColumn`]
+    /// Clears stale cross-RG feedback for any [`FilterProg::Dynamic`]
     /// whose generation changed since the previous row group.
-    pub(super) fn sync_dynamic_generations(&mut self, compiled: &CompiledFilters) {
-        let filters = compiled.filters();
+    pub(super) fn sync_dynamic_generations(&mut self, plan: &FilterPlan) {
+        let filters = plan.filters();
         if self.dynamic_generations.len() < filters.len() {
             self.dynamic_generations.resize(filters.len(), None);
         }
-        for cf in filters {
-            if let CompiledFilter::DynamicColumn { id, source, .. } = cf {
+        for prog in filters {
+            if let FilterProg::Dynamic { id, source, .. } = prog {
                 let generation = source.generation();
                 if let Some(prev) = self.dynamic_generations[*id]
                     && prev != generation

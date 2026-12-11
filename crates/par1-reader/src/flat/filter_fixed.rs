@@ -31,8 +31,8 @@ use par1_kernel::plain::decode::{
 
 use super::page::PageDecoder;
 use super::{FilterMode, FilterStep, FlatLeaf};
-use crate::filter::compile::TypedPredicate;
-use crate::filter::eval::{float_pred_to_prim, ord_pred_to_prim};
+use crate::filter::compile::TypedPred;
+use crate::filter::run::{float_pred_to_prim, ord_pred_to_prim};
 use crate::page::DataHeader;
 use crate::selection::{MaskSlice, WindowSelection};
 use crate::value::Batch;
@@ -719,45 +719,43 @@ impl FlatLeaf {
         &mut self,
         sel: &WindowSelection,
         kind: PlainFixedKind,
-        pred: &TypedPredicate,
+        pred: &TypedPred,
         null_allowed: bool,
         mode: FilterMode,
     ) -> Result<FilterStep> {
         match (kind, pred) {
-            (PlainFixedKind::I32, TypedPredicate::Int32(p) | TypedPredicate::Decimal32(p)) => {
+            (PlainFixedKind::I32, TypedPred::Int32(p) | TypedPred::Decimal32(p)) => {
                 self.filter_fixed_typed::<SpecI32>(sel, ord_pred_to_prim(p), null_allowed, mode)
             }
-            (PlainFixedKind::U32, TypedPredicate::UInt32(p)) => {
+            (PlainFixedKind::U32, TypedPred::UInt32(p)) => {
                 self.filter_fixed_typed::<SpecU32>(sel, ord_pred_to_prim(p), null_allowed, mode)
             }
-            (PlainFixedKind::I64, TypedPredicate::Int64(p) | TypedPredicate::Decimal64(p)) => {
+            (PlainFixedKind::I64, TypedPred::Int64(p) | TypedPred::Decimal64(p)) => {
                 self.filter_fixed_typed::<SpecI64>(sel, ord_pred_to_prim(p), null_allowed, mode)
             }
-            (PlainFixedKind::U64, TypedPredicate::UInt64(p)) => {
+            (PlainFixedKind::U64, TypedPred::UInt64(p)) => {
                 self.filter_fixed_typed::<SpecU64>(sel, ord_pred_to_prim(p), null_allowed, mode)
             }
-            (PlainFixedKind::F32, TypedPredicate::Float32(p)) => self
-                .filter_fixed_typed::<SpecF32>(
-                    sel,
-                    Some(float_pred_to_prim(p)),
-                    null_allowed,
-                    mode,
-                ),
-            (PlainFixedKind::F64, TypedPredicate::Float64(p)) => self
-                .filter_fixed_typed::<SpecF64>(
-                    sel,
-                    Some(float_pred_to_prim(p)),
-                    null_allowed,
-                    mode,
-                ),
-            (PlainFixedKind::I32ToI16, TypedPredicate::Int16(p)) => self
+            (PlainFixedKind::F32, TypedPred::Float32(p)) => self.filter_fixed_typed::<SpecF32>(
+                sel,
+                Some(float_pred_to_prim(p)),
+                null_allowed,
+                mode,
+            ),
+            (PlainFixedKind::F64, TypedPred::Float64(p)) => self.filter_fixed_typed::<SpecF64>(
+                sel,
+                Some(float_pred_to_prim(p)),
+                null_allowed,
+                mode,
+            ),
+            (PlainFixedKind::I32ToI16, TypedPred::Int16(p)) => self
                 .filter_fixed_typed::<SpecI32ToI16>(sel, ord_pred_to_prim(p), null_allowed, mode),
-            (PlainFixedKind::I32ToU16, TypedPredicate::UInt16(p)) => self
+            (PlainFixedKind::I32ToU16, TypedPred::UInt16(p)) => self
                 .filter_fixed_typed::<SpecI32ToU16>(sel, ord_pred_to_prim(p), null_allowed, mode),
-            (PlainFixedKind::I32ToI8, TypedPredicate::Int8(p)) => {
+            (PlainFixedKind::I32ToI8, TypedPred::Int8(p)) => {
                 self.filter_fixed_typed::<SpecI32ToI8>(sel, ord_pred_to_prim(p), null_allowed, mode)
             }
-            (PlainFixedKind::I32ToU8, TypedPredicate::UInt8(p)) => {
+            (PlainFixedKind::I32ToU8, TypedPred::UInt8(p)) => {
                 self.filter_fixed_typed::<SpecI32ToU8>(sel, ord_pred_to_prim(p), null_allowed, mode)
             }
             _ => Ok(FilterStep::Fallback),
@@ -1141,7 +1139,7 @@ mod tests {
         );
         let sels = [WindowSelection::All(rows), sel_sparse, sel_dense];
 
-        let pred_i16 = TypedPredicate::Int16(OrdPred::In(vec![-200, 42, 32_767, 100]));
+        let pred_i16 = TypedPred::Int16(OrdPred::In(vec![-200, 42, 32_767, 100]));
         let matches_i16 = |v: i16| matches!(v, -200 | 42 | 32_767 | 100);
 
         for v2 in [false, true] {
@@ -1250,7 +1248,7 @@ mod tests {
             raw_f64.extend_from_slice(&v.to_le_bytes());
         }
         let chunk = build_v1_page(&raw_f64, None, f64_vals.len(), None);
-        let pred_f64 = TypedPredicate::Float64(FloatPred::Eq(0.0));
+        let pred_f64 = TypedPred::Float64(FloatPred::Eq(0.0));
         let pages = Pages::new(chunk, 0, f64_vals.len() as u64, None, 4 << 20, false);
         let mut leaf = FlatLeaf::new(
             pages,
@@ -1318,7 +1316,7 @@ mod tests {
                 .map(|i| i < 64 && i % 2 == 0)
                 .collect::<BooleanBuffer>(),
         );
-        let pred = TypedPredicate::Int32(OrdPred::Range {
+        let pred = TypedPred::Int32(OrdPred::Range {
             lower: Some(100),
             upper: Some(400),
         });

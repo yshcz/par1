@@ -18,7 +18,7 @@ use par1_ir::IrColumn;
 use par1_ir::column::ColumnData as C;
 
 use super::stats::{
-    PruningResult, RowGroupStatsOutcome, eval_row_group_stats, eval_stats_predicate, next_prefix,
+    PruningResult, RowGroupStatsOutcome, next_prefix, prune_row_group, prune_stats_pred,
 };
 use super::trust::{resolve_page_stats, resolve_row_group_stats};
 use super::{StatisticsConverter, StatisticsTrustPolicy};
@@ -63,7 +63,7 @@ fn stat_strings(column: &IrColumn) -> Vec<Option<&str>> {
     })
 }
 
-use crate::filter::compile::{CompileContext, CompiledFilter, CompiledFilters, F16};
+use crate::filter::compile::{CompileCtl, F16, FilterPlan, FilterProg};
 use crate::filter::{
     ColumnPredicate, ColumnTarget, DynamicColumnFilter, Filter, FilterOrder, ScalarValue,
 };
@@ -196,30 +196,26 @@ fn single_col_rg(num_rows: i64, stats: Option<Statistics>) -> RowGroupMetaData {
     rg
 }
 
-fn compile_for_meta(
-    meta: &ReaderMetadata,
-    filters: &[Filter],
-    utf8_replace: bool,
-) -> CompiledFilters {
-    let ctx = CompileContext {
+fn compile_for_meta(meta: &ReaderMetadata, filters: &[Filter], utf8_replace: bool) -> FilterPlan {
+    let ctx = CompileCtl {
         parquet_schema: meta.parquet_schema(),
         mapping: meta.leaf_mapping().mapping(),
         utf8_replace,
     };
-    CompiledFilters::compile(&ctx, filters, FilterOrder::Fixed).unwrap()
+    FilterPlan::compile(&ctx, filters, FilterOrder::Fixed).unwrap()
 }
 
 fn eval_single_predicate(
     meta: &ReaderMetadata,
     rg_idx: usize,
-    predicate: ColumnPredicate,
+    pred: ColumnPredicate,
     null_allowed: bool,
     utf8_replace: bool,
     policy: StatisticsTrustPolicy,
 ) -> PruningResult {
     let filters = vec![Filter::Column {
         target: ColumnTarget::Leaf(0),
-        predicate,
+        predicate: pred,
         null_allowed,
     }];
     let compiled = compile_for_meta(meta, &filters, utf8_replace);
@@ -227,10 +223,10 @@ fn eval_single_predicate(
     let descr = meta.parquet_schema().column(0);
     let chunk = &parquet.row_groups[rg_idx].columns[0];
     let resolved = resolve_row_group_stats(&parquet.file_metadata, 0, descr, chunk, policy);
-    let CompiledFilter::Column { compiled, .. } = &compiled.filters()[0] else {
+    let FilterProg::Pred { pred: compiled, .. } = &compiled.filters()[0] else {
         panic!("expected compiled column filter");
     };
-    eval_stats_predicate(compiled, &resolved)
+    prune_stats_pred(compiled, &resolved)
 }
 
 // ---------------------------------------------------------------------------
@@ -1686,7 +1682,7 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         },
     ];
     let compiled = compile_for_meta(&meta, &all_match_filters, false);
-    let eval = eval_row_group_stats(
+    let eval = prune_row_group(
         &parquet.file_metadata,
         &parquet.row_groups[0],
         &compiled,
@@ -1705,7 +1701,7 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         },
     ];
     let compiled_mixed = compile_for_meta(&meta, &mixed_filters, false);
-    let eval_mixed = eval_row_group_stats(
+    let eval_mixed = prune_row_group(
         &parquet.file_metadata,
         &parquet.row_groups[0],
         &compiled_mixed,
@@ -1729,7 +1725,7 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         },
     ];
     let compiled_dyn = compile_for_meta(&meta, &dyn_filters, false);
-    let eval_dyn = eval_row_group_stats(
+    let eval_dyn = prune_row_group(
         &parquet.file_metadata,
         &parquet.row_groups[0],
         &compiled_dyn,
@@ -1743,7 +1739,7 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         lower: Some((ScalarValue::Int32(100), true)),
         upper: None,
     });
-    let eval_dyn_excluded = eval_row_group_stats(
+    let eval_dyn_excluded = prune_row_group(
         &parquet.file_metadata,
         &parquet.row_groups[0],
         &compiled_dyn,
@@ -1767,7 +1763,7 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         },
     ];
     let compiled_opaque = compile_for_meta(&meta, &opaque_filters, false);
-    let eval_opaque = eval_row_group_stats(
+    let eval_opaque = prune_row_group(
         &parquet.file_metadata,
         &parquet.row_groups[0],
         &compiled_opaque,
@@ -1796,7 +1792,7 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         },
     ];
     let compiled_contradictory = compile_for_meta(&meta, &contradictory, false);
-    let eval_contradictory = eval_row_group_stats(
+    let eval_contradictory = prune_row_group(
         &parquet.file_metadata,
         &parquet.row_groups[0],
         &compiled_contradictory,
@@ -1893,7 +1889,7 @@ fn page_index_null_allowed_retains_null_and_mixed_pages() {
         null_allowed: true,
     }];
     let compiled = compile_for_meta(&meta, &f_null_allowed, false);
-    let res = super::page_index::eval_page_index(&meta, 0, &compiled, &[false], None, false);
+    let res = super::page_index::prune_pages_attached(&meta, 0, &compiled, &[false], None, false);
     assert_eq!(
         res,
         super::page_index::PageIndexPruning::Selection {
@@ -1931,7 +1927,8 @@ fn page_index_null_allowed_retains_null_and_mixed_pages() {
         SchemaOptions::default(),
     )
     .with_page_index(Arc::new(pi2));
-    let res2 = super::page_index::eval_page_index(&meta_no_nc, 0, &compiled, &[false], None, false);
+    let res2 =
+        super::page_index::prune_pages_attached(&meta_no_nc, 0, &compiled, &[false], None, false);
     assert_eq!(
         res2,
         super::page_index::PageIndexPruning::Selection {
@@ -1999,7 +1996,7 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
     }];
     let compiled_td = compile_for_meta(&td_meta, &not_eq_5, false);
     assert_eq!(
-        super::page_index::eval_page_index(&td_meta, 0, &compiled_td, &[false], None, false),
+        super::page_index::prune_pages_attached(&td_meta, 0, &compiled_td, &[false], None, false),
         super::page_index::PageIndexPruning::Selection {
             selection: crate::selection::RowSelection::all(8),
             pages_skipped: 0,
@@ -2019,7 +2016,7 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
     .with_page_index(pi);
     let compiled_ieee_neq = compile_for_meta(&ieee_meta, &not_eq_5, false);
     assert_eq!(
-        super::page_index::eval_page_index(
+        super::page_index::prune_pages_attached(
             &ieee_meta,
             0,
             &compiled_ieee_neq,
@@ -2039,7 +2036,14 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
     }];
     let compiled_ieee_eq = compile_for_meta(&ieee_meta, &eq_pos_zero, false);
     assert_eq!(
-        super::page_index::eval_page_index(&ieee_meta, 0, &compiled_ieee_eq, &[false], None, false),
+        super::page_index::prune_pages_attached(
+            &ieee_meta,
+            0,
+            &compiled_ieee_eq,
+            &[false],
+            None,
+            false
+        ),
         super::page_index::PageIndexPruning::Selection {
             selection: crate::selection::RowSelection::from_ranges(8, std::iter::once(4..8)),
             pages_skipped: 1,
@@ -2096,7 +2100,7 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
     }];
     let compiled_s = compile_for_meta(&s_meta, &lt_u10000, true);
     assert_eq!(
-        super::page_index::eval_page_index(&s_meta, 0, &compiled_s, &[false], None, false),
+        super::page_index::prune_pages_attached(&s_meta, 0, &compiled_s, &[false], None, false),
         super::page_index::PageIndexPruning::Selection {
             selection: crate::selection::RowSelection::all(3),
             pages_skipped: 0,
@@ -2192,7 +2196,7 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
     ];
     let compiled_two = compile_for_meta(&two_meta, &filters_two, false);
     assert_eq!(
-        super::page_index::eval_page_index(
+        super::page_index::prune_pages_attached(
             &two_meta,
             0,
             &compiled_two,
@@ -2513,7 +2517,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         vec![0]
     );
     assert_eq!(
-        super::bloom::eval_bloom_filters(
+        super::bloom::probe_bloom(
             &parquet.file_metadata,
             &parquet.row_groups[0],
             &in_partial,
@@ -2538,7 +2542,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         false,
     );
     assert_eq!(
-        super::bloom::eval_bloom_filters(
+        super::bloom::probe_bloom(
             &parquet.file_metadata,
             &parquet.row_groups[0],
             &in_all_miss,
@@ -2560,7 +2564,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         .is_empty()
     );
     assert_eq!(
-        super::bloom::eval_bloom_filters(
+        super::bloom::probe_bloom(
             &parquet.file_metadata,
             &parquet.row_groups[0],
             &in_all_miss,
@@ -2582,7 +2586,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         false,
     );
     assert_eq!(
-        super::bloom::eval_bloom_filters(
+        super::bloom::probe_bloom(
             &parquet.file_metadata,
             &parquet.row_groups[0],
             &eq_null_allowed,
@@ -2603,7 +2607,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         .is_empty()
     );
     assert_eq!(
-        super::bloom::eval_bloom_filters(
+        super::bloom::probe_bloom(
             &parquet.file_metadata,
             &parquet.row_groups[1],
             &eq_null_allowed,
@@ -2647,7 +2651,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         .is_empty()
     );
     assert_eq!(
-        super::bloom::eval_bloom_filters(
+        super::bloom::probe_bloom(
             &parquet.file_metadata,
             &parquet.row_groups[0],
             &excluded_filters,
@@ -2680,7 +2684,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         .is_empty()
     );
     assert_eq!(
-        super::bloom::eval_bloom_filters(
+        super::bloom::probe_bloom(
             &parquet.file_metadata,
             &parquet.row_groups[0],
             &large_in_compiled,
@@ -2703,7 +2707,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         false,
     );
     assert_eq!(
-        super::bloom::eval_bloom_filters(
+        super::bloom::probe_bloom(
             &parquet.file_metadata,
             &parquet.row_groups[0],
             &dyn_compiled,
@@ -2715,7 +2719,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
 
     // 7) PhysicalType::INT32 retargeted to DataType::Timestamp(Second, None) compiles to
-    //    TypedPredicate::Int64, and MUST hash 4-byte INT32 PLAIN bytes (not 8-byte INT64).
+    //    TypedPred::Int64, and MUST hash 4-byte INT32 PLAIN bytes (not 8-byte INT64).
     let ts_schema = schema_with_fields(vec![prim_field(
         "ts",
         PhysicalType::INT32,
@@ -2766,7 +2770,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         false,
     );
     assert_eq!(
-        super::bloom::eval_bloom_filters(
+        super::bloom::probe_bloom(
             &ts_parquet.file_metadata,
             &ts_parquet.row_groups[0],
             &ts_hit,
@@ -2788,7 +2792,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         false,
     );
     assert_eq!(
-        super::bloom::eval_bloom_filters(
+        super::bloom::probe_bloom(
             &ts_parquet.file_metadata,
             &ts_parquet.row_groups[0],
             &ts_miss,
@@ -2813,7 +2817,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         false,
     );
     assert_eq!(
-        super::bloom::eval_bloom_filters(
+        super::bloom::probe_bloom(
             &ts_parquet.file_metadata,
             &ts_parquet.row_groups[0],
             &ts_oob,
@@ -2977,7 +2981,7 @@ fn assert_bsearch_matches_linear(
         .filters()
         .iter()
         .filter_map(|f| match f {
-            CompiledFilter::Column { compiled, .. } => Some(compiled.clone()),
+            FilterProg::Pred { pred: compiled, .. } => Some(compiled.clone()),
             _ => None,
         })
         .collect();
@@ -2985,7 +2989,7 @@ fn assert_bsearch_matches_linear(
         .filters()
         .iter()
         .filter_map(|f| match f {
-            CompiledFilter::Column { compiled, .. } => Some(compiled.clone()),
+            FilterProg::Pred { pred: compiled, .. } => Some(compiled.clone()),
             _ => None,
         })
         .collect();
@@ -3004,7 +3008,7 @@ fn assert_bsearch_matches_linear(
             got_bsearch.is_some(),
             want_bsearch,
             "unexpected binary-search eligibility for {:?}",
-            first.predicate
+            first.pred
         );
     }
 
@@ -3237,7 +3241,7 @@ fn page_index_boundary_order_overlapping_binary_search_core() {
             false,
         );
         assert_eq!(
-            super::page_index::eval_page_index(
+            super::page_index::prune_pages_attached(
                 &meta,
                 0,
                 &compiled_dyn,
@@ -3511,7 +3515,7 @@ fn page_index_boundary_order_floats_and_ieee_total_order() {
                 );
                 let fm = &meta.parquet_metadata().file_metadata;
                 let descr = fm.schema_descr.column(0);
-                let CompiledFilter::Column { compiled: cp, .. } = &compiled.filters()[0] else {
+                let FilterProg::Pred { pred: cp, .. } = &compiled.filters()[0] else {
                     unreachable!();
                 };
                 let (keep, _) = super::page_index::eval_leaf_pages(
@@ -4743,7 +4747,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
                     Some(true),
                 );
                 let compiled = compile_for_meta(&pi_meta, &filters, false);
-                let res = super::page_index::eval_page_index(
+                let res = super::page_index::prune_pages_attached(
                     &pi_meta,
                     0,
                     &compiled,
@@ -4840,7 +4844,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
         let super::page_index::PageIndexPruning::Selection {
             selection: mixed_sel,
             pages_skipped,
-        } = super::page_index::eval_page_index(
+        } = super::page_index::prune_pages_attached(
             &mixed_meta,
             0,
             &eq_present_compiled,
@@ -4903,7 +4907,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
             s.name
         );
         assert_eq!(
-            super::bloom::eval_bloom_filters(
+            super::bloom::probe_bloom(
                 &parquet.file_metadata,
                 &parquet.row_groups[0],
                 &bloom_hit,
@@ -4916,7 +4920,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
             s.name
         );
         assert_eq!(
-            super::bloom::eval_bloom_filters(
+            super::bloom::probe_bloom(
                 &parquet.file_metadata,
                 &parquet.row_groups[0],
                 &bloom_miss,
@@ -4944,7 +4948,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
                 s.name
             );
             assert_eq!(
-                super::bloom::eval_bloom_filters(
+                super::bloom::probe_bloom(
                     &parquet.file_metadata,
                     &parquet.row_groups[bad_rg],
                     &bloom_miss,

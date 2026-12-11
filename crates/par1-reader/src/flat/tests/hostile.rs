@@ -703,7 +703,7 @@ impl crate::flat::FlatLeafDecode for Panics {
         &mut self,
         _: &crate::selection::WindowSelection,
         _: crate::flat::PlainFixedKind,
-        _: &crate::filter::compile::TypedPredicate,
+        _: &crate::filter::compile::TypedPred,
         _: bool,
         _: crate::flat::FilterMode,
     ) -> Result<crate::flat::FilterStep> {
