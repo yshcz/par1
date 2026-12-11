@@ -50,12 +50,12 @@ use crate::compact::for_each_selected_validity;
 use crate::page::PageBuffer;
 use crate::selection::MaskSlice;
 
+use super::dict_filter::{DictSelectCtl, filter_select_dict_rows};
 use super::{
     Batch, BufMode, ByteValues, DecodeCtl, DictCtl, FlbaValues, Indices, IntValues, Lossy,
     MaskedStep, Never, PageCtl, SelectCtl, Slots, ValueDecoder, ValueMask, Values, indices,
     reserve, rest, select_dict_indices_all, select_dict_runs,
 };
-use crate::flat::{DictSelectCtx, eval_select_dict_rows};
 
 fn eof(n: usize, width: usize, len: usize) -> ParquetError {
     ParquetError::EOF(format!(
@@ -2118,7 +2118,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
     fn eval_select_dict_page<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        ctx: &mut DictSelectCtx<'_, '_>,
+        ctx: &mut DictSelectCtl<'_, '_>,
     ) -> Result<bool> {
         let Values::Encoded(Indices { indices, dict }) = values else {
             return Ok(false);
@@ -2127,7 +2127,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
             return Ok(false);
         }
         let out = self.batch.ensure_owned(&mut self.pending_reserve, 0)?;
-        eval_select_dict_rows(indices, dict.values.as_slice(), out, ctx)?;
+        filter_select_dict_rows(indices, dict.values.as_slice(), out, ctx)?;
         Ok(true)
     }
 }

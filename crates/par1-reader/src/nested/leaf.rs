@@ -1076,7 +1076,7 @@ impl NestedLeaf {
             || !self.selected_compact_views
             || !self.family.supports_sparse_dict()
             || self.dictionary.decoded.is_some()
-            || self.dictionary.eval.is_some()
+            || self.dictionary.filter.is_some()
             || !matches!(
                 known(header.encoding).ok()?,
                 Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY

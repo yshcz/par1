@@ -37,8 +37,8 @@ use super::utf8_run::{INLINE_HIGH_MASK, StagedUtf8, invalid_utf8};
 use super::{
     KEPT_ROOM, MAX_BUILT_BYTES, any_long, fit, page_supply, rows_taken, skip_values, takes_one,
 };
-use crate::flat::{DictLookup, DictSelectCtx, eval_select_dict_rows};
 use crate::page::{PageBuffer, PagePool, pooled_bytes};
+use crate::value::dict_filter::{DictLookup, DictSelectCtl, filter_select_dict_rows};
 use crate::value::{
     BufMode, ByteValues, DecodeCtl, DictCtl, DictEmit, Indices, Lossy, MaskedStep, PageCtl,
     SelectCtl, Slots, ValueDecoder, ValueMask, Values, indices, reserve, rest, select_dict_runs,
@@ -1329,7 +1329,7 @@ impl ValueDecoder for Views {
     fn eval_select_dict_page<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        ctx: &mut DictSelectCtx<'_, '_>,
+        ctx: &mut DictSelectCtl<'_, '_>,
     ) -> Result<bool> {
         struct ShiftedViews<'a> {
             views: &'a [u128],
@@ -1357,13 +1357,13 @@ impl ValueDecoder for Views {
         };
         let shift = self.dict_buffers(dict, false)?;
         if shift == 0 || dict.buffers().is_empty() {
-            eval_select_dict_rows(indices, dict.views(), &mut self.views, ctx)?;
+            filter_select_dict_rows(indices, dict.views(), &mut self.views, ctx)?;
         } else {
             let shifted = ShiftedViews {
                 views: dict.views(),
                 shift_hi: u128::from(shift) << 64,
             };
-            eval_select_dict_rows(indices, &shifted, &mut self.views, ctx)?;
+            filter_select_dict_rows(indices, &shifted, &mut self.views, ctx)?;
         }
         Ok(true)
     }

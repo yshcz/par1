@@ -1178,10 +1178,11 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
     use par1_kernel::levels::level_bit_width;
     use par1_kernel::rle::encode_levels;
 
-    use super::super::dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome};
+    use super::super::dict_eval::{DictEvalMode, DictFilterOutcome};
     use super::super::plain_eval::PlainEvalMode;
     use super::super::plain_fixed_eval::PlainFixedKind;
     use crate::filter::compile::{BytesPred, OrdPred, TypedPredicate};
+    use crate::value::dict_filter::DictCacheKey;
 
     /// Packs `levels` MSB-first into deprecated Parquet v1 `BIT_PACKED` bytes.
     fn pack_msb_levels(levels: &[u8], bit_width: u8) -> Vec<u8> {
@@ -1532,7 +1533,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
         dict_chunk.extend_from_slice(&data_page);
         let dict_chunk = Bytes::from(dict_chunk);
 
-        let filter_key = DictFilterKey {
+        let filter_key = DictCacheKey {
             filter_id: 0,
             target_type: DataType::Int32,
         };

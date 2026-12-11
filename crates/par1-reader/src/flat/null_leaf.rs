@@ -7,13 +7,14 @@ use par1_ir::schema::DataType;
 use par1_ir::{Bitmap, IrColumn};
 
 use super::FlatLeafDecode;
-use super::dict_eval::{DictEvalMode, DictFilterKey, DictFilterOutcome, RawDictBytesMode};
+use super::dict_eval::{DictEvalMode, DictFilterOutcome, RawDictBytesMode};
 use super::page_decoder::sparse_page_mismatch;
 use super::plain_eval::PlainEvalMode;
 use super::plain_fixed_eval::PlainFixedKind;
 use crate::filter::compile::{BytesPred, TypedPredicate};
 use crate::page::{DataHeader, Page, PageMetrics, Pages, SparsePage};
 use crate::selection::WindowSelection;
+use crate::value::dict_filter::DictCacheKey;
 
 /// The reader of a top-level flat leaf read as `Null`: it counts rows, and
 /// decompresses and decodes nothing.
@@ -166,7 +167,7 @@ impl FlatLeafDecode for NullFlatLeaf {
         &mut self,
         _sel: &WindowSelection,
         _mode: DictEvalMode,
-        _key: &DictFilterKey,
+        _key: &DictCacheKey,
         _null_matches: bool,
         _dict_budget_bytes: usize,
         _raw_bytes: Option<(&BytesPred, RawDictBytesMode)>,

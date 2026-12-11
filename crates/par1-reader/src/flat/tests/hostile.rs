@@ -18,7 +18,7 @@ use par1_format::types::{CompressionCodec, Encoding, Repetition, Type as Physica
 use parquet::file::properties::{WriterProperties, WriterVersion};
 use rand::prelude::*;
 
-use crate::flat::DictFilterKey;
+use crate::value::dict_filter::DictCacheKey;
 
 use super::generate::{CODECS, array};
 use super::{ChunkMeta, ChunkOptions, FlatLeafDecoder, chunks, drain};
@@ -713,7 +713,7 @@ impl crate::flat::FlatLeafDecode for Panics {
         &mut self,
         _: &crate::selection::WindowSelection,
         _: crate::flat::DictEvalMode,
-        _: &DictFilterKey,
+        _: &DictCacheKey,
         _: bool,
         _: usize,
         _: Option<(

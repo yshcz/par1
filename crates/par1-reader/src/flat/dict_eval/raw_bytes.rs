@@ -10,10 +10,10 @@ use par1_format::errors::Result;
 use par1_kernel::utf8::{find_pair, validate_masked_u32, validate_masked_u32_and_find_pair};
 
 use super::super::plain_eval::pred::{anchor_spec, match_bytes_pred, truncated};
-use super::cache::DictFilterCache;
 use crate::filter::compile::BytesPred;
 use crate::filter::pattern::{CompiledLike, RarePair};
 use crate::value::bytes::utf8_run::invalid_utf8;
+use crate::value::dict_filter::DictMaskCache;
 
 /// Number of dictionary entries framed and validated per L1-hot chunk.
 /// Must be a multiple of 64 so chunk masks align directly with `u64` words.
@@ -111,13 +111,9 @@ pub(super) fn eval_raw_plain_dict_bytes(
     pred: &BytesPred,
     utf8_mode: RawDictBytesMode,
     null_matches: bool,
-) -> Result<Option<DictFilterCache>> {
+) -> Result<Option<DictMaskCache>> {
     if dict_len == 0 {
-        return Ok(Some(DictFilterCache::from_words(
-            Vec::new(),
-            0,
-            null_matches,
-        )));
+        return Ok(Some(DictMaskCache::from_words(Vec::new(), 0, null_matches)));
     }
     if dict_len > body.len() / 4 {
         if utf8_mode == RawDictBytesMode::Utf8Strict {
@@ -331,7 +327,7 @@ pub(super) fn eval_raw_plain_dict_bytes(
         chunk_base += count;
     }
 
-    Ok(Some(DictFilterCache::from_words(
+    Ok(Some(DictMaskCache::from_words(
         mask,
         dict_len,
         null_matches,

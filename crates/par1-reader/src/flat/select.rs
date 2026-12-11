@@ -442,7 +442,7 @@ impl FlatLeaf {
         if !compact_views
             || !self.values.supports_sparse_dict()
             || self.dictionary.decoded.is_some()
-            || self.dictionary.eval.is_some()
+            || self.dictionary.filter.is_some()
         {
             return None;
         }

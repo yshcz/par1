@@ -35,8 +35,8 @@ use super::{
     ByteOffset, MAX_BUILT_BYTES, Offsets, Views, max_offset, select_delta_bytes,
     select_plain_bytes, takes_one,
 };
-use crate::flat::DictSelectCtx;
 use crate::page::PageBuffer;
+use crate::value::dict_filter::DictSelectCtl;
 use crate::value::{
     BufMode, ByteValues, DictCtl, DictEmit, Indices, Lossy, MaskedStep, PageCtl, SelectCtl, Slots,
     ValueDecoder, Values, indices, reserve, rest,
@@ -854,7 +854,7 @@ impl ValueDecoder for LossyViews {
     fn eval_select_dict_page<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        ctx: &mut DictSelectCtx<'_, '_>,
+        ctx: &mut DictSelectCtl<'_, '_>,
     ) -> Result<bool> {
         self.inner.eval_select_dict_page(values, ctx)
     }

@@ -33,7 +33,6 @@ use par1_kernel::plain::decode::{
 };
 
 use super::FlatLeaf;
-use super::dict_eval::deposit_dense_bits;
 use super::page_decoder::PageDecoder;
 use super::plain_eval::PlainEvalMode;
 use crate::filter::compile::TypedPredicate;
@@ -41,6 +40,7 @@ use crate::filter::eval::{float_pred_to_prim, ord_pred_to_prim};
 use crate::page::DataHeader;
 use crate::selection::{MaskSlice, WindowSelection};
 use crate::value::Batch;
+use crate::value::dict_filter::deposit_dense_bits;
 use crate::value::extent::{ExtentMask, PageExtent};
 
 /// L1-hot chunk size (256 rows = at most 2 KiB of 64-bit values).
