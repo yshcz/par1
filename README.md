@@ -43,7 +43,7 @@ See the [API documentation](https://docs.rs/par1) for examples and the full API.
   - [ ] Content-defined chunking (CDC)
 - **I/O**
   - [x] Runtime-agnostic I/O scheduling with range coalescing and splitting
-  - [x] Built-in async reader driver
+  - [x] Built-in async reader and writer drivers
   - [ ] `object_store` integration
 
 ## Usage

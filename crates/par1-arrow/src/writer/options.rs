@@ -22,8 +22,9 @@ use par1_writer::{
     ColumnPath, Compression, Encoding, KeyValue, Result, SchemaDescriptor, SortingColumn,
 };
 
-/// Declarative configuration for Arrow [`ParquetWriter`](super::ParquetWriter)
-/// and [`ColumnEncoder`](super::ColumnEncoder).
+/// Declarative configuration for Arrow [`ParquetWriter`](super::ParquetWriter),
+/// [`AsyncParquetWriter`](super::AsyncParquetWriter), and
+/// [`ColumnEncoder`](super::ColumnEncoder).
 ///
 /// Mirrors [`par1_writer::WriteOptions`] 1:1 and adds
 /// [`Self::with_embed_arrow_schema`] (enabled by default, symmetric with

@@ -287,11 +287,12 @@ pub use par1_writer as writer;
 // The writer and the types of the format that its API takes and returns.
 #[cfg(feature = "writer")]
 pub use writer::{
-    BloomFilterOptions, BloomFilterPosition, BrotliLevel, ColumnCloseResult, ColumnDescriptor,
-    ColumnEncoder, ColumnOptions, ColumnPath, Compression, CompressionCodec, DataPageVersion,
+    AsyncParquetWriter, AsyncRowGroupWriter, AsyncWriteSink, BloomFilterOptions,
+    BloomFilterPosition, BrotliLevel, ColumnCloseResult, ColumnDescriptor, ColumnEncoder,
+    ColumnOptions, ColumnPath, Compression, CompressionCodec, DataPageVersion,
     DeltaBinaryPackedOptions, EncodedChunk, Encoding, GzipLevel, IrLeaf, KeyValue, ParquetMetaData,
     ParquetWriter, RowGroupMetaData, RowGroupWriter, SchemaDescriptor, SortingColumn,
-    StatisticsLevel, WriteMetrics, WriteOptions, ZstdLevel,
+    StatisticsLevel, WriteFuture, WriteMetrics, WriteOptions, ZstdLevel,
 };
 // The reader.
 #[cfg(feature = "reader")]
@@ -383,6 +384,17 @@ mod tests {
         let _: fn(ParquetWriter<Sink>) -> Result<ParquetMetaData> = ParquetWriter::finish;
         let _: fn(ParquetWriter<Sink>) -> Result<(ParquetMetaData, Sink)> =
             ParquetWriter::finish_into_inner;
+
+        // `AsyncParquetWriter`, `AsyncRowGroupWriter`, and `AsyncWriteSink`
+        type AsyncSink = Box<dyn AsyncWriteSink>;
+        let _: fn(AsyncSink, _) -> Result<AsyncParquetWriter<AsyncSink>> =
+            AsyncParquetWriter::try_new;
+        let _: fn(AsyncSink, _, Opts) -> Result<AsyncParquetWriter<AsyncSink>> =
+            AsyncParquetWriter::try_new_with;
+        let _: for<'a> fn(
+            &'a mut AsyncParquetWriter<AsyncSink>,
+        ) -> Result<AsyncRowGroupWriter<'a, AsyncSink>> = AsyncParquetWriter::begin_row_group;
+        let _: Option<WriteFuture<'_, ()>> = None;
 
         // `ColumnEncoder`
         let _: fn(&_, Arc<ColumnDescriptor>, &Opts) -> Result<ColumnEncoder> =

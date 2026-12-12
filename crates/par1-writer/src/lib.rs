@@ -1,12 +1,13 @@
 //! An [Apache Parquet] writer for columnar batches.
 //!
-//! [`ParquetWriter`] (synchronous, over [`std::io::Write`]) writes
+//! [`ParquetWriter`] (synchronous, over [`std::io::Write`]) and
+//! [`AsyncParquetWriter`] (asynchronous, over [`AsyncWriteSink`]) write
 //! [`IrBatch`](par1_ir::IrBatch)es sequentially with automatic row-group
-//! splitting configured by [`WriteOptions`]. It also assembles pre-encoded
-//! [`EncodedChunk`]s produced by independent `Send` [`ColumnEncoder`]s via
-//! `column_encoders`, `write_row_group`, or scoped [`RowGroupWriter`] handles
-//! — allocating zero internal encoder buffers when only pre-encoded chunks are
-//! written.
+//! splitting configured by [`WriteOptions`]. Both writers also assemble
+//! pre-encoded [`EncodedChunk`]s produced by independent `Send`
+//! [`ColumnEncoder`]s via `column_encoders`, `write_row_group`, or scoped
+//! [`RowGroupWriter`] / [`AsyncRowGroupWriter`] handles — allocating zero
+//! internal encoder buffers when only pre-encoded chunks are written.
 //!
 //! Each encoder reuses its buffers across row groups via
 //! [`ColumnEncoder::recycle`] and remembers whether dictionary encoding paid
@@ -54,6 +55,7 @@
 //! [Apache Parquet]: https://parquet.apache.org/
 
 mod column;
+pub mod io;
 mod leaf;
 pub mod options;
 mod schema;
@@ -63,12 +65,15 @@ mod test_input;
 mod writer;
 
 pub use column::{ColumnEncoder, EncodedChunk};
+pub use io::{AsyncWriteSink, WriteFuture};
 pub use leaf::IrLeaf;
 pub use options::{
     BloomFilterOptions, BloomFilterPosition, ColumnOptions, DataPageVersion,
     DeltaBinaryPackedOptions, StatisticsLevel, WriteOptions,
 };
-pub use writer::{ParquetWriter, RowGroupWriter, WriteMetrics};
+pub use writer::{
+    AsyncParquetWriter, AsyncRowGroupWriter, ParquetWriter, RowGroupWriter, WriteMetrics,
+};
 
 // The types of the format that the writer's API takes and returns, so that a
 // user need not name `par1_format`.
@@ -78,4 +83,19 @@ pub use par1_format::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData, Sor
 pub use par1_format::schema::{ColumnDescriptor, ColumnPath, SchemaDescriptor};
 pub use par1_format::types::{
     BrotliLevel, Compression, CompressionCodec, Encoding, GzipLevel, ZstdLevel,
+};
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    const fn assert_clone<T: Clone>() {}
+
+    assert_send::<ColumnEncoder>();
+    assert_send::<EncodedChunk>();
+    assert_send::<ParquetWriter<Vec<u8>>>();
+    assert_send::<AsyncParquetWriter<Vec<u8>>>();
+    assert_send::<AsyncParquetWriter<Box<dyn AsyncWriteSink>>>();
+    assert_clone::<WriteOptions>();
+    assert_clone::<ColumnOptions>();
+    assert_clone::<BloomFilterOptions>();
+    assert_clone::<DeltaBinaryPackedOptions>();
 };

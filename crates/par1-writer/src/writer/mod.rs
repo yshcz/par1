@@ -1,15 +1,18 @@
-//! Unified Parquet file writer: synchronous [`ParquetWriter`] (over
-//! [`std::io::Write`]).
+//! Unified Parquet file writers: synchronous [`ParquetWriter`] (over
+//! [`std::io::Write`]) and asynchronous [`AsyncParquetWriter`] (over
+//! [`AsyncWriteSink`](crate::AsyncWriteSink)).
 //!
-//! Supports both sequential [`IrBatch`] writing (with lazy encoder allocation
-//! and automatic row-group splitting) and pre-encoded [`EncodedChunk`] assembly
-//! (via `column_encoders`, `write_row_group`, or scoped [`RowGroupWriter`]
-//! guards).
+//! Each writer supports both sequential [`IrBatch`] writing (with lazy encoder
+//! allocation and automatic row-group splitting) and pre-encoded
+//! [`EncodedChunk`] assembly (via `column_encoders`, `write_row_group`, or
+//! scoped [`RowGroupWriter`] / [`AsyncRowGroupWriter`] guards).
 
+mod async_writer;
 mod sync;
 #[cfg(test)]
 mod tests;
 
+pub use async_writer::{AsyncParquetWriter, AsyncRowGroupWriter};
 pub use sync::{ParquetWriter, RowGroupWriter};
 
 use std::sync::Arc;
@@ -26,7 +29,8 @@ use crate::leaf::{IrLeaf, compute_leaves, incompatible, types_compatible, verify
 use crate::options::WriteOptions;
 use crate::schema::ir_to_parquet_schema;
 
-/// Snapshot of progress and memory usage for a [`ParquetWriter`].
+/// Snapshot of progress and memory usage for a [`ParquetWriter`] or
+/// [`AsyncParquetWriter`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WriteMetrics {
     /// Total Parquet file bytes framed so far (including bytes still in the
@@ -93,7 +97,8 @@ pub(super) enum SplitDecision {
     Take(usize),
 }
 
-/// Shared sequential encoding state used by [`ParquetWriter`].
+/// Shared sequential encoding state used by both [`ParquetWriter`] and
+/// [`AsyncParquetWriter`].
 pub(super) struct EncoderState {
     pub(super) schema: Arc<Schema>,
     pub(super) options: WriteOptions,

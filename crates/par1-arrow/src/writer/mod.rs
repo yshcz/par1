@@ -27,10 +27,12 @@ pub use options::{
     BloomFilterOptions, BloomFilterPosition, ColumnOptions, DataPageVersion,
     DeltaBinaryPackedOptions, StatisticsLevel, WriteOptions,
 };
+pub use par1_writer::io;
 pub use par1_writer::{
-    BrotliLevel, ColumnCloseResult, ColumnDescriptor, ColumnPath, Compression, CompressionCodec,
-    EncodedChunk, Encoding, GzipLevel, KeyValue, ParquetError, ParquetMetaData, Result,
-    RowGroupMetaData, SchemaDescriptor, SortingColumn, WriteMetrics, ZstdLevel,
+    AsyncWriteSink, BrotliLevel, ColumnCloseResult, ColumnDescriptor, ColumnPath, Compression,
+    CompressionCodec, EncodedChunk, Encoding, GzipLevel, KeyValue, ParquetError, ParquetMetaData,
+    Result, RowGroupMetaData, SchemaDescriptor, SortingColumn, WriteFuture, WriteMetrics,
+    ZstdLevel,
 };
 
 fn check_batch_schema(expected: &Schema, batch: &RecordBatch) -> Result<()> {
@@ -277,6 +279,210 @@ impl<W: Write> RowGroupWriter<'_, W> {
     }
 }
 
+/// Writes Arrow [`RecordBatch`]es or pre-encoded [`EncodedChunk`]s
+/// asynchronously to any [`AsyncWriteSink`].
+///
+/// Mirrors [`par1_writer::AsyncParquetWriter`] 1:1.
+pub struct AsyncParquetWriter<W> {
+    inner: par1_writer::AsyncParquetWriter<W>,
+    schema: SchemaRef,
+    input: InputAdapter,
+}
+
+impl<W> fmt::Debug for AsyncParquetWriter<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
+    /// Creates an async writer for `schema` targeting `sink` with default
+    /// [`WriteOptions`] (embedding the Arrow schema). Performs no I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsupported schemas or options.
+    pub fn try_new(sink: W, schema: SchemaRef) -> Result<Self> {
+        Self::try_new_with(sink, schema, WriteOptions::default())
+    }
+
+    /// Creates an async writer for `schema` targeting `sink` configured by
+    /// `options`. Performs no I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid options or unsupported schemas.
+    pub fn try_new_with(sink: W, schema: SchemaRef, options: WriteOptions) -> Result<Self> {
+        let native_options = options.into_native_for_schema(&schema)?;
+        let inner = par1_writer::AsyncParquetWriter::try_new_with(
+            sink,
+            Arc::new(ir_schema(&schema)?),
+            native_options,
+        )?;
+        Ok(Self {
+            inner,
+            schema,
+            input: InputAdapter::default(),
+        })
+    }
+
+    /// Creates one independent, `Send` [`ColumnEncoder`] per Parquet leaf
+    /// column in schema order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a column type or option is unsupported.
+    pub fn column_encoders(&self) -> Result<Vec<ColumnEncoder>> {
+        Ok(self
+            .inner
+            .column_encoders()?
+            .into_iter()
+            .map(ColumnEncoder::from_ir)
+            .collect())
+    }
+
+    /// The input Arrow schema of this writer.
+    pub fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    /// The resolved Parquet schema descriptor written into the footer.
+    pub fn parquet_schema(&self) -> &Arc<SchemaDescriptor> {
+        self.inner.parquet_schema()
+    }
+
+    /// Metadata of completed row groups written so far.
+    pub fn row_groups(&self) -> &[RowGroupMetaData] {
+        self.inner.row_groups()
+    }
+
+    /// Snapshot of bytes framed, rows written, and buffered encoder memory.
+    pub fn metrics(&self) -> WriteMetrics {
+        self.inner.metrics()
+    }
+
+    /// Appends a key-value pair to the file footer unless the writer has
+    /// failed.
+    pub fn append_metadata(&mut self, key: impl Into<String>, value: Option<String>) {
+        self.inner.append_metadata(key, value);
+    }
+
+    /// Borrows the underlying sink.
+    pub fn inner(&self) -> &W {
+        self.inner.inner()
+    }
+
+    /// Encodes `batch`, flushing completed row groups asynchronously when
+    /// configured limits are reached.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for incompatible input, failed encoding, or failed I/O.
+    pub async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
+        check_batch_schema(&self.schema, batch)?;
+        let batch = self.input.batch(batch)?;
+        self.inner.write(&batch).await
+    }
+
+    /// Closes currently buffered rows as a row group and streams its chunks to
+    /// the sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the writer failed or writing the row group fails.
+    pub async fn flush_row_group(&mut self) -> Result<()> {
+        self.inner.flush_row_group().await
+    }
+
+    /// Drains gathered bytes to the sink and calls [`AsyncWriteSink::flush`]
+    /// without closing buffered rows or committing the output.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the writer failed or flushing the sink fails.
+    pub async fn flush(&mut self) -> Result<()> {
+        self.inner.flush().await
+    }
+
+    /// Appends a complete row group of pre-encoded column chunks in schema
+    /// order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if sequential rows are buffered, `chunks` is invalid,
+    /// or writing fails.
+    pub async fn write_row_group(&mut self, chunks: &mut [EncodedChunk]) -> Result<()> {
+        self.inner.write_row_group(chunks).await
+    }
+
+    /// Opens a scoped [`AsyncRowGroupWriter`] for streaming pre-encoded column
+    /// chunks one by one in schema order. Performs no I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if sequential rows are buffered or the writer failed.
+    pub fn begin_row_group(&mut self) -> Result<AsyncRowGroupWriter<'_, W>> {
+        self.inner.begin_row_group().map(AsyncRowGroupWriter)
+    }
+
+    /// Finishes the file, commits the sink via [`AsyncWriteSink::complete`],
+    /// and returns its metadata. Performs best-effort [`AsyncWriteSink::abort`]
+    /// on failure before returning the original error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a failed writer or failed encoding or I/O.
+    pub async fn finish(self) -> Result<ParquetMetaData> {
+        self.inner.finish().await
+    }
+
+    /// Finishes the file, commits the sink, and returns both its metadata and
+    /// the sink. Performs best-effort [`AsyncWriteSink::abort`] on failure
+    /// before returning the original error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a failed writer or failed encoding or I/O.
+    pub async fn finish_into_inner(self) -> Result<(ParquetMetaData, W)> {
+        self.inner.finish_into_inner().await
+    }
+
+    /// Aborts an incomplete write by calling [`AsyncWriteSink::abort`].
+    /// Callable from both *Open* and *Failed* states.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if [`AsyncWriteSink::abort`] fails.
+    pub async fn abort(self) -> Result<()> {
+        self.inner.abort().await
+    }
+}
+
+/// Scoped guard for streaming the pre-encoded column chunks of one row group to
+/// an Arrow [`AsyncParquetWriter`].
+#[derive(Debug)]
+pub struct AsyncRowGroupWriter<'a, W>(par1_writer::AsyncRowGroupWriter<'a, W>);
+
+impl<W: AsyncWriteSink> AsyncRowGroupWriter<'_, W> {
+    /// Streams `chunk` as the next column chunk of this row group.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid chunk or failed I/O.
+    pub async fn append(&mut self, chunk: &mut EncodedChunk) -> Result<()> {
+        self.0.append(chunk).await
+    }
+
+    /// Closes this completed row group.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an incomplete row group or failed I/O.
+    pub async fn finish(self) -> Result<()> {
+        self.0.finish().await
+    }
+}
+
 /// Encodes Arrow leaves for a single Parquet column, one chunk per row group.
 #[derive(Debug)]
 pub struct ColumnEncoder {
@@ -395,6 +601,8 @@ const _: () = {
 
     assert_send::<ColumnEncoder>();
     assert_send::<ParquetWriter<Vec<u8>>>();
+    assert_send::<AsyncParquetWriter<Vec<u8>>>();
+    assert_send::<AsyncParquetWriter<Box<dyn AsyncWriteSink>>>();
     assert_clone::<WriteOptions>();
 };
 
@@ -405,6 +613,15 @@ mod tests {
     use crate::schema::depth::MAX_TYPE_DEPTH;
     use arrow_array::Int64Array;
     use arrow_schema::DataType;
+
+    fn block_ready<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => panic!("unexpected Pending"),
+        }
+    }
 
     #[test]
     fn writer_constructors_reject_over_depth_schemas() {
@@ -421,6 +638,9 @@ mod tests {
         for error in [
             ParquetWriter::try_new(&mut sink, Arc::clone(&schema)).unwrap_err(),
             ParquetWriter::try_new_with(&mut sink, Arc::clone(&schema), explicit()).unwrap_err(),
+            AsyncParquetWriter::try_new(&mut sink, Arc::clone(&schema)).unwrap_err(),
+            AsyncParquetWriter::try_new_with(&mut sink, Arc::clone(&schema), explicit())
+                .unwrap_err(),
             ColumnEncoder::try_new(schema.field(0), Arc::clone(descr.column(0)), &options)
                 .unwrap_err(),
             ColumnEncoder::try_new_for_schema(&schema, &descr, &options).unwrap_err(),
@@ -432,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn arrow_writer_honors_embed_arrow_schema() {
+    fn arrow_sync_and_async_writers_match_and_honor_embed_arrow_schema() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
@@ -443,13 +663,19 @@ mod tests {
         for embed in [true, false] {
             let opts = WriteOptions::new().with_embed_arrow_schema(embed);
             let mut sync_w =
-                ParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), opts).unwrap();
+                ParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), opts.clone()).unwrap();
             sync_w.write(&batch).unwrap();
-            let (sync_meta, _) = sync_w.finish_into_inner().unwrap();
+            let (sync_meta, sync_bytes) = sync_w.finish_into_inner().unwrap();
 
+            let mut async_w =
+                AsyncParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), opts).unwrap();
+            block_ready(async_w.write(&batch)).unwrap();
+            let (async_meta, async_bytes) = block_ready(async_w.finish_into_inner()).unwrap();
+
+            assert_eq!(sync_bytes, async_bytes);
             assert_eq!(sync_meta.file_metadata.num_rows, 3);
-            assert_eq!(sync_meta.file_metadata.version, 1);
-            let has_arrow_key = sync_meta
+            assert_eq!(async_meta.file_metadata.version, 1);
+            let has_arrow_key = async_meta
                 .file_metadata
                 .key_value_metadata
                 .as_deref()

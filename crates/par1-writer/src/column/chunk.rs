@@ -1,12 +1,22 @@
 //! [`EncodedChunk`]: an encoded column chunk holding its dictionary page,
 //! segmented data pages, and [`ColumnCloseResult`] ready to append to a
-//! [`ParquetWriter`](crate::ParquetWriter) and recycle back into its
+//! [`ParquetWriter`](crate::ParquetWriter) or
+//! [`AsyncParquetWriter`](crate::AsyncParquetWriter) and recycle back into its
 //! [`ColumnEncoder`](crate::ColumnEncoder).
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::file::ColumnCloseResult;
+use par1_ir::buffer::SharedBuffer;
 
-use super::store::ChunkParts;
+use super::store::{ChunkParts, Span};
+
+/// A slice of an [`EncodedChunk`], keeping zero-copy [`SharedBuffer`] ownership
+/// for referred uncompressed pages so async sinks avoid extra copies while
+/// callers still recycle the chunk.
+pub(crate) enum ChunkSlice<'a> {
+    Borrowed(&'a [u8]),
+    Shared(&'a SharedBuffer),
+}
 
 /// An encoded column chunk produced by
 /// [`ColumnEncoder::finish_chunk`](crate::ColumnEncoder::finish_chunk).
@@ -97,5 +107,24 @@ impl EncodedChunk {
     /// The dictionary page buffer and the data pages.
     pub(crate) fn into_parts(self) -> (Vec<u8>, ChunkParts) {
         (self.dictionary, self.pages)
+    }
+
+    /// Chunk segments in file order, exposing referred [`SharedBuffer`]s directly
+    /// so async writers can convert them to [`bytes::Bytes`] without copying.
+    pub(crate) fn async_slices(&self) -> impl Iterator<Item = ChunkSlice<'_>> {
+        let dictionary = Some(&self.dictionary[self.dictionary_range.clone()])
+            .filter(|d| !d.is_empty())
+            .map(ChunkSlice::Borrowed);
+        let pages = &self.pages;
+        dictionary
+            .into_iter()
+            .chain(pages.spans.iter().map(|s| match *s {
+                Span::Stored {
+                    segment,
+                    start,
+                    end,
+                } => ChunkSlice::Borrowed(&pages.segments[segment][start..end]),
+                Span::Referred(i) => ChunkSlice::Shared(&pages.referred[i]),
+            }))
     }
 }
