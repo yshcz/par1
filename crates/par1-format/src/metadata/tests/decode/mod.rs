@@ -83,8 +83,8 @@ fn region(bytes: &[u8], range: Option<std::ops::Range<u64>>) -> &[u8] {
 }
 
 fn decode(bytes: &[u8]) -> ParquetMetaData {
-    let mut md = read_footer(bytes, &MetadataOptions::new()).unwrap();
-    read_page_indexes(&mut md, bytes, 0).unwrap();
+    let mut md = decode_footer(bytes, &MetadataOptions::new()).unwrap();
+    decode_page_indexes(&mut md, bytes, 0).unwrap();
     md
 }
 
@@ -106,7 +106,7 @@ fn fit_histograms(chunk: &mut ColumnChunkMetaData, leaf: &ColumnDescriptor) {
     }
 }
 
-/// `index` as [`read_page_indexes`] returns it for `leaf`: without level
+/// `index` as [`decode_page_indexes`] returns it for `leaf`: without level
 /// histograms other than one of the levels of `leaf` per page.
 fn fitted_column_index(index: &ColumnIndex, leaf: &ColumnDescriptor) -> ColumnIndex {
     let mut index = index.clone();

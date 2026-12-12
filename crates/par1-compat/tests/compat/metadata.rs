@@ -297,6 +297,6 @@ fn column_index_without_null_counts_round_trips() {
     assert!(back.null_counts().is_none());
     assert_eq!(back, pq);
     let mut out = Vec::new();
-    par1_format::metadata::write_column_index(&mut out, &native).unwrap();
+    par1_format::metadata::encode_column_index(&mut out, &native).unwrap();
     assert_eq!(out, bytes);
 }

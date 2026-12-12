@@ -510,7 +510,7 @@ fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() 
 #[test]
 fn select_plain_views_streamed_corrupt_tail_and_utf8_precedence() {
     use par1_compress::{Compressor, Decompressor};
-    use par1_format::page_header::{DataPageV1Header, write_data_page_v1_header};
+    use par1_format::page_header::{DataPageV1Header, encode_data_page_v1_header};
     use par1_format::types::{Compression, CompressionCodec, Encoding};
     use par1_kernel::levels::LevelDecoder;
 
@@ -560,7 +560,7 @@ fn select_plain_views_streamed_corrupt_tail_and_utf8_precedence() {
             }
 
             let mut page_bytes = Vec::new();
-            write_data_page_v1_header(
+            encode_data_page_v1_header(
                 &mut page_bytes,
                 &DataPageV1Header {
                     uncompressed_size: raw.len(),

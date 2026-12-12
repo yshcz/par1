@@ -40,8 +40,8 @@ use par1_compress::Compressor;
 use par1_format::file::{self, ColumnCloseResult, FileFramer, FramerOptions};
 use par1_format::metadata::ColumnChunkMetaData;
 use par1_format::page_header::{
-    DataPageV1Header, DataPageV2Header, DictionaryPageHeader, write_data_page_v1_header,
-    write_data_page_v2_header, write_dictionary_page_header,
+    DataPageV1Header, DataPageV2Header, DictionaryPageHeader, encode_data_page_v1_header,
+    encode_data_page_v2_header, encode_dictionary_page_header,
 };
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor as NativeSchemaDescriptor};
 use par1_format::types::{Compression, Encoding, EncodingMask};
@@ -340,7 +340,7 @@ fn flba_chunk(
             statistics: None,
         };
 
-        let header_len = write_data_page_v1_header(&mut chunk.bytes, &header).unwrap();
+        let header_len = encode_data_page_v1_header(&mut chunk.bytes, &header).unwrap();
         chunk.page(header_len, input.len(), compressed);
         chunk.num_values += input.len() as i64;
     }
@@ -531,7 +531,7 @@ fn byte_identical_to_arrow_writer() {
                     statistics: None,
                 };
 
-                write_data_page_v1_header(&mut expected, &header).unwrap();
+                encode_data_page_v1_header(&mut expected, &header).unwrap();
                 expected.extend_from_slice(&ours);
 
                 if reference_chunk(codec, input) != expected {
@@ -694,7 +694,7 @@ fn page_kinds_read_back() {
             is_sorted: false,
         };
 
-        let header_len = write_dictionary_page_header(&mut chunk.bytes, &header).unwrap();
+        let header_len = encode_dictionary_page_header(&mut chunk.bytes, &header).unwrap();
         chunk.page(header_len, dictionary.len(), &segment_page);
         chunk.dictionary = true;
         chunk.data_page_offset = chunk.bytes.len();
@@ -728,7 +728,7 @@ fn page_kinds_read_back() {
                     statistics: None,
                 };
 
-                let header_len = write_data_page_v1_header(&mut chunk.bytes, &header).unwrap();
+                let header_len = encode_data_page_v1_header(&mut chunk.bytes, &header).unwrap();
                 chunk.page(header_len, body.len(), &segment_page);
             } else {
                 segment_page.extend_from_slice(&level_bytes);
@@ -748,7 +748,7 @@ fn page_kinds_read_back() {
                     statistics: None,
                 };
 
-                let header_len = write_data_page_v2_header(&mut chunk.bytes, &header).unwrap();
+                let header_len = encode_data_page_v2_header(&mut chunk.bytes, &header).unwrap();
                 chunk.page(header_len, uncompressed, &segment_page);
             }
 

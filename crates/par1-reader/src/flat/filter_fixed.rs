@@ -973,7 +973,7 @@ mod tests {
     use bytes::Bytes;
     use par1_compress::{Compressor, Decompressor};
     use par1_format::page_header::{
-        DataPageV1Header, DataPageV2Header, write_data_page_v1_header, write_data_page_v2_header,
+        DataPageV1Header, DataPageV2Header, encode_data_page_v1_header, encode_data_page_v2_header,
     };
     use par1_format::types::{Compression, CompressionCodec, Encoding};
     use par1_ir::column::ColumnData;
@@ -994,7 +994,7 @@ mod tests {
 
     fn v1_header(uncompressed_len: usize, compressed_len: usize, rows: usize) -> Vec<u8> {
         let mut h = Vec::new();
-        write_data_page_v1_header(
+        encode_data_page_v1_header(
             &mut h,
             &DataPageV1Header {
                 uncompressed_size: uncompressed_len,
@@ -1083,7 +1083,7 @@ mod tests {
             None => raw_values.to_vec(),
         };
         let mut h = Vec::new();
-        write_data_page_v2_header(
+        encode_data_page_v2_header(
             &mut h,
             &DataPageV2Header {
                 uncompressed_size: def_bytes.len() + raw_values.len(),

@@ -7,7 +7,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use par1_format::errors::ParquetError;
-use par1_format::page_header::{PageHeaderOptions, read_page_header};
+use par1_format::page_header::{PageHeaderOptions, decode_page_header};
 use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
 use parquet::file::properties::{WriterProperties, WriterVersion};
 use rand::prelude::*;
@@ -353,7 +353,7 @@ pub(super) fn page_bodies(data: &[u8]) -> Vec<(usize, usize, usize)> {
     let mut pages = Vec::new();
     let mut pos = 0;
     while pos < data.len() {
-        let (header, len) = read_page_header(&data[pos..], &PageHeaderOptions::new()).unwrap();
+        let (header, len) = decode_page_header(&data[pos..], &PageHeaderOptions::new()).unwrap();
         pages.push((pos, pos + len, header.compressed_size));
         pos += len + header.compressed_size;
     }

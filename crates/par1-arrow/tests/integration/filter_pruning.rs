@@ -17,7 +17,7 @@ use bytes::Bytes;
 use common::reference_eval::{ReferenceQuery, assert_batches_eq_exact, evaluate_file, schema_of};
 use par1_arrow::reader::*;
 use par1_format::metadata::{
-    FileMetaData, MetadataOptions, RowGroupMetaData, read_footer, write_footer,
+    FileMetaData, MetadataOptions, RowGroupMetaData, decode_footer, encode_footer,
 };
 use par1_format::schema::{SchemaDescriptor, Type as SchemaType};
 use par1_format::statistics::{MinMaxEncoding, StatValue, Statistics};
@@ -101,12 +101,12 @@ fn rewrite_footer(
     bytes: &Bytes,
     mutate: impl FnOnce(&mut FileMetaData, &mut [RowGroupMetaData]),
 ) -> Bytes {
-    let meta = read_footer(bytes, &MetadataOptions::new()).unwrap();
+    let meta = decode_footer(bytes, &MetadataOptions::new()).unwrap();
     let mut file_meta = meta.file_metadata.clone();
     let mut row_groups = meta.row_groups.to_vec();
     mutate(&mut file_meta, &mut row_groups);
     let mut out = bytes.to_vec();
-    write_footer(&mut out, &file_meta, &row_groups, false).unwrap();
+    encode_footer(&mut out, &file_meta, &row_groups, false).unwrap();
     Bytes::from(out)
 }
 
@@ -2503,9 +2503,9 @@ fn corrupt_column_data_pages(
     col_idx: usize,
     mut corrupt_predicate: impl FnMut(usize, &par1_format::page_header::PageHeader) -> bool,
 ) -> (Bytes, usize) {
-    use par1_format::page_header::{PageHeaderOptions, PageKind, read_page_header};
+    use par1_format::page_header::{PageHeaderOptions, PageKind, decode_page_header};
 
-    let meta = read_footer(base, &MetadataOptions::new()).unwrap();
+    let meta = decode_footer(base, &MetadataOptions::new()).unwrap();
     let cc = &meta.row_groups[0].columns[col_idx];
     let chunk_start = cc
         .dictionary_page_offset
@@ -2518,7 +2518,7 @@ fn corrupt_column_data_pages(
     let mut corrupted = 0usize;
     while pos < chunk_end {
         let (hdr, hdr_len) =
-            read_page_header(&raw[pos..chunk_end], &PageHeaderOptions::new()).unwrap();
+            decode_page_header(&raw[pos..chunk_end], &PageHeaderOptions::new()).unwrap();
         let body_start = pos + hdr_len;
         let body_end = body_start + hdr.compressed_size;
         if matches!(hdr.kind, PageKind::DataPage(_) | PageKind::DataPageV2(_)) {
@@ -3126,7 +3126,7 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
 
 #[test]
 fn dict_mixed_rle_dictionary_and_plain_fallback_chunk() {
-    use par1_format::page_header::{PageHeaderOptions, PageKind, read_page_header};
+    use par1_format::page_header::{PageHeaderOptions, PageKind, decode_page_header};
     use par1_format::types::Encoding as FmtEncoding;
 
     // Small dictionary page size limit forces early pages in RLE_DICTIONARY and
@@ -3173,7 +3173,8 @@ fn dict_mixed_rle_dictionary_and_plain_fallback_chunk() {
     let mut dict_pages = 0usize;
     let mut plain_pages = 0usize;
     while pos < end {
-        let (hdr, hdr_len) = read_page_header(&bytes[pos..end], &PageHeaderOptions::new()).unwrap();
+        let (hdr, hdr_len) =
+            decode_page_header(&bytes[pos..end], &PageHeaderOptions::new()).unwrap();
         match hdr.kind {
             PageKind::DataPage(v1) => match v1.encoding.known() {
                 Some(FmtEncoding::RLE_DICTIONARY | FmtEncoding::PLAIN_DICTIONARY) => {

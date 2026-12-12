@@ -2,7 +2,7 @@
 
 use super::{ElementType, FieldType, ThriftError, ThriftResult};
 
-/// How deeply [`Reader::skip`] follows nested structs, lists, sets and maps.
+/// How deeply [`Decoder::skip`] follows nested structs, lists, sets and maps.
 pub const MAX_SKIP_DEPTH: u8 = 64;
 
 /// The header of a struct field.
@@ -37,7 +37,7 @@ impl FieldHeader {
     }
 }
 
-/// The fields of a struct as they are read: [`Reader::next_field`], and an
+/// The fields of a struct as they are read: [`Decoder::next_field`], and an
 /// error for a field id from 0 to 63 (every field this crate reads) that
 /// occurs a second time.
 #[derive(Default)]
@@ -49,7 +49,7 @@ pub(crate) struct Fields {
 impl Fields {
     /// The next field, `None` at the end of the struct.
     #[inline]
-    pub(crate) fn next(&mut self, r: &mut Reader<'_>) -> ThriftResult<Option<FieldHeader>> {
+    pub(crate) fn next(&mut self, r: &mut Decoder<'_>) -> ThriftResult<Option<FieldHeader>> {
         let Some(f) = r.next_field(&mut self.last)? else {
             return Ok(None);
         };
@@ -117,11 +117,11 @@ impl ListHeader {
 /// strings borrow from the slice. After an error the position is
 /// unspecified.
 #[derive(Debug, Clone)]
-pub struct Reader<'a> {
+pub struct Decoder<'a> {
     buf: &'a [u8],
 }
 
-impl<'a> Reader<'a> {
+impl<'a> Decoder<'a> {
     /// Starts reading at the beginning of `buf`.
     #[inline]
     pub const fn new(buf: &'a [u8]) -> Self {

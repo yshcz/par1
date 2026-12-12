@@ -8,8 +8,8 @@ use crate::bloom_filter::Sbbf;
 use crate::errors::{ParquetError, Result};
 use crate::metadata::{
     ColumnChunkMetaData, ColumnIndex, FileMetaData, KeyValue, OffsetIndex, PARQUET_MAGIC,
-    PageIndexes, ParquetMetaData, RowGroupMetaData, SortingColumn, write_column_index,
-    write_footer, write_offset_index,
+    PageIndexes, ParquetMetaData, RowGroupMetaData, SortingColumn, encode_column_index,
+    encode_footer, encode_offset_index,
 };
 use crate::schema::{ColumnDescriptor, SchemaDescriptor};
 
@@ -548,7 +548,7 @@ impl FramerCore {
         {
             if let Some(index) = index {
                 let start = out.len();
-                write_column_index(out, index)?;
+                encode_column_index(out, index)?;
                 chunk.column_index_offset = Some(to_i64(base + (start - origin) as u64)?);
                 chunk.column_index_length = Some(index_length(out.len() - start)?);
             }
@@ -563,14 +563,14 @@ impl FramerCore {
             {
                 if let Some(index) = index {
                     let start = out.len();
-                    write_offset_index(out, index)?;
+                    encode_offset_index(out, index)?;
                     chunk.offset_index_offset = Some(to_i64(base + (start - origin) as u64)?);
                     chunk.offset_index_length = Some(index_length(out.len() - start)?);
                 }
             }
         }
 
-        write_footer(
+        encode_footer(
             out,
             file_metadata,
             &self.row_groups,

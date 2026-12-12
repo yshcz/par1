@@ -10,8 +10,8 @@ use arrow_schema::DataType;
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::{
-    DataPageV1Header, DataPageV2Header, DictionaryPageHeader, write_data_page_v1_header,
-    write_data_page_v2_header, write_dictionary_page_header,
+    DataPageV1Header, DataPageV2Header, DictionaryPageHeader, encode_data_page_v1_header,
+    encode_data_page_v2_header, encode_dictionary_page_header,
 };
 use par1_format::schema::{ColumnDescriptor, ColumnPath, PrimitiveType};
 use par1_format::types::{CompressionCodec, Encoding, Repetition, Type as PhysicalType};
@@ -76,7 +76,7 @@ pub(super) fn reader(
 
 pub(super) fn v1(num_values: u32, encoding: Encoding, body: &[u8], uncompressed: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    write_data_page_v1_header(
+    encode_data_page_v1_header(
         &mut out,
         &DataPageV1Header {
             uncompressed_size: uncompressed,
@@ -100,7 +100,7 @@ pub(super) fn plain_v1(num_values: u32, encoding: Encoding, body: &[u8]) -> Vec<
 
 pub(super) fn dictionary(num_values: u32, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    write_dictionary_page_header(
+    encode_dictionary_page_header(
         &mut out,
         &DictionaryPageHeader {
             uncompressed_size: body.len(),
@@ -561,7 +561,7 @@ fn invalid_page_sequences() {
     // column are its values, and `num_rows` is not used (more rows than
     // values is an error of the page header)
     let mut chunk = Vec::new();
-    write_data_page_v2_header(
+    encode_data_page_v2_header(
         &mut chunk,
         &DataPageV2Header {
             uncompressed_size: 8,
@@ -589,7 +589,7 @@ fn invalid_page_sequences() {
 fn v2(num_values: u32, rep: &[u8], def: &[u8], values: &[u8]) -> Vec<u8> {
     let len = rep.len() + def.len() + values.len();
     let mut chunk = Vec::new();
-    write_data_page_v2_header(
+    encode_data_page_v2_header(
         &mut chunk,
         &DataPageV2Header {
             uncompressed_size: len,
@@ -752,7 +752,7 @@ fn uncompressed_values_of_a_compressed_v2_chunk() {
     let levels = rle_run(3, 1);
     let values = int32s(&[1, 2, 3]);
     let mut chunk = Vec::new();
-    write_data_page_v2_header(
+    encode_data_page_v2_header(
         &mut chunk,
         &DataPageV2Header {
             uncompressed_size: levels.len() + values.len(),

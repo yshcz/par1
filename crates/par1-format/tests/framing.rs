@@ -15,11 +15,11 @@ use par1_format::file::{self, ColumnCloseResult, FileFramer, FramerOptions};
 use par1_format::metadata::{
     self as native, ColumnChunkMetaData, ColumnIndex, ColumnIndexBuilder, LevelHistogram,
     OffsetIndex, OffsetIndexBuilder, PageEncodingStats, PageLocation, RowGroupMetaData,
-    write_column_index, write_footer, write_offset_index,
+    encode_column_index, encode_footer, encode_offset_index,
 };
 use par1_format::page_header::{
     DataPageV1Header, DataPageV2Header, DictionaryPageHeader, PageStatistics,
-    write_data_page_v1_header, write_data_page_v2_header, write_dictionary_page_header,
+    encode_data_page_v1_header, encode_data_page_v2_header, encode_dictionary_page_header,
 };
 use par1_format::schema as ns;
 use par1_format::statistics::{MinMaxEncoding, StatValue, Statistics};
@@ -594,7 +594,7 @@ fn check_returned(
     // The footer and the page indexes of the file are those of the returned
     // metadata.
     let mut footer = Vec::new();
-    write_footer(&mut footer, fm, &returned.row_groups, write_path_in_schema).unwrap();
+    encode_footer(&mut footer, fm, &returned.row_groups, write_path_in_schema).unwrap();
     assert_eq!(&file[file.len() - footer.len()..], footer, "footer differs");
 
     let at = |offset: Option<i64>, length: Option<i32>| {
@@ -617,7 +617,7 @@ fn check_returned(
 
             if let Some(index) = column_index {
                 let mut bytes = Vec::new();
-                write_column_index(&mut bytes, index).unwrap();
+                encode_column_index(&mut bytes, index).unwrap();
                 assert_eq!(
                     at(chunk.column_index_offset, chunk.column_index_length),
                     bytes
@@ -634,7 +634,7 @@ fn check_returned(
 
             if let Some(index) = offset_index {
                 let mut bytes = Vec::new();
-                write_offset_index(&mut bytes, index).unwrap();
+                encode_offset_index(&mut bytes, index).unwrap();
                 assert_eq!(
                     at(chunk.offset_index_offset, chunk.offset_index_length),
                     bytes
@@ -1239,7 +1239,7 @@ fn own_page_headers_read_back() {
             }),
         };
 
-        let len = write_data_page_v1_header(&mut a.bytes, &header).unwrap();
+        let len = encode_data_page_v1_header(&mut a.bytes, &header).unwrap();
         a.data_page(len, &body, values.len() as i64);
     }
 
@@ -1261,7 +1261,7 @@ fn own_page_headers_read_back() {
         is_sorted: true,
     };
 
-    write_dictionary_page_header(&mut b.bytes, &header).unwrap();
+    encode_dictionary_page_header(&mut b.bytes, &header).unwrap();
     b.bytes.extend_from_slice(&dictionary);
     b.dictionary = true;
     b.data_page_offset = b.bytes.len();
@@ -1288,7 +1288,7 @@ fn own_page_headers_read_back() {
         }),
     };
 
-    let len = write_data_page_v2_header(&mut b.bytes, &header).unwrap();
+    let len = encode_data_page_v2_header(&mut b.bytes, &header).unwrap();
     b.data_page(len, &body, 4);
     let b = b.close(
         Arc::clone(descr.column(1)),
@@ -1310,7 +1310,7 @@ fn own_page_headers_read_back() {
         statistics: None,
     };
 
-    let len = write_data_page_v1_header(&mut c.bytes, &header).unwrap();
+    let len = encode_data_page_v1_header(&mut c.bytes, &header).unwrap();
     c.data_page(len, &body, 4);
     let c = c.close(
         Arc::clone(descr.column(2)),

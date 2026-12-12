@@ -13,7 +13,7 @@ use par1_arrow::writer::{
     DataPageVersion, KeyValue, LeafColumn, ParquetMetaData, ParquetWriter, RowGroupMetaData,
     SortingColumn, StatisticsLevel, WriteOptions, ZstdLevel,
 };
-use par1_format::metadata::{MetadataOptions, read_footer, read_page_indexes};
+use par1_format::metadata::{MetadataOptions, decode_footer, decode_page_indexes};
 use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, Type};
 use par1_format::types::{LogicalType, Repetition, Type as PhysicalType};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -100,8 +100,8 @@ fn nested_batch(start: usize, len: usize) -> RecordBatch {
 /// What `par1_format` decodes from `file`: the footer and the page
 /// indexes.
 fn decode(file: &[u8]) -> ParquetMetaData {
-    let mut decoded = read_footer(file, &MetadataOptions::new()).unwrap();
-    read_page_indexes(&mut decoded, file, 0).unwrap();
+    let mut decoded = decode_footer(file, &MetadataOptions::new()).unwrap();
+    decode_page_indexes(&mut decoded, file, 0).unwrap();
     decoded
 }
 

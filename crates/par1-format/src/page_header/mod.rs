@@ -1,26 +1,26 @@
 //! Thrift compact-protocol serialization and decoding of Parquet page headers.
 
-mod read;
-mod write;
+mod decode;
+mod encode;
 
-pub use read::{
+pub use decode::{
     DataPageV1Fields, DataPageV2Fields, DictionaryPageFields, EncodingCode, PageHeader,
-    PageHeaderOptions, PageKind, read_page_header,
+    PageHeaderOptions, PageKind, decode_page_header,
 };
 #[cfg(test)]
-pub(crate) use write::tests;
-pub use write::{
-    DataPageV1Header, DataPageV2Header, DictionaryPageHeader, write_data_page_v1_header,
-    write_data_page_v2_header, write_dictionary_page_header,
+pub(crate) use encode::tests;
+pub use encode::{
+    DataPageV1Header, DataPageV2Header, DictionaryPageHeader, encode_data_page_v1_header,
+    encode_data_page_v2_header, encode_dictionary_page_header,
 };
 
 use crate::statistics::Statistics;
-use crate::thrift::{MAX_VARINT_LEN, StructWriter};
+use crate::thrift::{MAX_VARINT_LEN, StructEncoder};
 
 /// The thrift `Statistics` struct of a data page header. Each field is
 /// written only when it is `Some`, and reads as `Some` only when present.
 ///
-/// The fields are the raw Thrift values: [`read_page_header`] does not
+/// The fields are the raw Thrift values: [`decode_page_header`] does not
 /// interpret them (counts may be negative, values of any length).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PageStatistics<'a> {
@@ -82,7 +82,7 @@ impl<'a> PageStatistics<'a> {
             + 1
     }
 
-    pub(crate) fn write(&self, w: &mut StructWriter<'_>) {
+    pub(crate) fn encode(&self, w: &mut StructEncoder<'_>) {
         w.opt_binary(1, self.max);
         w.opt_binary(2, self.min);
         w.opt_i64(3, self.null_count);

@@ -25,7 +25,7 @@ use bytes::Bytes;
 use par1_compress::Decompressor;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::{
-    EncodingCode, PageHeader, PageHeaderOptions, PageKind, read_page_header,
+    EncodingCode, PageHeader, PageHeaderOptions, PageKind, decode_page_header,
 };
 use par1_format::types::CompressionCodec;
 
@@ -333,7 +333,7 @@ fn next_prefix_dictionary(
 ) -> Result<Option<DictionaryHeader>> {
     while *pos < end_limit {
         let rest = &buf[*pos..end_limit];
-        let (header, header_len) = read_page_header(rest, &PageHeaderOptions::new())?;
+        let (header, header_len) = decode_page_header(rest, &PageHeaderOptions::new())?;
         let header_at = *pos;
         let header_offset = base_offset.saturating_add(header_at as u64);
         let start = header_at + header_len;
@@ -690,10 +690,10 @@ impl Pages {
                     )));
                 }
 
-                let (header, header_len) = read_page_header(rest, &PageHeaderOptions::new())?;
+                let (header, header_len) = decode_page_header(rest, &PageHeaderOptions::new())?;
                 let header_at = *pos;
                 let header_offset = file_offset.saturating_add(header_at as u64);
-                // `read_page_header` consumed `header_len <= rest.len()` bytes
+                // `decode_page_header` consumed `header_len <= rest.len()` bytes
                 let start = *pos + header_len;
                 let end = start
                     .checked_add(header.compressed_size)
@@ -790,7 +790,8 @@ impl Pages {
                 let Some(sp) = pages.pop_front() else {
                     return Ok(None);
                 };
-                let (header, header_len) = read_page_header(&sp.bytes, &PageHeaderOptions::new())?;
+                let (header, header_len) =
+                    decode_page_header(&sp.bytes, &PageHeaderOptions::new())?;
                 let body_start = header_len;
                 let body_end = body_start
                     .checked_add(header.compressed_size)

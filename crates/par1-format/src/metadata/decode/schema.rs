@@ -7,7 +7,7 @@ use super::{
 };
 use crate::errors::{ParquetError, Result};
 use crate::schema::{ColumnDescriptor, SchemaDescriptor, SchemaElement, schema_from_elements};
-use crate::thrift::{ElementType, FieldType, Reader};
+use crate::thrift::{Decoder, ElementType, FieldType};
 use crate::types::{ConvertedType, EdgeInterpolationAlgorithm, LogicalType, Repetition, TimeUnit};
 
 /// `SchemaElement`: `name` and a stop.
@@ -45,7 +45,7 @@ const fn heap_cost(len: usize) -> usize {
 const LEAF_COST: usize = heap_cost(size_of::<ColumnDescriptor>() + 2 * size_of::<usize>())
     + 2 * size_of::<Arc<ColumnDescriptor>>();
 
-pub(super) fn read_schema(r: &mut Reader<'_>, footer_len: usize) -> Result<Arc<SchemaDescriptor>> {
+pub(super) fn read_schema(r: &mut Decoder<'_>, footer_len: usize) -> Result<Arc<SchemaDescriptor>> {
     let len = r
         .list_header()
         .and_then(|h| h.expect(ElementType::Struct))
@@ -121,7 +121,7 @@ fn check_path_budget(elements: &[SchemaElement<'_>], footer_len: usize) -> Resul
     Ok(())
 }
 
-fn read_schema_element<'a>(r: &mut Reader<'a>) -> DecodeResult<SchemaElement<'a>> {
+fn read_schema_element<'a>(r: &mut Decoder<'a>) -> DecodeResult<SchemaElement<'a>> {
     let mut e = SchemaElement {
         physical_type: None,
         type_length: None,
@@ -177,7 +177,7 @@ fn repetition(code: i32) -> DecodeResult<Repetition> {
 
 /// Reads a `LogicalType` union: the first member counts, an unknown one is
 /// [`LogicalType::_Unknown`], an empty union is no logical type.
-fn read_logical_type(r: &mut Reader<'_>) -> DecodeResult<Option<LogicalType>> {
+fn read_logical_type(r: &mut Decoder<'_>) -> DecodeResult<Option<LogicalType>> {
     let mut logical_type = None;
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
@@ -185,7 +185,7 @@ fn read_logical_type(r: &mut Reader<'_>) -> DecodeResult<Option<LogicalType>> {
             r.skip(f.ty)?;
             continue;
         }
-        let empty = |r: &mut Reader<'_>, t: LogicalType| -> DecodeResult<LogicalType> {
+        let empty = |r: &mut Decoder<'_>, t: LogicalType| -> DecodeResult<LogicalType> {
             r.skip(FieldType::Struct)?;
             Ok(t)
         };
@@ -217,7 +217,7 @@ fn read_logical_type(r: &mut Reader<'_>) -> DecodeResult<Option<LogicalType>> {
     Ok(logical_type)
 }
 
-fn read_decimal(r: &mut Reader<'_>) -> DecodeResult<LogicalType> {
+fn read_decimal(r: &mut Decoder<'_>) -> DecodeResult<LogicalType> {
     let (mut scale, mut precision) = (0, 0);
     let mut seen = 0;
     let mut fields = Fields::default();
@@ -240,7 +240,7 @@ fn read_decimal(r: &mut Reader<'_>) -> DecodeResult<LogicalType> {
 
 /// Reads a `TimeType` (member 7) or `TimestampType` (member 8). A unit this
 /// crate does not know makes the whole type [`LogicalType::_Unknown`].
-fn read_time(r: &mut Reader<'_>, field_id: i16) -> DecodeResult<LogicalType> {
+fn read_time(r: &mut Decoder<'_>, field_id: i16) -> DecodeResult<LogicalType> {
     let mut is_adjusted_to_utc = false;
     let mut unit = None;
     let mut seen = 0;
@@ -267,7 +267,7 @@ fn read_time(r: &mut Reader<'_>, field_id: i16) -> DecodeResult<LogicalType> {
 }
 
 /// Reads a `TimeUnit` union; `None` for an unknown member or an empty union.
-fn read_time_unit(r: &mut Reader<'_>) -> DecodeResult<Option<TimeUnit>> {
+fn read_time_unit(r: &mut Decoder<'_>) -> DecodeResult<Option<TimeUnit>> {
     let mut unit = None;
     let mut first = true;
     let mut fields = Fields::default();
@@ -287,7 +287,7 @@ fn read_time_unit(r: &mut Reader<'_>) -> DecodeResult<Option<TimeUnit>> {
     Ok(unit)
 }
 
-fn read_integer(r: &mut Reader<'_>) -> DecodeResult<LogicalType> {
+fn read_integer(r: &mut Decoder<'_>) -> DecodeResult<LogicalType> {
     let (mut bit_width, mut is_signed) = (0, false);
     let mut seen = 0;
     let mut fields = Fields::default();
@@ -308,7 +308,7 @@ fn read_integer(r: &mut Reader<'_>) -> DecodeResult<LogicalType> {
     Ok(LogicalType::integer(bit_width, is_signed))
 }
 
-fn read_variant(r: &mut Reader<'_>) -> DecodeResult<LogicalType> {
+fn read_variant(r: &mut Decoder<'_>) -> DecodeResult<LogicalType> {
     let mut version = None;
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
@@ -320,7 +320,7 @@ fn read_variant(r: &mut Reader<'_>) -> DecodeResult<LogicalType> {
     Ok(LogicalType::variant(version))
 }
 
-fn read_geometry(r: &mut Reader<'_>) -> DecodeResult<LogicalType> {
+fn read_geometry(r: &mut Decoder<'_>) -> DecodeResult<LogicalType> {
     let mut crs = None;
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
@@ -332,7 +332,7 @@ fn read_geometry(r: &mut Reader<'_>) -> DecodeResult<LogicalType> {
     Ok(LogicalType::geometry(crs))
 }
 
-fn read_geography(r: &mut Reader<'_>) -> DecodeResult<LogicalType> {
+fn read_geography(r: &mut Decoder<'_>) -> DecodeResult<LogicalType> {
     let (mut crs, mut algorithm) = (None, None);
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {

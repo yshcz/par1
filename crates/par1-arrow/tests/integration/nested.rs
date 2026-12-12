@@ -14,8 +14,8 @@ use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
 use par1_arrow::reader::*;
-use par1_format::metadata::write_footer;
-use par1_format::page_header::{DataPageV1Header, write_data_page_v1_header};
+use par1_format::metadata::encode_footer;
+use par1_format::page_header::{DataPageV1Header, encode_data_page_v1_header};
 use par1_format::types::{CompressionCodec, Encoding as PEncoding};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
@@ -1139,7 +1139,7 @@ fn repaged(file: &Bytes, rng: &mut StdRng, max_levels: usize) -> (Bytes, usize) 
                         }
                     }
                 }
-                write_data_page_v1_header(
+                encode_data_page_v1_header(
                     &mut out,
                     &DataPageV1Header {
                         uncompressed_size: body.len(),
@@ -1173,7 +1173,7 @@ fn repaged(file: &Bytes, rng: &mut StdRng, max_levels: usize) -> (Bytes, usize) 
             chunk.column_index_length = None;
         }
     }
-    write_footer(&mut out, &parquet.file_metadata, &row_groups, true).unwrap();
+    encode_footer(&mut out, &parquet.file_metadata, &row_groups, true).unwrap();
     (Bytes::from(out), cut_mid_row)
 }
 

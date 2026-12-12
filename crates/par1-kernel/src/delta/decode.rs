@@ -1575,15 +1575,15 @@ pub(crate) mod tests {
         blocks: &[(i64, Vec<u8>, Vec<u64>)],
         pad: bool,
     ) -> Vec<u8> {
-        use par1_format::thrift::write_varint;
+        use par1_format::thrift::encode_varint;
         let mut out = Vec::new();
-        write_varint(&mut out, block_size);
-        write_varint(&mut out, miniblocks);
-        write_varint(&mut out, total);
-        write_varint(&mut out, crate::zigzag(first));
+        encode_varint(&mut out, block_size);
+        encode_varint(&mut out, miniblocks);
+        encode_varint(&mut out, total);
+        encode_varint(&mut out, crate::zigzag(first));
         let len = block_size.checked_div(miniblocks).unwrap_or(1).max(1) as usize;
         for (min, widths, residuals) in blocks {
-            write_varint(&mut out, crate::zigzag(*min));
+            encode_varint(&mut out, crate::zigzag(*min));
             out.extend_from_slice(widths);
             for (m, chunk) in residuals.chunks(len).enumerate() {
                 let w = widths[m] as usize;
@@ -1770,11 +1770,11 @@ pub(crate) mod tests {
 
     #[test]
     fn hostile_headers() {
-        use par1_format::thrift::write_varint;
+        use par1_format::thrift::encode_varint;
         let header = |b: u64, m: u64, total: u64| {
             let mut v = Vec::new();
             for x in [b, m, total, 0] {
-                write_varint(&mut v, x);
+                encode_varint(&mut v, x);
             }
             // One block of bit width 0, for a layout that is accepted
             v.extend([0; 300]);

@@ -90,7 +90,7 @@ fn random_metadata_round_trips() {
         let file = random_file(&mut rng);
         let (bytes, written) = native_bytes(&file);
         let metadata = footer_of(&bytes);
-        let mut md = read_footer(&bytes, &MetadataOptions::new())
+        let mut md = decode_footer(&bytes, &MetadataOptions::new())
             .unwrap_or_else(|e| panic!("case {case}: {e}"));
         let leaves = file.native.schema_descr.columns();
         let mut row_groups = written.clone();
@@ -112,7 +112,7 @@ fn random_metadata_round_trips() {
         let mut expected = metadata.to_vec();
         if row_groups != written {
             expected.clear();
-            write_file_metadata(
+            encode_file_metadata(
                 &mut expected,
                 &file.native,
                 &row_groups,
@@ -121,7 +121,7 @@ fn random_metadata_round_trips() {
             .unwrap();
         }
         let mut again = Vec::new();
-        write_file_metadata(
+        encode_file_metadata(
             &mut again,
             &md.file_metadata,
             &md.row_groups,
@@ -130,7 +130,7 @@ fn random_metadata_round_trips() {
         .unwrap();
         assert!(lossy || again == expected, "case {case}");
 
-        let summary = read_file_summary(metadata).unwrap();
+        let summary = decode_file_summary(metadata).unwrap();
         assert_eq!(
             summary,
             FileSummary {
@@ -143,7 +143,7 @@ fn random_metadata_round_trips() {
             "case {case}"
         );
 
-        let skipped = read_file_metadata(metadata, &skip_all).unwrap();
+        let skipped = decode_file_metadata(metadata, &skip_all).unwrap();
         assert_eq!(skipped.file_metadata, md.file_metadata, "case {case}");
         for (s, full) in skipped.row_groups.iter().zip(md.row_groups.iter()) {
             let mut want = full.clone();
@@ -158,7 +158,7 @@ fn random_metadata_round_trips() {
         }
 
         if file.page_index {
-            read_page_indexes(&mut md, &bytes, 0).unwrap_or_else(|e| panic!("case {case}: {e}"));
+            decode_page_indexes(&mut md, &bytes, 0).unwrap_or_else(|e| panic!("case {case}: {e}"));
             for (rg, columns) in file.indexes.iter().enumerate() {
                 for (col, indexes) in columns.iter().enumerate() {
                     let ci = md.column_index(rg, col);

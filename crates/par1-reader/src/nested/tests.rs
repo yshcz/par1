@@ -18,9 +18,9 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use par1_compress::Compressor;
 use par1_format::errors::Result;
-use par1_format::metadata::{MetadataOptions, read_footer};
+use par1_format::metadata::{MetadataOptions, decode_footer};
 use par1_format::page_header::{
-    DataPageV1Header, DataPageV2Header, write_data_page_v1_header, write_data_page_v2_header,
+    DataPageV1Header, DataPageV2Header, encode_data_page_v1_header, encode_data_page_v2_header,
 };
 use par1_format::schema::{ColumnDescriptor, ColumnPath, PrimitiveType};
 use par1_format::types::{
@@ -156,7 +156,7 @@ fn page(r: &Rows, range: std::ops::Range<usize>, v2: bool, out: &mut Vec<u8>) {
             rep_level_encoding: Encoding::RLE,
             statistics: None,
         };
-        write_data_page_v1_header(out, &header).unwrap();
+        encode_data_page_v1_header(out, &header).unwrap();
         out.extend(body);
         return;
     }
@@ -177,7 +177,7 @@ fn page(r: &Rows, range: std::ops::Range<usize>, v2: bool, out: &mut Vec<u8>) {
         is_compressed: false,
         statistics: None,
     };
-    write_data_page_v2_header(out, &header).unwrap();
+    encode_data_page_v2_header(out, &header).unwrap();
     out.extend(body);
 }
 
@@ -476,7 +476,7 @@ fn hostile_levels_are_errors() {
         rep_level_encoding: Encoding::RLE,
         statistics: None,
     };
-    write_data_page_v1_header(&mut data, &header).unwrap();
+    encode_data_page_v1_header(&mut data, &header).unwrap();
     data.extend(body);
     let mut leaf = reader(data.clone(), 2, 1, &DataType::Int32).unwrap();
     assert!(leaf.read(10, &mut LeafBatch::default()).is_err());
@@ -591,7 +591,7 @@ fn giant_rows_are_bounded() {
         rep_level_encoding: Encoding::RLE,
         statistics: None,
     };
-    write_data_page_v1_header(&mut data, &header).unwrap();
+    encode_data_page_v1_header(&mut data, &header).unwrap();
     data.extend(body);
 
     let start = std::time::Instant::now();
@@ -634,7 +634,7 @@ fn zstd_page(rep: &[u8], def: &[u8], num_values: u32, zeros: usize) -> Vec<u8> {
         statistics: None,
     };
     let mut out = Vec::new();
-    write_data_page_v1_header(&mut out, &header).unwrap();
+    encode_data_page_v1_header(&mut out, &header).unwrap();
     out.extend(compressed);
     out
 }
@@ -825,7 +825,7 @@ fn nested_reader(
     budget: &BatchBudget,
 ) -> NestedDecoder {
     let field = nested_field(metadata, index);
-    let footer = read_footer(file, &MetadataOptions::new()).unwrap();
+    let footer = decode_footer(file, &MetadataOptions::new()).unwrap();
     let schema = footer.file_metadata.schema_descr.clone();
     let rg = &footer.row_groups[0];
     let options = ChunkOptions::default();

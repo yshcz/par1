@@ -11,7 +11,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 
-use crate::thrift::StructWriter;
+use crate::thrift::StructEncoder;
 use crate::types::Type;
 
 /// The longest value a [`StatValue`] stores without allocating.
@@ -449,7 +449,7 @@ impl Statistics {
     /// exactness flags that are absent ([`Self::raw_min_is_exact`]); a
     /// present flag is written as [`Self::min_is_exact`] (false without a
     /// min).
-    pub fn write_thrift(&self, w: &mut StructWriter<'_>) {
+    pub fn write_thrift(&self, w: &mut StructEncoder<'_>) {
         let min = self.min_bytes();
         let max = self.max_bytes();
         let encoding = self.min_max_encoding();
@@ -492,8 +492,8 @@ mod tests {
     /// `write_thrift` and `PageStatistics` write them.
     fn written_flags(s: &Statistics) -> (Option<bool>, Option<bool>) {
         let mut out = Vec::new();
-        s.write_thrift(&mut StructWriter::new(&mut out));
-        let mut r = crate::thrift::Reader::new(&out);
+        s.write_thrift(&mut StructEncoder::new(&mut out));
+        let mut r = crate::thrift::Decoder::new(&out);
         let (mut last, mut flags) = (0, (None, None));
         while let Some(f) = r.next_field(&mut last).unwrap() {
             match f.id {

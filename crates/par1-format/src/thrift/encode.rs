@@ -1,23 +1,23 @@
-//! Serialization into a `Vec<u8>`.
+//! Encoding into a `Vec<u8>`.
 
 use super::{ElementType, FieldType, MAX_VARINT_LEN};
 
-/// Writes the fields of one struct (or union: a struct with one field) and
+/// Encodes the fields of one struct (or union: a struct with one field) and
 /// tracks the previous field id for the short field header form.
 ///
-/// A writer is a pointer and an id, so a nested struct or a struct per list
+/// An encoder is a pointer and an id, so a nested struct or a struct per list
 /// element costs nothing beyond its bytes. Each struct, nested ones too, is
 /// finished by [`end`](Self::end), which writes the stop byte.
 ///
 /// Fields should be written in increasing id order: any order decodes, but
 /// only an increase of 1 to 15 takes the one-byte header.
 #[derive(Debug)]
-pub struct StructWriter<'a> {
+pub struct StructEncoder<'a> {
     out: &'a mut Vec<u8>,
     last_id: i16,
 }
 
-impl<'a> StructWriter<'a> {
+impl<'a> StructEncoder<'a> {
     /// Starts a struct at the end of `out`.
     #[inline]
     pub fn new(out: &'a mut Vec<u8>) -> Self {
@@ -40,7 +40,7 @@ impl<'a> StructWriter<'a> {
     #[inline(never)]
     fn long_field_header(&mut self, ty: FieldType, id: i16) {
         self.out.push(ty as u8);
-        write_zigzag(self.out, i64::from(id));
+        encode_zigzag(self.out, i64::from(id));
     }
 
     /// Writes a `bool` field; the value is in the field header.
@@ -65,21 +65,21 @@ impl<'a> StructWriter<'a> {
     #[inline]
     pub fn i16(&mut self, id: i16, v: i16) {
         self.field_header(FieldType::I16, id);
-        write_zigzag(self.out, i64::from(v));
+        encode_zigzag(self.out, i64::from(v));
     }
 
     /// Writes an `i32` field.
     #[inline]
     pub fn i32(&mut self, id: i16, v: i32) {
         self.field_header(FieldType::I32, id);
-        write_zigzag(self.out, i64::from(v));
+        encode_zigzag(self.out, i64::from(v));
     }
 
     /// Writes an `i64` field.
     #[inline]
     pub fn i64(&mut self, id: i16, v: i64) {
         self.field_header(FieldType::I64, id);
-        write_zigzag(self.out, v);
+        encode_zigzag(self.out, v);
     }
 
     /// Writes a `double` field.
@@ -154,9 +154,9 @@ impl<'a> StructWriter<'a> {
     /// it with [`end`](Self::end) before writing to `self` again.
     #[inline]
     #[must_use = "the nested struct must be finished with `end`"]
-    pub fn begin_struct(&mut self, id: i16) -> StructWriter<'_> {
+    pub fn begin_struct(&mut self, id: i16) -> StructEncoder<'_> {
         self.field_header(FieldType::Struct, id);
-        StructWriter::new(self.out)
+        StructEncoder::new(self.out)
     }
 
     /// Writes a struct field without fields, such as a member of a union of
@@ -171,10 +171,10 @@ impl<'a> StructWriter<'a> {
     /// `len` elements of that type to the returned writer; `len` must be at
     /// most `i32::MAX`.
     #[inline]
-    pub fn begin_list(&mut self, id: i16, elem: ElementType, len: usize) -> ListWriter<'_> {
+    pub fn begin_list(&mut self, id: i16, elem: ElementType, len: usize) -> ListEncoder<'_> {
         self.field_header(FieldType::List, id);
         write_list_header(self.out, elem, len);
-        ListWriter { out: self.out }
+        ListEncoder { out: self.out }
     }
 
     /// Writes the stop byte that ends the struct.
@@ -185,13 +185,13 @@ impl<'a> StructWriter<'a> {
 }
 
 /// Writes the elements of a list, after its header. Elements have no field
-/// ids, so a struct element is a fresh [`StructWriter`].
+/// ids, so a struct element is a fresh [`StructEncoder`].
 #[derive(Debug)]
-pub struct ListWriter<'a> {
+pub struct ListEncoder<'a> {
     out: &'a mut Vec<u8>,
 }
 
-impl ListWriter<'_> {
+impl ListEncoder<'_> {
     /// Writes a `bool` element: one byte, 1 for true and 2 for false.
     #[inline]
     pub fn bool(&mut self, v: bool) {
@@ -207,19 +207,19 @@ impl ListWriter<'_> {
     /// Writes an `i16` element.
     #[inline]
     pub fn i16(&mut self, v: i16) {
-        write_zigzag(self.out, i64::from(v));
+        encode_zigzag(self.out, i64::from(v));
     }
 
     /// Writes an `i32` element.
     #[inline]
     pub fn i32(&mut self, v: i32) {
-        write_zigzag(self.out, i64::from(v));
+        encode_zigzag(self.out, i64::from(v));
     }
 
     /// Writes an `i64` element.
     #[inline]
     pub fn i64(&mut self, v: i64) {
-        write_zigzag(self.out, v);
+        encode_zigzag(self.out, v);
     }
 
     /// Writes a `double` element.
@@ -241,24 +241,24 @@ impl ListWriter<'_> {
     }
 
     /// Starts a struct or union element; finish it with
-    /// [`StructWriter::end`].
+    /// [`StructEncoder::end`].
     #[inline]
     #[must_use = "the struct must be finished with `end`"]
-    pub fn begin_struct(&mut self) -> StructWriter<'_> {
-        StructWriter::new(self.out)
+    pub fn begin_struct(&mut self) -> StructEncoder<'_> {
+        StructEncoder::new(self.out)
     }
 
     /// Starts a list element of `len` elements of type `elem`.
     #[inline]
-    pub fn begin_list(&mut self, elem: ElementType, len: usize) -> ListWriter<'_> {
+    pub fn begin_list(&mut self, elem: ElementType, len: usize) -> ListEncoder<'_> {
         write_list_header(self.out, elem, len);
-        ListWriter { out: self.out }
+        ListEncoder { out: self.out }
     }
 }
 
 /// Appends `v` as an unsigned LEB128 varint.
 #[inline]
-pub fn write_varint(out: &mut Vec<u8>, v: u64) {
+pub fn encode_varint(out: &mut Vec<u8>, v: u64) {
     if v < 0x80 {
         out.push(v as u8);
     } else {
@@ -280,13 +280,13 @@ fn write_long_varint(out: &mut Vec<u8>, mut v: u64) {
 
 /// Appends `v` as a zigzag varint, the encoding of `i16`, `i32` and `i64`.
 #[inline]
-pub fn write_zigzag(out: &mut Vec<u8>, v: i64) {
-    write_varint(out, ((v << 1) ^ (v >> 63)) as u64);
+pub fn encode_zigzag(out: &mut Vec<u8>, v: i64) {
+    encode_varint(out, ((v << 1) ^ (v >> 63)) as u64);
 }
 
 #[inline]
 fn write_binary(out: &mut Vec<u8>, v: &[u8]) {
-    write_varint(out, v.len() as u64);
+    encode_varint(out, v.len() as u64);
     out.extend_from_slice(v);
 }
 
@@ -297,7 +297,7 @@ fn write_list_header(out: &mut Vec<u8>, elem: ElementType, len: usize) {
         out.push(((len as u8) << 4) | elem as u8);
     } else {
         out.push(0xf0 | elem as u8);
-        write_varint(out, len as u64);
+        encode_varint(out, len as u64);
     }
 }
 

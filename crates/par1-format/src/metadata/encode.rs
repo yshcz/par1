@@ -5,7 +5,7 @@ use super::{
 };
 use crate::errors::{ParquetError, Result};
 use crate::schema::{ColumnDescriptor, SchemaElement};
-use crate::thrift::{ElementType, ListWriter, StructWriter};
+use crate::thrift::{ElementType, ListEncoder, StructEncoder};
 use crate::types::{ColumnOrder, ConvertedType, EdgeInterpolationAlgorithm, LogicalType, TimeUnit};
 
 /// The magic that starts a Parquet file and ends it, after the footer length.
@@ -36,7 +36,7 @@ fn atomically(out: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>) -> Result<()>)
 }
 
 /// Writes an optional `list<i64>` field.
-fn opt_i64_list(w: &mut StructWriter<'_>, id: i16, values: Option<&[i64]>) {
+fn opt_i64_list(w: &mut StructEncoder<'_>, id: i16, values: Option<&[i64]>) {
     if let Some(values) = values {
         let mut l = w.begin_list(id, ElementType::I64, values.len());
         for &v in values {
@@ -49,7 +49,7 @@ fn opt_i64_list(w: &mut StructWriter<'_>, id: i16, values: Option<&[i64]>) {
 ///
 /// Errors, leaving `out` unchanged, if a list holds more than `i32::MAX`
 /// elements.
-pub fn write_column_index(out: &mut Vec<u8>, index: &ColumnIndex) -> Result<()> {
+pub fn encode_column_index(out: &mut Vec<u8>, index: &ColumnIndex) -> Result<()> {
     let pages = list_len(index.num_pages, "pages")?;
     for list in [
         index.null_counts(),
@@ -60,7 +60,7 @@ pub fn write_column_index(out: &mut Vec<u8>, index: &ColumnIndex) -> Result<()> 
         list_len(list.map_or(0, <[i64]>::len), "column index entries")?;
     }
 
-    let mut w = StructWriter::new(out);
+    let mut w = StructEncoder::new(out);
     {
         let mut l = w.begin_list(1, ElementType::Bool, pages);
         for page in 0..pages {
@@ -92,12 +92,12 @@ pub fn write_column_index(out: &mut Vec<u8>, index: &ColumnIndex) -> Result<()> 
 ///
 /// Errors, leaving `out` unchanged, if a list holds more than `i32::MAX`
 /// elements.
-pub fn write_offset_index(out: &mut Vec<u8>, index: &OffsetIndex) -> Result<()> {
+pub fn encode_offset_index(out: &mut Vec<u8>, index: &OffsetIndex) -> Result<()> {
     let pages = list_len(index.page_locations.len(), "pages")?;
     let unencoded = index.unencoded_byte_array_data_bytes.as_deref();
     list_len(unencoded.map_or(0, <[i64]>::len), "offset index entries")?;
 
-    let mut w = StructWriter::new(out);
+    let mut w = StructEncoder::new(out);
     {
         let mut l = w.begin_list(1, ElementType::Struct, pages);
         for page in &index.page_locations {
@@ -127,7 +127,7 @@ pub fn write_offset_index(out: &mut Vec<u8>, index: &OffsetIndex) -> Result<()> 
 /// algorithm or column order cannot be written (a value read from a file
 /// that this crate does not know), or a list holds more than `i32::MAX`
 /// elements.
-pub fn write_file_metadata(
+pub fn encode_file_metadata(
     out: &mut Vec<u8>,
     metadata: &FileMetaData,
     row_groups: &[RowGroupMetaData],
@@ -139,9 +139,9 @@ pub fn write_file_metadata(
 }
 
 /// Appends the footer to `out`: the Thrift `FileMetaData` (see
-/// [`write_file_metadata`]), its length as a little-endian `u32`, and
+/// [`encode_file_metadata`]), its length as a little-endian `u32`, and
 /// [`PARQUET_MAGIC`].
-pub fn write_footer(
+pub fn encode_footer(
     out: &mut Vec<u8>,
     metadata: &FileMetaData,
     row_groups: &[RowGroupMetaData],
@@ -166,7 +166,7 @@ fn write_file_metadata_struct(
 ) -> Result<()> {
     let schema = &metadata.schema_descr;
 
-    let mut w = StructWriter::new(out);
+    let mut w = StructEncoder::new(out);
     w.i32(1, metadata.version);
     {
         let len = list_len(schema.num_schema_elements(), "schema elements")?;
@@ -216,7 +216,7 @@ fn write_file_metadata_struct(
     Ok(())
 }
 
-fn write_key_values(w: &mut StructWriter<'_>, id: i16, kv: &[KeyValue]) -> Result<()> {
+fn write_key_values(w: &mut StructEncoder<'_>, id: i16, kv: &[KeyValue]) -> Result<()> {
     let len = list_len(kv.len(), "key-value pairs")?;
     let mut l = w.begin_list(id, ElementType::Struct, len);
     for pair in kv {
@@ -228,7 +228,7 @@ fn write_key_values(w: &mut StructWriter<'_>, id: i16, kv: &[KeyValue]) -> Resul
     Ok(())
 }
 
-fn write_schema_element(l: &mut ListWriter<'_>, e: &SchemaElement<'_>) -> Result<()> {
+fn write_schema_element(l: &mut ListEncoder<'_>, e: &SchemaElement<'_>) -> Result<()> {
     let mut w = l.begin_struct();
     w.opt_i32(1, e.physical_type.map(i32::from));
     w.opt_i32(2, e.type_length);
@@ -249,7 +249,7 @@ fn write_schema_element(l: &mut ListWriter<'_>, e: &SchemaElement<'_>) -> Result
 }
 
 /// Writes the member of the `LogicalType` union; the caller ends the union.
-fn write_logical_type(u: &mut StructWriter<'_>, t: &LogicalType) -> Result<()> {
+fn write_logical_type(u: &mut StructEncoder<'_>, t: &LogicalType) -> Result<()> {
     match t {
         LogicalType::String => u.empty_struct(1),
         LogicalType::Map => u.empty_struct(2),
@@ -326,7 +326,7 @@ fn algorithm_code(a: EdgeInterpolationAlgorithm) -> Result<i32> {
 }
 
 /// Writes a `TimeType` or `TimestampType` member of the `LogicalType` union.
-fn write_time(u: &mut StructWriter<'_>, id: i16, is_adjusted_to_utc: bool, unit: TimeUnit) {
+fn write_time(u: &mut StructEncoder<'_>, id: i16, is_adjusted_to_utc: bool, unit: TimeUnit) {
     let mut s = u.begin_struct(id);
     s.bool(1, is_adjusted_to_utc);
     let mut unit_union = s.begin_struct(2);
@@ -340,7 +340,7 @@ fn write_time(u: &mut StructWriter<'_>, id: i16, is_adjusted_to_utc: bool, unit:
 }
 
 fn write_row_group(
-    l: &mut ListWriter<'_>,
+    l: &mut ListEncoder<'_>,
     row_group: &RowGroupMetaData,
     leaves: &[std::sync::Arc<ColumnDescriptor>],
     write_path_in_schema: bool,
@@ -384,7 +384,7 @@ fn write_row_group(
 }
 
 fn write_column_chunk(
-    l: &mut ListWriter<'_>,
+    l: &mut ListEncoder<'_>,
     chunk: &ColumnChunkMetaData,
     leaf: &ColumnDescriptor,
     write_path_in_schema: bool,

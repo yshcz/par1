@@ -13,7 +13,7 @@ use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
 
 use par1_format::errors::Result;
-use par1_format::thrift::{varint_len, write_varint};
+use par1_format::thrift::{encode_varint, varint_len};
 
 use crate::bitpack::low_bits;
 use crate::rle::{HybridDecoder, split_length_prefixed};
@@ -236,7 +236,7 @@ impl RleBoolEncoder {
     }
 
     fn close_rle(&mut self, out: &mut Vec<u8>) {
-        write_varint(out, (self.rle_len as u64) << 1);
+        encode_varint(out, (self.rle_len as u64) << 1);
         out.push(u8::from(self.rle_value));
         self.rle_len = 0;
     }

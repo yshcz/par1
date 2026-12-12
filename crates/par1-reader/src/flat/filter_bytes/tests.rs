@@ -263,7 +263,7 @@ fn chunked_inverted_engine_prevents_boundary_false_positives_and_checks_utf8() {
 #[test]
 fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
     use par1_compress::{Compressor, Decompressor};
-    use par1_format::page_header::{DataPageV1Header, write_data_page_v1_header};
+    use par1_format::page_header::{DataPageV1Header, encode_data_page_v1_header};
     use par1_format::types::{Compression, CompressionCodec};
     use par1_ir::column::ColumnData;
 
@@ -282,7 +282,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
             }
         }
         let mut chunk = Vec::new();
-        write_data_page_v1_header(
+        encode_data_page_v1_header(
             &mut chunk,
             &DataPageV1Header {
                 uncompressed_size: raw.len(),
@@ -609,7 +609,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
 fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence() {
     use par1_compress::{Compressor, Decompressor};
     use par1_format::page_header::{
-        DataPageV1Header, DataPageV2Header, write_data_page_v1_header, write_data_page_v2_header,
+        DataPageV1Header, DataPageV2Header, encode_data_page_v1_header, encode_data_page_v2_header,
     };
     use par1_format::types::{Compression, CompressionCodec};
     use par1_ir::column::ColumnData;
@@ -734,7 +734,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
                     .unwrap()
                     .compress(&raw, &mut compressed)
                     .unwrap();
-                write_data_page_v1_header(
+                encode_data_page_v1_header(
                     &mut chunk,
                     &DataPageV1Header {
                         uncompressed_size: raw.len(),
@@ -759,7 +759,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
                     .compress(&values_raw, &mut compressed_vals)
                     .unwrap();
                 let num_nulls = valid.iter().filter(|&&v| !v).count() as u32;
-                write_data_page_v2_header(
+                encode_data_page_v2_header(
                     &mut chunk,
                     &DataPageV2Header {
                         uncompressed_size: def_bytes.len() + values_raw.len(),
@@ -933,7 +933,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
             compressed.truncate(compressed.len() - 8);
         }
         let mut chunk = Vec::new();
-        write_data_page_v1_header(
+        encode_data_page_v1_header(
             &mut chunk,
             &DataPageV1Header {
                 uncompressed_size: raw.len(),
@@ -990,7 +990,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
         uncomp_raw.extend_from_slice(s.as_bytes());
     }
     let mut uncomp_chunk = Vec::new();
-    write_data_page_v1_header(
+    encode_data_page_v1_header(
         &mut uncomp_chunk,
         &DataPageV1Header {
             uncompressed_size: uncomp_raw.len(),
@@ -1040,7 +1040,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
 #[test]
 fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
     use par1_compress::{Compressor, Decompressor};
-    use par1_format::page_header::{DataPageV1Header, write_data_page_v1_header};
+    use par1_format::page_header::{DataPageV1Header, encode_data_page_v1_header};
     use par1_format::types::{Compression, CompressionCodec};
     use par1_ir::column::ColumnData;
 
@@ -1057,7 +1057,7 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
             raw.to_vec()
         };
         let mut chunk = Vec::new();
-        write_data_page_v1_header(
+        encode_data_page_v1_header(
             &mut chunk,
             &DataPageV1Header {
                 uncompressed_size: raw.len(),
@@ -1351,7 +1351,7 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
     use arrow_buffer::BooleanBuffer;
     use par1_compress::{Compressor, Decompressor};
     use par1_format::page_header::{
-        DataPageV1Header, DataPageV2Header, write_data_page_v1_header, write_data_page_v2_header,
+        DataPageV1Header, DataPageV2Header, encode_data_page_v1_header, encode_data_page_v2_header,
     };
     use par1_format::types::{Compression, CompressionCodec};
 
@@ -1364,7 +1364,7 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
         let mut compressed = Vec::new();
         comp.compress(raw, &mut compressed).unwrap();
         let mut out = Vec::new();
-        write_data_page_v1_header(
+        encode_data_page_v1_header(
             &mut out,
             &DataPageV1Header {
                 uncompressed_size: raw.len(),
@@ -1397,7 +1397,7 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
         let mut compressed = Vec::new();
         comp.compress(raw, &mut compressed).unwrap();
         let mut out = Vec::new();
-        write_data_page_v2_header(
+        encode_data_page_v2_header(
             &mut out,
             &DataPageV2Header {
                 uncompressed_size: def_levels.len() + raw.len(),

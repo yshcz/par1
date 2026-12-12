@@ -13,7 +13,7 @@ use crate::metadata::{
 };
 use crate::schema::{ColumnDescriptor, SchemaDescriptor};
 use crate::statistics::{MinMaxEncoding, StatValue, Statistics, cut_to_width, fixed_width};
-use crate::thrift::{ElementType, FieldType, Reader, ThriftError};
+use crate::thrift::{Decoder, ElementType, FieldType, ThriftError};
 use crate::types::{CompressionCodec, Encoding, EncodingMask, PageType, Type};
 
 /// `ColumnChunk`: `file_offset` (2), `meta_data` (1 + 7 required fields of
@@ -28,7 +28,7 @@ const MIN_SORTING_COLUMN_LEN: usize = 2 + 1 + 1 + 1;
 const MIN_PAGE_ENCODING_STATS_LEN: usize = 3 * 2 + 1;
 
 pub(super) fn read_row_groups(
-    r: &mut Reader<'_>,
+    r: &mut Decoder<'_>,
     schema: &SchemaDescriptor,
     options: &MetadataOptions,
 ) -> Result<Vec<RowGroupMetaData>> {
@@ -51,7 +51,7 @@ pub(super) fn read_row_groups(
 }
 
 fn read_row_group(
-    r: &mut Reader<'_>,
+    r: &mut Decoder<'_>,
     leaves: &[Arc<ColumnDescriptor>],
     options: &MetadataOptions,
 ) -> DecodeResult<RowGroupMetaData> {
@@ -95,7 +95,7 @@ fn read_row_group(
     Ok(rg)
 }
 
-fn read_sorting_column(r: &mut Reader<'_>) -> DecodeResult<SortingColumn> {
+fn read_sorting_column(r: &mut Decoder<'_>) -> DecodeResult<SortingColumn> {
     const REQUIRED: [&str; 3] = [
         "SortingColumn.column_idx",
         "SortingColumn.descending",
@@ -131,7 +131,7 @@ fn read_sorting_column(r: &mut Reader<'_>) -> DecodeResult<SortingColumn> {
 
 /// Reads the `columns` list of a row group: one chunk per leaf.
 fn read_column_chunks(
-    r: &mut Reader<'_>,
+    r: &mut Decoder<'_>,
     leaves: &[Arc<ColumnDescriptor>],
     options: &MetadataOptions,
 ) -> DecodeResult<Vec<ColumnChunkMetaData>> {
@@ -157,7 +157,7 @@ fn read_column_chunks(
 /// Each chunk decodes on its own from its bytes and leaf: a lazy reader can
 /// record the byte range of each chunk (skipping it) and decode it later.
 fn read_column_chunk(
-    r: &mut Reader<'_>,
+    r: &mut Decoder<'_>,
     leaf: &ColumnDescriptor,
     options: &MetadataOptions,
 ) -> DecodeResult<ColumnChunkMetaData> {
@@ -189,7 +189,7 @@ fn read_column_chunk(
 }
 
 fn read_column_meta_data(
-    r: &mut Reader<'_>,
+    r: &mut Decoder<'_>,
     c: &mut ColumnChunkMetaData,
     leaf: &ColumnDescriptor,
     options: &MetadataOptions,
@@ -262,7 +262,7 @@ fn compression(code: i32) -> DecodeResult<CompressionCodec> {
 }
 
 /// Reads `ColumnMetaData.encodings`; unknown codes are left out.
-fn read_encodings(r: &mut Reader<'_>) -> DecodeResult<EncodingMask> {
+fn read_encodings(r: &mut Decoder<'_>) -> DecodeResult<EncodingMask> {
     let len = r.list_header()?.expect(ElementType::I32)?;
     let mut mask = EncodingMask::default();
     for _ in 0..len {
@@ -275,7 +275,7 @@ fn read_encodings(r: &mut Reader<'_>) -> DecodeResult<EncodingMask> {
 
 /// Reads `ColumnMetaData.encoding_stats`; `None` if an entry has a page type
 /// or encoding this crate does not know, rather than an incomplete list.
-fn read_encoding_stats(r: &mut Reader<'_>) -> DecodeResult<Option<Vec<PageEncodingStats>>> {
+fn read_encoding_stats(r: &mut Decoder<'_>) -> DecodeResult<Option<Vec<PageEncodingStats>>> {
     const REQUIRED: [&str; 3] = [
         "PageEncodingStats.page_type",
         "PageEncodingStats.encoding",
@@ -332,11 +332,11 @@ fn levels(max_level: i16) -> usize {
 /// Reads `ColumnMetaData.size_statistics`; a level histogram whose length
 /// is not that of the levels of `leaf` is dropped.
 fn read_size_statistics(
-    r: &mut Reader<'_>,
+    r: &mut Decoder<'_>,
     c: &mut ColumnChunkMetaData,
     leaf: &ColumnDescriptor,
 ) -> DecodeResult<()> {
-    let histogram = |r: &mut Reader<'_>, max_level: i16| -> DecodeResult<Option<LevelHistogram>> {
+    let histogram = |r: &mut Decoder<'_>, max_level: i16| -> DecodeResult<Option<LevelHistogram>> {
         let h = read_i64_list(r)?;
         Ok((h.len() == levels(max_level)).then(|| LevelHistogram::from(h)))
     };
@@ -371,7 +371,7 @@ pub(super) fn fit_histograms(index: &mut ColumnIndex, leaf: &ColumnDescriptor) {
     }
 }
 
-fn read_statistics(r: &mut Reader<'_>, t: Type) -> DecodeResult<Statistics> {
+fn read_statistics(r: &mut Decoder<'_>, t: Type) -> DecodeResult<Statistics> {
     let (mut max_old, mut min_old, mut max_new, mut min_new) = (None, None, None, None);
     let (mut null_count, mut distinct_count, mut nan_count) = (None, None, None);
     let (mut max_exact, mut min_exact) = (None, None);

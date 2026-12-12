@@ -1,5 +1,5 @@
 //! The metadata of a Parquet file: file, row group and column chunk
-//! metadata, the page index, and their Thrift serializers and decoders.
+//! metadata, the page index, and their Thrift encoders and decoders.
 //!
 //! # Wire layout
 //!
@@ -36,10 +36,10 @@
 //! - The column index keeps the page minima and maxima of every physical type
 //!   in one byte buffer each ([`ColumnIndex`]).
 //!
-//! The serializers ([`write_file_metadata`], [`write_column_index`],
-//! [`write_offset_index`]) append Thrift Compact Protocol bytes to a
-//! `Vec<u8>`; the decoders ([`read_footer`], [`read_page_indexes`] and the
-//! like) read them back.
+//! The encoders ([`encode_file_metadata`], [`encode_column_index`],
+//! [`encode_offset_index`]) append Thrift Compact Protocol bytes to a
+//! `Vec<u8>`; the decoders ([`decode_footer`], [`decode_page_indexes`] and the
+//! like) decode them back.
 
 use std::sync::Arc;
 
@@ -48,24 +48,25 @@ use crate::schema::SchemaDescriptor;
 use crate::statistics::Statistics;
 use crate::types::{ColumnOrder, CompressionCodec, Encoding, EncodingMask, PageType};
 
+mod decode;
+mod encode;
 mod page_index;
-mod read;
-mod write;
 mod writer_version;
 
 #[cfg(test)]
 mod tests;
 
+pub use decode::{
+    FOOTER_TAIL_LEN, FileSummary, FooterLocation, MetadataOptions, column_index_range,
+    decode_column_index, decode_file_metadata, decode_file_summary, decode_footer,
+    decode_leaf_column_index, decode_offset_index, decode_page_indexes, locate_footer,
+    offset_index_range,
+};
+pub use encode::{
+    PARQUET_MAGIC, encode_column_index, encode_file_metadata, encode_footer, encode_offset_index,
+};
 pub use page_index::{
     ColumnIndex, ColumnIndexBuilder, OffsetIndex, OffsetIndexBuilder, PageIndexes, PageLocation,
-};
-pub use read::{
-    FOOTER_TAIL_LEN, FileSummary, FooterLocation, MetadataOptions, column_index_range,
-    locate_footer, offset_index_range, read_column_index, read_file_metadata, read_file_summary,
-    read_footer, read_leaf_column_index, read_offset_index, read_page_indexes,
-};
-pub use write::{
-    PARQUET_MAGIC, write_column_index, write_file_metadata, write_footer, write_offset_index,
 };
 pub use writer_version::WriterVersion;
 

@@ -4,7 +4,8 @@ use bytes::Bytes;
 use par1_compress::{Compressor, Decompressor};
 use par1_format::errors::Result;
 use par1_format::page_header::{
-    DataPageV1Header, DictionaryPageHeader, write_data_page_v1_header, write_dictionary_page_header,
+    DataPageV1Header, DictionaryPageHeader, encode_data_page_v1_header,
+    encode_dictionary_page_header,
 };
 use par1_format::types::{Compression, CompressionCodec, Encoding};
 use par1_ir::bitmap::BitBufferBuilder;
@@ -88,7 +89,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     compressor
         .compress(&dict_body, &mut compressed_dict)
         .unwrap();
-    write_dictionary_page_header(
+    encode_dictionary_page_header(
         &mut chunk_bytes,
         &DictionaryPageHeader {
             uncompressed_size: dict_body.len(),
@@ -109,7 +110,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
         compressor
             .compress(&data_body, &mut compressed_data)
             .unwrap();
-        write_data_page_v1_header(
+        encode_data_page_v1_header(
             &mut chunk_bytes,
             &DataPageV1Header {
                 uncompressed_size: data_body.len(),
@@ -634,7 +635,7 @@ fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
     let corrupt_page0 = [0xFFu8, 0xFF, 0xFF, 0xFF];
 
     let mut chunk = Vec::new();
-    write_dictionary_page_header(
+    encode_dictionary_page_header(
         &mut chunk,
         &DictionaryPageHeader {
             uncompressed_size: dict_body.len(),
@@ -651,7 +652,7 @@ fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
         (data_body.len(), corrupt_page0.as_slice()),
         (data_body.len(), compressed_data.as_slice()),
     ] {
-        write_data_page_v1_header(
+        encode_data_page_v1_header(
             &mut chunk,
             &DataPageV1Header {
                 uncompressed_size: uncomp,
@@ -748,7 +749,7 @@ fn build_rle_dict_byte_chunk(dict_entries: &[&[u8]], key_pages: &[&[u32]]) -> By
         encoding: Encoding::PLAIN,
         is_sorted: false,
     };
-    write_dictionary_page_header(&mut chunk, &dict_hdr).unwrap();
+    encode_dictionary_page_header(&mut chunk, &dict_hdr).unwrap();
     chunk.extend_from_slice(&dict_body);
 
     let max_key = dict_entries.len().saturating_sub(1) as u32;
@@ -777,7 +778,7 @@ fn build_rle_dict_byte_chunk(dict_entries: &[&[u8]], key_pages: &[&[u32]]) -> By
             rep_level_encoding: Encoding::RLE,
             statistics: None,
         };
-        write_data_page_v1_header(&mut chunk, &data_hdr).unwrap();
+        encode_data_page_v1_header(&mut chunk, &data_hdr).unwrap();
         chunk.extend_from_slice(&page_body);
     }
     Bytes::from(chunk)

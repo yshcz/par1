@@ -13,9 +13,11 @@ use bytes::Bytes;
 use par1_arrow::reader::{
     OpenOptions, ParquetError, ParquetReader, PreparedMetadata, ReadOptions, SchemaOptions,
 };
-use par1_format::metadata::{MetadataOptions, ParquetMetaData, read_file_metadata, write_footer};
+use par1_format::metadata::{
+    MetadataOptions, ParquetMetaData, decode_file_metadata, encode_footer,
+};
 use par1_format::page_header::{
-    DataPageV1Header, PageHeaderOptions, PageKind, read_page_header, write_data_page_v1_header,
+    DataPageV1Header, PageHeaderOptions, PageKind, decode_page_header, encode_data_page_v1_header,
 };
 use par1_format::types::{Encoding as ParEncoding, LogicalType, SortOrder};
 use parquet::arrow::ArrowWriter;
@@ -53,14 +55,14 @@ fn footer(file: &[u8]) -> (usize, ParquetMetaData) {
     let at = file.len() - 8;
     let len = u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
     let start = at - len;
-    let metadata = read_file_metadata(&file[start..at], &MetadataOptions::new()).unwrap();
+    let metadata = decode_file_metadata(&file[start..at], &MetadataOptions::new()).unwrap();
     (start, metadata)
 }
 
 /// `data` (a file up to its footer) with the footer of `metadata`.
 fn with_footer(data: &[u8], metadata: &ParquetMetaData) -> Bytes {
     let mut out = data.to_vec();
-    write_footer(
+    encode_footer(
         &mut out,
         &metadata.file_metadata,
         &metadata.row_groups,
@@ -118,7 +120,7 @@ fn sample(rows: usize) -> RecordBatch {
 
 /// The length of the page header at `at` in `file` and of its body.
 fn page_at(file: &[u8], at: usize) -> (usize, usize, i32) {
-    let (header, len) = read_page_header(&file[at..], &PageHeaderOptions::new()).unwrap();
+    let (header, len) = decode_page_header(&file[at..], &PageHeaderOptions::new()).unwrap();
     (len, header.compressed_size, header.kind.code())
 }
 
@@ -235,7 +237,7 @@ fn old_parquet_mr_chunk_sizes_leave_out_the_dictionary_header() {
 /// Data Page v1 as well.
 fn foreign_page(page_type: i32, len: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    write_data_page_v1_header(
+    encode_data_page_v1_header(
         &mut out,
         &DataPageV1Header {
             uncompressed_size: len,
@@ -367,7 +369,7 @@ fn v2_pages_stored_uncompressed_in_a_compressed_chunk() {
     );
     let mut flags = Vec::new();
     while at < end {
-        let (header, len) = read_page_header(&file[at..], &PageHeaderOptions::new()).unwrap();
+        let (header, len) = decode_page_header(&file[at..], &PageHeaderOptions::new()).unwrap();
         if let PageKind::DataPageV2(v2) = header.kind {
             flags.push(v2.is_compressed);
         }
@@ -385,7 +387,7 @@ fn v2_pages_stored_uncompressed_in_a_compressed_chunk() {
 /// taken as values fail to decode.
 #[test]
 fn v2_pages_of_old_parquet_cpp_are_compressed_whatever_they_say() {
-    use par1_format::page_header::{DataPageV2Header, write_data_page_v2_header};
+    use par1_format::page_header::{DataPageV2Header, encode_data_page_v2_header};
     let values: ArrayRef = Arc::new(Int64Array::from_iter_values((0..20_000).map(|i| i % 7)));
     let batch = RecordBatch::try_from_iter([("v", values)]).unwrap();
     let props = plain_props()
@@ -406,7 +408,7 @@ fn v2_pages_of_old_parquet_cpp_are_compressed_whatever_they_say() {
     );
     let mut flipped = 0;
     while at < end {
-        let (header, len) = read_page_header(&data[at..], &PageHeaderOptions::new()).unwrap();
+        let (header, len) = decode_page_header(&data[at..], &PageHeaderOptions::new()).unwrap();
         let body = header.compressed_size;
         let header = match header.kind {
             PageKind::DataPageV2(v2) => {
@@ -436,7 +438,7 @@ fn v2_pages_of_old_parquet_cpp_are_compressed_whatever_they_say() {
                 is_compressed,
                 ..header
             };
-            write_data_page_v2_header(&mut out, &h).unwrap();
+            encode_data_page_v2_header(&mut out, &h).unwrap();
             out
         };
         // The header as written, but for the flag

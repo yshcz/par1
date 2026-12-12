@@ -24,10 +24,10 @@ use par1_arrow::writer::{
 };
 use par1_format::metadata::{
     ColumnIndex, FileMetaData, MetadataOptions, OffsetIndex, PageLocation, RowGroupMetaData,
-    read_footer, write_footer,
+    decode_footer, encode_footer,
 };
 use par1_format::page_header::{
-    DataPageV1Header, PageHeaderOptions, read_page_header, write_data_page_v1_header,
+    DataPageV1Header, PageHeaderOptions, decode_page_header, encode_data_page_v1_header,
 };
 use par1_format::schema::ColumnPath;
 use par1_format::types::{BoundaryOrder, CompressionCodec, Encoding};
@@ -140,12 +140,12 @@ fn rewrite_footer(
     bytes: &Bytes,
     mutate: impl FnOnce(&mut FileMetaData, &mut [RowGroupMetaData]),
 ) -> Bytes {
-    let meta = read_footer(bytes, &MetadataOptions::new()).unwrap();
+    let meta = decode_footer(bytes, &MetadataOptions::new()).unwrap();
     let mut file_meta = meta.file_metadata.clone();
     let mut row_groups = meta.row_groups.to_vec();
     mutate(&mut file_meta, &mut row_groups);
     let mut out = bytes.to_vec();
-    write_footer(&mut out, &file_meta, &row_groups, false).unwrap();
+    encode_footer(&mut out, &file_meta, &row_groups, false).unwrap();
     Bytes::from(out)
 }
 
@@ -1347,7 +1347,7 @@ fn skipped_page_corrupted_crc_succeeds_for_page_index_and_filter_first() {
         let start = loc.offset as usize;
         let end = start + loc.compressed_page_size as usize;
         let (_, header_len) =
-            read_page_header(&raw[start..end], &PageHeaderOptions::new()).unwrap();
+            decode_page_header(&raw[start..end], &PageHeaderOptions::new()).unwrap();
         let body_last = end - 1;
         assert!(body_last >= start + header_len);
         raw[body_last] ^= 0xFF;
@@ -1889,7 +1889,7 @@ fn repeated_list_v1_and_v2_sparse_page_skipping_and_rep_nonzero_rejection() {
         fake_body.extend_from_slice(&v.to_le_bytes());
     }
     let mut fake_page = Vec::new();
-    write_data_page_v1_header(
+    encode_data_page_v1_header(
         &mut fake_page,
         &DataPageV1Header {
             uncompressed_size: fake_body.len(),

@@ -24,8 +24,9 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use par1_format::metadata::{
-    MetadataOptions, ParquetMetaData as Par1Metadata, column_index_range, offset_index_range,
-    read_file_metadata, read_footer, read_leaf_column_index, read_offset_index, read_page_indexes,
+    MetadataOptions, ParquetMetaData as Par1Metadata, column_index_range, decode_file_metadata,
+    decode_footer, decode_leaf_column_index, decode_offset_index, decode_page_indexes,
+    offset_index_range,
 };
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{CompressionCodec, Encoding, PageType, Type as PhysicalType};
@@ -233,14 +234,14 @@ fn read_reduced_page_indexes(meta: &Par1Metadata, data: &[u8]) {
         for &c in &REDUCED_CI_COLS {
             if let Some(r) = column_index_range(rg.column(c)).unwrap() {
                 ci.push(
-                    read_leaf_column_index(&data[r.start as usize..r.end as usize], &leaves[c])
+                    decode_leaf_column_index(&data[r.start as usize..r.end as usize], &leaves[c])
                         .unwrap(),
                 );
             }
         }
         for &c in &REDUCED_OI_COLS {
             if let Some(r) = offset_index_range(rg.column(c)).unwrap() {
-                oi.push(read_offset_index(&data[r.start as usize..r.end as usize]).unwrap());
+                oi.push(decode_offset_index(&data[r.start as usize..r.end as usize]).unwrap());
             }
         }
     }
@@ -321,10 +322,10 @@ fn bench_decode(
     });
     if let Some(new_opts) = new_opts {
         let o = ParquetMetaDataReader::decode_metadata_with_options(buf, Some(old_opts)).unwrap();
-        let n = read_file_metadata(buf, new_opts).unwrap();
+        let n = decode_file_metadata(buf, new_opts).unwrap();
         assert_parity(name, &o, &n);
         g.bench_function("new", |b| {
-            b.iter(|| black_box(read_file_metadata(buf, new_opts).unwrap()));
+            b.iter(|| black_box(decode_file_metadata(buf, new_opts).unwrap()));
         });
     }
     g.finish();
@@ -377,7 +378,7 @@ fn bench(c: &mut Criterion) {
         .with_page_index_policy(PageIndexPolicy::Skip)
         .parse_and_finish(&data)
         .unwrap();
-    let mut new_meta = read_footer(&data, &MetadataOptions::new()).unwrap();
+    let mut new_meta = decode_footer(&data, &MetadataOptions::new()).unwrap();
     eprintln!("small {src}: file={}B footer={}B", data.len(), footer.len());
 
     bench_pair(
@@ -391,7 +392,7 @@ fn bench(c: &mut Criterion) {
             black_box(SerializedFileReader::new_with_options(data.clone(), opts).unwrap());
         },
         || {
-            black_box(read_footer(&data, &MetadataOptions::new()).unwrap());
+            black_box(decode_footer(&data, &MetadataOptions::new()).unwrap());
         },
     );
     bench_pair(
@@ -406,8 +407,8 @@ fn bench(c: &mut Criterion) {
             black_box(SerializedFileReader::new_with_options(data.clone(), opts).unwrap());
         },
         || {
-            let mut m = read_footer(&data, &MetadataOptions::new()).unwrap();
-            read_page_indexes(&mut m, &data, 0).unwrap();
+            let mut m = decode_footer(&data, &MetadataOptions::new()).unwrap();
+            decode_page_indexes(&mut m, &data, 0).unwrap();
             black_box(m);
         },
     );
@@ -431,7 +432,7 @@ fn bench(c: &mut Criterion) {
             black_box(&old_idx);
         },
         || {
-            read_page_indexes(&mut new_meta, &data, 0).unwrap();
+            decode_page_indexes(&mut new_meta, &data, 0).unwrap();
             black_box(&new_meta);
         },
     );

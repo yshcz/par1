@@ -11,7 +11,7 @@ use super::{
 use crate::errors::{ParquetError, Result};
 use crate::metadata::{FileMetaData, KeyValue, PARQUET_MAGIC, ParquetMetaData};
 use crate::schema::SchemaDescriptor;
-use crate::thrift::{ElementType, FieldType, Reader, ThriftError};
+use crate::thrift::{Decoder, ElementType, FieldType, ThriftError};
 use crate::types::{ColumnOrder, SortOrder};
 
 /// The bytes after the footer: its length as a little-endian `u32` and
@@ -137,10 +137,10 @@ pub fn locate_footer(tail: &[u8], file_len: u64) -> Result<FooterLocation> {
     })
 }
 
-/// Decodes a footer as [`crate::metadata::write_footer`] appends it: `buf` ends with
+/// Decodes a footer as [`crate::metadata::encode_footer`] appends it: `buf` ends with
 /// the Thrift `FileMetaData`, its length and [`PARQUET_MAGIC`]; bytes before
-/// the metadata are ignored. See [`read_file_metadata`].
-pub fn read_footer(buf: &[u8], options: &MetadataOptions) -> Result<ParquetMetaData> {
+/// the metadata are ignored. See [`decode_file_metadata`].
+pub fn decode_footer(buf: &[u8], options: &MetadataOptions) -> Result<ParquetMetaData> {
     let len = tail_metadata_len(buf)?;
     let end = buf.len() - FOOTER_TAIL_LEN;
     let Some(start) = end.checked_sub(len) else {
@@ -148,18 +148,18 @@ pub fn read_footer(buf: &[u8], options: &MetadataOptions) -> Result<ParquetMetaD
             "Footer of {len} bytes, but only {end} bytes precede its length"
         )));
     };
-    read_file_metadata(&buf[start..end], options)
+    decode_file_metadata(&buf[start..end], options)
 }
 
 /// Decodes the Thrift `FileMetaData`, the inverse of
-/// [`crate::metadata::write_file_metadata`]. The result has no page index (see
-/// [`read_page_indexes`](super::read_page_indexes)). Bytes after the struct are ignored.
+/// [`crate::metadata::encode_file_metadata`]. The result has no page index (see
+/// [`decode_page_indexes`](super::decode_page_indexes)). Bytes after the struct are ignored.
 ///
 /// The schema is rebuilt with [`schema_from_elements`](crate::schema::schema_from_elements); every row group
 /// must have one chunk per leaf, and the column orders, if any, one per
 /// leaf. Row group ordinals are kept as written: none are filled in.
-pub fn read_file_metadata(buf: &[u8], options: &MetadataOptions) -> Result<ParquetMetaData> {
-    let mut r = Reader::new(buf);
+pub fn decode_file_metadata(buf: &[u8], options: &MetadataOptions) -> Result<ParquetMetaData> {
+    let mut r = Decoder::new(buf);
     let mut version = None;
     let mut schema: Option<Arc<SchemaDescriptor>> = None;
     let mut num_rows = None;
@@ -204,7 +204,7 @@ pub fn read_file_metadata(buf: &[u8], options: &MetadataOptions) -> Result<Parqu
     let num_rows = num_rows.ok_or_else(|| missing("FileMetaData.num_rows"))?;
     let row_groups = match (row_groups, deferred_row_groups) {
         (Some(row_groups), _) => row_groups,
-        (None, Some(bytes)) => read_row_groups(&mut Reader::new(bytes), &schema, options)?,
+        (None, Some(bytes)) => read_row_groups(&mut Decoder::new(bytes), &schema, options)?,
         (None, None) => return Err(missing("FileMetaData.row_groups")),
     };
     let column_orders = column_orders
@@ -223,7 +223,7 @@ pub fn read_file_metadata(buf: &[u8], options: &MetadataOptions) -> Result<Parqu
 }
 
 /// The fields of the footer that do not need the schema, from
-/// [`read_file_summary`].
+/// [`decode_file_summary`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileSummary {
     /// The format version.
@@ -241,11 +241,11 @@ pub struct FileSummary {
 /// Decodes the fields of the Thrift `FileMetaData` that do not need the
 /// schema; the schema, the row groups and the column orders are skipped
 /// without allocating.
-pub fn read_file_summary(buf: &[u8]) -> Result<FileSummary> {
-    file_summary(&mut Reader::new(buf)).map_err(footer_error)
+pub fn decode_file_summary(buf: &[u8]) -> Result<FileSummary> {
+    file_summary(&mut Decoder::new(buf)).map_err(footer_error)
 }
 
-fn file_summary(r: &mut Reader<'_>) -> DecodeResult<FileSummary> {
+fn file_summary(r: &mut Decoder<'_>) -> DecodeResult<FileSummary> {
     const REQUIRED: [&str; 3] = [
         "FileMetaData.version",
         "FileMetaData.num_rows",
@@ -287,7 +287,7 @@ fn file_summary(r: &mut Reader<'_>) -> DecodeResult<FileSummary> {
     Ok(summary)
 }
 
-fn read_key_values(r: &mut Reader<'_>) -> DecodeResult<Vec<KeyValue>> {
+fn read_key_values(r: &mut Decoder<'_>) -> DecodeResult<Vec<KeyValue>> {
     read_list(r, ElementType::Struct, MIN_KEY_VALUE_LEN, |r| {
         let (mut key, mut value) = (None, None);
         let mut fields = Fields::default();
@@ -306,7 +306,7 @@ fn read_key_values(r: &mut Reader<'_>) -> DecodeResult<Vec<KeyValue>> {
 /// Reads a `ColumnOrder` union; the sort order of `TYPE_ORDER` is set later
 /// from the schema. The first member counts; an empty union or an unknown
 /// member is [`ColumnOrder::_Unknown`].
-fn read_column_order(r: &mut Reader<'_>) -> DecodeResult<ColumnOrder> {
+fn read_column_order(r: &mut Decoder<'_>) -> DecodeResult<ColumnOrder> {
     let mut order = None;
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {

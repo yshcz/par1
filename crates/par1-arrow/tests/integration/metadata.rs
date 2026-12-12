@@ -757,7 +757,7 @@ fn a_file_without_a_page_index() {
 /// out (a length that only divides into the pages is not enough).
 #[test]
 fn column_index_histograms_of_another_length_than_the_leaf_are_left_out() {
-    use par1_format::metadata::{ColumnIndexBuilder, write_column_index};
+    use par1_format::metadata::{ColumnIndexBuilder, encode_column_index};
 
     let file = arrow_rs_file(&wide_batch(60), 25, None);
     let options = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
@@ -776,7 +776,7 @@ fn column_index_histograms_of_another_length_than_the_leaf_are_left_out() {
         builder.append_histograms(Some(&[4]), Some(&[1, 2, 3]));
     }
     let mut index = Vec::new();
-    write_column_index(&mut index, &builder.build().unwrap()).unwrap();
+    encode_column_index(&mut index, &builder.build().unwrap()).unwrap();
     let mut grown = file.to_vec();
     grown.extend_from_slice(&index);
     let grown = Bytes::from(grown);
@@ -1335,7 +1335,7 @@ fn bloom_loader_reads_one_rtt_and_two_rtt_real_files() {
             let offset = parquet.row_groups[rg].columns[col]
                 .bloom_filter_offset
                 .unwrap() as u64;
-            let (header, header_len) = BloomFilterHeader::parse(&file[offset as usize..]).unwrap();
+            let (header, header_len) = BloomFilterHeader::decode(&file[offset as usize..]).unwrap();
             let bitset_len = header.bitset_length().unwrap() as u64;
             assert_eq!(
                 req.range,

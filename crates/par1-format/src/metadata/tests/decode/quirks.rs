@@ -57,16 +57,16 @@ fn quirks_of_other_writers_read_the_same() {
     files.extend(parquet_files().into_iter().map(|f| (f, true)));
     for (case, (bytes, page_index)) in files.iter().enumerate() {
         let metadata = footer_of(bytes);
-        let original = read_file_metadata(metadata, &MetadataOptions::new()).unwrap();
+        let original = decode_file_metadata(metadata, &MetadataOptions::new()).unwrap();
         let tree = parse(metadata);
         for q in all {
             let quirky = emit(&tree, q);
-            let decoded = read_file_metadata(&quirky, &MetadataOptions::new())
+            let decoded = decode_file_metadata(&quirky, &MetadataOptions::new())
                 .unwrap_or_else(|e| panic!("case {case}, {q:?}: {e}"));
             assert_same_metadata(&decoded, &original, &format!("case {case}, {q:?}"));
             assert_eq!(
-                read_file_summary(&quirky).unwrap(),
-                read_file_summary(metadata).unwrap()
+                decode_file_summary(&quirky).unwrap(),
+                decode_file_summary(metadata).unwrap()
             );
         }
 
@@ -83,13 +83,13 @@ fn quirks_of_other_writers_read_the_same() {
                     continue;
                 };
                 let t = leaf.physical_type();
-                let Ok(index) = read_column_index(bytes, t) else {
+                let Ok(index) = decode_column_index(bytes, t) else {
                     continue;
                 };
                 let tree = parse(bytes);
                 for q in all {
                     assert_eq!(
-                        read_column_index(&emit(&tree, q), t).unwrap(),
+                        decode_column_index(&emit(&tree, q), t).unwrap(),
                         index,
                         "{q:?}"
                     );
@@ -102,12 +102,16 @@ fn quirks_of_other_writers_read_the_same() {
                 let Some(bytes) = bytes.get(range.start as usize..range.end as usize) else {
                     continue;
                 };
-                let Ok(index) = read_offset_index(bytes) else {
+                let Ok(index) = decode_offset_index(bytes) else {
                     continue;
                 };
                 let tree = parse(bytes);
                 for q in all {
-                    assert_eq!(read_offset_index(&emit(&tree, q)).unwrap(), index, "{q:?}");
+                    assert_eq!(
+                        decode_offset_index(&emit(&tree, q)).unwrap(),
+                        index,
+                        "{q:?}"
+                    );
                 }
             }
         }
@@ -276,15 +280,15 @@ fn statistics_exactness_flags_read_and_write_as_they_are() {
 
             // Written back as read: absent flags stay absent.
             let mut out = Vec::new();
-            s.write_thrift(&mut crate::thrift::StructWriter::new(&mut out));
+            s.write_thrift(&mut crate::thrift::StructEncoder::new(&mut out));
             assert_eq!(
                 format!("{:?}", parse(&out)),
                 format!("{fields:?}"),
                 "{what}"
             );
             let mut bytes = Vec::new();
-            write_file_metadata(&mut bytes, &md.file_metadata, &md.row_groups, true).unwrap();
-            let again = read_file_metadata(&bytes, &MetadataOptions::new()).unwrap();
+            encode_file_metadata(&mut bytes, &md.file_metadata, &md.row_groups, true).unwrap();
+            let again = decode_file_metadata(&bytes, &MetadataOptions::new()).unwrap();
             let t = again.row_groups[0].columns[col].statistics.as_ref();
             assert_eq!(t, Some(&s), "{what}");
         }
@@ -363,12 +367,13 @@ fn page_index_quirks_and_errors() {
     builder.set_boundary_order(BoundaryOrder::ASCENDING);
     let index = builder.build().unwrap();
     let mut bytes = Vec::new();
-    write_column_index(&mut bytes, &index).unwrap();
+    encode_column_index(&mut bytes, &index).unwrap();
     let mut tree = parse(&bytes);
     *get(&mut tree, 4) = V::I32(7);
     items_of(get(&mut tree, 2))[0] = V::Binary(vec![1, 0, 0, 0, 0xee]);
     items_of(get(&mut tree, 3))[1] = V::Binary(b"garbage of a null page".to_vec());
-    let decoded = read_column_index(&emit(&tree, Quirks::default()), PhysicalType::INT32).unwrap();
+    let decoded =
+        decode_column_index(&emit(&tree, Quirks::default()), PhysicalType::INT32).unwrap();
     assert_eq!(decoded.boundary_order(), BoundaryOrder::UNORDERED);
     assert_eq!(decoded.min_value(0), index.min_value(0));
     assert_eq!(decoded.max_value(1), None);
@@ -379,32 +384,32 @@ fn page_index_quirks_and_errors() {
     // A short value, lists of different lengths, histograms that do not
     // divide into the pages.
     items_of(get(&mut tree, 2))[0] = V::Binary(vec![1, 0]);
-    assert!(read_column_index(&emit(&tree, Quirks::default()), PhysicalType::INT32).is_err());
+    assert!(decode_column_index(&emit(&tree, Quirks::default()), PhysicalType::INT32).is_err());
     let mut tree = parse(&bytes);
     items_of(get(&mut tree, 3)).pop();
-    assert!(read_column_index(&emit(&tree, Quirks::default()), PhysicalType::INT32).is_err());
+    assert!(decode_column_index(&emit(&tree, Quirks::default()), PhysicalType::INT32).is_err());
     let mut tree = parse(&bytes);
     tree.push((6, V::List(ElementType::I64, vec![V::I64(1); 3])));
-    assert!(read_column_index(&emit(&tree, Quirks::default()), PhysicalType::INT32).is_err());
+    assert!(decode_column_index(&emit(&tree, Quirks::default()), PhysicalType::INT32).is_err());
 
     // Locations that are negative or outside the buffer.
     let (metadata, mut row_groups) = small_file();
     let mut md = ParquetMetaData::new(metadata.clone(), row_groups.clone().into());
-    read_page_indexes(&mut md, &[], 0).unwrap();
+    decode_page_indexes(&mut md, &[], 0).unwrap();
     assert!(md.column_index.is_none() && md.offset_index.is_none());
     row_groups[0].columns[2].column_index_offset = Some(-1);
     row_groups[0].columns[2].column_index_length = Some(4);
     let mut md = ParquetMetaData::new(metadata.clone(), row_groups.clone().into());
-    assert!(read_page_indexes(&mut md, &bytes, 0).is_err());
+    assert!(decode_page_indexes(&mut md, &bytes, 0).is_err());
     row_groups[0].columns[2].column_index_offset = Some(100);
     let mut md = ParquetMetaData::new(metadata.clone(), row_groups.clone().into());
-    let err = read_page_indexes(&mut md, &bytes, 101).unwrap_err();
+    let err = decode_page_indexes(&mut md, &bytes, 101).unwrap_err();
     assert!(matches!(err, ParquetError::EOF(_)), "{err}");
     row_groups[0].columns[2].column_index_length = Some(bytes.len() as i32);
     let mut md = ParquetMetaData::new(metadata, row_groups.into());
     let mut file = vec![0; 100];
     file.extend_from_slice(&bytes);
-    read_page_indexes(&mut md, &file, 0).unwrap();
+    decode_page_indexes(&mut md, &file, 0).unwrap();
     assert_eq!(md.column_index(0, 2), Some(&index));
     assert!(md.column_index(0, 0).is_none() && md.offset_index.is_none());
 }
@@ -450,7 +455,7 @@ fn footer_location_checks() {
     long[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(locate_footer(&long, len).is_err());
     assert!(matches!(
-        read_footer(&long, &MetadataOptions::new()),
+        decode_footer(&long, &MetadataOptions::new()),
         Err(ParquetError::EOF(_))
     ));
 }
@@ -531,11 +536,11 @@ fn overlapping_page_index_ranges_are_rejected() {
     let schema = flat_schema(PhysicalType::INT32, 1);
     let metadata = FileMetaData::new(1, 0, None, None, schema, None);
     let mut footer = Vec::new();
-    write_file_metadata(&mut footer, &metadata, &row_groups, false).unwrap();
-    let mut md = read_file_metadata(&footer, &MetadataOptions::new()).unwrap();
+    encode_file_metadata(&mut footer, &metadata, &row_groups, false).unwrap();
+    let mut md = decode_file_metadata(&footer, &MetadataOptions::new()).unwrap();
     let input = footer.len() + index.len();
     let start = std::time::Instant::now();
-    let (result, peak) = peak_allocation(|| read_page_indexes(&mut md, &index, 0));
+    let (result, peak) = peak_allocation(|| decode_page_indexes(&mut md, &index, 0));
     eprintln!(
         "shared column index: {input} bytes in, peak {peak} bytes, {:?}",
         start.elapsed()
@@ -551,12 +556,12 @@ fn overlapping_page_index_ranges_are_rejected() {
     builder.append(true, &[], &[], Some(3), None);
     let column_index = builder.build().unwrap();
     let mut column_bytes = Vec::new();
-    write_column_index(&mut column_bytes, &column_index).unwrap();
+    encode_column_index(&mut column_bytes, &column_index).unwrap();
     let mut builder = OffsetIndexBuilder::new();
     builder.append(4, 10, 10, None);
     let offset_index = builder.build();
     let mut offset_bytes = Vec::new();
-    write_offset_index(&mut offset_bytes, &offset_index).unwrap();
+    encode_offset_index(&mut offset_bytes, &offset_index).unwrap();
     let (c, o) = (column_bytes.len() as u64, offset_bytes.len() as u64);
     let file = [column_bytes, offset_bytes.repeat(3)].concat();
     // The offset index of each column, and the column index of column 2.
@@ -569,7 +574,7 @@ fn overlapping_page_index_ranges_are_rejected() {
         row_groups[0].columns[2].column_index_offset = Some(column_index as i64);
         row_groups[0].columns[2].column_index_length = Some(c as i32);
         let mut md = ParquetMetaData::new(metadata.clone(), row_groups.into());
-        read_page_indexes(&mut md, &file, 0).map(|()| md)
+        decode_page_indexes(&mut md, &file, 0).map(|()| md)
     };
     let check = |md: ParquetMetaData| {
         let offsets = md.offset_index.as_ref().unwrap();
@@ -621,7 +626,7 @@ fn a_field_that_occurs_twice_is_an_error() {
     let tree_of = |schema: Arc<SchemaDescriptor>, row_groups: &[RowGroupMetaData]| {
         let mut bytes = Vec::new();
         let metadata = FileMetaData::new(1, 10, None, None, schema, None);
-        write_file_metadata(&mut bytes, &metadata, row_groups, false).unwrap();
+        encode_file_metadata(&mut bytes, &metadata, row_groups, false).unwrap();
         parse(&bytes)
     };
     let tree = tree_of(flat_schema(PhysicalType::INT32, 1), &[row_group]);
@@ -675,7 +680,7 @@ fn a_field_that_occurs_twice_is_an_error() {
         let err = decode_tree(&lying).unwrap_err().to_string();
         assert!(err.contains("twice"), "{what}: {err}");
         if what.starts_with("FileMetaData") {
-            let summary = read_file_summary(&emit(&lying, Quirks::default()));
+            let summary = decode_file_summary(&emit(&lying, Quirks::default()));
             assert!(summary.is_err(), "{what}");
         }
     }
@@ -684,20 +689,20 @@ fn a_field_that_occurs_twice_is_an_error() {
     let mut builder = ColumnIndexBuilder::new(PhysicalType::INT32);
     builder.append(true, &[], &[], Some(3), None);
     let mut bytes = Vec::new();
-    write_column_index(&mut bytes, &builder.build().unwrap()).unwrap();
+    encode_column_index(&mut bytes, &builder.build().unwrap()).unwrap();
     let mut tree = parse(&bytes);
     tree.push((4, V::I32(1)));
-    let err = read_column_index(&emit(&tree, Quirks::default()), PhysicalType::INT32);
+    let err = decode_column_index(&emit(&tree, Quirks::default()), PhysicalType::INT32);
     assert!(err.unwrap_err().to_string().contains("twice"));
     let mut builder = OffsetIndexBuilder::new();
     builder.append(4, 10, 10, None);
     let mut bytes = Vec::new();
-    write_offset_index(&mut bytes, &builder.build()).unwrap();
+    encode_offset_index(&mut bytes, &builder.build()).unwrap();
     let mut tree = parse(&bytes);
     let mut location = items_of(get(&mut tree, 1))[0].clone();
     fields_of(&mut location).push((1, V::I64(8)));
     items_of(get(&mut tree, 1))[0] = location;
-    let err = read_offset_index(&emit(&tree, Quirks::default()));
+    let err = decode_offset_index(&emit(&tree, Quirks::default()));
     assert!(err.unwrap_err().to_string().contains("twice"));
 
     // Fields this crate does not read may repeat: they are skipped.
@@ -777,11 +782,11 @@ fn level_histograms_of_another_length_than_the_leaf_are_dropped() {
     ] {
         let index = index_of(rep, def);
         let mut bytes = Vec::new();
-        write_column_index(&mut bytes, &index).unwrap();
+        encode_column_index(&mut bytes, &index).unwrap();
         row_groups[0].columns[2].column_index_offset = Some(0);
         row_groups[0].columns[2].column_index_length = Some(bytes.len() as i32);
         let mut md = ParquetMetaData::new(metadata.clone(), row_groups.clone().into());
-        read_page_indexes(&mut md, &bytes, 0).unwrap();
+        decode_page_indexes(&mut md, &bytes, 0).unwrap();
         let got = md.column_index(0, 2).cloned().unwrap();
         let mut want = index.clone();
         if !fits.0 {
@@ -791,10 +796,10 @@ fn level_histograms_of_another_length_than_the_leaf_are_dropped() {
             want.definition_level_histograms = None;
         }
         let leaf = &metadata.schema_descr.columns()[2];
-        assert_eq!(read_leaf_column_index(&bytes, leaf).unwrap(), want);
+        assert_eq!(decode_leaf_column_index(&bytes, leaf).unwrap(), want);
         assert_eq!(got, want, "{rep} and {def} levels a page");
         assert_eq!(
-            read_column_index(&bytes, PhysicalType::INT32).unwrap(),
+            decode_column_index(&bytes, PhysicalType::INT32).unwrap(),
             index
         );
     }
@@ -810,11 +815,13 @@ fn many_row_groups() {
     };
     let row_groups = vec![row_group; 33_000];
     let mut bytes = Vec::new();
-    write_footer(&mut bytes, &metadata, &row_groups, false).unwrap();
-    let md = read_footer(&bytes, &MetadataOptions::new()).unwrap();
+    encode_footer(&mut bytes, &metadata, &row_groups, false).unwrap();
+    let md = decode_footer(&bytes, &MetadataOptions::new()).unwrap();
     assert_eq!(&*md.row_groups, &row_groups[..]);
     assert_eq!(
-        read_file_summary(footer_of(&bytes)).unwrap().num_row_groups,
+        decode_file_summary(footer_of(&bytes))
+            .unwrap()
+            .num_row_groups,
         33_000
     );
 }

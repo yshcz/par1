@@ -28,7 +28,7 @@ use crate::options::{DataPageVersion, WriteOptions};
 use par1_compress::{Compressor, SegmentBuf};
 use par1_format::page_header::{
     DataPageV1Header, DataPageV2Header, DictionaryPageHeader, PageStatistics,
-    write_data_page_v1_header, write_data_page_v2_header, write_dictionary_page_header,
+    encode_data_page_v1_header, encode_data_page_v2_header, encode_dictionary_page_header,
 };
 use par1_kernel::levels::{DefLevelEncoder, NestedLevelEncoder, level_bit_width};
 
@@ -508,7 +508,7 @@ impl PageWriter {
         let rows = count(page.rows, "rows")?;
         let num_values = count(page.levels, "levels")?;
         let header_len = match body.levels_v2 {
-            None => write_data_page_v1_header(
+            None => encode_data_page_v1_header(
                 &mut self.header,
                 &DataPageV1Header {
                     uncompressed_size: body.uncompressed_len,
@@ -521,7 +521,7 @@ impl PageWriter {
                     statistics,
                 },
             ),
-            Some((def_len, rep_len)) => write_data_page_v2_header(
+            Some((def_len, rep_len)) => encode_data_page_v2_header(
                 &mut self.header,
                 &DataPageV2Header {
                     uncompressed_size: body.uncompressed_len,
@@ -572,7 +572,7 @@ impl PageWriter {
                 buf.reserve(DictionaryPageHeader::MAX_LEN + values.len());
                 header.crc = self.checksum.then(|| page_crc(values));
                 self.header.clear();
-                let header_len = write_dictionary_page_header(&mut self.header, &header)?;
+                let header_len = encode_dictionary_page_header(&mut self.header, &header)?;
                 buf.extend_from_slice(&self.header);
                 buf.extend_from_slice(values);
                 (0, header_len)
@@ -587,7 +587,7 @@ impl PageWriter {
                 header.compressed_size = buf.len() - gap;
                 header.crc = self.checksum.then(|| page_crc(&buf.as_slice()[gap..]));
                 self.header.clear();
-                let header_len = write_dictionary_page_header(&mut self.header, &header)?;
+                let header_len = encode_dictionary_page_header(&mut self.header, &header)?;
                 let start = gap - header_len;
                 buf.slice_mut(start..gap).copy_from_slice(&self.header);
                 (start, header_len)

@@ -558,8 +558,8 @@ mod tests {
     use bytes::Bytes;
     use par1_compress::{Compressor, Decompressor};
     use par1_format::page_header::{
-        DataPageV1Header, DictionaryPageHeader, write_data_page_v1_header,
-        write_dictionary_page_header,
+        DataPageV1Header, DictionaryPageHeader, encode_data_page_v1_header,
+        encode_dictionary_page_header,
     };
     use par1_format::types::{Compression, CompressionCodec, Encoding};
     use par1_ir::bitmap::BitBufferBuilder;
@@ -592,7 +592,7 @@ mod tests {
         verify_checksums: bool,
     ) -> (Pages, DictionaryHeader) {
         let mut chunk = Vec::new();
-        write_dictionary_page_header(
+        encode_dictionary_page_header(
             &mut chunk,
             &DictionaryPageHeader {
                 uncompressed_size: uncompressed_len,
@@ -916,7 +916,7 @@ mod tests {
         comp.compress(&dict_raw, &mut dict_comp).unwrap();
 
         let mut chunk = Vec::new();
-        write_dictionary_page_header(
+        encode_dictionary_page_header(
             &mut chunk,
             &DictionaryPageHeader {
                 uncompressed_size: dict_raw.len(),
@@ -950,7 +950,7 @@ mod tests {
         }
         let mut data_comp = Vec::new();
         comp.compress(&data_raw, &mut data_comp).unwrap();
-        write_data_page_v1_header(
+        encode_data_page_v1_header(
             &mut chunk,
             &DataPageV1Header {
                 uncompressed_size: data_raw.len(),
@@ -1110,7 +1110,7 @@ mod tests {
         comp.compress(&data_raw, &mut data_comp).unwrap();
 
         let mut chunk = Vec::new();
-        write_dictionary_page_header(
+        encode_dictionary_page_header(
             &mut chunk,
             &DictionaryPageHeader {
                 uncompressed_size: dict_raw.len(),
@@ -1123,7 +1123,7 @@ mod tests {
         )
         .unwrap();
         chunk.extend_from_slice(&dict_comp);
-        write_data_page_v1_header(
+        encode_data_page_v1_header(
             &mut chunk,
             &DataPageV1Header {
                 uncompressed_size: data_raw.len(),

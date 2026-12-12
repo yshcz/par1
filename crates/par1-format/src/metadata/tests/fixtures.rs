@@ -860,7 +860,7 @@ pub(super) fn native_bytes(file: &File) -> (Vec<u8>, Vec<RowGroupMetaData>) {
         for (col, indexes) in columns.iter().enumerate() {
             if let Some((index, _)) = &indexes.column {
                 let start = out.len();
-                write_column_index(&mut out, index).unwrap();
+                encode_column_index(&mut out, index).unwrap();
                 let chunk = &mut row_groups[rg].columns[col];
                 chunk.column_index_offset = Some(start as i64);
                 chunk.column_index_length = Some((out.len() - start) as i32);
@@ -871,14 +871,14 @@ pub(super) fn native_bytes(file: &File) -> (Vec<u8>, Vec<RowGroupMetaData>) {
         for (col, indexes) in columns.iter().enumerate() {
             if let Some((index, _)) = &indexes.offset {
                 let start = out.len();
-                write_offset_index(&mut out, index).unwrap();
+                encode_offset_index(&mut out, index).unwrap();
                 let chunk = &mut row_groups[rg].columns[col];
                 chunk.offset_index_offset = Some(start as i64);
                 chunk.offset_index_length = Some((out.len() - start) as i32);
             }
         }
     }
-    write_footer(
+    encode_footer(
         &mut out,
         &file.native,
         &row_groups,

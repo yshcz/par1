@@ -7,7 +7,7 @@
 //! width of the values.
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::thrift::{varint_len, write_varint};
+use par1_format::thrift::{encode_varint, varint_len};
 
 use crate::bitpack::pack32;
 use crate::zigzag;
@@ -108,10 +108,10 @@ impl DeltaLayout {
     }
 
     fn write_header(&self, out: &mut Vec<u8>, num_values: usize, first: i64) {
-        write_varint(out, self.block_size as u64);
-        write_varint(out, self.miniblocks as u64);
-        write_varint(out, num_values as u64);
-        write_varint(out, zigzag(first));
+        encode_varint(out, self.block_size as u64);
+        encode_varint(out, self.miniblocks as u64);
+        encode_varint(out, num_values as u64);
+        encode_varint(out, zigzag(first));
     }
 
     /// Bytes of the header of a page of `num_values` values of `T`, at most.
@@ -370,7 +370,7 @@ impl<T: DeltaInt> DeltaBitPackEncoder<T> {
         let deltas = &self.deltas[..self.in_block];
         let min = deltas.iter().fold(T::MAX, |m, &d| m.min(d));
         let start = out.len();
-        write_varint(out, zigzag(min.to_i64()));
+        encode_varint(out, zigzag(min.to_i64()));
         let widths = out.len();
 
         // Miniblocks past the last delta keep width 0 and have no bytes
