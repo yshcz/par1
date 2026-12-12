@@ -481,7 +481,10 @@ mod tests {
         }
         assert_eq!(r.remaining(), 0);
         let page = crate::page_header::PageStatistics::from_statistics(s);
-        assert_eq!((page.is_max_value_exact, page.is_min_value_exact), flags);
+        assert_eq!(
+            (page.is_max_value_exact(), page.is_min_value_exact()),
+            flags
+        );
         flags
     }
 
