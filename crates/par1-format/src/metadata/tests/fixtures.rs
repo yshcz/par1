@@ -862,7 +862,7 @@ pub(super) fn native_bytes(file: &File) -> (Vec<u8>, Vec<RowGroupMetaData>) {
             if let Some((index, _)) = &indexes.column {
                 let start = out.len();
                 encode_column_index(&mut out, index).unwrap();
-                let chunk = row_groups[rg].column_mut(col);
+                let mut chunk = row_groups[rg].column_mut(col);
                 chunk.set_column_index_offset(Some(start as i64));
                 chunk.set_column_index_length(Some((out.len() - start) as i32));
             }
@@ -874,7 +874,7 @@ pub(super) fn native_bytes(file: &File) -> (Vec<u8>, Vec<RowGroupMetaData>) {
             if let Some((index, _)) = &indexes.offset {
                 let start = out.len();
                 encode_offset_index(&mut out, index).unwrap();
-                let chunk = row_groups[rg].column_mut(col);
+                let mut chunk = row_groups[rg].column_mut(col);
                 chunk.set_offset_index_offset(Some(start as i64));
                 chunk.set_offset_index_length(Some((out.len() - start) as i32));
             }
@@ -1027,7 +1027,7 @@ fn check_statistics(spec: &StatsSpec, decoded: Option<&pqs::Statistics>, t: Phys
     }
 }
 
-fn check_chunk(chunk: &Chunk, n: &ColumnChunkMetaData, d: &pqm::ColumnChunkMetaData) {
+fn check_chunk(chunk: &Chunk, n: ColumnChunkRef<'_>, d: &pqm::ColumnChunkMetaData) {
     compare_chunk_fields(n, d);
     let t = physical_from_parquet(d.column_type());
     match &chunk.stats {
@@ -1038,7 +1038,7 @@ fn check_chunk(chunk: &Chunk, n: &ColumnChunkMetaData, d: &pqm::ColumnChunkMetaD
 
 /// Checks the fields of a column chunk but its statistics against what
 /// `parquet` decoded of it.
-pub(super) fn compare_chunk_fields(n: &ColumnChunkMetaData, d: &pqm::ColumnChunkMetaData) {
+pub(super) fn compare_chunk_fields(n: ColumnChunkRef<'_>, d: &pqm::ColumnChunkMetaData) {
     assert_eq!(d.file_path(), n.file_path());
     assert_eq!(d.file_offset(), n.file_offset());
     assert_eq!(d.compression_codec() as i32, i32::from(n.compression()));
@@ -1061,11 +1061,11 @@ pub(super) fn compare_chunk_fields(n: &ColumnChunkMetaData, d: &pqm::ColumnChunk
     );
     assert_eq!(
         pq_histogram(d.repetition_level_histogram()),
-        n.repetition_level_histogram().map(LevelHistogram::values)
+        n.repetition_level_histogram()
     );
     assert_eq!(
         pq_histogram(d.definition_level_histogram()),
-        n.definition_level_histogram().map(LevelHistogram::values)
+        n.definition_level_histogram()
     );
     let stats = d.page_encoding_stats().map(|stats| {
         stats

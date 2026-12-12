@@ -118,7 +118,7 @@ impl ReadAt for FaultingSource {
     }
 }
 
-fn chunk_span(chunk: &par1_format::metadata::ColumnChunkMetaData) -> Range<u64> {
+fn chunk_span(chunk: par1_format::metadata::ColumnChunkRef<'_>) -> Range<u64> {
     let start = match chunk.dictionary_page_offset() {
         Some(d) if d > 0 && d < chunk.data_page_offset() => d as u64,
         _ => chunk.data_page_offset() as u64,

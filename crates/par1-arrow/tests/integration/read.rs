@@ -1927,7 +1927,7 @@ fn overlapping_chunk_claims_are_rejected() {
     let overlapping = patched(&|p| {
         let mut groups = p.row_groups().to_vec();
         for i in 0..groups[0].num_columns() {
-            let chunk = groups[0].column_mut(i);
+            let mut chunk = groups[0].column_mut(i);
             chunk.set_dictionary_page_offset(None);
             chunk.set_data_page_offset(4 + i as i64);
             chunk.set_total_compressed_size(data_end - 4 - i as i64);

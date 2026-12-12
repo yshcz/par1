@@ -1158,7 +1158,7 @@ fn repaged(file: &Bytes, rng: &mut StdRng, max_levels: usize) -> (Bytes, usize) 
                 value += values;
             }
             let len = (out.len() - start) as i64;
-            let chunk = rg.column_mut(c);
+            let mut chunk = rg.column_mut(c);
             chunk.set_compression(CompressionCodec::UNCOMPRESSED);
             chunk.set_data_page_offset(start as i64);
             chunk.set_dictionary_page_offset(None);
@@ -1322,7 +1322,7 @@ fn swapped(file: &Bytes, leaves: usize, leaf: usize) -> PreparedMetadata {
             rg.column(leaves + leaf).to_owned(),
         );
         for (to, from) in [(leaf, b), (leaves + leaf, a)] {
-            let c = rg.column_mut(to);
+            let mut c = rg.column_mut(to);
             c.set_data_page_offset(from.data_page_offset());
             c.set_dictionary_page_offset(from.dictionary_page_offset());
             c.set_total_compressed_size(from.total_compressed_size());

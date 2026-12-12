@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::{ColumnChunkMetaData, FileMetaData, RowGroupMetaData};
+use par1_format::metadata::{ColumnChunkRef, FileMetaData, RowGroupMetaData};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{LogicalType, SortOrder, Type as PhysicalType};
 use par1_ir::column::Int256;
@@ -293,7 +293,7 @@ fn is_bloom_eligible(
     file_meta: &FileMetaData,
     leaf: usize,
     descr: &ColumnDescriptor,
-    chunk: &ColumnChunkMetaData,
+    chunk: ColumnChunkRef<'_>,
     policy: StatisticsTrustPolicy,
 ) -> bool {
     if !pred.caps.bloom {

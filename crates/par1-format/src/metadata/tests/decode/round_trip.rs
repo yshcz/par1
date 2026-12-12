@@ -98,7 +98,7 @@ fn random_metadata_round_trips() {
         let mut row_groups = written.clone();
         for rg in &mut row_groups {
             for (col, leaf) in leaves.iter().enumerate() {
-                fit_histograms(rg.column_mut(col), leaf);
+                fit_histograms(&mut rg.column_mut(col), leaf);
             }
         }
         check_decoded(&file, &md, &row_groups, case);

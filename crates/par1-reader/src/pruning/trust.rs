@@ -8,7 +8,7 @@
 
 use std::cmp::Ordering;
 
-use par1_format::metadata::{ColumnChunkMetaData, ColumnIndex, FileMetaData};
+use par1_format::metadata::{ColumnChunkRef, ColumnIndex, FileMetaData};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::{MinMaxEncoding, Statistics};
 use par1_format::types::{
@@ -337,7 +337,7 @@ pub(crate) fn resolve_row_group_stats<'a>(
     file_meta: &FileMetaData,
     leaf: usize,
     descr: &ColumnDescriptor,
-    chunk: &'a ColumnChunkMetaData,
+    chunk: ColumnChunkRef<'a>,
     policy: StatisticsTrustPolicy,
 ) -> ResolvedStats<'a> {
     let is_float = is_float_column(descr);

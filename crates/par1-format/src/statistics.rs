@@ -593,6 +593,22 @@ impl Statistics {
     pub fn min_max_encoding(&self) -> MinMaxEncoding {
         self.min_max_encoding
     }
+
+    /// Whether `min` or `max` owns a heap allocation. Exhaustively names every
+    /// field so adding a non-`Copy` field updates this check at compile time.
+    #[inline(always)]
+    pub(crate) fn has_heap_values(&self) -> bool {
+        let Self {
+            min,
+            max,
+            distinct_count: _,
+            null_count: _,
+            nan_count: _,
+            flags: _,
+            min_max_encoding: _,
+        } = self;
+        min.as_ref().is_some_and(|v| !v.is_inline()) || max.as_ref().is_some_and(|v| !v.is_inline())
+    }
 }
 
 const _: () = {

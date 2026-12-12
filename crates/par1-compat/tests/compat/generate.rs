@@ -534,7 +534,7 @@ pub fn random_file(rng: &mut Rng) -> File {
             if let Some(filter) = &filter {
                 let start = out.len();
                 filter.encode(&mut out);
-                let chunk = rg.column_mut(col);
+                let mut chunk = rg.column_mut(col);
                 chunk.set_bloom_filter_offset(Some(start as i64));
                 chunk.set_bloom_filter_length(rng.chance(80).then_some((out.len() - start) as i32));
             }
@@ -547,7 +547,7 @@ pub fn random_file(rng: &mut Rng) -> File {
             if let Some(index) = index {
                 let start = out.len();
                 encode_column_index(&mut out, index).unwrap();
-                let chunk = rg.column_mut(col);
+                let mut chunk = rg.column_mut(col);
                 chunk.set_column_index_offset(Some(start as i64));
                 chunk.set_column_index_length(Some((out.len() - start) as i32));
             }
@@ -558,7 +558,7 @@ pub fn random_file(rng: &mut Rng) -> File {
             if let Some(index) = index {
                 let start = out.len();
                 encode_offset_index(&mut out, index).unwrap();
-                let chunk = rg.column_mut(col);
+                let mut chunk = rg.column_mut(col);
                 chunk.set_offset_index_offset(Some(start as i64));
                 chunk.set_offset_index_length(Some((out.len() - start) as i32));
             }

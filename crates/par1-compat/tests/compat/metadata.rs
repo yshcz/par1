@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use par1_compat::*;
-use par1_format::metadata::{ColumnChunkMetaData, ParquetMetaData};
+use par1_format::metadata::{ColumnChunkMetaData, ColumnChunkRef, ParquetMetaData};
 use par1_format::statistics::{StatValue, Statistics};
 use par1_format::types::{CompressionCodec, Type};
 use parquet::bloom_filter::Sbbf as PqSbbf;
@@ -41,7 +41,7 @@ fn canonical_statistics(s: &Statistics) -> Statistics {
 }
 
 /// `chunk` as it comes back from `parquet`.
-fn canonical_chunk(chunk: &ColumnChunkMetaData) -> ColumnChunkMetaData {
+fn canonical_chunk(chunk: ColumnChunkRef<'_>) -> ColumnChunkMetaData {
     let mut c = chunk.to_owned();
     let stats = c.statistics().map(canonical_statistics);
     c.set_statistics(stats);
