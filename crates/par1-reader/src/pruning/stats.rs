@@ -106,13 +106,13 @@ pub(crate) fn prune_row_group(
         };
     }
 
-    let schema = &file_meta.schema_descr;
+    let schema = file_meta.schema_descr();
 
     // Check merged same-leaf static predicates first so conjunctions like
     // `IsNull AND Eq(7, true)` or `x >= 10 AND x <= 20` can exclude the row group.
     for merged in plan.pruning_preds() {
         let leaf = merged.target.leaf;
-        let Some(chunk) = rg_meta.columns.get(leaf) else {
+        let Some(chunk) = rg_meta.get_column(leaf) else {
             continue;
         };
         let descr = schema.column(leaf);
@@ -130,7 +130,7 @@ pub(crate) fn prune_row_group(
         match filter {
             FilterProg::Pred { id, pred } => {
                 let leaf = pred.target.leaf;
-                let Some(chunk) = rg_meta.columns.get(leaf) else {
+                let Some(chunk) = rg_meta.get_column(leaf) else {
                     all_matched = false;
                     continue;
                 };
@@ -157,7 +157,7 @@ pub(crate) fn prune_row_group(
                 // `AllExcluded` is sound because dynamic bounds only tighten.
                 all_matched = false;
                 if let Some(compiled) = filter.dynamic_snapshot()
-                    && let Some(chunk) = rg_meta.columns.get(target.leaf)
+                    && let Some(chunk) = rg_meta.get_column(target.leaf)
                 {
                     let descr = schema.column(target.leaf);
                     let resolved =

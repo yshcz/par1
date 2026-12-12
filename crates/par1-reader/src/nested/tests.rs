@@ -826,22 +826,24 @@ fn nested_reader(
 ) -> NestedDecoder {
     let field = nested_field(metadata, index);
     let footer = decode_footer(file, &MetadataOptions::new()).unwrap();
-    let schema = footer.file_metadata.schema_descr.clone();
-    let rg = &footer.row_groups[0];
+    let schema = footer.file_metadata().schema_descr_ptr().clone();
+    let rg = &footer.row_groups()[0];
     let options = ChunkOptions::default();
     let leaves = field
         .leaves
         .iter()
         .map(|leaf| {
             let c = rg.column(leaf.column);
-            let start = c.dictionary_page_offset.unwrap_or(c.data_page_offset) as usize;
-            let data = file.slice(start..start + c.total_compressed_size as usize);
+            let start = c
+                .dictionary_page_offset()
+                .unwrap_or_else(|| c.data_page_offset()) as usize;
+            let data = file.slice(start..start + c.total_compressed_size() as usize);
             let meta = ChunkMeta::from_metadata(c, start as u64)
                 .unwrap()
-                .with_rows(rg.num_rows)
+                .with_rows(rg.num_rows())
                 .unwrap();
             let shape = leaf.shape_for_chunk(
-                c.total_uncompressed_size as u64,
+                c.total_uncompressed_size() as u64,
                 meta.num_values,
                 options.max_page_size,
             );

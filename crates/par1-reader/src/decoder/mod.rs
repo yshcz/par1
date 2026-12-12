@@ -407,7 +407,7 @@ impl FileDecoder {
         filter_bindings: Arc<[FilterBinding]>,
         plan: Vec<PlannedRowGroup>,
     ) -> Self {
-        let writer = metadata.parquet_metadata().file_metadata.writer_version();
+        let writer = metadata.parquet_metadata().file_metadata().writer_version();
         let active_leaves: usize = columns.iter().map(|c| c.leaves.len().max(1)).sum();
         let chunk_options = ChunkOptions {
             verify_checksums: settings.verify_checksums,
@@ -418,7 +418,7 @@ impl FileDecoder {
             ..ChunkOptions::default()
         };
         let pad_chunks = writer.omits_dictionary_header_from_chunk_size();
-        let num_row_groups = metadata.parquet_metadata().row_groups.len();
+        let num_row_groups = metadata.parquet_metadata().num_row_groups();
         let mut to_come = vec![0usize; num_row_groups];
         for entry in plan.iter().filter(|entry| entry.skip.is_none()) {
             if let Some(count) = to_come.get_mut(entry.row_group) {
@@ -1463,9 +1463,9 @@ impl FileDecoder {
                         .map(|((_, leaf), f)| (leaf, f))
                         .collect();
                     let parquet = self.metadata.parquet_metadata();
-                    let rg_meta = &parquet.row_groups[row_group];
+                    let rg_meta = parquet.row_group(row_group);
                     let res = probe_bloom(
-                        &parquet.file_metadata,
+                        parquet.file_metadata(),
                         rg_meta,
                         &filter_chain.plan,
                         &filter_chain.skip_filter,
@@ -1614,9 +1614,9 @@ impl FileDecoder {
                 && let Some(chain) = &filter_chain
             {
                 let parquet = self.metadata.parquet_metadata();
-                let rg_meta = &parquet.row_groups[row_group];
+                let rg_meta = parquet.row_group(row_group);
                 let bloom_leaves = bloom_probe_targets(
-                    &parquet.file_metadata,
+                    parquet.file_metadata(),
                     rg_meta,
                     &chain.plan,
                     &chain.skip_filter,
@@ -1775,13 +1775,12 @@ impl FileDecoder {
                 PageIndexPruning::Unchanged => {}
                 PageIndexPruning::AllExcluded { by_dynamic } => {
                     // Record validated filter pages skipped when the whole RG is pruned.
-                    let rg_meta = &self.metadata.parquet_metadata().row_groups[row_group];
+                    let rg_meta = self.metadata.parquet_metadata().row_group(row_group);
                     let file_size = self.metadata.file_size();
                     for leaf in active_column_index_leaves(chain) {
-                        if let (Some(col_meta), Some(oi)) = (
-                            rg_meta.columns.get(leaf),
-                            prov.offset_index(row_group, leaf),
-                        ) && let Ok(range) = chunk_range(col_meta, file_size)
+                        if let (Some(col_meta), Some(oi)) =
+                            (rg_meta.get_column(leaf), prov.offset_index(row_group, leaf))
+                            && let Ok(range) = chunk_range(col_meta, file_size)
                         {
                             let padded = if self.pad_chunks {
                                 pad_range(range, file_size)
@@ -1789,7 +1788,7 @@ impl FileDecoder {
                                 range
                             };
                             if let Some(validated) =
-                                validate_offset_index(&oi, padded, rg_meta.num_rows)
+                                validate_offset_index(&oi, padded, rg_meta.num_rows())
                             {
                                 self.metrics.pages_skipped = self
                                     .metrics
@@ -1815,7 +1814,7 @@ impl FileDecoder {
         }
 
         let eff_batch = compute_footer_batch_rows(
-            &self.metadata.parquet_metadata().row_groups[row_group],
+            self.metadata.parquet_metadata().row_group(row_group),
             &self.columns,
             self.output_columns,
             self.settings.batch_size,
@@ -1854,7 +1853,7 @@ impl FileDecoder {
                 provider,
             )?;
             let win_rows = compute_window_rows(
-                &self.metadata.parquet_metadata().row_groups[row_group],
+                self.metadata.parquet_metadata().row_group(row_group),
                 &self.columns,
                 self.output_columns,
                 false,
@@ -1915,7 +1914,7 @@ impl FileDecoder {
         if chosen == FetchPolicy::FilterFirst {
             let rg_rows = self.row_count(row_group)?;
             let win_rows = compute_window_rows(
-                &self.metadata.parquet_metadata().row_groups[row_group],
+                self.metadata.parquet_metadata().row_group(row_group),
                 &self.columns,
                 self.output_columns,
                 true,
@@ -1966,7 +1965,7 @@ impl FileDecoder {
         }
 
         let win_rows = compute_window_rows(
-            &self.metadata.parquet_metadata().row_groups[row_group],
+            self.metadata.parquet_metadata().row_group(row_group),
             &self.columns,
             self.output_columns,
             false,
@@ -2066,8 +2065,8 @@ impl FileDecoder {
             return Err(SkipReason::StatsPruned);
         }
         let parquet = self.metadata.parquet_metadata();
-        let rg_meta = &parquet.row_groups[planned.row_group];
-        let schema_descr = &parquet.file_metadata.schema_descr;
+        let rg_meta = parquet.row_group(planned.row_group);
+        let schema_descr = parquet.file_metadata().schema_descr();
         if !self.settings.pruning.row_group_stats {
             return Ok(Some(FilterChain::new(
                 Arc::clone(plan),
@@ -2079,7 +2078,7 @@ impl FileDecoder {
             )));
         }
         let pruned = prune_row_group(
-            &parquet.file_metadata,
+            parquet.file_metadata(),
             rg_meta,
             plan,
             StatisticsTrustPolicy::SpecCompliant,
@@ -2153,9 +2152,9 @@ impl FileDecoder {
         let rows = self
             .metadata
             .parquet_metadata()
-            .row_groups
+            .row_groups()
             .get(row_group)
-            .map(|rg| rg.num_rows)
+            .map(|rg| rg.num_rows())
             .ok_or_else(|| {
                 ParquetError::General(format!("The file has no row group {row_group}"))
             })?;

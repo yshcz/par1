@@ -194,7 +194,7 @@ fn dictionary_overflowing_into_plain() {
                 ..Settings::random(&mut rng)
             };
             let file = write_arrow_rs(&array, &settings, &mut rng);
-            let encodings: Vec<_> = super::footer(&file).row_groups[0]
+            let encodings: Vec<_> = super::footer(&file).row_groups()[0]
                 .column(0)
                 .encodings()
                 .collect();
@@ -433,7 +433,7 @@ fn encoded(encoding: Encoding, rng: &mut StdRng) -> Settings {
 fn assert_encoded(file: &Bytes, encoding: Encoding) {
     let footer = super::footer(file);
     let want: par1_format::types::Encoding = format!("{encoding:?}").parse().unwrap();
-    for rg in footer.row_groups.iter() {
+    for rg in footer.row_groups() {
         let used: Vec<_> = rg.column(0).encodings().collect();
         assert!(used.contains(&want), "{used:?}, not {encoding}");
     }

@@ -96,13 +96,17 @@ fn levels(max_level: i16) -> usize {
 /// `chunk` as the decoder returns it: without a level histogram whose
 /// length is not that of the levels of `leaf`.
 fn fit_histograms(chunk: &mut ColumnChunkMetaData, leaf: &ColumnDescriptor) {
-    for (h, max) in [
-        (&mut chunk.repetition_level_histogram, leaf.max_rep_level()),
-        (&mut chunk.definition_level_histogram, leaf.max_def_level()),
-    ] {
-        if h.as_ref().is_some_and(|h| h.len() != levels(max)) {
-            *h = None;
-        }
+    if chunk
+        .repetition_level_histogram()
+        .is_some_and(|h| h.len() != levels(leaf.max_rep_level()))
+    {
+        chunk.set_repetition_level_histogram(None);
+    }
+    if chunk
+        .definition_level_histogram()
+        .is_some_and(|h| h.len() != levels(leaf.max_def_level()))
+    {
+        chunk.set_definition_level_histogram(None);
     }
 }
 

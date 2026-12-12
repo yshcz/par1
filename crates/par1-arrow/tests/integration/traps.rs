@@ -64,8 +64,8 @@ fn with_footer(data: &[u8], metadata: &ParquetMetaData) -> Bytes {
     let mut out = data.to_vec();
     encode_footer(
         &mut out,
-        &metadata.file_metadata,
-        &metadata.row_groups,
+        metadata.file_metadata(),
+        metadata.row_groups(),
         true,
     )
     .unwrap();
@@ -140,14 +140,14 @@ fn file_offsets_are_not_used() {
             .build(),
     );
     let edited = edit_footer(&file, |m| {
-        let mut row_groups = m.row_groups.to_vec();
+        let mut row_groups = m.row_groups().to_vec();
         for (i, rg) in row_groups.iter_mut().enumerate() {
-            rg.file_offset = Some(-7 - i as i64);
-            for chunk in &mut rg.columns {
-                chunk.file_offset = 1 << 50;
+            rg.set_file_offset(Some(-7 - i as i64));
+            for col in 0..rg.num_columns() {
+                rg.column_mut(col).set_file_offset(1 << 50);
             }
         }
-        m.row_groups = row_groups.into();
+        m.set_row_groups(row_groups.into());
     });
     assert_rows(&ours(&edited).unwrap(), &batch, "garbage file offsets");
     assert_rows(&theirs(&edited).unwrap(), &batch, "arrow-rs");
@@ -163,24 +163,27 @@ fn dictionary_page_offsets_of_zero_or_left_out() {
     let batch = sample(2000);
     let plain = arrow_rs_file(&batch, plain_props().set_dictionary_enabled(false).build());
     let zero = edit_footer(&plain, |m| {
-        let mut row_groups = m.row_groups.to_vec();
-        for chunk in &mut row_groups[0].columns {
-            assert_eq!(chunk.dictionary_page_offset, None);
-            chunk.dictionary_page_offset = Some(0);
+        let mut row_groups = m.row_groups().to_vec();
+        for col in 0..row_groups[0].num_columns() {
+            let chunk = row_groups[0].column_mut(col);
+            assert_eq!(chunk.dictionary_page_offset(), None);
+            chunk.set_dictionary_page_offset(Some(0));
         }
-        m.row_groups = row_groups.into();
+        m.set_row_groups(row_groups.into());
     });
     assert_rows(&ours(&zero).unwrap(), &batch, "dictionary page offset 0");
 
     let dictionary = arrow_rs_file(&batch, plain_props().build());
     let left_out = edit_footer(&dictionary, |m| {
-        let mut row_groups = m.row_groups.to_vec();
-        for chunk in &mut row_groups[0].columns {
-            let at = chunk.dictionary_page_offset.take().unwrap();
-            assert!(at > 0 && at < chunk.data_page_offset);
-            chunk.data_page_offset = at;
+        let mut row_groups = m.row_groups().to_vec();
+        for col in 0..row_groups[0].num_columns() {
+            let chunk = row_groups[0].column_mut(col);
+            let at = chunk.dictionary_page_offset().unwrap();
+            assert!(at > 0 && at < chunk.data_page_offset());
+            chunk.set_dictionary_page_offset(None);
+            chunk.set_data_page_offset(at);
         }
-        m.row_groups = row_groups.into();
+        m.set_row_groups(row_groups.into());
     });
     assert_rows(
         &ours(&left_out).unwrap(),
@@ -202,16 +205,20 @@ fn old_parquet_mr_chunk_sizes_leave_out_the_dictionary_header() {
     let file = arrow_rs_file(&batch, plain_props().build());
     let short = |created_by: &str| {
         edit_footer(&file, |m| {
-            let mut row_groups = m.row_groups.to_vec();
-            for chunk in &mut row_groups[0].columns {
-                let at = chunk.dictionary_page_offset.take().unwrap();
+            let mut row_groups = m.row_groups().to_vec();
+            for col in 0..row_groups[0].num_columns() {
+                let chunk = row_groups[0].column_mut(col);
+                let at = chunk.dictionary_page_offset().unwrap();
                 let (header_len, _, code) = page_at(&file, at as usize);
                 assert_eq!(code, 2, "a dictionary page");
-                chunk.data_page_offset = at;
-                chunk.total_compressed_size -= header_len as i64;
+                chunk.set_dictionary_page_offset(None);
+                chunk.set_data_page_offset(at);
+                let new_size = chunk.total_compressed_size() - header_len as i64;
+                chunk.set_total_compressed_size(new_size);
             }
-            m.row_groups = row_groups.into();
-            m.file_metadata.created_by = Some(created_by.to_string());
+            m.set_row_groups(row_groups.into());
+            m.file_metadata_mut()
+                .set_created_by(Some(created_by.to_string()));
         })
     };
     for created_by in [
@@ -274,13 +281,13 @@ fn pages_of_unknown_types_and_index_pages_are_skipped() {
         .build();
     let file = arrow_rs_file(&batch, props);
     let (start, metadata) = footer(&file);
-    let chunk = &metadata.row_groups[0].columns[0];
-    let first = chunk.data_page_offset as usize;
+    let chunk = metadata.row_groups()[0].column(0);
+    let first = chunk.data_page_offset() as usize;
     let (header_len, body_len, code) = page_at(&file, first);
     assert_eq!(code, 0);
     let after_first = first + header_len + body_len;
     assert!(
-        after_first < first + chunk.total_compressed_size as usize,
+        after_first < first + chunk.total_compressed_size() as usize,
         "one page"
     );
 
@@ -297,9 +304,12 @@ fn pages_of_unknown_types_and_index_pages_are_skipped() {
         data.extend_from_slice(&inserted);
         data.extend_from_slice(&file[after_first..start]);
         let mut edited = metadata.clone();
-        let mut row_groups = edited.row_groups.to_vec();
-        row_groups[0].columns[0].total_compressed_size += inserted.len() as i64;
-        edited.row_groups = row_groups.into();
+        let mut row_groups = edited.row_groups().to_vec();
+        let new_size = row_groups[0].column(0).total_compressed_size() + inserted.len() as i64;
+        row_groups[0]
+            .column_mut(0)
+            .set_total_compressed_size(new_size);
+        edited.set_row_groups(row_groups.into());
         let edited = with_footer(&data, &edited);
         assert_rows(&ours(&edited).unwrap(), &batch, "skipped pages");
         match theirs(&edited) {
@@ -324,7 +334,7 @@ fn dictionary_and_plain_pages_in_one_chunk() {
         .build();
     let file = arrow_rs_file(&batch, props);
     let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let chunk = &metadata.parquet_metadata().row_groups[0].columns[0];
+    let chunk = metadata.parquet_metadata().row_groups()[0].column(0);
     let encodings: Vec<String> = chunk.encodings().map(|e| e.to_string()).collect();
     assert!(
         encodings.iter().any(|e| e == "PLAIN") && encodings.iter().any(|e| e == "RLE_DICTIONARY"),
@@ -362,10 +372,10 @@ fn v2_pages_stored_uncompressed_in_a_compressed_chunk() {
         .build();
     let file = arrow_rs_file(&batch, props);
     let (_, metadata) = footer(&file);
-    let chunk = &metadata.row_groups[0].columns[0];
+    let chunk = metadata.row_groups()[0].column(0);
     let (mut at, end) = (
-        chunk.data_page_offset as usize,
-        (chunk.data_page_offset + chunk.total_compressed_size) as usize,
+        chunk.data_page_offset() as usize,
+        (chunk.data_page_offset() + chunk.total_compressed_size()) as usize,
     );
     let mut flags = Vec::new();
     while at < end {
@@ -401,10 +411,10 @@ fn v2_pages_of_old_parquet_cpp_are_compressed_whatever_they_say() {
     let file = arrow_rs_file(&batch, props);
     let (start, metadata) = footer(&file);
     let mut data = file[..start].to_vec();
-    let chunk = &metadata.row_groups[0].columns[0];
+    let chunk = metadata.row_groups()[0].column(0);
     let (mut at, end) = (
-        chunk.data_page_offset as usize,
-        (chunk.data_page_offset + chunk.total_compressed_size) as usize,
+        chunk.data_page_offset() as usize,
+        (chunk.data_page_offset() + chunk.total_compressed_size()) as usize,
     );
     let mut flipped = 0;
     while at < end {
@@ -451,7 +461,8 @@ fn v2_pages_of_old_parquet_cpp_are_compressed_whatever_they_say() {
     let flipped = with_footer(&data, &metadata);
     let by = |created_by: &str| {
         edit_footer(&flipped, |m| {
-            m.file_metadata.created_by = Some(created_by.to_string());
+            m.file_metadata_mut()
+                .set_created_by(Some(created_by.to_string()));
         })
     };
     let old = by("parquet-cpp version 1.5.1-SNAPSHOT");

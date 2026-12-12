@@ -83,7 +83,7 @@ fn read_groups(file: &[u8]) -> Vec<Group> {
             .with_skip_size_statistics(true),
     )
     .expect("footer");
-    let schema = &meta.file_metadata.schema_descr;
+    let schema = meta.file_metadata().schema_descr();
     let mut groups = vec![
         Group {
             name: "dictionary pages",
@@ -99,14 +99,14 @@ fn read_groups(file: &[u8]) -> Vec<Group> {
         },
     ];
 
-    for rg in meta.row_groups.iter() {
-        for (i, chunk) in rg.columns.iter().enumerate() {
-            if chunk.compression != CompressionCodec::SNAPPY {
+    for rg in meta.row_groups() {
+        for (i, chunk) in rg.columns().enumerate() {
+            if chunk.compression() != CompressionCodec::SNAPPY {
                 continue;
             }
             let strings = schema.column(i).physical_type() == PhysicalType::BYTE_ARRAY;
             let mut pos = chunk.start_offset() as usize;
-            let end = pos + chunk.total_compressed_size as usize;
+            let end = pos + chunk.total_compressed_size() as usize;
             while pos < end {
                 let (header, header_len) =
                     decode_page_header(&file[pos..end], &PageHeaderOptions::new()).expect("header");

@@ -717,9 +717,9 @@ fn build_fixture(rows: usize, extra_payloads: bool) -> Fixture {
 
     // Verify expected encodings on row group 0 so benchmarks never silently
     // test a fallback encoding.
-    let rg0 = &written_meta.row_groups[0];
+    let rg0 = written_meta.row_group(0);
     let has_encoding =
-        |leaf: usize, expected: Encoding| rg0.columns[leaf].encodings.is_set(expected);
+        |leaf: usize, expected: Encoding| rg0.column(leaf).encodings_mask().is_set(expected);
     assert!(
         has_encoding(3, Encoding::RLE_DICTIONARY),
         "dict_str was not written with RLE_DICTIONARY"
@@ -735,7 +735,7 @@ fn build_fixture(rows: usize, extra_payloads: bool) -> Fixture {
 
     assert!(has_encoding(6, Encoding::PLAIN) && !has_encoding(6, Encoding::RLE_DICTIONARY));
     if extra_payloads {
-        let first_extra_leaf = rg0.columns.len() - EXTRA_PAYLOADS.len();
+        let first_extra_leaf = rg0.num_columns() - EXTRA_PAYLOADS.len();
         for (i, (name, encoding)) in EXTRA_PAYLOADS.into_iter().enumerate() {
             let leaf = first_extra_leaf + i;
             assert!(
@@ -949,7 +949,7 @@ fn encoding_cases(rows: usize) -> Vec<EncodingCase> {
 fn run_best_of(reps: usize) {
     let rows = bench_rows();
     let fixture = build_fixture(rows, false);
-    let num_rgs = fixture.par1_meta.parquet_metadata().row_groups.len();
+    let num_rgs = fixture.par1_meta.parquet_metadata().num_row_groups();
     println!(
         "# pruning bench rows={rows} rgs={num_rgs} page_rows={PAGE_ROW_LIMIT} compression={} file_bytes={} meta_bytes={} meta_rounds={} reps={reps}",
         fixture.compression_name,

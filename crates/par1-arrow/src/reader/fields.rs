@@ -323,13 +323,12 @@ impl PreparedMetadata {
         let native = if use_embedded_arrow_schema {
             let embedded = native
                 .parquet_metadata()
-                .file_metadata
-                .key_value_metadata
-                .as_deref()
+                .file_metadata()
+                .key_value_metadata()
                 .unwrap_or_default()
                 .iter()
-                .rfind(|kv| kv.key == ARROW_SCHEMA_META_KEY && kv.value.is_some())
-                .and_then(|kv| kv.value.as_deref())
+                .rfind(|kv| kv.key() == ARROW_SCHEMA_META_KEY && kv.value().is_some())
+                .and_then(par1_format::metadata::KeyValue::value)
                 .and_then(|value| decode_arrow_schema(value).ok());
             match embedded.and_then(|schema| schema_hint(&schema).ok()) {
                 Some(hint) => native.with_schema_hint(&hint)?,

@@ -183,7 +183,7 @@ fn compare_chunk(n: &ColumnChunkMetaData, d: &pqm::ColumnChunkMetaData, leaf: &C
     assert_eq!(d.column_type() as i32, i32::from(t));
     assert_eq!(d.column_path().parts(), leaf.path().parts());
     compare_chunk_fields(n, d);
-    match (n.statistics.as_ref(), d.statistics()) {
+    match (n.statistics(), d.statistics()) {
         (Some(n), Some(d)) => compare_statistics(n, d, t),
         (None, None) => {}
         (n, d) => panic!("{n:?} != {d:?}"),
@@ -224,15 +224,15 @@ fn compare_with_parquet(file: &[u8]) -> (usize, usize) {
     let (mut column_indexes, mut offset_indexes) = (0, 0);
     let page_index = theirs.page_index();
     for (rg, (n, d)) in ours.row_groups.iter().zip(theirs.row_groups()).enumerate() {
-        assert_eq!(n.num_rows, d.num_rows());
-        assert_eq!(n.total_byte_size, d.total_byte_size());
+        assert_eq!(n.num_rows(), d.num_rows());
+        assert_eq!(n.total_byte_size(), d.total_byte_size());
         assert_eq!(n.compressed_size(), d.compressed_size());
-        assert_eq!(n.file_offset, d.file_offset());
-        assert_eq!(n.ordinal.map(i32::from), d.ordinal());
+        assert_eq!(n.file_offset(), d.file_offset());
+        assert_eq!(n.ordinal().map(i32::from), d.ordinal());
         assert_eq!(
-            n.sorting_columns.as_ref().map(|s| s
+            n.sorting_columns().map(|s| s
                 .iter()
-                .map(|c| (c.column_idx, c.descending, c.nulls_first))
+                .map(|c| (c.column_idx(), c.descending(), c.nulls_first()))
                 .collect::<Vec<_>>()),
             d.sorting_columns().map(|s| s
                 .iter()
@@ -240,7 +240,7 @@ fn compare_with_parquet(file: &[u8]) -> (usize, usize) {
                 .collect())
         );
         assert_eq!(n.num_columns(), d.num_columns());
-        for (col, (nc, dc)) in n.columns.iter().zip(d.columns()).enumerate() {
+        for (col, (nc, dc)) in n.columns().zip(d.columns()).enumerate() {
             compare_chunk(nc, dc, ours.file_metadata.schema_descr.column(col));
 
             let ci = ours.column_index(rg, col);

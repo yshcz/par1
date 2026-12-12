@@ -1,4 +1,4 @@
-//! Tests of `par1_format::file::FileFramer` against `parquet`'s
+//! Tests of `par1_writer::file::FileFramer` against `parquet`'s
 //! `SerializedFileWriter`, and of files whose page headers come from
 //! `par1_format::page_header`.
 //!
@@ -116,11 +116,7 @@ fn native_kv(kv: &KeyValue) -> native::KeyValue {
 }
 
 fn native_sorting_column(c: &SortingColumn) -> native::SortingColumn {
-    native::SortingColumn {
-        column_idx: c.column_idx,
-        descending: c.descending,
-        nulls_first: c.nulls_first,
-    }
+    native::SortingColumn::new(c.column_idx, c.descending, c.nulls_first)
 }
 
 fn native_encoding(e: pq::Encoding) -> Encoding {
@@ -167,18 +163,18 @@ fn native_histogram(h: &parquet::file::metadata::LevelHistogram) -> LevelHistogr
 
 fn native_chunk(m: &parquet::file::metadata::ColumnChunkMetaData) -> ColumnChunkMetaData {
     let mut chunk = ColumnChunkMetaData::default();
-    chunk.file_path = m.file_path().map(str::to_string);
-    chunk.file_offset = m.file_offset();
-    chunk.compression = native_compression(m.compression());
-    chunk.encodings = EncodingMask::try_new(m.encodings_mask().as_i32()).unwrap();
-    chunk.num_values = m.num_values();
-    chunk.total_uncompressed_size = m.uncompressed_size();
-    chunk.total_compressed_size = m.compressed_size();
-    chunk.data_page_offset = m.data_page_offset();
-    chunk.index_page_offset = m.index_page_offset();
-    chunk.dictionary_page_offset = m.dictionary_page_offset();
-    chunk.statistics = m.statistics().map(native_statistics);
-    chunk.encoding_stats = m.page_encoding_stats().map(|stats| {
+    chunk.set_file_path(m.file_path().map(str::to_owned));
+    chunk.set_file_offset(m.file_offset());
+    chunk.set_compression(native_compression(m.compression()));
+    chunk.set_encodings(EncodingMask::try_new(m.encodings_mask().as_i32()).unwrap());
+    chunk.set_num_values(m.num_values());
+    chunk.set_total_uncompressed_size(m.uncompressed_size());
+    chunk.set_total_compressed_size(m.compressed_size());
+    chunk.set_data_page_offset(m.data_page_offset());
+    chunk.set_index_page_offset(m.index_page_offset());
+    chunk.set_dictionary_page_offset(m.dictionary_page_offset());
+    chunk.set_statistics(m.statistics().map(native_statistics));
+    chunk.set_encoding_stats(m.page_encoding_stats().map(|stats| {
         stats
             .iter()
             .map(|s| {
@@ -189,29 +185,29 @@ fn native_chunk(m: &parquet::file::metadata::ColumnChunkMetaData) -> ColumnChunk
                 )
             })
             .collect()
-    });
-    chunk.bloom_filter_offset = m.bloom_filter_offset();
-    chunk.bloom_filter_length = m.bloom_filter_length();
-    chunk.unencoded_byte_array_data_bytes = m.unencoded_byte_array_data_bytes();
-    chunk.repetition_level_histogram = m.repetition_level_histogram().map(native_histogram);
-    chunk.definition_level_histogram = m.definition_level_histogram().map(native_histogram);
-    chunk.offset_index_offset = m.offset_index_offset();
-    chunk.offset_index_length = m.offset_index_length();
-    chunk.column_index_offset = m.column_index_offset();
-    chunk.column_index_length = m.column_index_length();
+    }));
+    chunk.set_bloom_filter_offset(m.bloom_filter_offset());
+    chunk.set_bloom_filter_length(m.bloom_filter_length());
+    chunk.set_unencoded_byte_array_data_bytes(m.unencoded_byte_array_data_bytes());
+    chunk.set_repetition_level_histogram(m.repetition_level_histogram().map(native_histogram));
+    chunk.set_definition_level_histogram(m.definition_level_histogram().map(native_histogram));
+    chunk.set_offset_index_offset(m.offset_index_offset());
+    chunk.set_offset_index_length(m.offset_index_length());
+    chunk.set_column_index_offset(m.column_index_offset());
+    chunk.set_column_index_length(m.column_index_length());
     chunk
 }
 
 fn native_row_group(rg: &parquet::file::metadata::RowGroupMetaData) -> RowGroupMetaData {
-    let mut row_group = RowGroupMetaData::default();
-    row_group.columns = rg.columns().iter().map(native_chunk).collect();
-    row_group.total_byte_size = rg.total_byte_size();
-    row_group.num_rows = rg.num_rows();
-    row_group.sorting_columns = rg
-        .sorting_columns()
-        .map(|c| c.iter().map(native_sorting_column).collect());
-    row_group.file_offset = rg.file_offset();
-    row_group.ordinal = rg.ordinal().and_then(|o| i16::try_from(o).ok());
+    let mut row_group = RowGroupMetaData::from_columns(rg.columns().iter().map(native_chunk));
+    row_group.set_total_byte_size(rg.total_byte_size());
+    row_group.set_num_rows(rg.num_rows());
+    row_group.set_sorting_columns(
+        rg.sorting_columns()
+            .map(|c| c.iter().map(native_sorting_column).collect()),
+    );
+    row_group.set_file_offset(rg.file_offset());
+    row_group.set_ordinal(rg.ordinal().and_then(|o| i16::try_from(o).ok()));
     row_group
 }
 
@@ -263,20 +259,15 @@ fn native_column_index(index: &ColumnIndexMetaData, physical_type: Type) -> Colu
 }
 
 fn native_offset_index(index: &OffsetIndexMetaData) -> OffsetIndex {
-    let mut native = OffsetIndex::default();
-    native.page_locations = index
+    let page_locations = index
         .page_locations()
         .iter()
-        .map(|l| {
-            let mut location = PageLocation::default();
-            location.offset = l.offset;
-            location.compressed_page_size = l.compressed_page_size;
-            location.first_row_index = l.first_row_index;
-            location
-        })
+        .map(|l| PageLocation::new(l.offset, l.compressed_page_size, l.first_row_index))
         .collect();
-    native.unencoded_byte_array_data_bytes = index.unencoded_byte_array_data_bytes().cloned();
-    native
+    OffsetIndex::new(
+        page_locations,
+        index.unencoded_byte_array_data_bytes().cloned(),
+    )
 }
 
 fn native_bloom_filter(filter: &Sbbf) -> NativeSbbf {
@@ -431,12 +422,12 @@ fn split<'a>(bytes: &'a [u8], close: &ColumnCloseResult) -> Vec<&'a [u8]> {
     let metadata = &close.metadata;
     let mut cuts = vec![0];
 
-    if metadata.dictionary_page_offset.is_some() {
-        cuts.push(metadata.data_page_offset as usize);
+    if metadata.dictionary_page_offset().is_some() {
+        cuts.push(metadata.data_page_offset() as usize);
     }
 
     if let Some(index) = &close.offset_index {
-        cuts.extend(index.page_locations.iter().map(|l| l.offset as usize));
+        cuts.extend(index.page_locations().iter().map(|l| l.offset() as usize));
     }
 
     cuts.push(bytes.len());
@@ -528,16 +519,16 @@ fn parse_metadata(file: &Bytes) -> ParquetMetaData {
 fn native_locations(row_groups: &[RowGroupMetaData]) -> Vec<[Option<i64>; 7]> {
     row_groups
         .iter()
-        .flat_map(|rg| &rg.columns)
+        .flat_map(|rg| rg.columns())
         .map(|c| {
             [
-                Some(c.data_page_offset),
-                c.dictionary_page_offset,
-                c.bloom_filter_offset,
-                c.column_index_offset,
-                c.column_index_length.map(i64::from),
-                c.offset_index_offset,
-                c.offset_index_length.map(i64::from),
+                Some(c.data_page_offset()),
+                c.dictionary_page_offset(),
+                c.bloom_filter_offset(),
+                c.column_index_offset(),
+                c.column_index_length().map(i64::from),
+                c.offset_index_offset(),
+                c.offset_index_length().map(i64::from),
             ]
         })
         .collect()
@@ -558,43 +549,45 @@ fn check_returned(
         .map(native_row_group)
         .collect();
     assert_eq!(
-        *returned.row_groups, *row_groups,
+        returned.row_groups(),
+        row_groups.as_slice(),
         "returned row groups differ"
     );
 
-    let fm = &returned.file_metadata;
+    let fm = returned.file_metadata();
     let ofm = reference.file_metadata();
-    assert_eq!(fm.version, ofm.version());
-    assert_eq!(fm.num_rows, ofm.num_rows());
-    assert_eq!(fm.created_by.as_deref(), ofm.created_by());
+    assert_eq!(fm.version(), ofm.version());
+    assert_eq!(fm.num_rows(), ofm.num_rows());
+    assert_eq!(fm.created_by(), ofm.created_by());
     assert_eq!(
-        fm.key_value_metadata,
+        fm.key_value_metadata(),
         ofm.key_value_metadata()
-            .map(|kv| kv.iter().map(native_kv).collect())
+            .map(|kv| kv.iter().map(native_kv).collect::<Vec<_>>())
+            .as_deref()
     );
     assert_eq!(
-        format!("{:?}", fm.column_orders),
+        format!("{:?}", fm.column_orders()),
         format!("{:?}", ofm.column_orders())
     );
-    assert_eq!(&fm.schema_descr, descr);
+    assert_eq!(fm.schema_descr_ptr(), descr);
 
     let page_index = reference.page_index();
     let has = |f: fn(&dyn parquet::file::metadata::page_index::PageIndexProvider) -> bool| {
         page_index.is_some_and(|p| f(p.as_ref()))
     };
     assert_eq!(
-        returned.column_index.is_some(),
+        returned.column_indexes().is_some(),
         has(|p| p.has_column_indexes())
     );
     assert_eq!(
-        returned.offset_index.is_some(),
+        returned.offset_indexes().is_some(),
         has(|p| p.has_offset_indexes())
     );
 
     // The footer and the page indexes of the file are those of the returned
     // metadata.
     let mut footer = Vec::new();
-    encode_footer(&mut footer, fm, &returned.row_groups, write_path_in_schema).unwrap();
+    encode_footer(&mut footer, fm, returned.row_groups(), write_path_in_schema).unwrap();
     assert_eq!(&file[file.len() - footer.len()..], footer, "footer differs");
 
     let at = |offset: Option<i64>, length: Option<i32>| {
@@ -602,10 +595,13 @@ fn check_returned(
         &file[start..start + length.unwrap() as usize]
     };
 
-    for (rg, row_group) in returned.row_groups.iter().enumerate() {
-        for (c, chunk) in row_group.columns.iter().enumerate() {
+    for (rg, row_group) in returned.row_groups().iter().enumerate() {
+        for (c, chunk) in row_group.columns().enumerate() {
             let column_index = returned.column_index(rg, c);
-            assert_eq!(column_index.is_some(), chunk.column_index_offset.is_some());
+            assert_eq!(
+                column_index.is_some(),
+                chunk.column_index_offset().is_some()
+            );
             let reference_index = page_index.and_then(|p| p.column_index(rg, c));
             let physical_type = descr.column(c).physical_type();
             assert_eq!(
@@ -619,13 +615,16 @@ fn check_returned(
                 let mut bytes = Vec::new();
                 encode_column_index(&mut bytes, index).unwrap();
                 assert_eq!(
-                    at(chunk.column_index_offset, chunk.column_index_length),
+                    at(chunk.column_index_offset(), chunk.column_index_length()),
                     bytes
                 );
             }
 
             let offset_index = returned.offset_index(rg, c);
-            assert_eq!(offset_index.is_some(), chunk.offset_index_offset.is_some());
+            assert_eq!(
+                offset_index.is_some(),
+                chunk.offset_index_offset().is_some()
+            );
             let reference_index = page_index.and_then(|p| p.offset_index(rg, c));
             assert_eq!(
                 offset_index,
@@ -636,7 +635,7 @@ fn check_returned(
                 let mut bytes = Vec::new();
                 encode_offset_index(&mut bytes, index).unwrap();
                 assert_eq!(
-                    at(chunk.offset_index_offset, chunk.offset_index_length),
+                    at(chunk.offset_index_offset(), chunk.offset_index_length()),
                     bytes
                 );
             }
@@ -686,15 +685,16 @@ fn check(props: WriterProperties, row_groups: &[usize], late_kv: &[KeyValue]) ->
     let new_parsed = parse_metadata(&new_file);
     assert_eq!(old_parsed, new_parsed, "parsed metadata differs");
     assert_eq!(
-        native_locations(&new_metadata.row_groups),
+        native_locations(new_metadata.row_groups()),
         locations(&new_parsed)
     );
     assert_eq!(
-        new_metadata.file_metadata.key_value_metadata,
+        new_metadata.file_metadata().key_value_metadata(),
         new_parsed
             .file_metadata()
             .key_value_metadata()
-            .map(|kv| kv.iter().map(native_kv).collect())
+            .map(|kv| kv.iter().map(native_kv).collect::<Vec<_>>())
+            .as_deref()
     );
     assert_eq!(new_metadata.num_row_groups(), row_groups.len());
 
@@ -978,7 +978,7 @@ fn invalid_offsets_are_an_error() {
     writer.start_row_group().unwrap();
     let chunk = &chunks[0];
     let mut close = chunk.close.clone();
-    close.offset_index.as_mut().unwrap().page_locations[0].offset = 1_000;
+    close.offset_index.as_mut().unwrap().page_locations_mut()[0].set_offset(1_000);
     let err = writer
         .append_chunk(&[chunk.bytes.as_slice()], close)
         .unwrap_err();
@@ -986,7 +986,7 @@ fn invalid_offsets_are_an_error() {
     assert!(err.to_string().contains("outside of column chunk"), "{err}");
 
     let mut close = chunk.close.clone();
-    close.metadata.data_page_offset = -1;
+    close.metadata.set_data_page_offset(-1);
     assert!(
         writer
             .append_chunk(&[chunk.bytes.as_slice()], close)
@@ -1119,9 +1119,9 @@ fn failed_finish_leaves_the_row_groups() {
         }
 
         let before = writer.flushed_row_groups().to_vec();
-        let columns = before.iter().flat_map(|rg| &rg.columns);
-        assert!(columns.clone().all(|c| c.column_index_offset.is_none()));
-        assert!(columns.clone().all(|c| c.offset_index_offset.is_none()));
+        let columns = before.iter().flat_map(|rg| rg.columns());
+        assert!(columns.clone().all(|c| c.column_index_offset().is_none()));
+        assert!(columns.clone().all(|c| c.offset_index_offset().is_none()));
         let limit = writer.bytes_written() as usize;
         writer.inner_mut().limit = limit;
 
@@ -1183,14 +1183,14 @@ impl HandChunk {
         encodings: &[Encoding],
     ) -> (Vec<u8>, ColumnCloseResult) {
         let len = self.bytes.len() as i64;
-        let mut metadata = ColumnChunkMetaData::default();
-        metadata.compression = CompressionCodec::UNCOMPRESSED;
-        metadata.encodings = EncodingMask::new_from_encodings(encodings.iter());
-        metadata.total_compressed_size = len;
-        metadata.total_uncompressed_size = len;
-        metadata.num_values = self.num_values;
-        metadata.data_page_offset = self.data_page_offset as i64;
-        metadata.dictionary_page_offset = self.dictionary.then_some(0);
+        let metadata = ColumnChunkMetaData::new()
+            .with_compression(CompressionCodec::UNCOMPRESSED)
+            .with_encodings(EncodingMask::new_from_encodings(encodings.iter()))
+            .with_total_compressed_size(len)
+            .with_total_uncompressed_size(len)
+            .with_num_values(self.num_values)
+            .with_data_page_offset(self.data_page_offset as i64)
+            .with_dictionary_page_offset(self.dictionary.then_some(0));
 
         let mut close =
             ColumnCloseResult::new(column, len as u64, self.num_values as u64, metadata);

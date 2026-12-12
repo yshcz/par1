@@ -255,7 +255,7 @@ fn every_leaf_type_round_trips_through_the_embedded_schema() {
             let ours =
                 parquet_to_arrow(&parquet, Some(&kv), &ArrowSchemaOptions::default()).unwrap();
             // IPC drops an empty timezone: the embedded schema as decoded.
-            let decoded = decode_arrow_schema(kv[0].value.as_deref().unwrap()).unwrap();
+            let decoded = decode_arrow_schema(kv[0].value().unwrap()).unwrap();
             assert_eq!(ours.schema().fields(), decoded.fields(), "{data_type}");
         }
     }
@@ -1589,7 +1589,7 @@ fn deep_schemas_are_errors_not_overflows() {
             // The embedded schema of the deepest Parquet schema decodes,
             // and applies.
             let kv = embedded(&requested);
-            let decoded = decode_arrow_schema(kv[0].value.as_deref().unwrap()).unwrap();
+            let decoded = decode_arrow_schema(kv[0].value().unwrap()).unwrap();
             assert_eq!(decoded.fields(), requested.fields());
             let hinted = parquet_to_arrow(&ok, Some(&kv), &ArrowSchemaOptions::default()).unwrap();
             assert_eq!(hinted.schema().fields(), requested.fields());
@@ -1602,7 +1602,7 @@ fn deep_schemas_are_errors_not_overflows() {
             deep = Field::new("s", DataType::Struct(Fields::from(vec![deep])), true);
         }
         let kv = embedded(&Schema::new(vec![deep]));
-        let error = decode_arrow_schema(kv[0].value.as_deref().unwrap()).unwrap_err();
+        let error = decode_arrow_schema(kv[0].value().unwrap()).unwrap_err();
         assert!(error.to_string().contains("not an IPC message"), "{error}");
         for depth in [MAX_NESTING_DEPTH + 1, 1000] {
             let error = parquet_to_arrow(
@@ -1869,7 +1869,7 @@ fn corrupt_embedded_schemas_are_ignored() {
     ]);
     let parquet = arrow_to_parquet_schema(&arrow, false, None).unwrap();
     let plain = our_levels(&convert(&parquet));
-    let value = embedded(&arrow).pop().unwrap().value.unwrap();
+    let value = embedded(&arrow).pop().unwrap().into_parts().1.unwrap();
     let bytes = super::embedded::base64_decode(&value).unwrap();
     let check = |bytes: &[u8]| {
         let kv = vec![KeyValue::new(
@@ -2531,7 +2531,7 @@ fn wide_embedded_schemas_decode() {
         )]),
         Schema::empty(),
     ] {
-        let value = embedded(&schema).pop().unwrap().value.unwrap();
+        let value = embedded(&schema).pop().unwrap().into_parts().1.unwrap();
         assert_eq!(decode_arrow_schema(&value).unwrap(), schema);
     }
 }

@@ -31,18 +31,21 @@ pub(super) struct ColdFilterKey {
 
 /// Returns whether a column chunk's data pages are dictionary-encoded.
 fn is_chunk_dictionary_encoded(chunk: &ColumnChunkMetaData) -> bool {
-    if let Some(stats) = &chunk.encoding_stats
+    if let Some(stats) = chunk.encoding_stats()
         && !stats.is_empty()
     {
         let mut has_dict_data = false;
         let mut has_non_dict_data = false;
         for stat in stats {
-            if stat.count <= 0 {
+            if stat.count() <= 0 {
                 continue;
             }
-            if matches!(stat.page_type, PageType::DATA_PAGE | PageType::DATA_PAGE_V2) {
+            if matches!(
+                stat.page_type(),
+                PageType::DATA_PAGE | PageType::DATA_PAGE_V2
+            ) {
                 if matches!(
-                    stat.encoding,
+                    stat.encoding(),
                     Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
                 ) {
                     has_dict_data = true;
@@ -55,9 +58,10 @@ fn is_chunk_dictionary_encoded(chunk: &ColumnChunkMetaData) -> bool {
             return has_dict_data && !has_non_dict_data;
         }
     }
-    chunk.dictionary_page_offset.is_some()
-        || chunk.encodings.is_set(Encoding::RLE_DICTIONARY)
-        || chunk.encodings.is_set(Encoding::PLAIN_DICTIONARY)
+    let encodings = chunk.encodings_mask();
+    chunk.dictionary_page_offset().is_some()
+        || encodings.is_set(Encoding::RLE_DICTIONARY)
+        || encodings.is_set(Encoding::PLAIN_DICTIONARY)
 }
 
 /// Computes cold-start static sort keys for every filter in `plan` against
@@ -69,15 +73,13 @@ pub(super) fn cold_filter_keys(
 ) -> Vec<ColdFilterKey> {
     let leaf_compressed = |leaf: usize| -> u64 {
         rg_meta
-            .columns
-            .get(leaf)
-            .and_then(|c| u64::try_from(c.total_compressed_size).ok())
+            .get_column(leaf)
+            .and_then(|c| u64::try_from(c.total_compressed_size()).ok())
             .unwrap_or(u64::MAX)
     };
     let single_col_tier = |leaf: usize| -> u8 {
         if rg_meta
-            .columns
-            .get(leaf)
+            .get_column(leaf)
             .is_some_and(is_chunk_dictionary_encoded)
         {
             1

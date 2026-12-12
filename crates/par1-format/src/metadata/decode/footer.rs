@@ -226,16 +226,60 @@ pub fn decode_file_metadata(buf: &[u8], options: &MetadataOptions) -> Result<Par
 /// [`decode_file_summary`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileSummary {
+    version: i32,
+    num_rows: i64,
+    num_row_groups: usize,
+    created_by: Option<String>,
+    key_value_metadata: Option<Vec<KeyValue>>,
+}
+
+impl FileSummary {
+    /// A file summary of these fields.
+    pub fn new(
+        version: i32,
+        num_rows: i64,
+        num_row_groups: usize,
+        created_by: Option<String>,
+        key_value_metadata: Option<Vec<KeyValue>>,
+    ) -> Self {
+        Self {
+            version,
+            num_rows,
+            num_row_groups,
+            created_by,
+            key_value_metadata,
+        }
+    }
+
     /// The format version.
-    pub version: i32,
+    #[inline]
+    pub fn version(&self) -> i32 {
+        self.version
+    }
+
     /// The number of rows of the file.
-    pub num_rows: i64,
+    #[inline]
+    pub fn num_rows(&self) -> i64 {
+        self.num_rows
+    }
+
     /// The number of row groups.
-    pub num_row_groups: usize,
+    #[inline]
+    pub fn num_row_groups(&self) -> usize {
+        self.num_row_groups
+    }
+
     /// The application that wrote the file.
-    pub created_by: Option<String>,
+    #[inline]
+    pub fn created_by(&self) -> Option<&str> {
+        self.created_by.as_deref()
+    }
+
     /// The key-value metadata.
-    pub key_value_metadata: Option<Vec<KeyValue>>,
+    #[inline]
+    pub fn key_value_metadata(&self) -> Option<&[KeyValue]> {
+        self.key_value_metadata.as_deref()
+    }
 }
 
 /// Decodes the fields of the Thrift `FileMetaData` that do not need the

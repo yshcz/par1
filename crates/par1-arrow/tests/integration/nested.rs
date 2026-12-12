@@ -606,8 +606,8 @@ fn delta_and_split_leaves_match_arrow_rs() {
         };
         let file = write_arrow_rs(&batch, &settings, &mut rng);
         let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-        for rg in metadata.parquet_metadata().row_groups.iter() {
-            for c in &rg.columns {
+        for rg in metadata.parquet_metadata().row_groups() {
+            for c in rg.columns() {
                 seen.extend(c.encodings().map(|e| e.to_string()));
             }
         }
@@ -1098,12 +1098,12 @@ fn v1_levels(levels: &[i16], max: i16, out: &mut Vec<u8>) {
 fn repaged(file: &Bytes, rng: &mut StdRng, max_levels: usize) -> (Bytes, usize) {
     let meta = ParquetReader::open_metadata(file, OpenOptions::default()).unwrap();
     let parquet = meta.parquet_metadata();
-    let schema = parquet.file_metadata.schema_descr.clone();
+    let schema = parquet.file_metadata().schema_descr();
     let mut out = b"PAR1".to_vec();
-    let mut row_groups = parquet.row_groups.to_vec();
+    let mut row_groups = parquet.row_groups().to_vec();
     let mut cut_mid_row = 0;
     for (g, rg) in row_groups.iter_mut().enumerate() {
-        for (c, chunk) in rg.columns.iter_mut().enumerate() {
+        for c in 0..rg.num_columns() {
             let descr = schema.column(c);
             let levels = chunk_levels(file, g, c);
             let (max_def, max_rep) = (descr.max_def_level(), descr.max_rep_level());
@@ -1158,22 +1158,23 @@ fn repaged(file: &Bytes, rng: &mut StdRng, max_levels: usize) -> (Bytes, usize) 
                 value += values;
             }
             let len = (out.len() - start) as i64;
-            chunk.compression = CompressionCodec::UNCOMPRESSED;
-            chunk.data_page_offset = start as i64;
-            chunk.dictionary_page_offset = None;
-            chunk.index_page_offset = None;
-            chunk.total_compressed_size = len;
-            chunk.total_uncompressed_size = len;
-            chunk.encoding_stats = None;
-            chunk.bloom_filter_offset = None;
-            chunk.bloom_filter_length = None;
-            chunk.offset_index_offset = None;
-            chunk.offset_index_length = None;
-            chunk.column_index_offset = None;
-            chunk.column_index_length = None;
+            let chunk = rg.column_mut(c);
+            chunk.set_compression(CompressionCodec::UNCOMPRESSED);
+            chunk.set_data_page_offset(start as i64);
+            chunk.set_dictionary_page_offset(None);
+            chunk.set_index_page_offset(None);
+            chunk.set_total_compressed_size(len);
+            chunk.set_total_uncompressed_size(len);
+            chunk.set_encoding_stats(None);
+            chunk.set_bloom_filter_offset(None);
+            chunk.set_bloom_filter_length(None);
+            chunk.set_offset_index_offset(None);
+            chunk.set_offset_index_length(None);
+            chunk.set_column_index_offset(None);
+            chunk.set_column_index_length(None);
         }
     }
-    encode_footer(&mut out, &parquet.file_metadata, &row_groups, true).unwrap();
+    encode_footer(&mut out, parquet.file_metadata(), &row_groups, true).unwrap();
     (Bytes::from(out), cut_mid_row)
 }
 
@@ -1254,13 +1255,13 @@ fn read_corrupt(file: Bytes, batch_size: usize, context: &dyn std::fmt::Debug) -
 fn chunk_ranges(file: &Bytes) -> Vec<std::ops::Range<usize>> {
     let meta = ParquetReader::open_metadata(file, OpenOptions::default()).unwrap();
     let mut out = Vec::new();
-    for rg in meta.parquet_metadata().row_groups.iter() {
-        for c in &rg.columns {
+    for rg in meta.parquet_metadata().row_groups() {
+        for c in rg.columns() {
             let start = c
-                .dictionary_page_offset
+                .dictionary_page_offset()
                 .filter(|&d| d > 0)
-                .unwrap_or(c.data_page_offset) as usize;
-            out.push(start..start + c.total_compressed_size as usize);
+                .unwrap_or_else(|| c.data_page_offset()) as usize;
+            out.push(start..start + c.total_compressed_size() as usize);
         }
     }
     out
@@ -1314,20 +1315,23 @@ fn corrupted_nested_chunks_fail_without_panics() {
 fn swapped(file: &Bytes, leaves: usize, leaf: usize) -> PreparedMetadata {
     let meta = ParquetReader::open_metadata(file, OpenOptions::default()).unwrap();
     let mut parquet = meta.parquet_metadata().as_ref().clone();
-    let mut groups = parquet.row_groups.to_vec();
+    let mut groups = parquet.row_groups().to_vec();
     for rg in &mut groups {
-        let (a, b) = (rg.columns[leaf].clone(), rg.columns[leaves + leaf].clone());
+        let (a, b) = (
+            rg.column(leaf).to_owned(),
+            rg.column(leaves + leaf).to_owned(),
+        );
         for (to, from) in [(leaf, b), (leaves + leaf, a)] {
-            let c = &mut rg.columns[to];
-            c.data_page_offset = from.data_page_offset;
-            c.dictionary_page_offset = from.dictionary_page_offset;
-            c.total_compressed_size = from.total_compressed_size;
-            c.total_uncompressed_size = from.total_uncompressed_size;
-            c.num_values = from.num_values;
-            c.statistics = None;
+            let c = rg.column_mut(to);
+            c.set_data_page_offset(from.data_page_offset());
+            c.set_dictionary_page_offset(from.dictionary_page_offset());
+            c.set_total_compressed_size(from.total_compressed_size());
+            c.set_total_uncompressed_size(from.total_uncompressed_size());
+            c.set_num_values(from.num_values());
+            c.set_statistics(None);
         }
     }
-    parquet.row_groups = groups.into();
+    parquet.set_row_groups(groups.into());
     PreparedMetadata::try_new(
         Arc::new(parquet),
         file.len() as u64,
@@ -1423,9 +1427,9 @@ fn row_counts_of_leaves_are_checked() {
     // Row group 0 claims fewer rows than its chunk holds, row group 1 more
     for (rows, offset) in [(39, None), (41, None), (39, Some(10)), (41, Some(39))] {
         let metadata = patched(&|p| {
-            let mut groups = p.row_groups.to_vec();
-            groups[0].num_rows = rows;
-            p.row_groups = groups.into();
+            let mut groups = p.row_groups().to_vec();
+            groups[0].set_num_rows(rows);
+            p.set_row_groups(groups.into());
         });
         let mut options = ReadOptions::new().with_batch_size(7);
         if let Some(offset) = offset {

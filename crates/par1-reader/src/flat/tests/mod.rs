@@ -60,22 +60,22 @@ pub(super) fn footer(file: &Bytes) -> ParquetMetaData {
 /// The chunks of column 0, one per row group, located through the footer.
 pub(super) fn chunks(file: &Bytes) -> Vec<TestChunk> {
     let meta = footer(file);
-    let column = Arc::clone(meta.file_metadata.schema_descr.column(0));
-    meta.row_groups
+    let column = Arc::clone(meta.file_metadata().schema_descr().column(0));
+    meta.row_groups()
         .iter()
         .map(|rg| {
             let c = rg.column(0);
             // The dictionary page offset is used only where it is plausible
-            let start = match c.dictionary_page_offset {
-                Some(d) if d > 0 && d < c.data_page_offset => d,
-                _ => c.data_page_offset,
+            let start = match c.dictionary_page_offset() {
+                Some(d) if d > 0 && d < c.data_page_offset() => d,
+                _ => c.data_page_offset(),
             } as usize;
-            let len = c.total_compressed_size as usize;
+            let len = c.total_compressed_size() as usize;
             TestChunk {
                 data: file.slice(start..start + len),
                 column: Arc::clone(&column),
                 meta: ChunkMeta::from_metadata(c, start as u64).unwrap(),
-                rows: rg.num_rows as usize,
+                rows: rg.num_rows() as usize,
             }
         })
         .collect()
@@ -83,7 +83,7 @@ pub(super) fn chunks(file: &Bytes) -> Vec<TestChunk> {
 
 /// Column 0 of `file` as the arrow-rs reader reads it, in one array.
 pub(super) fn reference(file: &Bytes) -> ArrayRef {
-    let rows = footer(file).file_metadata.num_rows as usize;
+    let rows = footer(file).file_metadata().num_rows() as usize;
     let mut reader = ParquetRecordBatchReaderBuilder::try_new(file.clone())
         .unwrap()
         .with_batch_size(rows.max(1))

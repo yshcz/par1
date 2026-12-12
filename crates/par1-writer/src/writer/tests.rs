@@ -135,16 +135,16 @@ fn sync_and_async_are_byte_identical_and_decouple_data_page_version() {
             assert!(!sink.aborted);
             assert_eq!(sink.flushes, 1);
             assert_eq!(sink.bytes, sync_bytes);
-            assert_eq!(async_meta.file_metadata.num_rows, 250);
-            assert_eq!(sync_meta.file_metadata.num_rows, 250);
+            assert_eq!(async_meta.file_metadata().num_rows(), 250);
+            assert_eq!(sync_meta.file_metadata().num_rows(), 250);
             assert_eq!(async_meta.num_row_groups(), 4);
 
             // Per parquet.thrift, FileMetaData.version is always 1.
-            assert_eq!(async_meta.file_metadata.version, 1);
+            assert_eq!(async_meta.file_metadata().version(), 1);
 
             // DataPageVersion::V2 does NOT silently switch fallback encoding away from PLAIN.
-            let id_col = &async_meta.row_groups[0].columns[0];
-            let stats = id_col.encoding_stats.as_ref().unwrap();
+            let id_col = async_meta.row_groups()[0].column(0);
+            let stats = id_col.encoding_stats().unwrap();
             let expected_page = match page_version {
                 DataPageVersion::V1 => PageType::DATA_PAGE,
                 DataPageVersion::V2 => PageType::DATA_PAGE_V2,
@@ -152,15 +152,15 @@ fn sync_and_async_are_byte_identical_and_decouple_data_page_version() {
             assert!(
                 stats
                     .iter()
-                    .any(|s| s.page_type == expected_page && s.encoding == Encoding::PLAIN),
+                    .any(|s| s.page_type() == expected_page && s.encoding() == Encoding::PLAIN),
                 "expected {expected_page:?} + PLAIN for id column, got {stats:?}"
             );
 
             // Explicitly configured DELTA_BINARY_PACKED on `score` is respected for both V1 and V2.
-            let score_col = &async_meta.row_groups[0].columns[1];
-            let score_stats = score_col.encoding_stats.as_ref().unwrap();
+            let score_col = async_meta.row_groups()[0].column(1);
+            let score_stats = score_col.encoding_stats().unwrap();
             assert!(score_stats.iter().any(|s| {
-                s.page_type == expected_page && s.encoding == Encoding::DELTA_BINARY_PACKED
+                s.page_type() == expected_page && s.encoding() == Encoding::DELTA_BINARY_PACKED
             }));
 
             // Verify readable by reference `parquet` crate.
@@ -281,7 +281,7 @@ fn mixing_buffered_rows_and_pre_encoded_chunks_requires_flush_row_group() {
     w.write_row_group(&mut chunks).unwrap();
     let meta = w.finish().unwrap();
     assert_eq!(meta.num_row_groups(), 2);
-    assert_eq!(meta.file_metadata.num_rows, 20);
+    assert_eq!(meta.file_metadata().num_rows(), 20);
 }
 
 #[test]
@@ -297,7 +297,7 @@ fn row_group_guard_drop_rolls_back_when_empty_and_fails_when_partial() {
     }
     w.write(&batch).unwrap();
     let meta = w.finish().unwrap();
-    assert_eq!(meta.file_metadata.num_rows, 8);
+    assert_eq!(meta.file_metadata().num_rows(), 8);
 
     // Sync: partial drop poisons writer.
     let mut w = ParquetWriter::try_new(Vec::new(), Arc::clone(&schema)).unwrap();
@@ -318,7 +318,7 @@ fn row_group_guard_drop_rolls_back_when_empty_and_fails_when_partial() {
     }
     block_ready(aw.write(&batch)).unwrap();
     let meta = block_ready(aw.finish()).unwrap();
-    assert_eq!(meta.file_metadata.num_rows, 8);
+    assert_eq!(meta.file_metadata().num_rows(), 8);
 
     let mut aw =
         AsyncParquetWriter::try_new(RecordingSink::default(), Arc::clone(&schema)).unwrap();

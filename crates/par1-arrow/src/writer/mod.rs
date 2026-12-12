@@ -674,15 +674,14 @@ mod tests {
             let (async_meta, async_bytes) = block_ready(async_w.finish_into_inner()).unwrap();
 
             assert_eq!(sync_bytes, async_bytes);
-            assert_eq!(sync_meta.file_metadata.num_rows, 3);
-            assert_eq!(async_meta.file_metadata.version, 1);
+            assert_eq!(sync_meta.file_metadata().num_rows(), 3);
+            assert_eq!(async_meta.file_metadata().version(), 1);
             let has_arrow_key = async_meta
-                .file_metadata
-                .key_value_metadata
-                .as_deref()
+                .file_metadata()
+                .key_value_metadata()
                 .unwrap_or_default()
                 .iter()
-                .any(|kv| kv.key == crate::schema::ARROW_SCHEMA_META_KEY);
+                .any(|kv| kv.key() == crate::schema::ARROW_SCHEMA_META_KEY);
             assert_eq!(has_arrow_key, embed);
         }
     }

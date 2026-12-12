@@ -417,7 +417,7 @@ fn embed_arrow_schema_impl(schema: &Schema, key_value_metadata: &mut Option<Vec<
     let metadata = key_value_metadata.get_or_insert_with(Vec::new);
     if let Some(i) = metadata
         .iter()
-        .position(|kv| kv.key == ARROW_SCHEMA_META_KEY)
+        .position(|kv| kv.key() == ARROW_SCHEMA_META_KEY)
     {
         metadata.remove(i);
     }
@@ -739,8 +739,12 @@ pub(crate) mod tests {
         let ours = encoded_arrow_schema(schema);
         let theirs = parquet_encoded(schema, None);
         assert_eq!(theirs.len(), 1);
-        assert_eq!(ours.key, theirs[0].key);
-        assert_eq!(ours.value, theirs[0].value, "embedded schema of {schema:?}");
+        assert_eq!(ours.key(), theirs[0].key.as_str());
+        assert_eq!(
+            ours.value(),
+            theirs[0].value.as_deref(),
+            "embedded schema of {schema:?}"
+        );
     }
 
     #[cfg(not(feature = "ipc"))]
@@ -1250,8 +1254,8 @@ pub(crate) mod tests {
             let theirs = parquet_encoded(&schema, existing);
             let ours: Vec<(String, Option<String>)> = ours
                 .unwrap_or_default()
-                .iter()
-                .map(|kv| (kv.key.clone(), kv.value.clone()))
+                .into_iter()
+                .map(KeyValue::into_parts)
                 .collect();
             let theirs: Vec<(String, Option<String>)> =
                 theirs.into_iter().map(|kv| (kv.key, kv.value)).collect();

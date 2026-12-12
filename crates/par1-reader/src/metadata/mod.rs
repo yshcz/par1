@@ -20,10 +20,9 @@ use bytes::Bytes;
 use par1_format::bloom_filter::{BITSET_MAX_LENGTH, BloomFilterHeader, Sbbf};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{
-    ColumnChunkMetaData, ColumnIndex, FOOTER_TAIL_LEN, FooterLocation, MetadataOptions,
-    OffsetIndex, PARQUET_MAGIC, PageLocation, ParquetMetaData, column_index_range,
-    decode_file_metadata, decode_leaf_column_index, decode_offset_index, locate_footer,
-    offset_index_range,
+    ColumnIndex, FOOTER_TAIL_LEN, FooterLocation, MetadataOptions, OffsetIndex, PARQUET_MAGIC,
+    ParquetMetaData, column_index_range, decode_file_metadata, decode_leaf_column_index,
+    decode_offset_index, locate_footer, offset_index_range,
 };
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor, Type};
 use par1_ir::schema::{self as ir, Field, Schema as IrSchema, TimeUnit};
@@ -461,10 +460,10 @@ impl PreparedMetadata {
         file_size: u64,
         options: SchemaOptions,
     ) -> Result<Self> {
-        let file = &parquet.file_metadata;
-        let key_values = file.key_value_metadata.as_deref();
+        let file = parquet.file_metadata();
+        let key_values = file.key_value_metadata();
         let mapping =
-            parquet_to_schema(&file.schema_descr, key_values, &ir_options(&options), None)?;
+            parquet_to_schema(file.schema_descr(), key_values, &ir_options(&options), None)?;
         Self::from_mapping(parquet, file_size, mapping, None, Arc::new(options))
     }
 
@@ -491,7 +490,7 @@ impl PreparedMetadata {
 
     /// The Parquet schema.
     pub fn parquet_schema(&self) -> &SchemaDescriptor {
-        &self.parquet.file_metadata.schema_descr
+        self.parquet.file_metadata().schema_descr()
     }
 
     /// The native schema of a read of every mapped column.
@@ -536,10 +535,10 @@ impl PreparedMetadata {
     /// Remaps the file with a native type hint, ignoring incompatible hints
     /// and retaining the footer, page indexes and mapping options.
     pub fn with_schema_hint(&self, hint: &IrSchema) -> Result<Self> {
-        let file = &self.parquet.file_metadata;
+        let file = self.parquet.file_metadata();
         self.remap(parquet_to_schema(
-            &file.schema_descr,
-            file.key_value_metadata.as_deref(),
+            file.schema_descr(),
+            file.key_value_metadata(),
             &ir_options(&self.schema_options),
             Some(hint),
         )?)
@@ -598,34 +597,23 @@ fn ir_options(options: &SchemaOptions) -> IrOptions {
 
 /// The heap bytes of `metadata`, about.
 fn parquet_metadata_heap_size(metadata: &ParquetMetaData) -> usize {
-    let file = &metadata.file_metadata;
-    let key_values = file.key_value_metadata.as_deref().unwrap_or_default();
-    let mut size = file.created_by.as_ref().map_or(0, String::len)
+    let file = metadata.file_metadata();
+    let key_values = file.key_value_metadata().unwrap_or_default();
+    let mut size = file.created_by().map_or(0, str::len)
         + key_values
             .iter()
-            .map(|kv| size_of_val(kv) + kv.key.len() + kv.value.as_ref().map_or(0, String::len))
+            .map(|kv| size_of_val(kv) + kv.key().len() + kv.value().map_or(0, str::len))
             .sum::<usize>()
-        + file
-            .column_orders
-            .as_ref()
-            .map_or(0, |orders| size_of_val(orders.as_slice()))
-        + schema_descriptor_heap_size(&file.schema_descr);
-    for row_group in metadata.row_groups.iter() {
-        size += size_of_val(row_group)
-            + row_group
-                .sorting_columns
-                .as_ref()
-                .map_or(0, |s| size_of_val(s.as_slice()));
-        size += row_group
-            .columns
-            .iter()
-            .map(column_chunk_heap_size)
-            .sum::<usize>();
+        + file.column_orders().map_or(0, size_of_val)
+        + schema_descriptor_heap_size(file.schema_descr());
+    for row_group in metadata.row_groups() {
+        size += size_of_val(row_group) + row_group.sorting_columns().map_or(0, size_of_val);
+        size += row_group.chunks_heap_size();
     }
-    if let Some(indexes) = &metadata.column_index {
+    if let Some(indexes) = metadata.column_indexes() {
         size += page_indexes_heap_size(indexes, column_index_heap_size);
     }
-    if let Some(indexes) = &metadata.offset_index {
+    if let Some(indexes) = metadata.offset_indexes() {
         size += page_indexes_heap_size(indexes, offset_index_heap_size);
     }
     size
@@ -642,24 +630,6 @@ fn page_indexes_heap_size<T>(
         }
     }
     size
-}
-
-fn column_chunk_heap_size(chunk: &ColumnChunkMetaData) -> usize {
-    let statistics = chunk.statistics.as_ref().map_or(0, |s| {
-        s.min_bytes().map_or(0, <[u8]>::len) + s.max_bytes().map_or(0, <[u8]>::len)
-    });
-    let histogram = |h: Option<&par1_format::metadata::LevelHistogram>| {
-        h.map_or(0, |h| h.len() * size_of::<i64>())
-    };
-    size_of_val(chunk)
-        + chunk.file_path.as_ref().map_or(0, String::len)
-        + statistics
-        + chunk
-            .encoding_stats
-            .as_ref()
-            .map_or(0, |s| size_of_val(s.as_slice()))
-        + histogram(chunk.repetition_level_histogram.as_ref())
-        + histogram(chunk.definition_level_histogram.as_ref())
 }
 
 /// The heap bytes of a schema descriptor: its tree and a descriptor with a
@@ -777,11 +747,10 @@ fn column_index_heap_size(index: &ColumnIndex) -> usize {
 /// The heap bytes of an offset index.
 fn offset_index_heap_size(index: &OffsetIndex) -> usize {
     size_of::<OffsetIndex>()
-        + index.page_locations.len() * size_of::<PageLocation>()
+        + size_of_val(index.page_locations())
         + index
-            .unencoded_byte_array_data_bytes
-            .as_ref()
-            .map_or(0, |b| b.len() * size_of::<i64>())
+            .unencoded_byte_array_data_bytes()
+            .map_or(0, size_of_val)
 }
 
 /// The shortest Parquet file: the leading magic, then the footer's length
@@ -1178,7 +1147,7 @@ impl Requester for MetadataDecoder {
 /// Checks that each `(row group, leaf column)` target exists in `metadata`.
 fn check_targets(metadata: &ParquetMetaData, targets: &[(usize, usize)]) -> Result<()> {
     let num_row_groups = metadata.num_row_groups();
-    let num_columns = metadata.file_metadata.schema_descr.columns().len();
+    let num_columns = metadata.file_metadata().schema_descr().columns().len();
     match targets
         .iter()
         .find(|&&(rg, col)| rg >= num_row_groups || col >= num_columns)
@@ -1319,13 +1288,13 @@ impl PageIndexLoader {
         all.dedup();
         let metadata = reader_metadata.parquet.as_ref();
         let file_size = reader_metadata.file_size;
-        let leaves = metadata.file_metadata.schema_descr.columns();
+        let leaves = metadata.file_metadata().schema_descr().columns();
         let mut entries = Vec::new();
         for column in all {
             let chunk = metadata
-                .row_groups
+                .row_groups()
                 .get(row_group)
-                .and_then(|rg| rg.columns.get(column));
+                .and_then(|rg| rg.get_column(column));
             let (Some(chunk), Some(leaf)) = (chunk, leaves.get(column)) else {
                 continue;
             };
@@ -1422,13 +1391,13 @@ impl PageIndexLoader {
     ) -> Self {
         let metadata = reader_metadata.parquet.as_ref();
         let file_size = reader_metadata.file_size;
-        let leaves = metadata.file_metadata.schema_descr.columns();
+        let leaves = metadata.file_metadata().schema_descr().columns();
         let mut entries = Vec::new();
         for (row_group, column) in targets {
             let chunk = metadata
-                .row_groups
+                .row_groups()
                 .get(row_group)
-                .and_then(|rg| rg.columns.get(column));
+                .and_then(|rg| rg.get_column(column));
             let (Some(chunk), Some(leaf)) = (chunk, leaves.get(column)) else {
                 continue;
             };
@@ -1673,22 +1642,22 @@ fn collect_sorted_offsets(metadata: &ParquetMetaData, file_size: u64) -> Vec<u64
             offsets.push(o);
         }
     };
-    for rg in metadata.row_groups.iter() {
-        for chunk in &rg.columns {
-            push(chunk.data_page_offset);
-            if let Some(o) = chunk.dictionary_page_offset {
+    for rg in metadata.row_groups() {
+        for chunk in rg.columns() {
+            push(chunk.data_page_offset());
+            if let Some(o) = chunk.dictionary_page_offset() {
                 push(o);
             }
-            if let Some(o) = chunk.index_page_offset {
+            if let Some(o) = chunk.index_page_offset() {
                 push(o);
             }
-            if let Some(o) = chunk.column_index_offset {
+            if let Some(o) = chunk.column_index_offset() {
                 push(o);
             }
-            if let Some(o) = chunk.offset_index_offset {
+            if let Some(o) = chunk.offset_index_offset() {
                 push(o);
             }
-            if let Some(o) = chunk.bloom_filter_offset {
+            if let Some(o) = chunk.bloom_filter_offset() {
                 push(o);
             }
         }
@@ -1745,8 +1714,8 @@ impl BloomFilterLoader {
         let mut awaiting = HashMap::new();
 
         for (row_group, column) in targets {
-            let chunk = &parquet.row_groups[row_group].columns[column];
-            let Some(raw_offset) = chunk.bloom_filter_offset else {
+            let chunk = parquet.row_group(row_group).column(column);
+            let Some(raw_offset) = chunk.bloom_filter_offset() else {
                 continue;
             };
             let Ok(offset) = u64::try_from(raw_offset) else {
@@ -1756,7 +1725,7 @@ impl BloomFilterLoader {
                 continue;
             }
 
-            let (request, state) = match chunk.bloom_filter_length {
+            let (request, state) = match chunk.bloom_filter_length() {
                 Some(raw_len) => {
                     let Ok(len) = u64::try_from(raw_len) else {
                         continue;

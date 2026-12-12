@@ -71,7 +71,7 @@ use crate::statistics::{statistics_from_parquet, statistics_to_parquet};
 
 /// Converts a key-value pair to `parquet`'s.
 pub fn key_value_to_parquet(kv: &KeyValue) -> pqm::KeyValue {
-    pqm::KeyValue::new(kv.key.clone(), kv.value.clone())
+    pqm::KeyValue::new(kv.key().to_owned(), kv.value().map(str::to_owned))
 }
 
 /// Converts a key-value pair from `parquet`'s.
@@ -82,27 +82,23 @@ pub fn key_value_from_parquet(kv: &pqm::KeyValue) -> KeyValue {
 /// Converts a sorting column to `parquet`'s.
 pub fn sorting_column_to_parquet(c: SortingColumn) -> pqm::SortingColumn {
     pqm::SortingColumn {
-        column_idx: c.column_idx,
-        descending: c.descending,
-        nulls_first: c.nulls_first,
+        column_idx: c.column_idx(),
+        descending: c.descending(),
+        nulls_first: c.nulls_first(),
     }
 }
 
 /// Converts a sorting column from `parquet`'s.
 pub fn sorting_column_from_parquet(c: &pqm::SortingColumn) -> SortingColumn {
-    SortingColumn {
-        column_idx: c.column_idx,
-        descending: c.descending,
-        nulls_first: c.nulls_first,
-    }
+    SortingColumn::new(c.column_idx, c.descending, c.nulls_first)
 }
 
 /// Converts the page count of a page type and encoding to `parquet`'s.
 pub fn page_encoding_stats_to_parquet(s: PageEncodingStats) -> pqm::PageEncodingStats {
     pqm::PageEncodingStats {
-        page_type: page_type_to_parquet(s.page_type),
-        encoding: encoding_to_parquet(s.encoding),
-        count: s.count,
+        page_type: page_type_to_parquet(s.page_type()),
+        encoding: encoding_to_parquet(s.encoding()),
+        count: s.count(),
     }
 }
 
@@ -136,40 +132,38 @@ pub fn column_chunk_to_parquet(
 ) -> Result<pqm::ColumnChunkMetaData> {
     let physical_type = physical_type_from_parquet(column.physical_type());
     let mut b = pqm::ColumnChunkMetaData::builder(Arc::clone(column))
-        .set_encodings_mask(encoding_mask_to_parquet(chunk.encodings))
-        .set_compression(compression_codec_to_parquet(chunk.compression))
-        .set_num_values(chunk.num_values)
-        .set_total_compressed_size(chunk.total_compressed_size)
-        .set_total_uncompressed_size(chunk.total_uncompressed_size)
-        .set_data_page_offset(chunk.data_page_offset)
-        .set_index_page_offset(chunk.index_page_offset)
-        .set_dictionary_page_offset(chunk.dictionary_page_offset)
-        .set_bloom_filter_offset(chunk.bloom_filter_offset)
-        .set_bloom_filter_length(chunk.bloom_filter_length)
-        .set_offset_index_offset(chunk.offset_index_offset)
-        .set_offset_index_length(chunk.offset_index_length)
-        .set_column_index_offset(chunk.column_index_offset)
-        .set_column_index_length(chunk.column_index_length)
-        .set_unencoded_byte_array_data_bytes(chunk.unencoded_byte_array_data_bytes)
+        .set_encodings_mask(encoding_mask_to_parquet(chunk.encodings_mask()))
+        .set_compression(compression_codec_to_parquet(chunk.compression()))
+        .set_num_values(chunk.num_values())
+        .set_total_compressed_size(chunk.total_compressed_size())
+        .set_total_uncompressed_size(chunk.total_uncompressed_size())
+        .set_data_page_offset(chunk.data_page_offset())
+        .set_index_page_offset(chunk.index_page_offset())
+        .set_dictionary_page_offset(chunk.dictionary_page_offset())
+        .set_bloom_filter_offset(chunk.bloom_filter_offset())
+        .set_bloom_filter_length(chunk.bloom_filter_length())
+        .set_offset_index_offset(chunk.offset_index_offset())
+        .set_offset_index_length(chunk.offset_index_length())
+        .set_column_index_offset(chunk.column_index_offset())
+        .set_column_index_length(chunk.column_index_length())
+        .set_unencoded_byte_array_data_bytes(chunk.unencoded_byte_array_data_bytes())
         .set_repetition_level_histogram(
             chunk
-                .repetition_level_histogram
-                .as_ref()
+                .repetition_level_histogram()
                 .map(level_histogram_to_parquet),
         )
         .set_definition_level_histogram(
             chunk
-                .definition_level_histogram
-                .as_ref()
+                .definition_level_histogram()
                 .map(level_histogram_to_parquet),
         );
-    if let Some(path) = &chunk.file_path {
-        b = b.set_file_path(path.clone());
+    if let Some(path) = chunk.file_path() {
+        b = b.set_file_path(path.to_owned());
     }
-    if let Some(stats) = &chunk.statistics {
+    if let Some(stats) = chunk.statistics() {
         b = b.set_statistics(statistics_to_parquet(stats, physical_type)?);
     }
-    if let Some(stats) = &chunk.encoding_stats {
+    if let Some(stats) = chunk.encoding_stats() {
         b = b.set_page_encoding_stats(
             stats
                 .iter()
@@ -186,34 +180,89 @@ pub fn column_chunk_to_parquet(
 /// [module](self)).
 pub fn column_chunk_from_parquet(chunk: &pqm::ColumnChunkMetaData) -> Result<ColumnChunkMetaData> {
     let mut native = ColumnChunkMetaData::default();
-    native.file_path = chunk.file_path().map(str::to_string);
-    native.file_offset = chunk.file_offset();
-    native.compression = compression_codec_from_parquet(chunk.compression());
-    native.encodings = encoding_mask_from_parquet(*chunk.encodings_mask());
-    native.num_values = chunk.num_values();
-    native.total_uncompressed_size = chunk.uncompressed_size();
-    native.total_compressed_size = chunk.compressed_size();
-    native.data_page_offset = chunk.data_page_offset();
-    native.index_page_offset = chunk.index_page_offset();
-    native.dictionary_page_offset = chunk.dictionary_page_offset();
-    native.statistics = chunk.statistics().map(statistics_from_parquet);
-    native.encoding_stats = chunk
-        .page_encoding_stats()
-        .map(|stats| stats.iter().map(page_encoding_stats_from_parquet).collect());
-    native.bloom_filter_offset = chunk.bloom_filter_offset();
-    native.bloom_filter_length = chunk.bloom_filter_length();
-    native.unencoded_byte_array_data_bytes = chunk.unencoded_byte_array_data_bytes();
-    native.repetition_level_histogram = chunk
-        .repetition_level_histogram()
-        .map(level_histogram_from_parquet);
-    native.definition_level_histogram = chunk
-        .definition_level_histogram()
-        .map(level_histogram_from_parquet);
-    native.offset_index_offset = chunk.offset_index_offset();
-    native.offset_index_length = chunk.offset_index_length();
-    native.column_index_offset = chunk.column_index_offset();
-    native.column_index_length = chunk.column_index_length();
+    native.set_file_path(chunk.file_path().map(str::to_string));
+    native.set_file_offset(chunk.file_offset());
+    native.set_compression(compression_codec_from_parquet(chunk.compression()));
+    native.set_encodings(encoding_mask_from_parquet(*chunk.encodings_mask()));
+    native.set_num_values(chunk.num_values());
+    native.set_total_uncompressed_size(chunk.uncompressed_size());
+    native.set_total_compressed_size(chunk.compressed_size());
+    native.set_data_page_offset(chunk.data_page_offset());
+    native.set_index_page_offset(chunk.index_page_offset());
+    native.set_dictionary_page_offset(chunk.dictionary_page_offset());
+    native.set_statistics(chunk.statistics().map(statistics_from_parquet));
+    native.set_encoding_stats(
+        chunk
+            .page_encoding_stats()
+            .map(|stats| stats.iter().map(page_encoding_stats_from_parquet).collect()),
+    );
+    native.set_bloom_filter_offset(chunk.bloom_filter_offset());
+    native.set_bloom_filter_length(chunk.bloom_filter_length());
+    native.set_unencoded_byte_array_data_bytes(chunk.unencoded_byte_array_data_bytes());
+    native.set_repetition_level_histogram(
+        chunk
+            .repetition_level_histogram()
+            .map(level_histogram_from_parquet),
+    );
+    native.set_definition_level_histogram(
+        chunk
+            .definition_level_histogram()
+            .map(level_histogram_from_parquet),
+    );
+    native.set_offset_index_offset(chunk.offset_index_offset());
+    native.set_offset_index_length(chunk.offset_index_length());
+    native.set_column_index_offset(chunk.column_index_offset());
+    native.set_column_index_length(chunk.column_index_length());
     Ok(native)
+}
+
+fn column_chunk_ref_to_parquet(
+    chunk: &ColumnChunkMetaData,
+    column: &pqt::ColumnDescPtr,
+) -> Result<pqm::ColumnChunkMetaData> {
+    let physical_type = physical_type_from_parquet(column.physical_type());
+    let mut b = pqm::ColumnChunkMetaData::builder(Arc::clone(column))
+        .set_encodings_mask(encoding_mask_to_parquet(chunk.encodings_mask()))
+        .set_compression(compression_codec_to_parquet(chunk.compression()))
+        .set_num_values(chunk.num_values())
+        .set_total_compressed_size(chunk.total_compressed_size())
+        .set_total_uncompressed_size(chunk.total_uncompressed_size())
+        .set_data_page_offset(chunk.data_page_offset())
+        .set_index_page_offset(chunk.index_page_offset())
+        .set_dictionary_page_offset(chunk.dictionary_page_offset())
+        .set_bloom_filter_offset(chunk.bloom_filter_offset())
+        .set_bloom_filter_length(chunk.bloom_filter_length())
+        .set_offset_index_offset(chunk.offset_index_offset())
+        .set_offset_index_length(chunk.offset_index_length())
+        .set_column_index_offset(chunk.column_index_offset())
+        .set_column_index_length(chunk.column_index_length())
+        .set_unencoded_byte_array_data_bytes(chunk.unencoded_byte_array_data_bytes())
+        .set_repetition_level_histogram(
+            chunk
+                .repetition_level_histogram()
+                .map(|h| pqm::LevelHistogram::from(h.values().to_vec())),
+        )
+        .set_definition_level_histogram(
+            chunk
+                .definition_level_histogram()
+                .map(|h| pqm::LevelHistogram::from(h.values().to_vec())),
+        );
+    if let Some(path) = chunk.file_path() {
+        b = b.set_file_path(path.to_owned());
+    }
+    if let Some(stats) = chunk.statistics() {
+        b = b.set_statistics(statistics_to_parquet(stats, physical_type)?);
+    }
+    if let Some(stats) = chunk.encoding_stats() {
+        b = b.set_page_encoding_stats(
+            stats
+                .iter()
+                .copied()
+                .map(page_encoding_stats_to_parquet)
+                .collect(),
+        );
+    }
+    b.build().map_err(error_from_parquet)
 }
 
 /// Converts a row group of a file of schema `schema` to `parquet`'s.
@@ -223,33 +272,31 @@ pub fn row_group_to_parquet(
     row_group: &RowGroupMetaData,
     schema: &pqt::SchemaDescPtr,
 ) -> Result<pqm::RowGroupMetaData> {
-    if row_group.columns.len() != schema.num_columns() {
+    if row_group.num_columns() != schema.num_columns() {
         return Err(ParquetError::General(format!(
             "Column length mismatch: {} != {}",
             schema.num_columns(),
-            row_group.columns.len()
+            row_group.num_columns()
         )));
     }
     let columns = row_group
-        .columns
-        .iter()
+        .columns()
         .zip(schema.columns())
-        .map(|(chunk, column)| column_chunk_to_parquet(chunk, column))
+        .map(|(chunk, column)| column_chunk_ref_to_parquet(chunk, column))
         .collect::<Result<Vec<_>>>()?;
     let mut b = pqm::RowGroupMetaData::builder(Arc::clone(schema))
         .set_column_metadata(columns)
-        .set_total_byte_size(row_group.total_byte_size)
-        .set_num_rows(row_group.num_rows)
+        .set_total_byte_size(row_group.total_byte_size())
+        .set_num_rows(row_group.num_rows())
         .set_sorting_columns(
             row_group
-                .sorting_columns
-                .as_ref()
+                .sorting_columns()
                 .map(|s| s.iter().copied().map(sorting_column_to_parquet).collect()),
         );
-    if let Some(ordinal) = row_group.ordinal {
+    if let Some(ordinal) = row_group.ordinal() {
         b = b.set_ordinal(i32::from(ordinal));
     }
-    if let Some(offset) = row_group.file_offset {
+    if let Some(offset) = row_group.file_offset() {
         b = b.set_file_offset(offset);
     }
     b.build().map_err(error_from_parquet)
@@ -258,48 +305,47 @@ pub fn row_group_to_parquet(
 /// Converts a row group from `parquet`'s (see [`column_chunk_from_parquet`]
 /// for what its chunks do not carry).
 pub fn row_group_from_parquet(row_group: &pqm::RowGroupMetaData) -> Result<RowGroupMetaData> {
-    let mut native = RowGroupMetaData::default();
-    native.columns = row_group
-        .columns()
-        .iter()
-        .map(column_chunk_from_parquet)
-        .collect::<Result<_>>()?;
-    native.total_byte_size = row_group.total_byte_size();
-    native.num_rows = row_group.num_rows();
-    native.sorting_columns = row_group
-        .sorting_columns()
-        .map(|s| s.iter().map(sorting_column_from_parquet).collect());
-    native.file_offset = row_group.file_offset();
-    native.ordinal = row_group.ordinal().and_then(|o| i16::try_from(o).ok());
+    let mut native = RowGroupMetaData::with_capacity(row_group.num_columns());
+    for chunk in row_group.columns() {
+        native.push_column(column_chunk_from_parquet(chunk)?);
+    }
+    native.set_total_byte_size(row_group.total_byte_size());
+    native.set_num_rows(row_group.num_rows());
+    native.set_sorting_columns(
+        row_group
+            .sorting_columns()
+            .map(|s| s.iter().map(sorting_column_from_parquet).collect()),
+    );
+    native.set_file_offset(row_group.file_offset());
+    native.set_ordinal(row_group.ordinal().and_then(|o| i16::try_from(o).ok()));
     Ok(native)
 }
 
 /// Converts the file-level fields to `parquet`'s, with `schema`, the
-/// `parquet` form of `file.schema_descr` (see
+/// `parquet` form of `file.schema_descr()` (see
 /// [`schema_descriptor_to_parquet`]), so that a caller converts the schema
 /// once.
 ///
-/// Fails if `schema` does not have as many leaves as `file.schema_descr`.
+/// Fails if `schema` does not have as many leaves as `file.schema_descr()`.
 pub fn file_metadata_to_parquet(
     file: &FileMetaData,
     schema: &pqt::SchemaDescPtr,
 ) -> Result<pqm::FileMetaData> {
-    if schema.num_columns() != file.schema_descr.num_columns() {
+    if schema.num_columns() != file.schema_descr().num_columns() {
         return Err(ParquetError::General(format!(
             "Schema of {} columns given for a file of {} columns",
             schema.num_columns(),
-            file.schema_descr.num_columns()
+            file.schema_descr().num_columns()
         )));
     }
     Ok(pqm::FileMetaData::new(
-        file.version,
-        file.num_rows,
-        file.created_by.clone(),
-        file.key_value_metadata
-            .as_ref()
+        file.version(),
+        file.num_rows(),
+        file.created_by().map(str::to_owned),
+        file.key_value_metadata()
             .map(|kv| kv.iter().map(key_value_to_parquet).collect()),
         Arc::clone(schema),
-        file.column_orders.as_ref().map(|orders| {
+        file.column_orders().map(|orders| {
             orders
                 .iter()
                 .copied()
@@ -335,7 +381,7 @@ pub fn file_metadata_from_parquet(file: &pqm::FileMetaData) -> Result<FileMetaDa
 /// none, as `ParquetMetaDataReader` gives for a file without one.
 pub fn parquet_metadata_to_parquet(metadata: &ParquetMetaData) -> Result<pqm::ParquetMetaData> {
     let schema = Arc::new(schema_descriptor_to_parquet(
-        &metadata.file_metadata.schema_descr,
+        metadata.file_metadata().schema_descr(),
     )?);
     parquet_metadata_to_parquet_with_schema(metadata, &schema)
 }
@@ -346,15 +392,15 @@ pub(crate) fn parquet_metadata_to_parquet_with_schema(
     metadata: &ParquetMetaData,
     schema: &pqt::SchemaDescPtr,
 ) -> Result<pqm::ParquetMetaData> {
-    let file = file_metadata_to_parquet(&metadata.file_metadata, schema)?;
+    let file = file_metadata_to_parquet(metadata.file_metadata(), schema)?;
     let row_groups = metadata
-        .row_groups
+        .row_groups()
         .iter()
         .map(|rg| row_group_to_parquet(rg, schema))
         .collect::<Result<Vec<_>>>()?;
     let page_index = page_index_to_parquet(
-        metadata.column_index.as_deref(),
-        metadata.offset_index.as_deref(),
+        metadata.column_indexes(),
+        metadata.offset_indexes(),
         schema,
         row_groups.len(),
     )?;
@@ -378,7 +424,7 @@ pub fn parquet_metadata_from_parquet(metadata: &pqm::ParquetMetaData) -> Result<
     let Some(page_index) = metadata.page_index() else {
         return Ok(out);
     };
-    let num_columns = out.file_metadata.schema_descr.num_columns();
+    let num_columns = out.file_metadata().schema_descr().num_columns();
     if page_index.has_column_indexes() {
         let indexes = per_chunk(metadata, |rg, col| {
             page_index
@@ -386,7 +432,7 @@ pub fn parquet_metadata_from_parquet(metadata: &pqm::ParquetMetaData) -> Result<
                 .map(column_index_from_parquet)
                 .transpose()
         })?;
-        out.column_index = PageIndexes::from_flat(num_columns, indexes).map(Arc::new);
+        out.set_column_indexes(PageIndexes::from_flat(num_columns, indexes).map(Arc::new));
     }
     if page_index.has_offset_indexes() {
         let indexes = per_chunk(metadata, |rg, col| {
@@ -394,7 +440,7 @@ pub fn parquet_metadata_from_parquet(metadata: &pqm::ParquetMetaData) -> Result<
                 .offset_index(rg, col)
                 .map(offset_index_from_parquet))
         })?;
-        out.offset_index = PageIndexes::from_flat(num_columns, indexes).map(Arc::new);
+        out.set_offset_indexes(PageIndexes::from_flat(num_columns, indexes).map(Arc::new));
     }
     Ok(out)
 }
@@ -497,34 +543,28 @@ fn build_column_index<'a>(
 pub fn offset_index_to_parquet(index: &OffsetIndex) -> OffsetIndexMetaData {
     OffsetIndexMetaData {
         page_locations: index
-            .page_locations
+            .page_locations()
             .iter()
             .map(|p| pqo::PageLocation {
-                offset: p.offset,
-                compressed_page_size: p.compressed_page_size,
-                first_row_index: p.first_row_index,
+                offset: p.offset(),
+                compressed_page_size: p.compressed_page_size(),
+                first_row_index: p.first_row_index(),
             })
             .collect(),
-        unencoded_byte_array_data_bytes: index.unencoded_byte_array_data_bytes.clone(),
+        unencoded_byte_array_data_bytes: index
+            .unencoded_byte_array_data_bytes()
+            .map(ToOwned::to_owned),
     }
 }
 
 /// Converts the offset index of a chunk from `parquet`'s.
 pub fn offset_index_from_parquet(index: &OffsetIndexMetaData) -> OffsetIndex {
-    let mut native = OffsetIndex::default();
-    native.page_locations = index
+    let locations = index
         .page_locations()
         .iter()
-        .map(|p| {
-            let mut location = PageLocation::default();
-            location.offset = p.offset;
-            location.compressed_page_size = p.compressed_page_size;
-            location.first_row_index = p.first_row_index;
-            location
-        })
+        .map(|p| PageLocation::new(p.offset, p.compressed_page_size, p.first_row_index))
         .collect();
-    native.unencoded_byte_array_data_bytes = index.unencoded_byte_array_data_bytes().cloned();
-    native
+    OffsetIndex::new(locations, index.unencoded_byte_array_data_bytes().cloned())
 }
 
 /// The [`PageIndex`] of a file of `num_row_groups` row groups and schema

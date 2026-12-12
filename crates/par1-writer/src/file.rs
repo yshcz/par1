@@ -331,7 +331,7 @@ impl FramerCore {
         }
 
         let src_offset = metadata.start_offset();
-        let src_length = metadata.total_compressed_size;
+        let src_length = metadata.total_compressed_size();
 
         if u64::try_from(src_length).ok() != Some(write_length) {
             return Err(ParquetError::General(format!(
@@ -363,7 +363,7 @@ impl FramerCore {
         open.rows = Some(close.rows_written);
         open.uncompressed_bytes = open
             .uncompressed_bytes
-            .wrapping_add(close.metadata.total_uncompressed_size);
+            .wrapping_add(close.metadata.total_uncompressed_size());
         open.columns.push(close.metadata);
         open.bloom_filters.push(close.bloom_filter);
         open.column_indexes.push(close.column_index);
@@ -395,15 +395,12 @@ impl FramerCore {
     /// writes `out` (call [`Self::advance_offset`] with `out.len() as u64`).
     pub fn close_row_group_into(&mut self, out: &mut Vec<u8>) -> Result<()> {
         let open = self.open.take().expect("checked by the caller");
-        let mut row_group = RowGroupMetaData::default();
-        row_group.columns = open.columns;
-        row_group.total_byte_size = open.uncompressed_bytes;
-        row_group.num_rows = to_i64(open.rows.unwrap_or(0))?;
-        row_group
-            .sorting_columns
-            .clone_from(&self.options.sorting_columns);
-        row_group.file_offset = Some(open.file_offset);
-        row_group.ordinal = open.ordinal;
+        let row_group = RowGroupMetaData::from_columns(open.columns)
+            .with_total_byte_size(open.uncompressed_bytes)
+            .with_num_rows(to_i64(open.rows.unwrap_or(0))?)
+            .with_sorting_columns(self.options.sorting_columns.clone())
+            .with_file_offset(Some(open.file_offset))
+            .with_ordinal(open.ordinal);
         self.bloom_filters.push(open.bloom_filters);
         self.column_indexes.extend(open.column_indexes);
         self.offset_indexes.extend(open.offset_indexes);
@@ -448,7 +445,7 @@ impl FramerCore {
         let num_rows = self
             .row_groups
             .iter()
-            .fold(0i64, |sum, rg| sum.wrapping_add(rg.num_rows));
+            .fold(0i64, |sum, rg| sum.wrapping_add(rg.num_rows()));
         let file_metadata = FileMetaData::new(
             self.options.writer_version,
             num_rows,
@@ -490,14 +487,16 @@ impl FramerCore {
         self.finished_row_groups = Some(Arc::clone(&row_groups));
         self.state = State::Finished;
 
-        let mut metadata = ParquetMetaData::new(pending.file_metadata, row_groups);
-        metadata.column_index =
-            PageIndexes::from_flat(pending.num_columns, pending.column_indexes).map(Arc::new);
-        metadata.offset_index = pending
-            .offset_indexes
-            .and_then(|v| PageIndexes::from_flat(pending.num_columns, v))
-            .map(Arc::new);
-        metadata
+        ParquetMetaData::new(pending.file_metadata, row_groups)
+            .with_column_indexes(
+                PageIndexes::from_flat(pending.num_columns, pending.column_indexes).map(Arc::new),
+            )
+            .with_offset_indexes(
+                pending
+                    .offset_indexes
+                    .and_then(|v| PageIndexes::from_flat(pending.num_columns, v))
+                    .map(Arc::new),
+            )
     }
 
     /// Clears recorded tail locations and marks the file as [`State::Failed`].
@@ -514,16 +513,8 @@ impl FramerCore {
     fn forget_tail_locations(&mut self) {
         let bloom_filters_at_end = self.options.bloom_filter_position == BloomFilterPosition::End;
 
-        for chunk in self.row_groups.iter_mut().flat_map(|rg| &mut rg.columns) {
-            chunk.column_index_offset = None;
-            chunk.column_index_length = None;
-            chunk.offset_index_offset = None;
-            chunk.offset_index_length = None;
-
-            if bloom_filters_at_end {
-                chunk.bloom_filter_offset = None;
-                chunk.bloom_filter_length = None;
-            }
+        for rg in &mut self.row_groups {
+            rg.clear_tail_locations(bloom_filters_at_end);
         }
     }
 
@@ -539,32 +530,33 @@ impl FramerCore {
     ) -> Result<()> {
         let origin = out.len();
 
-        for (chunk, index) in self
-            .row_groups
-            .iter_mut()
-            .flat_map(|rg| &mut rg.columns)
-            .zip(column_indexes)
-        {
-            if let Some(index) = index {
-                let start = out.len();
-                encode_column_index(out, index)?;
-                chunk.column_index_offset = Some(to_i64(base + (start - origin) as u64)?);
-                chunk.column_index_length = Some(index_length(out.len() - start)?);
+        let mut flat = 0usize;
+        for rg in &mut self.row_groups {
+            for col in 0..rg.num_columns() {
+                if let Some(index) = column_indexes.get(flat).and_then(Option::as_ref) {
+                    let start = out.len();
+                    encode_column_index(out, index)?;
+                    let chunk = rg.column_mut(col);
+                    chunk.set_column_index_offset(Some(to_i64(base + (start - origin) as u64)?));
+                    chunk.set_column_index_length(Some(index_length(out.len() - start)?));
+                }
+                flat += 1;
             }
         }
 
         if let Some(offset_indexes) = offset_indexes {
-            for (chunk, index) in self
-                .row_groups
-                .iter_mut()
-                .flat_map(|rg| &mut rg.columns)
-                .zip(offset_indexes)
-            {
-                if let Some(index) = index {
-                    let start = out.len();
-                    encode_offset_index(out, index)?;
-                    chunk.offset_index_offset = Some(to_i64(base + (start - origin) as u64)?);
-                    chunk.offset_index_length = Some(index_length(out.len() - start)?);
+            let mut flat = 0usize;
+            for rg in &mut self.row_groups {
+                for col in 0..rg.num_columns() {
+                    if let Some(index) = offset_indexes.get(flat).and_then(Option::as_ref) {
+                        let start = out.len();
+                        encode_offset_index(out, index)?;
+                        let chunk = rg.column_mut(col);
+                        chunk
+                            .set_offset_index_offset(Some(to_i64(base + (start - origin) as u64)?));
+                        chunk.set_offset_index_length(Some(index_length(out.len() - start)?));
+                    }
+                    flat += 1;
                 }
             }
         }
@@ -593,17 +585,18 @@ impl FramerCore {
         }
 
         let base = self.offset;
-        let columns = &mut self.row_groups[row_group].columns;
+        let rg = &mut self.row_groups[row_group];
 
-        for (chunk, filter) in columns.iter_mut().zip(filters.iter_mut()) {
+        for (col, filter) in filters.iter_mut().enumerate().take(rg.num_columns()) {
             if let Some(filter) = filter.take() {
                 let start = out.len();
                 filter.encode(out);
                 let length = i32::try_from(out.len() - start)
                     .map_err(|_| general("bloom filter larger than i32::MAX bytes"))?;
 
-                chunk.bloom_filter_offset = Some(to_i64(base + (start - origin) as u64)?);
-                chunk.bloom_filter_length = Some(length);
+                let chunk = rg.column_mut(col);
+                chunk.set_bloom_filter_offset(Some(to_i64(base + (start - origin) as u64)?));
+                chunk.set_bloom_filter_length(Some(length));
             }
         }
 
@@ -975,16 +968,16 @@ impl<W: Write> Gather<W> {
 /// keep, and moves the page offsets by `shift`. The offsets left were
 /// checked to lie in the chunk, so they do not overflow.
 fn rebase(metadata: &mut ColumnChunkMetaData, shift: i64) -> Result<()> {
-    metadata.index_page_offset = None;
+    metadata.set_index_page_offset(None);
     metadata.shift_page_offsets(shift)?;
-    metadata.file_path = None;
-    metadata.file_offset = 0;
-    metadata.bloom_filter_offset = None;
-    metadata.bloom_filter_length = None;
-    metadata.offset_index_offset = None;
-    metadata.offset_index_length = None;
-    metadata.column_index_offset = None;
-    metadata.column_index_length = None;
+    metadata.set_file_path(None);
+    metadata.set_file_offset(0);
+    metadata.set_bloom_filter_offset(None);
+    metadata.set_bloom_filter_length(None);
+    metadata.set_offset_index_offset(None);
+    metadata.set_offset_index_length(None);
+    metadata.set_column_index_offset(None);
+    metadata.set_column_index_length(None);
     Ok(())
 }
 
@@ -999,7 +992,7 @@ fn check_chunk_offsets(close: &ColumnCloseResult, start: i64, length: i64) -> Re
                 "invalid column chunk range: offset {start}, length {length}"
             ))
         })?;
-    let data = close.metadata.data_page_offset;
+    let data = close.metadata.data_page_offset();
 
     if data < start || data > end {
         return Err(ParquetError::General(format!(
@@ -1008,15 +1001,15 @@ fn check_chunk_offsets(close: &ColumnCloseResult, start: i64, length: i64) -> Re
     }
 
     if let Some(index) = &close.offset_index {
-        for location in &index.page_locations {
+        for location in index.page_locations() {
             let page_end = location
-                .offset
-                .checked_add(i64::from(location.compressed_page_size));
+                .offset()
+                .checked_add(i64::from(location.compressed_page_size()));
 
-            if location.offset < start || page_end.is_none_or(|e| e > end) {
+            if location.offset() < start || page_end.is_none_or(|e| e > end) {
                 return Err(ParquetError::General(format!(
                     "page at offset {} outside of column chunk {start}..{end}",
-                    location.offset
+                    location.offset()
                 )));
             }
         }

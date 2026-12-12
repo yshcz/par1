@@ -103,18 +103,18 @@ pub fn encode_column_index(out: &mut Vec<u8>, index: &ColumnIndex) -> Result<()>
 /// Errors, leaving `out` unchanged, if a list holds more than `i32::MAX`
 /// elements.
 pub fn encode_offset_index(out: &mut Vec<u8>, index: &OffsetIndex) -> Result<()> {
-    let pages = list_len(index.page_locations.len(), "pages")?;
-    let unencoded = index.unencoded_byte_array_data_bytes.as_deref();
+    let pages = list_len(index.page_locations().len(), "pages")?;
+    let unencoded = index.unencoded_byte_array_data_bytes();
     list_len(unencoded.map_or(0, <[i64]>::len), "offset index entries")?;
 
     let mut w = StructEncoder::new(out);
     {
         let mut l = w.begin_list(1, ElementType::Struct, pages);
-        for page in &index.page_locations {
+        for page in index.page_locations() {
             let mut s = l.begin_struct();
-            s.i64(1, page.offset);
-            s.i32(2, page.compressed_page_size);
-            s.i64(3, page.first_row_index);
+            s.i64(1, page.offset());
+            s.i32(2, page.compressed_page_size());
+            s.i64(3, page.first_row_index());
             s.end();
         }
     }
@@ -356,38 +356,38 @@ fn write_row_group(
     write_path_in_schema: bool,
     write_ordinal: bool,
 ) -> Result<()> {
-    if row_group.columns.len() != leaves.len() {
+    if row_group.num_columns() != leaves.len() {
         return Err(general(format!(
             "Column length mismatch: {} != {}",
             leaves.len(),
-            row_group.columns.len()
+            row_group.num_columns()
         )));
     }
 
     let mut w = l.begin_struct();
     {
         let mut columns = w.begin_list(1, ElementType::Struct, leaves.len());
-        for (chunk, leaf) in row_group.columns.iter().zip(leaves) {
+        for (chunk, leaf) in row_group.columns().zip(leaves) {
             write_column_chunk(&mut columns, chunk, leaf, write_path_in_schema)?;
         }
     }
-    w.i64(2, row_group.total_byte_size);
-    w.i64(3, row_group.num_rows);
-    if let Some(sorting) = &row_group.sorting_columns {
+    w.i64(2, row_group.total_byte_size());
+    w.i64(3, row_group.num_rows());
+    if let Some(sorting) = row_group.sorting_columns() {
         let len = list_len(sorting.len(), "sorting columns")?;
         let mut l = w.begin_list(4, ElementType::Struct, len);
         for column in sorting {
             let mut s = l.begin_struct();
-            s.i32(1, column.column_idx);
-            s.bool(2, column.descending);
-            s.bool(3, column.nulls_first);
+            s.i32(1, column.column_idx());
+            s.bool(2, column.descending());
+            s.bool(3, column.nulls_first());
             s.end();
         }
     }
-    w.opt_i64(5, row_group.file_offset);
+    w.opt_i64(5, row_group.file_offset());
     w.i64(6, row_group.compressed_size());
     if write_ordinal {
-        w.opt_i16(7, row_group.ordinal);
+        w.opt_i16(7, row_group.ordinal());
     }
     w.end();
     Ok(())
@@ -399,19 +399,23 @@ fn write_column_chunk(
     leaf: &ColumnDescriptor,
     write_path_in_schema: bool,
 ) -> Result<()> {
-    let encoding_stats = chunk.encoding_stats.as_deref();
+    let encoding_stats = chunk.encoding_stats();
     list_len(encoding_stats.map_or(0, <[_]>::len), "page encoding stats")?;
     let histograms = [
-        chunk.repetition_level_histogram.as_ref(),
-        chunk.definition_level_histogram.as_ref(),
+        chunk
+            .repetition_level_histogram()
+            .map(super::LevelHistogram::values),
+        chunk
+            .definition_level_histogram()
+            .map(super::LevelHistogram::values),
     ];
     for h in histograms {
-        list_len(h.map_or(0, super::LevelHistogram::len), "histogram levels")?;
+        list_len(h.map_or(0, <[_]>::len), "histogram levels")?;
     }
 
     let mut w = l.begin_struct();
-    w.opt_string(1, chunk.file_path.as_deref());
-    w.i64(2, chunk.file_offset);
+    w.opt_string(1, chunk.file_path());
+    w.i64(2, chunk.file_offset());
 
     let mut m = w.begin_struct(3);
     m.i32(1, leaf.physical_type().into());
@@ -428,14 +432,14 @@ fn write_column_chunk(
             l.string(part);
         }
     }
-    m.i32(4, chunk.compression.into());
-    m.i64(5, chunk.num_values);
-    m.i64(6, chunk.total_uncompressed_size);
-    m.i64(7, chunk.total_compressed_size);
-    m.i64(9, chunk.data_page_offset);
-    m.opt_i64(10, chunk.index_page_offset);
-    m.opt_i64(11, chunk.dictionary_page_offset);
-    if let Some(statistics) = &chunk.statistics {
+    m.i32(4, chunk.compression().into());
+    m.i64(5, chunk.num_values());
+    m.i64(6, chunk.total_uncompressed_size());
+    m.i64(7, chunk.total_compressed_size());
+    m.i64(9, chunk.data_page_offset());
+    m.opt_i64(10, chunk.index_page_offset());
+    m.opt_i64(11, chunk.dictionary_page_offset());
+    if let Some(statistics) = chunk.statistics() {
         encode_statistics(&mut m.begin_struct(12), statistics);
     }
     if let Some(stats) = encoding_stats {
@@ -448,21 +452,22 @@ fn write_column_chunk(
             s_w.end();
         }
     }
-    m.opt_i64(14, chunk.bloom_filter_offset);
-    m.opt_i32(15, chunk.bloom_filter_length);
-    if chunk.unencoded_byte_array_data_bytes.is_some() || histograms.iter().any(Option::is_some) {
+    m.opt_i64(14, chunk.bloom_filter_offset());
+    m.opt_i32(15, chunk.bloom_filter_length());
+    let unencoded = chunk.unencoded_byte_array_data_bytes();
+    if unencoded.is_some() || histograms.iter().any(Option::is_some) {
         let mut s = m.begin_struct(16);
-        s.opt_i64(1, chunk.unencoded_byte_array_data_bytes);
-        opt_i64_list(&mut s, 2, histograms[0].map(super::LevelHistogram::values));
-        opt_i64_list(&mut s, 3, histograms[1].map(super::LevelHistogram::values));
+        s.opt_i64(1, unencoded);
+        opt_i64_list(&mut s, 2, histograms[0]);
+        opt_i64_list(&mut s, 3, histograms[1]);
         s.end();
     }
     m.end();
 
-    w.opt_i64(4, chunk.offset_index_offset);
-    w.opt_i32(5, chunk.offset_index_length);
-    w.opt_i64(6, chunk.column_index_offset);
-    w.opt_i32(7, chunk.column_index_length);
+    w.opt_i64(4, chunk.offset_index_offset());
+    w.opt_i32(5, chunk.offset_index_length());
+    w.opt_i64(6, chunk.column_index_offset());
+    w.opt_i32(7, chunk.column_index_length());
     w.end();
     Ok(())
 }

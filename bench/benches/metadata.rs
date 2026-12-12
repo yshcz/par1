@@ -227,10 +227,10 @@ fn encoded_meta(
 }
 
 fn read_reduced_page_indexes(meta: &Par1Metadata, data: &[u8]) {
-    let leaves = meta.file_metadata.schema_descr.columns();
+    let leaves = meta.file_metadata().schema_descr().columns();
     let mut ci = Vec::with_capacity(meta.num_row_groups() * REDUCED_CI_COLS.len());
     let mut oi = Vec::with_capacity(meta.num_row_groups() * REDUCED_OI_COLS.len());
-    for rg in meta.row_groups.iter() {
+    for rg in meta.row_groups() {
         for &c in &REDUCED_CI_COLS {
             if let Some(r) = column_index_range(rg.column(c)).unwrap() {
                 ci.push(
@@ -251,12 +251,12 @@ fn read_reduced_page_indexes(meta: &Par1Metadata, data: &[u8]) {
 fn assert_parity(name: &str, old: &ParquetMetaData, new: &Par1Metadata) {
     assert_eq!(
         old.file_metadata().version(),
-        new.file_metadata.version,
+        new.file_metadata().version(),
         "{name}: version"
     );
     assert_eq!(
         old.file_metadata().num_rows(),
-        new.file_metadata.num_rows,
+        new.file_metadata().num_rows(),
         "{name}: num_rows"
     );
     assert_eq!(
@@ -266,21 +266,21 @@ fn assert_parity(name: &str, old: &ParquetMetaData, new: &Par1Metadata) {
     );
     assert_eq!(
         old.file_metadata().schema_descr().num_columns(),
-        new.file_metadata.schema_descr.num_columns(),
+        new.file_metadata().schema_descr().num_columns(),
         "{name}: columns"
     );
     let mut sum = (0i64, 0i64, 0i64, 0i64, 0usize, 0usize, 0usize, 0usize);
-    for (org, nrg) in old.row_groups().iter().zip(new.row_groups.iter()) {
-        assert_eq!(org.num_rows(), nrg.num_rows, "{name}: rg num_rows");
-        for (oc, nc) in org.columns().iter().zip(&nrg.columns) {
+    for (org, nrg) in old.row_groups().iter().zip(new.row_groups()) {
+        assert_eq!(org.num_rows(), nrg.num_rows(), "{name}: rg num_rows");
+        for (oc, nc) in org.columns().iter().zip(nrg.columns()) {
             sum.0 = sum.0.wrapping_add(oc.num_values());
-            sum.1 = sum.1.wrapping_add(nc.num_values);
+            sum.1 = sum.1.wrapping_add(nc.num_values());
             sum.2 = sum.2.wrapping_add(oc.compressed_size());
-            sum.3 = sum.3.wrapping_add(nc.total_compressed_size);
+            sum.3 = sum.3.wrapping_add(nc.total_compressed_size());
             sum.4 += usize::from(oc.statistics().is_some());
-            sum.5 += usize::from(nc.statistics.is_some());
+            sum.5 += usize::from(nc.statistics().is_some());
             sum.6 += usize::from(oc.page_encoding_stats().is_some());
-            sum.7 += usize::from(nc.encoding_stats.is_some());
+            sum.7 += usize::from(nc.encoding_stats().is_some());
         }
     }
     assert_eq!(
@@ -416,11 +416,12 @@ fn bench(c: &mut Criterion) {
     let mut old_idx = ParquetMetaDataReader::new_with_metadata(old_meta.clone())
         .with_page_index_policy(PageIndexPolicy::Required);
     let idx_bytes = new_meta
-        .row_groups
+        .row_groups()
         .iter()
-        .flat_map(|rg| &rg.columns)
+        .flat_map(par1_format::metadata::RowGroupMetaData::columns)
         .map(|col| {
-            (col.column_index_length.unwrap_or(0) + col.offset_index_length.unwrap_or(0)) as usize
+            (col.column_index_length().unwrap_or(0) + col.offset_index_length().unwrap_or(0))
+                as usize
         })
         .sum();
     bench_pair(
@@ -442,16 +443,16 @@ fn bench(c: &mut Criterion) {
         .with_column_index_mask(ColumnChunkMask::columns(REDUCED_CI_COLS))
         .with_offset_index_mask(ColumnChunkMask::columns(REDUCED_OI_COLS));
     let red_bytes = new_meta
-        .row_groups
+        .row_groups()
         .iter()
         .map(|rg| {
             REDUCED_CI_COLS
                 .iter()
-                .map(|&i| rg.column(i).column_index_length.unwrap_or(0) as usize)
+                .map(|&i| rg.column(i).column_index_length().unwrap_or(0) as usize)
                 .sum::<usize>()
                 + REDUCED_OI_COLS
                     .iter()
-                    .map(|&i| rg.column(i).offset_index_length.unwrap_or(0) as usize)
+                    .map(|&i| rg.column(i).offset_index_length().unwrap_or(0) as usize)
                     .sum::<usize>()
         })
         .sum();
